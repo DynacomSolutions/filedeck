@@ -175,6 +175,11 @@ impl Sizes {
             .is_some()
     }
 
+    /// May the stored rows of a folder be answered as current, with no job? The watcher covers it and nothing is waiting or running for it.
+    pub(crate) fn vouches(&self, virtual_path: &str) -> bool {
+        self.store.vouches(virtual_path) && !self.locks.any_overlapping(virtual_path)
+    }
+
     /// `true` while this process may walk (it holds the store's writer lease).
     pub(crate) fn may_scan(&self) -> bool {
         self.store.is_writer()

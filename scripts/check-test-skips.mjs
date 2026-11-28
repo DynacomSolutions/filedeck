@@ -42,6 +42,11 @@ const allowed = [
   // server/test/iotrace-{unit,helper}.test.ts: the eBPF helper needs clang and libbpf to build (the image build sets FILEDECK_REQUIRE_IOTRACE=1 and fails instead of skipping),
   // and its live run needs a process that may load BPF (CAP_BPF and CAP_PERFMON); an unprivileged pass skips the live run and runs the refusal test instead.
   /^iotrace (?:unit|helper): skipped \(.+\)$/,
+  // server/test/contract/{change-events,macwatch-events,node-status,size-store-fresh-api}.test.ts: they need an agent with a running change watcher
+  // (a child process on a kernel with fanotify access, or filedeckd on macOS); in process, or where no watcher starts, they skip.
+  // The macOS leg of the Rust agent sets FILEDECK_CONTRACT_REQUIRE_WATCHER=1 and fails instead of skipping.
+  /^no change watcher is ready on this agent here$/,
+  /^the event socket needs an agent started as a child process$/,
 ];
 
 rl.on("close", () => {

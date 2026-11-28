@@ -99,6 +99,8 @@ async fn main() -> ExitCode {
     let app = router(state.clone());
     ready.set(true);
     println!("filedeckd listening on {addr}");
+    // the change watcher and the event socket start once the listener is up: a long replay never delays the port
+    state.start_watching().await;
     tracing::info!(node = %config.node, %addr, "agent started");
 
     let stop = ready.clone();
@@ -110,6 +112,8 @@ async fn main() -> ExitCode {
             stop.set(false);
             // no new scan starts, the running ones stop at their next step
             leaving.begin_shutdown();
+            // the event streams end now (a stream that stays open would keep the server from draining), and the journal is closed clean
+            leaving.stop_watching().await;
             tracing::info!("shutting down");
         })
         .await;

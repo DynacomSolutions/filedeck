@@ -170,6 +170,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "fd-events"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "fd-fs"
 version = "0.1.0"
 dependencies = [
@@ -185,9 +197,12 @@ name = "fd-http"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "bytes",
  "fd-core",
+ "fd-events",
  "fd-fs",
  "fd-store",
+ "fd-watch",
  "form_urlencoded",
  "http-body-util",
  "serde",
@@ -210,6 +225,17 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "fd-watch"
+version = "0.1.0"
+dependencies = [
+ "fd-events",
+ "fd-fs",
+ "fd-store",
+ "rustix",
+ "tempfile",
 ]
 
 [[package]]

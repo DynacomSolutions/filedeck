@@ -23,6 +23,7 @@ use crate::rows::{
 use crate::schema;
 use crate::sums::{METRICS, Sums};
 use crate::vpath::{below, parent_of};
+use crate::watch::WatchState;
 
 /// Settings of a store.
 #[derive(Debug, Clone)]
@@ -83,6 +84,7 @@ pub struct Store {
     lease: Option<Lease>,
     pub(crate) marks: Mutex<Marks>,
     commits: AtomicU64,
+    pub(crate) watch_state: WatchState,
 }
 
 pub fn now_ms() -> i64 {
@@ -214,6 +216,7 @@ impl Store {
             lease,
             marks: Mutex::new(Marks::default()),
             commits: AtomicU64::new(0),
+            watch_state: WatchState::default(),
         };
         s.load_marks()?;
         s.damaged = false;
@@ -239,6 +242,7 @@ impl Store {
             }),
             marks: Mutex::new(Marks::default()),
             commits: AtomicU64::new(0),
+            watch_state: WatchState::default(),
         })
     }
 
@@ -328,6 +332,11 @@ impl Store {
     /// Commits written since the start.
     pub fn commits(&self) -> u64 {
         self.commits.load(Ordering::Relaxed)
+    }
+
+    /// The writer connection. Hold it for one transaction only.
+    pub(crate) fn writer_conn(&self) -> MutexGuard<'_, Connection> {
+        lock(&self.writer)
     }
 
     /// Run a read.
