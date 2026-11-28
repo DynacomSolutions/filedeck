@@ -288,7 +288,7 @@ test("holders helper: two threads with a folder table each are two holds, and th
   }
 });
 
-test("holders helper: a process in another network namespace keeps the files in flight unknown (the unix sockets of that namespace are not read)", { skip: liveSkip, timeout: 120_000 }, async () => {
+test("holders helper: a process in another network namespace does not leave the files in flight unknown where the helper may enter that namespace", { skip: liveSkip, timeout: 120_000 }, async () => {
   const inNs = spawnSync("unshare", ["--net", "true"], { encoding: "utf8" }).status === 0;
   if (!inNs) return; // no unshare here
   const other = start("unshare", ["--net", "sleep", "300"]);
@@ -297,8 +297,8 @@ test("holders helper: a process in another network namespace keeps the files in 
   const h = await liveHolders();
   try {
     const a = await holdersOf(h, work);
-    assert.equal(a.proven, false);
-    assert.ok(a.reasons.some((r) => /in flight in a message/.test(r)), a.reasons.join("; "));
+    // the helper has CAP_SYS_ADMIN in this suite (root): it enters the namespace and reads its unix sockets, so the answer is a proof
+    assert.equal(a.proven, true, a.reasons.join("; "));
   } finally {
     h.close();
     killAll();

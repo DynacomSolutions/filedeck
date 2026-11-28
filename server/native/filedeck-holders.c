@@ -41,6 +41,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/bpf.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -388,55 +389,107 @@ static void snapshot(struct tracer *t, uint32_t pid, uint32_t req) {
 }
 
 /*
- * Is every process in the network namespace of this helper? The iterator `snap_unix` reads the unix sockets of the network namespace of the process that
- * runs it, and nothing else: with a process in another one (a pod of its own, the host's) it has not read their sockets, and the files queued in those are
- * not known. The answer is yes only when every /proc/<pid>/ns/net is the same link as ours (a link that cannot be read counts as different).
+ * The iterator `snap_unix` reads the unix sockets of the network namespace of the task that creates it (`bpf_iter_create`), and nothing else. A process in
+ * another network namespace (a pod of its own, the host's, a container) has sockets that one pass does not read. So the pass runs once in each distinct
+ * network namespace that a process is in: the helper enters it with `setns` (it needs CAP_SYS_ADMIN over the namespace, which the pod does not have, and then
+ * the pass is not complete), creates the iterator there, reads it, and goes back. The result is 1 only when every namespace was read; a link that cannot be
+ * read, a namespace that cannot be entered or an iterator that fails make it 0, and the files in flight stay unknown.
  */
-static int all_in_own_netns(void) {
-	char mine[128], other[128], path[64];
-	ssize_t n = readlink("/proc/self/ns/net", mine, sizeof mine - 1);
-	if (n <= 0) return 0;
-	mine[n] = 0;
+#define MAX_NETNS 256
+#define PIDS_PER_NS 4
+struct netns_set {
+	int n;
+	char link[MAX_NETNS][64];
+	unsigned long pids[MAX_NETNS][PIDS_PER_NS];
+	int npids[MAX_NETNS];
+};
+
+static int read_unix_here(struct bpf_link *l) {
+	int fd = bpf_iter_create(bpf_link__fd(l));
+	if (fd < 0) return 0;
+	int ok = 1;
+	char sink[4096];
+	for (;;) {
+		ssize_t n = read(fd, sink, sizeof sink);
+		if (n > 0) continue;
+		if (n < 0 && errno == EINTR) continue;
+		if (n < 0) ok = 0;
+		break;
+	}
+	close(fd);
+	return ok;
+}
+
+/* Returns 0 when a namespace could not be listed. */
+static int list_netns(struct netns_set *set) {
 	DIR *d = opendir("/proc");
 	if (!d) return 0;
 	struct dirent *de;
-	int same = 1;
-	while (same && (de = readdir(d))) {
-		char *end;
+	int ok = 1;
+	while (ok && (de = readdir(d))) {
+		char *end, path[64], link[64];
 		unsigned long pid = strtoul(de->d_name, &end, 10);
 		if (*end || pid == 0) continue;
 		snprintf(path, sizeof path, "/proc/%lu/ns/net", pid);
-		n = readlink(path, other, sizeof other - 1);
+		ssize_t n = readlink(path, link, sizeof link - 1);
 		if (n < 0 && (errno == ENOENT || errno == ESRCH)) continue; /* the process ended */
-		if (n <= 0) { same = 0; break; }
-		other[n] = 0;
-		if (strcmp(mine, other)) same = 0;
+		if (n <= 0) { ok = 0; break; }
+		link[n] = 0;
+		int i = 0;
+		while (i < set->n && strcmp(set->link[i], link)) i++;
+		if (i == set->n) {
+			if (set->n >= MAX_NETNS) { ok = 0; break; }
+			snprintf(set->link[i], sizeof set->link[i], "%s", link);
+			set->n++;
+		}
+		if (set->npids[i] < PIDS_PER_NS) set->pids[i][set->npids[i]++] = pid;
 	}
 	closedir(d);
-	return same;
+	return ok;
 }
 
-/* The files that are queued in messages on the unix sockets: one pass of the iterator `snap_unix`. Returns 1 when it ran to its end and read every socket. */
+/* The files that are queued in messages on the unix sockets of every network namespace: Returns 1 when each was read to its end. */
 static int unix_pass(struct tracer *t) {
 	if (!t->unix_iter) return 0;
 	struct bpf_link *l = bpf_program__attach_iter(t->unix_iter, NULL);
 	if (libbpf_get_error(l)) return 0;
-	int fd = bpf_iter_create(bpf_link__fd(l));
-	int ok = fd >= 0;
-	if (ok) {
-		char sink[4096];
-		for (;;) {
-			ssize_t n = read(fd, sink, sizeof sink);
-			if (n > 0) continue;
-			if (n < 0 && errno == EINTR) continue;
-			if (n < 0) ok = 0;
-			break;
+	static struct netns_set set;
+	memset(&set, 0, sizeof set);
+	int ok = list_netns(&set);
+	char mine[64];
+	ssize_t n = readlink("/proc/self/ns/net", mine, sizeof mine - 1);
+	if (n <= 0) ok = 0;
+	else mine[n] = 0;
+	int home = ok ? open("/proc/self/ns/net", O_RDONLY | O_CLOEXEC) : -1;
+	if (ok && home < 0) ok = 0;
+	int own_seen = 0;
+	for (int i = 0; ok && i < set.n; i++) {
+		if (!strcmp(set.link[i], mine)) {
+			own_seen = 1;
+			if (!read_unix_here(l)) ok = 0;
+			continue;
 		}
-		close(fd);
+		int entered = 0;
+		for (int k = 0; k < set.npids[i] && !entered; k++) {
+			char path[64];
+			snprintf(path, sizeof path, "/proc/%lu/ns/net", set.pids[i][k]);
+			int nsfd = open(path, O_RDONLY | O_CLOEXEC);
+			if (nsfd < 0) continue;
+			if (setns(nsfd, CLONE_NEWNET) == 0) {
+				entered = 1;
+				int r = read_unix_here(l);
+				if (setns(home, CLONE_NEWNET) != 0) ok = 0; /* cannot get back: nothing else can be trusted (the helper goes on in the wrong namespace) */
+				if (!r) ok = 0;
+			}
+			close(nsfd);
+		}
+		if (!entered) ok = 0;
 	}
+	if (ok && !own_seen && !read_unix_here(l)) ok = 0; /* (the helper's own namespace has a process: the helper itself, at least) */
+	if (home >= 0) close(home);
 	bpf_link__destroy(l);
 	drain();
-	return ok && all_in_own_netns();
+	return ok;
 }
 
 /* the start-up pass: every process that /proc lists, one by one, the ring drained after each */
