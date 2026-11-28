@@ -272,7 +272,7 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
-              add: ["DAC_OVERRIDE", "DAC_READ_SEARCH", "CHOWN", "FOWNER", "SETUID", "SETGID"{{ if $.Values.agent.fanotify.enabled }}, "SYS_ADMIN"{{ end }}{{ if or $.Values.agent.pressure.ebpf $.Values.agent.holders.ebpf }}, "BPF", "PERFMON"{{ end }}{{ if $.Values.auth.enabled }}, "SYS_CHROOT"{{ end }}{{ if and $.Values.agent.pressure.enabled $.Values.agent.pressure.hostPID }}, "SYS_PTRACE"{{ end }}]
+              add: ["DAC_OVERRIDE", "DAC_READ_SEARCH", "CHOWN", "FOWNER", "SETUID", "SETGID"{{ if $.Values.agent.fanotify.enabled }}, "SYS_ADMIN"{{ end }}{{ if or $.Values.agent.pressure.ebpf $.Values.agent.holders.ebpf }}, "BPF", "PERFMON"{{ end }}{{ if $.Values.auth.enabled }}, "SYS_CHROOT"{{ end }}{{ if or (and $.Values.agent.pressure.enabled $.Values.agent.pressure.hostPID) $.Values.agent.holders.ebpf }}, "SYS_PTRACE"{{ end }}]
             readOnlyRootFilesystem: true
             runAsNonRoot: false
             runAsUser: 0

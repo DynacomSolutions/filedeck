@@ -179,3 +179,4 @@ test "$(printf '%s\n' "$on" | grep -c 'FILEDECK_HOLDERS_RING_MB')" = 2
 test "$(printf '%s\n' "$on" | grep -c '/sys/kernel/btf')" -ge 4
 test "$(printf '%s\n' "$on" | grep -c -E '"BPF", "PERFMON"|BPF, PERFMON')" = 2
 printf '%s\n' "$on" | grep -A1 'FILEDECK_HOLDERS_RING_MB' | grep -q '"32"' || { echo "the ring size value is not passed" >&2; exit 1; }
+test "$(printf '%s\n' "$on" | grep -c -E '"SYS_PTRACE"|SYS_PTRACE\]')" = 2 || { echo "the holder table needs SYS_PTRACE in both agent pods (it reads the mount namespaces of other users)" >&2; exit 1; }

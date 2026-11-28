@@ -233,7 +233,8 @@ agent:
   # Who holds what: a live table of the processes that hold a file or a folder (working folder, root folder, executable, open file, mapping), kept from eBPF
   # events (the helper filedeck-holders), and `GET /api/v1/holders?path=` to ask it. Off by default: it adds the BPF and PERFMON capabilities and `hostPID`
   # to the agent pod, and mounts /sys/kernel/btf read-only (Linux 5.14 or newer with BTF). `ringMb` is the size of the ring buffer in MiB (a power of two).
-  # If the kernel or the runtime refuses it, the agent reports `unavailable` in the answers and carries on (docs/holders.md).
+  # If the kernel or the runtime refuses it, the agent reports `unavailable` in the answers and carries on (docs/holders.md). It also adds SYS_PTRACE: the
+  # agent reads the mount namespaces of other users' processes (/proc/<pid>/ns/mnt and mountinfo), which an answer needs to prove that no overlay uses a folder.
   holders:
     ebpf: false
     ringMb: 16
