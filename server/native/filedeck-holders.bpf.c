@@ -19,7 +19,9 @@
  *                                                            with aux = 1 says that the process holds a ring with registered files (the table says unproven).
  *                                                            A ring without registered files holds nothing and is ignored.
  *   descriptors in a message fentry __scm_send               a record SCM: the sender's holds stay until the sender ends (the files may be in flight)
- *   unshare(CLONE_FILES)   fentry __x64_sys_unshare           a thread of a multi-threaded process gets a copy of the file table: the process is read again
+ *   unshare(CLONE_FILES, CLONE_FS, CLONE_NEWNS), close_range(CLOSE_RANGE_UNSHARE)
+ *                          fexit  __x64_sys_unshare, __x64_sys_close_range   a thread of a multi-threaded process gets a copy of its tables: the process is read again
+ *   dup2, dup3 exit        fexit  __x64_sys_dup2/dup3        the table is compared with the file that the entry saw; a difference, or other threads, reads the process again
  *   exit                   tp_btf sched_process_exit         the table forgets the process (only when its last thread ends)
  *   inode moved            fentry security_inode_rename      only a move to another folder (a rename in one folder changes no chain)
  *   rename under way       fentry and fexit vfs_rename       a chain that was read while a rename ran is marked cut, and its pid dirty
@@ -72,6 +74,14 @@ struct {
 	__type(key, u32);
 	__type(value, u8);
 } dirty SEC(".maps");
+
+/* the file of `oldfd` that a dup2 or dup3 saw at its entry, per thread (pid_tgid), for the check at its exit */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 65536);
+	__type(key, u64);
+	__type(value, u64);
+} dup_saved SEC(".maps");
 
 /* the processes that have had more than one thread since the helper started (or since the pass that read them) */
 struct {
@@ -418,7 +428,60 @@ static __always_inline int dup_enter(struct pt_regs *regs, bool dup2, bool compa
 	struct file *f = NULL;
 	if (bpf_probe_read_kernel(&f, sizeof(f), fda + oldfd))
 		return 0;
+	u64 id = bpf_get_current_pid_tgid();
+	u64 saved = (u64)f;
+	if (!ignored(cur_tgid()) && bpf_map_update_elem(&dup_saved, &id, &saved, BPF_ANY))
+		mark_dirty(cur_tgid()); /* the map is full: the exit cannot compare */
 	return file_event(HT_FD, newfd, f, true);
+}
+
+static __always_inline bool multithreaded(u32 pid)
+{
+	struct task_struct *t = (struct task_struct *)bpf_get_current_task();
+	struct signal_struct *sig = BPF_CORE_READ(t, signal);
+	return bpf_map_lookup_elem(&mt_seen, &pid) || (sig && BPF_CORE_READ(sig, live.counter) > 1);
+}
+
+/*
+ * The exit of dup2 and dup3: `newfd` must now hold the file that `oldfd` held at the entry. When it does not (another thread changed `oldfd` or `newfd` in
+ * between), or when the process has other threads (they can change the table between the two reads), the process is read again.
+ */
+static __always_inline int dup_exit(struct pt_regs *regs, long ret, bool dup2, bool compat)
+{
+	u32 pid = cur_tgid();
+	if (ignored(pid))
+		return 0;
+	u64 id = bpf_get_current_pid_tgid();
+	u64 *p = bpf_map_lookup_elem(&dup_saved, &id);
+	if (!p)
+		return pid_event(HT_DIRTY, pid, 0, 0); /* the entry was missed (the hook was attached in the middle of the call, or the map was full) */
+	u64 saved = *p;
+	bpf_map_delete_elem(&dup_saved, &id);
+	if (ret < 0)
+		return 0;
+#if defined(__TARGET_ARCH_x86)
+	unsigned int oldfd = compat ? (unsigned int)BPF_CORE_READ(regs, bx) : (unsigned int)BPF_CORE_READ(regs, di);
+	unsigned int newfd = compat ? (unsigned int)BPF_CORE_READ(regs, cx) : (unsigned int)BPF_CORE_READ(regs, si);
+#else
+	unsigned int oldfd = (unsigned int)BPF_CORE_READ(regs, regs[0]);
+	unsigned int newfd = (unsigned int)BPF_CORE_READ(regs, regs[1]);
+#endif
+	if (dup2 && oldfd == newfd)
+		return 0;
+	struct task_struct *t = (struct task_struct *)bpf_get_current_task();
+	struct files_struct *files = BPF_CORE_READ(t, files);
+	struct file *f = NULL;
+	if (files) {
+		struct fdtable *fdt = BPF_CORE_READ(files, fdt);
+		if (fdt && newfd < BPF_CORE_READ(fdt, max_fds)) {
+			struct file **fda = BPF_CORE_READ(fdt, fd);
+			if (bpf_probe_read_kernel(&f, sizeof(f), fda + newfd))
+				f = NULL;
+		}
+	}
+	if ((u64)f != saved || multithreaded(pid))
+		return pid_event(HT_DIRTY, pid, 0, 0);
+	return 0;
 }
 
 #if defined(__TARGET_ARCH_x86)
@@ -432,6 +495,16 @@ int BPF_PROG(h_dup2, struct pt_regs *regs)
 {
 	return dup_enter(regs, true, false);
 }
+SEC("fexit/__x64_sys_dup3")
+int BPF_PROG(h_dup3_x, struct pt_regs *regs, long ret)
+{
+	return dup_exit(regs, ret, false, false);
+}
+SEC("fexit/__x64_sys_dup2")
+int BPF_PROG(h_dup2_x, struct pt_regs *regs, long ret)
+{
+	return dup_exit(regs, ret, true, false);
+}
 /* the calls of a 32-bit process: the loader does not load these where the kernel has no 32-bit emulation */
 SEC("fentry/__ia32_sys_dup3")
 int BPF_PROG(h_ia32_dup3, struct pt_regs *regs)
@@ -443,12 +516,27 @@ int BPF_PROG(h_ia32_dup2, struct pt_regs *regs)
 {
 	return dup_enter(regs, true, true);
 }
+SEC("fexit/__ia32_sys_dup3")
+int BPF_PROG(h_ia32_dup3_x, struct pt_regs *regs, long ret)
+{
+	return dup_exit(regs, ret, false, true);
+}
+SEC("fexit/__ia32_sys_dup2")
+int BPF_PROG(h_ia32_dup2_x, struct pt_regs *regs, long ret)
+{
+	return dup_exit(regs, ret, true, true);
+}
 #elif defined(__TARGET_ARCH_arm64)
 /* arm64 has no dup2 call (the C library makes it with dup3); a 32-bit process on arm64 uses the same wrapper */
 SEC("fentry/__arm64_sys_dup3")
 int BPF_PROG(h_dup3, struct pt_regs *regs)
 {
 	return dup_enter(regs, false, false);
+}
+SEC("fexit/__arm64_sys_dup3")
+int BPF_PROG(h_dup3_x, struct pt_regs *regs, long ret)
+{
+	return dup_exit(regs, ret, false, false);
 }
 #endif
 
@@ -474,42 +562,114 @@ int BPF_PROG(h_chroot_fs_refs, struct path *old_root, struct path *new_root)
 }
 
 /*
- * unshare(CLONE_FILES) gives the caller a copy of its file table. In a process with other threads the copy holds descriptors that no event made, and the
- * thread's later closes are counted against the process: the process is read again. (Without other threads the one table is replaced by its own copy.)
+ * unshare gives the caller a copy of its file table (CLONE_FILES), of its folder table (CLONE_FS, and CLONE_NEWNS which implies it), and close_range with
+ * CLOSE_RANGE_UNSHARE gives the file table copy before it closes. In a process with other threads the copy holds descriptors or folders that no event made,
+ * and the thread's later events are counted against the process: the process is read again. The hook is at the exit: the copy exists only after the call,
+ * and a read that follows the record sees it. (Without other threads the one table is replaced by its own copy: the table follows, as with a fork.)
  */
-static __always_inline int unshare_enter(struct pt_regs *regs)
+static __always_inline int unshare_exit(u64 flags, u64 mask, long ret)
 {
-#if defined(__TARGET_ARCH_x86)
-	unsigned long flags = BPF_CORE_READ(regs, di);
-#else
-	unsigned long flags = BPF_CORE_READ(regs, regs[0]);
-#endif
 	u32 pid = cur_tgid();
-	if (!(flags & 0x400 /* CLONE_FILES */) || ignored(pid))
+	if (ret != 0 || !(flags & mask) || ignored(pid))
 		return 0;
-	struct task_struct *t = (struct task_struct *)bpf_get_current_task();
-	struct signal_struct *sig = BPF_CORE_READ(t, signal);
-	if (bpf_map_lookup_elem(&mt_seen, &pid) || (sig && BPF_CORE_READ(sig, live.counter) > 1))
+	if (multithreaded(pid))
 		return pid_event(HT_DIRTY, pid, 0, 0);
 	return 0;
 }
 
 #if defined(__TARGET_ARCH_x86)
-SEC("fentry/__x64_sys_unshare")
-int BPF_PROG(h_unshare, struct pt_regs *regs)
+#define ARG0(regs) ((u64)BPF_CORE_READ(regs, di))
+#define ARG2(regs) ((u64)BPF_CORE_READ(regs, dx))
+#define ARG0_COMPAT(regs) ((u64)(u32)BPF_CORE_READ(regs, bx))
+#define ARG2_COMPAT(regs) ((u64)(u32)BPF_CORE_READ(regs, dx))
+#else
+#define ARG0(regs) ((u64)BPF_CORE_READ(regs, regs[0]))
+#define ARG2(regs) ((u64)BPF_CORE_READ(regs, regs[2]))
+#endif
+#define UNSHARE_MASK (0x400 /* CLONE_FILES */ | 0x200 /* CLONE_FS */ | 0x20000 /* CLONE_NEWNS */)
+#define CLOSE_RANGE_UNSHARE 2
+
+#if defined(__TARGET_ARCH_x86)
+SEC("fexit/__x64_sys_unshare")
+int BPF_PROG(h_unshare, struct pt_regs *regs, long ret)
 {
-	return unshare_enter(regs);
+	return unshare_exit(ARG0(regs), UNSHARE_MASK, ret);
 }
-SEC("fentry/__ia32_sys_unshare")
-int BPF_PROG(h_ia32_unshare, struct pt_regs *regs)
+SEC("fexit/__ia32_sys_unshare")
+int BPF_PROG(h_ia32_unshare, struct pt_regs *regs, long ret)
 {
-	return unshare_enter(regs);
+	return unshare_exit(ARG0_COMPAT(regs), UNSHARE_MASK, ret);
+}
+SEC("fexit/__x64_sys_close_range")
+int BPF_PROG(h_close_range, struct pt_regs *regs, long ret)
+{
+	return unshare_exit(ARG2(regs), CLOSE_RANGE_UNSHARE, ret);
+}
+SEC("fexit/__ia32_sys_close_range")
+int BPF_PROG(h_ia32_close_range, struct pt_regs *regs, long ret)
+{
+	return unshare_exit(ARG2_COMPAT(regs), CLOSE_RANGE_UNSHARE, ret);
 }
 #elif defined(__TARGET_ARCH_arm64)
-SEC("fentry/__arm64_sys_unshare")
-int BPF_PROG(h_unshare, struct pt_regs *regs)
+SEC("fexit/__arm64_sys_unshare")
+int BPF_PROG(h_unshare, struct pt_regs *regs, long ret)
 {
-	return unshare_enter(regs);
+	return unshare_exit(ARG0(regs), UNSHARE_MASK, ret);
+}
+SEC("fexit/__arm64_sys_close_range")
+int BPF_PROG(h_close_range, struct pt_regs *regs, long ret)
+{
+	return unshare_exit(ARG2(regs), CLOSE_RANGE_UNSHARE, ret);
+}
+#endif
+
+/*
+ * Calls that make the kernel hold a file with no descriptor of any process: BSD process accounting (`acct`) and quotas (`quotactl` QUOTAON, whose quota
+ * file stays open in the kernel). Nothing in a read of the processes shows them, and nothing says when they end: the agent keeps a reason until it restarts.
+ */
+static __always_inline int sticky_call(u64 arg0, u32 what)
+{
+	u32 pid = cur_tgid();
+	if (ignored(pid))
+		return 0;
+	if (what == 1 && !arg0)
+		return 0; /* acct(NULL) turns accounting off */
+	if (what == 2 && (arg0 >> 8) != 0x800002 /* Q_QUOTAON */)
+		return 0;
+	return pid_event(HT_STICKY, pid, what, 0);
+}
+
+#if defined(__TARGET_ARCH_x86)
+SEC("fentry/__x64_sys_acct")
+int BPF_PROG(h_acct, struct pt_regs *regs)
+{
+	return sticky_call(ARG0(regs), 1);
+}
+SEC("fentry/__ia32_sys_acct")
+int BPF_PROG(h_ia32_acct, struct pt_regs *regs)
+{
+	return sticky_call(ARG0_COMPAT(regs), 1);
+}
+SEC("fentry/__x64_sys_quotactl")
+int BPF_PROG(h_quotactl, struct pt_regs *regs)
+{
+	return sticky_call(ARG0(regs), 2);
+}
+SEC("fentry/__ia32_sys_quotactl")
+int BPF_PROG(h_ia32_quotactl, struct pt_regs *regs)
+{
+	return sticky_call(ARG0_COMPAT(regs), 2);
+}
+#elif defined(__TARGET_ARCH_arm64)
+SEC("fentry/__arm64_sys_acct")
+int BPF_PROG(h_acct, struct pt_regs *regs)
+{
+	return sticky_call(ARG0(regs), 1);
+}
+SEC("fentry/__arm64_sys_quotactl")
+int BPF_PROG(h_quotactl, struct pt_regs *regs)
+{
+	return sticky_call(ARG0(regs), 2);
 }
 #endif
 
@@ -653,6 +813,84 @@ int BPF_PROG(h_rename, struct inode *old_dir, struct dentry *old_dentry, struct 
 	moved_event(pid, old_dentry);
 	if (flags & 2 /* RENAME_EXCHANGE */)
 		moved_event(pid, new_dentry);
+	return 0;
+}
+
+/* ---- files in flight: queued in messages on unix sockets when the helper started ---- */
+
+struct walk_ctx {
+	struct sk_buff *cur;
+	void *head;
+	u32 ghosts;
+};
+struct fpl_ctx {
+	struct file **arr;
+	u32 count;
+};
+
+static __always_inline void ghost_event(struct file *f)
+{
+	struct holders_rec *r = rbegin_full();
+	if (!r) {
+		lost(HT_GHOST, 0, 0);
+		count(HS_STICKY_LOST); /* a file in flight that is not in the table: nothing can read it again */
+		return;
+	}
+	if (!fill(r, BPF_CORE_READ(f, f_path.dentry), true)) {
+		bpf_ringbuf_discard(r, 0);
+		return;
+	}
+	r->comm[0] = 0;
+	rsend(r, HT_GHOST, 0, 0, 0);
+}
+
+static long ghost_file_cb(u32 i, struct fpl_ctx *c)
+{
+	if (i >= c->count)
+		return 1;
+	struct file *f = NULL;
+	if (bpf_probe_read_kernel(&f, sizeof(f), c->arr + i))
+		return 1;
+	if (f)
+		ghost_event(f);
+	return 0;
+}
+
+static long walk_cb(u32 i, struct walk_ctx *w)
+{
+	struct sk_buff *skb = w->cur;
+	if (!skb || (void *)skb == w->head)
+		return 1;
+	struct unix_skb_parms *cb = (struct unix_skb_parms *)&skb->cb;
+	struct scm_fp_list *fpl = BPF_CORE_READ(cb, fp);
+	if (fpl) {
+		struct fpl_ctx c;
+		c.arr = (struct file **)&fpl->fp;
+		c.count = BPF_CORE_READ(fpl, count);
+		if (c.count > 253)
+			c.count = 253;
+		bpf_loop(253, ghost_file_cb, &c, 0);
+	}
+	w->cur = BPF_CORE_READ(skb, next);
+	return 0;
+}
+
+/* Every file that is queued in a message (SCM_RIGHTS) on a unix socket of this network namespace: held by the kernel, by no process. The queue of a
+ * socket is walked without its lock (the helper reads at start-up; a message that is read at the same moment is read by its receiver, which holds the file). */
+SEC("iter/unix")
+int snap_unix(struct bpf_iter__unix *ctx)
+{
+	struct unix_sock *us = ctx->unix_sk;
+	if (!us)
+		return 0;
+	struct sock *sk = (struct sock *)us;
+	struct walk_ctx w;
+	w.head = (void *)&sk->sk_receive_queue;
+	w.cur = BPF_CORE_READ(sk, sk_receive_queue.next);
+	w.ghosts = 0;
+	long n = bpf_loop(8192, walk_cb, &w, 0);
+	if (n >= 8192 && w.cur && (void *)w.cur != w.head)
+		count(HS_STICKY_LOST); /* a queue that long was not read to its end */
 	return 0;
 }
 

@@ -22,6 +22,8 @@
  *   SURING    URING, from a snapshot
  *   SNAPBEG, SNAPEND  a snapshot of one pid starts, ends  pid, aux = request id; SNAPEND flags VANISHED when the pid had gone
  *   SEEDEND   the start-up pass over all processes ended
+ *   STICKY    a call that makes the kernel hold a file for good (aux 1 = acct, 2 = quotactl QUOTAON): no read of the processes shows it  pid, aux
+ *   GHOST     a file queued in a message on a unix socket when the helper started (from the iterator `snap_unix`)  dev, ino, chain
  *   SYNC      the answer to the loader command "sync N"   aux = N (every record that the kernel had made before the command is before this one)
  *   STATS     counters (loader)                          chain = {events, drops, ring size in bytes}
  *   HELLO     the loader started (loader)                aux = number of the hooks that did not load, chain = {ring size in bytes}; comm = the list of them
@@ -50,6 +52,8 @@ enum holders_type {
 	HT_MOVED = 10,
 	HT_DIRTY = 11,
 	HT_URING = 12,
+	HT_GHOST = 14,
+	HT_STICKY = 15,
 	HT_SCM = 13,
 	HT_SFD = 21,
 	HT_SCWD = 23,
@@ -72,6 +76,7 @@ enum holders_type {
 #define HF_MT 16u /* FORK: the parent has or had other threads: one of them may have changed its descriptors while the table was copied */
 #define HF_CUT 32u /* the chain was read while a rename ran: it is cut (and the pid is marked) */
 #define HF_AGENT 64u /* FORK: the parent is the agent (it is not in the table, and the child may hold what the agent held) */
+#define HF_UNIX 2048u /* SEEDEND: the files queued in messages on the unix sockets were read (the iterator `snap_unix` ran to its end) */
 /* 256 is the flag that the agent's decoder adds to a record with a number above 2^53 */
 #define HF_VM 512u /* FORK: the child shares the address space with the parent (vfork, or CLONE_VM without CLONE_THREAD) */
 #define HF_LOST 1024u /* SCM, from the loader: a record about descriptors in a message (or a ring) was lost, and nothing can read it again */

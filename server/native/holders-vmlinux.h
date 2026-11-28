@@ -47,10 +47,38 @@ struct vfsmount;
 struct seq_file;
 struct socket;
 struct renamedata;
-struct scm_fp_list;
 
 struct msghdr {
 	unsigned long msg_controllen;
+};
+
+/* the queue of a unix socket, for the files that are in flight in it */
+struct sk_buff {
+	struct sk_buff *next;
+	struct sk_buff *prev;
+	char cb[48];
+};
+struct sk_buff_head {
+	struct sk_buff *next;
+	struct sk_buff *prev;
+};
+struct sock {
+	struct sk_buff_head sk_receive_queue;
+};
+struct unix_sock {
+	struct sock sk;
+};
+struct unix_skb_parms {
+	struct scm_fp_list *fp;
+};
+struct scm_fp_list {
+	short count;
+	struct file *fp[253];
+};
+struct bpf_iter__unix {
+	struct bpf_iter_meta *meta;
+	struct unix_sock *unix_sk;
+	unsigned int uid;
 };
 
 /* what `__scm_send` fills for a message with descriptors in it */
@@ -169,6 +197,7 @@ struct pt_regs {
 	unsigned long si;
 	unsigned long bx; /* the arguments of a 32-bit call (__ia32_sys_*) */
 	unsigned long cx;
+	unsigned long dx;
 #elif defined(__TARGET_ARCH_arm64)
 	u64 regs[31];
 #endif

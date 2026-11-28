@@ -24,7 +24,7 @@
  * (recursion_misses of the programs, read after a batch when the ring dropped something, and at every `sync`).
  *
  * Output: records only (see filedeck-holders.h). A start failure is one line {"ok":false,"error":"..."} instead, and exit status 3 (not supported or not
- * permitted). Needs: Linux 5.14 or newer with BTF (iterators and fentry), CAP_BPF and CAP_PERFMON (or CAP_SYS_ADMIN), and the host pid namespace (the pids
+ * permitted). Needs: Linux 6.1 or newer with BTF (iterators and fentry), CAP_BPF and CAP_PERFMON (or CAP_SYS_ADMIN), and the host pid namespace (the pids
  * of the events are host pids, and the iterators and the pass over /proc must name the same ones).
  *
  * Build: clang -O2 -g -target bpf -D__TARGET_ARCH_x86 -c filedeck-holders.bpf.c -o filedeck-holders.bpf.o, then
@@ -166,7 +166,7 @@ static int lib_print(enum libbpf_print_level level, const char *fmt, va_list ap)
 
 /* Programs that the agent can run without: the table then says that it is not complete (HELLO.aux bit). The order is the order of the bits, and of
  * SOFT_HOOKS in server/src/holders.ts. The two 32-bit calls are not loaded (and not counted) where the kernel has no 32-bit emulation. */
-static const char *const SOFT[] = {"h_dup3", "h_dup2", "h_rename", "h_chroot_fs_refs", "h_replace_fd", "h_scm_send", "h_ia32_dup3", "h_ia32_dup2", "h_uring_register", "h_unshare", "h_ia32_unshare", "h_d_move"};
+static const char *const SOFT[] = {"h_dup3", "h_dup2", "h_rename", "h_chroot_fs_refs", "h_replace_fd", "h_scm_send", "h_ia32_dup3", "h_ia32_dup2", "h_uring_register", "h_unshare", "h_ia32_unshare", "h_d_move", "h_close_range", "h_ia32_close_range", "h_dup3_x", "h_dup2_x", "h_ia32_dup3_x", "h_ia32_dup2_x", "snap_unix", "h_acct", "h_ia32_acct", "h_quotactl", "h_ia32_quotactl"};
 #define NSOFT (sizeof SOFT / sizeof *SOFT)
 /* the kernel function that each soft program attaches to (NULL = a tracepoint: not checked); a function that the kernel's BTF does not have cannot be hooked */
 #if defined(__aarch64__)
@@ -179,8 +179,9 @@ static const char *const SOFT[] = {"h_dup3", "h_dup2", "h_rename", "h_chroot_fs_
 #else
 #define DUP2_FUNC SYSCALL_PREFIX "dup2"
 #endif
-static const char *const SOFT_FUNC[] = {SYSCALL_PREFIX "dup3", DUP2_FUNC, "security_inode_rename", "chroot_fs_refs", "replace_fd", "__scm_send", "__ia32_sys_dup3", "__ia32_sys_dup2", NULL, SYSCALL_PREFIX "unshare", "__ia32_sys_unshare", "d_move"};
+static const char *const SOFT_FUNC[] = {SYSCALL_PREFIX "dup3", DUP2_FUNC, "security_inode_rename", "chroot_fs_refs", "replace_fd", "__scm_send", "__ia32_sys_dup3", "__ia32_sys_dup2", NULL, SYSCALL_PREFIX "unshare", "__ia32_sys_unshare", "d_move", SYSCALL_PREFIX "close_range", "__ia32_sys_close_range", SYSCALL_PREFIX "dup3", DUP2_FUNC, "__ia32_sys_dup3", "__ia32_sys_dup2", NULL, SYSCALL_PREFIX "acct", "__ia32_sys_acct", SYSCALL_PREFIX "quotactl", "__ia32_sys_quotactl"};
 static const char *const ITERS[] = {"snap_files", "snap_vmas", "snap_tasks"};
+#define UNIX_ITER "snap_unix" /* not per pid: it reads the unix sockets (the files in flight in messages) */
 #define NITER 3
 
 struct tracer {
@@ -188,6 +189,7 @@ struct tracer {
 	struct bpf_link *links[32];
 	int nlinks;
 	struct bpf_program *iter[NITER];
+	struct bpf_program *unix_iter;
 	int rb_fd, cfg_fd, stats_fd, dirty_fd;
 	int prog_fds[32];
 	int nprogs;
@@ -218,6 +220,7 @@ static int is_soft(const char *name) {
 static int try_load(struct tracer *t, unsigned off) {
 	size_t objlen = (size_t)(holders_obj_end - holders_obj_start);
 	lib_msg[0] = 0;
+	t->unix_iter = NULL;
 	LIBBPF_OPTS(bpf_object_open_opts, opts, .object_name = "filedeck_holders");
 	struct bpf_object *obj = bpf_object__open_mem(holders_obj_start, objlen, &opts);
 	if (!obj) return -errno;
@@ -244,6 +247,10 @@ static int try_load(struct tracer *t, unsigned off) {
 		if (!bpf_program__autoload(p)) continue;
 		const char *name = bpf_program__name(p);
 		int is_iter = 0;
+		if (!strcmp(name, UNIX_ITER)) {
+			t->unix_iter = p;
+			is_iter = 1;
+		}
 		for (int i = 0; i < NITER; i++)
 			if (!strcmp(name, ITERS[i])) {
 				t->iter[i] = p;
@@ -273,10 +280,10 @@ static int tracer_open(struct tracer *t, char *err, size_t errlen) {
 	/* with every soft program first, then with fewer, until a combination loads; the message is the one of the first try (the most complete set) */
 	snprintf(err, errlen, "no program could be loaded");
 	int first = 1, tries = 0;
-	for (int off_count = 0; off_count <= (int)NSOFT && tries < 48; off_count++) { /* (a program that cannot load for any reason stops here after 48 loads, not after all of them) */
+	for (int off_count = 0; off_count <= (int)NSOFT && tries < 200; off_count++) { /* (a program that cannot load for any reason stops here after 200 loads, not after all of them) */
 		for (unsigned off = 0; off < (1u << NSOFT); off++) {
 			if (__builtin_popcount(off) != off_count || (off & absent_soft) || (off & missing_soft) != missing_soft) continue;
-			if (++tries > 48) break;
+			if (++tries > 200) break;
 			int e = try_load(t, off);
 			if (!e) return 0;
 			if (first) snprintf(err, errlen, "cannot load the BPF programs: %s%s%s", strerror(e < 0 ? -e : e), lib_msg[0] ? ": " : "", lib_msg);
@@ -355,6 +362,29 @@ static void snapshot(struct tracer *t, uint32_t pid, uint32_t req) {
 	put_simple(HT_SNAPEND, pid, req, flags, 0, NULL, 0, NULL);
 }
 
+/* The files that are queued in messages on the unix sockets: one pass of the iterator `snap_unix`. Returns 1 when it ran to its end. */
+static int unix_pass(struct tracer *t) {
+	if (!t->unix_iter) return 0;
+	struct bpf_link *l = bpf_program__attach_iter(t->unix_iter, NULL);
+	if (libbpf_get_error(l)) return 0;
+	int fd = bpf_iter_create(bpf_link__fd(l));
+	int ok = fd >= 0;
+	if (ok) {
+		char sink[4096];
+		for (;;) {
+			ssize_t n = read(fd, sink, sizeof sink);
+			if (n > 0) continue;
+			if (n < 0 && errno == EINTR) continue;
+			if (n < 0) ok = 0;
+			break;
+		}
+		close(fd);
+	}
+	bpf_link__destroy(l);
+	drain();
+	return ok;
+}
+
 /* the start-up pass: every process that /proc lists, one by one, the ring drained after each */
 static void seed(struct tracer *t) {
 	DIR *d = opendir("/proc");
@@ -368,7 +398,8 @@ static void seed(struct tracer *t) {
 	}
 	closedir(d);
 	drain();
-	put_simple(HT_SEEDEND, 0, 0, 0, 0, NULL, 0, NULL);
+	int unix_ok = unix_pass(t);
+	put_simple(HT_SEEDEND, 0, 0, unix_ok ? HF_UNIX : 0, 0, NULL, 0, NULL);
 }
 
 /* ---- counters, dirty pids ---- */
@@ -541,7 +572,7 @@ int main(int argc, char **argv) {
 	for (size_t i = 0; i < NSOFT; i++)
 		if (SOFT_FUNC[i] && strncmp(SOFT[i], "h_ia32_", 7) && !kernel_has_func(SOFT_FUNC[i])) missing_soft |= 1u << i;
 	for (size_t i = 0; i < NSOFT; i++)
-		if (!strncmp(SOFT[i], "h_ia32_", 7) && !kernel_has_func(!strcmp(SOFT[i], "h_ia32_dup3") ? "__ia32_sys_dup3" : !strcmp(SOFT[i], "h_ia32_dup2") ? "__ia32_sys_dup2" : "__ia32_sys_unshare")) absent_soft |= 1u << i;
+		if (!strncmp(SOFT[i], "h_ia32_", 7) && SOFT_FUNC[i] && !kernel_has_func(SOFT_FUNC[i])) absent_soft |= 1u << i;
 	t.ring_bytes = (size_t)ring_mb << 20;
 	t.ncpu = libbpf_num_possible_cpus();
 	if (t.ncpu < 1) t.ncpu = 1;
