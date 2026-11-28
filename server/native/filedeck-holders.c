@@ -50,6 +50,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -212,6 +213,25 @@ static int kernel_has_func(const char *name) {
 	return id >= 0 || id == -EINVAL;
 }
 
+/* Does this kernel have BSD process accounting (the sysctl exists) while the field that holds its file is missing from the BTF? Then the table cannot see the file. */
+static int acct_unreadable(void) {
+	if (access("/proc/sys/kernel/acct", F_OK) != 0) return 0;
+	struct btf *b = btf__load_vmlinux_btf();
+	if (!b) return 1;
+	int id = btf__find_by_name_kind(b, "bsd_acct_struct", BTF_KIND_STRUCT);
+	int found = 0;
+	if (id >= 0) {
+		const struct btf_type *ty = btf__type_by_id(b, (__u32)id);
+		const struct btf_member *m = btf_members(ty);
+		for (unsigned i = 0; i < btf_vlen(ty); i++, m++) {
+			const char *name = btf__name_by_offset(b, m->name_off);
+			if (name && !strcmp(name, "file")) found = 1;
+		}
+	}
+	btf__free(b);
+	return !found;
+}
+
 static int is_soft(const char *name) {
 	for (size_t i = 0; i < NSOFT; i++)
 		if (!strcmp(name, SOFT[i])) return (int)i;
@@ -332,8 +352,23 @@ static uint64_t stat_sum(int fd, uint32_t key, int ncpu) {
 
 static struct ring_buffer *rb;
 
+/* the network namespaces that the unix sockets found since the start of a pass are in (HT_NETNS records; 0 = a socket whose namespace cannot be told) */
+#define MAX_SEEN_NETNS 1024
+static uint32_t netns_seen[MAX_SEEN_NETNS];
+static int nnetns_seen, netns_overflow, netns_unknown;
+static void netns_note(uint32_t inum) {
+	if (!inum) { netns_unknown = 1; return; }
+	for (int i = 0; i < nnetns_seen; i++) if (netns_seen[i] == inum) return;
+	if (nnetns_seen >= MAX_SEEN_NETNS) { netns_overflow = 1; return; }
+	netns_seen[nnetns_seen++] = inum;
+}
+
 static int rb_cb(void *ctx, void *data, size_t size) {
 	(void)ctx;
+	if (size >= HOLDERS_HDR_BYTES && ((const struct holders_rec *)data)->type == HT_NETNS) {
+		netns_note(((const struct holders_rec *)data)->aux); /* for the loader only */
+		return 0;
+	}
 	/* the kernel side reserves the whole structure; `len` is the part that holds data */
 	const struct holders_rec *r = data;
 	size_t len = size >= HOLDERS_HDR_BYTES ? r->len : 0;
@@ -389,19 +424,23 @@ static void snapshot(struct tracer *t, uint32_t pid, uint32_t req) {
 }
 
 /*
- * The iterator `snap_unix` reads the unix sockets of the network namespace of the task that creates it (`bpf_iter_create`), and nothing else. A process in
- * another network namespace (a pod of its own, the host's, a container) has sockets that one pass does not read. So the pass runs once in each distinct
- * network namespace that a process is in: the helper enters it with `setns` (it needs CAP_SYS_ADMIN over the namespace, which the pod does not have, and then
- * the pass is not complete), creates the iterator there, reads it, and goes back. The result is 1 only when every namespace was read; a link that cannot be
- * read, a namespace that cannot be entered or an iterator that fails make it 0, and the files in flight stay unknown.
+ * The iterator `snap_unix` reads the unix sockets of the network namespace of the task that creates it (`bpf_iter_create`), and nothing else. So the pass runs
+ * once in each network namespace that the helper knows: every one that a process or a thread is in (/proc/<pid>/ns/net and /proc/<pid>/task/<tid>/ns/net),
+ * and it enters each with `setns` (it needs CAP_SYS_ADMIN over the namespace, which the pod does not have, and then the pass is not complete), creates the
+ * iterator there, reads it, and goes back. Sockets can also keep a namespace alive that no process is in (a child made a socket pair in a new namespace,
+ * sent a file through it and ended): the kernel side sends the namespace of every unix socket that it finds (a descriptor, or a file in flight in a queue), and
+ * the pass is complete only when each of those namespaces was read. The result is 1 only then; a link that cannot be read, a namespace that cannot be
+ * entered, an iterator that fails, a socket whose namespace is not known, or more than MAX_NETNS namespaces make it 0, and the files in flight stay unknown.
+ * (`listns(2)` would list every namespace; it is not used, so that this runs on kernels before it.)
  */
 #define MAX_NETNS 256
 #define PIDS_PER_NS 4
 struct netns_set {
 	int n;
-	char link[MAX_NETNS][64];
-	unsigned long pids[MAX_NETNS][PIDS_PER_NS];
-	int npids[MAX_NETNS];
+	unsigned long ino[MAX_NETNS];
+	char path[MAX_NETNS][PIDS_PER_NS][80];
+	int npaths[MAX_NETNS];
+	int read_ok[MAX_NETNS];
 };
 
 static int read_unix_here(struct bpf_link *l) {
@@ -420,6 +459,21 @@ static int read_unix_here(struct bpf_link *l) {
 	return ok;
 }
 
+/* one namespace file of a process or thread: add it to the set. Returns 0 when it cannot be listed. */
+static int add_netns(struct netns_set *set, const char *path) {
+	struct stat st;
+	if (stat(path, &st) != 0) return errno == ENOENT || errno == ESRCH; /* the process or thread ended */
+	int i = 0;
+	while (i < set->n && set->ino[i] != (unsigned long)st.st_ino) i++;
+	if (i == set->n) {
+		if (set->n >= MAX_NETNS) return 0;
+		set->ino[i] = (unsigned long)st.st_ino;
+		set->n++;
+	}
+	if (set->npaths[i] < PIDS_PER_NS) snprintf(set->path[i][set->npaths[i]++], sizeof set->path[i][0], "%s", path);
+	return 1;
+}
+
 /* Returns 0 when a namespace could not be listed. */
 static int list_netns(struct netns_set *set) {
 	DIR *d = opendir("/proc");
@@ -427,28 +481,29 @@ static int list_netns(struct netns_set *set) {
 	struct dirent *de;
 	int ok = 1;
 	while (ok && (de = readdir(d))) {
-		char *end, path[64], link[64];
+		char *end, path[96];
 		unsigned long pid = strtoul(de->d_name, &end, 10);
 		if (*end || pid == 0) continue;
 		snprintf(path, sizeof path, "/proc/%lu/ns/net", pid);
-		ssize_t n = readlink(path, link, sizeof link - 1);
-		if (n < 0 && (errno == ENOENT || errno == ESRCH)) continue; /* the process ended */
-		if (n <= 0) { ok = 0; break; }
-		link[n] = 0;
-		int i = 0;
-		while (i < set->n && strcmp(set->link[i], link)) i++;
-		if (i == set->n) {
-			if (set->n >= MAX_NETNS) { ok = 0; break; }
-			snprintf(set->link[i], sizeof set->link[i], "%s", link);
-			set->n++;
+		if (!add_netns(set, path)) { ok = 0; break; }
+		snprintf(path, sizeof path, "/proc/%lu/task", pid);
+		DIR *td = opendir(path);
+		if (!td) continue; /* the process ended */
+		struct dirent *te;
+		while (ok && (te = readdir(td))) {
+			unsigned long tid = strtoul(te->d_name, &end, 10);
+			if (*end || tid == 0 || tid == pid) continue;
+			snprintf(path, sizeof path, "/proc/%lu/task/%lu/ns/net", pid, tid);
+			if (!add_netns(set, path)) ok = 0;
 		}
-		if (set->npids[i] < PIDS_PER_NS) set->pids[i][set->npids[i]++] = pid;
+		closedir(td);
 	}
 	closedir(d);
 	return ok;
 }
 
-/* The files that are queued in messages on the unix sockets of every network namespace: Returns 1 when each was read to its end. */
+/* The files that are queued in messages on the unix sockets of every network namespace. Returns 1 when each was read to its end, and every socket that was
+ * found is in a namespace that was read. */
 static int unix_pass(struct tracer *t) {
 	if (!t->unix_iter) return 0;
 	struct bpf_link *l = bpf_program__attach_iter(t->unix_iter, NULL);
@@ -456,44 +511,50 @@ static int unix_pass(struct tracer *t) {
 	static struct netns_set set;
 	memset(&set, 0, sizeof set);
 	int ok = list_netns(&set);
-	char mine[64];
-	ssize_t n = readlink("/proc/self/ns/net", mine, sizeof mine - 1);
-	if (n <= 0) ok = 0;
-	else mine[n] = 0;
+	struct stat mine;
+	if (stat("/proc/self/ns/net", &mine) != 0) ok = 0;
 	int home = ok ? open("/proc/self/ns/net", O_RDONLY | O_CLOEXEC) : -1;
 	if (ok && home < 0) ok = 0;
 	int own_seen = 0;
 	for (int i = 0; ok && i < set.n; i++) {
-		if (!strcmp(set.link[i], mine)) {
+		if (set.ino[i] == (unsigned long)mine.st_ino) {
 			own_seen = 1;
-			if (!read_unix_here(l)) ok = 0;
+			set.read_ok[i] = read_unix_here(l);
+			if (!set.read_ok[i]) ok = 0;
 			continue;
 		}
-		int entered = 0;
-		for (int k = 0; k < set.npids[i] && !entered; k++) {
-			char path[64];
-			snprintf(path, sizeof path, "/proc/%lu/ns/net", set.pids[i][k]);
-			int nsfd = open(path, O_RDONLY | O_CLOEXEC);
+		for (int k = 0; k < set.npaths[i] && !set.read_ok[i]; k++) {
+			int nsfd = open(set.path[i][k], O_RDONLY | O_CLOEXEC);
 			if (nsfd < 0) continue;
 			if (setns(nsfd, CLONE_NEWNET) == 0) {
-				entered = 1;
 				int r = read_unix_here(l);
 				if (setns(home, CLONE_NEWNET) != 0) ok = 0; /* cannot get back: nothing else can be trusted (the helper goes on in the wrong namespace) */
-				if (!r) ok = 0;
+				set.read_ok[i] = r;
 			}
 			close(nsfd);
 		}
-		if (!entered) ok = 0;
+		if (!set.read_ok[i]) ok = 0;
 	}
-	if (ok && !own_seen && !read_unix_here(l)) ok = 0; /* (the helper's own namespace has a process: the helper itself, at least) */
+	if (ok && !own_seen) { /* (the helper's own namespace: it has a process, itself, so it is in the list; this is only for a failed listing) */
+		if (!read_unix_here(l)) ok = 0;
+		else { set.ino[set.n] = (unsigned long)mine.st_ino; set.read_ok[set.n++] = 1; }
+	}
 	if (home >= 0) close(home);
 	bpf_link__destroy(l);
 	drain();
+	/* every socket that the file pass and this pass found must be in a namespace that was read */
+	if (ok && (netns_unknown || netns_overflow)) ok = 0;
+	for (int j = 0; ok && j < nnetns_seen; j++) {
+		int found = 0;
+		for (int i = 0; i < set.n; i++) if (set.read_ok[i] && set.ino[i] == netns_seen[j]) found = 1;
+		if (!found) ok = 0;
+	}
 	return ok;
 }
 
 /* the start-up pass: every process that /proc lists, one by one, the ring drained after each */
 static void seed(struct tracer *t) {
+	nnetns_seen = netns_overflow = netns_unknown = 0;
 	DIR *d = opendir("/proc");
 	if (!d) return;
 	struct dirent *de;
@@ -717,6 +778,7 @@ int main(int argc, char **argv) {
 	epoll_ctl(ep, EPOLL_CTL_ADD, STDIN_FILENO, &ev);
 
 	put_simple(HT_HELLO, 0, t.soft_failed, 0, 0, (uint64_t[]){t.ring_bytes}, 1, NULL);
+	if (acct_unreadable()) put_simple(HT_STICKY, 0, 3, 0, 0, NULL, 0, NULL); /* process accounting that the table cannot see: a reason for the life of the helper */
 	clock_gettime(CLOCK_MONOTONIC, &last_stats);
 	flush_out();
 	seed(&t);

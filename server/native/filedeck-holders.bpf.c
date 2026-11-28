@@ -87,13 +87,26 @@ struct {
 	__type(value, u32);
 } busy SEC(".maps");
 
+struct dup_save {
+	u64 file;
+	u32 reads;
+};
+
 /* the file of `oldfd` that a dup2 or dup3 saw at its entry, per thread (pid_tgid), for the check at its exit */
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 65536);
 	__type(key, u64);
-	__type(value, u64);
+	__type(value, struct dup_save);
 } dup_saved SEC(".maps");
+
+/* the number of times the snapshot iterators have read each process: a read that runs inside a dup2 or dup3 call has not seen the descriptor that the call is making */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 65536);
+	__type(key, u32);
+	__type(value, u32);
+} reads SEC(".maps");
 
 /* the processes that have had more than one thread since the helper started (or since the pass that read them) */
 struct {
@@ -228,13 +241,28 @@ static __always_inline void busy_dec(u32 pid)
 	u32 *v = bpf_map_lookup_elem(&busy, &pid);
 	if (!v)
 		return;
-#pragma unroll
-	for (int i = 0; i < 8; i++) {
-		u32 c = *v;
-		if (c == 0)
-			return;
-		if (__sync_val_compare_and_swap(v, c, c - 1) == c)
-			return;
+	/* an atomic subtraction that cannot fail; an exit without a counted entry (the call began before the hooks were attached) would go below zero: put it back */
+	u32 old = __sync_fetch_and_add(v, (u32)-1);
+	if (old == 0)
+		__sync_fetch_and_add(v, 1);
+}
+
+static __always_inline u32 reads_now(u32 pid)
+{
+	u32 *r = bpf_map_lookup_elem(&reads, &pid);
+	return r ? *r : 0;
+}
+
+static __always_inline void reads_inc(u32 pid)
+{
+	u32 one = 1;
+	u32 *r = bpf_map_lookup_elem(&reads, &pid);
+	if (r)
+		__sync_fetch_and_add(r, 1);
+	else if (bpf_map_update_elem(&reads, &pid, &one, BPF_NOEXIST)) {
+		r = bpf_map_lookup_elem(&reads, &pid);
+		if (r)
+			__sync_fetch_and_add(r, 1);
 	}
 }
 
@@ -469,7 +497,9 @@ static __always_inline int dup_enter(struct pt_regs *regs, bool dup2, bool compa
 	if (bpf_probe_read_kernel(&f, sizeof(f), fda + oldfd))
 		return 0;
 	u64 id = bpf_get_current_pid_tgid();
-	u64 saved = (u64)f;
+	struct dup_save saved;
+	saved.file = (u64)f;
+	saved.reads = reads_now(cur_tgid());
 	if (!ignored(cur_tgid())) {
 		if (bpf_map_update_elem(&dup_saved, &id, &saved, BPF_ANY))
 			mark_dirty(cur_tgid()); /* the map is full: the exit cannot compare */
@@ -505,14 +535,11 @@ static __always_inline int dup_exit(struct pt_regs *regs, long ret, bool dup2, b
 	if (dup2 && oldfd == newfd)
 		return 0; /* dup2 onto itself: the entry saved nothing and counted nothing */
 	u64 id = bpf_get_current_pid_tgid();
-	u64 *p = bpf_map_lookup_elem(&dup_saved, &id);
+	struct dup_save *p = bpf_map_lookup_elem(&dup_saved, &id);
 	if (!p)
 		return pid_event(HT_DIRTY, pid, 0, 0); /* the entry was missed (the hook was attached in the middle of the call, or the map was full) */
-	u64 saved = *p;
+	struct dup_save saved = *p;
 	bpf_map_delete_elem(&dup_saved, &id);
-	busy_dec(pid);
-	if (ret < 0)
-		return 0;
 	struct task_struct *t = (struct task_struct *)bpf_get_current_task();
 	struct files_struct *files = BPF_CORE_READ(t, files);
 	struct file *f = NULL;
@@ -524,9 +551,13 @@ static __always_inline int dup_exit(struct pt_regs *regs, long ret, bool dup2, b
 				f = NULL;
 		}
 	}
-	if ((u64)f != saved || multithreaded(pid))
-		return pid_event(HT_DIRTY, pid, 0, 0);
-	return 0;
+	/* The process is read again when: newfd is not the file that oldfd had, a snapshot of this process ran during the call (it read the table before newfd
+	 * was installed, and replaced the entry's record with that), or the process has other threads. A call that failed needs the read only for the snapshot. */
+	int r = 0;
+	if (reads_now(pid) != saved.reads || (ret >= 0 && ((u64)f != saved.file || multithreaded(pid))))
+		r = pid_event(HT_DIRTY, pid, 0, 0);
+	busy_dec(pid); /* after the record: a sync that finds the count at zero has the record in the ring */
+	return r;
 }
 
 #if defined(__TARGET_ARCH_x86)
@@ -626,12 +657,11 @@ static __always_inline int unshare_exit(u64 flags, u64 mask, long ret)
 	u32 pid = cur_tgid();
 	if (!(flags & mask) || ignored(pid))
 		return 0;
-	busy_dec(pid);
-	if (ret != 0)
-		return 0;
-	if (multithreaded(pid))
-		return pid_event(HT_DIRTY, pid, 0, 0);
-	return 0;
+	int r = 0;
+	if (ret == 0 && multithreaded(pid))
+		r = pid_event(HT_DIRTY, pid, 0, 0);
+	busy_dec(pid); /* after the record: a sync that finds the count at zero has the record in the ring */
+	return r;
 }
 
 #if defined(__TARGET_ARCH_x86)
@@ -916,6 +946,50 @@ struct fpl_ctx {
 	u32 count;
 };
 
+#define S_IFSOCK 0140000
+
+/* The unix socket that this file is, or NULL. */
+static __always_inline struct sock *unix_sock_of(struct file *f)
+{
+	struct inode *ino = BPF_CORE_READ(f, f_inode);
+	if (!ino || (BPF_CORE_READ(ino, i_mode) & S_IFMT) != S_IFSOCK)
+		return NULL;
+	struct socket *so = (struct socket *)BPF_CORE_READ(f, private_data);
+	if (!so)
+		return NULL;
+	struct sock *sk = BPF_CORE_READ(so, sk);
+	if (!sk || BPF_CORE_READ(sk, __sk_common.skc_family) != 1 /* AF_UNIX */)
+		return NULL;
+	return sk;
+}
+
+/* A unix socket was found: say in which network namespace it is. The helper reads the unix sockets of each namespace that it knows (iter/unix is per namespace)
+ * and, when a socket is in another one, the files in flight in that socket are not known. 0 = it cannot be told on this kernel. */
+static __always_inline void sock_netns_event(struct file *f)
+{
+	struct sock *sk = unix_sock_of(f);
+	if (!sk)
+		return;
+	u32 inum = 0;
+	if (bpf_core_field_exists(sk->__sk_common.skc_net)) {
+		struct net *net = BPF_CORE_READ(sk, __sk_common.skc_net.net);
+		if (net && bpf_core_field_exists(net->ns.inum))
+			inum = BPF_CORE_READ(net, ns.inum);
+	}
+	struct holders_rec *r = rbegin_hdr();
+	if (!r) {
+		count(HS_STICKY_LOST);
+		return;
+	}
+	r->flags = 0;
+	r->nchain = 0;
+	r->dev = 0;
+	r->ino = 0;
+	r->key = 0;
+	r->comm[0] = 0;
+	rsend(r, HT_NETNS, 0, inum, 0);
+}
+
 static __always_inline void ghost_event(struct file *f)
 {
 	struct holders_rec *r = rbegin_full();
@@ -939,8 +1013,10 @@ static long ghost_file_cb(u32 i, struct fpl_ctx *c)
 	struct file *f = NULL;
 	if (bpf_probe_read_kernel(&f, sizeof(f), c->arr + i))
 		return 1;
-	if (f)
+	if (f) {
+		sock_netns_event(f);
 		ghost_event(f);
+	}
 	return 0;
 }
 
@@ -989,6 +1065,7 @@ static __always_inline int snap_file(u16 type, u32 aux, struct task_struct *task
 	if (!task || !file)
 		return 0;
 	u32 pid = BPF_CORE_READ(task, tgid);
+	sock_netns_event(file); /* (every unix socket of every process, the agent's too: the helper must know their namespaces) */
 	if (ignored(pid))
 		return 0;
 	if (is_uring(file)) {
@@ -1061,21 +1138,39 @@ int snap_tasks(struct bpf_iter__task *ctx)
 		return 0;
 	struct task_struct *leader = BPF_CORE_READ(task, group_leader);
 	u32 pid = BPF_CORE_READ(task, tgid);
+	reads_inc(pid); /* a read of this process ran: see dup_exit */
 	if (ignored(pid))
 		return 0;
 	if (task != leader)
 		mt_mark(pid); /* the process has more than one thread */
 	/* BSD process accounting of the pid namespace of this task: the kernel keeps its file open, whoever started it and whenever (acct that was on before the helper) */
 	if (task == leader) {
-		struct nsproxy *nsp = BPF_CORE_READ(task, nsproxy);
-		struct pid_namespace *pns = nsp ? BPF_CORE_READ(nsp, pid_ns_for_children) : NULL;
+		struct pid_namespace *pns = NULL;
+		struct pid *tp = BPF_CORE_READ(task, thread_pid);
+		u32 lvl = tp ? BPF_CORE_READ(tp, level) : 0;
+		if (tp && lvl < 32) {
+			/* the pid namespace that the task is in now: thread_pid->numbers[level].ns (pid_ns_for_children is the one of its future children) */
+			struct upid u0;
+			u64 base = (u64)tp; /* (a number: a pointer into a BTF structure cannot have a variable added) */
+			u64 off = bpf_core_field_offset(tp->numbers) + (u64)lvl * bpf_core_type_size(struct upid) + bpf_core_field_offset(u0.ns);
+			if (bpf_probe_read_kernel(&pns, sizeof(pns), (void *)(base + off)))
+				pns = NULL;
+		}
+		if (!pns) {
+			struct nsproxy *nsp = BPF_CORE_READ(task, nsproxy);
+			pns = nsp ? BPF_CORE_READ(nsp, pid_ns_for_children) : NULL;
+		}
 		if (pns && bpf_core_field_exists(pns->bacct)) {
 			struct bsd_acct_struct *bac = BPF_CORE_READ(pns, bacct);
 			if (bac && bpf_core_field_exists(bac->file)) {
 				struct file *af = BPF_CORE_READ(bac, file);
 				if (af)
 					ghost_event(af);
+			} else if (bac) {
+				pid_event(HT_STICKY, pid, 3, 0); /* process accounting is on and its file is not in this kernel's BTF: a reason that stays */
 			}
+		} else if (pns && !bpf_core_field_exists(pns->bacct)) {
+			/* a kernel with CONFIG_BSD_PROCESS_ACCT has the field; one without it has no accounting: nothing to say */
 		}
 	}
 	/* every distinct fs_struct of the process (a thread may have one of its own); the key tells them apart */

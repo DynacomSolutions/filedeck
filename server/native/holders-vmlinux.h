@@ -55,16 +55,24 @@ struct msghdr {
 struct sk_buff {
 	struct sk_buff *next;
 	struct sk_buff *prev;
-	struct sock *sk;
 	char cb[48];
 };
 struct sk_buff_head {
 	struct sk_buff *next;
 	struct sk_buff *prev;
 };
+/* the network namespace of a socket: skc_net.net->ns.inum is the number that /proc/<pid>/ns/net shows */
+struct ns_common {
+	unsigned int inum;
+};
+struct net {
+	struct ns_common ns;
+};
 struct sock_common {
 	unsigned short skc_family;
-	unsigned char skc_state;
+	struct {
+		struct net *net;
+	} skc_net;
 };
 struct sock {
 	struct sock_common __sk_common;
@@ -170,8 +178,18 @@ struct pid_namespace {
 struct nsproxy {
 	struct pid_namespace *pid_ns_for_children;
 };
+/* the pid namespace that the task is in now (not the one of its children): thread_pid->numbers[level].ns */
+struct upid {
+	int nr;
+	struct pid_namespace *ns;
+};
+struct pid {
+	unsigned int level;
+	struct upid numbers[1];
+};
 struct task_struct {
 	struct nsproxy *nsproxy;
+	struct pid *thread_pid;
 	unsigned int flags;
 	pid_t pid;
 	pid_t tgid;

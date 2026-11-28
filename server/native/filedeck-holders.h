@@ -22,7 +22,8 @@
  *   SURING    URING, from a snapshot
  *   SNAPBEG, SNAPEND  a snapshot of one pid starts, ends  pid, aux = request id; SNAPEND flags VANISHED when the pid had gone
  *   SEEDEND   the start-up pass over all processes ended
- *   STICKY    a call that makes the kernel hold a file for good (aux 1 = acct, 2 = quotactl QUOTAON): no read of the processes shows it  pid, aux
+ *   NETNS     a unix socket was found (a descriptor, or a file in flight in a queue); aux = the inode number of its network namespace, 0 = it cannot be told  (read by the loader, not sent on)
+ *   STICKY    a call that makes the kernel hold a file for good (aux 1 = acct, 2 = quotactl QUOTAON, 3 = the kernel has process accounting and its file cannot be read): no read of the processes shows it  pid, aux
  *   GHOST     a file queued in a message on a unix socket when the helper started (from the iterator `snap_unix`)  dev, ino, chain
  *   SYNC      the answer to the loader command "sync N"   aux = N (every record that the kernel had made before the command is before this one)
  *   STATS     counters (loader)                          chain = {events, drops, ring size in bytes}
@@ -54,6 +55,7 @@ enum holders_type {
 	HT_URING = 12,
 	HT_GHOST = 14,
 	HT_STICKY = 15,
+	HT_NETNS = 16,
 	HT_SCM = 13,
 	HT_SFD = 21,
 	HT_SCWD = 23,
