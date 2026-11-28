@@ -50,6 +50,8 @@ export interface Config {
   /** folder diff: agent-side concurrent hash streams and walk entry ceiling */
   hashConcurrency: number;
   walkMaxEntries: number;
+  /** share of the container's CPU limit a size walk may use before it waits (0 = off); see cpu-pace.ts */
+  walkCpuShare: number;
   /** compare index: SQLite directory (empty = in memory), folders kept under change watch (memory only), concurrent directory listings; hub: session spill dir */
   indexDir: string;
   indexWatches: number;
@@ -379,6 +381,7 @@ export function loadConfig(env = process.env): Config {
     jobConcurrency: Number(env.FILEDECK_JOB_CONCURRENCY ?? 2),
     hashConcurrency: Number(env.FILEDECK_HASH_CONCURRENCY ?? 4),
     walkMaxEntries: Number(env.FILEDECK_WALK_MAX_ENTRIES ?? 500_000),
+    walkCpuShare: Number(env.FILEDECK_WALK_CPU_SHARE ?? 0.6),
     indexDir: env.FILEDECK_INDEX_DIR ?? "",
     // the hub keeps its jobs next to the vault (a volume that survives a restart); an agent next to its index
     jobsFile:

@@ -6,7 +6,7 @@ import type { Config } from "./config.ts";
 import { auditRefusal, type AuditSink } from "./audit.ts";
 
 /** The two paths that need no credentials and name nobody: the liveness probe and the metrics scrape (a query string is allowed). The hub and the agents use this one test. */
-export const isOpenProbe = (pathAndQuery: string) => /^\/(healthz|metrics)(\?|$)/.test(pathAndQuery);
+export const isOpenProbe = (pathAndQuery: string) => /^\/(healthz|readyz|metrics)(\?|$)/.test(pathAndQuery);
 
 /**
  * The agent's sign-in routes (`/api/auth/password`, and later the key check and the lookup, agent-auth-routes.ts): the hub calls them
