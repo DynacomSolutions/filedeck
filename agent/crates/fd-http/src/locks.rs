@@ -95,6 +95,35 @@ impl Locks {
         }
     }
 
+    /// Take a place for `path` only when nothing in the line overlaps it: the lock is granted at once, or there is none.
+    /// The change watcher uses this: it never queues, so it never blocks the scans that come after it.
+    pub fn try_request(self: &Arc<Self>, path: &str) -> Option<Guard> {
+        let mut s = lock(&self.state);
+        if s.queue.iter().any(|e| overlaps(&e.path, path)) {
+            return None;
+        }
+        let id = s.next_id;
+        s.next_id += 1;
+        s.grants += 1;
+        let g = s.grants;
+        s.recent.push_back((g, path.to_owned()));
+        if s.recent.len() > 1024 {
+            s.recent.pop_front();
+        }
+        s.queue.push_back(Entry {
+            id,
+            path: path.to_owned(),
+            granted: true,
+            since: Instant::now(),
+            wake: None,
+        });
+        Some(Guard {
+            locks: Arc::clone(self),
+            id,
+            rx: None,
+        })
+    }
+
     fn release(&self, id: u64) {
         let mut s = lock(&self.state);
         s.queue.retain(|e| e.id != id);
@@ -129,6 +158,14 @@ impl Locks {
             .filter(|e| !e.granted)
             .map(|e| e.since.elapsed().as_secs_f64())
             .fold(0.0, f64::max)
+    }
+
+    /// A scan of a folder that overlaps `path` holds a lock now or waits for one.
+    pub fn any_overlapping(&self, path: &str) -> bool {
+        lock(&self.state)
+            .queue
+            .iter()
+            .any(|e| overlaps(&e.path, path))
     }
 
     /// A number that grows with every grant.

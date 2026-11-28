@@ -5,6 +5,7 @@ import { useNodes } from "./data";
 import { JobsTray } from "./Jobs";
 import { StatusJobsPanel } from "./StatusJobsPanel";
 import { StatusNodes } from "./StatusNodes";
+import { StatusDisk } from "./StatusDisk";
 import { StatusEvents } from "./StatusEvents";
 import { StorageSection } from "./StorageSection";
 import { statusHistoryAction, statusRoute, statusUrl, type StatusRoute } from "./statusRoute";
@@ -16,6 +17,7 @@ const sections = [
   { id: "nodes", label: "Node health" },
   { id: "events", label: "Live events" },
   { id: "storage", label: "Storage" },
+  { id: "disk", label: "Disk pressure" },
 ] as const;
 
 export function StatusPage({ initial, account }: { initial: StatusRoute; account?: Account }) {
@@ -72,7 +74,7 @@ export function StatusPage({ initial, account }: { initial: StatusRoute; account
               <h1 id="status-title" tabIndex={-1} ref={heading}>Jobs and status</h1>
             </div>
             <label className="status-node-select">Node
-              <select aria-label="Node" value={route.node ?? ""} onChange={(e) => navigate({ ...route, node: e.target.value || null, job: undefined,
+              <select aria-label="Node" value={route.node ?? ""} onChange={(e) => navigate({ ...route, node: e.target.value || null, job: undefined, disk: undefined,
                 storage: route.storage && { ...route.storage, selected: null } })}>
                 <option value="">All nodes</option>
                 {route.node && !selected && <option value={route.node}>{route.node}{missing ? " (unavailable)" : ""}</option>}
@@ -101,6 +103,7 @@ export function StatusPage({ initial, account }: { initial: StatusRoute; account
           ) : !error && <p role="status">Loading jobs…</p>)}
           {route.section === "nodes" && (mayReadHealth ? <StatusNodes node={route.node} /> : <p className="status-message">Node health requires an administrator account.</p>)}
           {route.section === "events" && (mayReadHealth ? <StatusEvents key={`${route.node}:${visit}`} route={route} navigate={navigate} /> : <p className="status-message">Live events require an administrator account.</p>)}
+          {route.section === "disk" && (mayReadHealth ? <StatusDisk route={route} navigate={navigate} /> : <p className="status-message">Disk pressure requires an administrator account.</p>)}
           {route.section === "storage" && <StorageSection
             view={{ ...storage, node: route.node }}
             update={(patch) => navigate({

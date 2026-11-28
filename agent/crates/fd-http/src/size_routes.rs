@@ -1,7 +1,8 @@
 //! `GET /api/du`, `POST /api/jobs/size` and the job routes.
 //!
-//! The answers are those of the TypeScript agent (`props.ts`, `archive-routes.ts`). There is no watcher in this release, so
-//! no folder is "vouched for": a `du` is answered by a job unless the stored rows are asked for (`cachedOnly`, `refresh=auto`).
+//! The answers are those of the TypeScript agent (`props.ts`, `archive-routes.ts`). A folder that the change watcher keeps current and
+//! that a clean walk has validated is "vouched for": its `du` is answered from the stored rows at once. Without a watcher, a `du` is
+//! answered by a job unless the stored rows are asked for (`cachedOnly`, `refresh=auto`).
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -285,7 +286,14 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
         let Some(top) = sizes.store.tree_top(&virtual_path)? else {
             return Ok(StatusCode::NO_CONTENT.into_response());
         };
-        // `stale: true` always: no watcher vouches for the rows
+        // `stale: true` unless the store can vouch for the rows (the same test as the fast path below)
+        let vouched = !all && sizes.vouches(&virtual_path);
+        let covered = sizes.store.covers(&virtual_path);
+        let recheck: Option<After> = vouched.then(|| {
+            let s2 = Arc::clone(&sizes);
+            let vp = virtual_path.clone();
+            Box::new(move || s2.vouches(&vp)) as After
+        });
         return Ok(answer_tree(
             &sizes,
             virtual_path,
@@ -293,16 +301,39 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
             all,
             Head {
                 cached: persistent,
-                watched: false,
-                stale: true,
+                watched: covered,
+                stale: !vouched,
                 age_ms: age_of(&top),
                 refresh_job_id: None,
             },
-            None,
+            recheck,
         ));
     }
     if !fresh {
         let stored = sizes.store.tree_top(&virtual_path)?;
+        // Watched, validated by a clean walk since the watcher became ready, and nothing pending or dirty on the folder, below it or above it:
+        // answer from the store at once, no job. Checked again after the last entry: a change that arrived meanwhile makes the answer `stale`.
+        if !all
+            && let Some(top) = &stored
+            && sizes.vouches(&virtual_path)
+        {
+            let s2 = Arc::clone(&sizes);
+            let vp = virtual_path.clone();
+            return Ok(answer_tree(
+                &sizes,
+                virtual_path,
+                depth,
+                all,
+                Head {
+                    cached: persistent,
+                    watched: true,
+                    stale: false,
+                    age_ms: age_of(top),
+                    refresh_job_id: None,
+                },
+                Some(Box::new(move || s2.vouches(&vp))),
+            ));
+        }
         // refresh=auto and the folder is stored: the stored rows go out now, flagged `stale`. One low-priority scan of this
         // folder is joined or started, and its id is in the answer.
         if auto && let Some(stored) = &stored {
@@ -326,6 +357,7 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
             if let Some(id) = &refresh_job_id {
                 sizes.jobs.touch(id);
             }
+            let watched = sizes.store.covers(&virtual_path);
             return Ok(answer_tree(
                 &sizes,
                 virtual_path,
@@ -333,7 +365,7 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
                 all,
                 Head {
                     cached: persistent,
-                    watched: false,
+                    watched,
                     stale: true,
                     age_ms: age_of(stored),
                     refresh_job_id,
@@ -344,6 +376,7 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
         // Not vouched for, and this process cannot walk or a scan of another overlapping folder is live (a job here would queue
         // behind it): answer from the stored rows, flagged `stale: true`, and start nothing.
         if (!sizes.may_scan() || sizes.live_overlap(&virtual_path)) && stored.is_some() {
+            let watched = sizes.store.covers(&virtual_path);
             return Ok(answer_tree(
                 &sizes,
                 virtual_path,
@@ -351,7 +384,7 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
                 all,
                 Head {
                     cached: persistent,
-                    watched: false,
+                    watched,
                     stale: true,
                     age_ms: None,
                     refresh_job_id: None,
@@ -452,6 +485,7 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
     if sizes.store.tree_top(&virtual_path)?.is_none() {
         return Err(ApiError(404, "not found".into()));
     }
+    let covered = sizes.store.covers(&virtual_path);
     let stale = run
         .out
         .lock()
@@ -459,9 +493,10 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
         .unwrap_or(false)
         || untrusted
         || (replay
-            && sizes
-                .store
-                .marked_since(&virtual_path, v.started_at.unwrap_or(v.created_at)));
+            && ((covered && sizes.store.changes_waiting(&virtual_path))
+                || sizes
+                    .store
+                    .marked_since(&virtual_path, v.started_at.unwrap_or(v.created_at))));
     let read_now = run
         .out
         .lock()
@@ -479,7 +514,7 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
         all,
         Head {
             cached,
-            watched: false,
+            watched: covered,
             stale,
             age_ms: None,
             refresh_job_id: None,

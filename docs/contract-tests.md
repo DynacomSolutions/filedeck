@@ -47,7 +47,7 @@ Use `--test-concurrency=1` for `url` mode, because the test files share the one 
 
 - The `server` job runs the contract files in process, as part of `npm test`.
 - The `contract` job runs them in `spawn` mode against a TS agent child process.
-- The `contract-rust` job builds `filedeckd` (`agent/`) and runs the file route files (`fs-*.test.ts`) in `spawn` mode against it, on `ubuntu-latest` and `macos-latest`.
+- The `contract-rust` job builds `filedeckd` (`agent/`) and runs the file route files (`fs-*.test.ts`) and the change watcher files (see below) in `spawn` mode against it, on `ubuntu-latest` and `macos-latest`.
   It runs when `agent/` or `server/test/contract/` changes, and it is part of the `aggregate` gate.
   Locally: `FILEDECK_CONTRACT_MODE=spawn FILEDECK_CONTRACT_SPAWN=$PWD/../agent/target/debug/filedeckd node --import tsx --test --test-concurrency=1 test/contract/fs-*.test.ts`.
 
@@ -77,6 +77,19 @@ run against the TS agent only until the Rust agent has them.
 | `du-jobs.test.ts` | `refresh=auto`, the job view, the long poll, cancel and dismiss, vanished folders, the replay of a du (`size-store-fresh-api.test.ts`, `jobs-abandon.test.ts`, `size-store-rounds.test.ts`) |
 | `du-queue.test.ts` | a queued du job that nobody asks about is forgotten, a live scan of an overlapping folder gives a `stale` answer, 202 and the repeat (needs a scan that lasts: a big tree) |
 | `du-golden.test.ts` | the du answers of five fixture trees equal the JSON in `server/test/contract/golden/du/`, captured from the TS agent |
+
+## Change watcher files
+
+`change-events`, `macwatch-events`, `node-status` and `size-store-fresh-api` test the change stream (`/api/v1/changes`), the node report (`/api/node-status`) and the vouched `du` through HTTP,
+with real file changes and a real watcher. `watch-support.ts` starts an agent and waits until `/api/node-status` says the watcher is ready.
+
+- They need `spawn` mode. In process, or where no watcher runs (the TS agent without its fanotify helper), a test skips with the reason `no change watcher is ready on this agent here`; the TAP skip gate allows exactly that text.
+- `FILEDECK_CONTRACT_REQUIRE_WATCHER=1` turns that skip into a failure. The `contract-rust` job sets it: FSEvents on the macOS leg, the interim inotify watcher (`FILEDECK_WATCH=inotify`) on the Linux leg.
+- `size-store-fresh-api` also needs a watcher that covers the served folder (`/` shows `watched` in the node report).
+- A few cases (the bad filter and bad cursor refusals, the node report without a watcher, the event socket) need no watcher and run everywhere.
+- Locally: `FILEDECK_WATCH=inotify FILEDECK_CONTRACT_REQUIRE_WATCHER=1 FILEDECK_CONTRACT_AGENT_NEEDS_TOKEN=1 FILEDECK_CONTRACT_MODE=spawn FILEDECK_CONTRACT_SPAWN=$PWD/../agent/target/debug/filedeckd node --import tsx --test --test-concurrency=1 test/contract/change-events.test.ts ...`
+
+The faults of the macOS watcher (a restart with replay, the overflow flags, a changed volume UUID, a mount and an unmount) are Rust tests, not HTTP contract tests: `agent/crates/fd-watch/tests/macos.rs`, run by the `rust` job on `macos-latest`.
 
 ## Golden du answers
 

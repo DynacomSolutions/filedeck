@@ -11,6 +11,7 @@ mod sums;
 mod tree;
 mod vpath;
 mod walk;
+mod watch;
 
 pub use error::StoreError;
 pub use rows::Row;
@@ -22,3 +23,4 @@ pub use vpath::{
     parent_of, resolve_read, virtual_join,
 };
 pub use walk::{Ctl, Progress, ScanOut, SizeResult};
+pub use watch::{PENDING_IDLE, PendingItem, SavedId, WatchView};
