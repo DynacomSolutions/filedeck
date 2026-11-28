@@ -167,6 +167,14 @@ The summary is a list of `{node, state, disks:[{name, util, psiFull10}], source,
 - A process consumer has `pid`, `comm` and, when known, `cgroup`, `pod` and `unit`. Its `id` is `pid:<pid>:<start time>` in the `proc` source and `pid:<pid>` in the `ebpf` source.
 - A path consumer has `id` `path:<folder>`, `path` and `eventsPerSec`.
 
+## Web view
+
+The status page has a "Disk pressure" section for administrators. Its address is `/status/<node>/disk[/<disk>]`: the node and the disk are path segments, so the address alone reproduces the view. The query string holds the view options: `top` (consumers for each disk, 1 to 100) and `consumer` (`cgroup`, `process` or `path`). Without a node, `/status?section=disk` lists the nodes from the hub summary.
+
+The view shows, for each disk, utilisation, IOPS, throughput, queue depth, await and PSI, a live graph, the filesystem level (`ok`, `reserve`, `critical`) with free space and the loss in 1 and 6 hours, and the top consumers. A folder consumer opens in the file browser.
+
+The view opens the hub stream (`/api/nodes/<node>/api/v1/disk-pressure/stream`) only while the page is visible. It closes the stream when the page is hidden or the view closes, and it has no polling timer. It reads the filesystem levels again when a `pressure` event arrives.
+
 ## Metrics
 
 The agent serves these on `/metrics`, without a token, like its other metrics. Each scrape makes one read, and the rates cover the time since the previous scrape (or the previous read). The series come from that read, so a disk or consumer that is gone leaves no series.

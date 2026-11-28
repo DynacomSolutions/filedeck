@@ -20,5 +20,8 @@ pub use file::{
     OpenedFile, RangeSpec, TextFile, http_date, mime_for, open_file, parse_range, read_text,
 };
 pub use list::{FIRST_BATCH, Listing, MAX_LIST, Scan, list, scan};
-pub use mounts::{Mount, MountSource, is_read_only, list_mounts, parse_mac_mount, parse_mounts};
+pub use mounts::{
+    Mount, MountEntry, MountSource, is_read_only, list_mounts, mount_entries, parse_mac_mount,
+    parse_mounts,
+};
 pub use resolve::{MAX_LINKS, Resolved, Root, resolve_read, resolve_write};

@@ -45,6 +45,11 @@ const allowed = [
   // server/test/holders-helper.test.ts: the same for the holder table's helper (FILEDECK_REQUIRE_HOLDERS=1 fails a missing build; CI's root suite sets FILEDECK_REQUIRE_HOLDERS_LIVE=1,
   // which fails a skip of the live run), and its live run needs a process that may load BPF and is in the host pid namespace.
   /^holders helper: skipped \(.+\)$/,
+  // server/test/contract/{change-events,macwatch-events,node-status,size-store-fresh-api}.test.ts: they need an agent with a running change watcher
+  // (a child process on a kernel with fanotify access, or filedeckd on macOS); in process, or where no watcher starts, they skip.
+  // The macOS leg of the Rust agent sets FILEDECK_CONTRACT_REQUIRE_WATCHER=1 and fails instead of skipping.
+  /^no change watcher is ready on this agent here$/,
+  /^the event socket needs an agent started as a child process$/,
 ];
 
 rl.on("close", () => {

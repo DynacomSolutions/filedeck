@@ -37,6 +37,25 @@ pub struct Config {
     pub job_concurrency: usize,
     /// `FILEDECK_DU_ABANDON_MS`: a queued `du` job that no client asked about for this long is forgotten; 0 = never (default 120000)
     pub du_abandon_ms: u64,
+    /// `FILEDECK_EVENTS_SOCKET`: path of the node-local Unix socket that serves change events; empty = off
+    pub events_socket: String,
+    /// `FILEDECK_EVENTS_SOCKET_GROUP`: group (name or number) that may use the socket; empty = the process's own group
+    pub events_socket_group: String,
+    /// `FILEDECK_EVENTS_JOURNAL_BYTES`: the event journal keeps at most this many bytes (default 2 GiB; 0 = memory only)
+    pub events_journal_bytes: u64,
+    /// `FILEDECK_EVENTS_JOURNAL_HOURS`: and at most this many hours of events (default 24)
+    pub events_journal_hours: u64,
+    /// `FILEDECK_EVENTS_LABELS`: path templates that give events their labels, for example `/srv/repos/{org}/{repo}`
+    pub events_labels: String,
+    /// `FILEDECK_SIZE_EXCLUDE`: folders whose changes never reach the folder-size store
+    pub size_exclude: String,
+    /// `FILEDECK_WATCH`: `off` runs no change watcher; `auto` (the default) the watcher of the platform, when there is one (FSEvents on macOS);
+    /// `inotify` the interim Linux watcher: one inotify watch for each folder, so it is limited by `fs.inotify.max_user_watches`
+    pub watch: String,
+    /// `FILEDECK_WATCH_SETTLE_MS`: a changed folder is read again this long after its last change (default 1000)
+    pub watch_settle_ms: u64,
+    /// `FILEDECK_WATCH_MODIFY_MS`: a folder with a write that goes on is read again at most this often (default 30000)
+    pub watch_modify_ms: u64,
 }
 
 /// The keys of the TOML file. Environment settings win over the file.
@@ -57,6 +76,15 @@ struct FileConfig {
     index_revalidate_ms: Option<u64>,
     job_concurrency: Option<usize>,
     du_abandon_ms: Option<u64>,
+    events_socket: Option<String>,
+    events_socket_group: Option<String>,
+    events_journal_bytes: Option<u64>,
+    events_journal_hours: Option<u64>,
+    events_labels: Option<String>,
+    size_exclude: Option<String>,
+    watch: Option<String>,
+    watch_settle_ms: Option<u64>,
+    watch_modify_ms: Option<u64>,
 }
 
 /// A whole number setting: the environment value when set, else the file value, else the default.
@@ -192,6 +220,52 @@ impl Config {
                 f.du_abandon_ms,
                 120_000,
             )?,
+            events_socket: get("FILEDECK_EVENTS_SOCKET")
+                .or(f.events_socket)
+                .unwrap_or_default(),
+            events_socket_group: get("FILEDECK_EVENTS_SOCKET_GROUP")
+                .or(f.events_socket_group)
+                .unwrap_or_default(),
+            events_journal_bytes: whole(
+                "FILEDECK_EVENTS_JOURNAL_BYTES",
+                get("FILEDECK_EVENTS_JOURNAL_BYTES"),
+                f.events_journal_bytes,
+                2 * 1024 * 1024 * 1024,
+            )?,
+            events_journal_hours: whole(
+                "FILEDECK_EVENTS_JOURNAL_HOURS",
+                get("FILEDECK_EVENTS_JOURNAL_HOURS"),
+                f.events_journal_hours,
+                24,
+            )?,
+            events_labels: get("FILEDECK_EVENTS_LABELS")
+                .or(f.events_labels)
+                .unwrap_or_default(),
+            size_exclude: get("FILEDECK_SIZE_EXCLUDE")
+                .or(f.size_exclude)
+                .unwrap_or_else(|| "pg_wal,node_modules,target,.git/objects,cargo-target".into()),
+            watch_settle_ms: whole(
+                "FILEDECK_WATCH_SETTLE_MS",
+                get("FILEDECK_WATCH_SETTLE_MS"),
+                f.watch_settle_ms,
+                1000,
+            )?,
+            watch_modify_ms: whole(
+                "FILEDECK_WATCH_MODIFY_MS",
+                get("FILEDECK_WATCH_MODIFY_MS"),
+                f.watch_modify_ms,
+                30_000,
+            )?,
+            watch: match get("FILEDECK_WATCH").or(f.watch).as_deref() {
+                None | Some("auto" | "on") => "auto".to_owned(),
+                Some(m @ ("off" | "inotify")) => m.to_owned(),
+                Some(_) => {
+                    return Err(ConfigError::invalid(
+                        "FILEDECK_WATCH",
+                        "it must be auto, off or inotify",
+                    ));
+                }
+            },
         })
     }
 }

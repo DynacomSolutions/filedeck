@@ -35,6 +35,44 @@ const DIRTY_SEEN_MAX: usize = 50_000;
 /// A job resumed within this time of its start keeps the rows it had written, whatever their age.
 const RESUME_MAX_MS: i64 = 24 * 3_600_000;
 
+/// How a walk treats the stored rows.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Mode {
+    /// re-read every folder (`du --fresh`)
+    pub fresh: bool,
+    /// when the scan's job began: rows written since are its own (0 = unknown)
+    pub since: i64,
+    /// the start folder is read again whatever its stored row says (the re-read of one changed folder)
+    pub force: bool,
+    /// the watcher's re-read of one changed folder: stored child folders are trusted, and the walk validates nothing
+    pub trust: bool,
+}
+
+impl Mode {
+    pub(crate) fn scan(fresh: bool, since: i64) -> Self {
+        Self {
+            fresh,
+            since,
+            force: false,
+            trust: false,
+        }
+    }
+
+    pub(crate) fn reread() -> Self {
+        Self {
+            fresh: false,
+            since: 0,
+            force: true,
+            trust: true,
+        }
+    }
+
+    /// a walk of a whole tree, not the watcher's re-read of one changed folder
+    fn whole(self) -> bool {
+        !self.trust && !self.force
+    }
+}
+
 /// What a running scan reports: bytes and entries so far, the expected totals and the folder it is in.
 #[derive(Debug, Default)]
 pub struct Progress {
@@ -201,14 +239,56 @@ impl Store {
                 .total_bytes
                 .store(u64::try_from(t.bytes).unwrap_or(0), Ordering::Relaxed);
         }
-        let mut w = Walker::new(self, ctl, &r.virtual_path, &st, fresh, since);
-        let root = w.run(&r.real, &st)?;
+        let (root, w) =
+            self.walk_folder_out(&r.virtual_path, &r.real, &st, ctl, Mode::scan(fresh, since))?;
         Ok(ScanOut {
             res: result(&root),
             read: w.read,
-            untrusted: false,
+            untrusted: w.untrusted && self.covers(&r.virtual_path),
         })
     }
+
+    /// Walk one folder under `mode` and give the number of folders read.
+    pub(crate) fn walk_folder(
+        &self,
+        virtual_path: &str,
+        real: &std::path::Path,
+        st: &Metadata,
+        ctl: &Ctl,
+        mode: Mode,
+    ) -> Result<u64, StoreError> {
+        Ok(self
+            .walk_folder_out(virtual_path, real, st, ctl, mode)?
+            .1
+            .read)
+    }
+
+    fn walk_folder_out(
+        &self,
+        virtual_path: &str,
+        real: &std::path::Path,
+        st: &Metadata,
+        ctl: &Ctl,
+        mode: Mode,
+    ) -> Result<(Row, Done), StoreError> {
+        // busy until it ends: a folder that is being read is never vouched for
+        let _active = self.begin_walk(virtual_path);
+        let mut w = Walker::new(self, ctl, virtual_path, st, mode);
+        let root = w.run(real, st)?;
+        Ok((
+            root,
+            Done {
+                read: w.read,
+                untrusted: w.untrusted,
+            },
+        ))
+    }
+}
+
+/// What a finished walk tells.
+struct Done {
+    read: u64,
+    untrusted: bool,
 }
 
 struct Walker<'a> {
@@ -238,22 +318,23 @@ struct Walker<'a> {
     seen_dirty: Vec<(String, i64)>,
     too_deep: bool,
     start_marks: Vec<(String, i64)>,
+    mode: Mode,
+    /// the time the watcher became ready when the walk began (`i64::MAX` without a watcher)
+    ready0: i64,
+    /// a stored folder was reused on the age rule alone, not because the watcher kept it current: the walk cannot vouch for the tree
+    untrusted: bool,
 }
 
 impl<'a> Walker<'a> {
-    fn new(
-        s: &'a Store,
-        ctl: &'a Ctl,
-        virtual_path: &str,
-        st: &Metadata,
-        fresh: bool,
-        since: i64,
-    ) -> Self {
+    fn new(s: &'a Store, ctl: &'a Ctl, virtual_path: &str, st: &Metadata, mode: Mode) -> Self {
+        let (fresh, since) = (mode.fresh, mode.since);
         let real_now = now_ms();
-        let since = (real_now - since < RESUME_MAX_MS).then_some(since);
+        let since = (since > 0 && real_now - since < RESUME_MAX_MS).then_some(since);
         let now = s.next_at();
         let stamp = s.next_stamp(now);
-        let start_marks = {
+        let start_marks = if !mode.whole() {
+            Vec::new()
+        } else {
             let m = s
                 .marks
                 .lock()
@@ -285,6 +366,9 @@ impl<'a> Walker<'a> {
             seen_dirty: Vec::new(),
             too_deep: false,
             start_marks,
+            mode,
+            ready0: s.ready_at(),
+            untrusted: false,
         }
     }
 
@@ -497,10 +581,48 @@ impl<'a> Walker<'a> {
                     .collect(),
             ));
         }
-        parts.push((
-            "DELETE FROM dirty WHERE NOT EXISTS (SELECT 1 FROM sizes WHERE sizes.path = dirty.path)",
-            vec![vec![]],
-        ));
+        let whole = self.mode.whole();
+        if whole {
+            // dirty marks of folders that are no longer stored point at nothing
+            parts.push((
+                "DELETE FROM dirty WHERE NOT EXISTS (SELECT 1 FROM sizes WHERE sizes.path = dirty.path)",
+                vec![vec![]],
+            ));
+        }
+        // if the watcher kept the whole tree current throughout, it is vouched for
+        let vouch = whole
+            && !self.untrusted
+            && !self.too_deep
+            && self.ready0 <= self.now
+            && self.s.ready_at() == self.ready0
+            && self.s.covers(&self.virtual_path)
+            && self.s.epoch() == self.epoch;
+        if vouch {
+            {
+                let mut m = self
+                    .s
+                    .marks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                m.max_validated = m.max_validated.max(self.now);
+            }
+            parts.push((
+                "DELETE FROM validated WHERE path > ? AND path < ? AND started < ?",
+                vec![vec![
+                    Value::Text(lo.clone()),
+                    Value::Text(hi.clone()),
+                    Value::Integer(self.now),
+                ]],
+            ));
+            parts.push((
+                "INSERT INTO validated (path, started, epoch) VALUES (?1, ?2, ?3) ON CONFLICT(path) DO UPDATE SET epoch = CASE WHEN ?2 >= started THEN ?3 ELSE epoch END, started = MAX(started, ?2)",
+                vec![vec![
+                    Value::Text(self.virtual_path.clone()),
+                    Value::Integer(self.now),
+                    Value::Integer(self.epoch),
+                ]],
+            ));
+        }
         self.s.exec_all(&parts)?;
         let mut m = self
             .s
@@ -534,15 +656,24 @@ impl<'a> Walker<'a> {
             self.seen_dirty.push((c.virtual_path.clone(), d));
         }
         let since = self.since.unwrap_or(i64::MAX);
+        // The watcher keeps a folder current only if its row was written by this lease after the watcher was ready. Others are reused on
+        // their age as before (a plain du stays cheap), but a walk that reused one cannot vouch for the tree when it ends.
+        let watched_trust = stored
+            .as_ref()
+            .is_some_and(|s| s.ver > 0 && s.scanned_at >= self.s.ready_at())
+            && self.s.covers(&c.virtual_path);
         let mut reusable = stored.as_ref().is_some_and(|s| {
             (!self.fresh || s.scanned_at >= since)
+                && !(is_root && self.mode.force)
                 && (s.ino - ino).abs() < f64::EPSILON
                 && (s.dev - self.dev).abs() < f64::EPSILON
                 && (s.mtime_ms - mtime_ms(&c.md)).abs() < f64::EPSILON
                 && s.scanned_at > 0
                 && s.dirty.is_none()
                 && s.scanned_at > marked
-                && (self.now - s.scanned_at < self.s.opts.ttl_ms || s.scanned_at >= since)
+                && (watched_trust
+                    || self.now - s.scanned_at < self.s.opts.ttl_ms
+                    || s.scanned_at >= since)
                 && stored_kids == s.own.dirs - s.own.mounts
         });
         let mut first: VecDeque<(Row, Option<Metadata>)> = VecDeque::new();
@@ -578,6 +709,9 @@ impl<'a> Walker<'a> {
             reusable = reusable && total == stored_kids;
         }
         if reusable && let Some(st) = stored {
+            if !watched_trust {
+                self.untrusted = true;
+            }
             let mut row = st;
             row.tot = row.own;
             row.seen_at = self.stamp;
@@ -695,6 +829,7 @@ impl<'a> Walker<'a> {
         match cur {
             Cursor::Read { dir, rpath } => loop {
                 self.canceled()?;
+                let at_root = self.frames.len() == 1;
                 let Some(top) = self.frames.last_mut() else {
                     return Ok(None);
                 };
@@ -737,6 +872,30 @@ impl<'a> Walker<'a> {
                     } else {
                         own.disk += disk;
                         let v = virtual_join(&top.vpath, &name);
+                        // the watcher's re-read of one folder trusts the stored rows of its child folders: a folder deleted and recreated
+                        // under the same name is not the stored one, even with the same inode number, and its mtime tells
+                        if self.mode.trust
+                            && at_root
+                            && let Ok(Some(prior)) = self.s.get(&v)
+                            && prior.dirty.is_none()
+                            && prior.parent == top.vpath
+                            && (prior.ino - num(md.ino())).abs() < f64::EPSILON
+                            && (prior.dev - num(md.dev())).abs() < f64::EPSILON
+                            && (prior.mtime_ms - mtime_ms(&md)).abs() < f64::EPSILON
+                        {
+                            top.node.row.tot.add(&prior.tot, 1);
+                            let mut row = prior;
+                            row.seen_at = self.stamp;
+                            self.buf.push(Node {
+                                row,
+                                reused: true,
+                                purge: false,
+                                touch: true,
+                                own_in: true,
+                                mnts: Vec::new(),
+                            });
+                            continue;
+                        }
                         let real = rpath.join(ent.file_name());
                         self.progress();
                         return Ok(Some(Child {

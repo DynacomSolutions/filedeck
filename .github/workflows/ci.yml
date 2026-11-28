@@ -367,7 +367,7 @@ jobs:
         timeout-minutes: 10
 
   contract-rust:
-    # the file route contract files (server/test/contract/fs-*.test.ts) against the Rust agent (agent/, filedeckd) started as a
+    # the file route and change watcher contract files (server/test/contract) against the Rust agent (agent/, filedeckd) started as a
     # child process on loopback; docs/contract-tests.md. GitHub-hosted runners only: the repository is public.
     name: contract-rust (${{ matrix.os }})
     needs: changes
@@ -406,8 +406,20 @@ jobs:
         working-directory: server
         env:
           FILEDECK_CONTRACT_MODE: spawn
+          FILEDECK_WATCH: "off"
           FILEDECK_CONTRACT_SPAWN: ${{ github.workspace }}/agent/target/debug/filedeckd
         run: node --import tsx --test --test-timeout=600000 --test-concurrency=1 test/contract/fs-*.test.ts
+        timeout-minutes: 12
+      # The change watcher files need a running watcher and fail without one: FSEvents on the macOS leg, the interim inotify watcher on Linux.
+      - name: Run the change watcher contract files against filedeckd
+        working-directory: server
+        env:
+          FILEDECK_CONTRACT_MODE: spawn
+          FILEDECK_CONTRACT_AGENT_NEEDS_TOKEN: "1"
+          FILEDECK_CONTRACT_REQUIRE_WATCHER: "1"
+          FILEDECK_WATCH: ${{ runner.os == 'Linux' && 'inotify' || 'auto' }}
+          FILEDECK_CONTRACT_SPAWN: ${{ github.workspace }}/agent/target/debug/filedeckd
+        run: node --import tsx --test --test-timeout=600000 --test-concurrency=1 test/contract/change-events.test.ts test/contract/macwatch-events.test.ts test/contract/node-status.test.ts test/contract/size-store-fresh-api.test.ts
         timeout-minutes: 12
 
   # The Rust agent (agent/). GitHub-hosted runners only: the repository is public.
@@ -467,6 +479,8 @@ jobs:
         env:
           FILEDECK_CONTRACT_MODE: spawn
           FILEDECK_CONTRACT_AGENT_NEEDS_TOKEN: "1"
+          # these files test the answers of an agent with no watcher (`watched: false`); the watcher files are in the contract-rust job
+          FILEDECK_WATCH: "off"
           FILEDECK_CONTRACT_SPAWN: ${{ github.workspace }}/agent/target/debug/filedeckd
         run: node --import tsx --test --test-timeout=600000 --test-concurrency=1 test/contract/du-*.test.ts test/contract/size-jobs.test.ts
         timeout-minutes: 12
@@ -474,6 +488,7 @@ jobs:
         working-directory: server
         env:
           FILEDECK_RUST_BIN: ${{ github.workspace }}/agent/target/debug/filedeckd
+          FILEDECK_WATCH: "off"
         run: node --import tsx --test --test-timeout=300000 test/rust/store-compat.test.ts
         timeout-minutes: 5
 

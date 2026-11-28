@@ -5,6 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use fd_core::{BuildInfo, Config};
 
 use crate::sizes::Sizes;
+use crate::watching::Watching;
 use sha2::{Digest, Sha256};
 
 /// A flag that says whether the agent takes work. The binary sets it when the listener is up
@@ -40,6 +41,8 @@ pub(crate) struct Inner {
     pub build: BuildInfo,
     pub started_at: u64,
     pub sizes: Option<Arc<Sizes>>,
+    pub watching: Arc<Watching>,
+    pub(crate) snapshot: crate::status::Snapshot,
 }
 
 impl AppState {
@@ -57,17 +60,33 @@ impl AppState {
         }
     }
 
+    /// The change watcher's side of the agent (the event bus, the applier, the event socket).
+    pub fn watching(&self) -> &Arc<Watching> {
+        &self.inner.watching
+    }
+
+    /// Start the change watcher, the applier and the event socket. Call it once the listener is up.
+    pub async fn start_watching(&self) {
+        self.inner.watching.start().await;
+    }
+
+    /// Stop the watcher, the event socket and the bus (the journal is closed clean). Call it after `drain`.
+    pub async fn stop_watching(&self) {
+        self.inner.watching.stop().await;
+    }
+
     /// The state for a loaded configuration. The token is kept only as a SHA-256 digest.
     pub fn new(config: &Config, ready: Ready) -> Self {
         let started_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
+        let sizes = Sizes::open(config);
+        let watching = Watching::new(config, sizes.clone());
         Self {
             inner: Arc::new(Inner {
                 node: config.node.clone(),
                 root: config.root.clone(),
-                // This release has no write route at all, so the whole tree is read only.
-                read_only: vec!["/".to_owned()],
+                read_only: config.read_only.clone(),
                 fs_root: fd_fs::Root::new(&config.root),
                 max_edit: config.max_edit,
                 mounts: fd_fs::MountSource {
@@ -76,7 +95,9 @@ impl AppState {
                 token_digest: Sha256::digest(config.token.expose().as_bytes()).into(),
                 build: BuildInfo::current(),
                 started_at,
-                sizes: Sizes::open(config),
+                sizes,
+                watching,
+                snapshot: crate::status::Snapshot::default(),
             }),
             ready,
         }
