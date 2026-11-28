@@ -60,6 +60,11 @@ impl AppState {
         }
     }
 
+    /// The change watcher's side of the agent (the event bus, the applier, the event socket).
+    pub fn watching(&self) -> &Arc<Watching> {
+        &self.inner.watching
+    }
+
     /// Start the change watcher, the applier and the event socket. Call it once the listener is up.
     pub async fn start_watching(&self) {
         self.inner.watching.start().await;

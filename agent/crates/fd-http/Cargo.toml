@@ -24,6 +24,7 @@ tokio-stream.workspace = true
 tokio-util.workspace = true
 
 [dev-dependencies]
+fd-fs.workspace = true
 http-body-util.workspace = true
 tempfile.workspace = true
 tower.workspace = true

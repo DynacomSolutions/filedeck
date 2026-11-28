@@ -224,7 +224,6 @@ impl Watching {
         if !self.cfg.watch || !sizes.store.is_writer() {
             return;
         }
-        tokio::spawn(Arc::clone(self).applier());
         let me = Arc::clone(self);
         let root = self.cfg.root.clone();
         let started = tokio::task::spawn_blocking(move || me.start_watcher(&sizes, &root)).await;
@@ -262,17 +261,30 @@ impl Watching {
             saved_since: store.meta("watch_since").ok().flatten(),
             saved_min_epoch: store.meta("watch_min_epoch").ok().flatten(),
         };
-        let (watcher, core) = Watcher::start(
-            wc,
-            &root_real,
-            store.epoch(),
-            Arc::new(SinkImpl(self.me.clone())),
-        )?;
-        store.set_watch(core.clone());
-        *lock(&self.core) = Some(core);
+        let (watcher, core) = Watcher::start(wc, &root_real, store.epoch(), self.sink())?;
         *lock(&self.watcher) = Some(watcher);
-        self.notify.notify_one();
+        self.attach(core);
         Ok(())
+    }
+
+    /// Where a watcher reports to.
+    pub fn sink(&self) -> Arc<dyn Sink> {
+        Arc::new(SinkImpl(self.me.clone()))
+    }
+
+    /// A watcher is running: the store asks it what it covers, and the applier reads the folders that it notes. Needs the tokio runtime.
+    pub fn attach(self: &Arc<Self>, core: Arc<Core>) {
+        let Some(sizes) = &self.sizes else {
+            return;
+        };
+        sizes.store.set_watch(core.clone());
+        if let Some((since, min_epoch)) = core.chain() {
+            let _ = sizes.store.set_meta("watch_since", since);
+            let _ = sizes.store.set_meta("watch_min_epoch", min_epoch);
+        }
+        *lock(&self.core) = Some(core);
+        tokio::spawn(Arc::clone(self).applier());
+        self.notify.notify_one();
     }
 
     fn bus_journal_dir(&self) -> Option<std::path::PathBuf> {
