@@ -46,9 +46,12 @@ struct super_block;
 struct vfsmount;
 struct seq_file;
 struct socket;
-struct msghdr;
 struct renamedata;
 struct scm_fp_list;
+
+struct msghdr {
+	unsigned long msg_controllen;
+};
 
 /* what `__scm_send` fills for a message with descriptors in it */
 struct scm_cookie {

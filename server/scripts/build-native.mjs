@@ -54,7 +54,7 @@ for (const file of fs.readdirSync(srcDir).filter((f) => f.endsWith(".c") && !/^f
 say(`built ${built.join(", ")} in ${outDir}`);
 
 // An eBPF helper: the BPF program with clang, then the loader (the program is embedded in it), static where libbpf's static libraries are there.
-function buildBpfHelper({ name, requireVar, macro, without }) {
+function buildBpfHelper({ name, requireVar, macro, without, cpu }) {
   const skip = (why) => {
     if (process.env[requireVar]) {
       console.error(`native helpers: ${name} did not build: ${why}`);
@@ -69,7 +69,7 @@ function buildBpfHelper({ name, requireVar, macro, without }) {
   const work = fs.mkdtempSync(path.join(outDir, `.${name}-`));
   try {
     const obj = path.join(work, `${name}.bpf.o`);
-    let r = spawnSync(clang, ["-O2", "-g", "-Wall", "-target", "bpf", `-D__TARGET_ARCH_${bpfArch}`, "-I", srcDir, "-c", path.join(srcDir, `${name}.bpf.c`), "-o", obj], { encoding: "utf8" });
+    let r = spawnSync(clang, ["-O2", "-g", "-Wall", "-target", "bpf", ...(cpu ? [`-mcpu=${cpu}`] : []), `-D__TARGET_ARCH_${bpfArch}`, "-I", srcDir, "-c", path.join(srcDir, `${name}.bpf.c`), "-o", obj], { encoding: "utf8" });
     if (r.status !== 0) return skip(`the BPF program did not compile (libbpf headers missing?): ${r.stderr.trim().split("\n")[0]}`);
     const out = path.join(outDir, name);
     const link = (extra, libs) => spawnSync(cc, ["-O2", "-Wall", `-D${macro}="${obj}"`, ...extra, "-o", out, path.join(srcDir, `${name}.c`), ...libs], { encoding: "utf8" });
@@ -86,7 +86,7 @@ function buildBpfHelper({ name, requireVar, macro, without }) {
   }
 }
 buildBpfHelper({ name: "filedeck-iotrace", requireVar: "FILEDECK_REQUIRE_IOTRACE", macro: "IOTRACE_BPF_OBJ", without: "the disk pressure collector then uses its proc fallback" });
-buildBpfHelper({ name: "filedeck-holders", requireVar: "FILEDECK_REQUIRE_HOLDERS", macro: "HOLDERS_BPF_OBJ", without: "the holder table is then unavailable" });
+buildBpfHelper({ name: "filedeck-holders", requireVar: "FILEDECK_REQUIRE_HOLDERS", macro: "HOLDERS_BPF_OBJ", without: "the holder table is then unavailable", cpu: "v3" }); // (v3: the atomic compare and swap of the rename counter, kernel 5.12 or newer)
 
 const hostSrc = path.join(srcDir, "host");
 const hostFiles = fs.existsSync(hostSrc) ? fs.readdirSync(hostSrc).filter((f) => f.endsWith(".c")).sort() : [];

@@ -5,8 +5,8 @@
  *
  * What a process holds, and the hook that sees it begin:
  *   open file descriptor   fentry fd_install(fd, file)       every way a descriptor is made: open, dup, F_DUPFD, SCM_RIGHTS, pidfd_getfd, ...
- *                          fexit  __x64_sys_dup2/dup3        dup2 and dup3 set a descriptor without fd_install (arm64: __arm64_sys_dup3;
- *                                 and __ia32_sys_dup2/dup3          the 32-bit calls, only where the kernel has them)
+ *                          fentry __x64_sys_dup2/dup3        dup2 and dup3 set a descriptor without fd_install; the hook reads the file of oldfd at the entry
+ *                                 (arm64: __arm64_sys_dup3, which 32-bit processes use too; and __ia32_sys_dup2/dup3 on x86, only where the kernel has them)
  *                          fentry replace_fd                 a descriptor set by seccomp (SECCOMP_IOCTL_NOTIF_ADDFD with SETFD)
  *   descriptor closed      fentry filp_flush(file, owner)    close, close_range, exec of a close-on-exec file, exit, and the file that dup2 replaced
  *   working/root folder    fentry set_fs_pwd, set_fs_root    chdir, fchdir, chroot (pivot_root also sets fs_struct for other tasks: chroot_fs_refs marks the pid)
@@ -18,7 +18,8 @@
  *                                                            a ring holds files without a descriptor only when files are registered with it. A record URING
  *                                                            with aux = 1 says that the process holds a ring with registered files (the table says unproven).
  *                                                            A ring without registered files holds nothing and is ignored.
- *   descriptors in a message fexit __scm_send                a record SCM: the sender's holds stay until the sender ends (the files may be in flight)
+ *   descriptors in a message fentry __scm_send               a record SCM: the sender's holds stay until the sender ends (the files may be in flight)
+ *   unshare(CLONE_FILES)   fentry __x64_sys_unshare           a thread of a multi-threaded process gets a copy of the file table: the process is read again
  *   exit                   tp_btf sched_process_exit         the table forgets the process (only when its last thread ends)
  *   inode moved            fentry security_inode_rename      only a move to another folder (a rename in one folder changes no chain)
  *   rename under way       fentry and fexit vfs_rename       a chain that was read while a rename ran is marked cut, and its pid dirty
@@ -49,15 +50,6 @@ struct {
 	__uint(type, BPF_MAP_TYPE_RINGBUF);
 	__uint(max_entries, 16 * 1024 * 1024);
 } rb SEC(".maps");
-
-/* One record buffer per CPU and per program (a program that is preempted must not be overwritten by another program on the same CPU). */
-#define SCRATCH_SLOTS 32
-struct {
-	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-	__uint(max_entries, SCRATCH_SLOTS);
-	__type(key, u32);
-	__type(value, struct holders_rec);
-} scratch SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
@@ -90,7 +82,7 @@ struct {
 } mt_seen SEC(".maps");
 
 /* Renames that run now (busy) and that have ended (gen): a chain that was read while one ran or ended is not trusted. A rename that began before the
- * hooks were attached may end after: busy goes below zero, and then it counts as zero. */
+ * hooks were attached may end after: its end finds busy at zero and changes nothing (the decrement is a compare and swap, never below zero). */
 volatile int rename_busy;
 volatile u32 rename_gen;
 
@@ -196,7 +188,41 @@ static __always_inline void mark_dirty(u32 pid)
 		count(HS_DIRTY_LOST);
 }
 
-static __always_inline void send(struct holders_rec *r, u16 type, u32 pid, u32 aux, u32 extra_flags)
+/*
+ * A record is reserved in the ring first, then filled, then submitted (or discarded). The consumer reads the ring in the order of the reservations and
+ * stops at one that is not submitted yet, so the order of the records is the order in which the hooks began, not the order in which they ended.
+ * This matters for a fork: the child's copy of the parent's holds is made at the fork, and an open that began before it must be in the ring before it.
+ * A record with a chain takes the whole structure, one without takes the header only (`len` says how much is valid).
+ */
+static __always_inline struct holders_rec *rbegin_full(void)
+{
+	return bpf_ringbuf_reserve(&rb, sizeof(struct holders_rec), 0);
+}
+
+static __always_inline struct holders_rec *rbegin_hdr(void)
+{
+	return bpf_ringbuf_reserve(&rb, HOLDERS_HDR_BYTES, 0);
+}
+
+/* the record could not be made (the ring is full): the table must read again what it may miss */
+static __always_inline void lost(u16 type, u32 pid, u32 aux)
+{
+	count(HS_DROPS);
+	mark_dirty(pid);
+	if (type == HT_FORK) {
+		/* the child's copy of the parent's holds is missing, and so are the holds of the child's own events: every process is read again */
+		mark_dirty(aux);
+		mark_dirty(0);
+	} else if (type == HT_MOVED) {
+		mark_dirty(0);
+	} else if (type == HT_SCM || type == HT_URING) {
+		/* what was sent in a message, or a ring that has no descriptor, cannot be read again from the kernel: the loss stays (a reason of its own) */
+		mark_dirty(0);
+		count(HS_STICKY_LOST);
+	}
+}
+
+static __always_inline void rsend(struct holders_rec *r, u16 type, u32 pid, u32 aux, u32 extra_flags)
 {
 	u32 n = r->nchain;
 	if (n > HOLDERS_MAX_CHAIN)
@@ -208,29 +234,14 @@ static __always_inline void send(struct holders_rec *r, u16 type, u32 pid, u32 a
 	r->pid = pid;
 	r->aux = aux;
 	r->flags |= extra_flags;
-	if (bpf_ringbuf_output(&rb, r, len, 0) == 0) {
-		count(HS_EVENTS);
-		if ((r->flags & HF_CUT) && type < HT_SFD) {
-			/* the chain of this record is cut: the file may be in another folder than it says */
-			mark_dirty(pid);
-			count(HS_CUT);
-		}
-		return;
+	u32 flags = r->flags;
+	bpf_ringbuf_submit(r, 0);
+	count(HS_EVENTS);
+	if ((flags & HF_CUT) && type < HT_SFD) {
+		/* the chain of this record was read while a rename ran: the file may be in another folder than it says */
+		mark_dirty(pid);
+		count(HS_CUT);
 	}
-	/* the record is lost. A lost FORK or MOVED record is not about one pid: the table cannot tell which holds it misses, so pid 0 (all) is marked. */
-	mark_dirty(pid);
-	if (type == HT_FORK) {
-		mark_dirty(aux);
-		mark_dirty(0);
-	} else if (type == HT_MOVED) {
-		mark_dirty(0);
-	}
-	count(HS_DROPS);
-}
-
-static __always_inline struct holders_rec *slot(u32 i)
-{
-	return bpf_map_lookup_elem(&scratch, &i);
 }
 
 static __always_inline u32 cur_tgid(void)
@@ -239,35 +250,43 @@ static __always_inline u32 cur_tgid(void)
 }
 
 /* a record for the current task about a file */
-static __always_inline int file_event(u32 slot_no, u16 type, u32 aux, struct file *file, bool with_chain)
+static __always_inline int file_event(u16 type, u32 aux, struct file *file, bool with_chain)
 {
 	u32 pid = cur_tgid();
 	if (!file || ignored(pid))
 		return 0;
-	struct holders_rec *r = slot(slot_no);
-	if (!r)
+	struct holders_rec *r = with_chain ? rbegin_full() : rbegin_hdr();
+	if (!r) {
+		lost(type, pid, aux);
 		return 0;
-	if (!fill(r, BPF_CORE_READ(file, f_path.dentry), with_chain))
+	}
+	if (!fill(r, BPF_CORE_READ(file, f_path.dentry), with_chain)) {
+		bpf_ringbuf_discard(r, 0);
 		return 0;
+	}
 	bpf_get_current_comm(r->comm, sizeof(r->comm));
-	send(r, type, pid, aux, 0);
+	rsend(r, type, pid, aux, 0);
 	return 0;
 }
 
 /* a record for the current task about a path, set in the fs_struct `fs` (two threads of a process may have two) */
-static __always_inline int path_event(u32 slot_no, u16 type, struct path *path, struct fs_struct *fs)
+static __always_inline int path_event(u16 type, struct path *path, struct fs_struct *fs)
 {
 	u32 pid = cur_tgid();
 	if (!path || ignored(pid))
 		return 0;
-	struct holders_rec *r = slot(slot_no);
-	if (!r)
+	struct holders_rec *r = rbegin_full();
+	if (!r) {
+		lost(type, pid, 0);
 		return 0;
-	if (!fill(r, BPF_CORE_READ(path, dentry), true))
+	}
+	if (!fill(r, BPF_CORE_READ(path, dentry), true)) {
+		bpf_ringbuf_discard(r, 0);
 		return 0;
+	}
 	r->key = (u64)fs;
 	bpf_get_current_comm(r->comm, sizeof(r->comm));
-	send(r, type, pid, 0, 0);
+	rsend(r, type, pid, 0, 0);
 	return 0;
 }
 
@@ -299,18 +318,20 @@ static __always_inline bool is_uring(struct file *file)
 }
 
 /* a record without a file: the pid and the name of the current task */
-static __always_inline int pid_event(u32 slot_no, u16 type, u32 pid, u32 aux, u32 flags)
+static __always_inline int pid_event(u16 type, u32 pid, u32 aux, u32 flags)
 {
-	struct holders_rec *r = slot(slot_no);
-	if (!r)
+	struct holders_rec *r = rbegin_hdr();
+	if (!r) {
+		lost(type, pid, aux);
 		return 0;
+	}
 	r->flags = 0;
 	r->nchain = 0;
 	r->dev = 0;
 	r->ino = 0;
 	r->key = 0;
 	bpf_get_current_comm(r->comm, sizeof(r->comm));
-	send(r, type, pid, aux, flags);
+	rsend(r, type, pid, aux, flags);
 	return 0;
 }
 
@@ -321,8 +342,8 @@ int BPF_PROG(h_fd_install, unsigned int fd, struct file *file)
 {
 	u32 pid = cur_tgid();
 	if (file && !ignored(pid) && is_uring(file))
-		return pid_event(19, HT_URING, pid, uring_has_files(file) ? 1 : 0, 0);
-	return file_event(0, HT_FD, fd, file, true);
+		return pid_event(HT_URING, pid, uring_has_files(file) ? 1 : 0, 0);
+	return file_event(HT_FD, fd, file, true);
 }
 
 /* Files are registered with a ring (IORING_REGISTER_FILES 2, FILES_UPDATE 6, FILES2 13, FILES_UPDATE2 14): the ring holds them from now on. */
@@ -332,24 +353,29 @@ int BPF_PROG(h_uring_register, void *rctx, unsigned int opcode, unsigned int nr_
 	u32 pid = cur_tgid();
 	if (ignored(pid) || (opcode != 2 && opcode != 6 && opcode != 13 && opcode != 14))
 		return 0;
-	return pid_event(24, HT_URING, pid, 1, 0);
+	return pid_event(HT_URING, pid, 1, 0);
 }
 
 /* seccomp's SECCOMP_IOCTL_NOTIF_ADDFD with SETFD puts a file into a descriptor of the task without fd_install (and closes the old one with filp_close) */
 SEC("fentry/replace_fd")
 int BPF_PROG(h_replace_fd, unsigned int fd, struct file *file, unsigned int flags)
 {
-	return file_event(21, HT_FD, fd, file, true);
+	return file_event(HT_FD, fd, file, true);
 }
 
-/* descriptors sent in a message (SCM_RIGHTS): the files are in flight, held by no process, until the other side reads them or the socket ends */
-SEC("fexit/__scm_send")
-int BPF_PROG(h_scm_send, struct socket *sock, struct msghdr *msg, struct scm_cookie *scm, int ret)
+/*
+ * Descriptors sent in a message (SCM_RIGHTS): the files are in flight, held by no process, until the other side reads them or the socket ends. The hook is
+ * at the entry, before `__scm_send` takes its references: a close by another thread after that point cannot come before this record in the ring, so the
+ * table has the sender's holds when it pins them. The message is read in userspace (the control data is not copied yet), so every message that has control
+ * data counts, not only those with descriptors (SCM_CREDENTIALS is the same call): the pin is the safe side.
+ */
+SEC("fentry/__scm_send")
+int BPF_PROG(h_scm_send, struct socket *sock, struct msghdr *msg, struct scm_cookie *scm)
 {
 	u32 pid = cur_tgid();
-	if (ret != 0 || !scm || !BPF_CORE_READ(scm, fp) || ignored(pid))
+	if (!msg || !BPF_CORE_READ(msg, msg_controllen) || ignored(pid))
 		return 0;
-	return pid_event(20, HT_SCM, pid, 0, 0);
+	return pid_event(HT_SCM, pid, 0, 0);
 }
 
 /* filp_flush, not filp_close: recent kernels (7.2 for sure) make the close system call call filp_flush and fput_close_sync itself, and filp_close (which calls filp_flush) is for the other paths */
@@ -362,13 +388,16 @@ int BPF_PROG(h_filp_flush, struct file *file, void *owner)
 	void *files = BPF_CORE_READ(t, files);
 	if (files && files != owner)
 		return 0;
-	return file_event(1, HT_CLOSE, 0, file, false);
+	return file_event(HT_CLOSE, 0, file, false);
 }
 
-static __always_inline int dup_done(u32 slot_no, struct pt_regs *regs, long ret, bool dup2, bool compat)
+/*
+ * dup2 and dup3 make a second descriptor for the file of `oldfd`, with no fd_install. The hook is at the entry and reads the file of oldfd: the process
+ * holds that file when the call begins, and the call makes a descriptor of it (a call that fails leaves one extra hold until the next close or read:
+ * the safe side). At the exit the table of descriptors would have to be read again, and another thread may have changed newfd by then.
+ */
+static __always_inline int dup_enter(struct pt_regs *regs, bool dup2, bool compat)
 {
-	if (ret < 0)
-		return 0;
 #if defined(__TARGET_ARCH_x86)
 	unsigned int oldfd = compat ? (unsigned int)BPF_CORE_READ(regs, bx) : (unsigned int)BPF_CORE_READ(regs, di);
 	unsigned int newfd = compat ? (unsigned int)BPF_CORE_READ(regs, cx) : (unsigned int)BPF_CORE_READ(regs, si);
@@ -383,42 +412,43 @@ static __always_inline int dup_done(u32 slot_no, struct pt_regs *regs, long ret,
 	if (!files)
 		return 0;
 	struct fdtable *fdt = BPF_CORE_READ(files, fdt);
-	if (!fdt || newfd >= BPF_CORE_READ(fdt, max_fds))
+	if (!fdt || oldfd >= BPF_CORE_READ(fdt, max_fds))
 		return 0;
 	struct file **fda = BPF_CORE_READ(fdt, fd);
 	struct file *f = NULL;
-	if (bpf_probe_read_kernel(&f, sizeof(f), fda + newfd))
+	if (bpf_probe_read_kernel(&f, sizeof(f), fda + oldfd))
 		return 0;
-	return file_event(slot_no, HT_FD, newfd, f, true);
+	return file_event(HT_FD, newfd, f, true);
 }
 
 #if defined(__TARGET_ARCH_x86)
-SEC("fexit/__x64_sys_dup3")
-int BPF_PROG(h_dup3, struct pt_regs *regs, long ret)
+SEC("fentry/__x64_sys_dup3")
+int BPF_PROG(h_dup3, struct pt_regs *regs)
 {
-	return dup_done(2, regs, ret, false, false);
+	return dup_enter(regs, false, false);
 }
-SEC("fexit/__x64_sys_dup2")
-int BPF_PROG(h_dup2, struct pt_regs *regs, long ret)
+SEC("fentry/__x64_sys_dup2")
+int BPF_PROG(h_dup2, struct pt_regs *regs)
 {
-	return dup_done(3, regs, ret, true, false);
+	return dup_enter(regs, true, false);
 }
 /* the calls of a 32-bit process: the loader does not load these where the kernel has no 32-bit emulation */
-SEC("fexit/__ia32_sys_dup3")
-int BPF_PROG(h_ia32_dup3, struct pt_regs *regs, long ret)
+SEC("fentry/__ia32_sys_dup3")
+int BPF_PROG(h_ia32_dup3, struct pt_regs *regs)
 {
-	return dup_done(22, regs, ret, false, true);
+	return dup_enter(regs, false, true);
 }
-SEC("fexit/__ia32_sys_dup2")
-int BPF_PROG(h_ia32_dup2, struct pt_regs *regs, long ret)
+SEC("fentry/__ia32_sys_dup2")
+int BPF_PROG(h_ia32_dup2, struct pt_regs *regs)
 {
-	return dup_done(23, regs, ret, true, true);
+	return dup_enter(regs, true, true);
 }
 #elif defined(__TARGET_ARCH_arm64)
-SEC("fexit/__arm64_sys_dup3")
-int BPF_PROG(h_dup3, struct pt_regs *regs, long ret)
+/* arm64 has no dup2 call (the C library makes it with dup3); a 32-bit process on arm64 uses the same wrapper */
+SEC("fentry/__arm64_sys_dup3")
+int BPF_PROG(h_dup3, struct pt_regs *regs)
 {
-	return dup_done(2, regs, ret, false, false);
+	return dup_enter(regs, false, false);
 }
 #endif
 
@@ -427,21 +457,61 @@ int BPF_PROG(h_dup3, struct pt_regs *regs, long ret)
 SEC("fentry/set_fs_pwd")
 int BPF_PROG(h_set_fs_pwd, struct fs_struct *fs, struct path *path)
 {
-	return path_event(4, HT_CWD, path, fs);
+	return path_event(HT_CWD, path, fs);
 }
 
 SEC("fentry/set_fs_root")
 int BPF_PROG(h_set_fs_root, struct fs_struct *fs, struct path *path)
 {
-	return path_event(5, HT_ROOT, path, fs);
+	return path_event(HT_ROOT, path, fs);
 }
 
 /* pivot_root changes the root and the working folder of every task that has the old root, in place: nothing says whose, so every process is read again */
 SEC("fentry/chroot_fs_refs")
 int BPF_PROG(h_chroot_fs_refs, struct path *old_root, struct path *new_root)
 {
-	return pid_event(6, HT_DIRTY, 0, 0, 0);
+	return pid_event(HT_DIRTY, 0, 0, 0);
 }
+
+/*
+ * unshare(CLONE_FILES) gives the caller a copy of its file table. In a process with other threads the copy holds descriptors that no event made, and the
+ * thread's later closes are counted against the process: the process is read again. (Without other threads the one table is replaced by its own copy.)
+ */
+static __always_inline int unshare_enter(struct pt_regs *regs)
+{
+#if defined(__TARGET_ARCH_x86)
+	unsigned long flags = BPF_CORE_READ(regs, di);
+#else
+	unsigned long flags = BPF_CORE_READ(regs, regs[0]);
+#endif
+	u32 pid = cur_tgid();
+	if (!(flags & 0x400 /* CLONE_FILES */) || ignored(pid))
+		return 0;
+	struct task_struct *t = (struct task_struct *)bpf_get_current_task();
+	struct signal_struct *sig = BPF_CORE_READ(t, signal);
+	if (bpf_map_lookup_elem(&mt_seen, &pid) || (sig && BPF_CORE_READ(sig, live.counter) > 1))
+		return pid_event(HT_DIRTY, pid, 0, 0);
+	return 0;
+}
+
+#if defined(__TARGET_ARCH_x86)
+SEC("fentry/__x64_sys_unshare")
+int BPF_PROG(h_unshare, struct pt_regs *regs)
+{
+	return unshare_enter(regs);
+}
+SEC("fentry/__ia32_sys_unshare")
+int BPF_PROG(h_ia32_unshare, struct pt_regs *regs)
+{
+	return unshare_enter(regs);
+}
+#elif defined(__TARGET_ARCH_arm64)
+SEC("fentry/__arm64_sys_unshare")
+int BPF_PROG(h_unshare, struct pt_regs *regs)
+{
+	return unshare_enter(regs);
+}
+#endif
 
 /* ---- exec, mappings, fork, exit ---- */
 
@@ -451,19 +521,19 @@ int BPF_PROG(h_begin_new_exec, struct linux_binprm *bprm)
 	u32 pid = cur_tgid();
 	if (ignored(pid))
 		return 0;
-	return pid_event(7, HT_EXECBEG, pid, 0, 0);
+	return pid_event(HT_EXECBEG, pid, 0, 0);
 }
 
 SEC("tp_btf/sched_process_exec")
 int BPF_PROG(h_exec, struct task_struct *p, pid_t old_pid, struct linux_binprm *bprm)
 {
-	return file_event(8, HT_EXE, 0, BPF_CORE_READ(bprm, file), true);
+	return file_event(HT_EXE, 0, BPF_CORE_READ(bprm, file), true);
 }
 
 SEC("fentry/security_mmap_file")
 int BPF_PROG(h_mmap, struct file *file, unsigned long prot, unsigned long flags)
 {
-	return file_event(9, HT_MMAP, 0, file, true);
+	return file_event(HT_MMAP, 0, file, true);
 }
 
 /* the process has more than one thread now: a fork of it can race with a thread that changes its descriptors */
@@ -482,10 +552,11 @@ int BPF_PROG(h_fork, struct task_struct *parent, struct task_struct *child)
 	u32 ppid = BPF_CORE_READ(parent, tgid);
 	u32 cpid = BPF_CORE_READ(child, tgid);
 	if (ppid == cpid) {
-		/* a thread of the same process. A thread with a folder table of its own (no CLONE_FS) changes folders that this process's one slot cannot hold: the process is read again. */
+		/* A thread of the same process. A thread with a folder table of its own (no CLONE_FS) changes folders in a table that the process's other
+		 * threads do not have, and one with a file table of its own (no CLONE_FILES) has a copy of every descriptor that no event made: the process is read again. */
 		mt_mark(ppid);
-		if (BPF_CORE_READ(child, fs) != BPF_CORE_READ(parent, fs) && !ignored(ppid))
-			return pid_event(18, HT_DIRTY, ppid, 0, 0);
+		if ((BPF_CORE_READ(child, fs) != BPF_CORE_READ(parent, fs) || BPF_CORE_READ(child, files) != BPF_CORE_READ(parent, files)) && !ignored(ppid))
+			return pid_event(HT_DIRTY, ppid, 0, 0);
 		return 0;
 	}
 	u32 flags = 0;
@@ -498,7 +569,10 @@ int BPF_PROG(h_fork, struct task_struct *parent, struct task_struct *child)
 	struct signal_struct *sig = BPF_CORE_READ(parent, signal);
 	if (bpf_map_lookup_elem(&mt_seen, &ppid) || (sig && BPF_CORE_READ(sig, live.counter) > 1))
 		flags |= HF_MT;
-	return pid_event(10, HT_FORK, ppid, cpid, flags);
+	/* the address space is shared (a vfork, or CLONE_VM alone): mappings that either makes are the other's, until one execs */
+	if (BPF_CORE_READ(child, mm) == BPF_CORE_READ(parent, mm))
+		flags |= HF_VM;
+	return pid_event(HT_FORK, ppid, cpid, flags);
 }
 
 SEC("tp_btf/sched_process_exit")
@@ -512,7 +586,7 @@ int BPF_PROG(h_exit, struct task_struct *p)
 	bpf_map_delete_elem(&mt_seen, &pid);
 	if (ignored(pid))
 		return 0;
-	return pid_event(11, HT_EXIT, pid, 0, 0);
+	return pid_event(HT_EXIT, pid, 0, 0);
 }
 
 /* ---- inodes that move ---- */
@@ -528,9 +602,45 @@ SEC("fexit/vfs_rename")
 int BPF_PROG(h_rename_end, struct renamedata *rd, int ret)
 {
 	__sync_fetch_and_add(&rename_gen, 1);
-	__sync_fetch_and_add(&rename_busy, -1);
-	if (rename_busy < 0)
-		rename_busy = 0;
+#pragma unroll
+	for (int i = 0; i < 16; i++) {
+		int v = rename_busy;
+		if (v <= 0)
+			break;
+		if (__sync_val_compare_and_swap(&rename_busy, v, v - 1) == v)
+			break;
+	}
+	return 0;
+}
+
+static __always_inline void moved_event(u32 pid, struct dentry *d)
+{
+	struct holders_rec *r = rbegin_hdr();
+	if (!r) {
+		lost(HT_MOVED, pid, 0);
+		return;
+	}
+	if (!fill(r, d, false)) {
+		bpf_ringbuf_discard(r, 0);
+		return;
+	}
+	bpf_get_current_comm(r->comm, sizeof(r->comm));
+	rsend(r, HT_MOVED, pid, 0, 0);
+}
+
+/*
+ * A dentry moves to another folder in a way that is not a `vfs_rename` of this kernel's own (a network filesystem's silly rename, a rename that a
+ * filesystem does by itself): `d_move` is the one function that they all end in. A move that only changes the name (same parent) changes no chain.
+ * The join of a disconnected alias (`__d_unalias`, used by open by handle) does not pass here: see the docs ("What is not proven").
+ */
+SEC("fentry/d_move")
+int BPF_PROG(h_d_move, struct dentry *dentry, struct dentry *target)
+{
+	if (BPF_CORE_READ(dentry, d_parent) == BPF_CORE_READ(target, d_parent))
+		return 0;
+	u32 pid = cur_tgid();
+	moved_event(pid, dentry);
+	moved_event(pid, target);
 	return 0;
 }
 
@@ -539,55 +649,73 @@ int BPF_PROG(h_rename, struct inode *old_dir, struct dentry *old_dentry, struct 
 {
 	if (old_dir == new_dir)
 		return 0; /* a rename inside one folder keeps every chain */
-	struct holders_rec *r = slot(12);
-	if (!r)
-		return 0;
 	u32 pid = cur_tgid();
-	r->key = 0;
-	if (fill(r, old_dentry, false)) {
-		bpf_get_current_comm(r->comm, sizeof(r->comm));
-		send(r, HT_MOVED, pid, 0, 0);
-	}
-	if ((flags & 2 /* RENAME_EXCHANGE */) && fill(r, new_dentry, false)) {
-		bpf_get_current_comm(r->comm, sizeof(r->comm));
-		send(r, HT_MOVED, pid, 0, 0);
-	}
+	moved_event(pid, old_dentry);
+	if (flags & 2 /* RENAME_EXCHANGE */)
+		moved_event(pid, new_dentry);
 	return 0;
 }
 
 /* ---- snapshots: the same facts, read from the kernel for one process ---- */
 
-static __always_inline int snap_file(u32 slot_no, u16 type, u32 aux, struct task_struct *task, struct file *file)
+static __always_inline int snap_file(u16 type, u32 aux, struct task_struct *task, struct file *file)
 {
 	if (!task || !file)
 		return 0;
 	u32 pid = BPF_CORE_READ(task, tgid);
 	if (ignored(pid))
 		return 0;
-	struct holders_rec *r = slot(slot_no);
-	if (!r)
-		return 0;
 	if (is_uring(file)) {
-		r->flags = 0;
-		r->nchain = 0;
-		r->dev = 0;
-		r->ino = 0;
-		r->key = 0;
-		BPF_CORE_READ_STR_INTO(&r->comm, task, comm);
-		send(r, HT_SURING, pid, uring_has_files(file) ? 1 : 0, 0);
+		struct holders_rec *u = rbegin_hdr();
+		if (!u) {
+			lost(HT_SURING, pid, 0);
+			return 0;
+		}
+		u->flags = 0;
+		u->nchain = 0;
+		u->dev = 0;
+		u->ino = 0;
+		u->key = 0;
+		BPF_CORE_READ_STR_INTO(&u->comm, task, comm);
+		rsend(u, HT_SURING, pid, uring_has_files(file) ? 1 : 0, 0);
 		return 0;
 	}
-	if (!fill(r, BPF_CORE_READ(file, f_path.dentry), true))
+	struct holders_rec *r = rbegin_full();
+	if (!r) {
+		lost(type, pid, aux);
 		return 0;
+	}
+	if (!fill(r, BPF_CORE_READ(file, f_path.dentry), true)) {
+		bpf_ringbuf_discard(r, 0);
+		return 0;
+	}
 	BPF_CORE_READ_STR_INTO(&r->comm, task, comm);
-	send(r, type, pid, aux, 0);
+	rsend(r, type, pid, aux, 0);
 	return 0;
+}
+
+/* a record of a snapshot about a dentry (a folder or the executable of a task) */
+static __always_inline void snap_dentry(u16 type, struct task_struct *task, struct dentry *d, u64 key)
+{
+	u32 pid = BPF_CORE_READ(task, tgid);
+	struct holders_rec *r = rbegin_full();
+	if (!r) {
+		lost(type, pid, 0);
+		return;
+	}
+	if (!fill(r, d, true)) {
+		bpf_ringbuf_discard(r, 0);
+		return;
+	}
+	r->key = key;
+	BPF_CORE_READ_STR_INTO(&r->comm, task, comm);
+	rsend(r, type, pid, 0, 0);
 }
 
 SEC("iter/task_file")
 int snap_files(struct bpf_iter__task_file *ctx)
 {
-	return snap_file(13, HT_SFD, ctx->fd, ctx->task, ctx->file);
+	return snap_file(HT_SFD, ctx->fd, ctx->task, ctx->file);
 }
 
 SEC("iter/task_vma")
@@ -596,7 +724,7 @@ int snap_vmas(struct bpf_iter__task_vma *ctx)
 	struct vm_area_struct *vma = ctx->vma;
 	if (!vma)
 		return 0;
-	return snap_file(14, HT_SMMAP, 0, ctx->task, BPF_CORE_READ(vma, vm_file));
+	return snap_file(HT_SMMAP, 0, ctx->task, BPF_CORE_READ(vma, vm_file));
 }
 
 SEC("iter/task")
@@ -614,27 +742,14 @@ int snap_tasks(struct bpf_iter__task *ctx)
 	/* every distinct fs_struct of the process (a thread may have one of its own); the key tells them apart */
 	struct fs_struct *fs = BPF_CORE_READ(task, fs);
 	if (fs && (task == leader || fs != BPF_CORE_READ(leader, fs))) {
-		struct holders_rec *r = slot(15);
-		if (r && fill(r, BPF_CORE_READ(fs, pwd.dentry), true)) {
-			r->key = (u64)fs;
-			BPF_CORE_READ_STR_INTO(&r->comm, task, comm);
-			send(r, HT_SCWD, pid, 0, 0);
-		}
-		r = slot(16);
-		if (r && fill(r, BPF_CORE_READ(fs, root.dentry), true)) {
-			r->key = (u64)fs;
-			BPF_CORE_READ_STR_INTO(&r->comm, task, comm);
-			send(r, HT_SROOT, pid, 0, 0);
-		}
+		snap_dentry(HT_SCWD, task, BPF_CORE_READ(fs, pwd.dentry), (u64)fs);
+		snap_dentry(HT_SROOT, task, BPF_CORE_READ(fs, root.dentry), (u64)fs);
 	}
 	struct mm_struct *mm = BPF_CORE_READ(task, mm);
 	if (mm && (task == leader || mm != BPF_CORE_READ(leader, mm))) {
 		struct file *exe = BPF_CORE_READ(mm, exe_file);
-		struct holders_rec *r = slot(17);
-		if (exe && r && fill(r, BPF_CORE_READ(exe, f_path.dentry), true)) {
-			BPF_CORE_READ_STR_INTO(&r->comm, task, comm);
-			send(r, HT_SEXE, pid, 0, 0);
-		}
+		if (exe)
+			snap_dentry(HT_SEXE, task, BPF_CORE_READ(exe, f_path.dentry), 0);
 	}
 	return 0;
 }

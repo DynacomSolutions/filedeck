@@ -1,7 +1,7 @@
 /*
  * The record that filedeck-holders.bpf.c (the kernel side) and filedeck-holders.c (the loader) share, and that the loader writes to stdout for the
  * agent (server/src/holders-proto.ts reads it). All numbers are little endian. A record is a fixed part of 56 bytes and `nchain` 64-bit numbers.
- * `len` is the whole size in bytes (a multiple of 8). The first byte of a valid record is therefore never "{" (0x7b): a start failure is one
+ * `len` is the size in bytes that holds data (a multiple of 8); a record in the ring may be longer (the kernel side reserves the whole structure). The first byte of a valid record is therefore never "{" (0x7b): a start failure is one
  * line of JSON before any record.
  *
  *   type      meaning                                    fields used
@@ -72,6 +72,9 @@ enum holders_type {
 #define HF_MT 16u /* FORK: the parent has or had other threads: one of them may have changed its descriptors while the table was copied */
 #define HF_CUT 32u /* the chain was read while a rename ran: it is cut (and the pid is marked) */
 #define HF_AGENT 64u /* FORK: the parent is the agent (it is not in the table, and the child may hold what the agent held) */
+/* 256 is the flag that the agent's decoder adds to a record with a number above 2^53 */
+#define HF_VM 512u /* FORK: the child shares the address space with the parent (vfork, or CLONE_VM without CLONE_THREAD) */
+#define HF_LOST 1024u /* SCM, from the loader: a record about descriptors in a message (or a ring) was lost, and nothing can read it again */
 
 struct holders_rec {
 	__u32 len;
@@ -88,7 +91,7 @@ struct holders_rec {
 };
 
 /* the entries of the `stats` map (per CPU) and of the `cfg` map */
-enum { HS_EVENTS = 0, HS_DROPS = 1, HS_DIRTY_LOST = 2, HS_CUT = 3, HS_COUNT = 4 };
+enum { HS_EVENTS = 0, HS_DROPS = 1, HS_DIRTY_LOST = 2, HS_CUT = 3, HS_STICKY_LOST = 4, HS_COUNT = 5 };
 enum { HC_IGNORE_A = 0, HC_IGNORE_B = 1, HC_COUNT = 2 };
 
 #endif

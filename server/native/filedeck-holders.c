@@ -14,6 +14,8 @@
  *   sync N        a barrier. The helper copies every record that the ring holds, reads the `dirty` map and the skipped program runs (recursion_misses),
  *                 writes the DIRTY records that they give, and then writes one SYNC record with aux = N. A process that made an event before the agent
  *                 sent `sync` has its record, or a DIRTY record, before the SYNC record. The agent answers a question only after that reply.
+ *                 The helper waits until its read position has passed the ring's write position taken at the command (at most 2 seconds, then it writes a DIRTY
+ *                 record for all pids first).
  * A closed stdin ends the helper.
  *
  * Lost events. When the ring is full the program puts the pid in the `dirty` map and counts a drop. After each batch this loader reads that map, empties
@@ -51,6 +53,10 @@
 #include <unistd.h>
 
 #include "filedeck-holders.h"
+
+#if !defined(LIBBPF_MAJOR_VERSION) || LIBBPF_MAJOR_VERSION < 1
+#error "needs libbpf 1.0 or newer (ring_buffer__ring and ring__producer_pos)"
+#endif
 
 #define EXIT_UNSUPPORTED 3
 #define OUT_CAP (256 * 1024)
@@ -160,8 +166,20 @@ static int lib_print(enum libbpf_print_level level, const char *fmt, va_list ap)
 
 /* Programs that the agent can run without: the table then says that it is not complete (HELLO.aux bit). The order is the order of the bits, and of
  * SOFT_HOOKS in server/src/holders.ts. The two 32-bit calls are not loaded (and not counted) where the kernel has no 32-bit emulation. */
-static const char *const SOFT[] = {"h_dup3", "h_dup2", "h_rename", "h_chroot_fs_refs", "h_replace_fd", "h_scm_send", "h_ia32_dup3", "h_ia32_dup2", "h_uring_register"};
+static const char *const SOFT[] = {"h_dup3", "h_dup2", "h_rename", "h_chroot_fs_refs", "h_replace_fd", "h_scm_send", "h_ia32_dup3", "h_ia32_dup2", "h_uring_register", "h_unshare", "h_ia32_unshare", "h_d_move"};
 #define NSOFT (sizeof SOFT / sizeof *SOFT)
+/* the kernel function that each soft program attaches to (NULL = a tracepoint: not checked); a function that the kernel's BTF does not have cannot be hooked */
+#if defined(__aarch64__)
+#define SYSCALL_PREFIX "__arm64_sys_"
+#else
+#define SYSCALL_PREFIX "__x64_sys_"
+#endif
+#if defined(__aarch64__)
+#define DUP2_FUNC NULL /* arm64 has no dup2 call: the program does not exist there */
+#else
+#define DUP2_FUNC SYSCALL_PREFIX "dup2"
+#endif
+static const char *const SOFT_FUNC[] = {SYSCALL_PREFIX "dup3", DUP2_FUNC, "security_inode_rename", "chroot_fs_refs", "replace_fd", "__scm_send", "__ia32_sys_dup3", "__ia32_sys_dup2", NULL, SYSCALL_PREFIX "unshare", "__ia32_sys_unshare", "d_move"};
 static const char *const ITERS[] = {"snap_files", "snap_vmas", "snap_tasks"};
 #define NITER 3
 
@@ -178,6 +196,7 @@ struct tracer {
 	int ncpu;
 };
 
+static unsigned missing_soft; /* bit i = SOFT[i] has no function in this kernel, and is needed: it is reported as missing */
 static unsigned absent_soft; /* bit i = SOFT[i] has no function in this kernel: it is not needed */
 
 /* Does the kernel have this function (in its BTF)? Where that cannot be told, yes. */
@@ -246,17 +265,18 @@ static int try_load(struct tracer *t, unsigned off) {
 		}
 		if (t->nlinks < 32) t->links[t->nlinks++] = l;
 	}
-	t->soft_failed = off;
+	t->soft_failed = off & ~absent_soft;
 	return 0;
 }
 
 static int tracer_open(struct tracer *t, char *err, size_t errlen) {
 	/* with every soft program first, then with fewer, until a combination loads; the message is the one of the first try (the most complete set) */
 	snprintf(err, errlen, "no program could be loaded");
-	int first = 1;
-	for (int off_count = 0; off_count <= (int)NSOFT; off_count++) {
+	int first = 1, tries = 0;
+	for (int off_count = 0; off_count <= (int)NSOFT && tries < 48; off_count++) { /* (a program that cannot load for any reason stops here after 48 loads, not after all of them) */
 		for (unsigned off = 0; off < (1u << NSOFT); off++) {
-			if (__builtin_popcount(off) != off_count || (off & absent_soft)) continue;
+			if (__builtin_popcount(off) != off_count || (off & absent_soft) || (off & missing_soft) != missing_soft) continue;
+			if (++tries > 48) break;
 			int e = try_load(t, off);
 			if (!e) return 0;
 			if (first) snprintf(err, errlen, "cannot load the BPF programs: %s%s%s", strerror(e < 0 ? -e : e), lib_msg[0] ? ": " : "", lib_msg);
@@ -281,7 +301,11 @@ static struct ring_buffer *rb;
 
 static int rb_cb(void *ctx, void *data, size_t size) {
 	(void)ctx;
-	put(data, size);
+	/* the kernel side reserves the whole structure; `len` is the part that holds data */
+	const struct holders_rec *r = data;
+	size_t len = size >= HOLDERS_HDR_BYTES ? r->len : 0;
+	if (len < HOLDERS_HDR_BYTES || len > size) return 0; /* a discarded record is never passed here; anything else that is not a record is dropped */
+	put(data, len);
 	return 0;
 }
 static void drain(void) {
@@ -349,7 +373,7 @@ static void seed(struct tracer *t) {
 
 /* ---- counters, dirty pids ---- */
 
-static uint64_t last_events, last_drops, last_lost, last_cut, last_misses;
+static uint64_t last_events, last_drops, last_lost, last_cut, last_sticky, last_misses;
 static struct timespec last_stats;
 
 static uint64_t prog_misses(struct tracer *t) {
@@ -377,6 +401,7 @@ static void housekeeping(struct tracer *t, int force) {
 	uint64_t drops = stat_sum(t->stats_fd, HS_DROPS, t->ncpu);
 	uint64_t lost = stat_sum(t->stats_fd, HS_DIRTY_LOST, t->ncpu);
 	uint64_t cut = stat_sum(t->stats_fd, HS_CUT, t->ncpu);
+	uint64_t sticky = stat_sum(t->stats_fd, HS_STICKY_LOST, t->ncpu);
 	int all = 0;
 	if (force || drops != last_drops || lost != last_lost || cut != last_cut) {
 		uint32_t key, next;
@@ -402,6 +427,9 @@ static void housekeeping(struct tracer *t, int force) {
 		last_stats = now;
 	}
 	if (all) put_simple(HT_DIRTY, 0, 0, 0, 0, NULL, 0, NULL);
+	/* a record about descriptors in a message (or a ring without a descriptor) was lost: nothing can read it again, the agent keeps a reason for it */
+	if (sticky != last_sticky) put_simple(HT_SCM, 0, 0, HF_LOST, 0, NULL, 0, NULL);
+	last_sticky = sticky;
 	last_drops = drops;
 	last_lost = lost;
 	last_cut = cut;
@@ -418,6 +446,21 @@ static void on_signal(int s) {
 
 /* every record that the kernel had made before this command is in the output now, the lost ones as DIRTY records; then the reply */
 static void sync_barrier(struct tracer *t, uint32_t n) {
+	/* The ring gives the barrier: producer_pos moves when a hook reserves a record, consumer_pos when the loader has read it. Every hook that began before
+	 * this command has reserved its place by now, so when the consumer has passed the producer position that was read here, all those records are in the
+	 * output (a record that is reserved and not yet submitted stops the consumer: the loop waits for it, a short time, bounded). */
+	struct ring *ring = ring_buffer__ring(rb, 0);
+	unsigned long target = ring ? ring__producer_pos(ring) : 0;
+	int reached = ring ? 0 : 1;
+	for (int i = 0; ring && i < 400; i++) {
+		drain();
+		if (ring__consumer_pos(ring) >= target) {
+			reached = 1;
+			break;
+		}
+		ring_buffer__poll(rb, 5); /* a wait that ends at the first record, or after 5 ms: it exists only while this command is pending */
+	}
+	if (!reached) put_simple(HT_DIRTY, 0, 0, 0, 0, NULL, 0, NULL); /* not read to the end in time: the answer cannot be a proof */
 	drain();
 	housekeeping(t, 1);
 	drain();
@@ -496,7 +539,9 @@ int main(int argc, char **argv) {
 
 	struct tracer t = {0};
 	for (size_t i = 0; i < NSOFT; i++)
-		if (!strncmp(SOFT[i], "h_ia32_", 7) && !kernel_has_func(strcmp(SOFT[i], "h_ia32_dup3") ? "__ia32_sys_dup2" : "__ia32_sys_dup3")) absent_soft |= 1u << i;
+		if (SOFT_FUNC[i] && strncmp(SOFT[i], "h_ia32_", 7) && !kernel_has_func(SOFT_FUNC[i])) missing_soft |= 1u << i;
+	for (size_t i = 0; i < NSOFT; i++)
+		if (!strncmp(SOFT[i], "h_ia32_", 7) && !kernel_has_func(!strcmp(SOFT[i], "h_ia32_dup3") ? "__ia32_sys_dup3" : !strcmp(SOFT[i], "h_ia32_dup2") ? "__ia32_sys_dup2" : "__ia32_sys_unshare")) absent_soft |= 1u << i;
 	t.ring_bytes = (size_t)ring_mb << 20;
 	t.ncpu = libbpf_num_possible_cpus();
 	if (t.ncpu < 1) t.ncpu = 1;

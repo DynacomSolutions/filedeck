@@ -44,7 +44,7 @@ RUN set -e; case "$(uname -m)" in x86_64) a=x86;; aarch64) a=arm64;; *) echo "fi
     rm /tmp/filedeck-iotrace.bpf.o
 # The holder table's eBPF helper (server/native/filedeck-holders.*), built the same way: the BPF program with clang, embedded in a static loader.
 RUN set -e; case "$(uname -m)" in x86_64) a=x86;; aarch64) a=arm64;; *) echo "filedeck-holders: no BPF target for $(uname -m)" >&2; exit 1;; esac; \
-    clang -O2 -g -Wall -target bpf "-D__TARGET_ARCH_$a" -I server/native -c server/native/filedeck-holders.bpf.c -o /tmp/filedeck-holders.bpf.o; \
+    clang -O2 -g -Wall -target bpf -mcpu=v3 "-D__TARGET_ARCH_$a" -I server/native -c server/native/filedeck-holders.bpf.c -o /tmp/filedeck-holders.bpf.o; \
     gcc -O2 -Wall -static '-DHOLDERS_BPF_OBJ="/tmp/filedeck-holders.bpf.o"' -o /usr/local/bin/filedeck-holders server/native/filedeck-holders.c -lbpf -lelf -lz -lzstd; \
     rm /tmp/filedeck-holders.bpf.o
 COPY package.json package-lock.json tsconfig.base.json ./
