@@ -185,7 +185,7 @@ export class McpHttp {
     this.sweep.unref();
   }
 
-  /** The HTTPS server. The certificate and key are read again every few seconds, and a changed pair is used for new connections (a renewal needs no restart). */
+  /** The HTTPS server. The certificate and key are read again when their folder changes, and a changed pair is used for new connections (a renewal needs no restart). A dead watch is set again on each request and on each new connection. */
   private tlsServer(tls: { cert: string; key: string }, handler: (req: IncomingMessage, res: ServerResponse) => void): TlsServer {
     let cert = readFileSync(tls.cert);
     let key = readFileSync(tls.key);
@@ -252,6 +252,7 @@ export class McpHttp {
     };
     const dirs = [...new Set([path.dirname(tls.cert), path.dirname(tls.key)])];
     for (const d of dirs) arm(d);
+    server.on("connection", () => this.tlsRefresh?.());
     // on demand, no timer: a folder that was replaced, or whose watch could not be set, is watched again and the files are read again
     this.tlsRefresh = () => {
       let again = false;

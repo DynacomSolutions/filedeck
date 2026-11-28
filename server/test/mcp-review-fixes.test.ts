@@ -249,6 +249,8 @@ test("a replaced folder, a nested key path rotated twice and a watch that could 
     fs.symlinkSync(`..${version}`, path.join(kdir, "..data.tmp"));
     fs.renameSync(path.join(kdir, "..data.tmp"), path.join(kdir, "..data"));
     if (!fs.existsSync(path.join(kdir, "sub"))) fs.symlinkSync(path.join("..data", "sub"), path.join(kdir, "sub"));
+    // like the kubelet: the version folder before this one is deleted
+    for (const old of fs.readdirSync(kdir)) if (/^\.\.v\d+$/.test(old) && old !== `..${version}`) fs.rmSync(path.join(kdir, old), { recursive: true, force: true });
   };
   publish("v1", TOKEN("c"));
   const kstore = new GrantStore({ file: listFile(kdir, path.join(kdir, "sub", "token")), log: () => undefined });
@@ -284,20 +286,145 @@ test("a replaced folder, a nested key path rotated twice and a watch that could 
   assert.equal(lstore.match(TOKEN("f")), undefined, "a removed token is refused on the next request");
 });
 
-test("a request mends a dead watch of the hub's grants folder: the folder is replaced and the old token is refused", async (t) => {
+test("a request mends a dead watch of the hub's token folder: a nested key path is rotated with no rename of the grants folder", async (t) => {
   const g = grant("a");
   const b = await boot({ grants: [g] });
   t.after(() => b.close());
+  const kdir = fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-kube-"));
+  t.after(() => fs.rmSync(kdir, { recursive: true, force: true }));
+  const publish = (version: string, token: string) => {
+    const real = path.join(kdir, `..${version}`);
+    fs.mkdirSync(path.join(real, "sub"), { recursive: true });
+    fs.writeFileSync(path.join(real, "sub", "token"), token);
+    fs.symlinkSync(`..${version}`, path.join(kdir, "..data.tmp"));
+    fs.renameSync(path.join(kdir, "..data.tmp"), path.join(kdir, "..data"));
+    if (!fs.existsSync(path.join(kdir, "sub"))) fs.symlinkSync(path.join("..data", "sub"), path.join(kdir, "sub"));
+    for (const old of fs.readdirSync(kdir)) if (/^\.\.v\d+$/.test(old) && old !== `..${version}`) fs.rmSync(path.join(kdir, old), { recursive: true, force: true });
+  };
   const headers = (tok: string) => ({ authorization: `Bearer ${tok}`, "content-type": "application/json", accept: "application/json, text/event-stream" });
   const init = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "p", version: "1" } } });
+  const status = async (tok: string) => {
+    const r = await fetch(b.url + "/mcp", { method: "POST", headers: headers(tok), body: init });
+    await r.text();
+    return r.status;
+  };
+  publish("v1", TOKEN("x"));
+  listFile(b.dir, path.join(kdir, "sub", "token")); // the grants folder is not renamed
+  await until(() => b.mcp.sessionCount === 0 && true);
+  for (let i = 0; i < 100 && (await status(TOKEN("x"))) !== 200; i++) await sleep(20); // the event of the grants folder reads the new list
+  assert.equal(await status(TOKEN("x")), 200);
+  for (const [v, tok] of [["v2", TOKEN("y")], ["v3", TOKEN("z")]] as const) {
+    publish(v, tok); // the old version folder is gone, as the kubelet leaves it
+    assert.equal(await status(tok), 200, `${v}: the rotated token works at the next request`);
+  }
+  assert.equal(await status(TOKEN("y")), 401, "the token before the last one is refused");
+});
+
+test("a transient read error keeps the old token only until the next request, and only for the same token file", async (t) => {
+  const { GrantStore } = await import("../src/mcp/grants.ts");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-keep-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "token");
+  fs.writeFileSync(file, TOKEN("k"));
+  const gfile = listFile(root, file);
+  let value = TOKEN("k");
+  let fail = false;
+  const read = async (f: string) => {
+    if (f === file) {
+      if (fail) throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+      return value;
+    }
+    return fs.readFileSync(f, "utf8");
+  };
+  const store = new GrantStore({ file: gfile, read, log: () => undefined });
+  await store.reload();
+  store.start();
+  t.after(() => store.stop());
+  await store.refresh();
+  assert.ok(store.match(TOKEN("k")));
+  // the read fails now and the token changed behind it
+  value = TOKEN("m");
+  fail = true;
+  await store.reload();
+  assert.ok(store.match(TOKEN("k")), "the old token is kept on EIO");
+  assert.equal(store.watching, false, "a kept token makes the next request read again");
+  fail = false;
+  await store.refresh();
+  assert.ok(store.match(TOKEN("m")), "the next request reads the new token");
+  assert.equal(store.match(TOKEN("k")), undefined);
+  assert.equal(store.watching, true);
+  // a changed token file path never keeps the old token
+  const other = path.join(root, "other");
+  fs.writeFileSync(other, TOKEN("n"));
+  fail = true;
+  listFile(root, other);
+  const read2 = store as unknown as { o: { read: (f: string) => Promise<string> } };
+  read2.o.read = async (f) => {
+    if (f === other) throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+    return fs.readFileSync(f, "utf8");
+  };
+  await store.reload();
+  assert.equal(store.match(TOKEN("m")), undefined, "another path does not keep the old token");
+  assert.equal(store.grants.length, 0);
+});
+
+test("refresh joins one read: parallel requests start one reload, and a revocation is announced once", async (t) => {
+  const { GrantStore } = await import("../src/mcp/grants.ts");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-one-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const missing = path.join(root, "missing"); // its folder does not exist: the watch cannot be set, so every request wants a read
+  const reads: string[] = [];
+  const read = async (f: string) => {
+    reads.push(f);
+    await sleep(30);
+    if (f === path.join(missing, "token")) return fs.readFileSync(f, "utf8");
+    return fs.readFileSync(f, "utf8");
+  };
+  const gfile = listFile(root, path.join(missing, "token"));
+  const store = new GrantStore({ file: gfile, read, log: () => undefined });
+  await store.reload();
+  store.start();
+  t.after(() => store.stop());
+  await until(() => reads.length >= 1);
+  await sleep(100);
+  reads.length = 0;
+  assert.equal(store.watching, false);
+  await Promise.all(Array.from({ length: 20 }, () => store.refresh()));
+  assert.ok(reads.filter((f) => f === gfile).length <= 1, `one read of the grants file, not ${reads.filter((f) => f === gfile).length}`);
+
+  // a revocation seen by several requests at once is announced once
+  fs.mkdirSync(missing);
+  fs.writeFileSync(path.join(missing, "token"), TOKEN("p"));
+  await store.refresh();
+  assert.ok(store.match(TOKEN("p")));
+  const revoked: string[][] = [];
+  store.onRevoked((ids) => void revoked.push(ids));
+  fs.rmSync(missing, { recursive: true });
+  await Promise.all(Array.from({ length: 10 }, () => store.refresh()));
+  await sleep(100);
+  assert.equal(revoked.length, 1);
+});
+
+test("a new TLS connection mends a dead watch of the certificate folder, with no request", async (t) => {
+  const lines: string[] = [];
+  const b = await boot({ tls: true, mcp: { log: (m) => void lines.push(m) } });
+  t.after(() => b.close());
   fs.renameSync(b.dir, b.dir + ".old");
   t.after(() => fs.rmSync(b.dir + ".old", { recursive: true, force: true }));
   fs.mkdirSync(b.dir);
-  b.setGrants([grant("a", { token: "rotated-" + "r".repeat(24) })]);
-  const old = await fetch(b.url + "/mcp", { method: "POST", headers: headers(g.token), body: init });
-  assert.equal(old.status, 401);
-  const fresh = await fetch(b.url + "/mcp", { method: "POST", headers: headers("rotated-" + "r".repeat(24)), body: init });
-  assert.equal(fresh.status, 200);
+  const renewed = makeCert(b.dir, "renewed");
+  fs.copyFileSync(renewed.cert, b.tls!.cert);
+  fs.copyFileSync(renewed.key, b.tls!.key);
+  const { connect } = await import("node:tls");
+  const port = Number(new URL(b.url).port);
+  await new Promise<void>((res) => {
+    const sock = connect({ host: "127.0.0.1", port, rejectUnauthorized: false }, () => {
+      sock.destroy();
+      res();
+    });
+    sock.on("error", () => res());
+  });
+  await until(() => lines.some((l) => /TLS certificate was read again/.test(l)), 3000);
 });
 
 test("a `..data` link swap in a mounted folder revokes the old token", async (t) => {
