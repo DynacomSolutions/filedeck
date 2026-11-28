@@ -14,6 +14,21 @@ test "$node" = "/home/filedeck" || { echo "node index hostPath is $node"; exit 1
 chart=$(helm template t k8s --set agent.indexHostPath=/data/fd | index_path)
 test "$chart" = "/data/fd" || { echo "chart-wide index hostPath is $chart"; exit 1; }
 
+tol_node=(--set 'nodes[0].name=a' --set 'nodes[0].nodeName=hq')
+test "$(helm template t k8s "${tol_node[@]}" | grep -c 'tolerations:' || true)" = 0 || { echo "default agent renders tolerations" >&2; exit 1; }
+pernode=$(helm template t k8s "${tol_node[@]}" -s templates/agents.yaml \
+  --set 'nodes[0].tolerations[0].key=dynacom.dev/reserved' --set 'nodes[0].tolerations[0].operator=Equal' \
+  --set 'nodes[0].tolerations[0].value=hq' --set 'nodes[0].tolerations[0].effect=NoSchedule')
+printf '%s\n' "$pernode" | python3 -c '
+import sys, yaml
+d = next(d for d in yaml.safe_load_all(sys.stdin) if d and d.get("kind") == "Deployment")
+assert d["spec"]["template"]["spec"]["tolerations"] == [{"key": "dynacom.dev/reserved", "operator": "Equal", "value": "hq", "effect": "NoSchedule"}]
+'
+global=$(helm template t k8s "${tol_node[@]}" --set 'agent.tolerations[0].key=x' --set 'agent.tolerations[0].operator=Exists' --set 'nodes[0].tolerations=null')
+test "$(printf '%s\n' "$global" | grep -c 'key: x')" = 0 || { echo "node tolerations must replace the global list" >&2; exit 1; }
+managedtol=$(helm template t k8s --set managedNodes.enabled=true --set 'agent.tolerations[0].key=x' --set 'agent.tolerations[0].operator=Exists')
+case "$managedtol" in *"key: x"*) ;; *) echo "managed agent must render agent.tolerations" >&2; exit 1 ;; esac
+
 policy=(helm template t k8s -s templates/hub-networkpolicy.yaml --set hub.networkPolicy.enabled=true)
 closed=$("${policy[@]}")
 test "$(printf '%s\n' "$closed" | awk '/ingress:/{if (NF == 1) {getline; print $1} else print $2}')" = '[]'
@@ -94,6 +109,31 @@ test "$(printf '%s\n' "$pod" | awk '/name: FILEDECK_K8S_AUDIENCE/{getline; print
 test "$(printf '%s\n' "$pod" | awk '/resources: \["tokenreviews"\]/{getline; print $2}')" = '["create"]'
 printf '%s\n' "$pod" | awk '/serviceAccountName: filedeck-hub$/{found=1} END {exit !found}'
 printf '%s\n' "$pod" | awk '/kind: ClusterRoleBinding/{b=1} b && /name: filedeck-hub$/{found=1} END {exit !found}'
+# Disk pressure (docs/disk-pressure.md): off by default. When on, the settings reach the agent; the host cgroup tree and the host process list are opt-in.
+off=$(helm template t k8s --set 'nodes[0].name=a')
+case "$off" in *FILEDECK_PRESSURE*|*host-cgroup*|*hostPID*|*SYS_PTRACE*) echo "disk pressure must render nothing by default" >&2; exit 1 ;; esac
+on=$(helm template t k8s --set 'nodes[0].name=a' --set agent.pressure.enabled=true)
+case "$on" in *"name: FILEDECK_PRESSURE"*) ;; *) echo "agent.pressure.enabled must set FILEDECK_PRESSURE" >&2; exit 1 ;; esac
+case "$on" in *host-cgroup*|*hostPID*|*SYS_PTRACE*) echo "agent.pressure.enabled alone must not mount the cgroup tree or share the process list" >&2; exit 1 ;; esac
+full=$(helm template t k8s --set 'nodes[0].name=a' --set agent.pressure.enabled=true --set agent.pressure.cgroupMount=true --set agent.pressure.hostPID=true)
+for want in "mountPath: /host-cgroup" "path: /sys/fs/cgroup" "value: /host-cgroup" "hostPID: true" '"SYS_PTRACE"'; do
+  case "$full" in *"$want"*) ;; *) echo "pressure render lacks: $want" >&2; exit 1 ;; esac
+done
+# filesystem pressure levels: off by default, on with agent.pressure.levels
+case "$off" in *FILEDECK_PRESSURE_LEVELS*) echo "pressure levels must render nothing by default" >&2; exit 1 ;; esac
+lv=$(helm template t k8s --set 'nodes[0].name=a' --set-json 'agent.pressure.levels={"default":{"reservePercent":1},"filesystems":[{"path":"/srv","growthBytes":5}]}')
+case "$lv" in *"name: FILEDECK_PRESSURE_LEVELS"*) ;; *) echo "agent.pressure.levels must set FILEDECK_PRESSURE_LEVELS" >&2; exit 1 ;; esac
+case "$lv" in *'\"growthBytes\":5'*) ;; *) echo "pressure levels must reach the agent as JSON" >&2; exit 1 ;; esac
+lvm=$(helm template t k8s --set managedNodes.enabled=true --set-json 'agent.pressure.levels={"default":{"reservePercent":1}}')
+case "$lvm" in *"FILEDECK_PRESSURE_LEVELS"*) ;; *) echo "managed pressure levels render lacks the setting" >&2; exit 1 ;; esac
+# the host cgroup tree is read only
+printf '%s\n' "$full" | awk '/name: host-cgroup$/ {f=1; next} f && /readOnly: true/ {ok=1} f && /^      volumes:/ {f=0} END {exit !ok}'
+# liveness stays on the real listener
+test "$(printf '%s\n' "$full" | awk '/name: agent$/ {a=1} a && !d && /livenessProbe:/ {getline; print $0; d=1}' | grep -c 'path: /healthz')" = 1
+managedp=$(helm template t k8s --set managedNodes.enabled=true --set agent.pressure.enabled=true --set agent.pressure.cgroupMount=true --set agent.pressure.hostPID=true)
+for want in "hostPID: true" "mountPath: /host-cgroup" "FILEDECK_PRESSURE_CGROUP_ROOT" "SYS_PTRACE"; do
+  case "$managedp" in *"$want"*) ;; *) echo "managed pressure render lacks: $want" >&2; exit 1 ;; esac
+done
 
 # Size gauges and pod storage: off by default (no agent token, no RBAC); on, the agent gets pods get/list/watch only, the env and no extra hostPath.
 for extra in "" "--set managedNodes.enabled=true"; do
