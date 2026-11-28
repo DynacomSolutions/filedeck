@@ -249,7 +249,8 @@ impl Journal {
         {
             if let Some(e) = m["epoch"].as_str()
                 && (1..=16).contains(&e.len())
-                && e.bytes().all(|c| c.is_ascii_digit() || c.is_ascii_lowercase())
+                && e.bytes()
+                    .all(|c| c.is_ascii_digit() || c.is_ascii_lowercase())
                 && m["node"].as_str() == Some(self.o.node.as_str())
             {
                 epoch = e.to_owned();
@@ -307,7 +308,9 @@ impl Journal {
             return Ok(());
         };
         let tmp = dir.join(format!("meta.json.{}.{}", std::process::id(), new_epoch()));
-        let body = json!({"epoch": self.epoch, "node": self.o.node, "clean": clean, "covered": now_ms()}).to_string();
+        let body =
+            json!({"epoch": self.epoch, "node": self.o.node, "clean": clean, "covered": now_ms()})
+                .to_string();
         let r = (|| {
             let mut f = OpenOptions::new()
                 .write(true)
@@ -335,7 +338,11 @@ impl Journal {
             return;
         }
         for (seq, time, line) in items {
-            debug_assert_eq!(*seq, self.seq + 1, "journal: events must be written in order");
+            debug_assert_eq!(
+                *seq,
+                self.seq + 1,
+                "journal: events must be written in order"
+            );
             self.seq = *seq;
             self.appended += 1;
             self.ring.push_back((*seq, *time, line.clone()));
@@ -366,7 +373,10 @@ impl Journal {
         let last = items[items.len() - 1].0;
         let last_time = items[items.len() - 1].1;
         let data: Vec<u8> = items.iter().flat_map(|i| i.2.iter().copied()).collect();
-        let need_new = self.segs.last().is_none_or(|s| s.bytes >= self.o.segment_bytes);
+        let need_new = self
+            .segs
+            .last()
+            .is_none_or(|s| s.bytes >= self.o.segment_bytes);
         if need_new {
             self.fh = None;
             let file = dir.join(seg_name(first));
@@ -443,7 +453,9 @@ impl Journal {
             && after + 1 >= r0.0
         {
             let first = usize::try_from(after + 1 - r0.0).unwrap_or(0);
-            let end = usize::try_from(up_to + 1 - r0.0).unwrap_or(0).min(self.ring.len());
+            let end = usize::try_from(up_to + 1 - r0.0)
+                .unwrap_or(0)
+                .min(self.ring.len());
             let lines: Vec<(u64, Bytes)> = self
                 .ring
                 .iter()
@@ -594,7 +606,10 @@ fn scan_tail(s: &mut Segment) -> std::io::Result<bool> {
         f.set_len(keep)?;
         s.bytes = keep;
     }
-    let start = buf[..nl].iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    let start = buf[..nl]
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .map_or(0, |i| i + 1);
     let last = &buf[start..nl];
     let Some(seq) = line_seq(last) else {
         return Ok(false);
@@ -730,7 +745,12 @@ mod tests {
         j.open();
         put(&mut j, 3);
         j.close(false);
-        let seg = fs::read_dir(&dir).unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with("seg-")).unwrap().path();
+        let seg = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with("seg-"))
+            .unwrap()
+            .path();
         let mut f = OpenOptions::new().append(true).open(&seg).unwrap();
         f.write_all(b"{\"cursor\":\"n:x:4\",\"tim").unwrap();
         let mut k = Journal::new(JournalOptions::new("n", Some(dir)));

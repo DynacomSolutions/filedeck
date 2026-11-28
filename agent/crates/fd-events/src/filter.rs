@@ -53,10 +53,30 @@ pub struct Filter {
 impl Filter {
     /// 400 on a bad filter.
     pub fn new(input: FilterSpec) -> Result<Self, EventError> {
-        let prefix: Vec<String> = input.prefix.iter().filter(|s| !s.is_empty()).cloned().collect();
-        let glob: Vec<String> = input.glob.iter().filter(|s| !s.is_empty()).cloned().collect();
-        let label: Vec<String> = input.label.iter().filter(|s| !s.is_empty()).cloned().collect();
-        let kind_raw: Vec<String> = input.kind.iter().filter(|s| !s.is_empty()).cloned().collect();
+        let prefix: Vec<String> = input
+            .prefix
+            .iter()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .collect();
+        let glob: Vec<String> = input
+            .glob
+            .iter()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .collect();
+        let label: Vec<String> = input
+            .label
+            .iter()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .collect();
+        let kind_raw: Vec<String> = input
+            .kind
+            .iter()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .collect();
         check(&prefix, "prefix")?;
         check(&glob, "glob")?;
         check(&kind_raw, "kind")?;
@@ -189,7 +209,9 @@ impl Filter {
             return false;
         };
         self.prefixes.iter().any(|x| {
-            x == "/" || p == x || (p.starts_with(x.as_str()) && p.as_bytes().get(x.len()) == Some(&b'/'))
+            x == "/"
+                || p == x
+                || (p.starts_with(x.as_str()) && p.as_bytes().get(x.len()) == Some(&b'/'))
         })
     }
 
@@ -301,14 +323,59 @@ mod tests {
     #[test]
     fn bad_input_is_a_400() {
         let bad = |s: FilterSpec| Filter::new(s).unwrap_err().status;
-        assert_eq!(bad(FilterSpec { kind: vec!["nope".into()], ..FilterSpec::default() }), 400);
-        assert_eq!(bad(FilterSpec { type_: Some("x".into()), ..FilterSpec::default() }), 400);
-        assert_eq!(bad(FilterSpec { prefix: vec!["rel".into()], ..FilterSpec::default() }), 400);
-        assert_eq!(bad(FilterSpec { label: vec!["nocolon".into()], ..FilterSpec::default() }), 400);
-        assert_eq!(bad(FilterSpec { label: vec![":v".into()], ..FilterSpec::default() }), 400);
-        assert_eq!(bad(FilterSpec { prefix: (0..33).map(|i| format!("/{i}")).collect(), ..FilterSpec::default() }), 400);
-        assert_eq!(bad(FilterSpec { glob: vec!["a".repeat(5000)], ..FilterSpec::default() }), 400);
-        let pairs = vec![("type".to_owned(), "file".to_owned()), ("type".to_owned(), "dir".to_owned())];
+        assert_eq!(
+            bad(FilterSpec {
+                kind: vec!["nope".into()],
+                ..FilterSpec::default()
+            }),
+            400
+        );
+        assert_eq!(
+            bad(FilterSpec {
+                type_: Some("x".into()),
+                ..FilterSpec::default()
+            }),
+            400
+        );
+        assert_eq!(
+            bad(FilterSpec {
+                prefix: vec!["rel".into()],
+                ..FilterSpec::default()
+            }),
+            400
+        );
+        assert_eq!(
+            bad(FilterSpec {
+                label: vec!["nocolon".into()],
+                ..FilterSpec::default()
+            }),
+            400
+        );
+        assert_eq!(
+            bad(FilterSpec {
+                label: vec![":v".into()],
+                ..FilterSpec::default()
+            }),
+            400
+        );
+        assert_eq!(
+            bad(FilterSpec {
+                prefix: (0..33).map(|i| format!("/{i}")).collect(),
+                ..FilterSpec::default()
+            }),
+            400
+        );
+        assert_eq!(
+            bad(FilterSpec {
+                glob: vec!["a".repeat(5000)],
+                ..FilterSpec::default()
+            }),
+            400
+        );
+        let pairs = vec![
+            ("type".to_owned(), "file".to_owned()),
+            ("type".to_owned(), "dir".to_owned()),
+        ];
         assert!(filter_from_pairs(&pairs).is_err());
     }
 }

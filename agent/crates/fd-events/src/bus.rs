@@ -472,7 +472,10 @@ impl Bus {
     fn ping(&self) -> (u64, Bytes) {
         let inner = lock(&self.inner);
         let head = inner.journal.head();
-        (head, ping_line(&self.node, &inner.journal.cursor_of(head), now_ms()))
+        (
+            head,
+            ping_line(&self.node, &inner.journal.cursor_of(head), now_ms()),
+        )
     }
 
     /// The watcher saw a change. Never fails, never waits.
@@ -731,7 +734,8 @@ impl Bus {
                         .into_iter()
                         .filter(|l| {
                             shared.filter.empty()
-                                || Matchable::from_line(l).is_some_and(|m| shared.filter.matches(&m))
+                                || Matchable::from_line(l)
+                                    .is_some_and(|m| shared.filter.matches(&m))
                         })
                         .collect();
                     if !out.is_empty() {

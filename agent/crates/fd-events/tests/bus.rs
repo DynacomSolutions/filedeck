@@ -121,11 +121,17 @@ async fn a_cursor_of_another_epoch_or_from_the_future_gets_one_reset_first() {
 async fn a_bad_cursor_is_a_400_and_a_cursor_of_another_node_too() {
     let b = bus();
     assert_eq!(
-        b.subscribe(all(), Some("garbage"), Transport::Http).err().unwrap().status,
+        b.subscribe(all(), Some("garbage"), Transport::Http)
+            .err()
+            .unwrap()
+            .status,
         400
     );
     assert_eq!(
-        b.subscribe(all(), Some("other:ab:1"), Transport::Http).err().unwrap().status,
+        b.subscribe(all(), Some("other:ab:1"), Transport::Http)
+            .err()
+            .unwrap()
+            .status,
         400
     );
 }
@@ -166,7 +172,10 @@ async fn an_idle_subscriber_gets_a_ping_whose_cursor_is_the_head() {
 async fn a_new_subscriber_is_told_the_watchers_state_first_and_stopped_none() {
     let b = bus();
     let none = b.subscribe(all(), None, Transport::Http).unwrap();
-    assert!(drain(&none, 30).await.is_empty(), "no ready line while the watcher is not ready");
+    assert!(
+        drain(&none, 30).await.is_empty(),
+        "no ready line while the watcher is not ready"
+    );
     let mut ev = NewEvent::control(Kind::Ready, Scope::Node);
     ev.unwatched = Some(vec!["/data".into(), "/backup".into()]);
     b.publish(ev);
@@ -208,15 +217,24 @@ async fn with_a_cursor_ready_comes_after_a_reset_and_before_the_replayed_lines()
 async fn listeners_hear_every_event_also_when_this_process_is_not_the_writer() {
     let writes = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let w = Arc::clone(&writes);
-    let b = bus_with(move |o| o.writer = Some(Arc::new(move || w.load(std::sync::atomic::Ordering::SeqCst))));
+    let b = bus_with(move |o| {
+        o.writer = Some(Arc::new(move || {
+            w.load(std::sync::atomic::Ordering::SeqCst)
+        }))
+    });
     let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
     let h = Arc::clone(&heard);
-    b.listen(Arc::new(move |m| h.lock().unwrap().push(m.path.clone().unwrap_or_default())));
+    b.listen(Arc::new(move |m| {
+        h.lock().unwrap().push(m.path.clone().unwrap_or_default())
+    }));
     create(&b, "/seen");
     assert_eq!(heard.lock().unwrap().as_slice(), ["/seen"]);
     assert_eq!(b.journal_status().head, 0, "nothing is written");
     assert_eq!(
-        b.subscribe(all(), None, Transport::Http).err().unwrap().status,
+        b.subscribe(all(), None, Transport::Http)
+            .err()
+            .unwrap()
+            .status,
         503
     );
     writes.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -230,7 +248,10 @@ async fn overflow_and_reset_carry_their_window_and_a_move_carries_the_labels_of_
     let s = b.subscribe(all(), None, Transport::Http).unwrap();
     let mut o = NewEvent::control(Kind::Overflow, Scope::Filesystem);
     o.path = Some("/srv/a".into());
-    o.window = Some(Window { from: 5, to: Some(9) });
+    o.window = Some(Window {
+        from: 5,
+        to: Some(9),
+    });
     o.reason = Some("dropped".into());
     b.publish(o);
     let mut mv = NewEvent::entry(Kind::Move, false, "/srv/a/x");
@@ -247,9 +268,14 @@ async fn overflow_and_reset_carry_their_window_and_a_move_carries_the_labels_of_
         ..FilterSpec::default()
     })
     .unwrap();
-    let l = b.subscribe(byorg, Some(&b.cursor_of(0)), Transport::Http).unwrap();
+    let l = b
+        .subscribe(byorg, Some(&b.cursor_of(0)), Transport::Http)
+        .unwrap();
     let got = drain(&l, 50).await;
-    assert!(got.iter().any(|e| e["kind"] == "move"), "a label of the old place matches");
+    assert!(
+        got.iter().any(|e| e["kind"] == "move"),
+        "a label of the old place matches"
+    );
 }
 
 #[tokio::test]

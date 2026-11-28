@@ -26,6 +26,6 @@ pub use metrics::event_metrics;
 pub use own_state::OwnState;
 pub use socket::{EventSocket, SocketOptions, start_event_socket};
 pub use types::{
-    Encoded, Kind, Labels, Matchable, NewEvent, Scope, Window, encode_event, lagged_line,
-    line_seq, ping_line,
+    Encoded, Kind, Labels, Matchable, NewEvent, Scope, Window, encode_event, lagged_line, line_seq,
+    ping_line,
 };

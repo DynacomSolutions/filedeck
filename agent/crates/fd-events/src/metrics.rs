@@ -7,7 +7,9 @@ pub fn event_metrics(bus: &Bus) -> String {
     let j = bus.journal_status();
     let mut o = String::new();
     fn put(o: &mut String, help: &str, kind: &str, name: &str, value: String) {
-        o.push_str(&format!("# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n"));
+        o.push_str(&format!(
+            "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n"
+        ));
     }
     o.push_str("# HELP filedeck_events_total Change events published by the watcher, by kind\n# TYPE filedeck_events_total counter\n");
     for k in KINDS {

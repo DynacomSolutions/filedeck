@@ -361,7 +361,10 @@ mod tests {
         assert!(!yes(&["*.md"], "a/b/readme.txt", false));
         assert!(yes(&["/srv/**/*.log"], "srv/x/y/app.log", false));
         assert!(!yes(&["/srv/**/*.log"], "var/x/app.log", false));
-        assert!(yes(&["srv/**/*.log"], "srv/app.log", false), "** matches zero folders");
+        assert!(
+            yes(&["srv/**/*.log"], "srv/app.log", false),
+            "** matches zero folders"
+        );
         assert!(yes(&["*.tmp", "*.md"], "a/x.md", false));
     }
 

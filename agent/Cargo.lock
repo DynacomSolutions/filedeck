@@ -227,6 +227,12 @@ dependencies = [
 [[package]]
 name = "fd-watch"
 version = "0.1.0"
+dependencies = [
+ "fd-events",
+ "fd-fs",
+ "fd-store",
+ "tempfile",
+]
 
 [[package]]
 name = "filedeckd"

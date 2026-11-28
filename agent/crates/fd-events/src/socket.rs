@@ -94,7 +94,9 @@ fn chown_to(p: &Path, group: Option<u32>) -> std::io::Result<()> {
 
 pub async fn start_event_socket(bus: Arc<Bus>, o: SocketOptions) -> Result<EventSocket, String> {
     if o.path.as_os_str().len() > 100 {
-        return Err("the socket path is longer than 100 bytes (the limit of a Unix socket address)".into());
+        return Err(
+            "the socket path is longer than 100 bytes (the limit of a Unix socket address)".into(),
+        );
     }
     let me = rustix::process::getuid().as_raw();
     let dir = o
@@ -126,7 +128,8 @@ pub async fn start_event_socket(bus: Arc<Bus>, o: SocketOptions) -> Result<Event
         ));
     }
     let gid = o.group.as_deref().map(group_id).transpose()?;
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).map_err(|e| e.to_string())?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750))
+        .map_err(|e| e.to_string())?;
     chown_to(&dir, gid).map_err(|e| e.to_string())?;
     // Anything but an old socket at that place is kept, and the start is refused.
     if let Ok(old) = std::fs::symlink_metadata(&o.path)
@@ -145,7 +148,13 @@ pub async fn start_event_socket(bus: Arc<Bus>, o: SocketOptions) -> Result<Event
             use std::io::Read;
             let _ = f.read_exact(&mut r);
         }
-        PathBuf::from(format!("{}.{:02x}{:02x}{:02x}", o.path.display(), r[0], r[1], r[2]))
+        PathBuf::from(format!(
+            "{}.{:02x}{:02x}{:02x}",
+            o.path.display(),
+            r[0],
+            r[1],
+            r[2]
+        ))
     };
     let listener = UnixListener::bind(&own).map_err(|e| e.to_string())?;
     let setup = (|| -> std::io::Result<(u64, u64)> {
@@ -190,9 +199,7 @@ pub async fn start_event_socket(bus: Arc<Bus>, o: SocketOptions) -> Result<Event
                 let _ = sock.shutdown().await;
                 live2.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             });
-            let mut hs = c2
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut hs = c2.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             hs.retain(|h| !h.is_finished());
             hs.push(h);
         }
@@ -217,23 +224,25 @@ async fn remove_stale_sockets(sock_path: &Path) {
     };
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        let Some(tail) = name
-            .strip_prefix(&base)
-            .and_then(|r| r.strip_prefix('.'))
-        else {
+        let Some(tail) = name.strip_prefix(&base).and_then(|r| r.strip_prefix('.')) else {
             continue;
         };
-        if tail.len() != 6 || !tail.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
+        if tail.len() != 6
+            || !tail
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        {
             continue;
         }
         let file = e.path();
         if !std::fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_socket()) {
             continue;
         }
-        let refused = match tokio::time::timeout(Duration::from_secs(2), UnixStream::connect(&file)).await {
-            Ok(Err(e)) => e.kind() == std::io::ErrorKind::ConnectionRefused,
-            _ => false,
-        };
+        let refused =
+            match tokio::time::timeout(Duration::from_secs(2), UnixStream::connect(&file)).await {
+                Ok(Err(e)) => e.kind() == std::io::ErrorKind::ConnectionRefused,
+                _ => false,
+            };
         if refused && std::fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_socket()) {
             let _ = std::fs::remove_file(&file);
         }
@@ -274,7 +283,9 @@ fn strings(v: &Value, what: &str) -> Result<Vec<String>, EventError> {
             .iter()
             .map(|x| {
                 x.as_str().map(str::to_owned).ok_or_else(|| {
-                    EventError::bad(format!("filter: {what} must be text of at most 4096 characters"))
+                    EventError::bad(format!(
+                        "filter: {what} must be text of at most 4096 characters"
+                    ))
                 })
             })
             .collect(),

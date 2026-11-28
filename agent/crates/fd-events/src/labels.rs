@@ -172,7 +172,9 @@ mod tests {
 
     #[test]
     fn segments_only_the_most_specific_template_wins_the_first_of_equals() {
-        let r = LabelRules::new("/srv/repos/{org}/{repo}\n/srv/repos/.worktrees/{org}/{task}/{repo}").unwrap();
+        let r =
+            LabelRules::new("/srv/repos/{org}/{repo}\n/srv/repos/.worktrees/{org}/{task}/{repo}")
+                .unwrap();
         let l = r.labels("/srv/repos/acme/app/src/x.rs").unwrap();
         assert_eq!(l["org"], "acme");
         assert_eq!(l["repo"], "app");
@@ -180,14 +182,24 @@ mod tests {
         assert_eq!(w["task"], "t1");
         assert_eq!(w["repo"], "app");
         assert!(r.labels("/elsewhere/x").is_none());
-        assert!(r.labels("/srv/repos").is_none(), "shorter than the template");
+        assert!(
+            r.labels("/srv/repos").is_none(),
+            "shorter than the template"
+        );
         let tie = LabelRules::new("/a/{x}, /a/{y}").unwrap();
         assert!(tie.labels("/a/1").unwrap().contains_key("x"));
     }
 
     #[test]
     fn a_bad_template_is_refused() {
-        for s in ["rel/{a}", "/a/{1bad}", "/a/{x}/{x}", "/a/b{c}", "/", "/a/{}"] {
+        for s in [
+            "rel/{a}",
+            "/a/{1bad}",
+            "/a/{x}/{x}",
+            "/a/b{c}",
+            "/",
+            "/a/{}",
+        ] {
             assert!(LabelRules::new(s).is_err(), "{s}");
         }
         assert!(LabelRules::new("").unwrap().is_empty());

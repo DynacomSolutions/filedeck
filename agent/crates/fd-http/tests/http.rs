@@ -93,7 +93,12 @@ async fn an_unknown_route_is_404_with_the_token_and_never_leaks_without_it() {
     let (s, h, b) = call(&app, "/api/nothing-here", Some(&bearer())).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
     assert_eq!(b, "404 Not Found");
-    assert!(h[header::CONTENT_TYPE].to_str().unwrap().starts_with("text/plain"));
+    assert!(
+        h[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/plain")
+    );
     let (s, _, b) = call(&app, "/api/nothing-here", None).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     assert!(!b.contains("404"));

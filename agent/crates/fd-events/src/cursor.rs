@@ -46,12 +46,25 @@ mod tests {
     fn formats_and_parses_from_the_right() {
         assert_eq!(format_cursor("n1", "ab12", 7), "n1:ab12:7");
         let c = parse_cursor("a:b:c:ab12:7").unwrap();
-        assert_eq!((c.node.as_str(), c.epoch.as_str(), c.seq), ("a:b:c", "ab12", 7));
+        assert_eq!(
+            (c.node.as_str(), c.epoch.as_str(), c.seq),
+            ("a:b:c", "ab12", 7)
+        );
     }
 
     #[test]
     fn nonsense_is_refused() {
-        for s in ["", "x", "x:y", ":a:1", "n:ab:", "n:AB:1", "n:ab:1x", "n::1", "n:ab:1234567890123456"] {
+        for s in [
+            "",
+            "x",
+            "x:y",
+            ":a:1",
+            "n:ab:",
+            "n:AB:1",
+            "n:ab:1x",
+            "n::1",
+            "n:ab:1234567890123456",
+        ] {
             assert!(parse_cursor(s).is_none(), "{s}");
         }
         assert!(parse_cursor(&format!("{}:ab:1", "n".repeat(400))).is_none());

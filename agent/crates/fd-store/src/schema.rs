@@ -67,6 +67,11 @@ fn ddl() -> String {
   CREATE TABLE IF NOT EXISTS partial (path TEXT PRIMARY KEY, parent TEXT NOT NULL, dev REAL, walk TEXT NOT NULL, at INTEGER NOT NULL, {tot}) WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS mountpoints (path TEXT PRIMARY KEY, parent TEXT NOT NULL, dev REAL) WITHOUT ROWID;
   CREATE INDEX IF NOT EXISTS mountpoints_parent ON mountpoints(parent);
+  CREATE INDEX IF NOT EXISTS pending_live ON pending(path) WHERE due_at < 8640000000000000;
+  CREATE INDEX IF NOT EXISTS pending_taker ON pending(path) WHERE taker IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS sizes_untrusted ON sizes(path) WHERE ver = 0 OR scanned_at = 0;
+  CREATE TABLE IF NOT EXISTS fd_watch (volume TEXT PRIMARY KEY, uuid TEXT NOT NULL, event_id INTEGER NOT NULL, at INTEGER NOT NULL) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS fd_watch_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID;
 ",
         own = columns("own"),
         tot = columns("tot")

@@ -345,6 +345,33 @@ fn sizes(path: &Path, network: bool) -> Option<Result<(u64, u64, u64), ()>> {
     }
 }
 
+/// One mount of the system table, with no sizes: what a change watcher needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountEntry {
+    pub device: String,
+    pub mountpoint: String,
+    pub fstype: String,
+    /// NFS, SMB/CIFS, other network filesystems and every FUSE mount
+    pub network: bool,
+}
+
+/// The visible mounts under `root`, as the system's table lists them (no size is read, so a dead network mount cannot stall this call).
+pub fn mount_entries(root: &str, source: &MountSource) -> Vec<MountEntry> {
+    let raws = match &source.table {
+        Some(t) => read_table(root, t),
+        None => system_table(root),
+    };
+    visible(raws)
+        .into_iter()
+        .map(|m| MountEntry {
+            network: network_kind(&m.fstype).is_some(),
+            device: m.device,
+            mountpoint: m.mountpoint,
+            fstype: m.fstype,
+        })
+        .collect()
+}
+
 /// The mounts under `root`, with sizes, sorted by mount point. `read_only` are the prefixes that refuse changes.
 pub fn list_mounts(root: &str, source: &MountSource, read_only: &[String]) -> Vec<Mount> {
     let raws = match &source.table {

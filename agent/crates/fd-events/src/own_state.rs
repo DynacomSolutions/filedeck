@@ -62,7 +62,11 @@ impl OwnState {
             }
         }
         let real = if self.root == "/" {
-            if prefix.is_empty() { "/".to_owned() } else { prefix.to_owned() }
+            if prefix.is_empty() {
+                "/".to_owned()
+            } else {
+                prefix.to_owned()
+            }
         } else {
             format!("{}{prefix}", self.root)
         };
@@ -141,7 +145,10 @@ mod tests {
         );
         assert!(o.is_own("/state/changes-n"));
         assert!(o.is_own("/state/changes-n/seg-000000000000001.jsonl"));
-        assert!(!o.is_own("/user/changes-n/x"), "a folder of that name elsewhere is not ours");
+        assert!(
+            !o.is_own("/user/changes-n/x"),
+            "a folder of that name elsewhere is not ours"
+        );
         assert!(o.is_own("/state/sizes-n.db"));
         assert!(o.is_own("/state/sizes-n.db-wal"));
         assert!(!o.is_own("/user/sizes-n.db"));
