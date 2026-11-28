@@ -65,6 +65,7 @@ spec:
         {{- toYaml .Values.hub.nodeSelector | nindent 8 }}
       # A surging hub must run on the old hub's node: the vault is SQLite on a ReadWriteOnce volume that only one node
       # may mount, and its WAL locking only works between processes on the same host. A first pod matches itself.
+      # The two pods never write the vault at the same time: one holds the writer role and hands it over (docs/vault-switchover.md).
       affinity:
         {{- $aff := deepCopy (.Values.hub.affinity | default dict) }}
         {{- $pa := deepCopy ($aff.podAffinity | default dict) }}
@@ -92,6 +93,12 @@ spec:
               value: {{ .Values.port | quote }}
             - name: FILEDECK_HUB_METRICS_PORT
               value: {{ $metricsPort | quote }}
+            # Vault writer switch (docs/vault-switchover.md): the address at which the other hub pod of a rollout reaches this one, on the metrics port.
+            - name: POD_IP
+              valueFrom:
+                fieldRef: {fieldPath: status.podIP}
+            - name: FILEDECK_VAULT_PEER_URL
+              value: http://$(POD_IP):{{ $metricsPort }}
             {{- if $mcp.enabled }}
             # MCP server (docs/mcp.md): its own HTTPS listener, never in the public route.
             - name: FILEDECK_MCP_PORT
@@ -252,7 +259,8 @@ spec:
             {{- end }}
           lifecycle:
             # Let the endpoints controller drop this pod before the process stops listening (grace period is 30s;
-            # SIGTERM shutdown force-closes sockets after 5s and exits by 15s).
+            # SIGTERM shutdown force-closes sockets after 5s and exits by 15s). Readiness fails at the SIGTERM, and the vault writer role
+            # goes to the new pod there (docs/vault-switchover.md).
             preStop:
               exec: {command: ["sleep", "5"]}
           ports:
@@ -270,7 +278,8 @@ spec:
             {{- if $mcp.enabled }}
             httpGet: {path: /mcp/readyz, port: mcp, scheme: HTTPS}
             {{- else }}
-            httpGet: {path: /healthz, port: http}
+            # a real warm check (the page shell renders, the vault answers a read); the first 200 lets the pod ask the old one for the vault writer role
+            httpGet: {path: /readyz, port: http}
             {{- end }}
             periodSeconds: 5
           startupProbe:

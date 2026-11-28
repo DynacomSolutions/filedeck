@@ -1,6 +1,6 @@
 import type { Context, Hono } from "hono";
 import type { Config } from "../config.ts";
-import type { Vault } from "../vault.ts";
+import type { VaultStore } from "../vault-switch.ts";
 import type { Identity, NodeAccess } from "./identity.ts";
 import { AccountError, hashPasswordAsync, type Accounts } from "./store.ts";
 import type { Sessions, SessionInfo } from "./sessions.ts";
@@ -23,7 +23,7 @@ export interface AdminDeps {
   accounts: Accounts;
   sessions: Sessions;
   sourceGrants: SourceGrants;
-  vault: Pick<Vault, "forgetAll" | "countUnowned" | "forgetUnowned">;
+  vault: Pick<VaultStore, "forgetAll" | "countUnowned" | "forgetUnowned">;
   /** the configured machines, by name */
   nodes: string[];
   /** the network sources */
@@ -202,7 +202,7 @@ export function registerAdmin(app: Hono, deps: AdminDeps): void {
   );
 
   // Saved passwords from when sign-in was off have no owner and serve nobody now.
-  app.delete("/api/admin/vault/unowned", (c) => c.json({ removed: vault.forgetUnowned() }));
+  app.delete("/api/admin/vault/unowned", async (c) => c.json({ removed: await vault.forgetUnowned() }));
 
   /* ------------------------------------------------------------------------------------------------------------- virtual accounts */
 
@@ -322,10 +322,11 @@ export function registerAdmin(app: Hono, deps: AdminDeps): void {
         deps.sourceGrants.setForAccount("virt", name, sources);
         // always, `[]` too: links left under the name (as source grants) are never the new account's
         deps.links.setForAccount("virt", name, tailnet);
-        // Saved passwords left under the name (one a late request saved for the deleted account of that name) are not this account's.
-        // Only after `create` has passed: a create that loses with "exists" leaves the live account's entries alone.
-        vault.forgetAll("virt:" + name);
       });
+      // Saved passwords left under the name (one a late request saved for the deleted account of that name) are not this account's.
+      // Only after `create` has passed: a create that loses with "exists" leaves the live account's entries alone. The vault may be written
+      // by another pod, so this is a call that waits, and it stays out of the store transaction.
+      await vault.forgetAll("virt:" + name);
       return answer(c, name, 201);
     }),
   );
@@ -444,7 +445,7 @@ export function registerAdmin(app: Hono, deps: AdminDeps): void {
       // The saved passwords live in another database, so they go after the commit. A failure there is logged and never skips `changed`
       // (a new account of this name forgets them when it is made).
       try {
-        vault.forgetAll("virt:" + name);
+        await vault.forgetAll("virt:" + name);
       } catch (e) {
         console.error(`account change: the saved passwords of virt:${name} were not forgotten (${(e as Error).message}); a new account of that name forgets them`);
       }

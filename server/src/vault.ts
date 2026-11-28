@@ -33,6 +33,19 @@ export interface VaultOptions {
   ttlMs?: number;
   maxMs?: number;
   now?: () => number;
+  /**
+   * Whether this process holds the writer role (vault-switch.ts). Default: always. Without it every write method throws `NotWriter`,
+   * the open does not migrate or purge, and reads hide expired entries instead of deleting them.
+   */
+  canWrite?: () => boolean;
+}
+
+/** A write was asked of a process that does not hold the writer role: the caller goes through the switch, which forwards it. */
+export class NotWriter extends Error {
+  constructor(what: string) {
+    super(`vault: ${what} needs the writer role`);
+    this.name = "NotWriter";
+  }
 }
 
 export type Scope = "file" | "folder";
@@ -97,11 +110,15 @@ export class Vault {
   private db: DatabaseSync;
   private key: Buffer;
   private now: () => number;
+  private canWrite: () => boolean;
+  /** false while the table is missing or too old and this process may not fix it: reads then see an empty vault */
+  private schemaOk = false;
 
   constructor(o: VaultOptions = {}) {
     this.ttlMs = o.ttlMs ?? DEFAULT_TTL_MS;
     this.maxMs = o.maxMs ?? DEFAULT_MAX_MS;
     this.now = o.now ?? Date.now;
+    this.canWrite = o.canWrite ?? (() => true);
     const secret = o.secret === undefined ? undefined : Buffer.from(o.secret);
     if (secret && secret.length < 16) throw new Error("vault key must be at least 16 bytes");
     this.persistent = !!(secret && o.file && o.file !== ":memory:");
@@ -116,12 +133,47 @@ export class Vault {
         /* a volume that does not support modes */
       }
     }
-    this.db.exec(`
-      PRAGMA busy_timeout = 5000;
-      PRAGMA journal_mode = WAL;
-    `);
+    this.db.exec("PRAGMA busy_timeout = 5000");
+    if (this.canWrite()) this.becameWriter();
+    else this.becameFollower();
+  }
+
+  /**
+   * Called at the open and each time this process takes the writer role: the follower of a hand-over has not written anything yet, so the
+   * table is made or moved over (once, by the one writer) and the expired entries go.
+   */
+  becameWriter() {
+    this.db.exec("PRAGMA query_only = OFF");
+    this.db.exec("PRAGMA journal_mode = WAL");
     this.migrate();
+    this.schemaOk = true;
     this.purge();
+  }
+
+  /**
+   * Called before this process lets go of the writer role (and at the open of a pod that does not hold it): the log is flushed into the file
+   * (best effort: a reader may hold part of it), and the connection is made read only, so that a write by mistake fails here and never reaches the file.
+   */
+  becameFollower() {
+    try {
+      this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    } catch {
+      /* busy: the log stays and the next writer's checkpoint takes it */
+    }
+    this.db.exec("PRAGMA query_only = ON");
+    this.tableReady();
+  }
+
+  /** A follower reads only a table the writer has made (and moved over to the current columns); until then it sees an empty vault. */
+  private tableReady(): boolean {
+    if (this.schemaOk) return true;
+    const cols = (this.db.prepare("PRAGMA table_info(entries)").all() as { name: string }[]).map((c) => c.name);
+    return (this.schemaOk = cols.includes("owner"));
+  }
+
+  /** The writer's own call: throws `NotWriter` otherwise. Every method that changes the file starts with it. */
+  private writing(what: string) {
+    if (!this.canWrite()) throw new NotWriter(what);
   }
 
   close() {
@@ -223,6 +275,7 @@ export class Vault {
   }
   /** Delete every expired entry; returns how many. */
   purge(): number {
+    if (!this.canWrite()) return 0; // a follower hides expired entries (alive) and leaves the deleting to the writer
     const t = this.now();
     const res = this.db
       .prepare("DELETE FROM entries WHERE remembered = 0 AND MIN(last_used + ?, created + ?) <= ?")
@@ -241,6 +294,7 @@ export class Vault {
    * below it. For `scope: "folder"`, `path` is the folder.
    */
   put(node: string, p: string, password: string, o: PutOptions = {}): VaultEntryView {
+    this.writing("put");
     this.purge();
     const scope: Scope = o.scope === "folder" ? "folder" : "file";
     const pth = normPath(p);
@@ -271,6 +325,7 @@ export class Vault {
    */
   get(node: string, p: string, fid?: string, touch = true, owner?: Owner): { password: string; id: string; remembered: boolean; scope: Scope } | undefined {
     this.purge();
+    if (!this.tableReady()) return undefined;
     const pth = normPath(p);
     const [w, a] = this.mine(owner);
     let row = this.db.prepare(`SELECT * FROM entries WHERE node = ? AND scope = 'file' AND path = ?${w} ORDER BY last_used DESC LIMIT 1`).get(node, pth, ...a) as Row | undefined;
@@ -282,7 +337,7 @@ export class Vault {
     if (!row || !this.alive(row)) return undefined;
     const password = this.open(row.id, row.blob);
     if (password === undefined) {
-      this.forget(row.id);
+      if (this.canWrite()) this.forget(row.id);
       return undefined;
     }
     if (touch) this.touch(row.id);
@@ -291,11 +346,13 @@ export class Vault {
 
   /** Record a use: pushes the sliding expiry out (never past the absolute cap). */
   touch(id: string) {
+    this.writing("touch");
     this.db.prepare("UPDATE entries SET last_used = ? WHERE id = ?").run(this.now(), id);
   }
 
   /** Extend an entry from the settings page, while preserving its absolute lifetime cap. */
   extend(id: string, owner?: Owner): VaultEntryView | undefined {
+    this.writing("extend");
     this.purge();
     const [w, a] = this.mine(owner);
     const row = this.db.prepare(`SELECT * FROM entries WHERE id = ?${w}`).get(id, ...a) as Row | undefined;
@@ -307,17 +364,20 @@ export class Vault {
 
   /** True if any entry exists for the node (lets the hub skip an inode lookup when there is nothing to find). */
   hasNode(node: string, owner?: Owner): boolean {
+    if (!this.tableReady()) return false;
     const [w, a] = this.mine(owner);
     return this.db.prepare(`SELECT 1 FROM entries WHERE node = ?${w} LIMIT 1`).get(node, ...a) !== undefined;
   }
 
   list(owner?: Owner): VaultEntryView[] {
     this.purge();
+    if (!this.tableReady()) return [];
     const [w, a] = this.mine(owner);
-    return (this.db.prepare(`SELECT * FROM entries WHERE 1${w} ORDER BY last_used DESC`).all(...a) as unknown as Row[]).map((r) => this.view(r));
+    return (this.db.prepare(`SELECT * FROM entries WHERE 1${w} ORDER BY last_used DESC`).all(...a) as unknown as Row[]).filter((r) => this.alive(r)).map((r) => this.view(r));
   }
 
   forget(id: string, owner?: Owner): boolean {
+    this.writing("forget");
     const [w, a] = this.mine(owner);
     return Number(this.db.prepare(`DELETE FROM entries WHERE id = ?${w}`).run(id, ...a).changes) > 0;
   }
@@ -327,6 +387,7 @@ export class Vault {
    * entry beneath it, and any folder entry above it that would still unlock it.
    */
   forgetPath(node: string, p: string, owner?: Owner): number {
+    this.writing("forgetPath");
     const pth = normPath(p);
     const [w, a] = this.mine(owner);
     const rows = this.db.prepare(`SELECT id, scope, path FROM entries WHERE node = ?${w}`).all(node, ...a) as unknown as Pick<Row, "id" | "scope" | "path">[];
@@ -340,6 +401,7 @@ export class Vault {
   }
 
   forgetAll(owner?: Owner): number {
+    this.writing("forgetAll");
     const [w, a] = this.mine(owner);
     return Number(this.db.prepare(`DELETE FROM entries WHERE 1${w}`).run(...a).changes);
   }
@@ -350,12 +412,14 @@ export class Vault {
    */
   countUnowned(): number {
     this.purge();
-    const r = this.db.prepare("SELECT COUNT(*) AS n FROM entries WHERE owner IS NULL").get() as { n: number };
-    return Number(r.n);
+    if (!this.tableReady()) return 0;
+    const rows = this.db.prepare("SELECT * FROM entries WHERE owner IS NULL").all() as unknown as Row[];
+    return rows.filter((r) => this.alive(r)).length;
   }
 
   /** Deletes every entry without an owner (saved with sign-in off); returns how many. Entries of accounts stay. */
   forgetUnowned(): number {
+    this.writing("forgetUnowned");
     return Number(this.db.prepare("DELETE FROM entries WHERE owner IS NULL").run().changes);
   }
 }

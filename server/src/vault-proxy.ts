@@ -2,7 +2,8 @@ import type { Hono } from "hono";
 import path from "node:path";
 import { FsError } from "./fsops.ts";
 import { passwordFromHeader } from "./sevenzip.ts";
-import { Vault, type Owner, type Scope } from "./vault.ts";
+import type { Owner, Scope } from "./vault.ts";
+import type { VaultStore } from "./vault-switch.ts";
 import type { Target } from "./hub.ts";
 import { MAX_JSON_BODY } from "./request-guard.ts";
 
@@ -100,7 +101,7 @@ export interface VaultAccess {
   mayUse(node: string): boolean;
 }
 
-export function registerVaultRoutes(app: Hono, vault: Vault, nodeExists: (n: string) => boolean, access?: VaultAccess) {
+export function registerVaultRoutes(app: Hono, vault: VaultStore, nodeExists: (n: string) => boolean, access?: VaultAccess) {
   const owner = () => access?.owner();
   app.get("/api/vault", (c) => {
     // an entry for a node the account can no longer use is not listed, so the node's name stays hidden
@@ -112,18 +113,18 @@ export function registerVaultRoutes(app: Hono, vault: Vault, nodeExists: (n: str
     // a node the caller may not use and one that does not exist look the same, so hidden node names stay hidden
     if (access && typeof b?.node === "string" && (!access.mayUse(b.node) || !nodeExists(b.node))) return c.json({ error: "no access to this machine" }, 403);
     if (!b || typeof b.node !== "string" || typeof b.path !== "string" || !b.path.startsWith("/") || !nodeExists(b.node)) return c.json({ error: "node and absolute path required" }, 400);
-    return c.json({ removed: vault.forgetPath(b.node, b.path, owner()) });
+    return c.json({ removed: await vault.forgetPath(b.node, b.path, owner()) });
   });
-  app.post("/api/vault/:id/extend", (c) => {
-    const entry = vault.extend(c.req.param("id"), owner());
+  app.post("/api/vault/:id/extend", async (c) => {
+    const entry = await vault.extend(c.req.param("id"), owner());
     return entry ? c.json(entry) : c.json({ error: "saved password has expired" }, 404);
   });
-  app.delete("/api/vault/:id", (c) => (vault.forget(c.req.param("id"), owner()) ? c.json({ ok: true }) : c.json({ error: "not found" }, 404)));
-  app.delete("/api/vault", (c) => c.json({ removed: vault.forgetAll(owner()) }));
+  app.delete("/api/vault/:id", async (c) => ((await vault.forget(c.req.param("id"), owner())) ? c.json({ ok: true }) : c.json({ error: "not found" }, 404)));
+  app.delete("/api/vault", async (c) => c.json({ removed: await vault.forgetAll(owner()) }));
 }
 
 export async function proxyWithVault(o: {
-  vault: Vault;
+  vault: VaultStore;
   /** whose saved passwords are used and where a typed one is saved (undefined with sign-in off) */
   owner?: Owner;
   /**
@@ -207,7 +208,7 @@ export async function proxyWithVault(o: {
     // The saved password does not open this file. A file's own entry is stale (changed or re-encrypted), so it is
     // forgotten; a folder entry is only a guess for this file and keeps serving the others in the folder. Either way
     // the request is repeated without it, so whatever needs no password (an archive's file names) still works.
-    if (hit.scope === "file") o.vault.forget(hit.id);
+    if (hit.scope === "file") await Promise.resolve(o.vault.forget(hit.id)).catch(() => undefined); // best effort: a failure is counted by the vault
     await r.body?.cancel().catch(() => undefined);
     const bare = new Headers(headers);
     bare.delete("x-filedeck-password");
@@ -219,14 +220,14 @@ export async function proxyWithVault(o: {
   out.delete("x-filedeck-pw");
   out.delete("content-length");
   if (used && hit) {
-    o.vault.touch(hit.id);
+    await Promise.resolve(o.vault.touch(hit.id)).catch(() => undefined); // best effort, as above
     out.set("x-filedeck-pw-source", "saved");
   }
   if (used && typed && save !== "no" && file && file.startsWith("/")) {
     const where = scope === "folder" ? path.posix.dirname(file) : file;
     const fid = scope === "file" ? await fidOf() : undefined;
     // checked after the last wait, with nothing between it and the save
-    if (o.ownerHolds?.() !== false) o.vault.put(o.node, where, typed, { remember: save === "forever", scope, fid, owner: o.owner });
+    if (o.ownerHolds?.() !== false) await o.vault.put(o.node, where, typed, { remember: save === "forever", scope, fid, owner: o.owner });
   }
   return new Response(r.body, { status: r.status, headers: out });
 }

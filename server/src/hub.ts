@@ -32,7 +32,8 @@ import { renderIndex, renderManifest } from "./brand.ts";
 import { shellCsp, staticCacheControl, textCompression, webHeaders } from "./hub-web.ts";
 import { isBodyTooLarge, matchesHostList, requestGuard, stripBrowserContext } from "./request-guard.ts";
 import { audit, auditRefusal, clientOf, isAdminPath, trustProxies, type AuditSink } from "./audit.ts";
-import { Vault } from "./vault.ts";
+import type { Vault } from "./vault.ts";
+import { VaultSwitch, registerPeerRoutes, registerReadyz } from "./vault-switch.ts";
 import { isPasswordRoute, proxyWithVault, registerVaultRoutes } from "./vault-proxy.ts";
 import { Accounts, AuthDb, bootstrapAdmin } from "./auth/store.ts";
 import { Sessions } from "./auth/sessions.ts";
@@ -193,7 +194,7 @@ export async function pushBound(auth: HubAuth, key: string): Promise<"ok" | "wai
 }
 
 export function createHub(cfg: Config, injected?: Record<string, SourceBackend>, auditSink?: AuditSink, opts?: { now?: () => number; k8sReview?: PostReview; system?: SystemAuth; nodesWaitMs?: number; streamCheckMs?: number }) {
-  const app = new Hono() as Hono & { close(): Promise<void>; vault: Vault; auth?: HubAuth; streams?: LiveStreams; systemAuth?: AgentSystemAuth; presence?: SysPresence; nodeTargets: ReadonlyMap<string, Target>; accountChanged(before: Identity): Promise<void>; accountCalls: AccountCalls };
+  const app = new Hono() as Hono & { close(): Promise<void>; vault: Vault; vaultSwitch: VaultSwitch; leave(): Promise<void>; auth?: HubAuth; streams?: LiveStreams; systemAuth?: AgentSystemAuth; presence?: SysPresence; nodeTargets: ReadonlyMap<string, Target>; accountChanged(before: Identity): Promise<void>; accountCalls: AccountCalls };
   // Sign-in state, only with auth on (off, nothing is opened or created).
   let auth: HubAuth | undefined;
   // the signed user header is keyed on the agent token, so there is no auth without one (main.ts says so first)
@@ -229,7 +230,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   // Optional allowlist of Host values (DNS-rebinding guard); /healthz stays open for probes that use the pod address.
   if (cfg.allowedHosts.length) {
     app.use("*", async (c, next) => {
-      if (isOpenProbe(c.req.path)) return next();
+      if (isOpenProbe(c.req.path) || c.req.path === "/readyz") return next();
       const host = (c.req.header("host") ?? "").toLowerCase();
       if (matchesHostList(host, cfg.allowedHosts)) return next();
       // an admin call is written even when refused here, before the audit middleware (other paths stay unwritten, as before)
@@ -343,8 +344,11 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   };
   if (auth) registerAuth(app, { cfg, ...auth, system: opts?.system ?? app.systemAuth ?? unavailableSystemAuth, now: opts?.now, onSignIn, onAsRootEnd: endRootJobs });
   else registerAuthOff(app);
-  const vault = new Vault({ file: cfg.vaultFile, secret: cfg.vaultKey, ttlMs: cfg.vaultTtlMs, maxMs: cfg.vaultMaxMs });
-  app.vault = vault;
+  // The vault file is shared with the other hub pod of a rollout through the writer switch (vault-switch.ts, docs/vault-switchover.md). The peer calls
+  // go to the metrics listener, so the switch is on only where that listener exists.
+  const vault = new VaultSwitch({ file: cfg.vaultFile, secret: cfg.vaultKey, ttlMs: cfg.vaultTtlMs, maxMs: cfg.vaultMaxMs, peerUrl: cfg.hubMetricsPort ? cfg.vaultPeerUrl : undefined });
+  app.vault = vault.vault;
+  app.vaultSwitch = vault;
   // with sign-in on, passwords saved while it was off (no owner) serve nobody: said once at start, while there are any
   if (auth) {
     const unowned = vault.countUnowned();
@@ -359,7 +363,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     push?.store.close();
     app.streams?.close();
     await opq?.interrupt(); // stop at an item boundary and hand the running jobs over
-    vault.close();
+    await vault.close(); // lets go of the writer role and tells the waiting pod to take it
     auth?.db.close();
     await Promise.all([...sources.values()].map((s) => s.backend.close().catch(() => undefined)));
   };
@@ -493,6 +497,14 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   const metrics = new Hono().get("/metrics", (c) => c.text([...groupIO.metricLines(), ...extraMetrics.flatMap((f) => f()), ""].join("\n")));
   if (cfg.hubMetricsPort) app.get("/metrics", (c) => c.notFound());
   else app.route("/", metrics);
+  // Readiness is a real warm check, and liveness (/healthz) is not: ready means the page shell renders and the vault answers a read. The first 200 lets this
+  // pod ask the old one for the vault writer role; from the start of a drain it is 503 (see `leave`).
+  registerReadyz(app, vault, async () => {
+    await renderShell();
+  });
+  if (cfg.hubMetricsPort) registerPeerRoutes(metrics, vault);
+  extraMetrics.push(() => vault.metricLines());
+  app.leave = async () => vault.drain();
 
   app.get("/api/groups", async (c) => {
     if (auth && !isAdmin(cfg, auth.accounts, currentUser())) return c.json({ error: "administrators only" }, 403);
@@ -1118,9 +1130,10 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
 
   // SPA
   const index = path.join(cfg.staticDir, "index.html");
+  const renderShell = async () => renderIndex(await readFile(index, "utf8"), cfg.brand);
   const page = async (c: import("hono").Context) => {
     try {
-      const html = renderIndex(await readFile(index, "utf8"), cfg.brand);
+      const html = await renderShell();
       return c.html(html, 200, { "Cache-Control": "no-cache", "Content-Security-Policy": shellCsp(html, cfg.brand), "X-Frame-Options": "DENY" });
     } catch {
       return c.text("web UI not built", 503);

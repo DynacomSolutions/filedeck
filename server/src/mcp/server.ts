@@ -68,6 +68,8 @@ export interface McpHttpOptions {
   serverVersion: string;
   /** Whether the hub's own listener answers; liveness and readiness need it too (main.ts asks /healthz on loopback). Default: always true. */
   hubHealthy?: () => Promise<boolean>;
+  /** Whether the hub is ready (a real warm check, false from the start of a drain). Asked by /mcp/readyz only; liveness keeps `hubHealthy`. Default: `hubHealthy`. */
+  hubReady?: () => Promise<boolean>;
   /** a session with no request and no open stream for this long is closed */
   idleMs?: number;
   /** keep-alive comment on an open stream, in ms */
@@ -481,6 +483,15 @@ export class McpHttp {
     }
   }
 
+  private async hubReady(): Promise<boolean> {
+    if (!this.o.hubReady) return this.hubUp();
+    try {
+      return await this.o.hubReady();
+    } catch {
+      return false;
+    }
+  }
+
   private reply(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
     if (res.headersSent) return;
     const text = typeof body === "string" ? body : JSON.stringify(body);
@@ -519,7 +530,7 @@ export class McpHttp {
       if (path === `${MCP_PATH}/healthz`) return (await this.hubUp()) ? this.reply(res, 200, "ok") : this.reply(res, 503, "hub listener does not answer");
       if (path === `${MCP_PATH}/readyz`) {
         if (this.draining) return this.reply(res, 503, "draining");
-        return (await this.hubUp()) ? this.reply(res, 200, "ready") : this.reply(res, 503, "hub listener does not answer");
+        return (await this.hubReady()) ? this.reply(res, 200, "ready") : this.reply(res, 503, "hub listener does not answer");
       }
       if (path !== MCP_PATH && path !== `${MCP_PATH}/`) {
         metrics.request(gid(), "not_found");

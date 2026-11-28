@@ -126,5 +126,7 @@ A hub of v0.4.x does not know sessions started with Tailscale: it would keep suc
 ## Vault storage
 
 > **Warning:** the vault volume holds a SQLite file shared briefly by two hub pods during a rollout. It must be block or local storage (ReadWriteOnce); never back it with NFS or SMB.
+>
+> During a rollout only one of the two pods writes the vault, and the new pod takes the role directly from the old one; see [Vault switchover](vault-switchover.md).
 
 [Back to the README](../README.md)
