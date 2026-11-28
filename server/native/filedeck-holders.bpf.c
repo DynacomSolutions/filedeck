@@ -75,6 +75,18 @@ struct {
 	__type(value, u8);
 } dirty SEC(".maps");
 
+/*
+ * The calls that are under way now and that change a process's tables (unshare, close_range with UNSHARE, dup2, dup3), per process: +1 at the entry, -1 at
+ * the exit. A `sync` reports a process with a count above zero as dirty: its table may change after the answer, and the exit (which sends the DIRTY
+ * record) has not run yet. The entry of a call that began before the hooks were attached has no count: its exit finds zero and changes nothing.
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 65536);
+	__type(key, u32);
+	__type(value, u32);
+} busy SEC(".maps");
+
 /* the file of `oldfd` that a dup2 or dup3 saw at its entry, per thread (pid_tgid), for the check at its exit */
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
@@ -196,6 +208,34 @@ static __always_inline void mark_dirty(u32 pid)
 	u8 one = 1;
 	if (bpf_map_update_elem(&dirty, &pid, &one, BPF_ANY))
 		count(HS_DIRTY_LOST);
+}
+
+static __always_inline void busy_inc(u32 pid)
+{
+	u32 one = 1;
+	u32 *v = bpf_map_lookup_elem(&busy, &pid);
+	if (!v && bpf_map_update_elem(&busy, &pid, &one, BPF_NOEXIST) == 0)
+		return;
+	v = bpf_map_lookup_elem(&busy, &pid);
+	if (v)
+		__sync_fetch_and_add(v, 1);
+	else
+		mark_dirty(pid); /* the map is full: the sync cannot see this call */
+}
+
+static __always_inline void busy_dec(u32 pid)
+{
+	u32 *v = bpf_map_lookup_elem(&busy, &pid);
+	if (!v)
+		return;
+#pragma unroll
+	for (int i = 0; i < 8; i++) {
+		u32 c = *v;
+		if (c == 0)
+			return;
+		if (__sync_val_compare_and_swap(v, c, c - 1) == c)
+			return;
+	}
 }
 
 /*
@@ -430,8 +470,12 @@ static __always_inline int dup_enter(struct pt_regs *regs, bool dup2, bool compa
 		return 0;
 	u64 id = bpf_get_current_pid_tgid();
 	u64 saved = (u64)f;
-	if (!ignored(cur_tgid()) && bpf_map_update_elem(&dup_saved, &id, &saved, BPF_ANY))
-		mark_dirty(cur_tgid()); /* the map is full: the exit cannot compare */
+	if (!ignored(cur_tgid())) {
+		if (bpf_map_update_elem(&dup_saved, &id, &saved, BPF_ANY))
+			mark_dirty(cur_tgid()); /* the map is full: the exit cannot compare */
+		else
+			busy_inc(cur_tgid());
+	}
 	return file_event(HT_FD, newfd, f, true);
 }
 
@@ -451,14 +495,6 @@ static __always_inline int dup_exit(struct pt_regs *regs, long ret, bool dup2, b
 	u32 pid = cur_tgid();
 	if (ignored(pid))
 		return 0;
-	u64 id = bpf_get_current_pid_tgid();
-	u64 *p = bpf_map_lookup_elem(&dup_saved, &id);
-	if (!p)
-		return pid_event(HT_DIRTY, pid, 0, 0); /* the entry was missed (the hook was attached in the middle of the call, or the map was full) */
-	u64 saved = *p;
-	bpf_map_delete_elem(&dup_saved, &id);
-	if (ret < 0)
-		return 0;
 #if defined(__TARGET_ARCH_x86)
 	unsigned int oldfd = compat ? (unsigned int)BPF_CORE_READ(regs, bx) : (unsigned int)BPF_CORE_READ(regs, di);
 	unsigned int newfd = compat ? (unsigned int)BPF_CORE_READ(regs, cx) : (unsigned int)BPF_CORE_READ(regs, si);
@@ -467,6 +503,15 @@ static __always_inline int dup_exit(struct pt_regs *regs, long ret, bool dup2, b
 	unsigned int newfd = (unsigned int)BPF_CORE_READ(regs, regs[1]);
 #endif
 	if (dup2 && oldfd == newfd)
+		return 0; /* dup2 onto itself: the entry saved nothing and counted nothing */
+	u64 id = bpf_get_current_pid_tgid();
+	u64 *p = bpf_map_lookup_elem(&dup_saved, &id);
+	if (!p)
+		return pid_event(HT_DIRTY, pid, 0, 0); /* the entry was missed (the hook was attached in the middle of the call, or the map was full) */
+	u64 saved = *p;
+	bpf_map_delete_elem(&dup_saved, &id);
+	busy_dec(pid);
+	if (ret < 0)
 		return 0;
 	struct task_struct *t = (struct task_struct *)bpf_get_current_task();
 	struct files_struct *files = BPF_CORE_READ(t, files);
@@ -567,10 +612,22 @@ int BPF_PROG(h_chroot_fs_refs, struct path *old_root, struct path *new_root)
  * and the thread's later events are counted against the process: the process is read again. The hook is at the exit: the copy exists only after the call,
  * and a read that follows the record sees it. (Without other threads the one table is replaced by its own copy: the table follows, as with a fork.)
  */
+static __always_inline int unshare_enter(u64 flags, u64 mask)
+{
+	u32 pid = cur_tgid();
+	if (!(flags & mask) || ignored(pid))
+		return 0;
+	busy_inc(pid);
+	return 0;
+}
+
 static __always_inline int unshare_exit(u64 flags, u64 mask, long ret)
 {
 	u32 pid = cur_tgid();
-	if (ret != 0 || !(flags & mask) || ignored(pid))
+	if (!(flags & mask) || ignored(pid))
+		return 0;
+	busy_dec(pid);
+	if (ret != 0)
 		return 0;
 	if (multithreaded(pid))
 		return pid_event(HT_DIRTY, pid, 0, 0);
@@ -590,6 +647,26 @@ static __always_inline int unshare_exit(u64 flags, u64 mask, long ret)
 #define CLOSE_RANGE_UNSHARE 2
 
 #if defined(__TARGET_ARCH_x86)
+SEC("fentry/__x64_sys_unshare")
+int BPF_PROG(h_unshare_e, struct pt_regs *regs)
+{
+	return unshare_enter(ARG0(regs), UNSHARE_MASK);
+}
+SEC("fentry/__ia32_sys_unshare")
+int BPF_PROG(h_ia32_unshare_e, struct pt_regs *regs)
+{
+	return unshare_enter(ARG0_COMPAT(regs), UNSHARE_MASK);
+}
+SEC("fentry/__x64_sys_close_range")
+int BPF_PROG(h_close_range_e, struct pt_regs *regs)
+{
+	return unshare_enter(ARG2(regs), CLOSE_RANGE_UNSHARE);
+}
+SEC("fentry/__ia32_sys_close_range")
+int BPF_PROG(h_ia32_close_range_e, struct pt_regs *regs)
+{
+	return unshare_enter(ARG2_COMPAT(regs), CLOSE_RANGE_UNSHARE);
+}
 SEC("fexit/__x64_sys_unshare")
 int BPF_PROG(h_unshare, struct pt_regs *regs, long ret)
 {
@@ -611,6 +688,16 @@ int BPF_PROG(h_ia32_close_range, struct pt_regs *regs, long ret)
 	return unshare_exit(ARG2_COMPAT(regs), CLOSE_RANGE_UNSHARE, ret);
 }
 #elif defined(__TARGET_ARCH_arm64)
+SEC("fentry/__arm64_sys_unshare")
+int BPF_PROG(h_unshare_e, struct pt_regs *regs)
+{
+	return unshare_enter(ARG0(regs), UNSHARE_MASK);
+}
+SEC("fentry/__arm64_sys_close_range")
+int BPF_PROG(h_close_range_e, struct pt_regs *regs)
+{
+	return unshare_enter(ARG2(regs), CLOSE_RANGE_UNSHARE);
+}
 SEC("fexit/__arm64_sys_unshare")
 int BPF_PROG(h_unshare, struct pt_regs *regs, long ret)
 {
@@ -634,7 +721,7 @@ static __always_inline int sticky_call(u64 arg0, u32 what)
 		return 0;
 	if (what == 1 && !arg0)
 		return 0; /* acct(NULL) turns accounting off */
-	if (what == 2 && (arg0 >> 8) != 0x800002 /* Q_QUOTAON */)
+	if (what == 2 && ((u32)arg0 >> 8) != 0x800002 /* Q_QUOTAON */)
 		return 0;
 	return pid_event(HT_STICKY, pid, what, 0);
 }
@@ -744,6 +831,7 @@ int BPF_PROG(h_exit, struct task_struct *p)
 		return 0;
 	u32 pid = BPF_CORE_READ(p, tgid);
 	bpf_map_delete_elem(&mt_seen, &pid);
+	bpf_map_delete_elem(&busy, &pid);
 	if (ignored(pid))
 		return 0;
 	return pid_event(HT_EXIT, pid, 0, 0);
@@ -977,6 +1065,19 @@ int snap_tasks(struct bpf_iter__task *ctx)
 		return 0;
 	if (task != leader)
 		mt_mark(pid); /* the process has more than one thread */
+	/* BSD process accounting of the pid namespace of this task: the kernel keeps its file open, whoever started it and whenever (acct that was on before the helper) */
+	if (task == leader) {
+		struct nsproxy *nsp = BPF_CORE_READ(task, nsproxy);
+		struct pid_namespace *pns = nsp ? BPF_CORE_READ(nsp, pid_ns_for_children) : NULL;
+		if (pns && bpf_core_field_exists(pns->bacct)) {
+			struct bsd_acct_struct *bac = BPF_CORE_READ(pns, bacct);
+			if (bac && bpf_core_field_exists(bac->file)) {
+				struct file *af = BPF_CORE_READ(bac, file);
+				if (af)
+					ghost_event(af);
+			}
+		}
+	}
 	/* every distinct fs_struct of the process (a thread may have one of its own); the key tells them apart */
 	struct fs_struct *fs = BPF_CORE_READ(task, fs);
 	if (fs && (task == leader || fs != BPF_CORE_READ(leader, fs))) {

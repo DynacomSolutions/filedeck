@@ -76,7 +76,7 @@ enum holders_type {
 #define HF_MT 16u /* FORK: the parent has or had other threads: one of them may have changed its descriptors while the table was copied */
 #define HF_CUT 32u /* the chain was read while a rename ran: it is cut (and the pid is marked) */
 #define HF_AGENT 64u /* FORK: the parent is the agent (it is not in the table, and the child may hold what the agent held) */
-#define HF_UNIX 2048u /* SEEDEND: the files queued in messages on the unix sockets were read (the iterator `snap_unix` ran to its end) */
+#define HF_UNIX 2048u /* SEEDEND: the files queued in messages on the unix sockets were read (the iterator `snap_unix` ran to its end, and every process is in the network namespace of the helper, which is the only one that it reads) */
 /* 256 is the flag that the agent's decoder adds to a record with a number above 2^53 */
 #define HF_VM 512u /* FORK: the child shares the address space with the parent (vfork, or CLONE_VM without CLONE_THREAD) */
 #define HF_LOST 1024u /* SCM, from the loader: a record about descriptors in a message (or a ring) was lost, and nothing can read it again */

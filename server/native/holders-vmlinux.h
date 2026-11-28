@@ -45,7 +45,6 @@ struct inode;
 struct super_block;
 struct vfsmount;
 struct seq_file;
-struct socket;
 struct renamedata;
 
 struct msghdr {
@@ -56,14 +55,23 @@ struct msghdr {
 struct sk_buff {
 	struct sk_buff *next;
 	struct sk_buff *prev;
+	struct sock *sk;
 	char cb[48];
 };
 struct sk_buff_head {
 	struct sk_buff *next;
 	struct sk_buff *prev;
 };
+struct sock_common {
+	unsigned short skc_family;
+	unsigned char skc_state;
+};
 struct sock {
+	struct sock_common __sk_common;
 	struct sk_buff_head sk_receive_queue;
+};
+struct socket {
+	struct sock *sk;
 };
 struct unix_sock {
 	struct sock sk;
@@ -152,7 +160,18 @@ typedef struct {
 struct signal_struct {
 	atomic_t live;
 };
+/* BSD process accounting of a pid namespace: the file that the kernel keeps open for it */
+struct bsd_acct_struct {
+	struct file *file;
+};
+struct pid_namespace {
+	struct bsd_acct_struct *bacct;
+};
+struct nsproxy {
+	struct pid_namespace *pid_ns_for_children;
+};
 struct task_struct {
+	struct nsproxy *nsproxy;
 	unsigned int flags;
 	pid_t pid;
 	pid_t tgid;

@@ -166,7 +166,7 @@ static int lib_print(enum libbpf_print_level level, const char *fmt, va_list ap)
 
 /* Programs that the agent can run without: the table then says that it is not complete (HELLO.aux bit). The order is the order of the bits, and of
  * SOFT_HOOKS in server/src/holders.ts. The two 32-bit calls are not loaded (and not counted) where the kernel has no 32-bit emulation. */
-static const char *const SOFT[] = {"h_dup3", "h_dup2", "h_rename", "h_chroot_fs_refs", "h_replace_fd", "h_scm_send", "h_ia32_dup3", "h_ia32_dup2", "h_uring_register", "h_unshare", "h_ia32_unshare", "h_d_move", "h_close_range", "h_ia32_close_range", "h_dup3_x", "h_dup2_x", "h_ia32_dup3_x", "h_ia32_dup2_x", "snap_unix", "h_acct", "h_ia32_acct", "h_quotactl", "h_ia32_quotactl"};
+static const char *const SOFT[] = {"h_dup3", "h_dup2", "h_rename", "h_chroot_fs_refs", "h_replace_fd", "h_scm_send", "h_ia32_dup3", "h_ia32_dup2", "h_uring_register", "h_unshare", "h_ia32_unshare", "h_d_move", "h_close_range", "h_ia32_close_range", "h_dup3_x", "h_dup2_x", "h_ia32_dup3_x", "h_ia32_dup2_x", "snap_unix", "h_acct", "h_ia32_acct", "h_quotactl", "h_ia32_quotactl", "h_unshare_e", "h_ia32_unshare_e", "h_close_range_e", "h_ia32_close_range_e"};
 #define NSOFT (sizeof SOFT / sizeof *SOFT)
 /* the kernel function that each soft program attaches to (NULL = a tracepoint: not checked); a function that the kernel's BTF does not have cannot be hooked */
 #if defined(__aarch64__)
@@ -179,19 +179,20 @@ static const char *const SOFT[] = {"h_dup3", "h_dup2", "h_rename", "h_chroot_fs_
 #else
 #define DUP2_FUNC SYSCALL_PREFIX "dup2"
 #endif
-static const char *const SOFT_FUNC[] = {SYSCALL_PREFIX "dup3", DUP2_FUNC, "security_inode_rename", "chroot_fs_refs", "replace_fd", "__scm_send", "__ia32_sys_dup3", "__ia32_sys_dup2", NULL, SYSCALL_PREFIX "unshare", "__ia32_sys_unshare", "d_move", SYSCALL_PREFIX "close_range", "__ia32_sys_close_range", SYSCALL_PREFIX "dup3", DUP2_FUNC, "__ia32_sys_dup3", "__ia32_sys_dup2", NULL, SYSCALL_PREFIX "acct", "__ia32_sys_acct", SYSCALL_PREFIX "quotactl", "__ia32_sys_quotactl"};
+static const char *const SOFT_FUNC[] = {SYSCALL_PREFIX "dup3", DUP2_FUNC, "security_inode_rename", "chroot_fs_refs", "replace_fd", "__scm_send", "__ia32_sys_dup3", "__ia32_sys_dup2", NULL, SYSCALL_PREFIX "unshare", "__ia32_sys_unshare", "d_move", SYSCALL_PREFIX "close_range", "__ia32_sys_close_range", SYSCALL_PREFIX "dup3", DUP2_FUNC, "__ia32_sys_dup3", "__ia32_sys_dup2", NULL, SYSCALL_PREFIX "acct", "__ia32_sys_acct", SYSCALL_PREFIX "quotactl", "__ia32_sys_quotactl", SYSCALL_PREFIX "unshare", "__ia32_sys_unshare", SYSCALL_PREFIX "close_range", "__ia32_sys_close_range"};
 static const char *const ITERS[] = {"snap_files", "snap_vmas", "snap_tasks"};
 #define UNIX_ITER "snap_unix" /* not per pid: it reads the unix sockets (the files in flight in messages) */
 #define NITER 3
+#define MAX_PROGS 64 /* programs and links: one more than this is an error, never a program that is loaded and not counted or not attached */
 
 struct tracer {
 	struct bpf_object *obj;
-	struct bpf_link *links[32];
+	struct bpf_link *links[MAX_PROGS];
 	int nlinks;
 	struct bpf_program *iter[NITER];
 	struct bpf_program *unix_iter;
-	int rb_fd, cfg_fd, stats_fd, dirty_fd;
-	int prog_fds[32];
+	int rb_fd, cfg_fd, stats_fd, dirty_fd, busy_fd;
+	int prog_fds[MAX_PROGS];
 	int nprogs;
 	unsigned soft_failed; /* bit i = SOFT[i] is not loaded */
 	size_t ring_bytes;
@@ -256,7 +257,15 @@ static int try_load(struct tracer *t, unsigned off) {
 				t->iter[i] = p;
 				is_iter = 1;
 			}
-		if (t->nprogs < 32) t->prog_fds[t->nprogs++] = bpf_program__fd(p);
+		if (t->nprogs >= MAX_PROGS) {
+			snprintf(lib_msg, sizeof lib_msg, "more than %d programs", MAX_PROGS);
+			for (int i = 0; i < t->nlinks; i++) bpf_link__destroy(t->links[i]);
+			t->nlinks = 0;
+			bpf_object__close(obj);
+			t->obj = NULL;
+			return -E2BIG;
+		}
+		t->prog_fds[t->nprogs++] = bpf_program__fd(p);
 		if (is_iter) continue;
 		struct bpf_link *l = bpf_program__attach(p);
 		e = libbpf_get_error(l);
@@ -270,7 +279,16 @@ static int try_load(struct tracer *t, unsigned off) {
 			t->obj = NULL;
 			return e;
 		}
-		if (t->nlinks < 32) t->links[t->nlinks++] = l;
+		if (t->nlinks >= MAX_PROGS) {
+			bpf_link__destroy(l);
+			snprintf(lib_msg, sizeof lib_msg, "more than %d links", MAX_PROGS);
+			for (int i = 0; i < t->nlinks; i++) bpf_link__destroy(t->links[i]);
+			t->nlinks = 0;
+			bpf_object__close(obj);
+			t->obj = NULL;
+			return -E2BIG;
+		}
+		t->links[t->nlinks++] = l;
 	}
 	t->soft_failed = off & ~absent_soft;
 	return 0;
@@ -281,13 +299,20 @@ static int tracer_open(struct tracer *t, char *err, size_t errlen) {
 	snprintf(err, errlen, "no program could be loaded");
 	int first = 1, tries = 0;
 	for (int off_count = 0; off_count <= (int)NSOFT && tries < 200; off_count++) { /* (a program that cannot load for any reason stops here after 200 loads, not after all of them) */
-		for (unsigned off = 0; off < (1u << NSOFT); off++) {
-			if (__builtin_popcount(off) != off_count || (off & absent_soft) || (off & missing_soft) != missing_soft) continue;
-			if (++tries > 200) break;
-			int e = try_load(t, off);
-			if (!e) return 0;
-			if (first) snprintf(err, errlen, "cannot load the BPF programs: %s%s%s", strerror(e < 0 ? -e : e), lib_msg[0] ? ": " : "", lib_msg);
-			first = 0;
+		/* every set of `off_count` soft programs to leave out, in the order of Gosper's hack */
+		unsigned long long v = (1ull << off_count) - 1;
+		while (v < (1ull << NSOFT)) {
+			unsigned off = (unsigned)v;
+			if (!(off & absent_soft) && (off & missing_soft) == missing_soft) {
+				if (++tries > 200) break;
+				int e = try_load(t, off);
+				if (!e) return 0;
+				if (first) snprintf(err, errlen, "cannot load the BPF programs: %s%s%s", strerror(e < 0 ? -e : e), lib_msg[0] ? ": " : "", lib_msg);
+				first = 0;
+			}
+			if (off_count == 0) break;
+			unsigned long long t0 = v | (v - 1);
+			v = (t0 + 1) | (((~t0 & -~t0) - 1) >> (__builtin_ctzll(v) + 1));
 		}
 	}
 	return -1;
@@ -362,7 +387,36 @@ static void snapshot(struct tracer *t, uint32_t pid, uint32_t req) {
 	put_simple(HT_SNAPEND, pid, req, flags, 0, NULL, 0, NULL);
 }
 
-/* The files that are queued in messages on the unix sockets: one pass of the iterator `snap_unix`. Returns 1 when it ran to its end. */
+/*
+ * Is every process in the network namespace of this helper? The iterator `snap_unix` reads the unix sockets of the network namespace of the process that
+ * runs it, and nothing else: with a process in another one (a pod of its own, the host's) it has not read their sockets, and the files queued in those are
+ * not known. The answer is yes only when every /proc/<pid>/ns/net is the same link as ours (a link that cannot be read counts as different).
+ */
+static int all_in_own_netns(void) {
+	char mine[128], other[128], path[64];
+	ssize_t n = readlink("/proc/self/ns/net", mine, sizeof mine - 1);
+	if (n <= 0) return 0;
+	mine[n] = 0;
+	DIR *d = opendir("/proc");
+	if (!d) return 0;
+	struct dirent *de;
+	int same = 1;
+	while (same && (de = readdir(d))) {
+		char *end;
+		unsigned long pid = strtoul(de->d_name, &end, 10);
+		if (*end || pid == 0) continue;
+		snprintf(path, sizeof path, "/proc/%lu/ns/net", pid);
+		n = readlink(path, other, sizeof other - 1);
+		if (n < 0 && (errno == ENOENT || errno == ESRCH)) continue; /* the process ended */
+		if (n <= 0) { same = 0; break; }
+		other[n] = 0;
+		if (strcmp(mine, other)) same = 0;
+	}
+	closedir(d);
+	return same;
+}
+
+/* The files that are queued in messages on the unix sockets: one pass of the iterator `snap_unix`. Returns 1 when it ran to its end and read every socket. */
 static int unix_pass(struct tracer *t) {
 	if (!t->unix_iter) return 0;
 	struct bpf_link *l = bpf_program__attach_iter(t->unix_iter, NULL);
@@ -382,7 +436,7 @@ static int unix_pass(struct tracer *t) {
 	}
 	bpf_link__destroy(l);
 	drain();
-	return ok;
+	return ok && all_in_own_netns();
 }
 
 /* the start-up pass: every process that /proc lists, one by one, the ring drained after each */
@@ -492,6 +546,17 @@ static void sync_barrier(struct tracer *t, uint32_t n) {
 		ring_buffer__poll(rb, 5); /* a wait that ends at the first record, or after 5 ms: it exists only while this command is pending */
 	}
 	if (!reached) put_simple(HT_DIRTY, 0, 0, 0, 0, NULL, 0, NULL); /* not read to the end in time: the answer cannot be a proof */
+	/* a call that changes a process's tables is under way now (its exit has not sent its DIRTY record): the process is dirty */
+	{
+		uint32_t key, next;
+		int rc = bpf_map_get_next_key(t->busy_fd, NULL, &next);
+		while (!rc) {
+			key = next;
+			rc = bpf_map_get_next_key(t->busy_fd, &key, &next);
+			uint32_t cnt = 0;
+			if (bpf_map_lookup_elem(t->busy_fd, &key, &cnt) == 0 && cnt > 0) put_simple(HT_DIRTY, key, 0, 0, 0, NULL, 0, NULL);
+		}
+	}
 	drain();
 	housekeeping(t, 1);
 	drain();
@@ -582,6 +647,7 @@ int main(int argc, char **argv) {
 	t.cfg_fd = bpf_map__fd(bpf_object__find_map_by_name(t.obj, "cfg"));
 	t.stats_fd = bpf_map__fd(bpf_object__find_map_by_name(t.obj, "stats"));
 	t.dirty_fd = bpf_map__fd(bpf_object__find_map_by_name(t.obj, "dirty"));
+	t.busy_fd = bpf_map__fd(bpf_object__find_map_by_name(t.obj, "busy"));
 	{
 		uint32_t ka = HC_IGNORE_A, kb = HC_IGNORE_B, own = (uint32_t)getpid();
 		bpf_map_update_elem(t.cfg_fd, &ka, &agent_pid, BPF_ANY);
