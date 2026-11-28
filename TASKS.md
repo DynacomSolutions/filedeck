@@ -436,5 +436,5 @@ ETA: 2026-11-30 18:00 ICT
 
 | ID | Task | Status | Owner | Branch | Depends | ETA | Notes |
 |---|---|---|---|---|---|---|---|
-| 234 | Copy the Apple signing values into the FileDeck repo | blocked_on_owner | Thomas | | | | Run as yourself on hq0 or hq:<br>`for n in DYNACOM_APPLE_DEVELOPER_ID_P12_BASE64 DYNACOM_APPLE_DEVELOPER_ID_P12_PASSWORD DYNACOM_APPLE_ASC_KEY_ID DYNACOM_APPLE_ASC_ISSUER_ID DYNACOM_APPLE_ASC_KEY_P8_BASE64; do grep "^$n=" ~/.secrets \| cut -d= -f2- \| gh secret set "$n" -R DynacomSolutions/filedeck --env release; done`<br>No agent can read the host store. The signed release follows (about 30 min) |
+| 234 | Make the Apple signing values and set them in the FileDeck repo | in_progress | hq coordinator | | | 2026-11-29 04:00 ICT | Owner order, 29 Nov: agents do it, not Thomas<br>The hq worker makes new Developer ID and App Store Connect credentials in the Apple portals (browser)<br>It sets the 5 `DYNACOM_APPLE_*` values in environment `release`. Then the signed release runs |
 | 235 | Full Disk Access for the signed filedeckd | blocked_on_owner | Thomas | | 33.234 | | Steps follow after the signed release<br>Grant once: the signed build keeps the grant across updates. The unsigned build loses it on each update<br>Until then the scan skips protected user folders (Mail, Messages, Safari, Photos) |
