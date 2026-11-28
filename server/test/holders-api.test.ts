@@ -478,6 +478,24 @@ test("holders api: file-backed mounts, zram, binfmt_misc, FUSE in other namespac
   }
 });
 
+test("holders api: an NFS server with no threads and no readable exports is no reason", async () => {
+  const fake = fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-holders-root-"));
+  try {
+    fs.mkdirSync(path.join(fake, "tree"), { recursive: true });
+    fs.mkdirSync(path.join(fake, "proc/fs/nfsd"), { recursive: true });
+    fs.writeFileSync(path.join(fake, "proc/fs/nfsd/threads"), "0\n");
+    const { h, helpers } = make({ root: fake, foreignMounts: async () => ({ mounts: [], unreadable: 0 }), kernelHolds: undefined, standingReasons: undefined });
+    h.start();
+    await ready(h, helpers[0]!);
+    assert.equal((await h.query(path.join(fake, "tree"), "/tree")).proven, true);
+    fs.writeFileSync(path.join(fake, "proc/fs/nfsd/threads"), "8\n");
+    assert.ok((await h.query(path.join(fake, "tree"), "/tree")).reasons.some((r) => /NFS server/.test(r)));
+    h.close();
+  } finally {
+    fs.rmSync(fake, { recursive: true, force: true });
+  }
+});
+
 test("holders api: an NFS server that exports nothing, and an idle SMB server, are no reason", async () => {
   const fake = fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-holders-root-"));
   try {

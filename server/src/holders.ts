@@ -682,7 +682,11 @@ export class Holders extends EventEmitter {
     if (/^nfsd /m.test(modules) || (await exists("/sys/module/nfsd")) || (await exists("/proc/fs/nfsd"))) {
       const exp = await fs.readFile(`${base}/proc/fs/nfs/exports`, "utf8").catch(() => fs.readFile(`${base}/proc/fs/nfsd/exports`, "utf8").catch(() => undefined));
       if (exp !== undefined) nfsd = exp.split("\n").some((l) => l.trim() !== "" && !l.startsWith("#"));
-      else nfsd = await exists("/proc/fs/nfsd");
+      else {
+        // the export list cannot be read: the server counts when it runs (its control file system is mounted and it has threads)
+        const threads = Number((await fs.readFile(`${base}/proc/fs/nfsd/threads`, "utf8").catch(() => "0")).trim());
+        nfsd = threads > 0 || Number.isNaN(threads);
+      }
     }
     const ksmbd = await exists("/sys/class/ksmbd-control");
     const lio = (await fs.readdir(`${base}/sys/kernel/config/target/core`).catch(() => [] as string[])).some((n) => n.startsWith("fileio_"));
