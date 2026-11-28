@@ -31,10 +31,6 @@ export interface McpOptions {
   keepAliveMs?: number;
   /** whether the hub's own listener answers (see McpHttpOptions.hubHealthy) */
   hubHealthy?: () => Promise<boolean>;
-  /** how often the grant files are read again, in ms (default 2000) */
-  grantsPollMs?: number;
-  /** how often the TLS files are read again, in ms (default 5000) */
-  tlsReloadMs?: number;
   /** bytes queued on one stream or one answer before the session or the connection ends (see McpHttpOptions.maxBacklog); tests set it */
   maxBacklog?: number;
   /** most open sessions in all (see McpHttpOptions.maxSessions); tests set it */
@@ -71,12 +67,12 @@ export async function createMcp(cfg: Config, hub: McpHub, o: McpOptions = {}): P
       log(`the MCP server is not started: its TLS files cannot be read (${(e as Error).message})`);
       return undefined;
     }
-    tls = { cert: cfg.mcpTlsCert, key: cfg.mcpTlsKey, reloadMs: o.tlsReloadMs };
+    tls = { cert: cfg.mcpTlsCert, key: cfg.mcpTlsKey };
   } else if (!cfg.mcpAllowPlaintext) {
     log("FILEDECK_MCP_PORT is set but FILEDECK_MCP_TLS_CERT and FILEDECK_MCP_TLS_KEY are not: the MCP server is not started (it never serves plain HTTP)");
     return undefined;
   }
-  const grants = new GrantStore({ file: cfg.mcpGrantsFile, pollMs: o.grantsPollMs, log });
+  const grants = new GrantStore({ file: cfg.mcpGrantsFile, log });
   if (!(await grants.reload())) {
     log("the MCP server is not started: its grants file cannot be used");
     return undefined;

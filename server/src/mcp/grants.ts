@@ -1,9 +1,12 @@
 import { createHash, timingSafeEqual } from "node:crypto";
+import { watch, type FSWatcher } from "node:fs";
 import { readFile } from "node:fs/promises";
+import path from "node:path";
 
 /**
  * Grants: each one is a read-only access with its own token and its own scope. The hub reads the list from a JSON file and each token from a file
- * (both mounted by the chart) and reads them again every few seconds, so a grant that is removed, or whose token or scope changes, stops working with
+ * (both mounted by the chart) and reads them again when a folder that holds one of them changes (`fs.watch`, no timer: a kubelet update swaps the
+ * `..data` link, which is an event of the folder), so a grant that is removed, or whose token or scope changes, stops working with
  * no restart. A grant never gives more than the tools do (every tool only reads); it gives less: only the tools and resources it names.
  *
  * File format: an array of `{ "id", "tokenFile", "resources": [...], "tools": [...], "account"? }`.
@@ -108,15 +111,19 @@ export class Scope {
 
 export interface GrantStoreOptions {
   file: string;
-  pollMs?: number;
   log?: (msg: string) => void;
 }
 
 export class GrantStore {
   private current = new Map<string, Grant>();
-  private timer?: NodeJS.Timeout;
+  private readonly watchers = new Map<string, FSWatcher>();
+  private running = false;
+  private again = false;
+  private stopped = false;
+  private readonly warned = new Set<string>();
   private readonly listeners: ((revoked: string[]) => void)[] = [];
   private loaded = false;
+  private tokens = new Map<string, string>();
 
   constructor(private readonly o: GrantStoreOptions) {}
 
@@ -160,6 +167,8 @@ export class GrantStore {
     }
     const next = new Map<string, Grant>();
     const tokens = new Set<string>();
+    const nextTokens = new Map<string, string>();
+    const files: string[] = [];
     for (const raw of list as Record<string, unknown>[]) {
       const id = typeof raw?.id === "string" ? raw.id : "";
       const strings = (v: unknown) => (Array.isArray(v) && v.every((x) => typeof x === "string" && x) ? (v as string[]) : undefined);
@@ -169,11 +178,22 @@ export class GrantStore {
         log(`MCP grant ${JSON.stringify(id)} is ignored: it needs a unique id (a-z, 0-9, -), resources, tools and tokenFile`);
         continue;
       }
+      files.push(raw.tokenFile);
       let token: string;
       try {
         token = (await readFile(raw.tokenFile, "utf8")).trim();
-      } catch {
-        log(`MCP grant ${id} is off: its token file cannot be read`);
+      } catch (e) {
+        // a missing file means the grant is off; any other error (a busy mount, a half-swapped link) keeps the grant as it was
+        const kept = (e as NodeJS.ErrnoException).code !== "ENOENT" ? this.current.get(id) : undefined;
+        if (kept) {
+          log(`MCP grant ${id} stays as it was: its token file cannot be read (${(e as Error).message})`);
+          next.set(id, kept);
+          const old = this.tokens.get(id);
+          if (old) {
+            tokens.add(old);
+            nextTokens.set(id, old);
+          }
+        } else log(`MCP grant ${id} is off: its token file cannot be read`);
         continue;
       }
       if (token.length < MIN_TOKEN) {
@@ -185,6 +205,7 @@ export class GrantStore {
         continue;
       }
       tokens.add(token);
+      nextTokens.set(id, token);
       const account = typeof raw.account === "string" && raw.account ? raw.account : undefined;
       next.set(id, {
         id,
@@ -197,17 +218,83 @@ export class GrantStore {
     }
     const revoked = [...this.current.values()].filter((g) => next.get(g.id)?.fingerprint !== g.fingerprint).map((g) => g.id);
     this.current = next;
+    this.tokens = nextTokens;
     this.loaded = true;
+    this.arm(files);
     if (revoked.length) for (const f of this.listeners) f(revoked);
     return true;
   }
 
+  /** Watches the folders of the grants file and of each token file, one watcher for each folder. A folder that is no longer named has its watcher closed. */
+  private arm(files: string[]): void {
+    if (this.stopped || !this.started) return;
+    const dirs = new Set([path.dirname(this.o.file), ...files.map((f) => path.dirname(f))]);
+    for (const [d, w] of this.watchers) {
+      if (dirs.has(d)) continue;
+      w.close();
+      this.watchers.delete(d);
+    }
+    for (const d of dirs) if (!this.watchers.has(d)) this.watchDir(d);
+  }
+
+  private watchDir(d: string): void {
+    const log = this.o.log ?? ((m: string) => console.error(m));
+    try {
+      const w = watch(d, () => this.schedule());
+      w.on("error", (e) => {
+        // log once for a folder, then watch it again (no timer: a failed watch does not turn into polling)
+        if (!this.warned.has(d)) {
+          this.warned.add(d);
+          log(`MCP grants: the watch of ${d} failed and is set again: ${e.message}`);
+        }
+        w.close();
+        if (this.watchers.get(d) === w) this.watchers.delete(d);
+        if (!this.stopped) {
+          this.watchDir(d);
+          this.schedule();
+        }
+      });
+      this.watchers.set(d, w);
+    } catch (e) {
+      if (!this.warned.has(d)) {
+        this.warned.add(d);
+        log(`MCP grants: the folder ${d} cannot be watched: ${(e as Error).message}`);
+      }
+    }
+  }
+
+  /** Reads the files again after a folder event. Events that come while a read runs make one more read, in order, so the last state always wins. */
+  private schedule(): void {
+    if (this.stopped) return;
+    if (this.running) {
+      this.again = true;
+      return;
+    }
+    this.running = true;
+    void (async () => {
+      try {
+        do {
+          this.again = false;
+          await this.reload().catch(() => false);
+        } while (this.again && !this.stopped);
+      } finally {
+        this.running = false;
+      }
+    })();
+  }
+
+  private started = false;
+
+  /** Starts the watches. The first read is `reload()`, which the caller makes before this. */
   start(): void {
-    this.timer = setInterval(() => void this.reload().catch(() => undefined), this.o.pollMs ?? 2000);
-    this.timer.unref();
+    this.started = true;
+    this.stopped = false;
+    this.schedule();
   }
 
   stop(): void {
-    clearInterval(this.timer);
+    this.stopped = true;
+    for (const w of this.watchers.values()) w.close();
+    this.watchers.clear();
   }
 }

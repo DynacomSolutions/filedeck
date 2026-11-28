@@ -185,7 +185,7 @@ async function bootSteps(o: Parameters<typeof boot>[0] & {}, cleanups: (() => Pr
     const names = new Set([o.account, ...defs.map((d) => d.account)].filter((n): n is string => !!n && n !== "root"));
     for (const name of names) hub.auth!.accounts.create({ name, password: "pw-long-enough-1", admin: o.admin ?? true, nodes: { n: { runAs: "svc", grants: [{ path: "/", write: false }] } } });
   }
-  const mcp = await createMcp(cfg, hub as never, { log: () => undefined, keepAliveMs: 0, grantsPollMs: 50, tlsReloadMs: 100, ...o.mcp });
+  const mcp = await createMcp(cfg, hub as never, { log: () => undefined, keepAliveMs: 0, ...o.mcp });
   if (!mcp) throw new Error("boot: createMcp returned no server");
   cleanups.push(async () => {
     await mcp.stop();
