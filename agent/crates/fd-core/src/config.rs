@@ -49,8 +49,9 @@ pub struct Config {
     pub events_labels: String,
     /// `FILEDECK_SIZE_EXCLUDE`: folders whose changes never reach the folder-size store
     pub size_exclude: String,
-    /// `FILEDECK_WATCH`: `off` runs no change watcher (default `auto`: the watcher of the platform, when there is one)
-    pub watch: bool,
+    /// `FILEDECK_WATCH`: `off` runs no change watcher; `auto` (the default) the watcher of the platform, when there is one (FSEvents on macOS);
+    /// `inotify` the interim Linux watcher: one inotify watch for each folder, so it is limited by `fs.inotify.max_user_watches`
+    pub watch: String,
     /// `FILEDECK_WATCH_SETTLE_MS`: a changed folder is read again this long after its last change (default 1000)
     pub watch_settle_ms: u64,
     /// `FILEDECK_WATCH_MODIFY_MS`: a folder with a write that goes on is read again at most this often (default 30000)
@@ -256,12 +257,12 @@ impl Config {
                 30_000,
             )?,
             watch: match get("FILEDECK_WATCH").or(f.watch).as_deref() {
-                None | Some("auto" | "on") => true,
-                Some("off") => false,
+                None | Some("auto" | "on") => "auto".to_owned(),
+                Some(m @ ("off" | "inotify")) => m.to_owned(),
                 Some(_) => {
                     return Err(ConfigError::invalid(
                         "FILEDECK_WATCH",
-                        "it must be auto or off",
+                        "it must be auto, off or inotify",
                     ));
                 }
             },

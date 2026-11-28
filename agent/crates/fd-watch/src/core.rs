@@ -728,6 +728,7 @@ mod tests {
             saved,
             saved_since: since,
             saved_min_epoch: since.map(|_| 3),
+            inotify: false,
         }
     }
 

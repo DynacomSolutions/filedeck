@@ -39,33 +39,42 @@ impl PathMap {
 
     /// The virtual path of a real path, or `None` when it is outside the root.
     pub fn virtual_of(&self, real: &str) -> Option<String> {
-        let p = if self.root == "/" {
+        // the system may name a folder of the Data volume with its firmlink prefix, or without it
+        let v = if self.root == "/" {
             normalise_event_path(real)
         } else {
-            real
-        };
-        let v = if self.root == "/" {
-            p
-        } else if p == self.root {
-            "/"
-        } else {
-            p.strip_prefix(self.root.as_str())
-                .filter(|r| r.starts_with('/'))?
+            let under = |p: &'_ str| -> Option<String> {
+                if p == self.root {
+                    Some("/".to_owned())
+                } else {
+                    p.strip_prefix(self.root.as_str())
+                        .filter(|r| r.starts_with('/'))
+                        .map(str::to_owned)
+                }
+            };
+            return under(real)
+                .or_else(|| under(normalise_event_path(real)))
+                .map(|v| {
+                    if v.len() > 1 {
+                        v.trim_end_matches('/').to_owned()
+                    } else {
+                        v
+                    }
+                })
+                .map(|v| if v.is_empty() { "/".to_owned() } else { v });
         };
         if !v.starts_with('/') {
             return None;
         }
-        Some(if v.len() > 1 {
+        let v = if v.len() > 1 {
             v.trim_end_matches('/')
         } else {
             v
-        })
-        .map(|v| {
-            if v.is_empty() {
-                "/".to_owned()
-            } else {
-                v.to_owned()
-            }
+        };
+        Some(if v.is_empty() {
+            "/".to_owned()
+        } else {
+            v.to_owned()
         })
     }
 
@@ -212,6 +221,11 @@ mod tests {
         );
         assert_eq!(r.virtual_of("/private/tmp/rootx/a"), None);
         assert_eq!(r.virtual_of("/private/tmp"), None);
+        assert_eq!(
+            r.virtual_of("/System/Volumes/Data/private/tmp/root/a")
+                .as_deref(),
+            Some("/a")
+        );
         assert_eq!(r.real_of("/"), "/private/tmp/root");
         assert_eq!(r.real_of("/a"), "/private/tmp/root/a");
         assert_eq!(m.real_of("/a"), "/a");

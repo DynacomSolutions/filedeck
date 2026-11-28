@@ -84,6 +84,7 @@ fn config(root: &Path, saved: Vec<SavedId>, since: Option<i64>) -> WatchConfig {
         saved,
         saved_since: since,
         saved_min_epoch: since.map(|_| 1),
+        inotify: false,
     }
 }
 

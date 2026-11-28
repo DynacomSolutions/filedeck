@@ -234,6 +234,7 @@ dependencies = [
  "fd-events",
  "fd-fs",
  "fd-store",
+ "rustix",
  "tempfile",
 ]
 

@@ -58,6 +58,8 @@ pub struct WatchConfig {
     /// when the last run's chain of watching began, and its first writer epoch (see `Store::set_meta`)
     pub saved_since: Option<i64>,
     pub saved_min_epoch: Option<i64>,
+    /// Linux: use the interim inotify watcher (there is no other one yet)
+    pub inotify: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

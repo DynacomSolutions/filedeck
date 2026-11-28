@@ -11,6 +11,9 @@ fd-events.workspace = true
 fd-fs.workspace = true
 fd-store.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 

@@ -65,6 +65,7 @@ async fn fx() -> Fx {
             saved: vec![],
             saved_since: None,
             saved_min_epoch: None,
+            inotify: false,
         },
         root.to_str().unwrap(),
         epoch,

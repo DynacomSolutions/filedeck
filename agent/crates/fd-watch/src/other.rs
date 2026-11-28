@@ -1,22 +1,36 @@
-//! No change watcher on this platform yet: the TypeScript agent's fanotify watcher stays in use on Linux.
+//! Platforms without FSEvents. Linux has the interim inotify watcher, when it is asked for (`FILEDECK_WATCH=inotify`): the fanotify watcher
+//! of the TypeScript agent stays in use there. Any other platform has none.
 
 use std::sync::Arc;
 
 use crate::core::Core;
 use crate::model::{Sink, WatchConfig};
 
-pub struct Watcher;
+pub struct Watcher {
+    #[cfg(target_os = "linux")]
+    inner: crate::inotify::Inotify,
+}
 
 impl Watcher {
-    /// Always an error: there is no watcher here.
+    /// An error says why there is no watcher.
+    #[allow(unused_variables)]
     pub fn start(
-        _cfg: WatchConfig,
-        _root_real: &str,
-        _epoch: i64,
-        _sink: Arc<dyn Sink>,
+        cfg: WatchConfig,
+        root_real: &str,
+        epoch: i64,
+        sink: Arc<dyn Sink>,
     ) -> Result<(Self, Arc<Core>), String> {
-        Err("the change watcher of this agent runs on macOS only so far; sizes are answered by jobs".into())
+        #[cfg(target_os = "linux")]
+        if cfg.inotify {
+            let core = Core::new(cfg, root_real, epoch, sink);
+            let inner = crate::inotify::start(&core, root_real)?;
+            return Ok((Self { inner }, core));
+        }
+        Err("the change watcher of this agent runs on macOS only so far (FILEDECK_WATCH=inotify is the interim one on Linux); sizes are answered by jobs".into())
     }
 
-    pub fn stop(self) {}
+    pub fn stop(self) {
+        #[cfg(target_os = "linux")]
+        self.inner.stop();
+    }
 }

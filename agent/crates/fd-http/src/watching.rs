@@ -221,7 +221,7 @@ impl Watching {
         let Some(sizes) = self.sizes.clone() else {
             return;
         };
-        if !self.cfg.watch || !sizes.store.is_writer() {
+        if self.cfg.watch == "off" || !sizes.store.is_writer() {
             return;
         }
         let me = Arc::clone(self);
@@ -260,6 +260,7 @@ impl Watching {
             saved: store.saved_ids().unwrap_or_default(),
             saved_since: store.meta("watch_since").ok().flatten(),
             saved_min_epoch: store.meta("watch_min_epoch").ok().flatten(),
+            inotify: self.cfg.watch == "inotify",
         };
         let (watcher, core) = Watcher::start(wc, &root_real, store.epoch(), self.sink())?;
         *lock(&self.watcher) = Some(watcher);
