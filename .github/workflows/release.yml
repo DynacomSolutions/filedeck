@@ -3,9 +3,20 @@ name: Release
 on:
   push:
     tags: ['v*']
+  # Reruns a release for an existing tag with the current workflow; the tag is never moved.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing stable release tag to release, for example v0.8.1
+        required: true
+        type: string
 
 # No default token rights; each job asks for what it needs.
 permissions: {}
+
+env:
+  # The tag from the push, or the tag typed into a manual run.
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   # Tests, build and chart packaging: read-only token.
@@ -19,6 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           persist-credentials: false
         timeout-minutes: 5
 
@@ -27,7 +39,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tag="$GITHUB_REF_NAME"
+          tag="$RELEASE_TAG"
           if [[ ! "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
             echo "Release tag must be a stable semver vMAJOR.MINOR.PATCH: $tag" >&2
             exit 1
@@ -117,11 +129,12 @@ jobs:
       contents: write
       packages: write
     env:
-      FILEDECK_RELEASE_TAG: ${{ github.ref_name }}
+      FILEDECK_RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
       FILEDECK_RELEASE_VERSION: ${{ needs.verify.outputs.version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
           persist-credentials: false
         timeout-minutes: 5
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -160,24 +173,28 @@ jobs:
             org.opencontainers.image.title=Filedeck
             org.opencontainers.image.description=Web file manager with per-node agents and a hub
         timeout-minutes: 15
-      - name: Install Trivy from release assets
+      - name: Install Trivy from the release asset URL
         env:
-          GH_TOKEN: ${{ github.token }}
           TRIVY_VERSION: 0.69.3
+          # SHA-256 of trivy_0.69.3_Linux-64bit.tar.gz; it matches the checksums file of the Trivy release.
+          TRIVY_SHA256: 1816b632dfe529869c740c0913e36bd1629cb7688bd5634f4a858c1d57c88b75
         run: |
           set -euo pipefail
-          # The action installer reads the release web page, which can fail. Use the API assets.
+          # Plain download URL: no GitHub API or GraphQL call, so the aquasecurity IP allow list does not apply.
           dir="$RUNNER_TEMP/trivy-download"
           mkdir -p "$dir" "$RUNNER_TEMP/trivy-bin"
-          gh release download "v${TRIVY_VERSION}" -R aquasecurity/trivy --dir "$dir" \
-            --pattern "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" \
-            --pattern "trivy_${TRIVY_VERSION}_checksums.txt"
-          (cd "$dir" && sha256sum -c --ignore-missing "trivy_${TRIVY_VERSION}_checksums.txt")
-          tar -xzf "$dir/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" -C "$RUNNER_TEMP/trivy-bin" trivy
+          curl -fsSL --retry 5 --retry-all-errors --max-time 300 -o "$dir/trivy.tar.gz" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256}  $dir/trivy.tar.gz" | sha256sum -c -
+          tar -xzf "$dir/trivy.tar.gz" -C "$RUNNER_TEMP/trivy-bin" trivy
           echo "$RUNNER_TEMP/trivy-bin" >> "$GITHUB_PATH"
         timeout-minutes: 5
       - name: Scan release image for high and critical vulnerabilities
         uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
+        env:
+          # Vulnerability databases come from the mirror.gcr.io copies, not from ghcr.io.
+          TRIVY_DB_REPOSITORY: mirror.gcr.io/aquasec/trivy-db:2
+          TRIVY_JAVA_DB_REPOSITORY: mirror.gcr.io/aquasec/trivy-java-db:1
         with:
           skip-setup-trivy: true
           image-ref: ${{ env.FILEDECK_IMAGE }}
@@ -199,10 +216,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          tag_sha=$(git rev-parse HEAD)
           # Through the API, so the checkout does not have to keep the token in its git config.
-          if gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/stable" -f sha="$GITHUB_SHA" -F force=true >/dev/null 2>&1; then
-            echo "stable moved to $GITHUB_SHA"
+          if gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/stable" -f sha="$tag_sha" -F force=true >/dev/null 2>&1; then
+            echo "stable moved to $tag_sha"
           else
-            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref=refs/tags/stable -f sha="$GITHUB_SHA" >/dev/null
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref=refs/tags/stable -f sha="$tag_sha" >/dev/null
           fi
         timeout-minutes: 5
