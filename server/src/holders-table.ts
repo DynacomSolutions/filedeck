@@ -1,4 +1,4 @@
-import { HF_AGENT, HF_LOST, HF_MT, HF_SHARED, HF_VM, HF_TRUNCATED, HF_VANISHED, HF_ERROR, HT, type HolderRec } from "./holders-proto.ts";
+import { HF_AGENT, HF_LOST, HF_MT, HF_SHARED, HF_UNIX, HF_VM, HF_TRUNCATED, HF_VANISHED, HF_ERROR, HT, type HolderRec } from "./holders-proto.ts";
 
 /**
  * The table "who holds what", kept from the events of `filedeck-holders` (server/native/filedeck-holders.bpf.c). It holds no policy and does no I/O.
@@ -89,6 +89,8 @@ export interface Gaps {
   shared: number[];
   /** a record about descriptors sent in a message was lost: the files in flight are not known */
   scmLost: boolean;
+  /** the calls that were seen that make the kernel hold a file for good: 1 = acct, 2 = quotactl QUOTAON */
+  sticky: number[];
   /** the helper restarted: the files in flight before are not known */
   inflightUnknown: boolean;
   /** the pids that hold an io_uring */
@@ -124,11 +126,12 @@ interface Target {
   indexed: boolean;
   /** (a state that is built apart) the records of its files, for `#install` */
   recs?: Map<string, HolderRec>;
+  /** the events of a snapshot window put on the read: they may be older than what the table has now, so they never change a file record that exists */
+  replay?: boolean;
 }
 
 const WINDOW_EVENTS = 200_000;
-/** how long after the start-up pass of a restarted helper the files that were in flight before are unknown */
-const INFLIGHT_MS = 5 * 60_000;
+
 
 export class HoldersTable {
   readonly files = new Map<string, FileRec>();
@@ -150,10 +153,10 @@ export class HoldersTable {
   events = 0;
   /** a record about descriptors sent in a message was lost: the files in flight are not known until the table is reset */
   scmLost = false;
-  /** the helper started again: files that were in flight in a message before are not known, until the next full read after its start-up pass, or INFLIGHT_MS after that pass */
+  /** the sticky calls that were seen (HT.STICKY): they last until the table is reset */
+  readonly sticky = new Set<number>();
+  /** the helper started: files that were in flight in a message are not known until its start-up pass has read the unix sockets (a kernel without that iterator keeps it) */
   inflightUnknown = false;
-  #inflightSeeds = 0;
-  #inflightUntil = 0;
 
   constructor(opts: { maxHolds?: number } = {}) {
     this.maxHolds = opts.maxHolds ?? 5_000_000;
@@ -197,8 +200,10 @@ export class HoldersTable {
       f.holders.set(t.pid, h);
       this.holdCount++;
     } else {
-      this.#rec(rec); // (the record is shared; it is swept when the state is not installed)
-      t.recs?.set(key, rec);
+      // The record is shared; it is swept when the state is not installed. A replayed event may carry a chain that a move has changed since: it makes a
+      // record that is not there (from what it saw) and never writes over one that is.
+      if (!t.replay || !this.files.has(key)) this.#rec(rec);
+      if (!t.replay || !t.recs?.has(key)) t.recs?.set(key, rec);
       h = emptyHold();
     }
     t.st.holds.set(key, h);
@@ -465,6 +470,15 @@ export class HoldersTable {
   /** Applies one record. Records that say nothing to the table (statistics, hello) are for the manager. */
   apply(rec: HolderRec): void {
     this.events++;
+    if (rec.type === HT.STICKY) {
+      this.sticky.add(rec.aux);
+      return;
+    }
+    if (rec.type === HT.GHOST) {
+      // a file that was queued in a message when the helper started: nobody holds it but the kernel, and it is held until the table is reset
+      this.#ghost(rec);
+      return;
+    }
     if (rec.type === HT.SCM && rec.flags & HF_LOST) {
       this.scmLost = true; // (from the loader: a record about descriptors in a message was lost, for no known pid)
       return;
@@ -481,6 +495,7 @@ export class HoldersTable {
         return;
       case HT.SEEDEND:
         this.#endSeed();
+        if (rec.flags & HF_UNIX) this.inflightUnknown = false;
         return;
       case HT.FORK:
         this.#fork(rec);
@@ -636,7 +651,7 @@ export class HoldersTable {
         nh.pin = true;
       }
     }
-    const t: Target = { pid: rec.pid, st: fresh, indexed: false, recs: win.recs };
+    const t: Target = { pid: rec.pid, st: fresh, indexed: false, recs: win.recs, replay: true };
     // The events of the window go on top of the read. A close is replayed only for a descriptor that this replay opened: the read may have seen a
     // descriptor or not, and a close that the read did not count would take a count that is not there (an extra hold is safe, a missing one is not).
     const opened = new Map<string, number>();
@@ -662,10 +677,21 @@ export class HoldersTable {
     this.#seedDone.add(rec.pid);
   }
 
-  /** the helper started again after an unexpected end: see `inflightUnknown` */
+  /** the helper started: the files in messages are not known until its start-up pass has read the queues of the unix sockets (SEEDEND with HF_UNIX) */
   markInflightUnknown(): void {
     this.inflightUnknown = true;
-    this.#inflightSeeds = 2;
+  }
+
+  #ghost(rec: HolderRec): void {
+    let ghost = this.procs.get(GHOST_PID);
+    if (!ghost) {
+      ghost = HoldersTable.newState("in flight");
+      this.procs.set(GHOST_PID, ghost);
+    }
+    const t: Target = { pid: GHOST_PID, st: ghost, indexed: true };
+    if (this.full) return;
+    const h = this.#hold(t, rec);
+    if (h) h.pin = true;
   }
 
   /** The start-up pass began: pids that it does not meet and that no event named are gone. */
@@ -682,10 +708,7 @@ export class HoldersTable {
     this.#seedDone.clear();
     if (touched) for (const pid of [...this.procs.keys()]) if (pid !== GHOST_PID && !touched.has(pid)) this.dropPid(pid);
     this.seeded = true;
-    if (this.inflightUnknown) {
-      if (--this.#inflightSeeds <= 0) this.inflightUnknown = false;
-      else this.#inflightUntil = Date.now() + INFLIGHT_MS; // (a message that was queued when the helper started has been read by its receiver long before this)
-    }
+
   }
 
   // ---- questions ----
@@ -732,7 +755,7 @@ export class HoldersTable {
       if (st.uring) uring.push(pid);
     }
     for (const pid of this.windows.keys()) if (!dirtyPids.includes(pid) && !unreadable.includes(pid)) dirtyPids.push(pid); // (a snapshot under way is not yet in the table)
-    return { unseeded: !this.seeded, global: this.globalDirty, dirtyPids, unreadable, scmLost: this.scmLost, inflightUnknown: this.inflightUnknown && Date.now() < (this.#inflightUntil || Infinity), shared: shared.sort((x, y) => x - y), uring: uring.sort((x, y) => x - y), full: this.full };
+    return { unseeded: !this.seeded, global: this.globalDirty, dirtyPids, unreadable, scmLost: this.scmLost, sticky: [...this.sticky].sort((x, y) => x - y), inflightUnknown: this.inflightUnknown, shared: shared.sort((x, y) => x - y), uring: uring.sort((x, y) => x - y), full: this.full };
   }
 
   /** The processes that hold a file inside any of the roots (a root is a folder or a file, named by its device and inode number). */
@@ -788,6 +811,7 @@ export class HoldersTable {
     this.globalDirty = false;
     this.full = false;
     this.scmLost = false;
+    this.sticky.clear();
     this.inflightUnknown = false;
     this.#seedTouched = null;
   }

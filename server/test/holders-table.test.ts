@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { HT, HF_AGENT, HF_CUT, HF_ERROR, HF_LOST, HF_MT, HF_SHARED, HF_TRUNCATED, HF_VANISHED, HF_VM, type HolderRec } from "../src/holders-proto.ts";
+import { HT, HF_AGENT, HF_CUT, HF_ERROR, HF_LOST, HF_MT, HF_SHARED, HF_TRUNCATED, HF_UNIX, HF_VANISHED, HF_VM, type HolderRec } from "../src/holders-proto.ts";
 import { GHOST_PID, HoldersTable } from "../src/holders-table.ts";
 
 /**
@@ -321,16 +321,49 @@ test("holders table: files that only a ghost holder has are marked truncated whe
   assert.equal(t.find([root(99)]).get(GHOST_PID)?.uncertain, true, "it now matches every path on its device");
 });
 
-test("holders table: after a restart the files in flight before are unknown until the next full read, or a while after the start-up pass (N10)", () => {
+test("holders table: files in flight are unknown from every start until a start-up pass that read the unix sockets ends; there is no time limit (N10)", () => {
   const t = new HoldersTable();
   t.markInflightUnknown();
   assert.equal(t.gaps().inflightUnknown, true);
   t.beginSeed();
   t.apply(rec(HT.SEEDEND, 0, 0, []));
-  assert.equal(t.gaps().inflightUnknown, true, "the start-up pass is not the next full read");
-  t.beginSeed(); // a full read that the agent asked for
-  t.apply(rec(HT.SEEDEND, 0, 0, []));
+  assert.equal(t.gaps().inflightUnknown, true, "a pass that did not read the sockets does not clear it");
+  t.beginSeed();
+  t.apply(rec(HT.SEEDEND, 0, 0, [], { flags: HF_UNIX }));
   assert.equal(t.gaps().inflightUnknown, false);
+});
+
+test("holders table: a file that the start-up pass found queued in a message is held by the ghost holder, and stays (N10)", () => {
+  const t = new HoldersTable();
+  t.markInflightUnknown();
+  t.beginSeed();
+  t.apply(rec(HT.GHOST, 0, 40, [30, 20, 10, 2]));
+  t.apply(rec(HT.SEEDEND, 0, 0, [], { flags: HF_UNIX }));
+  assert.deepEqual(pids(t, 20), [GHOST_PID]);
+  assert.deepEqual([...t.find([root(20)]).get(GHOST_PID)!.kinds], ["inflight"]);
+  t.beginSeed(); // a later full read does not drop it
+  t.apply(rec(HT.SEEDEND, 0, 0, [], { flags: HF_UNIX }));
+  assert.deepEqual(pids(t, 20), [GHOST_PID]);
+});
+
+test("holders table: a replayed window event never writes an old chain over a file record that a move has changed (X1)", () => {
+  const t = seeded();
+  t.apply(fd(200, 900, [700, 600, 2])); // R holds f = /a/d/f
+  t.apply(rec(HT.SNAPBEG, 100, 0, []));
+  t.apply(fd(100, 900, [700, 600, 2])); // P opens f during its read
+  t.apply(rec(HT.MOVED, 1, 700, [])); // mv /a/d /tree/d
+  t.settleMoves();
+  t.apply(rec(HT.SNAPBEG, 200, 0, []));
+  t.apply(rec(HT.SFD, 200, 900, [700, 500, 2]));
+  t.apply(rec(HT.SNAPEND, 200, 0, [])); // R is read again and sees the new chain
+  assert.deepEqual([...t.files.get(`${DEV}:900`)!.chain], [700, 500, 2]);
+  t.apply(rec(HT.SNAPEND, 100, 0, [])); // P's read ends: the replay of its open
+  assert.deepEqual([...t.files.get(`${DEV}:900`)!.chain], [700, 500, 2], "the new chain stays");
+  t.apply(close(100, 900));
+  t.apply(rec(HT.SNAPBEG, 100, 0, []));
+  t.apply(rec(HT.SNAPEND, 100, 0, []));
+  t.settleMoves();
+  assert.deepEqual(pids(t, 500), [200], "R still holds /tree/d/f");
 });
 
 test("holders table: descriptors that a process sent in a message stay held after it closed them and after it ended (they may be in flight)", () => {

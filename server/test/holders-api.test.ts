@@ -9,7 +9,7 @@ import { Hono } from "hono";
 import type { Config } from "../src/config.ts";
 import type { HelperProc } from "../src/fanwatch.ts";
 import { Holders, PROVEN_FS, fsReason, mountsUnder, parseCgroup, type HoldersAnswer } from "../src/holders.ts";
-import { HF_ERROR, HF_MT, HF_SHARED, HT, encodeRecord, kernelDev } from "../src/holders-proto.ts";
+import { HF_ERROR, HF_MT, HF_SHARED, HF_UNIX, HT, encodeRecord, kernelDev } from "../src/holders-proto.ts";
 import { registerHolderRoutes } from "../src/holders-routes.ts";
 import { agentError } from "../src/agent-routes.ts";
 
@@ -93,7 +93,7 @@ const chainOf = (p: string) => {
   return out;
 };
 async function ready(h: Holders, f: Fake) {
-  f.send({ type: HT.HELLO, aux: 0, chain: [16 << 20] }, { type: HT.SEEDEND });
+  f.send({ type: HT.HELLO, aux: 0, chain: [16 << 20] }, { type: HT.SEEDEND, flags: HF_UNIX });
   await until(() => h.state === "ready");
 }
 const ask = (h: Holders, rel: string): Promise<HoldersAnswer> => h.query(path.join(tmp, rel), "/" + rel);
@@ -222,7 +222,7 @@ test("holders api: lost events of unknown pids make the manager read everything 
   await until(() => f.written.includes("seed\n"));
   const a = await ask(h, "tree");
   assert.equal(a.proven, false);
-  f.send({ type: HT.SEEDEND });
+  f.send({ type: HT.SEEDEND, flags: HF_UNIX });
   await until(() => h.table.seeded);
   assert.equal((await ask(h, "tree")).proven, true);
   h.close();
@@ -231,7 +231,7 @@ test("holders api: lost events of unknown pids make the manager read everything 
 test("holders api: a missing hook that can lose a hold makes every answer unproven", async () => {
   const { h, helpers } = make();
   h.start();
-  helpers[0]!.send({ type: HT.HELLO, aux: 1, chain: [16 << 20] }, { type: HT.SEEDEND });
+  helpers[0]!.send({ type: HT.HELLO, aux: 1, chain: [16 << 20] }, { type: HT.SEEDEND, flags: HF_UNIX });
   await until(() => h.state === "ready");
   const a = await ask(h, "tree");
   assert.equal(a.proven, false);
@@ -263,7 +263,7 @@ test("holders api: a lost record that the helper reports at the sync (pid 0) mak
   assert.equal(a.proven, false);
   assert.ok(f.written.includes("seed\n"), "every process is read again");
   assert.ok(a.reasons.some((r) => /unknown processes were lost|start-up pass/.test(r)), a.reasons.join("; "));
-  f.send({ type: HT.SEEDEND });
+  f.send({ type: HT.SEEDEND, flags: HF_UNIX });
   await until(() => h.table.seeded && !h.table.globalDirty);
   assert.equal((await ask(h, "tree")).proven, true);
   h.close();
@@ -336,11 +336,11 @@ test("holders api: a process that shares its file table, a fork of a multi-threa
 });
 
 test("holders api: a hook that the kernel lacks is named, for each of them", async () => {
-  const names = ["dup3", "dup2", "moves", "pivot_root", "replace_fd", "descriptors in a message", "32-bit dup3", "32-bit dup2", "registered files", "file table of its own", "32-bit unshare", "moves that are not a rename"];
+  const names = ["dup3", "dup2", "moves", "pivot_root", "replace_fd", "descriptors in a message", "32-bit dup3", "32-bit dup2", "registered files", "file table of its own", "32-bit unshare", "moves that are not a rename", "close_range (unshare)", "32-bit close_range", "dup3 exit", "dup2 exit", "__ia32_sys_dup3 exit", "__ia32_sys_dup2 exit", "iter/unix", "acct", "ia32_sys_acct", "quotactl", "ia32_sys_quotactl"];
   for (let i = 0; i < names.length; i++) {
     const { h, helpers } = make();
     h.start();
-    helpers[0]!.send({ type: HT.HELLO, aux: 1 << i, chain: [16 << 20] }, { type: HT.SEEDEND });
+    helpers[0]!.send({ type: HT.HELLO, aux: 1 << i, chain: [16 << 20] }, { type: HT.SEEDEND, flags: HF_UNIX });
     await until(() => h.state === "ready");
     const a = await ask(h, "tree");
     assert.equal(a.proven, false, names[i]);
@@ -435,11 +435,79 @@ test("holders api: the kernel's NFS and SMB servers, a LIO file backstore, a FUS
   }
 });
 
-test("holders api: a sticky lost-message record and a restart of the helper each leave a reason (N1, N10)", async () => {
+test("holders api: file-backed mounts, zram, binfmt_misc, FUSE in other namespaces, built-in servers, md bitmaps, quotas and too many layers each show (N8)", async () => {
+  const fake = fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-holders-root-"));
+  try {
+    const put = (rel: string, text: string) => {
+      fs.mkdirSync(path.dirname(path.join(fake, rel)), { recursive: true });
+      fs.writeFileSync(path.join(fake, rel), text);
+    };
+    fs.mkdirSync(path.join(fake, "tree"), { recursive: true });
+    fs.writeFileSync(path.join(fake, "tree/image.erofs"), "x");
+    fs.writeFileSync(path.join(fake, "tree/qemu-static"), "x");
+    const tdev = kernelDev(fs.statSync(path.join(fake, "tree"), { bigint: true }).dev);
+    const layers = Array.from({ length: 401 }, (_v, i) => `/none/l${i}`).join(":");
+    put("proc/1/mountinfo", [
+      "36 25 8:1 / / rw - ext4 /dev/sda1 rw",
+      `40 36 0:41 / /mnt/img ro - erofs ${fake}/tree/image.erofs ro`,
+      `41 36 ${tdev >>> 20}:${tdev & 0xfffff} / /q rw,relatime - ext4 /dev/sdb rw,usrquota`,
+      `50 36 0:50 / /merged rw - overlay overlay rw,lowerdir=${layers}`,
+    ].join("\n") + "\n");
+    put("sys/block/zram0/backing_dev", `${fake}/tree/zbacking\n`);
+    fs.writeFileSync(path.join(fake, "tree/zbacking"), "x");
+    put("proc/sys/fs/binfmt_misc/qemu-arm", `enabled\ninterpreter ${fake}/tree/qemu-static\nflags: OCF\n`);
+    put("proc/sys/fs/binfmt_misc/register", "");
+    put("sys/fs/fuse/connections/42/waiting", "0");
+    put("sys/module/nfsd/version", "x");
+    put("sys/class/ksmbd-control/x", "x");
+    put("sys/block/md0/md/bitmap/location", "file\n");
+    const { h, helpers } = make({ root: fake, foreignMounts: async () => ({ mounts: [], unreadable: 0 }), kernelHolds: undefined, standingReasons: undefined });
+    h.start();
+    await ready(h, helpers[0]!);
+    const a = await h.query(path.join(fake, "tree"), `${fake}/tree`);
+    assert.deepEqual(a.mounts.map((m) => m.reason).sort(), ["binfmt_misc interpreter", "file-backed mount", "zram backing device"]);
+    assert.equal(a.proven, false);
+    for (const re of [/FUSE connection/, /NFS server/, /SMB server/, /md array md0/, /has quotas on/, /more than 400 overlay layers/]) assert.ok(a.reasons.some((r) => re.test(r)), `${re}: ${a.reasons.join("; ")}`);
+    h.close();
+  } finally {
+    fs.rmSync(fake, { recursive: true, force: true });
+  }
+});
+
+test("holders api: acct and quotactl calls that the helper saw are reasons until it restarts (N8)", async () => {
   const { h, helpers } = make();
   h.start();
   const f = helpers[0]!;
   await ready(h, f);
+  f.send({ type: HT.STICKY, pid: 900, aux: 1 }, { type: HT.STICKY, pid: 901, aux: 2 });
+  await until(() => h.table.sticky.size === 2);
+  const a = await ask(h, "tree");
+  assert.equal(a.proven, false);
+  assert.ok(a.reasons.some((r) => /accounting/.test(r)) && a.reasons.some((r) => /quotas/.test(r)), a.reasons.join("; "));
+  h.close();
+});
+
+test("holders api: a lost-message record is a reason that stays; files in flight are unknown until the start-up pass has read the unix sockets, on every start (N1, N10)", async () => {
+  const { h, helpers } = make();
+  h.start();
+  const f = helpers[0]!;
+  // a start-up pass that did not read the unix sockets (no iter/unix): the answer is not a proof, and nothing makes it one later
+  f.send({ type: HT.HELLO, aux: 0, chain: [16 << 20] }, { type: HT.SEEDEND });
+  await until(() => h.state === "ready");
+  const a0 = await ask(h, "tree");
+  assert.equal(a0.proven, false);
+  assert.ok(a0.reasons.some((r) => /in flight in a message/.test(r)), a0.reasons.join("; "));
+  f.send({ type: HT.DIRTY, pid: 0 });
+  await until(() => f.written.includes("seed\n"));
+  f.send({ type: HT.SEEDEND });
+  await until(() => h.table.seeded && !h.table.globalDirty);
+  assert.equal((await ask(h, "tree")).proven, false, "no time limit and no later pass makes it a proof");
+  // a start that read them, and a lost record about descriptors in a message
+  f.send({ type: HT.DIRTY, pid: 0 });
+  await until(() => f.written.filter((w) => w === "seed\n").length === 2);
+  f.send({ type: HT.SEEDEND, flags: HF_UNIX });
+  await until(() => h.table.seeded && !h.table.globalDirty);
+  assert.equal((await ask(h, "tree")).proven, true);
   f.send({ type: HT.SCM, pid: 0, flags: 1024 });
   await until(() => h.table.scmLost);
   const a = await ask(h, "tree");
@@ -447,10 +515,11 @@ test("holders api: a sticky lost-message record and a restart of the helper each
   assert.ok(a.reasons.some((r) => /in a message was lost/.test(r)), a.reasons.join("; "));
   f.emit("exit", 1, null);
   await until(() => helpers.length === 2);
-  await ready(h, helpers[1]!);
   assert.equal(h.table.scmLost, false, "a new helper starts clean");
+  helpers[1]!.send({ type: HT.HELLO, aux: 0, chain: [16 << 20] }, { type: HT.SEEDEND });
+  await until(() => h.state === "ready");
   const b = await ask(h, "tree");
-  assert.ok(b.reasons.some((r) => /started again/.test(r)), b.reasons.join("; "));
+  assert.ok(b.reasons.some((r) => /in flight in a message/.test(r)), b.reasons.join("; "));
   h.close();
 });
 

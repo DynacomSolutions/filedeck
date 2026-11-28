@@ -63,7 +63,7 @@ export interface Holder {
 export interface HolderMount {
   mountpoint: string;
   fstype: string;
-  reason: "mount inside" | "overlay layer" | "loop device" | "swap file";
+  reason: "mount inside" | "overlay layer" | "loop device" | "swap file" | "file-backed mount" | "zram backing device" | "binfmt_misc interpreter";
 }
 
 export interface HoldersAnswer {
@@ -96,6 +96,17 @@ const SOFT_HOOKS = [
   "unshare (a file table of its own)",
   "__ia32_sys_unshare (32-bit unshare)",
   "d_move (moves that are not a rename)",
+  "close_range (unshare)",
+  "__ia32_sys_close_range (32-bit close_range)",
+  "dup3 exit (the table after the call)",
+  "dup2 exit (the table after the call)",
+  "__ia32_sys_dup3 exit",
+  "__ia32_sys_dup2 exit",
+  "iter/unix (files in flight at start)",
+  "acct",
+  "__ia32_sys_acct",
+  "quotactl",
+  "__ia32_sys_quotactl",
 ] as const;
 
 /** The filesystems that the kernel side does not track (the same list as filedeck-holders.bpf.c `untracked_magic`), by `statfs` type and name */
@@ -191,7 +202,7 @@ export class Holders extends EventEmitter {
     this.#decoder = new HolderDecoder();
     this.#seeding = false;
     this.softMissing = 0;
-    if (this.restarts > 0) this.table.markInflightUnknown(); // (reset above: a restart loses what was in flight)
+    this.table.markInflightUnknown(); // (reset above: until the start-up pass has read the unix sockets, the files in flight are not known)
     const args = ["--ring-mb", String(this.o.ringMb ?? 16), "--ignore", String(process.pid)];
     let p: HelperProc;
     try {
@@ -500,8 +511,10 @@ export class Holders extends EventEmitter {
     if (gaps.shared.length) reasons.push(`${gaps.shared.length} processes share a file table or folders with another process: what one does is not seen as the other's`);
     if (gaps.uring.length) reasons.push(`${gaps.uring.length} processes hold an io_uring with registered files: the ring holds them and no hook sees them`);
     if (gaps.full) reasons.push("the table is full and stopped taking events");
+    if (gaps.sticky.includes(1)) reasons.push("a process turned on process accounting (acct) since the helper started: the kernel holds the accounting file");
+    if (gaps.sticky.includes(2)) reasons.push("a process turned quotas on (quotactl) since the helper started: the kernel holds the quota files");
     if (gaps.scmLost) reasons.push("a record about descriptors sent in a message was lost: the files in flight are not known");
-    if (gaps.inflightUnknown) reasons.push("the helper started again: files that were in flight in a message before are not known until the next full read");
+    if (gaps.inflightUnknown) reasons.push("files that were in flight in a message are not known until the start-up pass has read the unix sockets");
     reasons.push(...(await (this.o.standingReasons ?? ((c) => this.#standingReasons(c)))(standing)));
     for (let i = 0; i < SOFT_HOOKS.length; i++) if (this.softMissing & (1 << i)) reasons.push(`a hook is missing in this kernel: ${SOFT_HOOKS[i]}`);
 
@@ -578,24 +591,27 @@ export class Holders extends EventEmitter {
     return { mounts: out, unreadable, layers };
   }
 
-  /** What the kernel holds without a process: the backing files of loop devices, and the swap files. */
+  /** a file is in the tree when its name is under it, or when it or a folder above it is the tree (by device and inode: a link, a bind mount or another name) */
+  async #inTree(file: string, virtual: string, roots: ReadonlyArray<{ dev: number; ino: number }>): Promise<boolean> {
+    const base = this.o.root === "/" ? "" : this.o.root;
+    if (under(file, virtual)) return true;
+    let p = file;
+    for (let i = 0; i < 64; i++) {
+      const st = await fs.stat(`${base}${p}`, { bigint: true }).catch(() => undefined);
+      if (!st) return false;
+      const dev = kernelDev(st.dev);
+      if (st.ino < 1n << 53n && roots.some((r) => r.dev === dev && r.ino === Number(st.ino))) return true;
+      const up = path.posix.dirname(p);
+      if (up === p) return false;
+      p = up;
+    }
+    return false;
+  }
+
+  /** What the kernel holds without a process: the backing files of loop devices, the swap files, file-backed mounts, zram and binfmt_misc files. */
   async #kernelHolds(virtual: string, roots: ReadonlyArray<{ dev: number; ino: number }>): Promise<{ mounts: HolderMount[]; unreadable: number }> {
     const base = this.o.root === "/" ? "" : this.o.root;
-    /** a backing file is in the tree when its name is under it, or when a folder above it is the tree (by device and inode: a link, a bind mount or another name) */
-    const inTree = async (file: string): Promise<boolean> => {
-      if (under(file, virtual)) return true;
-      let p = file;
-      for (let i = 0; i < 64; i++) {
-        const st = await fs.stat(`${base}${p}`, { bigint: true }).catch(() => undefined);
-        if (!st) return false;
-        const dev = kernelDev(st.dev);
-        if (st.ino < 1n << 53n && roots.some((r) => r.dev === dev && r.ino === Number(st.ino))) return true;
-        const up = path.posix.dirname(p);
-        if (up === p) return false;
-        p = up;
-      }
-      return false;
-    };
+    const inTree = (file: string) => this.#inTree(file, virtual, roots);
     const out: HolderMount[] = [];
     let unreadable = 0;
     try {
@@ -618,6 +634,33 @@ export class Holders extends EventEmitter {
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "ENOENT") unreadable++;
     }
+    // a mount whose source is a file (a file-backed erofs or squashfs mount, a bind mount of a file): the kernel holds the file
+    for (const line of (await this.#hostMountinfo()).split("\n")) {
+      const dash = line.indexOf(" - ");
+      if (dash < 0) continue;
+      const post = line.slice(dash + 3).split(" ");
+      const src = octal(post[1] ?? "");
+      if (post[0] !== "overlay" && src.startsWith("/") && !src.startsWith("/dev/") && (await inTree(src))) out.push({ mountpoint: octal(line.slice(0, dash).split(" ")[4] ?? ""), fstype: post[0] ?? "", reason: "file-backed mount" });
+    }
+    // a zram device that has a file's block device as backing device, and the files of binfmt_misc entries with the F flag (the kernel opens the interpreter)
+    try {
+      for (const n of (await fs.readdir(`${base}/sys/block`)).filter((x) => x.startsWith("zram"))) {
+        const b = (await fs.readFile(`${base}/sys/block/${n}/backing_dev`, "utf8").catch(() => "")).trim();
+        if (b.startsWith("/") && !b.startsWith("/dev/") && (await inTree(b))) out.push({ mountpoint: b, fstype: n, reason: "zram backing device" });
+      }
+    } catch {
+      // no zram
+    }
+    try {
+      for (const n of await fs.readdir(`${base}/proc/sys/fs/binfmt_misc`)) {
+        if (n === "register" || n === "status") continue;
+        const text = await fs.readFile(`${base}/proc/sys/fs/binfmt_misc/${n}`, "utf8").catch(() => "");
+        const interp = /^interpreter (.+)$/m.exec(text)?.[1];
+        if (interp && /^flags:.*F/m.test(text) && (await inTree(interp))) out.push({ mountpoint: interp, fstype: "binfmt_misc", reason: "binfmt_misc interpreter" });
+      }
+    } catch {
+      // no binfmt_misc
+    }
     return { mounts: out, unreadable };
   }
 
@@ -631,17 +674,50 @@ export class Holders extends EventEmitter {
     const base = this.o.root === "/" ? "" : this.o.root;
     const out: string[] = [];
     const modules = await fs.readFile(`${base}/proc/modules`, "utf8").catch(() => "");
-    if (/^nfsd /m.test(modules)) out.push("the kernel NFS server (nfsd) is loaded: its exports hold files that no process holds, and open by handle can move a folder without a rename");
-    if (/^ksmbd /m.test(modules)) out.push("the in-kernel SMB server (ksmbd) is loaded: the files that it has open are no process descriptors");
+    const exists = (p: string) => fs.stat(`${base}${p}`).then(() => true, () => false);
+    // (a module that is built into the kernel is not in /proc/modules: its directory in /sys/module, or its control files, say that it is there)
+    const nfsd = /^nfsd /m.test(modules) || (await exists("/sys/module/nfsd")) || (await exists("/proc/fs/nfsd"));
+    const ksmbd = /^ksmbd /m.test(modules) || (await exists("/sys/module/ksmbd")) || (await exists("/sys/class/ksmbd-control"));
+    if (nfsd) out.push("the kernel NFS server (nfsd) is there: its exports hold files that no process holds, and open by handle can move a folder without a rename");
+    if (ksmbd) out.push("the in-kernel SMB server (ksmbd) is there: the files that it has open are no process descriptors");
     if (/^target_core_file /m.test(modules)) out.push("the LIO target (target_core_file) is loaded: its file backstores hold files in the kernel");
     if (process.arch === "arm64") {
       const el0 = (await fs.readFile(`${base}/sys/devices/system/cpu/aarch32_el0`, "utf8").catch(() => "")).trim();
       if (el0) out.push("this kernel runs 32-bit processes (arm64 aarch32_el0): their dup2 call is not hooked");
     }
+    // a FUSE connection in any mount namespace (the host mount table shows only its own)
+    if ((await fs.readdir(`${base}/sys/fs/fuse/connections`).catch(() => [])).length > 0) out.push("a FUSE connection exists (in some mount namespace): its server can have the kernel hold backing files (passthrough), and no hook sees them");
+    // an md array with a bitmap file: the kernel holds the file
+    try {
+      for (const n of (await fs.readdir(`${base}/sys/block`)).filter((x) => x.startsWith("md"))) {
+        if ((await fs.readFile(`${base}/sys/block/${n}/md/bitmap/location`, "utf8").catch(() => "")).trim() === "file") {
+          out.push(`the md array ${n} keeps its bitmap in a file: the kernel holds it`);
+          break;
+        }
+      }
+    } catch {
+      // no md
+    }
     const info = await this.#hostMountinfo();
+    // quota: the quota files of a filesystem with quotas on are held by the kernel (and the mount options say that they are on)
+    const devOf = (s: string) => {
+      const m = /^(\d+):(\d+)$/.exec(s);
+      return m ? ((Number(m[1]) << 20) | Number(m[2])) >>> 0 : -1;
+    };
+    for (const line of info.split("\n")) {
+      const dash = line.indexOf(" - ");
+      if (dash < 0) continue;
+      const pre = line.slice(0, dash).split(" ");
+      if (devOf(pre[2] ?? "") === ctx.dev && /(?:^|,)(?:usrquota|grpquota|prjquota|usrjquota|grpjquota|jqfmt|quota)(?:[=,]|$)/.test(`${pre[5] ?? ""},${line.slice(dash + 3).split(" ").slice(2).join(" ")}`)) {
+        out.push("the filesystem of the path has quotas on: the kernel holds its quota files");
+        break;
+      }
+    }
     // An overlay that was unmounted lazily (umount -l) is in no mount table and holds its layers. It can only be told by where overlays are: when the path
     // is on a filesystem that an overlay mount uses for a layer, such a mount may have been there.
-    if (await this.#layersOnDevice([...ctx.layers, ...overlayLayers(info)], ctx.dev))
+    const layers = [...new Set([...ctx.layers, ...overlayLayers(info)])];
+    if (layers.length > 400) out.push("more than 400 overlay layers: they were not all checked, and an overlay that was unmounted lazily may hold one on the filesystem of the path");
+    if (await this.#layersOnDevice(layers, ctx.dev))
       out.push("the filesystem of the path holds overlay layers: an overlay that was unmounted lazily holds its layers and is in no mount table");
     for (const line of info.split("\n")) {
       const dash = line.indexOf(" - ");

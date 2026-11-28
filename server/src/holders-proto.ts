@@ -26,6 +26,8 @@ export const HT = {
   SNAPBEG: 30,
   SNAPEND: 31,
   SEEDEND: 32,
+  GHOST: 14,
+  STICKY: 15,
   SYNC: 33,
   STATS: 40,
   HELLO: 41,
@@ -45,6 +47,8 @@ export const HF_AGENT = 64;
 export const HF_VM = 512;
 /** SCM: the loader says that the record of this pid was lost */
 export const HF_LOST = 1024;
+/** SEEDEND: the files that were in flight in messages (queued on unix sockets) were read too */
+export const HF_UNIX = 2048;
 
 export const HDR_BYTES = 56;
 const MAX_RECORD = HDR_BYTES + 8 * 256;

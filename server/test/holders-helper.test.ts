@@ -181,6 +181,9 @@ static const char *ready, *dir_b;
 static volatile int thread_done;
 static void touch(void) { int fd = open(ready, O_CREAT | O_WRONLY, 0600); if (fd >= 0) close(fd); }
 static void *thread(void *a) { (void)a; if (unshare(CLONE_FS) || chdir(dir_b)) _exit(2); thread_done = 1; for (;;) pause(); return 0; }
+static volatile int thread_ready;
+static void *thread_fs(void *a) { (void)a; if (unshare(CLONE_FS)) _exit(2); thread_ready = 1; for (;;) pause(); return 0; }
+static void *thread_cr(void *a) { (void)a; if (syscall(436 /* close_range */, 3, ~0U, 2 /* CLOSE_RANGE_UNSHARE */)) _exit(2); thread_ready = 1; for (;;) pause(); return 0; }
 static char stack[65536];
 static int child(void *a) { if (open((const char *)a, O_RDONLY) < 0) _exit(2); touch(); for (;;) pause(); return 0; }
 int main(int argc, char **argv) {
@@ -193,6 +196,23 @@ int main(int argc, char **argv) {
     if (pthread_create(&t, 0, thread, 0)) return 2;
     while (!thread_done) usleep(1000);
     if (chdir(argv[5])) return 2; /* the main thread moves on: the thread keeps B */
+    touch();
+    for (;;) pause();
+  }
+  if (!strcmp(argv[1], "fsunshare") && argc == 4) { /* fsunshare READY DIR: a thread takes a copy of the folder table, then the main thread leaves the folder */
+    if (chdir(argv[3])) return 2;
+    pthread_t t;
+    if (pthread_create(&t, 0, thread_fs, 0)) return 2;
+    while (!thread_ready) usleep(1000);
+    if (chdir("/")) return 2;
+    touch();
+    for (;;) pause();
+  }
+  if (!strcmp(argv[1], "closerange") && argc == 4) { /* closerange READY FILE: a thread closes every descriptor in a copy of the table; the main thread keeps its own */
+    if (open(argv[3], O_RDONLY) != 3) return 2;
+    pthread_t t;
+    if (pthread_create(&t, 0, thread_cr, 0)) return 2;
+    while (!thread_ready) usleep(1000);
     touch();
     for (;;) pause();
   }
@@ -262,6 +282,40 @@ test("holders helper: two threads with a folder table each are two holds, and th
     const has = async (d: string) => (await holdersOf(h, path.join(tree, d))).holders.some((x) => x.pid === p.pid && x.kinds.includes("cwd"));
     await until(async () => (await has("c")) && (await has("b")), 20_000, "both folders are held");
     assert.equal(await has("a"), false, "the folder that the main thread left is not held");
+  } finally {
+    h.close();
+    killAll();
+  }
+});
+
+test("holders helper: a thread that takes its own folder table (unshare CLONE_FS) and a main thread that leaves: the folder is still held (X2)", { skip: liveSkip, timeout: 120_000 }, async () => {
+  const h = await liveHolders();
+  try {
+    buildProbe();
+    const tree = path.join(work, "fsunshare");
+    fs.mkdirSync(path.join(tree, "d"), { recursive: true });
+    const ready = path.join(work, "fsunshare.ready");
+    const p = start(probeBin, ["fsunshare", ready, path.join(tree, "d")]);
+    await waitFile(ready, "the program is in place");
+    await until(async () => (await holdersOf(h, tree)).holders.some((x) => x.pid === p.pid && x.kinds.includes("cwd")), 20_000, "the thread's folder is held");
+  } finally {
+    h.close();
+    killAll();
+  }
+});
+
+test("holders helper: close_range with CLOSE_RANGE_UNSHARE in a thread does not take the hold of the other threads (X3)", { skip: liveSkip, timeout: 120_000 }, async () => {
+  const h = await liveHolders();
+  try {
+    buildProbe();
+    const tree = path.join(work, "closerange");
+    fs.mkdirSync(tree, { recursive: true });
+    fs.writeFileSync(path.join(tree, "file"), "data");
+    const ready = path.join(work, "closerange.ready");
+    const p = start(probeBin, ["closerange", ready, path.join(tree, "file")]);
+    const code = await Promise.race([new Promise<number | null>((r) => p.once("exit", (c) => r(c))), waitFile(ready, "the program is in place").then(() => -1)]);
+    if (code === 2) return; // close_range is not allowed here
+    await until(async () => (await holdersOf(h, tree)).holders.some((x) => x.pid === p.pid && x.kinds.includes("fd")), 20_000, "the main thread's descriptor is held");
   } finally {
     h.close();
     killAll();
