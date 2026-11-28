@@ -421,14 +421,17 @@ test("holders api: the kernel's NFS and SMB servers, a LIO file backstore, a FUS
     };
     fs.mkdirSync(path.join(fake, "tree"), { recursive: true });
     fs.mkdirSync(path.join(fake, "layers/up"), { recursive: true }); // on the same device as the tree
-    put("proc/modules", "nfsd 1 0 - Live 0x0\nksmbd 1 0 - Live 0x0\ntarget_core_file 1 0 - Live 0x0\n");
+    put("proc/modules", "nfsd 1 0 - Live 0x0\n");
+    put("proc/fs/nfs/exports", "# Version 1.1\n# Path Client(Flags) # IPs\n/srv/x\t*(rw)\n");
+    put("sys/class/ksmbd-control/x", "x");
+    put("sys/kernel/config/target/core/fileio_0/x", "x");
     put("proc/1/mountinfo", `36 25 8:1 / / rw - ext4 /dev/sda1 rw\n40 36 0:40 / /mnt/x rw - fuse.sshfs sshfs rw\n50 36 0:50 / /merged rw - overlay overlay rw,upperdir=/layers/up,workdir=/w\n`);
     const { h, helpers } = make({ root: fake, foreignMounts: async () => ({ mounts: [], unreadable: 0 }), kernelHolds: undefined, standingReasons: undefined });
     h.start();
     await ready(h, helpers[0]!);
     const a = await h.query(path.join(fake, "tree"), "/tree");
     assert.equal(a.proven, false);
-    for (const re of [/NFS server/, /SMB server/, /LIO target/, /FUSE filesystem/, /unmounted lazily/]) assert.ok(a.reasons.some((r) => re.test(r)), `${re}: ${a.reasons.join("; ")}`);
+    for (const re of [/NFS server/, /SMB server/, /LIO target has a file backstore/, /FUSE filesystem/, /unmounted lazily/]) assert.ok(a.reasons.some((r) => re.test(r)), `${re}: ${a.reasons.join("; ")}`);
     h.close();
   } finally {
     fs.rmSync(fake, { recursive: true, force: true });
@@ -459,6 +462,7 @@ test("holders api: file-backed mounts, zram, binfmt_misc, FUSE in other namespac
     put("proc/sys/fs/binfmt_misc/register", "");
     put("sys/fs/fuse/connections/42/waiting", "0");
     put("sys/module/nfsd/version", "x");
+    put("proc/fs/nfs/exports", "# Version 1.1\n/srv/x\t*(rw)\n");
     put("sys/class/ksmbd-control/x", "x");
     put("sys/block/md0/md/bitmap/location", "file\n");
     const { h, helpers } = make({ root: fake, foreignMounts: async () => ({ mounts: [], unreadable: 0 }), kernelHolds: undefined, standingReasons: undefined });
@@ -468,6 +472,25 @@ test("holders api: file-backed mounts, zram, binfmt_misc, FUSE in other namespac
     assert.deepEqual(a.mounts.map((m) => m.reason).sort(), ["binfmt_misc interpreter", "file-backed mount", "zram backing device"]);
     assert.equal(a.proven, false);
     for (const re of [/FUSE connection/, /NFS server/, /SMB server/, /md array md0/, /has quotas on/, /more than 400 overlay layers/]) assert.ok(a.reasons.some((r) => re.test(r)), `${re}: ${a.reasons.join("; ")}`);
+    h.close();
+  } finally {
+    fs.rmSync(fake, { recursive: true, force: true });
+  }
+});
+
+test("holders api: an NFS server that exports nothing, and an idle SMB server, are no reason", async () => {
+  const fake = fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-holders-root-"));
+  try {
+    fs.mkdirSync(path.join(fake, "tree"), { recursive: true });
+    fs.mkdirSync(path.join(fake, "proc/fs/nfs"), { recursive: true });
+    fs.writeFileSync(path.join(fake, "proc/fs/nfs/exports"), "# Version 1.1\n# Path Client(Flags) # IPs\n");
+    fs.mkdirSync(path.join(fake, "sys/module/nfsd"), { recursive: true });
+    fs.mkdirSync(path.join(fake, "sys/module/ksmbd"), { recursive: true });
+    const { h, helpers } = make({ root: fake, foreignMounts: async () => ({ mounts: [], unreadable: 0 }), kernelHolds: undefined, standingReasons: undefined });
+    h.start();
+    await ready(h, helpers[0]!);
+    const a = await h.query(path.join(fake, "tree"), "/tree");
+    assert.equal(a.proven, true, a.reasons.join("; "));
     h.close();
   } finally {
     fs.rmSync(fake, { recursive: true, force: true });

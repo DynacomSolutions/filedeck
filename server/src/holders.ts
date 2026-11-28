@@ -676,11 +676,19 @@ export class Holders extends EventEmitter {
     const modules = await fs.readFile(`${base}/proc/modules`, "utf8").catch(() => "");
     const exists = (p: string) => fs.stat(`${base}${p}`).then(() => true, () => false);
     // (a module that is built into the kernel is not in /proc/modules: its directory in /sys/module, or its control files, say that it is there)
-    const nfsd = /^nfsd /m.test(modules) || (await exists("/sys/module/nfsd")) || (await exists("/proc/fs/nfsd"));
-    const ksmbd = /^ksmbd /m.test(modules) || (await exists("/sys/module/ksmbd")) || (await exists("/sys/class/ksmbd-control"));
-    if (nfsd) out.push("the kernel NFS server (nfsd) is there: its exports hold files that no process holds, and open by handle can move a folder without a rename");
-    if (ksmbd) out.push("the in-kernel SMB server (ksmbd) is there: the files that it has open are no process descriptors");
-    if (/^target_core_file /m.test(modules)) out.push("the LIO target (target_core_file) is loaded: its file backstores hold files in the kernel");
+    // A server that is there but serves nothing holds nothing: the NFS server counts when it exports something (or its export list cannot be read while
+    // its control file system is mounted), the SMB server when its control device exists (only while it runs), the LIO target when it has a file backstore.
+    let nfsd = false;
+    if (/^nfsd /m.test(modules) || (await exists("/sys/module/nfsd")) || (await exists("/proc/fs/nfsd"))) {
+      const exp = await fs.readFile(`${base}/proc/fs/nfs/exports`, "utf8").catch(() => fs.readFile(`${base}/proc/fs/nfsd/exports`, "utf8").catch(() => undefined));
+      if (exp !== undefined) nfsd = exp.split("\n").some((l) => l.trim() !== "" && !l.startsWith("#"));
+      else nfsd = await exists("/proc/fs/nfsd");
+    }
+    const ksmbd = await exists("/sys/class/ksmbd-control");
+    const lio = (await fs.readdir(`${base}/sys/kernel/config/target/core`).catch(() => [] as string[])).some((n) => n.startsWith("fileio_"));
+    if (nfsd) out.push("the kernel NFS server (nfsd) has exports: its exports hold files that no process holds, and open by handle can move a folder without a rename");
+    if (ksmbd) out.push("the in-kernel SMB server (ksmbd) is running: the files that it has open are no process descriptors");
+    if (lio) out.push("the LIO target has a file backstore (fileio): its file backstores hold files in the kernel");
     if (process.arch === "arm64") {
       const el0 = (await fs.readFile(`${base}/sys/devices/system/cpu/aarch32_el0`, "utf8").catch(() => "")).trim();
       if (el0) out.push("this kernel runs 32-bit processes (arm64 aarch32_el0): their dup2 call is not hooked");
