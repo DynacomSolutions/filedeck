@@ -143,6 +143,8 @@ export class GrantStore {
   /** a token was kept after a transient read error: the next request reads the files again */
   private stale = false;
   private loop?: Promise<void>;
+  /** the read in `loop` started in the turn that runs now: a change cannot have come after it began */
+  private fresh = false;
 
   constructor(private readonly o: GrantStoreOptions) {}
 
@@ -280,8 +282,9 @@ export class GrantStore {
   /** Reads the files again, and sets the watches again, when a watch is dead. Called before a token is checked; costs one `stat` for each folder otherwise. */
   async refresh(): Promise<void> {
     if (this.watching) return;
-    // join a read that runs, never queue another: requests that come while a watch cannot be set start no read each
-    await (this.loop ?? this.schedule());
+    // A read that started in an earlier turn may have read the files before the change that this request waits for: it gets one more read (the
+    // flag is one bit, so many requests share it). A read that started in this same turn is joined: it begins after every change so far.
+    await (this.loop && this.fresh ? this.loop : this.schedule());
   }
 
   private watchDir(d: string): void {
@@ -324,6 +327,8 @@ export class GrantStore {
       this.again = true; // one more read after the one that runs: what changed during it is not missed
       return this.loop;
     }
+    this.fresh = true;
+    queueMicrotask(() => (this.fresh = false));
     this.loop = (async () => {
       try {
         do {
