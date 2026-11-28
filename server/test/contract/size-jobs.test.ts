@@ -53,7 +53,14 @@ contractTest("folder size job counts files, folders, links, skips the trash stor
 contractTest("two size requests for one path share one job and one walk", async () => {
   const [a, b] = await Promise.all([post("/api/jobs/size", { path: "/tree/sub" }), post("/api/jobs/size", { path: "/tree/sub" })]);
   const [ja, jb] = [(await a.json()) as Job, (await b.json()) as Job];
-  assert.equal(ja.id, jb.id);
+  if (ja.id !== jb.id) {
+    // A fast agent can finish the first walk before the second request arrives: then the second one rightly starts a new job.
+    // Only a job that was still live when the second request came must be joined.
+    const first = (await (await app.request(`/api/jobs/${ja.id}`)).json()) as Job & { finishedAt?: number };
+    const second = (await (await app.request(`/api/jobs/${jb.id}`)).json()) as Job & { createdAt: number };
+    assert.ok(first.state === "done" && first.finishedAt !== undefined && first.finishedAt <= second.createdAt, "the second request did not join a live job");
+    return;
+  }
   assert.equal(((await (await app.request("/api/jobs")).json()) as { jobs: (Job & { kind: string })[] }).jobs.filter((j) => j.kind === "size" && j.id === ja.id).length, 1);
   assert.equal((await finish(await post("/api/jobs/size", { path: "/tree/sub" }))).state, "done");
 });
