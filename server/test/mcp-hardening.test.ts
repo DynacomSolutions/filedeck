@@ -289,7 +289,7 @@ test("list_changed reaches only the sessions that may see the node where a job a
 test("a session that is initialised after its grant was removed is closed at once", async () => {
   const g = { id: "g", fingerprint: "f1", resources: ["filedeck://"], tools: ["*"], tokenDigest: Buffer.alloc(32) };
   let current: unknown[] = [g];
-  const store = { match: () => g, get grants() { return current; }, onRevoked: () => undefined, stop: () => undefined, start: () => undefined };
+  const store = { match: () => g, get grants() { return current; }, onRevoked: () => undefined, stop: () => undefined, start: () => undefined, refresh: async () => undefined };
   const metrics = new McpMetrics();
   const mcp = new McpHttp({
     grants: store as never,

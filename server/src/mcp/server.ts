@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { readFileSync, watch, type FSWatcher } from "node:fs";
+import { readFileSync, statSync, watch, type FSWatcher } from "node:fs";
 import path from "node:path";
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -23,6 +23,15 @@ import { McpMetrics } from "./metrics.ts";
  *   /mcp/readyz    readiness: 200 while it takes new sessions, 503 from the start of a drain
  * One session has one `McpServer`. Subscriptions are per session and end with it.
  */
+
+const dirId = (d: string): string | undefined => {
+  try {
+    const st = statSync(d);
+    return `${st.dev}:${st.ino}`;
+  } catch {
+    return undefined;
+  }
+};
 
 export const MCP_PATH = "/mcp";
 const MAX_BODY = 4 * 1024 * 1024;
@@ -122,7 +131,8 @@ export class McpHttp {
   private readonly streams = new WeakMap<ServerResponse, { id: string; seq: number }>();
   /** one timer for the next idle expiry; it runs only while a session exists */
   private sweep?: NodeJS.Timeout;
-  private readonly tlsWatchers = new Map<string, FSWatcher>();
+  private readonly tlsWatchers = new Map<string, { w: FSWatcher; id: string }>();
+  private tlsRefresh?: () => void;
   private stopping = false;
   /** sessions and subscriptions that were reserved and are not yet in the maps (see `route`) */
   private readonly pendingSessions = new Map<string, number>();
@@ -214,27 +224,47 @@ export class McpHttp {
     let warned = false;
     const arm = (d: string): void => {
       if (this.stopping || this.tlsWatchers.has(d)) return;
+      const id = dirId(d);
       try {
-        const w = watch(d, reread);
+        const w = watch(d, (kind, name) => {
+          // the folder itself was renamed or removed: the watcher is dead from now on, and the next request sets it again
+          if (kind === "rename" && name === path.basename(d) && this.tlsWatchers.get(d)?.w === w) this.tlsWatchers.get(d)!.id = "dead";
+          reread();
+        });
         w.on("error", (e) => {
           if (!warned) {
             warned = true;
             this.o.log?.(`mcp: the watch of ${d} failed and is set again: ${e.message}`);
           }
           w.close();
-          this.tlsWatchers.delete(d);
+          if (this.tlsWatchers.get(d)?.w === w) this.tlsWatchers.delete(d);
           arm(d);
           reread();
         });
-        this.tlsWatchers.set(d, w);
+        if (id === undefined) w.close();
+        else this.tlsWatchers.set(d, { w, id });
       } catch (e) {
         if (!warned) {
           warned = true;
-          this.o.log?.(`mcp: the folder ${d} cannot be watched: ${(e as Error).message}`);
+          this.o.log?.(`mcp: the folder ${d} cannot be watched, it is tried again on the next request: ${(e as Error).message}`);
         }
       }
     };
-    for (const d of new Set([path.dirname(tls.cert), path.dirname(tls.key)])) arm(d);
+    const dirs = [...new Set([path.dirname(tls.cert), path.dirname(tls.key)])];
+    for (const d of dirs) arm(d);
+    // on demand, no timer: a folder that was replaced, or whose watch could not be set, is watched again and the files are read again
+    this.tlsRefresh = () => {
+      let again = false;
+      for (const d of dirs) {
+        const e = this.tlsWatchers.get(d);
+        if (e && e.id === dirId(d)) continue;
+        e?.w.close();
+        this.tlsWatchers.delete(d);
+        arm(d);
+        again = true;
+      }
+      if (again) reread();
+    };
     return server;
   }
 
@@ -507,6 +537,9 @@ export class McpHttp {
         metrics.error(gid(), "protocol");
         return this.reply(res, 403, { error: "origin not allowed" });
       }
+      // a grant or token watch that died (a replaced folder, ENOSPC) is mended here, so a rotated or removed token is never accepted
+      await this.o.grants.refresh();
+      this.tlsRefresh?.();
       grant = this.grantOf(req);
       if (!grant) {
         metrics.request(gid(), "unauthorized");
@@ -660,6 +693,13 @@ export class McpHttp {
       await s.transport.handleRequest(req, res, body);
     } finally {
       if (res.writableEnded || res.destroyed) finish();
+      // the SDK refused the first request (406, 415, 400) before the session had an id: no session will ever use this slot
+      if (s.reserved && !s.id) {
+        s.closed = true;
+        this.release(s);
+        s.transport.onclose = undefined;
+        void s.mcp.close().catch(() => undefined);
+      }
     }
   }
 
@@ -698,7 +738,7 @@ export class McpHttp {
   }
 
   private stopTlsWatch(): void {
-    for (const w of this.tlsWatchers.values()) w.close();
+    for (const e of this.tlsWatchers.values()) e.w.close();
     this.tlsWatchers.clear();
   }
 

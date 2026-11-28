@@ -1,11 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { boot, bodyOf, sleep, until, twoAgents, makeCert, type GrantDef } from "./mcp-support.ts";
 import { trackTimers as trackAll } from "./timer-probe.ts";
 
-/** The timer probe of the repo, with the timers of undici (the keep-alive timers of the test client and of the hub's own fetch) left out: they are not FileDeck timers. */
+/** The timer probe of the repo, counting only the timers that the code of `src/mcp/` makes. */
 function trackTimers() {
   const own = new Map<unknown, boolean>();
   const st = globalThis.setTimeout;
@@ -14,7 +15,7 @@ function trackTimers() {
   const ci = globalThis.clearInterval;
   const probe = trackAll();
   const wrapSet = (orig: typeof setTimeout | typeof setInterval) => ((fn: never, ms?: number, ...a: never[]) => {
-    const fromUndici = /undici/.test(new Error().stack ?? "");
+    const fromUndici = !/src\/mcp\//.test(new Error().stack ?? ""); // only timers made by the MCP code
     const x: unknown = (orig as (...x: unknown[]) => unknown)(fn, ms, ...a);
     if (!fromUndici) own.set(x, true);
     return x;
@@ -44,27 +45,29 @@ const nodesUri = "filedeck://nodes";
 const grant = (id: string, over: Partial<GrantDef> = {}): GrantDef => ({ id, token: `${id}-secret-${id.repeat(24)}`, resources: ["filedeck://"], tools: ["*"], ...over });
 
 test("idle: with MCP on and no session there is no timer, and the last session to close leaves none", async (t) => {
-  const b = await boot();
-  t.after(() => b.close());
-  const probe = trackTimers();
+  const probe = trackTimers(); // before the boot: every timer that the start of MCP makes is seen
   t.after(() => probe.restore());
+  const b = await boot({ tls: true });
+  t.after(() => b.close());
   await sleep(300);
   assert.equal(probe.active(), 0, "no session: no timer (grants and TLS use folder watches)");
-  const c = await b.connect();
+  const open = await boot();
+  t.after(() => open.close());
+  const c = await open.connect();
   await c.client.listResources();
   assert.ok(probe.active() > 0, "the probe sees a timer while a session is open");
   await c.close();
-  await until(() => b.mcp.sessionCount === 0);
+  await until(() => open.mcp.sessionCount === 0);
   await until(() => probe.active() === 0, 3000); // the watches end their loops
   assert.equal(probe.active(), 0, "the last session is closed: no timer");
 });
 
 test("a grant change and a token rotation still revoke sessions through the folder watch", async (t) => {
   const g = grant("a");
-  const b = await boot({ grants: [g] });
-  t.after(() => b.close());
   const probe = trackTimers();
   t.after(() => probe.restore());
+  const b = await boot({ grants: [g] });
+  t.after(() => b.close());
   const c = await b.connect();
   await c.client.listResources();
   assert.equal(b.mcp.sessionCount, 1);
@@ -77,9 +80,10 @@ test("a grant change and a token rotation still revoke sessions through the fold
   await until(() => b.mcp.sessionCount === 0);
 });
 
-test("a token file that fails to read with an error other than ENOENT keeps the grant", async (t) => {
+test("a token file that cannot be read for a reason that is not transient turns the grant off (fail closed)", async (t) => {
   const g = grant("a");
-  const b = await boot({ grants: [g] });
+  const lines: string[] = [];
+  const b = await boot({ grants: [g], mcp: { log: (m) => void lines.push(m) } });
   t.after(() => b.close());
   const c = await b.connect();
   await c.client.listResources();
@@ -90,9 +94,10 @@ test("a token file that fails to read with an error other than ENOENT keeps the 
   const list = fs.readFileSync(path.join(b.dir, "grants.json"), "utf8");
   fs.writeFileSync(path.join(b.dir, "grants.json.tmp"), list);
   fs.renameSync(path.join(b.dir, "grants.json.tmp"), path.join(b.dir, "grants.json"));
-  await sleep(500);
-  assert.equal(b.mcp.sessionCount, 1, "the grant stays on a read error");
-  await c.client.listResources();
+  await until(() => lines.some((l) => /grant a is off/.test(l)));
+  await until(() => b.mcp.sessionCount === 0);
+  const res = await fetch(b.url + "/mcp", { method: "POST", headers: { authorization: `Bearer ${g.token}`, "content-type": "application/json", accept: "application/json, text/event-stream" }, body: "{}" });
+  assert.equal(res.status, 401);
 });
 
 test("subscribe: a URI with escapes is canonical before the grant check, and one subscription is stored", async (t) => {
@@ -154,11 +159,11 @@ test("a subscribe that waits when the client unsubscribes is not stored", async 
 });
 
 test("the TLS files are read again on a folder event, with no timer", async (t) => {
+  const probe = trackTimers();
+  t.after(() => probe.restore());
   const lines: string[] = [];
   const b = await boot({ tls: true, mcp: { log: (m) => void lines.push(m) } });
   t.after(() => b.close());
-  const probe = trackTimers();
-  t.after(() => probe.restore());
   const renewed = makeCert(b.dir, "renewed");
   fs.copyFileSync(renewed.cert, b.tls!.cert);
   fs.copyFileSync(renewed.key, b.tls!.key);
@@ -169,12 +174,152 @@ test("the TLS files are read again on a folder event, with no timer", async (t) 
 test("the list watches run only while an event stream is open", async (t) => {
   const b = await boot();
   t.after(() => b.close());
-  const c = await b.connect();
-  await until(() => b.mcp.sessionCount === 1);
-  await until(() => (b.agent.state.hits.get("/api/jobs") ?? 0) >= 1);
-  await c.close();
-  await until(() => b.mcp.sessionCount === 0);
-  const before = b.agent.state.hits.get("/api/jobs") ?? 0;
-  await sleep(500);
-  assert.equal(b.agent.state.hits.get("/api/jobs") ?? 0, before, "no stream, no poll");
+  const headers = { authorization: `Bearer ${b.token}`, "content-type": "application/json", accept: "application/json, text/event-stream" };
+  // a session that is opened by hand and never opens a GET stream
+  const res = await fetch(b.url + "/mcp", { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "p", version: "1" } } }) });
+  assert.equal(res.status, 200);
+  await res.text();
+  assert.equal(b.mcp.sessionCount, 1);
+  await sleep(600);
+  assert.equal(b.agent.state.hits.get("/api/jobs") ?? 0, 0, "no stream, no poll");
+});
+
+test("a request that the SDK refuses before the session has an id does not leak a slot", async (t) => {
+  const b = await boot();
+  t.after(() => b.close());
+  const init = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "p", version: "1" } } });
+  const bad = { authorization: `Bearer ${b.token}`, "content-type": "application/json", accept: "application/json" }; // no text/event-stream: 406
+  const good = { ...bad, accept: "application/json, text/event-stream" };
+  const codes = new Set<number>();
+  for (let i = 0; i < 300; i += 25) {
+    await Promise.all(Array.from({ length: 25 }, async () => {
+      const r = await fetch(b.url + "/mcp", { method: "POST", headers: bad, body: init });
+      codes.add(r.status);
+      await r.text();
+    }));
+  }
+  assert.deepEqual([...codes], [406]);
+  const r = await fetch(b.url + "/mcp", { method: "POST", headers: good, body: init });
+  assert.equal(r.status, 200, "the slots of the refused requests were given back");
+  await r.text();
+  // the same for a bad Content-Type (415)
+  const r2 = await fetch(b.url + "/mcp", { method: "POST", headers: { ...good, "content-type": "text/plain" }, body: init });
+  assert.ok([400, 415].includes(r2.status));
+});
+
+const listFile = (dir: string, tokenFile: string, extra = {}) => {
+  const file = path.join(dir, "grants.json");
+  fs.writeFileSync(file + ".tmp", JSON.stringify([{ id: "a", tokenFile, resources: ["filedeck://"], tools: ["*"], ...extra }]));
+  fs.renameSync(file + ".tmp", file);
+  return file;
+};
+const TOKEN = (n: string) => `${n}-token-` + n.repeat(24);
+
+test("a replaced folder, a nested key path rotated twice and a watch that could not be set: a rotated or removed token is refused on the next request", async (t) => {
+  const { GrantStore } = await import("../src/mcp/grants.ts");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-grants-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  // 1. the folder of the files is replaced (a new folder takes the place of the old one)
+  const dir = path.join(root, "one");
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, "token"), TOKEN("a"));
+  const store = new GrantStore({ file: listFile(dir, path.join(dir, "token")), log: () => undefined });
+  await store.reload();
+  store.start();
+  t.after(() => store.stop());
+  assert.ok(store.match(TOKEN("a")));
+  fs.renameSync(dir, dir + ".old");
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, "token"), TOKEN("b"));
+  listFile(dir, path.join(dir, "token"));
+  await store.refresh();
+  assert.equal(store.match(TOKEN("a")), undefined, "the old token is refused");
+  assert.ok(store.match(TOKEN("b")), "the new token works");
+  await store.refresh();
+  assert.equal(store.watching, true, "the folder is watched again");
+
+  // 2. a nested key path, as the kubelet makes it: <dir>/sub/token is <dir>/..data/sub/token, and `..data` is swapped
+  const kdir = path.join(root, "kube");
+  fs.mkdirSync(kdir);
+  const publish = (version: string, token: string) => {
+    const real = path.join(kdir, `..${version}`);
+    fs.mkdirSync(path.join(real, "sub"), { recursive: true });
+    fs.writeFileSync(path.join(real, "sub", "token"), token);
+    fs.symlinkSync(`..${version}`, path.join(kdir, "..data.tmp"));
+    fs.renameSync(path.join(kdir, "..data.tmp"), path.join(kdir, "..data"));
+    if (!fs.existsSync(path.join(kdir, "sub"))) fs.symlinkSync(path.join("..data", "sub"), path.join(kdir, "sub"));
+  };
+  publish("v1", TOKEN("c"));
+  const kstore = new GrantStore({ file: listFile(kdir, path.join(kdir, "sub", "token")), log: () => undefined });
+  await kstore.reload();
+  kstore.start();
+  t.after(() => kstore.stop());
+  assert.ok(kstore.match(TOKEN("c")));
+  for (const [v, tok] of [["v2", TOKEN("d")], ["v3", TOKEN("e")]] as const) {
+    publish(v, tok);
+    await kstore.refresh();
+    await until(() => !!kstore.match(tok));
+    assert.equal(kstore.match(tok)?.id, "a", `${v}: the rotated token works`);
+  }
+  assert.equal(kstore.match(TOKEN("c")), undefined);
+  assert.equal(kstore.match(TOKEN("d")), undefined, "the token before the last one is refused");
+
+  // 3. a watch that cannot be set at start (the folder of a token file is missing): the files are read on demand
+  const late = path.join(root, "late");
+  const gfile = listFile(root, path.join(late, "token"));
+  const lstore = new GrantStore({ file: gfile, log: () => undefined });
+  await lstore.reload();
+  lstore.start();
+  t.after(() => lstore.stop());
+  assert.equal(lstore.match(TOKEN("f")), undefined);
+  assert.equal(lstore.watching, false);
+  fs.mkdirSync(late);
+  fs.writeFileSync(path.join(late, "token"), TOKEN("f"));
+  await lstore.refresh();
+  assert.ok(lstore.match(TOKEN("f")), "the grant is on once the folder exists");
+  fs.rmSync(path.join(late, "token"));
+  fs.rmSync(late, { recursive: true });
+  await lstore.refresh();
+  assert.equal(lstore.match(TOKEN("f")), undefined, "a removed token is refused on the next request");
+});
+
+test("a request mends a dead watch of the hub's grants folder: the folder is replaced and the old token is refused", async (t) => {
+  const g = grant("a");
+  const b = await boot({ grants: [g] });
+  t.after(() => b.close());
+  const headers = (tok: string) => ({ authorization: `Bearer ${tok}`, "content-type": "application/json", accept: "application/json, text/event-stream" });
+  const init = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "p", version: "1" } } });
+  fs.renameSync(b.dir, b.dir + ".old");
+  t.after(() => fs.rmSync(b.dir + ".old", { recursive: true, force: true }));
+  fs.mkdirSync(b.dir);
+  b.setGrants([grant("a", { token: "rotated-" + "r".repeat(24) })]);
+  const old = await fetch(b.url + "/mcp", { method: "POST", headers: headers(g.token), body: init });
+  assert.equal(old.status, 401);
+  const fresh = await fetch(b.url + "/mcp", { method: "POST", headers: headers("rotated-" + "r".repeat(24)), body: init });
+  assert.equal(fresh.status, 200);
+});
+
+test("a `..data` link swap in a mounted folder revokes the old token", async (t) => {
+  const { GrantStore } = await import("../src/mcp/grants.ts");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-swap-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const mk = (v: string, tok: string) => {
+    fs.mkdirSync(path.join(root, `..${v}`));
+    fs.writeFileSync(path.join(root, `..${v}`, "token"), tok);
+    fs.symlinkSync(`..${v}`, path.join(root, "..data.tmp"));
+    fs.renameSync(path.join(root, "..data.tmp"), path.join(root, "..data"));
+  };
+  mk("1", TOKEN("g"));
+  if (!fs.existsSync(path.join(root, "token"))) fs.symlinkSync(path.join("..data", "token"), path.join(root, "token"));
+  const store = new GrantStore({ file: listFile(root, path.join(root, "token")), log: () => undefined });
+  await store.reload();
+  const revoked: string[][] = [];
+  store.onRevoked((ids) => void revoked.push(ids));
+  store.start();
+  t.after(() => store.stop());
+  mk("2", TOKEN("h"));
+  await until(() => revoked.length > 0); // the event of the folder, not a request, did it
+  assert.equal(store.match(TOKEN("g")), undefined);
+  assert.ok(store.match(TOKEN("h")));
 });
