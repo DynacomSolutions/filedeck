@@ -24,6 +24,7 @@ import { makeThumbnailer } from "./thumbs.ts";
 import { createSourceApp } from "./sources/source-app.ts";
 import { buildSources } from "./sources/registry.ts";
 import type { SourceBackend } from "./sources/types.ts";
+import { nodeProbe } from "./node-probe.ts";
 import { canUseNode, isAgentAuthPath, isOpenProbe, NoAccessError, normaliseAgentPath, withAgentToken } from "./agent-auth.ts";
 import { agentFetch, type AgentFetchInit } from "./agent-fetch.ts";
 import { ChildListError, listChildren } from "./child-list.ts";
@@ -521,6 +522,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     return c.json(await groupIO.join(nodes, unavailable, c.get("storageSizesOnly")), 200);
   });
 
+  const probe = nodeProbe();
   app.get("/api/nodes", async (c) => {
     // a system account sees only the machines where it exists: wait (at most 2 s) for answers that are missing or old
     const id = currentUser();
@@ -530,12 +532,8 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     const rootsOf = (node: string) => (cfg.auth && id?.kind === "virt" && Object.hasOwn(id.nodes, node) ? { roots: id.nodes[node]!.grants.map((g) => g.path) } : {});
     const nodes = await Promise.all(
       cfg.nodes.filter((n) => mayUse(n.name)).map(async (n) => {
-        try {
-          const r = await fetch(`${n.url}/healthz`, { signal: AbortSignal.timeout(2000) }); // open probe: no token needed
-          return { name: n.name, online: r.ok, ...rootsOf(n.name) };
-        } catch {
-          return { name: n.name, online: false, ...rootsOf(n.name) };
-        }
+        // open probe: no token needed; one slow answer from a busy agent does not make it offline (node-probe.ts)
+        return { name: n.name, online: await probe(n.name, n.url), ...rootsOf(n.name) };
       }),
     );
     // with sign-in on, only the sources the caller has access to; one it may only read says so

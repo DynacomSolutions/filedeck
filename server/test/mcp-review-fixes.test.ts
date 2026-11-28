@@ -450,3 +450,43 @@ test("a `..data` link swap in a mounted folder revokes the old token", async (t)
   assert.equal(store.match(TOKEN("g")), undefined);
   assert.ok(store.match(TOKEN("h")));
 });
+
+test("a refresh never joins a read that started before the change: it makes one more read", async (t) => {
+  const { GrantStore } = await import("../src/mcp/grants.ts");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-late-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dir = path.join(root, "one");
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, "token"), TOKEN("a"));
+  const file = listFile(dir, path.join(dir, "token"));
+  // the read of the token file that the start makes is held until the folder was replaced: it ends with the old token
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  let hold = false;
+  const store = new GrantStore({
+    file,
+    log: () => undefined,
+    read: async (f) => {
+      const text = fs.readFileSync(f, "utf8");
+      if (hold && f.endsWith("token")) {
+        hold = false;
+        await held;
+      }
+      return text;
+    },
+  });
+  await store.reload();
+  hold = true;
+  store.start(); // the read that it starts is held, with the old token
+  await until(() => !hold);
+  fs.renameSync(dir, dir + ".old");
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, "token"), TOKEN("b"));
+  listFile(dir, path.join(dir, "token"));
+  const done = store.refresh();
+  release();
+  await done;
+  t.after(() => store.stop());
+  assert.equal(store.match(TOKEN("a")), undefined, "the old token is refused");
+  assert.ok(store.match(TOKEN("b")), "the new token works");
+});
