@@ -41,6 +41,10 @@ export const HF_MT = 16;
 export const HF_CUT = 32;
 /** FORK: the parent is the agent (it is not in the table) */
 export const HF_AGENT = 64;
+/** FORK: the child shares the address space with the parent (CLONE_VM, not CLONE_THREAD) */
+export const HF_VM = 512;
+/** SCM: the loader says that the record of this pid was lost */
+export const HF_LOST = 1024;
 
 export const HDR_BYTES = 56;
 const MAX_RECORD = HDR_BYTES + 8 * 256;

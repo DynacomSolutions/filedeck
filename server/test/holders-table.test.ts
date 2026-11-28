@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { HT, HF_AGENT, HF_CUT, HF_ERROR, HF_MT, HF_SHARED, HF_TRUNCATED, HF_VANISHED, type HolderRec } from "../src/holders-proto.ts";
+import { HT, HF_AGENT, HF_CUT, HF_ERROR, HF_LOST, HF_MT, HF_SHARED, HF_TRUNCATED, HF_VANISHED, HF_VM, type HolderRec } from "../src/holders-proto.ts";
 import { GHOST_PID, HoldersTable } from "../src/holders-table.ts";
 
 /**
@@ -207,23 +207,130 @@ test("holders table: a chain that was read while a rename ran matches every path
   assert.equal(t.find([root(10)]).get(70)?.uncertain, false);
 });
 
-test("holders table: a process with an io_uring is a gap; a read that shows no ring clears it; a child has the ring's descriptor too", () => {
+test("holders table: a process with an io_uring is a gap until it ends, also after a read that shows no ring (a ring with no descriptor); a child has it too", () => {
   const t = seeded();
   t.apply(rec(HT.URING, 71, 0, [], { aux: 1 }));
   t.apply(rec(HT.URING, 76, 0, [])); // a ring without registered files
   assert.deepEqual(t.gaps().uring, [71]);
-  assert.deepEqual(t.gaps().uring, [71]);
   t.apply(rec(HT.FORK, 71, 0, [], { aux: 72 }));
   assert.deepEqual(t.gaps().uring, [71, 72]);
+  t.markDirty(71);
   t.apply(rec(HT.SNAPBEG, 71, 0, []));
-  t.apply(rec(HT.SNAPEND, 71, 0, []));
-  assert.deepEqual(t.gaps().uring, [72], "the read found no ring in 71");
-  t.apply(rec(HT.SNAPBEG, 72, 0, []));
-  t.apply(rec(HT.SURING, 72, 0, [], { aux: 1 }));
-  t.apply(rec(HT.SNAPEND, 72, 0, []));
-  assert.deepEqual(t.gaps().uring, [72], "the read found it");
+  t.apply(rec(HT.SNAPEND, 71, 0, [])); // the iterators see no ring descriptor (IORING_REGISTER_RING_FDS then close, or REGISTERED_FD_ONLY)
+  assert.deepEqual(t.gaps().uring, [71, 72], "the mark stays: the read cannot show a ring with no descriptor");
   t.apply(rec(HT.EXIT, 72, 0, []));
+  assert.deepEqual(t.gaps().uring, [71]);
+  t.apply(rec(HT.EXIT, 71, 0, []));
   assert.deepEqual(t.gaps().uring, []);
+});
+
+test("holders table: a file record that another process released during a snapshot window does not drop the snapshot's hold (B1)", () => {
+  const t = seeded();
+  t.apply(fd(50, 40));
+  t.apply(rec(HT.SNAPBEG, 100, 0, []));
+  t.apply(rec(HT.SFD, 100, 40, [30, 20, 10, 2]));
+  t.apply(rec(HT.EXIT, 50, 0, [])); // the table's record of the file goes with its last holder
+  t.apply(rec(HT.SNAPEND, 100, 0, []));
+  assert.deepEqual(pids(t, 20), [100], "the hold of the snapshot is in the table");
+  assert.equal(t.size().holds, 1);
+  assert.deepEqual(t.gaps().dirtyPids, []);
+});
+
+test("holders table: a close in a window of a descriptor that the read had not reached keeps the hold and reads the process again (B2)", () => {
+  const t = seeded();
+  t.apply(rec(HT.SNAPBEG, 100, 0, []));
+  t.apply(rec(HT.SFD, 100, 40, [30, 20, 10, 2], { aux: 1 })); // fd 1 on the file, seen
+  t.apply(close(100, 40)); // fd 2 on the same file, closed before the iterator reached it: the read never counted it
+  t.apply(rec(HT.SNAPEND, 100, 0, []));
+  assert.deepEqual(pids(t, 20), [100], "fd 1 still holds the file");
+  assert.deepEqual(t.gaps().dirtyPids, [100], "and the process is read again");
+});
+
+test("holders table: an open and its close in one window cancel; the hold of the read stays", () => {
+  const t = seeded();
+  t.apply(rec(HT.SNAPBEG, 100, 0, []));
+  t.apply(rec(HT.SFD, 100, 40, [30, 20, 10, 2]));
+  t.apply(fd(100, 41, [30, 20, 10, 2]));
+  t.apply(close(100, 41));
+  t.apply(rec(HT.SNAPEND, 100, 0, []));
+  assert.deepEqual(pids(t, 40), [100]);
+  assert.deepEqual(pids(t, 41), []);
+  assert.deepEqual(t.gaps().dirtyPids, []);
+});
+
+test("holders table: a dirty mark or a move during an open window is not lost at install (B3)", () => {
+  const t = seeded();
+  t.apply(rec(HT.CWD, 100, 70, [60, 2], { key: 1n }));
+  t.markDirty(100);
+  t.apply(rec(HT.SNAPBEG, 100, 0, []));
+  t.apply(rec(HT.SCWD, 100, 70, [60, 2], { key: 1n })); // read before the move
+  t.apply(rec(HT.MOVED, 1, 70, [])); // mv /a/d /tree/d
+  t.settleMoves(); // a question in progress marks the old state
+  t.apply(rec(HT.SNAPEND, 100, 0, []));
+  assert.deepEqual(t.gaps().dirtyPids, [100], "the installed state is read again");
+  // a lost-event mark during the window
+  const u = seeded();
+  u.apply(rec(HT.SNAPBEG, 101, 0, []));
+  u.apply(rec(HT.DIRTY, 101, 0, []));
+  u.apply(rec(HT.SNAPEND, 101, 0, []));
+  assert.deepEqual(u.gaps().dirtyPids, [101]);
+});
+
+test("holders table: a fork from a process in a sharing group, or in a vm group, is read again (B4, N11)", () => {
+  const t = seeded();
+  t.apply(rec(HT.FORK, 100, 0, [], { aux: 101, flags: HF_SHARED }));
+  t.apply(fd(101, 40));
+  t.apply(rec(HT.FORK, 100, 0, [], { aux: 102 })); // 100 forks 102: a copy of the shared table that 100's own state does not have
+  assert.deepEqual(t.gaps().dirtyPids.includes(102), true);
+  t.apply(rec(HT.EXIT, 101, 0, []));
+  t.apply(rec(HT.EXIT, 100, 0, []));
+  assert.deepEqual(t.gaps().dirtyPids.includes(102), true, "still read again: nothing says what it holds");
+  // a vfork child shares the address space with the parent until it execs
+  const v = seeded();
+  v.apply(rec(HT.FORK, 200, 0, [], { aux: 201, flags: HF_VM }));
+  assert.deepEqual(v.gaps().shared, [200, 201]);
+  v.apply(rec(HT.EXECBEG, 201, 0, []));
+  assert.deepEqual(v.gaps().shared, [], "the child has its own address space after exec");
+  assert.deepEqual(v.gaps().dirtyPids, [200], "the parent is read again");
+  const w = seeded();
+  w.apply(rec(HT.FORK, 300, 0, [], { aux: 301, flags: HF_VM }));
+  w.apply(rec(HT.EXIT, 301, 0, []));
+  assert.deepEqual(w.gaps().shared, []);
+});
+
+test("holders table: a lost message record (from the loader) is a reason that stays until the table is reset (N1)", () => {
+  const t = seeded();
+  t.apply(rec(HT.SCM, 0, 0, [], { flags: HF_LOST }));
+  assert.equal(t.gaps().scmLost, true);
+  assert.equal(t.procs.has(0), false, "no state is made for pid 0");
+  t.beginSeed();
+  t.apply(rec(HT.SEEDEND, 0, 0, []));
+  assert.equal(t.gaps().scmLost, true, "a read of the processes cannot find it");
+  t.reset();
+  assert.equal(t.gaps().scmLost, false);
+});
+
+test("holders table: files that only a ghost holder has are marked truncated when a move comes, and no read is asked for pid 0 (N6)", () => {
+  const t = seeded();
+  t.apply(fd(73));
+  t.apply(rec(HT.SCM, 73, 0, []));
+  t.apply(rec(HT.EXIT, 73, 0, []));
+  t.apply(rec(HT.MOVED, 1, 20, []));
+  assert.deepEqual(t.settleMoves(), [], "pid 0 is not read");
+  assert.equal(t.files.get(`${DEV}:40`)!.truncated, true);
+  assert.equal(t.find([root(99)]).get(GHOST_PID)?.uncertain, true, "it now matches every path on its device");
+});
+
+test("holders table: after a restart the files in flight before are unknown until the next full read, or a while after the start-up pass (N10)", () => {
+  const t = new HoldersTable();
+  t.markInflightUnknown();
+  assert.equal(t.gaps().inflightUnknown, true);
+  t.beginSeed();
+  t.apply(rec(HT.SEEDEND, 0, 0, []));
+  assert.equal(t.gaps().inflightUnknown, true, "the start-up pass is not the next full read");
+  t.beginSeed(); // a full read that the agent asked for
+  t.apply(rec(HT.SEEDEND, 0, 0, []));
+  assert.equal(t.gaps().inflightUnknown, false);
 });
 
 test("holders table: descriptors that a process sent in a message stay held after it closed them and after it ended (they may be in flight)", () => {

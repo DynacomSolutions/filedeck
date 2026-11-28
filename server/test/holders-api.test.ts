@@ -76,7 +76,7 @@ async function until(f: () => boolean, ms = 3000): Promise<void> {
 
 function make(extra: Partial<ConstructorParameters<typeof Holders>[0]> = {}) {
   const helpers: Fake[] = [];
-  const h = new Holders({ helper: "/fake/filedeck-holders", root: "/", settleMs: 150, readMs: 400, mapsFreshMs: 60_000, restartMinMs: 5, syncMs: 300, provenFs: "any", foreignMounts: async () => ({ mounts: [], unreadable: 0 }), kernelHolds: async () => ({ mounts: [], unreadable: 0 }), spawn: () => {
+  const h = new Holders({ helper: "/fake/filedeck-holders", root: "/", settleMs: 150, readMs: 400, mapsFreshMs: 60_000, restartMinMs: 5, syncMs: 300, provenFs: "any", foreignMounts: async () => ({ mounts: [], unreadable: 0 }), kernelHolds: async () => ({ mounts: [], unreadable: 0 }), standingReasons: async () => [], spawn: () => {
     const f = new Fake();
     helpers.push(f);
     return f;
@@ -336,7 +336,7 @@ test("holders api: a process that shares its file table, a fork of a multi-threa
 });
 
 test("holders api: a hook that the kernel lacks is named, for each of them", async () => {
-  const names = ["dup3", "dup2", "moves", "pivot_root", "replace_fd", "descriptors in a message", "32-bit dup3", "32-bit dup2", "registered files"];
+  const names = ["dup3", "dup2", "moves", "pivot_root", "replace_fd", "descriptors in a message", "32-bit dup3", "32-bit dup2", "registered files", "file table of its own", "32-bit unshare", "moves that are not a rename"];
   for (let i = 0; i < names.length; i++) {
     const { h, helpers } = make();
     h.start();
@@ -383,6 +383,75 @@ test("holders api: the loop devices and swap files in the path, and overlays of 
   } finally {
     fs.rmSync(fake, { recursive: true, force: true });
   }
+});
+
+test("holders api: a loop device or a swap file is matched by device and inode, through a link or another name, and by the folders above it (N7)", async () => {
+  const fake = fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-holders-root-"));
+  try {
+    const put = (rel: string, text: string) => {
+      fs.mkdirSync(path.dirname(path.join(fake, rel)), { recursive: true });
+      fs.writeFileSync(path.join(fake, rel), text);
+    };
+    fs.mkdirSync(path.join(fake, "tree/sub"), { recursive: true });
+    fs.writeFileSync(path.join(fake, "tree/sub/disk.img"), "x");
+    fs.symlinkSync(path.join(fake, "tree"), path.join(fake, "alias")); // another name for the folder
+    put("sys/block/loop3/loop/backing_file", "/alias/sub/disk.img\n");
+    put("proc/swaps", "Filename Type Size Used Priority\n/alias/sub/disk.img file 1024 0 -2\n");
+    put("proc/1/mountinfo", "36 25 8:1 / / rw - ext4 /dev/sda1 rw\n");
+    const { h, helpers } = make({ root: fake, foreignMounts: undefined, kernelHolds: undefined, standingReasons: undefined });
+    h.start();
+    await ready(h, helpers[0]!);
+    const a = await h.query(path.join(fake, "tree"), "/tree");
+    assert.deepEqual(a.mounts.map((m) => m.reason).sort(), ["loop device", "swap file"], "the backing file has another name and is found by its folder's inode");
+    assert.equal(a.held, true);
+    const b = await h.query(path.join(fake, "tree/sub"), "/tree/sub");
+    assert.equal(b.mounts.length, 2);
+    h.close();
+  } finally {
+    fs.rmSync(fake, { recursive: true, force: true });
+  }
+});
+
+test("holders api: the kernel's NFS and SMB servers, a LIO file backstore, a FUSE mount and a lazily unmounted overlay each give a reason (N8)", async () => {
+  const fake = fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-holders-root-"));
+  try {
+    const put = (rel: string, text: string) => {
+      fs.mkdirSync(path.dirname(path.join(fake, rel)), { recursive: true });
+      fs.writeFileSync(path.join(fake, rel), text);
+    };
+    fs.mkdirSync(path.join(fake, "tree"), { recursive: true });
+    fs.mkdirSync(path.join(fake, "layers/up"), { recursive: true }); // on the same device as the tree
+    put("proc/modules", "nfsd 1 0 - Live 0x0\nksmbd 1 0 - Live 0x0\ntarget_core_file 1 0 - Live 0x0\n");
+    put("proc/1/mountinfo", `36 25 8:1 / / rw - ext4 /dev/sda1 rw\n40 36 0:40 / /mnt/x rw - fuse.sshfs sshfs rw\n50 36 0:50 / /merged rw - overlay overlay rw,upperdir=/layers/up,workdir=/w\n`);
+    const { h, helpers } = make({ root: fake, foreignMounts: async () => ({ mounts: [], unreadable: 0 }), kernelHolds: undefined, standingReasons: undefined });
+    h.start();
+    await ready(h, helpers[0]!);
+    const a = await h.query(path.join(fake, "tree"), "/tree");
+    assert.equal(a.proven, false);
+    for (const re of [/NFS server/, /SMB server/, /LIO target/, /FUSE filesystem/, /unmounted lazily/]) assert.ok(a.reasons.some((r) => re.test(r)), `${re}: ${a.reasons.join("; ")}`);
+    h.close();
+  } finally {
+    fs.rmSync(fake, { recursive: true, force: true });
+  }
+});
+
+test("holders api: a sticky lost-message record and a restart of the helper each leave a reason (N1, N10)", async () => {
+  const { h, helpers } = make();
+  h.start();
+  const f = helpers[0]!;
+  await ready(h, f);
+  f.send({ type: HT.SCM, pid: 0, flags: 1024 });
+  await until(() => h.table.scmLost);
+  const a = await ask(h, "tree");
+  assert.equal(a.proven, false);
+  assert.ok(a.reasons.some((r) => /in a message was lost/.test(r)), a.reasons.join("; "));
+  f.emit("exit", 1, null);
+  await until(() => helpers.length === 2);
+  await ready(h, helpers[1]!);
+  assert.equal(h.table.scmLost, false, "a new helper starts clean");
+  const b = await ask(h, "tree");
+  assert.ok(b.reasons.some((r) => /started again/.test(r)), b.reasons.join("; "));
+  h.close();
 });
 
 test("holders api: the helper's refusal makes the feature unavailable, with the reason, and no error", async () => {

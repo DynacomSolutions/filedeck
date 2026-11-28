@@ -1,4 +1,4 @@
-import { HF_AGENT, HF_MT, HF_SHARED, HF_TRUNCATED, HF_VANISHED, HF_ERROR, HT, type HolderRec } from "./holders-proto.ts";
+import { HF_AGENT, HF_LOST, HF_MT, HF_SHARED, HF_VM, HF_TRUNCATED, HF_VANISHED, HF_ERROR, HT, type HolderRec } from "./holders-proto.ts";
 
 /**
  * The table "who holds what", kept from the events of `filedeck-holders` (server/native/filedeck-holders.bpf.c). It holds no policy and does no I/O.
@@ -68,6 +68,8 @@ export interface ProcState {
   scm: boolean;
   /** the pids that share a file table or folders with this one (this one included), while they all live */
   group?: Set<number>;
+  /** the pids that share the address space with this one (a child made with CLONE_VM and not CLONE_THREAD, such as a vfork), until one of them execs or ends */
+  vm?: Set<number>;
 }
 
 const fileKey = (dev: number, ino: number) => `${dev}:${ino}`;
@@ -83,8 +85,12 @@ export interface Gaps {
   dirtyPids: number[];
   /** the pids that could not be read (the table cannot vouch for them) */
   unreadable: number[];
-  /** the pids that share their file table or folders with another process: the events of one are not the other's */
+  /** the pids that share their file table, folders or address space with another process: the events of one are not the other's */
   shared: number[];
+  /** a record about descriptors sent in a message was lost: the files in flight are not known */
+  scmLost: boolean;
+  /** the helper restarted: the files in flight before are not known */
+  inflightUnknown: boolean;
   /** the pids that hold an io_uring */
   uring: number[];
   /** the table reached its size limit and stopped taking events */
@@ -105,6 +111,10 @@ interface Window {
   /** the snapshot's own records */
   fresh: ProcState;
   overflow: boolean;
+  /** the file records that the snapshot's holds need: another process may release the table's record while the window is open, and then it is made again */
+  recs: Map<string, HolderRec>;
+  /** a lost-event mark or a move came while the window was open: the snapshot may be older than that, so the installed state is read again */
+  dirty: boolean;
 }
 
 /** A change to a state (the table's own, or a snapshot's that is not yet in the table). */
@@ -112,9 +122,13 @@ interface Target {
   pid: number;
   st: ProcState;
   indexed: boolean;
+  /** (a state that is built apart) the records of its files, for `#install` */
+  recs?: Map<string, HolderRec>;
 }
 
 const WINDOW_EVENTS = 200_000;
+/** how long after the start-up pass of a restarted helper the files that were in flight before are unknown */
+const INFLIGHT_MS = 5 * 60_000;
 
 export class HoldersTable {
   readonly files = new Map<string, FileRec>();
@@ -134,6 +148,12 @@ export class HoldersTable {
   readonly #seedDone = new Set<number>();
   /** the number of the events applied */
   events = 0;
+  /** a record about descriptors sent in a message was lost: the files in flight are not known until the table is reset */
+  scmLost = false;
+  /** the helper started again: files that were in flight in a message before are not known, until the next full read after its start-up pass, or INFLIGHT_MS after that pass */
+  inflightUnknown = false;
+  #inflightSeeds = 0;
+  #inflightUntil = 0;
 
   constructor(opts: { maxHolds?: number } = {}) {
     this.maxHolds = opts.maxHolds ?? 5_000_000;
@@ -178,6 +198,7 @@ export class HoldersTable {
       this.holdCount++;
     } else {
       this.#rec(rec); // (the record is shared; it is swept when the state is not installed)
+      t.recs?.set(key, rec);
       h = emptyHold();
     }
     t.st.holds.set(key, h);
@@ -309,6 +330,11 @@ export class HoldersTable {
       case HT.EXECBEG: {
         // exec ends every thread but one: which fs_struct is left is not known, so a process with several is read again
         if (t.st.cwds.size > 1 || t.st.roots.size > 1) t.st.dirty = true;
+        if (t.st.vm) {
+          const g = t.st.vm;
+          t.st.vm = undefined; // (a new address space: the mappings are its own from here)
+          if (t.indexed) this.#leave(t.pid, g, "vm");
+        }
         this.#dropMaps(t);
         const old = t.st.exe;
         if (old) {
@@ -359,15 +385,19 @@ export class HoldersTable {
     if (pid !== GHOST_PID) this.#toGhost(st);
     this.#unindex(pid, st);
     this.procs.delete(pid);
-    const g = st.group;
-    if (g) {
-      g.delete(pid);
-      for (const m of g) {
-        const ms = this.procs.get(m);
-        if (!ms) continue;
-        ms.dirty = true;
-        if (g.size < 2) ms.group = undefined;
-      }
+    this.#leave(pid, st.group, "group");
+    this.#leave(pid, st.vm, "vm");
+  }
+
+  /** a process leaves a sharing group (it ended, or exec gave it a new address space): the others are read again, and the group ends when one is left */
+  #leave(pid: number, g: Set<number> | undefined, field: "group" | "vm"): void {
+    if (!g) return;
+    g.delete(pid);
+    for (const m of g) {
+      const ms = this.procs.get(m);
+      if (!ms) continue;
+      ms.dirty = true;
+      if (g.size < 2) ms[field] = undefined;
     }
   }
 
@@ -402,12 +432,20 @@ export class HoldersTable {
   }
 
   /** puts a state that was built apart in the table, in place of the process's own */
-  #install(pid: number, st: ProcState): void {
+  #install(pid: number, st: ProcState, recs: Map<string, HolderRec>): void {
     const old = this.procs.get(pid);
     for (const [key, h] of st.holds) {
-      const f = this.files.get(key);
+      let f = this.files.get(key);
+      if (!f) {
+        // another process released the record while the snapshot was read: it is made again from what the snapshot saw (a hold is never dropped here)
+        const r = recs.get(key);
+        if (r) f = this.#rec(r);
+      }
       if (f) f.holders.set(pid, h);
-      else st.holds.delete(key);
+      else {
+        st.holds.delete(key);
+        st.dirty = true; // (cannot happen: a hold of the snapshot has a record; if it does, read again)
+      }
     }
     if (old) {
       for (const key of old.holds.keys()) {
@@ -427,11 +465,15 @@ export class HoldersTable {
   /** Applies one record. Records that say nothing to the table (statistics, hello) are for the manager. */
   apply(rec: HolderRec): void {
     this.events++;
+    if (rec.type === HT.SCM && rec.flags & HF_LOST) {
+      this.scmLost = true; // (from the loader: a record about descriptors in a message was lost, for no known pid)
+      return;
+    }
     this.#seedTouched?.add(rec.pid);
     const win = this.windows.get(rec.pid);
     switch (rec.type) {
       case HT.SNAPBEG: {
-        this.windows.set(rec.pid, { events: [], fresh: HoldersTable.newState(), overflow: false });
+        this.windows.set(rec.pid, { events: [], fresh: HoldersTable.newState(), overflow: false, recs: new Map(), dirty: false });
         return;
       }
       case HT.SNAPEND:
@@ -449,6 +491,7 @@ export class HoldersTable {
         return;
       case HT.MOVED:
         this.moved.add(fileKey(rec.dev, rec.ino));
+        for (const w of this.windows.values()) w.dirty = true; // (a snapshot that is being read may have the folder in its old place)
         return;
       case HT.DIRTY:
         if (rec.pid === 0) this.globalDirty = true;
@@ -464,7 +507,7 @@ export class HoldersTable {
         if (!w) return; // a snapshot record without its start: nothing to attach it to
         if (rec.comm) w.fresh.comm = rec.comm;
         // the chain of a file in a snapshot is as new as any: the file record is updated, and the state is built apart
-        this.#apply({ pid: rec.pid, st: w.fresh, indexed: false }, rec);
+        this.#apply({ pid: rec.pid, st: w.fresh, indexed: false, recs: w.recs }, rec);
         return;
       }
       case HT.FD:
@@ -517,6 +560,8 @@ export class HoldersTable {
       st.maps = new Set(parent.maps);
       st.uring = parent.uring; // (it has the ring's descriptor too)
       if (parent.dirty) st.dirty = true;
+      // the parent shares its tables with another process: what that process did to them is not in the parent's state, so the copy is not complete
+      if ((parent.group && parent.group.size > 1) || (parent.vm && parent.vm.size > 1)) st.dirty = true;
     }
     // (a parent that is not in the table holds nothing that is tracked, unless the start-up pass has not read it yet)
     if (this.#seedTouched && !this.#seedDone.has(rec.pid)) st.dirty = true;
@@ -526,6 +571,12 @@ export class HoldersTable {
       const g = ps.group ?? (ps.group = new Set([rec.pid]));
       g.add(child);
       st.group = g;
+    }
+    if (rec.flags & HF_VM) {
+      const ps = this.#state(rec.pid, rec.comm);
+      const g = ps.vm ?? (ps.vm = new Set([rec.pid]));
+      g.add(child);
+      st.vm = g;
     }
     // The kernel copied the file table before this event, and a thread of the parent may have opened or closed a file since (MT); the agent's children
     // may hold what the agent held, and the table has nothing of the agent (AGENT). The child is read: it is unproven until that read ends.
@@ -547,6 +598,8 @@ export class HoldersTable {
       this.globalDirty = true;
       return;
     }
+    const w = this.windows.get(pid);
+    if (w) w.dirty = true; // (the snapshot under way is older than the mark)
     const st = this.#state(pid, "");
     st.dirty = true;
   }
@@ -573,7 +626,9 @@ export class HoldersTable {
     if (old) {
       // what a read of the kernel cannot show: the sharing, the descriptors that were sent (the pins), and that a message was sent
       fresh.group = old.group;
+      fresh.vm = old.vm;
       fresh.scm = old.scm;
+      fresh.uring = old.uring; // (a ring whose descriptor was closed or was never made: the kernel read does not show it; the mark stays until the process ends)
       for (const [key, h] of old.holds) {
         if (!h.pin) continue;
         let nh = fresh.holds.get(key);
@@ -581,13 +636,36 @@ export class HoldersTable {
         nh.pin = true;
       }
     }
-    const t: Target = { pid: rec.pid, st: fresh, indexed: false };
-    for (const ev of win.events) this.#apply(t, ev); // (an event can mark the state: an exec of a process with several folder tables)
+    const t: Target = { pid: rec.pid, st: fresh, indexed: false, recs: win.recs };
+    // The events of the window go on top of the read. A close is replayed only for a descriptor that this replay opened: the read may have seen a
+    // descriptor or not, and a close that the read did not count would take a count that is not there (an extra hold is safe, a missing one is not).
+    const opened = new Map<string, number>();
+    let closedSeen = false;
+    for (const ev of win.events) {
+      const k = fileKey(ev.dev, ev.ino);
+      if (ev.type === HT.FD) opened.set(k, (opened.get(k) ?? 0) + 1);
+      else if (ev.type === HT.CLOSE) {
+        const n = opened.get(k) ?? 0;
+        if (n === 0) {
+          if (fresh.holds.has(k)) closedSeen = true; // (it may have been counted by the read: the process is read again)
+          continue;
+        }
+        opened.set(k, n - 1);
+      }
+      this.#apply(t, ev); // (an event can mark the state: an exec of a process with several folder tables)
+    }
+    if (win.dirty || closedSeen) fresh.dirty = true;
     fresh.failures = 0;
     fresh.readAt = Date.now();
     if (!fresh.comm) fresh.comm = old?.comm ?? "";
-    this.#install(rec.pid, fresh);
+    this.#install(rec.pid, fresh, win.recs);
     this.#seedDone.add(rec.pid);
+  }
+
+  /** the helper started again after an unexpected end: see `inflightUnknown` */
+  markInflightUnknown(): void {
+    this.inflightUnknown = true;
+    this.#inflightSeeds = 2;
   }
 
   /** The start-up pass began: pids that it does not meet and that no event named are gone. */
@@ -604,6 +682,10 @@ export class HoldersTable {
     this.#seedDone.clear();
     if (touched) for (const pid of [...this.procs.keys()]) if (pid !== GHOST_PID && !touched.has(pid)) this.dropPid(pid);
     this.seeded = true;
+    if (this.inflightUnknown) {
+      if (--this.#inflightSeeds <= 0) this.inflightUnknown = false;
+      else this.#inflightUntil = Date.now() + INFLIGHT_MS; // (a message that was queued when the helper started has been read by its receiver long before this)
+    }
   }
 
   // ---- questions ----
@@ -628,7 +710,12 @@ export class HoldersTable {
       if (!s) continue;
       let hit = s.has(f.ino);
       if (!hit) for (let i = 0; i < f.chain.length && !hit; i++) hit = s.has(f.chain[i]!);
-      if (hit) for (const pid of f.holders.keys()) pids.add(pid);
+      if (hit) {
+        for (const pid of f.holders.keys()) {
+          if (pid === GHOST_PID) f.truncated = true; // (nobody can be read for it: it matches every path on its device)
+          else pids.add(pid);
+        }
+      }
     }
     for (const pid of pids) this.markDirty(pid);
     return [...pids];
@@ -641,11 +728,11 @@ export class HoldersTable {
     const uring: number[] = [];
     for (const [pid, st] of this.procs) {
       if (st.dirty) (st.failures >= 3 ? unreadable : dirtyPids).push(pid);
-      if (st.group && st.group.size > 1) shared.push(pid);
+      if ((st.group && st.group.size > 1) || (st.vm && st.vm.size > 1)) shared.push(pid);
       if (st.uring) uring.push(pid);
     }
     for (const pid of this.windows.keys()) if (!dirtyPids.includes(pid) && !unreadable.includes(pid)) dirtyPids.push(pid); // (a snapshot under way is not yet in the table)
-    return { unseeded: !this.seeded, global: this.globalDirty, dirtyPids, unreadable, shared: shared.sort((x, y) => x - y), uring: uring.sort((x, y) => x - y), full: this.full };
+    return { unseeded: !this.seeded, global: this.globalDirty, dirtyPids, unreadable, scmLost: this.scmLost, inflightUnknown: this.inflightUnknown && Date.now() < (this.#inflightUntil || Infinity), shared: shared.sort((x, y) => x - y), uring: uring.sort((x, y) => x - y), full: this.full };
   }
 
   /** The processes that hold a file inside any of the roots (a root is a folder or a file, named by its device and inode number). */
@@ -700,6 +787,8 @@ export class HoldersTable {
     this.seeded = false;
     this.globalDirty = false;
     this.full = false;
+    this.scmLost = false;
+    this.inflightUnknown = false;
     this.#seedTouched = null;
   }
 }

@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
 import fs from "node:fs/promises";
+import path from "node:path";
 import { spawn as nodeSpawn } from "node:child_process";
 import type { HelperProc, SpawnHelper } from "./fanwatch.ts";
 import { HT, HolderDecoder, kernelDev, type HolderRec } from "./holders-proto.ts";
@@ -39,10 +40,13 @@ export interface HoldersOptions {
   /** the filesystems where a proof is given, by `statfs` type: those where `stat` gives the kernel's own device number of the superblock (default: the list
    *  below; "any" for a test on a folder of any filesystem) */
   provenFs?: ReadonlyMap<number, string> | "any";
-  /** the overlay mounts in other mount namespaces that use a folder of the path as a layer (default: read /proc/<pid>/ns/mnt and /proc/<pid>/mountinfo) */
-  foreignMounts?: (virtual: string) => Promise<{ mounts: HolderMount[]; unreadable: number }>;
+  /** the overlay mounts in other mount namespaces that use a folder of the path as a layer (default: read /proc/<pid>/ns/mnt and /proc/<pid>/mountinfo);
+   *  `layers` is every folder that any overlay mount uses (for the lazily unmounted ones, see `lazyOverlay`) */
+  foreignMounts?: (virtual: string) => Promise<{ mounts: HolderMount[]; unreadable: number; layers?: string[] }>;
   /** the loop devices and swap files that are in the path (default: /sys/block/loop*, /proc/swaps) */
-  kernelHolds?: (virtual: string) => Promise<{ mounts: HolderMount[]; unreadable: number }>;
+  kernelHolds?: (virtual: string, roots: ReadonlyArray<{ dev: number; ino: number }>) => Promise<{ mounts: HolderMount[]; unreadable: number }>;
+  /** the reasons that stand while a kernel feature is there that holds files without a process (default: read /proc/modules and the mounts) */
+  standingReasons?: (ctx: { dev: number; layers: string[] }) => Promise<string[]>;
   log?: (s: string) => void;
 }
 
@@ -89,6 +93,9 @@ const SOFT_HOOKS = [
   "__ia32_sys_dup3 (32-bit dup3)",
   "__ia32_sys_dup2 (32-bit dup2)",
   "io_uring_register (registered files)",
+  "unshare (a file table of its own)",
+  "__ia32_sys_unshare (32-bit unshare)",
+  "d_move (moves that are not a rename)",
 ] as const;
 
 /** The filesystems that the kernel side does not track (the same list as filedeck-holders.bpf.c `untracked_magic`), by `statfs` type and name */
@@ -184,6 +191,7 @@ export class Holders extends EventEmitter {
     this.#decoder = new HolderDecoder();
     this.#seeding = false;
     this.softMissing = 0;
+    if (this.restarts > 0) this.table.markInflightUnknown(); // (reset above: a restart loses what was in flight)
     const args = ["--ring-mb", String(this.o.ringMb ?? 16), "--ignore", String(process.pid)];
     let p: HelperProc;
     try {
@@ -463,10 +471,14 @@ export class Holders extends EventEmitter {
     }
 
     // overlays in other mount namespaces, and what the kernel holds without a process (loop devices, swap files)
-    for (const r of [await (this.o.foreignMounts ?? ((v) => this.#foreignMounts(v)))(virtual), await (this.o.kernelHolds ?? ((v) => this.#kernelHolds(v)))(virtual)]) {
+    let standing: { dev: number; layers: string[] };
+    const foreign = await (this.o.foreignMounts ?? ((v) => this.#foreignMounts(v)))(virtual);
+    const kernel = await (this.o.kernelHolds ?? ((v, r) => this.#kernelHolds(v, r)))(virtual, roots);
+    for (const r of [foreign, kernel]) {
       mounts.push(...r.mounts);
       if (r.unreadable) reasons.push(`${r.unreadable} places that could hold the path could not be read (mount namespaces of other users, or a kernel list)`);
     }
+    standing = { dev: kernelDev(st.dev), layers: foreign.layers ?? [] };
 
     if (!(await this.#sync())) reasons.push("the helper did not answer the sync request: records may still be on their way");
     await this.#settle();
@@ -488,6 +500,9 @@ export class Holders extends EventEmitter {
     if (gaps.shared.length) reasons.push(`${gaps.shared.length} processes share a file table or folders with another process: what one does is not seen as the other's`);
     if (gaps.uring.length) reasons.push(`${gaps.uring.length} processes hold an io_uring with registered files: the ring holds them and no hook sees them`);
     if (gaps.full) reasons.push("the table is full and stopped taking events");
+    if (gaps.scmLost) reasons.push("a record about descriptors sent in a message was lost: the files in flight are not known");
+    if (gaps.inflightUnknown) reasons.push("the helper started again: files that were in flight in a message before are not known until the next full read");
+    reasons.push(...(await (this.o.standingReasons ?? ((c) => this.#standingReasons(c)))(standing)));
     for (let i = 0; i < SOFT_HOOKS.length; i++) if (this.softMissing & (1 << i)) reasons.push(`a hook is missing in this kernel: ${SOFT_HOOKS[i]}`);
 
     const all = [...found.values()].sort((a, b) => a.pid - b.pid);
@@ -524,15 +539,16 @@ export class Holders extends EventEmitter {
    * not show it. One process of each other namespace is read. A process whose namespace cannot be read (another user's, without CAP_SYS_PTRACE) counts as
    * unreadable: its namespace may hold such a mount.
    */
-  async #foreignMounts(virtual: string): Promise<{ mounts: HolderMount[]; unreadable: number }> {
+  async #foreignMounts(virtual: string): Promise<{ mounts: HolderMount[]; unreadable: number; layers: string[] }> {
     const proc = `${this.o.root === "/" ? "" : this.o.root}/proc`;
     const out: HolderMount[] = [];
+    const layers: string[] = [];
     let unreadable = 0;
     let names: string[];
     try {
       names = (await fs.readdir(proc)).filter((n) => /^[0-9]+$/.test(n));
     } catch {
-      return { mounts: out, unreadable: 1 };
+      return { mounts: out, unreadable: 1, layers };
     }
     const host = await fs.readlink(`${proc}/1/ns/mnt`).catch(() => undefined);
     if (host === undefined) unreadable++;
@@ -554,23 +570,39 @@ export class Holders extends EventEmitter {
       try {
         const text = await fs.readFile(`${proc}/${pid}/mountinfo`, "utf8");
         out.push(...mountsUnder(text, virtual).filter((m) => m.reason === "overlay layer"));
+        layers.push(...overlayLayers(text));
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== "ENOENT" && (e as NodeJS.ErrnoException).code !== "ESRCH") unreadable++;
       }
     }
-    return { mounts: out, unreadable };
+    return { mounts: out, unreadable, layers };
   }
 
   /** What the kernel holds without a process: the backing files of loop devices, and the swap files. */
-  async #kernelHolds(virtual: string): Promise<{ mounts: HolderMount[]; unreadable: number }> {
+  async #kernelHolds(virtual: string, roots: ReadonlyArray<{ dev: number; ino: number }>): Promise<{ mounts: HolderMount[]; unreadable: number }> {
     const base = this.o.root === "/" ? "" : this.o.root;
+    /** a backing file is in the tree when its name is under it, or when a folder above it is the tree (by device and inode: a link, a bind mount or another name) */
+    const inTree = async (file: string): Promise<boolean> => {
+      if (under(file, virtual)) return true;
+      let p = file;
+      for (let i = 0; i < 64; i++) {
+        const st = await fs.stat(`${base}${p}`, { bigint: true }).catch(() => undefined);
+        if (!st) return false;
+        const dev = kernelDev(st.dev);
+        if (st.ino < 1n << 53n && roots.some((r) => r.dev === dev && r.ino === Number(st.ino))) return true;
+        const up = path.posix.dirname(p);
+        if (up === p) return false;
+        p = up;
+      }
+      return false;
+    };
     const out: HolderMount[] = [];
     let unreadable = 0;
     try {
       for (const n of (await fs.readdir(`${base}/sys/block`)).filter((x) => x.startsWith("loop"))) {
         try {
           const file = (await fs.readFile(`${base}/sys/block/${n}/loop/backing_file`, "utf8")).replace(/\n$/, "").replace(/ \(deleted\)$/, "");
-          if (file && under(file, virtual)) out.push({ mountpoint: file, fstype: n, reason: "loop device" });
+          if (file && (await inTree(file))) out.push({ mountpoint: file, fstype: n, reason: "loop device" });
         } catch (e) {
           if ((e as NodeJS.ErrnoException).code !== "ENOENT" && (e as NodeJS.ErrnoException).code !== "ENXIO") unreadable++; // (a loop device without a file has no such attribute)
         }
@@ -581,12 +613,62 @@ export class Holders extends EventEmitter {
     try {
       for (const line of (await fs.readFile(`${base}/proc/swaps`, "utf8")).split("\n").slice(1)) {
         const name = octal(line.split(/\s+/)[0] ?? "");
-        if (name && under(name, virtual)) out.push({ mountpoint: name, fstype: "swap", reason: "swap file" });
+        if (name && (await inTree(name))) out.push({ mountpoint: name, fstype: "swap", reason: "swap file" });
       }
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "ENOENT") unreadable++;
     }
     return { mounts: out, unreadable };
+  }
+
+  /**
+   * Kernel features that hold files with no process behind them, and that no hook sees. Each one that is there is a reason (it cannot be asked which files):
+   * the kernel NFS server (its exports, and a folder that open by handle joins to a new parent without a rename), the in-kernel SMB server, the LIO target
+   * with file backstores, and a FUSE filesystem (its server can have the kernel hold backing files, "passthrough"). An overlay that was unmounted lazily
+  
+   */
+  async #standingReasons(ctx: { dev: number; layers: string[] }): Promise<string[]> {
+    const base = this.o.root === "/" ? "" : this.o.root;
+    const out: string[] = [];
+    const modules = await fs.readFile(`${base}/proc/modules`, "utf8").catch(() => "");
+    if (/^nfsd /m.test(modules)) out.push("the kernel NFS server (nfsd) is loaded: its exports hold files that no process holds, and open by handle can move a folder without a rename");
+    if (/^ksmbd /m.test(modules)) out.push("the in-kernel SMB server (ksmbd) is loaded: the files that it has open are no process descriptors");
+    if (/^target_core_file /m.test(modules)) out.push("the LIO target (target_core_file) is loaded: its file backstores hold files in the kernel");
+    if (process.arch === "arm64") {
+      const el0 = (await fs.readFile(`${base}/sys/devices/system/cpu/aarch32_el0`, "utf8").catch(() => "")).trim();
+      if (el0) out.push("this kernel runs 32-bit processes (arm64 aarch32_el0): their dup2 call is not hooked");
+    }
+    const info = await this.#hostMountinfo();
+    // An overlay that was unmounted lazily (umount -l) is in no mount table and holds its layers. It can only be told by where overlays are: when the path
+    // is on a filesystem that an overlay mount uses for a layer, such a mount may have been there.
+    if (await this.#layersOnDevice([...ctx.layers, ...overlayLayers(info)], ctx.dev))
+      out.push("the filesystem of the path holds overlay layers: an overlay that was unmounted lazily holds its layers and is in no mount table");
+    for (const line of info.split("\n")) {
+      const dash = line.indexOf(" - ");
+      if (dash >= 0 && /^fuse(\.|$)/.test(line.slice(dash + 3).split(" ")[0] ?? "")) {
+        out.push("a FUSE filesystem is mounted: its server can have the kernel hold backing files (passthrough), and no hook sees them");
+        break;
+      }
+    }
+    return out;
+  }
+
+  async #hostMountinfo(): Promise<string> {
+    return fs.readFile(`${this.o.root === "/" ? "" : this.o.root}/proc/1/mountinfo`, "utf8").catch(() => "");
+  }
+
+  /** is any of these folders on the device? (at most 400 are asked, once each) */
+  async #layersOnDevice(layers: string[], dev: number): Promise<boolean> {
+    const base = this.o.root === "/" ? "" : this.o.root;
+    const uniq = [...new Set(layers)].slice(0, 400);
+    for (let i = 0; i < uniq.length; i += 32) {
+      const hits = await Promise.all(uniq.slice(i, i + 32).map(async (l) => {
+        const s = await fs.stat(`${base}${l}`, { bigint: true }).catch(() => undefined);
+        return s !== undefined && kernelDev(s.dev) === dev;
+      }));
+      if (hits.some(Boolean)) return true;
+    }
+    return false;
   }
 
   async #mountsUnder(virtual: string): Promise<Array<{ mount: HolderMount }>> {
@@ -683,6 +765,19 @@ const under = (p: string, dir: string) => p === dir || p.startsWith(dir === "/" 
  * The mounts of the machine (the text of /proc/1/mountinfo) that belong to a folder: a mount whose mount point is inside it, and an overlay that uses
  * a folder inside it (or it) as a layer, which the kernel holds.
  */
+export function overlayLayers(mountinfo: string): string[] {
+  const out: string[] = [];
+  for (const line of mountinfo.split("\n")) {
+    const dash = line.indexOf(" - ");
+    if (dash < 0) continue;
+    const post = line.slice(dash + 3).split(" ");
+    if (post[0] !== "overlay") continue;
+    const layers = /(?:^|,)(?:lowerdir\+?|upperdir|workdir|datadir\+?)=([^,]*)/g;
+    for (let m = layers.exec(post.slice(2).join(" ")); m; m = layers.exec(post.slice(2).join(" "))) for (const d of octal(m[1]!).split(":")) if (d) out.push(d);
+  }
+  return out;
+}
+
 export function mountsUnder(mountinfo: string, dir: string): HolderMount[] {
   const out: HolderMount[] = [];
   for (const line of mountinfo.split("\n")) {
