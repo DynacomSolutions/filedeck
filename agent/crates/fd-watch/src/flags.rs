@@ -58,24 +58,22 @@ pub enum Item {
     None,
 }
 
-/// The first rule that fits, as the spec orders them: created, removed, renamed, modified, attributes.
-/// An entry that was created and removed within one callback is only `Removed`; one that was removed and created is `Created`.
+/// The first rule that fits. A renamed entry is decided by the rename rule first, whatever else its flags say: FSEvents keeps the flags
+/// of an entry that was made a moment ago, so the old name of a file that was just made says created and renamed, and it is gone now.
+/// An entry that was created and removed within one callback is only `Removed`; one that was removed and created is `Created`
+/// (the caller asks the file system what is there now).
 pub fn item_of(flags: u32) -> Item {
     use flag::*;
+    if flags & ITEM_RENAMED != 0 {
+        return Item::Renamed;
+    }
     let created = flags & (ITEM_CREATED | ITEM_CLONED) != 0;
     let removed = flags & ITEM_REMOVED != 0;
-    if created && removed {
-        // coalesced: what is there now decides (the caller asks the file system)
-        return Item::Removed;
-    }
     if removed {
         return Item::Removed;
     }
     if created {
         return Item::Created;
-    }
-    if flags & ITEM_RENAMED != 0 {
-        return Item::Renamed;
     }
     if flags & ITEM_MODIFIED != 0 {
         return Item::Modified;
@@ -101,6 +99,11 @@ mod tests {
         assert_eq!(item_of(ITEM_REMOVED | ITEM_IS_DIR), Item::Removed);
         assert_eq!(item_of(ITEM_CREATED | ITEM_REMOVED), Item::Removed);
         assert_eq!(item_of(ITEM_RENAMED | ITEM_MODIFIED), Item::Renamed);
+        assert_eq!(
+            item_of(ITEM_CREATED | ITEM_RENAMED | ITEM_IS_FILE),
+            Item::Renamed,
+            "the old name of a file that was just made"
+        );
         assert_eq!(item_of(ITEM_MODIFIED | ITEM_XATTR_MOD), Item::Modified);
         for f in [
             ITEM_INODE_META_MOD,

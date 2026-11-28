@@ -937,6 +937,35 @@ mod tests {
     }
 
     #[test]
+    fn the_old_name_of_a_file_that_was_just_made_is_a_delete_or_half_of_a_move() {
+        let (core, sink) = core_with("/", vec![], None, &["/a/old.txt", "/a/tmp.txt"]);
+        start(&core, "/");
+        let f = flag::ITEM_IS_FILE;
+        core.handle(
+            "/",
+            &[
+                ev(
+                    "/a/old.txt",
+                    flag::ITEM_CREATED | flag::ITEM_RENAMED | f,
+                    600,
+                ),
+                ev("/a/new.txt", flag::ITEM_RENAMED | f, 601),
+                ev(
+                    "/a/tmp.txt",
+                    flag::ITEM_CREATED | flag::ITEM_RENAMED | f,
+                    610,
+                ),
+            ],
+        );
+        let got = lock(&sink.0);
+        let d = got.last().unwrap();
+        assert_eq!(d.events[0].kind, Kind::Move);
+        assert_eq!(d.events[0].from.as_deref(), Some("/a/old.txt"));
+        assert_eq!(d.events[1].kind, Kind::Delete);
+        assert_eq!(d.events[1].path.as_deref(), Some("/a/tmp.txt"));
+    }
+
+    #[test]
     fn dropped_events_mark_only_what_they_name_stale_and_the_chain_stays() {
         let (core, sink) = core_with("/", vec![], Some(1000), &[]);
         start(&core, "/");
