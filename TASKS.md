@@ -436,5 +436,5 @@ ETA: 2026-11-30 18:00 ICT
 
 | ID | Task | Status | Owner | Branch | Depends | ETA | Notes |
 |---|---|---|---|---|---|---|---|
-| 234 | Make the Apple signing values and set them in the FileDeck repo | in_progress | hq coordinator | | | 2026-11-29 04:00 ICT | Owner order, 29 Nov: agents do it, not Thomas<br>The hq worker makes new Developer ID and App Store Connect credentials in the Apple portals (browser)<br>It sets the 5 `DYNACOM_APPLE_*` values in environment `release`. Then the signed release runs |
-| 235 | Full Disk Access for the signed filedeckd | blocked_on_owner | Thomas | | 33.234 | | Steps follow after the signed release<br>Grant once: the signed build keeps the grant across updates. The unsigned build loses it on each update<br>Until then the scan skips protected user folders (Mail, Messages, Safari, Photos) |
+| 234 | Make the Apple signing values and set them in the FileDeck repo | done | hq coordinator | | | | Values set 29 Nov 00:28 ICT (Developer ID 3HAUJ9AR87, ASC key Developer role)<br>Signed pre-release `agent-v0.1.0-rc1` published: notarised, `codesign --verify` valid |
+| 235 | Full Disk Access for the signed filedeckd | blocked_on_owner | Thomas | | 33.234 | | After the install: System Settings, Privacy & Security, Full Disk Access, "+", Cmd+Shift+G<br>Path: `/Library/Application Support/dynacom-filedeck/bin/filedeckd`, Open, toggle on<br>Grant once: the signed build keeps it across updates. The coordinator restarts the daemon and checks a protected folder |
