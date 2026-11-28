@@ -83,30 +83,29 @@ export class LoopHealth {
       "# TYPE filedeck_process_cpu_seconds_total counter",
       `filedeck_process_cpu_seconds_total ${((cpu.user + cpu.system) / 1e6).toFixed(3)}`,
     ];
+    // always present (zero without a cgroup), so the set of series does not depend on where the agent runs
+    let mem = 0;
     if (this.dir) {
-      out.push(
-        "# HELP filedeck_cgroup_cpu_periods_total CPU scheduler periods of the container's cgroup",
-        "# TYPE filedeck_cgroup_cpu_periods_total counter",
-        `filedeck_cgroup_cpu_periods_total ${cs.periods}`,
-        "# HELP filedeck_cgroup_cpu_throttled_periods_total Periods in which the kernel stopped the container for using all of its CPU limit",
-        "# TYPE filedeck_cgroup_cpu_throttled_periods_total counter",
-        `filedeck_cgroup_cpu_throttled_periods_total ${cs.throttled}`,
-        "# HELP filedeck_cgroup_cpu_throttled_seconds_total Time the container was stopped by its CPU limit",
-        "# TYPE filedeck_cgroup_cpu_throttled_seconds_total counter",
-        `filedeck_cgroup_cpu_throttled_seconds_total ${(cs.throttledUsec / 1e6).toFixed(3)}`,
-      );
       try {
-        const cur = Number(fs.readFileSync(this.dir + "/memory.current", "utf8").trim());
-        if (Number.isFinite(cur))
-          out.push(
-            "# HELP filedeck_cgroup_memory_current_bytes Memory charged to the container's cgroup (heap, buffers, page cache and kernel caches)",
-            "# TYPE filedeck_cgroup_memory_current_bytes gauge",
-            `filedeck_cgroup_memory_current_bytes ${cur}`,
-          );
+        mem = Number(fs.readFileSync(this.dir + "/memory.current", "utf8").trim()) || 0;
       } catch {
         /* not a cgroup v2 memory folder */
       }
     }
+    out.push(
+      "# HELP filedeck_cgroup_cpu_periods_total CPU scheduler periods of the container's cgroup (0 without a cgroup)",
+      "# TYPE filedeck_cgroup_cpu_periods_total counter",
+      `filedeck_cgroup_cpu_periods_total ${cs.periods}`,
+      "# HELP filedeck_cgroup_cpu_throttled_periods_total Periods in which the kernel stopped the container for using all of its CPU limit",
+      "# TYPE filedeck_cgroup_cpu_throttled_periods_total counter",
+      `filedeck_cgroup_cpu_throttled_periods_total ${cs.throttled}`,
+      "# HELP filedeck_cgroup_cpu_throttled_seconds_total Time the container was stopped by its CPU limit",
+      "# TYPE filedeck_cgroup_cpu_throttled_seconds_total counter",
+      `filedeck_cgroup_cpu_throttled_seconds_total ${(cs.throttledUsec / 1e6).toFixed(3)}`,
+      "# HELP filedeck_cgroup_memory_current_bytes Memory charged to the container's cgroup (heap, buffers, page cache and kernel caches), 0 without a cgroup",
+      "# TYPE filedeck_cgroup_memory_current_bytes gauge",
+      `filedeck_cgroup_memory_current_bytes ${mem}`,
+    );
     return out;
   }
 
