@@ -197,9 +197,12 @@ name = "fd-http"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "bytes",
  "fd-core",
+ "fd-events",
  "fd-fs",
  "fd-store",
+ "fd-watch",
  "form_urlencoded",
  "http-body-util",
  "serde",

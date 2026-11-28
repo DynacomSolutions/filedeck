@@ -239,6 +239,18 @@ impl Store {
         Ok(())
     }
 
+    /// How many folders wait to be read again.
+    pub fn pending_count(&self) -> i64 {
+        self.read(|c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM pending WHERE due_at < ?",
+                [PENDING_LIVE],
+                |r| r.get(0),
+            )
+        })
+        .unwrap_or(0)
+    }
+
     /// The earliest due time of a waiting folder (`None` when nothing waits).
     pub fn next_due(&self) -> Result<Option<i64>, StoreError> {
         self.read(|c| {

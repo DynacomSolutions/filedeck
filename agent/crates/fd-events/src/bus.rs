@@ -320,6 +320,14 @@ impl Bus {
         })
     }
 
+    /// The folder of the journal (`None`: memory only).
+    pub fn journal_dir(&self) -> Option<std::path::PathBuf> {
+        lock(&self.inner)
+            .journal
+            .dir()
+            .map(std::path::Path::to_path_buf)
+    }
+
     /// Does this process write the journal and serve readers?
     pub fn serving(&self) -> bool {
         !lock(&self.inner).closed && self.writer.as_ref().is_none_or(|w| w())

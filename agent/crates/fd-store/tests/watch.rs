@@ -275,7 +275,7 @@ fn pending_rows_are_durable_a_second_change_keeps_the_earlier_due_time_and_modif
     s.note_pending(&[item("/t", now + 3500, false)], 30_000, &[])
         .unwrap();
     assert_eq!(s.next_due().unwrap(), Some(now + 3500));
-    assert!(PENDING_IDLE > 0);
+    assert_eq!(PENDING_IDLE, 9_007_199_254_740_991);
 }
 
 #[test]
