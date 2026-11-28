@@ -84,6 +84,8 @@ export interface McpModule {
    * state is known (so a change after the answer is never missed), and return how to end the interest. Throw to refuse the subscription.
    */
   follow(uri: string, session: McpSession): Promise<McpRelease | null>;
+  /** The URI of a resource as the module builds it from its decoded parts. Undefined when the URI is not the module's. */
+  canonical?(uri: string): string | undefined;
   /** A session was opened: it will get `list_changed`, so the watches that the list of resources needs must run. Return how to end the interest. */
   followList(session: McpSession): McpRelease;
   /** Called once before the first session; the module keeps the sink. */

@@ -50,7 +50,7 @@ interface AudienceOptions extends CoreOptions {
 
 /** The stable content of a resource, as a string: a read and a notification make the same string for the same state, so they give the same revision. */
 const jobKey = (jobs: Iterable<JobSummary>) => JSON.stringify([...jobs].map((j) => [j.id, j.state]).sort());
-const nodesKey = (nodes: { name: string; online: boolean }[]) => JSON.stringify(nodes.map((n) => [n.name, n.online]));
+const nodesKey = (nodes: { name: string; online: boolean }[], sources: { name: string; online?: boolean }[] = []) => JSON.stringify([nodes.map((n) => [n.name, n.online]), sources.map((x) => [x.name, x.online === true])]);
 const scansKey = (state: string, view: StatusView | undefined, scans: Iterable<JobSummary>) => JSON.stringify([state, view ? rootsDigest(view) : "", jobKey(scans)]);
 const jobOneKey = (j: JobSummary) => JSON.stringify([j.state, j.error ?? null]);
 export { LIST_URI };
@@ -84,11 +84,18 @@ class AudienceCore {
   private readonly book = new RevisionBook();
   /** Counts the notices that had no key to compare (see `revisionOf`). */
   private unknownSeq = 0;
+  /** The nodes and network sources the account sees (`GET /api/nodes`), as the last read or follow saw them. The key of `filedeck://nodes` is made from these. */
+  private visible?: { nodes: Map<string, boolean>; sources: { name: string; online?: boolean }[] };
 
   constructor(o: AudienceOptions) {
     this.o = o;
     for (const node of o.nodes) this.watches.set(node, this.makeWatch(node, node, `/api/nodes/${encodeURIComponent(node)}/api/jobs`, node));
     this.watches.set(HUB_KEY, this.makeWatch(HUB_KEY, HUB_KEY, "/api/ops/jobs", undefined));
+  }
+
+  /** Whether the account sees this node in `filedeck://nodes`. Until the list was read, every node counts. */
+  private sees(node: string): boolean {
+    return !this.visible || this.visible.nodes.has(node);
   }
 
   /** Sources with a running loop (a gauge). */
@@ -134,11 +141,11 @@ class AudienceCore {
           else if (ev.kind === "job.state") add(URI.scans(key), { kind: "scan.state", ...base, previous: ev.previous });
         }
       } else if (ev.kind === "reachable") {
-        add(URI.nodes, { kind: "node.reachable", node: key, reachable: ev.reachable });
+        if (this.sees(key)) add(URI.nodes, { kind: "node.reachable", node: key, reachable: ev.reachable });
         add(URI.status(key), { kind: "node.reachable", node: key, reachable: ev.reachable });
       } else {
         add(URI.status(key), { kind: "node.status", node: key, state: ev.status.state });
-        if (ev.stateChanged) add(URI.nodes, { kind: "node.state", node: key, state: ev.status.state });
+        if (ev.stateChanged && this.sees(key)) add(URI.nodes, { kind: "node.state", node: key, state: ev.status.state });
         if (ev.rootsChanged) add(URI.scans(key), { kind: "scan.roots", node: key });
       }
     }
@@ -167,8 +174,11 @@ class AudienceCore {
   /** The stable content of a resource now, from what the watches know. Undefined while a watch has not answered yet. */
   private snapKey(uri: string): string | undefined {
     if (uri === URI.nodes) {
-      const reach = this.o.nodes.map((n) => this.watches.get(n)!.snapshot.reachable);
-      return reach.includes(undefined) ? undefined : nodesKey(this.o.nodes.map((name, i) => ({ name, online: reach[i] === true })));
+      const v = this.visible;
+      if (!v) return undefined;
+      // the same nodes and the same fields as a read: the nodes of the account; a node that a watch answers for takes its answer, the others the last read
+      const nodes = [...v.nodes].map(([name, online]) => ({ name, online: this.watches.get(name)?.snapshot.reachable ?? online }));
+      return nodesKey(nodes, v.sources);
     }
     if (uri === LIST_URI) return jobKey([...this.watches.values()].flatMap((w) => [...(w.snapshot.jobs?.values() ?? [])]));
     if (uri === URI.hubJobs) {
@@ -205,8 +215,11 @@ class AudienceCore {
 
   async follow(uri: string, s: McpSession): Promise<McpRelease | null> {
     let watches: SourceWatch[];
-    if (uri === URI.nodes) watches = this.o.nodes.map((n) => this.watches.get(n)!);
-    else if (uri === URI.hubJobs) {
+    if (uri === URI.nodes) {
+      // only the nodes that the account sees and the grant names are watched
+      const v = await this.readVisible(undefined);
+      watches = [...v.nodes.keys()].filter((n) => s.scope.allowsNode(n) && this.watches.has(n)).map((n) => this.watches.get(n)!);
+    } else if (uri === URI.hubJobs) {
       if (!s.scope.allowsHubJobs) throw denied(uri);
       watches = [this.watches.get(HUB_KEY)!];
     } else {
@@ -233,6 +246,16 @@ class AudienceCore {
   }
 
   // ---- reads ----
+
+  /** Reads the nodes and sources of the account and keeps them for the key of `filedeck://nodes`. */
+  private async readVisible(signal: AbortSignal | undefined): Promise<{ nodes: Map<string, boolean>; sources: { name: string; online?: boolean }[]; body: { nodes: { name: string; online: boolean }[]; sources: unknown[] } }> {
+    const r = await this.o.call.json("/api/nodes", signal);
+    if (r.status !== 200) throw failure("nodes", r.status, r.body);
+    const b = r.body as { nodes?: { name: string; online: boolean }[]; sources?: { name: string; online?: boolean }[] };
+    const body = { nodes: b.nodes ?? [], sources: b.sources ?? [] };
+    this.visible = { nodes: new Map(body.nodes.map((n) => [n.name, n.online === true])), sources: body.sources.map((x) => ({ name: x.name, online: x.online })) };
+    return { ...this.visible, body };
+  }
 
   /** A job by id: from the running watches first, else asked of every source (`among`: only these sources, the sources of a grant). */
   async findJob(id: string, only?: string, signal?: AbortSignal, among?: readonly string[]): Promise<JobSummary | undefined> {
@@ -474,7 +497,8 @@ class AudienceCore {
             ended = "timeout";
             break;
           }
-          const got = await Promise.race([reader.read(), new Promise<"idle">((r) => setTimeout(() => r("idle"), wait).unref())]);
+          let idle: NodeJS.Timeout | undefined;
+          const got = await Promise.race([reader.read(), new Promise<"idle">((r) => (idle = setTimeout(() => r("idle"), wait)))]).finally(() => clearTimeout(idle));
           if (got === "idle") {
             ended = Date.now() >= deadline ? "timeout" : "idle";
             break;
@@ -532,10 +556,9 @@ class AudienceCore {
     if (scope.allowsResource(URI.nodes))
       server.registerResource("nodes", URI.nodes, { title: "Nodes", description: "The nodes and network sources, and whether each answers.", mimeType: "application/json" }, async (uri, extra) => {
         guard(uri.href);
-        const r = await call.json("/api/nodes", extra.signal);
-        if (r.status !== 200) throw failure("nodes", r.status, r.body);
-        const b = r.body as { nodes?: { name: string; online: boolean }[]; sources?: unknown[] };
-        return this.resource(uri.href, nodesKey(b.nodes ?? []), { nodes: b.nodes ?? [], sources: b.sources ?? [] });
+        const v = await this.readVisible(extra.signal);
+        // the key has the nodes and sources of the account, with the answer of a running watch where there is one: a notice makes the same key
+        return this.resource(uri.href, this.snapKey(URI.nodes) ?? nodesKey(v.body.nodes, v.sources), { nodes: v.body.nodes, sources: v.body.sources });
       });
     if (scope.allowsHubJobs)
       server.registerResource("hub-jobs", URI.hubJobs, { title: "Hub operations", description: "The hub's own jobs: copy, move, trash and sync.", mimeType: "application/json" }, async (uri, extra) => {
@@ -618,6 +641,22 @@ export class CoreModule implements McpModule {
 
   followList(s: McpSession): McpRelease {
     return this.of(s).followList(s);
+  }
+
+  /** The URI of a subscription as it is built from its decoded parts, so `hq%30` and `hq0` are one resource. Undefined when it is not a URI of this module. */
+  canonical(uri: string): string | undefined {
+    const n = NODE_URI.exec(uri);
+    const j = JOB_URI.exec(uri);
+    try {
+      if (n) {
+        const node = decodeURIComponent(n[1]!);
+        return n[2] === "status" ? URI.status(node) : n[2] === "scans" ? URI.scans(node) : URI.jobs(node);
+      }
+      if (j) return URI.job(decodeURIComponent(j[1]!));
+    } catch {
+      return undefined; // a bad escape: `follow` refuses it
+    }
+    return undefined;
   }
 
   async stop(): Promise<void> {
