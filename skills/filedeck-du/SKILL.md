@@ -18,23 +18,24 @@ folders. Query it instead of running your own scans.
 ## Synopsis
 
 ```
-filedeck du [-s] [-h] [-d N] [-a] [--apparent-size] [--fresh | --cached | --refresh-auto] [--json] [--timeout SECONDS] node:/path...
+filedeck du [-s] [-h] [-d N] [-a] [--apparent-size] [--fresh | --cached] [--json] [--timeout SECONDS] node:/path...
 ```
 
 - `-s`/`--summarize` total only, `-h`/`--human-readable` sizes like 1.5K,
   `-d N`/`--max-depth=N` depth limit, `-a`/`--all` include files.
 - `--apparent-size` report file length instead of disk usage.
-- `--fresh` force a rescan (see below).
+- Default (no flag): answer from stored sizes at once, and let the hub start one
+  background scan for parts that are out of date (stderr names the job). It
+  never waits for that scan. Run the command again later for newer sizes. A
+  folder that is not stored yet is scanned and waited for.
+- `--fresh` wait for a walk: force a rescan (see below).
 - `--cached` answer from stored sizes only. It never starts a scan; a folder
   that is not stored is reported on stderr and the exit code is 1. While a scan
   runs, the folders it has not finished answer with what it has counted so far
   (a stderr note says the sizes are partial).
-- `--refresh-auto` answer from stored sizes at once, and let the hub start one
-  background scan for parts that are out of date (stderr names the job). It
-  never waits for that scan. Run the command again later for newer sizes.
-  Conflicts with `--fresh` and `--cached`. Use it when a fast answer is good
-  enough and you want the store to catch up.
-- `--json` machine-readable output (with `--refresh-auto`: `stale`, `ageMs`, `refreshJobId`).
+- `--refresh-auto` accepted; the same as the default. Conflicts with `--fresh`
+  and `--cached`.
+- `--json` machine-readable output (by default: `stale`, `ageMs`, `refreshJobId`).
 - `--timeout SECONDS` give up and exit 1 after this long (default: 600; `0` means no cap; the server job keeps running after a timeout, rerun the same command to rejoin).
 - Paths are `node:/path`, for example `node1:/srv/data`.
 - Output is `SIZE<TAB>node:/path`, children before parent. Default unit is 1K
@@ -72,8 +73,8 @@ spec:
 
 - Prefer `--cached` for a quick answer: it returns at once and never loads the
   node with a scan. Drop it only when the folder is not stored yet.
-- Use `--refresh-auto` when old numbers are fine now but the store should
-  refresh: same quick answer, plus one background scan of the stale folder.
+- The default already gives a quick answer plus one background scan of a stale
+  folder. Use `--fresh` only when you must wait for exact, current sizes.
 - Query the narrowest path you need, not a parent such as `node1:/srv`. A small
   subtree is cheap; a broad one can start a long walk.
 - The CLI gives up after 600 seconds by default (`--timeout 0` removes the cap).

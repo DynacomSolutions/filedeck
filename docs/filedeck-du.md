@@ -3,7 +3,7 @@
 A `du` for the folders on your nodes, answered from the hub's stored folder sizes instead of walking the disk each time.
 
 ```sh
-filedeck du [-s] [-h] [-d N] [-a] [--apparent-size] [--fresh | --cached | --refresh-auto] [--json] [--timeout SECONDS] node:/path...
+filedeck du [-s] [-h] [-d N] [-a] [--apparent-size] [--fresh | --cached] [--json] [--timeout SECONDS] node:/path...
 ```
 
 | Flag | Meaning |
@@ -12,9 +12,10 @@ filedeck du [-s] [-h] [-d N] [-a] [--apparent-size] [--fresh | --cached | --refr
 | `-h` | Sizes as `1.5K`, `23M` (powers of 1024, rounded up, like `du -h`) |
 | `-a` | Also list files |
 | `--apparent-size` | Bytes of content instead of disk usage |
-| `--fresh` | Re-read every folder instead of reusing stored sizes |
+| (default) | Answer from stored sizes at once. If a part is out of date, the hub also starts (or joins) one background scan of that folder, and stderr names its job. The CLI does not wait for it: run the command again later for newer sizes. A folder that is not stored yet is scanned and waited for |
+| `--fresh` | Wait for a walk: re-read every folder instead of reusing stored sizes |
 | `--cached` | Answer from stored sizes only: never starts a scan, and says so when a folder is not stored (exit 1). Conflicts with `--fresh` |
-| `--refresh-auto` | Answer from stored sizes at once. If a part is out of date, the hub also starts (or joins) one background scan of that folder, and stderr names its job. The CLI does not wait for it: run the command again later for newer sizes. Conflicts with `--fresh` and `--cached` |
+| `--refresh-auto` | Accepted, and the same as the default. Conflicts with `--fresh` and `--cached` |
 | `--json` | Print the hub's answer as JSON (one object per argument) |
 | `--timeout SECONDS` | Give up on an argument after this long in total (default: 600; `0` follows a live job with no cap; Ctrl-C or the timeout leaves the job running, rerun to rejoin) and exit 1 |
 
