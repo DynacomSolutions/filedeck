@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { watch, type FSWatcher } from "node:fs";
+import { statSync, watch, type FSWatcher } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 
@@ -24,6 +24,16 @@ export interface Grant {
 
 export const GRANT_ID = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const MIN_TOKEN = 16;
+/** Read errors that pass: the grant keeps its last token. Any other error turns the grant off. */
+const TRANSIENT = new Set(["EIO", "EBUSY", "EAGAIN", "EINTR", "EMFILE", "ENFILE"]);
+const dirId = (d: string): string | undefined => {
+  try {
+    const st = statSync(d);
+    return `${st.dev}:${st.ino}`;
+  } catch {
+    return undefined;
+  }
+};
 const digest = (s: string) => createHash("sha256").update(s).digest();
 
 /**
@@ -116,7 +126,11 @@ export interface GrantStoreOptions {
 
 export class GrantStore {
   private current = new Map<string, Grant>();
-  private readonly watchers = new Map<string, FSWatcher>();
+  /** one watcher for each folder, with the identity (device and inode) of the folder when it was watched */
+  private readonly watchers = new Map<string, { w: FSWatcher; id: string }>();
+  /** the folders that the grants file and the token files need */
+  private wanted = new Set<string>();
+  private files: string[] = [];
   private running = false;
   private again = false;
   private stopped = false;
@@ -183,18 +197,16 @@ export class GrantStore {
       try {
         token = (await readFile(raw.tokenFile, "utf8")).trim();
       } catch (e) {
-        // a missing file means the grant is off; any other error (a busy mount, a half-swapped link) keeps the grant as it was
-        const kept = (e as NodeJS.ErrnoException).code !== "ENOENT" ? this.current.get(id) : undefined;
-        if (kept) {
-          log(`MCP grant ${id} stays as it was: its token file cannot be read (${(e as Error).message})`);
-          next.set(id, kept);
-          const old = this.tokens.get(id);
-          if (old) {
-            tokens.add(old);
-            nextTokens.set(id, old);
-          }
-        } else log(`MCP grant ${id} is off: its token file cannot be read`);
-        continue;
+        // A missing file, or any error that is not transient, turns the grant off (fail closed). A transient error (a busy mount, a half-swapped link)
+        // keeps the old token of the grant; the grant itself is built from the new list entry, so a changed scope still applies.
+        const code = (e as NodeJS.ErrnoException).code ?? "";
+        const old = TRANSIENT.has(code) ? this.tokens.get(id) : undefined;
+        if (!old) {
+          log(`MCP grant ${id} is off: its token file cannot be read`);
+          continue;
+        }
+        log(`MCP grant ${id} stays as it was: its token file cannot be read now (${(e as Error).message})`);
+        token = old;
       }
       if (token.length < MIN_TOKEN) {
         log(`MCP grant ${id} is off: its token is shorter than ${MIN_TOKEN} characters`);
@@ -225,22 +237,48 @@ export class GrantStore {
     return true;
   }
 
-  /** Watches the folders of the grants file and of each token file, one watcher for each folder. A folder that is no longer named has its watcher closed. */
+  /** Watches the folders of the grants file and of each token file, one watcher for each folder. A dead watcher is dropped and set again. */
   private arm(files: string[]): void {
+    this.wanted = new Set([path.dirname(this.o.file), ...files.map((f) => path.dirname(f))]);
+    this.files = files;
     if (this.stopped || !this.started) return;
-    const dirs = new Set([path.dirname(this.o.file), ...files.map((f) => path.dirname(f))]);
-    for (const [d, w] of this.watchers) {
-      if (dirs.has(d)) continue;
-      w.close();
+    for (const [d, e] of this.watchers) {
+      if (this.wanted.has(d) && e.id === dirId(d)) continue;
+      e.w.close();
       this.watchers.delete(d);
     }
-    for (const d of dirs) if (!this.watchers.has(d)) this.watchDir(d);
+    for (const d of this.wanted) if (!this.watchers.has(d)) this.watchDir(d);
+  }
+
+  /**
+   * Whether every wanted folder has a live watcher. A watcher is dead when the folder was replaced (a deleted and made again folder, or a mounted
+   * Secret whose parent link was swapped: the watcher keeps the old folder and gets no event), or when `watch()` failed. The hub then reads the files
+   * on demand, before it checks a token (see `refresh`).
+   */
+  get watching(): boolean {
+    if (!this.started || this.stopped) return true;
+    for (const d of this.wanted) {
+      const e = this.watchers.get(d);
+      if (!e || e.id !== dirId(d)) return false;
+    }
+    return true;
+  }
+
+  /** Reads the files again, and sets the watches again, when a watch is dead. Called before a token is checked; costs one `stat` for each folder otherwise. */
+  async refresh(): Promise<void> {
+    if (this.watching) return;
+    await this.reload().catch(() => false);
   }
 
   private watchDir(d: string): void {
     const log = this.o.log ?? ((m: string) => console.error(m));
+    const id = dirId(d);
     try {
-      const w = watch(d, () => this.schedule());
+      const w = watch(d, (kind, name) => {
+        // the folder itself was renamed or removed: the watcher is dead from now on
+        if (kind === "rename" && name === path.basename(d) && this.watchers.get(d)?.w === w) this.watchers.get(d)!.id = "dead";
+        this.schedule();
+      });
       w.on("error", (e) => {
         // log once for a folder, then watch it again (no timer: a failed watch does not turn into polling)
         if (!this.warned.has(d)) {
@@ -248,17 +286,19 @@ export class GrantStore {
           log(`MCP grants: the watch of ${d} failed and is set again: ${e.message}`);
         }
         w.close();
-        if (this.watchers.get(d) === w) this.watchers.delete(d);
+        if (this.watchers.get(d)?.w === w) this.watchers.delete(d);
         if (!this.stopped) {
           this.watchDir(d);
           this.schedule();
         }
       });
-      this.watchers.set(d, w);
+      if (id === undefined) w.close();
+      else this.watchers.set(d, { w, id });
     } catch (e) {
+      // not watched: `watching` is false, so every request reads the files again until a watch can be set
       if (!this.warned.has(d)) {
         this.warned.add(d);
-        log(`MCP grants: the folder ${d} cannot be watched: ${(e as Error).message}`);
+        log(`MCP grants: the folder ${d} cannot be watched, the files are read on demand: ${(e as Error).message}`);
       }
     }
   }
@@ -289,12 +329,13 @@ export class GrantStore {
   start(): void {
     this.started = true;
     this.stopped = false;
+    this.arm(this.files);
     this.schedule();
   }
 
   stop(): void {
     this.stopped = true;
-    for (const w of this.watchers.values()) w.close();
+    for (const e of this.watchers.values()) e.w.close();
     this.watchers.clear();
   }
 }
