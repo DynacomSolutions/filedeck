@@ -1,0 +1,292 @@
+name: Agent release
+
+# Builds, signs, notarises and publishes the Rust agent `filedeckd` for the Mac.
+# Tag `agent-v<semver>` publishes a GitHub pre-release. A manual run with dry_run builds and packages only.
+# The repository is public, so the job runs on a GitHub-hosted runner, never a self-hosted one.
+on:
+  push:
+    tags: ['agent-v*']
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and package only. Publish nothing.
+        type: boolean
+        default: true
+
+# No default token rights; each job asks for what it needs.
+permissions: {}
+
+concurrency:
+  group: agent-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TARGET: aarch64-apple-darwin
+  IDENTIFIER: dev.dynacom.filedeckd
+
+jobs:
+  build:
+    name: build, sign, notarise
+    runs-on: macos-latest
+    timeout-minutes: 60
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      publish: ${{ steps.meta.outputs.publish }}
+      signed: ${{ steps.sign-check.outputs.signed }}
+    env:
+      DEVELOPER_ID_P12_BASE64: ${{ secrets.DYNACOM_APPLE_DEVELOPER_ID_P12_BASE64 }}
+      DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DYNACOM_APPLE_DEVELOPER_ID_P12_PASSWORD }}
+      ASC_KEY_ID: ${{ secrets.DYNACOM_APPLE_ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.DYNACOM_APPLE_ASC_ISSUER_ID }}
+      ASC_KEY_P8_BASE64: ${{ secrets.DYNACOM_APPLE_ASC_KEY_P8_BASE64 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+        timeout-minutes: 5
+
+      - name: Decide the version and whether to publish
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          publish=false
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            publish=true
+          elif [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && "${{ inputs.dry_run }}" == "false" ]]; then
+            publish=true
+          fi
+          crate_version=$(awk '/^\[workspace.package\]/{f=1;next} /^\[/{f=0} f && $1=="version"{gsub(/"/,"",$3); print $3}' agent/Cargo.toml)
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            if [[ ! "$GITHUB_REF_NAME" =~ ^agent-v((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?)$ ]]; then
+              echo "Tag must be agent-v<semver>: $GITHUB_REF_NAME" >&2
+              exit 1
+            fi
+            version="${BASH_REMATCH[1]}"
+            if [[ "${version%%-*}" != "$crate_version" ]]; then
+              echo "Tag version $version does not match the crate version $crate_version" >&2
+              exit 1
+            fi
+          else
+            if [[ "$publish" == "true" ]]; then
+              echo "A real release needs an agent-v<semver> tag, not a branch." >&2
+              exit 1
+            fi
+            version="${crate_version}-dryrun"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+        timeout-minutes: 2
+
+      - name: Check the signing secrets
+        id: sign-check
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing=0
+          for name in DEVELOPER_ID_P12_BASE64 DEVELOPER_ID_P12_PASSWORD ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8_BASE64; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "::notice::Signing secret $name is not set."
+              missing=1
+            fi
+          done
+          if [[ "$missing" == 1 ]]; then
+            if [[ "${{ steps.meta.outputs.publish }}" == "true" ]]; then
+              echo "::error::A release needs every signing secret."
+              exit 1
+            fi
+            echo "::notice::Dry run without signing secrets: the build and package run, signing and notarisation are skipped."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          fi
+        timeout-minutes: 2
+
+      - name: Install the pinned Rust toolchain
+        working-directory: agent
+        # rust-toolchain.toml names the version; rustup is on the runner image
+        run: |
+          rustup toolchain install
+          rustup target add "$TARGET"
+        timeout-minutes: 10
+
+      - name: Build filedeckd
+        working-directory: agent
+        run: cargo build --release --locked -p filedeckd --target "$TARGET"
+        timeout-minutes: 30
+
+      - name: Import the Developer ID certificate into a temporary keychain
+        if: steps.sign-check.outputs.signed == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/filedeck-release.keychain-db"
+          keychain_password=$(uuidgen)
+          echo "::add-mask::$keychain_password"
+          echo "KEYCHAIN_PATH=$keychain" >> "$GITHUB_ENV"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          printf '%s' "$DEVELOPER_ID_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/developer-id.p12"
+          security import "$RUNNER_TEMP/developer-id.p12" -k "$keychain" -P "$DEVELOPER_ID_P12_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          rm -f "$RUNNER_TEMP/developer-id.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          identity=$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application/ {print $2; exit}')
+          if [[ -z "$identity" ]]; then
+            echo "::error::No Developer ID Application identity in the p12."
+            exit 1
+          fi
+          echo "SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+        timeout-minutes: 5
+
+      - name: Sign with the hardened runtime
+        if: steps.sign-check.outputs.signed == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="agent/target/$TARGET/release/filedeckd"
+          codesign --force --options runtime --timestamp --identifier "$IDENTIFIER" --keychain "$KEYCHAIN_PATH" --sign "$SIGN_IDENTITY" "$bin"
+          codesign --verify --strict --verbose=2 "$bin"
+          codesign -dvv "$bin" 2>&1 | grep -E '^(Identifier|Authority|TeamIdentifier|Timestamp|CodeDirectory|Format)' || true
+          codesign -dv "$bin" 2>&1 | grep -q 'flags=.*runtime'
+          echo "Hardened runtime flag present."
+        timeout-minutes: 5
+
+      - name: Notarise
+        if: steps.sign-check.outputs.signed == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="agent/target/$TARGET/release/filedeckd"
+          mkdir -p "$RUNNER_TEMP/notary"
+          ditto -c -k --keepParent "$bin" "$RUNNER_TEMP/notary/filedeckd.zip"
+          key="$RUNNER_TEMP/notary/AuthKey.p8"
+          (umask 077; printf '%s' "$ASC_KEY_P8_BASE64" | base64 --decode > "$key")
+          xcrun notarytool submit "$RUNNER_TEMP/notary/filedeckd.zip" --key "$key" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID" --wait --timeout 25m --output-format json > "$RUNNER_TEMP/notary/submit.json"
+          cat "$RUNNER_TEMP/notary/submit.json"
+          id=$(plutil -extract id raw -o - "$RUNNER_TEMP/notary/submit.json")
+          status=$(plutil -extract status raw -o - "$RUNNER_TEMP/notary/submit.json")
+          xcrun notarytool log "$id" --key "$key" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID" "$RUNNER_TEMP/notary/notary-log.json"
+          cat "$RUNNER_TEMP/notary/notary-log.json"
+          rm -f "$key"
+          if [[ "$status" != "Accepted" ]]; then
+            echo "::error::Notarisation status is $status."
+            exit 1
+          fi
+        timeout-minutes: 30
+
+      - name: Assess with Gatekeeper
+        if: steps.sign-check.outputs.signed == 'true'
+        shell: bash
+        run: |
+          set -uo pipefail
+          # A bare Mach-O has no ticket to staple. Gatekeeper checks the ticket online.
+          # spctl may say "does not seem to be an app" for a bare binary; the line is kept as evidence.
+          spctl --assess --type execute --verbose=4 "agent/target/$TARGET/release/filedeckd" 2>&1 || echo "spctl exit code $? (see the line above)"
+          exit 0
+        timeout-minutes: 5
+
+      - name: Package
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          SIGNED: ${{ steps.sign-check.outputs.signed }}
+        run: |
+          set -euo pipefail
+          name="filedeckd-${VERSION}-darwin-arm64"
+          if [[ "$SIGNED" != "true" ]]; then
+            name="${name}-unsigned"
+          fi
+          mkdir -p dist
+          tar -C "agent/target/$TARGET/release" -czf "dist/${name}.tar.gz" filedeckd
+          (cd dist && shasum -a 256 "${name}.tar.gz" > "${name}.tar.gz.sha256" && shasum -a 256 -c "${name}.tar.gz.sha256")
+          cat "dist/${name}.tar.gz.sha256"
+          # The packed binary must keep its signature.
+          check="$RUNNER_TEMP/unpack"
+          mkdir -p "$check"
+          tar -C "$check" -xzf "dist/${name}.tar.gz"
+          if [[ "$SIGNED" == "true" ]]; then
+            codesign --verify --strict --verbose=2 "$check/filedeckd"
+            codesign -dvv "$check/filedeckd" 2>&1 | grep -E '^(Identifier|TeamIdentifier)'
+          fi
+          echo "ASSET_NAME=$name" >> "$GITHUB_ENV"
+        timeout-minutes: 5
+
+      - name: Delete the temporary keychain and key files
+        if: always()
+        shell: bash
+        run: |
+          if [[ -n "${KEYCHAIN_PATH:-}" ]]; then
+            security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
+          fi
+          security list-keychains -d user -s login.keychain-db 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/notary/AuthKey.p8"
+          rm -f "${KEYCHAIN_PATH:-/nonexistent}"
+        timeout-minutes: 2
+
+      - name: Attest build provenance
+        if: steps.meta.outputs.publish == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/${{ env.ASSET_NAME }}.tar.gz
+        timeout-minutes: 5
+
+      - name: Upload the package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: filedeckd-${{ steps.meta.outputs.version }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+          retention-days: 14
+        timeout-minutes: 5
+
+      - name: Upload the notarisation log
+        if: steps.sign-check.outputs.signed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: notary-log-${{ steps.meta.outputs.version }}
+          path: ${{ runner.temp }}/notary/*.json
+          if-no-files-found: warn
+          retention-days: 90
+        timeout-minutes: 5
+
+  publish:
+    name: publish pre-release
+    needs: build
+    if: needs.build.outputs.publish == 'true' && needs.build.outputs.signed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: filedeckd-${{ needs.build.outputs.version }}
+          path: dist
+        timeout-minutes: 5
+
+      - name: Check the hash and create the pre-release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -c ./*.sha256
+          gh release create "$GITHUB_REF_NAME" ./*.tar.gz ./*.sha256 \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "filedeckd $VERSION" \
+            --notes "Signed and notarised filedeckd $VERSION for Apple silicon. Verify with: gh attestation verify <tarball> --repo $GITHUB_REPOSITORY" \
+            --prerelease \
+            --verify-tag
+        timeout-minutes: 5
