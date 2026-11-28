@@ -155,6 +155,7 @@ The grant's scope and the account's access both apply. The account decides what 
 | `filedeck_node_status`, `filedeck://nodes/{node}/status` | An administrator account (`FILEDECK_ADMINS` or the administrator flag). |
 | `filedeck_change_events` | An administrator account. |
 | `filedeck_storage_groups` | An administrator account. |
+| `filedeck_disk_pressure_nodes`, `filedeck_disk_pressure`, `filedeck_pressure_levels` | An administrator account. |
 
 Each account has its own shared watches, because the jobs and the status that an account can see differ. Two grants with the same account share them.
 
@@ -239,6 +240,26 @@ Input: `id`, and `node` (optional: a node name or `hub`). Output: `job`. Job ids
 ### `filedeck_storage_groups`
 
 Input: `node` (optional). Output: `groups`, the answer of `GET /api/groups` (`nodes`, `unavailable`, `io`). See [Grouped storage](storage-groups.md).
+
+### `filedeck_disk_pressure_nodes`
+
+Input: `node` (optional: one node; every node of the grant when left out). Output: `nodes`, an array of `{node, state, disks, source, at}`. `state` is `ok`, `unsupported` (the node has the feature off) or `unavailable`. `disks` is an array of `{name, util, psiFull10}`. It is a list of the nodes with their disk load, to choose the node to read next. A node that the grant does not name is never asked.
+
+### `filedeck_disk_pressure`
+
+| Input | Type | Default | Meaning |
+|---|---|---|---|
+| `node` | string | required | A node named by the grant. |
+| `disk` | string | all | One disk name. |
+| `top` | integer 0 to 100 | 20 | Consumers for each disk. |
+
+Output: `node` and `snapshot`, the answer of `GET /api/v1/disk-pressure` of that node: the rates of each disk, the pressure stall figures and the top consumers (cgroups, services, processes and folders). See [Disk pressure](disk-pressure.md).
+
+### `filedeck_pressure_levels`
+
+Input: `node`. Output: `node` and `levels`, the answer of `GET /api/v1/pressure`: the free-space level of each local filesystem now. See [Change events](change-events.md#pressure).
+
+These three tools make one read for each call. They start no stream, no watch and no timer. The grant names them in `tools`, as it names any tool. The MCP server calls the hub routes as the account of the grant, so the hub allows them for administrators only when sign-in is on, and the hub's own `disk-pressure` API token scope is not involved.
 
 ### `filedeck_change_events`
 
@@ -565,6 +586,8 @@ Tools (all read only, `readOnlyHint: true`):
 | `filedeck_job_get` | the node of the job named by the grant |
 | `filedeck_storage_groups` | `node` named by the grant, or every node; an administrator account when sign-in is on |
 | `filedeck_change_events` | `node` named by the grant, and an administrator account when sign-in is on |
+| `filedeck_disk_pressure_nodes` | nodes named by the grant, and an administrator account when sign-in is on |
+| `filedeck_disk_pressure`, `filedeck_pressure_levels` | `node` named by the grant, and an administrator account when sign-in is on |
 
 Concrete resource URIs. `<node>` is a node name from `filedeck_nodes`, percent-encoded. `<id>` is a job id of 1 to 128 characters of `A-Z`, `a-z`, `0-9`, `_` and `-`.
 

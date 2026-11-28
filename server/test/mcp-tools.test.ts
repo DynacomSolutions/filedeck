@@ -11,7 +11,7 @@ test("the server lists every tool, each read-only with an output schema", async 
   const c = await b.connect();
   const { tools } = await c.client.listTools();
   const names = tools.map((x) => x.name).sort();
-  assert.deepEqual(names, ["filedeck_change_events", "filedeck_job_get", "filedeck_jobs_list", "filedeck_list", "filedeck_nodes", "filedeck_node_status", "filedeck_scan_status", "filedeck_stat", "filedeck_storage_groups", "filedeck_du"].sort());
+  assert.deepEqual(names, ["filedeck_change_events", "filedeck_disk_pressure", "filedeck_disk_pressure_nodes", "filedeck_pressure_levels", "filedeck_job_get", "filedeck_jobs_list", "filedeck_list", "filedeck_nodes", "filedeck_node_status", "filedeck_scan_status", "filedeck_stat", "filedeck_storage_groups", "filedeck_du"].sort());
   for (const tool of tools) {
     assert.equal(tool.annotations?.readOnlyHint, true, tool.name);
     assert.equal(tool.annotations?.destructiveHint, false, tool.name);
