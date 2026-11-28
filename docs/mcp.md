@@ -18,7 +18,7 @@ Contract 2 differs from contract 1 in the notifications. A client of contract 1 
 
 - `eventId` is also at the top of `_meta`, and it has a new form: it is now made of the URI and the revision, so it is stable for a replay (see [Event id and change id](#event-id-and-change-id)).
 - `_meta.filedeck` has the new fields `changeId`, `streamId`, `seq` and `missed` (see [Gaps](#gaps-baseline-reads)).
-- Every session gets `notifications/resources/list_changed` from `initialize`, not only after its first `resources/list`.
+- Every session gets `notifications/resources/list_changed` while it has an open event stream (the `GET` of the client), not only after its first `resources/list`. A session with no open stream cannot receive a notice, so the hub starts no watch for it.
 
 ## Discovery
 
@@ -56,7 +56,7 @@ A grants file with no grants is valid. The listener then answers 401 to every re
 
 ## Transport
 
-- The listener serves HTTPS only when TLS is configured, and it serves nothing else on that port. The hub reads the certificate and the key again every 5 seconds. A renewed pair (for example from cert-manager) is used for new connections with no restart. A pair that cannot be loaded is ignored, and the last good pair stays.
+- The listener serves HTTPS only when TLS is configured, and it serves nothing else on that port. The hub reads the certificate and the key again when their folder changes (no timer). A renewed pair (for example from cert-manager) is used for new connections with no restart. A pair that cannot be loaded is ignored, and the last good pair stays.
 - MCP protocol versions 2025-11-25 and 2025-06-18 are tested. The server answers with the version that the client asks for when it knows that version.
 - One endpoint, `/mcp`. `POST` sends a request, a notification or a response. `GET` opens the stream for notifications from the server. `DELETE` ends the session. `PUT` and the other methods answer 405.
 - The first request must be `initialize`. The answer has the header `Mcp-Session-Id`. The client sends that header on every other request, with the same token. An unknown session id answers 404, and the client then starts again with `initialize`.
@@ -119,7 +119,7 @@ What a client sees is the same as what it may use:
 - A bad percent escape in a URI (`filedeck://nodes/%E0/status`) names nothing. A read gives `-32002`, and a subscribe gives `-32602`. It is never an internal error (`-32603`).
 - A notification is sent only for a URI that the session subscribed to, so a grant never gets an event about a resource outside it.
 
-Revocation. The hub reads the grants file and every token file again every 2 seconds. When a grant is removed, when its token file is removed or changes, or when its scope or account changes, the hub:
+Revocation. The hub reads the grants file and every token file again when a folder that holds one of them changes (`fs.watch`; a kubelet update of a mounted Secret or ConfigMap swaps the `..data` link, which is an event of the folder). It uses no timer. A watch that fails is logged once and set again. When a grant is removed, when its token file is removed or changes, or when its scope or account changes, the hub:
 
 1. stops accepting its old token (a request with it gets 401), and
 2. closes every open session of that grant, with its subscriptions and its watches (`filedeck_mcp_sessions_closed_total{reason="revoked"}`).
@@ -298,7 +298,7 @@ Every body is a JSON object with these four fields, and then the fields of its o
 
 ### Revision
 
-`revision` is an integer for one URI. It does not go down, also not after a hub restart. When the content of the resource changes, the hub sets a larger revision. When the content is the same, a read gives the same revision and the same `updatedAt`.
+`revision` is an integer for one URI. It does not go down within one run of the hub. After a hub restart it can differ from before, and the client detects that with `streamId` (a new stream is a gap, see [Gaps](#gaps-baseline-reads)). The hub keeps no high-water store. When the content of the resource changes, the hub sets a larger revision. When the content is the same, a read gives the same revision and the same `updatedAt`.
 
 "Content" means what a notification announces: job states and errors, the list of jobs, the node state, the scanned roots and the watcher and journal state of a node. Values that move all the time do not count: the sample time, the journal age and size, subscriber counts and scan progress. A body has the current values of them, but they do not change the revision.
 
@@ -488,7 +488,7 @@ Subscriptions belong to the session. They do not survive the end of a session: a
 
 ### Shared watch
 
-The hub does not start a poll for each session. For each account and node there is at most one shared watch (sessions of grants with the same account share it). It starts when the first session opens (`initialize`), because every session gets `list_changed`, and it stops when the last session leaves. A session starts the watches of the nodes that its grant names, and of the hub's operations when the grant names them. The hub's own operations have one shared watch in the same way. While no session is open, the hub asks no agent for anything.
+The hub does not start a poll for each session. For each account and node there is at most one shared watch (sessions of grants with the same account share it). It starts when the first event stream opens or the first subscription is made, and it stops when the last one ends. A session starts the watches of the nodes that its grant names, and of the hub's operations when the grant names them. The hub's own operations have one shared watch in the same way. While no session is open, the hub asks no agent for anything.
 
 While a watch runs, a read of one job (`filedeck://jobs/{id}`, `filedeck_job_get`) answers from what the last poll saw, so it can be up to one poll interval old. A read after a notification is never older than the notification.
 
@@ -547,7 +547,7 @@ This list is what a client records when it commissions a FileDeck connection. Th
 | Credential | `Authorization: Bearer <token>`, one token for each grant. The server sends no cookie. |
 | Contract | 2 (`instructions` of `initialize`, and `contract` in every resource body) |
 | Subscriptions | `resources/subscribe` and `resources/unsubscribe`, on every URI in the table of concrete URIs below. At most 256 for each session. |
-| List changes | `notifications/resources/list_changed`, for every session, from `initialize`. |
+| List changes | `notifications/resources/list_changed`, for every session that has an open event stream. |
 | Delivery identity | `params._meta.eventId` (and `params._meta.filedeck.eventId`) on every notification. |
 | Stream resumption | None. `Last-Event-ID` is ignored. Use `streamId`, `seq` and `missed` to see a gap, and baseline reads to recover. |
 

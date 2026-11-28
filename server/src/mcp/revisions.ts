@@ -1,8 +1,8 @@
 /**
  * The revision of a resource body. A client that reconnects reads each resource again and compares the revision with the one it kept: equal means
- * nothing it follows changed. A revision never goes down for a URI, also across a hub restart: when the stable content of a resource differs from the last
+ * nothing it follows changed. Within one run of the hub a revision never goes down for a URI. The hub keeps no high-water store, so a restart can give another number: a client detects it with the new `streamId`. When the stable content of a resource differs from the last
  * one seen, the new revision is the larger of the old one plus one and the hub clock in milliseconds. The first sight of a URI in a new process also takes
- * the clock, so a restart can make a client read once more, and never makes it miss a change. Compare for equality only; the number is not a counter.
+ * the clock, so a restart can make a client read once more, and never makes it miss a change when the client reads again after a gap. Compare for equality only; the number is not a counter.
  *
  * The "stable content" is what a notification announces (a job state, a scanned root, a node state), not the values that move all the time (sample time,
  * journal size, scan progress).
