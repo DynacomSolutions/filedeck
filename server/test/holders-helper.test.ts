@@ -288,6 +288,23 @@ test("holders helper: two threads with a folder table each are two holds, and th
   }
 });
 
+test("holders helper: a process in another network namespace keeps the files in flight unknown (the unix sockets of that namespace are not read)", { skip: liveSkip, timeout: 120_000 }, async () => {
+  const inNs = spawnSync("unshare", ["--net", "true"], { encoding: "utf8" }).status === 0;
+  if (!inNs) return; // no unshare here
+  const other = start("unshare", ["--net", "sleep", "300"]);
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(other.exitCode, null);
+  const h = await liveHolders();
+  try {
+    const a = await holdersOf(h, work);
+    assert.equal(a.proven, false);
+    assert.ok(a.reasons.some((r) => /in flight in a message/.test(r)), a.reasons.join("; "));
+  } finally {
+    h.close();
+    killAll();
+  }
+});
+
 test("holders helper: a thread that takes its own folder table (unshare CLONE_FS) and a main thread that leaves: the folder is still held (X2)", { skip: liveSkip, timeout: 120_000 }, async () => {
   const h = await liveHolders();
   try {

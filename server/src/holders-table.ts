@@ -1,4 +1,4 @@
-import { HF_AGENT, HF_LOST, HF_MT, HF_SHARED, HF_UNIX, HF_VM, HF_TRUNCATED, HF_VANISHED, HF_ERROR, HT, type HolderRec } from "./holders-proto.ts";
+import { HF_AGENT, HF_CUT, HF_LOST, HF_MT, HF_SHARED, HF_UNIX, HF_VM, HF_TRUNCATED, HF_VANISHED, HF_ERROR, HT, type HolderRec } from "./holders-proto.ts";
 
 /**
  * The table "who holds what", kept from the events of `filedeck-holders` (server/native/filedeck-holders.bpf.c). It holds no policy and does no I/O.
@@ -173,12 +173,12 @@ export class HoldersTable {
     const key = fileKey(rec.dev, rec.ino);
     let f = this.files.get(key);
     if (!f) {
-      f = { key, dev: rec.dev, ino: rec.ino, chain: rec.chain, truncated: (rec.flags & HF_TRUNCATED) !== 0, holders: new Map() };
+      f = { key, dev: rec.dev, ino: rec.ino, chain: rec.chain, truncated: (rec.flags & (HF_TRUNCATED | HF_CUT)) !== 0, holders: new Map() };
       this.files.set(key, f);
-    } else if (rec.chain.length > 0 || rec.flags & HF_TRUNCATED) {
+    } else if (rec.chain.length > 0 || rec.flags & (HF_TRUNCATED | HF_CUT)) {
       // the newest sight of the file is the best: a folder may have moved since the first
       f.chain = rec.chain;
-      f.truncated = (rec.flags & HF_TRUNCATED) !== 0;
+      f.truncated = (rec.flags & (HF_TRUNCATED | HF_CUT)) !== 0; // (a chain read while a rename ran is cut: it proves no absence)
     }
     return f;
   }
@@ -692,6 +692,10 @@ export class HoldersTable {
     if (this.full) return;
     const h = this.#hold(t, rec);
     if (h) h.pin = true;
+    if (rec.flags & (HF_CUT | HF_TRUNCATED)) {
+      const f = this.files.get(fileKey(rec.dev, rec.ino));
+      if (f) f.truncated = true; // (also when the record of the file was there before: a cut chain is never replaced by a complete one here)
+    }
   }
 
   /** The start-up pass began: pids that it does not meet and that no event named are gone. */

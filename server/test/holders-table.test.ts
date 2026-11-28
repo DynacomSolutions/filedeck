@@ -346,6 +346,17 @@ test("holders table: a file that the start-up pass found queued in a message is 
   assert.deepEqual(pids(t, 20), [GHOST_PID]);
 });
 
+test("holders table: a ghost file whose chain was cut is marked truncated, also when its record was there before (item 9)", () => {
+  const t = seeded();
+  t.apply(fd(50, 40)); // a file record with a complete chain
+  t.apply(rec(HT.GHOST, 0, 40, [30], { flags: HF_CUT }));
+  assert.equal(t.files.get(`${DEV}:40`)!.truncated, true);
+  assert.equal(t.find([root(99)]).get(GHOST_PID)?.uncertain, true);
+  const u = new HoldersTable();
+  u.apply(rec(HT.FD, 51, 41, [30], { flags: HF_CUT }));
+  assert.equal(u.files.get(`${DEV}:41`)!.truncated, true, "a cut chain from an event is truncated too");
+});
+
 test("holders table: a replayed window event never writes an old chain over a file record that a move has changed (X1)", () => {
   const t = seeded();
   t.apply(fd(200, 900, [700, 600, 2])); // R holds f = /a/d/f

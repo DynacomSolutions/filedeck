@@ -107,6 +107,10 @@ const SOFT_HOOKS = [
   "__ia32_sys_acct",
   "quotactl",
   "__ia32_sys_quotactl",
+  "unshare entry (calls under way)",
+  "__ia32_sys_unshare entry",
+  "close_range entry (calls under way)",
+  "__ia32_sys_close_range entry",
 ] as const;
 
 /** The filesystems that the kernel side does not track (the same list as filedeck-holders.bpf.c `untracked_magic`), by `statfs` type and name */
@@ -675,24 +679,24 @@ export class Holders extends EventEmitter {
     const out: string[] = [];
     const modules = await fs.readFile(`${base}/proc/modules`, "utf8").catch(() => "");
     const exists = (p: string) => fs.stat(`${base}${p}`).then(() => true, () => false);
-    // (a module that is built into the kernel is not in /proc/modules: its directory in /sys/module, or its control files, say that it is there)
-    // A server that is there but serves nothing holds nothing: the NFS server counts when it exports something (or its export list cannot be read while
-    // its control file system is mounted), the SMB server when its control device exists (only while it runs), the LIO target when it has a file backstore.
+    // A server that is there but serves nothing holds nothing. The NFS server counts when the module is there (loaded, built in, or its control directory) and
+    // an `nfsd` kernel thread runs (hostPID shows it, in every network namespace), or when its thread count says so or cannot be read. The list of exports is
+    // never used: /proc/fs/nfs/exports answers for the network namespace of the reader and is a cache that fills on demand, so an empty list proves nothing.
+    // The SMB server counts while its control device is there, which is as long as the module is loaded (it says nothing about open files). The LIO target
+    // counts with a fileio backstore, or, when configfs cannot be read, when its module `target_core_file` is loaded.
     let nfsd = false;
     if (/^nfsd /m.test(modules) || (await exists("/sys/module/nfsd")) || (await exists("/proc/fs/nfsd"))) {
-      const exp = await fs.readFile(`${base}/proc/fs/nfs/exports`, "utf8").catch(() => fs.readFile(`${base}/proc/fs/nfsd/exports`, "utf8").catch(() => undefined));
-      if (exp !== undefined) nfsd = exp.split("\n").some((l) => l.trim() !== "" && !l.startsWith("#"));
-      else {
-        // the export list cannot be read: the server counts when it runs (its control file system is mounted and it has threads)
-        const threads = Number((await fs.readFile(`${base}/proc/fs/nfsd/threads`, "utf8").catch(() => "0")).trim());
-        nfsd = threads > 0 || Number.isNaN(threads);
-      }
+      const text = await fs.readFile(`${base}/proc/fs/nfsd/threads`, "utf8").then((t) => t, (e: NodeJS.ErrnoException) => (e.code === "ENOENT" ? undefined : null));
+      if (text === null) nfsd = true; // (it is there and cannot be read)
+      else if (text !== undefined) nfsd = !(Number(text.trim()) === 0);
+      if (!nfsd) nfsd = await this.#hasThread("nfsd");
     }
     const ksmbd = await exists("/sys/class/ksmbd-control");
-    const lio = (await fs.readdir(`${base}/sys/kernel/config/target/core`).catch(() => [] as string[])).some((n) => n.startsWith("fileio_"));
-    if (nfsd) out.push("the kernel NFS server (nfsd) has exports: its exports hold files that no process holds, and open by handle can move a folder without a rename");
-    if (ksmbd) out.push("the in-kernel SMB server (ksmbd) is running: the files that it has open are no process descriptors");
-    if (lio) out.push("the LIO target has a file backstore (fileio): its file backstores hold files in the kernel");
+    const configfs = await fs.readdir(`${base}/sys/kernel/config/target/core`).then((n) => n, () => undefined);
+    const lio = configfs !== undefined ? configfs.some((n) => n.startsWith("fileio_")) : /^target_core_file /m.test(modules);
+    if (nfsd) out.push("the kernel NFS server (nfsd) is serving: its exports hold files that no process holds, and open by handle can move a folder without a rename");
+    if (ksmbd) out.push("the in-kernel SMB server (ksmbd) is loaded: the files that it has open are no process descriptors");
+    if (lio) out.push("the LIO target has a file backstore (fileio), or its configuration cannot be read with the module loaded: its file backstores hold files in the kernel");
     if (process.arch === "arm64") {
       const el0 = (await fs.readFile(`${base}/sys/devices/system/cpu/aarch32_el0`, "utf8").catch(() => "")).trim();
       if (el0) out.push("this kernel runs 32-bit processes (arm64 aarch32_el0): their dup2 call is not hooked");
@@ -739,6 +743,17 @@ export class Holders extends EventEmitter {
       }
     }
     return out;
+  }
+
+  /** is a kernel thread (or any process) of this name running? Read from /proc/<pid>/comm: with hostPID it shows the host's threads. */
+  async #hasThread(name: string): Promise<boolean> {
+    const proc = `${this.o.root === "/" ? "" : this.o.root}/proc`;
+    const pids = (await fs.readdir(proc).catch(() => [] as string[])).filter((n) => /^[0-9]+$/.test(n));
+    for (let i = 0; i < pids.length; i += 64) {
+      const hits = await Promise.all(pids.slice(i, i + 64).map(async (p) => (await fs.readFile(`${proc}/${p}/comm`, "utf8").catch(() => "")).trim() === name));
+      if (hits.some(Boolean)) return true;
+    }
+    return false;
   }
 
   async #hostMountinfo(): Promise<string> {
