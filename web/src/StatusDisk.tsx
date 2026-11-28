@@ -142,7 +142,7 @@ function ConsumerTable({ node, consumers }: { node: string; consumers: Consumer[
             return (
               <tr key={c.id}>
                 <th scope="row">
-                  {folder ? <a data-nav href={browserUrl(node, folder)}><code>{folder}</code></a> : c.link ? <a href={c.link}>{c.label}</a> : c.label}
+                  {folder ? <a data-nav href={browserUrl(node, folder)}><code>{folder}</code></a> : c.link ? <a data-nav href={c.link}>{c.label}</a> : c.label}
                   {c.kind === "process" && c.pid !== undefined && <span className="status-subtitle"> · PID {c.pid}</span>}
                 </th>
                 <td>{kindLabel[c.kind]}</td>
