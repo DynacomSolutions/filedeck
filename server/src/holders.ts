@@ -517,6 +517,7 @@ export class Holders extends EventEmitter {
     if (gaps.full) reasons.push("the table is full and stopped taking events");
     if (gaps.sticky.includes(1)) reasons.push("a process turned on process accounting (acct) since the helper started: the kernel holds the accounting file");
     if (gaps.sticky.includes(2)) reasons.push("a process turned quotas on (quotactl) since the helper started: the kernel holds the quota files");
+    if (gaps.sticky.includes(3)) reasons.push("the kernel has process accounting and its file cannot be read here (the field is not in the kernel's BTF): the kernel may hold an accounting file");
     if (gaps.scmLost) reasons.push("a record about descriptors sent in a message was lost: the files in flight are not known");
     if (gaps.inflightUnknown) reasons.push("files that were in flight in a message are not known until the start-up pass has read the unix sockets");
     reasons.push(...(await (this.o.standingReasons ?? ((c) => this.#standingReasons(c)))(standing)));
@@ -748,7 +749,9 @@ export class Holders extends EventEmitter {
   /** is a kernel thread (or any process) of this name running? Read from /proc/<pid>/comm: with hostPID it shows the host's threads. */
   async #hasThread(name: string): Promise<boolean> {
     const proc = `${this.o.root === "/" ? "" : this.o.root}/proc`;
-    const pids = (await fs.readdir(proc).catch(() => [] as string[])).filter((n) => /^[0-9]+$/.test(n));
+    const list = await fs.readdir(proc).catch(() => undefined);
+    if (list === undefined) return true; // (the list of processes cannot be read: the server may run)
+    const pids = list.filter((n) => /^[0-9]+$/.test(n));
     for (let i = 0; i < pids.length; i += 64) {
       const hits = await Promise.all(pids.slice(i, i + 64).map(async (p) => (await fs.readFile(`${proc}/${p}/comm`, "utf8").catch(() => "")).trim() === name));
       if (hits.some(Boolean)) return true;

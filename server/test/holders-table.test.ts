@@ -346,6 +346,21 @@ test("holders table: a file that the start-up pass found queued in a message is 
   assert.deepEqual(pids(t, 20), [GHOST_PID]);
 });
 
+test("holders table: a read inside a dup2 call does not have the new descriptor; the DIRTY of the exit that follows keeps the process unproven (B-2)", () => {
+  const u = seeded();
+  u.apply(rec(HT.SNAPBEG, 100, 0, []));
+  u.apply(rec(HT.SFD, 100, 40, [30, 20, 10, 2], { aux: 3 }));
+  u.apply(rec(HT.SNAPEND, 100, 0, []));
+  u.apply(rec(HT.FD, 100, 40, [30, 20, 10, 2], { aux: 9 }));
+  u.apply(rec(HT.SNAPBEG, 100, 0, []));
+  u.apply(rec(HT.SFD, 100, 40, [30, 20, 10, 2], { aux: 3 })); // the read does not have fd 9
+  u.apply(rec(HT.SNAPEND, 100, 0, []));
+  u.apply(rec(HT.DIRTY, 100, 0, [])); // the exit of dup2: the read counter changed during the call
+  assert.deepEqual(u.gaps().dirtyPids, [100], "the process is read again, and no proof until then");
+  u.apply(close(100, 40)); // fd 3 is closed while fd 9 (not in the table) holds the file
+  assert.deepEqual(u.gaps().dirtyPids, [100], "still unproven: the table has no hold, the process has one");
+});
+
 test("holders table: a ghost file whose chain was cut is marked truncated, also when its record was there before (item 9)", () => {
   const t = seeded();
   t.apply(fd(50, 40)); // a file record with a complete chain

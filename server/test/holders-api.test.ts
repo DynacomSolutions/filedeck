@@ -520,6 +520,26 @@ test("holders api: an empty export list proves nothing, and an NFS module with n
   }
 });
 
+test("holders api: an NFS module with a process list that cannot be read is a reason; process accounting that cannot be read is a reason (items 4, 5)", async () => {
+  const fake = fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-holders-root-"));
+  try {
+    fs.mkdirSync(path.join(fake, "tree"), { recursive: true });
+    fs.mkdirSync(path.join(fake, "sys/module/nfsd"), { recursive: true });
+    // there is no proc/ folder at all: the list of processes cannot be read
+    const { h, helpers } = make({ root: fake, foreignMounts: async () => ({ mounts: [], unreadable: 0 }), kernelHolds: undefined, standingReasons: undefined });
+    h.start();
+    await ready(h, helpers[0]!);
+    const a = await h.query(path.join(fake, "tree"), "/tree");
+    assert.ok(a.reasons.some((r) => /NFS server/.test(r)), a.reasons.join("; "));
+    helpers[0]!.send({ type: HT.STICKY, pid: 5, aux: 3 });
+    await until(() => h.table.sticky.has(3));
+    assert.ok((await h.query(path.join(fake, "tree"), "/tree")).reasons.some((r) => /process accounting and its file cannot be read/.test(r)));
+    h.close();
+  } finally {
+    fs.rmSync(fake, { recursive: true, force: true });
+  }
+});
+
 test("holders api: the LIO module loaded and configfs unreadable is a reason; configfs without a fileio backstore is not", async () => {
   const fake = fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-holders-root-"));
   try {
