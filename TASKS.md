@@ -428,3 +428,13 @@ ETA: 2026-12-12 18:00 ICT
 | 231 | Drain folder type: design and catalogue model | blocked | | | 32.223 | | Thomas, 28 Nov: the MacBook is in release 1 as a one-way drain to eu3 and eu4<br>Per-target destination folder map. Replaces the `x` uploader in `.cluster` `syncthing/`<br>Blocked on the Rust Mac agent (rust-agent spec phase 3 and its write phase) |
 | 232 | Drain engine: durable confirm, trash on source, settle check | blocked | | | 32.231 | | Remove from the Mac only after every target has a BLAKE3-verified, fsynced copy<br>Source copy goes to the Mac FileDeck trash for 7 days<br>Open files never drain (holder table, close events). Name clash keeps both |
 | 233 | Drain metrics, alerts and the MacBook cutover | blocked | | | 32.232, 32.224 | | Queue length, oldest age, bytes drained, failures. Alerts for stuck, disk full, failures<br>Cutover retires the `x` uploader and receiver in a `.cluster` PR |
+
+## 33. Rust agent on macOS
+
+Owner order, 28 Nov 2026: a Rust FileDeck agent (`filedeckd`) runs on the MacBook as a daemon. Spec: `.data/DynacomSolutions/filedeck/rust-agent/spec.md`. Installed through the `macbook-ops apply` path from git.
+ETA: 2026-11-30 18:00 ICT
+
+| ID | Task | Status | Owner | Branch | Depends | ETA | Notes |
+|---|---|---|---|---|---|---|---|
+| 234 | Copy the Apple signing values into the FileDeck repo | blocked_on_owner | Thomas | | | | Run as yourself on hq0 or hq:<br>`for n in DYNACOM_APPLE_DEVELOPER_ID_P12_BASE64 DYNACOM_APPLE_DEVELOPER_ID_P12_PASSWORD DYNACOM_APPLE_ASC_KEY_ID DYNACOM_APPLE_ASC_ISSUER_ID DYNACOM_APPLE_ASC_KEY_P8_BASE64; do grep "^$n=" ~/.secrets \| cut -d= -f2- \| gh secret set "$n" -R DynacomSolutions/filedeck --env release; done`<br>No agent can read the host store. The signed release follows (about 30 min) |
+| 235 | Full Disk Access for the signed filedeckd | blocked_on_owner | Thomas | | 33.234 | | Steps follow after the signed release<br>Grant once: the signed build keeps the grant across updates. The unsigned build loses it on each update<br>Until then the scan skips protected user folders (Mail, Messages, Safari, Photos) |
