@@ -29,6 +29,7 @@ export function fakeAgent() {
     stored: new Set(["/data"]),
     changes: [] as Record<string, unknown>[],
     hits: new Map<string, number>(),
+    pressureQueries: [] as string[],
     delay: new Map<string, number>(),
     /** paths that answer 500 */
     fail: new Set<string>(),
@@ -64,6 +65,11 @@ export function fakeAgent() {
   });
   app.get("/api/fs/list", (c) => c.json({ path: c.req.query("path") ?? "/", entries: [{ name: "a", path: "/data/a", type: "dir", size: 0, mtime: 1, mode: 493 }, { name: "b.txt", path: "/data/b.txt", type: "file", size: 5, mtime: 1, mode: 420 }], truncated: false }));
   app.get("/api/fs/stat", (c) => (c.req.query("path") === "/missing" ? c.json({ error: "not found" }, 404) : c.json({ name: "b.txt", path: c.req.query("path"), type: "file", size: 5, mtime: 1, mode: 420 })));
+  app.get("/api/v1/disk-pressure", (c) => {
+    state.pressureQueries.push(c.req.url.split("?")[1] ?? "");
+    return c.json({ source: "fake", at: 1, psi: { full: { avg10: 2.5 } }, disks: [{ name: "sda", util: 40, consumers: [] }, { name: "sdb", util: 5, consumers: [] }].filter((d) => !c.req.query("disk") || d.name === c.req.query("disk")) });
+  });
+  app.get("/api/v1/pressure", (c) => c.json({ filesystems: [{ path: "/data", level: "ok", freePercent: 40 }] }));
   app.get("/api/groups", (c) => c.json({ drives: [], labels: [] }));
   app.get("/api/v1/changes", (c) => {
     const since = c.req.query("since");

@@ -119,12 +119,12 @@ What a client sees is the same as what it may use:
 - A bad percent escape in a URI (`filedeck://nodes/%E0/status`) names nothing. A read gives `-32002`, and a subscribe gives `-32602`. It is never an internal error (`-32603`).
 - A notification is sent only for a URI that the session subscribed to, so a grant never gets an event about a resource outside it.
 
-Revocation. The hub reads the grants file and every token file again when a folder that holds one of them changes (`fs.watch`; a kubelet update of a mounted Secret or ConfigMap swaps the `..data` link, which is an event of the folder). It uses no timer. A watch that fails is logged once and set again. When a grant is removed, when its token file is removed or changes, or when its scope or account changes, the hub:
+Revocation. The hub reads the grants file and every token file again when a folder that holds one of them changes (`fs.watch`; a kubelet update of a mounted Secret or ConfigMap swaps the `..data` link, which is an event of the folder). It uses no timer. A watch that fails is logged once and set again. A watch can also die without an error (a folder that was replaced, or a watch that could not be set). The hub checks that on each request, one `stat` for each folder, and then reads the files again before it checks the token. Reads never run in parallel: requests that come during a read join it. When a grant is removed, when its token file is removed or changes, or when its scope or account changes, the hub:
 
 1. stops accepting its old token (a request with it gets 401), and
 2. closes every open session of that grant, with its subscriptions and its watches (`filedeck_mcp_sessions_closed_total{reason="revoked"}`).
 
-A request with a token that no grant has now gets 401. This is the token of a removed grant and the old token of a changed grant. A session that was open when its grant was revoked is closed, and its id gets 404. The client must open a new session with its new token. A session that opens in the moment of the revocation is closed at once. A grants file that is not valid JSON at a reload changes nothing: a half-written file never revokes everyone. A grant whose token file cannot be read, or has fewer than 16 characters, is off until the file is good.
+A request with a token that no grant has now gets 401. This is the token of a removed grant and the old token of a changed grant. A session that was open when its grant was revoked is closed, and its id gets 404. The client must open a new session with its new token. A session that opens in the moment of the revocation is closed at once. A grants file that is not valid JSON at a reload changes nothing: a half-written file never revokes everyone. A grant whose token file is missing, cannot be read for a reason that is not transient, or has fewer than 16 characters, is off until the file is good. A transient read error (`EIO`, `EBUSY`, `EAGAIN`, `EINTR`, `EMFILE`, `ENFILE`) keeps the old token of the same grant and the same token file until the next request, which reads the files again. A changed token file path never keeps the old token.
 
 No restart is needed. With the chart, editing a token Secret or the grants ConfigMap takes effect when the kubelet refreshes the mounted file (about a minute). Removing a grant from `hub.mcp.grants` with Helm also changes the volumes of the hub pod, so Helm rolls the hub too. The grant is revoked in both ways.
 
@@ -155,6 +155,7 @@ The grant's scope and the account's access both apply. The account decides what 
 | `filedeck_node_status`, `filedeck://nodes/{node}/status` | An administrator account (`FILEDECK_ADMINS` or the administrator flag). |
 | `filedeck_change_events` | An administrator account. |
 | `filedeck_storage_groups` | An administrator account. |
+| `filedeck_disk_pressure_nodes`, `filedeck_disk_pressure`, `filedeck_pressure_levels` | An administrator account. |
 
 Each account has its own shared watches, because the jobs and the status that an account can see differ. Two grants with the same account share them.
 
@@ -239,6 +240,26 @@ Input: `id`, and `node` (optional: a node name or `hub`). Output: `job`. Job ids
 ### `filedeck_storage_groups`
 
 Input: `node` (optional). Output: `groups`, the answer of `GET /api/groups` (`nodes`, `unavailable`, `io`). See [Grouped storage](storage-groups.md).
+
+### `filedeck_disk_pressure_nodes`
+
+Input: `node` (optional: one node; every node of the grant when left out). Output: `nodes`, an array of `{node, state, disks, source, at}`. `state` is `ok`, `unsupported` (the node has the feature off) or `unavailable`. `disks` is an array of `{name, util, psiFull10}`. It is a list of the nodes with their disk load, to choose the node to read next. A node that the grant does not name is never asked.
+
+### `filedeck_disk_pressure`
+
+| Input | Type | Default | Meaning |
+|---|---|---|---|
+| `node` | string | required | A node named by the grant. |
+| `disk` | string | all | One disk name. |
+| `top` | integer 0 to 100 | 20 | Consumers for each disk. |
+
+Output: `node` and `snapshot`, the answer of `GET /api/v1/disk-pressure` of that node: the rates of each disk, the pressure stall figures and the top consumers (cgroups, services, processes and folders). See [Disk pressure](disk-pressure.md).
+
+### `filedeck_pressure_levels`
+
+Input: `node`. Output: `node` and `levels`, the answer of `GET /api/v1/pressure`: the free-space level of each local filesystem now. See [Change events](change-events.md#pressure).
+
+These three tools make one read for each call. They start no stream, no watch and no timer. The grant names them in `tools`, as it names any tool. The MCP server calls the hub routes as the account of the grant, so the hub allows them for administrators only when sign-in is on, and the hub's own `disk-pressure` API token scope is not involved.
 
 ### `filedeck_change_events`
 
@@ -565,6 +586,8 @@ Tools (all read only, `readOnlyHint: true`):
 | `filedeck_job_get` | the node of the job named by the grant |
 | `filedeck_storage_groups` | `node` named by the grant, or every node; an administrator account when sign-in is on |
 | `filedeck_change_events` | `node` named by the grant, and an administrator account when sign-in is on |
+| `filedeck_disk_pressure_nodes` | nodes named by the grant, and an administrator account when sign-in is on |
+| `filedeck_disk_pressure`, `filedeck_pressure_levels` | `node` named by the grant, and an administrator account when sign-in is on |
 
 Concrete resource URIs. `<node>` is a node name from `filedeck_nodes`, percent-encoded. `<id>` is a job id of 1 to 128 characters of `A-Z`, `a-z`, `0-9`, `_` and `-`.
 

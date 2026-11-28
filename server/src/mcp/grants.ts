@@ -121,6 +121,8 @@ export class Scope {
 
 export interface GrantStoreOptions {
   file: string;
+  /** reads a file as text; a test sets it to make a read fail or to count reads */
+  read?: (file: string) => Promise<string>;
   log?: (msg: string) => void;
 }
 
@@ -131,15 +133,22 @@ export class GrantStore {
   /** the folders that the grants file and the token files need */
   private wanted = new Set<string>();
   private files: string[] = [];
-  private running = false;
   private again = false;
   private stopped = false;
   private readonly warned = new Set<string>();
   private readonly listeners: ((revoked: string[]) => void)[] = [];
   private loaded = false;
+  /** the last good token of each grant, by grant id and token file: a changed path never keeps the old token */
   private tokens = new Map<string, string>();
+  /** a token was kept after a transient read error: the next request reads the files again */
+  private stale = false;
+  private loop?: Promise<void>;
 
   constructor(private readonly o: GrantStoreOptions) {}
+
+  private read(file: string): Promise<string> {
+    return this.o.read ? this.o.read(file) : readFile(file, "utf8");
+  }
 
   get ready(): boolean {
     return this.loaded;
@@ -167,7 +176,7 @@ export class GrantStore {
     const log = this.o.log ?? ((m: string) => console.error(m));
     let list: unknown;
     try {
-      list = JSON.parse(await readFile(this.o.file, "utf8"));
+      list = JSON.parse(await this.read(this.o.file));
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
         log(`MCP grants file is not readable JSON, the grants stay as they were: ${(e as Error).message}`);
@@ -182,6 +191,7 @@ export class GrantStore {
     const next = new Map<string, Grant>();
     const tokens = new Set<string>();
     const nextTokens = new Map<string, string>();
+    let kept = false;
     const files: string[] = [];
     for (const raw of list as Record<string, unknown>[]) {
       const id = typeof raw?.id === "string" ? raw.id : "";
@@ -195,18 +205,19 @@ export class GrantStore {
       files.push(raw.tokenFile);
       let token: string;
       try {
-        token = (await readFile(raw.tokenFile, "utf8")).trim();
+        token = (await this.read(raw.tokenFile)).trim();
       } catch (e) {
         // A missing file, or any error that is not transient, turns the grant off (fail closed). A transient error (a busy mount, a half-swapped link)
         // keeps the old token of the grant; the grant itself is built from the new list entry, so a changed scope still applies.
         const code = (e as NodeJS.ErrnoException).code ?? "";
-        const old = TRANSIENT.has(code) ? this.tokens.get(id) : undefined;
+        const old = TRANSIENT.has(code) ? this.tokens.get(`${id}\0${raw.tokenFile}`) : undefined;
         if (!old) {
           log(`MCP grant ${id} is off: its token file cannot be read`);
           continue;
         }
         log(`MCP grant ${id} stays as it was: its token file cannot be read now (${(e as Error).message})`);
         token = old;
+        kept = true;
       }
       if (token.length < MIN_TOKEN) {
         log(`MCP grant ${id} is off: its token is shorter than ${MIN_TOKEN} characters`);
@@ -217,7 +228,7 @@ export class GrantStore {
         continue;
       }
       tokens.add(token);
-      nextTokens.set(id, token);
+      nextTokens.set(`${id}\0${raw.tokenFile}`, token);
       const account = typeof raw.account === "string" && raw.account ? raw.account : undefined;
       next.set(id, {
         id,
@@ -231,6 +242,7 @@ export class GrantStore {
     const revoked = [...this.current.values()].filter((g) => next.get(g.id)?.fingerprint !== g.fingerprint).map((g) => g.id);
     this.current = next;
     this.tokens = nextTokens;
+    this.stale = kept;
     this.loaded = true;
     this.arm(files);
     if (revoked.length) for (const f of this.listeners) f(revoked);
@@ -253,10 +265,11 @@ export class GrantStore {
   /**
    * Whether every wanted folder has a live watcher. A watcher is dead when the folder was replaced (a deleted and made again folder, or a mounted
    * Secret whose parent link was swapped: the watcher keeps the old folder and gets no event), or when `watch()` failed. The hub then reads the files
-   * on demand, before it checks a token (see `refresh`).
+   * on demand, before it checks a token (see `refresh`). It is also false while a token is kept after a transient read error.
    */
   get watching(): boolean {
     if (!this.started || this.stopped) return true;
+    if (this.stale) return false;
     for (const d of this.wanted) {
       const e = this.watchers.get(d);
       if (!e || e.id !== dirId(d)) return false;
@@ -267,7 +280,8 @@ export class GrantStore {
   /** Reads the files again, and sets the watches again, when a watch is dead. Called before a token is checked; costs one `stat` for each folder otherwise. */
   async refresh(): Promise<void> {
     if (this.watching) return;
-    await this.reload().catch(() => false);
+    // join a read that runs, never queue another: requests that come while a watch cannot be set start no read each
+    await (this.loop ?? this.schedule());
   }
 
   private watchDir(d: string): void {
@@ -304,23 +318,23 @@ export class GrantStore {
   }
 
   /** Reads the files again after a folder event. Events that come while a read runs make one more read, in order, so the last state always wins. */
-  private schedule(): void {
-    if (this.stopped) return;
-    if (this.running) {
-      this.again = true;
-      return;
+  private schedule(): Promise<void> {
+    if (this.stopped) return Promise.resolve();
+    if (this.loop) {
+      this.again = true; // one more read after the one that runs: what changed during it is not missed
+      return this.loop;
     }
-    this.running = true;
-    void (async () => {
+    this.loop = (async () => {
       try {
         do {
           this.again = false;
           await this.reload().catch(() => false);
         } while (this.again && !this.stopped);
       } finally {
-        this.running = false;
+        this.loop = undefined;
       }
     })();
+    return this.loop;
   }
 
   private started = false;

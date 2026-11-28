@@ -403,6 +403,51 @@ class AudienceCore {
       return { nodes: views as unknown as Record<string, unknown>[] };
     });
 
+    // ---- disk pressure (docs/disk-pressure.md): one-shot reads, no timer, no stream ----
+    readTool(server, ctx, "filedeck_disk_pressure_nodes", {
+      title: "Nodes with disk pressure",
+      description: "A summary of disk load for each node: `state` (ok, unsupported or unavailable) and, for each disk, `util` and `psiFull10`. Needs an administrator account when sign-in is on.",
+      input: { node: z.string().optional().describe("one node; every node of the grant when left out") },
+      output: { nodes: z.array(record) },
+    }, async (a, signal) => {
+      const list = names(a.node);
+      if (!list.length) return { nodes: [] };
+      // only the nodes of the grant are asked
+      const q = list.map((n) => `node=${encodeURIComponent(n)}`).join("&");
+      const r = await call.json(`/api/v1/disk-pressure/nodes?${q}`, signal);
+      if (r.status !== 200) throw failure("disk pressure", r.status, r.body);
+      return { nodes: (Array.isArray(r.body) ? r.body : []) as Record<string, unknown>[] };
+    });
+
+    readTool(server, ctx, "filedeck_disk_pressure", {
+      title: "Disk pressure of a node",
+      description: "One read of the disk load of a node: the rates of each disk, the pressure stall figures, and the top consumers (cgroups, services, processes and folders). Needs an administrator account when sign-in is on.",
+      input: {
+        node: nodeArg,
+        disk: z.string().min(1).optional().describe("one disk name; every disk when left out"),
+        top: z.number().int().min(0).max(100).optional().describe("consumers for each disk, 0 to 100 (default 20)"),
+      },
+      output: { node: z.string(), snapshot: record },
+    }, async (a, signal) => {
+      const node = nodeOk(a.node);
+      const q = new URLSearchParams({ node, ...(a.disk !== undefined ? { disk: a.disk } : {}), ...(a.top !== undefined ? { top: String(a.top) } : {}) });
+      const r = await call.json(`/api/v1/disk-pressure?${q}`, signal);
+      if (r.status !== 200) throw failure(`disk pressure of ${node}`, r.status, r.body);
+      return { node, snapshot: (r.body ?? {}) as Record<string, unknown> };
+    });
+
+    readTool(server, ctx, "filedeck_pressure_levels", {
+      title: "Filesystem levels of a node",
+      description: "The free-space level of each local filesystem of a node now (one `statfs` for each). Needs an administrator account when sign-in is on.",
+      input: { node: nodeArg },
+      output: { node: z.string(), levels: record },
+    }, async (a, signal) => {
+      const node = nodeOk(a.node);
+      const r = await call.json(`/api/nodes/${encodeURIComponent(node)}/api/v1/pressure`, signal);
+      if (r.status !== 200) throw failure(`filesystem levels of ${node}`, r.status, r.body);
+      return { node, levels: (r.body ?? {}) as Record<string, unknown> };
+    });
+
     const jobFilter = { node: z.string().optional().describe("a node, or `hub` for hub operations; all when left out"), state: z.string().optional().describe("for example running or done"), kind: z.string().optional().describe("for example size, du, compress") };
     readTool(server, ctx, "filedeck_jobs_list", {
       title: "List jobs",
