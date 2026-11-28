@@ -92,7 +92,7 @@ test("a client that stops reading an answer does not hold the drain: the drain e
   t.after(() => b.close());
   const stalled = await stalledClient(b, 200, 100_000); // an answer of about 20 MB, more than the buffers of the connection hold
   t.after(() => stalled.sock.destroy());
-  await until(() => b.agent.state.hits.get("/api/jobs")! >= 2);
+  await until(() => b.agent.state.hits.get("/api/jobs")! >= 1);
   await sleep(1500); // the tool has answered; the answer waits in the hub for a client that does not read
   const t0 = Date.now();
   const result = await Promise.race([b.mcp.drain().then(() => "drained"), sleep(6000).then(() => "still draining")]);

@@ -57,11 +57,12 @@ test("every notice has _meta.eventId equal to _meta.filedeck.eventId; one change
   assert.equal(list.eventId, eventIdOf("", "filedeck://resources", list.filedeck.revision));
 });
 
-test("list_changed is armed from initialize: a fresh session that only subscribes gets it, and so does a replacement session", async (t) => {
+test("list_changed is armed while its event stream is open: a fresh session that only subscribes gets it, and so does a replacement session", async (t) => {
   const b = await boot({ env: { FILEDECK_MCP_SESSIONS_PER_GRANT: "1" } });
   t.after(() => b.close());
   const first = await b.connect();
   await first.client.subscribeResource({ uri: "filedeck://nodes/n/status" }); // never lists resources
+  await until(() => (b.agent.state.hits.get("/api/jobs") ?? 0) >= 1); // the event stream is open, so the list watch has its baseline
   b.agent.state.jobs.push(job("j1", "compress", "running"));
   await until(() => first.listChanged.n >= 1);
   assert.equal((first.listChanged.metas[0] as { filedeck: { uri: string } }).filedeck.uri, "filedeck://resources");
@@ -70,6 +71,7 @@ test("list_changed is armed from initialize: a fresh session that only subscribe
   const second = await b.connect();
   await assert.rejects(first.client.listResources(), "the first session was replaced");
   await second.client.subscribeResource({ uri: "filedeck://nodes/n/status" });
+  await sleep(300);
   b.agent.state.jobs.length = 0;
   await until(() => second.listChanged.n >= 1);
   assert.match(await (await b.hub.metrics.request("/metrics")).text(), /filedeck_mcp_watched_nodes 2/, "the watches of the replaced session ended, and those of the new one run");
@@ -78,6 +80,7 @@ test("list_changed is armed from initialize: a fresh session that only subscribe
   const idle = await boot({ env: { FILEDECK_MCP_SESSIONS_PER_GRANT: "1" } });
   t.after(() => idle.close());
   const quiet = await idle.connect();
+  await until(() => (idle.agent.state.hits.get("/api/jobs") ?? 0) >= 1);
   idle.agent.state.jobs.push(job("j2", "compress", "running"));
   await until(() => quiet.listChanged.n >= 1);
 });

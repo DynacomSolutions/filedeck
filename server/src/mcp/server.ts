@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, watch, type FSWatcher } from "node:fs";
+import path from "node:path";
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createServer as createTlsServer, type Server as TlsServer } from "node:https";
@@ -41,7 +42,7 @@ export interface McpHttpOptions {
   /** the account of a grant that names none (FILEDECK_MCP_ACCOUNT) */
   defaultAccount?: string;
   /** serve HTTPS with these PEM files, and read them again when they change */
-  tls?: { cert: string; key: string; reloadMs?: number };
+  tls?: { cert: string; key: string };
   modules: McpModule[];
   metrics: McpMetrics;
   /** Host values the listener serves (FILEDECK_MCP_ALLOWED_HOSTS); empty = any */
@@ -74,7 +75,7 @@ interface Session {
   mcp: McpServer;
   transport: StreamableHTTPServerTransport;
   subs: Map<string, McpRelease>;
-  /** releases of the list interest, set when the session opens: every session gets list_changed */
+  /** release of the list interest: set while the session has an open event stream (the watches that list_changed needs run only then) */
   listRelease?: McpRelease;
   lastSeen: number;
   /** open event streams (GET) */
@@ -86,6 +87,10 @@ interface Session {
   /** the requests of POSTs that the server has not answered yet, by JSON-RPC id: the call function ends the work of its POST */
   calls: Map<string | number, () => void>;
   closed: boolean;
+  /** a slot is held for this session until it is in `sessions` (see `route`) */
+  reserved: boolean;
+  /** subscribes that wait for a module, by URI; an unsubscribe clears the entry, and the subscribe then releases what it got */
+  pendingSubs: Set<string>;
 }
 
 /** The ids of the requests in a POST body (a message with a method and an id; a notification has no id). */
@@ -115,8 +120,13 @@ export class McpHttp {
   private readonly callers = new Map<string, HubCaller>();
   /** the id and the notice count of each event stream (a GET response) */
   private readonly streams = new WeakMap<ServerResponse, { id: string; seq: number }>();
-  private readonly sweep: NodeJS.Timeout;
-  private tlsTimer?: NodeJS.Timeout;
+  /** one timer for the next idle expiry; it runs only while a session exists */
+  private sweep?: NodeJS.Timeout;
+  private readonly tlsWatchers = new Map<string, FSWatcher>();
+  private stopping = false;
+  /** sessions and subscriptions that were reserved and are not yet in the maps (see `route`) */
+  private readonly pendingSessions = new Map<string, number>();
+  private pendingTotal = 0;
   private inflight = 0;
   private idleWaiters: (() => void)[] = [];
   private drainStarted?: Promise<void>;
@@ -143,34 +153,88 @@ export class McpHttp {
     const handler = (req: IncomingMessage, res: ServerResponse) => void this.handle(req, res);
     this.server = o.tls ? this.tlsServer(o.tls, handler) : createServer(handler);
     this.server.requestTimeout = 0;
-    const idleMs = o.idleMs ?? 15 * 60_000;
-    this.sweep = setInterval(() => {
-      const t = Date.now();
-      for (const s of [...this.sessions.values()]) if (s.streams === 0 && t - s.lastSeen > idleMs) void this.closeSession(s, "idle");
-    }, Math.min(60_000, Math.max(1000, idleMs / 4)));
+    this.server.on("close", () => this.stopTlsWatch());
+  }
+
+  /** Closes the sessions that are idle, and arms one timer for the next expiry. With no session there is no timer. */
+  private armSweep(): void {
+    clearTimeout(this.sweep);
+    this.sweep = undefined;
+    if (this.stopping || this.sessions.size === 0) return;
+    const idleMs = this.o.idleMs ?? 15 * 60_000;
+    const t = Date.now();
+    let next = Infinity;
+    for (const s of [...this.sessions.values()]) {
+      if (s.streams > 0) continue; // its end re-arms the timer
+      const left = s.lastSeen + idleMs - t;
+      if (left < 0) void this.closeSession(s, "idle");
+      else next = Math.min(next, left);
+    }
+    if (next === Infinity) return;
+    this.sweep = setTimeout(() => this.armSweep(), Math.max(next + 1, 50));
     this.sweep.unref();
   }
 
   /** The HTTPS server. The certificate and key are read again every few seconds, and a changed pair is used for new connections (a renewal needs no restart). */
-  private tlsServer(tls: { cert: string; key: string; reloadMs?: number }, handler: (req: IncomingMessage, res: ServerResponse) => void): TlsServer {
+  private tlsServer(tls: { cert: string; key: string }, handler: (req: IncomingMessage, res: ServerResponse) => void): TlsServer {
     let cert = readFileSync(tls.cert);
     let key = readFileSync(tls.key);
     const server = createTlsServer({ cert, key, minVersion: "TLSv1.2" }, handler);
-    this.tlsTimer = setInterval(() => {
+    // The files are read again when their folder changes (a mounted Secret is updated by a swap of the `..data` link, an event of the folder).
+    // A watch that fails is logged once and set again; there is no interval.
+    let reading = false;
+    let again = false;
+    const reread = (): void => {
+      if (this.stopping) return;
+      if (reading) {
+        again = true;
+        return;
+      }
+      reading = true;
       void (async () => {
         try {
-          const [c, k] = await Promise.all([readFile(tls.cert), readFile(tls.key)]);
-          if (c.equals(cert) && k.equals(key)) return;
-          server.setSecureContext({ cert: c, key: k, minVersion: "TLSv1.2" });
-          cert = c;
-          key = k;
-          this.o.log?.("mcp: the TLS certificate was read again");
-        } catch (e) {
-          this.o.log?.(`mcp: the TLS certificate was not reloaded: ${(e as Error).message}`);
+          do {
+            again = false;
+            try {
+              const [c, k] = await Promise.all([readFile(tls.cert), readFile(tls.key)]);
+              if (c.equals(cert) && k.equals(key)) continue;
+              server.setSecureContext({ cert: c, key: k, minVersion: "TLSv1.2" });
+              cert = c;
+              key = k;
+              this.o.log?.("mcp: the TLS certificate was read again");
+            } catch (e) {
+              this.o.log?.(`mcp: the TLS certificate was not reloaded: ${(e as Error).message}`);
+            }
+          } while (again && !this.stopping);
+        } finally {
+          reading = false;
         }
       })();
-    }, tls.reloadMs ?? 5000);
-    this.tlsTimer.unref();
+    };
+    let warned = false;
+    const arm = (d: string): void => {
+      if (this.stopping || this.tlsWatchers.has(d)) return;
+      try {
+        const w = watch(d, reread);
+        w.on("error", (e) => {
+          if (!warned) {
+            warned = true;
+            this.o.log?.(`mcp: the watch of ${d} failed and is set again: ${e.message}`);
+          }
+          w.close();
+          this.tlsWatchers.delete(d);
+          arm(d);
+          reread();
+        });
+        this.tlsWatchers.set(d, w);
+      } catch (e) {
+        if (!warned) {
+          warned = true;
+          this.o.log?.(`mcp: the folder ${d} cannot be watched: ${(e as Error).message}`);
+        }
+      }
+    };
+    for (const d of new Set([path.dirname(tls.cert), path.dirname(tls.key)])) arm(d);
     return server;
   }
 
@@ -283,17 +347,17 @@ export class McpHttp {
       },
     );
     for (const m of o.modules) m.register(mcp, info);
-    const session: Session = { id: "", grantId: g.id, grantFingerprint: g.fingerprint, audience, info, mcp, transport: undefined as never, subs: new Map(), lastSeen: Date.now(), streams: 0, streamRes: new Set(), missed: 0, calls: new Map(), closed: false };
+    const session: Session = { id: "", grantId: g.id, grantFingerprint: g.fingerprint, audience, info, mcp, transport: undefined as never, subs: new Map(), lastSeen: Date.now(), streams: 0, streamRes: new Set(), missed: 0, calls: new Map(), closed: false, reserved: false, pendingSubs: new Set() };
     session.transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
       onsessioninitialized: (id) => {
         session.id = id;
         this.sessions.set(id, session);
+        this.release(session);
+        this.armSweep();
         o.metrics.sessionOpened(g.id);
         // the grant may have been removed or changed since the request was checked: such a session ends at once
         if (o.grants.grants.find((x) => x.id === g.id)?.fingerprint !== g.fingerprint) void this.closeSession(session, "revoked");
-        // every session gets list_changed from here on (not only after its first resources/list): the modules start the watches that it needs
-        else session.listRelease = this.followLists(info);
       },
       keepAliveMs: o.keepAliveMs ?? 15_000,
     });
@@ -308,18 +372,24 @@ export class McpHttp {
       }
     };
     mcp.server.setRequestHandler(SubscribeRequestSchema, async (req) => {
-      const uri = req.params.uri;
-      if (session.subs.has(uri)) return {};
+      // the URI is rebuilt from its decoded parts: `hq%30` and `hq0` are one resource, for the grant check and for the key of the subscription
+      const uri = o.modules.map((m) => m.canonical?.(req.params.uri)).find((u) => u !== undefined) ?? req.params.uri;
+      if (session.subs.has(uri) || session.pendingSubs.has(uri)) return {};
       if (!info.scope.allowsResource(uri)) throw new McpError(ErrorCode.InvalidParams, `forbidden: ${uri} is outside the grant`);
-      if (session.subs.size >= MAX_SUBSCRIPTIONS) throw new McpError(ErrorCode.InvalidParams, `at most ${MAX_SUBSCRIPTIONS} subscriptions for each session`);
+      // the slot is taken before the first await, so parallel subscribes cannot pass the limit together
+      if (session.subs.size + session.pendingSubs.size >= MAX_SUBSCRIPTIONS) throw new McpError(ErrorCode.InvalidParams, `at most ${MAX_SUBSCRIPTIONS} subscriptions for each session`);
+      session.pendingSubs.add(uri);
       let release: McpRelease | null = null;
       try {
         for (const m of o.modules) if ((release = await m.follow(uri, info))) break;
       } catch (e) {
+        session.pendingSubs.delete(uri);
         throw new McpError(ErrorCode.InvalidParams, e instanceof ToolError ? e.message : `cannot subscribe to ${uri}`);
       }
+      // an unsubscribe that came while this subscribe waited has cleared the entry: the subscription is then not made
+      const wanted = session.pendingSubs.delete(uri);
       if (!release) throw new McpError(ErrorCode.InvalidParams, `unknown resource: ${uri}`);
-      if (session.closed || session.subs.has(uri)) {
+      if (!wanted || session.closed || session.subs.has(uri)) {
         release();
         return {};
       }
@@ -327,17 +397,34 @@ export class McpHttp {
       return {};
     });
     mcp.server.setRequestHandler(UnsubscribeRequestSchema, async (req) => {
-      session.subs.get(req.params.uri)?.();
-      session.subs.delete(req.params.uri);
+      const uri = o.modules.map((m) => m.canonical?.(req.params.uri)).find((u) => u !== undefined) ?? req.params.uri;
+      session.pendingSubs.delete(uri);
+      session.subs.get(uri)?.();
+      session.subs.delete(uri);
       return {};
     });
     return session;
   }
 
+  /** Gives back the slot of a session that was reserved before it was in `sessions`. */
+  private release(s: Session): void {
+    if (!s.reserved) return;
+    s.reserved = false;
+    this.pendingTotal--;
+    const n = (this.pendingSessions.get(s.grantId) ?? 1) - 1;
+    if (n > 0) this.pendingSessions.set(s.grantId, n);
+    else this.pendingSessions.delete(s.grantId);
+  }
+
   private async closeSession(s: Session, reason: "client" | "idle" | "drain" | "revoked" | "error" | "evicted"): Promise<void> {
     if (s.closed) return;
     s.closed = true;
+    this.release(s);
     if (s.id) this.sessions.delete(s.id);
+    if (this.sessions.size === 0) {
+      clearTimeout(this.sweep);
+      this.sweep = undefined;
+    }
     for (const r of s.subs.values()) r();
     s.subs.clear();
     s.listRelease?.();
@@ -484,17 +571,25 @@ export class McpHttp {
       // open event stream (a client that follows keeps its stream open), and among those the one with the oldest last request; with every stream open, the
       // one with the oldest last request. This comes before the check of the total, so a grant at its limit is never refused because the hub is full.
       const own = [...this.sessions.values()].filter((x) => x.grantId === grant!.id && !x.closed);
-      if (own.length >= (this.o.sessionsPerGrant ?? SESSIONS_PER_GRANT)) {
+      if (own.length + (this.pendingSessions.get(grant.id) ?? 0) >= (this.o.sessionsPerGrant ?? SESSIONS_PER_GRANT) && own.length > 0) {
         const rank = (x: Session) => (x.streams > 0 ? 1 : 0);
         const victim = own.reduce((a, b) => (rank(b) < rank(a) || (rank(b) === rank(a) && b.lastSeen < a.lastSeen) ? b : a));
-        await this.closeSession(victim, "evicted");
+        void this.closeSession(victim, "evicted"); // the slot is free at once: `closeSession` leaves `sessions` before its first await
       }
-      if (this.sessions.size >= (this.o.maxSessions ?? MAX_SESSIONS)) {
+      if (this.sessions.size + this.pendingTotal >= (this.o.maxSessions ?? MAX_SESSIONS)) {
         metrics.request(gid, "busy");
         return this.rpcError(res, 503, ErrorCode.InternalError, "too many sessions", { "retry-after": "5" });
       }
       session = this.newSession(grant);
-      await session.mcp.connect(session.transport);
+      session.reserved = true;
+      this.pendingSessions.set(grant.id, (this.pendingSessions.get(grant.id) ?? 0) + 1);
+      this.pendingTotal++;
+      try {
+        await session.mcp.connect(session.transport);
+      } catch (e) {
+        this.release(session);
+        throw e;
+      }
     } else {
       metrics.request(gid, "no_session");
       metrics.error(gid, "protocol");
@@ -547,11 +642,15 @@ export class McpHttp {
       finished = true;
       endWork();
       for (const id of ids) s.calls.delete(id);
-      if (method === "GET") s.streams--;
+      if (method === "GET" && --s.streams === 0) {
+        s.listRelease?.();
+        s.listRelease = undefined;
+      }
       s.lastSeen = Date.now();
+      this.armSweep();
     };
     if (method === "GET") {
-      s.streams++;
+      if (s.streams++ === 0 && !s.closed) s.listRelease = this.followLists(s.info);
       s.streamRes.add(res);
       this.streams.set(res, { id: randomBytes(4).toString("hex"), seq: 0 });
       res.once("close", () => s.streamRes.delete(res));
@@ -598,10 +697,17 @@ export class McpHttp {
     return this.drainStarted;
   }
 
+  private stopTlsWatch(): void {
+    for (const w of this.tlsWatchers.values()) w.close();
+    this.tlsWatchers.clear();
+  }
+
   /** Stops the modules and the sweep, and ends every session without waiting for calls in flight. Call after `drain` (or on its own in tests). */
   async stop(): Promise<void> {
-    clearInterval(this.sweep);
-    clearInterval(this.tlsTimer);
+    this.stopping = true;
+    clearTimeout(this.sweep);
+    this.sweep = undefined;
+    this.stopTlsWatch();
     this.o.grants.stop();
     this.drainStarted ??= Promise.resolve();
     await Promise.all([...this.sessions.values()].map((s) => this.closeSession(s, "drain")));
