@@ -34,7 +34,7 @@ test("the file identity used by the password vault includes the device", async (
   assert.deepEqual(await r.json(), { fid: `${st.dev}:${st.ino}:${st.size}` });
 });
 
-test("du usage text lists both stored-size flags and the interrupt exit status", () => {
-  assert.match(USAGE, /\[--fresh \| --cached \| --refresh-auto\]/);
+test("du usage text lists the stored-size flags and the interrupt exit status", () => {
+  assert.match(USAGE, /\[--fresh \| --cached\]/);
   assert.match(USAGE, /130/);
 });

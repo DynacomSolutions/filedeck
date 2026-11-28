@@ -11,7 +11,7 @@ export interface DuOptions {
   json: boolean;
   /** Only answer from stored sizes (`cachedOnly=1`): never starts a scan. */
   cached: boolean;
-  /** Answer from stored sizes at once (`refresh=auto`); the hub starts one background scan for parts that are out of date. Never waits for it. */
+  /** Answer from stored sizes at once (`refresh=auto`); the hub starts one background scan for parts that are out of date. Never waits for it. The default; `--fresh` and `--cached` turn it off. */
   refreshAuto: boolean;
   /** Seconds in total; 0 follows a live job with no cap. */
   timeout: number;
@@ -21,15 +21,16 @@ export interface DuOptions {
 /** Default cap in seconds for following a scan; `--timeout 0` removes it. */
 export const DEFAULT_TIMEOUT = 600;
 
-export const USAGE = `usage: filedeck du [-s] [-h] [-d N] [-a] [--apparent-size] [--fresh | --cached | --refresh-auto] [--json] [--timeout SECONDS] node:/path...
+export const USAGE = `usage: filedeck du [-s] [-h] [-d N] [-a] [--apparent-size] [--fresh | --cached] [--json] [--timeout SECONDS] node:/path...
   -s, --summarize     only a total for each argument (same as -d 0)
   -h, --human-readable  sizes like 1.5K, 23M
   -d, --max-depth=N   print entries only N or fewer levels below the argument (0 to 64)
   -a, --all           also print files
       --apparent-size print apparent sizes (bytes) instead of disk usage
-      --fresh         re-read every folder instead of reusing stored sizes
+      (default)       answer from stored sizes at once; if they are out of date, the hub also starts one background scan (not waited for)
+      --fresh         wait for a walk: re-read every folder instead of reusing stored sizes
       --cached        answer from stored sizes only; never starts a scan (reports folders that are not stored)
-      --refresh-auto  answer from stored sizes at once; if they are out of date, the hub also starts one background scan (not waited for)
+      --refresh-auto  accepted; the same as the default
       --json          print the hub's answer as JSON
       --timeout SECONDS  give up after this long in total (default: 600; 0 follows a live job until it ends)
 environment: FILEDECK_URL (hub base URL), FILEDECK_TOKEN (read-only API token) or FILEDECK_TOKEN_FILE (file that holds it)
@@ -85,6 +86,7 @@ export function parseArgs(argv: string[]): DuOptions {
   if (o.summarize && o.depth !== undefined && o.depth !== 0) throw new UsageError("summarizing conflicts with --max-depth=" + o.depth);
   if (o.cached && o.fresh) throw new UsageError("--cached conflicts with --fresh");
   if (o.refreshAuto && (o.fresh || o.cached)) throw new UsageError("--refresh-auto conflicts with --fresh and --cached");
+  if (!o.fresh && !o.cached) o.refreshAuto = true; // the default: answer at once, the hub scans stale parts in the background
   if (o.summarize) o.depth = 0;
   if (o.depth !== undefined && o.depth > 64) throw new UsageError("maximum depth is 64");
   return o;
