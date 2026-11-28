@@ -62,7 +62,7 @@ test("output: children before parent, 1K blocks, apparent size, -h, node prefix"
   const h = harness(() => j({ path: "/d", entries, cached: false, truncated: false, watched: false }));
   assert.equal(await run(["-a", "n:/d"], env, h.io), 0);
   assert.equal(h.out.join(""), "2\tn:/d/a/x\n1\tn:/d/a\n2\tn:/d/b\n1\tn:/d/f\n5\tn:/d\n");
-  assert.match(h.calls[0]!, /^https:\/\/hub\.example\/api\/nodes\/n\/api\/du\?path=%2Fd&depth=64&all=1$/);
+  assert.match(h.calls[0]!, /^https:\/\/hub\.example\/api\/nodes\/n\/api\/du\?path=%2Fd&depth=64&all=1&refresh=auto$/);
   const h2 = harness(() => j({ path: "/d", entries: [E("/d", 4196, 3000)], cached: false, truncated: false, watched: false }));
   await run(["-sh", "--apparent-size", "--fresh", "n:/d"], env, h2.io);
   assert.equal(h2.out.join(""), "3.0K\tn:/d\n");
@@ -294,6 +294,16 @@ test("--refresh-auto sends refresh=auto, does not wait, and says that a refresh 
   assert.match(h.err.join(""), /answered from stored sizes \(90 s old\); a refresh scan runs \(job R1\)/);
   assert.throws(() => parseArgs(["--refresh-auto", "--cached", "n:/"]), UsageError);
   assert.throws(() => parseArgs(["--refresh-auto", "--fresh", "n:/"]), UsageError);
+});
+
+test("plain du answers smartly by default; --fresh and --cached switch it off", async () => {
+  const h = harness(() => j({ path: "/d", entries: [E("/d", 4096)], cached: true, truncated: false, watched: true, stale: true, ageMs: 5_000, refreshJobId: "R2" }));
+  assert.equal(await run(["-s", "n:/d"], env, h.io), 0);
+  assert.match(h.calls[0] as string, /refresh=auto/);
+  assert.match(h.err.join(""), /a refresh scan runs \(job R2\)/);
+  assert.equal(parseArgs(["--fresh", "n:/"]).refreshAuto, false);
+  assert.equal(parseArgs(["--cached", "n:/"]).refreshAuto, false);
+  assert.equal(parseArgs(["n:/"]).refreshAuto, true);
 });
 
 test("jobs are followed with a long poll (?wait=): no sleep between requests when the hub holds them", async () => {
