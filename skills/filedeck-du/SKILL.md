@@ -69,6 +69,16 @@ spec:
               path: token
 ```
 
+## Reading files
+
+To list or read a file on a node, use `filedeck ls`, `stat`, `cat` and `cp` (see `docs/filedeck-fs.md`), not `ssh`:
+
+```
+filedeck ls [-l] [-a] [--json] node:/path
+filedeck cat [--range START-END] node:/path
+filedeck cp [-r] [--progress] node:/path local   # resumable: run it again to continue
+```
+
 ## Behaviour
 
 - Prefer `--cached` for a quick answer: it returns at once and never loads the
