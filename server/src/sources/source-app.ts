@@ -42,6 +42,7 @@ function toEntry(dir: string, e: SourceEntry): Entry {
     mtime: e.mtime,
     mode: e.mode,
     ...(e.linkDir !== undefined ? { linkDir: e.linkDir } : {}),
+    ...(e.locked ? { locked: e.locked } : {}),
   };
 }
 

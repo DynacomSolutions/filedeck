@@ -110,23 +110,23 @@ test("hub: an object store is a source, buckets are the top folders, prefixes ar
   const nodes = await json(await send(h, "GET", "/api/nodes"));
   assert.deepEqual(nodes.sources.map((s: { name: string; type: string; online: boolean; readOnly?: boolean }) => [s.name, s.type, s.online, s.readOnly]), [["hoard", "objectstore", true, true], ["bad", "objectstore", false, true]]);
   const top = await json(await send(h, "GET", "/api/nodes/hoard/api/fs/list?path=/"));
-  assert.deepEqual(top.entries.map((e: { name: string; type: string; path: string }) => [e.name, e.type, e.path]).sort(), [["my_bucket", "dir", "/my_bucket"], ["tenant.media", "dir", "/tenant.media"]]);
-  const photos = await json(await send(h, "GET", "/api/nodes/hoard/api/fs/list?path=/tenant.media/photos/2026/11"));
+  assert.deepEqual(top.entries.map((e: { name: string; type: string; path: string }) => [e.name, e.type, e.path]).sort(), [["my_bucket", "dir", "/my_bucket"], ["tenant", "dir", "/tenant"]]);
+  const photos = await json(await send(h, "GET", "/api/nodes/hoard/api/fs/list?path=/tenant/media/photos/2026/11"));
   assert.deepEqual(photos.entries.map((e: { name: string; size: number }) => [e.name, e.size]).sort(), [["a.bin", 5000], ["b c.txt", 2]]);
   assert.ok(photos.entries.every((e: { mtime: number }) => e.mtime > 0));
   assert.equal(photos.truncated, false);
-  const mid = await json(await send(h, "GET", "/api/nodes/hoard/api/fs/list?path=/tenant.media/photos"));
+  const mid = await json(await send(h, "GET", "/api/nodes/hoard/api/fs/list?path=/tenant/media/photos"));
   assert.deepEqual(mid.entries.map((e: { name: string; type: string; mtime: number | null }) => [e.name, e.type, e.mtime]).sort(), [["2026", "dir", null], ["x_y.txt", "file", mid.entries.find((e: { name: string }) => e.name === "x_y.txt").mtime]]);
   assert.equal((await send(h, "GET", "/api/nodes/hoard/api/fs/list?path=/nope")).status, 404);
-  assert.equal((await send(h, "GET", "/api/nodes/hoard/api/fs/list?path=/tenant.media/nope")).status, 404);
-  const st = await json(await send(h, "GET", "/api/nodes/hoard/api/fs/stat?path=/tenant.media/readme.txt"));
+  assert.equal((await send(h, "GET", "/api/nodes/hoard/api/fs/list?path=/tenant/media/nope")).status, 404);
+  const st = await json(await send(h, "GET", "/api/nodes/hoard/api/fs/stat?path=/tenant/media/readme.txt"));
   assert.equal(st.size, 11);
 });
 
 test("hub: previews and downloads stream through the hub with Range, 206 and 416", async () => {
   const h = plainHub();
   const from = store.requests.length;
-  const url = "/api/nodes/hoard/api/fs/read?path=/tenant.media/photos/2026/11/a.bin";
+  const url = "/api/nodes/hoard/api/fs/read?path=/tenant/media/photos/2026/11/a.bin";
   const part = await send(h, "GET", url, { headers: { range: "bytes=10-19" } });
   assert.equal(part.status, 206);
   assert.equal(part.headers.get("content-range"), "bytes 10-19/5000");
@@ -138,7 +138,7 @@ test("hub: previews and downloads stream through the hub with Range, 206 and 416
   const bad = await send(h, "GET", url, { headers: { range: "bytes=9000-9999" } });
   assert.equal(bad.status, 416);
   assert.equal(bad.headers.get("content-range"), "bytes */5000");
-  const whole = await send(h, "GET", "/api/nodes/hoard/api/fs/download?path=/tenant.media/photos/2026/11/a.bin");
+  const whole = await send(h, "GET", "/api/nodes/hoard/api/fs/download?path=/tenant/media/photos/2026/11/a.bin");
   assert.equal(whole.status, 200);
   assert.match(whole.headers.get("content-disposition") ?? "", /^attachment; filename="a\.bin"/);
   assert.ok(Buffer.from(await whole.arrayBuffer()).equals(payload));
@@ -146,7 +146,7 @@ test("hub: previews and downloads stream through the hub with Range, 206 and 416
   assert.equal(head.status, 200);
   assert.equal(head.headers.get("content-length"), "5000");
   // text goes through the same path; the size comes from HeadObject, the bytes from a ranged GetObject
-  const text = await json(await send(h, "GET", "/api/nodes/hoard/api/fs/text?path=/tenant.media/readme.txt"));
+  const text = await json(await send(h, "GET", "/api/nodes/hoard/api/fs/text?path=/tenant/media/readme.txt"));
   assert.equal(text.content, "hello world");
   assert.ok(store.requests.some((r) => r.method === "HEAD" && r.path.endsWith("/a.bin")));
   assert.ok(store.requests.some((r) => r.range === "bytes=10-19"));
@@ -159,14 +159,14 @@ test("hub: nothing can be changed, for anyone, through any route", async () => {
   const h = plainHub();
   const before = store.requests.length;
   const calls = [
-    send(h, "PUT", "/api/nodes/hoard/api/fs/upload?dir=/tenant.media&name=up.txt", { raw: "data" }),
-    send(h, "PUT", "/api/nodes/hoard/api/fs/write?path=/tenant.media/readme.txt&create=1", { raw: "data" }),
-    send(h, "POST", "/api/nodes/hoard/api/fs/mkdir", { body: { path: "/tenant.media/new" } }),
-    send(h, "POST", "/api/nodes/hoard/api/fs/delete", { body: { paths: ["/tenant.media/readme.txt"] } }),
-    send(h, "POST", "/api/nodes/hoard/api/fs/rename", { body: { from: "/tenant.media/readme.txt", to: "/tenant.media/r2.txt" } }),
-    send(h, "POST", "/api/nodes/hoard/api/fs/move", { body: { from: ["/tenant.media/readme.txt"], toDir: "/my_bucket" } }),
-    send(h, "POST", "/api/nodes/hoard/api/fs/copy", { body: { from: ["/tenant.media/readme.txt"], toDir: "/my_bucket" } }),
-    send(h, "POST", "/api/nodes/hoard/api/fs/trash", { body: { paths: ["/tenant.media/readme.txt"] } }),
+    send(h, "PUT", "/api/nodes/hoard/api/fs/upload?dir=/tenant/media&name=up.txt", { raw: "data" }),
+    send(h, "PUT", "/api/nodes/hoard/api/fs/write?path=/tenant/media/readme.txt&create=1", { raw: "data" }),
+    send(h, "POST", "/api/nodes/hoard/api/fs/mkdir", { body: { path: "/tenant/media/new" } }),
+    send(h, "POST", "/api/nodes/hoard/api/fs/delete", { body: { paths: ["/tenant/media/readme.txt"] } }),
+    send(h, "POST", "/api/nodes/hoard/api/fs/rename", { body: { from: "/tenant/media/readme.txt", to: "/tenant/media/r2.txt" } }),
+    send(h, "POST", "/api/nodes/hoard/api/fs/move", { body: { from: ["/tenant/media/readme.txt"], toDir: "/my_bucket" } }),
+    send(h, "POST", "/api/nodes/hoard/api/fs/copy", { body: { from: ["/tenant/media/readme.txt"], toDir: "/my_bucket" } }),
+    send(h, "POST", "/api/nodes/hoard/api/fs/trash", { body: { paths: ["/tenant/media/readme.txt"] } }),
   ];
   for (const r of await Promise.all(calls)) {
     assert.equal(r.status, 403, await r.clone().text());
@@ -174,7 +174,7 @@ test("hub: nothing can be changed, for anyone, through any route", async () => {
   }
   assert.equal(store.requests.slice(before).filter((r) => r.method !== "GET" && r.method !== "HEAD").length, 0, "a change reached the store");
   // a move out of the store is refused before anything is copied
-  const mv = await send(h, "POST", "/api/ops/jobs", { body: { op: "move", items: [{ node: "hoard", path: "/tenant.media/readme.txt" }], dst: { node: "hoard", dir: "/my_bucket" }, conflict: "skip" } });
+  const mv = await send(h, "POST", "/api/ops/jobs", { body: { op: "move", items: [{ node: "hoard", path: "/tenant/media/readme.txt" }], dst: { node: "hoard", dir: "/my_bucket" }, conflict: "skip" } });
   assert.equal(mv.status, 403, await mv.clone().text());
 });
 
@@ -205,11 +205,11 @@ test("hub: no credential reaches a log line, an answer or a listing, also when c
     await get(h, "/api/nodes/bad/api/fs/list?path=/"); // wrong secret: SignatureDoesNotMatch
     await get(h, "/api/nodes/hoard/api/fs/list?path=/");
     await get(h, "/api/nodes/hoard/api/fs/list?path=/missing_bucket");
-    await get(h, "/api/nodes/hoard/api/fs/read?path=/tenant.media/photos/2026/11/a.bin", { headers: { range: "bytes=9000-" } });
-    await get(h, "/api/nodes/hoard/api/fs/read?path=/tenant.media/absent");
+    await get(h, "/api/nodes/hoard/api/fs/read?path=/tenant/media/photos/2026/11/a.bin", { headers: { range: "bytes=9000-" } });
+    await get(h, "/api/nodes/hoard/api/fs/read?path=/tenant/media/absent");
     await get(h2, "/api/nodes/slow/api/fs/list?path=/"); // two 503 SlowDown answers, then served
-    await get(h, "/api/nodes/hoard/api/fs/hash?path=/tenant.media/readme.txt");
-    texts.push(await (await send(h, "PUT", "/api/nodes/hoard/api/fs/upload?dir=/tenant.media&name=x.txt", { raw: "x" })).text()); // refused, and audited
+    await get(h, "/api/nodes/hoard/api/fs/hash?path=/tenant/media/readme.txt");
+    texts.push(await (await send(h, "PUT", "/api/nodes/hoard/api/fs/upload?dir=/tenant/media&name=x.txt", { raw: "x" })).text()); // refused, and audited
     return texts;
   });
   assert.ok(slow.slowed >= 2);
@@ -269,12 +269,12 @@ test("access: an account without a grant gets no store and no content; a grant o
   const seen = await send(h, "GET", "/api/nodes", { cookie: guest });
   assert.deepEqual((await json(seen)).sources, []);
   const startRequests = store.requests.length;
-  for (const p of ["/api/nodes/hoard/api/fs/list?path=/", "/api/nodes/hoard/api/fs/list?path=/tenant.media", "/api/nodes/hoard/api/fs/read?path=/tenant.media/readme.txt", "/api/nodes/hoard/api/fs/stat?path=/tenant.media/readme.txt"]) {
+  for (const p of ["/api/nodes/hoard/api/fs/list?path=/", "/api/nodes/hoard/api/fs/list?path=/tenant/media", "/api/nodes/hoard/api/fs/read?path=/tenant/media/readme.txt", "/api/nodes/hoard/api/fs/stat?path=/tenant/media/readme.txt"]) {
     const r = await send(h, "GET", p, { cookie: guest });
     const text = await r.text();
     assert.equal(r.status, 403, p);
     assert.deepEqual(JSON.parse(text), { error: NO_ACCESS });
-    assert.equal(text.includes("tenant.media") || text.includes("hello"), false, "the store's content reached an account without a grant");
+    assert.equal(text.includes("tenant") || text.includes("hello"), false, "the store's content reached an account without a grant");
   }
   assert.equal(store.requests.length, startRequests, "the store was not even asked for an account without a grant");
   for (const who of ["reader", "writer", "sadmin", "vadmin"]) {
@@ -282,9 +282,53 @@ test("access: an account without a grant gets no store and no content; a grant o
     const srcs = (await json(await send(h, "GET", "/api/nodes", { cookie }))).sources as { name: string; type: string; readOnly?: boolean }[];
     assert.deepEqual(srcs.map((s) => [s.name, s.type, s.readOnly]), [["hoard", "objectstore", true]], who);
     const top = await json(await send(h, "GET", "/api/nodes/hoard/api/fs/list?path=/", { cookie }));
-    assert.deepEqual(top.entries.map((e: { name: string }) => e.name).sort(), ["my_bucket", "tenant.media"], who);
-    const mk = await send(h, "POST", "/api/nodes/hoard/api/fs/mkdir", { cookie, body: { path: "/tenant.media/x" } });
+    assert.deepEqual(top.entries.map((e: { name: string }) => e.name).sort(), ["my_bucket", "tenant"], who);
+    const mk = await send(h, "POST", "/api/nodes/hoard/api/fs/mkdir", { cookie, body: { path: "/tenant/media/x" } });
     assert.equal(mk.status, 403, who);
     assert.match((await json(mk)).error, /read.only|read only/, who);
   }
+});
+
+test("hub: a tenant hidden by policy is a locked entry, its 403 is not an authentication failure and the store stays online", async () => {
+  const s = await startObjectStore({
+    accessKeyId: KEY,
+    secretAccessKey: SECRET,
+    policyTenants: ["platform-backups"],
+    buckets: { "platform-backups.db": { "base.tar": "secret" }, "tenant.media": { "readme.txt": "hello" } },
+  });
+  closers.push(() => s.close());
+  const secrets = path.join(tmp, "secrets-policy");
+  fs.mkdirSync(path.join(secrets, "hoard"), { recursive: true });
+  fs.writeFileSync(path.join(secrets, "hoard", "accessKeyId"), KEY);
+  fs.writeFileSync(path.join(secrets, "hoard", "secretAccessKey"), SECRET);
+  const h = createHub(
+    loadConfig({
+      FILEDECK_MODE: "hub",
+      FILEDECK_STATIC: tmp,
+      NODES: "",
+      FILEDECK_SOURCES: JSON.stringify([{ name: "hoard", type: "objectstore", host: s.endpoint, secretRef: "s" }]),
+      FILEDECK_SOURCE_SECRETS: secrets,
+      FILEDECK_DIFF_DIR: path.join(tmp, "diff-policy"),
+      FILEDECK_VAULT_FILE: path.join(tmp, "vault-policy.db"),
+      FILEDECK_JOBS_FILE: path.join(tmp, "jobs-policy.db"),
+    } as never),
+  );
+  hubs.push(h);
+  const top = await json(await send(h, "GET", "/api/nodes/hoard/api/fs/list?path=/"));
+  assert.deepEqual(top.entries.map((e: { name: string; locked?: string }) => [e.name, e.locked ?? null]), [["platform-backups", "policy"], ["tenant", null]]);
+  const buckets = await json(await send(h, "GET", "/api/nodes/hoard/api/fs/list?path=/platform-backups"));
+  assert.deepEqual(buckets.entries.map((e: { name: string; path: string; locked?: string }) => [e.name, e.path, e.locked]), [["db", "/platform-backups/db", "policy"]]);
+  for (const p of ["/api/nodes/hoard/api/fs/list?path=/platform-backups/db", "/api/nodes/hoard/api/fs/read?path=/platform-backups/db/base.tar", "/api/nodes/hoard/api/fs/stat?path=/platform-backups/db/base.tar"]) {
+    const r = await send(h, "GET", p);
+    const text = await r.text();
+    assert.equal(r.status, 403, p);
+    assert.deepEqual(JSON.parse(text), { error: "hidden by policy (read_all_exclude_tenants)" });
+    assert.equal(text.includes("secret"), false);
+  }
+  // the source stays healthy, with the answers cached and not
+  for (let i = 0; i < 2; i++) {
+    const nodes = await json(await send(h, "GET", "/api/nodes"));
+    assert.deepEqual(nodes.sources.map((x: { name: string; online: boolean; offlineReason?: string }) => [x.name, x.online, x.offlineReason ?? null]), [["hoard", true, null]]);
+  }
+  assert.equal((await send(h, "GET", "/api/nodes/hoard/api/fs/list?path=/tenant/media")).status, 200);
 });

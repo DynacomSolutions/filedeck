@@ -35,6 +35,8 @@ export interface Entry {
   target?: string;
   /** For symlinks: the target does not exist (inside this volume) */
   broken?: boolean;
+  /** Object stores: listed, but every request on it is refused by the store's policy */
+  locked?: "policy";
 }
 
 export class FsError extends Error {

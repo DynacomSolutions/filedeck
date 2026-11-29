@@ -12,6 +12,8 @@ export interface SourceEntry extends SourceStat {
   name: string;
   /** for symlinks: whether the target is a directory */
   linkDir?: boolean;
+  /** the entry is listed but the store refuses every request on it: "policy" = hidden by the store's policy (object stores) */
+  locked?: "policy";
 }
 
 /**

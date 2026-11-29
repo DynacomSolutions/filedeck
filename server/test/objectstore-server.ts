@@ -32,6 +32,8 @@ export interface FixtureOptions {
   skew?: number;
   /** write a space as %20 in url-encoded listings, not as `+` (S3 writes `+`) */
   percentSpaces?: boolean;
+  /** tenants (the part of a `<tenant>.<bucket>` name before the dot) that the store hides by policy: every request on their buckets is 403 AccessDenied "hidden by policy (read_all_exclude_tenants)", ListBuckets still names them */
+  policyTenants?: string[];
   /** a bucket or a key that answers 403 AccessDenied */
   denyBucket?: string;
 }
@@ -140,6 +142,10 @@ export async function startObjectStore(o: FixtureOptions): Promise<FixtureStore>
     const objs = data.get(bucket);
     if (!objs) return err(res, 404, "NoSuchBucket", head);
     if (o.denyBucket === bucket) return err(res, 403, "AccessDenied", head);
+    if (o.policyTenants?.includes(bucket.slice(0, bucket.indexOf(".")))) {
+      if (head) return (res.writeHead(403), res.end());
+      return xml(res, 403, `<Error><Code>AccessDenied</Code><Message>hidden by policy (read_all_exclude_tenants)</Message></Error>`);
+    }
 
     if (key === "" && url.searchParams.get("list-type") === "2") {
       const prefix = url.searchParams.get("prefix") ?? "";
