@@ -85,3 +85,17 @@ test("the part an account has no access to stays in a disk's list whatever kind 
   const state = decodeState(address.slice(1))!;
   assert.deepEqual(leaves(state.tree)[0]!.view, { kind: "disk", node: "alpha", disk: "nvme0n1", top: 5 });
 });
+
+test("a layout of view panels only (no file panel) is a valid address, and a second view goes beside the first", () => {
+  const only: Tree = { kind: "leaf", id: "p1", node: "", path: "/", view: { kind: "storage", node: null, mode: "size", slice: null } };
+  const back = decodeState(encodeState({ tree: only, active: "p1" }))!;
+  assert.deepEqual(back.tree, only);
+  assert.deepEqual(folderLeaves(back.tree), []);
+  assert.equal(back.active, "p1");
+  let n = 5;
+  const two = withView(back.tree, { kind: "nodes", node: null }, "p1", () => `p${n++}`);
+  assert.deepEqual(leaves(two.tree).map((l) => l.view?.kind), ["storage", "nodes"]);
+  // two views, then a file panel beside one of them: still a valid address
+  const mixed: Tree = { kind: "split", id: "p9", dir: "horizontal", children: [two.tree, { kind: "leaf", id: "p20", node: "studio", path: "/data" }] };
+  assert.deepEqual(leaves(decodeState(encodeState({ tree: mixed, active: "p20" }))!.tree).map((l) => l.id), ["p1", "p5", "p20"]);
+});

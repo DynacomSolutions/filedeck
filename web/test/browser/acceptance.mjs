@@ -3482,7 +3482,7 @@ async function verifyGroupedStorage(browser, width, scheme) {
   const button = page.getByRole('button', { name: 'Storage', exact: true });
   const state = () => JSON.parse(new URL(page.url()).searchParams.get('s') ?? 'null');
   // a phone shows one panel at a time, and a strip of tabs names them all
-  const panelCount = () => (width === 390 ? page.locator('nav[aria-label="Panels"] button').count() : page.locator('[data-fp]').count());
+  const panelCount = async () => (width === 390 ? (await page.locator('nav[aria-label="Panels"] button').count()) || (await page.locator('[data-fp]').count()) : page.locator('[data-fp]').count());
   const views = () => {
     const found = [];
     const walk = (t) => (t.k ? t.k.forEach(walk) : found.push(t));
@@ -3515,6 +3515,14 @@ async function verifyGroupedStorage(browser, width, scheme) {
     if (process.env.FILEDECK_STORAGE_SCREENSHOTS) {
       await page.screenshot({ path: resolve(evidenceDir, `storage-${width}-${scheme}-size.png`), animations: 'disabled' });
     }
+    if (process.env.FILEDECK_MATCH_SHOTS && width === 1440) {
+      // the panel alone, to put beside the dashboard's fullscreen chart (the headlamp-match harness)
+      await page.evaluate(() => document.activeElement instanceof HTMLElement && document.activeElement.blur());
+      await panel.screenshot({ path: resolve(evidenceDir, `filedeck-${scheme}-match-r1.png`), animations: 'disabled' });
+      await chart.getByRole('button', { name: /^Studio \/ disk0,/ }).evaluate((el) => el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })));
+      await panel.screenshot({ path: resolve(evidenceDir, `filedeck-${scheme}-hover-match-r1.png`), animations: 'disabled' });
+      await chart.getByRole('button', { name: /^Studio \/ disk0,/ }).evaluate((el) => el.dispatchEvent(new MouseEvent('mouseout', { bubbles: true })));
+    }
     // the restricted part is named, not hidden, and holds no path
     await chart.getByRole('button', { name: /No access, .*You do not have access to this/ }).waitFor();
     const entries = await page.evaluate(() => history.length);
@@ -3525,18 +3533,21 @@ async function verifyGroupedStorage(browser, width, scheme) {
       const studio = chart.getByRole('button', { name: /^Studio,/ });
       assert.equal((await studio.locator('title').textContent()).includes('Partial IO samples'), file === 'write');
       assert.equal(await studio.locator('..').locator('path[fill$="-partial)"]').count(), file === 'write' ? 1 : 0);
-      if (file !== 'size') {
-        const slice = chart.getByRole('button', { name: file === 'read' ? /disk0 \/ Projects,/ : /disk0 \/ Media,/ });
-        assert.equal((await studio.getAttribute('fill')).toLowerCase(), hues[0]);
-        assert.equal((await slice.getAttribute('fill')).toLowerCase(), hues[0]);
-        const archive = (await chart.getByRole('button', { name: /^Archive,/ }).getAttribute('fill')).toLowerCase();
-        assert.notEqual(archive, hues[0], 'the other node has its own hue in the pressure view too');
-        assert.ok(/^#[0-9a-f]{6}$/.test(archive) && archive !== 'url(#' , 'the other node is drawn in its hue, not hatched');
+      // the dashboard's node-first sunburst: a node is the text colour at a faint tone (no fill colour), a drive has the hue of its sorted key
+      // (disk0, disk1 and disk2 are the first three hues), a group a shade of its drive's hue; the pressure views keep the hue in bands
+      assert.equal(await studio.getAttribute('fill'), null, 'a node is a tone of the text colour');
+      assert.ok(Number(await studio.evaluate((element) => getComputedStyle(element).fillOpacity)) > 0.19);
+      const huesAll = { light: ['#0072b2', '#e69f00', '#009e73'], dark: ['#56b4e9', '#f5b841', '#2fbf9b'] }[scheme];
+      const fillOf = async (name) => (await chart.getByRole('button', { name }).getAttribute('fill')).toLowerCase();
+      if (file === 'size') {
+        assert.equal(await fillOf(/^Studio \/ disk0,/), huesAll[0]);
+        assert.equal(await fillOf(/^Studio \/ disk1,/), huesAll[1]);
+        assert.equal(await fillOf(/^Archive \/ disk2,/), huesAll[2]);
+        assert.equal(await fillOf(/disk0 \/ Projects,/), huesAll[0]);
+        assert.notEqual(await fillOf(/disk0 \/ Media,/), huesAll[0], 'the next group of a drive is a shade of the hue');
       } else {
-        // size view: one hue for each node (the headlamp palette), shades of it below
-        assert.equal((await studio.getAttribute('fill')).toLowerCase(), hues[0]);
-        assert.equal((await chart.getByRole('button', { name: /^Archive,/ }).getAttribute('fill')).toLowerCase(), hues[1]);
-        assert.notEqual(await chart.getByRole('button', { name: /disk0 \/ Projects,/ }).getAttribute('fill'), hues[0]);
+        // the group with the most throughput is the hue at full strength
+        assert.equal(await fillOf(file === 'read' ? /disk0 \/ Projects,/ : /disk0 \/ Media,/), huesAll[0]);
       }
       if (process.env.FILEDECK_STORAGE_SCREENSHOTS) {
         await page.screenshot({ path: resolve(evidenceDir, `storage-${width}-${scheme}-${file}.png`), animations: 'disabled' });
@@ -3601,6 +3612,25 @@ async function verifyGroupedStorage(browser, width, scheme) {
       await chart.waitFor();
       await page.keyboard.press('Alt+s');
       assert.equal(await page.locator('[data-view="storage"]').count(), 1);
+      // the file panels can all be closed: a layout of the storage view alone is allowed, and it is the address
+      while (await page.locator('[data-fp]:not([data-view])').count()) await page.locator('[data-fp]:not([data-view]) button[aria-label="Close panel"]').first().click();
+      assert.equal(await page.locator('[data-fp]').count(), 1, 'only the storage view is left');
+      const alone = state().t;
+      assert.ok(alone.vw && !alone.k, 'the address holds a layout of the view alone');
+      await page.reload();
+      await chart.waitFor();
+      assert.equal(await page.locator('[data-fp]').count(), 1, 'a reload restores the view alone');
+      assert.equal(await page.locator('[data-fp]:not([data-view])').count(), 0);
+      if (process.env.FILEDECK_STORAGE_SCREENSHOTS) {
+        await page.screenshot({ path: resolve(evidenceDir, `storage-${width}-${scheme}-view-alone.png`), animations: 'disabled' });
+      }
+      // a folder of a slice opens a file panel next to the view
+      const slice = chart.getByRole('button', { name: /disk0 \/ Projects,/ });
+      await slice.focus();
+      await slice.press('Enter');
+      await details.getByRole('button', { name: /Open \/data\/projects in a file panel/ }).click();
+      await page.waitForFunction(() => document.querySelectorAll('[data-fp]').length === 2);
+      assert.equal(await page.locator('[data-fp]:not([data-view])').count(), 1, 'a file panel opens beside the view');
     }
 
     // old links go into the app with the panel open, with the node, the colour mode and the slice kept
@@ -3614,7 +3644,7 @@ async function verifyGroupedStorage(browser, width, scheme) {
       await details.getByRole('heading', { name: 'Projects' }).waitFor();
       const redirected = new URL(page.url());
       assert.equal(redirected.pathname, '/');
-      assert.equal(await panelCount(), 2, 'a file panel opens beside it');
+      assert.equal(await panelCount(), 1, 'the view opens alone: no file panel is added');
       assert.equal(await selector.inputValue(), 'Studio');
       assert.equal(await mode('Write pressure').getAttribute('aria-pressed'), 'true');
       if (process.env.FILEDECK_STORAGE_SCREENSHOTS && href === old[0]) {
@@ -3862,7 +3892,7 @@ async function verifyJobsStatus(browser) {
         await panel(kind).waitFor();
         assert.equal(new URL(page.url()).pathname, '/', href);
         assert.deepEqual(viewLeaf(kind), { k: kind, ...options }, href);
-        assert.equal(await page.locator('[data-view]').count(), 1, href + ': one panel opens beside the file panel');
+        assert.equal(await page.locator('[data-view]').count(), 1, href + ': the view opens');
         if (stamp) await page.screenshot({ path: resolve(evidenceDir, `status-old-link-${kind}-${size}-${stamp}.png`), animations: 'disabled' });
       }
 
