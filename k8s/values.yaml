@@ -227,9 +227,6 @@ hub:
     #     podSelector: {matchLabels: {app: mcp-client}}
 
 agent:
-  groups:
-    # Fill the sizes of the group folders (`groups` above) by size scans of the lowest priority: on or off (FILEDECK_GROUPS_FILL, docs/storage-groups.md).
-    fill: "on"
   # Tolerations of every agent pod (static and managed). Empty by default. A `nodes` entry can set its own `tolerations`,
   # which replaces this list for that agent. For a tainted node, for example:
   #   tolerations: [{key: dynacom.dev/reserved, operator: Equal, value: hq, effect: NoSchedule}]
@@ -237,6 +234,9 @@ agent:
   resources:
     requests: {cpu: 15m, memory: 48Mi}
     limits: {cpu: "1", memory: 512Mi}
+  groups:
+    # Fill the sizes of the group folders (`groups` above) by size scans of the lowest priority: on or off (FILEDECK_GROUPS_FILL, docs/storage-groups.md).
+    fill: "on"
   # V8 heap ceiling, below the 512Mi limit (measured agent RSS stays under ~150Mi; the limit is not raised).
   nodeOptions: "--max-old-space-size=320"
   # /healthz tolerance: hostPath agents live on busy shared hosts. 5s timeout, 6 consecutive failures (~1 min) to restart.
