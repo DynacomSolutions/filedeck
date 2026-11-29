@@ -31,8 +31,8 @@ Use `GET /api/groups` on the hub. Add `?node=workstation` to request one node. W
 - An administrator sees every group of every node. The read-only token sees what its account sees (everything for an admin account), and never folder paths.
 - Any other account sees the nodes it may use. On them it sees the groups whose folders it may open, with the same check as folder sizes (the account's own rights, and for a virtual account its grants). A group needs every one of its folders open.
 - A drive shows only when the account may open one of its mount points or one of its visible groups. Its mount points show only where the account may open them. A shown drive keeps its sizes and its "Unattributed" part.
-- The bytes of every part that the account may not open go into "Other (no access)": one part per shown drive for hidden groups, and one node-level part for hidden drives. Such a part has a size only, with no group, device, model, mount, capacity, overage or Unattributed figure, so the totals stay right and nothing leaks.
-- A rule may not be named "Other (no access)" or "Unattributed": the hub refuses the rules file.
+- The bytes of every part that the account has no access to go into "No access": one part per shown drive for hidden groups, and one node-level part for hidden drives. Such a part has a size only, with no group, device, model, mount, capacity, overage or Unattributed figure, so the totals stay right and nothing leaks.
+- A rule may not be named "No access" or "Unattributed": the hub refuses the rules file.
 - A node the account may not use does not appear: not its drives, sizes or group names. `?node=` for such a node answers 404, as for a node that does not exist.
 - An account with no node gets an empty view, not an error.
 - An agent that is older than the hub answers 403 to this request, so a non-admin sees its node as unavailable. Roll the agents first, then the hub.

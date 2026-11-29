@@ -297,7 +297,7 @@ async function installFixture(page, opts = {}) {
       // what an account with one grant is given (status-view.ts): its own disk and folder, and every other disk as one part with its load only
       const disk = (name, mounts, extra = {}) => ({ name, dev: '', mounts, util: 0.4, rIops: 12, wIops: 8, rBps: 4096, wBps: 2048, queueDepth: 1.2, rAwaitMs: 1, wAwaitMs: 2, inflight: 1, consumers: [], ...extra });
       const snapshot = { type: 'snapshot', node: nodeName, at: Date.now(), intervalMs: 1000, source: 'proc', psi: { some: { avg10: 0.1, avg60: 0, avg300: 0 }, full: { avg10: 0.2, avg60: 0, avg300: 0 } },
-        disks: [disk('nvme0n1', ['/srv/share'], { consumers: [{ kind: 'path', id: 'path:/srv/share/projects', label: '/srv/share/projects', path: '/srv/share/projects', rIops: 6, wIops: 4, rBps: 2048, wBps: 1024 }] }), disk('Other (no access)', [], { util: 0.9, rIops: 50, wIops: 60, restricted: true })] };
+        disks: [disk('nvme0n1', ['/srv/share'], { consumers: [{ kind: 'path', id: 'path:/srv/share/projects', label: '/srv/share/projects', path: '/srv/share/projects', rIops: 6, wIops: 4, rBps: 2048, wBps: 1024 }, { kind: 'process', id: 'pid:11:1', label: 'my-sync', pid: 11, comm: 'my-sync', rIops: 2, wIops: 1, rBps: 512, wBps: 256 }, { kind: 'path', id: 'restricted', label: 'No access', restricted: true, rIops: 40, wIops: 30, rBps: 81920, wBps: 40960 }] }), disk('No access', [], { util: 0.9, rIops: 50, wIops: 60, restricted: true })] };
       return route.fulfill({ status: 200, contentType: 'application/x-ndjson', body: '{"type":"ready"}\n' + JSON.stringify(snapshot) + '\n' });
     }
     if (opts.status && /\/api\/nodes\/[^/]+\/api\/v1\/pressure$/.test(pathname)) return json({ node: nodeName, at: Date.now(), filesystems: [{ path: '/srv/share', level: 'ok', availBytes: 5e9, sizeBytes: 1e10, freePercent: 50, loss1h: 0, loss6h: 0, growthBreach: false, at: Date.now() }] });
@@ -3451,7 +3451,7 @@ async function verifyGroupedStorage(browser, width, scheme) {
       drive('disk0', [
         group('Projects', 414, io(640_000, 120_000), { paths: ['/data/projects'] }),
         group('Media', 160, io(210_000, 750_000), { stale: true, paths: ['/data/media'] }),
-        group('Other (no access)', 40, undefined, { restricted: true }),
+        group('No access', 40, undefined, { restricted: true }),
         group('Unattributed', 75, undefined, { unattributed: true }),
       ], io(6_000_000, 4_000_000)),
       drive('disk1', [group('Workspace', 108, io(400_000, 550_000), { paths: ['/work'] })], { ...io(1_000_000, 2_000_000), write: null }),
@@ -3459,7 +3459,7 @@ async function verifyGroupedStorage(browser, width, scheme) {
     { node: 'Archive', drives: [drive('disk2', [group('Backups', 251, io(100_000, 200_000))], io(2_000_000, 3_000_000))] },
   ];
   // an account with one grant (/srv/share): the drive that holds it, and every other drive of the node as one part with a size only
-  const restrictedGroup = (size) => group('Other (no access)', size, undefined, { restricted: true });
+  const restrictedGroup = (size) => group('No access', size, undefined, { restricted: true });
   const oneGrant = [{ node: 'Studio', drives: [
     drive('disk0', [group('Share', 120, io(300_000, 100_000), { paths: ['/srv/share'] }), restrictedGroup(30), group('Unattributed', 20, undefined, { unattributed: true })], io(2_000_000, 1_000_000)),
     { id: 'restricted', restricted: true, devices: [], mounts: [], usedBytes: null, capacityBytes: null, overageBytes: 0, groups: [restrictedGroup(500)] },
@@ -3516,7 +3516,7 @@ async function verifyGroupedStorage(browser, width, scheme) {
       await page.screenshot({ path: resolve(evidenceDir, `storage-${width}-${scheme}-size.png`), animations: 'disabled' });
     }
     // the restricted part is named, not hidden, and holds no path
-    await chart.getByRole('button', { name: /Other \(no access\), .*Folders you cannot open/ }).waitFor();
+    await chart.getByRole('button', { name: /No access, .*You do not have access to this/ }).waitFor();
     const entries = await page.evaluate(() => history.length);
     for (const [name, file] of [['Storage size', 'size'], ['Read pressure', 'read'], ['Write pressure', 'write']]) {
       await mode(name).click();
@@ -3628,13 +3628,13 @@ async function verifyGroupedStorage(browser, width, scheme) {
     if (width === 390) await page.getByRole('button', { name: 'Open navigation' }).click();
     await button.click();
     await chart.getByRole('button', { name: /disk0 \/ Share,/ }).waitFor();
-    const restrictedDrive = chart.getByRole('button', { name: /Studio \/ Other \(no access\),/ });
+    const restrictedDrive = chart.getByRole('button', { name: /Studio \/ No access,/ });
     await restrictedDrive.first().waitFor();
     assert.equal(await panel.getByText('Payroll').count(), 0);
     assert.equal(await panel.locator('.storage-mark-label').filter({ hasText: 'Unattributed' }).count() <= 1, true);
     await restrictedDrive.first().focus();
     await restrictedDrive.first().press('Enter');
-    await details.getByText('holds drives that your account cannot open').waitFor();
+    await details.getByText('You do not have access to this').first().waitFor();
     assert.equal(await details.getByText('Mounted at').count(), 0);
     assert.equal(await details.getByText('Filesystem capacity unavailable').count(), 0);
     if (process.env.FILEDECK_STORAGE_SCREENSHOTS) {
@@ -3924,11 +3924,19 @@ async function verifyJobsStatus(browser) {
     if (stamp) await plain.page.screenshot({ path: resolve(evidenceDir, `status-disk-plain-account-${stamp}.png`), animations: 'disabled' });
     // one node: the account's own disk and folder, and the rest as one part that names no device, mount, folder or workload
     await plain.page.goto(new URL('/status/' + nodeName + '/disk', baseURL).href);
-    const folded = plain.page.locator('[data-view="disk"] section.disk-card').filter({ hasText: 'Other (no access)' });
+    const folded = plain.page.locator('[data-view="disk"] section.disk-card').filter({ has: plain.page.getByRole('heading', { name: 'No access', exact: true }) });
     await folded.waitFor();
     assert.equal(await folded.getByText('Top consumers').count(), 0, 'the folded part names no workload or folder');
     assert.equal(await folded.getByRole('link').count(), 0, 'the folded part cannot be opened');
     await plain.page.locator('[data-view="disk"]').getByText('/srv/share/projects').first().waitFor();
+    // the consumers: its own folder and its own process by name, and the rest as one No access row that keeps the load
+    const consumers = plain.page.locator('[data-view="disk"] table.disk-table');
+    await consumers.getByText('my-sync').waitFor();
+    assert.equal(await consumers.locator('tr.disk-restricted').count(), 1, 'one No access row');
+    assert.match(await consumers.locator('tr.disk-restricted').innerText(), /No access[\s\S]*You do not have access to this/);
+    assert.equal(await consumers.locator('tr.disk-restricted').getAttribute('title'), 'You do not have access to this');
+    await consumers.scrollIntoViewIfNeeded();
+    if (stamp) await plain.page.screenshot({ path: resolve(evidenceDir, `status-disk-consumers-plain-account-${stamp}.png`), animations: 'disabled' });
     await folded.scrollIntoViewIfNeeded();
     if (stamp) await plain.page.screenshot({ path: resolve(evidenceDir, `status-disk-folded-plain-account-${stamp}.png`), animations: 'disabled' });
   } finally {

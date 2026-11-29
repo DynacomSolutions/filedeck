@@ -187,7 +187,7 @@ curl -N -H "X-Filedeck-Token: $TOKEN" \
 Access:
 
 - Sign-in off: the hub is behind your network boundary, as for the rest of the API.
-- Sign-in on: an administrator gets every event. Any other signed-in account gets only the events of the folders it may open, the same check as folder sizes. The agent filters on its side (`/api/v1/view/changes`), never the browser. A move that left a folder the account may not open shows as a delete, and one that came from such a folder shows no `from`. `ready` lists only the mounts the account may open. A stream ends when its session ends, as the live feeds do.
+- Sign-in on: an administrator gets every event. Any other signed-in account gets only the events of the folders it may open, the same check as folder sizes. The agent filters on its side (`/api/v1/view/changes`), never the browser, and the stream carries one `noaccess` line (at most once a second) where events were hidden. Its cursors are the account's own: opaque, in the shape `<node>:<epoch>:<digits>`, so the gaps do not show how many events were hidden. A move that left a folder the account may not open shows as a delete, and one that came from such a folder shows no `from`. `ready` lists only the mounts the account may open. A stream ends when its session ends, as the live feeds do.
 - API token: the token of `FILEDECK_API_TOKEN` may read the stream when `FILEDECK_API_TOKEN_SCOPES` holds `changes` (default: `du` only). With sign-in on, the token acts as `FILEDECK_API_TOKEN_ACCOUNT`, and the stream holds what that account may see (everything for an administrator account).
 
 ### Slow readers
