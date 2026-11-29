@@ -463,6 +463,11 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
    */
   const mayChange = (name: string) => !cfg.auth || !sources.has(name) || sourceAccessOf(currentUser(), name)?.write !== false;
   const noAccess = (c: import("hono").Context) => c.json({ error: "no access to this machine" }, 403);
+  /**
+   * A node the account may not use and a node that does not exist get one answer on the status routes, so the status code cannot tell which
+   * names exist (sign-in on: 403 no access to this machine). With sign-in off no node is hidden, and a name that does not exist is a plain 404.
+   */
+  const noNode = (c: import("hono").Context) => (cfg.auth ? noAccess(c) : c.json({ error: "unknown node" }, 404));
 
   // Reachability of a source is cached briefly so the sidebar poll does not open a connection per request.
   const pingCache = new Map<string, { at: number; ok: boolean; reason?: string }>();
@@ -961,7 +966,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     const wanted = q.getAll("node").flatMap((n) => n.split(",")).map((n) => n.trim()).filter(Boolean);
     const names = wanted.length ? [...new Set(wanted)] : cfg.nodes.map((n) => n.name).filter((n) => mayUse(n));
     // a node that does not exist and a node the account may not use get the same answer: the status code must not tell which names exist
-    for (const n of names) if (!mayUse(n) || !agents.has(n)) return noAccess(c);
+    for (const n of names) if (!mayUse(n) || !agents.has(n)) return noNode(c);
     if (!names.length) return c.json({ error: "no node" }, 404);
     const since = new Map<string, string>();
     try {
@@ -994,7 +999,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     const q = new URL(c.req.url).searchParams;
     const node = q.get("node");
     if (!node) return c.json({ error: "node is required" }, 400);
-    if (!mayUse(node) || !agents.has(node)) return noAccess(c);
+    if (!mayUse(node) || !agents.has(node)) return noNode(c);
     const p = pressureQuery(q);
     if ("error" in p) return c.json({ error: p.error }, 400);
     return { node, rest: new URLSearchParams([...(p.disk !== undefined ? [["disk", p.disk]] : []), ["top", String(p.top)]]).toString() };
@@ -1017,7 +1022,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   app.get(`${DISK_PRESSURE_PATH}/nodes`, async (c) => {
     if (!signedIn()) return c.json({ error: "administrators only" }, 403);
     const wanted = new URL(c.req.url).searchParams.getAll("node").flatMap((n) => n.split(",")).map((n) => n.trim()).filter(Boolean);
-    for (const n of wanted) if (!mayUse(n) || !agents.has(n)) return noAccess(c);
+    for (const n of wanted) if (!mayUse(n) || !agents.has(n)) return noNode(c);
     const names = wanted.length ? [...new Set(wanted)] : cfg.nodes.map((n) => n.name).filter((n) => mayUse(n));
     const call = startCall();
     try {
