@@ -24,8 +24,6 @@ export interface ReliefOptions {
   /** the first back-off (default 1 s); it doubles up to `maxBackoffMs` (default 10 s) while the cgroup stays tight, and resets when it is not */
   backoffMs?: number;
   maxBackoffMs?: number;
-  /** a share of the limit that file pages may hold before no charge is made (default 0.15): the kernel frees clean file pages by itself, also for a GFP_NOFS allocation */
-  fileShare?: number;
   now?: () => number;
 }
 
@@ -39,7 +37,7 @@ export interface Relief {
   readonly backoffs: number;
   /** true while the back-off holds: the cgroup stayed tight after the charges */
   readonly holding: boolean;
-  /** checks that made no charge because the cgroup holds enough file cache for the kernel to free */
+  /** checks that made no charge because file cache (the event journal) explains the use: without it the cgroup is not near its limit */
   readonly skippedFileCache: number;
 }
 
@@ -55,7 +53,6 @@ export function memcgRelief(o: ReliefOptions = {}): Relief {
   const tries = Math.max(1, o.maxTries ?? 3);
   const base = o.backoffMs ?? 1000;
   const top = Math.max(base, o.maxBackoffMs ?? 10_000);
-  const fileShare = o.fileShare ?? 0.15;
   const clock = o.now ?? Date.now;
   let next = 0;
   let max = 0;
@@ -84,15 +81,18 @@ export function memcgRelief(o: ReliefOptions = {}): Relief {
         backoff = base;
         return false;
       }
-      // more than the room left: only a charge that would pass the limit makes the kernel reclaim (about as much as it is over)
-      const want = Math.min(charge, max - cur + (4 << 20));
       const { slab, file } = reclaimable(dir);
-      // A cgroup full of file pages (the event journal, a big read) is no danger: the kernel frees clean pages on any allocation. Only the dentry and inode
-      // slab needs the charge, and only when there are few file pages to free first.
-      if (file >= max * fileShare) {
+      // memory.current counts file pages (the event journal, a big read), which the kernel frees on any allocation, also a GFP_NOFS one. What is left (anonymous
+      // memory and kernel memory such as the dentry and inode slab) is the use that can end in an out-of-memory kill: judge the pressure by that.
+      const used = cur - file;
+      if (used < max - room) {
         skipped++;
+        streak = 0;
+        backoff = base;
         return false;
       }
+      // more than the room left: only a charge that would pass the limit makes the kernel reclaim (about as much as it is over)
+      const want = Math.min(charge, max - cur + (4 << 20));
       // ... and only when the cgroup holds at least twice that much cache the kernel can free (slab it may reclaim, file pages): else the charge
       // itself, with memory that cannot be freed (the heap, a child process in the same cgroup), would be the out-of-memory kill
       if (slab + file < 2 * Math.max(0, cur + want - max)) return false;
@@ -101,7 +101,7 @@ export function memcgRelief(o: ReliefOptions = {}): Relief {
       for (let i = 0; i < want; i += 4096) u[i] = 1; // one write per page: each one is a charge
       (ab as ArrayBuffer & { transfer(n: number): ArrayBuffer }).transfer(0); // (ES2024, Node 22) given back at once (a garbage collection may be far away while the walk waits)
       charges++;
-      const tight = Number(fs.readFileSync(dir + "/memory.current", "utf8").trim()) > max * 0.9;
+      const tight = Number(fs.readFileSync(dir + "/memory.current", "utf8").trim()) - file > max * 0.9;
       if (!tight) {
         streak = 0;
         backoff = base;

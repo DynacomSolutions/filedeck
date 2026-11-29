@@ -100,7 +100,7 @@ test("memcg relief: the back-off ends and resets when the cgroup is no longer ti
   }
 });
 
-test("memcg relief: a cgroup full of file pages (the event journal) makes no charge and no pause", () => {
+test("memcg relief: a cgroup full of file pages (the event journal) makes no charge and no pause; the same fill with the slab near the limit does", () => {
   const c = cgroup();
   try {
     c.set(String(2048 * MIB), 2010 * MIB);
@@ -109,6 +109,12 @@ test("memcg relief: a cgroup full of file pages (the event journal) makes no cha
     for (let i = 0; i < 100; i++) assert.equal(relief(), false);
     assert.equal(relief.charges, 0);
     assert.equal(relief.skippedFileCache, 100);
+    // memory.current minus file cache is what counts: 1.9 GiB of anon and slab with a little cache is real pressure
+    c.set(String(2048 * MIB), 2040 * MIB);
+    c.stat({ anon: 300 * MIB, slab: 1500 * MIB, active: 20 * MIB, inactive: 40 * MIB });
+    const real = memcgRelief({ dir: c.dir, everyMs: 0 });
+    assert.equal(real(), true);
+    assert.equal(real.charges, 1);
   } finally {
     c.done();
   }

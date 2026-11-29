@@ -214,6 +214,8 @@ export function limiter(n: number) {
 /** shared by all walks of the process */
 const relief = walkRelief;
 const RELIEF_PAUSES = 3;
+/** a walk asks for relief only after this many steps: a re-read of one changed folder cannot fill the kernel's dentry cache (row 255) */
+const RELIEF_AFTER_STEPS = 64;
 const sleepMs = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 /** folders read ahead at once, and how many may wait before further read-ahead is dropped */
 const AHEAD = 32;
@@ -2168,11 +2170,12 @@ export class SizeStore {
     }
     try {
       await openIn({ virtual, real, root: true, s: st });
+      let steps = 0;
       while (frames.length) {
         canceled();
         // the kernel's dentry and inode cache of what was stat-ed must not fill the cgroup (see memcg.ts); close to the limit the walk waits for the reclaim
         // (at most RELIEF_PAUSES short pauses per step; a cgroup that stays tight starts the shared back-off in memcg.ts, so the walks do not charge memory at every step)
-        for (let n = 0; n < RELIEF_PAUSES && relief(); n++) await new Promise((r) => setTimeout(r, 25));
+        if (++steps > RELIEF_AFTER_STEPS) for (let n = 0; n < RELIEF_PAUSES && relief(); n++) await new Promise((r) => setTimeout(r, 25));
         // a container at its CPU limit is stopped by the kernel as a whole, /healthz with it: the walk leaves headroom (see cpu-pace.ts)
         const nap = this.pace();
         if (nap) await sleepMs(nap);
