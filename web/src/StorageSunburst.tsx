@@ -32,7 +32,7 @@ function dataState(slice: Slice, mode: StorageMode): string[] {
   const flags = [];
   if (sliceHasPartialIO(slice, mode)) flags.push("Partial IO samples");
   if (slice.group?.unattributed) flags.push("Unattributed");
-  if (slice.group?.restricted) flags.push("Folders you cannot open");
+  if (slice.group?.restricted || slice.drive?.restricted) flags.push("You do not have access to this");
   if (slice.group?.notStored) flags.push(slice.bytes ? "Some sizes not stored" : "Size not stored");
   if (slice.group?.stale) flags.push("Stale size");
   if (slice.group?.hardLinks === "heavy") flags.push("Many hard links");
@@ -113,7 +113,7 @@ function SliceDetails({ selection, slices, mode, choose, openFolder }: {
     {flags.length > 0 && <ul className="storage-flags">
       {flags.map((flag) => <li key={flag}>{flag}</li>)}
     </ul>}
-    {selection.group?.restricted && <p>This part holds folders that your account cannot open. Only its size shows, so the totals stay right.</p>}
+    {(selection.group?.restricted || selection.drive?.restricted) && <p className="storage-no-access">You do not have access to this. Only its size shows, so the totals stay true.</p>}
     {selection.group?.paths && openFolder && <ul className="storage-folders" aria-label="Folders of this group">
       {selection.group.paths.map((path) => <li key={path}><button type="button" onClick={() => openFolder(selection.node, path)}>
         <FolderOpen size={14} aria-hidden="true" /><span>Open <code>{path}</code> in a file panel</span>
@@ -122,7 +122,6 @@ function SliceDetails({ selection, slices, mode, choose, openFolder }: {
     {selection.group?.scannedAt != null && <p>Oldest scan <time dateTime={new Date(selection.group.scannedAt).toISOString()}>
       {fmtDate(selection.group.scannedAt)}
     </time></p>}
-    {selection.drive?.restricted && <p>This part holds drives that your account cannot open. Only its size shows, so the totals stay right.</p>}
     {selection.drive && !selection.drive.restricted && <div className="storage-drive-detail">
       {selection.drive.devices.some(({ model }) => model) && <p>{selection.drive.devices.map(({ model }) => model).filter(Boolean).join(" + ")}</p>}
       {selection.drive.mounts.length > 0 && <p>Mounted at {selection.drive.mounts.join(", ")}</p>}

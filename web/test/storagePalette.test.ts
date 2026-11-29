@@ -53,7 +53,7 @@ const group = (name: string, extra = {}) => ({ name, bytes: 10, scannedAt: 1, st
 
 test("a node has one hue, its drives and groups have shades of it, and gaps stay hatched or grey", () => {
   const { slices } = storageSlices([
-    node("a", [group("Projects"), group("Media"), group("Unattributed", { unattributed: true }), group("Other (no access)", { restricted: true })]),
+    node("a", [group("Projects"), group("Media"), group("Unattributed", { unattributed: true }), group("No access", { restricted: true })]),
     node("b", [group("Backups")]),
   ]);
   const maximums = ringMaximums(slices, "size");
@@ -66,7 +66,7 @@ test("a node has one hue, its drives and groups have shades of it, and gaps stay
   assert.equal(fill("Backups"), childShade(LIGHT[1], 2, "light"));
   assert.equal(fill("a", "dark"), DARK[0]);
   assert.equal(fill("Unattributed"), null);
-  assert.equal(fill("Other (no access)"), NEUTRAL.light);
+  assert.equal(fill("No access"), NEUTRAL.light);
   // pressure views: the hatched pattern for a part with no value (a node with samples is checked in storageSunburst.test.ts)
-  assert.equal(sliceFill(slices.find((s) => s.label === "Other (no access)")!, "read", ringMaximums(slices, "read"), "light"), null);
+  assert.equal(sliceFill(slices.find((s) => s.label === "No access")!, "read", ringMaximums(slices, "read"), "light"), null);
 });

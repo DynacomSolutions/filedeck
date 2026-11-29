@@ -126,6 +126,12 @@ export function legacyViewUrl(pathname: string, search: string, hash: string): s
   return "/" + encodeState({ tree: leaf, active: leaf.id }) + hash;
 }
 
+/** The address of the app with only the panel of this status route open: for a link that is opened in a new tab (a click in the app changes the panel in place). */
+export function viewAddress(route: StatusRoute): string {
+  const leaf: Leaf = { kind: "leaf", id: "p1", node: "", path: "/", view: viewOfRoute(route) };
+  return "/" + encodeState({ tree: leaf, active: leaf.id });
+}
+
 export function changesUrl(node: string, route: StatusRoute, since?: string): string {
   const q = new URLSearchParams({ node });
   for (const key of ["prefix", "glob", "kind", "type"] as const) {

@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useRef } from "react";
 import { Activity, Gauge, GripVertical, HardDrive, HeartPulse, Radio, X } from "lucide-react";
 import { useNodes } from "./data";
-import { JobsTray } from "./Jobs";
+import type { JobsSnapshot } from "./Jobs";
 import { StatusDisk } from "./StatusDisk";
 import { StatusEvents } from "./StatusEvents";
 import { StatusJobsPanel } from "./StatusJobsPanel";
@@ -24,6 +24,8 @@ export const VIEWS = {
   disk: { title: "Disk pressure", Icon: Gauge },
 } as const satisfies Record<LeafView["kind"], { title: string; Icon: typeof HardDrive }>;
 
+const NO_JOBS_YET: JobsSnapshot = { jobs: {}, ops: [], compares: [], uploads: [], stale: new Set(), loading: true };
+
 /** the order of the sidebar buttons */
 export const VIEW_ORDER = ["storage", "jobs", "disk", "nodes", "events"] as const satisfies readonly LeafView["kind"][];
 
@@ -37,6 +39,8 @@ type Props = {
   /** a folder of a storage group: opened in a file panel next to this one */
   onOpenFolder: (node: string, path: string) => void;
   onClose: () => void;
+  /** the app's one jobs tray polls for this panel (no second poll): its latest snapshot */
+  jobsSnapshot?: JobsSnapshot;
   onSwitch: (dir: 1 | -1) => boolean;
   onDock?: (key: string) => boolean;
   dragProps?: React.HTMLAttributes<HTMLElement>;
@@ -46,7 +50,7 @@ type Props = {
  * A status view as a panel of the app: it splits, docks and closes like a file panel, takes the keyboard focus, and its node and options
  * are part of the address. The sections are the ones the old status page showed; each reads and gives back a status route.
  */
-export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFolder, onClose, onSwitch, onDock, dragProps }: Props) {
+export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFolder, onClose, jobsSnapshot, onSwitch, onDock, dragProps }: Props) {
   const section = useRef<HTMLElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const { nodes, error } = useNodes();
@@ -78,12 +82,7 @@ export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFold
     if (waitingForNode) return <p className="status-message" role="status">Loading node…</p>;
     const route = routeOfView(view);
     const navigate = (next: typeof route) => onPatch(viewOfRoute(next));
-    if (view.kind === "jobs") {
-      return nodes ? (
-        <JobsTray nodes={nodes} quiet statusOp={view.job?.startsWith("op:") ? view.job.slice(3) : undefined}
-          renderStatus={(snapshot) => <StatusJobsPanel snapshot={snapshot} route={route} navigate={navigate} />} />
-      ) : <p role="status">Loading jobs…</p>;
-    }
+    if (view.kind === "jobs") return <StatusJobsPanel snapshot={jobsSnapshot ?? NO_JOBS_YET} route={route} navigate={navigate} />;
     if (view.kind === "nodes") return <StatusNodes node={view.node} />;
     if (view.kind === "events") return <StatusEvents key={view.node ?? ""} route={route} navigate={navigate} />;
     return <StatusDisk route={route} navigate={navigate} />;

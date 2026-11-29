@@ -40,7 +40,7 @@ export interface Slice {
 }
 
 export function driveLabel(drive: StorageDrive): string {
-  if (drive.restricted) return "Other (no access)";
+  if (drive.restricted) return "No access";
   return drive.devices.map((device) => device.name).join(" + ") || drive.mounts.join(", ") || "Unknown drive";
 }
 
@@ -142,13 +142,13 @@ export function sliceValue(slice: Slice, mode: StorageMode): number | null {
 export function sliceFill(slice: Slice, mode: StorageMode, maximums: RingMaximums, theme: Mode): string | null {
   if (slice.group?.unattributed) return null;
   if (mode === "size") {
-    if (slice.group?.restricted) return NEUTRAL[theme];
+    if (slice.group?.restricted || slice.drive?.restricted) return NEUTRAL[theme];
     const base = nodeColour(slice.nodeIndex, theme);
     // each ring starts one shade further on, so a drive and its groups differ from their node and from each other
     return slice.level === "node" ? base : childShade(base, slice.sibling + (slice.level === "drive" ? 1 : 2), theme);
   }
   const band = colourBand(slice, mode, maximums);
-  return band === null || slice.group?.restricted ? null : pressureColour(nodeColour(slice.nodeIndex, theme), band, theme);
+  return band === null || slice.group?.restricted || slice.drive?.restricted ? null : pressureColour(nodeColour(slice.nodeIndex, theme), band, theme);
 }
 
 export function sliceHasPartialIO(slice: Slice, mode: StorageMode): boolean {

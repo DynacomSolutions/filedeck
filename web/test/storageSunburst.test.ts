@@ -143,13 +143,13 @@ test("pressure views keep each node's own hue, and a ring label loses whole word
 test("a part that an account may not open has its own slice id, even beside a rule of the same name", () => {
   const entry = (name: string, extra = {}) => ({ name, bytes: 1, scannedAt: 1, stale: false, notStored: false, errors: 0, hardLinks: "normal" as const, ...extra });
   const drive = { id: "d", devices: [{ name: "d", model: null }], mounts: [], usedBytes: 2, capacityBytes: 4, overageBytes: 0,
-    groups: [entry("Other (no access)"), entry("Other (no access)", { restricted: true })] };
+    groups: [entry("No access"), entry("No access", { restricted: true })] };
   const { slices } = storageSlices([{ node: "n", drives: [drive] }]);
   const ids = slices.map((s) => s.id);
   assert.equal(new Set(ids).size, ids.length, "no two slices share an id");
   // an id written before this change keeps its form
-  assert.equal(slices.find((s) => s.group && !s.group.restricted)!.id, JSON.stringify(["n", "d", "Other (no access)", false]));
-  assert.equal(storage.driveLabel({ ...drive, restricted: true, devices: [] } as never), "Other (no access)");
+  assert.equal(slices.find((s) => s.group && !s.group.restricted)!.id, JSON.stringify(["n", "d", "No access", false]));
+  assert.equal(storage.driveLabel({ ...drive, restricted: true, devices: [] } as never), "No access");
 });
 
 test("every old status page redirects into the app with its view, node and filters kept", () => {

@@ -241,7 +241,7 @@ export interface JobsSnapshot {
   loading: boolean;
 }
 
-export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, statusOp, quiet, onOpenStatus }: {
+export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, statusOp, statusMode, onSnapshot, onOpenStatus }: {
   nodes: NodeInfo[];
   shown?: boolean;
   modal?: boolean;
@@ -249,8 +249,12 @@ export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, s
   onInfo?: (info: JobsInfo) => void;
   renderStatus?: (snapshot: JobsSnapshot) => ReactNode;
   statusOp?: string;
-  /** the status view's own copy: it does not announce, as the app's tray already does */
-  quiet?: boolean;
+  /**
+   * A Job status panel is open: the one tray of the app polls the full lists (and the open job's detail, `statusOp`) and hands each snapshot to
+   * `onSnapshot`, so the panel needs no second poll. The tray itself is drawn as before.
+   */
+  statusMode?: boolean;
+  onSnapshot?: (snapshot: JobsSnapshot) => void;
   /** the tray's link to the full status view (a panel of the app) */
   onOpenStatus?: () => void;
 }) {
@@ -258,9 +262,7 @@ export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, s
   const [ops, setOps] = useState<OpJob[]>([]);
   const [compares, setCompares] = useState<DiffJobView[]>([]);
   const compareRef = useRef<DiffJobView[]>([]);
-  const fullStatus = !!renderStatus;
-  const quietRef = useRef(quiet);
-  quietRef.current = quiet;
+  const fullStatus = !!renderStatus || !!statusMode;
   // Nodes (and the hub) whose last poll failed: their previous list stays, marked stale, until the outage is five minutes old.
   const [stale, setStale] = useState<Set<string>>(new Set());
   const downSince = useRef(new Map<string, number>());
@@ -311,7 +313,7 @@ export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, s
     const ended = justEnded.current.splice(0);
     if (ended.length) {
       setAnnounce(announceEnded(ended));
-      if (!quietRef.current) notifyJobsEnded(ended);
+      notifyJobsEnded(ended);
     }
   }, []);
 
@@ -447,7 +449,10 @@ export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, s
     // Jobs finished so far must not be re-added by the next poll.
     cleared.current = new Set(finished.current.keys());
   };
-  if (renderStatus) return <>{!quiet && announcer}{renderStatus({ jobs, ops, compares, uploads, stale, opDetail: detail, loading: firstLoad.current })}</>;
+  useEffect(() => {
+    if (statusMode) onSnapshot?.({ jobs, ops, compares, uploads, stale, opDetail: detail, loading: firstLoad.current });
+  }, [statusMode, jobs, ops, compares, uploads, stale, detail, onSnapshot]);
+  if (renderStatus) return <>{announcer}{renderStatus({ jobs, ops, compares, uploads, stale, opDetail: detail, loading: firstLoad.current })}</>;
   return (
     <>
     {announcer}

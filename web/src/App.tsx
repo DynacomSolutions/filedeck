@@ -13,7 +13,7 @@ import { VIEWS, VIEW_ORDER, ViewPanel } from "./ViewPanel";
 // Monaco (several MB) lives in its own chunks, fetched on first use.
 const AccountsView = lazy(() => import("./AccountsView").then((m) => ({ default: m.AccountsView })));
 const DiffViewer = lazy(() => import("./EditorViews").then((m) => ({ default: m.DiffViewer })));
-import { JobsTray, type JobsInfo } from "./Jobs";
+import { JobsTray, type JobsInfo, type JobsSnapshot } from "./Jobs";
 import { useNodes } from "./data";
 import { SideTree, type How, type NodesState } from "./SidebarTree";
 import { ThemeMenu } from "./ThemeMenu";
@@ -499,6 +499,10 @@ export function App({ account }: { account?: Account } = {}) {
   const activeLeaf = leafOf(activeId);
   /** the panel the sidebar and the address bar act on: the active folder panel, else the first one */
   const folderTarget = activeLeaf && !activeLeaf.view ? activeLeaf : tree ? folderLeaves(tree)[0] : undefined;
+  // the Job status panel reads the app's one jobs tray: while it is open the tray polls the full lists, and its job detail (`op:` in the address) too
+  const jobsView = tree ? leaves(tree).find((l) => l.view?.kind === "jobs")?.view : undefined;
+  const [jobsSnapshot, setJobsSnapshot] = useState<JobsSnapshot | undefined>(undefined);
+  const jobsOp = jobsView?.kind === "jobs" && jobsView.job?.startsWith("op:") ? jobsView.job.slice(3) : undefined;
   const openKinds = new Set(tree ? leaves(tree).flatMap((l) => (l.view ? [l.view.kind] : [])) : []);
   // every account has every view: each shows only the nodes, drives and folders that account may open
   const viewButtons = VIEW_ORDER.map((kind) => ({ kind, open: openKinds.has(kind) }));
@@ -698,6 +702,7 @@ export function App({ account }: { account?: Account } = {}) {
             onPatch={(next) => patchLeaf(t.id, { view: next })}
             onOpenFolder={openFromStorage(t.id)}
             onClose={() => closePanelView(t.id)}
+            jobsSnapshot={jobsSnapshot}
             onSwitch={(d) => switchPanel(t.id, d)}
             onDock={onKeyDock(t.id)}
             dragProps={dragProps(t.id)}
@@ -862,7 +867,7 @@ export function App({ account }: { account?: Account } = {}) {
             </ErrorBoundary>
           )}
         </main>
-        <JobsTray nodes={nodes} onOpenStatus={() => { if (phoneRef.current) closeDrawer(); openView("jobs"); }} shown={jobsShown} modal={phone && jobsShown} rootRef={jobsRoot} onInfo={onJobsInfo} />
+        <JobsTray nodes={nodes} statusMode={!!jobsView} statusOp={jobsOp} onSnapshot={setJobsSnapshot} onOpenStatus={() => { if (phoneRef.current) closeDrawer(); openView("jobs"); }} shown={jobsShown} modal={phone && jobsShown} rootRef={jobsRoot} onInfo={onJobsInfo} />
         {phone && drawer === "jobs" && <DrawerGuard root={jobsRoot} onClose={closeDrawer} />}
       </div>
       </div>

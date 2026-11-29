@@ -68,3 +68,20 @@ test("every view panel is written into the app address and read back as it was",
   assert.equal(again.tree, back.tree);
   assert.equal(again.focus, "p13");
 });
+
+test("the part an account has no access to stays in a disk's list whatever kind is asked for, and a panel address opens only that panel", async () => {
+  const { consumersOf } = await import("../src/diskPressure");
+  const { viewAddress } = await import("../src/statusRoute");
+  const disk = { consumers: [
+    { kind: "process", id: "pid:1:1", label: "mine", rIops: 1, wIops: 1, rBps: 1, wBps: 1 },
+    { kind: "cgroup", id: "/c", label: "c", rIops: 1, wIops: 1, rBps: 1, wBps: 1 },
+    { kind: "path", id: "restricted", label: "No access", restricted: true, rIops: 5, wIops: 5, rBps: 5, wBps: 5 },
+  ] } as never;
+  assert.deepEqual(consumersOf(disk, "process").map((c) => c.id), ["pid:1:1", "restricted"]);
+  assert.deepEqual(consumersOf(disk, undefined).map((c) => c.id), ["pid:1:1", "/c", "restricted"]);
+  const address = viewAddress({ node: "alpha", section: "disk", disk: "nvme0n1", top: 5 });
+  assert.match(address, /^\/\?s=/);
+  assert.equal(address.includes("/status"), false, "an address of the app, not the old page");
+  const state = decodeState(address.slice(1))!;
+  assert.deepEqual(leaves(state.tree)[0]!.view, { kind: "disk", node: "alpha", disk: "nvme0n1", top: 5 });
+});
