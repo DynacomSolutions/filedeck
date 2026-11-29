@@ -479,7 +479,7 @@ class AudienceCore {
 
     readTool(server, ctx, "filedeck_storage_groups", {
       title: "Storage groups",
-      description: "Grouped storage totals (drives and labels) of the nodes. Needs the sign-in account to be an administrator when sign-in is on.",
+      description: "Grouped storage totals (drives and labels) of the nodes. With sign-in on, an account sees only the nodes and groups it may view (an administrator sees all).",
       input: { node: z.string().optional().describe("one node; all nodes when left out") },
       output: { groups: record },
     }, async (a, signal) => {

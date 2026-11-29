@@ -173,7 +173,8 @@ export class GroupIO {
   async join(nodes: AgentGroups[], unavailable: string[], sizesOnly = false): Promise<GroupsResult> {
     const bare: StorageNode[] = nodes.map(({ node, drives }) => ({
       node, drives: drives.map((drive) => ({
-        ...drive, groups: drive.groups.map(({ ioDevices: _, ...group }) => group),
+        // (the read-only token gets sizes only, as before: no folder paths)
+        ...drive, groups: drive.groups.map(({ ioDevices: _, paths, ...group }) => sizesOnly || !paths ? group : { ...group, paths }),
       })),
     }));
     if (!this.base || sizesOnly) return { nodes: bare, unavailable, io: { status: "disabled" } };

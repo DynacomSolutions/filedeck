@@ -26,6 +26,7 @@ import { registerAgentAuthRoutes } from "./agent-auth-routes.ts";
 import { KeyCheck } from "./agent-keys.ts";
 import { MIN_VIRTUAL_ABI, WorkerPool, landlockForVirtual, type StartWorker } from "./worker-pool.ts";
 import { GateAnswer, accountWorkers, makeWorkerSpecs, rootRequests, workerGate, type AccountWorkers, type WorkerSpecs } from "./agent-workers.ts";
+import { mayOpenFor, restrictGroups, withGroupPaths } from "./group-access.ts";
 import { Followers, registerOwnedJobRoutes, sizeAccess } from "./agent-jobs.ts";
 import { registerNodeStatus, StatusEventBus } from "./node-status.ts";
 import { DirWatchers } from "./events/dirwatch.ts";
@@ -143,13 +144,20 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   const files = registerFileRoutes(app, cfg, jobs, feedRef);
   // sign-in on: sizes and jobs follow the account (agent-jobs.ts); off: as before
   const followers = pool && workers ? new Followers(jobs) : undefined;
-  const sizes = registerSizeRoutes(app, cfg, jobs, pool && workers && followers ? sizeAccess(cfg, { pool, workers, jobs, followers }) : undefined);
+  const access = pool && workers && followers ? sizeAccess(cfg, { pool, workers, jobs, followers }) : undefined;
+  const sizes = registerSizeRoutes(app, cfg, jobs, access);
   const storageGroups = new AgentGroupReader(cfg, cfg.groups, (p) => sizes.groupSize(p));
   app.get("/api/groups", async (c) => {
-    if (cfg.auth && c.get("user")?.storageGroups !== true) return c.json({ error: "administrators only" }, 403);
+    const claim = c.get("user");
+    // the full view (an administrator, the read-only token, sign-in off) or the account's own (`storageView`); anything else is refused
+    if (cfg.auth && claim?.storageGroups !== true && claim?.storageView !== true) return c.json({ error: "administrators only" }, 403);
     try {
-      return c.json(await storageGroups.read(), 200, { "cache-control": "no-store" });
-    } catch {
+      const report = await storageGroups.read();
+      if (!cfg.auth || claim?.storageGroups === true) return c.json(withGroupPaths(report, cfg.groups), 200, { "cache-control": "no-store" });
+      // the account may see a group only when it may open every folder of the group, as for folder sizes (`canList`, then its grants)
+      return c.json(await restrictGroups(report, cfg.groups, mayOpenFor(c, access)), 200, { "cache-control": "no-store" });
+    } catch (e) {
+      if (e instanceof GateAnswer) throw e;
       return c.json({ error: "storage groups unavailable" }, 503);
     }
   });
