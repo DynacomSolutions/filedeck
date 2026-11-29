@@ -175,7 +175,7 @@ test("disk pressure: the account's own disk shows its own folders and workloads,
   const w = world();
   try {
     const open = grantOf("/srv/share");
-    const workload = workloadAccess({ ...w, uid: ME }, open);
+    const workload = workloadAccess({ ...w, uid: ME });
     const seen = await viewSnapshot(snapshot(), open, { top: 20, workload });
     assert.deepEqual(seen.disks.map((d) => d.name), ["nvme0n1", NO_ACCESS]);
     const own = seen.disks[0]!;
@@ -198,8 +198,8 @@ test("disk pressure: the account's own disk shows its own folders and workloads,
     assert.deepEqual(top1.disks[0]!.consumers.map((c) => c.label), ["/srv/share/projects", NO_ACCESS]);
     const total = (s: Snapshot) => s.disks[0]!.consumers.reduce((t, c) => t + c.wIops, 0);
     assert.equal(total(top1), total(seen));
-    // without a user id, no workload is the account's by user id (only folders count)
-    const noUid = await viewSnapshot(snapshot(), open, { top: 20, workload: workloadAccess({ ...w, uid: undefined }, open) });
+    // without a user id (a virtual account), no workload is the account's: only folders count
+    const noUid = await viewSnapshot(snapshot(), open, { top: 20, workload: workloadAccess({ ...w, uid: undefined }) });
     assert.deepEqual(noUid.disks[0]!.consumers.map((c) => c.label), ["/srv/share/projects", NO_ACCESS]);
     // nothing open: one segment, the whole machine's load, nothing named
     const none = await viewSnapshot(snapshot(), grantOf(), { top: 20 });
@@ -210,10 +210,10 @@ test("disk pressure: the account's own disk shows its own folders and workloads,
   }
 });
 
-test("workloads: a process is the account's by its user id; a cgroup when all of its processes are, or work in folders the account may open", async () => {
+test("workloads: by the user id and nothing else: a process, and a cgroup whose processes all run as the account", async () => {
   const w = world();
   try {
-    const mine = workloadAccess({ ...w, uid: ME }, grantOf("/srv/share"));
+    const mine = workloadAccess({ ...w, uid: ME });
     const c = (kind: "process" | "cgroup", id: string, extra: object) => consumer(kind, id, id, extra);
     assert.equal(await mine(c("process", "pid:11:111", { pid: 11 })), true);
     assert.equal(await mine(c("process", "pid:12:222", { pid: 12 })), false, "another user's process");
@@ -221,13 +221,35 @@ test("workloads: a process is the account's by its user id; a cgroup when all of
     assert.equal(await mine(c("process", "pid:77:1", { pid: 77 })), false, "a process that is gone");
     assert.equal(await mine(c("cgroup", "/mine.slice", { cgroup: "/mine.slice" })), true);
     assert.equal(await mine(c("cgroup", "/other.slice/secret-pod", { cgroup: "/other.slice/secret-pod" })), false);
-    assert.equal(await mine(c("cgroup", "/shared.slice", { cgroup: "/shared.slice" })), false, "one process of another user, working in a folder it may not open");
+    assert.equal(await mine(c("cgroup", "/shared.slice", { cgroup: "/shared.slice" })), false, "one process of another user");
+    assert.equal(await mine(c("cgroup", "/work.slice", { cgroup: "/work.slice" })), false);
     assert.equal(await mine(c("cgroup", "/missing.slice", { cgroup: "/missing.slice" })), false);
     assert.equal(await mine(c("cgroup", "/../x", { cgroup: "/../x" })), false);
-    // a cgroup whose processes work in folders the account may open is its workload, whoever runs it
-    const byFolder = workloadAccess({ ...w, uid: ME + 1 }, grantOf("/srv/share", "/srv/hr"));
-    assert.equal(await byFolder(c("cgroup", "/other.slice/secret-pod", { cgroup: "/other.slice/secret-pod" })), true);
-    assert.equal(await workloadAccess({ ...w, uid: ME + 1 }, grantOf("/srv/share"))(c("cgroup", "/work.slice", { cgroup: "/work.slice" })), false);
+  } finally {
+    w.done();
+  }
+});
+
+test("workloads: a root daemon whose folder is `/` is nobody's, and a virtual account that shares its runAs user owns no workload", async () => {
+  const w = world();
+  try {
+    // pid 15 is root's (user id 0), a daemon whose working folder is `/`, which every account can list; pid 16 is another account's, with its folder in a granted one
+    const uids: Record<number, number> = { 11: ME, 15: 0, 16: 2000 };
+    fs.mkdirSync(path.join(w.procRoot, "15"));
+    fs.writeFileSync(path.join(w.procRoot, "15", "stat"), `15 (d) ${["S", ...Array.from({ length: 24 }, (_, i) => (i === 18 ? "555" : "0"))].join(" ")}`);
+    fs.symlinkSync("/", path.join(w.procRoot, "15", "cwd"));
+    fs.mkdirSync(path.join(w.cgroupRoot, "daemon.slice"), { recursive: true });
+    fs.writeFileSync(path.join(w.cgroupRoot, "daemon.slice", "cgroup.procs"), "15\n");
+    const deps = { ...w, uidOf: async (pid: number) => uids[pid] };
+    // the account may list `/` (every account does): that does not make a root service its own
+    const mine = workloadAccess({ ...deps, uid: ME });
+    assert.equal(await mine(consumer("process", "pid:15:555", "d", { pid: 15 })), false, "a root process with its folder at /");
+    assert.equal(await mine(consumer("cgroup", "/daemon.slice", "d", { cgroup: "/daemon.slice" })), false, "a root service with its folder at /");
+    assert.equal(await mine(consumer("process", "pid:11:111", "m", { pid: 11 })), true, "its own is still its own");
+    // a virtual account runs as a user that other accounts share: it has no user id of its own (the agent gives none), so no process is its own
+    const virtual = workloadAccess({ ...deps, uid: undefined });
+    assert.equal(await virtual(consumer("process", "pid:11:111", "m", { pid: 11 })), false, "the process of the shared runAs user");
+    assert.equal(await virtual(consumer("cgroup", "/mine.slice", "m", { cgroup: "/mine.slice" })), false);
   } finally {
     w.done();
   }
@@ -311,21 +333,30 @@ test("live events: the cursors of an account are its own, so the gaps cannot be 
   assert.equal(seen.size, 2000);
   // not a cursor: left as it is
   assert.equal(sealCursor("not a cursor", key), "not a cursor");
+  // there is no public key: without the agent token there is no cursor key
+  assert.throws(() => viewCursorKey(undefined, { kind: "virt", name: "x" }), /agent token/);
+  assert.throws(() => viewCursorKey("", { kind: "virt", name: "x" }), /agent token/);
 });
 
-test("live events: a delete in a folder that is gone is still shown, from the earlier answer for that folder", async () => {
+test("live events: a delete in a folder that is gone is still shown, from the earlier answer; a folder whose mode was revoked is not", async () => {
   let now = 0;
   let exists = true;
-  const open = cachedOpen(async (paths) => paths.map((p) => exists && p.startsWith("/srv/share")), () => now, 1000);
+  let revoked = false;
+  const open = cachedOpen(async (paths) => paths.map((p) => exists && !revoked && p.startsWith("/srv/share")), () => now, 1000);
+  open.gone = async () => !exists; // ENOENT only
   assert.ok(await viewChangeLine(ev(1, "create", { path: "/srv/share/d/a.txt" }), open));
   exists = false; // the folder is removed: it cannot be opened now
   now = 5000;
-  const gone = await viewChangeLine(ev(2, "delete", { path: "/srv/share/d/a.txt" }), open);
-  assert.ok(gone, "the delete of the file is shown");
+  assert.ok(await viewChangeLine(ev(2, "delete", { path: "/srv/share/d/a.txt" }), open), "the delete of the file is shown");
   assert.ok(await viewChangeLine(ev(3, "delete", { path: "/srv/share/d", dir: true }), open), "so is the delete of the folder itself");
   // a folder the account never had is not shown, and a create in the gone folder is not either
   assert.equal(await viewChangeLine(ev(4, "delete", { path: "/srv/hr/x" }), open), null);
   assert.equal(await viewChangeLine(ev(5, "create", { path: "/srv/share/d/new.txt" }), open), null);
+  // the folder still exists, but the account's mode was revoked: its deletes are not shown
+  exists = true;
+  revoked = true;
+  now = 9000;
+  assert.equal(await viewChangeLine(ev(6, "delete", { path: "/srv/share/d/b.txt" }), open), null, "a revoked folder is not a gone folder");
 });
 
 test("an NDJSON body is filtered line by line across chunk edges, the checks of a chunk go out together, and the server drops the rest", async () => {
@@ -698,4 +729,70 @@ test("hub: a node that does not exist and a node the account may not use get the
   const admin = f.sys("operator");
   assert.equal((await f.get(admin, "/api/v1/changes?node=nosuchnode")).status, 403);
   assert.equal((await f.get(admin, "/api/v1/disk-pressure/nodes?node=nosuchnode")).status, 403);
+});
+
+test("live events: a filter on a hidden folder does not change what the account is sent (real bus): a matching and a non-matching hidden create give the same output", async () => {
+  const { EventBus } = await import("../src/events/bus.ts");
+  const run = async (hiddenPath: string, query: string) => {
+    const bus = new EventBus({ node: "alpha", journal: { dir: null }, pingMs: 120 });
+    try {
+      const app = agentApp({ storageView: true, name: "sharer" }, grantOf("/srv/share"));
+      // the same route as the agent's, on the real bus
+      const real = new Hono();
+      real.use("*", async (c, next) => {
+        c.set("user", { kind: "sys", name: "sharer", epoch: 1, iat: Date.now(), storageView: true } as UserClaim);
+        await next();
+      });
+      registerStatusViewRoutes(real, {
+        auth: true, node: "alpha", token: T, status: async () => status(), bus,
+        access: { canList: async (_c: unknown, paths: string[]) => grantOf("/srv/share")(paths), inside: () => undefined, uid: async () => ME } as never,
+      });
+      void app;
+      const res = await real.request(VIEW_PATHS.changes + query);
+      const reader = res.body!.getReader();
+      const lines: string[] = [];
+      let text = "";
+      const done = (async () => {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          text += new TextDecoder().decode(value);
+        }
+      })();
+      await new Promise((r) => setTimeout(r, 60));
+      bus.publish({ kind: "create", path: hiddenPath, dir: false });
+      await new Promise((r) => setTimeout(r, 400));
+      await reader.cancel();
+      await done.catch(() => undefined);
+      lines.push(...text.split("\n").filter(Boolean));
+      return lines.map((l) => JSON.parse(l) as Record<string, unknown>).map(({ cursor: _c, time: _t, ...rest }) => rest);
+    } finally {
+      await bus.close();
+    }
+  };
+  const glob = "?glob=" + encodeURIComponent("/srv/hr/**/salaries*.csv");
+  const matching = await run("/srv/hr/payroll/salaries2026.csv", glob);
+  const other = await run("/srv/hr/payroll/readme.txt", glob);
+  assert.deepEqual(matching, other, "the output must not depend on whether a hidden file matches the filter");
+  // what the account is told: that something it has no access to happened, and nothing else (pings may follow when the stream is idle)
+  assert.deepEqual(matching.filter((e) => e.kind === "noaccess"), [{ kind: "noaccess" }]);
+  assert.ok(matching.every((e) => ["noaccess", "ping", "ready"].includes(e.kind as string)), JSON.stringify(matching));
+  assertNoHidden("filtered stream", matching);
+  // without any filter the output is the same as with one: the filter is applied to what the account may see
+  assert.deepEqual(await run("/srv/hr/payroll/salaries2026.csv", ""), matching);
+});
+
+test("live events: the account's own prefix, glob and label apply to what it may see", async () => {
+  const lines = [ev(1, "create", { path: "/srv/share/projects/a.txt" }), ev(2, "create", { path: "/srv/share/docs/b.txt" }), ev(3, "create", { path: "/srv/hr/x/salaries.csv" }),
+    ev(4, "create", { path: "/srv/share/projects/c.csv", labels: { team: "p" } })];
+  const kinds = async (query: string) => {
+    const app = agentApp({ storageView: true, name: "sharer" }, grantOf("/srv/share"), true, [lines]);
+    return (await readAll(await app.request(VIEW_PATHS.changes + query))).map((e) => e.path ?? e.kind);
+  };
+  assert.deepEqual(await kinds(""), ["/srv/share/projects/a.txt", "/srv/share/docs/b.txt", "noaccess", "/srv/share/projects/c.csv"]);
+  assert.deepEqual(await kinds("?prefix=/srv/share/projects"), ["/srv/share/projects/a.txt", "noaccess", "/srv/share/projects/c.csv"]);
+  assert.deepEqual(await kinds("?glob=" + encodeURIComponent("**/*.csv")), ["noaccess", "/srv/share/projects/c.csv"]);
+  assert.deepEqual(await kinds("?label=team:p"), ["noaccess", "/srv/share/projects/c.csv"]);
+  // a filter that names only the hidden folder shows the account nothing but the same marker
+  assert.deepEqual(await kinds("?prefix=/srv/hr"), ["noaccess"]);
 });

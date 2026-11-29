@@ -4,7 +4,7 @@ import path from "node:path";
 import type { Context, Hono } from "hono";
 import type { UserClaim } from "./auth/identity.ts";
 import type { EventBus } from "./events/bus.ts";
-import { filterFromParams } from "./events/filter.ts";
+import { Filter, filterFromParams } from "./events/filter.ts";
 import type { PressureWatcher } from "./events/pressure.ts";
 import { subscriberBody } from "./events/stream.ts";
 import { CONTROL_KINDS } from "./events/types.ts";
@@ -55,7 +55,11 @@ export const RESTRICTED_DISK = "No access";
 export type Open = (paths: string[]) => Promise<boolean[]>;
 
 /** The folder check, with `everOpen`: whether the folder was ever answered as open (for the delete of an entry in a folder that is gone since). */
-export type OpenCache = Open & { everOpen?: (p: string) => boolean };
+export type OpenCache = Open & {
+  everOpen?: (p: string) => boolean;
+  /** whether the folder no longer exists (ENOENT): a folder that cannot be opened now for another reason (a revoked mode) is not gone */
+  gone?: (p: string) => Promise<boolean>;
+};
 
 /** Answers are kept for 30 seconds, so a stream of events asks the account's worker once for each folder, not once for each event. */
 export function cachedOpen(open: Open, now: () => number = Date.now, ttlMs = 30_000, cap = 20_000): OpenCache {
@@ -133,19 +137,15 @@ export interface WorkloadDeps {
 const MAX_CGROUP_PIDS = 256;
 
 /**
- * Whether a workload (a pressure consumer of kind `process` or `cgroup`) is the account's. A process is when it runs as the account's user id.
- * A cgroup is when it has processes and every one of them runs as the account's user id or works in a folder the account may open. Anything
+ * Whether a workload (a pressure consumer of kind `process` or `cgroup`) is the account's, by the user id and by nothing else. A process is
+ * when it runs as the account's user id. A cgroup is when it has processes and every one of them does. A folder that the account can list does
+ * not make a workload its own (every account lists `/`, so a service of root with its working folder at `/` would be everyone's), and a virtual
+ * account has no user id of its own (`uid` is undefined: it shares its `runAs` user with other accounts), so it owns no workload. Anything
  * that cannot be read is not the account's.
  */
-export function workloadAccess(d: WorkloadDeps, open: Open): (c: Consumer) => Promise<boolean> {
+export function workloadAccess(d: WorkloadDeps): (c: Consumer) => Promise<boolean> {
   const uidOf = d.uidOf ?? (async (pid: number): Promise<number | undefined> => fs.stat(path.join(d.procRoot, String(pid))).then((st) => st.uid, () => undefined));
-  const mine = async (pid: number): Promise<boolean> => {
-    const uid = await uidOf(pid);
-    if (uid === undefined) return false;
-    if (d.uid !== undefined && uid === d.uid) return true;
-    const cwd = await fs.readlink(path.join(d.procRoot, String(pid), "cwd")).catch(() => undefined);
-    return cwd !== undefined && (await open([cwd]))[0] === true;
-  };
+  const mine = async (pid: number): Promise<boolean> => d.uid !== undefined && (await uidOf(pid)) === d.uid;
   return async (c) => {
     try {
       if (c.kind === "process") {
@@ -260,10 +260,12 @@ export async function viewFilesystems<T extends FsEntry>(list: T[], open: Open):
  */
 const SEQ_LIMIT = 1_000_000_000_000_000n;
 const HALF_MASK = (1n << 25n) - 1n;
-const FEISTEL_ROUNDS = 4;
+const FEISTEL_ROUNDS = 12;
 
+/** The key of an account's cursors. Without the agent token there is no secret, and no key: there is no public fallback. */
 export function viewCursorKey(token: string | undefined, claim: Pick<UserClaim, "kind" | "name">): Buffer {
-  return Buffer.from(hkdfSync("sha256", token || "no-agent-token", "", `filedeck-view-cursor-v1:${claim.kind}:${claim.name}`, 32));
+  if (!token) throw new Error("the view cursors need the agent token");
+  return Buffer.from(hkdfSync("sha256", token, "", `filedeck-view-cursor-v1:${claim.kind}:${claim.name}`, 32));
 }
 
 const feistel = (key: Buffer, round: number, x: bigint): bigint =>
@@ -302,8 +304,10 @@ async function entryVisible(open: OpenCache, p: string, dir: boolean, kind: stri
   const parent = path.posix.dirname(p);
   const [inParent, itself] = await open(dir && parent !== p ? [parent, p] : [parent]);
   if (inParent === true || (dir && itself === true)) return true;
-  // a delete after its folder is gone: the folder cannot be opened now, but the account could open it before
-  return kind === "delete" && (open.everOpen?.(parent) === true || (dir && open.everOpen?.(p) === true));
+  // a delete after its folder is gone (and only then: not after a revoked mode): the folder cannot be opened now, but the account could before
+  if (kind !== "delete") return false;
+  if (open.everOpen?.(parent) === true && (await open.gone?.(parent)) === true) return true;
+  return dir && open.everOpen?.(p) === true && (await open.gone?.(p)) === true;
 }
 
 /** The folders a change line makes `viewChangeLines` ask about: the stream asks for all of a chunk at once. */
@@ -369,6 +373,21 @@ export async function viewChangeLines(line: string, open: OpenCache, key?: Buffe
     return { out: seal({ ...rest, kind: "delete", path: from, ...(fromLabels ? { labels: fromLabels } : {}) }), hidden: false };
   }
   return { out: null, hidden: true };
+}
+
+/** A visible line, kept when it passes the account's own filter (prefix, glob, labels, kind, type); a ping and a `lagged` line always pass. */
+export function matchesWanted(line: string, wanted: Filter): string | null {
+  let e: Record<string, unknown>;
+  try {
+    e = JSON.parse(line) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+  const kind = typeof e.kind === "string" ? e.kind : "";
+  if (kind === "ping" || kind === "lagged") return line;
+  const str = (v: unknown) => (typeof v === "string" ? v : undefined);
+  const labels = (v: unknown) => (v && typeof v === "object" ? (v as Record<string, string>) : undefined);
+  return wanted.match({ kind: kind as never, dir: e.dir === true, path: str(e.path), from: str(e.from), labels: labels(e.labels), fromLabels: labels(e.fromLabels) }) ? line : null;
 }
 
 /** `viewChangeLines` without the account's cursor key (cursors stay the agent's): the line to send, or null. */
@@ -438,6 +457,8 @@ export interface StatusViewDeps {
   /** the agent token: the cursors of an account's event stream are made opaque with a key from it */
   token?: string;
   access: Pick<SizeAccess, "canList" | "inside" | "uid"> | undefined;
+  /** whether a folder (an agent path) no longer exists: ENOENT, and nothing else */
+  gone?: (p: string) => Promise<boolean>;
   /** where the processes and the cgroups are (the pressure collector's roots), to tell which workloads are the account's */
   procRoot?: string;
   cgroupRoot?: string;
@@ -464,7 +485,11 @@ export function registerStatusViewRoutes(app: Hono, o: StatusViewDeps): void {
     if ((c.get("user") as UserClaim | undefined)?.storageView !== true) return c.json({ error: "no storage view for this caller" }, 403);
     return null;
   };
-  const openFor = (c: Context): OpenCache => cachedOpen(mayOpenFor(c, o.access));
+  const openFor = (c: Context): OpenCache => {
+    const open = cachedOpen(mayOpenFor(c, o.access));
+    open.gone = o.gone;
+    return open;
+  };
   const claimOf = (c: Context) => c.get("user") as UserClaim;
   const NDJSON = { "content-type": "application/x-ndjson", "cache-control": "no-store", "x-accel-buffering": "no" };
   const JSON_HEAD = { "cache-control": "no-store" };
@@ -480,19 +505,30 @@ export function registerStatusViewRoutes(app: Hono, o: StatusViewDeps): void {
     if (no) return no;
     const q = new URL(c.req.url).searchParams;
     const open = openFor(c);
+    // no secret, no cursors: fail closed
+    if (!o.token) return c.json({ error: "the view stream needs the agent token" }, 503);
     const key = viewCursorKey(o.token, claimOf(c));
     const sealed = q.get("since");
     const since = sealed ? openCursor(sealed, key) : undefined;
     if (sealed && !since) return c.json({ error: "since is a cursor from this stream" }, 400);
-    const sub = await o.bus.subscribe(filterFromParams(q), since, "http");
+    // The bus is asked with the kind and the type only. The prefix, the glob and the labels are applied below, to what the account may see: a
+    // filter on a folder the account has no access to would otherwise decide when a "No access" line or a ping comes, and tell when a
+    // hidden file that matches it changes.
+    const wanted = filterFromParams(q);
+    const wide = new Filter({ ...(wanted.spec.kind ? { kind: wanted.spec.kind } : {}), ...(wanted.spec.type ? { type: wanted.spec.type } : {}) });
+    const sub = await o.bus.subscribe(wide, since, "http");
     let lastNoAccess = 0;
     const keep = async (line: string) => {
       const r = await viewChangeLines(line, open, key);
-      if (r.out === null && r.hidden && Date.now() - lastNoAccess >= NO_ACCESS_EVERY_MS) {
-        lastNoAccess = Date.now();
-        return JSON.stringify({ kind: "noaccess", time: lastNoAccess });
+      if (r.out === null) {
+        // (what is hidden does not depend on the filter, so neither does this line; it has no time: the moment is the line's place in the stream)
+        if (r.hidden && Date.now() - lastNoAccess >= NO_ACCESS_EVERY_MS) {
+          lastNoAccess = Date.now();
+          return JSON.stringify({ kind: "noaccess" });
+        }
+        return null;
       }
-      return r.out;
+      return matchesWanted(r.out, wanted);
     };
     const prepare = async (lines: string[]) => {
       const paths = [...new Set(lines.flatMap(changePaths))];
@@ -519,7 +555,7 @@ export function registerStatusViewRoutes(app: Hono, o: StatusViewDeps): void {
     /** the snapshot as the full route would write it for everything, then this account's part of it */
     const shown = async (c: Context, s: Snapshot, open: OpenCache, q: { disk?: string; top: number }) => {
       const uid = await o.access?.uid?.(c);
-      const workload = workloadAccess({ uid, procRoot: o.procRoot ?? "/proc", cgroupRoot: o.cgroupRoot ?? "/sys/fs/cgroup" }, open);
+      const workload = workloadAccess({ uid, procRoot: o.procRoot ?? "/proc", cgroupRoot: o.cgroupRoot ?? "/sys/fs/cgroup" });
       return JSON.stringify(await viewSnapshot(JSON.parse(collector.format(s, undefined, 100)) as Snapshot, open, { ...q, workload }));
     };
     app.get(VIEW_PATHS.diskPressure, async (c) => {

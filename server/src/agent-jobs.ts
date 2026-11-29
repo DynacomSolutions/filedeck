@@ -213,7 +213,10 @@ export function sizeAccess(
     },
     async uid(c) {
       // (act as root: the root process, uid 0)
-      if (isAsRoot(claimOf(c))) return 0;
+      const claim = claimOf(c);
+      if (isAsRoot(claim)) return 0;
+      // a virtual account runs as its `runAs` user, which other accounts share: it has no user id of its own, so it owns no workload
+      if (claim.kind === "virt") return undefined;
       return (await specOf(c)).account.uid;
     },
     owner: (c) => ownerOf(claimOf(c)),
