@@ -1,24 +1,29 @@
+import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { constants, createReadStream, createWriteStream } from "node:fs";
+import { constants, createReadStream } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { Context, Hono } from "hono";
+import { UnsafeFolders, inHeld, openFolder } from "./account-dirs.ts";
 import type { Config, ModelConvertConfig } from "./config.ts";
 import { FsError } from "./fsops.ts";
 import { openChecked, resolveRead } from "./paths.ts";
-import { UNPRIVILEGED, spawnSandboxed } from "./sandbox.ts";
+import { UNPRIVILEGED, sandboxInfo, spawnSandboxed } from "./sandbox.ts";
 
 /**
  * 3D models the browser cannot read by itself (USD, Blender and Unreal files) are converted to GLB on the server, and the
  * viewer then loads the GLB. Every other model format is loaded as it is by the viewer through the ordinary file read route.
  *
- * A conversion is bounded: the input size, the output size, the run time and the number of runs at once are limited, the
- * waiting line is short (429 beyond it), the converter runs at the lowest priority, with no environment, in a private work
- * folder, confined by the sandbox launcher (and as user 65534 when the agent is root), and the GLB is cached on disk
- * under a bounded folder. Nothing is installed by this code: a converter that is not on the host gives a clear 501.
+ * Server conversion is OFF unless FILEDECK_MODEL_CONVERT is set, because no converter is installed in the image. When it is on, a
+ * conversion is bounded: the input size, the output size, the size of the whole work folder, the run time, the memory (RLIMIT_AS)
+ * and the largest file (RLIMIT_FSIZE) are limited, the waiting line is short (429 beyond it), one conversion runs at a time on the
+ * whole machine (lock files, for the agent and its workers together), and the converter runs at the lowest priority in its own process
+ * group (killed together), with no environment, in a private work folder, confined by the sandbox launcher (Landlock) and as user
+ * 65534 when the agent is root. Without Landlock nothing runs (501 "conversion needs the sandbox"). The GLB is cached on disk under
+ * a bounded folder. Nothing is installed by this code: a converter that is not on the host gives a clear 501.
  */
 
 export type ConvertKind = "usd" | "blend" | "uasset";
@@ -52,20 +57,34 @@ export interface ConverterSpec {
   files?: Record<string, string>;
 }
 
-/** Python that Blender runs: open the .blend or import the USD file, then export a GLB. The path of the script is in the work folder. */
+/**
+ * Python that Blender runs: open the .blend (no scripts, no interface) or import the USD file, then export a GLB. The path of the script is in the
+ * work folder.
+ */
 export const BLENDER_SCRIPT = `import sys
 import bpy
 src, dst, ext = sys.argv[sys.argv.index("--") + 1:][:3]
 if ext == "blend":
-    bpy.ops.wm.open_mainfile(filepath=src)
+    bpy.ops.wm.open_mainfile(filepath=src, use_scripts=False, load_ui=False)
 else:
     bpy.ops.wm.read_factory_settings(use_empty=True)
     bpy.ops.wm.usd_import(filepath=src)
 bpy.ops.export_scene.gltf(filepath=dst, export_format="GLB", use_selection=False)
 `;
 
+export type Version = [number, number];
+
+/** The version from `blender --version` output ("Blender 4.2.1 LTS"), or null. */
+export function parseBlenderVersion(out: string): Version | null {
+  const m = /Blender\s+(\d+)\.(\d+)/.exec(out);
+  return m ? [Number(m[1]), Number(m[2])] : null;
+}
+
+/** Blender 4.2 and later has --offline-mode (no network access from the program or its add-ons). */
+export const hasOfflineMode = (v: Version | null): boolean => !!v && (v[0] > 4 || (v[0] === 4 && v[1] >= 2));
+
 /** The command to run for a family, or null when this host has none. `found` resolves a program name to an absolute path (or null). */
-export function converterFor(kind: ConvertKind, o: Pick<ModelConvertConfig, "blender" | "uasset">, found: (cmd: string) => string | null): ConverterSpec | null {
+export function converterFor(kind: ConvertKind, o: Pick<ModelConvertConfig, "blender" | "uasset">, found: (cmd: string) => string | null, blenderVersion: Version | null = null): ConverterSpec | null {
   if (kind === "uasset") {
     const cmd = o.uasset ? found(o.uasset) : null;
     return cmd ? { cmd, args: (i, out) => [i, out] } : null;
@@ -76,7 +95,21 @@ export function converterFor(kind: ConvertKind, o: Pick<ModelConvertConfig, "ble
     cmd,
     files: { "convert.py": BLENDER_SCRIPT },
     // --disable-autoexec: a .blend can carry scripts, and none of them may run
-    args: (i, out, ext) => ["--background", "--factory-startup", "--disable-autoexec", "--noaudio", "--python-exit-code", "1", "--python", path.join(path.dirname(i), "convert.py"), "--", i, out, ext],
+    args: (i, out, ext) => [
+      "--background",
+      "--factory-startup",
+      "--disable-autoexec",
+      "--noaudio",
+      ...(hasOfflineMode(blenderVersion) ? ["--offline-mode"] : []),
+      "--python-exit-code",
+      "1",
+      "--python",
+      path.join(path.dirname(i), "convert.py"),
+      "--",
+      i,
+      out,
+      ext,
+    ],
   };
 }
 
@@ -103,16 +136,131 @@ export interface ModelInput {
   size: number;
   /** a fresh stream of the file from byte 0. A node reads it with its checked handle, a source with its backend, an object store with its reader. */
   open: () => Promise<Readable>;
+  /** false: the identity cannot tell versions apart (a source with no modification time), so nothing is cached (default true) */
+  cacheable?: boolean;
 }
 
 export interface ModelOpts extends ModelConvertConfig {
-  /** cache folder; unwritable = no cache */
+  /** cache folder; unusable = no cache */
   dir: string;
   queue?: number;
   /** replaces the PATH search (tests) */
   find?: (cmd: string) => Promise<string | null>;
   /** changes how the converter is started (tests); gets what `spawnSandboxed` gets */
   spawn?: typeof spawnSandboxed;
+  /** replaces the look at the sandbox (tests) */
+  sandbox?: () => Promise<{ state: string }>;
+  /** replaces `blender --version` (tests) */
+  version?: (cmd: string) => Promise<Version | null>;
+  /** how long a cache folder that failed is left alone before it is tried again */
+  retryMs?: number;
+}
+
+const myUid = () => process.getuid?.() ?? 0;
+const isRoot = () => myUid() === 0;
+
+/** `UnsafeFolders` unless the folder is this process's and neither its group nor others may write in it. */
+async function ownPrivate(fh: { stat(): Promise<{ uid: number; mode: number }> }, shown: string): Promise<void> {
+  const st = await fh.stat();
+  if (st.uid !== myUid() || (st.mode & 0o022) !== 0) throw new UnsafeFolders(`${shown} has owner ${st.uid} and mode ${(st.mode & 0o7777).toString(8)}`);
+}
+
+/** Bytes of the files under a folder (two levels, at most 2000 entries): what a converter has written. */
+async function folderBytes(dir: string): Promise<number> {
+  let total = 0;
+  let seen = 0;
+  const walk = async (d: string, depth: number): Promise<void> => {
+    for (const e of await fs.readdir(d, { withFileTypes: true }).catch(() => [])) {
+      if (++seen > 2000) return;
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) {
+        if (depth < 2) await walk(p, depth + 1);
+      } else total += (await fs.lstat(p).catch(() => null))?.size ?? 0;
+    }
+  };
+  await walk(dir, 0);
+  return total;
+}
+
+/**
+ * One conversion slot for the whole machine: lock files `slot-0` ... in a folder that the agent and its workers share. A lock names the process
+ * that made it; one whose process is gone, or that is older than `staleMs`, is removed (when this process may). A folder that is not safe
+ * (not ours or root's, or writable by others without the sticky bit) is refused.
+ */
+export class HostLock {
+  constructor(
+    private dir: string,
+    private slots: number,
+    private staleMs: number,
+  ) {}
+
+  private async open(): Promise<import("node:fs/promises").FileHandle> {
+    try {
+      await fs.mkdir(this.dir, { recursive: true, mode: 0o755 }).then(async (made) => {
+        // made by this process (as root: every account's worker must be able to make its lock here, the sticky bit keeps them apart)
+        if (made && isRoot()) {
+          const f = await openFolder(this.dir);
+          try {
+            await f.chmod(0o1777);
+          } finally {
+            await f.close();
+          }
+        }
+      });
+      const fh = await openFolder(this.dir);
+      try {
+        const st = await fh.stat();
+        const sticky = (st.mode & 0o1000) !== 0;
+        if ((st.uid !== 0 && st.uid !== myUid()) || ((st.mode & 0o022) !== 0 && !sticky)) throw new UnsafeFolders(`${this.dir} is not safe`);
+        return fh;
+      } catch (e) {
+        await fh.close();
+        throw e;
+      }
+    } catch (e) {
+      throw new FsError(503, "conversion lock folder is not usable: " + (e instanceof UnsafeFolders ? "not safe" : ((e as NodeJS.ErrnoException).code ?? "error")));
+    }
+  }
+
+  private async stale(at: string): Promise<boolean> {
+    const st = await fs.stat(at).catch(() => null);
+    if (!st) return true;
+    if (Date.now() - st.mtimeMs > this.staleMs) return true;
+    const pid = Number((await fs.readFile(at, "utf8").catch(() => "")).trim());
+    if (!Number.isInteger(pid) || pid <= 0) return false; // being written
+    try {
+      process.kill(pid, 0);
+      return false;
+    } catch (e) {
+      return (e as NodeJS.ErrnoException).code === "ESRCH";
+    }
+  }
+
+  /** Takes a free slot or throws 429; the returned function gives it back (it removes exactly the lock file made here). */
+  async acquire(): Promise<() => Promise<void>> {
+    const fh = await this.open();
+    try {
+      for (let n = 0; n < this.slots; n++) {
+        const at = path.join(this.dir, `slot-${n}`);
+        const held = inHeld(fh, `slot-${n}`);
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            const f = await fs.open(held, "wx", 0o644);
+            await f.writeFile(`${process.pid}\n`).catch(() => undefined);
+            await f.close();
+            return () => fs.unlink(at).catch(() => undefined);
+          } catch (e) {
+            if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw new FsError(503, "conversion lock unavailable");
+          }
+          if (!(await this.stale(held))) break;
+          await fs.unlink(held).catch(() => undefined);
+        }
+      }
+      throw new FsError(429, "another conversion is running on this machine");
+    } finally {
+      await fh.close();
+    }
+  }
 }
 
 export class ModelConverter {
@@ -121,13 +269,24 @@ export class ModelConverter {
   private inflight = new Map<string, Promise<Converted>>();
   private failed = new Map<string, { at: number; err: FsError }>();
   private found = new Map<string, Promise<string | null>>();
+  private versions = new Map<string, Promise<Version | null>>();
   private used: number | null = null;
   private evicting = false;
-  private cacheOk = true;
-  constructor(private o: ModelOpts) {}
+  /** the cache folder is left alone until this time after a failure, then tried again */
+  private retryAt = 0;
+  private host: HostLock | null;
+  constructor(private o: ModelOpts) {
+    this.host = o.lockDir && o.hostSlots > 0 ? new HostLock(o.lockDir, o.hostSlots, o.timeoutMs * 2 + 30_000) : null;
+  }
 
-  /** The converter that would handle this file name now, or null (not a convertible type, or no converter on this host). */
+  /** Whether server conversion is turned on at all. */
+  get enabled(): boolean {
+    return this.o.enabled;
+  }
+
+  /** The converter that would handle this file name now, or null (conversion off, not a convertible type, or no converter on this host). */
   async converter(name: string): Promise<ConverterSpec | null> {
+    if (!this.o.enabled) return null;
     const kind = convertKind(name);
     if (!kind) return null;
     const want = kind === "uasset" ? this.o.uasset : this.o.blender;
@@ -140,14 +299,25 @@ export class ModelConverter {
       void p.then((r) => r === null && setTimeout(() => this.found.delete(want), 60_000).unref());
     }
     const abs = await p;
-    return converterFor(kind, { blender: this.o.blender, uasset: this.o.uasset }, (c) => (c === want ? abs : null));
+    const version = kind !== "uasset" && abs ? await this.blenderVersion(abs) : null;
+    return converterFor(kind, { blender: this.o.blender, uasset: this.o.uasset }, (c) => (c === want ? abs : null), version);
+  }
+
+  private blenderVersion(cmd: string): Promise<Version | null> {
+    let v = this.versions.get(cmd);
+    if (!v) {
+      v =
+        this.o.version?.(cmd) ??
+        new Promise<Version | null>((resolve) => {
+          execFile(cmd, ["--version"], { timeout: 10_000, env: { PATH: "/usr/bin:/bin:/usr/local/bin" }, cwd: "/", ...(isRoot() ? UNPRIVILEGED : {}) }, (err, out) => resolve(err ? null : parseBlenderVersion(String(out))));
+        });
+      this.versions.set(cmd, v);
+    }
+    return v;
   }
 
   private key(i: ModelInput, conv: ConverterSpec) {
-    return createHash("sha256").update(`v1\0${i.id}\0${conv.cmd}\0${convertExt(i.name)}`).digest("hex");
-  }
-  private file(k: string) {
-    return path.join(this.o.dir, k.slice(0, 2), k + ".glb");
+    return createHash("sha256").update(`v2\0${i.id}\0${conv.cmd}\0${convertExt(i.name)}`).digest("hex");
   }
 
   private async slot(signal?: AbortSignal): Promise<() => void> {
@@ -176,7 +346,38 @@ export class ModelConverter {
     };
   }
 
-  /** The GLB of the file: from the cache, or by a bounded conversion. Rejects with FsError (501 no converter, 413 too large, 415 not convertible, 429 busy, 504 too slow). */
+  /** The cache folder, opened without following a link and checked (ours, not writable by others); null while it is unusable. The caller closes it. */
+  private async openCache(): Promise<import("node:fs/promises").FileHandle | null> {
+    if (Date.now() < this.retryAt) return null;
+    try {
+      const parentPath = path.dirname(this.o.dir);
+      await fs.mkdir(parentPath, { recursive: true, mode: 0o711 });
+      const parent = await openFolder(parentPath);
+      try {
+        await ownPrivate(parent, parentPath);
+        await fs.mkdir(inHeld(parent, path.basename(this.o.dir)), { mode: 0o711 }).catch((e: NodeJS.ErrnoException) => {
+          if (e.code !== "EEXIST") throw e;
+        });
+        const fh = await openFolder(inHeld(parent, path.basename(this.o.dir)), this.o.dir);
+        try {
+          await ownPrivate(fh, this.o.dir);
+          // passable (0711) but not listable: the converter runs as another user and must reach its work folder; the shard folders and files below stay private
+          if (isRoot()) await fh.chmod(0o711);
+          return fh;
+        } catch (e) {
+          await fh.close();
+          throw e;
+        }
+      } finally {
+        await parent.close();
+      }
+    } catch {
+      this.retryAt = Date.now() + (this.o.retryMs ?? 60_000);
+      return null;
+    }
+  }
+
+  /** The GLB of the file: from the cache, or by a bounded conversion. Rejects with FsError (501 no converter or no sandbox, 413 too large, 415 not convertible, 429 busy, 504 too slow). */
   async get(i: ModelInput, signal?: AbortSignal): Promise<Converted> {
     const kind = convertKind(i.name);
     const ext = convertExt(i.name);
@@ -184,23 +385,26 @@ export class ModelConverter {
     const conv = await this.converter(i.name);
     if (!conv) throw new FsError(501, `conversion not available for .${ext}`);
     if (i.size > this.o.maxInputBytes) throw new FsError(413, `file too large to convert (limit ${Math.floor(this.o.maxInputBytes / 1048576)} MiB)`);
+    const cacheable = i.cacheable !== false;
     const k = this.key(i, conv);
-    const f = this.file(k);
-    const hit = await fs.stat(f).catch(() => null);
-    if (hit) {
-      const now = new Date();
-      fs.utimes(f, now, hit.mtime).catch(() => undefined);
-      return { file: f };
+    if (cacheable) {
+      const hit = await this.lookup(k);
+      if (hit) return hit;
     }
     const bad = this.failed.get(k);
     if (bad && Date.now() - bad.at < 5 * 60_000) throw bad.err;
     const running = this.inflight.get(k);
-    if (running) return running;
+    if (running && cacheable) return running;
     const p = (async () => {
+      // never run a converter that is not confined
+      const sb = await (this.o.sandbox ?? sandboxInfo)();
+      if (sb.state !== "landlock") throw new FsError(501, "conversion needs the sandbox");
       const release = await this.slot(signal);
+      let freeHost: (() => Promise<void>) | undefined;
       try {
+        freeHost = await this.host?.acquire();
         const out = await this.run(i, conv, ext);
-        return await this.store(k, out);
+        return cacheable ? await this.store(k, out) : { data: out };
       } catch (e) {
         // a conversion that failed for the file (not for the line being full) is not tried again at once
         if (e instanceof FsError && (e.status === 415 || e.status === 413 || e.status === 504)) {
@@ -209,32 +413,72 @@ export class ModelConverter {
         }
         throw e;
       } finally {
+        await freeHost?.();
         release();
       }
     })();
-    this.inflight.set(k, p);
+    if (cacheable) this.inflight.set(k, p);
     try {
       return await p;
     } finally {
-      this.inflight.delete(k);
+      if (cacheable) this.inflight.delete(k);
+    }
+  }
+
+  /** A cached GLB for the key, or null. */
+  private async lookup(k: string): Promise<Converted | null> {
+    const fh = await this.openCache();
+    if (!fh) return null;
+    try {
+      const rel = `${k.slice(0, 2)}/${k}.glb`;
+      const hit = await fs.stat(inHeld(fh, rel)).catch(() => null);
+      if (!hit?.isFile()) return null;
+      const now = new Date();
+      fs.utimes(inHeld(fh, rel), now, hit.mtime).catch(() => undefined);
+      return { file: path.join(this.o.dir, rel) };
+    } finally {
+      await fh.close();
     }
   }
 
   /** One conversion in a private work folder, which is removed at the end. */
   private async run(i: ModelInput, conv: ConverterSpec, ext: string): Promise<Buffer> {
-    const root = typeof process.getuid === "function" && process.getuid() === 0;
-    const base = this.cacheOk ? this.o.dir : os.tmpdir();
-    await fs.mkdir(base, { recursive: true, mode: 0o711 }).catch(() => undefined);
-    // the converter runs as another user (65534) when the agent is root: it must be able to pass through this folder to its own work
-    // folder, so the folder is passable (0711) but not listable; the GLB shard folders and files below it stay private
-    if (root) await fs.chmod(base, 0o711).catch(() => undefined);
-    const work = await fs.mkdtemp(path.join(base, "work-"));
+    const root = isRoot();
+    let base = await this.openCache();
+    let basePath = this.o.dir;
+    let own: string | null = null;
+    if (!base) {
+      // no usable cache folder: a private folder of this conversion's own, made here (never the shared temporary folder itself, and never changed)
+      own = await fs.mkdtemp(path.join(os.tmpdir(), "filedeck-models-"));
+      base = await openFolder(own);
+      if (root) await base.chmod(0o711);
+      basePath = own;
+    }
+    let work: import("node:fs/promises").FileHandle | null = null;
+    let workPath = "";
     try {
-      await fs.chmod(work, 0o700);
-      const input = path.join(work, "input." + ext);
-      const output = path.join(work, "output.glb");
-      for (const [n, text] of Object.entries(conv.files ?? {})) await fs.writeFile(path.join(work, n), text, { mode: 0o600 });
+      const made = await fs.mkdtemp(inHeld(base, "work-"));
+      const name = path.basename(made);
+      workPath = path.join(basePath, name);
+      work = await openFolder(inHeld(base, name), workPath);
+      await ownPrivate(work, workPath);
+      await work.chmod(0o700);
+      if (root) await work.chown(UNPRIVILEGED.uid, UNPRIVILEGED.gid);
+      const input = path.join(workPath, "input." + ext);
+      const output = path.join(workPath, "output.glb");
+      const give = async (n: string, data: string | null) => {
+        const f = await fs.open(inHeld(work!, n), "wx", 0o600);
+        try {
+          if (data !== null) await f.writeFile(data);
+          if (root) await f.chown(UNPRIVILEGED.uid, UNPRIVILEGED.gid);
+          return data === null ? f.createWriteStream() : null;
+        } finally {
+          if (data !== null) await f.close();
+        }
+      };
+      for (const [n, text] of Object.entries(conv.files ?? {})) await give(n, text);
       // the input is copied, not shared: the converter gets only this folder, and a file that grows while it is read cannot pass the limit
+      const sink = await give("input." + ext, null);
       const src = await i.open();
       let seen = 0;
       src.on("data", (c: Buffer) => {
@@ -242,41 +486,57 @@ export class ModelConverter {
         if (seen > this.o.maxInputBytes) src.destroy(new FsError(413, `file too large to convert (limit ${Math.floor(this.o.maxInputBytes / 1048576)} MiB)`));
       });
       try {
-        await pipeline(src, createWriteStream(input, { mode: 0o600 }));
+        await pipeline(src, sink!);
       } catch (e) {
         if (e instanceof FsError) throw e;
         throw new FsError(502, "could not read the file");
       }
-      if (root) await Promise.all([work, input, ...Object.keys(conv.files ?? {}).map((n) => path.join(work, n))].map((p) => fs.chown(p, UNPRIVILEGED.uid, UNPRIVILEGED.gid)));
-      await this.exec(conv, work, input, output, ext, root);
-      const st = await fs.stat(output).catch(() => null);
+      await this.exec(conv, workPath, input, output, ext, root);
+      const st = await fs.stat(inHeld(work, "output.glb")).catch(() => null);
       if (!st?.isFile() || st.size < 20) throw new FsError(415, `could not convert this .${ext} file`);
-      if (st.size > this.o.maxOutputBytes) throw new FsError(413, `converted model too large (limit ${Math.floor(this.o.maxOutputBytes / 1048576)} MiB)`);
-      const out = await fs.readFile(output);
+      if (st.size >= this.o.maxOutputBytes) throw new FsError(413, `converted model too large (limit ${Math.floor(this.o.maxOutputBytes / 1048576)} MiB)`);
+      const out = await fs.readFile(inHeld(work, "output.glb"));
       if (out.subarray(0, 4).toString("latin1") !== "glTF") throw new FsError(415, `could not convert this .${ext} file`);
       return out;
     } finally {
-      await fs.rm(work, { recursive: true, force: true });
+      await work?.close().catch(() => undefined);
+      if (own) await fs.rm(own, { recursive: true, force: true });
+      else if (workPath) await fs.rm(workPath, { recursive: true, force: true });
+      await base.close().catch(() => undefined);
     }
   }
 
   private async exec(conv: ConverterSpec, work: string, input: string, output: string, ext: string, root: boolean): Promise<void> {
     const start = this.o.spawn ?? spawnSandboxed;
+    // limits that hold even if the program ignores ours: address space, the largest file it may write, CPU time and no core file. The shell sets them and becomes the program.
+    const kb = Math.ceil(this.o.maxMemoryBytes / 1024);
+    const blocks = Math.ceil(this.o.maxOutputBytes / 512);
+    const cpu = Math.ceil(this.o.timeoutMs / 1000) + 5;
+    const guard = 'ulimit -S -v "$1" && ulimit -S -f "$2" && ulimit -S -t "$3" && ulimit -S -c 0 && shift 3 && exec "$@"';
     let child;
     try {
-      child = await start(conv.cmd, conv.args(input, output, ext), {
+      child = await start("/bin/sh", ["-c", guard, "model-convert", String(kb), String(blocks), String(cpu), conv.cmd, ...conv.args(input, output, ext)], {
         readWrite: [work],
         // the program's own folder (and where a link to it leads), for a converter that does not live in a system folder
         readExec: [...new Set([path.dirname(conv.cmd), path.dirname(await fs.realpath(conv.cmd).catch(() => conv.cmd))])],
         cwd: work,
         env: { PATH: "/usr/bin:/bin:/usr/local/bin", HOME: work, TMPDIR: work, LANG: "C" },
         stdio: ["ignore", "ignore", "ignore"],
+        // its own process group, so the time limit stops the program and everything it started
+        detached: true,
         ...(root ? UNPRIVILEGED : {}),
       });
     } catch (e) {
       if (e instanceof FsError) throw e;
       throw new FsError(502, "model converter unavailable");
     }
+    const group = () => {
+      try {
+        if (child.pid) process.kill(-child.pid, "SIGKILL");
+      } catch {
+        /* the group is gone */
+      }
+    };
     // the lowest CPU priority, so a conversion never slows the file service
     try {
       if (child.pid) os.setPriority(child.pid, 19);
@@ -284,20 +544,24 @@ export class ModelConverter {
       /* the process already ended */
     }
     await new Promise<void>((resolve, reject) => {
-      let over = false;
+      let over: "output" | "disk" | null = null;
       let late = false;
       const timer = setTimeout(() => {
         late = true;
-        child.kill("SIGKILL");
+        group();
       }, this.o.timeoutMs);
-      // the output file is watched while the converter writes it: past the limit the converter is stopped
+      // the work folder is watched while the converter writes in it: past the limits the converter is stopped
+      let checking = false;
       const watch = setInterval(() => {
-        fs.stat(output).then((s) => {
-          if (s.size > this.o.maxOutputBytes) {
-            over = true;
-            child.kill("SIGKILL");
-          }
-        }, () => undefined);
+        if (checking) return;
+        checking = true;
+        void Promise.all([fs.stat(output).then((s) => s.size, () => 0), folderBytes(work)])
+          .then(([o, all]) => {
+            if (o >= this.o.maxOutputBytes) over = "output"; // the file size limit stops the program exactly at the limit
+            else if (all > this.o.maxWorkBytes) over = "disk";
+            if (over) group();
+          })
+          .finally(() => (checking = false));
       }, 250);
       const end = () => {
         clearTimeout(timer);
@@ -309,43 +573,56 @@ export class ModelConverter {
       });
       child.on("close", (code) => {
         end();
-        if (late) reject(new FsError(504, `conversion took longer than ${Math.round(this.o.timeoutMs / 1000)} s`));
-        else if (over) reject(new FsError(413, `converted model too large (limit ${Math.floor(this.o.maxOutputBytes / 1048576)} MiB)`));
-        else if (code !== 0) reject(new FsError(415, `could not convert this .${ext} file`));
-        else resolve();
+        void fs.stat(output).then(
+          (s) => s.size,
+          () => 0,
+        ).then((size) => {
+          if (late) reject(new FsError(504, `conversion took longer than ${Math.round(this.o.timeoutMs / 1000)} s`));
+          else if (over === "disk") reject(new FsError(413, "the conversion used too much disk space"));
+          // the file size limit (RLIMIT_FSIZE) stops the program at the output limit: that is "too large", not "failed"
+          else if (over === "output" || size >= this.o.maxOutputBytes) reject(new FsError(413, `converted model too large (limit ${Math.floor(this.o.maxOutputBytes / 1048576)} MiB)`));
+          else if (code !== 0) reject(new FsError(415, `could not convert this .${ext} file`));
+          else resolve();
+        });
       });
     });
   }
 
-  /** Writes to the cache when possible; with an unwritable cache folder the bytes are just served and not kept. */
+  /** Writes to the cache when possible; with an unusable cache folder the bytes are just served and not kept (the folder is tried again after a delay). */
   private async store(k: string, data: Buffer): Promise<Converted> {
-    const f = this.file(k);
-    if (this.cacheOk && data.length <= this.o.cacheMax) {
-      try {
-        await fs.mkdir(path.dirname(f), { recursive: true, mode: 0o700 });
-        const tmp = f + "." + randomBytes(4).toString("hex") + ".tmp";
-        await fs.writeFile(tmp, data, { mode: 0o600 });
-        await fs.rename(tmp, f);
-        this.used = (this.used ?? 0) + data.length;
-        void this.evict();
-        return { file: f };
-      } catch {
-        this.cacheOk = false;
-      }
+    if (data.length > this.o.cacheMax) return { data };
+    const fh = await this.openCache();
+    if (!fh) return { data };
+    try {
+      // the size of what is already there is counted once, at the first store, so a restart does not forget it
+      if (this.used === null) this.used = (await this.scan(fh)).reduce((n, x) => n + x.size, 0);
+      const shard = k.slice(0, 2);
+      await fs.mkdir(inHeld(fh, shard), { mode: 0o700 }).catch((e: NodeJS.ErrnoException) => {
+        if (e.code !== "EEXIST") throw e;
+      });
+      const rel = `${shard}/${k}.glb`;
+      const tmp = `${rel}.${randomBytes(4).toString("hex")}.tmp`;
+      await fs.writeFile(inHeld(fh, tmp), data, { mode: 0o600 });
+      await fs.rename(inHeld(fh, tmp), inHeld(fh, rel));
+      this.used += data.length;
+      void this.evict();
+      return { file: path.join(this.o.dir, rel) };
+    } catch {
+      this.retryAt = Date.now() + (this.o.retryMs ?? 60_000);
+      return { data };
+    } finally {
+      await fh.close();
     }
-    return { data };
   }
 
-  private async scan(): Promise<{ f: string; size: number; at: number }[]> {
-    const out: { f: string; size: number; at: number }[] = [];
-    for (const d of await fs.readdir(this.o.dir).catch(() => [] as string[])) {
-      if (d.startsWith("work-")) continue;
-      const dd = path.join(this.o.dir, d);
-      for (const n of await fs.readdir(dd).catch(() => [] as string[])) {
+  private async scan(fh: { fd: number }): Promise<{ rel: string; size: number; at: number }[]> {
+    const out: { rel: string; size: number; at: number }[] = [];
+    for (const d of await fs.readdir(inHeld(fh)).catch(() => [] as string[])) {
+      if (d.startsWith("work-") || d === "locks") continue;
+      for (const n of await fs.readdir(inHeld(fh, d)).catch(() => [] as string[])) {
         if (out.length > 50_000) return out;
-        const f = path.join(dd, n);
-        const st = await fs.stat(f).catch(() => null);
-        if (st?.isFile()) out.push({ f, size: st.size, at: st.atimeMs });
+        const st = await fs.lstat(inHeld(fh, `${d}/${n}`)).catch(() => null);
+        if (st?.isFile()) out.push({ rel: `${d}/${n}`, size: st.size, at: st.atimeMs });
       }
     }
     return out;
@@ -356,19 +633,22 @@ export class ModelConverter {
     if (this.evicting) return;
     if (this.used !== null && this.used <= this.o.cacheMax) return;
     this.evicting = true;
+    const fh = await this.openCache();
     try {
-      const all = await this.scan();
+      if (!fh) return;
+      const all = await this.scan(fh);
       let total = all.reduce((n, x) => n + x.size, 0);
       this.used = total;
       if (total <= this.o.cacheMax) return;
       all.sort((a, b) => a.at - b.at);
       for (const x of all) {
         if (total <= this.o.cacheMax * 0.8) break;
-        await fs.rm(x.f, { force: true });
+        await fs.rm(inHeld(fh, x.rel), { force: true });
         total -= x.size;
       }
       this.used = total;
     } finally {
+      await fh?.close();
       this.evicting = false;
     }
   }
@@ -376,7 +656,14 @@ export class ModelConverter {
 
 /** The converter of an agent or hub. Its cache is the `models` folder inside the thumbnail folder (an account's own folder for a worker). */
 export function makeModelConverter(cfg: Config): ModelConverter {
-  return new ModelConverter({ ...cfg.modelConvert, dir: path.join(cfg.thumbDir, "models") });
+  const c = new ModelConverter({ ...cfg.modelConvert, dir: path.join(cfg.thumbDir, "models") });
+  if (cfg.modelConvert.enabled) {
+    // said once at start: conversion is on, and whether it can run
+    void sandboxInfo().then((i) => {
+      if (i.state !== "landlock") console.warn(`model conversion is on (FILEDECK_MODEL_CONVERT) but the sandbox is not usable here (state ${i.state}): every conversion is refused with 501 "conversion needs the sandbox"`);
+    });
+  }
+  return c;
 }
 
 const SAFE = {
@@ -403,7 +690,8 @@ export function registerModelRoutes(app: Hono, cfg: Config, converter: ModelConv
       if (!st.isFile()) throw new FsError(400, "not a regular file");
       const t = await converter.get(
         {
-          id: `${r.real}\0${st.mtimeMs}\0${st.size}`,
+          // the version of the file: where it is, which inode, when its content and its inode last changed, and how long it is
+          id: `${r.real}\0${st.ino}\0${st.mtimeMs}\0${st.ctimeMs}\0${st.size}`,
           name: path.basename(r.real),
           size: st.size,
           // each read is its own open file description of the same inode, never a path looked up again

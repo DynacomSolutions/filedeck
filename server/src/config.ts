@@ -13,6 +13,16 @@ import { DEFAULT_SIZE_EXCLUDE, parseSizeExclude } from "./size-exclude.ts";
 
 /** Limits and programs of the 3D model conversion (USD, Blender and Unreal files to GLB). */
 export interface ModelConvertConfig {
+  /** server conversion is off unless FILEDECK_MODEL_CONVERT turns it on (no converter is installed in the image) */
+  enabled: boolean;
+  /** address space limit of the converter program (RLIMIT_AS); Blender may need more than the default */
+  maxMemoryBytes: number;
+  /** most the work folder of one conversion may hold in all; the converter is stopped beyond it */
+  maxWorkBytes: number;
+  /** conversions that run at once on the whole machine, over every process (lock files in `lockDir`) */
+  hostSlots: number;
+  /** folder of the lock files; the same for the agent and its workers (set from the agent's own thumbnail folder) */
+  lockDir: string;
   /** largest source file the converter is given */
   maxInputBytes: number;
   /** largest GLB a conversion may write; the program is stopped when it passes this */
@@ -453,6 +463,11 @@ export function loadConfig(env = process.env): Config {
     thumbConcurrency: Number(env.FILEDECK_THUMB_CONCURRENCY ?? 2),
     ffmpeg: env.FILEDECK_FFMPEG ?? "ffmpeg",
     modelConvert: {
+      enabled: /^(1|true|on|yes)$/i.test(env.FILEDECK_MODEL_CONVERT ?? ""),
+      maxMemoryBytes: positive(env.FILEDECK_MODEL_MAX_MEMORY, 4 * 1024 * 1024 * 1024),
+      maxWorkBytes: positive(env.FILEDECK_MODEL_MAX_WORK, 512 * 1024 * 1024),
+      hostSlots: Math.floor(positive(env.FILEDECK_MODEL_HOST_SLOTS, 1)),
+      lockDir: path.join(env.FILEDECK_THUMB_DIR ?? path.join(os.tmpdir(), "filedeck-thumbs"), "models", "locks"), // inside the models folder: the thumbnail cache sweep skips folders, and so does the model cache sweep
       maxInputBytes: positive(env.FILEDECK_MODEL_MAX_INPUT, 256 * 1024 * 1024),
       maxOutputBytes: positive(env.FILEDECK_MODEL_MAX_OUTPUT, 128 * 1024 * 1024),
       timeoutMs: positive(env.FILEDECK_MODEL_TIMEOUT_MS, 60_000),

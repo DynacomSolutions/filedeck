@@ -507,7 +507,7 @@ export function createSourceApp(name: string, backend: SourceBackend, o: SourceA
     const s = await needRead(p);
     if (s.type !== "file") throw new FsError(400, "not a regular file");
     if (!o.models) throw new FsError(501, "conversion not available here");
-    const t = await o.models.get({ id: `src:${name}\0${p}\0${s.mtime}\0${s.size}`, name: base(p), size: s.size, open: () => backend.read(p) }, c.req.raw.signal);
+    const t = await o.models.get({ id: `src:${name}\0${p}\0${s.mtime}\0${s.size}`, name: base(p), size: s.size, open: () => backend.read(p), cacheable: s.mtime !== null }, c.req.raw.signal); // no modification time: versions cannot be told apart, so nothing is cached
     return modelResponse(t);
   });
 
