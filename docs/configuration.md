@@ -83,3 +83,25 @@ Hub settings. See [MCP server](mcp.md). The server is off unless `FILEDECK_MCP_P
 - `FILEDECK_MCP_ALLOWED_HOSTS`: host names (host or host:port, separated by commas) that the MCP listener answers to. Any other `Host` header gets 421. Empty (the default) means any host. It is not `FILEDECK_ALLOWED_HOSTS`: clients in the cluster use the name of the Service. The `Origin` check stays on. Chart: `hub.mcp.allowedHosts`.
 
 With `FILEDECK_MCP_PORT` set and no way to start the listener (no grants file, no or invalid TLS files), the hub logs the reason and exits with code 2. It does not run on without MCP.
+
+## Object stores
+
+An object store is a read-only source that speaks the standard S3 API (HoardDB, MinIO, Ceph, AWS). The store names its buckets `<tenant>.<bucket>`. The tree groups them by tenant: `/` holds the tenants, `/<tenant>` the buckets, `/<tenant>/<bucket>/<key>` the objects. A name that does not split at a single dot (no dot, or more than one) stays a bucket of its own at the top. If such a bucket has the name of a tenant, the tenant keeps the name and the bucket is listed as `<name> (bucket)`, so one name never means two folders. Key prefixes are folders. Files show the size and the time from the listing. A preview reads the bytes with a ranged `GetObject`, and a download streams through the hub. There is no public URL.
+
+Chart values (off by default; an empty list changes nothing):
+
+```yaml
+objectStores:
+  - name: hoarddb
+    endpoint: http://hoarddb-objectstore.hoarddb.svc.cluster.local:8080
+    region: auto
+    existingSecret: filedeck-s3
+```
+
+The Secret holds `accessKeyId` and `secretAccessKey`, and optionally `token`, `region` and `endpoint`. A `region` or `endpoint` in the Secret wins over the entry. The hub signs every call with SigV4 (service `s3`), path style only, so bucket names such as `tenant.bucket` or `a_b` work (the name is never used as a host name). The store is a `sources` entry of type `objectstore` underneath (`FILEDECK_SOURCES`), with the Secret mounted at `FILEDECK_SOURCE_SECRETS/<name>/`. A missing Secret leaves the store offline.
+
+The calls are `ListBuckets`, `ListObjectsV2` (prefix, `/` delimiter, `encoding-type=url`), `HeadObject` and `GetObject` with a `Range`. A listing always follows `NextContinuationToken` while `IsTruncated` is true, because a page can end sooner than the limit. A token that comes back is an error (502). A listing stops after one more entry than the folder limit (20000), or after 210 pages, whichever comes first, and is marked cut. The same limits hold for the bucket list. A `503 SlowDown` is tried again with a growing wait (6 tries, 2 for the online check and the policy probe), and a `Retry-After` of the store (up to 30 s) is honoured. A socket that is silent for 30 s ends the call, and an answer that is not a download (a listing, the bucket list, a HEAD) has 120 s to finish, body included, else 504. A download body that is silent for 30 s is cut, and a slow consumer is not (the timer is off while the client holds the stream back). A client that goes away stops a listing. When a Range is asked for, the store has to answer 206 or with a Content-Range (else 502), and a read names the ETag of the HEAD before it (`If-Match`), so an object that changed in between is a 409, not a mix of two versions. A folder has no size of its own: the panel shows the sum of the files of the folder only when the listing is complete.
+
+A tenant in the store's `read_all_exclude_tenants` list (default `platform-backups`) is still listed. Every request on its buckets answers 403 AccessDenied "hidden by policy (read_all_exclude_tenants)". FileDeck shows those tenants and buckets as named, locked entries labelled "hidden by policy". That 403 is not a credential error: the source stays online. Any other 403 is an ordinary permission error, and a wrong key is still "authentication failed".
+
+Nothing changes in a store: the hub refuses every change for everyone, administrators too. The web app hides what writes into a store or removes from it (cut, move, paste, rename, delete, trash, new, upload, edit). Copy out of a store (Copy, Copy to folder, F5) and Download stay. With sign-in on, a store is like any network source: administrators and accounts with a grant see it (the grant of an object store is read only), and every other account gets "No access" and never the contents. Credentials are never logged or sent to the browser.

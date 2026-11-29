@@ -27,7 +27,7 @@ test("pod: explicit settings win, a missing token file gives nothing", () => {
   assert.equal(hubToken(pod, () => " \n"), undefined);
 });
 
-test("filedeck du in a pod with no FILEDECK_* sends the projected token to the in-cluster hub", async () => {
+test("filedeck du in a pod with no FILEDECK_URL sends the projected token to the default hub", async () => {
   const { run } = await import("../src/du-cli.ts");
   const fs = await import("node:fs");
   const os = await import("node:os");
@@ -52,8 +52,8 @@ test("filedeck du in a pod with no FILEDECK_* sends the projected token to the i
     fs.writeFileSync(file, "sa-2\n"); // the kubelet rotates the file; the next call reads it again
     assert.equal(await run(["-s", "n:/d"], env, io), 0);
     assert.deepEqual(seen.map((s) => s[1]), ["sa-1", "sa-2"]);
-    assert.match(seen[0]![0], /^http:\/\/filedeck\.dynacom\.svc\/api\/nodes\/n\/api\/du/);
-    // on a host with neither setting the CLI still refuses
+    assert.match(seen[0]![0], /^https:\/\/files\.dynacom\.dev\/api\/nodes\/n\/api\/du/);
+    // with no token the CLI still refuses
     assert.equal(await run(["-s", "n:/d"], {}, io), 2);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

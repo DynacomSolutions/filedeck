@@ -13,6 +13,8 @@ export interface Entry {
   target?: string;
   /** symlinks: the target does not exist */
   broken?: boolean;
+  /** object stores: listed, but the store refuses every request on it by policy ("hidden by policy") */
+  locked?: "policy";
 }
 export interface Mount {
   device: string;

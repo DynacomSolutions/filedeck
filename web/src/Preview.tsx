@@ -62,7 +62,7 @@ function Img({ url, alt }: { url: string; alt: string }) {
   );
 }
 
-export function Preview({ node, entry, onEdit, extra }: { node: string; entry: Entry; onEdit: (node: string, path: string) => void; extra?: ReactNode }) {
+export function Preview({ node, entry, onEdit, extra }: { node: string; entry: Entry; onEdit?: (node: string, path: string) => void; extra?: ReactNode }) {
   const url = fileUrl(node, entry.path);
   const e = extOf(entry.name);
   const [hex, setHex] = useState(false);
@@ -87,7 +87,7 @@ export function Preview({ node, entry, onEdit, extra }: { node: string; entry: E
         <Tip label={entry.path}><b className="pv-title">{entry.name}</b></Tip>
         <span className="muted pv-meta">{fmtSize(entry.size)} · {fmtDate(entry.mtime)}</span>
         <span className="pv-acts">
-          {canEdit(entry) && (
+          {onEdit && canEdit(entry) && (
             <Tip label="Open in the editor"><button type="button" aria-label="Edit" onClick={() => onEdit(node, entry.path)}><Ic.FilePen /><span className="pv-lbl">Edit</span></button></Tip>
           )}
           <Tip label="More actions">

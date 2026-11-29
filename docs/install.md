@@ -28,6 +28,7 @@ The defaults give one agent (`local`, any node) that browses the node's filesyst
 | `hub.affinity`, `hub.tolerations` | Hub scheduling; the chart adds a required pod affinity so a rolling update keeps both hubs on one node |
 | `hub.strategy` | Hub rollout, default `RollingUpdate` (surge 1, unavailable 0); `Recreate` stops the old hub first |
 | `sources[]` | Network sources (SFTP, WebDAV, S3, SMB) and the Secrets holding their credentials |
+| `objectStores[]` | Object stores that speak the S3 API (HoardDB): `name`, `endpoint`, `region`, `existingSecret`. Read only, every bucket is a top folder. Off by default (see [Object stores](configuration.md#object-stores)) |
 | `brand` | `name`, `title`, `icon`, `css` and `themeKey`; `cssContent` is chart-only (neutral "Filedeck" when empty) |
 | `mapping.enabled`, `mapping.host` | Optional Emissary / Ambassador Mapping to the hub; with another ingress route to the `filedeck` Service yourself |
 | `testSources.*` | Scratch SFTP, WebDAV, S3 and SMB servers for trying the sources (off; needs SealedSecret ciphertext in `testSources.sealed`) |

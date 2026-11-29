@@ -1,5 +1,8 @@
 /** `filedeck du`: GNU du look-alike on top of the hub's `GET /api/nodes/<node>/api/du` (see props.ts for the 202 + job polling contract). */
-import { hubToken, hubUrl } from "./cli-auth.ts";
+import { hubToken } from "./cli-auth.ts";
+
+/** The hub a run uses when FILEDECK_URL is not set. The same default as the fs commands (ls, stat, cat, cp). */
+export const DEFAULT_HUB = "https://files.dynacom.dev";
 
 export interface DuOptions {
   summarize: boolean;
@@ -33,8 +36,8 @@ export const USAGE = `usage: filedeck du [-s] [-h] [-d N] [-a] [--apparent-size]
       --refresh-auto  accepted; the same as the default
       --json          print the hub's answer as JSON
       --timeout SECONDS  give up after this long in total (default: 600; 0 follows a live job until it ends)
-environment: FILEDECK_URL (hub base URL), FILEDECK_TOKEN (read-only API token) or FILEDECK_TOKEN_FILE (file that holds it)
-            in a pod both are optional: the hub is http://filedeck.dynacom.svc and the token is /var/run/secrets/filedeck/token
+environment: FILEDECK_URL (hub base URL, default https://files.dynacom.dev), FILEDECK_TOKEN (read-only API token) or FILEDECK_TOKEN_FILE (file that holds it)
+            in a pod the token is optional: it is /var/run/secrets/filedeck/token (a projected ServiceAccount token)
 exit status: 0 success, 1 an argument failed, 2 usage or configuration error, 130 interrupted (Ctrl-C)`;
 
 export class UsageError extends Error {}
@@ -215,9 +218,9 @@ export async function run(argv: string[], env: Record<string, string | undefined
     io.err(`filedeck du: ${(e as Error).message}\n${USAGE}\n`);
     return 2;
   }
-  const base = hubUrl(env);
-  if (!base || !hubToken(env)) {
-    io.err("filedeck du: set FILEDECK_URL and FILEDECK_TOKEN or FILEDECK_TOKEN_FILE (in a pod: mount the projected token, see the filedeck-du skill)\n");
+  const base = (env.FILEDECK_URL || DEFAULT_HUB).replace(/\/+$/, "");
+  if (!hubToken(env)) {
+    io.err("filedeck du: set FILEDECK_TOKEN or FILEDECK_TOKEN_FILE (in a pod: mount the projected token, see the filedeck-du skill)\n");
     return 2;
   }
   const deadline = o.timeout === 0 ? Infinity : io.now() + o.timeout * 1000;
