@@ -1,6 +1,6 @@
 # Grouped storage
 
-The hub and `filedeck groups` show allocated bytes from completed size-store rows. They do not start a scan.
+The hub and `filedeck groups` show allocated bytes from completed size-store rows. A request for them starts no scan. The agent itself fills the sizes (see "Fill the sizes").
 
 ## Configure groups
 
@@ -23,6 +23,18 @@ Use absolute folder paths relative to the agent root. The longest prefix takes p
 A group's oldest contributing scan sets its date. A missing cached boundary can leave a known parent total unattributed until the next completed scan. A stale flag means the size store cannot confirm the total, or the scan reported errors. The chart includes unattributed filesystem usage and reports measured overage separately. Hard links count once per directory entry. The view flags heavily linked groups and keeps older link counts unknown until the scanner measures them.
 
 Filedeck counts each filesystem's capacity once. A bind mount's path maps back to its visible source where possible. When Linux reports several physical drives for one device, the view shows them together.
+
+## Fill the sizes
+
+A group has no size until the size store holds a completed scan of each of its folders. The agent makes these scans itself, so a new group does not stay at "Not stored":
+
+- When the agent loads its rules, it queues one size scan for each folder that a group needs and that has no stored size, or whose stored size is stale. It loads them at start, and again when the rules file changes. The agent follows the file by file system events (it watches the folder of the file, so the swap of a mounted ConfigMap counts). It has no timer. A file that does not parse leaves the rules as they were, and the agent logs it.
+- The folders are the rule paths, the exclusions, the other rule paths inside them, and each mount of another filesystem inside them. A folder that does not exist gets no scan.
+- A stale size is scanned again only when its last walk had no errors, because a walk that met unreadable folders would meet them again. A folder is asked for once for the life of the process, so a rules change queues only the folders it adds.
+- The scans use the size job queue at its lowest priority (job origin `groups`). They start only when no other job waits for a slot, and one at a time. They keep the walk CPU pacing (`FILEDECK_WALK_CPU_SHARE`). A scan that is queued or running for the same folder, from a person or from the CLI, is never started again: the request joins it.
+- After the first scan the change watcher keeps the sizes current.
+
+While a group's folders are being scanned, the answer carries `scanning` on the group: `state` (`queued` or `scanning`), `folders`, `done`, and what the running walks have counted (`entries`, `bytes`). The Storage panel shows "Scanning" with this progress, or "Queued", in place of "Not stored", and asks again every 10 seconds while a group scans. `filedeck groups` shows `scanning` or `queued for a scan`. A group with no scan running and no stored size still shows "Not stored".
 
 ## Read storage totals
 

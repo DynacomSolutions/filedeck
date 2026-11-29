@@ -3,8 +3,12 @@ import type { JobRow, JobStore } from "./job-store.ts";
 
 export type JobState = "queued" | "running" | "done" | "failed" | "canceled";
 
-/** Who started a job: `ui` a person in the web UI, the rest run in the background (a CLI client, the file watcher, or an adopted job of one of those). */
-export type JobOrigin = "ui" | "cli" | "watcher" | "adopted";
+/**
+ * Who started a job: `ui` a person in the web UI, the rest run in the background (a CLI client, the file watcher, the fill of the group sizes, or an adopted job of
+ * one of those). A `groups` job has the lowest priority: it starts only when no other job waits for a slot, and one at a time (see `Jobs.pump`). The origin is kept in
+ * the stored view, so an adopted job keeps its priority.
+ */
+export type JobOrigin = "ui" | "cli" | "watcher" | "groups" | "adopted";
 
 export interface Progress {
   bytes: number;
@@ -542,45 +546,66 @@ export class Jobs {
     this.pump();
   }
 
+  /** A job of the lowest priority: it never takes a slot that another job waits for (see `pump`). */
+  private static lowest = (j: Job) => j.origin === "groups";
+
   private pump() {
     if (this.stopping) return;
-    for (const j of this.jobs.values()) {
-      if (j.state !== "queued" || j.gated) continue;
-      // an urgent job starts whatever the limit says; the others wait for room (and a later urgent job is still looked at)
-      if (!j.urgent && !this.canStart()) continue;
-      if (this.lanes && !this.timer) {
-        this.timer = setInterval(() => this.recheck(), this.lanes.checkMs ?? 1000);
-        this.timer.unref();
+    // Two passes: every other job first, then the lowest priority ones, when no other job waits to start and none of them runs.
+    for (const lowest of [false, true]) {
+      for (const j of this.jobs.values()) {
+        if (j.state !== "queued" || j.gated || Jobs.lowest(j) !== lowest) continue;
+        if (lowest && !this.canStartLowest()) break;
+        // an urgent job starts whatever the limit says; the others wait for room (and a later urgent job is still looked at)
+        if (!j.urgent && !this.canStart()) continue;
+        this.start(j);
       }
-      this.running++;
-      j.state = "running";
-      j.startedAt = Date.now();
-      this.save(j);
-      void j
-        .run({ signal: j.abort.signal, progress: j.progress })
-        .then((r) => {
-          if (j.abort.signal.aborted) {
-            j.state = "canceled";
-          } else {
-            j.state = "done";
-            j.result = r;
-          }
-        })
-        .catch((e) => {
-          if (j.abort.signal.aborted) j.state = "canceled";
-          else {
-            j.state = "failed";
-            j.error = this.mapErr(e);
-          }
-        })
-        .finally(() => {
-          j.finishedAt = Date.now();
-          this.save(j);
-          this.running--;
-          this.prune();
-          this.pump();
-        });
     }
+  }
+
+  /** The lowest priority jobs start one at a time, and only while no other job waits for its turn. */
+  private canStartLowest(): boolean {
+    for (const j of this.jobs.values()) {
+      if (Jobs.lowest(j)) {
+        if (j.state === "running") return false;
+      } else if (j.state === "queued" && !j.gated) return false;
+    }
+    return true;
+  }
+
+  private start(j: Job) {
+    if (this.lanes && !this.timer) {
+      this.timer = setInterval(() => this.recheck(), this.lanes.checkMs ?? 1000);
+      this.timer.unref();
+    }
+    this.running++;
+    j.state = "running";
+    j.startedAt = Date.now();
+    this.save(j);
+    void j
+      .run({ signal: j.abort.signal, progress: j.progress })
+      .then((r) => {
+        if (j.abort.signal.aborted) {
+          j.state = "canceled";
+        } else {
+          j.state = "done";
+          j.result = r;
+        }
+      })
+      .catch((e) => {
+        if (j.abort.signal.aborted) j.state = "canceled";
+        else {
+          j.state = "failed";
+          j.error = this.mapErr(e);
+        }
+      })
+      .finally(() => {
+        j.finishedAt = Date.now();
+        this.save(j);
+        this.running--;
+        this.prune();
+        this.pump();
+      });
   }
 }
 

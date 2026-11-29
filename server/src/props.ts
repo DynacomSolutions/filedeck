@@ -14,6 +14,7 @@ import { stream } from "hono/streaming";
 import { SizeStore, type DuEntry } from "./size-store.ts";
 import { spillPath } from "./index-cache.ts";
 import { requestJobMeta } from "./job-meta.ts";
+import type { FillHost } from "./group-fill.ts";
 
 const bad = (m: string) => new ops.FsError(400, m);
 
@@ -425,7 +426,7 @@ const FILTER_BATCH = 256;
  * Folder sizes (`POST /api/jobs/size`, `GET /api/du`) and their jobs. The size store lives next to the compare index; its `du` is a bounded, cancellable walk
  * that reuses unchanged folders. It stays in the agent's root process (one store and one change watcher per machine). With `o` (sign-in on), see `SizeAccess`.
  */
-export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAccess = {}): SizeStore {
+export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAccess = {}): SizeStore & { groupScan: FillHost } {
   jobs.abandonMs = cfg.duAbandonMs;
   const sizes = new SizeStore(cfg.indexDir ? path.join(cfg.indexDir, `sizes-${cfg.node}.db`) : spillPath("sizes"), { root: cfg.root, ttlMs: cfg.indexRevalidateMs, maxEntries: cfg.walkMaxEntries, cpuShare: cfg.walkCpuShare });
 
@@ -496,6 +497,26 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
   // This process is stopping (SIGTERM): a job started now would never be run here nor saved for the next process. The client retries (the du CLI waits through 503).
   const stopping = () => jobs.isStopping || sizes.stopping; // (jobs stop first on SIGTERM; the lease goes after the hand-over)
   const leaving = () => new ops.FsError(503, "this process is shutting down; try again");
+  // The fill of the group sizes (group-fill.ts): a size scan of the lowest priority (origin "groups", see Jobs.pump), made only when none is queued or running for the
+  // folder. It has no owner and no client: nobody waits for it, and with sign-in on it is the machine's own work, as the change watcher's scans are.
+  const groupScan: FillHost = {
+    queue: (p) => {
+      if (stopping()) return "refused";
+      let virtual: string;
+      try {
+        virtual = resolveRead(cfg.root, p).virtual;
+      } catch {
+        return "skipped";
+      }
+      if (liveScan(virtual, false)) return "live";
+      startScan("size", virtual, false, undefined, undefined, "groups");
+      return "queued";
+    },
+    live: (p) => {
+      const v = liveScan(p, false);
+      return v && { state: v.state === "running" ? "running" : "queued", entries: v.progress.entries, bytes: v.progress.bytes };
+    },
+  };
   // "Calculate" in the properties dialog: answered from the store (unchanged folders cost one lstat); `fresh: true` is the explicit rescan.
   app.post("/api/jobs/size", async (c) => {
     const b = await json<{ path?: string; fresh?: boolean }>(c);
@@ -768,7 +789,7 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
     }
   });
 
-  return sizes;
+  return Object.assign(sizes, { groupScan });
 }
 
 /**

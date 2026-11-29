@@ -1,5 +1,5 @@
-import { readFileSync } from "node:fs";
-import { posix } from "node:path";
+import { readFileSync, watch, type FSWatcher } from "node:fs";
+import { dirname, posix } from "node:path";
 
 export interface GroupRule {
   name: string;
@@ -77,4 +77,65 @@ export function loadGroupRulesByNode(file: string | undefined, nodes: string[]):
   if (!file) return new Map();
   const byNode = object(JSON.parse(readFileSync(file, "utf8")));
   return new Map(nodes.map((node) => [node, rulesForNode(byNode, node)]));
+}
+
+/**
+ * The rules of one agent as the rules file holds them now. `watch` follows the file by the file system's change events (the directory is watched, so the swap of a
+ * mounted ConfigMap is seen too): no timer, no polling. A file that does not parse leaves the rules as they were, and says so; the next change is read again.
+ * `onChange` runs with the new rules only when they differ from the ones before.
+ */
+export class GroupRulesFile {
+  private rules: GroupRule[];
+  private text: string;
+  private watcher?: FSWatcher;
+
+  constructor(
+    private readonly file: string,
+    private readonly node: string,
+    private readonly o: { onChange?: (rules: GroupRule[]) => void; log?: (line: string) => void; initial?: GroupRule[] } = {},
+  ) {
+    this.text = JSON.stringify(o.initial ?? []);
+    this.rules = o.initial ?? [];
+    if (!o.initial) this.reload(false);
+  }
+
+  get current(): GroupRule[] {
+    return this.rules;
+  }
+
+  /** Reads the file again. True when the rules changed. */
+  reload(notify = true): boolean {
+    let next: GroupRule[];
+    try {
+      next = loadGroupRules(this.file, this.node);
+    } catch (error) {
+      this.o.log?.(`groups: the rules file was not read, the rules stay as they were (${(error as Error).message})`);
+      return false;
+    }
+    const text = JSON.stringify(next);
+    if (text === this.text) return false;
+    this.text = text;
+    this.rules = next;
+    if (notify) this.o.onChange?.(next);
+    return true;
+  }
+
+  watch(): void {
+    if (this.watcher) return;
+    try {
+      // (the directory, not the file: a mounted ConfigMap replaces the file by swapping a link, and an editor replaces it by renaming)
+      this.watcher = watch(dirname(this.file), { persistent: false }, () => void this.reload());
+      this.watcher.on("error", (error) => {
+        this.o.log?.(`groups: the rules file is no longer watched (${error.message})`);
+        this.close();
+      });
+    } catch (error) {
+      this.o.log?.(`groups: the rules file is not watched (${(error as Error).message})`);
+    }
+  }
+
+  close(): void {
+    this.watcher?.close();
+    this.watcher = undefined;
+  }
 }
