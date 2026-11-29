@@ -16,6 +16,7 @@ const GROUPS: { title: string; rows: [string, string][] }[] = [
       ["Ctrl+F", "Filter this folder by name"],
       ["Alt+P", "Add this panel to / remove it from the selected panels (Ctrl/Cmd+click on items in another panel does the same)"],
       ["Alt+Shift+Arrows", "Dock this panel beside the previous / next panel (or drag the grip at the top left of the panel: edge splits, centre swaps places)"],
+      ["Alt+S", "Open the Storage view as a panel beside this one, or move to it (also the Storage button in the sidebar)"],
       ["Ctrl+Shift+F", "Search under this folder (name, glob, regex, file content)"],
       ["Esc", "Clear filter, then selection"],
     ],

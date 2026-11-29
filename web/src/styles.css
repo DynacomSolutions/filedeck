@@ -648,7 +648,6 @@ button.danger{color:var(--danger-text)}
 .more-tiles{grid-column:1/-1;height:2px}
 .ft tr.more td{padding:0;border:0}
 /* settings view and its sidebar entry */
-.side-storage{flex:none;align-self:flex-start;margin:.35rem .7rem 0}
 .side-foot{flex:none;display:flex;align-items:center;gap:.4rem;margin:.55rem .7rem .7rem}
 .side-foot .theme-seg{flex:1;min-width:0;margin:0}
 .side-foot .tip{flex:none;display:inline-flex}
@@ -1094,3 +1093,6 @@ kbd{background:var(--surface-3);box-shadow:var(--shadow-1)}
 
 /* Containers that take focus by script (Settings, Trash, Accounts, the diff view, the phone drawers) show no ring of their own; the controls inside keep theirs. */
 .ed[tabindex="-1"]:focus,.ed[tabindex="-1"]:focus-visible,.side[tabindex="-1"]:focus,.side[tabindex="-1"]:focus-visible,.jobs-panel[tabindex="-1"]:focus,.jobs-panel[tabindex="-1"]:focus-visible{outline:none}
+.side-views{flex:none;display:flex;flex-direction:column;gap:.25rem;margin:.35rem .7rem 0}
+.side-view-btn{display:flex;align-items:center;justify-content:flex-start;gap:.55rem;width:100%;min-height:36px;padding:0 .7rem;text-align:left}
+.side-view-btn[data-open]{background:var(--accent-tint);border-color:var(--accent-line)}

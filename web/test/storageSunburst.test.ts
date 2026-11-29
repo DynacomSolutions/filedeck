@@ -1,4 +1,5 @@
-import { legacyStorageUrl, statusHistoryAction, statusRoute, statusUrl } from "../src/statusRoute";
+import { legacyViewUrl, statusRoute, statusUrl } from "../src/statusRoute";
+import { decodeState, leaves } from "../src/urlState";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { existsSync, readFileSync } from "node:fs";
@@ -48,19 +49,26 @@ test("single-node rings have valid paths, and pressure does not alter geometry",
   assert.equal(sliceValue(slices[3]!, "read"), null);
 });
 
-test("the status URL restores storage filters and keeps legacy links working", () => {
+test("old storage links redirect into the app and keep the node, mode and slice", () => {
   const query = new URLSearchParams({ keep: "yes", node: "Blue Room", slice: '["Blue Room","disk","Photos",false]', storageMode: "read" });
-  const legacy = legacyStorageUrl("/storage", "?" + query, "#details");
-  const changed = new URL(legacy!, "https://filemanager.example");
-  const route = statusRoute(changed.pathname, changed.search)!;
-  assert.equal(route.section, "storage");
-  assert.equal(route.node, "Blue Room");
-  assert.deepEqual(route.storage, { selected: query.get("slice"), mode: "read" });
-  assert.equal(changed.searchParams.get("keep"), "yes");
-  assert.equal(changed.hash, "#details");
-  assert.equal(statusHistoryAction(route, { ...route, node: "Archive" }), "replace");
-  assert.equal(statusUrl({ ...route, node: null, storage: { mode: "size", selected: null } }, changed.search),
-    "/status?keep=yes&section=storage");
+  for (const [path, search] of [["/storage", "?" + query], ["/storage/", "?" + query], ["/status", "?section=storage&" + query]] as const) {
+    const legacy = legacyViewUrl(path, search, "#details");
+    const changed = new URL(legacy!, "https://filemanager.example");
+    assert.equal(changed.pathname, "/", path);
+    assert.equal(changed.hash, "#details");
+    const state = decodeState(changed.search)!;
+    assert.equal(leaves(state.tree).length, 1);
+    assert.deepEqual(state.tree.kind === "leaf" && state.tree.view, { kind: "storage", node: "Blue Room", mode: "read", slice: query.get("slice") });
+  }
+  // the node as a path segment, the old form of the status page
+  const segment = decodeState(new URL(legacyViewUrl("/status/Blue%20Room", "?section=storage", "")!, "https://x.example").search)!;
+  assert.deepEqual(segment.tree.kind === "leaf" && segment.tree.view, { kind: "storage", node: "Blue Room", mode: "size", slice: null });
+  // other status pages stay where they are
+  assert.equal(legacyViewUrl("/status", "", ""), null);
+  assert.equal(legacyViewUrl("/status", "?section=disk", ""), null);
+  assert.equal(legacyViewUrl("/", "?section=storage", ""), null);
+  assert.equal(statusRoute("/status", "?section=storage")!.section, "jobs");
+  assert.equal(statusUrl({ node: null, section: "nodes" }), "/status?section=nodes");
 });
 
 test("node throughput sums available drives and the maximum is independent for each ring", () => {
@@ -98,9 +106,11 @@ test("node throughput is partial only when some drives have samples for the sele
   assert.equal(storage.sliceHasPartialIO(archiveSlice, "write"), false);
 });
 
-test("the app exposes Storage as a real navigation link", () => {
+test("the app exposes Storage as a real button that opens a panel, for every account", () => {
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
-  assert.match(app, /<a(?=[^>]*\bdata-nav\b)(?=[^>]*href="\/status\?section=storage")(?=[^>]*aria-label="Storage")[^>]*>/);
+  assert.match(app, /<button type="button" className="side-view-btn"[^>]*onClick=\{onStorage\}>\s*<Ic\.HardDrive[^>]*\/> <span>Storage<\/span>/);
+  assert.doesNotMatch(app, /showStorage|account\.admin\) \{|href="\/status\?section=storage"/);
+  assert.match(app, /<Sidebar storageOpen=\{storageOpen\} onStorage=\{openStorage\}/);
 });
 
 test("the chart and server use the same storage response types", () => {

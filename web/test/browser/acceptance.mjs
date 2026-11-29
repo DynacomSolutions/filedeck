@@ -3440,54 +3440,87 @@ async function verifyGroupedStorage(browser, width, scheme) {
   const nodes = [
     { node: 'Studio', drives: [
       drive('disk0', [
-        group('Projects', 414, io(640_000, 120_000)),
-        group('Media', 160, io(210_000, 750_000), { stale: true }),
+        group('Projects', 414, io(640_000, 120_000), { paths: ['/data/projects'] }),
+        group('Media', 160, io(210_000, 750_000), { stale: true, paths: ['/data/media'] }),
+        group('Other (no access)', 40, undefined, { restricted: true }),
         group('Unattributed', 75, undefined, { unattributed: true }),
       ], io(6_000_000, 4_000_000)),
-      drive('disk1', [group('Workspace', 108, io(400_000, 550_000))], { ...io(1_000_000, 2_000_000), write: null }),
+      drive('disk1', [group('Workspace', 108, io(400_000, 550_000), { paths: ['/work'] })], { ...io(1_000_000, 2_000_000), write: null }),
     ] },
     { node: 'Archive', drives: [drive('disk2', [group('Backups', 251, io(100_000, 200_000))], io(2_000_000, 3_000_000))] },
   ];
   const requests = [];
+  let answer = 'all';
   await installFixture(page, {
-    requests, status: { nodes: [], jobs: [] },
+    requests, status: { nodes: [], jobs: [] }, account: 'ann',
     nodesBody: { nodes: nodes.map(({ node }) => ({ name: node, online: true })) },
-    storageGroups: (node) => ({ nodes: node ? nodes.filter((entry) => entry.node === node) : nodes, unavailable: [], io: { status: 'available' } }),
+    storageGroups: (node) => answer === 'none'
+      ? { nodes: [], unavailable: [], io: { status: 'disabled' } }
+      : { nodes: node ? nodes.filter((entry) => entry.node === node) : nodes, unavailable: [], io: { status: 'available' } },
   });
-  const mode = (name) => page.getByRole('button', { name, exact: true });
-  const chart = page.getByRole('group', { name: 'Grouped storage sunburst' });
-  const details = page.getByRole('complementary', { name: 'Selected storage slice' });
-  const selector = page.getByLabel('Node', { exact: true });
+  const panel = page.locator('[data-view="storage"]');
+  const mode = (name) => panel.getByRole('button', { name, exact: true });
+  const chart = panel.getByRole('group', { name: 'Grouped storage sunburst' });
+  const details = panel.getByRole('complementary', { name: 'Selected storage slice' });
+  const selector = panel.getByLabel('Node', { exact: true });
+  const button = page.getByRole('button', { name: 'Storage', exact: true });
+  const state = () => JSON.parse(new URL(page.url()).searchParams.get('s') ?? 'null');
+  // a phone shows one panel at a time, and a strip of tabs names them all
+  const panelCount = () => (width === 390 ? page.locator('nav[aria-label="Panels"] button').count() : page.locator('[data-fp]').count());
+  const views = () => {
+    const found = [];
+    const walk = (t) => (t.k ? t.k.forEach(walk) : found.push(t));
+    walk(state().t);
+    return found.filter((leaf) => leaf.vw);
+  };
+  // the ring colours: pressure bands are the headlamp hues mixed into the surface; the top band is the pure hue
+  const top = { light: { read: '#0072b2', write: '#d55e00' }, dark: { read: '#56b4e9', write: '#f07f3c' } }[scheme];
   try {
+    // a signed-in account that is not an administrator sees the real button, with its text, in the sidebar (the drawer on a phone)
     await page.goto(new URL('/', baseURL).href);
     if (width === 390) await page.getByRole('button', { name: 'Open navigation' }).click();
-    await page.getByRole('link', { name: 'Storage', exact: true }).click();
-    const storageSection = page.getByRole('region', { name: 'Storage', exact: true });
-    await storageSection.getByRole('group', { name: 'Grouped storage sunburst' }).waitFor();
-    assert.equal(new URL(page.url()).pathname, '/status');
-    assert.equal(new URL(page.url()).searchParams.get('section'), 'storage');
-    const tabs = page.getByRole('navigation', { name: 'Status sections' });
-    await tabs.getByRole('link', { name: 'Jobs', exact: true }).click();
-    await chart.waitFor({ state: 'hidden' });
-    await tabs.getByRole('link', { name: 'Storage', exact: true }).click();
+    await button.waitFor();
+    if (process.env.FILEDECK_STORAGE_SCREENSHOTS && width === 390) {
+      await page.screenshot({ path: resolve(evidenceDir, `storage-${width}-${scheme}-drawer-button.png`), animations: 'disabled' });
+    }
+    assert.equal((await button.innerText()).trim(), 'Storage');
+    assert.equal(await button.evaluate((element) => element.tagName), 'BUTTON');
+    assert.equal(await button.locator('svg').count(), 1, 'the button has its icon');
+    await button.click();
     await chart.waitFor();
+    // it is a panel of the app: next to the file panel, at the app address, never another page
+    assert.equal(new URL(page.url()).pathname, '/');
+    assert.equal(await panelCount(), 2);
+    assert.equal(views().length, 1);
+    assert.equal(state().t.k.length, 2, 'the view sits in a split with the file panel');
+    assert.equal(await panel.evaluate((element) => element.contains(document.activeElement)), true, 'keyboard focus moves into the panel');
+    assert.equal(await page.evaluate(() => window.innerWidth), width);
+    if (process.env.FILEDECK_STORAGE_SCREENSHOTS) {
+      await page.screenshot({ path: resolve(evidenceDir, `storage-${width}-${scheme}-size.png`), animations: 'disabled' });
+    }
+    // the restricted part is named, not hidden, and holds no path
+    await chart.getByRole('button', { name: /Other \(no access\), .*Folders you cannot open/ }).waitFor();
     const entries = await page.evaluate(() => history.length);
     for (const [name, file] of [['Storage size', 'size'], ['Read pressure', 'read'], ['Write pressure', 'write']]) {
       await mode(name).click();
       assert.equal(await mode(name).getAttribute('aria-pressed'), 'true');
-      assert.equal(await page.evaluate(() => window.innerWidth), width);
-      assert.ok(await page.locator('.status-page').evaluate((element) => element.scrollWidth <= element.clientWidth));
+      assert.ok(await panel.locator('.view-body').evaluate((element) => element.scrollWidth <= element.clientWidth + 1), 'no sideways scroll');
       const studio = chart.getByRole('button', { name: /^Studio,/ });
       assert.equal((await studio.locator('title').textContent()).includes('Partial IO samples'), file === 'write');
       assert.equal(await studio.locator('..').locator('path[fill$="-partial)"]').count(), file === 'write' ? 1 : 0);
       if (file !== 'size') {
-        const group = chart.getByRole('button', { name: file === 'read' ? /disk0 \/ Projects,/ : /disk0 \/ Media,/ });
-        const top = file === 'read' ? '#4f64ae' : '#ad592c';
-        assert.equal(await studio.getAttribute('fill'), top);
-        assert.equal(await group.getAttribute('fill'), top);
+        const slice = chart.getByRole('button', { name: file === 'read' ? /disk0 \/ Projects,/ : /disk0 \/ Media,/ });
+        assert.equal((await studio.getAttribute('fill')).toLowerCase(), top[file]);
+        assert.equal((await slice.getAttribute('fill')).toLowerCase(), top[file]);
+      } else {
+        // size view: one hue for each node (the headlamp palette), shades of it below
+        const hues = { light: ['#0072b2', '#e69f00'], dark: ['#56b4e9', '#f5b841'] }[scheme];
+        assert.equal((await studio.getAttribute('fill')).toLowerCase(), hues[0]);
+        assert.equal((await chart.getByRole('button', { name: /^Archive,/ }).getAttribute('fill')).toLowerCase(), hues[1]);
+        assert.notEqual(await chart.getByRole('button', { name: /disk0 \/ Projects,/ }).getAttribute('fill'), hues[0]);
       }
       if (process.env.FILEDECK_STORAGE_SCREENSHOTS) {
-        await page.screenshot({ path: resolve(evidenceDir, `storage-${width}-${scheme}-${file}-review-v7.png`), animations: 'disabled' });
+        await page.screenshot({ path: resolve(evidenceDir, `storage-${width}-${scheme}-${file}.png`), animations: 'disabled' });
       }
     }
     await selector.selectOption('Studio');
@@ -3497,48 +3530,68 @@ async function verifyGroupedStorage(browser, width, scheme) {
     await projects.focus();
     await projects.press('Enter');
     await details.getByRole('heading', { name: 'Projects' }).waitFor();
+    // the view's node, colour mode and slice are options of the panel: they replace the history entry, never add one
     assert.equal(await page.evaluate(() => history.length), entries);
-    const deepLink = new URL(page.url());
-    assert.equal(deepLink.pathname, '/status');
-    assert.equal(deepLink.searchParams.get('node'), 'Studio');
-    assert.equal(deepLink.searchParams.get('storageMode'), 'write');
-    assert.equal(deepLink.searchParams.get('slice'), JSON.stringify(['Studio', 'disk0', 'Projects', false]));
+    assert.deepEqual(views()[0].vw, { k: 'storage', n: 'Studio', m: 'write', s: JSON.stringify(['Studio', 'disk0', 'Projects', false]) });
     assert.ok(requests.includes('/api/groups?node=Studio'));
+    // a group with a folder opens it in a file panel next to the view
+    await details.getByRole('button', { name: /Open \/data\/projects in a file panel/ }).click();
+    await page.waitForFunction((phone) => (phone ? document.querySelectorAll('nav[aria-label="Panels"] button').length : document.querySelectorAll('[data-fp]').length) === 3, width === 390);
+    const leaves = [];
+    const collect = (t) => (t.k ? t.k.forEach(collect) : leaves.push(t));
+    collect(state().t);
+    assert.ok(leaves.some((leaf) => leaf.n === 'Studio' && leaf.p === '/data/projects' && !leaf.vw), 'the folder is open in a file panel');
     await page.reload();
+    // (on a phone the folder panel just opened is the one shown: its tab leads back to the view)
+    if (width === 390) await page.getByRole('navigation', { name: 'Panels' }).getByRole('button', { name: /Storage/ }).click();
     await details.getByRole('heading', { name: 'Projects' }).waitFor();
     assert.equal(await selector.inputValue(), 'Studio');
     assert.equal(await mode('Write pressure').getAttribute('aria-pressed'), 'true');
+    assert.equal(await panelCount(), 3);
+    if (process.env.FILEDECK_STORAGE_SCREENSHOTS) {
+      await page.screenshot({ path: resolve(evidenceDir, `storage-${width}-${scheme}-beside-files.png`), animations: 'disabled' });
+    }
 
-    await page.evaluate(() => history.pushState(history.state, '', location.href));
-    await selector.selectOption('Archive');
-    await chart.getByRole('button', { name: /disk2 \/ Backups,/ }).waitFor();
-    await mode('Read pressure').click();
-    await page.goBack();
-    await details.getByRole('heading', { name: 'Projects' }).waitFor();
-    assert.equal(await selector.inputValue(), 'Studio');
-    assert.equal(await mode('Write pressure').getAttribute('aria-pressed'), 'true');
-    assert.equal(page.url(), deepLink.href);
-    await page.goForward();
-    await chart.getByRole('button', { name: /disk2 \/ Backups,/ }).waitFor();
-    assert.equal(await selector.inputValue(), 'Archive');
-    assert.equal(await mode('Read pressure').getAttribute('aria-pressed'), 'true');
-    const legacy = new URL('/storage' + deepLink.search, baseURL);
-    legacy.searchParams.delete('section');
-    legacy.searchParams.set('keep', 'fixture');
-    legacy.hash = '#filedeck-main';
-    await page.goto(legacy.href);
-    await details.getByRole('heading', { name: 'Projects' }).waitFor();
-    const redirected = new URL(page.url());
-    assert.equal(redirected.pathname, '/status');
-    assert.equal(redirected.searchParams.get('section'), 'storage');
-    assert.equal(redirected.searchParams.get('node'), 'Studio');
-    assert.equal(redirected.searchParams.get('slice'), deepLink.searchParams.get('slice'));
-    assert.equal(redirected.searchParams.get('keep'), 'fixture');
-    assert.equal(redirected.hash, legacy.hash);
-    assert.equal(await mode('Write pressure').getAttribute('aria-pressed'), 'true');
-    await mode('Read pressure').click();
-    assert.equal(new URL(page.url()).searchParams.get('keep'), 'fixture');
-    assert.equal(new URL(page.url()).hash, legacy.hash);
+    // the panel closes with its own button, and the keyboard focus returns to the sidebar button that opened it
+    await panel.getByRole('button', { name: 'Close the storage view' }).click();
+    await panel.waitFor({ state: 'detached' });
+    assert.equal(views().length, 0);
+    assert.match(await page.evaluate(() => document.activeElement?.className), width === 390 ? /drawer-btn/ : /^side-view-btn$/);
+    // Alt+S opens it again (and a second press only moves to it)
+    if (width !== 390) {
+      await page.keyboard.press('Alt+s');
+      await chart.waitFor();
+      await page.keyboard.press('Alt+s');
+      assert.equal(await page.locator('[data-view="storage"]').count(), 1);
+    }
+
+    // old links go into the app with the panel open, with the node, the colour mode and the slice kept
+    const legacy = new URL('/storage', baseURL);
+    legacy.searchParams.set('node', 'Studio');
+    legacy.searchParams.set('storageMode', 'write');
+    legacy.searchParams.set('slice', JSON.stringify(['Studio', 'disk0', 'Projects', false]));
+    const old = [legacy.href, legacy.href.replace('/storage?', '/status?section=storage&')];
+    for (const href of old) {
+      await page.goto(href);
+      await details.getByRole('heading', { name: 'Projects' }).waitFor();
+      const redirected = new URL(page.url());
+      assert.equal(redirected.pathname, '/');
+      assert.equal(await panelCount(), 2, 'a file panel opens beside it');
+      assert.equal(await selector.inputValue(), 'Studio');
+      assert.equal(await mode('Write pressure').getAttribute('aria-pressed'), 'true');
+      if (process.env.FILEDECK_STORAGE_SCREENSHOTS && href === old[0]) {
+        await page.screenshot({ path: resolve(evidenceDir, `storage-${width}-${scheme}-after-old-link.png`), animations: 'disabled' });
+      }
+    }
+
+    // an account that may open nothing gets an empty view with a clear message, not an error
+    answer = 'none';
+    await page.goto(new URL('/', baseURL).href);
+    if (width === 390) await page.getByRole('button', { name: 'Open navigation' }).click();
+    await button.click();
+    await panel.getByRole('heading', { name: 'No storage you can view' }).waitFor();
+    await panel.getByText('Your account may not open any node with storage data').waitFor();
+    assert.equal(await panel.getByText('could not provide').count(), 0);
     assert.deepEqual(errors, []);
   } finally {
     await context.close();
@@ -3706,10 +3759,9 @@ async function verifyJobsStatus(browser) {
       });
       assert.equal((await streamState()).aborted, false);
 
-      await section('Storage').click();
-      await expectText(page, 'This hub does not provide grouped storage data yet.');
+      await section('Node health').click();
       assert.equal((await streamState()).aborted, true);
-      await audit('storage');
+      assert.equal(await page.getByRole('link', { name: 'Storage', exact: true }).count(), 0, 'Storage is a panel of the app, not a status page');
 
       if (size === 'desktop') {
         await section('Live events').click();
@@ -3724,7 +3776,7 @@ async function verifyJobsStatus(browser) {
         await row.dispose();
 
         await page.clock.install();
-        await section('Storage').click();
+        await section('Node health').click();
         const before = await page.evaluate(() => {
           window.statusReplies.push(
             { line: '{bad}\n' },

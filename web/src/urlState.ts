@@ -28,12 +28,23 @@ export interface SearchForm {
 }
 export const EMPTY_SEARCH: SearchForm = { q: "", mode: "name", ic: true, content: "", cre: false, cic: true, types: "all" };
 
+export const STORAGE_MODES = ["size", "read", "write"] as const;
+/**
+ * A panel that shows a status view instead of a folder (the storage sunburst now). It is a leaf like any other: it splits, docks,
+ * closes and is restored from the URL with the rest of the layout. Its `node` is "" and its `path` is "/", never read. The view's own
+ * options (`node`, `mode`, `slice`) are filters: they replace the history entry, as every other panel option does.
+ */
+export type LeafView = { kind: "storage"; node: string | null; mode: typeof STORAGE_MODES[number]; slice: string | null };
+export const VIEW_KINDS = ["storage"] as const;
+
 /** One file-browser panel. Everything here is mirrored into the URL. */
 export interface Leaf {
   kind: "leaf";
   id: string;
   node: string;
   path: string;
+  /** a status view panel (no folder): see `LeafView` */
+  view?: LeafView;
   /** the panel's ACTIVE item (path): the cursor that drives its preview/properties; independent of the action selection */
   sel?: string;
   /** the active item is not part of the action selection (a plain click in another panel dropped it) */
@@ -155,7 +166,8 @@ export function viewCloseTarget(index: number, routeStart: number): number | nul
 }
 
 // Compact wire format (short keys keep shared links readable).
-type WLeaf = { i: string; n: string; p: string; s?: string; m?: string[]; o?: string; h?: 0 | 1; v?: [string, number] | [string, number, "p" | "w"]; pt?: "details" | "git" | "permissions"; wp?: string; c?: string; pe?: 1; e?: [string, string]; gd?: [string, string]; q?: string; z?: WSearch; w?: "g" | "l"; x?: 1 };
+type WView = { k: LeafView["kind"]; n?: string; m?: string; s?: string };
+type WLeaf = { i: string; n: string; p: string; vw?: WView; s?: string; m?: string[]; o?: string; h?: 0 | 1; v?: [string, number] | [string, number, "p" | "w"]; pt?: "details" | "git" | "permissions"; wp?: string; c?: string; pe?: 1; e?: [string, string]; gd?: [string, string]; q?: string; z?: WSearch; w?: "g" | "l"; x?: 1 };
 type WSearch = { q?: string; m?: string; s?: 1; c?: string; r?: 1; k?: 1; t?: string };
 type WSplit = { i: string; d: "h" | "v"; k: WTree[]; z?: number[] };
 type WTree = WLeaf | WSplit;
@@ -180,6 +192,14 @@ interface Wire {
 const toWire = (t: Tree, withSels = true): WTree => {
   if (t.kind === "split") return { i: t.id, d: t.dir === "horizontal" ? "h" : "v", k: t.children.map((c) => toWire(c, withSels)), ...(t.sizes ? { z: t.sizes.map((x) => Math.round(x * 10) / 10) } : {}) };
   const w: WLeaf = { i: t.id, n: t.node, p: t.path };
+  if (t.view) {
+    const v: WView = { k: t.view.kind };
+    if (t.view.node) v.n = t.view.node;
+    if (t.view.mode !== "size") v.m = t.view.mode;
+    if (t.view.slice) v.s = t.view.slice;
+    w.vw = v;
+    return w;
+  }
   if (t.sel) w.s = t.sel;
   if (t.ns) w.x = 1;
   if (withSels && t.sels && t.sels.length > 1) w.m = t.sels.slice(0, MAX_SELS);
@@ -274,6 +294,12 @@ const fromWire = (w: unknown, depth = 0): Tree | null => {
     const sizes = Array.isArray(o.z) && o.z.length === children.length && o.z.every((x) => typeof x === "number" && x >= 0 && x <= 100) ? (o.z as number[]) : undefined;
     return { kind: "split", id: o.i, dir: o.d === "v" ? "vertical" : "horizontal", children: children as Tree[], ...(sizes ? { sizes } : {}) };
   }
+  if (o.vw && typeof o.vw === "object") {
+    const v = o.vw as WView;
+    if (!VIEW_KINDS.includes(v.k)) return null;
+    const mode = STORAGE_MODES.find((m) => m === v.m) ?? "size";
+    return { kind: "leaf", id: o.i, node: "", path: "/", view: { kind: "storage", node: str(v.n) && v.n ? v.n.slice(0, 200) : null, mode, slice: str(v.s) && v.s ? v.s.slice(0, 1000) : null } };
+  }
   if (!str(o.n) || !str(o.p)) return null;
   const leaf: Leaf = { kind: "leaf", id: o.i, node: o.n, path: o.p };
   if (str(o.s)) leaf.sel = o.s;
@@ -313,6 +339,24 @@ const fromWire = (w: unknown, depth = 0): Tree | null => {
 
 export function leaves(t: Tree): Leaf[] {
   return t.kind === "leaf" ? [t] : t.children.flatMap(leaves);
+}
+
+/** The panels that show a folder (not a status view): the ones a copy, a compare or the sidebar can use. */
+export function folderLeaves(t: Tree): Leaf[] {
+  return leaves(t).filter((l) => !l.view);
+}
+
+/**
+ * The tree with a storage view beside the active panel (or the whole tree when it has none yet). A second call finds the open one and
+ * returns the tree unchanged, with that panel's id as the one to focus.
+ */
+export function withView(t: Tree, view: LeafView, at: string, nextId: () => string): { tree: Tree; focus: string } {
+  const open = leaves(t).find((l) => l.view?.kind === view.kind);
+  if (open) return { tree: t, focus: open.id };
+  const fresh: Leaf = { kind: "leaf", id: nextId(), node: "", path: "/", view };
+  const place = (n: Tree): Tree => (n.kind === "leaf" ? (n.id === at ? { kind: "split", id: nextId(), dir: "horizontal", children: [n, fresh] } : n) : { ...n, children: n.children.map(place) });
+  const placed = leaves(t).some((l) => l.id === at) ? place(t) : { kind: "split" as const, id: nextId(), dir: "horizontal" as const, children: [t, fresh] };
+  return { tree: placed, focus: fresh.id };
 }
 
 const pair = (x: unknown): x is [string, string] => Array.isArray(x) && str(x[0]) && str(x[1]) && x[1].startsWith("/");

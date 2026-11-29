@@ -1,4 +1,5 @@
 import type { IOPressure, StorageDrive, StorageGroup, StorageNode } from "../../server/src/group-types";
+import { NEUTRAL, childShade, nodeColour, pressureColour, type Mode } from "./storagePalette";
 
 export const storageModes = ["size", "read", "write"] as const;
 export type StorageMode = typeof storageModes[number];
@@ -23,6 +24,11 @@ export interface Slice {
   label: string;
   description: string;
   level: "node" | "drive" | "group";
+  /** the node the slice belongs to */
+  node: string;
+  /** the place of the slice's node, and of the slice among its siblings (they decide its colour) */
+  nodeIndex: number;
+  sibling: number;
   start: number;
   end: number;
   bytes: number;
@@ -56,26 +62,26 @@ export function storageSlices(nodes: StorageNode[]): { total: number; slices: Sl
   const slices: Slice[] = [];
   const span = (bytes: number) => total ? bytes / total * Math.PI * 2 : 0;
   let angle = -Math.PI / 2;
-  for (const node of nodes) {
+  for (const [nodeIndex, node] of nodes.entries()) {
     const nodeId = JSON.stringify([node.node]);
     const nodeStart = angle;
     const size = nodeBytes(node);
     slices.push({
-      id: nodeId, label: node.node, description: node.node, level: "node",
+      id: nodeId, label: node.node, description: node.node, level: "node", node: node.node, nodeIndex, sibling: nodeIndex,
       start: nodeStart, end: nodeStart + span(size), bytes: size,
       throughput: { read: sumThroughput(node.drives, "read"), write: sumThroughput(node.drives, "write") },
     });
-    for (const drive of node.drives) {
+    for (const [driveIndex, drive] of node.drives.entries()) {
       const driveId = JSON.stringify([node.node, drive.id]);
       const driveStart = angle;
       const bytes = driveBytes(drive);
       const label = driveLabel(drive);
-      slices.push({ id: driveId, label, description: `${node.node} / ${label}`, level: "drive", parent: nodeId,
+      slices.push({ id: driveId, label, description: `${node.node} / ${label}`, level: "drive", node: node.node, nodeIndex, sibling: driveIndex, parent: nodeId,
         start: driveStart, end: driveStart + span(bytes), bytes, drive, io: drive.io });
-      for (const group of drive.groups) {
+      for (const [groupIndex, group] of drive.groups.entries()) {
         const id = JSON.stringify([node.node, drive.id, group.name, !!group.unattributed]);
         const end = angle + span(group.bytes);
-        slices.push({ id, label: group.name, description: `${node.node} / ${label} / ${group.name}`, level: "group", parent: driveId,
+        slices.push({ id, label: group.name, description: `${node.node} / ${label} / ${group.name}`, level: "group", node: node.node, nodeIndex, sibling: groupIndex, parent: driveId,
           start: angle, end, bytes: group.bytes, group, io: group.io });
         angle = end;
       }
@@ -117,6 +123,23 @@ export function sliceLabel(slice: Slice): { text: string; x: number; y: number; 
 export function sliceValue(slice: Slice, mode: StorageMode): number | null {
   if (mode === "size") return slice.bytes;
   return slice.throughput?.[mode].mean ?? slice.io?.[mode]?.mean ?? null;
+}
+
+/**
+ * The fill of a slice, or null for the hatched "no value" pattern (unattributed bytes, or a slice with no IO sample in a pressure view).
+ * Size view: a node has one hue, its drives and groups have shades of it (storagePalette.ts). Pressure views: a blue (read) or
+ * vermillion (write) ladder of four bands. A part with no access is a flat neutral grey in the size view.
+ */
+export function sliceFill(slice: Slice, mode: StorageMode, maximums: RingMaximums, theme: Mode): string | null {
+  if (slice.group?.unattributed) return null;
+  if (mode === "size") {
+    if (slice.group?.restricted) return NEUTRAL[theme];
+    const base = nodeColour(slice.nodeIndex, theme);
+    // each ring starts one shade further on, so a drive and its groups differ from their node and from each other
+    return slice.level === "node" ? base : childShade(base, slice.sibling + (slice.level === "drive" ? 1 : 2), theme);
+  }
+  const band = colourBand(slice, mode, maximums);
+  return band === null || slice.group?.restricted ? null : pressureColour(mode, band, theme);
 }
 
 export function sliceHasPartialIO(slice: Slice, mode: StorageMode): boolean {
