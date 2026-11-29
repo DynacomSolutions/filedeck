@@ -51,6 +51,15 @@ hub=$(helm template t k8s -s templates/hub.yaml --set 'groups.local[0].name=Data
 test "$(printf '%s\n' "$hub" | awk '/name: FILEDECK_GROUPS_FILE/{getline; print $2}')" = /etc/filedeck/groups/rules.json
 printf '%s\n' "$hub" | awk '/checksum\/storage-groups:/{checksum=1} /mountPath: \/etc\/filedeck\/groups/{mount=1} END {exit !(checksum && mount)}'
 
+# the fill of the group sizes: on by default, off by agent.groups.fill (a bool or a string), nothing else
+groups_agent=(helm template t k8s -s templates/agents.yaml --set 'groups.local[0].name=Data' --set 'groups.local[0].paths[0]=/data')
+fill() { awk '/name: FILEDECK_GROUPS_FILL$/{getline; print $2}' | sort -u; }
+test "$("${groups_agent[@]}" | fill)" = '"on"'
+test "$("${groups_agent[@]}" --set agent.groups.fill=false | fill)" = '"off"'
+test "$("${groups_agent[@]}" --set-string agent.groups.fill=off | fill)" = '"off"'
+if "${groups_agent[@]}" --set agent.groups.fill=maybe >/dev/null 2>&1; then echo "chart accepted agent.groups.fill=maybe" >&2; exit 1; fi
+test -z "$(helm template t k8s -s templates/agents.yaml | fill)"
+
 # hub probes: readiness is the warm check, liveness stays on the real listener with generous limits, and the grace period is only the kill ceiling
 probe() { awk -v kind="$1" '$0 ~ kind "Probe:" {on=1; next} on && /path:/ {print; exit}' | grep -q "$2"; }
 printf '%s\n' "$hub" | probe readiness 'path: /readyz'

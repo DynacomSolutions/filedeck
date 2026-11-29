@@ -81,6 +81,12 @@ spec:
             {{- if $.Values.groups }}
             - name: FILEDECK_GROUPS_FILE
               value: /etc/filedeck/groups/rules.json
+            {{- /* on or off; a YAML 1.1 reader turns an unquoted off into false */}}
+            {{- $fill := $.Values.agent.groups.fill | default "on" }}
+            {{- if kindIs "bool" $.Values.agent.groups.fill }}{{ $fill = ternary "on" "off" $.Values.agent.groups.fill }}{{ end }}
+            {{- if not (has $fill (list "on" "off")) }}{{ fail "agent.groups.fill must be on or off" }}{{ end }}
+            - name: FILEDECK_GROUPS_FILL
+              value: {{ $fill | quote }}
             {{- end }}
             - name: FILEDECK_NODE
               value: {{ .name | quote }}

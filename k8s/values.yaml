@@ -234,6 +234,9 @@ agent:
   resources:
     requests: {cpu: 15m, memory: 48Mi}
     limits: {cpu: "1", memory: 512Mi}
+  groups:
+    # Fill the sizes of the group folders (`groups` above) by size scans of the lowest priority: on or off (FILEDECK_GROUPS_FILL, docs/storage-groups.md).
+    fill: "on"
   # V8 heap ceiling, below the 512Mi limit (measured agent RSS stays under ~150Mi; the limit is not raised).
   nodeOptions: "--max-old-space-size=320"
   # /healthz tolerance: hostPath agents live on busy shared hosts. 5s timeout, 6 consecutive failures (~1 min) to restart.

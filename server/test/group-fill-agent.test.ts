@@ -67,6 +67,42 @@ test("a person who asks for the folder of a fill scan joins it, and the scan tak
   assert.deepEqual(off.fills(), [], "a rules change makes no scan either");
 });
 
+test("a person's scan of the parent folder cancels a fill scan that waits for its lock: the folder goes back in the list, and is dropped when the person's scan stored it", async () => {
+  const f = setup(["a"]);
+  const a = path.join(f.data, "a");
+  const lock = f.agent.sizes.tryLock(a)!; // the fill scan of `a` waits for this lock
+  f.agent.startWatcher();
+  await until(() => f.fills().length === 1);
+  const fill = f.fills()[0]!;
+  const parent = await f.agent.request("/api/jobs/size", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ path: f.data }) });
+  const parentId = ((await parent.json()) as { id: string }).id;
+  await until(() => f.agent.jobs.get(fill.id)?.state === "canceled");
+  assert.notEqual(parentId, fill.id, "the person's scan is its own job");
+  lock();
+  await until(() => f.agent.jobs.get(parentId)?.state === "done");
+  await until(() => f.agent.groupFill.pending.length === 0);
+  await sleep(100);
+  assert.equal(f.fills().length, 1, "the folder was dropped, not scanned again: the parent scan stored it");
+  assert.equal(f.agent.jobs.get(fill.id)?.state, "canceled");
+  const shown = ((await (await f.agent.request("/api/groups")).json()) as StorageNode).drives.flatMap((d) => d.groups).filter((g) => g.name === "A");
+  assert.ok(shown.every((g) => !g.notStored && g.bytes > 0));
+});
+
+test("at start only the folders with no stored size are scanned; the stale ones come with the load after the watcher is ready", async () => {
+  const f = setup(["a", "b"], { FILEDECK_INDEX_REVALIDATE_MS: "0" });
+  const a = path.join(f.data, "a");
+  // `a` has a stored size, and without the watcher it is not vouched for: it looks stale
+  const first = await f.agent.request("/api/jobs/size", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ path: a }) });
+  const id = ((await first.json()) as { id: string }).id;
+  await until(() => f.agent.jobs.get(id)?.state === "done");
+  f.agent.startWatcher();
+  await until(() => f.fills().length === 1 && f.fills()[0]!.state === "done");
+  assert.deepEqual(f.fills().map((j) => j.title), ["Size of b"], "the stale folder was not walked at start");
+  // the load that the watcher's ready event makes (the helper is off here, so it is made by hand)
+  assert.deepEqual(await f.agent.groupFill.load(f.agent.groupRules.current), [a]);
+  await until(() => f.fills().length === 2 && f.fills().every((j) => j.state === "done"));
+});
+
 test("rules loaded at start queue the folders without a size at the lowest priority; a rules change queues only the new folder", async () => {
   const { data, rulesFile, write, agent, fills } = setup(["a", "b"]);
   const groups = async () => ((await (await agent.request("/api/groups")).json()) as StorageNode).drives;
@@ -94,14 +130,13 @@ test("rules loaded at start queue the folders without a size at the lowest prior
   // The same rules again, and a request for the same folder: no second scan.
   assert.deepEqual(await agent.groupFill.load(agent.groupRules.current), []);
 
-  // The hold ends: the queue is idle, and the fill scans, ONE job at a time: the next job is made only when the one before it has ended.
+  // The hold ends: the queue is idle. The person's scan of the parent folder stored both folders meanwhile, so the fill reads the sizes again and drops them: no scan.
   assert.equal(agent.groupFill.started, 0);
   agent.jobs.cancel(hold.id);
-  await until(() => fills().length === 2 && fills().every((j) => j.state === "done"));
-  const [first, second] = fills().sort((a, b) => a.startedAt! - b.startedAt!);
-  assert.ok(first!.origin === "groups" && second!.startedAt! >= first!.finishedAt!, "the fill scans run one after the other");
-  assert.ok(second!.createdAt >= first!.finishedAt!, "the second job did not exist while the first one ran");
-  assert.deepEqual(fills().map((j) => j.title).sort(), ["Size of a", "Size of b"]);
+  await until(() => agent.groupFill.pending.length === 0);
+  await sleep(100);
+  assert.deepEqual(fills(), [], "a folder that a person scanned while it waited is not scanned again");
+  assert.equal(agent.groupFill.started, 0);
 
   // Stored now: sizes show, nothing is "not stored" or scanning.
   const storedGroups = async () => (await groups()).flatMap((d) => d.groups).filter((g) => !g.unattributed);
@@ -112,13 +147,13 @@ test("rules loaded at start queue the folders without a size at the lowest prior
   fs.writeFileSync(path.join(data, "d", "three"), "z".repeat(1000));
   write([{ name: "A", paths: [path.join(data, "a")] }, { name: "B", paths: [path.join(data, "b")] }, { name: "D", paths: [path.join(data, "d")] }]);
   // (the agent follows its rules file by the file system's change events: nothing here asks it to read the file)
-  await until(() => fills().length === 3 && fills().every((j) => j.state === "done"));
-  assert.deepEqual(fills().map((j) => j.title).sort(), ["Size of a", "Size of b", "Size of d"]);
+  await until(() => fills().length === 1 && fills().every((j) => j.state === "done"));
+  assert.deepEqual(fills().map((j) => j.title), ["Size of d"], "only the new folder is scanned");
   // the same rules written again change nothing; a file that does not parse leaves the rules as they were
   assert.equal(agent.groupRules.reload(), false);
   fs.writeFileSync(rulesFile, "{ not json");
   assert.equal(agent.groupRules.reload(), false);
   assert.equal(agent.groupRules.current.length, 3);
-  assert.equal(fills().length, 3);
+  assert.equal(fills().length, 1);
   await until(async () => (await groups()).flatMap((d) => d.groups).some((g) => g.name === "D" && !g.notStored && g.bytes > 0));
 });

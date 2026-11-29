@@ -6,6 +6,7 @@ import type { GroupMount } from "../src/group-mounts.ts";
 import { parseGroupRules, type GroupRule } from "../src/group-rules.ts";
 import type { StorageGroup } from "../src/group-types.ts";
 
+const settle = () => new Promise((r) => setImmediate(r));
 const row = (fields: Partial<StoredGroupSize> = {}): StoredGroupSize =>
   ({ bytes: 10, dev: 2049, scannedAt: 100, stale: false, errors: 0, files: 1, links: 0, linkChecked: 1, ...fields });
 const rules = (...list: { name: string; paths: string[] }[]): GroupRule[] =>
@@ -34,27 +35,30 @@ function fixture(stored: Record<string, StoredGroupSize | null>, answer: (p: str
     live: (p) => live.get(p),
   };
   const fill = new GroupFill({
-    host, now: () => 1_000_000, revalidateMs: o.revalidateMs, log: (l) => state.logs.push(l),
+    host, now: () => 1_000_000, stored: async (p) => stored[p] ?? null, revalidateMs: o.revalidateMs, log: (l) => state.logs.push(l),
     survey: async (r) => r.flatMap((rule) => rule.paths.map((path): GroupVisit => ({ path, row: stored[path] ?? null, group: rule.name }))),
   });
   const end = (p: string, outcome: FillOutcome = "done") => {
     live.delete(p);
     state.ends.get(p)!(outcome);
   };
-  return { fill, started, live, state, end };
+  return { fill, started, live, state, end, stored };
 }
 
 test("rules with some paths not stored list exactly those paths, once, and scan them one at a time", async () => {
   const f = fixture({ "/data/a": row(), "/data/b": null, "/data/c": row() });
   const set = rules({ name: "A", paths: ["/data/a", "/data/b"] }, { name: "B", paths: ["/data/c", "/data/d"] });
   assert.deepEqual(await f.fill.load(set), ["/data/b", "/data/d"]);
+  await settle();
   assert.deepEqual(f.started, ["/data/b"], "one scan runs; the other waits in the list, not in the job queue");
   assert.deepEqual(f.fill.pending, ["/data/d"]);
   // loaded again (the file was touched, or the agent asked twice): nothing is listed twice, even though the sizes are still not stored
   assert.deepEqual(await f.fill.load(set), []);
   f.end("/data/b");
+  await settle();
   assert.deepEqual(f.started, ["/data/b", "/data/d"], "the next scan starts when that job ends");
   f.end("/data/d");
+  await settle();
   assert.deepEqual(f.started, ["/data/b", "/data/d"]);
   assert.deepEqual(f.fill.pending, []);
   assert.ok(f.state.logs.some((l) => /size scan of \/data\/b started/.test(l)) && f.state.logs.some((l) => /size scan of \/data\/b done after/.test(l)), "each start and end is logged");
@@ -68,24 +72,31 @@ test("no scan starts while another job is queued or running, and the next one st
   assert.deepEqual(f.fill.pending, ["/a", "/b"]);
   f.state.busy = false;
   f.state.idle!();
+  await settle();
   assert.deepEqual(f.started, ["/a"]);
   // another job arrives while the fill job runs: the next scan waits until the queue is idle again
   f.state.busy = true;
   f.end("/a");
+  await settle();
   assert.deepEqual(f.started, ["/a"]);
   f.state.busy = false;
   f.state.idle!();
+  await settle();
   assert.deepEqual(f.started, ["/a", "/b"]);
 });
 
 test("a rules change lists only the new paths", async () => {
   const f = fixture({ "/data/a": null, "/data/b": null });
   assert.deepEqual(await f.fill.load(rules({ name: "A", paths: ["/data/a"] })), ["/data/a"]);
+  await settle();
   f.end("/data/a");
   const changed = rules({ name: "A", paths: ["/data/a", "/data/b"] }, { name: "N", paths: ["/data/new"] });
   assert.deepEqual(await f.fill.load(changed), ["/data/b", "/data/new"]);
+  await settle();
   f.end("/data/b");
+  await settle();
   f.end("/data/new");
+  await settle();
   // a path that a rule gave up is left alone, and stays asked for when it comes back
   assert.deepEqual(await f.fill.load(rules({ name: "N", paths: ["/data/new"] })), []);
   assert.deepEqual(await f.fill.load(changed), []);
@@ -119,23 +130,27 @@ test("a scan that is queued or running already is not started again; a stopping 
   assert.deepEqual(await again.fill.load(rules({ name: "B", paths: ["/b"] })), ["/b"]);
 });
 
-test("a scan that failed or was cancelled is asked for again at the next load; one that is done is not", async () => {
+test("a scan that failed is asked for again at the next load; one that is done is not", async () => {
   const f = fixture({ "/a": null, "/b": null, "/c": null });
   const set = rules({ name: "A", paths: ["/a", "/b", "/c"] });
   await f.fill.load(set);
+  await settle();
   f.end("/a", "failed");
-  f.end("/b", "canceled");
+  await settle();
+  f.end("/b", "done");
+  await settle();
   f.end("/c", "done");
+  await settle();
   assert.deepEqual(f.started, ["/a", "/b", "/c"]);
-  assert.deepEqual(await f.fill.load(set), ["/a", "/b"]);
+  assert.deepEqual(await f.fill.load(set), ["/a"], "a failed scan is asked for again at the next load, a done one is not");
   assert.ok(f.state.logs.some((l) => /size scan of \/a failed after/.test(l)));
-  assert.ok(f.state.logs.some((l) => /size scan of \/b canceled after/.test(l)));
 });
 
 test("two loads at once are read one after the other", async () => {
   const f = fixture({ "/a": null });
   const set = rules({ name: "A", paths: ["/a"] });
   const [one, two] = await Promise.all([f.fill.load(set), f.fill.load(set)]);
+  await settle();
   assert.deepEqual([one, two], [["/a"], []]);
 });
 
@@ -192,7 +207,87 @@ test("a folder that waits in the fill's list shows as queued, with no job behind
   const f = fixture({ "/w": null });
   f.state.busy = true;
   await f.fill.load(rules({ name: "Waits", paths: ["/w"] }));
+  await settle();
   const groups = [group("Waits")];
   f.fill.annotate([drive(groups)], [{ path: "/w", row: null, group: "Waits" }]);
   assert.deepEqual(groups[0]!.scanning, { state: "queued", folders: 1, done: 0, entries: 0, bytes: 0 });
+});
+
+test("at start only the folders with no stored size are listed; the stale ones come with the load after the watcher is ready", async () => {
+  const old = { scannedAt: 1_000_000 - 3_600_000 };
+  const f = fixture({ "/none": null, "/stale": row({ stale: true, ...old }), "/ok": row() });
+  const set = rules({ name: "A", paths: ["/none", "/stale", "/ok"] });
+  assert.deepEqual(await f.fill.load(set, { stale: false }), ["/none"]);
+  await settle();
+  f.end("/none");
+  await settle();
+  assert.deepEqual(f.started, ["/none"], "the stale folder is not walked at start");
+  assert.deepEqual(await f.fill.load(set), ["/stale"], "the later load decides it");
+  assert.deepEqual(await f.fill.load(set), []);
+});
+
+test("a folder that a person scanned while it waited is not scanned again: the stored size is read just before the scan starts", async () => {
+  const f = fixture({ "/a": null, "/b": null });
+  f.state.busy = true;
+  assert.deepEqual(await f.fill.load(rules({ name: "A", paths: ["/a", "/b"] })), ["/a", "/b"]);
+  f.stored["/a"] = row(); // a person's scan stored it
+  f.state.busy = false;
+  f.state.idle!();
+  await settle();
+  assert.deepEqual(f.started, ["/b"]);
+  assert.deepEqual(f.fill.pending, []);
+  assert.ok(f.state.logs.some((l) => /scan of \/a not needed/.test(l)));
+});
+
+test("a job that arrives while the stored size is read keeps its turn: the folder waits for the next idle event", async () => {
+  const f = fixture({ "/a": null });
+  f.state.busy = true;
+  await f.fill.load(rules({ name: "A", paths: ["/a"] }));
+  f.state.busy = false;
+  f.state.idle!();
+  f.state.busy = true; // (before the read ends)
+  await settle();
+  assert.deepEqual(f.started, []);
+  assert.deepEqual(f.fill.pending, ["/a"]);
+  f.state.busy = false;
+  f.state.idle!();
+  await settle();
+  assert.deepEqual(f.started, ["/a"]);
+});
+
+test("two calls at once start one scan only, and a scan that does not start frees its place", async () => {
+  const f = fixture({ "/a": null, "/b": null });
+  f.state.busy = true;
+  await f.fill.load(rules({ name: "A", paths: ["/a", "/b"] }));
+  f.state.busy = false;
+  f.state.idle!();
+  f.state.idle!();
+  await f.fill.load(rules({ name: "A", paths: ["/a", "/b"] }));
+  await settle();
+  assert.deepEqual(f.started, ["/a"], "one scan at a time, whatever calls the fill");
+  const g = fixture({ "/x": null, "/y": null }, (p) => (p === "/x" ? "live" : "started"));
+  await g.fill.load(rules({ name: "A", paths: ["/x", "/y"] }));
+  await settle();
+  assert.deepEqual(g.started, ["/y"], "a folder whose scan exists already does not hold the place of the next");
+});
+
+test("a scan that a person's scan cancelled goes back in the list, and is dropped later if a size is stored", async () => {
+  const f = fixture({ "/a": null, "/b": null });
+  await f.fill.load(rules({ name: "A", paths: ["/a", "/b"] }));
+  await settle();
+  assert.deepEqual(f.started, ["/a"]);
+  f.state.busy = true; // the person's scan runs
+  f.end("/a", "canceled");
+  await settle();
+  assert.deepEqual(f.fill.pending, ["/b", "/a"], "the folder is at the end of the list");
+  assert.deepEqual(f.started, ["/a"]);
+  f.stored["/a"] = row(); // the person's scan of the parent folder stored it
+  f.state.busy = false;
+  f.state.idle!();
+  await settle();
+  assert.deepEqual(f.started, ["/a", "/b"], "the next folder went on first");
+  f.end("/b");
+  await settle();
+  assert.deepEqual(f.started, ["/a", "/b"], "the folder with a stored size is dropped, not scanned again");
+  assert.deepEqual(f.fill.pending, []);
 });
