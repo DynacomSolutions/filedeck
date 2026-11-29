@@ -44,7 +44,7 @@ const rootBases = (fallbackNode: string, known: NodeInfo[]): AddressBase[] => {
   return all.flatMap((n) =>
     n.roots?.length
       ? n.roots.map((r, i) => ({ node: n.name, path: r, label: i === 0 ? n.name : `${n.name}:${r}`, kind: n.kind ?? "node" }))
-      : [{ node: n.name, path: "/", label: n.kind === "source" ? `${n.name} (${n.type ?? "network"})` : n.name, kind: n.kind ?? "node" }],
+      : [{ node: n.name, path: "/", label: n.kind === "source" ? `${n.name} (${n.type === "objectstore" ? "object store" : (n.type ?? "network")})` : n.name, kind: n.kind ?? "node" }],
   );
 };
 const loadBases = async (fallbackNode: string): Promise<AddressBase[]> => {

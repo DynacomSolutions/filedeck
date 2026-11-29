@@ -122,3 +122,17 @@ test("Properties opened for a breadcrumb folder keeps that folder in the URL", (
   const parsed = decodeState(bad);
   assert.equal(parsed?.tree.kind === "leaf" ? parsed.tree.wtPath : "x", undefined);
 });
+
+test("an object store panel is written like a node panel: the store, the bucket and the prefix are in the address and come back", () => {
+  const state: AppState = {
+    tree: { kind: "leaf", id: "p1", node: "hoarddb", path: "/tenant.media/photos/2026/11/b b+c%.txt-dir", sel: "/tenant.media/photos/2026/11/a_b.jpg" },
+    active: "p1",
+  };
+  const url = encodeState(state);
+  assert.match(decodeURIComponent(url), /"n":"hoarddb","p":"\/tenant\.media\/photos\/2026\/11\/b b\+c%\.txt-dir"/);
+  assert.deepEqual(decodeState(url)?.tree, state.tree);
+  // a bucket with underscores and a name of 127 characters is not checked as a host name
+  const long = `/${"t".repeat(60)}.${"b".repeat(66)}/k`;
+  const back = decodeState(encodeState({ tree: { kind: "leaf", id: "p1", node: "hoarddb", path: long }, active: "p1" }))?.tree;
+  assert.equal(back?.kind === "leaf" ? back.path : "", long);
+});
