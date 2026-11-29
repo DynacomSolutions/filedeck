@@ -99,3 +99,14 @@ test("a layout of view panels only (no file panel) is a valid address, and a sec
   const mixed: Tree = { kind: "split", id: "p9", dir: "horizontal", children: [two.tree, { kind: "leaf", id: "p20", node: "studio", path: "/data" }] };
   assert.deepEqual(leaves(decodeState(encodeState({ tree: mixed, active: "p20" }))!.tree).map((l) => l.id), ["p1", "p5", "p20"]);
 });
+
+test("an address holds one panel of each view kind: a second Job status is dropped, and a layout keeps the rest", () => {
+  const view = (id: string, kind: "jobs" | "nodes"): Leaf => ({ kind: "leaf", id, node: "", path: "/", view: kind === "jobs" ? { kind, node: null, job: `op:${id}` } : { kind, node: null } });
+  const split: Tree = { kind: "split", id: "p9", dir: "horizontal", sizes: [30, 40, 30], children: [view("p1", "jobs"), view("p2", "nodes"), view("p3", "jobs")] };
+  const back = decodeState(encodeState({ tree: split, active: "p3" }))!;
+  assert.deepEqual(leaves(back.tree).map((l) => [l.id, l.view?.kind]), [["p1", "jobs"], ["p2", "nodes"]]);
+  assert.equal(back.active, "p1", "the active panel that was dropped falls back to the first");
+  // two of the same kind alone: one panel, no split
+  const two: Tree = { kind: "split", id: "p9", dir: "horizontal", children: [view("p1", "jobs"), view("p3", "jobs")] };
+  assert.equal(decodeState(encodeState({ tree: two, active: "p1" }))!.tree.kind, "leaf");
+});

@@ -108,7 +108,7 @@ Chart values: `agent.pressure.enabled`, `agent.pressure.intervalMs`, `agent.pres
 
 ## API
 
-All routes need the agent token, as the change events do. With sign-in on, an administrator gets the full answer and any other signed-in account gets its own view: the disks that hold a folder it may open, with the folders and workloads it has access to (a process that runs as the account, a cgroup whose processes all do or work in folders it may open), and everything else as one "No access" disk and one "No access" consumer for each disk, with their load only. A hub API token can read them only with the scope `disk-pressure` (`FILEDECK_API_TOKEN_SCOPES=disk-pressure`): read only, `GET` only. A Kubernetes ServiceAccount token never gets this scope: it reads folder sizes only. The filesystem levels (`/api/v1/pressure`) are a different route and belong to the scope `changes`.
+All routes need the agent token, as the change events do. With sign-in on, an administrator gets the full answer and any other signed-in account gets its own view: the disks that hold a folder it may open, with the folders and workloads it has access to (a process that runs as the account's user id, a cgroup whose processes all do; a virtual account has none), and everything else as one "No access" disk and one "No access" consumer for each disk, with their load only. A hub API token can read them only with the scope `disk-pressure` (`FILEDECK_API_TOKEN_SCOPES=disk-pressure`): read only, `GET` only. A Kubernetes ServiceAccount token never gets this scope: it reads folder sizes only. The filesystem levels (`/api/v1/pressure`) are a different route and belong to the scope `changes`.
 
 ### Agent
 
