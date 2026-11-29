@@ -5,7 +5,7 @@ import { Suspense, lazy, useCallback, useEffect, useId, useLayoutEffect, useMemo
 import { Group, Panel, Separator } from "react-resizable-panels";
 import { api, listStream, canEdit, fmtSize, onOpFinished, type OpSpec, createFile, fileUrl, isArchive, join, parent, zipUrl, type Entry } from "./api";
 import { useNodes } from "./data";
-import { folderSummary, isFrozen, isObjectStore, readOnlyText, withoutChanges } from "./objectStore";
+import { folderSummary, isFrozen, isObjectStore, keyChanges, opChangesFrozen, readOnlyText, withoutChanges } from "./objectStore";
 import { dropEntries, enqueueUpload, gatherDrop, pickedFromInput } from "./uploads";
 import { CompressDialog, ExtractDialog } from "./ArchiveDialog";
 import { getDrag, hasFiles, setDrag } from "./DragData";
@@ -145,6 +145,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
   const nodeInfo = nodeList?.find((n) => n.name === node);
   const frozen = isFrozen(nodeInfo);
   const isStore = isObjectStore(nodeInfo);
+  const frozenNode = (name: string) => isFrozen(nodeList?.find((n) => n.name === name));
   const refuse = () => onStatus(readOnlyText(nodeInfo));
   const presentation = usePresentation();
   const estimatedFileRowHeight = Math.max(ROW_H, Math.ceil(presentation.fontSize * presentation.lineHeight + 17));
@@ -536,7 +537,11 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
   useEffect(() => onOpFinished(() => refresh()), [refresh]);
   /** Hand a bulk operation to the hub job queue; progress shows in the jobs drawer and it survives closing the browser. */
   const queueOp = async (label: string, spec: OpSpec) => {
-    if (frozen) return refuse();
+    // a copy out of a read-only node is a read; anything that writes into one or removes from one is refused
+    if (spec.op !== "sync" && opChangesFrozen(spec, frozenNode)) {
+      const names = [...(spec.op === "copy" || spec.op === "move" ? [spec.dst.node] : []), ...spec.items.map((i) => i.node)];
+      return onStatus(readOnlyText(names.map((nm) => nodeList?.find((n) => n.name === nm)).find((n) => isFrozen(n))));
+    }
     try {
       await api.startOp(spec);
       onStatus(`${label} queued (see Jobs)`);
@@ -625,7 +630,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
   const combine = (picked: Entry[], extra: SelRef[] = others): SelRef[] => [...myRefs(picked), ...extra];
   const download = (picked: Entry[], extra: SelRef[] = others) => downloadRefs(combine(picked, extra));
   const setClipboard = (mode: "copy" | "cut", picked: Entry[], extra: SelRef[] = others) => {
-    if (frozen) return refuse();
+    if (frozen && mode === "cut") return refuse();
     const refs = combine(picked, extra);
     setClip({ mode, items: refs.map((r) => ({ node: r.node, path: r.path })) });
     onStatus(`${mode === "cut" ? "Cut" : "Copied"} ${refs.length} item(s) to the file clipboard`);
@@ -1296,7 +1301,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
     setTimeout(() => scrollEntryIntoView(at, "center"), 0);
   }, [entries, visible]); // eslint-disable-line react-hooks/exhaustive-deps
   const toOther = (op: "copy" | "move") => {
-    if (frozen) return refuse();
+    if (frozen && op === "move") return refuse();
     if (!next) return onStatus("Open a second panel first (split button)");
     const refs = combine(selEntries);
     if (!refs.length) return;
@@ -1345,8 +1350,8 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
         }
       }
       if (key === "?" && !mod) return onHelp(), true;
-      // a read-only node: the keys that would change, copy or move say so and do nothing
-      if (frozen && ((key.length === 1 && ((e.altKey && !mod && !e.shiftKey && "nu".includes(key.toLowerCase())) || (mod && "xv".includes(key.toLowerCase())))) || ["F2", "F4", "F5", "F6", "F7", "Delete"].includes(key))) return refuse(), true;
+      // a read-only node: the keys that write into it or remove from it say so and do nothing (Ctrl+C and F5 copy out, which only reads)
+      if (frozen && keyChanges(key, mod, e.altKey, e.shiftKey)) return refuse(), true;
       // Folder actions that used to live only in the header "more" menu (also in the right-click menu of the list and the breadcrumb).
       if (e.altKey && !mod && !e.shiftKey && key.toLowerCase() === "n") return startCreate(path, "file"), true;
       if (e.altKey && !mod && !e.shiftKey && key.toLowerCase() === "u") return fileInput.current?.click(), true;

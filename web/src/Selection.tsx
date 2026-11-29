@@ -5,7 +5,7 @@ import { createPortal } from "react-dom";
 import { api, canEdit, fileUrl, zipFitsInUrl, zipTicketUrl, zipUrl, type Entry, type OpSpec } from "./api";
 import { setClip } from "./clipboard";
 import { useNodes } from "./data";
-import { isFrozen } from "./objectStore";
+import { isFrozen, selectionActions } from "./objectStore";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { CompressDialog } from "./ArchiveDialog";
 import { ConfirmDialog } from "./Dialogs";
@@ -147,7 +147,8 @@ export function SelectionBar({ refs, panelCount, picked, dests, onClear, onDiff,
     { id: "download", label: "Download", tip: "Download the selection (several items or folders as a zip)", icon: <Ic.Download />, mIcon: Ic.Download, run: () => downloadRefs(refs, onStatus) },
     { id: "trash", label: "Trash", tip: "Move the selection to the trash", icon: <Ic.Trash2 />, mIcon: Ic.Trash2, run: doTrash },
   ];
-  const offered = primary.filter((a) => !anyFrozen || a.id === "download");
+  // on a read-only node a selection can be copied out and downloaded; cut and trash would change it
+  const offered = selectionActions(primary, anyFrozen);
   // On a phone the bar is only as wide as the space between the menu and Jobs buttons: show the actions that fit, put the rest in More.
   const hasSel = refs.length > 0;
   useLayoutEffect(() => {
@@ -171,7 +172,7 @@ export function SelectionBar({ refs, panelCount, picked, dests, onClear, onDiff,
     setMenu({
       x: r.left,
       y: r.bottom + 2,
-      items: anyFrozen ? [...hidden.map((a): MenuItem => ({ label: a.label, icon: a.mIcon, onSelect: a.run })), diffItem] : [
+      items: anyFrozen ? [...hidden.map((a): MenuItem => ({ label: a.label, icon: a.mIcon, onSelect: a.run })), ...(hidden.length ? ["sep" as const] : []), { label: "Copy to...", icon: Ic.CopyPlus, sub: destItems("copy") }, "sep", diffItem] : [
         ...hidden.map((a): MenuItem => ({ label: a.label, icon: a.mIcon, onSelect: a.run, ...(a.id === "trash" ? { danger: true } : {}) })),
         ...(hidden.length ? ["sep" as const] : []),
         { label: "Copy to...", icon: Ic.CopyPlus, sub: destItems("copy") },
