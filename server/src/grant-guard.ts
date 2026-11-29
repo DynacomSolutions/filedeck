@@ -37,7 +37,7 @@ const TRASH_ROUTES = new Set(["/api/trash/restore", "/api/trash/delete", "/api/t
  */
 const PATH_ROUTES = new Set([
   "/api/fs/list", "/api/fs/stat", "/api/fs/read", "/api/fs/download", "/api/fs/text", "/api/fs/write", "/api/fs/fid", "/api/fs/props",
-  "/api/fs/search", "/api/fs/walk", "/api/fs/lsdir", "/api/fs/hash", "/api/fs/thumb", "/api/fs/mediainfo", "/api/fs/transcode",
+  "/api/fs/search", "/api/fs/walk", "/api/fs/lsdir", "/api/fs/hash", "/api/fs/thumb", "/api/fs/model", "/api/fs/mediainfo", "/api/fs/transcode",
   "/api/archive/list", "/api/pdf/status", "/api/pdf/decrypted", "/api/git/status", "/api/git/info", "/api/git/show", "/api/git/worktrees",
   "/api/git/refs", "/api/git/diff", "/api/git/blob", "/api/events",
 ]);

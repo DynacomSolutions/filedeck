@@ -11,6 +11,29 @@ import type { SourceConfig } from "./sources/types.ts";
 import { parseSizeGauges } from "./size-gauges.ts";
 import { DEFAULT_SIZE_EXCLUDE, parseSizeExclude } from "./size-exclude.ts";
 
+/** Limits and programs of the 3D model conversion (USD, Blender and Unreal files to GLB). */
+export interface ModelConvertConfig {
+  /** largest source file the converter is given */
+  maxInputBytes: number;
+  /** largest GLB a conversion may write; the program is stopped when it passes this */
+  maxOutputBytes: number;
+  timeoutMs: number;
+  /** conversions that run at once */
+  concurrency: number;
+  /** converted files kept on disk (least recently used go first) */
+  cacheMax: number;
+  /** the Blender program: USD, USDA, USDC and .blend files are converted by it (found on the PATH) */
+  blender: string;
+  /** a program that converts a .uasset (called as `<program> <input.uasset> <output.glb>`); unset = no conversion */
+  uasset: string | undefined;
+}
+
+/** A positive number from an environment value; the default when it is missing or not one. */
+const positive = (v: string | undefined, dflt: number): number => {
+  const n = Number(v);
+  return v !== undefined && v !== "" && Number.isFinite(n) && n > 0 ? n : dflt;
+};
+
 export interface Config {
   mode: "agent" | "hub";
   host: string | undefined;
@@ -97,6 +120,8 @@ export interface Config {
   thumbCacheMax: number;
   thumbConcurrency: number;
   ffmpeg: string;
+  /** 3D model conversion to GLB (model-convert.ts): limits of the converter programs and the converted files kept on disk */
+  modelConvert: ModelConvertConfig;
   /** concurrent on-the-fly media transcodes per agent */
   transcodeConcurrency: number;
   /** hub: name, logos, header links and theme key shown in the page */
@@ -427,6 +452,15 @@ export function loadConfig(env = process.env): Config {
     thumbCacheMax: Number(env.FILEDECK_THUMB_CACHE_MAX ?? 256 * 1024 * 1024),
     thumbConcurrency: Number(env.FILEDECK_THUMB_CONCURRENCY ?? 2),
     ffmpeg: env.FILEDECK_FFMPEG ?? "ffmpeg",
+    modelConvert: {
+      maxInputBytes: positive(env.FILEDECK_MODEL_MAX_INPUT, 256 * 1024 * 1024),
+      maxOutputBytes: positive(env.FILEDECK_MODEL_MAX_OUTPUT, 128 * 1024 * 1024),
+      timeoutMs: positive(env.FILEDECK_MODEL_TIMEOUT_MS, 60_000),
+      concurrency: Math.floor(positive(env.FILEDECK_MODEL_CONCURRENCY, 1)),
+      cacheMax: positive(env.FILEDECK_MODEL_CACHE_MAX, 512 * 1024 * 1024),
+      blender: env.FILEDECK_BLENDER ?? "blender",
+      uasset: env.FILEDECK_UASSET_CONVERTER || undefined,
+    },
     transcodeConcurrency: Number(env.FILEDECK_TRANSCODE_CONCURRENCY ?? 2),
     brand: parseBrand(env.FILEDECK_BRAND),
     readOnly: parseReadOnly(env.FILEDECK_READONLY),
@@ -541,6 +575,8 @@ export function workerConfig(cfg: Config, dirs: { thumbs: string; index: string 
     // the account's own folders: a worker never shares the root process's index or thumbnail cache
     thumbDir: dirs.thumbs,
     thumbCacheMax: accountThumbMax(cfg),
+    // the converted models of an account live in a folder inside its thumbnail folder, within the same share
+    modelConvert: { ...cfg.modelConvert, cacheMax: Math.min(cfg.modelConvert.cacheMax, accountThumbMax(cfg)) },
     indexDir: dirs.index,
   };
 }
