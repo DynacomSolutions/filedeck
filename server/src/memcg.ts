@@ -62,7 +62,7 @@ function reclaimable(dir: string): number {
 }
 
 /** The memory cgroup of this process (cgroup v2): the namespace root in a container, the process's own group elsewhere. */
-function cgroupDir(): string {
+export function cgroupDir(): string {
   try {
     const rel = fs.readFileSync("/proc/self/cgroup", "utf8").split("\n").find((l) => l.startsWith("0::"))?.slice(3).trim();
     if (rel === undefined) return "";

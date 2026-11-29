@@ -42,6 +42,7 @@ import { PressureCollector } from "./pressure/collector.ts";
 import { PressureWatcher, parseLevels, registerFsPressureRoutes } from "./events/pressure.ts";
 import { iotracePath } from "./pressure/helper.ts";
 import { pressureMetricLines, registerPressureRoutes } from "./pressure/routes.ts";
+import { LoopHealth } from "./loop-health.ts";
 
 export interface AgentOptions {
   /** the account lookup (sign-in on); default: `makeResolver` */
@@ -110,6 +111,11 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
       ),
     );
   }
+  // Liveness and readiness come first and run nothing else: no sign-in check, no audit line, no worker. They answer from the listener of the main thread, so a probe
+  // that waits is a main thread that is stuck, and it says so. `/readyz` turns to 503 from the first moment of a drain (SIGTERM), so no new request is sent here.
+  let draining = false;
+  app.get("/healthz", (c) => c.text("ok"));
+  app.get("/readyz", (c) => (draining ? c.text("draining", 503) : c.text("ok")));
   app.use("*", trustProxies(cfg.trustedProxies));
   app.use("*", agentAuth(cfg.agentToken));
   app.use("*", agentUser(cfg, auditSink)); // with auth on: a valid signed user header, or 401
@@ -125,7 +131,6 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
 
   app.onError((e, c) => (e instanceof GateAnswer ? e.res : agentError(e, c))); // (a GateAnswer: the account rules refused, sign-in on)
 
-  app.get("/healthz", (c) => c.text("ok"));
   if (cfg.auth && signInLookups) {
     const a = signInLookups;
     registerAgentAuthRoutes(app, { pam, keys, accounts: async () => a });
@@ -217,7 +222,9 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
     const g = await sizes.groupSize(v);
     return g ? { bytes: g.bytes, stale: g.stale } : null;
   };
+  const health = new LoopHealth();
   app.get("/metrics", async (c) => {
+    const health_ = await health.lines();
     const gauges = await sizeGaugeLines({
       node: cfg.node,
       paths: cfg.sizeGauges,
@@ -300,6 +307,13 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
         "# HELP filedeck_size_store_write_transactions_total Write transactions sent to the size store writer",
         "# TYPE filedeck_size_store_write_transactions_total counter",
         `filedeck_size_store_write_transactions_total ${sizes.writeTransactions}`,
+        "# HELP filedeck_walk_cpu_paced_seconds_total Time the size walks waited to leave CPU headroom under the container's CPU limit (FILEDECK_WALK_CPU_SHARE)",
+        "# TYPE filedeck_walk_cpu_paced_seconds_total counter",
+        `filedeck_walk_cpu_paced_seconds_total ${(sizes.pace.pacedMs / 1000).toFixed(3)}`,
+        "# HELP filedeck_cpu_limit_cores CPU limit of the container in cores, 0 when there is none",
+        "# TYPE filedeck_cpu_limit_cores gauge",
+        `filedeck_cpu_limit_cores ${sizes.pace.limitCores}`,
+        ...health_,
         ...storageGroups.metrics.lines(),
         ...gauges,
         ...eventMetrics(bus, (w as { helper?: Record<string, number> }).helper, (w as { caps?: string }).caps),
@@ -327,6 +341,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   let leaving: Promise<void> | undefined;
   const leave = () =>
     (leaving ??= (async () => {
+      draining = true;
       // The slow steps have a limit, then the journal is closed whatever happened: it writes what is pending and the time the watching ended (the next
       // writer's coverage check reads it), and it must do that before the hard exit of the process. The bus is closed here once, and only here.
       await leaveBounded(
@@ -406,6 +421,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
     stopTrashWatch?.();
     podSource?.close?.();
     sweepAt.clear();
+    health.close();
     pressure?.close();
     fsPressure?.close();
     await leave();
