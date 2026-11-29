@@ -10,7 +10,7 @@ Filedeck lets you browse, preview, edit and move files on many machines from one
 
 - 🗂️ **Work in panels.** Two panels (or more) side by side, each on any machine. Use bookmarks, a folder tree and a history of recent folders.
 - 🔁 **Move files between machines.** Drag and drop, or copy and paste, from one machine to another. Bulk jobs show their progress.
-- 👀 **Preview almost anything.** Images, video (converted on the fly when the browser cannot play it), audio, PDF, Markdown, Word, Excel, PowerPoint, OpenDocument and hex.
+- 👀 **Preview almost anything.** Images, video (converted on the fly when the browser cannot play it), audio, PDF, Markdown, 3D models ([viewer](docs/model-viewer.md)), Word, Excel, PowerPoint, OpenDocument and hex.
 - ✏️ **Edit text and code.** A built-in Monaco editor (the editor from VS Code), with a diff view and Git status.
 - 🔍 **Search.** By name, glob or regular expression, and optionally by text inside files.
 - ⚖️ **Compare and sync folders.** Compare two folders by name, size, time or content, then sync them.
