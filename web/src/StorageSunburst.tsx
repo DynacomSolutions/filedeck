@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react"
 import useSWR from "swr";
 import { ArrowLeft, FolderOpen, HardDrive } from "lucide-react";
 import { BACKGROUND_HEADER, fmtDate, fmtSize } from "./api";
-import { RADIUS, ringMaximums, ringScale, sliceHasPartialIO, sliceLabel, slicePaint, slicePath, sliceValue, storageModes, storageRings, storageSlices, type Paint, type Slice, type StorageMode, type StorageView } from "./storageSunburst";
+import { RADIUS, ringMaximums, ringScale, scanningLabel, scanningWord, sliceHasPartialIO, sliceLabel, slicePaint, slicePath, sliceValue, storageModes, storageRefreshMs, storageRings, storageSlices, type Paint, type Slice, type StorageMode, type StorageView } from "./storageSunburst";
 import { nodeTone, type Mode } from "./storagePalette";
 import type { GroupsResult, IOPressure, Statistics } from "../../server/src/group-types";
 import "./storageSunburst.css";
@@ -33,7 +33,9 @@ function dataState(slice: Slice, mode: StorageMode): string[] {
   if (sliceHasPartialIO(slice, mode)) flags.push("Partial IO samples");
   if (slice.group?.unattributed) flags.push("Unattributed");
   if (slice.group?.restricted || slice.drive?.restricted) flags.push("You do not have access to this");
-  if (slice.group?.notStored) flags.push(slice.bytes ? "Some sizes not stored" : "Size not stored");
+  const scanning = scanningLabel(slice.group, fmtSize);
+  if (scanning) flags.push(scanning);
+  else if (slice.group?.notStored) flags.push(slice.bytes ? "Some sizes not stored" : "Size not stored");
   if (slice.group?.stale) flags.push("Stale size");
   if (slice.group?.hardLinks === "heavy") flags.push("Many hard links");
   if (slice.group?.errors) flags.push(`${slice.group.errors} scan errors`);
@@ -130,7 +132,7 @@ function SliceDetails({ selection, slices, mode, choose, openFolder }: {
     <div className="storage-detail-heading">
       <span className="storage-detail-context">{selection.level === "node" ? "Node" : parent?.description}</span>
       <h3 tabIndex={-1} ref={heading}>{selection.label}</h3>
-      <p className="storage-detail-bytes">{selection.group?.notStored && !selection.bytes ? "Size not stored" : format(selection.bytes, "size")}</p>
+      <p className="storage-detail-bytes">{selection.group?.notStored && !selection.bytes ? (scanningWord(selection.group) ?? "Size not stored") : format(selection.bytes, "size")}</p>
     </div>
     {flags.length > 0 && <ul className="storage-flags">
       {flags.map((flag) => <li key={flag}>{flag}</li>)}
@@ -162,7 +164,7 @@ function SliceDetails({ selection, slices, mode, choose, openFolder }: {
         const flags = dataState(slice, mode);
         return <li key={slice.id}><button type="button" onClick={() => jump(slice.id)}>
           <span>{slice.label}{flags.length > 0 && <small>{flags.join(" · ")}</small>}</span>
-          <span>{value === null ? "Unavailable" : slice.group?.notStored && !value && mode === "size" ? "Not stored" : format(value, mode)}</span>
+          <span>{value === null ? "Unavailable" : slice.group?.notStored && !value && mode === "size" ? (scanningWord(slice.group) ?? "Not stored") : format(value, mode)}</span>
         </button></li>;
       })}
     </ul>}
@@ -182,7 +184,7 @@ export function StorageSunburst({ view, update, openFolder }: {
   const setSelected = (selected: string) => update({ selected });
   const id = useId();
   const url = node ? `/api/groups?${new URLSearchParams({ node })}` : "/api/groups";
-  const { data, error, isLoading } = useSWR<GroupsResult | null, Error>(url, fetchStorage, { refreshInterval: 60_000, shouldRetryOnError: false });
+  const { data, error, isLoading } = useSWR<GroupsResult | null, Error>(url, fetchStorage, { refreshInterval: storageRefreshMs, shouldRetryOnError: false });
   const { slices, total } = storageSlices(data?.nodes ?? []);
   const marked = slices.filter((slice) => slice.bytes > 0);
   const emptyNodes = slices.filter((slice) => slice.level === "node" && !slice.bytes);

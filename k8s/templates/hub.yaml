@@ -54,7 +54,8 @@ spec:
         {{- end }}
       {{- end }}
     spec:
-      terminationGracePeriodSeconds: 30
+      # Only the ceiling at which the kubelet kills the process. The hub drains by work and not by time (see lifecycle below), so this is not a timer it relies on.
+      terminationGracePeriodSeconds: 120
       automountServiceAccountToken: false
       {{- if and $sc.enabled $sc.stateSecret }}
       serviceAccountName: {{ include "filedeck.name" . }}-hub-tailscale
@@ -251,8 +252,9 @@ spec:
               value: {{ .Values.sources | toJson | quote }}
             {{- end }}
           lifecycle:
-            # Let the endpoints controller drop this pod before the process stops listening (grace period is 30s;
-            # SIGTERM shutdown force-closes sockets after 5s and exits by 15s).
+            # Let the endpoints controller drop this pod before the process stops listening. On SIGTERM the hub drains by work (shutdown.ts, untimed):
+            # readiness fails first, the listeners stop accepting, the event streams end, the requests in flight finish, and the process exits when it is
+            # drained. No timer cuts a socket or exits; the grace period above is only the ceiling at which the process is killed.
             preStop:
               exec: {command: ["sleep", "5"]}
           ports:
@@ -264,15 +266,18 @@ spec:
             - name: mcp
               containerPort: {{ $mcp.port }}
             {{- end }}
-          # With the MCP server on, readiness and liveness use its listener. /mcp/readyz and /mcp/healthz also ask the hub's own /healthz on
-          # loopback, so one probe covers both listeners, and /mcp/readyz fails from the first moment of a drain.
+          # With the MCP server on, readiness and liveness use its listener. /mcp/readyz asks the hub's own /readyz on loopback and /mcp/healthz its /healthz,
+          # so one probe covers both listeners, and /mcp/readyz fails from the first moment of a drain.
+          # Readiness is a real warm check (/readyz): the page shell renders and the vault answers a read; it is 503 from the start of a drain. Liveness
+          # stays on the real listener (/healthz, the path the clients use) with generous limits: a busy hub is not killed, a hung listener is within a few minutes.
           readinessProbe:
             {{- if $mcp.enabled }}
             httpGet: {path: /mcp/readyz, port: mcp, scheme: HTTPS}
             {{- else }}
-            httpGet: {path: /healthz, port: http}
+            httpGet: {path: /readyz, port: http}
             {{- end }}
             periodSeconds: 5
+            timeoutSeconds: 5
           startupProbe:
             httpGet: {path: /healthz, port: http}
             periodSeconds: 10
@@ -284,6 +289,8 @@ spec:
             failureThreshold: 6
             {{- else }}
             httpGet: {path: /healthz, port: http}
+            timeoutSeconds: 5
+            failureThreshold: 6
             {{- end }}
             initialDelaySeconds: 5
             periodSeconds: 10

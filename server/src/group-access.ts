@@ -42,7 +42,7 @@ export async function restrictGroups(
   for (const drive of report.drives) {
     const mounts = drive.mounts.filter((m) => open.get(m) === true);
     if (!mounts.length && !drive.groups.some((group) => !group.unattributed && allowed.has(group.name))) {
-      for (const { name: _name, ioDevices: _devices, io: _io, paths: _paths, unattributed: _u, ...hidden } of drive.groups) folded = foldInto(folded, hidden);
+      for (const { name: _name, ioDevices: _devices, io: _io, paths: _paths, scanning: _s, unattributed: _u, ...hidden } of drive.groups) folded = foldInto(folded, hidden);
       continue;
     }
     const kept: typeof drive.groups = [];
@@ -51,7 +51,7 @@ export async function restrictGroups(
       if (group.unattributed) kept.push(group);
       else if (allowed.has(group.name)) kept.push({ ...group, paths: pathsOf.get(group.name) });
       else {
-        const { name: _name, ioDevices: _devices, io: _io, paths: _paths, ...hidden } = group;
+        const { name: _name, ioDevices: _devices, io: _io, paths: _paths, scanning: _s, ...hidden } = group;
         rest = foldInto(rest, hidden);
       }
     }

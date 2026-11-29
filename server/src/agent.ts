@@ -5,6 +5,8 @@ import { randomUUID } from "node:crypto";
 import { Hono } from "hono";
 import { makeAgentJobs, registerJobRoutes } from "./archive-routes.ts";
 import { AgentGroupReader } from "./group-agent.ts";
+import { GroupFill } from "./group-fill.ts";
+import { GroupRulesFile } from "./group-rules.ts";
 import { registerSizeRoutes } from "./props.ts";
 import { FanWatch, type SizeWriteStats } from "./fanwatch.ts";
 import { MacWatch } from "./macwatch.ts";
@@ -147,10 +149,20 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   const followers = pool && workers ? new Followers(jobs) : undefined;
   const access = pool && workers && followers ? sizeAccess(cfg, { pool, workers, jobs, followers }) : undefined;
   const sizes = registerSizeRoutes(app, cfg, jobs, access);
-  const storageGroups = new AgentGroupReader(cfg, cfg.groups, (p) => sizes.groupSize(p));
+  // The group rules (the rules file may change while the agent runs), and the fill of the group sizes: when the rules are loaded, at start or when the file changes,
+  // a size scan of the lowest priority is queued for each folder that has no stored size (group-fill.ts).
+  const rulesFile = cfg.groupRulesFile ? new GroupRulesFile(cfg.groupRulesFile, cfg.node, { initial: cfg.groups, log: (s) => console.error(s), onChange: (rules) => {
+    storageGroups.rulesChanged();
+    if (cfg.groupsFill) void fill.load(rules).catch((e: Error) => console.error(`groups: the fill of the group sizes failed (${e.message})`));
+  } }) : undefined;
+  const groupRules = () => rulesFile?.current ?? cfg.groups;
+  const storageGroups = new AgentGroupReader(cfg, groupRules, (p) => sizes.groupSize(p));
+  const fill = new GroupFill({ host: sizes.groupScan, survey: (rules) => storageGroups.survey(rules), log: (s) => console.error(s), revalidateMs: cfg.indexRevalidateMs });
+  storageGroups.fill = fill;
+  Object.assign(app, { groupFill: fill, groupRules: rulesFile, sizes }); // (tests read the fill, load a rules file and take a size lock)
   app.get("/api/groups", async (c) => {
     try {
-      return await groupsAnswer(c, { auth: cfg.auth, rules: cfg.groups, read: () => storageGroups.read(), access });
+      return await groupsAnswer(c, { auth: cfg.auth, rules: groupRules(), read: () => storageGroups.read(), access });
     } catch (e) {
       if (e instanceof GateAnswer) throw e;
       return c.json({ error: "storage groups unavailable" }, 503);
@@ -333,6 +345,9 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   let socket: EventSocket | undefined;
   (app as unknown as { startWatcher: () => void }).startWatcher = () => {
     void fan.start();
+    // the group sizes: scans for what has no stored size, then the watcher keeps them current; the rules file is followed from here on
+    if (cfg.groupsFill && groupRules().length) void fill.load(groupRules()).catch((e: Error) => console.error(`groups: the fill of the group sizes failed (${e.message})`));
+    rulesFile?.watch();
     podSource?.start?.();
     // the node-local socket for other services on this machine (off unless FILEDECK_EVENTS_SOCKET is set)
     if (cfg.eventsSocket && !socket)
@@ -424,6 +439,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
 
   (app as unknown as { close: () => Promise<void> }).close = async () => {
     stopTrashWatch?.();
+    rulesFile?.close();
     podSource?.close?.();
     sweepAt.clear();
     health.close();

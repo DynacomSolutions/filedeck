@@ -123,3 +123,10 @@ test("leave steps limit: a value that is not a finite number of at least 0 gives
     console.error = real;
   }
 });
+
+test("FILEDECK_GROUPS_FILL is on unless it says off, and anything else is refused", () => {
+  assert.equal(loadConfig({ FILEDECK_MODE: "agent" } as never).groupsFill, true);
+  assert.equal(loadConfig({ FILEDECK_MODE: "agent", FILEDECK_GROUPS_FILL: "on" } as never).groupsFill, true);
+  assert.equal(loadConfig({ FILEDECK_MODE: "agent", FILEDECK_GROUPS_FILL: "off" } as never).groupsFill, false);
+  assert.throws(() => loadConfig({ FILEDECK_MODE: "agent", FILEDECK_GROUPS_FILL: "maybe" } as never), /FILEDECK_GROUPS_FILL must be on or off/);
+});
