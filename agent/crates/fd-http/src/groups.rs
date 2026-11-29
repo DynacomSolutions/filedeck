@@ -378,7 +378,7 @@ pub(crate) async fn groups(State(state): State<AppState>, headers: HeaderMap) ->
     };
     let answer = match view {
         View::Full => with_group_paths(&report, &g.rules),
-        // no account's own rights can be checked here: nothing opens, and every group folds into "Other (no access)"
+        // no account's own rights can be checked here: nothing opens, and every group folds into "No access"
         _ => restrict_groups(&report, &g.rules, &|p| vec![false; p.len()]),
     };
     ([(header::CACHE_CONTROL, "no-store")], Json(answer)).into_response()

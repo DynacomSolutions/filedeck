@@ -244,7 +244,7 @@ async fn the_claim_of_the_hub_picks_the_view_and_the_account_view_fails_closed()
     assert_eq!(drives.len(), 1);
     assert_eq!(drives[0]["id"], "restricted");
     assert_eq!(drives[0]["restricted"], true);
-    assert_eq!(drives[0]["groups"][0]["name"], "Other (no access)");
+    assert_eq!(drives[0]["groups"][0]["name"], "No access");
     assert_eq!(body["labels"], json!([]));
 }
 

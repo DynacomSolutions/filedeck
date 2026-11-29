@@ -35,9 +35,9 @@ fn fold_into(rest: Option<Group>, hidden: &Group) -> Group {
 /// The storage view of one account, by what it may open (`may_open` answers for a list of folders).
 ///
 /// - A group stays only when the account may open every folder of its rule. The bytes of the other groups on a drive go into one
-///   "Other (no access)" part, with no name, no path and no IO labels, so the totals stay right.
+///   "No access" part, with no name, no path and no IO labels, so the totals stay right.
 /// - A drive stays only when the account may open one of its mount points or one of its groups. Its mount points are named only where the
-///   account may open them. Every other drive of the node folds into one node-level "Other (no access)" drive: its size only.
+///   account may open them. Every other drive of the node folds into one node-level "No access" drive: its size only.
 pub fn restrict_groups(
     report: &AgentGroups,
     rules: &[GroupRule],
