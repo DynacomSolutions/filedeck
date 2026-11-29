@@ -158,6 +158,20 @@ impl Jobs {
         })
     }
 
+    /// Jobs that are queued or running.
+    pub(crate) fn live_count(&self) -> usize {
+        lock(&self.inner)
+            .jobs
+            .iter()
+            .filter(|j| j.state.live())
+            .count()
+    }
+
+    /// Wake-ups of every change of a job (a job made, started or ended, and the stop).
+    pub(crate) fn changed(&self) -> &Notify {
+        &self.changed
+    }
+
     pub fn is_stopping(&self) -> bool {
         self.stopping.load(Ordering::SeqCst)
     }

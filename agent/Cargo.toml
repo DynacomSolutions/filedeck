@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/fd-core", "crates/fd-events", "crates/fd-fs", "crates/fd-http", "crates/fd-store", "crates/fd-watch", "crates/filedeckd"]
+members = ["crates/fd-core", "crates/fd-events", "crates/fd-fs", "crates/fd-groups", "crates/fd-http", "crates/fd-store", "crates/fd-watch", "crates/filedeckd"]
 resolver = "2"
 
 [workspace.package]
@@ -33,6 +33,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 fd-core = { path = "crates/fd-core" }
 fd-events = { path = "crates/fd-events" }
 fd-fs = { path = "crates/fd-fs" }
+fd-groups = { path = "crates/fd-groups" }
 fd-http = { path = "crates/fd-http" }
 fd-store = { path = "crates/fd-store" }
 fd-watch = { path = "crates/fd-watch" }
