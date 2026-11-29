@@ -462,4 +462,4 @@ ETA: 2026-11-30 06:00 ICT
 
 | ID | Task | Status | Owner | Branch | Depends | ETA | Notes |
 |---|---|---|---|---|---|---|---|
-| 243 | Pod CLI: `filedeck ls`, `filedeck cat` and `filedeck cp <node:/path> <local>` | in_progress | FileDeck coordinator thread | feat/cli-file-read | | 2026-11-30 06:00 ICT | Read only. cp is ranged and resumable<br>Goes ahead of row 242<br>Baked in the .cluster agent-runtime image: Dockerfile fetches cli.ts and du-cli.ts from FILEDECK_REF with sha256 pins<br>Image step waits for the cluster coordinator's word |
+| 243 | Pod CLI: `filedeck ls`, `filedeck cat` and `filedeck cp <node:/path> <local>` | blocked | FileDeck coordinator thread | feat/cli-file-read | | 2026-11-30 12:00 ICT | Code merged in https://github.com/DynacomSolutions/filedeck/pull/356 (dc78c17). Live proof from a pod: ls, cat range, cp resume with matching sha256<br>Image step: .cluster agent-runtime Dockerfile needs 5 files (cli, du-cli, cli-auth, groups-cli, fs-cli) at the new ref with sha256 pins<br>Waits for the cluster coordinator (agent-runtime image change)<br>Gap: with sign-in on, fs/list and fs/read need a session or a new token scope |
