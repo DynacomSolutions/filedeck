@@ -1,7 +1,8 @@
 export interface NodeStatus {
   sampledAt: number;
   sizeStore: { available: boolean; damaged: boolean };
-  roots: { path: string; scannedAt: number | null; fullScan: boolean; state: "missing" | "partial" | "current" | "stale" | "unknown" }[];
+  /** `restricted`: the roots that the account has no access to, as one entry (status-view.ts): `path` is "No access" and nothing else is known */
+  roots: { path: string; scannedAt: number | null; fullScan: boolean; state: "missing" | "partial" | "current" | "stale" | "unknown"; restricted?: true }[];
   watcher: {
     kind: "native" | "fanotify";
     running: boolean;
@@ -17,7 +18,7 @@ export interface NodeStatus {
     lostEvents: number;
     unresolved: number | null;
     unwatchedPaths: string[];
-    coverage: { path: string; state: "watched" | "unwatched" | "unknown" }[];
+    coverage: { path: string; state: "watched" | "unwatched" | "unknown"; restricted?: true }[];
   };
   journal: {
     serving: boolean;

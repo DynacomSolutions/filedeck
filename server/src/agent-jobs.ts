@@ -211,6 +211,11 @@ export function sizeAccess(
       const ok = exact ? insideGrants(cfg.root, grants, p) : ((v: string) => grants.some((g) => g.path === "/" || v === g.path || v.startsWith(g.path + "/")))("/" + cleanVirtual(p).join("/"));
       if (!ok) throw new FsError(403, "outside your folders");
     },
+    async uid(c) {
+      // (act as root: the root process, uid 0)
+      if (isAsRoot(claimOf(c))) return 0;
+      return (await specOf(c)).account.uid;
+    },
     owner: (c) => ownerOf(claimOf(c)),
     follows: (c, id) => o.followers.add(ownerOf(claimOf(c)), id),
     view(c, v) {

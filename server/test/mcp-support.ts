@@ -93,7 +93,7 @@ export function fakeAgent() {
     return c.json(await viewNodeStatus(status as never, may));
   });
   app.get("/api/v1/view/pressure", async (c) => c.json({ filesystems: await viewFilesystems([{ path: "/data", level: "ok", freePercent: 40 }, { path: "/data/payroll", level: "critical", freePercent: 1 }], may) }));
-  app.get("/api/v1/view/disk-pressure", (c) => c.json({ source: "fake", at: 1, psi: { full: { avg10: 2.5 } }, disks: [{ name: "sda", util: 40, consumers: [] }, { name: "Other (no access)", util: 5, consumers: [], restricted: true }] }));
+  app.get("/api/v1/view/disk-pressure", (c) => c.json({ source: "fake", at: 1, psi: { full: { avg10: 2.5 } }, disks: [{ name: "sda", util: 40, consumers: [] }, { name: "No access", util: 5, consumers: [], restricted: true }] }));
   app.get("/api/v1/view/changes", (c) => {
     const lines = state.changes;
     const body = filterNdjson(new ReadableStream<Uint8Array>({ start(ctl) { for (const l of lines) ctl.enqueue(new TextEncoder().encode(JSON.stringify(l) + "\n")); ctl.close(); } }), (l) => viewChangeLine(l, may));

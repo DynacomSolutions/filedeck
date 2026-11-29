@@ -137,12 +137,17 @@ test("hub answers every signed-in account with the node's view, and refuses nobo
     assert.equal((await call("/api/status")).status, 401);
     const member = await signIn("reader");
     // an account that is not an administrator is answered by the agent's view route (status-view.ts). This agent has sign-in off, so it has
-    // no account to check folders for: every folder is open to it, as for the file panels. Every spelling of the path is the same route.
+    // no account whose folders it could check, and it refuses (fail closed): the hub shows the node as unavailable, never the full status.
+    // (A hub with sign-in on over agents with sign-in off is a mixed setup: administrators are served, other accounts see those nodes unavailable.)
     const plain = await call("/api/status", { headers: member });
     assert.equal(plain.status, 200);
-    assert.deepEqual((await plain.json() as { nodes: { node: string; state: string }[] }).nodes.map(({ node, state }) => [node, state]), [["a", "available"]]);
+    const shown = await plain.json() as { nodes: { node: string; state: string; reason?: string; status?: unknown }[] };
+    assert.deepEqual(shown.nodes.map(({ node, state }) => [node, state]), [["a", "unavailable"]]);
+    assert.ok(!("status" in shown.nodes[0]!));
     for (const route of ["/api/node-status", "/api/node%2Dstatus", "/api%2Fnode-status", "//api//node-status/", "/api/./node-status", "/api/%2e%2fnode-status", "/API/NODE-STATUS"]) {
-      assert.equal((await call("/api/nodes/a" + route, { headers: member })).status, 200, route);
+      const r = await call("/api/nodes/a" + route, { headers: member });
+      assert.equal(r.status, 403, route);
+      assert.doesNotMatch(await r.text(), /sizeStore|roots/, route);
     }
     assert.equal((await call("/api/nodes/a/api/node-status", { headers: member, method: "POST" })).status, 403, "a method other than GET stays refused");
     assert.equal((await call("/api/status?node=b", { headers: member })).status, 403, "a node the account may not use is refused as before");

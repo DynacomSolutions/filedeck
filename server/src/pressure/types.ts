@@ -30,6 +30,8 @@ export interface Consumer {
   pid?: number;
   comm?: string;
   path?: string;
+  /** the load that an account has no access to, as one (status-view.ts): the load only, with no name, path, process, cgroup or workload */
+  restricted?: true;
   /** a link from an operator label rule (FILEDECK_PRESSURE_LABELS) */
   link?: string;
   rIops: number;

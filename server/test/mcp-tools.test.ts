@@ -137,14 +137,14 @@ test("sign-in on: an administrator account reads everything, a plain account can
   assert.notEqual(health.isError, true);
   const own = health.structuredContent!.nodes[0];
   assert.equal(own.state, "available");
-  assert.deepEqual(own.status.roots.map((r: { path: string }) => r.path), ["/data/open"]);
+  assert.deepEqual(own.status.roots.map((r: { path: string }) => r.path), ["/data/open", "No access"]);
   assert.ok(!JSON.stringify(health.structuredContent).includes("payroll"));
   assert.deepEqual(own.status.journal.subscribers, { socket: 0, http: 0, internal: 0 });
   // storage groups are no longer admin-only: a plain account is answered with what it may open, and the rest as one part with no name
   const seen = await call(p, "filedeck_storage_groups");
   assert.notEqual(seen.isError, true);
   const plainGroups = (seen.structuredContent!.groups as { nodes: { drives: { groups: { name: string; restricted?: boolean; paths?: string[] }[] }[] }[] }).nodes[0]!.drives[0]!.groups;
-  assert.deepEqual(plainGroups.map((g) => g.name), ["Open", "Other (no access)"]);
+  assert.deepEqual(plainGroups.map((g) => g.name), ["Open", "No access"]);
   assert.equal(plainGroups[1]!.restricted, true);
   assert.ok(!JSON.stringify(seen.structuredContent).includes("Payroll") && !JSON.stringify(seen.structuredContent).includes("/data/payroll"));
   // an administrator account is answered with every group
