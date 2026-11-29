@@ -406,6 +406,7 @@ ETA: 2026-11-28 14:00 ICT
 | 217 | Disk pressure in the MCP server | done | FileDeck coordinator thread | https://github.com/DynacomSolutions/filedeck/pull/324 | 29.207, 31.214 | 2026-11-28 11:00 ICT | Tools for disk snapshots and top consumers<br>A disk pressure event subscription |
 | 218 | Release and prove disk pressure on the first node, then all nodes | todo | FileDeck coordinator thread | | 31.214, 31.216 | 2026-11-28 14:00 ICT | First proof on the root NVMe and the second NVMe, with the real top consumers<br>Then every node |
 | 230 | Add a drive legitimacy, speed and fill test | todo | | | | | Thomas, 27 Nov 20:02 ICT: "worth adding to FileDeck".<br>Test each drive: real capacity, read and write speed, and fill behaviour.<br>Thread: t3-thread://v2/f3837a5f-1d84-4e86-83e2-67f505c42446/4ee6e042-5612-4475-9fca-623eeb6e257b |
+| 238 | FileDeck CLI and read-only API token in every agent pod | todo | FileDeck coordinator thread | | | | Asked 29 Nov by the MacBook storage thread: its pod has no FILEDECK_URL or FILEDECK_TOKEN, so `filedeck du` fails<br>Now: Cloudwarden key FILEDECK_API_TOKEN (project filedeck), FILEDECK_URL=https://files.dynacom.dev<br>Fix: ship the CLI and the token in pod images or a projected Secret (.cluster). Paused by the owner 29 Nov |
 
 ## 32. File sync
 
