@@ -118,3 +118,23 @@ helm.sh/chart: {{ printf "%s-%s" .root.Chart.Name .root.Chart.Version | replace 
 {{- end -}}
 {{- end -}}
 {{- end -}}
+
+{{- /*
+  The hub's network sources as one JSON array: `sources` as written, then each `objectStores` entry as a source of type objectstore
+  (read-only S3 API, every bucket of the store). Only non-secret fields: the credentials come from the Secret the entry names.
+*/}}
+{{- define "filedeck.allSources" -}}
+{{- $out := list -}}
+{{- range .Values.sources -}}{{- $out = append $out . -}}{{- end -}}
+{{- range $i, $o := .Values.objectStores -}}
+{{- if not (regexMatch "^[a-z0-9][a-z0-9-]{0,31}$" (toString ($o.name | default ""))) -}}
+{{- fail (printf "objectStores[%d].name must be 1 to 32 characters of a-z, 0-9 and -" $i) -}}
+{{- end -}}
+{{- if not $o.endpoint -}}{{- fail (printf "objectStores[%d].endpoint is required (for example http://hoarddb-objectstore.hoarddb.svc.cluster.local:8080)" $i) -}}{{- end -}}
+{{- if not $o.existingSecret -}}{{- fail (printf "objectStores[%d].existingSecret is required: the Secret with accessKeyId and secretAccessKey" $i) -}}{{- end -}}
+{{- $s := dict "name" $o.name "type" "objectstore" "host" $o.endpoint "root" "/" "secretRef" $o.existingSecret -}}
+{{- if $o.region -}}{{- $_ := set $s "options" (dict "region" $o.region) -}}{{- end -}}
+{{- $out = append $out $s -}}
+{{- end -}}
+{{- toJson $out -}}
+{{- end -}}

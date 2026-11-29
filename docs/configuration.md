@@ -83,3 +83,23 @@ Hub settings. See [MCP server](mcp.md). The server is off unless `FILEDECK_MCP_P
 - `FILEDECK_MCP_ALLOWED_HOSTS`: host names (host or host:port, separated by commas) that the MCP listener answers to. Any other `Host` header gets 421. Empty (the default) means any host. It is not `FILEDECK_ALLOWED_HOSTS`: clients in the cluster use the name of the Service. The `Origin` check stays on. Chart: `hub.mcp.allowedHosts`.
 
 With `FILEDECK_MCP_PORT` set and no way to start the listener (no grants file, no or invalid TLS files), the hub logs the reason and exits with code 2. It does not run on without MCP.
+
+## Object stores
+
+An object store is a read-only source that speaks the standard S3 API (HoardDB, MinIO, Ceph, AWS). It lists every bucket of the key as a top folder. Key prefixes are folders. Files show the size and the time from the listing. A preview reads the bytes with a ranged `GetObject`, and a download streams through the hub. There is no public URL.
+
+Chart values (off by default; an empty list changes nothing):
+
+```yaml
+objectStores:
+  - name: hoarddb
+    endpoint: http://hoarddb-objectstore.hoarddb.svc.cluster.local:8080
+    region: auto
+    existingSecret: filedeck-s3
+```
+
+The Secret holds `accessKeyId` and `secretAccessKey`, and optionally `token`, `region` and `endpoint`. A `region` or `endpoint` in the Secret wins over the entry. The hub signs every call with SigV4 (service `s3`), path style only, so bucket names such as `tenant.bucket` or `a_b` work. The store is a `sources` entry of type `objectstore` underneath (`FILEDECK_SOURCES`), with the Secret mounted at `FILEDECK_SOURCE_SECRETS/<name>/`. A missing Secret leaves the store offline.
+
+The calls are `ListBuckets`, `ListObjectsV2` (prefix, `/` delimiter, `encoding-type=url`), `HeadObject` and `GetObject` with a `Range`. A listing always follows `NextContinuationToken` while `IsTruncated` is true, because a page can end sooner than the limit. A `503 SlowDown` is tried again with a growing wait (6 tries). A folder has no size of its own: the panel shows the sum of the files of the folder only when the listing is complete.
+
+Nothing changes in a store: the hub refuses every change for everyone, administrators too, and the web app hides copy, move, delete, rename, edit and upload there. With sign-in on, a store is like any network source: administrators and accounts with a grant see it (the grant of an object store is read only), and every other account gets "No access" and never the contents. Credentials are never logged or sent to the browser.

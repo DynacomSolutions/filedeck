@@ -387,6 +387,19 @@ managedNodes:
 
 sources: []
 
+# Object stores (S3 API, read only): every bucket of a store shows as a top folder, key prefixes as folders. Standard S3 only
+# (ListBuckets, ListObjectsV2, HeadObject, GetObject with Range), SigV4, path-style. Off by default (an empty list changes nothing).
+# Each entry: name (a-z, 0-9, -), endpoint (http(s) URL), optional region (default "auto"), and existingSecret: the name of a Secret with
+# the keys accessKeyId and secretAccessKey (optional: token, region, endpoint; the Secret's endpoint and region win over the entry's).
+# The Secret is mounted into the hub only; a missing Secret leaves the store offline instead of blocking the hub. With sign-in on, only
+# administrators and accounts with a grant to the store see it. Example for HoardDB:
+#   objectStores:
+#     - name: hoarddb
+#       endpoint: http://hoarddb-objectstore.hoarddb.svc.cluster.local:8080
+#       region: auto
+#       existingSecret: filedeck-s3
+objectStores: []
+
 # Scratch servers for exercising the network sources (SFTP, WebDAV and SMB through rclone/Samba, S3 through MinIO),
 # each on its own emptyDir, no ingress, and a NetworkPolicy that lets only the hub reach them. Off by default. When
 # enabled, `sealed` must hold SealedSecret ciphertext (sealed-secrets controller, strict scope: name `secretName` in
