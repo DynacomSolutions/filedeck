@@ -7,6 +7,7 @@ import { Readable } from "node:stream";
 import { createAgent } from "../src/agent.ts";
 import { loadConfig } from "../src/config.ts";
 import { FsError } from "../src/fsops.ts";
+import { spawnSandboxed } from "../src/sandbox.ts";
 import { BLENDER_SCRIPT, ModelConverter, convertKind, converterFor, findProgram, type ModelInput } from "../src/model-convert.ts";
 
 const tmp = () => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-model-")));
@@ -18,14 +19,20 @@ const fake = (name: string, body: string) => {
   fs.writeFileSync(f, `#!/bin/sh\necho x >> "${bin}/${name}.runs"\n${body}\n`, { mode: 0o755 });
   return f;
 };
-const runs = (name: string) => (fs.existsSync(path.join(bin, name + ".runs")) ? fs.readFileSync(path.join(bin, name + ".runs"), "utf8").split("\n").filter(Boolean).length : 0);
+// Runs are counted where the program is started (the script cannot always write beside itself: a confined converter has no write access there)
+// and, for the route tests, by the script's own counter file.
+const started = new Map<string, number>();
+const runs = (name: string) => Math.max(started.get(path.join(bin, name)) ?? 0, fs.existsSync(path.join(bin, name + ".runs")) ? fs.readFileSync(path.join(bin, name + ".runs"), "utf8").split("\n").filter(Boolean).length : 0);
 const GLB = `printf 'glTF\\002\\000\\000\\000................' > "$OUT"`;
 
 before(() => {
   dir = tmp();
   outside = tmp();
   cache = path.join(tmp(), "c");
+  fs.chmodSync(path.dirname(cache), 0o711);
   bin = tmp();
+  // as root the converter runs as user 65534 (CI runs the tests as root): it must reach its program and append to its run counter
+  fs.chmodSync(bin, 0o777);
   fs.writeFileSync(path.join(dir, "scene.usda"), "#usda 1.0\n");
   fs.writeFileSync(path.join(dir, "level.uasset"), "UASSET");
   fs.writeFileSync(path.join(dir, "mesh.stl"), "solid x\nendsolid x\n");
@@ -73,7 +80,7 @@ test("findProgram searches only absolute PATH folders and wants an executable fi
 const limits = { maxInputBytes: 1024, maxOutputBytes: 4096, timeoutMs: 5000, concurrency: 1, cacheMax: 1 << 20, blender: "blender", uasset: undefined as string | undefined };
 const input = (over: Partial<ModelInput> = {}): ModelInput => ({ id: "id1", name: "x.uasset", size: 6, open: async () => Readable.from([Buffer.from("UASSET")]), ...over });
 const make = (prog: string, o: Partial<typeof limits> = {}, dirName = "c1") =>
-  new ModelConverter({ ...limits, uasset: prog, ...o, dir: path.join(cache, dirName), find: async (c) => (c === prog ? prog : null) });
+  new ModelConverter({ ...limits, uasset: prog, ...o, dir: path.join(cache, dirName), find: async (c) => (c === prog ? prog : null), spawn: (cmd, args, o) => (started.set(cmd, (started.get(cmd) ?? 0) + 1), spawnSandboxed(cmd, args, o)) });
 // the plain converter is called `<program> <input> <output>`
 const wrap = (name: string, body: string) => fake(name, `OUT="$2"\n${body}`);
 
@@ -107,7 +114,7 @@ test("limits: input size, output size, time", async () => {
   const liar = make(wrap("liar", GLB), { maxInputBytes: 8 }, "c-liar");
   await assert.rejects(liar.get(input({ size: 1, open: async () => Readable.from([Buffer.alloc(64)]) })), (e: FsError) => e.status === 413);
   assert.equal(runs("liar"), 0);
-  const huge = make(wrap("huge", `head -c 100000 /dev/zero | tr '\\0' 'g' > "$OUT"; sleep 5`), { maxOutputBytes: 4096, timeoutMs: 20000 }, "c-huge");
+  const huge = make(wrap("huge", `yes gggggggggggggggggggggggggggggggg | head -c 100000 > "$OUT"; sleep 5`), { maxOutputBytes: 4096, timeoutMs: 20000 }, "c-huge");
   const t0 = Date.now();
   await assert.rejects(huge.get(input()), (e: FsError) => e.status === 413 && /converted model too large/.test(e.message));
   assert.ok(Date.now() - t0 < 4000, "the program is stopped as soon as its output passes the limit");

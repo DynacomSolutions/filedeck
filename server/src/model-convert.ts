@@ -224,7 +224,10 @@ export class ModelConverter {
   private async run(i: ModelInput, conv: ConverterSpec, ext: string): Promise<Buffer> {
     const root = typeof process.getuid === "function" && process.getuid() === 0;
     const base = this.cacheOk ? this.o.dir : os.tmpdir();
-    await fs.mkdir(base, { recursive: true, mode: 0o700 }).catch(() => undefined);
+    await fs.mkdir(base, { recursive: true, mode: 0o711 }).catch(() => undefined);
+    // the converter runs as another user (65534) when the agent is root: it must be able to pass through this folder to its own work
+    // folder, so the folder is passable (0711) but not listable; the GLB shard folders and files below it stay private
+    if (root) await fs.chmod(base, 0o711).catch(() => undefined);
     const work = await fs.mkdtemp(path.join(base, "work-"));
     try {
       await fs.chmod(work, 0o700);
@@ -263,6 +266,8 @@ export class ModelConverter {
     try {
       child = await start(conv.cmd, conv.args(input, output, ext), {
         readWrite: [work],
+        // the program's own folder (and where a link to it leads), for a converter that does not live in a system folder
+        readExec: [...new Set([path.dirname(conv.cmd), path.dirname(await fs.realpath(conv.cmd).catch(() => conv.cmd))])],
         cwd: work,
         env: { PATH: "/usr/bin:/bin:/usr/local/bin", HOME: work, TMPDIR: work, LANG: "C" },
         stdio: ["ignore", "ignore", "ignore"],
