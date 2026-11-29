@@ -212,6 +212,7 @@ test("one conversion at a time on the machine: a second process is refused, and 
 
 test("the cache folder: a link is never followed, nothing outside is changed, and the cache is tried again after a delay", async () => {
   const root = tmp();
+  fs.chmodSync(root, 0o711); // as root the converter runs as user 65534 and must pass through the folders above its work folder
   const target = tmp();
   fs.chmodSync(target, 0o755);
   const before = fs.statSync(os.tmpdir()).mode;
