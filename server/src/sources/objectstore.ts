@@ -13,6 +13,11 @@ const IDLE_TIMEOUT_MS = 30_000;
 const RETRY_AFTER_CAP_MS = 30_000;
 /** Attempts for the cheap checks (the online dot, the policy probe): a busy store is asked once more, not six times. */
 const CHECK_ATTEMPTS = 2;
+/**
+ * The longest one call that is not a download may take, from the request to the end of its answer. The SDK drops its socket timer when the
+ * headers arrive, so an answer whose body stalls (a listing, the bucket list) would hold the call, and the shared bucket request, for ever.
+ */
+const CALL_DEADLINE_MS = 120_000;
 /** The most pages one listing follows: a store that cuts every page to a row could otherwise keep a listing busy for ever. */
 const MAX_PAGES = Math.floor(MAX_LIST / 100) + 10;
 /** A plain bucket that has the name of a tenant is listed under this suffix, so the tenant keeps its name. */
@@ -159,7 +164,11 @@ export function withIdleWatchdog(body: Readable, ms: number): Readable {
   body.on("resume", arm);
   body.on("pause", stop);
   body.on("end", stop);
-  body.on("close", stop);
+  // the connection closed before the body ended (a reset, a cut): the consumer must see an error, not a short object
+  body.on("close", () => {
+    stop();
+    if (!body.readableEnded && !out.destroyed) out.destroy(Object.assign(new Error("the object store closed the connection before the end"), { code: "ECONNRESET" }));
+  });
   body.on("error", (e) => (stop(), out.destroy(e)));
   out.on("close", () => (stop(), body.destroy()));
   body.pipe(out);
@@ -181,11 +190,13 @@ export class ObjectStoreBackend implements SourceBackend {
   private readonly client: S3Client;
   private readonly retry: RetryPolicy;
   private readonly bodyIdleMs: number;
+  private readonly deadlineMs: number;
 
-  constructor(cfg: SourceConfig, creds: () => Promise<Credentials>, retry?: Partial<RetryPolicy> & { idleMs?: number; bodyIdleMs?: number }) {
+  constructor(cfg: SourceConfig, creds: () => Promise<Credentials>, retry?: Partial<RetryPolicy> & { idleMs?: number; bodyIdleMs?: number; deadlineMs?: number }) {
     const o = (cfg.options ?? {}) as ObjectStoreOptions;
     this.retry = { ...DEFAULT_RETRY, ...retry };
     this.bodyIdleMs = retry?.bodyIdleMs ?? retry?.idleMs ?? IDLE_TIMEOUT_MS;
+    this.deadlineMs = retry?.deadlineMs ?? CALL_DEADLINE_MS;
     // the endpoint, the region and the keys each ask for the Secret on every call: read its files once in a while, not ten times a call
     const raw = creds;
     let held: { at: number; value: Promise<Credentials> } | undefined;
@@ -225,17 +236,22 @@ export class ObjectStoreBackend implements SourceBackend {
 
   /**
    * One call with SlowDown retries (exponential backoff with jitter, a `Retry-After` of the store is honoured) and a mapped error.
-   * `attempts` lowers the tries for cheap checks; `signal` stops the call and its retries when the client has gone.
+   * `attempts` lowers the tries for cheap checks; `signal` stops the call and its retries when the client has gone. Every attempt that
+   * is not a download (`deadline: false`) also has a deadline for the whole answer, body included: past it the call fails with 504.
    */
-  private async call<T>(fn: (abortSignal?: AbortSignal) => Promise<T>, what: string, o: { attempts?: number; signal?: AbortSignal } = {}): Promise<T> {
+  private async call<T>(fn: (abortSignal?: AbortSignal) => Promise<T>, what: string, o: { attempts?: number; signal?: AbortSignal; deadline?: boolean } = {}): Promise<T> {
     const { baseMs, maxMs } = this.retry;
     const attempts = Math.min(this.retry.attempts, o.attempts ?? this.retry.attempts);
     const sleep = this.retry.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
     for (let n = 1; ; n++) {
       if (o.signal?.aborted) throw new FsError(400, "canceled");
+      const late = o.deadline === false ? undefined : AbortSignal.timeout(this.deadlineMs);
+      const signals = [o.signal, late].filter((x): x is AbortSignal => !!x);
       try {
-        return await fn(o.signal);
+        return await fn(signals.length > 1 ? AbortSignal.any(signals) : signals[0]);
       } catch (e) {
+        // the deadline ended it (and the client is still there): a plain timeout, not a retry
+        if (late?.aborted && !o.signal?.aborted) throw new FsError(504, "the object store did not answer in time");
         if (n < attempts && !o.signal?.aborted && (isSlowDown(e) || isTransient(e))) {
           await sleep(Math.max(Math.min(maxMs, baseMs * 2 ** (n - 1)) * (0.5 + Math.random() / 2), retryAfterMs(e)));
           continue;
@@ -522,7 +538,7 @@ export class ObjectStoreBackend implements SourceBackend {
               { abortSignal },
             ),
           "read",
-          { signal },
+          { signal, deadline: false }, // a download has the idle watchdog instead: it may last as long as the consumer takes
         ),
       );
     } catch (e) {
@@ -532,7 +548,8 @@ export class ObjectStoreBackend implements SourceBackend {
     }
     if (!r.Body) throw new FsError(502, "remote read failed");
     // a Range was asked for: only 206 is the slice. A 200 is the whole object from a store that ignored the Range, and the caller would take it for the slice
-    if (range && r.$metadata?.httpStatusCode !== 206) {
+    const wholeIsSlice = range && range.start === 0 && r.ContentLength === range.end + 1; // a 200 that is exactly the slice asked for
+    if (range && r.$metadata?.httpStatusCode !== 206 && !wholeIsSlice) {
       (r.Body as Readable).destroy?.();
       throw new FsError(502, "the object store ignored the byte range");
     }

@@ -43,6 +43,11 @@ export interface FixtureOptions {
   ignoreRange?: boolean | "with-header";
   /** answer a GetObject with 200, the first N bytes and then nothing: a body that stalls half way */
   stallAfter?: number;
+  /** answer the headers of ListBuckets (or ListObjectsV2) and the start of the XML, then nothing: a body that stalls */
+  stallBucketsBody?: boolean;
+  stallListBody?: boolean;
+  /** answer a GetObject with 200, the first N bytes and then close the connection */
+  closeAfter?: number;
   /** never answer a request on a bucket (a stalled connection) */
   stall?: boolean;
   /** called for every request, before it is answered, with its number */
@@ -159,6 +164,10 @@ export async function startObjectStore(o: FixtureOptions): Promise<FixtureStore>
     const key = segs.slice(1).map(decodeURIComponent).join("/");
     if (req.method !== "GET" && req.method !== "HEAD") return err(res, 405, "MethodNotAllowed", head);
 
+    if (bucket === "" && o.stallBucketsBody) {
+      res.writeHead(200, { "content-type": "application/xml" });
+      return void res.write(`<?xml version="1.0" encoding="UTF-8"?><ListAllMyBucketsResult><Buckets>`); // never ended
+    }
     if (bucket === "") {
       let body = `<ListAllMyBucketsResult><Owner><ID>tenant</ID><DisplayName>tenant</DisplayName></Owner><Buckets>`;
       const all = [...data.keys()];
@@ -179,6 +188,10 @@ export async function startObjectStore(o: FixtureOptions): Promise<FixtureStore>
       return xml(res, 403, `<Error><Code>AccessDenied</Code><Message>hidden by policy (read_all_exclude_tenants)</Message></Error>`);
     }
 
+    if (key === "" && o.stallListBody && url.searchParams.get("list-type") === "2") {
+      res.writeHead(200, { "content-type": "application/xml" });
+      return void res.write(`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><Name>${esc(bucket)}</Name>`); // never ended
+    }
     if (key === "" && url.searchParams.get("list-type") === "2") {
       const prefix = url.searchParams.get("prefix") ?? "";
       const delim = url.searchParams.get("delimiter") ?? "";
@@ -235,6 +248,10 @@ export async function startObjectStore(o: FixtureOptions): Promise<FixtureStore>
     }
     if (o.ignoreRange === "with-header" && r && !head) h["content-range" as keyof typeof h] = `bytes 0-${obj.body.length - 1}/${obj.body.length}` as never;
     res.writeHead(200, { ...h, "content-length": obj.body.length });
+    if (!head && o.closeAfter !== undefined) {
+      res.write(obj.body.subarray(0, o.closeAfter));
+      return void setTimeout(() => res.socket?.destroy(), 20);
+    }
     if (!head && o.stallAfter !== undefined) return void res.write(obj.body.subarray(0, o.stallAfter)); // never ended
     return res.end(head ? undefined : obj.body);
   });

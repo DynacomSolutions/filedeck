@@ -925,7 +925,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
     onDragStart: (e: React.DragEvent) => {
       const paths = sel.has(en.path) ? selected() : [en.path];
       if (!sel.has(en.path)) (onClearOthers(), setSel(new Set([en.path])), setCursor(en.path));
-      setDrag(e, { node, paths });
+      setDrag(e, { node, paths }, frozen);
     },
     onDragOver: isDir ? (e: React.DragEvent) => dragOver(e, en.path) : undefined,
     onDrop: isDir ? (e: React.DragEvent) => drop(e, en.path) : undefined,

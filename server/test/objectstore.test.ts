@@ -35,7 +35,7 @@ const creds = async () => ({ accessKeyId: KEY, secretAccessKey: SECRET });
 const fast = { baseMs: 1, maxMs: 4, sleep: async () => undefined };
 
 let store: FixtureStore;
-const make = (cfg: Partial<{ creds: () => Promise<Record<string, string>>; host: string; options: Record<string, unknown> }> = {}, retry: Partial<RetryPolicy> & { idleMs?: number; bodyIdleMs?: number } = fast) =>
+const make = (cfg: Partial<{ creds: () => Promise<Record<string, string>>; host: string; options: Record<string, unknown> }> = {}, retry: Partial<RetryPolicy> & { idleMs?: number; bodyIdleMs?: number; deadlineMs?: number } = fast) =>
   new ObjectStoreBackend({ name: "hoard", type: "objectstore", host: cfg.host ?? store.endpoint, root: "/", options: cfg.options ?? { region: "auto" } }, cfg.creds ?? creds, retry);
 
 before(async () => {
@@ -674,5 +674,75 @@ test("objectstore: a Range answered with anything but 206 is refused; a read pas
   } finally {
     await b.close();
     await s.close();
+  }
+});
+
+test("objectstore: an answer whose body stalls ends at the deadline with 504: the bucket list, a listing and a HEAD", async () => {
+  const t0 = Date.now();
+  // the SDK drops its socket timer at the headers, so only the deadline ends these; the production idle time (30 s) is left as it is
+  const sb = await once({ buckets, stallBucketsBody: true });
+  const bb = make({ host: sb.endpoint }, { attempts: 1, deadlineMs: 400 });
+  try {
+    const both = await Promise.allSettled([bb.list("/"), bb.list("/tenant")]);
+    for (const r of both) assert.ok(r.status === "rejected" && (r.reason as FsError).status === 504, "every caller that joined the shared request gets the 504");
+    assert.equal(sb.requests.filter((r) => r.path === "/").length, 1, "one shared request");
+  } finally {
+    await bb.close();
+    await sb.close();
+  }
+  const sl = await once({ buckets: { b: { "p/1": "x" } }, stallListBody: true });
+  const bl = make({ host: sl.endpoint }, { attempts: 1, deadlineMs: 400 });
+  try {
+    await assert.rejects(() => bl.list("/b/p"), (e: FsError) => e.status === 504);
+  } finally {
+    await bl.close();
+    await sl.close();
+  }
+  const sh = await once({ buckets: { b: { k: "x" } }, stall: true });
+  const bh = make({ host: sh.endpoint }, { attempts: 1, deadlineMs: 400 });
+  try {
+    await assert.rejects(() => bh.stat("/b/k"), (e: FsError) => e.status === 504);
+  } finally {
+    await bh.close();
+    await sh.close();
+  }
+  assert.ok(Date.now() - t0 < 10_000);
+  // a caller that left is a cancel, not a timeout; and a store that answers in time is not touched by the deadline
+  const ok = await once({ buckets });
+  const bo = make({ host: ok.endpoint }, { deadlineMs: 5000 });
+  try {
+    assert.ok((await bo.list("/")).length > 0);
+  } finally {
+    await bo.close();
+    await ok.close();
+  }
+});
+
+test("objectstore: a body cut by the connection is an error for the reader, not a short object; a 200 that is exactly the slice is accepted", async () => {
+  const cut = await once({ buckets: { b: { k: "0123456789".repeat(1000) } }, closeAfter: 100 });
+  const b = make({ host: cut.endpoint }, { attempts: 1 });
+  try {
+    const body = await b.read("/b/k");
+    await assert.rejects(
+      async () => {
+        for await (const c of body) void c;
+      },
+      (e: NodeJS.ErrnoException) => /closed the connection|aborted|reset|socket/i.test(e.message) || e.code === "ECONNRESET" || e.code === "ERR_STREAM_PREMATURE_CLOSE",
+    );
+  } finally {
+    await b.close();
+    await cut.close();
+  }
+  const whole = await once({ buckets: { b: { k: "0123456789" } }, ignoreRange: true });
+  const bw = make({ host: whole.endpoint });
+  try {
+    const chunks: Buffer[] = [];
+    for await (const c of await bw.read("/b/k", { start: 0, end: 9 })) chunks.push(c as Buffer);
+    assert.equal(Buffer.concat(chunks).toString(), "0123456789", "a 200 with the whole object is the slice 0-9 of a 10 byte object");
+    await assert.rejects(() => bw.read("/b/k", { start: 0, end: 4 }), (e: FsError) => e.status === 502);
+    await assert.rejects(() => bw.read("/b/k", { start: 1, end: 9 }), (e: FsError) => e.status === 502);
+  } finally {
+    await bw.close();
+    await whole.close();
   }
 });

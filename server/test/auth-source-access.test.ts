@@ -380,6 +380,26 @@ test("taken away mid-job: removing the grant through the admin route ends the ru
   assert.deepEqual(r.json, { error: NO_ACCESS });
 });
 
+test("a destination that turns read-only mid-job stops the running copy: failed, read-only, and no more files than one past the switch", async () => {
+  const { h, s1, s2, grants } = world();
+  bigFolder(s1, 30);
+  s2.writeMs = 50;
+  grants.setForAccount("virt", "guest", { s1: { write: false }, s2: { write: true } });
+  const guest = await signIn(h, "guest");
+  const job = await send(h, "POST", "/api/ops/jobs", guest, { op: "copy", items: [{ node: "s1", path: "/big" }], dst: { node: "s2", dir: "/" }, conflict: "skip" });
+  assert.equal(job.status, 202, job.text);
+  await until("the copy to start writing", () => s2.writes >= 2);
+  // straight in the store (no epoch rise, the session stays): the account keeps s2, but may only read it now
+  grants.setForAccount("virt", "guest", { s1: { write: false }, s2: { write: false } });
+  const written = s2.writes;
+  const end = await jobEnd(h, guest, job.json.id);
+  assert.equal(end.state, "failed");
+  assert.match(end.error ?? "", new RegExp(READ_ONLY));
+  await sleep(200);
+  assert.ok(s2.writes <= written + 1, `the copy went on: ${s2.writes} files, ${written} when s2 turned read-only`);
+  assert.ok(s2.writes < 30, "the copy did not finish");
+});
+
 test("taken away mid-job without an account change: the check on every call stops the job at its next call", async () => {
   const { h, s1, s2, grants } = world();
   bigFolder(s1, 30);
