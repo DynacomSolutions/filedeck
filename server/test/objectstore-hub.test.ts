@@ -8,6 +8,7 @@ import { loadConfig } from "../src/config.ts";
 import { hashPassword } from "../src/auth/store.ts";
 import { SourceGrants } from "../src/auth/source-grants.ts";
 import { ObjectStoreBackend } from "../src/sources/objectstore.ts";
+import { MAX_LIST } from "../src/fsops.ts";
 import type { SystemAuth } from "../src/auth/routes.ts";
 import { startObjectStore, type FixtureStore } from "./objectstore-server.ts";
 
@@ -276,6 +277,14 @@ test("access: an account without a grant gets no store and no content; a grant o
     assert.deepEqual(JSON.parse(text), { error: NO_ACCESS });
     assert.equal(text.includes("tenant") || text.includes("hello"), false, "the store's content reached an account without a grant");
   }
+  // a change asked by an account without a grant is "No access", not the store's "read only": it learns nothing about the store
+  for (const [m, p2, body] of [["POST", "/api/nodes/hoard/api/fs/mkdir", { path: "/tenant/media/x" }], ["POST", "/api/nodes/hoard/api/fs/delete", { paths: ["/tenant/media/readme.txt"] }]] as const) {
+    const r = await send(h, m, p2, { cookie: guest, body });
+    assert.equal(r.status, 403);
+    assert.deepEqual(await json(r), { error: NO_ACCESS });
+  }
+  const up = await send(h, "PUT", "/api/nodes/hoard/api/fs/upload?dir=/tenant/media&name=x.txt", { cookie: guest, raw: "x" });
+  assert.deepEqual(await json(up), { error: NO_ACCESS });
   assert.equal(store.requests.length, startRequests, "the store was not even asked for an account without a grant");
   for (const who of ["reader", "writer", "sadmin", "vadmin"]) {
     const cookie = await signIn(h, who);
@@ -331,4 +340,31 @@ test("hub: a tenant hidden by policy is a locked entry, its 403 is not an authen
     assert.deepEqual(nodes.sources.map((x: { name: string; online: boolean; offlineReason?: string }) => [x.name, x.online, x.offlineReason ?? null]), [["hoard", true, null]]);
   }
   assert.equal((await send(h, "GET", "/api/nodes/hoard/api/fs/list?path=/tenant/media")).status, 200);
+});
+
+test("hub: a listing the backend cut at the limit reaches the web app as truncated, with MAX_LIST entries", async () => {
+  const keys: Record<string, string> = {};
+  for (let i = 0; i < MAX_LIST + 3000; i++) keys[`big/f${String(i).padStart(6, "0")}`] = "";
+  const s = await startObjectStore({ accessKeyId: KEY, secretAccessKey: SECRET, buckets: { b: keys }, cutRows: 1000 });
+  closers.push(() => s.close());
+  const secrets = path.join(tmp, "secrets-big");
+  fs.mkdirSync(path.join(secrets, "hoard"), { recursive: true });
+  fs.writeFileSync(path.join(secrets, "hoard", "accessKeyId"), KEY);
+  fs.writeFileSync(path.join(secrets, "hoard", "secretAccessKey"), SECRET);
+  const h = createHub(
+    loadConfig({
+      FILEDECK_MODE: "hub",
+      FILEDECK_STATIC: tmp,
+      NODES: "",
+      FILEDECK_SOURCES: JSON.stringify([{ name: "hoard", type: "objectstore", host: s.endpoint, secretRef: "s" }]),
+      FILEDECK_SOURCE_SECRETS: secrets,
+      FILEDECK_DIFF_DIR: path.join(tmp, "diff-big"),
+      FILEDECK_VAULT_FILE: path.join(tmp, "vault-big.db"),
+      FILEDECK_JOBS_FILE: path.join(tmp, "jobs-big.db"),
+    } as never),
+  );
+  hubs.push(h);
+  const r = await json(await send(h, "GET", "/api/nodes/hoard/api/fs/list?path=/b/big"));
+  assert.equal(r.entries.length, MAX_LIST);
+  assert.equal(r.truncated, true);
 });

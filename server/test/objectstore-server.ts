@@ -12,6 +12,7 @@ export interface StoreRequest {
   query: string;
   host: string;
   range?: string;
+  ifMatch?: string;
   /** the request was signed correctly (SigV4, service s3, path style) */
   verified: boolean;
 }
@@ -30,8 +31,24 @@ export interface FixtureOptions {
   rangeError?: boolean;
   /** allowed clock skew in seconds; the real service uses 900 */
   skew?: number;
+  /** answer every ListObjectsV2 with IsTruncated and the same NextContinuationToken (a store that loops) */
+  repeatToken?: boolean;
+  /** answer every ListBuckets with the same ContinuationToken */
+  bucketsRepeatToken?: boolean;
+  /** page ListBuckets by this many names (continuation token = the index of the next one) */
+  bucketPageSize?: number;
+  /** add `Retry-After: N` to the SlowDown answers */
+  retryAfter?: number;
+  /** answer a GetObject with a Range with 200 and the whole object (a store that ignores the Range) */
+  ignoreRange?: boolean;
+  /** never answer a request on a bucket (a stalled connection) */
+  stall?: boolean;
+  /** called for every request, before it is answered, with its number */
+  onRequest?: (r: StoreRequest, n: number) => void;
   /** write a space as %20 in url-encoded listings, not as `+` (S3 writes `+`) */
   percentSpaces?: boolean;
+  /** with percentSpaces: leave a plus as a plus (as Go's url.PathEscape does), not %2B */
+  rawPlus?: boolean;
   /** tenants (the part of a `<tenant>.<bucket>` name before the dot) that the store hides by policy: every request on their buckets is 403 AccessDenied "hidden by policy (read_all_exclude_tenants)", ListBuckets still names them */
   policyTenants?: string[];
   /** a bucket or a key that answers 403 AccessDenied */
@@ -43,6 +60,8 @@ export interface FixtureStore {
   requests: StoreRequest[];
   /** how many requests were refused with 503 SlowDown so far */
   slowed: number;
+  /** put or replace an object after the store started */
+  set(bucket: string, key: string, body: string | Buffer): void;
   close(): Promise<void>;
 }
 
@@ -50,7 +69,8 @@ const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replac
 const sha256 = (d: string | Buffer) => createHash("sha256").update(d).digest("hex");
 const hmac = (k: Buffer | string, d: string) => createHmac("sha256", k).update(d).digest();
 /** `encoding-type=url`: keys are percent-encoded (the slash stays), as the real service sends them */
-const urlEnc = (s: string, plus = true) => s.split("/").map((x) => (plus ? encodeURIComponent(x).replace(/%20/g, "+") : encodeURIComponent(x))).join("/");
+const urlEnc = (s: string, plus = true, rawPlus = false) =>
+  s.split("/").map((x) => (plus ? encodeURIComponent(x).replace(/%20/g, "+") : rawPlus ? encodeURIComponent(x).replace(/%2B/g, "+") : encodeURIComponent(x))).join("/");
 
 /**
  * A small in-process S3 over memory that speaks what FileDeck needs and checks the SigV4 signature of every request:
@@ -117,7 +137,9 @@ export async function startObjectStore(o: FixtureOptions): Promise<FixtureStore>
   const server = http.createServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://x");
     const log: StoreRequest = { method: req.method ?? "", path: url.pathname, query: url.search.slice(1), host: String(req.headers.host ?? ""), ...(req.headers.range ? { range: String(req.headers.range) } : {}), verified: false };
+    if (req.headers["if-match"]) log.ifMatch = String(req.headers["if-match"]);
     requests.push(log);
+    o.onRequest?.(log, requests.length);
     req.resume();
     const head = req.method === "HEAD";
     const bad = verify(req, url);
@@ -127,6 +149,7 @@ export async function startObjectStore(o: FixtureOptions): Promise<FixtureStore>
     log.verified = true;
     if (o.slowDown !== undefined && seen++ < o.slowDown) {
       slowed++;
+      if (o.retryAfter !== undefined) res.setHeader("retry-after", String(o.retryAfter));
       return err(res, 503, "SlowDown", head);
     }
     const segs = url.pathname.split("/").slice(1);
@@ -136,11 +159,18 @@ export async function startObjectStore(o: FixtureOptions): Promise<FixtureStore>
 
     if (bucket === "") {
       let body = `<ListAllMyBucketsResult><Owner><ID>tenant</ID><DisplayName>tenant</DisplayName></Owner><Buckets>`;
-      for (const b of data.keys()) body += `<Bucket><Name>${esc(b)}</Name><CreationDate>${born.toISOString()}</CreationDate></Bucket>`;
-      return xml(res, 200, body + "</Buckets></ListAllMyBucketsResult>");
+      const all = [...data.keys()];
+      const from = Number(url.searchParams.get("continuation-token") ?? 0) || 0;
+      const page = o.bucketPageSize ? all.slice(from, from + o.bucketPageSize) : all;
+      for (const b of page) body += `<Bucket><Name>${esc(b)}</Name><CreationDate>${born.toISOString()}</CreationDate></Bucket>`;
+      body += "</Buckets>";
+      if (o.bucketsRepeatToken) body += "<ContinuationToken>same</ContinuationToken>";
+      else if (o.bucketPageSize && from + o.bucketPageSize < all.length) body += `<ContinuationToken>${from + o.bucketPageSize}</ContinuationToken>`;
+      return xml(res, 200, body + "</ListAllMyBucketsResult>");
     }
     const objs = data.get(bucket);
     if (!objs) return err(res, 404, "NoSuchBucket", head);
+    if (o.stall) return; // never answered
     if (o.denyBucket === bucket) return err(res, 403, "AccessDenied", head);
     if (o.policyTenants?.includes(bucket.slice(0, bucket.indexOf(".")))) {
       if (head) return (res.writeHead(403), res.end());
@@ -154,7 +184,7 @@ export async function startObjectStore(o: FixtureOptions): Promise<FixtureStore>
       const startAfter = url.searchParams.get("start-after") ?? "";
       const token = url.searchParams.get("continuation-token");
       const enc = url.searchParams.get("encoding-type") === "url";
-      const out = (s: string) => esc(enc ? urlEnc(s, !o.percentSpaces) : s);
+      const out = (s: string) => esc(enc ? urlEnc(s, !o.percentSpaces, o.rawPlus) : s);
       // the entries in key order: a key, or the common prefix that holds it (once)
       const entries: ({ k: string; obj: StoredObject } | { p: string })[] = [];
       let lastPrefix = "";
@@ -170,13 +200,13 @@ export async function startObjectStore(o: FixtureOptions): Promise<FixtureStore>
       const from = token ? Number(Buffer.from(token, "base64url").toString()) : 0;
       const take = Math.min(max, cut);
       const page = entries.slice(from, from + take);
-      const more = from + take < entries.length;
+      const more = o.repeatToken || from + take < entries.length;
       let body = `<ListBucketResult><Name>${esc(bucket)}</Name><Prefix>${out(prefix)}</Prefix><KeyCount>${page.length}</KeyCount><MaxKeys>${max}</MaxKeys>`;
       if (delim) body += `<Delimiter>${esc(delim)}</Delimiter>`;
       if (enc) body += `<EncodingType>url</EncodingType>`;
       body += `<IsTruncated>${more}</IsTruncated>`;
       if (token) body += `<ContinuationToken>${esc(token)}</ContinuationToken>`;
-      if (more) body += `<NextContinuationToken>${Buffer.from(String(from + take)).toString("base64url")}</NextContinuationToken>`;
+      if (more) body += `<NextContinuationToken>${o.repeatToken ? "same-token" : Buffer.from(String(from + take)).toString("base64url")}</NextContinuationToken>`;
       for (const e of page) {
         if ("k" in e) body += `<Contents><Key>${out(e.k)}</Key><LastModified>${e.obj.mtime.toISOString()}</LastModified><ETag>"x"</ETag><Size>${e.obj.body.length}</Size><StorageClass>STANDARD</StorageClass></Contents>`;
       }
@@ -186,9 +216,11 @@ export async function startObjectStore(o: FixtureOptions): Promise<FixtureStore>
 
     const obj = objs.get(key);
     if (!obj) return err(res, 404, head ? "NotFound" : "NoSuchKey", head);
-    const h = { "last-modified": obj.mtime.toUTCString(), "accept-ranges": "bytes", etag: '"x"', "content-type": "application/octet-stream" };
+    const etag = `"${sha256(obj.body).slice(0, 16)}"`;
+    const h = { "last-modified": obj.mtime.toUTCString(), "accept-ranges": "bytes", etag, "content-type": "application/octet-stream" };
+    if (!head && req.headers["if-match"] && req.headers["if-match"] !== etag) return err(res, 412, "PreconditionFailed");
     const r = /^bytes=(\d+)-(\d*)$/.exec(String(req.headers.range ?? ""));
-    if (r && !head) {
+    if (r && !head && !o.ignoreRange) {
       const start = Number(r[1]);
       const end = r[2] === "" ? obj.body.length - 1 : Math.min(Number(r[2]), obj.body.length - 1);
       if (o.rangeError || start >= obj.body.length || end < start) {
@@ -210,6 +242,11 @@ export async function startObjectStore(o: FixtureOptions): Promise<FixtureStore>
     requests,
     get slowed() {
       return slowed;
+    },
+    set(bucket, key, body) {
+      let b = data.get(bucket);
+      if (!b) data.set(bucket, (b = new Map()));
+      b.set(key, { body: Buffer.isBuffer(body) ? body : Buffer.from(body), mtime: new Date() });
     },
     close: () =>
       new Promise<void>((r) => {

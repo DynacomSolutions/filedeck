@@ -124,9 +124,9 @@ export function createSourceApp(name: string, backend: SourceBackend, o: SourceA
   app.get("/api/fs/list", async (c) => {
     const p = norm(c.req.query("path") ?? "/");
     const hidden = c.req.query("hidden") === "1";
-    const raw = await backend.list(p);
+    const raw = await backend.list(p, c.req.raw.signal);
     const visible = raw.filter((e) => e.name !== "." && e.name !== ".." && !e.name.includes("/") && (hidden || !e.name.startsWith(".")));
-    return c.json({ path: p, entries: visible.slice(0, MAX_LIST).map((e) => toEntry(p, e)), truncated: visible.length > MAX_LIST });
+    return c.json({ path: p, entries: visible.slice(0, MAX_LIST).map((e) => toEntry(p, e)), truncated: visible.length > MAX_LIST || (raw as { truncated?: boolean }).truncated === true });
   });
 
   app.get("/api/fs/stat", async (c) => {

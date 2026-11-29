@@ -434,12 +434,12 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     agents.set(name, {
       fetch: (rest, init) => {
         const method = (init?.method ?? "GET").toUpperCase();
-        if (fixedReadOnly(name) && method !== "GET" && method !== "HEAD") return Promise.resolve(Response.json({ error: OBJECT_STORE_READ_ONLY }, { status: 403 }));
-        if (cfg.auth) {
-          const access = sourceAccessOf(currentUser(), name);
-          if (!access) return Promise.reject(new NoAccessError());
-          if (!access.write && method !== "GET" && method !== "HEAD") return Promise.resolve(Response.json({ error: SOURCE_READ_ONLY }, { status: 403 }));
-        }
+        const changes = method !== "GET" && method !== "HEAD";
+        // the grant comes first: an account without one gets "No access", whatever it asks, and learns nothing about the store
+        const access = cfg.auth ? sourceAccessOf(currentUser(), name) : undefined;
+        if (cfg.auth && !access) return Promise.reject(new NoAccessError());
+        if (changes && fixedReadOnly(name)) return Promise.resolve(Response.json({ error: OBJECT_STORE_READ_ONLY }, { status: 403 }));
+        if (cfg.auth && access && !access.write && changes) return Promise.resolve(Response.json({ error: SOURCE_READ_ONLY }, { status: 403 }));
         return Promise.resolve(sapp.fetch(new Request("http://source" + rest, init)));
       },
     });

@@ -30,7 +30,11 @@ export interface SourceBackend {
   readonly type: string;
   /** Cheap reachability + auth check (used for the online dot). Throws when down. */
   ping(): Promise<void>;
-  list(path: string): Promise<SourceEntry[]>;
+  /**
+   * `signal` ends the listing when the client has gone. A backend that cut the listing (a limit, a store that would not end) returns
+   * the entries it has with `truncated: true` set on the array.
+   */
+  list(path: string, signal?: AbortSignal): Promise<SourceEntry[] & { truncated?: boolean }>;
   /** Missing -> null. Never follows a final symlink. */
   stat(path: string): Promise<SourceStat | null>;
   /**

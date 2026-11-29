@@ -125,11 +125,14 @@ helm.sh/chart: {{ printf "%s-%s" .root.Chart.Name .root.Chart.Version | replace 
 */}}
 {{- define "filedeck.allSources" -}}
 {{- $out := list -}}
-{{- range .Values.sources -}}{{- $out = append $out . -}}{{- end -}}
+{{- $names := dict -}}
+{{- range .Values.sources -}}{{- $out = append $out . -}}{{- $_ := set $names (toString .name) true -}}{{- end -}}
 {{- range $i, $o := .Values.objectStores -}}
 {{- if not (regexMatch "^[a-z0-9][a-z0-9-]{0,31}$" (toString ($o.name | default ""))) -}}
 {{- fail (printf "objectStores[%d].name must be 1 to 32 characters of a-z, 0-9 and -" $i) -}}
 {{- end -}}
+{{- if hasKey $names (toString $o.name) -}}{{- fail (printf "objectStores[%d].name %q is already the name of a source or of another object store: every source needs its own name" $i $o.name) -}}{{- end -}}
+{{- $_ := set $names (toString $o.name) true -}}
 {{- if not $o.endpoint -}}{{- fail (printf "objectStores[%d].endpoint is required (for example http://hoarddb-objectstore.hoarddb.svc.cluster.local:8080)" $i) -}}{{- end -}}
 {{- if not $o.existingSecret -}}{{- fail (printf "objectStores[%d].existingSecret is required: the Secret with accessKeyId and secretAccessKey" $i) -}}{{- end -}}
 {{- $s := dict "name" $o.name "type" "objectstore" "host" $o.endpoint "root" "/" "secretRef" $o.existingSecret -}}

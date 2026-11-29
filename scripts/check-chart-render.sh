@@ -76,6 +76,15 @@ assert m == [{"name": "src-hoarddb", "mountPath": "/var/run/filedeck/sources/hoa
 v = [v for v in spec["volumes"] if v["name"] == "src-hoarddb"]
 assert v and v[0]["secret"]["secretName"] == "filedeck-s3" and v[0]["secret"]["optional"] is True, v
 '
+# the same name as a plain source, or twice, fails the render (a source is found by its name)
+if helm template t k8s -s templates/hub.yaml --set 'sources[0].name=hoarddb' --set 'sources[0].type=sftp' --set 'sources[0].host=h' \
+  --set 'objectStores[0].name=hoarddb' --set 'objectStores[0].endpoint=http://h:8080' --set 'objectStores[0].existingSecret=filedeck-s3' >/dev/null 2>&1; then
+  echo "an object store named like a source must fail the render" >&2; exit 1
+fi
+if helm template t k8s -s templates/hub.yaml --set 'objectStores[0].name=a' --set 'objectStores[0].endpoint=http://h:8080' --set 'objectStores[0].existingSecret=s' \
+  --set 'objectStores[1].name=a' --set 'objectStores[1].endpoint=http://h:8080' --set 'objectStores[1].existingSecret=s' >/dev/null 2>&1; then
+  echo "two object stores with one name must fail the render" >&2; exit 1
+fi
 for bad in "objectStores[0].endpoint=" "objectStores[0].existingSecret=" "objectStores[0].name=Bad_Name"; do
   if helm template t k8s -s templates/hub.yaml --set 'objectStores[0].name=hoarddb' --set 'objectStores[0].endpoint=http://h:8080' --set 'objectStores[0].existingSecret=filedeck-s3' --set "$bad" >/dev/null 2>&1; then
     echo "object store with $bad must fail the render" >&2; exit 1

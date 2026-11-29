@@ -1,7 +1,7 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { ObjectStoreBackend, POLICY_TEXT, isPolicyError, isSlowDown, splitBucket, storeError, type RetryPolicy } from "../src/sources/objectstore.ts";
-import { FsError } from "../src/fsops.ts";
+import { ObjectStoreBackend, PLAIN_SUFFIX, POLICY_TEXT, isPolicyError, isSlowDown, retryAfterMs, splitBucket, storeError, type RetryPolicy } from "../src/sources/objectstore.ts";
+import { FsError, MAX_LIST } from "../src/fsops.ts";
 import { parseSources, buildSources } from "../src/sources/registry.ts";
 import { startObjectStore, type FixtureStore } from "./objectstore-server.ts";
 import { Readable } from "node:stream";
@@ -35,7 +35,7 @@ const creds = async () => ({ accessKeyId: KEY, secretAccessKey: SECRET });
 const fast = { baseMs: 1, maxMs: 4, sleep: async () => undefined };
 
 let store: FixtureStore;
-const make = (cfg: Partial<{ creds: () => Promise<Record<string, string>>; host: string; options: Record<string, unknown> }> = {}, retry: Partial<RetryPolicy> = fast) =>
+const make = (cfg: Partial<{ creds: () => Promise<Record<string, string>>; host: string; options: Record<string, unknown> }> = {}, retry: Partial<RetryPolicy> & { idleMs?: number } = fast) =>
   new ObjectStoreBackend({ name: "hoard", type: "objectstore", host: cfg.host ?? store.endpoint, root: "/", options: cfg.options ?? { region: "auto" } }, cfg.creds ?? creds, retry);
 
 before(async () => {
@@ -335,4 +335,201 @@ test("objectstore: tenants hidden by policy stay listed as locked entries; their
   await s2.close();
   assert.equal(storeError({ name: "AccessDenied", message: "hidden by policy (read_all_exclude_tenants)" }, "x").message, POLICY_TEXT);
   assert.equal(storeError({ name: "AccessDenied", message: "Access Denied" }, "x").message, "permission denied");
+});
+
+const creds0 = { accessKeyId: KEY, secretAccessKey: SECRET };
+const once = (extra: Omit<Parameters<typeof startObjectStore>[0], "accessKeyId" | "secretAccessKey">) => startObjectStore({ ...creds0, ...extra });
+
+test("objectstore: a continuation token that comes back is an error, for a listing and for ListBuckets, never a loop", async () => {
+  const s = await once({ buckets: { b: { "a/1": "x", "a/2": "y" } }, repeatToken: true });
+  const b = make({ host: s.endpoint });
+  try {
+    await assert.rejects(() => b.list("/b/a"), (e: FsError) => e.status === 502 && /repeated a continuation token/.test(e.message));
+    assert.ok(s.requests.filter((r) => r.query.includes("list-type=2")).length <= 3, "the loop was cut at the first repeat");
+  } finally {
+    await b.close();
+    await s.close();
+  }
+  const sb = await once({ buckets: { b: {} }, bucketsRepeatToken: true });
+  const bb = make({ host: sb.endpoint });
+  try {
+    await assert.rejects(() => bb.list("/"), (e: FsError) => e.status === 502 && /repeated a continuation token/.test(e.message));
+    assert.ok(sb.requests.length <= 3);
+  } finally {
+    await bb.close();
+    await sb.close();
+  }
+});
+
+test("objectstore: a listing stops after MAX_LIST + 1 entries and says it is cut, for objects and for buckets", async () => {
+  const keys: Record<string, string> = {};
+  for (let i = 0; i < MAX_LIST + 10_000; i++) keys[`big/f${String(i).padStart(6, "0")}`] = "";
+  const s = await once({ buckets: { b: keys }, cutRows: 1000 });
+  const b = make({ host: s.endpoint });
+  try {
+    const out = await b.list("/b/big");
+    assert.equal(out.length, MAX_LIST + 1);
+    assert.equal(out.truncated, true);
+    const pages = s.requests.filter((r) => r.query.includes("list-type=2") && r.query.includes("prefix=big%2F")).length;
+    assert.equal(pages, Math.ceil((MAX_LIST + 1) / 1000), "no page past the limit was asked for");
+    assert.ok(pages < Math.ceil((MAX_LIST + 10_000) / 1000));
+    // a listing that fits is not marked
+    const small = await once({ buckets: { b: { "x/1": "" } } });
+    const bsmall = make({ host: small.endpoint });
+    assert.equal((await bsmall.list("/b/x")).truncated, undefined);
+    await bsmall.close();
+    await small.close();
+  } finally {
+    await b.close();
+    await s.close();
+  }
+  const many: Record<string, Record<string, string>> = {};
+  for (let i = 0; i < MAX_LIST + 10_000; i++) many[`bucket_${String(i).padStart(6, "0")}`] = {};
+  const sb = await once({ buckets: many, bucketPageSize: 4000 });
+  const bb = make({ host: sb.endpoint });
+  try {
+    const out = await bb.list("/");
+    assert.equal(out.truncated, true);
+    assert.ok(out.length > MAX_LIST);
+    assert.ok(sb.requests.length < Math.ceil((MAX_LIST + 10_000) / 4000), "ListBuckets stopped before its last page");
+  } finally {
+    await bb.close();
+    await sb.close();
+  }
+});
+
+test("objectstore: a client that goes away stops the listing; a stalled socket times out", async () => {
+  const ac = new AbortController();
+  const s = await once({ buckets: { b: Object.fromEntries(Array.from({ length: 300 }, (_, i) => [`d/f${i}`, ""])) }, cutRows: 10, onRequest: (_r, n) => n === 4 && ac.abort() });
+  const b = make({ host: s.endpoint });
+  try {
+    await assert.rejects(() => b.list("/b/d", ac.signal), (e: FsError) => e.status === 400 && /canceled/.test(e.message));
+    assert.ok(s.requests.length <= 6, `the paging went on after the abort: ${s.requests.length} requests`);
+    const gone = new AbortController();
+    gone.abort();
+    const before = s.requests.length;
+    await assert.rejects(() => b.list("/b/d", gone.signal), (e: FsError) => e.status === 400);
+    assert.equal(s.requests.length, before, "a call that was cancelled before it began sends nothing");
+  } finally {
+    await b.close();
+    await s.close();
+  }
+  const stalled = await once({ buckets: { b: { k: "k" } }, stall: true });
+  const bs = make({ host: stalled.endpoint }, { attempts: 1, idleMs: 300 });
+  try {
+    const t = Date.now();
+    await assert.rejects(() => bs.list("/b"), (e: FsError) => e.status === 504 || e.status === 502);
+    assert.ok(Date.now() - t < 5000, "the idle timeout ended the wait");
+  } finally {
+    await bs.close();
+    await stalled.close();
+  }
+});
+
+test("objectstore: ping and the policy probe try twice, Retry-After is honoured, one ListBuckets serves concurrent callers", async () => {
+  const always = await once({ buckets, slowDown: Infinity });
+  const b = make({ host: always.endpoint }, { attempts: 6, baseMs: 1, maxMs: 4, sleep: async () => undefined });
+  try {
+    await assert.rejects(() => b.ping(), (e: FsError) => e.status === 503);
+    assert.equal(always.requests.length, 2, "ping asks a busy store twice, not six times");
+  } finally {
+    await b.close();
+    await always.close();
+  }
+  const delays: number[] = [];
+  const slow = await once({ buckets, slowDown: 2, retryAfter: 3 });
+  const bs = make({ host: slow.endpoint }, { attempts: 6, baseMs: 10, maxMs: 40, sleep: async (ms) => void delays.push(ms) });
+  try {
+    await bs.list("/with_under_score");
+    assert.deepEqual(delays, [3000, 3000], "the wait is the store's Retry-After when it is longer than the backoff");
+  } finally {
+    await bs.close();
+    await slow.close();
+  }
+  assert.equal(retryAfterMs({ $response: { headers: { "retry-after": "120" } } }), 30_000, "capped");
+  assert.equal(retryAfterMs({ $response: { headers: { "retry-after": new Date(Date.now() + 5000).toUTCString() } } }) > 3000, true, "an HTTP date");
+  assert.equal(retryAfterMs({ $response: { headers: { "retry-after": "junk" } } }), 0);
+  assert.equal(retryAfterMs({}), 0);
+  const cold = await once({ buckets });
+  const bc = make({ host: cold.endpoint });
+  try {
+    await Promise.all([bc.list("/"), bc.list("/"), bc.list("/tenant"), bc.stat("/with_under_score"), bc.list("/with_under_score")]);
+    assert.equal(cold.requests.filter((r) => r.path === "/").length, 1, "five callers, one ListBuckets");
+  } finally {
+    await bc.close();
+    await cold.close();
+  }
+});
+
+test("objectstore: a Range the store ignores is an error; a read names the version it was sized against (If-Match)", async () => {
+  const ignoring = await once({ buckets: { b: { k: "0123456789" } }, ignoreRange: true });
+  const b = make({ host: ignoring.endpoint });
+  try {
+    await assert.rejects(() => b.read("/b/k", { start: 2, end: 4 }), (e: FsError) => e.status === 502 && /ignored the byte range/.test(e.message));
+    // a read without a Range is a whole object and needs no 206
+    const chunks: Buffer[] = [];
+    for await (const c of await b.read("/b/k")) chunks.push(c as Buffer);
+    assert.equal(Buffer.concat(chunks).toString(), "0123456789");
+  } finally {
+    await b.close();
+    await ignoring.close();
+  }
+  const s = await once({ buckets: { b: { k: "0123456789" } } });
+  const bm = make({ host: s.endpoint });
+  try {
+    const size = (await bm.stat("/b/k"))?.size;
+    assert.equal(size, 10);
+    s.set("b", "k", "abcdefghijklmnopqrstuvwxyz"); // the object changed between the HEAD and the GET
+    await assert.rejects(() => bm.read("/b/k", { start: 0, end: 9 }), (e: FsError) => e.status === 409 && /changed while it was read/.test(e.message));
+    const get = s.requests.filter((r) => r.method === "GET" && r.path === "/b/k").at(-1)!;
+    assert.match(get.ifMatch ?? "", /^"[0-9a-f]{16}"$/, "the GET carried the ETag of the HEAD");
+    // a fresh HEAD names the new version and the read goes through
+    await bm.stat("/b/k");
+    const chunks: Buffer[] = [];
+    for await (const c of await bm.read("/b/k", { start: 0, end: 4 })) chunks.push(c as Buffer);
+    assert.equal(Buffer.concat(chunks).toString(), "abcde");
+    // a read with no HEAD before it sends no If-Match
+    const fresh = make({ host: s.endpoint });
+    for await (const c of await fresh.read("/b/k", { start: 0, end: 1 })) void c;
+    assert.equal(s.requests.at(-1)!.ifMatch, undefined);
+    await fresh.close();
+  } finally {
+    await bm.close();
+    await s.close();
+  }
+});
+
+test("objectstore: a plain bucket with a tenant's name is listed as \"<name> (bucket)\"; the tenant keeps the name", async () => {
+  const s = await once({ buckets: { dup: { "p.txt": "plain" }, "dup.x": { "t.txt": "tenant" }, other: {} } });
+  const b = make({ host: s.endpoint });
+  try {
+    assert.deepEqual((await b.list("/")).map((e) => e.name), ["dup", `dup${PLAIN_SUFFIX}`, "other"]);
+    assert.deepEqual((await b.list("/dup")).map((e) => e.name), ["x"]);
+    assert.deepEqual((await b.list(`/dup${PLAIN_SUFFIX}`)).map((e) => e.name), ["p.txt"]);
+    assert.deepEqual((await b.list("/dup/x")).map((e) => e.name), ["t.txt"]);
+    assert.equal((await b.stat(`/dup${PLAIN_SUFFIX}/p.txt`))?.size, 5);
+    assert.equal((await b.stat("/dup/x/t.txt"))?.size, 6);
+    assert.equal(await b.stat(`/other${PLAIN_SUFFIX}`), null, "the suffix is only for a bucket that has a tenant's name");
+  } finally {
+    await b.close();
+    await s.close();
+  }
+});
+
+test("objectstore: + is a space only while the page shows no %20 (form encoding); with %20 it is a plus", async () => {
+  // form encoding, as S3 writes it: space is +, plus is %2B
+  const form = await once({ buckets: { k: { "a b.txt": "1", "c%2Bd.txt": "2", "e+f.txt": "3" } } });
+  // percent encoding that leaves a plus raw, with a %20 in the same page
+  const raw = await once({ buckets: { k: { "g h.txt": "1", "i+j.txt": "2" } }, percentSpaces: true, rawPlus: true });
+  const bf = make({ host: form.endpoint });
+  const br = make({ host: raw.endpoint });
+  try {
+    assert.deepEqual((await bf.list("/k")).map((e) => e.name).sort(), ["a b.txt", "c%2Bd.txt", "e+f.txt"].sort());
+    assert.deepEqual((await br.list("/k")).map((e) => e.name).sort(), ["g h.txt", "i+j.txt"]);
+  } finally {
+    await bf.close();
+    await br.close();
+    await form.close();
+    await raw.close();
+  }
 });

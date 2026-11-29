@@ -1,12 +1,20 @@
 import { Readable } from "node:stream";
 import { GetObjectCommand, HeadObjectCommand, ListBucketsCommand, ListObjectsV2Command, S3Client } from "@aws-sdk/client-s3";
-import { FsError } from "../fsops.ts";
+import { FsError, MAX_LIST } from "../fsops.ts";
 import { cleanVirtual } from "../paths.ts";
 import { s3Error } from "./s3.ts";
 import type { Credentials, SourceBackend, SourceConfig, SourceEntry, SourceStat } from "./types.ts";
 
 /** The longest a store may take to answer one call before it counts as down. */
 const CONNECT_TIMEOUT_MS = 10_000;
+/** A socket that says nothing for this long is dead (an idle timeout, not a limit on the whole call: a long download keeps sending). */
+const IDLE_TIMEOUT_MS = 30_000;
+/** The longest a `Retry-After` of the store is honoured. */
+const RETRY_AFTER_CAP_MS = 30_000;
+/** Attempts for the cheap checks (the online dot, the policy probe): a busy store is asked once more, not six times. */
+const CHECK_ATTEMPTS = 2;
+/** A plain bucket that has the name of a tenant is listed under this suffix, so the tenant keeps its name. */
+export const PLAIN_SUFFIX = " (bucket)";
 /** The standard S3 limit of one ListObjectsV2 page; a store may cut a page sooner, so the listing always follows the token. */
 const PAGE_KEYS = 1000;
 /** How long the files of the Secret are kept before they are read again (a rotated Secret is picked up within this time). */
@@ -18,6 +26,9 @@ const POLICY_TTL_MS = 5 * 60_000;
 const OPEN_TTL_MS = 60_000;
 /** Tenants asked about at one time when a folder of tenants or buckets is listed. */
 const POLICY_PROBES = 6;
+/** ETags kept from HEAD for the read that follows, and for how long. */
+const ETAG_KEEP = 500;
+const ETAG_TTL_MS = 60_000;
 
 export interface ObjectStoreOptions {
   /** the signing region; "auto" for HoardDB. The Secret key `region` wins. */
@@ -52,6 +63,16 @@ export function splitBucket(name: string): { tenant: string; bucket: string } | 
   return i > 0 && i === name.lastIndexOf(".") && i < name.length - 1 ? { tenant: name.slice(0, i), bucket: name.slice(i + 1) } : null;
 }
 
+/** The tenants of a bucket list: the part before the dot of every `<tenant>.<bucket>` name. */
+const tenantsOf = (names: Map<string, unknown>): Set<string> => {
+  const t = new Set<string>();
+  for (const n of names.keys()) {
+    const sp = splitBucket(n);
+    if (sp) t.add(sp.tenant);
+  }
+  return t;
+};
+
 type Where = { kind: "root" } | { kind: "tenant"; tenant: string } | { kind: "bucket"; bucket: string; key: string; tenant?: string };
 
 type SdkError = { name?: string; code?: string; $metadata?: { httpStatusCode?: number } };
@@ -61,6 +82,15 @@ export function isSlowDown(e: unknown): boolean {
   const err = e as SdkError;
   const status = err.$metadata?.httpStatusCode;
   return err.name === "SlowDown" || err.name === "ServiceUnavailable" || err.name === "Throttling" || err.name === "ThrottlingException" || err.name === "RequestLimitExceeded" || status === 503 || status === 429;
+}
+/** The wait a `Retry-After` header asks for (seconds or an HTTP date), in ms; 0 when there is none. */
+export function retryAfterMs(e: unknown, now = Date.now()): number {
+  const h = (e as { $response?: { headers?: Record<string, string> } }).$response?.headers;
+  const v = h?.["retry-after"] ?? h?.["Retry-After"];
+  if (!v) return 0;
+  const secs = Number(v);
+  const ms = Number.isFinite(secs) ? secs * 1000 : Date.parse(v) - now;
+  return Number.isFinite(ms) && ms > 0 ? Math.min(ms, RETRY_AFTER_CAP_MS) : 0;
 }
 const isTransient = (e: unknown) => {
   const c = (e as SdkError).code;
@@ -72,9 +102,12 @@ export function storeError(e: unknown, what: string): FsError {
   if (e instanceof FsError) return e;
   const err = e as SdkError;
   const status = err.$metadata?.httpStatusCode;
+  if (err.name === "AbortError" || err.name === "CanceledError") return new FsError(400, "canceled");
   if (isPolicy(e)) return policyError();
   if (isSlowDown(e)) return new FsError(503, "the object store is busy, try again soon");
   switch (err.name) {
+    case "PreconditionFailed":
+      return new FsError(409, "the object changed while it was read, open it again");
     case "InvalidRange":
       return new FsError(416, "range not satisfiable");
     case "RequestTimeTooSkewed":
@@ -87,21 +120,25 @@ export function storeError(e: unknown, what: string): FsError {
       return new FsError(502, "authentication failed");
   }
   if (status === 416) return new FsError(416, "range not satisfiable");
+  if (status === 412) return new FsError(409, "the object changed while it was read, open it again");
   return s3Error(e, what);
 }
 
 /**
  * Keys come back URL-encoded (`encoding-type=url`) so that control characters survive the XML 1.0 answer, and the SDK does not
- * decode them. S3 writes a space as `+` and a plus as `%2B`; a `%20` space is read the same way. A bad escape leaves the text as it is.
+ * decode them. S3 writes a space as `+` and a plus as `%2B` (form encoding). A store that writes a space as `%20` may leave a plus as it
+ * is. So `+` is a space only while the page shows no `%20`: one `%20` anywhere in the page says it is percent encoding, where a `+` is a plus.
+ * A bad escape leaves the text as it is. (Which style HoardDB uses still has to be checked against a live store.)
  */
-const decodeKey = (k: string | undefined, encoded: boolean): string => {
+const decodeKey = (k: string | undefined, encoded: boolean, plusIsSpace: boolean): string => {
   if (!k || !encoded) return k ?? "";
   try {
-    return decodeURIComponent(k.replace(/\+/g, " "));
+    return decodeURIComponent(plusIsSpace ? k.replace(/\+/g, " ") : k);
   } catch {
     return k;
   }
 };
+const plusIsSpaceIn = (keys: (string | undefined)[]) => !keys.some((k) => k?.includes("%20"));
 
 /**
  * A read-only view of one S3-compatible object store with many buckets (HoardDB, MinIO, Ceph, AWS). The virtual path is
@@ -117,7 +154,7 @@ export class ObjectStoreBackend implements SourceBackend {
   private readonly client: S3Client;
   private readonly retry: RetryPolicy;
 
-  constructor(cfg: SourceConfig, creds: () => Promise<Credentials>, retry?: Partial<RetryPolicy>) {
+  constructor(cfg: SourceConfig, creds: () => Promise<Credentials>, retry?: Partial<RetryPolicy> & { idleMs?: number }) {
     const o = (cfg.options ?? {}) as ObjectStoreOptions;
     this.retry = { ...DEFAULT_RETRY, ...retry };
     // the endpoint, the region and the keys each ask for the Secret on every call: read its files once in a while, not ten times a call
@@ -146,7 +183,8 @@ export class ObjectStoreBackend implements SourceBackend {
       responseChecksumValidation: "WHEN_REQUIRED",
       // The retry below owns SlowDown; one layer only, so a busy store is not asked 3 x 6 times.
       maxAttempts: 1,
-      requestHandler: { requestTimeout: 0, connectionTimeout: CONNECT_TIMEOUT_MS } as never,
+      // socketTimeout is the idle timeout (no bytes for that long); requestTimeout would only warn in this SDK and caps the whole call
+      requestHandler: { socketTimeout: retry?.idleMs ?? IDLE_TIMEOUT_MS, connectionTimeout: CONNECT_TIMEOUT_MS } as never,
       credentials: async () => {
         const c = await creds();
         if (!c.accessKeyId || !c.secretAccessKey) throw Object.assign(new Error("missing"), { name: "CredentialsProviderError" });
@@ -156,16 +194,21 @@ export class ObjectStoreBackend implements SourceBackend {
     });
   }
 
-  /** One call with SlowDown retries (exponential backoff with jitter) and a mapped error. */
-  private async call<T>(fn: () => Promise<T>, what: string): Promise<T> {
-    const { attempts, baseMs, maxMs } = this.retry;
+  /**
+   * One call with SlowDown retries (exponential backoff with jitter, a `Retry-After` of the store is honoured) and a mapped error.
+   * `attempts` lowers the tries for cheap checks; `signal` stops the call and its retries when the client has gone.
+   */
+  private async call<T>(fn: (abortSignal?: AbortSignal) => Promise<T>, what: string, o: { attempts?: number; signal?: AbortSignal } = {}): Promise<T> {
+    const { baseMs, maxMs } = this.retry;
+    const attempts = Math.min(this.retry.attempts, o.attempts ?? this.retry.attempts);
     const sleep = this.retry.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
     for (let n = 1; ; n++) {
+      if (o.signal?.aborted) throw new FsError(400, "canceled");
       try {
-        return await fn();
+        return await fn(o.signal);
       } catch (e) {
-        if (n < attempts && (isSlowDown(e) || isTransient(e))) {
-          await sleep(Math.min(maxMs, baseMs * 2 ** (n - 1)) * (0.5 + Math.random() / 2));
+        if (n < attempts && !o.signal?.aborted && (isSlowDown(e) || isTransient(e))) {
+          await sleep(Math.max(Math.min(maxMs, baseMs * 2 ** (n - 1)) * (0.5 + Math.random() / 2), retryAfterMs(e)));
           continue;
         }
         throw storeError(e, what);
@@ -173,39 +216,69 @@ export class ObjectStoreBackend implements SourceBackend {
     }
   }
 
-  /** `ListBuckets` as a map name -> creation time, kept for a short while: every path below `/` is resolved against it. */
-  private bucketCache?: { at: number; names: Map<string, number | null> };
-  private async bucketMap(force = false): Promise<Map<string, number | null>> {
+  /**
+   * `ListBuckets` as a map name -> creation time, kept for a short while: every path below `/` is resolved against it. One request is in
+   * flight at a time, whoever asks. A repeated continuation token is an error; the list stops after MAX_LIST + 1 names and says it is cut.
+   */
+  private bucketCache?: { at: number; names: Map<string, number | null>; truncated: boolean };
+  private bucketFlight?: Promise<{ names: Map<string, number | null>; truncated: boolean }>;
+  private async bucketMap(force = false, signal?: AbortSignal): Promise<Map<string, number | null>> {
+    return (await this.bucketList(force, signal)).names;
+  }
+  private bucketList(force: boolean, signal?: AbortSignal): Promise<{ names: Map<string, number | null>; truncated: boolean }> {
     const c = this.bucketCache;
-    if (c && Date.now() - c.at < (force ? 2_000 : BUCKETS_TTL_MS)) return c.names;
-    const names = new Map<string, number | null>();
-    let token: string | undefined;
-    do {
-      const r = await this.call(() => this.client.send(new ListBucketsCommand({ ...(token ? { ContinuationToken: token } : {}) })), "listing");
-      for (const b of r.Buckets ?? []) if (b.Name) names.set(b.Name, b.CreationDate?.getTime() ?? null);
-      token = r.ContinuationToken || undefined;
-    } while (token);
-    this.bucketCache = { at: Date.now(), names };
-    return names;
+    if (c && Date.now() - c.at < (force ? 2_000 : BUCKETS_TTL_MS)) return Promise.resolve(c);
+    if (this.bucketFlight) return this.bucketFlight;
+    const flight = (async () => {
+      const names = new Map<string, number | null>();
+      const seen = new Set<string>();
+      let truncated = false;
+      let token: string | undefined;
+      do {
+        const r = await this.call((abortSignal) => this.client.send(new ListBucketsCommand({ ...(token ? { ContinuationToken: token } : {}) }), { abortSignal }), "listing", { signal });
+        for (const b of r.Buckets ?? []) if (b.Name) names.set(b.Name, b.CreationDate?.getTime() ?? null);
+        token = r.ContinuationToken || undefined;
+        if (token && seen.has(token)) throw new FsError(502, "the object store repeated a continuation token");
+        if (token) seen.add(token);
+        if (names.size > MAX_LIST) {
+          truncated = true;
+          break;
+        }
+      } while (token);
+      const held = { at: Date.now(), names, truncated };
+      this.bucketCache = held;
+      return held;
+    })();
+    this.bucketFlight = flight;
+    const done = () => {
+      if (this.bucketFlight === flight) this.bucketFlight = undefined;
+    };
+    flight.then(done, done);
+    return flight;
   }
 
   /**
    * Where a virtual path points. The store names its buckets `<tenant>.<bucket>`, and the tree groups them by tenant:
    * `/` holds the tenants (and buckets whose name does not split at a single dot), `/<tenant>` the buckets, `/<tenant>/<bucket>/<key>` the objects.
    */
-  private async where(p: string, again = true): Promise<Where | null> {
+  private async where(p: string, signal?: AbortSignal, again = true): Promise<Where | null> {
     const parts = cleanVirtual(p);
     if (parts.length === 0) return { kind: "root" };
-    const names = await this.bucketMap(!again);
+    const names = await this.bucketMap(!again, signal);
     const a = parts[0]!;
-    if (names.has(a) && !splitBucket(a)) return { kind: "bucket", bucket: a, key: parts.slice(1).join("/") };
-    if ([...names.keys()].some((n) => splitBucket(n)?.tenant === a)) {
+    const tenants = tenantsOf(names);
+    // a plain bucket that has the name of a tenant is listed (and addressed) as "<name> (bucket)"; the tenant keeps its own name
+    if (a.endsWith(PLAIN_SUFFIX)) {
+      const plain = a.slice(0, -PLAIN_SUFFIX.length);
+      if (tenants.has(plain) && names.has(plain) && !splitBucket(plain)) return { kind: "bucket", bucket: plain, key: parts.slice(1).join("/") };
+    }
+    if (tenants.has(a)) {
       if (parts.length === 1) return { kind: "tenant", tenant: a };
       const name = `${a}.${parts[1]}`;
       if (names.has(name) && splitBucket(name)) return { kind: "bucket", bucket: name, key: parts.slice(2).join("/"), tenant: a };
-    }
+    } else if (names.has(a) && !splitBucket(a)) return { kind: "bucket", bucket: a, key: parts.slice(1).join("/") };
     // a bucket made a moment ago: look once more at a fresh list
-    return again ? this.where(p, false) : null;
+    return again ? this.where(p, signal, false) : null;
   }
 
   /** the key prefix of the folder `key`: "" for a bucket's top, "a/b/" otherwise */
@@ -221,12 +294,12 @@ export class ObjectStoreBackend implements SourceBackend {
     if (tenant) this.locked.set(tenant, { at: Date.now(), hidden });
   }
   /** One one-key listing of a bucket: the policy 403 is a normal answer here (the bucket is hidden, the source is not down). */
-  private async probe(bucket: string): Promise<boolean> {
+  private async probe(bucket: string, signal?: AbortSignal): Promise<boolean> {
     const tenant = splitBucket(bucket)?.tenant;
     const known = tenant ? this.locked.get(tenant) : undefined;
     if (known && Date.now() - known.at < (known.hidden ? POLICY_TTL_MS : OPEN_TTL_MS)) return known.hidden;
     try {
-      await this.call(() => this.client.send(new ListObjectsV2Command({ Bucket: bucket, MaxKeys: 1, EncodingType: "url" })), "probe");
+      await this.call((abortSignal) => this.client.send(new ListObjectsV2Command({ Bucket: bucket, MaxKeys: 1, EncodingType: "url" }), { abortSignal }), "probe", { attempts: CHECK_ATTEMPTS, signal });
       this.note(tenant, false);
       return false;
     } catch (e) {
@@ -251,20 +324,21 @@ export class ObjectStoreBackend implements SourceBackend {
 
   async ping(): Promise<void> {
     // Only ListBuckets: a bucket that answers 403 by policy never makes the source look down.
-    await this.call(() => this.client.send(new ListBucketsCommand({})), "ping");
+    await this.call((abortSignal) => this.client.send(new ListBucketsCommand({}), { abortSignal }), "ping", { attempts: CHECK_ATTEMPTS });
   }
 
-  async list(p: string): Promise<SourceEntry[]> {
-    const at = await this.where(p);
+  async list(p: string, signal?: AbortSignal): Promise<SourceEntry[] & { truncated?: boolean }> {
+    const at = await this.where(p, signal);
     if (!at) throw new FsError(404, "not found");
     if (at.kind === "root" || at.kind === "tenant") {
-      const names = await this.bucketMap();
+      const { names, truncated } = await this.bucketList(false, signal);
+      const all = tenantsOf(names);
       const entries: SourceEntry[] = [];
       const tenants = new Map<string, string>(); // tenant -> a bucket to ask about the policy
       for (const [name, created] of [...names].sort(([x], [y]) => (x < y ? -1 : 1))) {
         const sp = splitBucket(name);
         if (at.kind === "root") {
-          if (!sp) entries.push({ name, type: "dir", size: 0, mtime: created, mode: 0o555 });
+          if (!sp) entries.push({ name: all.has(name) ? name + PLAIN_SUFFIX : name, type: "dir", size: 0, mtime: created, mode: 0o555 });
           else if (!tenants.has(sp.tenant)) tenants.set(sp.tenant, name);
         } else if (sp?.tenant === at.tenant) {
           tenants.set(at.tenant, tenants.get(at.tenant) ?? name);
@@ -275,41 +349,58 @@ export class ObjectStoreBackend implements SourceBackend {
       const asked = [...tenants.entries()];
       const hidden = new Map<string, boolean>();
       for (let i = 0; i < asked.length; i += POLICY_PROBES) {
-        await Promise.all(asked.slice(i, i + POLICY_PROBES).map(async ([t, b]) => void hidden.set(t, await this.probe(b))));
+        await Promise.all(asked.slice(i, i + POLICY_PROBES).map(async ([t, b]) => void hidden.set(t, await this.probe(b, signal))));
       }
-      if (at.kind === "tenant") return entries.map((e) => (hidden.get(at.tenant) ? { ...e, locked: "policy" as const } : e));
-      for (const [t] of tenants) entries.push({ name: t, type: "dir", size: 0, mtime: null, mode: 0o555, ...(hidden.get(t) ? { locked: "policy" as const } : {}) });
-      return entries.sort((x, y) => (x.name < y.name ? -1 : 1));
+      let out: SourceEntry[];
+      if (at.kind === "tenant") out = entries.map((e) => (hidden.get(at.tenant) ? { ...e, locked: "policy" as const } : e));
+      else {
+        for (const [t] of tenants) entries.push({ name: t, type: "dir", size: 0, mtime: null, mode: 0o555, ...(hidden.get(t) ? { locked: "policy" as const } : {}) });
+        out = entries.sort((x, y) => (x.name < y.name ? -1 : 1));
+      }
+      return truncated ? Object.assign(out, { truncated: true }) : out;
     }
     const prefix = this.prefixOf(at.key);
     const out: SourceEntry[] = [];
-    let token: string | undefined;
+    let truncated = false;
     // Pages end at 1000 keys, or sooner (a byte or row cut). IsTruncated is the only end: a short page is not the last one.
+    // A token that comes back is an error (a store that loops would never end); at MAX_LIST + 1 entries the listing stops and is marked cut.
     await this.seen(at.bucket, async () => {
+      const tokens = new Set<string>();
+      let token: string | undefined;
       do {
         const r = await this.call(
-          () =>
+          (abortSignal) =>
             this.client.send(
               new ListObjectsV2Command({ Bucket: at.bucket, Prefix: prefix, Delimiter: "/", MaxKeys: PAGE_KEYS, EncodingType: "url", ...(token ? { ContinuationToken: token } : {}) }),
+              { abortSignal },
             ),
           "listing",
+          { signal },
         );
         const enc = r.EncodingType === "url";
+        const plus = plusIsSpaceIn([...(r.CommonPrefixes ?? []).map((d) => d.Prefix), ...(r.Contents ?? []).map((f) => f.Key)]);
         for (const d of r.CommonPrefixes ?? []) {
-          const name = decodeKey(d.Prefix, enc).slice(prefix.length).replace(/\/$/, "");
+          const name = decodeKey(d.Prefix, enc, plus).slice(prefix.length).replace(/\/$/, "");
           if (name) out.push({ name, type: "dir", size: 0, mtime: null, mode: 0o555 });
         }
         for (const f of r.Contents ?? []) {
-          const name = decodeKey(f.Key, enc).slice(prefix.length);
+          const name = decodeKey(f.Key, enc, plus).slice(prefix.length);
           if (!name || name.endsWith("/")) continue; // the folder's own marker object
           out.push({ name, type: "file", size: f.Size ?? 0, mtime: f.LastModified?.getTime() ?? null, mode: 0o444 });
         }
         token = r.IsTruncated ? r.NextContinuationToken || undefined : undefined;
         if (r.IsTruncated && !token) throw new FsError(502, "the object store gave a cut listing without a next token");
+        if (token && tokens.has(token)) throw new FsError(502, "the object store repeated a continuation token");
+        if (token) tokens.add(token);
+        if (out.length > MAX_LIST) {
+          out.length = MAX_LIST + 1; // one more than the limit: enough to say the listing is cut
+          truncated = true;
+          break;
+        }
       } while (token);
     });
     if (out.length === 0 && at.key !== "" && !(await this.stat(p))) throw new FsError(404, "not found");
-    return out;
+    return truncated ? Object.assign(out, { truncated: true }) : out;
   }
 
   async stat(p: string): Promise<SourceStat | null> {
@@ -319,7 +410,8 @@ export class ObjectStoreBackend implements SourceBackend {
     if (at.kind !== "bucket") return dir;
     if (at.key !== "") {
       try {
-        const h = await this.seen(at.bucket, () => this.call(() => this.client.send(new HeadObjectCommand({ Bucket: at.bucket, Key: at.key })), "stat"));
+        const h = await this.seen(at.bucket, () => this.call((abortSignal) => this.client.send(new HeadObjectCommand({ Bucket: at.bucket, Key: at.key }), { abortSignal }), "stat"));
+        this.rememberEtag(at.bucket, at.key, h.ETag);
         return { type: "file", size: h.ContentLength ?? 0, mtime: h.LastModified?.getTime() ?? null, mode: 0o444 };
       } catch (e) {
         // a HEAD answer has no body, so a policy 403 looks like any 403 here: ask once with a listing, which has one
@@ -329,7 +421,7 @@ export class ObjectStoreBackend implements SourceBackend {
     }
     // a bucket, or a key prefix: it exists when at least one key sits below it
     try {
-      const r = await this.seen(at.bucket, () => this.call(() => this.client.send(new ListObjectsV2Command({ Bucket: at.bucket, Prefix: this.prefixOf(at.key), MaxKeys: 1, EncodingType: "url" })), "stat"));
+      const r = await this.seen(at.bucket, () => this.call((abortSignal) => this.client.send(new ListObjectsV2Command({ Bucket: at.bucket, Prefix: this.prefixOf(at.key), MaxKeys: 1, EncodingType: "url" }), { abortSignal }), "stat"));
       if (at.key === "") return dir; // an empty bucket is still a folder
       return (r.KeyCount ?? r.Contents?.length ?? 0) > 0 ? dir : null;
     } catch (e) {
@@ -338,14 +430,37 @@ export class ObjectStoreBackend implements SourceBackend {
     }
   }
 
+  /** ETags of objects seen by a HEAD a moment ago: a read that follows names the version it was sized against (If-Match). */
+  private etags = new Map<string, { etag: string; at: number }>();
+  private rememberEtag(bucket: string, key: string, etag: string | undefined) {
+    const k = `${bucket}\0${key}`;
+    this.etags.delete(k);
+    if (etag) this.etags.set(k, { etag, at: Date.now() });
+    if (this.etags.size > ETAG_KEEP) this.etags.delete(this.etags.keys().next().value as string);
+  }
+
   async read(p: string, range?: { start: number; end: number }): Promise<Readable> {
     const at = await this.where(p);
     if (!at) throw new FsError(404, "not found");
     if (at.kind !== "bucket" || at.key === "") throw new FsError(400, "is a directory");
+    const known = this.etags.get(`${at.bucket}\0${at.key}`);
+    const ifMatch = known && Date.now() - known.at < ETAG_TTL_MS ? known.etag : undefined;
     const r = await this.seen(at.bucket, () =>
-      this.call(() => this.client.send(new GetObjectCommand({ Bucket: at.bucket, Key: at.key, ...(range ? { Range: `bytes=${range.start}-${range.end}` } : {}) })), "read"),
+      this.call(
+        (abortSignal) =>
+          this.client.send(
+            new GetObjectCommand({ Bucket: at.bucket, Key: at.key, ...(range ? { Range: `bytes=${range.start}-${range.end}` } : {}), ...(ifMatch ? { IfMatch: ifMatch } : {}) }),
+            { abortSignal },
+          ),
+        "read",
+      ),
     );
     if (!r.Body) throw new FsError(502, "remote read failed");
+    // a store that ignores the Range answers 200 with the whole object: the caller would take it for the slice it asked for
+    if (range && r.$metadata?.httpStatusCode !== 206 && !r.ContentRange) {
+      (r.Body as Readable).destroy?.();
+      throw new FsError(502, "the object store ignored the byte range");
+    }
     return r.Body as Readable;
   }
 
