@@ -844,6 +844,8 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     for (const end of [b?.src, b?.dst]) if (typeof end?.node === "string" && !mayUse(end.node)) return noAccess(c);
     // a move removes the source at the end: out of a read-only source it is refused before anything is copied
     if (b?.op === "move" && typeof b.src?.node === "string" && !mayChange(b.src.node)) return c.json({ error: SOURCE_READ_ONLY }, 403);
+    // a copy or a move writes into its destination: into a read-only source it is refused before anything is read
+    if (typeof b?.dst?.node === "string" && !mayChange(b.dst.node)) return c.json({ error: SOURCE_READ_ONLY }, 403);
     const srcTarget = b?.src && agents.get(b.src.node);
     const dstTarget = b?.dst && agents.get(b.dst.node);
     if (!b?.src || !b.dst || !srcTarget || !dstTarget) return c.json({ error: "unknown node" }, 404);

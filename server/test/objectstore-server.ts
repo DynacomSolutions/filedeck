@@ -40,7 +40,9 @@ export interface FixtureOptions {
   /** add `Retry-After: N` to the SlowDown answers */
   retryAfter?: number;
   /** answer a GetObject with a Range with 200 and the whole object (a store that ignores the Range) */
-  ignoreRange?: boolean;
+  ignoreRange?: boolean | "with-header";
+  /** answer a GetObject with 200, the first N bytes and then nothing: a body that stalls half way */
+  stallAfter?: number;
   /** never answer a request on a bucket (a stalled connection) */
   stall?: boolean;
   /** called for every request, before it is answered, with its number */
@@ -231,7 +233,9 @@ export async function startObjectStore(o: FixtureOptions): Promise<FixtureStore>
       res.writeHead(206, { ...h, "content-length": part.length, "content-range": `bytes ${start}-${end}/${obj.body.length}` });
       return res.end(part);
     }
+    if (o.ignoreRange === "with-header" && r && !head) h["content-range" as keyof typeof h] = `bytes 0-${obj.body.length - 1}/${obj.body.length}` as never;
     res.writeHead(200, { ...h, "content-length": obj.body.length });
+    if (!head && o.stallAfter !== undefined) return void res.write(obj.body.subarray(0, o.stallAfter)); // never ended
     return res.end(head ? undefined : obj.body);
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));

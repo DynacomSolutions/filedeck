@@ -1,4 +1,4 @@
-import { Readable } from "node:stream";
+import { PassThrough, Readable } from "node:stream";
 import { GetObjectCommand, HeadObjectCommand, ListBucketsCommand, ListObjectsV2Command, S3Client } from "@aws-sdk/client-s3";
 import { FsError, MAX_LIST } from "../fsops.ts";
 import { cleanVirtual } from "../paths.ts";
@@ -13,6 +13,8 @@ const IDLE_TIMEOUT_MS = 30_000;
 const RETRY_AFTER_CAP_MS = 30_000;
 /** Attempts for the cheap checks (the online dot, the policy probe): a busy store is asked once more, not six times. */
 const CHECK_ATTEMPTS = 2;
+/** The most pages one listing follows: a store that cuts every page to a row could otherwise keep a listing busy for ever. */
+const MAX_PAGES = Math.floor(MAX_LIST / 100) + 10;
 /** A plain bucket that has the name of a tenant is listed under this suffix, so the tenant keeps its name. */
 export const PLAIN_SUFFIX = " (bucket)";
 /** The standard S3 limit of one ListObjectsV2 page; a store may cut a page sooner, so the listing always follows the token. */
@@ -141,6 +143,31 @@ const decodeKey = (k: string | undefined, encoded: boolean, plusIsSpace: boolean
 const plusIsSpaceIn = (keys: (string | undefined)[]) => !keys.some((k) => k?.includes("%20"));
 
 /**
+ * An idle watchdog for a response body. The SDK's socket timeout stops at the headers (and is armed late for values from 6 s), so a body
+ * that stalls half way would hang a download. The timer restarts on each chunk and is off while the consumer holds the stream back
+ * (backpressure), so a slow client never kills a live download; a store that goes silent does.
+ */
+export function withIdleWatchdog(body: Readable, ms: number): Readable {
+  const out = new PassThrough();
+  let timer: NodeJS.Timeout | undefined;
+  const stop = () => clearTimeout(timer);
+  const arm = () => {
+    stop();
+    if (!body.isPaused() && !body.destroyed && !body.readableEnded) timer = setTimeout(() => body.destroy(Object.assign(new Error("the object store stopped sending"), { name: "TimeoutError", code: "ETIMEDOUT" })), ms);
+  };
+  body.on("data", arm);
+  body.on("resume", arm);
+  body.on("pause", stop);
+  body.on("end", stop);
+  body.on("close", stop);
+  body.on("error", (e) => (stop(), out.destroy(e)));
+  out.on("close", () => (stop(), body.destroy()));
+  body.pipe(out);
+  arm();
+  return out;
+}
+
+/**
  * A read-only view of one S3-compatible object store with many buckets (HoardDB, MinIO, Ceph, AWS). The virtual path is
  * `/<bucket>/<key...>`: the buckets are the folders of `/`, key prefixes are folders below them. Standard S3 calls only:
  * ListBuckets, ListObjectsV2 (prefix, `/` delimiter, continuation token), HeadObject and GetObject with a Range. Path-style
@@ -153,10 +180,12 @@ export class ObjectStoreBackend implements SourceBackend {
   readonly type = "objectstore";
   private readonly client: S3Client;
   private readonly retry: RetryPolicy;
+  private readonly bodyIdleMs: number;
 
-  constructor(cfg: SourceConfig, creds: () => Promise<Credentials>, retry?: Partial<RetryPolicy> & { idleMs?: number }) {
+  constructor(cfg: SourceConfig, creds: () => Promise<Credentials>, retry?: Partial<RetryPolicy> & { idleMs?: number; bodyIdleMs?: number }) {
     const o = (cfg.options ?? {}) as ObjectStoreOptions;
     this.retry = { ...DEFAULT_RETRY, ...retry };
+    this.bodyIdleMs = retry?.bodyIdleMs ?? retry?.idleMs ?? IDLE_TIMEOUT_MS;
     // the endpoint, the region and the keys each ask for the Secret on every call: read its files once in a while, not ten times a call
     const raw = creds;
     let held: { at: number; value: Promise<Credentials> } | undefined;
@@ -221,40 +250,72 @@ export class ObjectStoreBackend implements SourceBackend {
    * flight at a time, whoever asks. A repeated continuation token is an error; the list stops after MAX_LIST + 1 names and says it is cut.
    */
   private bucketCache?: { at: number; names: Map<string, number | null>; truncated: boolean };
-  private bucketFlight?: Promise<{ names: Map<string, number | null>; truncated: boolean }>;
+  private bucketFlight?: { promise: Promise<{ names: Map<string, number | null>; truncated: boolean }>; waiters: number; ctl: AbortController };
   private async bucketMap(force = false, signal?: AbortSignal): Promise<Map<string, number | null>> {
     return (await this.bucketList(force, signal)).names;
   }
+  /**
+   * The shared request belongs to nobody: it runs under its own AbortController, which aborts only when every caller waiting for it has
+   * gone. Each caller races its own signal against the shared promise, so one caller that leaves never fails the others.
+   */
   private bucketList(force: boolean, signal?: AbortSignal): Promise<{ names: Map<string, number | null>; truncated: boolean }> {
     const c = this.bucketCache;
     if (c && Date.now() - c.at < (force ? 2_000 : BUCKETS_TTL_MS)) return Promise.resolve(c);
-    if (this.bucketFlight) return this.bucketFlight;
-    const flight = (async () => {
-      const names = new Map<string, number | null>();
-      const seen = new Set<string>();
-      let truncated = false;
-      let token: string | undefined;
-      do {
-        const r = await this.call((abortSignal) => this.client.send(new ListBucketsCommand({ ...(token ? { ContinuationToken: token } : {}) }), { abortSignal }), "listing", { signal });
-        for (const b of r.Buckets ?? []) if (b.Name) names.set(b.Name, b.CreationDate?.getTime() ?? null);
-        token = r.ContinuationToken || undefined;
-        if (token && seen.has(token)) throw new FsError(502, "the object store repeated a continuation token");
-        if (token) seen.add(token);
-        if (names.size > MAX_LIST) {
-          truncated = true;
-          break;
-        }
-      } while (token);
-      const held = { at: Date.now(), names, truncated };
-      this.bucketCache = held;
-      return held;
-    })();
-    this.bucketFlight = flight;
-    const done = () => {
-      if (this.bucketFlight === flight) this.bucketFlight = undefined;
-    };
-    flight.then(done, done);
-    return flight;
+    let f = this.bucketFlight;
+    if (!f || f.ctl.signal.aborted) {
+      const ctl = new AbortController();
+      const flight = { promise: this.fetchBuckets(ctl.signal), waiters: 0, ctl };
+      this.bucketFlight = f = flight;
+      const done = () => {
+        if (this.bucketFlight === flight) this.bucketFlight = undefined;
+      };
+      flight.promise.then(done, done);
+    }
+    const flight = f;
+    flight.waiters++;
+    return new Promise((resolve, reject) => {
+      let left = false;
+      const leave = () => {
+        if (left) return false;
+        left = true;
+        flight.waiters--;
+        signal?.removeEventListener("abort", onAbort);
+        return true;
+      };
+      const onAbort = () => {
+        if (!leave()) return;
+        reject(new FsError(400, "canceled"));
+        if (flight.waiters === 0) flight.ctl.abort();
+      };
+      if (signal?.aborted) return onAbort();
+      signal?.addEventListener("abort", onAbort, { once: true });
+      flight.promise.then(
+        (v) => leave() && resolve(v),
+        (e) => leave() && reject(e),
+      );
+    });
+  }
+  private async fetchBuckets(signal: AbortSignal): Promise<{ names: Map<string, number | null>; truncated: boolean }> {
+    const names = new Map<string, number | null>();
+    const seen = new Set<string>();
+    let truncated = false;
+    let token: string | undefined;
+    for (let pages = 1; ; pages++) {
+      const r = await this.call((abortSignal) => this.client.send(new ListBucketsCommand({ ...(token ? { ContinuationToken: token } : {}) }), { abortSignal }), "listing", { signal });
+      for (const b of r.Buckets ?? []) if (b.Name) names.set(b.Name, b.CreationDate?.getTime() ?? null);
+      token = r.ContinuationToken || undefined;
+      if (!token) break;
+      if (seen.has(token)) throw new FsError(502, "the object store repeated a continuation token");
+      seen.add(token);
+      // too many names, or too many pages for them: the list is cut here, and says so
+      if (names.size > MAX_LIST || pages >= MAX_PAGES) {
+        truncated = true;
+        break;
+      }
+    }
+    const held = { at: Date.now(), names, truncated };
+    this.bucketCache = held;
+    return held;
   }
 
   /**
@@ -367,6 +428,7 @@ export class ObjectStoreBackend implements SourceBackend {
     await this.seen(at.bucket, async () => {
       const tokens = new Set<string>();
       let token: string | undefined;
+      let pages = 0;
       do {
         const r = await this.call(
           (abortSignal) =>
@@ -395,6 +457,10 @@ export class ObjectStoreBackend implements SourceBackend {
         if (out.length > MAX_LIST) {
           out.length = MAX_LIST + 1; // one more than the limit: enough to say the listing is cut
           truncated = true;
+          break;
+        }
+        if (token && ++pages >= MAX_PAGES) {
+          truncated = true; // pages of a row or two: stop after as many as MAX_LIST entries would need at the usual size, and say so
           break;
         }
       } while (token);
@@ -439,29 +505,38 @@ export class ObjectStoreBackend implements SourceBackend {
     if (this.etags.size > ETAG_KEEP) this.etags.delete(this.etags.keys().next().value as string);
   }
 
-  async read(p: string, range?: { start: number; end: number }): Promise<Readable> {
-    const at = await this.where(p);
+  async read(p: string, range?: { start: number; end: number }, signal?: AbortSignal): Promise<Readable> {
+    const at = await this.where(p, signal);
     if (!at) throw new FsError(404, "not found");
     if (at.kind !== "bucket" || at.key === "") throw new FsError(400, "is a directory");
-    const known = this.etags.get(`${at.bucket}\0${at.key}`);
+    const tag = `${at.bucket}\0${at.key}`;
+    const known = this.etags.get(tag);
     const ifMatch = known && Date.now() - known.at < ETAG_TTL_MS ? known.etag : undefined;
-    const r = await this.seen(at.bucket, () =>
-      this.call(
-        (abortSignal) =>
-          this.client.send(
-            new GetObjectCommand({ Bucket: at.bucket, Key: at.key, ...(range ? { Range: `bytes=${range.start}-${range.end}` } : {}), ...(ifMatch ? { IfMatch: ifMatch } : {}) }),
-            { abortSignal },
-          ),
-        "read",
-      ),
-    );
+    let r;
+    try {
+      r = await this.seen(at.bucket, () =>
+        this.call(
+          (abortSignal) =>
+            this.client.send(
+              new GetObjectCommand({ Bucket: at.bucket, Key: at.key, ...(range ? { Range: `bytes=${range.start}-${range.end}` } : {}), ...(ifMatch ? { IfMatch: ifMatch } : {}) }),
+              { abortSignal },
+            ),
+          "read",
+          { signal },
+        ),
+      );
+    } catch (e) {
+      // the object is not the one the HEAD sized (412): forget that version, so the next read starts from a new HEAD
+      if (ifMatch && e instanceof FsError && e.status === 409) this.etags.delete(tag);
+      throw e;
+    }
     if (!r.Body) throw new FsError(502, "remote read failed");
-    // a store that ignores the Range answers 200 with the whole object: the caller would take it for the slice it asked for
-    if (range && r.$metadata?.httpStatusCode !== 206 && !r.ContentRange) {
+    // a Range was asked for: only 206 is the slice. A 200 is the whole object from a store that ignored the Range, and the caller would take it for the slice
+    if (range && r.$metadata?.httpStatusCode !== 206) {
       (r.Body as Readable).destroy?.();
       throw new FsError(502, "the object store ignored the byte range");
     }
-    return r.Body as Readable;
+    return withIdleWatchdog(r.Body as Readable, this.bodyIdleMs);
   }
 
   async write(_p: string, body: Readable, _o?: unknown): Promise<number> {

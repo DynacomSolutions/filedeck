@@ -1,6 +1,6 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { ObjectStoreBackend, PLAIN_SUFFIX, POLICY_TEXT, isPolicyError, isSlowDown, retryAfterMs, splitBucket, storeError, type RetryPolicy } from "../src/sources/objectstore.ts";
+import { ObjectStoreBackend, PLAIN_SUFFIX, withIdleWatchdog, POLICY_TEXT, isPolicyError, isSlowDown, retryAfterMs, splitBucket, storeError, type RetryPolicy } from "../src/sources/objectstore.ts";
 import { FsError, MAX_LIST } from "../src/fsops.ts";
 import { parseSources, buildSources } from "../src/sources/registry.ts";
 import { startObjectStore, type FixtureStore } from "./objectstore-server.ts";
@@ -35,7 +35,7 @@ const creds = async () => ({ accessKeyId: KEY, secretAccessKey: SECRET });
 const fast = { baseMs: 1, maxMs: 4, sleep: async () => undefined };
 
 let store: FixtureStore;
-const make = (cfg: Partial<{ creds: () => Promise<Record<string, string>>; host: string; options: Record<string, unknown> }> = {}, retry: Partial<RetryPolicy> & { idleMs?: number } = fast) =>
+const make = (cfg: Partial<{ creds: () => Promise<Record<string, string>>; host: string; options: Record<string, unknown> }> = {}, retry: Partial<RetryPolicy> & { idleMs?: number; bodyIdleMs?: number } = fast) =>
   new ObjectStoreBackend({ name: "hoard", type: "objectstore", host: cfg.host ?? store.endpoint, root: "/", options: cfg.options ?? { region: "auto" } }, cfg.creds ?? creds, retry);
 
 before(async () => {
@@ -122,7 +122,7 @@ test("objectstore: paging follows the token while IsTruncated, with cut pages an
   const many: Record<string, string> = {};
   for (let i = 0; i < 2600; i++) many[`big/f${String(i).padStart(5, "0")}`] = "x".repeat(i % 7);
   for (let i = 0; i < 40; i++) many[`big/d${String(i).padStart(3, "0")}/inner`] = "i"; // folders among the files
-  for (const cutRows of [250, 1000, 7]) {
+  for (const cutRows of [250, 1000, 20]) {
     const s = await startObjectStore({ accessKeyId: KEY, secretAccessKey: SECRET, buckets: { b: many }, cutRows });
     const b = make({ host: s.endpoint });
     try {
@@ -415,11 +415,11 @@ test("objectstore: a client that goes away stops the listing; a stalled socket t
     await s.close();
   }
   const stalled = await once({ buckets: { b: { k: "k" } }, stall: true });
-  const bs = make({ host: stalled.endpoint }, { attempts: 1, idleMs: 300 });
+  const bs = make({ host: stalled.endpoint }, { attempts: 1, idleMs: 6000 }); // a value from 6 s is armed late in the SDK: the test uses one
   try {
     const t = Date.now();
     await assert.rejects(() => bs.list("/b"), (e: FsError) => e.status === 504 || e.status === 502);
-    assert.ok(Date.now() - t < 5000, "the idle timeout ended the wait");
+    assert.ok(Date.now() - t < 15_000, "the idle timeout ended the wait");
   } finally {
     await bs.close();
     await stalled.close();
@@ -531,5 +531,148 @@ test("objectstore: + is a space only while the page shows no %20 (form encoding)
     await br.close();
     await form.close();
     await raw.close();
+  }
+});
+
+test("objectstore: one caller of the shared ListBuckets leaving does not fail the others; the request stops when all have left", async () => {
+  const s = await once({ buckets, onRequest: undefined });
+  const b = make({ host: s.endpoint });
+  try {
+    const first = new AbortController();
+    const second = new AbortController();
+    const a = b.list("/", first.signal);
+    const c = b.list("/", second.signal);
+    const d = b.list("/"); // no signal at all
+    first.abort();
+    await assert.rejects(() => a, (e: FsError) => e.status === 400 && /canceled/.test(e.message));
+    const names = (await c).map((e) => e.name);
+    assert.ok(names.includes("tenant"), "the caller that stayed got the list");
+    assert.deepEqual((await d).map((e) => e.name), names);
+    assert.equal(s.requests.filter((r) => r.path === "/").length, 1, "still one ListBuckets for all three");
+  } finally {
+    await b.close();
+    await s.close();
+  }
+  // every waiter leaves: the shared request is aborted, and the next caller starts a new one
+  const slow = await once({ buckets, onRequest: undefined });
+  const bs = make({ host: slow.endpoint });
+  try {
+    const x = new AbortController();
+    const y = new AbortController();
+    const p1 = bs.list("/", x.signal);
+    const p2 = bs.list("/", y.signal);
+    x.abort();
+    y.abort();
+    await assert.rejects(() => p1, (e: FsError) => e.status === 400);
+    await assert.rejects(() => p2, (e: FsError) => e.status === 400);
+    assert.ok((await bs.list("/")).length > 0, "a new caller after everyone left gets a list");
+  } finally {
+    await bs.close();
+    await slow.close();
+  }
+});
+
+test("objectstore: a body that stalls half way is cut by the idle watchdog; a slow consumer is never cut", async () => {
+  const big = Buffer.alloc(8 * 1024 * 1024, 5);
+  const stalled = await once({ buckets: { b: { k: big } }, stallAfter: 4096 });
+  const bs = make({ host: stalled.endpoint }, { bodyIdleMs: 400, attempts: 1 });
+  try {
+    const t = Date.now();
+    const body = await bs.read("/b/k");
+    await assert.rejects(
+      async () => {
+        for await (const c of body) void c;
+      },
+      (e: Error) => e.name === "TimeoutError",
+    );
+    assert.ok(Date.now() - t < 5000);
+  } finally {
+    await bs.close();
+    await stalled.close();
+  }
+  // the consumer holds the stream back for longer than the idle time: backpressure, not a stall
+  const s = await once({ buckets: { b: { k: big } } });
+  const b = make({ host: s.endpoint }, { bodyIdleMs: 300 });
+  try {
+    const body = await b.read("/b/k");
+    let n = 0;
+    let first = true;
+    for await (const c of body) {
+      n += (c as Buffer).length;
+      if (first) {
+        first = false;
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+    }
+    assert.equal(n, big.length, "a slow consumer got the whole object");
+  } finally {
+    await b.close();
+    await s.close();
+  }
+  // the watchdog on its own: a source that is held by the consumer for long is not cut
+  const { Readable } = await import("node:stream");
+  const src = Readable.from((async function* () { yield Buffer.from("a"); await new Promise((r) => setTimeout(r, 50)); yield Buffer.from("b"); })());
+  const out: string[] = [];
+  for await (const c of withIdleWatchdog(src, 1000)) out.push(String(c));
+  assert.equal(out.join(""), "ab");
+});
+
+test("objectstore: both paging loops stop at a page limit and say the listing is cut", async () => {
+  const keys: Record<string, string> = {};
+  for (let i = 0; i < 400; i++) keys[`p/f${String(i).padStart(4, "0")}`] = "";
+  const s = await once({ buckets: { b: keys }, cutRows: 1 });
+  const b = make({ host: s.endpoint });
+  try {
+    const out = await b.list("/b/p");
+    assert.equal(out.truncated, true);
+    const pages = s.requests.filter((r) => r.query.includes("list-type=2") && r.query.includes("prefix=p%2F")).length;
+    assert.ok(pages < 400 && pages >= 100, `pages followed: ${pages}`);
+    assert.equal(out.length, pages);
+  } finally {
+    await b.close();
+    await s.close();
+  }
+  const many: Record<string, Record<string, string>> = {};
+  for (let i = 0; i < 400; i++) many[`bkt_${String(i).padStart(4, "0")}`] = {};
+  const sb = await once({ buckets: many, bucketPageSize: 1 });
+  const bb = make({ host: sb.endpoint });
+  try {
+    const out = await bb.list("/");
+    assert.equal(out.truncated, true);
+    assert.ok(sb.requests.length < 400 && sb.requests.length >= 100, `ListBuckets pages: ${sb.requests.length}`);
+  } finally {
+    await bb.close();
+    await sb.close();
+  }
+});
+
+test("objectstore: a Range answered with anything but 206 is refused; a read passes its signal; a 412 forgets the ETag", async () => {
+  const hdr = await once({ buckets: { b: { k: "0123456789" } }, ignoreRange: "with-header" });
+  const bh = make({ host: hdr.endpoint });
+  try {
+    await assert.rejects(() => bh.read("/b/k", { start: 1, end: 3 }), (e: FsError) => e.status === 502 && /ignored the byte range/.test(e.message), "a 200 with a Content-Range is still not a slice");
+  } finally {
+    await bh.close();
+    await hdr.close();
+  }
+  const s = await once({ buckets: { b: { k: "0123456789" } } });
+  const b = make({ host: s.endpoint });
+  try {
+    const gone = new AbortController();
+    gone.abort();
+    const before = s.requests.length;
+    await assert.rejects(() => b.read("/b/k", undefined, gone.signal), (e: FsError) => e.status === 400 && /canceled/.test(e.message));
+    assert.equal(s.requests.length, before);
+    await b.stat("/b/k");
+    s.set("b", "k", "changed-content");
+    await assert.rejects(() => b.read("/b/k"), (e: FsError) => e.status === 409);
+    // the stale ETag is gone: the next read, with no new HEAD, is not refused again for the same reason
+    const chunks: Buffer[] = [];
+    for await (const c of await b.read("/b/k")) chunks.push(c as Buffer);
+    assert.equal(Buffer.concat(chunks).toString(), "changed-content");
+    assert.equal(s.requests.at(-1)!.ifMatch, undefined);
+  } finally {
+    await b.close();
+    await s.close();
   }
 });

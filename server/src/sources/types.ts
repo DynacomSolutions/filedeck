@@ -43,7 +43,7 @@ export interface SourceBackend {
    */
   statFollow?(path: string): Promise<SourceStat | null>;
   /** Inclusive byte range when given. */
-  read(path: string, range?: { start: number; end: number }): Promise<Readable>;
+  read(path: string, range?: { start: number; end: number }, signal?: AbortSignal): Promise<Readable>;
   /**
    * Create or replace one file from a stream. Without `overwrite` an existing
    * target is an error (409). Should not leave a partial file at the target

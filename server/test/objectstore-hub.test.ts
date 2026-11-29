@@ -174,6 +174,22 @@ test("hub: nothing can be changed, for anyone, through any route", async () => {
     assert.deepEqual(await json(r), { error: READ_ONLY });
   }
   assert.equal(store.requests.slice(before).filter((r) => r.method !== "GET" && r.method !== "HEAD").length, 0, "a change reached the store");
+  // a copy or a move INTO the store is refused when the job is made, with sign-in off too; a copy out is a read
+  const before2 = store.requests.length;
+  for (const body of [
+    { op: "copy", items: [{ node: "hoard", path: "/tenant/media/readme.txt" }], dst: { node: "hoard", dir: "/my_bucket" }, conflict: "skip" },
+    { op: "move", items: [{ node: "hoard", path: "/tenant/media/readme.txt" }], dst: { node: "hoard", dir: "/my_bucket" }, conflict: "skip" },
+    { op: "sync", steps: [{ kind: "mkdir", node: "hoard", path: "/my_bucket/x" }] },
+    { op: "sync", steps: [{ kind: "copy", src: { node: "hoard", path: "/tenant/media/readme.txt" }, dst: { node: "hoard", dir: "/my_bucket" } }] },
+  ]) {
+    const r = await send(h, "POST", "/api/ops/jobs", { body });
+    assert.equal(r.status, 403, JSON.stringify(body));
+  }
+  for (const body of [{ src: { node: "hoard", path: "/tenant/media/readme.txt" }, dst: { node: "hoard", dir: "/my_bucket" } }, { op: "move", src: { node: "hoard", path: "/tenant/media/readme.txt" }, dst: { node: "hoard", dir: "/my_bucket" } }]) {
+    const r = await send(h, "POST", "/api/transfer", { body });
+    assert.equal(r.status, 403, await r.clone().text());
+  }
+  assert.equal(store.requests.length, before2, "nothing was read from the store for a job that is refused");
   // a move out of the store is refused before anything is copied
   const mv = await send(h, "POST", "/api/ops/jobs", { body: { op: "move", items: [{ node: "hoard", path: "/tenant/media/readme.txt" }], dst: { node: "hoard", dir: "/my_bucket" }, conflict: "skip" } });
   assert.equal(mv.status, 403, await mv.clone().text());

@@ -152,7 +152,7 @@ export function createSourceApp(name: string, backend: SourceBackend, o: SourceA
     if (range === "invalid") return new Response(null, { status: 416, headers: { ...headers, "Content-Range": `bytes */${s.size}` } });
     if (c.req.method === "HEAD") return new Response(null, { status: 200, headers: { ...headers, "Content-Length": String(s.size) } });
     if (s.size === 0) return new Response(null, { status: 200, headers: { ...headers, "Content-Length": "0" } });
-    const stream = await backend.read(p, range ?? undefined);
+    const stream = await backend.read(p, range ?? undefined, c.req.raw.signal);
     whenAborted(c.req.raw.signal, () => stream.destroy());
     // aborted while the backend opened it: no answer at all rather than a clean one with nothing in it
     if (c.req.raw.signal.aborted) throw new FsError(400, "canceled");
