@@ -35,6 +35,8 @@ import { Followers, registerOwnedJobRoutes, sizeAccess } from "./agent-jobs.ts";
 import { registerNodeStatus, StatusEventBus } from "./node-status.ts";
 import { DirWatchers } from "./events/dirwatch.ts";
 import { LabelRules } from "./events/labels.ts";
+import { heapState } from "./heap.ts";
+import { sizeExcluder } from "./size-exclude.ts";
 import { journalLimit } from "./events/journal.ts";
 import { ownState } from "./events/own-state.ts";
 import { sizeGaugeLines } from "./size-gauges.ts";
@@ -159,7 +161,19 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   } }) : undefined;
   const groupRules = () => rulesFile?.current ?? cfg.groups;
   const storageGroups = new AgentGroupReader(cfg, groupRules, (p) => sizes.groupSize(p));
-  const fill = new GroupFill({ host: sizes.groupScan, survey: (rules) => storageGroups.survey(rules), stored: (p) => sizes.groupSize(p), log: (s) => console.error(s), revalidateMs: cfg.indexRevalidateMs });
+  const fillExcluded = sizeExcluder(cfg.groupsFillExclude);
+  const fill = new GroupFill({
+    host: sizes.groupScan,
+    survey: (rules) => storageGroups.survey(rules),
+    stored: (p) => sizes.groupSize(p),
+    log: (s) => console.error(s),
+    revalidateMs: cfg.indexRevalidateMs,
+    exclude: fillExcluded,
+    gapMs: cfg.groupsFillGapMs,
+    budgetMs: cfg.groupsFillBudgetMs,
+    // no new scan while the heap is high or the memory cgroup is tight (the memory relief of the walks is in its back-off)
+    paused: () => relief.holding || (cfg.groupsFillPauseHeapPercent > 0 && heapState().percent > cfg.groupsFillPauseHeapPercent),
+  });
   storageGroups.fill = fill;
   // The stale sizes of the group folders are loaded once the watcher is ready and this process holds the writer lease (a size is vouched for only then, without a new
   // walk): so a rollout does not walk every group folder again. Before that, at start, only the folders with no stored size are listed.
@@ -356,6 +370,15 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
         "# HELP filedeck_memcg_relief_skipped_file_cache_total Checks near the cgroup limit that made no charge because file cache (the event journal) fills it",
         "# TYPE filedeck_memcg_relief_skipped_file_cache_total counter",
         `filedeck_memcg_relief_skipped_file_cache_total ${relief.skippedFileCache}`,
+        "# HELP filedeck_groups_fill_excluded_total Group folders the fill left out (FILEDECK_GROUPS_FILL_EXCLUDE)",
+        "# TYPE filedeck_groups_fill_excluded_total counter",
+        `filedeck_groups_fill_excluded_total ${fill.excluded}`,
+        "# HELP filedeck_groups_fill_over_budget_total Fill scans stopped at their time budget (FILEDECK_GROUPS_FILL_BUDGET_MS)",
+        "# TYPE filedeck_groups_fill_over_budget_total counter",
+        `filedeck_groups_fill_over_budget_total ${fill.overBudget}`,
+        "# HELP filedeck_groups_fill_paused_checks_total Times the fill waited because the heap was high or the memory cgroup was tight",
+        "# TYPE filedeck_groups_fill_paused_checks_total counter",
+        `filedeck_groups_fill_paused_checks_total ${fill.pausedChecks}`,
         "# HELP filedeck_cpu_limit_cores CPU limit of the container in cores, 0 when there is none",
         "# TYPE filedeck_cpu_limit_cores gauge",
         `filedeck_cpu_limit_cores ${sizes.pace.limitCores}`,
@@ -470,6 +493,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   (app as unknown as { close: () => Promise<void> }).close = async () => {
     stopTrashWatch?.();
     rulesFile?.close();
+    fill.close();
     podSource?.close?.();
     sweepAt.clear();
     health.close();

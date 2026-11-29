@@ -37,6 +37,8 @@ export interface Relief {
   readonly charges: number;
   /** times the back-off started: all walks of the process then stop asking for a while */
   readonly backoffs: number;
+  /** true while the back-off holds: the cgroup stayed tight after the charges */
+  readonly holding: boolean;
   /** checks that made no charge because the cgroup holds enough file cache for the kernel to free */
   readonly skippedFileCache: number;
 }
@@ -121,6 +123,7 @@ export function memcgRelief(o: ReliefOptions = {}): Relief {
     charges: { get: () => charges },
     backoffs: { get: () => backoffs },
     skippedFileCache: { get: () => skipped },
+    holding: { get: () => clock() < holdUntil },
   });
   return check;
 }

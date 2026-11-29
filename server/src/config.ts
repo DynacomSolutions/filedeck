@@ -40,6 +40,14 @@ export interface Config {
   groupRulesFile?: string;
   /** agent: fill the sizes of the group folders by size scans of the lowest priority (FILEDECK_GROUPS_FILL=on, the default; off = never scan for the groups) */
   groupsFill: boolean;
+  /** agent: folder names, globs or runs of names the fill never scans (FILEDECK_GROUPS_FILL_EXCLUDE, default "rancher,buildkit,containerd"; empty = none) */
+  groupsFillExclude: string[];
+  /** agent: the fill waits this long after each scan (FILEDECK_GROUPS_FILL_GAP_MS, default 2000) */
+  groupsFillGapMs: number;
+  /** agent: the fill stops a scan after this long (FILEDECK_GROUPS_FILL_BUDGET_MS, default 15 min; 0 = no limit) */
+  groupsFillBudgetMs: number;
+  /** agent: no fill scan starts while the V8 heap is above this percentage of its limit (FILEDECK_GROUPS_FILL_PAUSE_HEAP_PERCENT, default 50; 0 = off) */
+  groupsFillPauseHeapPercent: number;
   victoriaMetricsUrl?: string;
   maxUpload: number;
   /** Largest text file the editor will open or save (bytes) */
@@ -382,6 +390,10 @@ export function loadConfig(env = process.env): Config {
     groups: mode === "agent" ? loadGroupRules(env.FILEDECK_GROUPS_FILE, env.FILEDECK_NODE ?? "local") : [],
     groupRulesFile: env.FILEDECK_GROUPS_FILE,
     groupsFill: onOff(env.FILEDECK_GROUPS_FILL, "FILEDECK_GROUPS_FILL"),
+    groupsFillExclude: parseSizeExclude(env.FILEDECK_GROUPS_FILL_EXCLUDE ?? "rancher,buildkit,containerd"),
+    groupsFillGapMs: nonNegativeSetting(env, "FILEDECK_GROUPS_FILL_GAP_MS", 2000),
+    groupsFillBudgetMs: nonNegativeSetting(env, "FILEDECK_GROUPS_FILL_BUDGET_MS", 15 * 60_000),
+    groupsFillPauseHeapPercent: nonNegativeSetting(env, "FILEDECK_GROUPS_FILL_PAUSE_HEAP_PERCENT", 50),
     victoriaMetricsUrl: mode === "hub" ? env.FILEDECK_VICTORIA_METRICS_URL?.trim() || undefined : undefined,
     maxUpload: Number(env.FILEDECK_MAX_UPLOAD ?? 1024 ** 4),
     maxEdit: Number(env.FILEDECK_MAX_EDIT ?? 5 * 1024 * 1024),
