@@ -5,7 +5,7 @@ import { Suspense, lazy, useCallback, useEffect, useId, useLayoutEffect, useMemo
 import { Group, Panel, Separator } from "react-resizable-panels";
 import { api, listStream, canEdit, fmtSize, onOpFinished, type OpSpec, createFile, fileUrl, isArchive, join, parent, zipUrl, type Entry } from "./api";
 import { useNodes } from "./data";
-import { folderSummary, isFrozen, isObjectStore, keyChanges, opChangesFrozen, readOnlyText, withoutChanges } from "./objectStore";
+import { dragCopies, folderSummary, isFrozen, isObjectStore, keyChanges, opChangesFrozen, readOnlyText, withoutChanges } from "./objectStore";
 import { dropEntries, enqueueUpload, gatherDrop, pickedFromInput } from "./uploads";
 import { CompressDialog, ExtractDialog } from "./ArchiveDialog";
 import { getDrag, hasFiles, setDrag } from "./DragData";
@@ -757,8 +757,9 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
     e.stopPropagation();
     setOver(null);
     if (frozen) return refuse();
-    const copy = e.ctrlKey || e.altKey;
     const src = getDrag(e);
+    // dragging out of a read-only node copies (a move would remove from it)
+    const copy = dragCopies(e.ctrlKey, e.altKey, !!src && frozenNode(src.node));
     if (src) {
       if (src.node === node && src.paths.every((p) => parent(p) === destDir) && !copy) return;
       await transferOp(copy ? "copy" : "move", src.paths.map((p) => ({ node: src.node, path: p })), node, destDir);
@@ -781,7 +782,8 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
     if (!getDrag(e) && !hasFiles(e) && !Array.from(e.dataTransfer.types).includes("application/x-filedeck")) return;
     e.preventDefault();
     e.stopPropagation();
-    e.dataTransfer.dropEffect = e.ctrlKey || e.altKey ? "copy" : "move";
+    const fromFrozen = getDrag(e);
+    e.dataTransfer.dropEffect = dragCopies(e.ctrlKey, e.altKey, !!fromFrozen && frozenNode(fromFrozen.node)) ? "copy" : "move";
     setOver(target);
   };
 

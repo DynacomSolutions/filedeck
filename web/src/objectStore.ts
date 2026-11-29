@@ -33,6 +33,9 @@ export function withoutChanges(items: MenuItem[], frozen: boolean): MenuItem[] {
   return out;
 }
 
+/** A drag copies when Ctrl or Alt is held, and always when it starts in a read-only node (a move would remove from it). */
+export const dragCopies = (ctrl: boolean, alt: boolean, fromFrozen: boolean): boolean => ctrl || alt || fromFrozen;
+
 /** The selection bar's actions on a read-only node: Copy and Download stay; Cut and Trash go. */
 export const selectionActions = <T extends { id: string }>(actions: T[], frozen: boolean): T[] => (frozen ? actions.filter((a) => a.id === "copy" || a.id === "download") : actions);
 

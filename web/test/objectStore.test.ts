@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { folderSummary, isFrozen, isObjectStore, keyChanges, opChangesFrozen, readOnlyText, selectionActions, withoutChanges } from "../src/objectStore.ts";
+import { dragCopies, folderSummary, isFrozen, isObjectStore, keyChanges, opChangesFrozen, readOnlyText, selectionActions, withoutChanges } from "../src/objectStore.ts";
 
 const item = (label: string) => ({ label });
 const labels = (l: ReturnType<typeof withoutChanges>) => l.map((i) => (i === "sep" ? "-" : i.label));
@@ -78,4 +78,11 @@ test("the selection bar on a read-only node keeps Copy and Download and drops Cu
   const all = [{ id: "copy" }, { id: "cut" }, { id: "download" }, { id: "trash" }];
   assert.deepEqual(selectionActions(all, true).map((a) => a.id), ["copy", "download"]);
   assert.equal(selectionActions(all, false), all);
+});
+
+test("a drag out of a read-only node copies by default; elsewhere it moves unless Ctrl or Alt is held", () => {
+  assert.equal(dragCopies(false, false, true), true);
+  assert.equal(dragCopies(false, false, false), false);
+  assert.equal(dragCopies(true, false, false), true);
+  assert.equal(dragCopies(false, true, false), true);
 });
