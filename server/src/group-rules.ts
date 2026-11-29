@@ -1,5 +1,5 @@
 import { readFileSync, watch, type FSWatcher } from "node:fs";
-import { dirname, posix } from "node:path";
+import { basename, dirname, posix } from "node:path";
 
 export interface GroupRule {
   name: string;
@@ -88,6 +88,9 @@ export class GroupRulesFile {
   private rules: GroupRule[];
   private text: string;
   private watcher?: FSWatcher;
+  private scheduled = false;
+  /** how many times the file was read for an event (tests) */
+  reads = 0;
 
   constructor(
     private readonly file: string,
@@ -105,6 +108,7 @@ export class GroupRulesFile {
 
   /** Reads the file again. True when the rules changed. */
   reload(notify = true): boolean {
+    this.reads++;
     let next: GroupRule[];
     try {
       next = loadGroupRules(this.file, this.node);
@@ -124,7 +128,19 @@ export class GroupRulesFile {
     if (this.watcher) return;
     try {
       // (the directory, not the file: a mounted ConfigMap replaces the file by swapping a link, and an editor replaces it by renaming)
-      this.watcher = watch(dirname(this.file), { persistent: false }, () => void this.reload());
+      // Only an event for the rules file, or for `..data` (the link a mounted ConfigMap swaps), reads the file; the other files of the folder are not its business.
+      // The events of one change come in a burst: they are read once, after the burst.
+      const names = new Set([basename(this.file), "..data"]);
+      this.watcher = watch(dirname(this.file), { persistent: false }, (_event, name) => {
+        if (name !== null && name !== undefined && !names.has(String(name))) return;
+        if (this.scheduled) return;
+        this.scheduled = true;
+        // (once the events that arrived together are all seen: a microtask would run after each event one by one)
+        setImmediate(() => {
+          this.scheduled = false;
+          this.reload();
+        });
+      });
       this.watcher.on("error", (error) => {
         this.o.log?.(`groups: the rules file is no longer watched (${error.message})`);
         this.close();
