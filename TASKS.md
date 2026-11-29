@@ -451,7 +451,7 @@ ETA: 2026-11-30 12:00 ICT
 
 | ID | Task | Status | Owner | Branch | Depends | ETA | Notes |
 |---|---|---|---|---|---|---|---|
-| 241 | Object store source: browse HoardDB object stores through the standard S3 API | in_review | claude-20261130-s3-source | s3-source | | 2026-11-30 07:30 ICT | PR https://github.com/DynacomSolutions/filedeck/pull/352, head b0640a7, CI green after review round 2<br>Read only; tenant grouping and policy-hidden locked entries built to the read_all contract (HoardDB read_all key held until about 06:40 ICT)<br>Done only after the merge. Not merged or released: the image registry is on hold<br>Screenshots in .data/DynacomSolutions/filedeck/s3-source/ |
+| 241 | Object store source: browse HoardDB object stores through the standard S3 API | done | claude-20261130-s3-source | s3-source | | 2026-11-30 03:53 ICT | Merged in https://github.com/DynacomSolutions/filedeck/pull/352 (8bc1e7c) after 3 Opus review rounds<br>Standard S3 only: ListBuckets, ListObjectsV2, HeadObject, ranged GetObject; read only<br>Ships in the next release after v0.8.4. Chart objectStores[] is off by default<br>Live read_all check (locked tenants) waits for the HoardDB key, about 06:40 ICT |
 | 242 | 3D model viewer for all model types, node and object store files | in_progress | claude-20261130-model-viewer | feat/model-viewer | 243 | 2026-11-30 12:00 ICT | Worker started 01:40 ICT. Row 243 goes first (owner order); it can pause for 243.<br>First list the model extensions on the nodes from the scan data<br>Cover glTF, GLB, FBX, OBJ, STL, PLY, USD, USDZ; .blend and .uasset where a browser viewer is possible<br>No browser loader: propose server-side conversion to GLB<br>Proof: rendered screenshots |
 
 ## 35. Agent file read in the pod CLI
