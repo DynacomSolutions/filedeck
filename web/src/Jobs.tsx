@@ -241,7 +241,7 @@ export interface JobsSnapshot {
   loading: boolean;
 }
 
-export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, statusOp }: {
+export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, statusOp, quiet, onOpenStatus }: {
   nodes: NodeInfo[];
   shown?: boolean;
   modal?: boolean;
@@ -249,12 +249,18 @@ export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, s
   onInfo?: (info: JobsInfo) => void;
   renderStatus?: (snapshot: JobsSnapshot) => ReactNode;
   statusOp?: string;
+  /** the status view's own copy: it does not announce, as the app's tray already does */
+  quiet?: boolean;
+  /** the tray's link to the full status view (a panel of the app) */
+  onOpenStatus?: () => void;
 }) {
   const [jobs, setJobs] = useState<Record<string, JobView[]>>({});
   const [ops, setOps] = useState<OpJob[]>([]);
   const [compares, setCompares] = useState<DiffJobView[]>([]);
   const compareRef = useRef<DiffJobView[]>([]);
   const fullStatus = !!renderStatus;
+  const quietRef = useRef(quiet);
+  quietRef.current = quiet;
   // Nodes (and the hub) whose last poll failed: their previous list stays, marked stale, until the outage is five minutes old.
   const [stale, setStale] = useState<Set<string>>(new Set());
   const downSince = useRef(new Map<string, number>());
@@ -305,7 +311,7 @@ export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, s
     const ended = justEnded.current.splice(0);
     if (ended.length) {
       setAnnounce(announceEnded(ended));
-      notifyJobsEnded(ended);
+      if (!quietRef.current) notifyJobsEnded(ended);
     }
   }, []);
 
@@ -441,7 +447,7 @@ export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, s
     // Jobs finished so far must not be re-added by the next poll.
     cleared.current = new Set(finished.current.keys());
   };
-  if (renderStatus) return <>{announcer}{renderStatus({ jobs, ops, compares, uploads, stale, opDetail: detail, loading: firstLoad.current })}</>;
+  if (renderStatus) return <>{!quiet && announcer}{renderStatus({ jobs, ops, compares, uploads, stale, opDetail: detail, loading: firstLoad.current })}</>;
   return (
     <>
     {announcer}
@@ -452,7 +458,7 @@ export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, s
         <span className="n">{asking ? "needs an answer" : running > 0 ? `${running} running` : total > 0 ? total : history.length > 0 ? `${history.length} past` : "idle"}</span>
       </h2>
       <div className="jobs-body">
-        <a className="jobs-status-nav" data-nav href="/status">Open jobs and status</a>
+        <button type="button" className="jobs-status-nav" onClick={onOpenStatus}>Open jobs and status</button>
         {total > 0 ? (
           <ul>
             {upRows.map((b) => (

@@ -293,6 +293,7 @@ async function installFixture(page, opts = {}) {
       return json({ nodes: opts.status.nodes.filter(({ node }) => !selected || node === selected) });
     }
     if (opts.status && pathname === '/api/groups') return json({ error: 'not found' }, 404);
+    if (opts.status && pathname === '/api/v1/disk-pressure/nodes') return json([{ node: nodeName, state: 'ok', disks: [{ name: 'nvme0n1', util: 0.42, psiFull10: 0.01 }] }, { node: 'fixture-offline', state: 'unavailable', disks: [] }]);
     if (opts.status && pathname === '/api/diff/jobs') return json({ jobs: [] });
     if (pathname.endsWith('/api/jobs')) return json({ jobs: pathname.includes('/' + nodeName + '/') ? opts.status?.jobs ?? [] : [] });
     if (pathname === '/api/ops/jobs' && req.method() === 'POST') {
@@ -3715,55 +3716,77 @@ async function verifyJobsStatus(browser) {
     const nodesBody = { nodes: [{ name: nodeName, online: true }, { name: 'fixture-offline', online: false }] };
     const mobile = size === 'narrow' && browser.browserType().name() === 'chromium';
     const { page, context } = await openPage(browser, { viewport, colorScheme, mobile, fixture: { status, nodesBody, requests }, initScripts: [stream] });
-    const nav = page.getByRole('navigation', { name: 'Status sections' });
-    const widthFits = () => page.locator('.status-page').evaluate((el) => el.scrollWidth <= el.clientWidth);
-    const audit = async (section) => {
-      assert.equal(await widthFits(), true, section + ' fits at ' + size);
-      await runAxe(page, section + ' ' + size, failures);
-      if (stamp) await page.locator('.status-wrap').screenshot({
-        path: resolve(evidenceDir, `status-${section}-${size}-${stamp}.png`),
-        style: 'html, body, #root, .status-page { height: auto !important; overflow: visible !important; }',
-      });
+    const panel = (kind) => page.locator(`[data-view="${kind}"]`);
+    const state = () => JSON.parse(new URL(page.url()).searchParams.get('s') ?? 'null');
+    const viewLeaf = (kind) => {
+      const found = [];
+      const walk = (t) => (t.k ? t.k.forEach(walk) : found.push(t));
+      walk(state().t);
+      return found.find((leaf) => leaf.vw?.k === kind)?.vw;
     };
-    const section = (name) => nav.getByRole('link', { name, exact: true });
+    const widthFits = (kind) => panel(kind).locator('.view-body').evaluate((el) => el.scrollWidth <= el.clientWidth + 1);
+    const audit = async (kind, name) => {
+      assert.equal(await widthFits(kind), true, name + ' fits at ' + size);
+      await runAxe(page, name + ' ' + size, failures);
+      if (stamp) {
+        await panel(kind).screenshot({ path: resolve(evidenceDir, `status-${name}-${size}-${stamp}.png`) });
+        await page.screenshot({ path: resolve(evidenceDir, `status-${name}-${size}-page-${stamp}.png`), animations: 'disabled' });
+      }
+    };
+    // One view panel at a time in this check: every other one is closed first (a closed events panel stops its stream), then the sidebar
+    // button of the view is pressed (in the drawer on a phone).
+    const openView = async (kind, name) => {
+      while (await page.locator('[data-view]').count()) await page.locator('[data-view] button[aria-label^="Close the"]').first().click();
+      if (size === 'narrow') await page.getByRole('button', { name: 'Open navigation' }).click();
+      const button = page.getByRole('button', { name, exact: true });
+      if (stamp && kind === 'nodes') await page.screenshot({ path: resolve(evidenceDir, `status-sidebar-buttons-${size}-${stamp}.png`), animations: 'disabled' });
+      assert.equal((await button.innerText()).trim(), name, 'the button has its name as text');
+      await button.click();
+      await panel(kind).waitFor();
+      assert.equal(await panel(kind).evaluate((element) => element.contains(document.activeElement)), true, name + ': keyboard focus moves into the panel');
+    };
     const streamState = () => page.evaluate(() => window.statusStreams.at(-1));
+    const select = (kind) => panel(kind).getByLabel('Node', { exact: true });
+    const openEvents = async () => {
+      await openView('events', 'Live events');
+      await select('events').selectOption(nodeName);
+    };
     try {
       await page.locator('button[aria-controls="jobs-panel"]').click();
-      await page.getByRole('link', { name: 'Open jobs and status' }).click();
-      const title = page.getByRole('heading', { name: 'Jobs and status' });
+      await page.getByRole('button', { name: 'Open jobs and status' }).click();
+      const title = panel('jobs').getByRole('heading', { name: 'Job status' });
       await title.waitFor();
+      assert.equal(new URL(page.url()).pathname, '/', 'a panel of the app, never another page');
       const job = page.getByRole('button', { name: 'Scan /work' });
       await job.focus();
       await job.press('Enter');
       await expectText(page, 'Data processed');
       assert.equal(await job.getAttribute('aria-expanded'), 'true');
-      assert.match(new URL(page.url()).searchParams.get('job'), /^agent:/);
+      assert.match(viewLeaf('jobs').j, /^agent:/);
       await page.reload();
       await expectText(page, 'Data processed');
       await page.getByRole('list', { name: 'Jobs', exact: true }).getByText('Destination is read-only.').scrollIntoViewIfNeeded();
-      await title.scrollIntoViewIfNeeded();
-      await audit('jobs');
-      assert.equal(await page.getByRole('option', { name: 'fixture-offline (offline)' }).count(), 1);
+      await audit('jobs', 'jobs');
+      assert.equal(await panel('jobs').getByRole('option', { name: 'fixture-offline (offline)' }).count(), 1);
       assert.equal(requests.some((path) => path.startsWith('/api/nodes/fixture-offline/api/jobs')), false, 'do not poll jobs on an offline node');
+      // the status view does not announce or notify a second time: the app's own tray does
+      assert.equal(await panel('jobs').locator('[role=status].sr-only').count(), 0);
 
-      await section('Node health').click();
+      await openView('nodes', 'Node health');
       await expectText(page, 'The agent returned HTTP 401.');
       await page.getByText('Dropped readers').scrollIntoViewIfNeeded();
-      await title.scrollIntoViewIfNeeded();
-      await audit('nodes');
-
-      await page.getByLabel('Node', { exact: true }).selectOption(nodeName);
+      await audit('nodes', 'nodes');
+      const entries = await page.evaluate(() => history.length);
+      await select('nodes').selectOption(nodeName);
       await expectText(page, 'Not stored yet');
-      assert.equal(new URL(page.url()).pathname, '/status/' + nodeName);
-      await page.goBack();
-      await expectText(page, 'Scan coverage, watcher activity and journal health.');
-      assert.equal(new URL(page.url()).pathname, '/status');
-      assert.equal(await title.evaluate((el) => el === document.activeElement), true);
-      await page.goForward();
+      // the node is an option of the panel: it is in the address, and it replaces the history entry
+      assert.equal(viewLeaf('nodes').n, nodeName);
+      assert.equal(await page.evaluate(() => history.length), entries);
+      await page.reload();
       await expectText(page, 'Not stored yet');
-      assert.equal(new URL(page.url()).pathname, '/status/' + nodeName);
+      assert.equal(await select('nodes').inputValue(), nodeName);
 
-      await section('Live events').click();
+      await openEvents();
       await page.getByLabel('Path prefix').fill('/work');
       await page.getByLabel('Glob').fill('*.log');
       await page.getByRole('button', { name: 'Apply paths' }).click();
@@ -3771,13 +3794,14 @@ async function verifyJobsStatus(browser) {
       await page.getByLabel('Entry type').selectOption('file');
       await expectText(page, '/work/report.log');
       assert.deepEqual((await streamState()).query, { node: nodeName, prefix: '/work', glob: '*.log', kind: 'modify', type: 'file' });
+      assert.deepEqual(viewLeaf('events'), { k: 'events', n: nodeName, p: '/work', g: '*.log', c: 'modify', e: 'file' });
       await page.reload();
       await expectText(page, '/work/report.log');
       assert.equal(await page.getByLabel('Glob').inputValue(), '*.log');
       assert.equal(await page.getByLabel('Kind').inputValue(), 'modify');
-      await audit('events');
+      await audit('events', 'events');
       const streamsBeforeSkip = await page.evaluate(() => window.statusStreams.length);
-      const skip = page.getByRole('link', { name: 'Skip to jobs and status' });
+      const skip = page.getByRole('link', { name: 'Skip to file panels' });
       await skip.focus();
       await skip.press('Enter');
       assert.equal(new URL(page.url()).hash, '#filedeck-main');
@@ -3787,11 +3811,11 @@ async function verifyJobsStatus(browser) {
       assert.equal(await page.evaluate(() => window.statusStreams.length), streamsBeforeSkip, 'fragment history keeps the current stream');
       assert.equal((await streamState()).aborted, false);
 
-      await page.getByRole('button', { name: 'Pause' }).click();
+      await panel('events').getByRole('button', { name: 'Pause' }).click();
       assert.equal((await streamState()).aborted, true);
-      await page.getByRole('button', { name: 'Clear' }).click();
+      await panel('events').getByRole('button', { name: 'Clear' }).click();
       await expectText(page, 'No events received.');
-      await page.getByRole('button', { name: 'Resume' }).click();
+      await panel('events').getByRole('button', { name: 'Resume' }).click();
       await expectText(page, '/work/report.log');
       assert.equal((await streamState()).query.since, 'fixture:3');
 
@@ -3806,12 +3830,36 @@ async function verifyJobsStatus(browser) {
       });
       assert.equal((await streamState()).aborted, false);
 
-      await section('Node health').click();
+      // closing the panel stops its stream
+      await panel('events').getByRole('button', { name: 'Close the live events view' }).click();
+      await panel('events').waitFor({ state: 'detached' });
       assert.equal((await streamState()).aborted, true);
       assert.equal(await page.getByRole('link', { name: 'Storage', exact: true }).count(), 0, 'Storage is a panel of the app, not a status page');
 
+      // disk pressure is a panel too, with its own button
+      await openView('disk', 'Disk pressure');
+      await panel('disk').getByRole('heading', { name: 'Disk pressure' }).first().waitFor();
+      await audit('disk', 'disk');
+
+      // the old status addresses go into the app, with the panel open and the node and filters kept
+      const landings = [
+        ['/status', 'jobs', {}],
+        ['/status?section=jobs&jobs=failed', 'jobs', { f: 'failed' }],
+        ['/status/' + nodeName + '?section=nodes', 'nodes', { n: nodeName }],
+        ['/status/' + nodeName + '?section=events&prefix=%2Fwork&glob=*.log&kind=modify&type=file', 'events', { n: nodeName, p: '/work', g: '*.log', c: 'modify', e: 'file' }],
+        ['/status/' + nodeName + '/disk/nvme0n1?top=5&consumer=process', 'disk', { n: nodeName, d: 'nvme0n1', t: 5, x: 'process' }],
+      ];
+      for (const [href, kind, options] of landings) {
+        await page.goto(new URL(href, baseURL).href);
+        await panel(kind).waitFor();
+        assert.equal(new URL(page.url()).pathname, '/', href);
+        assert.deepEqual(viewLeaf(kind), { k: kind, ...options }, href);
+        assert.equal(await page.locator('[data-view]').count(), 1, href + ': one panel opens beside the file panel');
+        if (stamp) await page.screenshot({ path: resolve(evidenceDir, `status-old-link-${kind}-${size}-${stamp}.png`), animations: 'disabled' });
+      }
+
       if (size === 'desktop') {
-        await section('Live events').click();
+        await openEvents();
         await expectText(page, '/work/report.log');
         await page.evaluate(() => window.statusEmit(Array.from({ length: 497 }, (_, i) => ({ kind: 'modify', path: '/work/buffer-' + i }))));
         await expectText(page, 'Showing 500 of up to 500 recent events');
@@ -3823,7 +3871,7 @@ async function verifyJobsStatus(browser) {
         await row.dispose();
 
         await page.clock.install();
-        await section('Node health').click();
+        await openView('nodes', 'Node health');
         const before = await page.evaluate(() => {
           window.statusReplies.push(
             { line: '{bad}\n' },
@@ -3832,7 +3880,7 @@ async function verifyJobsStatus(browser) {
           );
           return window.statusStreams.length;
         });
-        await section('Live events').click();
+        await openEvents();
         await expectText(page, 'Reconnecting…');
         await page.clock.fastForward(3000);
         await page.waitForFunction((n) => window.statusStreams.length === n, before + 2);
@@ -3852,6 +3900,18 @@ async function verifyJobsStatus(browser) {
     }
   }
   assert.deepEqual(failures, [], 'the jobs and status sections pass axe in both themes');
+
+  // a signed-in account that is not an administrator: Storage and Job status, and none of the views that read machine status
+  const plain = await openPage(browser, { viewport: { width: 1365, height: 900 }, colorScheme: 'light', fixture: { status, nodesBody: { nodes: [{ name: nodeName, online: true }] }, requests: [], account: 'ann' } });
+  try {
+    const names = await plain.page.locator('.side-views button').allInnerTexts();
+    assert.deepEqual(names.map((name) => name.trim()), ['Storage', 'Job status']);
+    // a link to an administrator view opens the panel with its reason, not the data
+    await plain.page.goto(new URL('/status?section=nodes', baseURL).href);
+    await plain.page.locator('[data-view="nodes"]').getByText('Node health requires an administrator account.').waitFor();
+  } finally {
+    await plain.context.close();
+  }
 }
 
 const allChecks = [

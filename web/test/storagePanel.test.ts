@@ -49,3 +49,22 @@ test("opening the view adds one panel beside the active one, and a second open o
   const lost = withView(files, { kind: "storage", node: null, mode: "size", slice: null }, "p99", next);
   assert.deepEqual(leaves(lost.tree).map((l) => l.view?.kind), [undefined, "storage"]);
 });
+
+test("every view panel is written into the app address and read back as it was", () => {
+  const views: LeafView[] = [
+    { kind: "storage", node: "a", mode: "read", slice: '["a","d","G",false]' },
+    { kind: "jobs", node: "a", filter: "failed", job: "op:7" },
+    { kind: "nodes", node: null },
+    { kind: "events", node: "a", prefix: "/work", glob: "*.log", change: "close_write", entry: "dir" },
+    { kind: "disk", node: "a", disk: "nvme0n1", top: 10, consumer: "cgroup" },
+  ];
+  const leaf = (view: LeafView, n: number): Leaf => ({ kind: "leaf", id: `p${n}`, node: "", path: "/", view });
+  const split: Tree = { kind: "split", id: "p9", dir: "horizontal", children: [files, ...views.map((v, i) => leaf(v, i + 10))] };
+  const back = decodeState(encodeState({ tree: split, active: "p10" }))!;
+  assert.deepEqual(leaves(back.tree).slice(1).map((l) => l.view), views);
+  // one panel of each kind at most: a second open returns the first
+  let n = 40;
+  const again = withView(back.tree, { kind: "events", node: null }, "p1", () => `p${n++}`);
+  assert.equal(again.tree, back.tree);
+  assert.equal(again.focus, "p13");
+});

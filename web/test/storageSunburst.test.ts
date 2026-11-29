@@ -64,10 +64,10 @@ test("old storage links redirect into the app and keep the node, mode and slice"
   // the node as a path segment, the old form of the status page
   const segment = decodeState(new URL(legacyViewUrl("/status/Blue%20Room", "?section=storage", "")!, "https://x.example").search)!;
   assert.deepEqual(segment.tree.kind === "leaf" && segment.tree.view, { kind: "storage", node: "Blue Room", mode: "size", slice: null });
-  // other status pages stay where they are
-  assert.equal(legacyViewUrl("/status", "", ""), null);
-  assert.equal(legacyViewUrl("/status", "?section=disk", ""), null);
+  // addresses that are not old pages stay where they are
   assert.equal(legacyViewUrl("/", "?section=storage", ""), null);
+  assert.equal(legacyViewUrl("/status/a/b/c", "", ""), null);
+  assert.equal(legacyViewUrl("/status/%E0%A4%A", "?section=storage", ""), null);
   assert.equal(statusRoute("/status", "?section=storage")!.section, "jobs");
   assert.equal(statusUrl({ node: null, section: "nodes" }), "/status?section=nodes");
 });
@@ -107,14 +107,17 @@ test("node throughput is partial only when some drives have samples for the sele
   assert.equal(storage.sliceHasPartialIO(archiveSlice, "write"), false);
 });
 
-test("the app exposes Storage as a real button that opens a panel, for every account", () => {
+test("the app exposes each view as a real button that opens a panel, and keeps the machine status views for administrators", () => {
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
-  assert.match(app, /<button type="button" className="side-view-btn"[^>]*onClick=\{onStorage\}>\s*<Ic\.HardDrive[^>]*\/> <span>Storage<\/span>/);
-  assert.doesNotMatch(app, /showStorage|account\.admin\) \{|href="\/status\?section=storage"/);
-  assert.match(app, /<Sidebar storageOpen=\{storageOpen\} onStorage=\{openStorage\}/);
-});
-
-test("the chart and server use the same storage response types", () => {
+  assert.match(app, /<button key=\{kind\} type="button" className="side-view-btn"[^>]*onClick=\{\(\) => onView\(kind\)\}>\s*<Icon size=\{16\} aria-hidden="true" \/> <span>\{title\}<\/span>/);
+  assert.doesNotMatch(app, /showStorage|href="\/status/);
+  assert.match(app, /<Sidebar views=\{viewButtons\} onView=\{openView\}/);
+  assert.match(app, /VIEW_ORDER\.filter\(\(kind\) => !VIEWS\[kind\]\.admin \|\| mayAdmin\)/);
+  const panel = readFileSync(new URL("../src/ViewPanel.tsx", import.meta.url), "utf8");
+  const admin = Object.fromEntries([...panel.matchAll(/^  (\w+): \{ title: "([^"]+)", Icon: \w+, admin: (true|false) \},$/gm)].map((m) => [m[1], m[3] === "true"]));
+  // Storage and the job status are for every account; what reads a machine's own status is for administrators (the agents answer 403 to the rest)
+  assert.deepEqual(admin, { storage: false, jobs: false, nodes: true, events: true, disk: true });
+});test("the chart and server use the same storage response types", () => {
   const chart = readFileSync(new URL("../src/StorageSunburst.tsx", import.meta.url), "utf8");
   assert.match(chart, /from "\.\.\/\.\.\/server\/src\/group-types"/);
   assert.equal(existsSync(new URL("../src/storageTypes.ts", import.meta.url)), false);
@@ -146,4 +149,33 @@ test("a part that an account may not open has its own slice id, even beside a ru
   // an id written before this change keeps its form
   assert.equal(slices.find((s) => s.group && !s.group.restricted)!.id, JSON.stringify(["n", "d", "Other (no access)", false]));
   assert.equal(storage.driveLabel({ ...drive, restricted: true, devices: [] } as never), "Other (no access)");
+});
+
+test("every old status page redirects into the app with its view, node and filters kept", () => {
+  const to = (path: string, search = "") => {
+    const url = new URL(legacyViewUrl(path, search, "#top")!, "https://filemanager.example");
+    assert.equal(url.pathname, "/");
+    assert.equal(url.hash, "#top");
+    const leaf = decodeState(url.search)!.tree;
+    return leaf.kind === "leaf" ? leaf.view : undefined;
+  };
+  assert.deepEqual(to("/status"), { kind: "jobs", node: null });
+  assert.deepEqual(to("/status", "?section=jobs&jobs=failed&job=agent:a:7"), { kind: "jobs", node: null, filter: "failed", job: "agent:a:7" });
+  assert.deepEqual(to("/status/studio", "?section=nodes"), { kind: "nodes", node: "studio" });
+  assert.deepEqual(to("/status/studio", "?section=events&prefix=/work&glob=*.log&kind=modify&type=file"),
+    { kind: "events", node: "studio", prefix: "/work", glob: "*.log", change: "modify", entry: "file" });
+  assert.deepEqual(to("/status", "?section=disk&top=5&consumer=process"), { kind: "disk", node: null, top: 5, consumer: "process" });
+  assert.deepEqual(to("/status/studio/disk/nvme0n1", "?top=20"), { kind: "disk", node: "studio", disk: "nvme0n1", top: 20 });
+  assert.deepEqual(to("/status/Blue%20Room/disk"), { kind: "disk", node: "Blue Room" });
+  // a filter the panel does not know is dropped, never trusted
+  assert.deepEqual(to("/status", "?section=events&kind=explode&type=socket"), { kind: "events", node: null });
+});
+
+test("the panel of every view is restored from the address with only the filters it knows", () => {
+  const wire = (vw: unknown) => "?s=" + encodeURIComponent(JSON.stringify({ t: { i: "p1", n: "", p: "/", vw }, a: "p1" }));
+  const view = (vw: unknown) => { const t = decodeState(wire(vw))!.tree; return t.kind === "leaf" ? t.view : undefined; };
+  assert.deepEqual(view({ k: "disk", n: "a", d: "sda", t: 500, x: "bogus" }), { kind: "disk", node: "a", disk: "sda" });
+  assert.deepEqual(view({ k: "events", e: "socket", c: "move", p: "/x" }), { kind: "events", node: null, prefix: "/x", change: "move" });
+  assert.deepEqual(view({ k: "jobs", f: "recent" }), { kind: "jobs", node: null, filter: "recent" });
+  assert.equal(decodeState(wire({ k: "nodes" }))!.tree.kind, "leaf");
 });

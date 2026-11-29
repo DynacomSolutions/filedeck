@@ -169,7 +169,7 @@ The summary is a list of `{node, state, disks:[{name, util, psiFull10}], source,
 
 ## Web view
 
-The status page has a "Disk pressure" section for administrators. Its address is `/status/<node>/disk[/<disk>]`: the node and the disk are path segments, so the address alone reproduces the view. The query string holds the view options: `top` (consumers for each disk, 1 to 100) and `consumer` (`cgroup`, `process` or `path`). Without a node, `/status?section=disk` lists the nodes from the hub summary.
+The "Disk pressure" button in the sidebar (administrators) opens the disk pressure view as a panel of the app. Its node, disk and options are part of the app address: `top` (consumers for each disk, 1 to 100), `consumer` (`cgroup`, `process` or `path`), the node and the disk. The old address `/status/<node>/disk[/<disk>]` (and `/status?section=disk`) redirects into the app with the same node, disk and options. Without a node, the panel lists the nodes from the hub summary.
 
 The view shows, for each disk, utilisation, IOPS, throughput, queue depth, await and PSI, a live graph, the filesystem level (`ok`, `reserve`, `critical`) with free space and the loss in 1 and 6 hours, and the top consumers. A folder consumer opens in the file browser.
 
