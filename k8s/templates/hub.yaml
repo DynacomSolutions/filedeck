@@ -4,8 +4,9 @@
 {{- $tsOn := and .Values.auth.enabled (or $sc.enabled $ts.headers $ts.socket) }}
 {{- $k8sAuth := .Values.k8sAuth }}
 {{- $k8sOn := gt (len $k8sAuth.allow) 0 }}
+{{- $sources := include "filedeck.allSources" . | fromJsonArray }}
 {{- $withSecrets := false }}
-{{- range .Values.sources }}{{ if .secretRef }}{{ $withSecrets = true }}{{ end }}{{ end }}
+{{- range $sources }}{{ if .secretRef }}{{ $withSecrets = true }}{{ end }}{{ end }}
 {{- $metricsPort := int .Values.hub.metricsPort }}
 {{- if or (lt $metricsPort 1024) (gt $metricsPort 65535) (eq $metricsPort (int .Values.port)) }}
 {{- fail "hub.metricsPort must be between 1024 and 65535 and differ from port" }}
@@ -246,10 +247,10 @@ spec:
               value: /var/cache/filedeck/diff
             - name: FILEDECK_INDEX_DIR
               value: /var/cache/filedeck/index
-            {{- if .Values.sources }}
+            {{- if $sources }}
             # Network sources: only non-secret fields. Credentials are read from the Secret volumes below.
             - name: FILEDECK_SOURCES
-              value: {{ .Values.sources | toJson | quote }}
+              value: {{ $sources | toJson | quote }}
             {{- end }}
           lifecycle:
             # Let the endpoints controller drop this pod before the process stops listening. On SIGTERM the hub drains by work (shutdown.ts, untimed):
@@ -347,11 +348,11 @@ spec:
               subPath: theme.css
               readOnly: true
             {{- end }}
-            {{- if .Values.sources }}
+            {{- if $sources }}
             # smbclient (SMB sources) keeps small state files; the root filesystem is read-only.
             - name: tmp
               mountPath: /tmp
-            {{- range .Values.sources }}
+            {{- range $sources }}
             {{- if .secretRef }}
             - name: src-{{ .name }}
               mountPath: /var/run/filedeck/sources/{{ .name }}
@@ -508,12 +509,12 @@ spec:
           configMap:
             name: {{ include "filedeck.name" . }}-brand-css
         {{- end }}
-        {{- if .Values.sources }}
+        {{- if $sources }}
         - name: tmp
           emptyDir:
             sizeLimit: 64Mi
         {{- end }}
-        {{- range .Values.sources }}
+        {{- range $sources }}
         {{- if .secretRef }}
         # optional: a missing Secret leaves the source offline ("credentials are missing") instead of blocking the hub.
         - name: src-{{ .name }}

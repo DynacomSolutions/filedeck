@@ -22,6 +22,7 @@ import { JobStore } from "./job-store.ts";
 import type { Config } from "./config.ts";
 import { makeThumbnailer } from "./thumbs.ts";
 import { createSourceApp } from "./sources/source-app.ts";
+import { OBJECT_STORE_READ_ONLY, OBJECT_STORE_TYPES } from "./sources/objectstore.ts";
 import { buildSources } from "./sources/registry.ts";
 import type { SourceBackend } from "./sources/types.ts";
 import { nodeProbe } from "./node-probe.ts";
@@ -421,6 +422,8 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     if (isAdmin(cfg, auth.accounts, id)) return { write: true };
     return sourceGrants.get(source, id.kind, id.name);
   };
+  /** Source types that only ever read (object stores): changes are refused for everyone, administrators too, with sign-in on or off. */
+  const fixedReadOnly = (name: string) => OBJECT_STORE_TYPES.has(sources.get(name)?.config.type ?? "");
   const sourceOpts = { maxUpload: cfg.maxUpload, maxEdit: cfg.maxEdit, hashConcurrency: cfg.hashConcurrency, walkMaxEntries: cfg.walkMaxEntries, searchConcurrency: cfg.searchConcurrency, searchMaxFileBytes: cfg.searchMaxFileBytes, searchMaxBytes: cfg.searchMaxBytes, thumbs: makeThumbnailer(cfg) };
   for (const [name, s] of sources) {
     if (agents.has(name)) throw new Error(`source ${name} collides with a node of the same name`);
@@ -430,12 +433,13 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     // read-only grant lets only GET and HEAD through; a change is refused before the source app sees it.
     agents.set(name, {
       fetch: (rest, init) => {
-        if (cfg.auth) {
-          const access = sourceAccessOf(currentUser(), name);
-          if (!access) return Promise.reject(new NoAccessError());
-          const method = (init?.method ?? "GET").toUpperCase();
-          if (!access.write && method !== "GET" && method !== "HEAD") return Promise.resolve(Response.json({ error: SOURCE_READ_ONLY }, { status: 403 }));
-        }
+        const method = (init?.method ?? "GET").toUpperCase();
+        const changes = method !== "GET" && method !== "HEAD";
+        // the grant comes first: an account without one gets "No access", whatever it asks, and learns nothing about the store
+        const access = cfg.auth ? sourceAccessOf(currentUser(), name) : undefined;
+        if (cfg.auth && !access) return Promise.reject(new NoAccessError());
+        if (changes && fixedReadOnly(name)) return Promise.resolve(Response.json({ error: OBJECT_STORE_READ_ONLY }, { status: 403 }));
+        if (cfg.auth && access && !access.write && changes) return Promise.resolve(Response.json({ error: SOURCE_READ_ONLY }, { status: 403 }));
         return Promise.resolve(sapp.fetch(new Request("http://source" + rest, init)));
       },
     });
@@ -465,7 +469,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
    * has read-only. Checked up front where a request would remove from or rename on it (a move, trash, delete), so a move out of it is
    * refused before anything is copied. Access as such is `mayUse`'s question.
    */
-  const mayChange = (name: string) => !cfg.auth || !sources.has(name) || sourceAccessOf(currentUser(), name)?.write !== false;
+  const mayChange = (name: string) => !sources.has(name) || (!fixedReadOnly(name) && (!cfg.auth || sourceAccessOf(currentUser(), name)?.write !== false));
   const noAccess = (c: import("hono").Context) => c.json({ error: "no access to this machine" }, 403);
   /**
    * A node the account may not use and a node that does not exist get one answer on the status routes, so the status code cannot tell which
@@ -566,9 +570,9 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     const srcs = await Promise.all(
       [...sources.values()]
         .flatMap(({ config }) => {
-          if (!cfg.auth) return [{ config, readOnly: false }];
+          if (!cfg.auth) return [{ config, readOnly: fixedReadOnly(config.name) }];
           const access = sourceAccessOf(id, config.name);
-          return access ? [{ config, readOnly: !access.write }] : [];
+          return access ? [{ config, readOnly: !access.write || fixedReadOnly(config.name) }] : [];
         })
         .map(async ({ config, readOnly }) => {
           const s = await sourceOnline(config.name);
@@ -840,6 +844,8 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     for (const end of [b?.src, b?.dst]) if (typeof end?.node === "string" && !mayUse(end.node)) return noAccess(c);
     // a move removes the source at the end: out of a read-only source it is refused before anything is copied
     if (b?.op === "move" && typeof b.src?.node === "string" && !mayChange(b.src.node)) return c.json({ error: SOURCE_READ_ONLY }, 403);
+    // a copy or a move writes into its destination: into a read-only source it is refused before anything is read
+    if (typeof b?.dst?.node === "string" && !mayChange(b.dst.node)) return c.json({ error: SOURCE_READ_ONLY }, 403);
     const srcTarget = b?.src && agents.get(b.src.node);
     const dstTarget = b?.dst && agents.get(b.dst.node);
     if (!b?.src || !b.dst || !srcTarget || !dstTarget) return c.json({ error: "unknown node" }, 404);

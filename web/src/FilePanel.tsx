@@ -3,7 +3,9 @@ import { usePhone } from "./viewport";
 import { Dropdown } from "./Dropdown";
 import { Suspense, lazy, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Group, Panel, Separator } from "react-resizable-panels";
-import { api, listStream, canEdit, onOpFinished, type OpSpec, createFile, fileUrl, isArchive, join, parent, zipUrl, type Entry } from "./api";
+import { api, listStream, canEdit, fmtSize, onOpFinished, type OpSpec, createFile, fileUrl, isArchive, join, parent, zipUrl, type Entry } from "./api";
+import { useNodes } from "./data";
+import { dragCopies, folderSummary, isFrozen, isObjectStore, keyChanges, opChangesFrozen, readOnlyText, withoutChanges } from "./objectStore";
 import { dropEntries, enqueueUpload, gatherDrop, pickedFromInput } from "./uploads";
 import { CompressDialog, ExtractDialog } from "./ArchiveDialog";
 import { getDrag, hasFiles, setDrag } from "./DragData";
@@ -121,8 +123,30 @@ const UP_DROP = "\0up";
 const isDirEntry = (e: Entry) => e.type === "dir" || !!e.linkDir;
 const base = (p: string) => p.slice(p.lastIndexOf("/") + 1) || p;
 
+/**
+ * The totals under an object store folder. A prefix has no size in S3, so this sums the objects of this level from the listing, and
+ * says nothing about size unless the listing is complete.
+ */
+function StoreSummary({ entries, complete, buckets }: { entries: Entry[]; complete: boolean; buckets: boolean }) {
+  const t = folderSummary(entries, complete);
+  const n = (k: number, one: string, many: string) => `${k.toLocaleString()} ${k === 1 ? one : many}`;
+  return (
+    <div className="muted pad fp-summary" role="note">
+      {buckets ? n(t.folders, "tenant or bucket", "tenants and buckets") : <>{n(t.folders, "folder", "folders")}, {n(t.files, "object", "objects")}</>}
+      {buckets ? (complete ? null : <>. The listing is not complete.</>) : t.bytes !== null ? <>, {fmtSize(t.bytes)} in this folder</> : <>. The listing is not complete, so no total size is shown.</>}
+    </div>
+  );
+}
+
 export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, roots, onSplit, onClose, dragProps, onDock, onPatch, onDiff, onDiffHead, diffMarked, onCompare, peers, others, panelPicked, clearReq, onSelection, onClearOthers, onTogglePanel, onClickSelect, next, onSwitch, onHelp, onTrash, onStatus }: Props) {
   const { node, path } = leaf;
+  // An object store (or a source the account only reads) is browsed, never changed: its change actions are hidden and every route to one says so.
+  const { nodes: nodeList } = useNodes();
+  const nodeInfo = nodeList?.find((n) => n.name === node);
+  const frozen = isFrozen(nodeInfo);
+  const isStore = isObjectStore(nodeInfo);
+  const frozenNode = (name: string) => isFrozen(nodeList?.find((n) => n.name === name));
+  const refuse = () => onStatus(readOnlyText(nodeInfo));
   const presentation = usePresentation();
   const estimatedFileRowHeight = Math.max(ROW_H, Math.ceil(presentation.fontSize * presentation.lineHeight + 17));
   const [entries, setEntries] = useState<Entry[]>([]);
@@ -276,7 +300,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
   );
 
   // Per-panel preview: shown only while exactly one file is selected here (or being edited).
-  const editing = leaf.edit ?? null;
+  const editing = frozen ? null : (leaf.edit ?? null);
   const setEditing = (f: FileRef | null) => onPatch({ edit: f ?? undefined });
   const gitDiff = leaf.gitDiff ?? null;
   const setGitDiff = (f: Leaf["gitDiff"] | null) => onPatch({ gitDiff: f ?? undefined });
@@ -513,6 +537,11 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
   useEffect(() => onOpFinished(() => refresh()), [refresh]);
   /** Hand a bulk operation to the hub job queue; progress shows in the jobs drawer and it survives closing the browser. */
   const queueOp = async (label: string, spec: OpSpec) => {
+    // a copy out of a read-only node is a read; anything that writes into one or removes from one is refused
+    if (spec.op !== "sync" && opChangesFrozen(spec, frozenNode)) {
+      const names = [...(spec.op === "copy" || spec.op === "move" ? [spec.dst.node] : []), ...spec.items.map((i) => i.node)];
+      return onStatus(readOnlyText(names.map((nm) => nodeList?.find((n) => n.name === nm)).find((n) => isFrozen(n))));
+    }
     try {
       await api.startOp(spec);
       onStatus(`${label} queued (see Jobs)`);
@@ -523,6 +552,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
   const transferOp = (op: "copy" | "move", items: { node: string; path: string }[], to: string, dir: string) =>
     queueOp(op === "copy" ? "Copy" : "Move", { op, items: items.map((i) => ({ node: i.node, path: i.path })), dst: { node: to, dir }, conflict: "ask" });
   const run = async (label: string, fn: () => Promise<unknown>) => {
+    if (frozen) return refuse();
     try {
       onStatus(label + "...");
       await fn();
@@ -600,11 +630,13 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
   const combine = (picked: Entry[], extra: SelRef[] = others): SelRef[] => [...myRefs(picked), ...extra];
   const download = (picked: Entry[], extra: SelRef[] = others) => downloadRefs(combine(picked, extra));
   const setClipboard = (mode: "copy" | "cut", picked: Entry[], extra: SelRef[] = others) => {
+    if (frozen && mode === "cut") return refuse();
     const refs = combine(picked, extra);
     setClip({ mode, items: refs.map((r) => ({ node: r.node, path: r.path })) });
     onStatus(`${mode === "cut" ? "Cut" : "Copied"} ${refs.length} item(s) to the file clipboard`);
   };
   const paste = async (dir: string) => {
+    if (frozen) return refuse();
     const c = getClip();
     if (!c) return;
     const cut = c.mode === "cut";
@@ -658,8 +690,8 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
         onStatus(n ? `Forgot ${n} saved password(s)` : "No saved password here");
       })
       .catch((e: Error) => onStatus(e.message));
-  const startCreate = (dir: string, type: "file" | "folder") => (dir === path && !cside && !leaf.sr ? setCreating(type) : setModal({ k: "new", dir, type }));
-  const rowItems = (picked: Entry[], extra: SelRef[] = others): MenuItem[] => {
+  const startCreate = (dir: string, type: "file" | "folder") => (frozen ? refuse() : dir === path && !cside && !leaf.sr ? setCreating(type) : setModal({ k: "new", dir, type }));
+  const rowItemsAll = (picked: Entry[], extra: SelRef[] = others): MenuItem[] => {
     const one = picked.length === 1 ? picked[0]! : undefined;
         const pasteDir = one && isDirEntry(one) ? one.path : path;
     return [
@@ -698,7 +730,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
     ];
   };
   /** Menu for a folder itself: empty space in the listing, or a breadcrumb. */
-  const folderItems = (dir: string, here: boolean): MenuItem[] => [
+  const folderItemsAll = (dir: string, here: boolean): MenuItem[] => [
     ...(here ? [] : ([{ label: "Open", onSelect: () => navigate(node, dir) }, { label: "Open in new panel", onSelect: () => onOpenPanel(node, dir) }] as MenuItem[])),
     { label: isBookmarked(marks, { node, path: dir }) ? "Remove bookmark" : "Add to bookmarks", onSelect: () => toggleMark({ node, path: dir }) },
     { label: "New file...", onSelect: () => startCreate(dir, "file") },
@@ -715,13 +747,19 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
     { label: "Properties", hint: here ? "Alt+Enter" : undefined, onSelect: () => openProps(dir) },
   ];
 
+  /** Menu for the picked items / for a folder: without the entries that change things on a read-only node. */
+  const rowItems = (picked: Entry[], extra: SelRef[] = others) => withoutChanges(rowItemsAll(picked, extra), frozen);
+  const folderItems = (dir: string, here: boolean) => withoutChanges(folderItemsAll(dir, here), frozen);
+
   const drop = async (e: React.DragEvent, destDir: string) => {
     if (e.dataTransfer.types.includes(PANEL_MIME)) return; // a dragged panel: the dock slot handles it
     e.preventDefault();
     e.stopPropagation();
     setOver(null);
-    const copy = e.ctrlKey || e.altKey;
+    if (frozen) return refuse();
     const src = getDrag(e);
+    // dragging out of a read-only node copies (a move would remove from it)
+    const copy = dragCopies(e.ctrlKey, e.altKey, !!src && frozenNode(src.node));
     if (src) {
       if (src.node === node && src.paths.every((p) => parent(p) === destDir) && !copy) return;
       await transferOp(copy ? "copy" : "move", src.paths.map((p) => ({ node: src.node, path: p })), node, destDir);
@@ -740,10 +778,12 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
     }
   };
   const dragOver = (e: React.DragEvent, target: string) => {
+    if (frozen) return;
     if (!getDrag(e) && !hasFiles(e) && !Array.from(e.dataTransfer.types).includes("application/x-filedeck")) return;
     e.preventDefault();
     e.stopPropagation();
-    e.dataTransfer.dropEffect = e.ctrlKey || e.altKey ? "copy" : "move";
+    const fromFrozen = getDrag(e);
+    e.dataTransfer.dropEffect = dragCopies(e.ctrlKey, e.altKey, !!fromFrozen && frozenNode(fromFrozen.node)) ? "copy" : "move";
     setOver(target);
   };
 
@@ -839,7 +879,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
   ) : propsOpen ? (
     propsPane
   ) : previewEntry ? (
-    <Preview node={node} entry={previewEntry} onEdit={(n, p) => setEditing({ node: n, path: p })} extra={paneExtra} />
+    <Preview node={node} entry={previewEntry} onEdit={frozen ? undefined : (n, p) => setEditing({ node: n, path: p })} extra={paneExtra} />
   ) : emptyOpen ? (
     <div className="pv">
       <div className="pv-head">
@@ -885,7 +925,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
     onDragStart: (e: React.DragEvent) => {
       const paths = sel.has(en.path) ? selected() : [en.path];
       if (!sel.has(en.path)) (onClearOthers(), setSel(new Set([en.path])), setCursor(en.path));
-      setDrag(e, { node, paths });
+      setDrag(e, { node, paths }, frozen);
     },
     onDragOver: isDir ? (e: React.DragEvent) => dragOver(e, en.path) : undefined,
     onDrop: isDir ? (e: React.DragEvent) => drop(e, en.path) : undefined,
@@ -970,6 +1010,8 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
   const upOk = canGoUp({ roots }, path);
   // a folder above or outside the granted ones (typed, an old bookmark, a recent location): offer the home folder, no silent redirect
   const noAccess = listFail ? noAccessHome({ roots }, path, listFail) : null;
+  // a source the account has no grant for is not in the node list, and the hub refuses it with 403: one plain state, never content
+  const noAccessStore = !!listFail && (listFail as { status?: number }).status === 403 && !!nodeList && !nodeInfo;
   const parentPath = upOk ? parent(path) : null;
   const showUp = parentPath !== null && upRow !== "hidden";
   const upLabel = upRow === "up" ? "Up" : "..";
@@ -1183,8 +1225,9 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
               return (
                 <tr key={en.path} {...itemProps(en, isDir, "", dataFrom + i, "row")}>
                   <td role="gridcell" className={"name" + (renaming === en.path ? " renaming" : "")}>
-                    <FileIcon className="ico" dir={isDir} type={en.type} />
+                    <FileIcon className="ico" dir={isDir} type={en.type} locked={!!en.locked} />
                     <span className="visually-hidden">{entryKind(en)}, </span>
+                    {en.locked && <span className="visually-hidden">hidden by policy, </span>}
                     {nameEditor(en)}
                     {gitCol && <div className="git-inline">{gitMark(en, isDir)}</div>}
                     {en.type === "symlink" && (
@@ -1212,7 +1255,8 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
         )}
         {/* Shown text only: it is not a row of the list, and the live region below says the same once the list has settled. */}
         {streaming && <div className="muted pad fp-streaming" aria-hidden="true">Loading entries... {entries.length.toLocaleString()} so far</div>}
-        {!loading && !entries.length && !err && !creating && <div className="muted pad" aria-hidden="true">Empty folder. Drop files here to upload.</div>}
+        {!loading && !entries.length && !err && !creating && <div className="muted pad" aria-hidden="true">{frozen ? "Empty folder." : "Empty folder. Drop files here to upload."}</div>}
+        {isStore && !loading && !streaming && !noAccessStore && (entries.length > 0 || !err) && <StoreSummary entries={entries} complete={!err && !listFail} buckets={path === "/"} />}
         {entries.length > 0 && !visible.length && <div className="muted pad" aria-hidden="true">No entries match the filter.</div>}
       </div>
   );
@@ -1259,6 +1303,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
     setTimeout(() => scrollEntryIntoView(at, "center"), 0);
   }, [entries, visible]); // eslint-disable-line react-hooks/exhaustive-deps
   const toOther = (op: "copy" | "move") => {
+    if (frozen && op === "move") return refuse();
     if (!next) return onStatus("Open a second panel first (split button)");
     const refs = combine(selEntries);
     if (!refs.length) return;
@@ -1307,6 +1352,8 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
         }
       }
       if (key === "?" && !mod) return onHelp(), true;
+      // a read-only node: the keys that write into it or remove from it say so and do nothing (Ctrl+C and F5 copy out, which only reads)
+      if (frozen && keyChanges(key, mod, e.altKey, e.shiftKey)) return refuse(), true;
       // Folder actions that used to live only in the header "more" menu (also in the right-click menu of the list and the breadcrumb).
       if (e.altKey && !mod && !e.shiftKey && key.toLowerCase() === "n") return startCreate(path, "file"), true;
       if (e.altKey && !mod && !e.shiftKey && key.toLowerCase() === "u") return fileInput.current?.click(), true;
@@ -1554,11 +1601,11 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
       </div>
       <div className="fp-tools" role="toolbar" aria-label={`File and folder actions for ${panelName}`}>
         <div className="fp-tools-main" role="group" aria-label="Folder actions">
-          <Tip label="New: file, folder, link or upload"><button type="button" className="fp-menubtn" aria-label="New" aria-haspopup="menu" onClick={(e) => menuAt(e, newItems())}><FilePlus />{!narrow && <span className="fp-menubtn-l">New</span>}<ChevronDown className="fp-caret" /></button></Tip>
+          {!frozen && <Tip label="New: file, folder, link or upload"><button type="button" className="fp-menubtn" aria-label="New" aria-haspopup="menu" onClick={(e) => menuAt(e, newItems())}><FilePlus />{!narrow && <span className="fp-menubtn-l">New</span>}<ChevronDown className="fp-caret" /></button></Tip>}
           <Tip label="View: list or grid, sort order, hidden files"><button type="button" className="fp-menubtn" aria-label="View" aria-haspopup="menu" onClick={(e) => menuAt(e, viewItems())}>{view === "grid" ? <LayoutGrid /> : <List />}{!narrow && <span className="fp-menubtn-l">View</span>}<ChevronDown className="fp-caret" /></button></Tip>
           <Tip label="Search under this folder" shortcut="Ctrl+Shift+F"><button type="button" aria-label="Search under this folder" aria-pressed={!!leaf.sr} className={leaf.sr ? "marked" : ""} onClick={() => setSearch(leaf.sr ? undefined : EMPTY_SEARCH)}><Search /></button></Tip>
           <Tip label={marked ? "Remove this folder from the bookmarks" : "Bookmark this folder"}><button type="button" aria-label={marked ? "Remove this folder from the bookmarks" : "Bookmark this folder"} aria-pressed={marked} className={marked ? "marked" : ""} onClick={() => toggleMark(here)}><Star fill={marked ? "currentColor" : "none"} /></button></Tip>
-          <Tip label="More actions"><button type="button" aria-label="More actions" aria-haspopup="menu" onClick={(e) => menuAt(e, moreItems())}><Ellipsis /></button></Tip>
+          <Tip label="More actions"><button type="button" aria-label="More actions" aria-haspopup="menu" onClick={(e) => menuAt(e, withoutChanges(moreItems(), frozen))}><Ellipsis /></button></Tip>
         </div>
         <div className="fp-tools-side" role="group" aria-label="Side panel">
           <Tip label={canPreview ? "Preview the selected file" : "Preview panel (select a file to fill it)"}>
@@ -1617,7 +1664,12 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
         </div>
       )}
       <div className="visually-hidden" role="status" aria-live="polite">{!cside && !leaf.sr ? listSays : ""}</div>
-      {err && !noAccess && <div id={createErrorId} className="fp-err" role="alert">{err}</div>}
+      {noAccessStore && (
+        <div className="fp-err fp-noaccess">
+          <span role="alert">No access. Your account has no access to <bdi>{node}</bdi>. Ask an administrator for it.</span>
+        </div>
+      )}
+      {err && !noAccess && !noAccessStore && <div id={createErrorId} className="fp-err" role="alert">{err}</div>}
       {noAccess && (
         // outside the list (a grid or listbox holds rows only); the message is the alert, the button is next to it
         <div className="fp-err fp-noaccess">

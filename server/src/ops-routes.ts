@@ -41,16 +41,17 @@ export function registerOps(app: Hono, agents: Map<string, Target>, isSource: (n
     if (p === "/") throw new OpError(400, `${what} cannot be the root`);
     return { node: node(o?.node), path: p };
   };
+  /** A destination folder: a job that writes into a node the caller may only read (or an object store) is refused before it starts. */
   const dest = (v: unknown) => {
     const o = v as { node?: unknown; dir?: unknown } | null;
-    return { node: node(o?.node), dir: abs(o?.dir, "dst.dir") };
+    return changes({ node: node(o?.node), dir: abs(o?.dir, "dst.dir") });
   };
   const list = <T,>(v: unknown, what: string, f: (x: unknown) => T): T[] => {
     if (!Array.isArray(v) || v.length === 0 || v.length > MAX_ITEMS) throw new OpError(400, `${what} must be a list of 1 to ${MAX_ITEMS} entries`);
     return v.map(f);
   };
 
-  /** A location the job removes from or renames on: refused when the caller has that network source read-only. */
+  /** A location the job removes from, renames on or writes into: refused when the caller has that network source read-only. */
   const changes = <T extends { node: string }>(l: T): T => {
     if (!mayChange(l.node)) throw new OpError(403, SOURCE_READ_ONLY);
     return l;
@@ -77,8 +78,8 @@ export function registerOps(app: Hono, agents: Map<string, Target>, isSource: (n
           const s = x as Record<string, unknown> | null;
           if (s?.kind === "mkdir" || s?.kind === "trash") {
             const step: SyncStep & { node: string } = { kind: s.kind, node: node(s.node), path: abs(s.path, "path") };
-            // a trash step removes from its node
-            return step.kind === "trash" ? changes(step) : step;
+            // a trash step removes from its node, a mkdir step writes into it
+            return changes(step);
           }
           if (s?.kind === "copy") {
             const bytes = typeof s.bytes === "number" && s.bytes >= 0 ? s.bytes : undefined;

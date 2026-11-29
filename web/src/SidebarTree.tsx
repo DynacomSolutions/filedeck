@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import useSWR, { useSWRConfig } from "swr";
-import { ChevronRight, Ellipsis, FolderClosed, HardDrive, Network, Server, Star, Trash2 } from "lucide-react";
+import { ChevronRight, Database, Ellipsis, FolderClosed, HardDrive, Network, Server, Star, Trash2 } from "lucide-react";
+import { isObjectStore } from "./objectStore";
 import { fmtSize, onFsChanged, type Entry, type Mount, type NodeInfo } from "./api";
 import { duFetcher, duKey, listFetcher, listKey as swrListKey, mountsFetcher, mountsKey } from "./data";
 import { listState } from "./sidebarState";
@@ -173,7 +174,8 @@ export function SideTree({ nodesState, current, onOpen, onTrash }: { nodesState:
   const openNow = (t: TNode) => t.kind === "elided" || shownOpen(isOpen(expanded, t.id, t.defaultOpen), !!t.auto, heldNow.has(t.id));
 
   const cluster = nodes.filter((n) => n.kind !== "source");
-  const network = nodes.filter((n) => n.kind === "source");
+  const network = nodes.filter((n) => n.kind === "source" && !isObjectStore(n));
+  const stores = nodes.filter(isObjectStore);
 
   const tree = useMemo<TNode[]>(() => {
     const dirNode = (parent: string, node: string, path: string, e?: Entry, fixedId?: string): TNode => {
@@ -247,11 +249,12 @@ export function SideTree({ nodesState, current, onOpen, onTrash }: { nodesState:
       const t = dirNode("", n.name, "/", undefined, "n:" + n.name);
       t.kind = "node";
       t.label = n.name;
-      t.icon = <><span className={"dot " + (n.online ? "on" : "off")} aria-hidden="true" /><Network /></>;
+      const store = isObjectStore(n);
+      t.icon = <><span className={"dot " + (n.online ? "on" : "off")} aria-hidden="true" />{store ? <Database /> : <Network />}</>;
       t.expandable = n.online;
       t.offline = !n.online;
-      t.extra = <span className="net-badge">{(n.type ?? "net").toUpperCase()}</span>;
-      t.tip = `${n.type ?? "network"} ${n.host ?? ""}${n.online ? "" : n.offlineReason === "host-key-changed" ? " - host key changed, connection refused" : " - unreachable"}`;
+      t.extra = <span className="net-badge">{store ? "S3" : (n.type ?? "net").toUpperCase()}</span>;
+      t.tip = `${store ? "object store (read only)" : (n.type ?? "network")} ${n.host ?? ""}${n.online ? "" : n.offlineReason === "host-key-changed" ? " - host key changed, connection refused" : " - unreachable"}`;
       return t;
     };
     const bookmarkRow = (b: Bookmark): TNode => {
@@ -266,6 +269,8 @@ export function SideTree({ nodesState, current, onOpen, onTrash }: { nodesState:
     return [
       section("sec:nodes", "Nodes", <Server />, cluster.map(nodeRow), "No nodes"),
       section("sec:networks", "Networks", <Network />, network.map(sourceRow), "No network sources"),
+      // only when the hub has an object store: with none configured the sidebar is as before
+      ...(stores.length ? [section("sec:stores", "Object stores", <Database />, stores.map(sourceRow), "No object stores")] : []),
       section("sec:bookmarks", "Bookmarks", <Star />, marks.map(bookmarkRow), "Star a folder to keep it here.", false),
     ];
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -377,7 +382,8 @@ export function SideTree({ nodesState, current, onOpen, onTrash }: { nodesState:
       { label: "Copy path", onSelect: () => void copyText(b.path).catch(() => undefined) },
     ];
     if (t.expandable && !t.offline) items.push({ label: "Refresh", onSelect: () => refresh(t) });
-    if (t.kind === "node") items.push("sep", { label: "Open trash", onSelect: () => onTrash(b.node) });
+    // an object store has no trash: nothing in it is ever removed
+    if (t.kind === "node" && !stores.some((x) => x.name === b.node)) items.push("sep", { label: "Open trash", onSelect: () => onTrash(b.node) });
     return items;
   };
   const showMenu = (t: TNode, el: HTMLElement) => {

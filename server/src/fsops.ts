@@ -35,11 +35,13 @@ export interface Entry {
   target?: string;
   /** For symlinks: the target does not exist (inside this volume) */
   broken?: boolean;
+  /** Object stores: listed, but every request on it is refused by the store's policy */
+  locked?: "policy";
 }
 
 export class FsError extends Error {
   constructor(
-    public status: 400 | 401 | 403 | 404 | 409 | 413 | 415 | 428 | 429 | 500 | 501 | 502 | 503 | 504 | 507,
+    public status: 400 | 401 | 403 | 404 | 409 | 413 | 415 | 416 | 428 | 429 | 500 | 501 | 502 | 503 | 504 | 507,
     message: string,
     public extra?: Record<string, unknown>,
   ) {

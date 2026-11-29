@@ -42,6 +42,7 @@ function toEntry(dir: string, e: SourceEntry): Entry {
     mtime: e.mtime,
     mode: e.mode,
     ...(e.linkDir !== undefined ? { linkDir: e.linkDir } : {}),
+    ...(e.locked ? { locked: e.locked } : {}),
   };
 }
 
@@ -123,9 +124,9 @@ export function createSourceApp(name: string, backend: SourceBackend, o: SourceA
   app.get("/api/fs/list", async (c) => {
     const p = norm(c.req.query("path") ?? "/");
     const hidden = c.req.query("hidden") === "1";
-    const raw = await backend.list(p);
+    const raw = await backend.list(p, c.req.raw.signal);
     const visible = raw.filter((e) => e.name !== "." && e.name !== ".." && !e.name.includes("/") && (hidden || !e.name.startsWith(".")));
-    return c.json({ path: p, entries: visible.slice(0, MAX_LIST).map((e) => toEntry(p, e)), truncated: visible.length > MAX_LIST });
+    return c.json({ path: p, entries: visible.slice(0, MAX_LIST).map((e) => toEntry(p, e)), truncated: visible.length > MAX_LIST || (raw as { truncated?: boolean }).truncated === true });
   });
 
   app.get("/api/fs/stat", async (c) => {
@@ -151,7 +152,7 @@ export function createSourceApp(name: string, backend: SourceBackend, o: SourceA
     if (range === "invalid") return new Response(null, { status: 416, headers: { ...headers, "Content-Range": `bytes */${s.size}` } });
     if (c.req.method === "HEAD") return new Response(null, { status: 200, headers: { ...headers, "Content-Length": String(s.size) } });
     if (s.size === 0) return new Response(null, { status: 200, headers: { ...headers, "Content-Length": "0" } });
-    const stream = await backend.read(p, range ?? undefined);
+    const stream = await backend.read(p, range ?? undefined, c.req.raw.signal);
     whenAborted(c.req.raw.signal, () => stream.destroy());
     // aborted while the backend opened it: no answer at all rather than a clean one with nothing in it
     if (c.req.raw.signal.aborted) throw new FsError(400, "canceled");
