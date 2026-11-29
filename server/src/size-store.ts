@@ -6,7 +6,7 @@ import { Worker } from "node:worker_threads";
 import { randomUUID } from "node:crypto";
 import { loadSqlite, openDb } from "./index-cache.ts";
 import { genFile, listGens, listGensSync, removeBelow, rwUri, type Gen } from "./size-gen.ts";
-import { memcgRelief } from "./memcg.ts";
+import { walkRelief } from "./memcg.ts";
 import { cpuPacer, type Pacer } from "./cpu-pace.ts";
 import { FsError } from "./fsops.ts";
 import { isReservedName, resolveRead, virtualJoin } from "./paths.ts";
@@ -212,7 +212,8 @@ export function limiter(n: number) {
   return Object.assign(lim, { get queued() { return line.length; } });
 }
 /** shared by all walks of the process */
-const relief = memcgRelief();
+const relief = walkRelief;
+const RELIEF_PAUSES = 3;
 const sleepMs = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 /** folders read ahead at once, and how many may wait before further read-ahead is dropped */
 const AHEAD = 32;
@@ -2165,7 +2166,8 @@ export class SizeStore {
       while (frames.length) {
         canceled();
         // the kernel's dentry and inode cache of what was stat-ed must not fill the cgroup (see memcg.ts); close to the limit the walk waits for the reclaim
-        for (let n = 0; relief() && n < 40; n++) await new Promise((r) => setTimeout(r, 25));
+        // (at most RELIEF_PAUSES short pauses per step; a cgroup that stays tight starts the shared back-off in memcg.ts, so the walks do not charge memory at every step)
+        for (let n = 0; n < RELIEF_PAUSES && relief(); n++) await new Promise((r) => setTimeout(r, 25));
         // a container at its CPU limit is stopped by the kernel as a whole, /healthz with it: the walk leaves headroom (see cpu-pace.ts)
         const nap = this.pace();
         if (nap) await sleepMs(nap);

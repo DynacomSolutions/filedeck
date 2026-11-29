@@ -6,6 +6,7 @@ import { Hono } from "hono";
 import { makeAgentJobs, registerJobRoutes } from "./archive-routes.ts";
 import { AgentGroupReader } from "./group-agent.ts";
 import { GroupFill } from "./group-fill.ts";
+import { walkRelief as relief } from "./memcg.ts";
 import { GroupRulesFile } from "./group-rules.ts";
 import { registerSizeRoutes } from "./props.ts";
 import { FanWatch, type SizeWriteStats } from "./fanwatch.ts";
@@ -342,6 +343,15 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
         "# HELP filedeck_walk_cpu_paced_seconds_total Time the size walks waited to leave CPU headroom under the container's CPU limit (FILEDECK_WALK_CPU_SHARE)",
         "# TYPE filedeck_walk_cpu_paced_seconds_total counter",
         `filedeck_walk_cpu_paced_seconds_total ${(sizes.pace.pacedMs / 1000).toFixed(3)}`,
+        "# HELP filedeck_memcg_relief_charges_total Memory charges the size walks made to let the kernel free dentry and inode cache near the cgroup limit",
+        "# TYPE filedeck_memcg_relief_charges_total counter",
+        `filedeck_memcg_relief_charges_total ${relief.charges}`,
+        "# HELP filedeck_memcg_relief_backoffs_total Times the charges did not help and all walks stopped charging for a back-off",
+        "# TYPE filedeck_memcg_relief_backoffs_total counter",
+        `filedeck_memcg_relief_backoffs_total ${relief.backoffs}`,
+        "# HELP filedeck_memcg_relief_skipped_file_cache_total Checks near the cgroup limit that made no charge because file cache (the event journal) fills it",
+        "# TYPE filedeck_memcg_relief_skipped_file_cache_total counter",
+        `filedeck_memcg_relief_skipped_file_cache_total ${relief.skippedFileCache}`,
         "# HELP filedeck_cpu_limit_cores CPU limit of the container in cores, 0 when there is none",
         "# TYPE filedeck_cpu_limit_cores gauge",
         `filedeck_cpu_limit_cores ${sizes.pace.limitCores}`,

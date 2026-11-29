@@ -10,18 +10,63 @@ import fs from "node:fs";
  *
  * A page fault on anonymous memory is charged with a normal allocation, whose reclaim does run the shrinkers. So when the cgroup is close to its limit,
  * the walk writes to a short-lived buffer: the kernel frees about as much of the dentry and inode cache to make room, then the buffer is dropped.
- * Nothing happens without a cgroup limit (or where the files cannot be read).
+ * Nothing happens without a cgroup limit (or where the files cannot be read). The relief is bounded (row 253): small charges, a few tries, one back-off for the
+ * whole process, and none while the cgroup is full of file pages (the event journal's page cache), which the kernel frees by itself.
  */
-/** Returns a check to call often (cheap: it reads two files at most every `everyMs`); true = still within 10% of the limit, the caller should pause a moment. */
-export function memcgRelief(o: { /** checks at most this often */ everyMs?: number; dir?: string } = {}): () => boolean {
+export interface ReliefOptions {
+  /** checks at most this often (default 100 ms) */
+  everyMs?: number;
+  dir?: string;
+  /** the largest charge in bytes (default 8 MiB: the kernel frees about as much as it is over, so a small one is enough) */
+  chargeBytes?: number;
+  /** consecutive "still tight" answers before the shared back-off starts (default 3) */
+  maxTries?: number;
+  /** the first back-off (default 1 s); it doubles up to `maxBackoffMs` (default 10 s) while the cgroup stays tight, and resets when it is not */
+  backoffMs?: number;
+  maxBackoffMs?: number;
+  /** a share of the limit that file pages may hold before no charge is made (default 0.15): the kernel frees clean file pages by itself, also for a GFP_NOFS allocation */
+  fileShare?: number;
+  now?: () => number;
+}
+
+/** The check, with what it did (for metrics). */
+export interface Relief {
+  /** true = still within 10% of the limit, the caller should pause a moment */
+  (): boolean;
+  /** charges made */
+  readonly charges: number;
+  /** times the back-off started: all walks of the process then stop asking for a while */
+  readonly backoffs: number;
+  /** checks that made no charge because the cgroup holds enough file cache for the kernel to free */
+  readonly skippedFileCache: number;
+}
+
+/**
+ * Returns a check to call often (cheap: it reads two files at most every `everyMs`). One check is shared by all walks of the process, so its state is too.
+ * Bounded: a charge is small, and after `maxTries` charges in a row that left the cgroup tight, the check answers "no pause" for a back-off that grows to
+ * `maxBackoffMs`. A cgroup that stays near its limit (page cache of the event journal, for example) costs a few small charges per back-off, not a storm per step.
+ */
+export function memcgRelief(o: ReliefOptions = {}): Relief {
   const every = o.everyMs ?? 100;
   const dir = o.dir ?? cgroupDir();
+  const charge = o.chargeBytes ?? 8 << 20;
+  const tries = Math.max(1, o.maxTries ?? 3);
+  const base = o.backoffMs ?? 1000;
+  const top = Math.max(base, o.maxBackoffMs ?? 10_000);
+  const fileShare = o.fileShare ?? 0.15;
+  const clock = o.now ?? Date.now;
   let next = 0;
   let max = 0;
   let maxAt = 0;
-  return () => {
-    const now = Date.now();
-    if (!dir || now < next) return false;
+  let streak = 0;
+  let backoff = base;
+  let holdUntil = 0;
+  let charges = 0;
+  let backoffs = 0;
+  let skipped = 0;
+  const check = (() => {
+    const now = clock();
+    if (!dir || now < next || now < holdUntil) return false;
     next = now + every;
     try {
       if (now - maxAt > 60_000) {
@@ -32,33 +77,67 @@ export function memcgRelief(o: { /** checks at most this often */ everyMs?: numb
       if (!max) return false;
       const cur = Number(fs.readFileSync(dir + "/memory.current", "utf8").trim());
       const room = Math.max(32 << 20, max * 0.2);
-      if (cur < max - room) return false;
-      // more than the room left: only a charge that would pass the limit makes the kernel reclaim (about as much as it is over), at most 64 MiB
-      const want = Math.min(64 << 20, max - cur + (16 << 20));
+      if (cur < max - room) {
+        streak = 0;
+        backoff = base;
+        return false;
+      }
+      // more than the room left: only a charge that would pass the limit makes the kernel reclaim (about as much as it is over)
+      const want = Math.min(charge, max - cur + (4 << 20));
+      const { slab, file } = reclaimable(dir);
+      // A cgroup full of file pages (the event journal, a big read) is no danger: the kernel frees clean pages on any allocation. Only the dentry and inode
+      // slab needs the charge, and only when there are few file pages to free first.
+      if (file >= max * fileShare) {
+        skipped++;
+        return false;
+      }
       // ... and only when the cgroup holds at least twice that much cache the kernel can free (slab it may reclaim, file pages): else the charge
       // itself, with memory that cannot be freed (the heap, a child process in the same cgroup), would be the out-of-memory kill
-      if (reclaimable(dir) < 2 * Math.max(0, cur + want - max)) return false;
+      if (slab + file < 2 * Math.max(0, cur + want - max)) return false;
       const ab = new ArrayBuffer(want);
       const u = new Uint8Array(ab);
       for (let i = 0; i < want; i += 4096) u[i] = 1; // one write per page: each one is a charge
       (ab as ArrayBuffer & { transfer(n: number): ArrayBuffer }).transfer(0); // (ES2024, Node 22) given back at once (a garbage collection may be far away while the walk waits)
+      charges++;
       const tight = Number(fs.readFileSync(dir + "/memory.current", "utf8").trim()) > max * 0.9;
-      if (tight) next = now; // checked again at once after the pause
-      return tight;
+      if (!tight) {
+        streak = 0;
+        backoff = base;
+        return false;
+      }
+      if (++streak >= tries) {
+        // the charges do not help: every walk of the process stops asking for a while
+        streak = 0;
+        holdUntil = now + backoff;
+        backoff = Math.min(top, backoff * 2);
+        backoffs++;
+      } else next = now; // checked again at once after the pause
+      return true;
     } catch {
       return false; // no cgroup files here: nothing to do
     }
-  };
+  }) as Relief;
+  Object.defineProperties(check, {
+    charges: { get: () => charges },
+    backoffs: { get: () => backoffs },
+    skippedFileCache: { get: () => skipped },
+  });
+  return check;
 }
 
+/** The check of the size walks: one for the process, so all walks share its back-off. */
+export const walkRelief: Relief = memcgRelief();
+
 /** Bytes of the cgroup's memory the kernel can free on demand: reclaimable slab (dentries, inodes) and file pages. */
-function reclaimable(dir: string): number {
-  let n = 0;
+function reclaimable(dir: string): { slab: number; file: number } {
+  let slab = 0;
+  let file = 0;
   for (const l of fs.readFileSync(dir + "/memory.stat", "utf8").split("\n")) {
     const [k, v] = l.split(" ");
-    if (k === "slab_reclaimable" || k === "active_file" || k === "inactive_file") n += Number(v) || 0;
+    if (k === "slab_reclaimable") slab += Number(v) || 0;
+    else if (k === "active_file" || k === "inactive_file") file += Number(v) || 0;
   }
-  return n;
+  return { slab, file };
 }
 
 /** The memory cgroup of this process (cgroup v2): the namespace root in a container, the process's own group elsewhere. */
