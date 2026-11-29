@@ -15,7 +15,7 @@ import type { GroupsResult } from "../src/group-types.ts";
 /**
  * Who sees which storage groups. An administrator (and the read-only token) sees every group of every node. Any other account sees the nodes
  * it may use, and on them the groups whose folders it may open (the same check as folder sizes); the bytes of the rest of a drive go into one
- * "Other (no access)" part with no name and no path. Nothing of a node the account may not use is sent.
+ * "No access" part with no name and no path. Nothing of a node the account may not use is sent.
  */
 
 const T = "agent-secret-groups";
@@ -108,7 +108,7 @@ test("an account with one grant, /srv/share, sees only the drive that holds it; 
 });
 
 test("a rule cannot take a name the chart makes itself", () => {
-  for (const name of ["Other (no access)", "other (NO access)", "Unattributed", " unattributed "]) {
+  for (const name of ["No access", "no ACCESS", "Unattributed", " unattributed "]) {
     assert.throws(() => parseGroupRules(JSON.stringify({ n: [{ name, paths: ["/data"] }] }), "n"), /reserved for the chart/, name);
   }
   assert.equal(parseGroupRules(JSON.stringify({ n: [{ name: "Other", paths: ["/data"] }] }), "n")[0]!.name, "Other");

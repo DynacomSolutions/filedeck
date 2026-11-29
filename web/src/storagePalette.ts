@@ -6,8 +6,10 @@
  *     angle hues after the eighth, and `childShade` (the same hue, 0, 14 and 26 percent towards black or white, in turn).
  *   - plugins/dashboards/src/widgets/panels/tokens.ts: the surface mixes (tracks, lines) that follow the mode; the pressure bands mix a node's
  *     hue into the surface the same way.
- * A node gets one hue, its drives and groups get shades of it. Colour is never the only code: labels, the detail list and the
- * title of every slice name it.
+ * The chart follows the node-first sunburst of that dashboard (widgets/sunburst/NodeRing.tsx, NodeSunburstChart.tsx): the node ring is
+ * the text colour at a faint tone (two tones in turn), the drive ring is coloured by the sorted drive key (the same drive name has the same
+ * hue on every node), the group ring has shades of its drive's hue, what is not attributed is a faint crosshatch on no fill, and what the
+ * account has no access to is a stripe pattern. Colour is never the only code: the legend, the detail card and the title of every slice name it.
  */
 export type Mode = "light" | "dark";
 
@@ -44,7 +46,21 @@ function hslToHex(h: number, s: number, l: number): string {
   return toHex([f(0) * 255, f(8) * 255, f(4) * 255]);
 }
 
-/** The hue of the n-th node. */
+/**
+ * The colours of the kiosk (fullscreen) dashboard, as MUI gives them when its kiosk theme is on (Kiosk.tsx lines 80 and 99 to 113: pure
+ * black page and paper in a dark theme, the host theme in a light one; the text colours are those of the MUI theme, the borders are
+ * WidgetFrame.tsx lines 219 to 222 and 287 to 288, the track is SunburstChart.tsx line 132, the hatch is NodeRing.tsx lines 37 to 38 and 239 to 240).
+ * The same values are the CSS variables `--hl-*` in viewPanel.css.
+ */
+export const HEADLAMP = {
+  dark: { page: "#000000", paper: "#000000", text: "#ffffff", textSecondary: "rgba(255,255,255,0.7)", textDisabled: "rgba(255,255,255,0.5)", border: "rgba(255,255,255,0.22)", divider: "rgba(255,255,255,0.12)", track: "rgba(255,255,255,0.10)", selected: "rgba(255,255,255,0.16)" },
+  light: { page: "#ffffff", paper: "#ffffff", text: "rgba(0,0,0,0.87)", textSecondary: "rgba(0,0,0,0.6)", textDisabled: "rgba(0,0,0,0.38)", border: "rgba(0,0,0,0.24)", divider: "rgba(0,0,0,0.12)", track: "rgba(0,0,0,0.08)", selected: "rgba(0,0,0,0.08)" },
+} as const;
+
+/** The opacity of a node arc: two tones in turn, so neighbours stay apart (NodeRing.tsx, `nodeTone`). */
+export const nodeTone = (index: number): number => (index % 2 === 0 ? 0.2 : 0.34);
+
+/** The hue of the n-th key (sorted keys, as the dashboard numbers its categories). */
 export function nodeColour(index: number, mode: Mode): string {
   const base = mode === "dark" ? DARK : LIGHT;
   if (index < base.length) return base[index]!;

@@ -394,6 +394,8 @@ export interface SizeAccess {
    * (the person cannot open it, so its links are not theirs to see); true: also with its links resolved.
    */
   inside?: (c: Context, path: string, exact: boolean) => void | Promise<void>;
+  /** the system user id the account's own worker runs as (the workloads it owns, status-view.ts) */
+  uid?: (c: Context) => Promise<number | undefined>;
   /** the owner a new size or du job gets */
   owner?: (c: Context) => string | undefined;
   /** the request is answered with a job to follow (one it joined may be another person's: they may follow it too) */

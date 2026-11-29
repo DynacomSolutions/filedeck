@@ -16,7 +16,7 @@ pub struct GroupRule {
 }
 
 /// The name of the part of a drive that an account may not open.
-pub const RESTRICTED_NAME: &str = "Other (no access)";
+pub const RESTRICTED_NAME: &str = "No access";
 
 fn reserved(name: &str) -> bool {
     let l = name.to_lowercase();
@@ -161,6 +161,24 @@ mod tests {
     }
 
     #[test]
+    fn the_names_the_chart_makes_itself_are_refused() {
+        for name in [
+            "No access",
+            "no ACCESS",
+            " No access ",
+            "Unattributed",
+            " unattributed ",
+        ] {
+            let json = format!(r#"{{"n":[{{"name":"{name}","paths":["/data"]}}]}}"#);
+            let e = parse(&json).unwrap_err();
+            assert!(e.contains("reserved for the chart"), "{name}: {e}");
+        }
+        assert_eq!(RESTRICTED_NAME, "No access");
+        // the old wording is a name like any other
+        assert!(parse(r#"{"n":[{"name":"Other (no access)","paths":["/data"]}]}"#).is_ok());
+    }
+
+    #[test]
     fn a_node_without_rules_has_none() {
         assert!(parse(r#"{"x":[]}"#).unwrap().is_empty());
         assert!(parse_group_rules(r#"{"n":[]}"#, "n").unwrap().is_empty());
@@ -175,7 +193,7 @@ mod tests {
             r#"{"n":[{"name":"","paths":["/a"]}]}"#,
             r#"{"n":[{"name":"A","paths":["/a"]},{"name":"A","paths":["/b"]}]}"#,
             r#"{"n":[{"name":"unattributed","paths":["/a"]}]}"#,
-            r#"{"n":[{"name":"Other (No Access)","paths":["/a"]}]}"#,
+            r#"{"n":[{"name":"NO ACCESS","paths":["/a"]}]}"#,
             r#"{"n":[{"name":"A","paths":[]}]}"#,
             r#"{"n":[{"name":"A","paths":["rel"]}]}"#,
             r#"{"n":[{"name":"A","paths":["/a/../b"]}]}"#,

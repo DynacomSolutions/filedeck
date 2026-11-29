@@ -18,6 +18,8 @@ export interface FanInOptions {
   filter: URLSearchParams;
   /** cursor per node */
   since?: Map<string, string>;
+  /** the agents' route (default `/api/v1/changes`; an account that is not an administrator is served by the view route, status-view.ts) */
+  path?: string;
   signal?: AbortSignal;
   maxQueueBytes?: number;
   retryMs?: number;
@@ -92,7 +94,7 @@ export function fanIn(o: FanInOptions): ReadableStream<Uint8Array> {
       try {
         const q = new URLSearchParams(o.filter);
         if (last) q.set("since", last);
-        const res = await t.fetch("/api/v1/changes?" + q.toString(), { signal: stop.signal, headers: { accept: "application/x-ndjson" } });
+        const res = await t.fetch((o.path ?? "/api/v1/changes") + "?" + q.toString(), { signal: stop.signal, headers: { accept: "application/x-ndjson" } });
         status = res.status;
         if (res.status !== 200) {
           void res.body?.cancel().catch(() => {});

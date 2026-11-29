@@ -14,6 +14,7 @@ import { createMcp, type McpOptions } from "../src/mcp/index.ts";
 import { USER_HEADER, verifyClaim } from "../src/auth/identity.ts";
 import { restrictGroups, withGroupPaths } from "../src/group-access.ts";
 import { parseGroupRules } from "../src/group-rules.ts";
+import { filterNdjson, viewChangeLine, viewFilesystems, viewNodeStatus } from "../src/status-view.ts";
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 export const until = async (f: () => boolean, ms = 8000) => {
@@ -82,6 +83,21 @@ export function fakeAgent() {
     const report = { node: "n", labels: [], drives: [{ id: "d", devices: [{ name: "d", model: null }], mounts: ["/data"], usedBytes: 30, capacityBytes: 100, overageBytes: 0, groups: [group("Open", 10), group("Payroll", 20)] }] };
     if (claim?.storageView) return c.json(await restrictGroups(report, rules, async (paths) => paths.map((p) => p === "/data/open" || p === "/data")));
     return c.json(withGroupPaths(report, rules));
+  });
+  // the view routes (status-view.ts) for an account that is not an administrator: only what it may open (here: /data/open and what is below it)
+  const may = async (paths: string[]) => paths.map((p) => p === "/data/open" || p.startsWith("/data/open/") || p === "/data");
+  app.get("/api/v1/view/node-status", async (c) => {
+    const status = { sampledAt: 1, sizeStore: { available: true, damaged: false }, roots: [{ path: "/", scannedAt: 1, fullScan: true, state: "current" }, { path: "/data/open", scannedAt: 1, fullScan: true, state: "current" }, { path: "/data/payroll", scannedAt: 1, fullScan: true, state: "current" }],
+      watcher: { kind: "fanotify", running: true, ready: true, mounts: 0, watched: 0, covered: 0, unsupported: 0, aliases: 0, unwatched: 0, excluded: 0, backlog: 0, lostEvents: 0, unresolved: 0, unwatchedPaths: [], coverage: [] },
+      journal: { serving: true, epoch: "e", oldestCursor: null, newestCursor: null, oldestAgeMs: 0, bytes: 5, subscribers: { socket: 0, http: 1, internal: 0 }, lagMs: 0, overflows: 0, dropped: 0 } };
+    return c.json(await viewNodeStatus(status as never, may));
+  });
+  app.get("/api/v1/view/pressure", async (c) => c.json({ filesystems: await viewFilesystems([{ path: "/data", level: "ok", freePercent: 40 }, { path: "/data/payroll", level: "critical", freePercent: 1 }], may) }));
+  app.get("/api/v1/view/disk-pressure", (c) => c.json({ source: "fake", at: 1, psi: { full: { avg10: 2.5 } }, disks: [{ name: "sda", util: 40, consumers: [] }, { name: "No access", util: 5, consumers: [], restricted: true }] }));
+  app.get("/api/v1/view/changes", (c) => {
+    const lines = state.changes;
+    const body = filterNdjson(new ReadableStream<Uint8Array>({ start(ctl) { for (const l of lines) ctl.enqueue(new TextEncoder().encode(JSON.stringify(l) + "\n")); ctl.close(); } }), (l) => viewChangeLine(l, may));
+    return new Response(body, { headers: { "content-type": "application/x-ndjson" } });
   });
   app.get("/api/v1/changes", (c) => {
     const since = c.req.query("since");

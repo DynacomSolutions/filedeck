@@ -1,10 +1,9 @@
 import { storageView } from "./storageSunburst";
-import { encodeState, type Leaf } from "./urlState";
+import { CHANGE_KINDS, CONSUMER_KINDS, JOB_FILTERS, encodeState, type Leaf, type LeafView } from "./urlState";
+
+export { CHANGE_KINDS, CONSUMER_KINDS, JOB_FILTERS };
 
 export const STATUS_SECTIONS = ["jobs", "nodes", "events", "disk"] as const;
-export const CHANGE_KINDS = ["create", "delete", "modify", "close_write", "attrib", "move"] as const;
-export const CONSUMER_KINDS = ["cgroup", "process", "path"] as const;
-export const JOB_FILTERS = ["active", "recent", "failed"] as const;
 
 export interface StatusRoute {
   node: string | null;
@@ -75,26 +74,62 @@ export function statusHistoryAction(from: StatusRoute, to: StatusRoute): "push" 
   return from.node === to.node && from.disk === to.disk ? "replace" : "push";
 }
 
+/** The view panel that shows what a status page route showed (the other way round: `routeOfView`). */
+export function viewOfRoute(route: StatusRoute): LeafView {
+  const node = route.node;
+  switch (route.section) {
+    case "nodes": return { kind: "nodes", node };
+    case "events": return { kind: "events", node, ...(route.prefix ? { prefix: route.prefix } : {}), ...(route.glob ? { glob: route.glob } : {}), ...(route.kind ? { change: route.kind } : {}), ...(route.type ? { entry: route.type } : {}) };
+    case "disk": return { kind: "disk", node, ...(route.disk ? { disk: route.disk } : {}), ...(route.top ? { top: route.top } : {}), ...(route.consumer ? { consumer: route.consumer } : {}) };
+    default: return { kind: "jobs", node, ...(route.jobs ? { filter: route.jobs } : {}), ...(route.job ? { job: route.job } : {}) };
+  }
+}
+
+/** The status route that a view panel's section component reads (it asks for a route and gives a route back). */
+export function routeOfView(view: Exclude<LeafView, { kind: "storage" }>): StatusRoute {
+  const node = view.node;
+  switch (view.kind) {
+    case "nodes": return { node, section: "nodes" };
+    case "events": return { node, section: "events", prefix: view.prefix, glob: view.glob, kind: view.change, type: view.entry };
+    case "disk": return { node, section: "disk", disk: view.disk, top: view.top, consumer: view.consumer };
+    default: return { node, section: "jobs", jobs: view.filter, job: view.job };
+  }
+}
+
 /**
- * The old pages that became views of the app: `/storage` and `/status?section=storage` (with `node`, `storageMode` and `slice`, or the
- * node as a path segment). Each one is now a panel of the app, so the address is rewritten to the app's own, which opens the panel
- * with the same node, colour mode and slice. The hash stays. Null for any other address.
+ * The old pages that became views of the app: `/storage`, `/status?section=storage` (with `node`, `storageMode` and `slice`, or the node
+ * as a path segment) and every other status address (`/status`, `/status/<node>`, `?section=`, `/status/<node>/disk/<disk>` with their
+ * filters). Each one is now a panel of the app, so the address is rewritten to the app's own, which opens the panel with the same node,
+ * options and filters. The hash stays. Null for any other address.
  */
 export function legacyViewUrl(pathname: string, search: string, hash: string): string | null {
   const q = new URLSearchParams(search);
-  let node: string | null = null;
-  if (pathname !== "/storage" && pathname !== "/storage/") {
-    const match = /^\/status(?:\/([^/]+))?\/?$/.exec(pathname);
-    if (!match || q.get("section") !== "storage") return null;
-    try {
-      node = match[1] ? decodeURIComponent(match[1]) : null;
-    } catch {
-      return null;
+  let view: LeafView;
+  if (pathname === "/storage" || pathname === "/storage/" || (/^\/status(?:\/[^/]+)?\/?$/.test(pathname) && q.get("section") === "storage")) {
+    let node: string | null = null;
+    const segment = /^\/status\/([^/]+)/.exec(pathname);
+    if (segment) {
+      try {
+        node = decodeURIComponent(segment[1]!);
+      } catch {
+        return null;
+      }
     }
+    const { node: queryNode, mode, selected } = storageView(q);
+    view = { kind: "storage", node: queryNode ?? node, mode, slice: selected };
+  } else {
+    const route = statusRoute(pathname, search);
+    if (!route) return null;
+    view = viewOfRoute(route);
   }
-  const { node: queryNode, mode, selected } = storageView(q);
-  const view: Leaf = { kind: "leaf", id: "p1", node: "", path: "/", view: { kind: "storage", node: queryNode ?? node, mode, slice: selected } };
-  return "/" + encodeState({ tree: view, active: view.id }) + hash;
+  const leaf: Leaf = { kind: "leaf", id: "p1", node: "", path: "/", view };
+  return "/" + encodeState({ tree: leaf, active: leaf.id }) + hash;
+}
+
+/** The address of the app with only the panel of this status route open: for a link that is opened in a new tab (a click in the app changes the panel in place). */
+export function viewAddress(route: StatusRoute): string {
+  const leaf: Leaf = { kind: "leaf", id: "p1", node: "", path: "/", view: viewOfRoute(route) };
+  return "/" + encodeState({ tree: leaf, active: leaf.id });
 }
 
 export function changesUrl(node: string, route: StatusRoute, since?: string): string {

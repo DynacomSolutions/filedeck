@@ -35,8 +35,8 @@ export interface UserClaim {
   /** The hub authorised this call to read machine-wide storage totals. */
   storageGroups?: true;
   /**
-   * The hub asks for the storage view of this account: the agent answers only with what the account may open
-   * (`restrictGroups`), and the rest of each drive as one "Other (no access)" remainder. Never together with `storageGroups`.
+   * The hub asks for the views of this account that is not an administrator: the storage groups (`restrictGroups`), node health,
+   * disk pressure and live events (status-view.ts). The agent answers only with what the account may open. Never together with `storageGroups`.
    */
   storageView?: true;
   /** the request runs in the agent's root process (act as root); only ever `true`, only on a `sys` claim */

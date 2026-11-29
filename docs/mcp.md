@@ -151,11 +151,11 @@ The grant's scope and the account's access both apply. The account decides what 
 | `filedeck_nodes`, `filedeck://nodes` | Nothing. The list holds only the nodes and sources that the account may use. |
 | `filedeck_du`, `filedeck_list`, `filedeck_stat` | Access to the node and to the path. The agent refuses the rest (`forbidden`). |
 | `filedeck_jobs_list`, `filedeck_job_get`, jobs resources | Nothing more. The lists hold the jobs that the account started or follows. |
-| `filedeck_scan_status`, `filedeck://nodes/{node}/scans` | Scan jobs: nothing more. The scanned roots need an administrator. For another account `state` is `forbidden` and `roots` is empty. |
-| `filedeck_node_status`, `filedeck://nodes/{node}/status` | An administrator account (`FILEDECK_ADMINS` or the administrator flag). |
-| `filedeck_change_events` | An administrator account. |
+| `filedeck_scan_status`, `filedeck://nodes/{node}/scans` | Scan jobs: nothing more. The scanned roots are the ones the account may open (an administrator sees all). For an agent older than the hub `state` is `unavailable` and `roots` is empty. |
+| `filedeck_node_status`, `filedeck://nodes/{node}/status` | Any account: the roots, mounts and folders it may open (an administrator sees all). |
+| `filedeck_change_events` | Any account: the events of the folders it may open (an administrator sees all). |
 | `filedeck_storage_groups` | Any account: it sees the nodes and groups it may view (an administrator sees all). |
-| `filedeck_disk_pressure_nodes`, `filedeck_disk_pressure`, `filedeck_pressure_levels` | An administrator account. |
+| `filedeck_disk_pressure_nodes`, `filedeck_disk_pressure`, `filedeck_pressure_levels` | Any account: the disks and folders it may open, and the rest as one part (an administrator sees all, with workloads). |
 
 Each account has its own shared watches, because the jobs and the status that an account can see differ. Two grants with the same account share them.
 
@@ -259,7 +259,7 @@ Output: `node` and `snapshot`, the answer of `GET /api/v1/disk-pressure` of that
 
 Input: `node`. Output: `node` and `levels`, the answer of `GET /api/v1/pressure`: the free-space level of each local filesystem now. See [Change events](change-events.md#pressure).
 
-These three tools make one read for each call. They start no stream, no watch and no timer. The grant names them in `tools`, as it names any tool. The MCP server calls the hub routes as the account of the grant, so the hub allows them for administrators only when sign-in is on, and the hub's own `disk-pressure` API token scope is not involved.
+These three tools make one read for each call. They start no stream, no watch and no timer. The grant names them in `tools`, as it names any tool. The MCP server calls the hub routes as the account of the grant, so the hub answers an account that is not an administrator with only what it may open, and the hub's own `disk-pressure` API token scope is not involved.
 
 ### `filedeck_change_events`
 
@@ -581,13 +581,13 @@ Tools (all read only, `readOnlyHint: true`):
 | `filedeck_list` | `node` named by the grant |
 | `filedeck_stat` | `node` named by the grant |
 | `filedeck_scan_status` | nodes named by the grant |
-| `filedeck_node_status` | nodes named by the grant, and an administrator account when sign-in is on |
+| `filedeck_node_status` | nodes named by the grant; with sign-in on, an account sees only what it may open |
 | `filedeck_jobs_list` | nodes named by the grant, and `filedeck://hub/jobs` for `hub` |
 | `filedeck_job_get` | the node of the job named by the grant |
 | `filedeck_storage_groups` | `node` named by the grant, or every node; with sign-in on, an account sees only the nodes and groups it may view |
-| `filedeck_change_events` | `node` named by the grant, and an administrator account when sign-in is on |
-| `filedeck_disk_pressure_nodes` | nodes named by the grant, and an administrator account when sign-in is on |
-| `filedeck_disk_pressure`, `filedeck_pressure_levels` | `node` named by the grant, and an administrator account when sign-in is on |
+| `filedeck_change_events` | `node` named by the grant; with sign-in on, an account sees only the events it may open |
+| `filedeck_disk_pressure_nodes` | nodes named by the grant; with sign-in on, an account sees only what it may open |
+| `filedeck_disk_pressure`, `filedeck_pressure_levels` | `node` named by the grant; with sign-in on, an account sees only what it may open |
 
 Concrete resource URIs. `<node>` is a node name from `filedeck_nodes`, percent-encoded. `<id>` is a job id of 1 to 128 characters of `A-Z`, `a-z`, `0-9`, `_` and `-`.
 
