@@ -451,5 +451,5 @@ ETA: 2026-11-30 12:00 ICT
 
 | ID | Task | Status | Owner | Branch | Depends | ETA | Notes |
 |---|---|---|---|---|---|---|---|
-| 241 | Object store source: browse HoardDB object stores through the standard S3 API | todo | FileDeck coordinator thread | | | 2026-11-30 09:00 ICT | Standard S3 only: ListBuckets, ListObjectsV2 (prefix, delimiter "/"), HeadObject, GetObject with Range<br>Target: hoarddb-objects.dynacom.dev, in cluster hoarddb-objectstore.hoarddb.svc:8080<br>Buckets are top folders, prefixes are folders, sizes from the listing. Read and browse first<br>Credentials from a sealed Secret by GitOps. Auth (SigV4 or Bearer) confirmed with the HoardDB coordinator |
+| 241 | Object store source: browse HoardDB object stores through the standard S3 API | in_progress | claude-20261130-s3-source | s3-source | 2026-11-30 09:00 ICT | 2026-11-30 05:30 ICT
 | 242 | 3D model viewer for all model types, node and object store files | todo | FileDeck coordinator thread | | | 2026-11-30 12:00 ICT | First list the model extensions on the nodes from the scan data<br>Cover glTF, GLB, FBX, OBJ, STL, PLY, USD, USDZ; .blend and .uasset where a browser viewer is possible<br>No browser loader: propose server-side conversion to GLB<br>Proof: rendered screenshots |
