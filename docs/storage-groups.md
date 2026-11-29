@@ -20,6 +20,15 @@ groups:
 
 Use absolute folder paths relative to the agent root. The longest prefix takes precedence. An exclusion removes its subtree unless a more specific rule includes it. Without Helm, set `FILEDECK_GROUPS_FILE` on the agent to a JSON file with the same structure.
 
+### Native agents (the Mac)
+
+The Rust agent `filedeckd` answers `GET /api/groups` with the same JSON as the TypeScript agent. It reads `FILEDECK_GROUPS_FILE` at start and refuses to start on a bad file. On a Mac the install script writes the file and sets the variable in the LaunchDaemon.
+
+- The Mac maps drives from `mount` and `diskutil info -plist` (read only). The volumes of one APFS container (`/` and `/System/Volumes/Data`) share one pool of space, so they count as one file system on the container's physical store. Their used bytes are the container's used bytes, so "Unattributed" is the rest of the container.
+- Use real paths. The system volume holds `/System`, `/usr`, `/bin`, `/sbin`. The data volume holds `/Users`, `/Library`, `/Applications`, `/private` and `/opt`, through firmlinks. A rule for `/System` needs `exclude: [/System/Volumes]`.
+- When the agent starts, it queues a size scan for each rule path, exclusion and mount point that has no completed row. The scans run one at a time, and only when no other job of the agent is queued or running. No timer starts them.
+- The agent has no sign-in. A call without a `x-filedeck-user` header gets the full view. A call with `storageGroups` gets the full view. A call with `storageView` gets one "Other (no access)" part per drive, because the agent cannot check what an account may open (the view fails closed).
+
 A group's oldest contributing scan sets its date. A missing cached boundary can leave a known parent total unattributed until the next completed scan. A stale flag means the size store cannot confirm the total, or the scan reported errors. The chart includes unattributed filesystem usage and reports measured overage separately. Hard links count once per directory entry. The view flags heavily linked groups and keeps older link counts unknown until the scanner measures them.
 
 Filedeck counts each filesystem's capacity once. A bind mount's path maps back to its visible source where possible. When Linux reports several physical drives for one device, the view shows them together.

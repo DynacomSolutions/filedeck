@@ -42,6 +42,7 @@ pub(crate) struct Inner {
     pub started_at: u64,
     pub sizes: Option<Arc<Sizes>>,
     pub watching: Arc<Watching>,
+    pub(crate) groups: Arc<crate::groups::Groups>,
     pub(crate) snapshot: crate::status::Snapshot,
 }
 
@@ -66,8 +67,10 @@ impl AppState {
     }
 
     /// Start the change watcher, the applier and the event socket. Call it once the listener is up.
+    /// Then queue the size scans that the group rules need (one at a time, only when no other job runs).
     pub async fn start_watching(&self) {
         self.inner.watching.start().await;
+        crate::groups::start_fill(self);
     }
 
     /// Stop the watcher, the event socket and the bus (the journal is closed clean). Call it after `drain`.
@@ -82,6 +85,7 @@ impl AppState {
             .map_or(0, |d| d.as_secs());
         let sizes = Sizes::open(config);
         let watching = Watching::new(config, sizes.clone());
+        let groups = Arc::new(crate::groups::Groups::new(config, sizes.clone()));
         Self {
             inner: Arc::new(Inner {
                 node: config.node.clone(),
@@ -97,6 +101,7 @@ impl AppState {
                 started_at,
                 sizes,
                 watching,
+                groups,
                 snapshot: crate::status::Snapshot::default(),
             }),
             ready,
