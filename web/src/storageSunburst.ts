@@ -1,4 +1,5 @@
 import type { IOPressure, StorageDrive, StorageGroup, StorageNode } from "../../server/src/group-types";
+import { NEUTRAL, childShade, nodeColour, pressureColour, type Mode } from "./storagePalette";
 
 export const storageModes = ["size", "read", "write"] as const;
 export type StorageMode = typeof storageModes[number];
@@ -23,6 +24,11 @@ export interface Slice {
   label: string;
   description: string;
   level: "node" | "drive" | "group";
+  /** the node the slice belongs to */
+  node: string;
+  /** the place of the slice's node, and of the slice among its siblings (they decide its colour) */
+  nodeIndex: number;
+  sibling: number;
   start: number;
   end: number;
   bytes: number;
@@ -34,6 +40,7 @@ export interface Slice {
 }
 
 export function driveLabel(drive: StorageDrive): string {
+  if (drive.restricted) return "Other (no access)";
   return drive.devices.map((device) => device.name).join(" + ") || drive.mounts.join(", ") || "Unknown drive";
 }
 
@@ -56,26 +63,27 @@ export function storageSlices(nodes: StorageNode[]): { total: number; slices: Sl
   const slices: Slice[] = [];
   const span = (bytes: number) => total ? bytes / total * Math.PI * 2 : 0;
   let angle = -Math.PI / 2;
-  for (const node of nodes) {
+  for (const [nodeIndex, node] of nodes.entries()) {
     const nodeId = JSON.stringify([node.node]);
     const nodeStart = angle;
     const size = nodeBytes(node);
     slices.push({
-      id: nodeId, label: node.node, description: node.node, level: "node",
+      id: nodeId, label: node.node, description: node.node, level: "node", node: node.node, nodeIndex, sibling: nodeIndex,
       start: nodeStart, end: nodeStart + span(size), bytes: size,
       throughput: { read: sumThroughput(node.drives, "read"), write: sumThroughput(node.drives, "write") },
     });
-    for (const drive of node.drives) {
+    for (const [driveIndex, drive] of node.drives.entries()) {
       const driveId = JSON.stringify([node.node, drive.id]);
       const driveStart = angle;
       const bytes = driveBytes(drive);
       const label = driveLabel(drive);
-      slices.push({ id: driveId, label, description: `${node.node} / ${label}`, level: "drive", parent: nodeId,
+      slices.push({ id: driveId, label, description: `${node.node} / ${label}`, level: "drive", node: node.node, nodeIndex, sibling: driveIndex, parent: nodeId,
         start: driveStart, end: driveStart + span(bytes), bytes, drive, io: drive.io });
-      for (const group of drive.groups) {
-        const id = JSON.stringify([node.node, drive.id, group.name, !!group.unattributed]);
+      for (const [groupIndex, group] of drive.groups.entries()) {
+        // (the part an account may not open has its own id, so a group of that name could never clash with it)
+        const id = JSON.stringify(group.restricted ? [node.node, drive.id, group.name, !!group.unattributed, true] : [node.node, drive.id, group.name, !!group.unattributed]);
         const end = angle + span(group.bytes);
-        slices.push({ id, label: group.name, description: `${node.node} / ${label} / ${group.name}`, level: "group", parent: driveId,
+        slices.push({ id, label: group.name, description: `${node.node} / ${label} / ${group.name}`, level: "group", node: node.node, nodeIndex, sibling: groupIndex, parent: driveId,
           start: angle, end, bytes: group.bytes, group, io: group.io });
         angle = end;
       }
@@ -100,23 +108,47 @@ export function slicePath(slice: Pick<Slice, "start" | "end" | "level">): string
   return `M ${point(outer, a)} A ${outer} ${outer} 0 ${long} 1 ${point(outer, b)} L ${point(inner, b)} A ${inner} ${inner} 0 ${long} 0 ${point(inner, a)} Z`;
 }
 
-export function sliceLabel(slice: Slice): { text: string; x: number; y: number; angle: number } | null {
+/**
+ * The ring label of a slice, or null when none fits. A label that is too long loses whole words from its end ("Photo archive" becomes
+ * "Photo"), never letters, and a single word that does not fit hides the label: the title and the detail card give the full name.
+ * `narrow`: the chart is drawn small, so the text is larger in chart units (it stays readable) and fewer letters fit.
+ */
+export function sliceLabel(slice: Slice, narrow = false): { text: string; x: number; y: number; angle: number; size: number } | null {
   const [inner, outer] = storageRings[slice.level];
   const r = (inner + outer) / 2;
   const arc = slice.end - slice.start;
-  if (arc < 0.48) return null;
+  if (arc < (narrow ? 0.6 : 0.48)) return null;
   const a = (slice.start + slice.end) / 2;
   const [x = 0, y = 0] = point(r, a);
   const rot = a * 180 / Math.PI + 90;
   const angle = rot > 90 && rot < 270 ? rot - 180 : rot;
-  const characters = Math.min(22, Math.floor(r * (arc - 0.09) / 7));
-  const text = slice.label.length <= characters ? slice.label : slice.label.slice(0, characters - 1) + "…";
-  return { text, x, y, angle };
+  const characters = Math.min(22, Math.floor(r * (arc - 0.09) / (narrow ? 9.8 : 7)));
+  const words = slice.label.split(/\s+/).filter(Boolean);
+  while (words.length && words.join(" ").length > characters) words.pop();
+  if (!words.length) return null;
+  return { text: words.join(" "), x, y, angle, size: narrow ? 15 : 11 };
 }
 
 export function sliceValue(slice: Slice, mode: StorageMode): number | null {
   if (mode === "size") return slice.bytes;
   return slice.throughput?.[mode].mean ?? slice.io?.[mode]?.mean ?? null;
+}
+
+/**
+ * The fill of a slice, or null for the hatched "no value" pattern (unattributed bytes, or a slice with no IO sample in a pressure view).
+ * Size view: a node has one hue, its drives and groups have shades of it (storagePalette.ts). Pressure views: the node's own hue in four
+ * bands, paler for less throughput. A part with no access is a flat neutral grey in the size view.
+ */
+export function sliceFill(slice: Slice, mode: StorageMode, maximums: RingMaximums, theme: Mode): string | null {
+  if (slice.group?.unattributed) return null;
+  if (mode === "size") {
+    if (slice.group?.restricted) return NEUTRAL[theme];
+    const base = nodeColour(slice.nodeIndex, theme);
+    // each ring starts one shade further on, so a drive and its groups differ from their node and from each other
+    return slice.level === "node" ? base : childShade(base, slice.sibling + (slice.level === "drive" ? 1 : 2), theme);
+  }
+  const band = colourBand(slice, mode, maximums);
+  return band === null || slice.group?.restricted ? null : pressureColour(nodeColour(slice.nodeIndex, theme), band, theme);
 }
 
 export function sliceHasPartialIO(slice: Slice, mode: StorageMode): boolean {

@@ -1,0 +1,51 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { decodeState, encodeState, folderLeaves, leaves, maxId, withView, type Leaf, type LeafView, type Tree } from "../src/urlState";
+
+const files: Leaf = { kind: "leaf", id: "p1", node: "studio", path: "/data" };
+const view: LeafView = { kind: "storage", node: "studio", mode: "write", slice: '["studio","d","Projects",false]' };
+const storage: Leaf = { kind: "leaf", id: "p2", node: "", path: "/", view };
+const tree: Tree = { kind: "split", id: "p3", dir: "horizontal", children: [files, storage] };
+
+test("the storage panel is written into the app address with the panels, and read back", () => {
+  const url = encodeState({ tree, active: "p2" });
+  assert.match(url, /^\?s=/);
+  const back = decodeState(url)!;
+  assert.equal(back.active, "p2");
+  assert.deepEqual(leaves(back.tree).map((l) => l.id), ["p1", "p2"]);
+  assert.deepEqual(leaves(back.tree)[1]!.view, view);
+  assert.equal(leaves(back.tree)[0]!.view, undefined);
+  // the colour mode "size" is the default and is not written
+  const plain = encodeState({ tree: { ...storage, view: { ...view, mode: "size", node: null, slice: null } }, active: "p2" });
+  assert.equal(JSON.parse(new URLSearchParams(plain).get("s")!).t.vw.m, undefined);
+  assert.deepEqual(decodeState(plain)!.tree, { ...storage, view: { kind: "storage", node: null, mode: "size", slice: null } });
+});
+
+test("an address with an unknown view or colour mode is not trusted", () => {
+  const bad = (vw: unknown) => "?s=" + encodeURIComponent(JSON.stringify({ t: { i: "p1", n: "", p: "/", vw }, a: "p1" }));
+  assert.equal(decodeState(bad({ k: "terminal" })), null);
+  assert.equal((decodeState(bad({ k: "storage", m: "bogus" }))!.tree as Leaf).view!.mode, "size");
+  assert.equal((decodeState(bad({ k: "storage", n: "x".repeat(500) }))!.tree as Leaf).view!.node!.length, 200);
+});
+
+test("the view counts as a panel for the layout, not as a folder", () => {
+  assert.deepEqual(folderLeaves(tree).map((l) => l.id), ["p1"]);
+  assert.equal(maxId(tree), 3);
+});
+
+test("opening the view adds one panel beside the active one, and a second open only returns the open one", () => {
+  let n = 10;
+  const next = () => `p${n++}`;
+  const opened = withView(files, { kind: "storage", node: null, mode: "size", slice: null }, "p1", next);
+  assert.equal(opened.tree.kind, "split");
+  const [first, second] = (opened.tree as Extract<Tree, { kind: "split" }>).children as Leaf[];
+  assert.equal(first!.id, "p1");
+  assert.equal(second!.view?.kind, "storage");
+  assert.equal(opened.focus, second!.id);
+  const again = withView(opened.tree, { kind: "storage", node: null, mode: "size", slice: null }, "p1", next);
+  assert.equal(again.tree, opened.tree);
+  assert.equal(again.focus, second!.id);
+  // an active panel that is gone: the view goes beside the whole tree
+  const lost = withView(files, { kind: "storage", node: null, mode: "size", slice: null }, "p99", next);
+  assert.deepEqual(leaves(lost.tree).map((l) => l.view?.kind), [undefined, "storage"]);
+});

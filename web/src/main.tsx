@@ -1,9 +1,10 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { SWRConfig } from "swr";
 import { createRoot } from "react-dom/client";
+import "./legacyRedirect";
 import { App } from "./App";
 import { StatusPage } from "./StatusPage";
-import { legacyStorageUrl, statusRoute } from "./statusRoute";
+import { statusRoute } from "./statusRoute";
 import { swrConfig } from "./data";
 import "./styles.css";
 import "./accessibility.css";
@@ -24,8 +25,6 @@ import { HubUnreachable, UpdateBanner } from "./PwaScreens";
 installViewportTracking();
 installPwa();
 
-const legacyStorage = legacyStorageUrl(location.pathname, location.search, location.hash);
-if (legacyStorage) history.replaceState(history.state, "", legacyStorage);
 const SignIn = lazy(() => import("./SignIn").then((m) => ({ default: m.SignIn })));
 
 /**

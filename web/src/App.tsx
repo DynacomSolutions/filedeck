@@ -4,10 +4,11 @@ import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRe
 import { Group, Panel, Separator } from "react-resizable-panels";
 import { api, onJobStarted, type Entry, type NodeInfo } from "./api";
 import { FilePanel } from "./FilePanel";
-import { DEFAULT_UI, decodeState, encodeState, isSyncPreviewReady, leaves, maxId, viewCloseTarget, viewHistoryAction, viewIdentity, type FolderState, type Leaf, type SyncState, type Tree, type TrashState } from "./urlState";
+import { DEFAULT_UI, decodeState, encodeState, folderLeaves, isSyncPreviewReady, leaves, maxId, withView, viewCloseTarget, viewHistoryAction, viewIdentity, type FolderState, type Leaf, type LeafView, type SyncState, type Tree, type TrashState } from "./urlState";
 import { comparePairs, isMultiPanel, panelsAfterClick, pruneMissing, togglePanelSelection, type ClickKind } from "./panelSelection";
 import { panelGhost } from "./panelGhost";
 import type { FileRef } from "./EditorViews";
+import { StoragePanel } from "./StoragePanel";
 
 // Monaco (several MB) lives in its own chunks, fetched on first use.
 const AccountsView = lazy(() => import("./AccountsView").then((m) => ({ default: m.AccountsView })));
@@ -81,7 +82,8 @@ const mapTree = (t: Tree, fn: (l: Leaf) => Tree | null): Tree | null => {
   if (children.length === 1) return children[0] as Tree;
   return { ...t, children };
 };
-const count = (t: Tree): number => (t.kind === "leaf" ? 1 : t.children.reduce((n, c) => n + count(c), 0));
+/** the panels that show a folder: a view panel does not count, so the last folder panel is never closed under it */
+const count = (t: Tree): number => folderLeaves(t).length;
 
 interface HState {
   idx: number;
@@ -198,7 +200,7 @@ function useUrlHistory(tree: Tree | null, active: string, diff: { left: FileRef;
       fromPop.current = true;
       setTree((t) => {
         if (!t) return t;
-        const go = (n: Tree): Tree => (n.kind === "leaf" ? (n.id === focused ? { ...n, node: target.node, path: target.path, sel: undefined, closed: undefined, gitDiff: undefined } : n) : { ...n, children: n.children.map(go) });
+        const go = (n: Tree): Tree => (n.kind === "leaf" ? (n.id === focused && !n.view ? { ...n, node: target.node, path: target.path, sel: undefined, closed: undefined, gitDiff: undefined } : n) : { ...n, children: n.children.map(go) });
         return go(t);
       });
       setStatus(`${back ? "Back" : "Forward"}: ${target.node}:${target.path}`);
@@ -252,7 +254,7 @@ const BrandMark = () => (
   </svg>
 );
 
-function Sidebar({ nodesState, current, onOpen, onTrash, footer, drawer, onCloseDrawer, showStorage }: { nodesState: NodesState; showStorage: boolean; current?: { node: string; path: string }; onOpen: (node: string, path: string, how: How) => void; onTrash: (node: string) => void; footer: React.ReactNode; drawer: boolean; onCloseDrawer: () => void }) {
+function Sidebar({ nodesState, current, onOpen, onTrash, footer, drawer, onCloseDrawer, storageOpen, onStorage }: { nodesState: NodesState; storageOpen: boolean; onStorage: () => void; current?: { node: string; path: string }; onOpen: (node: string, path: string, how: How) => void; onTrash: (node: string) => void; footer: React.ReactNode; drawer: boolean; onCloseDrawer: () => void }) {
   const root = useRef<HTMLElement>(null);
   return (
     <>
@@ -267,9 +269,11 @@ function Sidebar({ nodesState, current, onOpen, onTrash, footer, drawer, onClose
       <div className="side-scroll">
         <SideTree nodesState={nodesState} current={current} onOpen={onOpen} onTrash={onTrash} />
       </div>
-      {showStorage && <a href="/status?section=storage" data-nav aria-label="Storage" className="btn-a side-storage">
-        <Ic.HardDrive size={16} aria-hidden="true" /> Storage
-      </a>}
+      <nav className="side-views" aria-label="Views">
+        <button type="button" className="side-view-btn" data-open={storageOpen || undefined} aria-keyshortcuts="Alt+S" onClick={onStorage}>
+          <Ic.HardDrive size={16} aria-hidden="true" /> <span>Storage</span>
+        </button>
+      </nav>
       {footer}
     </aside>
     </>
@@ -426,6 +430,14 @@ export function App({ account }: { account?: Account } = {}) {
     setActiveId(l.id);
   }, [nodes, tree]);
 
+  // A tree of views only (a link to the storage view, or its last folder panel gone): a folder panel is added beside it, so there is always a place for folders.
+  useEffect(() => {
+    if (!tree || !nodes.length || folderLeaves(tree).length) return;
+    const cluster = nodes.filter((n) => n.kind !== "source");
+    const first = ((cluster.length ? cluster : nodes).find((n) => n.online) ?? nodes[0])!;
+    setTree({ kind: "split", id: id(), dir: "horizontal", children: [leaf(first.name, openPath(first, "/")), tree] });
+  }, [nodes, tree]);
+
   // Panels that no longer exist leave the cross-panel selection.
   useEffect(() => {
     if (!tree) return;
@@ -480,6 +492,12 @@ export function App({ account }: { account?: Account } = {}) {
   const patchLeaf = (lid: string, p: Partial<Leaf>) => update((l) => (l.id === lid ? { ...l, ...p } : l));
   const leafOf = (lid: string) => (tree ? leaves(tree).find((l) => l.id === lid) : undefined);
   const activeLeaf = leafOf(activeId);
+  /** the panel the sidebar and the address bar act on: the active folder panel, else the first one */
+  const folderTarget = activeLeaf && !activeLeaf.view ? activeLeaf : tree ? folderLeaves(tree)[0] : undefined;
+  const storageOpen = !!tree && leaves(tree).some((l) => l.view?.kind === "storage");
+  const [focusReq, setFocusReq] = useState<{ id: string; n: number } | null>(null);
+  const folderFromStorage = useRef<string | null>(null);
+  const openStorageRef = useRef<() => void>(() => {});
   const cmp = useCompare({ state: compare, setState: setCompare, leafOf, patchLeaf, activeId, onFileDiff: (l, r) => setDiff({ left: l, right: r }), onStatus: setStatus });
   const restoredSync = useRef<string | null>(null);
   const syncKey = syncRoute ? JSON.stringify(syncRoute) : null;
@@ -537,7 +555,7 @@ export function App({ account }: { account?: Account } = {}) {
   // "Compare panels" lives in the global toolbar and appears once more than one panel is selected: two selected panels compare
   // directly, more offer a menu of pairs.
   const [cmpMenu, setCmpMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
-  const leafIds = tree ? leaves(tree).map((l) => l.id) : [];
+  const leafIds = tree ? folderLeaves(tree).map((l) => l.id) : [];
   // also offered whenever exactly two panels exist: there is only one possible pair
   const multiPanel = isMultiPanel(panelSel) || leafIds.length === 2;
   const compareClick = (e: React.MouseEvent) => {
@@ -553,13 +571,55 @@ export function App({ account }: { account?: Account } = {}) {
       const go = (n: Tree): Tree => (n.kind === "leaf" ? n : n.id === sid ? { ...n, sizes } : { ...n, children: n.children.map(go) });
       return t ? go(t) : t;
     });
+  /** The Storage button and Alt+S: the view opens as a panel beside the active one, or the open one gets the focus. */
+  const openStorage = () => {
+    closeDrawer();
+    const view: LeafView = { kind: "storage", node: null, mode: "size", slice: null };
+    const r = tree ? withView(tree, view, activeId, id) : { tree: { kind: "leaf", id: id(), node: "", path: "/", view } as Leaf, focus: "" };
+    if (!tree) r.focus = r.tree.id;
+    setTree(r.tree);
+    setActiveId(r.focus);
+    setFocusReq((q) => ({ id: r.focus, n: (q?.n ?? 0) + 1 }));
+  };
+  openStorageRef.current = openStorage;
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      if (e.code !== "KeyS" || !e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      // Option+S types a letter on a Mac: never take it from a field
+      if ((e.target as HTMLElement | null)?.closest("input,textarea,select,[contenteditable=true],.monaco-editor")) return;
+      e.preventDefault();
+      openStorageRef.current();
+    };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, []);
   const navigate = (lid: string) => (node: string, path: string) => update((l) => (l.id === lid ? { ...l, node, path, sr: undefined, wtPath: undefined, gitDiff: undefined } : l));
-  const openInActive = (node: string, path: string) => update((l) => (l.id === activeId ? { ...l, node, path, sr: undefined, wtPath: undefined, gitDiff: undefined } : l));
+  const openInActive = (node: string, path: string) => update((l) => (l.id === folderTarget?.id ? { ...l, node, path, sr: undefined, wtPath: undefined, gitDiff: undefined } : l));
   /** A new panel split beside the given one (default: the active one) at node:path, optionally with a file selected there. */
   const openPanel = (node: string, path: string, select?: string, beside = activeId) => {
     const fresh: Leaf = { kind: "leaf", id: id(), node, path, ...(select ? { sel: select } : {}) };
     update((l) => (l.id === beside ? { kind: "split", id: id(), dir: "horizontal", children: [l, fresh] } : l));
     setActiveId(fresh.id);
+  };
+  /** A folder of a storage group: the same panel is used again for the next one, else a new panel opens beside the view. */
+  const openFromStorage = (from: string) => (node: string, path: string) => {
+    const reuse = folderFromStorage.current && tree ? folderLeaves(tree).find((l) => l.id === folderFromStorage.current) : undefined;
+    if (reuse) {
+      navigate(reuse.id)(node, path);
+      setActiveId(reuse.id);
+      return;
+    }
+    const fresh: Leaf = { kind: "leaf", id: id(), node, path };
+    folderFromStorage.current = fresh.id;
+    update((l) => (l.id === from ? { kind: "split", id: id(), dir: "horizontal", children: [l, fresh] } : l));
+    setActiveId(fresh.id);
+  };
+  const closeStorage = (lid: string) => {
+    const rest = tree ? folderLeaves(tree)[0]?.id : undefined;
+    update((l) => (l.id === lid ? null : l));
+    if (activeId === lid) setActiveId(rest ?? "");
+    // keyboard focus goes back to what opened the view (the Storage button; on a phone the sidebar is shut, so its menu button), so it is never lost
+    setTimeout(() => document.querySelector<HTMLElement>(phoneRef.current ? ".drawer-btn" : ".side-view-btn")?.focus(), 0);
   };
   // the sidebar gives the folder to open: a machine's own row already opens the machine's home (rowOpens in nodeHome.ts)
   const openFromSide = (node: string, path: string, how: How) => (how === "panel" ? openPanel(node, path) : openInActive(node, path));
@@ -617,8 +677,29 @@ export function App({ account }: { account?: Account } = {}) {
     return true;
   };
   const render = (t: Tree, total: number): React.ReactNode => {
+    if (t.kind === "leaf" && t.view) {
+      const view = t.view;
+      return (
+        <DockSlot id={t.id} dragging={dragId} onDock={dock}>
+        <ErrorBoundary what="The storage view" onClose={() => closeStorage(t.id)}>
+          <StoragePanel
+            leaf={{ ...t, view }}
+            active={t.id === activeId}
+            focusKey={focusReq?.id === t.id ? focusReq.n : 0}
+            onFocus={() => setActiveId(t.id)}
+            onPatch={(next) => patchLeaf(t.id, { view: next })}
+            onOpenFolder={openFromStorage(t.id)}
+            onClose={() => closeStorage(t.id)}
+            onSwitch={(d) => switchPanel(t.id, d)}
+            onDock={onKeyDock(t.id)}
+            dragProps={dragProps(t.id)}
+          />
+        </ErrorBoundary>
+        </DockSlot>
+      );
+    }
     if (t.kind === "leaf") {
-      const all = leaves(tree!);
+      const all = folderLeaves(tree!);
       const nx = all.length > 1 ? all[(all.findIndex((l) => l.id === t.id) + 1) % all.length] : undefined;
       return (
         <DockSlot id={t.id} dragging={dragId} onDock={dock}>
@@ -650,7 +731,7 @@ export function App({ account }: { account?: Account } = {}) {
           onSwitch={(d) => switchPanel(t.id, d)}
           onHelp={() => setHelp(true)}
           onTrash={(node) => setTrash({ node, volume: "" })}
-          peers={leaves(tree!).filter((l) => l.id !== t.id).map((l) => ({ id: l.id, node: l.node, path: l.path, sel: l.sel, picked: panelSel.includes(l.id) }))}
+          peers={all.filter((l) => l.id !== t.id).map((l) => ({ id: l.id, node: l.node, path: l.path, sel: l.sel, picked: panelSel.includes(l.id) }))}
           onStatus={setStatus}
         />
         </ErrorBoundary>
@@ -688,7 +769,7 @@ export function App({ account }: { account?: Account } = {}) {
   return (
     <div className="app" ref={appRef}>
       <CompareCtx.Provider value={routedCompare}>
-      <Sidebar showStorage={!account || account.admin} drawer={navOpen} onCloseDrawer={closeDrawer} nodesState={nodesState} current={activeLeaf && { node: activeLeaf.node, path: activeLeaf.path }} onOpen={(n, p, h) => { closeDrawer(); openFromSide(n, p, h); }} onTrash={(node) => { closeDrawer(); setTrash({ node, volume: "" }); }} footer={<>{!phone && notices}<div className="side-foot"><ThemeMenu /><Tip label="Keyboard shortcuts"><button type="button" className="phone-only side-set" aria-label="Keyboard shortcuts" onClick={() => { closeDrawer(); setHelp(true); }}><Keyboard /></button></Tip><Tip label="Settings"><button type="button" className="side-set" aria-label="Settings" aria-pressed={settingsOpen} onClick={() => { closeDrawer(); if (settingsOpen) closeView(() => setSettingsOpen(false)); else setSettingsOpen(true); }}><Ic.Settings /></button></Tip></div></>} />
+      <Sidebar storageOpen={storageOpen} onStorage={openStorage} drawer={navOpen} onCloseDrawer={closeDrawer} nodesState={nodesState} current={folderTarget && { node: folderTarget.node, path: folderTarget.path }} onOpen={(n, p, h) => { closeDrawer(); openFromSide(n, p, h); }} onTrash={(node) => { closeDrawer(); setTrash({ node, volume: "" }); }} footer={<>{!phone && notices}<div className="side-foot"><ThemeMenu /><Tip label="Keyboard shortcuts"><button type="button" className="phone-only side-set" aria-label="Keyboard shortcuts" onClick={() => { closeDrawer(); setHelp(true); }}><Keyboard /></button></Tip><Tip label="Settings"><button type="button" className="side-set" aria-label="Settings" aria-pressed={settingsOpen} onClick={() => { closeDrawer(); if (settingsOpen) closeView(() => setSettingsOpen(false)); else setSettingsOpen(true); }}><Ic.Settings /></button></Tip></div></>} />
       {phone && drawer && <div className="drawer-back" onClick={closeDrawer} aria-hidden="true" />}
       <div className="app-col">
       <header className="site-header" ref={headerRef}>
@@ -699,7 +780,7 @@ export function App({ account }: { account?: Account } = {}) {
             refs={Object.values(sels).flat()}
             panelCount={Object.keys(sels).length}
             picked={panelSel}
-            dests={tree ? leaves(tree).map((l) => ({ id: l.id, node: l.node, path: l.path })) : []}
+            dests={tree ? folderLeaves(tree).map((l) => ({ id: l.id, node: l.node, path: l.path })) : []}
             onClear={() => {
               setClearReq((c) => ({ except: "", n: (c?.n ?? 0) + 1 }));
               setPanelSel([]);
@@ -742,7 +823,7 @@ export function App({ account }: { account?: Account } = {}) {
               <nav className="phone-tabs" aria-label="Panels">
                 {leaves(tree).map((l, i) => (
                   <button key={l.id} type="button" aria-current={l.id === (activeLeaf?.id ?? activeId)} onClick={() => setActiveId(l.id)}>
-                    {i + 1}. {l.path === "/" ? l.node : l.path.slice(l.path.lastIndexOf("/") + 1)}
+                    {i + 1}. {l.view ? "Storage" : l.path === "/" ? l.node : l.path.slice(l.path.lastIndexOf("/") + 1)}
                   </button>
                 ))}
               </nav>

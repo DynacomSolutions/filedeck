@@ -380,7 +380,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   // probes go out without a user header: they carry no data and are made for nobody in particular.
   // With auth on the client's cookie (its session) never goes to an agent, whatever path built the headers.
   // The agents' sign-in routes are the hub's alone (signInCall above): no person's request ever reaches them through here.
-  const agentCall = (n: { name: string; url: string }, rest: string, init?: RequestInit, storageGroups = false) => {
+  const agentCall = (n: { name: string; url: string }, rest: string, init?: RequestInit, storageGroups: boolean | "view" = false) => {
     if (cfg.auth && isAgentAuthPath(rest)) return Promise.reject(new Error("the agents' sign-in routes are not forwarded"));
     if (cfg.auth) init = withoutCookie(init);
     if (isOpenProbe(rest)) return userContext.exit(() => agentFetch(n.url + rest, withAgentToken(init, cfg.agentToken, n.name)));
@@ -496,7 +496,10 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   else app.route("/", metrics);
 
   app.get("/api/groups", async (c) => {
-    if (auth && !isAdmin(cfg, auth.accounts, currentUser())) return c.json({ error: "administrators only" }, 403);
+    // An administrator, the read-only token and sign-in off get every group. Any other account gets what it may open on the nodes it may
+    // use: each agent filters by the account's own folders (group-access.ts), so no name or path of another folder leaves a machine.
+    if (auth && !currentUser()) return c.json({ error: "administrators only" }, 403); // (a call with no account behind it: as before)
+    const full = !auth || isAdmin(cfg, auth.accounts, currentUser());
     const name = c.req.query("node");
     const visible = cfg.nodes.filter((n) => mayUse(n.name));
     const targets = name === undefined ? visible : visible.filter((n) => n.name === name);
@@ -504,7 +507,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     const signal = AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(8000)]);
     const replies = await Promise.all(targets.map(async (n): Promise<AgentGroups | null> => {
       try {
-        const res = await agentCall(n, "/api/groups", { signal }, true);
+        const res = await agentCall(n, "/api/groups", { signal }, full ? true : "view");
         if (!res.ok) {
           await res.body?.cancel();
           return null;

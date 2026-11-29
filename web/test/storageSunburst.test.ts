@@ -1,10 +1,12 @@
-import { legacyStorageUrl, statusHistoryAction, statusRoute, statusUrl } from "../src/statusRoute";
+import { legacyViewUrl, statusRoute, statusUrl } from "../src/statusRoute";
+import { decodeState, leaves } from "../src/urlState";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { existsSync, readFileSync } from "node:fs";
 import { sliceLabel, slicePath, sliceValue, storageSlices } from "../src/storageSunburst";
 import * as storage from "../src/storageSunburst";
 import type { StorageNode } from "../../server/src/group-types";
+import type { Slice } from "../src/storageSunburst";
 
 const statistics = { min: 0, max: 12, mean: 8, resting: 2 };
 const nodes: StorageNode[] = [
@@ -48,19 +50,26 @@ test("single-node rings have valid paths, and pressure does not alter geometry",
   assert.equal(sliceValue(slices[3]!, "read"), null);
 });
 
-test("the status URL restores storage filters and keeps legacy links working", () => {
+test("old storage links redirect into the app and keep the node, mode and slice", () => {
   const query = new URLSearchParams({ keep: "yes", node: "Blue Room", slice: '["Blue Room","disk","Photos",false]', storageMode: "read" });
-  const legacy = legacyStorageUrl("/storage", "?" + query, "#details");
-  const changed = new URL(legacy!, "https://filemanager.example");
-  const route = statusRoute(changed.pathname, changed.search)!;
-  assert.equal(route.section, "storage");
-  assert.equal(route.node, "Blue Room");
-  assert.deepEqual(route.storage, { selected: query.get("slice"), mode: "read" });
-  assert.equal(changed.searchParams.get("keep"), "yes");
-  assert.equal(changed.hash, "#details");
-  assert.equal(statusHistoryAction(route, { ...route, node: "Archive" }), "replace");
-  assert.equal(statusUrl({ ...route, node: null, storage: { mode: "size", selected: null } }, changed.search),
-    "/status?keep=yes&section=storage");
+  for (const [path, search] of [["/storage", "?" + query], ["/storage/", "?" + query], ["/status", "?section=storage&" + query]] as const) {
+    const legacy = legacyViewUrl(path, search, "#details");
+    const changed = new URL(legacy!, "https://filemanager.example");
+    assert.equal(changed.pathname, "/", path);
+    assert.equal(changed.hash, "#details");
+    const state = decodeState(changed.search)!;
+    assert.equal(leaves(state.tree).length, 1);
+    assert.deepEqual(state.tree.kind === "leaf" && state.tree.view, { kind: "storage", node: "Blue Room", mode: "read", slice: query.get("slice") });
+  }
+  // the node as a path segment, the old form of the status page
+  const segment = decodeState(new URL(legacyViewUrl("/status/Blue%20Room", "?section=storage", "")!, "https://x.example").search)!;
+  assert.deepEqual(segment.tree.kind === "leaf" && segment.tree.view, { kind: "storage", node: "Blue Room", mode: "size", slice: null });
+  // other status pages stay where they are
+  assert.equal(legacyViewUrl("/status", "", ""), null);
+  assert.equal(legacyViewUrl("/status", "?section=disk", ""), null);
+  assert.equal(legacyViewUrl("/", "?section=storage", ""), null);
+  assert.equal(statusRoute("/status", "?section=storage")!.section, "jobs");
+  assert.equal(statusUrl({ node: null, section: "nodes" }), "/status?section=nodes");
 });
 
 test("node throughput sums available drives and the maximum is independent for each ring", () => {
@@ -98,13 +107,43 @@ test("node throughput is partial only when some drives have samples for the sele
   assert.equal(storage.sliceHasPartialIO(archiveSlice, "write"), false);
 });
 
-test("the app exposes Storage as a real navigation link", () => {
+test("the app exposes Storage as a real button that opens a panel, for every account", () => {
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
-  assert.match(app, /<a(?=[^>]*\bdata-nav\b)(?=[^>]*href="\/status\?section=storage")(?=[^>]*aria-label="Storage")[^>]*>/);
+  assert.match(app, /<button type="button" className="side-view-btn"[^>]*onClick=\{onStorage\}>\s*<Ic\.HardDrive[^>]*\/> <span>Storage<\/span>/);
+  assert.doesNotMatch(app, /showStorage|account\.admin\) \{|href="\/status\?section=storage"/);
+  assert.match(app, /<Sidebar storageOpen=\{storageOpen\} onStorage=\{openStorage\}/);
 });
 
 test("the chart and server use the same storage response types", () => {
   const chart = readFileSync(new URL("../src/StorageSunburst.tsx", import.meta.url), "utf8");
   assert.match(chart, /from "\.\.\/\.\.\/server\/src\/group-types"/);
   assert.equal(existsSync(new URL("../src/storageTypes.ts", import.meta.url)), false);
+});
+
+test("pressure views keep each node's own hue, and a ring label loses whole words, never letters", () => {
+  const { slices } = storageSlices(nodes);
+  const maximums = storage.ringMaximums(slices, "read");
+  for (const theme of ["light", "dark"] as const) {
+    const projects = storage.sliceFill(slices.find((s) => s.label === "Projects")!, "read", maximums, theme)!;
+    // the group of the first node is that node's first hue (Okabe-Ito blue) at full strength, not an orange or any shared ladder
+    assert.equal(projects.toLowerCase(), theme === "light" ? "#0072b2" : "#56b4e9");
+  }
+  const wide = { id: "x", label: "Photo archive 2024 backups", description: "", level: "group", node: "n", nodeIndex: 0, sibling: 0, start: 0, end: 0.9, bytes: 1 } as Slice;
+  assert.equal(storage.sliceLabel(wide)!.text, "Photo archive 2024");
+  const cut = storage.sliceLabel({ ...wide, end: 0.62 } as Slice)!;
+  assert.ok(!cut.text.endsWith("…") && wide.label.startsWith(cut.text) && cut.text.split(" ").length < 3, cut.text);
+  assert.equal(storage.sliceLabel({ ...wide, label: "Unattributed", end: 0.5 } as Slice), null, "one word that does not fit hides the label");
+  assert.ok(storage.sliceLabel(wide, true)!.size > storage.sliceLabel(wide)!.size, "a narrow chart draws larger text");
+});
+
+test("a part that an account may not open has its own slice id, even beside a rule of the same name", () => {
+  const entry = (name: string, extra = {}) => ({ name, bytes: 1, scannedAt: 1, stale: false, notStored: false, errors: 0, hardLinks: "normal" as const, ...extra });
+  const drive = { id: "d", devices: [{ name: "d", model: null }], mounts: [], usedBytes: 2, capacityBytes: 4, overageBytes: 0,
+    groups: [entry("Other (no access)"), entry("Other (no access)", { restricted: true })] };
+  const { slices } = storageSlices([{ node: "n", drives: [drive] }]);
+  const ids = slices.map((s) => s.id);
+  assert.equal(new Set(ids).size, ids.length, "no two slices share an id");
+  // an id written before this change keeps its form
+  assert.equal(slices.find((s) => s.group && !s.group.restricted)!.id, JSON.stringify(["n", "d", "Other (no access)", false]));
+  assert.equal(storage.driveLabel({ ...drive, restricted: true, devices: [] } as never), "Other (no access)");
 });

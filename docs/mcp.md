@@ -154,7 +154,7 @@ The grant's scope and the account's access both apply. The account decides what 
 | `filedeck_scan_status`, `filedeck://nodes/{node}/scans` | Scan jobs: nothing more. The scanned roots need an administrator. For another account `state` is `forbidden` and `roots` is empty. |
 | `filedeck_node_status`, `filedeck://nodes/{node}/status` | An administrator account (`FILEDECK_ADMINS` or the administrator flag). |
 | `filedeck_change_events` | An administrator account. |
-| `filedeck_storage_groups` | An administrator account. |
+| `filedeck_storage_groups` | Any account: it sees the nodes and groups it may view (an administrator sees all). |
 | `filedeck_disk_pressure_nodes`, `filedeck_disk_pressure`, `filedeck_pressure_levels` | An administrator account. |
 
 Each account has its own shared watches, because the jobs and the status that an account can see differ. Two grants with the same account share them.
@@ -584,7 +584,7 @@ Tools (all read only, `readOnlyHint: true`):
 | `filedeck_node_status` | nodes named by the grant, and an administrator account when sign-in is on |
 | `filedeck_jobs_list` | nodes named by the grant, and `filedeck://hub/jobs` for `hub` |
 | `filedeck_job_get` | the node of the job named by the grant |
-| `filedeck_storage_groups` | `node` named by the grant, or every node; an administrator account when sign-in is on |
+| `filedeck_storage_groups` | `node` named by the grant, or every node; with sign-in on, an account sees only the nodes and groups it may view |
 | `filedeck_change_events` | `node` named by the grant, and an administrator account when sign-in is on |
 | `filedeck_disk_pressure_nodes` | nodes named by the grant, and an administrator account when sign-in is on |
 | `filedeck_disk_pressure`, `filedeck_pressure_levels` | `node` named by the grant, and an administrator account when sign-in is on |
