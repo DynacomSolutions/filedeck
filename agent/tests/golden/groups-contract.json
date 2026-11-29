@@ -1,0 +1,2041 @@
+[
+  {
+    "name": "longest prefix wins across nested rules and exclusions",
+    "input": {
+      "mounts": [
+        {
+          "id": 1,
+          "mountpoint": "/",
+          "root": "/",
+          "device": "/dev/disk1",
+          "dev": "8:1",
+          "fsKey": "fs1",
+          "fstype": "ext4",
+          "drives": [
+            {
+              "name": "disk",
+              "model": "Drive"
+            }
+          ],
+          "metricDevice": "sda1"
+        }
+      ],
+      "rules": [
+        {
+          "name": "A",
+          "paths": [
+            "/data",
+            "/data/archive"
+          ],
+          "exclude": [
+            "/data/tmp"
+          ],
+          "labels": {}
+        },
+        {
+          "name": "B",
+          "paths": [
+            "/data/archive/keep"
+          ],
+          "exclude": [],
+          "labels": {}
+        },
+        {
+          "name": "C",
+          "paths": [
+            "/database"
+          ],
+          "exclude": [],
+          "labels": {}
+        }
+      ],
+      "rows": {
+        "/data": {
+          "bytes": 600,
+          "dev": 2049,
+          "scannedAt": 100,
+          "stale": false,
+          "errors": 0,
+          "files": 100,
+          "links": 0,
+          "linkChecked": 100
+        },
+        "/data/archive": {
+          "bytes": 200,
+          "dev": 2049,
+          "scannedAt": 100,
+          "stale": false,
+          "errors": 0,
+          "files": 100,
+          "links": 0,
+          "linkChecked": 100
+        },
+        "/data/archive/keep": {
+          "bytes": 50,
+          "dev": 2049,
+          "scannedAt": 50,
+          "stale": true,
+          "errors": 0,
+          "files": 100,
+          "links": 0,
+          "linkChecked": 100
+        },
+        "/data/tmp": {
+          "bytes": 40,
+          "dev": 2049,
+          "scannedAt": 70,
+          "stale": false,
+          "errors": 0,
+          "files": 100,
+          "links": 0,
+          "linkChecked": 100
+        },
+        "/database": {
+          "bytes": 20,
+          "dev": 2049,
+          "scannedAt": 100,
+          "stale": false,
+          "errors": 0,
+          "files": 100,
+          "links": 0,
+          "linkChecked": 100
+        }
+      },
+      "used": 1000,
+      "capacity": 4000,
+      "deviceByMount": {},
+      "statDevices": {},
+      "spaces": {}
+    },
+    "expected": [
+      {
+        "id": "[\"disk\"]",
+        "devices": [
+          {
+            "name": "disk",
+            "model": "Drive"
+          }
+        ],
+        "mounts": [
+          "/"
+        ],
+        "usedBytes": 1000,
+        "capacityBytes": 4000,
+        "overageBytes": 0,
+        "groups": [
+          {
+            "name": "B",
+            "bytes": 50,
+            "scannedAt": 50,
+            "stale": true,
+            "notStored": false,
+            "errors": 0,
+            "hardLinks": "normal",
+            "ioDevices": [
+              "/dev/disk1",
+              "sda1"
+            ]
+          },
+          {
+            "name": "C",
+            "bytes": 20,
+            "scannedAt": 100,
+            "stale": false,
+            "notStored": false,
+            "errors": 0,
+            "hardLinks": "normal",
+            "ioDevices": [
+              "/dev/disk1",
+              "sda1"
+            ]
+          },
+          {
+            "name": "A",
+            "bytes": 510,
+            "scannedAt": 50,
+            "stale": true,
+            "notStored": false,
+            "errors": 0,
+            "hardLinks": "normal",
+            "ioDevices": [
+              "/dev/disk1",
+              "sda1"
+            ]
+          },
+          {
+            "name": "Unattributed",
+            "bytes": 420,
+            "unattributed": true,
+            "notStored": false,
+            "stale": false,
+            "scannedAt": null,
+            "errors": 0,
+            "hardLinks": "unknown"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "a missing boundary keeps the ambiguous parent in the remainder",
+    "input": {
+      "mounts": [
+        {
+          "id": 1,
+          "mountpoint": "/",
+          "root": "/",
+          "device": "/dev/disk1",
+          "dev": "8:1",
+          "fsKey": "fs1",
+          "fstype": "ext4",
+          "drives": [
+            {
+              "name": "disk",
+              "model": "Drive"
+            }
+          ],
+          "metricDevice": "sda1"
+        }
+      ],
+      "rules": [
+        {
+          "name": "A",
+          "paths": [
+            "/data"
+          ],
+          "exclude": [
+            "/data/missing"
+          ],
+          "labels": {}
+        },
+        {
+          "name": "B",
+          "paths": [
+            "/data/keep"
+          ],
+          "exclude": [],
+          "labels": {}
+        }
+      ],
+      "rows": {
+        "/data": {
+          "bytes": 600,
+          "dev": 2049,
+          "scannedAt": 100,
+          "stale": false,
+          "errors": 0,
+          "files": 100,
+          "links": 0,
+          "linkChecked": 100
+        },
+        "/data/keep": {
+          "bytes": 50,
+          "dev": 2049,
+          "scannedAt": 49,
+          "stale": false,
+          "errors": 0,
+          "files": 100,
+          "links": 0,
+          "linkChecked": 100
+        }
+      },
+      "used": 1000,
+      "capacity": 4000,
+      "deviceByMount": {},
+      "statDevices": {},
+      "spaces": {}
+    },
+    "expected": [
+      {
+        "id": "[\"disk\"]",
+        "devices": [
+          {
+            "name": "disk",
+            "model": "Drive"
+          }
+        ],
+        "mounts": [
+          "/"
+        ],
+        "usedBytes": 1000,
+        "capacityBytes": 4000,
+        "overageBytes": 0,
+        "groups": [
+          {
+            "name": "B",
+            "bytes": 50,
+            "scannedAt": 49,
+            "stale": false,
+            "notStored": false,
+            "errors": 0,
+            "hardLinks": "normal",
+            "ioDevices": [
+              "/dev/disk1",
+              "sda1"
+            ]
+          },
+          {
+            "name": "A",
+            "bytes": 0,
+            "scannedAt": 49,
+            "stale": false,
+            "notStored": true,
+            "errors": 0,
+            "hardLinks": "unknown",
+            "ioDevices": [
+              "/dev/disk1",
+              "sda1"
+            ]
+          },
+          {
+            "name": "Unattributed",
+            "bytes": 950,
+            "unattributed": true,
+            "notStored": false,
+            "stale": false,
+            "scannedAt": null,
+            "errors": 0,
+            "hardLinks": "unknown"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "deleted rules and exclusions deduct zero",
+    "input": {
+      "mounts": [
+        {
+          "id": 1,
+          "mountpoint": "/",
+          "root": "/",
+          "device": "/dev/disk1",
+          "dev": "8:1",
+          "fsKey": "fs1",
+          "fstype": "btrfs",
+          "drives": [
+            {
+              "name": "disk",
+              "model": "Drive"
+            }
+          ],
+          "metricDevice": "sda1"
+        }
+      ],
+      "rules": [
+        {
+          "name": "Root",
+          "paths": [
+            "/"
+          ],
+          "exclude": [
+            "/tmp/job"
+          ],
+          "labels": {}
+        },
+        {
+          "name": "Gone",
+          "paths": [
+            "/gone"
+          ],
+          "exclude": [],
+          "labels": {}
+        }
+      ],
+      "rows": {
+        "/": {
+          "bytes": 500,
+          "dev": 81920,
+          "scannedAt": 100,
+          "stale": false,
+          "errors": 0,
+          "files": 100,
+          "links": 0,
+          "linkChecked": 100
+        },
+        "/gone": {
+          "bytes": 100,
+          "dev": 81920,
+          "scannedAt": 100,
+          "stale": false,
+          "errors": 0,
+          "files": 100,
+          "links": 0,
+          "linkChecked": 100
+        }
+      },
+      "used": 700,
+      "capacity": 4000,
+      "deviceByMount": {},
+      "statDevices": {
+        "/": 81920,
+        "/gone": null,
+        "/tmp/job": null
+      },
+      "spaces": {}
+    },
+    "expected": [
+      {
+        "id": "[\"disk\"]",
+        "devices": [
+          {
+            "name": "disk",
+            "model": "Drive"
+          }
+        ],
+        "mounts": [
+          "/"
+        ],
+        "usedBytes": 700,
+        "capacityBytes": 4000,
+        "overageBytes": 0,
+        "groups": [
+          {
+            "name": "Gone",
+            "bytes": 0,
+            "scannedAt": null,
+            "stale": false,
+            "notStored": false,
+            "errors": 0,
+            "hardLinks": "normal",
+            "ioDevices": [
+              "/dev/disk1",
+              "sda1"
+            ]
+          },
+          {
+            "name": "Root",
+            "bytes": 500,
+            "scannedAt": 100,
+            "stale": false,
+            "notStored": false,
+            "errors": 0,
+            "hardLinks": "normal",
+            "ioDevices": [
+              "/dev/disk1",
+              "sda1"
+            ]
+          },
+          {
+            "name": "Unattributed",
+            "bytes": 200,
+            "unattributed": true,
+            "notStored": false,
+            "stale": false,
+            "scannedAt": null,
+            "errors": 0,
+            "hardLinks": "unknown"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "a bind boundary scanned after its parent makes the derived total stale",
+    "input": {
+      "mounts": [
+        {
+          "id": 1,
+          "mountpoint": "/",
+          "root": "/",
+          "device": "/dev/disk1",
+          "dev": "8:1",
+          "fsKey": "fs1",
+          "fstype": "ext4",
+          "drives": [
+            {
+              "name": "disk",
+              "model": "Drive"
+            }
+          ],
+          "metricDevice": "sda1"
+        },
+        {
+          "id": 2,
+          "mountpoint": "/copy",
+          "root": "/data",
+          "device": "/dev/disk1",
+          "dev": "8:1",
+          "fsKey": "fs1",
+          "fstype": "ext4",
+          "drives": [
+            {
+              "name": "disk",
+              "model": "Drive"
+            }
+          ],
+          "metricDevice": "sda1"
+        }
+      ],
+      "rules": [
+        {
+          "name": "Root",
+          "paths": [
+            "/"
+          ],
+          "exclude": [],
+          "labels": {}
+        },
+        {
+          "name": "Data",
+          "paths": [
+            "/data"
+          ],
+          "exclude": [],
+          "labels": {}
+        }
+      ],
+      "rows": {
+        "/": {
+          "bytes": 900,
+          "dev": 2049,
+          "scannedAt": 100,
+          "stale": false,
+          "errors": 0,
+          "files": 100,
+          "links": 0,
+          "linkChecked": 100
+        },
+        "/data": {
+          "bytes": 100,
+          "dev": 2049,
+          "scannedAt": 100,
+          "stale": false,
+          "errors": 0,
+          "files": 100,
+          "links": 0,
+          "linkChecked": 100
+        },
+        "/copy": {
+          "bytes": 100,
+          "dev": 2049,
+          "scannedAt": 101,
+          "stale": false,
+          "errors": 0,
+          "files": 100,
+          "links": 0,
+          "linkChecked": 100
+        }
+      },
+      "used": 1000,
+      "capacity": 4000,
+      "deviceByMount": {},
+      "statDevices": {},
+      "spaces": {}
+    },
+    "expected": [
+      {
+        "id": "[\"disk\"]",
+        "devices": [
+          {
+            "name": "disk",
+            "model": "Drive"
+          }
+        ],
+        "mounts": [
+          "/"
+        ],
+        "usedBytes": 1000,
+        "capacityBytes": 4000,
+        "overageBytes": 0,
+        "groups": [
+          {
+            "name": "Data",
+            "bytes": 100,
+            "scannedAt": 100,
+            "stale": false,
+            "notStored": false,
+            "errors": 0,
+            "hardLinks": "normal",
+            "ioDevices": [
+              "/dev/disk1",
+              "sda1"
+            ]
+          },
+          {
+            "name": "Root",
+            "bytes": 700,
+            "scannedAt": 100,
+            "stale": true,
+            "notStored": false,
+            "errors": 0,
+            "hardLinks": "normal",
+            "ioDevices": [
+              "/dev/disk1",
+              "sda1"
+            ]
+          },
+          {
+            "name": "Unattributed",
+            "bytes": 200,
+            "unattributed": true,
+            "notStored": false,
+            "stale": false,
+            "scannedAt": null,
+            "errors": 0,
+            "hardLinks": "unknown"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "bind roots read once and their duplicate capacity is removed",
+    "input": {
+      "mounts": [
+        {
+          "id": 1,
+          "mountpoint": "/",
+          "root": "/",
+          "device": "/dev/disk1",
+          "dev": "8:1",
+          "fsKey": "fs1",
+          "fstype": "ext4",
+          "drives": [
+            {
+              "name": "disk",
+              "model": "Drive"
+            }
+          ],
+          "metricDevice": "sda1"
+        },
+        {
+          "id": 2,
+          "mountpoint": "/copy",
+          "root": "/data",
+          "device": "/dev/disk1",
+          "dev": "8:1",
+          "fsKey": "fs1",
+          "fstype": "ext4",
+          "drives": [
+            {
+              "name": "disk",
+              "model": "Drive"
+            }
+          ],
+          "metricDevice": "sda1"
+        }
+      ],
+      "rules": [
+        {
+          "name": "Root",
+          "paths": [
+            "/"
+          ],
+          "exclude": [],
+          "labels": {}
+        },
+        {
+          "name": "Data",
+          "paths": [
+            "/data",
+            "/copy"
+          ],
+          "exclude": [],
+          "labels": {}
+        }
+      ],
+      "rows": {
+        "/": {
+          "bytes": 900,
+          "dev": 2049,
+          "scannedAt": 100,
+          "stale": false,
+          "errors": 0,
+          "files": 100,
+          "links": 0,
+          "linkChecked": 100
+        },
+        "/data": {
+          "bytes": 300,
+          "dev": 2049,
+          "scannedAt": 100,
+          "stale": false,
+          "errors": 0,
+          "files": 100,
+          "links": 0,
+          "linkChecked": 100
+        },
+        "/copy": {
+          "bytes": 300,
+          "dev": 2049,
+          "scannedAt": 100,
+          "stale": false,
+          "errors": 0,
+          "files": 100,
+          "links": 0,
+          "linkChecked": 100
+        }
+      },
+      "used": 1000,
+      "capacity": 4000,
+      "deviceByMount": {},
+      "statDevices": {},
+      "spaces": {}
+    },
+    "expected": [
+      {
+        "id": "[\"disk\"]",
+        "devices": [
+          {
+            "name": "disk",
+            "model": "Drive"
+          }
+        ],
+        "mounts": [
+          "/"
+        ],
+        "usedBytes": 1000,
+        "capacityBytes": 4000,
+        "overageBytes": 0,
+        "groups": [
+          {
+            "name": "Data",
+            "bytes": 300,
+            "scannedAt": 100,
+            "stale": false,
+            "notStored": false,
+            "errors": 0,
+            "hardLinks": "normal",
+            "ioDevices": [
+              "/dev/disk1",
+              "sda1"
+            ]
+          },
+          {
+            "name": "Root",
+            "bytes": 300,
+            "scannedAt": 100,
+            "stale": false,
+            "notStored": false,
+            "errors": 0,
+            "hardLinks": "normal",
+            "ioDevices": [
+              "/dev/disk1",
+              "sda1"
+            ]
+          },
+          {
+            "name": "Unattributed",
+            "bytes": 400,
+            "unattributed": true,
+            "notStored": false,
+            "stale": false,
+            "scannedAt": null,
+            "errors": 0,
+            "hardLinks": "unknown"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "a same-device bind target is deducted even when an overmount hides its source",
+    "input": {
+      "mounts": [
+        {
+          "id": 1,
+          "mountpoint": "/",
+          "root": "/",
+          "device": "/dev/disk1",
+          "dev": "8:1",
+          "fsKey": "fs1",
+          "fstype": "ext4",
+          "drives": [
+            {
+              "name": "disk",
+              "model": "Drive"
+            }
+          ],
+          "metricDevice": "sda1"
+        },
+        {
+          "id": 3,
+          "mountpoint": "/hidden",
+          "root": "/",
+          "device": "/dev/disk2",
+          "dev": "8:2",
+          "fsKey": "fs2",
+          "fstype": "ext4",
+          "drives": [
+            {
+              "name": "disk",
+              "model": "Drive"
+            }
+          ],
+          "metricDevice": "sdb"
+        },
+        {
+          "id": 2,
+          "mountpoint": "/srv/b",
+          "root": "/hidden/b",
+          "device": "/dev/disk1",
+          "dev": "8:1",
+          "fsKey": "fs1",
+          "fstype": "ext4",
+          "drives": [
+            {
+              "name": "disk",
+              "model": "Drive"
+            }
+          ],
+          "metricDevice": "sda1"
+        }
+      ],
+      "rules": [
+        {
+          "name": "A",
+          "paths": [
+            "/"
+          ],
+          "exclude": [],
+          "labels": {}
+        }
+      ],
+      "rows": {
+        "/": {
+          "bytes": 900,
+          "dev": 2049,
+          "scannedAt": 100,
+          "stale": false,
+          "errors": 0,
+          "files": 100,
+          "links": 0,
+          "linkChecked": 100
+        },
+        "/hidden": {
+          "bytes": 100,
+          "dev": 2050,
+          "scannedAt": 100,
+          "stale": false,
+          "errors": 0,
+          "files": 100,
+          "links": 0,
+          "linkChecked": 100
+        },
+        "/srv/b": {
+          "bytes": 300,
+          "dev": 2049,
+          "scannedAt": 100,
+          "stale": false,
+          "errors": 0,
+          "files": 100,
+          "links": 0,
+          "linkChecked": 100
+        }
+      },
+      "used": 1000,
+      "capacity": 4000,
+      "deviceByMount": {
+        "8:2": 2050
+      },
+      "statDevices": {},
+      "spaces": {}
+    },
+    "expected": [
+      {
+        "id": "[\"disk\"]",
+        "devices": [
+          {
+            "name": "disk",
+            "model": "Drive"
+          }
+        ],
+        "mounts": [
+          "/hidden",
+          "/srv/b",
+          "/"
+        ],
+        "usedBytes": 2000,
+        "capacityBytes": 8000,
+        "overageBytes": 0,
+        "groups": [
+          {
+            "name": "A",
+            "bytes": 1000,
+            "scannedAt": 100,
+            "stale": false,
+            "notStored": false,
+            "errors": 0,
+            "hardLinks": "normal",
+            "ioDevices": [
+              "/dev/disk2",
+              "sdb",
+              "/dev/disk1",
+              "sda1"
+            ]
+          },
+          {
+            "name": "Unattributed",
+            "bytes": 1000,
+            "unattributed": true,
+            "notStored": false,
+            "stale": false,
+            "scannedAt": null,
+            "errors": 0,
+            "hardLinks": "unknown"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "a btrfs row is checked against the stat device",
+    "input": {
+      "mounts": [
+        {
+          "id": 1,
+          "mountpoint": "/",
+          "root": "/",
+          "device": "/dev/disk1",
+          "dev": "8:2",
+          "fsKey": "fs1",
+          "fstype": "btrfs",
+          "drives": [
+            {
+              "name": "disk",
+              "model": "Drive"
+            }
+          ],
+          "metricDevice": "sda1"
+        }
+      ],
+      "rules": [
+        {
+          "name": "A",
+          "paths": [
+            "/data"
+          ],
+          "exclude": [],
+          "labels": {}
+        }
+      ],
+      "rows": {
+        "/data": {
+          "bytes": 400,
+          "dev": 81920,
+          "scannedAt": 100,
+          "stale": false,
+          "errors": 0,
+          "files": 100,
+          "links": 0,
+          "linkChecked": 100
+        }
+      },
+      "used": 1000,
+      "capacity": 4000,
+      "deviceByMount": {},
+      "statDevices": {
+        "/data": 81920
+      },
+      "spaces": {}
+    },
+    "expected": [
+      {
+        "id": "[\"disk\"]",
+        "devices": [
+          {
+            "name": "disk",
+            "model": "Drive"
+          }
+        ],
+        "mounts": [
+          "/"
+        ],
+        "usedBytes": 1000,
+        "capacityBytes": 4000,
+        "overageBytes": 0,
+        "groups": [
+          {
+            "name": "A",
+            "bytes": 400,
+            "scannedAt": 100,
+            "stale": false,
+            "notStored": false,
+            "errors": 0,
+            "hardLinks": "normal",
+            "ioDevices": [
+              "/dev/disk1",
+              "sda1"
+            ]
+          },
+          {
+            "name": "Unattributed",
+            "bytes": 600,
+            "unattributed": true,
+            "notStored": false,
+            "stale": false,
+            "scannedAt": null,
+            "errors": 0,
+            "hardLinks": "unknown"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "separate btrfs subvolume rows stay separate",
+    "input": {
+      "mounts": [
+        {
+          "id": 1,
+          "mountpoint": "/",
+          "root": "/",
+          "device": "/dev/disk1",
+          "dev": "8:1",
+          "fsKey": "fs1",
+          "fstype": "btrfs",
+          "drives": [
+            {
+              "name": "disk",
+              "model": "Drive"
+            }
+          ],
+          "metricDevice": "sda1"
+        },
+        {
+          "id": 2,
+          "mountpoint": "/subvolume",
+          "root": "/snapshot",
+          "device": "/dev/disk1",
+          "dev": "8:1",
+          "fsKey": "fs1",
+          "fstype": "btrfs",
+          "drives": [
+            {
+              "name": "disk",
+              "model": "Drive"
+            }
+          ],
+          "metricDevice": "sda1"
+        }
+      ],
+      "rules": [
+        {
+          "name": "A",
+          "paths": [
+            "/"
+          ],
+          "exclude": [],
+          "labels": {}
+        }
+      ],
+      "rows": {
+        "/": {
+          "bytes": 400,
+          "dev": 81920,
+          "scannedAt": 100,
+          "stale": false,
+          "errors": 0,
+          "files": 100,
+          "links": 0,
+          "linkChecked": 100
+        },
+        "/subvolume": {
+          "bytes": 100,
+          "dev": 81921,
+          "scannedAt": 100,
+          "stale": false,
+          "errors": 0,
+          "files": 100,
+          "links": 0,
+          "linkChecked": 100
+        }
+      },
+      "used": 1000,
+      "capacity": 4000,
+      "deviceByMount": {},
+      "statDevices": {
+        "/": 81920,
+        "/subvolume": 81921
+      },
+      "spaces": {}
+    },
+    "expected": [
+      {
+        "id": "[\"disk\"]",
+        "devices": [
+          {
+            "name": "disk",
+            "model": "Drive"
+          }
+        ],
+        "mounts": [
+          "/subvolume",
+          "/"
+        ],
+        "usedBytes": 1000,
+        "capacityBytes": 4000,
+        "overageBytes": 0,
+        "groups": [
+          {
+            "name": "A",
+            "bytes": 500,
+            "scannedAt": 100,
+            "stale": false,
+            "notStored": false,
+            "errors": 0,
+            "hardLinks": "normal",
+            "ioDevices": [
+              "/dev/disk1",
+              "sda1"
+            ]
+          },
+          {
+            "name": "Unattributed",
+            "bytes": 500,
+            "unattributed": true,
+            "notStored": false,
+            "stale": false,
+            "scannedAt": null,
+            "errors": 0,
+            "hardLinks": "unknown"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "a bind mounted after the scan does not invalidate its parent",
+    "input": {
+      "mounts": [
+        {
+          "id": 1,
+          "mountpoint": "/",
+          "root": "/",
+          "device": "/dev/disk1",
+          "dev": "8:1",
+          "fsKey": "fs1",
+          "fstype": "ext4",
+          "drives": [
+            {
+              "name": "disk",
+              "model": "Drive"
+            }
+          ],
+          "metricDevice": "sda1"
+        },
+        {
+          "id": 2,
+          "mountpoint": "/copy",
+          "root": "/data",
+          "device": "/dev/disk1",
+          "dev": "8:1",
+          "fsKey": "fs1",
+          "fstype": "ext4",
+          "drives": [
+            {
+              "name": "disk",
+              "model": "Drive"
+            }
+          ],
+          "metricDevice": "sda1"
+        }
+      ],
+      "rules": [
+        {
+          "name": "Root",
+          "paths": [
+            "/"
+          ],
+          "exclude": [],
+          "labels": {}
+        }
+      ],
+      "rows": {
+        "/": {
+          "bytes": 900,
+          "dev": 2049,
+          "scannedAt": 100,
+          "stale": false,
+          "errors": 0,
+          "files": 100,
+          "links": 0,
+          "linkChecked": 100
+        }
+      },
+      "used": 1000,
+      "capacity": 4000,
+      "deviceByMount": {},
+      "statDevices": {},
+      "spaces": {}
+    },
+    "expected": [
+      {
+        "id": "[\"disk\"]",
+        "devices": [
+          {
+            "name": "disk",
+            "model": "Drive"
+          }
+        ],
+        "mounts": [
+          "/"
+        ],
+        "usedBytes": 1000,
+        "capacityBytes": 4000,
+        "overageBytes": 0,
+        "groups": [
+          {
+            "name": "Root",
+            "bytes": 900,
+            "scannedAt": 100,
+            "stale": false,
+            "notStored": false,
+            "errors": 0,
+            "hardLinks": "normal",
+            "ioDevices": [
+              "/dev/disk1",
+              "sda1"
+            ]
+          },
+          {
+            "name": "Unattributed",
+            "bytes": 100,
+            "unattributed": true,
+            "notStored": false,
+            "stale": false,
+            "scannedAt": null,
+            "errors": 0,
+            "hardLinks": "unknown"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "the canonical request wins over its bind alias",
+    "input": {
+      "mounts": [
+        {
+          "id": 1,
+          "mountpoint": "/",
+          "root": "/",
+          "device": "/dev/disk1",
+          "dev": "8:1",
+          "fsKey": "fs1",
+          "fstype": "ext4",
+          "drives": [
+            {
+              "name": "disk",
+              "model": "Drive"
+            }
+          ],
+          "metricDevice": "sda1"
+        },
+        {
+          "id": 2,
+          "mountpoint": "/copy",
+          "root": "/data",
+          "device": "/dev/disk1",
+          "dev": "8:1",
+          "fsKey": "fs1",
+          "fstype": "ext4",
+          "drives": [
+            {
+              "name": "disk",
+              "model": "Drive"
+            }
+          ],
+          "metricDevice": "sda1"
+        }
+      ],
+      "rules": [
+        {
+          "name": "Canonical",
+          "paths": [
+            "/data"
+          ],
+          "exclude": [],
+          "labels": {}
+        },
+        {
+          "name": "Copy",
+          "paths": [
+            "/copy"
+          ],
+          "exclude": [],
+          "labels": {}
+        }
+      ],
+      "rows": {
+        "/data": {
+          "bytes": 300,
+          "dev": 2049,
+          "scannedAt": 100,
+          "stale": false,
+          "errors": 0,
+          "files": 100,
+          "links": 0,
+          "linkChecked": 100
+        },
+        "/copy": {
+          "bytes": 300,
+          "dev": 2049,
+          "scannedAt": 100,
+          "stale": false,
+          "errors": 0,
+          "files": 100,
+          "links": 0,
+          "linkChecked": 100
+        }
+      },
+      "used": 1000,
+      "capacity": 4000,
+      "deviceByMount": {},
+      "statDevices": {},
+      "spaces": {}
+    },
+    "expected": [
+      {
+        "id": "[\"disk\"]",
+        "devices": [
+          {
+            "name": "disk",
+            "model": "Drive"
+          }
+        ],
+        "mounts": [
+          "/"
+        ],
+        "usedBytes": 1000,
+        "capacityBytes": 4000,
+        "overageBytes": 0,
+        "groups": [
+          {
+            "name": "Canonical",
+            "bytes": 300,
+            "scannedAt": 100,
+            "stale": false,
+            "notStored": false,
+            "errors": 0,
+            "hardLinks": "normal",
+            "ioDevices": [
+              "/dev/disk1",
+              "sda1"
+            ]
+          },
+          {
+            "name": "Unattributed",
+            "bytes": 700,
+            "unattributed": true,
+            "notStored": false,
+            "stale": false,
+            "scannedAt": null,
+            "errors": 0,
+            "hardLinks": "unknown"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "distinct file systems on one drive combine",
+    "input": {
+      "mounts": [
+        {
+          "id": 1,
+          "mountpoint": "/",
+          "root": "/",
+          "device": "/dev/disk1",
+          "dev": "8:1",
+          "fsKey": "fs1",
+          "fstype": "ext4",
+          "drives": [
+            {
+              "name": "disk",
+              "model": "Drive"
+            }
+          ],
+          "metricDevice": "sda1"
+        },
+        {
+          "id": 3,
+          "mountpoint": "/second",
+          "root": "/",
+          "device": "/dev/disk2",
+          "dev": "8:2",
+          "fsKey": "fs2",
+          "fstype": "ext4",
+          "drives": [
+            {
+              "name": "disk",
+              "model": "Drive"
+            }
+          ],
+          "metricDevice": "sdb"
+        }
+      ],
+      "rules": [
+        {
+          "name": "Data",
+          "paths": [
+            "/"
+          ],
+          "exclude": [],
+          "labels": {}
+        }
+      ],
+      "rows": {
+        "/": {
+          "bytes": 300,
+          "dev": 2049,
+          "scannedAt": 100,
+          "stale": false,
+          "errors": 0,
+          "files": 100,
+          "links": 0,
+          "linkChecked": 100
+        },
+        "/second": {
+          "bytes": 250,
+          "dev": 2050,
+          "scannedAt": 100,
+          "stale": false,
+          "errors": 0,
+          "files": 100,
+          "links": 0,
+          "linkChecked": 100
+        }
+      },
+      "used": 1000,
+      "capacity": 4000,
+      "deviceByMount": {
+        "8:2": 2050
+      },
+      "statDevices": {},
+      "spaces": {}
+    },
+    "expected": [
+      {
+        "id": "[\"disk\"]",
+        "devices": [
+          {
+            "name": "disk",
+            "model": "Drive"
+          }
+        ],
+        "mounts": [
+          "/second",
+          "/"
+        ],
+        "usedBytes": 2000,
+        "capacityBytes": 8000,
+        "overageBytes": 0,
+        "groups": [
+          {
+            "name": "Data",
+            "bytes": 550,
+            "scannedAt": 100,
+            "stale": false,
+            "notStored": false,
+            "errors": 0,
+            "hardLinks": "normal",
+            "ioDevices": [
+              "/dev/disk2",
+              "sdb",
+              "/dev/disk1",
+              "sda1"
+            ]
+          },
+          {
+            "name": "Unattributed",
+            "bytes": 1450,
+            "unattributed": true,
+            "notStored": false,
+            "stale": false,
+            "scannedAt": null,
+            "errors": 0,
+            "hardLinks": "unknown"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "overage is kept and a row from a replaced device is refused",
+    "input": {
+      "mounts": [
+        {
+          "id": 1,
+          "mountpoint": "/",
+          "root": "/",
+          "device": "/dev/disk1",
+          "dev": "8:1",
+          "fsKey": "fs1",
+          "fstype": "ext4",
+          "drives": [
+            {
+              "name": "disk",
+              "model": "Drive"
+            }
+          ],
+          "metricDevice": "sda1"
+        }
+      ],
+      "rules": [
+        {
+          "name": "A",
+          "paths": [
+            "/a"
+          ],
+          "exclude": [],
+          "labels": {}
+        },
+        {
+          "name": "B",
+          "paths": [
+            "/b"
+          ],
+          "exclude": [],
+          "labels": {}
+        }
+      ],
+      "rows": {
+        "/a": {
+          "bytes": 1200,
+          "dev": 2049,
+          "scannedAt": 100,
+          "stale": false,
+          "errors": 0,
+          "files": 100,
+          "links": 15,
+          "linkChecked": 100
+        },
+        "/b": {
+          "bytes": 50,
+          "dev": 99999,
+          "scannedAt": 100,
+          "stale": false,
+          "errors": 0,
+          "files": 100,
+          "links": 0,
+          "linkChecked": 100
+        }
+      },
+      "used": 1000,
+      "capacity": 4000,
+      "deviceByMount": {},
+      "statDevices": {},
+      "spaces": {}
+    },
+    "expected": [
+      {
+        "id": "[\"disk\"]",
+        "devices": [
+          {
+            "name": "disk",
+            "model": "Drive"
+          }
+        ],
+        "mounts": [
+          "/"
+        ],
+        "usedBytes": 1000,
+        "capacityBytes": 4000,
+        "overageBytes": 200,
+        "groups": [
+          {
+            "name": "B",
+            "bytes": 0,
+            "scannedAt": null,
+            "stale": false,
+            "notStored": true,
+            "errors": 0,
+            "hardLinks": "unknown",
+            "ioDevices": [
+              "/dev/disk1",
+              "sda1"
+            ]
+          },
+          {
+            "name": "A",
+            "bytes": 1200,
+            "scannedAt": 100,
+            "stale": false,
+            "notStored": false,
+            "errors": 0,
+            "hardLinks": "heavy",
+            "ioDevices": [
+              "/dev/disk1",
+              "sda1"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "two drives, labels and an unreadable mount",
+    "input": {
+      "mounts": [
+        {
+          "id": 1,
+          "mountpoint": "/",
+          "root": "/",
+          "device": "/dev/disk1",
+          "dev": "8:1",
+          "fsKey": "fs1",
+          "fstype": "ext4",
+          "drives": [
+            {
+              "name": "disk",
+              "model": "Drive"
+            }
+          ],
+          "metricDevice": "sda1"
+        },
+        {
+          "id": 3,
+          "mountpoint": "/second",
+          "root": "/",
+          "device": "/dev/disk2",
+          "dev": "8:2",
+          "fsKey": "fs3",
+          "fstype": "ext4",
+          "drives": [
+            {
+              "name": "other",
+              "model": null
+            }
+          ],
+          "metricDevice": "sdb"
+        }
+      ],
+      "rules": [
+        {
+          "name": "A",
+          "paths": [
+            "/a"
+          ],
+          "exclude": [],
+          "labels": {
+            "container": "a"
+          }
+        },
+        {
+          "name": "B",
+          "paths": [
+            "/second/b"
+          ],
+          "exclude": [],
+          "labels": {}
+        }
+      ],
+      "rows": {
+        "/a": {
+          "bytes": 100,
+          "dev": 2049,
+          "scannedAt": 100,
+          "stale": false,
+          "errors": 2,
+          "files": 90,
+          "links": 0,
+          "linkChecked": 100
+        },
+        "/second/b": {
+          "bytes": 30,
+          "dev": 2050,
+          "scannedAt": 100,
+          "stale": false,
+          "errors": 0,
+          "files": 100,
+          "links": 0,
+          "linkChecked": 100
+        }
+      },
+      "used": 1000,
+      "capacity": 4000,
+      "deviceByMount": {
+        "8:2": 2050
+      },
+      "statDevices": {},
+      "spaces": {
+        "/second": null
+      }
+    },
+    "expected": [
+      {
+        "id": "[\"disk\"]",
+        "devices": [
+          {
+            "name": "disk",
+            "model": "Drive"
+          }
+        ],
+        "mounts": [
+          "/"
+        ],
+        "usedBytes": 1000,
+        "capacityBytes": 4000,
+        "overageBytes": 0,
+        "groups": [
+          {
+            "name": "A",
+            "bytes": 100,
+            "scannedAt": 100,
+            "stale": false,
+            "notStored": false,
+            "errors": 2,
+            "hardLinks": "unknown",
+            "ioDevices": [
+              "/dev/disk1",
+              "sda1"
+            ]
+          },
+          {
+            "name": "Unattributed",
+            "bytes": 900,
+            "unattributed": true,
+            "notStored": false,
+            "stale": false,
+            "scannedAt": null,
+            "errors": 0,
+            "hardLinks": "unknown"
+          }
+        ]
+      },
+      {
+        "id": "[\"other\"]",
+        "devices": [
+          {
+            "name": "other",
+            "model": null
+          }
+        ],
+        "mounts": [
+          "/second"
+        ],
+        "usedBytes": null,
+        "capacityBytes": null,
+        "overageBytes": 0,
+        "groups": [
+          {
+            "name": "B",
+            "bytes": 30,
+            "scannedAt": 100,
+            "stale": false,
+            "notStored": false,
+            "errors": 0,
+            "hardLinks": "normal",
+            "ioDevices": [
+              "/dev/disk2",
+              "sdb"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "mac: system and data volume share one container and one drive",
+    "input": {
+      "mounts": [
+        {
+          "id": 1,
+          "mountpoint": "/",
+          "root": "/",
+          "device": "/dev/disk3s1s1",
+          "dev": "/dev/disk3s1s1",
+          "fsKey": "apfs:disk3",
+          "fstype": "apfs",
+          "drives": [
+            {
+              "name": "disk0",
+              "model": "APPLE SSD AP0512Z"
+            }
+          ],
+          "metricDevice": "disk3s1s1"
+        },
+        {
+          "id": 2,
+          "mountpoint": "/System/Volumes/Data",
+          "root": "/",
+          "device": "/dev/disk3s5",
+          "dev": "/dev/disk3s5",
+          "fsKey": "apfs:disk3",
+          "fstype": "apfs",
+          "drives": [
+            {
+              "name": "disk0",
+              "model": "APPLE SSD AP0512Z"
+            }
+          ],
+          "metricDevice": "disk3s5"
+        },
+        {
+          "id": 3,
+          "mountpoint": "/Volumes/T7",
+          "root": "/",
+          "device": "/dev/disk9s1",
+          "dev": "/dev/disk9s1",
+          "fsKey": "exfat:/dev/disk9s1",
+          "fstype": "exfat",
+          "drives": [
+            {
+              "name": "disk9",
+              "model": "Samsung T7"
+            }
+          ],
+          "metricDevice": "disk9s1"
+        }
+      ],
+      "rules": [
+        {
+          "name": "Operating system",
+          "paths": [
+            "/System",
+            "/usr",
+            "/bin",
+            "/sbin"
+          ],
+          "exclude": [
+            "/System/Volumes"
+          ],
+          "labels": {}
+        },
+        {
+          "name": "Apps",
+          "paths": [
+            "/Applications"
+          ],
+          "exclude": [],
+          "labels": {}
+        },
+        {
+          "name": "Thomas home",
+          "paths": [
+            "/Users/thomas"
+          ],
+          "exclude": [],
+          "labels": {}
+        },
+        {
+          "name": "Library",
+          "paths": [
+            "/Library"
+          ],
+          "exclude": [],
+          "labels": {}
+        }
+      ],
+      "rows": {
+        "/System": {
+          "bytes": 11000000000,
+          "dev": 16777232,
+          "scannedAt": 100,
+          "stale": false,
+          "errors": 0,
+          "files": 100,
+          "links": 0,
+          "linkChecked": 100
+        },
+        "/usr": {
+          "bytes": 500000000,
+          "dev": 16777232,
+          "scannedAt": 100,
+          "stale": false,
+          "errors": 0,
+          "files": 100,
+          "links": 0,
+          "linkChecked": 100
+        },
+        "/bin": {
+          "bytes": 3000000,
+          "dev": 16777232,
+          "scannedAt": 100,
+          "stale": false,
+          "errors": 0,
+          "files": 100,
+          "links": 0,
+          "linkChecked": 100
+        },
+        "/sbin": {
+          "bytes": 2000000,
+          "dev": 16777232,
+          "scannedAt": 100,
+          "stale": false,
+          "errors": 0,
+          "files": 100,
+          "links": 0,
+          "linkChecked": 100
+        },
+        "/System/Volumes": {
+          "bytes": 1000,
+          "dev": 16777232,
+          "scannedAt": 100,
+          "stale": false,
+          "errors": 0,
+          "files": 100,
+          "links": 0,
+          "linkChecked": 100
+        },
+        "/Applications": {
+          "bytes": 60000000000,
+          "dev": 16777233,
+          "scannedAt": 100,
+          "stale": false,
+          "errors": 0,
+          "files": 100,
+          "links": 0,
+          "linkChecked": 100
+        },
+        "/Users/thomas": {
+          "bytes": 250000000000,
+          "dev": 16777233,
+          "scannedAt": 100,
+          "stale": false,
+          "errors": 0,
+          "files": 100,
+          "links": 30,
+          "linkChecked": 200
+        },
+        "/Library": {
+          "bytes": 9000000000,
+          "dev": 16777233,
+          "scannedAt": 40,
+          "stale": true,
+          "errors": 0,
+          "files": 100,
+          "links": 0,
+          "linkChecked": 100
+        }
+      },
+      "used": 419134468096,
+      "capacity": 494384795648,
+      "deviceByMount": {
+        "/dev/disk3s1s1": 16777232,
+        "/dev/disk3s5": 16777233,
+        "/dev/disk9s1": 16777300
+      },
+      "statDevices": {
+        "/System": 16777232,
+        "/usr": 16777232,
+        "/bin": 16777232,
+        "/sbin": 16777232,
+        "/System/Volumes": 16777232,
+        "/Applications": 16777233,
+        "/Users/thomas": 16777233,
+        "/Library": 16777233
+      },
+      "spaces": {}
+    },
+    "expected": [
+      {
+        "id": "[\"disk0\"]",
+        "devices": [
+          {
+            "name": "disk0",
+            "model": "APPLE SSD AP0512Z"
+          }
+        ],
+        "mounts": [
+          "/System/Volumes/Data",
+          "/"
+        ],
+        "usedBytes": 419134468096,
+        "capacityBytes": 494384795648,
+        "overageBytes": 0,
+        "groups": [
+          {
+            "name": "Thomas home",
+            "bytes": 250000000000,
+            "scannedAt": 100,
+            "stale": false,
+            "notStored": false,
+            "errors": 0,
+            "hardLinks": "heavy",
+            "ioDevices": [
+              "/dev/disk3s5",
+              "disk3s5",
+              "/dev/disk3s1s1",
+              "disk3s1s1"
+            ]
+          },
+          {
+            "name": "Apps",
+            "bytes": 60000000000,
+            "scannedAt": 100,
+            "stale": false,
+            "notStored": false,
+            "errors": 0,
+            "hardLinks": "normal",
+            "ioDevices": [
+              "/dev/disk3s5",
+              "disk3s5",
+              "/dev/disk3s1s1",
+              "disk3s1s1"
+            ]
+          },
+          {
+            "name": "Library",
+            "bytes": 9000000000,
+            "scannedAt": 40,
+            "stale": true,
+            "notStored": false,
+            "errors": 0,
+            "hardLinks": "normal",
+            "ioDevices": [
+              "/dev/disk3s5",
+              "disk3s5",
+              "/dev/disk3s1s1",
+              "disk3s1s1"
+            ]
+          },
+          {
+            "name": "Operating system",
+            "bytes": 11504999000,
+            "scannedAt": 100,
+            "stale": false,
+            "notStored": false,
+            "errors": 0,
+            "hardLinks": "normal",
+            "ioDevices": [
+              "/dev/disk3s5",
+              "disk3s5",
+              "/dev/disk3s1s1",
+              "disk3s1s1"
+            ]
+          },
+          {
+            "name": "Unattributed",
+            "bytes": 88629469096,
+            "unattributed": true,
+            "notStored": false,
+            "stale": false,
+            "scannedAt": null,
+            "errors": 0,
+            "hardLinks": "unknown"
+          }
+        ]
+      },
+      {
+        "id": "[\"disk9\"]",
+        "devices": [
+          {
+            "name": "disk9",
+            "model": "Samsung T7"
+          }
+        ],
+        "mounts": [
+          "/Volumes/T7"
+        ],
+        "usedBytes": 419134468096,
+        "capacityBytes": 494384795648,
+        "overageBytes": 0,
+        "groups": [
+          {
+            "name": "Unattributed",
+            "bytes": 419134468096,
+            "unattributed": true,
+            "notStored": false,
+            "stale": false,
+            "scannedAt": null,
+            "errors": 0,
+            "hardLinks": "unknown"
+          }
+        ]
+      }
+    ]
+  }
+]

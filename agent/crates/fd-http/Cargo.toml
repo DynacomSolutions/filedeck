@@ -11,6 +11,7 @@ axum.workspace = true
 fd-core.workspace = true
 fd-events.workspace = true
 fd-fs.workspace = true
+fd-groups.workspace = true
 fd-store.workspace = true
 fd-watch.workspace = true
 bytes.workspace = true
