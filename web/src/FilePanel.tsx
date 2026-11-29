@@ -132,7 +132,7 @@ function StoreSummary({ entries, complete, buckets }: { entries: Entry[]; comple
   const n = (k: number, one: string, many: string) => `${k.toLocaleString()} ${k === 1 ? one : many}`;
   return (
     <div className="muted pad fp-summary" role="note">
-      {buckets ? n(t.folders, "bucket", "buckets") : <>{n(t.folders, "folder", "folders")}, {n(t.files, "object", "objects")}</>}
+      {buckets ? n(t.folders, "tenant or bucket", "tenants and buckets") : <>{n(t.folders, "folder", "folders")}, {n(t.files, "object", "objects")}</>}
       {buckets ? (complete ? null : <>. The listing is not complete.</>) : t.bytes !== null ? <>, {fmtSize(t.bytes)} in this folder</> : <>. The listing is not complete, so no total size is shown.</>}
     </div>
   );
@@ -1218,8 +1218,9 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
               return (
                 <tr key={en.path} {...itemProps(en, isDir, "", dataFrom + i, "row")}>
                   <td role="gridcell" className={"name" + (renaming === en.path ? " renaming" : "")}>
-                    <FileIcon className="ico" dir={isDir} type={en.type} />
+                    <FileIcon className="ico" dir={isDir} type={en.type} locked={!!en.locked} />
                     <span className="visually-hidden">{entryKind(en)}, </span>
+                    {en.locked && <span className="visually-hidden">hidden by policy, </span>}
                     {nameEditor(en)}
                     {gitCol && <div className="git-inline">{gitMark(en, isDir)}</div>}
                     {en.type === "symlink" && (
