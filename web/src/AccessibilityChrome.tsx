@@ -45,7 +45,7 @@ function pageTitle() {
 }
 
 /** Adds a skip target and keeps the browser title useful as panels and dialogs change. */
-export function AccessibilityChrome({ statusPage = false }: { statusPage?: boolean }) {
+export function AccessibilityChrome() {
   useEffect(() => {
     const main = document.querySelector<HTMLElement>("main");
     if (main) {
@@ -54,7 +54,7 @@ export function AccessibilityChrome({ statusPage = false }: { statusPage?: boole
     }
 
     const updateTitle = () => {
-      document.title = statusPage ? `Jobs and status · ${APP_TITLE}` : pageTitle();
+      document.title = pageTitle();
     };
     const observer = new MutationObserver(updateTitle);
     observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-label", "aria-labelledby", "aria-modal", "aria-hidden", "class", "hidden", "style"] });
@@ -65,7 +65,7 @@ export function AccessibilityChrome({ statusPage = false }: { statusPage?: boole
       observer.disconnect();
       document.removeEventListener("focusin", updateTitle);
     };
-  }, [statusPage]);
+  }, []);
 
-  return <a className="skip-navigation" data-nav href="#filedeck-main">{statusPage ? "Skip to jobs and status" : "Skip to file panels"}</a>;
+  return <a className="skip-navigation" data-nav href="#filedeck-main">Skip to file panels</a>;
 }

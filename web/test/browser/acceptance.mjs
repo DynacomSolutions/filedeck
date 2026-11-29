@@ -293,6 +293,15 @@ async function installFixture(page, opts = {}) {
       return json({ nodes: opts.status.nodes.filter(({ node }) => !selected || node === selected) });
     }
     if (opts.status && pathname === '/api/groups') return json({ error: 'not found' }, 404);
+    if (opts.status && /\/api\/nodes\/[^/]+\/api\/v1\/disk-pressure\/stream$/.test(pathname)) {
+      // what an account with one grant is given (status-view.ts): its own disk and folder, and every other disk as one part with its load only
+      const disk = (name, mounts, extra = {}) => ({ name, dev: '', mounts, util: 0.4, rIops: 12, wIops: 8, rBps: 4096, wBps: 2048, queueDepth: 1.2, rAwaitMs: 1, wAwaitMs: 2, inflight: 1, consumers: [], ...extra });
+      const snapshot = { type: 'snapshot', node: nodeName, at: Date.now(), intervalMs: 1000, source: 'proc', psi: { some: { avg10: 0.1, avg60: 0, avg300: 0 }, full: { avg10: 0.2, avg60: 0, avg300: 0 } },
+        disks: [disk('nvme0n1', ['/srv/share'], { consumers: [{ kind: 'path', id: 'path:/srv/share/projects', label: '/srv/share/projects', path: '/srv/share/projects', rIops: 6, wIops: 4, rBps: 2048, wBps: 1024 }, { kind: 'process', id: 'pid:11:1', label: 'my-sync', pid: 11, comm: 'my-sync', rIops: 2, wIops: 1, rBps: 512, wBps: 256 }, { kind: 'path', id: 'restricted', label: 'No access', restricted: true, rIops: 40, wIops: 30, rBps: 81920, wBps: 40960 }] }), disk('No access', [], { util: 0.9, rIops: 50, wIops: 60, restricted: true })] };
+      return route.fulfill({ status: 200, contentType: 'application/x-ndjson', body: '{"type":"ready"}\n' + JSON.stringify(snapshot) + '\n' });
+    }
+    if (opts.status && /\/api\/nodes\/[^/]+\/api\/v1\/pressure$/.test(pathname)) return json({ node: nodeName, at: Date.now(), filesystems: [{ path: '/srv/share', level: 'ok', availBytes: 5e9, sizeBytes: 1e10, freePercent: 50, loss1h: 0, loss6h: 0, growthBreach: false, at: Date.now() }] });
+    if (opts.status && pathname === '/api/v1/disk-pressure/nodes') return json([{ node: nodeName, state: 'ok', disks: [{ name: 'nvme0n1', util: 0.42, psiFull10: 0.01 }] }, { node: 'fixture-offline', state: 'unavailable', disks: [] }]);
     if (opts.status && pathname === '/api/diff/jobs') return json({ jobs: [] });
     if (pathname.endsWith('/api/jobs')) return json({ jobs: pathname.includes('/' + nodeName + '/') ? opts.status?.jobs ?? [] : [] });
     if (pathname === '/api/ops/jobs' && req.method() === 'POST') {
@@ -3442,7 +3451,7 @@ async function verifyGroupedStorage(browser, width, scheme) {
       drive('disk0', [
         group('Projects', 414, io(640_000, 120_000), { paths: ['/data/projects'] }),
         group('Media', 160, io(210_000, 750_000), { stale: true, paths: ['/data/media'] }),
-        group('Other (no access)', 40, undefined, { restricted: true }),
+        group('No access', 40, undefined, { restricted: true }),
         group('Unattributed', 75, undefined, { unattributed: true }),
       ], io(6_000_000, 4_000_000)),
       drive('disk1', [group('Workspace', 108, io(400_000, 550_000), { paths: ['/work'] })], { ...io(1_000_000, 2_000_000), write: null }),
@@ -3450,7 +3459,7 @@ async function verifyGroupedStorage(browser, width, scheme) {
     { node: 'Archive', drives: [drive('disk2', [group('Backups', 251, io(100_000, 200_000))], io(2_000_000, 3_000_000))] },
   ];
   // an account with one grant (/srv/share): the drive that holds it, and every other drive of the node as one part with a size only
-  const restrictedGroup = (size) => group('Other (no access)', size, undefined, { restricted: true });
+  const restrictedGroup = (size) => group('No access', size, undefined, { restricted: true });
   const oneGrant = [{ node: 'Studio', drives: [
     drive('disk0', [group('Share', 120, io(300_000, 100_000), { paths: ['/srv/share'] }), restrictedGroup(30), group('Unattributed', 20, undefined, { unattributed: true })], io(2_000_000, 1_000_000)),
     { id: 'restricted', restricted: true, devices: [], mounts: [], usedBytes: null, capacityBytes: null, overageBytes: 0, groups: [restrictedGroup(500)] },
@@ -3473,7 +3482,7 @@ async function verifyGroupedStorage(browser, width, scheme) {
   const button = page.getByRole('button', { name: 'Storage', exact: true });
   const state = () => JSON.parse(new URL(page.url()).searchParams.get('s') ?? 'null');
   // a phone shows one panel at a time, and a strip of tabs names them all
-  const panelCount = () => (width === 390 ? page.locator('nav[aria-label="Panels"] button').count() : page.locator('[data-fp]').count());
+  const panelCount = async () => (width === 390 ? (await page.locator('nav[aria-label="Panels"] button').count()) || (await page.locator('[data-fp]').count()) : page.locator('[data-fp]').count());
   const views = () => {
     const found = [];
     const walk = (t) => (t.k ? t.k.forEach(walk) : found.push(t));
@@ -3506,8 +3515,16 @@ async function verifyGroupedStorage(browser, width, scheme) {
     if (process.env.FILEDECK_STORAGE_SCREENSHOTS) {
       await page.screenshot({ path: resolve(evidenceDir, `storage-${width}-${scheme}-size.png`), animations: 'disabled' });
     }
+    if (process.env.FILEDECK_MATCH_SHOTS && width === 1440) {
+      // the panel alone, to put beside the dashboard's fullscreen chart (the headlamp-match harness)
+      await page.evaluate(() => document.activeElement instanceof HTMLElement && document.activeElement.blur());
+      await panel.screenshot({ path: resolve(evidenceDir, `filedeck-${scheme}-match-r1.png`), animations: 'disabled' });
+      await chart.getByRole('button', { name: /^Studio \/ disk0,/ }).evaluate((el) => el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })));
+      await panel.screenshot({ path: resolve(evidenceDir, `filedeck-${scheme}-hover-match-r1.png`), animations: 'disabled' });
+      await chart.getByRole('button', { name: /^Studio \/ disk0,/ }).evaluate((el) => el.dispatchEvent(new MouseEvent('mouseout', { bubbles: true })));
+    }
     // the restricted part is named, not hidden, and holds no path
-    await chart.getByRole('button', { name: /Other \(no access\), .*Folders you cannot open/ }).waitFor();
+    await chart.getByRole('button', { name: /No access, .*You do not have access to this/ }).waitFor();
     const entries = await page.evaluate(() => history.length);
     for (const [name, file] of [['Storage size', 'size'], ['Read pressure', 'read'], ['Write pressure', 'write']]) {
       await mode(name).click();
@@ -3516,18 +3533,21 @@ async function verifyGroupedStorage(browser, width, scheme) {
       const studio = chart.getByRole('button', { name: /^Studio,/ });
       assert.equal((await studio.locator('title').textContent()).includes('Partial IO samples'), file === 'write');
       assert.equal(await studio.locator('..').locator('path[fill$="-partial)"]').count(), file === 'write' ? 1 : 0);
-      if (file !== 'size') {
-        const slice = chart.getByRole('button', { name: file === 'read' ? /disk0 \/ Projects,/ : /disk0 \/ Media,/ });
-        assert.equal((await studio.getAttribute('fill')).toLowerCase(), hues[0]);
-        assert.equal((await slice.getAttribute('fill')).toLowerCase(), hues[0]);
-        const archive = (await chart.getByRole('button', { name: /^Archive,/ }).getAttribute('fill')).toLowerCase();
-        assert.notEqual(archive, hues[0], 'the other node has its own hue in the pressure view too');
-        assert.ok(/^#[0-9a-f]{6}$/.test(archive) && archive !== 'url(#' , 'the other node is drawn in its hue, not hatched');
+      // the dashboard's node-first sunburst: a node is the text colour at a faint tone (no fill colour), a drive has the hue of its sorted key
+      // (disk0, disk1 and disk2 are the first three hues), a group a shade of its drive's hue; the pressure views keep the hue in bands
+      assert.equal(await studio.getAttribute('fill'), null, 'a node is a tone of the text colour');
+      assert.ok(Number(await studio.evaluate((element) => getComputedStyle(element).fillOpacity)) > 0.19);
+      const huesAll = { light: ['#0072b2', '#e69f00', '#009e73'], dark: ['#56b4e9', '#f5b841', '#2fbf9b'] }[scheme];
+      const fillOf = async (name) => (await chart.getByRole('button', { name }).getAttribute('fill')).toLowerCase();
+      if (file === 'size') {
+        assert.equal(await fillOf(/^Studio \/ disk0,/), huesAll[0]);
+        assert.equal(await fillOf(/^Studio \/ disk1,/), huesAll[1]);
+        assert.equal(await fillOf(/^Archive \/ disk2,/), huesAll[2]);
+        assert.equal(await fillOf(/disk0 \/ Projects,/), huesAll[0]);
+        assert.notEqual(await fillOf(/disk0 \/ Media,/), huesAll[0], 'the next group of a drive is a shade of the hue');
       } else {
-        // size view: one hue for each node (the headlamp palette), shades of it below
-        assert.equal((await studio.getAttribute('fill')).toLowerCase(), hues[0]);
-        assert.equal((await chart.getByRole('button', { name: /^Archive,/ }).getAttribute('fill')).toLowerCase(), hues[1]);
-        assert.notEqual(await chart.getByRole('button', { name: /disk0 \/ Projects,/ }).getAttribute('fill'), hues[0]);
+        // the group with the most throughput is the hue at full strength
+        assert.equal(await fillOf(file === 'read' ? /disk0 \/ Projects,/ : /disk0 \/ Media,/), huesAll[0]);
       }
       if (process.env.FILEDECK_STORAGE_SCREENSHOTS) {
         await page.screenshot({ path: resolve(evidenceDir, `storage-${width}-${scheme}-${file}.png`), animations: 'disabled' });
@@ -3592,6 +3612,25 @@ async function verifyGroupedStorage(browser, width, scheme) {
       await chart.waitFor();
       await page.keyboard.press('Alt+s');
       assert.equal(await page.locator('[data-view="storage"]').count(), 1);
+      // the file panels can all be closed: a layout of the storage view alone is allowed, and it is the address
+      while (await page.locator('[data-fp]:not([data-view])').count()) await page.locator('[data-fp]:not([data-view]) button[aria-label="Close panel"]').first().click();
+      assert.equal(await page.locator('[data-fp]').count(), 1, 'only the storage view is left');
+      const alone = state().t;
+      assert.ok(alone.vw && !alone.k, 'the address holds a layout of the view alone');
+      await page.reload();
+      await chart.waitFor();
+      assert.equal(await page.locator('[data-fp]').count(), 1, 'a reload restores the view alone');
+      assert.equal(await page.locator('[data-fp]:not([data-view])').count(), 0);
+      if (process.env.FILEDECK_STORAGE_SCREENSHOTS) {
+        await page.screenshot({ path: resolve(evidenceDir, `storage-${width}-${scheme}-view-alone.png`), animations: 'disabled' });
+      }
+      // a folder of a slice opens a file panel next to the view
+      const slice = chart.getByRole('button', { name: /disk0 \/ Projects,/ });
+      await slice.focus();
+      await slice.press('Enter');
+      await details.getByRole('button', { name: /Open \/data\/projects in a file panel/ }).click();
+      await page.waitForFunction(() => document.querySelectorAll('[data-fp]').length === 2);
+      assert.equal(await page.locator('[data-fp]:not([data-view])').count(), 1, 'a file panel opens beside the view');
     }
 
     // old links go into the app with the panel open, with the node, the colour mode and the slice kept
@@ -3605,7 +3644,7 @@ async function verifyGroupedStorage(browser, width, scheme) {
       await details.getByRole('heading', { name: 'Projects' }).waitFor();
       const redirected = new URL(page.url());
       assert.equal(redirected.pathname, '/');
-      assert.equal(await panelCount(), 2, 'a file panel opens beside it');
+      assert.equal(await panelCount(), 1, 'the view opens alone: no file panel is added');
       assert.equal(await selector.inputValue(), 'Studio');
       assert.equal(await mode('Write pressure').getAttribute('aria-pressed'), 'true');
       if (process.env.FILEDECK_STORAGE_SCREENSHOTS && href === old[0]) {
@@ -3619,13 +3658,13 @@ async function verifyGroupedStorage(browser, width, scheme) {
     if (width === 390) await page.getByRole('button', { name: 'Open navigation' }).click();
     await button.click();
     await chart.getByRole('button', { name: /disk0 \/ Share,/ }).waitFor();
-    const restrictedDrive = chart.getByRole('button', { name: /Studio \/ Other \(no access\),/ });
+    const restrictedDrive = chart.getByRole('button', { name: /Studio \/ No access,/ });
     await restrictedDrive.first().waitFor();
     assert.equal(await panel.getByText('Payroll').count(), 0);
     assert.equal(await panel.locator('.storage-mark-label').filter({ hasText: 'Unattributed' }).count() <= 1, true);
     await restrictedDrive.first().focus();
     await restrictedDrive.first().press('Enter');
-    await details.getByText('holds drives that your account cannot open').waitFor();
+    await details.getByText('You do not have access to this').first().waitFor();
     assert.equal(await details.getByText('Mounted at').count(), 0);
     assert.equal(await details.getByText('Filesystem capacity unavailable').count(), 0);
     if (process.env.FILEDECK_STORAGE_SCREENSHOTS) {
@@ -3715,55 +3754,77 @@ async function verifyJobsStatus(browser) {
     const nodesBody = { nodes: [{ name: nodeName, online: true }, { name: 'fixture-offline', online: false }] };
     const mobile = size === 'narrow' && browser.browserType().name() === 'chromium';
     const { page, context } = await openPage(browser, { viewport, colorScheme, mobile, fixture: { status, nodesBody, requests }, initScripts: [stream] });
-    const nav = page.getByRole('navigation', { name: 'Status sections' });
-    const widthFits = () => page.locator('.status-page').evaluate((el) => el.scrollWidth <= el.clientWidth);
-    const audit = async (section) => {
-      assert.equal(await widthFits(), true, section + ' fits at ' + size);
-      await runAxe(page, section + ' ' + size, failures);
-      if (stamp) await page.locator('.status-wrap').screenshot({
-        path: resolve(evidenceDir, `status-${section}-${size}-${stamp}.png`),
-        style: 'html, body, #root, .status-page { height: auto !important; overflow: visible !important; }',
-      });
+    const panel = (kind) => page.locator(`[data-view="${kind}"]`);
+    const state = () => JSON.parse(new URL(page.url()).searchParams.get('s') ?? 'null');
+    const viewLeaf = (kind) => {
+      const found = [];
+      const walk = (t) => (t.k ? t.k.forEach(walk) : found.push(t));
+      walk(state().t);
+      return found.find((leaf) => leaf.vw?.k === kind)?.vw;
     };
-    const section = (name) => nav.getByRole('link', { name, exact: true });
+    const widthFits = (kind) => panel(kind).locator('.view-body').evaluate((el) => el.scrollWidth <= el.clientWidth + 1);
+    const audit = async (kind, name) => {
+      assert.equal(await widthFits(kind), true, name + ' fits at ' + size);
+      await runAxe(page, name + ' ' + size, failures);
+      if (stamp) {
+        await panel(kind).screenshot({ path: resolve(evidenceDir, `status-${name}-${size}-${stamp}.png`) });
+        await page.screenshot({ path: resolve(evidenceDir, `status-${name}-${size}-page-${stamp}.png`), animations: 'disabled' });
+      }
+    };
+    // One view panel at a time in this check: every other one is closed first (a closed events panel stops its stream), then the sidebar
+    // button of the view is pressed (in the drawer on a phone).
+    const openView = async (kind, name) => {
+      while (await page.locator('[data-view]').count()) await page.locator('[data-view] button[aria-label^="Close the"]').first().click();
+      if (size === 'narrow') await page.getByRole('button', { name: 'Open navigation' }).click();
+      const button = page.getByRole('button', { name, exact: true });
+      if (stamp && kind === 'nodes') await page.screenshot({ path: resolve(evidenceDir, `status-sidebar-buttons-${size}-${stamp}.png`), animations: 'disabled' });
+      assert.equal((await button.innerText()).trim(), name, 'the button has its name as text');
+      await button.click();
+      await panel(kind).waitFor();
+      assert.equal(await panel(kind).evaluate((element) => element.contains(document.activeElement)), true, name + ': keyboard focus moves into the panel');
+    };
     const streamState = () => page.evaluate(() => window.statusStreams.at(-1));
+    const select = (kind) => panel(kind).getByLabel('Node', { exact: true });
+    const openEvents = async () => {
+      await openView('events', 'Live events');
+      await select('events').selectOption(nodeName);
+    };
     try {
       await page.locator('button[aria-controls="jobs-panel"]').click();
-      await page.getByRole('link', { name: 'Open jobs and status' }).click();
-      const title = page.getByRole('heading', { name: 'Jobs and status' });
+      await page.getByRole('button', { name: 'Open jobs and status' }).click();
+      const title = panel('jobs').getByRole('heading', { name: 'Job status' });
       await title.waitFor();
+      assert.equal(new URL(page.url()).pathname, '/', 'a panel of the app, never another page');
       const job = page.getByRole('button', { name: 'Scan /work' });
       await job.focus();
       await job.press('Enter');
       await expectText(page, 'Data processed');
       assert.equal(await job.getAttribute('aria-expanded'), 'true');
-      assert.match(new URL(page.url()).searchParams.get('job'), /^agent:/);
+      assert.match(viewLeaf('jobs').j, /^agent:/);
       await page.reload();
       await expectText(page, 'Data processed');
       await page.getByRole('list', { name: 'Jobs', exact: true }).getByText('Destination is read-only.').scrollIntoViewIfNeeded();
-      await title.scrollIntoViewIfNeeded();
-      await audit('jobs');
-      assert.equal(await page.getByRole('option', { name: 'fixture-offline (offline)' }).count(), 1);
+      await audit('jobs', 'jobs');
+      assert.equal(await panel('jobs').getByRole('option', { name: 'fixture-offline (offline)' }).count(), 1);
       assert.equal(requests.some((path) => path.startsWith('/api/nodes/fixture-offline/api/jobs')), false, 'do not poll jobs on an offline node');
+      // the status view does not announce or notify a second time: the app's own tray does
+      assert.equal(await panel('jobs').locator('[role=status].sr-only').count(), 0);
 
-      await section('Node health').click();
+      await openView('nodes', 'Node health');
       await expectText(page, 'The agent returned HTTP 401.');
       await page.getByText('Dropped readers').scrollIntoViewIfNeeded();
-      await title.scrollIntoViewIfNeeded();
-      await audit('nodes');
-
-      await page.getByLabel('Node', { exact: true }).selectOption(nodeName);
+      await audit('nodes', 'nodes');
+      const entries = await page.evaluate(() => history.length);
+      await select('nodes').selectOption(nodeName);
       await expectText(page, 'Not stored yet');
-      assert.equal(new URL(page.url()).pathname, '/status/' + nodeName);
-      await page.goBack();
-      await expectText(page, 'Scan coverage, watcher activity and journal health.');
-      assert.equal(new URL(page.url()).pathname, '/status');
-      assert.equal(await title.evaluate((el) => el === document.activeElement), true);
-      await page.goForward();
+      // the node is an option of the panel: it is in the address, and it replaces the history entry
+      assert.equal(viewLeaf('nodes').n, nodeName);
+      assert.equal(await page.evaluate(() => history.length), entries);
+      await page.reload();
       await expectText(page, 'Not stored yet');
-      assert.equal(new URL(page.url()).pathname, '/status/' + nodeName);
+      assert.equal(await select('nodes').inputValue(), nodeName);
 
-      await section('Live events').click();
+      await openEvents();
       await page.getByLabel('Path prefix').fill('/work');
       await page.getByLabel('Glob').fill('*.log');
       await page.getByRole('button', { name: 'Apply paths' }).click();
@@ -3771,13 +3832,14 @@ async function verifyJobsStatus(browser) {
       await page.getByLabel('Entry type').selectOption('file');
       await expectText(page, '/work/report.log');
       assert.deepEqual((await streamState()).query, { node: nodeName, prefix: '/work', glob: '*.log', kind: 'modify', type: 'file' });
+      assert.deepEqual(viewLeaf('events'), { k: 'events', n: nodeName, p: '/work', g: '*.log', c: 'modify', e: 'file' });
       await page.reload();
       await expectText(page, '/work/report.log');
       assert.equal(await page.getByLabel('Glob').inputValue(), '*.log');
       assert.equal(await page.getByLabel('Kind').inputValue(), 'modify');
-      await audit('events');
+      await audit('events', 'events');
       const streamsBeforeSkip = await page.evaluate(() => window.statusStreams.length);
-      const skip = page.getByRole('link', { name: 'Skip to jobs and status' });
+      const skip = page.getByRole('link', { name: 'Skip to file panels' });
       await skip.focus();
       await skip.press('Enter');
       assert.equal(new URL(page.url()).hash, '#filedeck-main');
@@ -3787,11 +3849,11 @@ async function verifyJobsStatus(browser) {
       assert.equal(await page.evaluate(() => window.statusStreams.length), streamsBeforeSkip, 'fragment history keeps the current stream');
       assert.equal((await streamState()).aborted, false);
 
-      await page.getByRole('button', { name: 'Pause' }).click();
+      await panel('events').getByRole('button', { name: 'Pause' }).click();
       assert.equal((await streamState()).aborted, true);
-      await page.getByRole('button', { name: 'Clear' }).click();
+      await panel('events').getByRole('button', { name: 'Clear' }).click();
       await expectText(page, 'No events received.');
-      await page.getByRole('button', { name: 'Resume' }).click();
+      await panel('events').getByRole('button', { name: 'Resume' }).click();
       await expectText(page, '/work/report.log');
       assert.equal((await streamState()).query.since, 'fixture:3');
 
@@ -3806,12 +3868,36 @@ async function verifyJobsStatus(browser) {
       });
       assert.equal((await streamState()).aborted, false);
 
-      await section('Node health').click();
+      // closing the panel stops its stream
+      await panel('events').getByRole('button', { name: 'Close the live events view' }).click();
+      await panel('events').waitFor({ state: 'detached' });
       assert.equal((await streamState()).aborted, true);
       assert.equal(await page.getByRole('link', { name: 'Storage', exact: true }).count(), 0, 'Storage is a panel of the app, not a status page');
 
+      // disk pressure is a panel too, with its own button
+      await openView('disk', 'Disk pressure');
+      await panel('disk').getByRole('heading', { name: 'Disk pressure' }).first().waitFor();
+      await audit('disk', 'disk');
+
+      // the old status addresses go into the app, with the panel open and the node and filters kept
+      const landings = [
+        ['/status', 'jobs', {}],
+        ['/status?section=jobs&jobs=failed', 'jobs', { f: 'failed' }],
+        ['/status/' + nodeName + '?section=nodes', 'nodes', { n: nodeName }],
+        ['/status/' + nodeName + '?section=events&prefix=%2Fwork&glob=*.log&kind=modify&type=file', 'events', { n: nodeName, p: '/work', g: '*.log', c: 'modify', e: 'file' }],
+        ['/status/' + nodeName + '/disk/nvme0n1?top=5&consumer=process', 'disk', { n: nodeName, d: 'nvme0n1', t: 5, x: 'process' }],
+      ];
+      for (const [href, kind, options] of landings) {
+        await page.goto(new URL(href, baseURL).href);
+        await panel(kind).waitFor();
+        assert.equal(new URL(page.url()).pathname, '/', href);
+        assert.deepEqual(viewLeaf(kind), { k: kind, ...options }, href);
+        assert.equal(await page.locator('[data-view]').count(), 1, href + ': the view opens');
+        if (stamp) await page.screenshot({ path: resolve(evidenceDir, `status-old-link-${kind}-${size}-${stamp}.png`), animations: 'disabled' });
+      }
+
       if (size === 'desktop') {
-        await section('Live events').click();
+        await openEvents();
         await expectText(page, '/work/report.log');
         await page.evaluate(() => window.statusEmit(Array.from({ length: 497 }, (_, i) => ({ kind: 'modify', path: '/work/buffer-' + i }))));
         await expectText(page, 'Showing 500 of up to 500 recent events');
@@ -3823,7 +3909,7 @@ async function verifyJobsStatus(browser) {
         await row.dispose();
 
         await page.clock.install();
-        await section('Node health').click();
+        await openView('nodes', 'Node health');
         const before = await page.evaluate(() => {
           window.statusReplies.push(
             { line: '{bad}\n' },
@@ -3832,7 +3918,7 @@ async function verifyJobsStatus(browser) {
           );
           return window.statusStreams.length;
         });
-        await section('Live events').click();
+        await openEvents();
         await expectText(page, 'Reconnecting…');
         await page.clock.fastForward(3000);
         await page.waitForFunction((n) => window.statusStreams.length === n, before + 2);
@@ -3852,6 +3938,40 @@ async function verifyJobsStatus(browser) {
     }
   }
   assert.deepEqual(failures, [], 'the jobs and status sections pass axe in both themes');
+
+  // a signed-in account that is not an administrator has every view: the hub answers each with only what the account may open
+  const plain = await openPage(browser, { viewport: { width: 1365, height: 900 }, colorScheme: 'light', fixture: { status, nodesBody: { nodes: [{ name: nodeName, online: true }] }, requests: [], account: 'ann' } });
+  try {
+    const names = await plain.page.locator('.side-views button').allInnerTexts();
+    assert.deepEqual(names.map((name) => name.trim()), ['Storage', 'Job status', 'Disk pressure', 'Node health', 'Live events']);
+    // an old link to a view that was for administrators opens the panel with data, and no message about administrators
+    await plain.page.goto(new URL('/status?section=nodes', baseURL).href);
+    await plain.page.locator('[data-view="nodes"]').getByText('The agent returned HTTP 401.').waitFor();
+    assert.equal(await plain.page.getByText('administrator account').count(), 0);
+    if (stamp) await plain.page.screenshot({ path: resolve(evidenceDir, `status-nodes-plain-account-${stamp}.png`), animations: 'disabled' });
+    await plain.page.goto(new URL('/status?section=disk', baseURL).href);
+    await plain.page.locator('[data-view="disk"]').getByText('Select a node to open its live disk view.').waitFor();
+    if (stamp) await plain.page.screenshot({ path: resolve(evidenceDir, `status-disk-plain-account-${stamp}.png`), animations: 'disabled' });
+    // one node: the account's own disk and folder, and the rest as one part that names no device, mount, folder or workload
+    await plain.page.goto(new URL('/status/' + nodeName + '/disk', baseURL).href);
+    const folded = plain.page.locator('[data-view="disk"] section.disk-card').filter({ has: plain.page.getByRole('heading', { name: 'No access', exact: true }) });
+    await folded.waitFor();
+    assert.equal(await folded.getByText('Top consumers').count(), 0, 'the folded part names no workload or folder');
+    assert.equal(await folded.getByRole('link').count(), 0, 'the folded part cannot be opened');
+    await plain.page.locator('[data-view="disk"]').getByText('/srv/share/projects').first().waitFor();
+    // the consumers: its own folder and its own process by name, and the rest as one No access row that keeps the load
+    const consumers = plain.page.locator('[data-view="disk"] table.disk-table');
+    await consumers.getByText('my-sync').waitFor();
+    assert.equal(await consumers.locator('tr.disk-restricted').count(), 1, 'one No access row');
+    assert.match(await consumers.locator('tr.disk-restricted').innerText(), /No access[\s\S]*You do not have access to this/);
+    assert.equal(await consumers.locator('tr.disk-restricted').getAttribute('title'), 'You do not have access to this');
+    await consumers.scrollIntoViewIfNeeded();
+    if (stamp) await plain.page.screenshot({ path: resolve(evidenceDir, `status-disk-consumers-plain-account-${stamp}.png`), animations: 'disabled' });
+    await folded.scrollIntoViewIfNeeded();
+    if (stamp) await plain.page.screenshot({ path: resolve(evidenceDir, `status-disk-folded-plain-account-${stamp}.png`), animations: 'disabled' });
+  } finally {
+    await plain.context.close();
+  }
 }
 
 const allChecks = [

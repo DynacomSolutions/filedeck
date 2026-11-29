@@ -29,13 +29,21 @@ export interface SearchForm {
 export const EMPTY_SEARCH: SearchForm = { q: "", mode: "name", ic: true, content: "", cre: false, cic: true, types: "all" };
 
 export const STORAGE_MODES = ["size", "read", "write"] as const;
+export const CHANGE_KINDS = ["create", "delete", "modify", "close_write", "attrib", "move"] as const;
+export const CONSUMER_KINDS = ["cgroup", "process", "path"] as const;
+export const JOB_FILTERS = ["active", "recent", "failed"] as const;
 /**
- * A panel that shows a status view instead of a folder (the storage sunburst now). It is a leaf like any other: it splits, docks,
- * closes and is restored from the URL with the rest of the layout. Its `node` is "" and its `path` is "/", never read. The view's own
- * options (`node`, `mode`, `slice`) are filters: they replace the history entry, as every other panel option does.
+ * A panel that shows a status view instead of a folder (the storage sunburst, jobs and node status, node health, live events and disk
+ * pressure). It is a leaf like any other: it splits, docks, closes and is restored from the URL with the rest of the layout. Its `node` is ""
+ * and its `path` is "/", never read. The view's own options are filters: they replace the history entry, as every other panel option does.
  */
-export type LeafView = { kind: "storage"; node: string | null; mode: typeof STORAGE_MODES[number]; slice: string | null };
-export const VIEW_KINDS = ["storage"] as const;
+export type LeafView =
+  | { kind: "storage"; node: string | null; mode: typeof STORAGE_MODES[number]; slice: string | null }
+  | { kind: "jobs"; node: string | null; filter?: typeof JOB_FILTERS[number]; job?: string }
+  | { kind: "nodes"; node: string | null }
+  | { kind: "events"; node: string | null; prefix?: string; glob?: string; change?: typeof CHANGE_KINDS[number]; entry?: "file" | "dir" }
+  | { kind: "disk"; node: string | null; disk?: string; top?: number; consumer?: typeof CONSUMER_KINDS[number] };
+export const VIEW_KINDS = ["storage", "jobs", "nodes", "events", "disk"] as const;
 
 /** One file-browser panel. Everything here is mirrored into the URL. */
 export interface Leaf {
@@ -166,7 +174,8 @@ export function viewCloseTarget(index: number, routeStart: number): number | nul
 }
 
 // Compact wire format (short keys keep shared links readable).
-type WView = { k: LeafView["kind"]; n?: string; m?: string; s?: string };
+/** compact keys of a view panel: k kind, n node; storage m mode s slice; jobs f filter j job; events p prefix g glob c change e entry; disk d disk t top x consumer */
+type WView = { k: LeafView["kind"]; n?: string; m?: string; s?: string; f?: string; j?: string; p?: string; g?: string; c?: string; e?: string; d?: string; t?: number; x?: string };
 type WLeaf = { i: string; n: string; p: string; vw?: WView; s?: string; m?: string[]; o?: string; h?: 0 | 1; v?: [string, number] | [string, number, "p" | "w"]; pt?: "details" | "git" | "permissions"; wp?: string; c?: string; pe?: 1; e?: [string, string]; gd?: [string, string]; q?: string; z?: WSearch; w?: "g" | "l"; x?: 1 };
 type WSearch = { q?: string; m?: string; s?: 1; c?: string; r?: 1; k?: 1; t?: string };
 type WSplit = { i: string; d: "h" | "v"; k: WTree[]; z?: number[] };
@@ -193,10 +202,25 @@ const toWire = (t: Tree, withSels = true): WTree => {
   if (t.kind === "split") return { i: t.id, d: t.dir === "horizontal" ? "h" : "v", k: t.children.map((c) => toWire(c, withSels)), ...(t.sizes ? { z: t.sizes.map((x) => Math.round(x * 10) / 10) } : {}) };
   const w: WLeaf = { i: t.id, n: t.node, p: t.path };
   if (t.view) {
-    const v: WView = { k: t.view.kind };
-    if (t.view.node) v.n = t.view.node;
-    if (t.view.mode !== "size") v.m = t.view.mode;
-    if (t.view.slice) v.s = t.view.slice;
+    const view = t.view;
+    const v: WView = { k: view.kind };
+    if (view.node) v.n = view.node;
+    if (view.kind === "storage") {
+      if (view.mode !== "size") v.m = view.mode;
+      if (view.slice) v.s = view.slice;
+    } else if (view.kind === "jobs") {
+      if (view.filter) v.f = view.filter;
+      if (view.job) v.j = view.job;
+    } else if (view.kind === "events") {
+      if (view.prefix) v.p = view.prefix;
+      if (view.glob) v.g = view.glob;
+      if (view.change) v.c = view.change;
+      if (view.entry) v.e = view.entry;
+    } else if (view.kind === "disk") {
+      if (view.disk) v.d = view.disk;
+      if (view.top) v.t = view.top;
+      if (view.consumer) v.x = view.consumer;
+    }
     w.vw = v;
     return w;
   }
@@ -284,6 +308,34 @@ function encodeWith(s: AppState, keep: { sync: boolean; sels: boolean; panels: b
 const str = (x: unknown): x is string => typeof x === "string";
 const DOCKS = ["left", "right", "top", "bottom"];
 
+const clip = (x: unknown, n: number) => (str(x) && x ? x.slice(0, n) : undefined);
+function viewFromWire(v: WView): LeafView | null {
+  const node = clip(v.n, 200) ?? null;
+  switch (v.k) {
+    case "storage": return { kind: "storage", node, mode: STORAGE_MODES.find((m) => m === v.m) ?? "size", slice: clip(v.s, 1000) ?? null };
+    case "jobs": {
+      const filter = JOB_FILTERS.find((f) => f === v.f);
+      const job = clip(v.j, 512);
+      return { kind: "jobs", node, ...(filter ? { filter } : {}), ...(job ? { job } : {}) };
+    }
+    case "nodes": return { kind: "nodes", node };
+    case "events": {
+      const prefix = clip(v.p, 4096);
+      const glob = clip(v.g, 4096);
+      const change = CHANGE_KINDS.find((k) => k === v.c);
+      const entry = v.e === "file" || v.e === "dir" ? v.e : undefined;
+      return { kind: "events", node, ...(prefix ? { prefix } : {}), ...(glob ? { glob } : {}), ...(change ? { change } : {}), ...(entry ? { entry } : {}) };
+    }
+    case "disk": {
+      const disk = clip(v.d, 200);
+      const consumer = CONSUMER_KINDS.find((k) => k === v.x);
+      const top = typeof v.t === "number" && Number.isInteger(v.t) && v.t >= 1 && v.t <= 100 ? v.t : undefined;
+      return { kind: "disk", node, ...(disk ? { disk } : {}), ...(top ? { top } : {}), ...(consumer ? { consumer } : {}) };
+    }
+    default: return null;
+  }
+}
+
 const fromWire = (w: unknown, depth = 0): Tree | null => {
   if (!w || typeof w !== "object" || depth > 8) return null;
   const o = w as Record<string, unknown>;
@@ -295,10 +347,8 @@ const fromWire = (w: unknown, depth = 0): Tree | null => {
     return { kind: "split", id: o.i, dir: o.d === "v" ? "vertical" : "horizontal", children: children as Tree[], ...(sizes ? { sizes } : {}) };
   }
   if (o.vw && typeof o.vw === "object") {
-    const v = o.vw as WView;
-    if (!VIEW_KINDS.includes(v.k)) return null;
-    const mode = STORAGE_MODES.find((m) => m === v.m) ?? "size";
-    return { kind: "leaf", id: o.i, node: "", path: "/", view: { kind: "storage", node: str(v.n) && v.n ? v.n.slice(0, 200) : null, mode, slice: str(v.s) && v.s ? v.s.slice(0, 1000) : null } };
+    const view = viewFromWire(o.vw as WView);
+    return view ? { kind: "leaf", id: o.i, node: "", path: "/", view } : null;
   }
   if (!str(o.n) || !str(o.p)) return null;
   const leaf: Leaf = { kind: "leaf", id: o.i, node: o.n, path: o.p };
@@ -347,8 +397,8 @@ export function folderLeaves(t: Tree): Leaf[] {
 }
 
 /**
- * The tree with a storage view beside the active panel (or the whole tree when it has none yet). A second call finds the open one and
- * returns the tree unchanged, with that panel's id as the one to focus.
+ * The tree with a view panel beside the active panel (or the whole tree when it has none yet). A second call for the same kind finds the
+ * open one and returns the tree unchanged, with that panel's id as the one to focus.
  */
 export function withView(t: Tree, view: LeafView, at: string, nextId: () => string): { tree: Tree; focus: string } {
   const open = leaves(t).find((l) => l.view?.kind === view.kind);
@@ -385,13 +435,31 @@ function folderFromWire(g: unknown, ids: string[]): FolderState | null {
   };
 }
 
+/**
+ * One panel of each view kind: a second Job status (or Storage, ...) in an address is dropped. The app opens a view once (`withView`), and the
+ * Job status panel reads the app's one jobs tray, so two of them would only fight over the job that is open.
+ */
+export function dedupeViews(t: Tree | null, seen: Set<string> = new Set()): Tree | null {
+  if (!t) return null;
+  if (t.kind === "leaf") {
+    if (!t.view) return t;
+    if (seen.has(t.view.kind)) return null;
+    seen.add(t.view.kind);
+    return t;
+  }
+  const children = t.children.map((c) => dedupeViews(c, seen)).filter((c): c is Tree => c !== null);
+  if (children.length === 0) return null;
+  if (children.length === 1) return children[0]!;
+  return { ...t, children, ...(children.length === t.children.length ? {} : { sizes: undefined }) };
+}
+
 /** Parse `?s=...`; null when absent or malformed (the app then starts fresh). */
 export function decodeState(search: string): AppState | null {
   try {
     const raw = new URLSearchParams(search).get("s");
     if (!raw) return null;
     const w = JSON.parse(raw) as Wire;
-    const tree = fromWire(w.t);
+    const tree = dedupeViews(fromWire(w.t));
     if (!tree) return null;
     const ids = leaves(tree).map((l) => l.id);
     if (new Set(ids).size !== ids.length) return null;

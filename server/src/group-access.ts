@@ -21,9 +21,9 @@ function foldInto(rest: StorageGroup | undefined, hidden: Omit<StorageGroup, "na
  * The storage view of one account (sign-in on), by what it may open (`mayOpen`: the same check as folder sizes, the account's own worker
  * for a system account, its grants for a virtual one).
  * - A group stays only when the account may open every folder of its rule. The bytes of the other groups on a drive go into one
- *   "Other (no access)" part, with no name, no path and no IO labels, so the totals stay right.
+ *   "No access" part, with no name, no path and no IO labels, so the totals stay right.
  * - A drive stays only when the account may open one of its mount points or one of its groups. Its mount points are named only where the
- *   account may open them. Every other drive of the node folds into one node-level "Other (no access)" drive: its size only, with no
+ *   account may open them. Every other drive of the node folds into one node-level "No access" drive: its size only, with no
  *   device, model, mount, capacity, overage or Unattributed figure.
  */
 export async function restrictGroups(

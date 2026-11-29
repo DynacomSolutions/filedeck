@@ -9,7 +9,7 @@ export interface GroupRule {
 }
 
 /** The name of the part of a drive that an account may not open (group-access.ts). */
-export const RESTRICTED_NAME = "Other (no access)";
+export const RESTRICTED_NAME = "No access";
 /** Names a rule may not take: the chart makes these parts itself, and a rule with one would clash with it. */
 const RESERVED_NAMES = ["unattributed", RESTRICTED_NAME.toLowerCase()];
 

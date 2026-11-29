@@ -211,6 +211,14 @@ export function sizeAccess(
       const ok = exact ? insideGrants(cfg.root, grants, p) : ((v: string) => grants.some((g) => g.path === "/" || v === g.path || v.startsWith(g.path + "/")))("/" + cleanVirtual(p).join("/"));
       if (!ok) throw new FsError(403, "outside your folders");
     },
+    async uid(c) {
+      // (act as root: the root process, uid 0)
+      const claim = claimOf(c);
+      if (isAsRoot(claim)) return 0;
+      // a virtual account runs as its `runAs` user, which other accounts share: it has no user id of its own, so it owns no workload
+      if (claim.kind === "virt") return undefined;
+      return (await specOf(c)).account.uid;
+    },
     owner: (c) => ownerOf(claimOf(c)),
     follows: (c, id) => o.followers.add(ownerOf(claimOf(c)), id),
     view(c, v) {

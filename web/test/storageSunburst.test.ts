@@ -42,8 +42,9 @@ test("rings partition the same space and preserve empty and unattributed states"
 
 test("single-node rings have valid paths, and pressure does not alter geometry", () => {
   const { slices } = storageSlices([nodes[0]!]);
-  assert.match(slicePath(slices[0]!), /^M [^A]+ A 95 95 0 1 1 .+ Z$/);
-  assert.equal(sliceLabel(slices[2]!)?.text, "Projects");
+  assert.match(slicePath(slices[0]!), /^M [^A]+ A 123\.42\d* 123\.42\d* 0 1 1 .+ A 95 95 0 1 0 .+ Z$/);
+  assert.equal(sliceLabel(slices[0]!)?.text, "Studio", "a node is named on its ring, as on the dashboard");
+  assert.equal(sliceLabel(slices[2]!), null, "a group is named by the legend, not on the ring");
   assert.equal(sliceValue(slices[2]!, "size"), 45);
   assert.equal(sliceValue(slices[2]!, "read"), 8);
   assert.equal(sliceValue(slices[2]!, "write"), 0);
@@ -64,10 +65,10 @@ test("old storage links redirect into the app and keep the node, mode and slice"
   // the node as a path segment, the old form of the status page
   const segment = decodeState(new URL(legacyViewUrl("/status/Blue%20Room", "?section=storage", "")!, "https://x.example").search)!;
   assert.deepEqual(segment.tree.kind === "leaf" && segment.tree.view, { kind: "storage", node: "Blue Room", mode: "size", slice: null });
-  // other status pages stay where they are
-  assert.equal(legacyViewUrl("/status", "", ""), null);
-  assert.equal(legacyViewUrl("/status", "?section=disk", ""), null);
+  // addresses that are not old pages stay where they are
   assert.equal(legacyViewUrl("/", "?section=storage", ""), null);
+  assert.equal(legacyViewUrl("/status/a/b/c", "", ""), null);
+  assert.equal(legacyViewUrl("/status/%E0%A4%A", "?section=storage", ""), null);
   assert.equal(statusRoute("/status", "?section=storage")!.section, "jobs");
   assert.equal(statusUrl({ node: null, section: "nodes" }), "/status?section=nodes");
 });
@@ -107,45 +108,76 @@ test("node throughput is partial only when some drives have samples for the sele
   assert.equal(storage.sliceHasPartialIO(archiveSlice, "write"), false);
 });
 
-test("the app exposes Storage as a real button that opens a panel, for every account", () => {
+test("the app exposes every view as a real button that opens a panel, for every account", () => {
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
-  assert.match(app, /<button type="button" className="side-view-btn"[^>]*onClick=\{onStorage\}>\s*<Ic\.HardDrive[^>]*\/> <span>Storage<\/span>/);
-  assert.doesNotMatch(app, /showStorage|account\.admin\) \{|href="\/status\?section=storage"/);
-  assert.match(app, /<Sidebar storageOpen=\{storageOpen\} onStorage=\{openStorage\}/);
-});
-
-test("the chart and server use the same storage response types", () => {
+  assert.match(app, /<button key=\{kind\} type="button" className="side-view-btn"[^>]*onClick=\{\(\) => onView\(kind\)\}>\s*<Icon size=\{16\} aria-hidden="true" \/> <span>\{title\}<\/span>/);
+  assert.doesNotMatch(app, /showStorage|href="\/status/);
+  assert.match(app, /<Sidebar views=\{viewButtons\} onView=\{openView\}/);
+  // no view is for administrators only: the agents filter each one by what the account may open
+  assert.match(app, /const viewButtons = VIEW_ORDER\.map\(\(kind\) => \(\{ kind, open: openKinds\.has\(kind\) \}\)\);/);
+  assert.doesNotMatch(app, /mayAdmin|VIEWS\[kind\]\.admin/);
+  const panel = readFileSync(new URL("../src/ViewPanel.tsx", import.meta.url), "utf8");
+  assert.deepEqual([...panel.matchAll(/^  (\w+): \{ title: "([^"]+)", Icon: \w+ \},$/gm)].map((m) => m[1]), ["storage", "jobs", "nodes", "events", "disk"]);
+  assert.doesNotMatch(panel, /admin/i);
+});test("the chart and server use the same storage response types", () => {
   const chart = readFileSync(new URL("../src/StorageSunburst.tsx", import.meta.url), "utf8");
   assert.match(chart, /from "\.\.\/\.\.\/server\/src\/group-types"/);
   assert.equal(existsSync(new URL("../src/storageTypes.ts", import.meta.url)), false);
 });
 
-test("pressure views keep each node's own hue, and a ring label loses whole words, never letters", () => {
+test("pressure views keep the hue of the drive in bands, and only a node is named on the ring, whole or not at all", () => {
   const { slices } = storageSlices(nodes);
   const maximums = storage.ringMaximums(slices, "read");
   for (const theme of ["light", "dark"] as const) {
-    const projects = storage.sliceFill(slices.find((s) => s.label === "Projects")!, "read", maximums, theme)!;
-    // the group of the first node is that node's first hue (Okabe-Ito blue) at full strength, not an orange or any shared ladder
-    assert.equal(projects.toLowerCase(), theme === "light" ? "#0072b2" : "#56b4e9");
+    const projects = storage.slicePaint(slices.find((s) => s.label === "Projects")!, "read", maximums, theme);
+    // the group with the most throughput has its drive's hue at full strength ("disk" is the only key of both nodes: the first hue)
+    assert.deepEqual(projects, { kind: "fill", fill: theme === "light" ? "#0072b2" : "#56b4e9" });
   }
-  const wide = { id: "x", label: "Photo archive 2024 backups", description: "", level: "group", node: "n", nodeIndex: 0, sibling: 0, start: 0, end: 0.9, bytes: 1 } as Slice;
-  assert.equal(storage.sliceLabel(wide)!.text, "Photo archive 2024");
-  const cut = storage.sliceLabel({ ...wide, end: 0.62 } as Slice)!;
-  assert.ok(!cut.text.endsWith("…") && wide.label.startsWith(cut.text) && cut.text.split(" ").length < 3, cut.text);
-  assert.equal(storage.sliceLabel({ ...wide, label: "Unattributed", end: 0.5 } as Slice), null, "one word that does not fit hides the label");
-  assert.ok(storage.sliceLabel(wide, true)!.size > storage.sliceLabel(wide)!.size, "a narrow chart draws larger text");
+  const wide = { id: "x", label: "Studio", description: "", level: "node", node: "n", nodeIndex: 0, colourIndex: 0, sibling: 0, start: 0, end: 1.5, bytes: 1 } as Slice;
+  assert.equal(storage.sliceLabel(wide)!.text, "Studio");
+  assert.equal(storage.sliceLabel({ ...wide, label: "A node with a very long name indeed", end: 0.6 } as Slice), null, "a name that does not fit is not cut: no label");
+  assert.equal(storage.sliceLabel({ ...wide, level: "group" } as Slice), null);
 });
 
 test("a part that an account may not open has its own slice id, even beside a rule of the same name", () => {
   const entry = (name: string, extra = {}) => ({ name, bytes: 1, scannedAt: 1, stale: false, notStored: false, errors: 0, hardLinks: "normal" as const, ...extra });
   const drive = { id: "d", devices: [{ name: "d", model: null }], mounts: [], usedBytes: 2, capacityBytes: 4, overageBytes: 0,
-    groups: [entry("Other (no access)"), entry("Other (no access)", { restricted: true })] };
+    groups: [entry("No access"), entry("No access", { restricted: true })] };
   const { slices } = storageSlices([{ node: "n", drives: [drive] }]);
   const ids = slices.map((s) => s.id);
   assert.equal(new Set(ids).size, ids.length, "no two slices share an id");
   // an id written before this change keeps its form
-  assert.equal(slices.find((s) => s.group && !s.group.restricted)!.id, JSON.stringify(["n", "d", "Other (no access)", false]));
-  assert.equal(storage.driveLabel({ ...drive, restricted: true, devices: [] } as never), "Other (no access)");
+  assert.equal(slices.find((s) => s.group && !s.group.restricted)!.id, JSON.stringify(["n", "d", "No access", false]));
+  assert.equal(storage.driveLabel({ ...drive, restricted: true, devices: [] } as never), "No access");
+});
+
+test("every old status page redirects into the app with its view, node and filters kept", () => {
+  const to = (path: string, search = "") => {
+    const url = new URL(legacyViewUrl(path, search, "#top")!, "https://filemanager.example");
+    assert.equal(url.pathname, "/");
+    assert.equal(url.hash, "#top");
+    const leaf = decodeState(url.search)!.tree;
+    return leaf.kind === "leaf" ? leaf.view : undefined;
+  };
+  assert.deepEqual(to("/status"), { kind: "jobs", node: null });
+  assert.deepEqual(to("/status", "?section=jobs&jobs=failed&job=agent:a:7"), { kind: "jobs", node: null, filter: "failed", job: "agent:a:7" });
+  assert.deepEqual(to("/status/studio", "?section=nodes"), { kind: "nodes", node: "studio" });
+  assert.deepEqual(to("/status/studio", "?section=events&prefix=/work&glob=*.log&kind=modify&type=file"),
+    { kind: "events", node: "studio", prefix: "/work", glob: "*.log", change: "modify", entry: "file" });
+  assert.deepEqual(to("/status", "?section=disk&top=5&consumer=process"), { kind: "disk", node: null, top: 5, consumer: "process" });
+  assert.deepEqual(to("/status/studio/disk/nvme0n1", "?top=20"), { kind: "disk", node: "studio", disk: "nvme0n1", top: 20 });
+  assert.deepEqual(to("/status/Blue%20Room/disk"), { kind: "disk", node: "Blue Room" });
+  // a filter the panel does not know is dropped, never trusted
+  assert.deepEqual(to("/status", "?section=events&kind=explode&type=socket"), { kind: "events", node: null });
+});
+
+test("the panel of every view is restored from the address with only the filters it knows", () => {
+  const wire = (vw: unknown) => "?s=" + encodeURIComponent(JSON.stringify({ t: { i: "p1", n: "", p: "/", vw }, a: "p1" }));
+  const view = (vw: unknown) => { const t = decodeState(wire(vw))!.tree; return t.kind === "leaf" ? t.view : undefined; };
+  assert.deepEqual(view({ k: "disk", n: "a", d: "sda", t: 500, x: "bogus" }), { kind: "disk", node: "a", disk: "sda" });
+  assert.deepEqual(view({ k: "events", e: "socket", c: "move", p: "/x" }), { kind: "events", node: null, prefix: "/x", change: "move" });
+  assert.deepEqual(view({ k: "jobs", f: "recent" }), { kind: "jobs", node: null, filter: "recent" });
+  assert.equal(decodeState(wire({ k: "nodes" }))!.tree.kind, "leaf");
 });
 
 test("a group whose folders are being sized shows its progress, and the panel asks again sooner", () => {
