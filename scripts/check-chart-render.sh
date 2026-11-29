@@ -51,6 +51,13 @@ hub=$(helm template t k8s -s templates/hub.yaml --set 'groups.local[0].name=Data
 test "$(printf '%s\n' "$hub" | awk '/name: FILEDECK_GROUPS_FILE/{getline; print $2}')" = /etc/filedeck/groups/rules.json
 printf '%s\n' "$hub" | awk '/checksum\/storage-groups:/{checksum=1} /mountPath: \/etc\/filedeck\/groups/{mount=1} END {exit !(checksum && mount)}'
 
+# hub probes: readiness is the warm check, liveness stays on the real listener with generous limits, and the grace period is only the kill ceiling
+probe() { awk -v kind="$1" '$0 ~ kind "Probe:" {on=1; next} on && /path:/ {print; exit}' | grep -q "$2"; }
+printf '%s\n' "$hub" | probe readiness 'path: /readyz'
+printf '%s\n' "$hub" | probe liveness 'path: /healthz'
+printf '%s\n' "$hub" | awk '/livenessProbe:/{l=1} l && /timeoutSeconds: 5/{t=1} l && /failureThreshold: 6/{f=1} /resources:/{l=0} END {exit !(t && f)}'
+printf '%s\n' "$hub" | awk '/terminationGracePeriodSeconds: 120/{found=1} END {exit !found}'
+
 managed=$(helm template t k8s --set managedNodes.enabled=true)
 case "$managed" in *$'kind: DaemonSet\n'*) ;; *) echo "managed chart must render the agent DaemonSet" >&2; exit 1 ;; esac
 case "$managed" in *"name: filedeck-managed-reconciler"*) ;; *) echo "managed chart must render the reconciler" >&2; exit 1 ;; esac
@@ -184,6 +191,8 @@ refuse "${mcp[@]}" --set 'hub.mcp.grants[1].id=empty' --set 'hub.mcp.grants[1].t
 refuse "${mcp[@]}" --set auth.enabled=true --set agentToken.secretName=agent-tok                                                                # sign-in on, no account
 "${mcp[@]}" --set auth.enabled=true --set agentToken.secretName=agent-tok --set hub.mcp.account=svc >/dev/null
 mcphub=$("${mcp[@]}" -s templates/hub.yaml)
+printf '%s\n' "$mcphub" | probe readiness 'path: /mcp/readyz'
+printf '%s\n' "$mcphub" | probe liveness 'path: /mcp/healthz'
 test "$(printf '%s\n' "$mcphub" | awk '/name: FILEDECK_MCP_PORT/{getline; gsub(/"/, "", $2); print $2}')" = 9092
 test "$(printf '%s\n' "$mcphub" | awk '/name: FILEDECK_MCP_GRANTS_FILE/{getline; print $2}')" = /etc/filedeck/mcp/grants.json
 test "$(printf '%s\n' "$mcphub" | awk '/name: FILEDECK_MCP_TLS_CERT/{getline; print $2}')" = /var/run/filedeck/mcp-tls/tls.crt
