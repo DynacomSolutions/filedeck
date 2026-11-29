@@ -451,5 +451,15 @@ ETA: 2026-11-30 12:00 ICT
 
 | ID | Task | Status | Owner | Branch | Depends | ETA | Notes |
 |---|---|---|---|---|---|---|---|
-| 241 | Object store source: browse HoardDB object stores through the standard S3 API | in_progress | claude-20261130-s3-source | s3-source | 2026-11-30 09:00 ICT | 2026-11-30 05:30 ICT
-| 242 | 3D model viewer for all model types, node and object store files | todo | FileDeck coordinator thread | | | 2026-11-30 12:00 ICT | First list the model extensions on the nodes from the scan data<br>Cover glTF, GLB, FBX, OBJ, STL, PLY, USD, USDZ; .blend and .uasset where a browser viewer is possible<br>No browser loader: propose server-side conversion to GLB<br>Proof: rendered screenshots |
+| 241 | Object store source: browse HoardDB object stores through the standard S3 API | done | claude-20261130-s3-source | s3-source | | | PR https://github.com/DynacomSolutions/filedeck/pull/352, head 4a80cbe, CI green (server, web, chart, browser, image)<br>Read only; tenant grouping and policy-hidden locked entries built to the HoardDB read_all contract (PR 311, not live yet)<br>Not merged or released: the image registry is on hold<br>Screenshots in .data/DynacomSolutions/filedeck/s3-source/ |
+| 242 | 3D model viewer for all model types, node and object store files | in_progress | claude-20261130-model-viewer | feat/model-viewer | 243 | 2026-11-30 12:00 ICT | Worker started 01:40 ICT. Row 243 goes first (owner order); it can pause for 243.<br>First list the model extensions on the nodes from the scan data<br>Cover glTF, GLB, FBX, OBJ, STL, PLY, USD, USDZ; .blend and .uasset where a browser viewer is possible<br>No browser loader: propose server-side conversion to GLB<br>Proof: rendered screenshots |
+
+## 35. Agent file read in the pod CLI
+
+Owner order, 30 Nov 2026 about 02:10 ICT (BtS case): "if you can access them now, DO IT. You should have FileDeck. Tell the cluster to fix it. Again. We said all agents should have it."
+Today agents can read files through the hub with curl (`/api/nodes/<node>/api/fs/list` and `/api/fs/read` with Range; tested 02:13 ICT, 200 and 206). The pod CLI has only `du`.
+ETA: 2026-11-30 06:00 ICT
+
+| ID | Task | Status | Owner | Branch | Depends | ETA | Notes |
+|---|---|---|---|---|---|---|---|
+| 243 | Pod CLI: `filedeck ls`, `filedeck cat` and `filedeck cp <node:/path> <local>` | blocked | FileDeck coordinator thread | feat/cli-file-read | | 2026-11-30 12:00 ICT | Code merged in https://github.com/DynacomSolutions/filedeck/pull/356 (dc78c17). Live proof from a pod: ls, cat range, cp resume with matching sha256<br>Image step: .cluster agent-runtime Dockerfile needs 5 files (cli, du-cli, cli-auth, groups-cli, fs-cli) at the new ref with sha256 pins<br>Waits for the cluster coordinator (agent-runtime image change)<br>Gap: with sign-in on, fs/list and fs/read need a session or a new token scope |
