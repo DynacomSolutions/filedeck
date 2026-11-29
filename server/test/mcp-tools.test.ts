@@ -136,7 +136,14 @@ test("sign-in on: an administrator account reads everything, a plain account can
   assert.equal(denied.isError, true);
   assert.match(denied.content[0]!.text!, /^forbidden/);
   assert.equal((await call(p, "filedeck_change_events", { node: "n" })).isError, true);
-  // storage groups are no longer admin-only: a plain account is answered with what it may view (groups-access.test.ts)
-  const groups = await call(p, "filedeck_storage_groups");
-  assert.doesNotMatch(groups.content[0]?.text ?? "", /^forbidden|administrators only/);
+  // storage groups are no longer admin-only: a plain account is answered with what it may open, and the rest as one part with no name
+  const seen = await call(p, "filedeck_storage_groups");
+  assert.notEqual(seen.isError, true);
+  const plainGroups = (seen.structuredContent!.groups as { nodes: { drives: { groups: { name: string; restricted?: boolean; paths?: string[] }[] }[] }[] }).nodes[0]!.drives[0]!.groups;
+  assert.deepEqual(plainGroups.map((g) => g.name), ["Open", "Other (no access)"]);
+  assert.equal(plainGroups[1]!.restricted, true);
+  assert.ok(!JSON.stringify(seen.structuredContent).includes("Payroll") && !JSON.stringify(seen.structuredContent).includes("/data/payroll"));
+  // an administrator account is answered with every group
+  const all = await call(a, "filedeck_storage_groups");
+  assert.deepEqual((all.structuredContent!.groups as { nodes: { drives: { groups: { name: string }[] }[] }[] }).nodes[0]!.drives[0]!.groups.map((g) => g.name), ["Open", "Payroll"]);
 });

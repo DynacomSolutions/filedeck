@@ -8,6 +8,11 @@ export interface GroupRule {
   labels: Record<string, string>;
 }
 
+/** The name of the part of a drive that an account may not open (group-access.ts). */
+export const RESTRICTED_NAME = "Other (no access)";
+/** Names a rule may not take: the chart makes these parts itself, and a rule with one would clash with it. */
+const RESERVED_NAMES = ["unattributed", RESTRICTED_NAME.toLowerCase()];
+
 export const containsPath = (parent: string, child: string): boolean =>
   parent === child || child.startsWith(parent === "/" ? "/" : parent + "/");
 
@@ -40,6 +45,7 @@ function rulesForNode(byNode: Record<string, unknown>, node: string): GroupRule[
     const rule = object(item);
     const name = typeof rule.name === "string" ? rule.name.trim() : "";
     if (!name || names.has(name)) throw new Error("group names must be nonempty and unique per node");
+    if (RESERVED_NAMES.includes(name.toLowerCase())) throw new Error(`the group name "${name}" is reserved for the chart`);
     names.add(name);
     const paths = prefixes(rule.paths);
     if (!paths.length) throw new Error("a group needs at least one path");

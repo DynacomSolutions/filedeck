@@ -29,6 +29,8 @@ export interface StorageGroup {
 
 export interface StorageDrive {
   id: string;
+  /** the part of a node that an account may not open (`restrictGroups`): a size only, with no device, mount or capacity */
+  restricted?: true;
   devices: { name: string; model: string | null }[];
   mounts: string[];
   usedBytes: number | null;

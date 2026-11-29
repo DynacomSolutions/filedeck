@@ -1,7 +1,4 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import { test } from "node:test";
 import type { AddressInfo } from "node:net";
 import { serve } from "@hono/node-server";
@@ -9,7 +6,8 @@ import { createHub } from "../src/hub.ts";
 import { createAgent } from "../src/agent.ts";
 import { loadConfig } from "../src/config.ts";
 import { signClaim, USER_HEADER, verifyClaim, type UserClaim } from "../src/auth/identity.ts";
-import { RESTRICTED_NAME, mayOpenFor, restrictGroups, withGroupPaths } from "../src/group-access.ts";
+import { Hono } from "hono";
+import { RESTRICTED_NAME, groupsAnswer, mayOpenFor, restrictGroups, withGroupPaths } from "../src/group-access.ts";
 import type { AgentGroups } from "../src/group-agent.ts";
 import { containsPath, parseGroupRules } from "../src/group-rules.ts";
 import type { GroupsResult } from "../src/group-types.ts";
@@ -63,14 +61,57 @@ test("a group stays only when every folder of its rule can be opened; the rest i
   assert.ok(!JSON.stringify(seen).includes("Payroll") && !JSON.stringify(seen).includes("payroll"));
 });
 
-test("with no folder open, every group folds into the remainder; the drive and Unattributed stay", async () => {
+test("with nothing open, the whole drive folds into one node-level part: a size only, with no device, mount, capacity or Unattributed figure", async () => {
   const seen = await restrictGroups(report("n"), rules, grantsOpen([]));
-  assert.deepEqual(names(seen), ["Unattributed", RESTRICTED_NAME]);
-  assert.equal(seen.drives[0]!.groups.find((g) => g.restricted)!.bytes, 8500);
-  assert.equal(seen.drives[0]!.usedBytes, 9000);
+  assert.equal(seen.drives.length, 1);
+  const [only] = seen.drives;
+  assert.equal(only!.restricted, true);
+  assert.deepEqual(only!.groups.map((g) => [g.name, g.bytes, g.restricted]), [[RESTRICTED_NAME, 9000, true]]);
+  assert.deepEqual([only!.devices, only!.mounts, only!.usedBytes, only!.capacityBytes, only!.overageBytes], [[], [], null, null, 0]);
   assert.deepEqual(seen.labels, []);
   const json = JSON.stringify(seen);
-  for (const word of ["Photos", "Payroll", "Media", "/data/", "container"]) assert.ok(!json.includes(word), word);
+  for (const word of ["Photos", "Payroll", "Media", "/data", "container", "Model-n", "n-drive", "Unattributed"]) assert.ok(!json.includes(word), word);
+});
+
+/** A node with two drives: one holds /srv/share, the other holds /srv/hr and a group named Payroll. */
+const twoDrives = (): AgentGroups => ({
+  node: "n", labels: [{ name: "Payroll", match: { container: "payroll" } }],
+  drives: [
+    { id: "share-drive", devices: [{ name: "sda", model: "Model-share" }], mounts: ["/srv/share"], usedBytes: 400, capacityBytes: 1000, overageBytes: 5,
+      groups: [group("Share", 300), group("Unattributed", 100, { unattributed: true })] },
+    { id: "hr-drive", devices: [{ name: "sdb", model: "Model-hr" }], mounts: ["/srv/hr"], usedBytes: 700, capacityBytes: 2000, overageBytes: 9,
+      groups: [group("Payroll", 600, { scannedAt: 10 }), group("Unattributed", 100, { unattributed: true })] },
+  ],
+});
+const twoRules = parseGroupRules(JSON.stringify({ n: [
+  { name: "Share", paths: ["/srv/share/files"] }, { name: "Payroll", paths: ["/srv/hr/payroll"], labels: { container: "payroll" } },
+] }), "n");
+
+test("an account with one grant, /srv/share, sees only the drive that holds it; every other drive is one node-level part", async () => {
+  const seen = await restrictGroups(twoDrives(), twoRules, grantsOpen(["/srv/share"]));
+  assert.deepEqual(seen.drives.map((d) => d.id), ["share-drive", "restricted"]);
+  const share = seen.drives[0]!;
+  assert.deepEqual([share.devices[0]!.name, share.mounts, share.usedBytes], ["sda", ["/srv/share"], 400]);
+  assert.deepEqual(names({ ...seen, drives: [share] }), ["Share", "Unattributed"]);
+  const rest = seen.drives[1]!;
+  assert.deepEqual(rest.groups.map((g) => [g.name, g.bytes]), [[RESTRICTED_NAME, 700]]);
+  assert.deepEqual([rest.devices, rest.mounts, rest.usedBytes, rest.capacityBytes, rest.overageBytes], [[], [], null, null, 0]);
+  const json = JSON.stringify(seen);
+  for (const word of ["hr-drive", "Model-hr", "sdb", "/srv/hr", "Payroll", "payroll", "2000", '"overageBytes":9']) assert.ok(!json.includes(word), word);
+  // an account that may open both sees both drives, and none is folded
+  const both = await restrictGroups(twoDrives(), twoRules, grantsOpen(["/srv/share", "/srv/hr"]));
+  assert.deepEqual(both.drives.map((d) => d.id), ["share-drive", "hr-drive"]);
+  // a drive stays too when the account may open one of its groups but not the mount point
+  const byGroup = await restrictGroups(twoDrives(), twoRules, grantsOpen(["/srv/hr/payroll"]));
+  assert.deepEqual(byGroup.drives.map((d) => d.id), ["hr-drive", "restricted"]);
+  assert.deepEqual(byGroup.drives[0]!.mounts, []);
+});
+
+test("a rule cannot take a name the chart makes itself", () => {
+  for (const name of ["Other (no access)", "other (NO access)", "Unattributed", " unattributed "]) {
+    assert.throws(() => parseGroupRules(JSON.stringify({ n: [{ name, paths: ["/data"] }] }), "n"), /reserved for the chart/, name);
+  }
+  assert.equal(parseGroupRules(JSON.stringify({ n: [{ name: "Other", paths: ["/data"] }] }), "n")[0]!.name, "Other");
 });
 
 test("the full view names every group and gives its folders", () => {
@@ -102,10 +143,10 @@ async function fakeAgents(t: { after(fn: () => void): void }, nodes: Record<stri
   return { calls, nodes: servers.map(({ node, url }) => `${node}=${url}`).join(",") };
 }
 
-async function fixture(t: { after(fn: () => void): void }, nodes: Record<string, string[]>) {
+async function fixture(t: { after(fn: () => void): void }, nodes: Record<string, string[]>, env: Record<string, string> = {}) {
   const agents = await fakeAgents(t, nodes);
   const hub = createHub(loadConfig({ FILEDECK_MODE: "hub", NODES: agents.nodes, FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: T, FILEDECK_ADMINS: "operator",
-    FILEDECK_VAULT_FILE: ":memory:", FILEDECK_AUTH_FILE: ":memory:", FILEDECK_JOBS_FILE: ":memory:", FILEDECK_PUSH_FILE: ":memory:" }));
+    FILEDECK_VAULT_FILE: ":memory:", FILEDECK_AUTH_FILE: ":memory:", FILEDECK_JOBS_FILE: ":memory:", FILEDECK_PUSH_FILE: ":memory:", ...env }));
   t.after(() => hub.close());
   const sys = (name: string) => ({ cookie: `__Host-filedeck=${hub.auth!.sessions.create("sys", name)}` });
   const virt = (name: string, access: Record<string, string[]>) => {
@@ -197,8 +238,6 @@ test("the agent refuses a call without a storage claim, and a claim never carrie
     const head = (extra: Partial<UserClaim>) => ({ authorization: `Bearer ${T}`,
       [USER_HEADER]: signClaim({ kind: "sys", name: "reader", epoch: 1, iat: Date.now(), ...extra }, T) });
     assert.equal((await agent.request("/api/groups", { headers: head({}) })).status, 403);
-    // (the account's worker may not start for a name with no account here: then the answer is 503, never a view)
-    assert.ok([200, 503].includes((await agent.request("/api/groups", { headers: head({ storageView: true }) })).status));
     assert.equal((await agent.request("/api/groups", { headers: head({ storageGroups: true }) })).status, 200);
     assert.equal((await agent.request("/api/groups", { headers: head({ storageView: true, storageGroups: true }) })).status, 401);
     assert.equal(verifyClaim(signClaim({ kind: "sys", name: "x", epoch: 1, iat: Date.now(), storageView: false as never }, T), T, Date.now()), null);
@@ -207,26 +246,43 @@ test("the agent refuses a call without a storage claim, and a claim never carrie
   }
 });
 
-test("the agent fails closed: with no way to check an account's folders, no group name or path is sent", async () => {
-  const work = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-groups-access-")));
-  const rulesFile = path.join(work, "rules.json");
-  fs.writeFileSync(rulesFile, JSON.stringify({ n: [{ name: "Payroll", paths: ["/data/payroll"] }] }));
-  const mounts = path.join(work, "mounts");
-  fs.writeFileSync(mounts, "36 25 8:1 / / rw - ext4 /dev/sda1 rw\n");
-  const agent = createAgent(loadConfig({ FILEDECK_ROOT: work, FILEDECK_NODE: "n", FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: T, FILEDECK_EVENTS_JOURNAL_BYTES: "0",
-    FILEDECK_GROUPS_FILE: rulesFile, FILEDECK_PROC_MOUNTS: mounts }));
-  try {
-    const head = (extra: Partial<UserClaim>) => ({ authorization: `Bearer ${T}`,
-      [USER_HEADER]: signClaim({ kind: "sys", name: "reader", epoch: 1, iat: Date.now(), ...extra }, T) });
-    const full = await (await agent.request("/api/groups", { headers: head({ storageGroups: true }) })).text();
-    // (a drive is listed only for a mount that maps to a block device of this machine: a container may have none)
-    if (full.includes("Payroll")) assert.ok(full.includes("/data/payroll"), "the full view names the group and its folder");
-    const view = await (await agent.request("/api/groups", { headers: head({ storageView: true }) })).text();
-    assert.ok(!view.includes("Payroll") && !view.includes("payroll"), view);
-  } finally {
-    await (agent as unknown as { close(): Promise<void> }).close();
-    fs.rmSync(work, { recursive: true, force: true });
-  }
+/** The agent's route, with the account's folder check stubbed: what the account may open is decided by `open`. */
+function groupsApp(claim: Partial<UserClaim>, open: (path: string) => boolean | Promise<boolean>) {
+  const app = new Hono();
+  app.use("*", async (c, next) => {
+    c.set("user", { kind: "sys", name: "reader", epoch: 1, iat: Date.now(), ...claim } as UserClaim);
+    await next();
+  });
+  const access = {
+    canList: async (_c: unknown, paths: string[]) => Promise.all(paths.map(async (p) => open(p))),
+    inside: () => undefined,
+  };
+  app.get("/api/groups", (c) => groupsAnswer(c, { auth: true, rules: twoRules, read: async () => twoDrives(), access: access as never }));
+  return app;
+}
+
+test("the agent's route answers a storage view with only what the account may open, and never sends the full view", async () => {
+  const seen = await groupsApp({ storageView: true }, (p) => p.startsWith("/srv/share")).request("/api/groups");
+  assert.equal(seen.status, 200);
+  const body = (await seen.json()) as AgentGroups;
+  assert.deepEqual(body.drives.map((d) => d.id), ["share-drive", "restricted"]);
+  assert.deepEqual(body.drives[0]!.groups.map((g) => [g.name, g.paths]), [["Share", ["/srv/share/files"]], ["Unattributed", undefined]]);
+  const text = JSON.stringify(body);
+  for (const word of ["Payroll", "/srv/hr", "hr-drive", "Model-hr", "container"]) assert.ok(!text.includes(word), word);
+  // the full view is a different claim: it names everything
+  const full = await groupsApp({ storageGroups: true }, () => false).request("/api/groups");
+  const fullText = await full.text();
+  assert.ok(fullText.includes("Payroll") && fullText.includes("/srv/hr/payroll") && fullText.includes("hr-drive"));
+  // no claim of either kind: refused
+  assert.equal((await groupsApp({}, () => true).request("/api/groups")).status, 403);
+});
+
+test("when the account's folders cannot be checked, the route throws: there is no view to send (the agent answers 503)", async () => {
+  const app = groupsApp({ storageView: true }, () => { throw new Error("account lookup failed"); });
+  app.onError((e, c) => c.json({ error: e.message }, 503));
+  const res = await app.request("/api/groups");
+  assert.equal(res.status, 503);
+  assert.ok(!(await res.text()).includes("Payroll"));
 });
 
 test("the agent's check is the folder-size check: the account's own rights first, then a virtual account's grants", async () => {
@@ -246,4 +302,25 @@ test("the agent's check is the folder-size check: the account's own rights first
   // without workers nothing can be checked, so nothing is open
   assert.deepEqual(await mayOpenFor({} as never, undefined)(["/data/photos"]), [false]);
   assert.deepEqual(await mayOpenFor({} as never, { inside } as never)(["/data/photos"]), [false]);
+});
+
+test("the read-only token sees what its account sees: everything for an admin account, only what it may open for another", async (t) => {
+  const token = { "x-filedeck-token": "size-fixture" };
+  // a non-admin account: the node it may use, the group it may open, no folder paths (the token reads sizes only)
+  const plain = await fixture(t, { alpha: [], beta: [] }, { FILEDECK_API_TOKEN: "size-fixture", FILEDECK_API_TOKEN_SCOPES: "groups", FILEDECK_API_TOKEN_ACCOUNT: "tokuser" });
+  plain.virt("tokuser", { alpha: ["/data/photos"] });
+  const seen = await plain.get(token);
+  assert.equal(seen.status, 200);
+  assert.deepEqual(seen.body.nodes.map((n) => n.node), ["alpha"]);
+  assert.deepEqual(seen.body.nodes[0]!.drives[0]!.groups.map((g) => g.name), ["Photos", "Unattributed", RESTRICTED_NAME]);
+  for (const word of ["Payroll", "beta", "/data/"]) assert.ok(!seen.text.includes(word), word);
+  assert.ok(plain.agents.calls.every((c) => c.claim?.storageView === true));
+  // an administrator account: every group, still no paths
+  const admin = await fixture(t, { alpha: [], beta: [] }, { FILEDECK_API_TOKEN: "size-fixture", FILEDECK_API_TOKEN_SCOPES: "groups", FILEDECK_API_TOKEN_ACCOUNT: "operator" });
+  await admin.hub.presence!.refresh("operator");
+  const all = await admin.get(token);
+  assert.equal(all.status, 200);
+  assert.deepEqual(all.body.nodes.map((n) => n.node), ["alpha", "beta"]);
+  assert.deepEqual(all.body.nodes[0]!.drives[0]!.groups.map((g) => g.name), ["Photos", "Payroll", "Media", "Unattributed"]);
+  assert.ok(!all.text.includes("/data/payroll"));
 });

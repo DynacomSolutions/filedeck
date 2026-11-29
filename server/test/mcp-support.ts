@@ -11,6 +11,9 @@ import { ResourceListChangedNotificationSchema, ResourceUpdatedNotificationSchem
 import { createHub } from "../src/hub.ts";
 import { loadConfig } from "../src/config.ts";
 import { createMcp, type McpOptions } from "../src/mcp/index.ts";
+import { USER_HEADER, verifyClaim } from "../src/auth/identity.ts";
+import { restrictGroups, withGroupPaths } from "../src/group-access.ts";
+import { parseGroupRules } from "../src/group-rules.ts";
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 export const until = async (f: () => boolean, ms = 8000) => {
@@ -70,7 +73,16 @@ export function fakeAgent() {
     return c.json({ source: "fake", at: 1, psi: { full: { avg10: 2.5 } }, disks: [{ name: "sda", util: 40, consumers: [] }, { name: "sdb", util: 5, consumers: [] }].filter((d) => !c.req.query("disk") || d.name === c.req.query("disk")) });
   });
   app.get("/api/v1/pressure", (c) => c.json({ filesystems: [{ path: "/data", level: "ok", freePercent: 40 }] }));
-  app.get("/api/groups", (c) => c.json({ drives: [], labels: [] }));
+  // the answer follows the claim, as the real agent's: the full view for an administrator, else only the folder the account may open
+  const rules = parseGroupRules(JSON.stringify({ n: [{ name: "Open", paths: ["/data/open"] }, { name: "Payroll", paths: ["/data/payroll"] }] }), "n");
+  app.get("/api/groups", async (c) => {
+    const header = c.req.header(USER_HEADER);
+    const claim = header ? verifyClaim(header, "agent-secret", Date.now()) : null;
+    const group = (name: string, bytes: number) => ({ name, bytes, scannedAt: 1, stale: false, notStored: false, errors: 0, hardLinks: "normal" as const });
+    const report = { node: "n", labels: [], drives: [{ id: "d", devices: [{ name: "d", model: null }], mounts: ["/data"], usedBytes: 30, capacityBytes: 100, overageBytes: 0, groups: [group("Open", 10), group("Payroll", 20)] }] };
+    if (claim?.storageView) return c.json(await restrictGroups(report, rules, async (paths) => paths.map((p) => p === "/data/open" || p === "/data")));
+    return c.json(withGroupPaths(report, rules));
+  });
   app.get("/api/v1/changes", (c) => {
     const since = c.req.query("since");
     const from = since ? Number(since.split(":")[2]) : 0;
