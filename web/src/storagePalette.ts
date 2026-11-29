@@ -4,7 +4,8 @@
  * charts look alike (this repository does not import from that one):
  *   - plugins/dashboards/src/widgets/sunburst/palette.ts: the categorical hues (Okabe-Ito, lighter variants for dark mode), the golden
  *     angle hues after the eighth, and `childShade` (the same hue, 0, 14 and 26 percent towards black or white, in turn).
- *   - plugins/dashboards/src/widgets/panels/tokens.ts: the fixed status hues and the surface mixes (tracks, lines) that follow the mode.
+ *   - plugins/dashboards/src/widgets/panels/tokens.ts: the surface mixes (tracks, lines) that follow the mode; the pressure bands mix a node's
+ *     hue into the surface the same way.
  * A node gets one hue, its drives and groups get shades of it. Colour is never the only code: labels, the detail list and the
  * title of every slice name it.
  */
@@ -13,9 +14,6 @@ export type Mode = "light" | "dark";
 export const LIGHT = ["#0072B2", "#E69F00", "#009E73", "#CC79A7", "#56B4E9", "#D55E00", "#6A51A3", "#8A6D3B"] as const;
 export const DARK = ["#56B4E9", "#F5B841", "#2FBF9B", "#E59BC4", "#8FD0F5", "#F07F3C", "#B39DDB", "#C9A66B"] as const;
 
-/** Indexes in LIGHT and DARK of the hues that colour the read and the write views: blue and vermillion. */
-const READ_HUE = 0;
-const WRITE_HUE = 5;
 const GOLDEN_ANGLE = 137.508;
 const SHADES = [0, 14, 26] as const;
 /** the slice and track surface of each mode (the app's own --surface) */
@@ -62,10 +60,11 @@ export function childShade(base: string, index: number, mode: Mode): string {
   return amount === 0 ? base : mix(base, mode === "dark" ? "#ffffff" : "#000000", amount);
 }
 
-/** Pressure bands, from the least to the most: the hue mixed 35, 55, 78 and 100 percent into the surface. */
-export function pressureColour(kind: "read" | "write", band: number, mode: Mode): string {
-  const hues = mode === "dark" ? DARK : LIGHT;
-  const hue = hues[kind === "read" ? READ_HUE : WRITE_HUE]!;
+/**
+ * Pressure bands, from the least to the most: the node's own hue mixed 35, 55, 78 and 100 percent into the surface, so a node keeps its
+ * hue in the read and write views and a paler part has less throughput.
+ */
+export function pressureColour(hue: string, band: number, mode: Mode): string {
   return mix(SURFACE[mode], hue, [35, 55, 78, 100][Math.max(0, Math.min(3, band))]!);
 }
 

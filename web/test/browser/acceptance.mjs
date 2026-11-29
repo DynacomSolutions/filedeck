@@ -3449,6 +3449,12 @@ async function verifyGroupedStorage(browser, width, scheme) {
     ] },
     { node: 'Archive', drives: [drive('disk2', [group('Backups', 251, io(100_000, 200_000))], io(2_000_000, 3_000_000))] },
   ];
+  // an account with one grant (/srv/share): the drive that holds it, and every other drive of the node as one part with a size only
+  const restrictedGroup = (size) => group('Other (no access)', size, undefined, { restricted: true });
+  const oneGrant = [{ node: 'Studio', drives: [
+    drive('disk0', [group('Share', 120, io(300_000, 100_000), { paths: ['/srv/share'] }), restrictedGroup(30), group('Unattributed', 20, undefined, { unattributed: true })], io(2_000_000, 1_000_000)),
+    { id: 'restricted', restricted: true, devices: [], mounts: [], usedBytes: null, capacityBytes: null, overageBytes: 0, groups: [restrictedGroup(500)] },
+  ] }];
   const requests = [];
   let answer = 'all';
   await installFixture(page, {
@@ -3456,6 +3462,7 @@ async function verifyGroupedStorage(browser, width, scheme) {
     nodesBody: { nodes: nodes.map(({ node }) => ({ name: node, online: true })) },
     storageGroups: (node) => answer === 'none'
       ? { nodes: [], unavailable: [], io: { status: 'disabled' } }
+      : answer === 'grant' ? { nodes: oneGrant, unavailable: [], io: { status: 'available' } }
       : { nodes: node ? nodes.filter((entry) => entry.node === node) : nodes, unavailable: [], io: { status: 'available' } },
   });
   const panel = page.locator('[data-view="storage"]');
@@ -3474,7 +3481,8 @@ async function verifyGroupedStorage(browser, width, scheme) {
     return found.filter((leaf) => leaf.vw);
   };
   // the ring colours: pressure bands are the headlamp hues mixed into the surface; the top band is the pure hue
-  const top = { light: { read: '#0072b2', write: '#d55e00' }, dark: { read: '#56b4e9', write: '#f07f3c' } }[scheme];
+  // (a node keeps its own hue in the pressure views: the first node is the first hue of the palette, in each theme)
+  const hues = { light: ['#0072b2', '#e69f00'], dark: ['#56b4e9', '#f5b841'] }[scheme];
   try {
     // a signed-in account that is not an administrator sees the real button, with its text, in the sidebar (the drawer on a phone)
     await page.goto(new URL('/', baseURL).href);
@@ -3510,11 +3518,13 @@ async function verifyGroupedStorage(browser, width, scheme) {
       assert.equal(await studio.locator('..').locator('path[fill$="-partial)"]').count(), file === 'write' ? 1 : 0);
       if (file !== 'size') {
         const slice = chart.getByRole('button', { name: file === 'read' ? /disk0 \/ Projects,/ : /disk0 \/ Media,/ });
-        assert.equal((await studio.getAttribute('fill')).toLowerCase(), top[file]);
-        assert.equal((await slice.getAttribute('fill')).toLowerCase(), top[file]);
+        assert.equal((await studio.getAttribute('fill')).toLowerCase(), hues[0]);
+        assert.equal((await slice.getAttribute('fill')).toLowerCase(), hues[0]);
+        const archive = (await chart.getByRole('button', { name: /^Archive,/ }).getAttribute('fill')).toLowerCase();
+        assert.notEqual(archive, hues[0], 'the other node has its own hue in the pressure view too');
+        assert.ok(/^#[0-9a-f]{6}$/.test(archive) && archive !== 'url(#' , 'the other node is drawn in its hue, not hatched');
       } else {
         // size view: one hue for each node (the headlamp palette), shades of it below
-        const hues = { light: ['#0072b2', '#e69f00'], dark: ['#56b4e9', '#f5b841'] }[scheme];
         assert.equal((await studio.getAttribute('fill')).toLowerCase(), hues[0]);
         assert.equal((await chart.getByRole('button', { name: /^Archive,/ }).getAttribute('fill')).toLowerCase(), hues[1]);
         assert.notEqual(await chart.getByRole('button', { name: /disk0 \/ Projects,/ }).getAttribute('fill'), hues[0]);
@@ -3541,6 +3551,25 @@ async function verifyGroupedStorage(browser, width, scheme) {
     const collect = (t) => (t.k ? t.k.forEach(collect) : leaves.push(t));
     collect(state().t);
     assert.ok(leaves.some((leaf) => leaf.n === 'Studio' && leaf.p === '/data/projects' && !leaf.vw), 'the folder is open in a file panel');
+    if (width !== 390) {
+      // three panels: the storage panel is narrow. Its header stays on one line, the mode buttons on one row, the chart fills the panel
+      // and no ring label is cut in the middle of a word
+      const box = (locator) => locator.evaluate((element) => { const r = element.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width }; });
+      const bar = await box(panel.locator('.view-bar'));
+      for (const part of [panel.locator('.view-title'), panel.getByLabel('Node', { exact: true }), panel.getByRole('button', { name: 'Close the storage view' })]) {
+        const b = await box(part);
+        assert.ok(b.top >= bar.top - 1 && b.bottom <= bar.bottom + 1, 'the title, the node select and the close button share one header line');
+      }
+      const buttons = await panel.locator('.storage-toggle button').evaluateAll((all) => all.map((element) => Math.round(element.getBoundingClientRect().top)));
+      assert.equal(new Set(buttons).size, 1, 'the mode buttons stay on one row');
+      const plotBox = await box(panel.locator('.storage-plot'));
+      const wheel = await box(panel.locator('.storage-wheel'));
+      assert.ok(wheel.width >= plotBox.width * 0.9, 'the chart uses the full width of the panel');
+      for (const text of await panel.locator('.storage-mark-label').allTextContents()) assert.ok(!text.endsWith('…'), `label cut: ${text}`);
+      if (process.env.FILEDECK_STORAGE_SCREENSHOTS) {
+        await page.screenshot({ path: resolve(evidenceDir, `storage-${width}-${scheme}-narrow-split.png`), animations: 'disabled' });
+      }
+    }
     await page.reload();
     // (on a phone the folder panel just opened is the one shown: its tab leads back to the view)
     if (width === 390) await page.getByRole('navigation', { name: 'Panels' }).getByRole('button', { name: /Storage/ }).click();
@@ -3584,6 +3613,24 @@ async function verifyGroupedStorage(browser, width, scheme) {
       }
     }
 
+    // an account with one grant: the drive that holds it, and the rest of the node as one part with a size only
+    answer = 'grant';
+    await page.goto(new URL('/', baseURL).href);
+    if (width === 390) await page.getByRole('button', { name: 'Open navigation' }).click();
+    await button.click();
+    await chart.getByRole('button', { name: /disk0 \/ Share,/ }).waitFor();
+    const restrictedDrive = chart.getByRole('button', { name: /Studio \/ Other \(no access\),/ });
+    await restrictedDrive.first().waitFor();
+    assert.equal(await panel.getByText('Payroll').count(), 0);
+    assert.equal(await panel.locator('.storage-mark-label').filter({ hasText: 'Unattributed' }).count() <= 1, true);
+    await restrictedDrive.first().focus();
+    await restrictedDrive.first().press('Enter');
+    await details.getByText('holds drives that your account cannot open').waitFor();
+    assert.equal(await details.getByText('Mounted at').count(), 0);
+    assert.equal(await details.getByText('Filesystem capacity unavailable').count(), 0);
+    if (process.env.FILEDECK_STORAGE_SCREENSHOTS) {
+      await page.screenshot({ path: resolve(evidenceDir, `storage-${width}-${scheme}-one-grant.png`), animations: 'disabled' });
+    }
     // an account that may open nothing gets an empty view with a clear message, not an error
     answer = 'none';
     await page.goto(new URL('/', baseURL).href);

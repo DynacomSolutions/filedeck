@@ -6,6 +6,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { sliceLabel, slicePath, sliceValue, storageSlices } from "../src/storageSunburst";
 import * as storage from "../src/storageSunburst";
 import type { StorageNode } from "../../server/src/group-types";
+import type { Slice } from "../src/storageSunburst";
 
 const statistics = { min: 0, max: 12, mean: 8, resting: 2 };
 const nodes: StorageNode[] = [
@@ -117,4 +118,32 @@ test("the chart and server use the same storage response types", () => {
   const chart = readFileSync(new URL("../src/StorageSunburst.tsx", import.meta.url), "utf8");
   assert.match(chart, /from "\.\.\/\.\.\/server\/src\/group-types"/);
   assert.equal(existsSync(new URL("../src/storageTypes.ts", import.meta.url)), false);
+});
+
+test("pressure views keep each node's own hue, and a ring label loses whole words, never letters", () => {
+  const { slices } = storageSlices(nodes);
+  const maximums = storage.ringMaximums(slices, "read");
+  for (const theme of ["light", "dark"] as const) {
+    const projects = storage.sliceFill(slices.find((s) => s.label === "Projects")!, "read", maximums, theme)!;
+    // the group of the first node is that node's first hue (Okabe-Ito blue) at full strength, not an orange or any shared ladder
+    assert.equal(projects.toLowerCase(), theme === "light" ? "#0072b2" : "#56b4e9");
+  }
+  const wide = { id: "x", label: "Photo archive 2024 backups", description: "", level: "group", node: "n", nodeIndex: 0, sibling: 0, start: 0, end: 0.9, bytes: 1 } as Slice;
+  assert.equal(storage.sliceLabel(wide)!.text, "Photo archive 2024");
+  const cut = storage.sliceLabel({ ...wide, end: 0.62 } as Slice)!;
+  assert.ok(!cut.text.endsWith("…") && wide.label.startsWith(cut.text) && cut.text.split(" ").length < 3, cut.text);
+  assert.equal(storage.sliceLabel({ ...wide, label: "Unattributed", end: 0.5 } as Slice), null, "one word that does not fit hides the label");
+  assert.ok(storage.sliceLabel(wide, true)!.size > storage.sliceLabel(wide)!.size, "a narrow chart draws larger text");
+});
+
+test("a part that an account may not open has its own slice id, even beside a rule of the same name", () => {
+  const entry = (name: string, extra = {}) => ({ name, bytes: 1, scannedAt: 1, stale: false, notStored: false, errors: 0, hardLinks: "normal" as const, ...extra });
+  const drive = { id: "d", devices: [{ name: "d", model: null }], mounts: [], usedBytes: 2, capacityBytes: 4, overageBytes: 0,
+    groups: [entry("Other (no access)"), entry("Other (no access)", { restricted: true })] };
+  const { slices } = storageSlices([{ node: "n", drives: [drive] }]);
+  const ids = slices.map((s) => s.id);
+  assert.equal(new Set(ids).size, ids.length, "no two slices share an id");
+  // an id written before this change keeps its form
+  assert.equal(slices.find((s) => s.group && !s.group.restricted)!.id, JSON.stringify(["n", "d", "Other (no access)", false]));
+  assert.equal(storage.driveLabel({ ...drive, restricted: true, devices: [] } as never), "Other (no access)");
 });

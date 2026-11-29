@@ -68,7 +68,7 @@ export function StoragePanel({ leaf, active, focusKey, onFocus, onPatch, onOpenF
           </Tip>
           <HardDrive className="view-icon" size={18} aria-hidden="true" />
           <h2 id={`${leaf.id}-title`} className="view-title" tabIndex={-1} ref={heading}>Storage</h2>
-          <label className="view-node">Node
+          <label className="view-node"><span className="view-node-text">Node</span>
             <select aria-label="Node" value={view.node ?? ""} onChange={(e) => onPatch({ ...view, node: e.target.value || null, slice: null })}>
               <option value="">All nodes</option>
               {view.node && !devices?.some((node) => node.name === view.node) && <option value={view.node}>{view.node}{devices ? " (unavailable)" : ""}</option>}

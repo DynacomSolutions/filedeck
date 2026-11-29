@@ -8,28 +8,25 @@
 }
 
 .storage-controls, .storage-toggle {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: .35rem;
-}
-
-.storage-controls { justify-content: space-between; gap: .65rem; }
-
-.storage-toggle {
+  display: inline-flex;
+  flex-wrap: nowrap;
+  max-width: 100%;
   width: fit-content;
-  padding: .22rem;
+  padding: .18rem;
+  gap: 0;
   background: var(--surface-2);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
 }
 
 .storage-toggle button {
+  flex: 0 1 auto;
+  min-width: 0;
   background: transparent;
   border-color: transparent;
-  border-radius: var(--radius-sm);
+  border-radius: calc(var(--radius-sm) - 2px);
   min-height: 2.2rem;
-  padding-inline: .62rem;
+  padding-inline: .7rem;
   font-size: .82rem;
   white-space: nowrap;
 }
@@ -40,6 +37,8 @@
   color: var(--fg);
   font-weight: 700;
 }
+
+.storage-toggle-short { display: none; }
 
 .storage-layout {
   display: grid;
@@ -53,7 +52,7 @@
 .storage-plot:only-child { grid-column: 1 / -1; }
 
 .storage-wheel {
-  width: min(100%, 30rem);
+  width: min(100%, 34rem);
   height: auto;
   display: block;
   margin-inline: auto;
@@ -132,8 +131,9 @@
 .storage-node-key { display: flex; flex-wrap: wrap; gap: .25rem .8rem; list-style: none; margin: 0; padding: 0; }
 .storage-node-key li { display: inline-flex; align-items: center; gap: .35rem; }
 .storage-folders { list-style: none; margin: .6rem 0 0; padding: 0; }
-.storage-folders button { display: flex; align-items: center; gap: .4rem; width: 100%; min-height: 2.4rem; text-align: left; margin-block-end: .25rem; }
-.storage-folders code { overflow-wrap: anywhere; }
+.storage-folders button { display: flex; align-items: flex-start; gap: .4rem; width: 100%; min-height: 2.4rem; text-align: left; margin-block-end: .25rem; }
+.storage-folders button svg { flex: none; margin-block-start: .15rem; }
+.storage-folders button span { min-width: 0; overflow-wrap: anywhere; }
 
 .storage-message, .storage-warning { margin: .55rem 0 0; color: var(--muted); font-size: .86rem; }
 .storage-warning { color: var(--fg); }
@@ -207,7 +207,9 @@
   .storage-layout { grid-template-columns: minmax(0, 1fr); }
 }
 
-@container (max-width: 440px) {
-  .storage-toggle button { padding-inline: .35rem; font-size: .76rem; }
-  .storage-toggle { gap: .14rem; }
+@container (max-width: 480px) {
+  .storage-controls .storage-toggle { display: flex; flex: 1 1 100%; width: 100%; }
+  .storage-toggle button { flex: 1 1 0; padding-inline: .3rem; }
+  .storage-toggle-long { display: none; }
+  .storage-toggle-short { display: inline; }
 }

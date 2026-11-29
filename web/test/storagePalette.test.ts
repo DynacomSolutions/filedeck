@@ -26,7 +26,7 @@ test("the label ink reads on every fill, in both themes, at WCAG AA for small te
       const base = nodeColour(n, mode);
       fills.push(base, ...[0, 1, 2].map((i) => childShade(base, i, mode)));
     }
-    for (const kind of ["read", "write"] as const) for (let band = 0; band < 4; band++) fills.push(pressureColour(kind, band, mode));
+    for (let n = 0; n < 14; n++) for (let band = 0; band < 4; band++) fills.push(pressureColour(nodeColour(n, mode), band, mode));
     fills.push(NEUTRAL[mode]);
   }
   const worst = fills.map((fill) => ({ fill, ratio: labelInk(fill).ratio })).sort((a, b) => a.ratio - b.ratio)[0]!;
@@ -37,10 +37,12 @@ test("the label ink reads on every fill, in both themes, at WCAG AA for small te
 
 test("the pressure bands step away from the surface, and the neutral grey stays visible against it", () => {
   for (const mode of modes) {
-    const steps = [0, 1, 2, 3].map((band) => contrast(pressureColour("read", band, mode), SURFACE[mode]));
+    const steps = [0, 1, 2, 3].map((band) => contrast(pressureColour(nodeColour(0, mode), band, mode), SURFACE[mode]));
     assert.deepEqual([...steps].sort((a, b) => a - b), steps);
     assert.ok(contrast(NEUTRAL[mode], SURFACE[mode]) >= 3, `neutral grey in ${mode}`);
-    assert.notEqual(pressureColour("read", 3, mode), pressureColour("write", 3, mode));
+    // a node keeps its own hue in the pressure views: two nodes never share a band colour
+    assert.notEqual(pressureColour(nodeColour(0, mode), 3, mode), pressureColour(nodeColour(1, mode), 3, mode));
+    assert.equal(pressureColour(nodeColour(2, mode), 3, mode).toLowerCase(), nodeColour(2, mode).toLowerCase());
   }
 });
 
@@ -65,6 +67,6 @@ test("a node has one hue, its drives and groups have shades of it, and gaps stay
   assert.equal(fill("a", "dark"), DARK[0]);
   assert.equal(fill("Unattributed"), null);
   assert.equal(fill("Other (no access)"), NEUTRAL.light);
-  // pressure views: the hatched pattern for a part with no value, the blue ladder otherwise
+  // pressure views: the hatched pattern for a part with no value (a node with samples is checked in storageSunburst.test.ts)
   assert.equal(sliceFill(slices.find((s) => s.label === "Other (no access)")!, "read", ringMaximums(slices, "read"), "light"), null);
 });

@@ -1,4 +1,4 @@
-import { useId, useRef, useSyncExternalStore } from "react";
+import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 import useSWR from "swr";
 import { ArrowLeft, FolderOpen, HardDrive } from "lucide-react";
 import { BACKGROUND_HEADER, fmtDate, fmtSize } from "./api";
@@ -8,6 +8,7 @@ import type { GroupsResult, IOPressure, Statistics } from "../../server/src/grou
 import "./storageSunburst.css";
 
 const labels = { size: "Storage size", read: "Read pressure", write: "Write pressure" } as const;
+const shortLabels = { size: "Size", read: "Read", write: "Write" } as const;
 
 /** the app's theme (the root's data-theme, set by the theme menu): the chart re-colours when it changes */
 function useTheme(): Mode {
@@ -61,6 +62,20 @@ async function fetchStorage(url: string): Promise<GroupsResult | null> {
   return value;
 }
 
+/** The width of an element in pixels (the chart draws its labels larger when the panel is narrow). */
+function useWidth() {
+  const ref = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(0);
+  useEffect(() => {
+    const element = ref.current;
+    if (!element) return;
+    const watch = new ResizeObserver(() => setWidth(element.clientWidth));
+    watch.observe(element);
+    return () => watch.disconnect();
+  }, []);
+  return [ref, width] as const;
+}
+
 function PressureStats({ pressure }: { pressure: IOPressure }) {
   const stats: { name: string; values: Statistics | null; format: (value: number) => string }[] = [
     { name: "Read", values: pressure.read, format: (v) => format(v, "read") },
@@ -101,13 +116,14 @@ function SliceDetails({ selection, slices, mode, choose, openFolder }: {
     {selection.group?.restricted && <p>This part holds folders that your account cannot open. Only its size shows, so the totals stay right.</p>}
     {selection.group?.paths && openFolder && <ul className="storage-folders" aria-label="Folders of this group">
       {selection.group.paths.map((path) => <li key={path}><button type="button" onClick={() => openFolder(selection.node, path)}>
-        <FolderOpen size={14} aria-hidden="true" /> Open <code>{path}</code> in a file panel
+        <FolderOpen size={14} aria-hidden="true" /><span>Open <code>{path}</code> in a file panel</span>
       </button></li>)}
     </ul>}
     {selection.group?.scannedAt != null && <p>Oldest scan <time dateTime={new Date(selection.group.scannedAt).toISOString()}>
       {fmtDate(selection.group.scannedAt)}
     </time></p>}
-    {selection.drive && <div className="storage-drive-detail">
+    {selection.drive?.restricted && <p>This part holds drives that your account cannot open. Only its size shows, so the totals stay right.</p>}
+    {selection.drive && !selection.drive.restricted && <div className="storage-drive-detail">
       {selection.drive.devices.some(({ model }) => model) && <p>{selection.drive.devices.map(({ model }) => model).filter(Boolean).join(" + ")}</p>}
       {selection.drive.mounts.length > 0 && <p>Mounted at {selection.drive.mounts.join(", ")}</p>}
       <p>{selection.drive.usedBytes !== null && selection.drive.capacityBytes !== null
@@ -140,6 +156,8 @@ export function StorageSunburst({ view, update, openFolder }: {
 }) {
   const { mode, selected, node } = view;
   const theme = useTheme();
+  const [plot, plotWidth] = useWidth();
+  const narrow = plotWidth > 0 && plotWidth < 420;
   const setSelected = (selected: string) => update({ selected });
   const id = useId();
   const url = node ? `/api/groups?${new URLSearchParams({ node })}` : "/api/groups";
@@ -154,8 +172,9 @@ export function StorageSunburst({ view, update, openFolder }: {
   return <div className="storage-sunburst">
     <div className="storage-controls">
       <div className="storage-toggle" role="group" aria-label="Colour by">
-        {storageModes.map((choice) => <button key={choice} type="button" aria-pressed={mode === choice} onClick={() => update({ mode: choice })}>
-          {labels[choice]}
+        {storageModes.map((choice) => <button key={choice} type="button" aria-label={labels[choice]} aria-pressed={mode === choice} onClick={() => update({ mode: choice })}>
+          <span className="storage-toggle-long" aria-hidden="true">{labels[choice]}</span>
+          <span className="storage-toggle-short" aria-hidden="true">{shortLabels[choice]}</span>
         </button>)}
       </div>
       {mode !== "size" && current && <p className="storage-warning" role="status">{current}</p>}
@@ -165,7 +184,7 @@ export function StorageSunburst({ view, update, openFolder }: {
     {error && <p className="storage-message" role="status">{error.message}</p>}
     {!!data?.unavailable.length && <p className="storage-warning" role="status">Unavailable nodes: {data.unavailable.join(", ")}</p>}
     {data && <div className="storage-layout">
-      <div className="storage-plot">
+      <div className="storage-plot" ref={plot}>
         {marked.length > 0 ? <>
           <svg className="storage-wheel" viewBox="-200 -200 400 400" role="group" aria-labelledby={`${id}-title`} aria-describedby={`${id}-desc`}>
             <title id={`${id}-title`}>Grouped storage sunburst</title>
@@ -189,7 +208,7 @@ export function StorageSunburst({ view, update, openFolder }: {
               // the label ink with the best contrast on the fill (storagePalette.ts); the hatched pattern is grey, so it takes the ink of that grey
               const ink = labelInk(fill ?? NEUTRAL[theme]);
               const d = slicePath(slice);
-              const label = sliceLabel(slice);
+              const label = sliceLabel(slice, narrow);
               const flags = dataState(slice, mode);
               const name = `${slice.description}, ${fmtSize(slice.bytes)}${mode !== "size" ? `, ${value === null ? "pressure unavailable" : format(value, mode)}` : ""}${flags.length ? `, ${flags.join(", ")}` : ""}`;
               return <g key={slice.id}>
@@ -203,7 +222,7 @@ export function StorageSunburst({ view, update, openFolder }: {
                   }}><title>{name}</title></path>
                 {sliceHasPartialIO(slice, mode) && <path d={d} fill={`url(#${id}-partial)`} className="storage-overlay" />}
                 {(slice.group?.stale || slice.group?.notStored) && <path d={d} fill={`url(#${id}-stale)`} className="storage-overlay" />}
-                {label && <text aria-hidden="true" className="storage-mark-label" x={label.x} y={label.y} style={{ fill: ink.ink, stroke: ink.halo }}
+                {label && <text aria-hidden="true" className="storage-mark-label" x={label.x} y={label.y} style={{ fill: ink.ink, stroke: ink.halo, fontSize: label.size }}
                   transform={`rotate(${label.angle} ${label.x} ${label.y})`}>{label.text}</text>}
               </g>;
             })}
@@ -211,11 +230,12 @@ export function StorageSunburst({ view, update, openFolder }: {
             <text aria-hidden="true" className="storage-centre-label" y="14">Allocated</text>
           </svg>
           <div className="storage-legend">
-            {mode === "size" ? <ul className="storage-node-key" aria-label="Node colours">
+            <ul className="storage-node-key" aria-label="Node colours">
               {slices.filter((slice) => slice.level === "node").map((slice) =>
-                <li key={slice.id}><i aria-hidden="true" style={{ background: sliceFill(slice, mode, maximums, theme) ?? undefined }} />{slice.label}</li>)}
-            </ul> : <div><span className="storage-swatches" aria-hidden="true">{[0, 1, 2, 3].map((band) => <i key={band} style={{ background: pressureColour(mode, band, theme) }} />)}</span>
-              <span>Mean throughput by ring</span></div>}
+                <li key={slice.id}><i aria-hidden="true" style={{ background: sliceFill({ ...slice, group: undefined }, "size", maximums, theme) ?? undefined }} />{slice.label}</li>)}
+            </ul>
+            {mode !== "size" && <div><span className="storage-swatches" aria-hidden="true">{[0, 1, 2, 3].map((band) => <i key={band} style={{ background: pressureColour(NEUTRAL[theme], band, theme) }} />)}</span>
+              <span>Paler: less throughput</span></div>}
             <ul className="storage-ring-scale">
               {(Object.keys(storageRings) as Slice["level"][]).map((ring) => {
                 const max = maximums[ring];
