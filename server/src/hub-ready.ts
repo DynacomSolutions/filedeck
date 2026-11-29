@@ -90,7 +90,19 @@ export class StreamDrain {
         this.open.add(end);
       },
       pull: async (c) => {
-        const next = await reader.read().catch(() => ({ done: true as const, value: undefined }));
+        let next: ReadableStreamReadResult<Uint8Array>;
+        try {
+          next = await reader.read();
+        } catch (error) {
+          // an upstream that fails (or is cut by the account rules) fails the answer too: it must never read as a complete one
+          this.open.delete(end);
+          try {
+            c.error(error);
+          } catch {
+            /* ended by `end` */
+          }
+          return;
+        }
         if (next.done) {
           this.open.delete(end);
           try {

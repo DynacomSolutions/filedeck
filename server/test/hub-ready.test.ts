@@ -97,6 +97,9 @@ test("the streams of a drain: an event stream ends when told, any other answer p
   assert.equal((await pending).done, true, "the client's read ends");
   await sleep(10);
   assert.equal(upstreamCancelled, true, "the upstream request is cut");
+  // an upstream that fails fails the answer: it never reads as a complete one
+  const failing = new StreamDrain().track(new Response(new ReadableStream<Uint8Array>({ pull: (c) => void c.error(new Error("cut")) }), { headers: { "content-type": "application/x-ndjson" } }));
+  await assert.rejects(failing.body!.getReader().read(), /cut/);
   const late = drain.track(endless());
   assert.equal((await late.body?.getReader().read())?.done ?? true, true);
 });
