@@ -15,6 +15,6 @@
 @keyframes mv-turn{to{transform:rotate(360deg)}}
 @media (prefers-reduced-motion:reduce){.mv-spin{animation:none}}
 .mv-info{display:flex;flex-wrap:wrap;gap:.2rem 1rem;padding:.4rem .8rem;border-top:1px solid var(--border);font:.74rem var(--mono,ui-monospace,monospace);color:var(--muted)}
-.mv-note{flex-basis:100%;font-family:inherit}
+
 .mv:fullscreen{background:var(--surface)}
 @media (max-width:560px){.mv-lbl{display:none}}

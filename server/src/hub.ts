@@ -21,7 +21,6 @@ import type { OpQueue } from "./ops-queue.ts";
 import { JobStore } from "./job-store.ts";
 import type { Config } from "./config.ts";
 import { makeThumbnailer } from "./thumbs.ts";
-import { makeModelConverter } from "./model-convert.ts";
 import { createSourceApp } from "./sources/source-app.ts";
 import { OBJECT_STORE_READ_ONLY, OBJECT_STORE_TYPES } from "./sources/objectstore.ts";
 import { buildSources } from "./sources/registry.ts";
@@ -425,7 +424,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   };
   /** Source types that only ever read (object stores): changes are refused for everyone, administrators too, with sign-in on or off. */
   const fixedReadOnly = (name: string) => OBJECT_STORE_TYPES.has(sources.get(name)?.config.type ?? "");
-  const sourceOpts = { maxUpload: cfg.maxUpload, maxEdit: cfg.maxEdit, hashConcurrency: cfg.hashConcurrency, walkMaxEntries: cfg.walkMaxEntries, searchConcurrency: cfg.searchConcurrency, searchMaxFileBytes: cfg.searchMaxFileBytes, searchMaxBytes: cfg.searchMaxBytes, thumbs: makeThumbnailer(cfg), models: makeModelConverter(cfg) };
+  const sourceOpts = { maxUpload: cfg.maxUpload, maxEdit: cfg.maxEdit, hashConcurrency: cfg.hashConcurrency, walkMaxEntries: cfg.walkMaxEntries, searchConcurrency: cfg.searchConcurrency, searchMaxFileBytes: cfg.searchMaxFileBytes, searchMaxBytes: cfg.searchMaxBytes, thumbs: makeThumbnailer(cfg) };
   for (const [name, s] of sources) {
     if (agents.has(name)) throw new Error(`source ${name} collides with a node of the same name`);
     const sapp = createSourceApp(name, s.backend, { ...sourceOpts, indexFile: cfg.indexDir ? path.join(cfg.indexDir, `source-${name}.db`) : "" });

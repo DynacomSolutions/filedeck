@@ -3,11 +3,10 @@ import { test } from "node:test";
 import { MODEL_EXT, NOTHING, allowedUrl, isModelName, modelFormat, siblingPath } from "../src/modelFormats";
 import { previewKind } from "../src/previewKind";
 
-test("every format the viewer reads has a reader, and the server converts the rest", () => {
+test("every format the viewer reads has a reader, and the rest needs server conversion", () => {
   const direct = { glb: "gltf", gltf: "gltf", fbx: "fbx", obj: "obj", stl: "stl", ply: "ply", usdz: "usd", "3mf": "3mf", dae: "dae", "3ds": "3ds" } as const;
   for (const [ext, loader] of Object.entries(direct)) assert.deepEqual(modelFormat(`Model.${ext.toUpperCase()}`), { how: "direct", ext, loader });
-  for (const ext of ["usd", "usda", "usdc"]) assert.deepEqual(modelFormat(`a.${ext}`), { how: "convert", ext, fallback: "usd" });
-  for (const ext of ["blend", "uasset"]) assert.deepEqual(modelFormat(`a.${ext}`), { how: "convert", ext });
+  for (const ext of ["usd", "usda", "usdc", "blend", "uasset"]) assert.deepEqual(modelFormat(`a.${ext}`), { how: "convert", ext }, "needs server conversion, which does not exist yet");
   assert.equal(MODEL_EXT.length, 15);
 });
 

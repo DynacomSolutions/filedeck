@@ -19,7 +19,6 @@ import { registerGitRoutes } from "./git-routes.ts";
 import { registerSearchRoutes } from "./search.ts";
 import { registerGitWorktreeRoutes } from "./git-worktrees.ts";
 import { registerThumbRoutes } from "./thumbs.ts";
-import { registerModelRoutes } from "./model-convert.ts";
 import { registerTranscodeRoutes } from "./transcode.ts";
 import { isReadOnly, hitsReadOnly, reachesReadOnly } from "./readonly.ts";
 import type { IndexCache } from "./index-cache.ts";
@@ -305,7 +304,6 @@ export function registerFileRoutes(app: Hono, cfg: Config, jobs: Jobs, feedRef: 
   registerSearchRoutes(app, cfg);
   registerGitWorktreeRoutes(app, cfg);
   registerThumbRoutes(app, cfg);
-  registerModelRoutes(app, cfg);
   registerTranscodeRoutes(app, cfg);
 
   // Live change feed: one event per change in the watched directory. The folder is followed through the event bus when the kernel watcher covers it

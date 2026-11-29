@@ -10,7 +10,6 @@ import { GLOB_SKIP, compileGlobs, timeSlicer } from "../glob.ts";
 import { Semaphore, type WalkEntry, type WalkOpts, type WalkSummary } from "../walk.ts";
 import { walkResponse } from "../diff-routes.ts";
 import { IndexCache, spillPath, type IdxEntry } from "../index-cache.ts";
-import { modelResponse, type ModelConverter } from "../model-convert.ts";
 import { THUMB_MAX_IMAGE_BYTES, thumbKind, thumbResponse, type Thumbnailer } from "../thumbs.ts";
 import { SearchGate, parseSearch, searchTree } from "../search.ts";
 import { whenAborted } from "../abort.ts";
@@ -59,8 +58,6 @@ export interface SourceAppOptions {
   indexFile?: string;
   /** image thumbnails for the SPA grid (videos need a seekable file, so they have none on sources) */
   thumbs?: Thumbnailer;
-  /** converts USD, Blender and Unreal files to GLB for the 3D viewer; the file is read with the backend's own `read`, so every backend (an object store too) gets it */
-  models?: ModelConverter;
 }
 
 const DIR_STAT: SourceStat = { type: "dir", size: 0, mtime: null, mode: 0o755 };
@@ -501,15 +498,6 @@ export function createSourceApp(name: string, backend: SourceBackend, o: SourceA
       c.req.raw.signal,
     );
     return thumbResponse(t);
-  });
-
-  app.get("/api/fs/model", async (c) => {
-    const p = norm(c.req.query("path") ?? "");
-    const s = await needRead(p);
-    if (s.type !== "file") throw new FsError(400, "not a regular file");
-    if (!o.models) throw new FsError(501, "conversion not available here");
-    const t = await o.models.get({ id: `src:${name}\0${p}\0${s.mtime}\0${s.size}`, name: base(p), size: s.size, open: () => backend.read(p), cacheable: s.mtime !== null }, c.req.raw.signal); // no modification time: versions cannot be told apart, so nothing is cached
-    return modelResponse(t);
   });
 
   const searches = new SearchGate(o.searchConcurrency ?? 3);

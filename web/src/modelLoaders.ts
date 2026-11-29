@@ -9,7 +9,7 @@ export { SIBLING_BASE };
 
 export interface ModelRequest {
   loader: ModelLoaderId;
-  /** the URL of the model bytes (the read route, or the converted GLB) */
+  /** the URL of the model bytes (the file read route) */
   url: string;
   /** virtual path of the model file, which siblings are found next to */
   modelPath: string;

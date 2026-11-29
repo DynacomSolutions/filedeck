@@ -6,8 +6,8 @@ export type ModelLoaderId = "gltf" | "fbx" | "obj" | "stl" | "ply" | "usd" | "3m
 export type ModelFormat =
   /** read by the viewer itself from the file read route */
   | { how: "direct"; ext: string; loader: ModelLoaderId }
-  /** converted to GLB by the server first (`/api/fs/model`); `fallback` is a browser reader to try when the server has no converter */
-  | { how: "convert"; ext: string; fallback?: ModelLoaderId };
+  /** needs a conversion to GLB on the server, which does not exist yet: the viewer says so and loads nothing */
+  | { how: "convert"; ext: string };
 
 const DIRECT: Readonly<Record<string, ModelLoaderId>> = {
   glb: "gltf",
@@ -22,8 +22,11 @@ const DIRECT: Readonly<Record<string, ModelLoaderId>> = {
   "3ds": "3ds",
 };
 
-/** The formats the server converts (server/src/model-convert.ts). The USD family has a partial browser reader as a fallback. */
-const CONVERT: Readonly<Record<string, ModelLoaderId | undefined>> = { usd: "usd", usda: "usd", usdc: "usd", blend: undefined, uasset: undefined };
+/** The formats that need a server conversion (not built yet). */
+const CONVERT: ReadonlySet<string> = new Set(["usd", "usda", "usdc", "blend", "uasset"]);
+
+/** What the viewer says for a format that needs server conversion. */
+export const NEEDS_CONVERSION = "This format needs server conversion, which is not available yet.";
 
 /** Lower-case extension without the dot; "" when the name has none (".usd" is a hidden file, not a model). */
 const extension = (name: string): string => {
@@ -36,17 +39,14 @@ const extension = (name: string): string => {
 export function modelFormat(name: string): ModelFormat | null {
   const ext = extension(name);
   if (Object.hasOwn(DIRECT, ext)) return { how: "direct", ext, loader: DIRECT[ext]! };
-  if (Object.hasOwn(CONVERT, ext)) {
-    const fallback = CONVERT[ext];
-    return { how: "convert", ext, ...(fallback ? { fallback } : {}) };
-  }
+  if (CONVERT.has(ext)) return { how: "convert", ext };
   return null;
 }
 
 export const isModelName = (name: string): boolean => modelFormat(name) !== null;
 
 /** Every model extension, for lists and tests. */
-export const MODEL_EXT: readonly string[] = [...Object.keys(DIRECT), ...Object.keys(CONVERT)];
+export const MODEL_EXT: readonly string[] = [...Object.keys(DIRECT), ...CONVERT];
 
 /**
  * The path a model file asks for (a texture, a material library, a `.bin`), as a virtual path next to the model.

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import * as Ic from "lucide-react";
-import { fileUrl, fmtSize, modelUrl } from "./api";
-import { modelFormat } from "./modelFormats";
+import { fileUrl, fmtSize } from "./api";
+import { NEEDS_CONVERSION, modelFormat } from "./modelFormats";
 import { fmtCount, fmtUnits, type ModelStats } from "./modelStats";
 import { Tip } from "./Tooltip";
 import "./model.css";
@@ -9,16 +9,18 @@ import "./model.css";
 /** A model larger than this waits for a click before it is downloaded and drawn. */
 export const MODEL_AUTO_BYTES = 24 * 1024 * 1024;
 
-type Phase = { k: "gate" } | { k: "loading"; fraction: number | null } | { k: "ready"; stats: ModelStats; note?: string } | { k: "error"; message: string };
+type Phase = { k: "gate" } | { k: "loading"; fraction: number | null } | { k: "ready"; stats: ModelStats } | { k: "error"; message: string };
 
 /**
  * The 3D viewer panel of the preview pane. three.js and the format readers load only when a model is opened (their own chunks).
- * The model bytes come through the node's file read route (or the server's GLB conversion for USD, Blender and Unreal files), so a file the
- * account may not read never renders, and the same code serves a node or any network source (an object store supplies a reader, nothing here changes).
+ * The model bytes come through the node's file read route, so a file the
+ * account may not read never renders, and the same code serves a node or any network source. USD, USDA, USDC, Blender and Unreal files need a server conversion that does not exist yet: the panel says so.
  */
 export function ModelView({ node, path, name, size, mtime }: { node: string; path: string; name: string; size: number; mtime: number | null }) {
   const format = modelFormat(name);
-  const [phase, setPhase] = useState<Phase>(size > MODEL_AUTO_BYTES ? { k: "gate" } : { k: "loading", fraction: null });
+  /** where the panel starts for this file: a format that needs server conversion says so and loads nothing; a big file waits for a click */
+  const start = (): Phase => (format?.how === "convert" ? { k: "error", message: NEEDS_CONVERSION } : size > MODEL_AUTO_BYTES ? { k: "gate" } : { k: "loading", fraction: null });
+  const [phase, setPhase] = useState<Phase>(start);
   const [wire, setWire] = useState(false);
   const [grid, setGrid] = useState(true);
   const [full, setFull] = useState(false);
@@ -30,20 +32,20 @@ export function ModelView({ node, path, name, size, mtime }: { node: string; pat
   // a different file starts again
   useEffect(() => {
     setGo(size <= MODEL_AUTO_BYTES);
-    setPhase(size > MODEL_AUTO_BYTES ? { k: "gate" } : { k: "loading", fraction: null });
+    setPhase(start());
     setWire(false);
     setGrid(true);
   }, [node, path, size, mtime]);
 
   useEffect(() => {
-    if (!go || !format || size === 0) return;
+    if (!go || format?.how !== "direct" || size === 0) return;
     const ctl = new AbortController();
     let made: import("./modelScene").ModelScene | null = null;
     let obs: ResizeObserver | null = null;
     let theme: MutationObserver | null = null;
     setPhase({ k: "loading", fraction: null });
     (async () => {
-      const [{ loadModel, ModelHttpError }, { createScene, disposeObject }] = await Promise.all([import("./modelLoaders"), import("./modelScene")]);
+      const [{ loadModel }, { createScene, disposeObject }] = await Promise.all([import("./modelLoaders"), import("./modelScene")]);
       const el = stage.current;
       // the file was changed or the panel closed while the code loaded: nothing is made
       if (ctl.signal.aborted || !el) return;
@@ -59,29 +61,12 @@ export function ModelView({ node, path, name, size, mtime }: { node: string; pat
       theme.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
       made.resize();
       const base = { modelPath: path, resolve: (p: string) => fileUrl(node, p), signal: ctl.signal, onProgress: (fraction: number | null) => setPhase({ k: "loading", fraction }) };
-      let note: string | undefined;
-      let object;
-      if (format.how === "direct") {
-        object = await loadModel({ ...base, loader: format.loader, url: fileUrl(node, path) });
-      } else {
-        try {
-          object = await loadModel({ ...base, loader: "gltf", url: modelUrl(node, path, mtime) });
-        } catch (e) {
-          // no converter on the server: the USD family still has a browser reader, which covers part of the format
-          if (!(e instanceof ModelHttpError && e.status === 501 && format.fallback)) throw e;
-          try {
-            object = await loadModel({ ...base, loader: format.fallback, url: fileUrl(node, path) });
-            note = `No server converter for .${format.ext}: shown with the browser reader, which supports part of the format.`;
-          } catch {
-            throw e;
-          }
-        }
-      }
+      const object = await loadModel({ ...base, loader: format.loader, url: fileUrl(node, path) });
       if (ctl.signal.aborted) {
         disposeObject(object); // loaded after the panel moved on: free what it holds
         return;
       }
-      setPhase({ k: "ready", stats: made.show(object), ...(note ? { note } : {}) });
+      setPhase({ k: "ready", stats: made.show(object) });
     })().catch((e: Error) => {
       if (ctl.signal.aborted || e.name === "AbortError") return;
       setPhase({ k: "error", message: e.message || "The model could not be loaded." });
@@ -149,7 +134,6 @@ export function ModelView({ node, path, name, size, mtime }: { node: string; pat
           <span>{fmtCount(phase.stats.vertices)} vertices</span>
           <span>{phase.stats.meshes} {phase.stats.meshes === 1 ? "mesh" : "meshes"}</span>
           <span title={`from ${phase.stats.min.map(fmtUnits).join(", ")} to ${phase.stats.max.map(fmtUnits).join(", ")}`}>bounds {phase.stats.size.map(fmtUnits).join(" × ")}</span>
-          {phase.note && <span className="muted mv-note">{phase.note}</span>}
         </div>
       )}
     </div>
