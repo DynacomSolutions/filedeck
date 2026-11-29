@@ -112,7 +112,7 @@ test("hub merges current, old and unavailable agents, and selects a single node"
   }
 });
 
-test("hub restricts diagnostics and the change stream to accessible administrator sessions", async (t) => {
+test("hub answers every signed-in account with the node's view, and refuses nobody an account is behind only by the account", async (t) => {
   const { tmp, agent } = await fixture(t);
   const app = agent();
   const upstream = serve({ port: 0, hostname: "127.0.0.1", fetch: app.fetch });
@@ -136,11 +136,16 @@ test("hub restricts diagnostics and the change stream to accessible administrato
     };
     assert.equal((await call("/api/status")).status, 401);
     const member = await signIn("reader");
-    assert.equal((await call("/api/status", { headers: member })).status, 403);
+    // an account that is not an administrator is answered by the agent's view route (status-view.ts). This agent has sign-in off, so it has
+    // no account to check folders for: every folder is open to it, as for the file panels. Every spelling of the path is the same route.
+    const plain = await call("/api/status", { headers: member });
+    assert.equal(plain.status, 200);
+    assert.deepEqual((await plain.json() as { nodes: { node: string; state: string }[] }).nodes.map(({ node, state }) => [node, state]), [["a", "available"]]);
     for (const route of ["/api/node-status", "/api/node%2Dstatus", "/api%2Fnode-status", "//api//node-status/", "/api/./node-status", "/api/%2e%2fnode-status", "/API/NODE-STATUS"]) {
-      assert.equal((await call("/api/nodes/a" + route, { headers: member })).status, 403, route);
+      assert.equal((await call("/api/nodes/a" + route, { headers: member })).status, 200, route);
     }
-    assert.equal((await call("/api/v1/changes?node=a", { headers: member })).status, 403);
+    assert.equal((await call("/api/nodes/a/api/node-status", { headers: member, method: "POST" })).status, 403, "a method other than GET stays refused");
+    assert.equal((await call("/api/status?node=b", { headers: member })).status, 403, "a node the account may not use is refused as before");
     const admin = await signIn("operator");
     assert.equal((await call("/api/nodes/a/api/node%2Dstatus", { headers: admin })).status, 200);
     assert.equal((await call("/api/status?node=b", { headers: admin })).status, 403);

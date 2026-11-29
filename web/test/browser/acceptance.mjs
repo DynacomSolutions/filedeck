@@ -293,6 +293,14 @@ async function installFixture(page, opts = {}) {
       return json({ nodes: opts.status.nodes.filter(({ node }) => !selected || node === selected) });
     }
     if (opts.status && pathname === '/api/groups') return json({ error: 'not found' }, 404);
+    if (opts.status && /\/api\/nodes\/[^/]+\/api\/v1\/disk-pressure\/stream$/.test(pathname)) {
+      // what an account with one grant is given (status-view.ts): its own disk and folder, and every other disk as one part with its load only
+      const disk = (name, mounts, extra = {}) => ({ name, dev: '', mounts, util: 0.4, rIops: 12, wIops: 8, rBps: 4096, wBps: 2048, queueDepth: 1.2, rAwaitMs: 1, wAwaitMs: 2, inflight: 1, consumers: [], ...extra });
+      const snapshot = { type: 'snapshot', node: nodeName, at: Date.now(), intervalMs: 1000, source: 'proc', psi: { some: { avg10: 0.1, avg60: 0, avg300: 0 }, full: { avg10: 0.2, avg60: 0, avg300: 0 } },
+        disks: [disk('nvme0n1', ['/srv/share'], { consumers: [{ kind: 'path', id: 'path:/srv/share/projects', label: '/srv/share/projects', path: '/srv/share/projects', rIops: 6, wIops: 4, rBps: 2048, wBps: 1024 }] }), disk('Other (no access)', [], { util: 0.9, rIops: 50, wIops: 60, restricted: true })] };
+      return route.fulfill({ status: 200, contentType: 'application/x-ndjson', body: '{"type":"ready"}\n' + JSON.stringify(snapshot) + '\n' });
+    }
+    if (opts.status && /\/api\/nodes\/[^/]+\/api\/v1\/pressure$/.test(pathname)) return json({ node: nodeName, at: Date.now(), filesystems: [{ path: '/srv/share', level: 'ok', availBytes: 5e9, sizeBytes: 1e10, freePercent: 50, loss1h: 0, loss6h: 0, growthBreach: false, at: Date.now() }] });
     if (opts.status && pathname === '/api/v1/disk-pressure/nodes') return json([{ node: nodeName, state: 'ok', disks: [{ name: 'nvme0n1', util: 0.42, psiFull10: 0.01 }] }, { node: 'fixture-offline', state: 'unavailable', disks: [] }]);
     if (opts.status && pathname === '/api/diff/jobs') return json({ jobs: [] });
     if (pathname.endsWith('/api/jobs')) return json({ jobs: pathname.includes('/' + nodeName + '/') ? opts.status?.jobs ?? [] : [] });
@@ -3901,14 +3909,28 @@ async function verifyJobsStatus(browser) {
   }
   assert.deepEqual(failures, [], 'the jobs and status sections pass axe in both themes');
 
-  // a signed-in account that is not an administrator: Storage and Job status, and none of the views that read machine status
+  // a signed-in account that is not an administrator has every view: the hub answers each with only what the account may open
   const plain = await openPage(browser, { viewport: { width: 1365, height: 900 }, colorScheme: 'light', fixture: { status, nodesBody: { nodes: [{ name: nodeName, online: true }] }, requests: [], account: 'ann' } });
   try {
     const names = await plain.page.locator('.side-views button').allInnerTexts();
-    assert.deepEqual(names.map((name) => name.trim()), ['Storage', 'Job status']);
-    // a link to an administrator view opens the panel with its reason, not the data
+    assert.deepEqual(names.map((name) => name.trim()), ['Storage', 'Job status', 'Disk pressure', 'Node health', 'Live events']);
+    // an old link to a view that was for administrators opens the panel with data, and no message about administrators
     await plain.page.goto(new URL('/status?section=nodes', baseURL).href);
-    await plain.page.locator('[data-view="nodes"]').getByText('Node health requires an administrator account.').waitFor();
+    await plain.page.locator('[data-view="nodes"]').getByText('The agent returned HTTP 401.').waitFor();
+    assert.equal(await plain.page.getByText('administrator account').count(), 0);
+    if (stamp) await plain.page.screenshot({ path: resolve(evidenceDir, `status-nodes-plain-account-${stamp}.png`), animations: 'disabled' });
+    await plain.page.goto(new URL('/status?section=disk', baseURL).href);
+    await plain.page.locator('[data-view="disk"]').getByText('Select a node to open its live disk view.').waitFor();
+    if (stamp) await plain.page.screenshot({ path: resolve(evidenceDir, `status-disk-plain-account-${stamp}.png`), animations: 'disabled' });
+    // one node: the account's own disk and folder, and the rest as one part that names no device, mount, folder or workload
+    await plain.page.goto(new URL('/status/' + nodeName + '/disk', baseURL).href);
+    const folded = plain.page.locator('[data-view="disk"] section.disk-card').filter({ hasText: 'Other (no access)' });
+    await folded.waitFor();
+    assert.equal(await folded.getByText('Top consumers').count(), 0, 'the folded part names no workload or folder');
+    assert.equal(await folded.getByRole('link').count(), 0, 'the folded part cannot be opened');
+    await plain.page.locator('[data-view="disk"]').getByText('/srv/share/projects').first().waitFor();
+    await folded.scrollIntoViewIfNeeded();
+    if (stamp) await plain.page.screenshot({ path: resolve(evidenceDir, `status-disk-folded-plain-account-${stamp}.png`), animations: 'disabled' });
   } finally {
     await plain.context.close();
   }

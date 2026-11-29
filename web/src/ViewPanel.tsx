@@ -15,14 +15,14 @@ import "./viewPanel.css";
 
 const StorageSunburst = lazy(() => import("./StorageSunburst").then((module) => ({ default: module.StorageSunburst })));
 
-/** What each view panel is called, and its icon. `admin`: the data is for administrators (the agents answer 403 to the others). */
+/** What each view panel is called, and its icon. Every account may open every view: each shows only the nodes, drives and folders that account may open. */
 export const VIEWS = {
-  storage: { title: "Storage", Icon: HardDrive, admin: false },
-  jobs: { title: "Job status", Icon: Activity, admin: false },
-  nodes: { title: "Node health", Icon: HeartPulse, admin: true },
-  events: { title: "Live events", Icon: Radio, admin: true },
-  disk: { title: "Disk pressure", Icon: Gauge, admin: true },
-} as const satisfies Record<LeafView["kind"], { title: string; Icon: typeof HardDrive; admin: boolean }>;
+  storage: { title: "Storage", Icon: HardDrive },
+  jobs: { title: "Job status", Icon: Activity },
+  nodes: { title: "Node health", Icon: HeartPulse },
+  events: { title: "Live events", Icon: Radio },
+  disk: { title: "Disk pressure", Icon: Gauge },
+} as const satisfies Record<LeafView["kind"], { title: string; Icon: typeof HardDrive }>;
 
 /** the order of the sidebar buttons */
 export const VIEW_ORDER = ["storage", "jobs", "disk", "nodes", "events"] as const satisfies readonly LeafView["kind"][];
@@ -30,8 +30,6 @@ export const VIEW_ORDER = ["storage", "jobs", "disk", "nodes", "events"] as cons
 type Props = {
   leaf: Leaf & { view: LeafView };
   active: boolean;
-  /** an administrator (or sign-in is off): the views that read machine status are for them only */
-  admin: boolean;
   /** raised each time the panel is opened from a button or key: focus moves into the panel (0: never asked, as when restored from the address) */
   focusKey: number;
   onFocus: () => void;
@@ -48,7 +46,7 @@ type Props = {
  * A status view as a panel of the app: it splits, docks and closes like a file panel, takes the keyboard focus, and its node and options
  * are part of the address. The sections are the ones the old status page showed; each reads and gives back a status route.
  */
-export function ViewPanel({ leaf, active, admin, focusKey, onFocus, onPatch, onOpenFolder, onClose, onSwitch, onDock, dragProps }: Props) {
+export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFolder, onClose, onSwitch, onDock, dragProps }: Props) {
   const section = useRef<HTMLElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const { nodes, error } = useNodes();
@@ -62,7 +60,6 @@ export function ViewPanel({ leaf, active, admin, focusKey, onFocus, onPatch, onO
     if (focusKey > 0) heading.current?.focus({ preventScroll: true });
   }, [focusKey]);
   const body = () => {
-    if (VIEWS[view.kind].admin && !admin) return <p className="status-message">{title} {title === "Live events" ? "require" : "requires"} an administrator account.</p>;
     if (view.kind === "storage") {
       const shown: StorageView = { mode: view.mode, node: view.node, selected: view.slice };
       return (
@@ -76,6 +73,7 @@ export function ViewPanel({ leaf, active, admin, focusKey, onFocus, onPatch, onO
       );
     }
     if (error) return <p className="status-message" role="status">The node list is unavailable.</p>;
+    if (devices && devices.length === 0 && view.kind !== "jobs") return <p className="status-message" role="status">Your account may not open any node, so there is nothing to show.</p>;
     if (missing) return <p className="status-message" role="status">This node is unavailable to your account.</p>;
     if (waitingForNode) return <p className="status-message" role="status">Loading node…</p>;
     const route = routeOfView(view);

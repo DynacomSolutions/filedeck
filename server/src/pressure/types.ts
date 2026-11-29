@@ -54,6 +54,8 @@ export interface DiskSnapshot {
   wAwaitMs: number;
   inflight: number;
   consumers: Consumer[];
+  /** the disks that an account may not open, as one (status-view.ts): load only */
+  restricted?: true;
 }
 
 export type PressureSource = "ebpf" | "proc";

@@ -168,12 +168,12 @@ function Disk({ node, disk, snapshot, points, filesystems, route, navigate }: {
   return (
     <section className="status-card disk-card" aria-labelledby={`disk-${disk.name}`}>
       <div className="status-node-head">
-        <h3 id={`disk-${disk.name}`}>{route.disk ? disk.name : <a data-nav href={statusUrl({ ...route, disk: disk.name })} onClick={(e) => {
+        <h3 id={`disk-${disk.name}`}>{route.disk || disk.restricted ? disk.name : <a data-nav href={statusUrl({ ...route, disk: disk.name })} onClick={(e) => {
           if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
           e.preventDefault();
           navigate({ ...route, disk: disk.name });
         }}>{disk.name}</a>}</h3>
-        <span className="status-subtitle">{disk.mounts.length ? disk.mounts.join(", ") : "No mount"}</span>
+        <span className="status-subtitle">{disk.restricted ? "Disks your account cannot open: load only" : disk.mounts.length ? disk.mounts.join(", ") : "No mount"}</span>
         {own.length > 0 && <Level level={worstLevel(own)} />}
       </div>
       <dl className="status-facts" aria-label={`${disk.name} load`}>
@@ -191,8 +191,10 @@ function Disk({ node, disk, snapshot, points, filesystems, route, navigate }: {
       </div>
       <h4>Filesystems</h4>
       <Filesystems list={own} />
-      <h4>Top consumers</h4>
-      <ConsumerTable node={node} consumers={consumers} />
+      {!disk.restricted && <>
+        <h4>Top consumers</h4>
+        <ConsumerTable node={node} consumers={consumers} />
+      </>}
     </section>
   );
 }

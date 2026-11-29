@@ -458,21 +458,25 @@ test("LiveStreams: an absolute end further away than a timer can hold does not e
 // ---- the change event stream (part of the event bus): administrators only, and it ends with the session like the other feeds ----
 
 /** The change stream through the hub (the fan-in, or one node's proxy path), first chunk read. */
-async function openChanges(h: Hub, cookie: string, p: string) {
-  const r = await call(h, p, cookie);
+async function openChanges(h: Hub, cookie: string, p: string, init: RequestInit = {}) {
+  const r = await call(h, p, cookie, init);
   return r;
 }
 
-test("change events: a non-administrator gets 403 on the fan-in and on every spelling of the node's path; no stream is opened", async () => {
+test("change events: a non-administrator is never given the full stream, by the fan-in or by any spelling of the node's path; the agent is asked for its view route only", async () => {
   const h = makeHub();
   const { cookie } = virt(h, "g1");
   const before = agent.opened;
-  for (const p of ["/api/v1/changes?node=a", "/api/v1/changes", "/api/nodes/a/api/v1/changes", "/api/nodes/a/api/v1/%63hanges", "/api/nodes/a/api//v1/./changes", "/api/nodes/a/api/v1/CHANGES"]) {
+  for (const p of ["/api/v1/changes?node=a", "/api/nodes/a/api/v1/changes", "/api/nodes/a/api/v1/%63hanges", "/api/nodes/a/api//v1/./changes", "/api/nodes/a/api/v1/CHANGES"]) {
     const r = await openChanges(h, cookie, p);
-    assert.equal(r.status, 403, p);
+    // (this agent has no view route, as an older agent: the fan-in says so in a line, the proxy answers 404; neither is the full stream)
+    assert.ok([200, 404].includes(r.status), `${p} ${r.status}`);
+    const text = r.status === 200 ? new TextDecoder().decode((await r.body!.getReader().read()).value) : "";
+    assert.doesNotMatch(text, /"kind":"ping"/, p);
     await r.body?.cancel().catch(() => {});
   }
-  assert.equal(agent.opened, before, "the agent was never asked");
+  assert.equal((await openChanges(h, cookie, "/api/nodes/a/api/v1/changes", { method: "POST" })).status, 403, "a method other than GET stays refused");
+  assert.equal(agent.opened, before, "the full stream of the agent was never opened");
 });
 
 test("change events: an administrator reads them, through the fan-in and the proxy, and the stream ends with the session (the agent's side is cut too)", async () => {

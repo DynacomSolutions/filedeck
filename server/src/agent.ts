@@ -27,6 +27,7 @@ import { KeyCheck } from "./agent-keys.ts";
 import { MIN_VIRTUAL_ABI, WorkerPool, landlockForVirtual, type StartWorker } from "./worker-pool.ts";
 import { GateAnswer, accountWorkers, makeWorkerSpecs, rootRequests, workerGate, type AccountWorkers, type WorkerSpecs } from "./agent-workers.ts";
 import { groupsAnswer } from "./group-access.ts";
+import { registerStatusViewRoutes } from "./status-view.ts";
 import { Followers, registerOwnedJobRoutes, sizeAccess } from "./agent-jobs.ts";
 import { registerNodeStatus, StatusEventBus } from "./node-status.ts";
 import { DirWatchers } from "./events/dirwatch.ts";
@@ -201,7 +202,9 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   const fan = process.platform === "darwin"
     ? new MacWatch(sizes, { root, procMounts: cfg.procMounts, bus })
     : new FanWatch(sizes, { helper: cfg.fanwatch, root, procMounts: cfg.procMounts, handoverMs: cfg.handoverMs, commitMs: cfg.sizeCommitMs, exclude: cfg.sizeExclude, dirtyMax: cfg.sizeDirtyMax, bus, ignorePath: ownState({ node: cfg.node, root, journalDir, stateDir: cfg.indexDir, tmpDir: os.tmpdir() }) });
-  registerNodeStatus(app, cfg, sizes, fan, bus);
+  const readNodeStatus = registerNodeStatus(app, cfg, sizes, fan, bus);
+  // the views of an account that is not an administrator: only what it may open (status-view.ts)
+  registerStatusViewRoutes(app, { auth: cfg.auth, node: cfg.node, access, status: readNodeStatus, bus, collector: pressure, fsPressure });
   const dirs = new DirWatchers(bus, (v) => fan.covers(v));
   feedRef.feed = dirs;
   sizes.covers = (v) => fan.covers(v);

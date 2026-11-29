@@ -500,9 +500,8 @@ export function App({ account }: { account?: Account } = {}) {
   /** the panel the sidebar and the address bar act on: the active folder panel, else the first one */
   const folderTarget = activeLeaf && !activeLeaf.view ? activeLeaf : tree ? folderLeaves(tree)[0] : undefined;
   const openKinds = new Set(tree ? leaves(tree).flatMap((l) => (l.view ? [l.view.kind] : [])) : []);
-  // the views an account may open: the ones that read machine status are for administrators (the agents refuse the others)
-  const mayAdmin = !account || account.admin;
-  const viewButtons = VIEW_ORDER.filter((kind) => !VIEWS[kind].admin || mayAdmin).map((kind) => ({ kind, open: openKinds.has(kind) }));
+  // every account has every view: each shows only the nodes, drives and folders that account may open
+  const viewButtons = VIEW_ORDER.map((kind) => ({ kind, open: openKinds.has(kind) }));
   const [focusReq, setFocusReq] = useState<{ id: string; n: number } | null>(null);
   const folderFromStorage = useRef<string | null>(null);
   const openViewRef = useRef<(kind: LeafView["kind"]) => void>(() => {});
@@ -694,7 +693,6 @@ export function App({ account }: { account?: Account } = {}) {
           <ViewPanel
             leaf={{ ...t, view }}
             active={t.id === activeId}
-            admin={mayAdmin}
             focusKey={focusReq?.id === t.id ? focusReq.n : 0}
             onFocus={() => setActiveId(t.id)}
             onPatch={(next) => patchLeaf(t.id, { view: next })}

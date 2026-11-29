@@ -129,7 +129,7 @@ It is off while `FILEDECK_PRESSURE_LEVELS` is empty. In the chart that is `agent
 {"node":"web1","at":1795600100000,"filesystems":[{"path":"/","level":"ok","availBytes":300000000000,"sizeBytes":500000000000,"freePercent":60,"loss1h":0,"loss6h":0,"growthBreach":false,"at":1795600100000}]}
 ```
 
-It is for administrators when sign-in is on. A hub API token needs the scope `changes` for it. A pod ServiceAccount token cannot read it.
+With sign-in on, an administrator gets every event. Any other signed-in account gets only the events of folders it may open (the agent drops the rest). A hub API token needs the scope `changes` for it. A pod ServiceAccount token cannot read it.
 
 A `pressure` event above `ok`, or a growth breach, also makes the [disk pressure](disk-pressure.md) collector read once, if that feature is on, so that its latest snapshot holds the attribution of that moment.
 
@@ -187,8 +187,8 @@ curl -N -H "X-Filedeck-Token: $TOKEN" \
 Access:
 
 - Sign-in off: the hub is behind your network boundary, as for the rest of the API.
-- Sign-in on: administrators only. Other accounts get `403`. A stream ends when its session ends, as the live feeds do.
-- API token: the token of `FILEDECK_API_TOKEN` may read the stream when `FILEDECK_API_TOKEN_SCOPES` holds `changes` (default: `du` only). With sign-in on, the token acts as `FILEDECK_API_TOKEN_ACCOUNT`, and that account must be an administrator.
+- Sign-in on: an administrator gets every event. Any other signed-in account gets only the events of the folders it may open, the same check as folder sizes. The agent filters on its side (`/api/v1/view/changes`), never the browser. A move that left a folder the account may not open shows as a delete, and one that came from such a folder shows no `from`. `ready` lists only the mounts the account may open. A stream ends when its session ends, as the live feeds do.
+- API token: the token of `FILEDECK_API_TOKEN` may read the stream when `FILEDECK_API_TOKEN_SCOPES` holds `changes` (default: `du` only). With sign-in on, the token acts as `FILEDECK_API_TOKEN_ACCOUNT`, and the stream holds what that account may see (everything for an administrator account).
 
 ### Slow readers
 

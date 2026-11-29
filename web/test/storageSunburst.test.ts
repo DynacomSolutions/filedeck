@@ -107,16 +107,17 @@ test("node throughput is partial only when some drives have samples for the sele
   assert.equal(storage.sliceHasPartialIO(archiveSlice, "write"), false);
 });
 
-test("the app exposes each view as a real button that opens a panel, and keeps the machine status views for administrators", () => {
+test("the app exposes every view as a real button that opens a panel, for every account", () => {
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
   assert.match(app, /<button key=\{kind\} type="button" className="side-view-btn"[^>]*onClick=\{\(\) => onView\(kind\)\}>\s*<Icon size=\{16\} aria-hidden="true" \/> <span>\{title\}<\/span>/);
   assert.doesNotMatch(app, /showStorage|href="\/status/);
   assert.match(app, /<Sidebar views=\{viewButtons\} onView=\{openView\}/);
-  assert.match(app, /VIEW_ORDER\.filter\(\(kind\) => !VIEWS\[kind\]\.admin \|\| mayAdmin\)/);
+  // no view is for administrators only: the agents filter each one by what the account may open
+  assert.match(app, /const viewButtons = VIEW_ORDER\.map\(\(kind\) => \(\{ kind, open: openKinds\.has\(kind\) \}\)\);/);
+  assert.doesNotMatch(app, /mayAdmin|VIEWS\[kind\]\.admin/);
   const panel = readFileSync(new URL("../src/ViewPanel.tsx", import.meta.url), "utf8");
-  const admin = Object.fromEntries([...panel.matchAll(/^  (\w+): \{ title: "([^"]+)", Icon: \w+, admin: (true|false) \},$/gm)].map((m) => [m[1], m[3] === "true"]));
-  // Storage and the job status are for every account; what reads a machine's own status is for administrators (the agents answer 403 to the rest)
-  assert.deepEqual(admin, { storage: false, jobs: false, nodes: true, events: true, disk: true });
+  assert.deepEqual([...panel.matchAll(/^  (\w+): \{ title: "([^"]+)", Icon: \w+ \},$/gm)].map((m) => m[1]), ["storage", "jobs", "nodes", "events", "disk"]);
+  assert.doesNotMatch(panel, /admin/i);
 });test("the chart and server use the same storage response types", () => {
   const chart = readFileSync(new URL("../src/StorageSunburst.tsx", import.meta.url), "utf8");
   assert.match(chart, /from "\.\.\/\.\.\/server\/src\/group-types"/);
