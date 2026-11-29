@@ -8,7 +8,7 @@ Controls: drag to turn, scroll to zoom, Shift and drag to move, arrow keys when 
 
 | Extension | How it opens |
 |---|---|
-| `glb`, `gltf` | In the browser (three.js GLTFLoader, meshopt supported; Draco and KTX2 are not). A `.gltf` finds its `.bin` and textures next to it. |
+| `glb`, `gltf` | In the browser (three.js GLTFLoader; Draco, KTX2 and meshopt compression are not supported, because their decoders are WebAssembly, which the content security policy does not allow). A `.gltf` finds its `.bin` and textures next to it. |
 | `fbx`, `obj`, `stl`, `ply`, `3mf`, `dae`, `3ds`, `usdz` | In the browser. An `.obj` reads its `.mtl` (named by `mtllib`) and textures from the same folder. A `.ply` without faces is shown as a point cloud. |
 | `usd`, `usda`, `usdc` | The server converts the file to GLB. With no converter, the browser tries its own USD reader, which covers part of the format. |
 | `blend`, `uasset` | The server converts the file to GLB. With no converter, the panel says "conversion not available for .blend" (or `.uasset`). |

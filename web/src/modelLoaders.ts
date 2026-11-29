@@ -93,10 +93,9 @@ export async function loadModel(req: ModelRequest): Promise<Object3D> {
   const mgr = await manager(req);
   switch (req.loader) {
     case "gltf": {
-      const [{ GLTFLoader }, { MeshoptDecoder }] = await Promise.all([import("three/examples/jsm/loaders/GLTFLoader.js"), import("three/examples/jsm/libs/meshopt_decoder.module.js")]);
-      const loader = new GLTFLoader(mgr);
-      loader.setMeshoptDecoder(MeshoptDecoder);
-      const gltf = await loader.parseAsync(bytes, SIBLING_BASE);
+      // no Draco, KTX2 or meshopt: their decoders are WebAssembly, which the page's content security policy does not allow
+      const { GLTFLoader } = await import("three/examples/jsm/loaders/GLTFLoader.js");
+      const gltf = await new GLTFLoader(mgr).parseAsync(bytes, SIBLING_BASE);
       return gltf.scene;
     }
     case "fbx": {

@@ -22,21 +22,27 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import { modelStats, type ModelStats } from "./modelStats";
 
-/** A colour of the app's theme, as a three.js colour: the CSS variable is resolved by the browser against the element. */
-function themeColour(el: HTMLElement, name: string, fallback: number): Color {
+/** The computed colour of a CSS variable on an element, as red, green, blue (0 to 255) and alpha. */
+function cssRgba(el: HTMLElement, name: string): [number, number, number, number] | null {
   const probe = document.createElement("span");
   probe.style.color = `var(${name})`;
   probe.style.display = "none";
   el.appendChild(probe);
   const css = getComputedStyle(probe).color;
   probe.remove();
-  const c = new Color(fallback);
-  try {
-    c.setStyle(css);
-  } catch {
-    /* a colour format three.js does not read: the fallback stays */
-  }
-  return c;
+  const m = /^rgba?\(\s*([\d.]+)[ ,]+([\d.]+)[ ,]+([\d.]+)(?:\s*[,/]\s*([\d.]+%?))?\s*\)$/.exec(css);
+  if (!m) return null;
+  const a = m[4] === undefined ? 1 : m[4].endsWith("%") ? parseFloat(m[4]) / 100 : parseFloat(m[4]);
+  return [Number(m[1]), Number(m[2]), Number(m[3]), a];
+}
+
+/** A colour of the app's theme as a three.js colour. A see-through theme colour is mixed over the panel's surface colour, so the grid reads the same in dark and light. */
+function themeColour(el: HTMLElement, name: string, fallback: number): Color {
+  const c = cssRgba(el, name);
+  if (!c) return new Color(fallback);
+  const under = cssRgba(el, "--surface") ?? [128, 128, 128, 1];
+  const mix = (i: 0 | 1 | 2) => Math.round(c[i] * c[3] + under[i] * (1 - c[3]));
+  return new Color(`rgb(${mix(0)}, ${mix(1)}, ${mix(2)})`);
 }
 
 const eachMaterial = (o: Object3D, fn: (m: Material) => void) => {
@@ -124,7 +130,7 @@ export function createScene(container: HTMLElement): ModelScene {
     const mats = Array.isArray(g.material) ? g.material : [g.material];
     for (const m of mats) {
       m.transparent = true;
-      m.opacity = 0.4;
+      m.opacity = 0.7;
     }
     g.visible = gridOn;
     scene.add(g);
