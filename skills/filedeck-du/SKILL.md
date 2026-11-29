@@ -44,11 +44,10 @@ filedeck du [-s] [-h] [-d N] [-a] [--apparent-size] [--fresh | --cached] [--json
 
 ## Environment
 
-- `FILEDECK_URL`: base URL of the filedeck server.
+- `FILEDECK_URL`: base URL of the filedeck server. The default is `https://files.dynacom.dev`, the same as for `ls`, `stat`, `cat` and `cp`.
 - `FILEDECK_TOKEN`: read-only token. It can call only the du API (sizes), nothing else.
 - `FILEDECK_TOKEN_FILE`: path of a file that holds the token (a mounted secret). Read on each call. Order: `FILEDECK_TOKEN`, then `FILEDECK_TOKEN_FILE`, then the pod token below.
-- In a Kubernetes pod (`KUBERNETES_SERVICE_HOST` set) both are optional. The URL defaults to
-  `http://filedeck.dynacom.svc`. The token is read from `/var/run/secrets/filedeck/token` (a projected ServiceAccount
+- In a Kubernetes pod (`KUBERNETES_SERVICE_HOST` set) the token is optional. It is read from `/var/run/secrets/filedeck/token` (a projected ServiceAccount
   token, audience `filedeck`) on each call. `FILEDECK_SA_TOKEN_FILE` changes the path. The pod needs this, and its
   ServiceAccount must be in the hub's `k8sAuth.allow`:
 
