@@ -40,3 +40,23 @@ test("the structure gauge has one line per structure", () => {
   assert.ok(lines.includes('filedeck_structure_entries{structure="a.b"} 1'));
   assert.ok(lines.includes('filedeck_structure_entries{structure="c.d"} 2'));
 });
+
+test("the CPU profile and the heap sample are admin only, and return a profile of the next second", async () => {
+  assert.equal((await make({ auth: true, snapshot: false, admin: false }).request("/api/debug/cpu-profile?seconds=1")).status, 403);
+  assert.equal((await make({ auth: true, snapshot: false, admin: false }).request("/api/debug/heap-sample?seconds=1")).status, 403);
+  const app = make({ auth: true, snapshot: false, admin: true });
+  const keep: unknown[] = [];
+  const timer = setInterval(() => keep.push(new Array(2000).fill("x".repeat(40))), 5); // live allocations during the sample
+  try {
+    const cpu = await app.request("/api/debug/cpu-profile?seconds=1");
+    assert.equal(cpu.status, 200);
+    const p = (await cpu.json()) as { nodes: unknown[]; samples: unknown[] };
+    assert.ok(p.nodes.length > 0 && p.samples.length > 0);
+    const heap = await app.request("/api/debug/heap-sample?seconds=1");
+    assert.equal(heap.status, 200);
+    const h = (await heap.json()) as { top: { fn: string; bytes: number }[]; heap: { used: number } };
+    assert.ok(h.top.length > 0 && h.top[0]!.bytes > 0, "live allocation sites are listed");
+  } finally {
+    clearInterval(timer);
+  }
+});

@@ -1,4 +1,5 @@
 import { heapState } from "./heap.ts";
+import { threadCpuLines } from "./thread-cpu.ts";
 import { monitorEventLoopDelay, type IntervalHistogram } from "node:perf_hooks";
 import { Deadline } from "./deadline.ts";
 import { cgroupDir } from "./memcg.ts";
@@ -78,6 +79,7 @@ export class LoopHealth {
       "# HELP filedeck_process_heap_used_percent V8 heap in use as a percentage of the heap limit (alert on a high value that stays after garbage collection)",
       "# TYPE filedeck_process_heap_used_percent gauge",
       `filedeck_process_heap_used_percent ${heap.percent.toFixed(2)}`,
+      ...threadCpuLines(),
       "# HELP filedeck_process_rss_bytes Resident memory of the agent process (all threads)",
       "# TYPE filedeck_process_rss_bytes gauge",
       `filedeck_process_rss_bytes ${m.rss}`,
