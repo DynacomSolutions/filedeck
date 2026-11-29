@@ -6,7 +6,7 @@ import { Hono } from "hono";
 import { makeAgentJobs, registerJobRoutes } from "./archive-routes.ts";
 import { AgentGroupReader } from "./group-agent.ts";
 import { GroupFill } from "./group-fill.ts";
-import { walkRelief as relief } from "./memcg.ts";
+import { cgroupMemoryMax, walkRelief as relief } from "./memcg.ts";
 import { GroupRulesFile } from "./group-rules.ts";
 import { registerSizeRoutes } from "./props.ts";
 import { FanWatch, type SizeWriteStats } from "./fanwatch.ts";
@@ -35,6 +35,7 @@ import { Followers, registerOwnedJobRoutes, sizeAccess } from "./agent-jobs.ts";
 import { registerNodeStatus, StatusEventBus } from "./node-status.ts";
 import { DirWatchers } from "./events/dirwatch.ts";
 import { LabelRules } from "./events/labels.ts";
+import { journalLimit } from "./events/journal.ts";
 import { ownState } from "./events/own-state.ts";
 import { sizeGaugeLines } from "./size-gauges.ts";
 import { PodWatch, inClusterOpener } from "./pod-watch.ts";
@@ -194,12 +195,15 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   } catch (e) {
     console.error(`FILEDECK_EVENTS_LABELS ignored: ${(e as Error).message}`);
   }
+  // The journal's files sit in the page cache of the pod: a journal as big as the memory limit fills the cgroup (row 253), so it is cut to a quarter of the limit
+  const journalCap = journalLimit(cfg.eventsJournalBytes, cgroupMemoryMax());
+  if (journalCap.clamped) console.error(`event journal: ${cfg.eventsJournalBytes} bytes asked, ${journalCap.bytes} used (a quarter of the memory limit)`);
   const ownJournalDir = cfg.eventsJournalBytes > 0 && cfg.eventsJournalHours > 0 && !cfg.indexDir;
   const journalDir = cfg.eventsJournalBytes > 0 && cfg.eventsJournalHours > 0 ? (cfg.indexDir ? path.join(cfg.indexDir, `changes-${cfg.node}`) : path.join(os.tmpdir(), `filedeck-changes-${cfg.node}-${process.pid}-${randomUUID()}`)) : null;
   const bus = new StatusEventBus({
     node: cfg.node,
     labels,
-    journal: { dir: journalDir, maxBytes: cfg.eventsJournalBytes || undefined, maxAgeMs: cfg.eventsJournalHours * 3600_000 || undefined },
+    journal: { dir: journalDir, maxBytes: journalCap.bytes || undefined, maxAgeMs: cfg.eventsJournalHours * 3600_000 || undefined },
     writer: () => sizes.mayWrite,
     disk: () => sizes.isWriter, // (no usable store, no lease: the journal stays in memory, so two processes never write one folder)
     log: (s) => console.error(s),

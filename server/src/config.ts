@@ -151,7 +151,7 @@ export interface Config {
   eventsSocket: string;
   /** agent: group that may use the socket (a name or a number; FILEDECK_EVENTS_SOCKET_GROUP); empty = the process's own group */
   eventsSocketGroup: string;
-  /** agent: the event journal keeps at most this many bytes (FILEDECK_EVENTS_JOURNAL_BYTES, default 2 GiB; 0 = memory only) */
+  /** agent: the event journal keeps at most this many bytes (FILEDECK_EVENTS_JOURNAL_BYTES, default 256 MiB, cut to a quarter of the memory limit; 0 = memory only) */
   eventsJournalBytes: number;
   /** agent: and at most this many hours of events (FILEDECK_EVENTS_JOURNAL_HOURS, default 24) */
   eventsJournalHours: number;
@@ -458,7 +458,7 @@ export function loadConfig(env = process.env): Config {
     apiScopes: [...new Set((env.FILEDECK_API_TOKEN_SCOPES ?? "du").split(",").map((x) => x.trim()).filter(Boolean))],
     eventsSocket: env.FILEDECK_EVENTS_SOCKET ?? "",
     eventsSocketGroup: env.FILEDECK_EVENTS_SOCKET_GROUP ?? "",
-    eventsJournalBytes: Math.max(0, Number(env.FILEDECK_EVENTS_JOURNAL_BYTES ?? 2 * 1024 ** 3) || 0),
+    eventsJournalBytes: Math.max(0, Number(env.FILEDECK_EVENTS_JOURNAL_BYTES ?? 256 * 1024 ** 2) || 0),
     eventsJournalHours: Math.max(0, Number(env.FILEDECK_EVENTS_JOURNAL_HOURS ?? 24) || 0),
     eventsLabels: env.FILEDECK_EVENTS_LABELS ?? "",
     pressure: /^(1|on|true|yes)$/i.test(env.FILEDECK_PRESSURE ?? ""),

@@ -45,7 +45,7 @@ Agent settings. See [Change events](change-events.md).
 - Size store metrics: `filedeck_size_commits_total`, `filedeck_size_commit_dirty_paths_total` and `_last`, `filedeck_size_commit_collapsed_total`, `filedeck_size_excluded_events_total`, `filedeck_size_commit_duration_seconds` (sum and count) and `filedeck_size_store_write_transactions_total`.
 - `FILEDECK_EVENTS_SOCKET`: the path of the Unix socket for other programs on the machine. Empty means off. The agent makes its folder with mode 0750 and the socket with mode 0660. The path has at most 100 bytes. Chart values: `agent.events.socket.*`.
 - `FILEDECK_EVENTS_SOCKET_GROUP`: the group of the folder and the socket, a name or a number. A number is safest, because a name is looked up in `/etc/group` of the container.
-- `FILEDECK_EVENTS_JOURNAL_BYTES` (default 2 GiB, 0 means the journal stays in memory) and `FILEDECK_EVENTS_JOURNAL_HOURS` (default 24): the journal keeps the smaller of the two limits. It is in `changes-<node>/` inside `FILEDECK_INDEX_DIR`. Chart values: `agent.events.journal.*`.
+- `FILEDECK_EVENTS_JOURNAL_BYTES` (default 256 MiB, 0 means the journal stays in memory; the agent cuts it to a quarter of the pod memory limit, because the journal files sit in the page cache that the limit counts) and `FILEDECK_EVENTS_JOURNAL_HOURS` (default 24): the journal keeps the smaller of the two limits. It is in `changes-<node>/` inside `FILEDECK_INDEX_DIR`. Chart values: `agent.events.journal.*`.
 - `FILEDECK_EVENTS_LABELS`: label templates, separated by line feeds, semicolons or commas. Example: `/srv/repos/{org}/{repo}`. The agent logs a bad template and makes no label. Chart value: `agent.events.labels`.
 
 ## Disk pressure

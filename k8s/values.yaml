@@ -298,8 +298,9 @@ agent:
   # reader that was away can continue from its last cursor. Needs `fanotify.enabled`. See docs/change-events.md.
   events:
     # The journal is a bounded record in the index folder (`indexHostPath`): it keeps at most `maxBytes` and at most `maxHours` of events.
+    # Its files sit in the page cache, which the pod's memory limit counts: keep `maxBytes` well under the limit (the agent cuts it to a quarter of the limit).
     journal:
-      maxBytes: "2147483648"
+      maxBytes: "268435456"
       maxHours: 24
     # Path templates that give events labels, for example "/srv/repos/{org}/{repo}": a `{name}` takes one folder name and becomes the label `name`.
     # A template with more fixed names wins over one with fewer. Example list:

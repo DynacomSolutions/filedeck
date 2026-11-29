@@ -140,6 +140,18 @@ function reclaimable(dir: string): { slab: number; file: number } {
   return { slab, file };
 }
 
+/** The memory limit of the cgroup in bytes; 0 when there is none ("max") or the file cannot be read. */
+export function cgroupMemoryMax(dir: string = cgroupDir()): number {
+  if (!dir) return 0;
+  try {
+    const m = fs.readFileSync(dir + "/memory.max", "utf8").trim();
+    const n = m === "max" ? 0 : Number(m);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  } catch {
+    return 0;
+  }
+}
+
 /** The memory cgroup of this process (cgroup v2): the namespace root in a container, the process's own group elsewhere. */
 export function cgroupDir(): string {
   try {
