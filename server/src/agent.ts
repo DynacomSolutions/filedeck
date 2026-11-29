@@ -156,8 +156,23 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   } }) : undefined;
   const groupRules = () => rulesFile?.current ?? cfg.groups;
   const storageGroups = new AgentGroupReader(cfg, groupRules, (p) => sizes.groupSize(p));
-  const fill = new GroupFill({ host: sizes.groupScan, survey: (rules) => storageGroups.survey(rules), log: (s) => console.error(s), revalidateMs: cfg.indexRevalidateMs });
+  const fill = new GroupFill({ host: sizes.groupScan, survey: (rules) => storageGroups.survey(rules), stored: (p) => sizes.groupSize(p), log: (s) => console.error(s), revalidateMs: cfg.indexRevalidateMs });
   storageGroups.fill = fill;
+  // The stale sizes of the group folders are loaded once the watcher is ready and this process holds the writer lease (a size is vouched for only then, without a new
+  // walk): so a rollout does not walk every group folder again. Before that, at start, only the folders with no stored size are listed.
+  let staleWaiting = false;
+  const fillStale = async () => {
+    if (!cfg.groupsFill || !groupRules().length || staleWaiting) return;
+    staleWaiting = true;
+    try {
+      await sizes.whenWriter();
+      await fill.load(groupRules());
+    } catch (e) {
+      console.error(`groups: the fill of the group sizes failed (${(e as Error).message})`);
+    } finally {
+      staleWaiting = false;
+    }
+  };
   Object.assign(app, { groupFill: fill, groupRules: rulesFile, sizes }); // (tests read the fill, load a rules file and take a size lock)
   app.get("/api/groups", async (c) => {
     try {
@@ -212,7 +227,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   Object.assign(app, { fsPressure });
   const fan = process.platform === "darwin"
     ? new MacWatch(sizes, { root, procMounts: cfg.procMounts, bus })
-    : new FanWatch(sizes, { helper: cfg.fanwatch, root, procMounts: cfg.procMounts, handoverMs: cfg.handoverMs, commitMs: cfg.sizeCommitMs, exclude: cfg.sizeExclude, dirtyMax: cfg.sizeDirtyMax, bus, ignorePath: ownState({ node: cfg.node, root, journalDir, stateDir: cfg.indexDir, tmpDir: os.tmpdir() }) });
+    : new FanWatch(sizes, { onReady: () => void fillStale(), helper: cfg.fanwatch, root, procMounts: cfg.procMounts, handoverMs: cfg.handoverMs, commitMs: cfg.sizeCommitMs, exclude: cfg.sizeExclude, dirtyMax: cfg.sizeDirtyMax, bus, ignorePath: ownState({ node: cfg.node, root, journalDir, stateDir: cfg.indexDir, tmpDir: os.tmpdir() }) });
   registerNodeStatus(app, cfg, sizes, fan, bus);
   const dirs = new DirWatchers(bus, (v) => fan.covers(v));
   feedRef.feed = dirs;
@@ -343,7 +358,8 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   (app as unknown as { startWatcher: () => void }).startWatcher = () => {
     void fan.start();
     // the group sizes: scans for what has no stored size, then the watcher keeps them current; the rules file is followed from here on
-    if (cfg.groupsFill && groupRules().length) void fill.load(groupRules()).catch((e: Error) => console.error(`groups: the fill of the group sizes failed (${e.message})`));
+    // At start only the folders with no stored size: before the watcher is ready every stored size looks stale. The stale ones are loaded when it is ready (onReady).
+    if (cfg.groupsFill && groupRules().length) void fill.load(groupRules(), { stale: false }).catch((e: Error) => console.error(`groups: the fill of the group sizes failed (${e.message})`));
     rulesFile?.watch();
     podSource?.start?.();
     // the node-local socket for other services on this machine (off unless FILEDECK_EVENTS_SOCKET is set)

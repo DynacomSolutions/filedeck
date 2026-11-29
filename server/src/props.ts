@@ -472,7 +472,21 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
       },
     };
   };
+  // The scans of the fill that live now, by job id, with their folder. A person's scan that overlaps one cancels it (`yieldFill`): the fill goes back in its list.
+  const fillJobs = new Map<string, string>();
+  const yieldFill = (virtual: string, fresh: boolean) => {
+    for (const v of jobs.liveByOrigin("groups")) {
+      const p = fillJobs.get(v.id);
+      if (p === undefined) continue;
+      // the same folder only for a fresh rescan (a request that is not fresh joins the scan: `joinLive`); a folder above or below it always
+      const overlaps = p === virtual ? fresh : virtual === "/" || p === "/" || p.startsWith(virtual + "/") || virtual.startsWith(p + "/");
+      if (overlaps) jobs.cancel(v.id);
+    }
+    for (const id of fillJobs.keys()) if (!jobs.get(id) || !["queued", "running"].includes(jobs.get(id)!.state)) fillJobs.delete(id);
+  };
   const startScan = <T,>(kind: "size" | "du", virtual: string, fresh: boolean, after?: () => Promise<T>, done?: (x: { res: SizeResult; read: number; untrusted: boolean; extra?: T }) => void, origin: JobOrigin = "ui", owner?: string, onEnd?: (state: JobState) => void) => {
+    // a person's scan that overlaps a scan of the fill cancels it first: the fill goes back in its list, for later
+    if (origin === "ui" || origin === "cli") yieldFill(virtual, fresh);
     // a scan remembers when it began: a restart keeps the folders it already read (a rescan keeps only those)
     const since = Date.now();
     const freshSince = fresh ? since : undefined;
@@ -520,7 +534,8 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
         return "skipped";
       }
       if (liveScan(virtual, false)) return "live";
-      startScan("size", virtual, false, undefined, undefined, "groups", undefined, (state) => ended(state === "done" ? "done" : state === "canceled" ? "canceled" : "failed"));
+      const job = startScan("size", virtual, false, undefined, undefined, "groups", undefined, (state) => ended(state === "done" ? "done" : state === "canceled" ? "canceled" : "failed"));
+      fillJobs.set(job.id, virtual);
       return "started";
     },
     live: (p) => {

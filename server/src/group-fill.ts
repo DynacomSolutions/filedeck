@@ -41,7 +41,7 @@ export interface FillHost {
  * running, one at a time, and the next one when that job ends. So no scan waits in the queue with the lock of its folder held, and nothing of the fill is in the job
  * store while it waits. The scans have the lowest priority, and keep the CPU pacing of the walk. Nothing here runs on a timer: the queue's idle event and the end of the
  * job drive it. A folder is asked for once for the life of the process, so a rules change adds only the new folders; a scan that failed or was cancelled is asked for
- * again at the next load. A folder that no rule needs any more is left alone. After the first scan, the change watcher keeps the sizes current.
+ * again at the next load; one that a person's scan cancelled goes back in the list. Just before a scan starts the stored size is read again, and a folder that a person scanned while it waited is dropped. A folder that no rule needs any more is left alone. After the first scan, the change watcher keeps the sizes current.
  *
  * A stale size is scanned again only when its last walk had no errors (a walk that met unreadable folders would meet them again).
  */
@@ -54,10 +54,15 @@ export class GroupFill {
   listed = 0;
   started = 0;
 
+  private starting = false;
+  private again = false;
+
   constructor(private readonly o: {
     host: FillHost;
     /** one read of what the rules need (AgentGroupReader.survey) */
     survey: (rules: GroupRule[]) => Promise<GroupVisit[]>;
+    /** the stored size of one folder now: read again just before a scan starts, because a person may have scanned the folder while it waited */
+    stored?: (path: string) => Promise<StoredGroupSize | null>;
     log?: (line: string) => void;
     /** a stale size younger than this (the agent's revalidate interval) is not scanned again: the watcher or the next read revalidates it */
     revalidateMs?: number;
@@ -71,22 +76,32 @@ export class GroupFill {
     return this.waiting;
   }
 
-  /** Reads the stored sizes for `rules` and lists the scans that are missing. Resolves with the folders listed by this call. Calls run one after the other. */
-  load(rules: GroupRule[]): Promise<string[]> {
-    const run = this.tail.then(() => this.plan(rules));
+  /**
+   * Reads the stored sizes for `rules` and lists the scans that are missing. Resolves with the folders listed by this call. Calls run one after the other.
+   * `stale: false` (at start, before the change watcher is ready and holds the writer lease, when every stored size looks stale) lists only the folders with no stored
+   * size, and leaves the stale ones for a later load.
+   */
+  load(rules: GroupRule[], o: { stale?: boolean } = {}): Promise<string[]> {
+    const run = this.tail.then(() => this.plan(rules, o.stale !== false));
     this.tail = run.catch(() => undefined);
     return run;
   }
 
-  private async plan(rules: GroupRule[]): Promise<string[]> {
+  /** Does a stored size (null: none) need a scan: none stored, or stale with no errors and older than the revalidate interval. */
+  private needs(row: StoredGroupSize | null): boolean {
+    return !row || (row.stale && row.errors === 0 && (this.o.now ?? Date.now)() - row.scannedAt >= (this.o.revalidateMs ?? 0));
+  }
+
+  private async plan(rules: GroupRule[], staleToo: boolean): Promise<string[]> {
     const listed: string[] = [];
-    const now = (this.o.now ?? Date.now)();
     for (const { path, row } of await this.o.survey(rules)) {
       if (this.asked.has(path)) continue;
+      // (a stale size that this load leaves alone is not decided: the load after the watcher is ready decides it)
+      if (row && !staleToo && this.needs(row)) continue;
       this.asked.add(path);
-      if (row && !(row.stale && row.errors === 0 && now - row.scannedAt >= (this.o.revalidateMs ?? 0))) continue;
+      if (!this.needs(row)) continue;
       // (a scan that is queued or runs already, from a person or the CLI, stores the size: none is made)
-      if (this.o.host.live(path) || this.current?.path === path) continue;
+      if (this.o.host.live(path) || this.current?.path === path || this.waiting.includes(path)) continue;
       this.waiting.push(path);
       listed.push(path);
     }
@@ -98,11 +113,47 @@ export class GroupFill {
 
   /** Starts the next scan when none runs and no other job is queued or running. Called by `load`, by the end of a scan, and by the queue's idle event. */
   private next(): void {
+    if (this.starting) {
+      this.again = true;
+      return;
+    }
+    this.starting = true;
+    void this.run().catch((e: Error) => this.o.log?.(`groups: the fill failed (${e.message})`)).finally(() => {
+      this.starting = false;
+      if (this.again) {
+        this.again = false;
+        this.next();
+      }
+    });
+  }
+
+  private async run(): Promise<void> {
     while (!this.current && this.waiting.length) {
       if (!this.o.host.idle()) return;
       const path = this.waiting[0]!;
+      // (set before anything else is awaited or started: no other call of `next` starts a scan beside this one)
+      this.current = { path, startedAt: (this.o.now ?? Date.now)() };
+      let row: StoredGroupSize | null = null;
+      try {
+        row = (await this.o.stored?.(path)) ?? null;
+      } catch {
+        /* unreadable: scan it */
+      }
+      if (!this.o.host.idle()) {
+        // another job came while the size was read: the folder keeps its place, and waits for the next idle event
+        this.current = undefined;
+        return;
+      }
+      if (!this.needs(row)) {
+        // a person scanned it while it waited: nothing to do
+        this.waiting.shift();
+        this.current = undefined;
+        this.o.log?.(`groups: size scan of ${path} not needed, a size is stored now`);
+        continue;
+      }
       const answer = this.o.host.start(path, (outcome) => this.ended(path, outcome));
       this.waiting.shift();
+      if (answer !== "started") this.current = undefined;
       if (answer === "refused") {
         // (stopping: ask again at the next start)
         this.asked.delete(path);
@@ -110,7 +161,7 @@ export class GroupFill {
         return;
       }
       if (answer === "started") {
-        this.current = { path, startedAt: (this.o.now ?? Date.now)() };
+        if (this.current) this.current.startedAt = (this.o.now ?? Date.now)();
         this.started++;
         this.o.log?.(`groups: size scan of ${path} started`);
       }
@@ -120,8 +171,9 @@ export class GroupFill {
   private ended(path: string, outcome: FillOutcome): void {
     const seconds = Math.round(((this.o.now ?? Date.now)() - (this.current?.startedAt ?? 0)) / 100) / 10;
     this.current = undefined;
-    // a scan that failed or was cancelled is asked for again at the next load
-    if (outcome !== "done") this.asked.delete(path);
+    // a scan that a person's scan cancelled (the folder overlaps it) goes back to the end of the list, for later. One that failed is asked for again at the next load.
+    if (outcome === "canceled" && !this.waiting.includes(path)) this.waiting.push(path);
+    if (outcome === "failed") this.asked.delete(path);
     this.o.log?.(`groups: size scan of ${path} ${outcome} after ${seconds} s${this.waiting.length ? `, ${this.waiting.length} to go` : ""}`);
     this.next();
   }

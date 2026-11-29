@@ -50,6 +50,11 @@ export interface FanWatchOptions {
   /** the event bus every change is published to (default: none) */
   bus?: EventBus;
   /**
+   * The watcher is ready and its run has its session in the store, so the stored sizes can be vouched for without a new walk: the fill of the group sizes loads
+   * its stale folders here (agent.ts). Without a store that keeps sessions it runs at once when the helper is ready. Runs at each ready.
+   */
+  onReady?: () => void;
+  /**
    * The agent's own state files (the event journal, the stores): a change there is not published, else every write of the journal would be an event that
    * is written to the journal. Gets an agent path; true = leave the entry out (see events/own-state.ts: it must be the agent's own folder, not a name alike).
    */
@@ -519,6 +524,7 @@ export class FanWatch {
       this.lostAt = 0;
       this.chain = null;
       void this.beginSession(this.readyAt);
+      if (!this.store.sessionStart) this.o.onReady?.();
       this.announceReady();
       this.ensureTimer(); // drains what a previous run left pending, then stops again
       void this.reconcileMounts(); // a mount that changed before the helper began to watch the table
@@ -626,6 +632,7 @@ export class FanWatch {
     if (id !== null && !this.stopped && this.readyAt === readyAt) {
       this.session = { id, hash, readyAt };
       this.ensureSessionTimer();
+      this.o.onReady?.();
     }
   }
 

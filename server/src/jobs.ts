@@ -474,6 +474,7 @@ export class Jobs {
           // adopted elsewhere: stop here and persist nothing
           this.jobs.delete(id);
           j.abort.abort();
+          this.idleCheck(); // (the job left the queue: the fill may be the next)
         }
       }
       for (const id of sh.store.canceled(this.me)) this.cancel(id);
@@ -483,6 +484,11 @@ export class Jobs {
         const seen = Math.max(r.seen_at ?? 0, v.seenAt ?? 0);
         if (this.abandonable(r.kind, v.origin) && seen > 0 && now - seen > this.abandonMs) {
           // a CLI du whose client was last seen longer ago than the grace period: it gave up, so forget the job instead of walking for no one (unknown = adopt)
+          if (sh.store.claim(r.id, r.owner, r.beat, this.me, now)) sh.store.delete(r.id, sh.scope);
+          continue;
+        }
+        if (v.origin === "groups") {
+          // a scan of the fill is never adopted: the fill of the next process lists the folders that still have no size
           if (sh.store.claim(r.id, r.owner, r.beat, this.me, now)) sh.store.delete(r.id, sh.scope);
           continue;
         }
@@ -520,12 +526,17 @@ export class Jobs {
 
   /**
    * Shutdown: abort what runs (their catch blocks clean staging), wait up to `ms`, then hand the live rows over at once (beat 0).
-   * Nothing is persisted as canceled: the next process rebuilds or fails them.
+   * Nothing is persisted as canceled: the next process rebuilds or fails them. The rows of the fill's scans (origin `groups`) are deleted instead.
    */
   async interrupt(ms = 3000) {
     this.stopping = true;
     this.unwatch?.();
-    for (const j of this.jobs.values()) if (live(j.state)) j.abort.abort();
+    for (const j of this.jobs.values()) {
+      if (!live(j.state)) continue;
+      j.abort.abort();
+      // a scan of the fill is never handed over: its row goes, and the next process lists the folders again (nothing is saved after this: `stopping`)
+      if (j.origin === "groups") this.shared?.store.delete(j.id, this.shared.scope);
+    }
     for (const end = Date.now() + ms; this.running > 0 && Date.now() < end; ) await new Promise((r) => setTimeout(r, 20));
     this.shared?.store.release(this.me);
   }
@@ -572,7 +583,16 @@ export class Jobs {
     } catch {
       /* the job's own end hook must never break the queue */
     }
+    this.idleCheck();
+  }
+
+  private idleCheck() {
     if (this.onIdle && this.idle) queueMicrotask(() => this.onIdle?.());
+  }
+
+  /** The live jobs of this process that have this origin. */
+  liveByOrigin(origin: JobOrigin): JobView[] {
+    return [...this.jobs.values()].filter((j) => live(j.state) && j.origin === origin).map((j) => this.view(j));
   }
 
   /**
