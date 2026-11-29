@@ -3,12 +3,9 @@
 // (a material library, textures, a .bin) are fetched through the loading manager, whose URL modifier maps each one to the file read
 // route of the same node and refuses anything that is not a plain relative path (see siblingPath).
 import type { LoadingManager, Object3D } from "three";
-import { siblingPath, type ModelLoaderId } from "./modelFormats";
+import { SIBLING_BASE, allowedUrl, siblingPath, type ModelLoaderId } from "./modelFormats";
 
-/** Where a loader looks for the files that sit next to the model: a made-up base that the URL modifier maps to the read route. */
-export const SIBLING_BASE = "fdsib:/";
-/** What a refused or unmapped sibling is fetched as: an empty file, which the loaders report as a missing texture. */
-const NOTHING = "data:application/octet-stream;base64,";
+export { SIBLING_BASE };
 
 export interface ModelRequest {
   loader: ModelLoaderId;
@@ -69,14 +66,10 @@ export async function fetchBytes(url: string, signal: AbortSignal, onProgress?: 
 
 const text = (b: ArrayBuffer) => new TextDecoder().decode(b);
 
-async function manager(req: ModelRequest): Promise<LoadingManager> {
+export async function manager(req: Pick<ModelRequest, "url" | "modelPath" | "resolve">): Promise<LoadingManager> {
   const { LoadingManager } = await import("three");
   const m = new LoadingManager();
-  m.setURLModifier((u) => {
-    if (!u.startsWith(SIBLING_BASE)) return u; // the model itself, blob: and data: URLs the loaders make
-    const p = siblingPath(req.modelPath, u.slice(SIBLING_BASE.length));
-    return p ? req.resolve(p) : NOTHING;
-  });
+  m.setURLModifier((u) => allowedUrl(u, req.url, req.modelPath, req.resolve));
   return m;
 }
 

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { MODEL_EXT, isModelName, modelFormat, siblingPath } from "../src/modelFormats";
+import { MODEL_EXT, NOTHING, allowedUrl, isModelName, modelFormat, siblingPath } from "../src/modelFormats";
 import { previewKind } from "../src/previewKind";
 
 test("every format the viewer reads has a reader, and the server converts the rest", () => {
@@ -36,4 +36,16 @@ test("files a model names are found next to it, and only there", () => {
   assert.equal(siblingPath("/a.obj", "blob:abc"), null);
   assert.equal(siblingPath("/a.obj", "%zz"), null);
   assert.equal(siblingPath("/a.obj", ""), null);
+});
+
+test("a loader may fetch only files next to the model, blob and data URLs, and the model itself", () => {
+  const url = "/api/nodes/n/api/fs/read?path=%2Fm%2Fa.gltf";
+  const resolve = (p: string) => `/api/nodes/n/api/fs/read?path=${encodeURIComponent(p)}`;
+  const rule = (u: string) => allowedUrl(u, url, "/m/a.gltf", resolve);
+  assert.equal(rule("fdsib:/a.bin"), resolve("/m/a.bin"));
+  assert.equal(rule("fdsib:/tex/a%20b.png"), resolve("/m/tex/a b.png"));
+  assert.equal(rule(url), url);
+  assert.equal(rule("blob:https://x/1"), "blob:https://x/1");
+  assert.equal(rule("data:image/png;base64,AA"), "data:image/png;base64,AA");
+  for (const bad of ["fdsib:/../../x.bin", "https://evil.example/a.bin", "http://127.0.0.1/a", "//evil.example/a", "/api/nodes/n/api/fs/read?path=%2Fetc%2Fpasswd", "file:///etc/passwd", "ftp://x/a", "tex/a.png", "javascript:alert(1)"]) assert.equal(rule(bad), NOTHING, bad);
 });

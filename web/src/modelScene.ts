@@ -51,6 +51,17 @@ const eachMaterial = (o: Object3D, fn: (m: Material) => void) => {
   for (const m of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) fn(m);
 };
 
+/** Free the geometries, materials and textures of a loaded model. */
+export function disposeObject(root: Object3D): void {
+  root.traverse((o) => {
+    (o as Mesh).geometry?.dispose?.();
+    eachMaterial(o, (m) => {
+      for (const v of Object.values(m)) if (v && typeof v === "object" && (v as Texture).isTexture) (v as Texture).dispose();
+      m.dispose();
+    });
+  });
+}
+
 export interface ModelScene {
   /** replace the shown model; returns what it is made of */
   show(model: Object3D): ModelStats;
@@ -153,13 +164,7 @@ export function createScene(container: HTMLElement): ModelScene {
   const disposeModel = () => {
     if (!model) return;
     scene.remove(model);
-    model.traverse((o) => {
-      (o as Mesh).geometry?.dispose?.();
-      eachMaterial(o, (m) => {
-        for (const v of Object.values(m)) if (v && typeof v === "object" && (v as Texture).isTexture) (v as Texture).dispose();
-        m.dispose();
-      });
-    });
+    disposeObject(model);
     model = null;
   };
 

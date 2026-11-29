@@ -74,3 +74,24 @@ export function siblingPath(modelPath: string, requested: string): string | null
   }
   return out.length ? "/" + out.join("/") : null;
 }
+
+/** Where a loader looks for the files that sit next to the model: a made-up base that the URL modifier maps to the read route. */
+export const SIBLING_BASE = "fdsib:/";
+/** What every URL that is not allowed is fetched as: an empty file, which the loaders report as a missing texture or buffer. */
+export const NOTHING = "data:application/octet-stream;base64,";
+
+/**
+ * The URL a loader may fetch for the one it asks for. Only these are allowed: a file next to the model (`fdsib:/` plus a relative path,
+ * mapped through `siblingPath` to the read route of the same node), a `blob:` or `data:` URL (the loaders make them from bytes they already
+ * hold), and the model's own URL. Every other URL (an absolute https:// one, a same-origin /api path, a protocol-relative one, a `file:`
+ * one) is given as NOTHING, so a model cannot make the page fetch anything it names.
+ */
+export function allowedUrl(requested: string, modelUrl: string, modelPath: string, resolve: (virtualPath: string) => string): string {
+  if (requested === modelUrl) return requested;
+  if (requested.startsWith("blob:") || requested.startsWith("data:")) return requested;
+  if (requested.startsWith(SIBLING_BASE)) {
+    const p = siblingPath(modelPath, requested.slice(SIBLING_BASE.length));
+    return p ? resolve(p) : NOTHING;
+  }
+  return NOTHING;
+}

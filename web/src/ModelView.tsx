@@ -43,9 +43,10 @@ export function ModelView({ node, path, name, size, mtime }: { node: string; pat
     let theme: MutationObserver | null = null;
     setPhase({ k: "loading", fraction: null });
     (async () => {
-      const [{ loadModel, ModelHttpError }, { createScene }] = await Promise.all([import("./modelLoaders"), import("./modelScene")]);
+      const [{ loadModel, ModelHttpError }, { createScene, disposeObject }] = await Promise.all([import("./modelLoaders"), import("./modelScene")]);
       const el = stage.current;
-      if (!el) return;
+      // the file was changed or the panel closed while the code loaded: nothing is made
+      if (ctl.signal.aborted || !el) return;
       try {
         made = createScene(el);
       } catch {
@@ -76,7 +77,10 @@ export function ModelView({ node, path, name, size, mtime }: { node: string; pat
           }
         }
       }
-      if (ctl.signal.aborted) return;
+      if (ctl.signal.aborted) {
+        disposeObject(object); // loaded after the panel moved on: free what it holds
+        return;
+      }
       setPhase({ k: "ready", stats: made.show(object), ...(note ? { note } : {}) });
     })().catch((e: Error) => {
       if (ctl.signal.aborted || e.name === "AbortError") return;
