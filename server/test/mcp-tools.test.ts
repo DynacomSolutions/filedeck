@@ -136,5 +136,7 @@ test("sign-in on: an administrator account reads everything, a plain account can
   assert.equal(denied.isError, true);
   assert.match(denied.content[0]!.text!, /^forbidden/);
   assert.equal((await call(p, "filedeck_change_events", { node: "n" })).isError, true);
-  assert.equal((await call(p, "filedeck_storage_groups")).isError, true);
+  // storage groups are no longer admin-only: a plain account is answered with what it may view (groups-access.test.ts)
+  const groups = await call(p, "filedeck_storage_groups");
+  assert.doesNotMatch(groups.content[0]?.text ?? "", /^forbidden|administrators only/);
 });
