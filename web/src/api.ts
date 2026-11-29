@@ -55,6 +55,9 @@ export interface MediaInfo {
 /** On-the-fly transcode stream (H.264/AAC MP4 or MP3), starting `t` seconds in. */
 export const transcodeUrl = (node: string, path: string, kind: "video" | "audio", t = 0) =>
   `/api/nodes/${enc(node)}/api/fs/transcode?path=${enc(path)}&kind=${kind}${t > 0 ? `&t=${Math.floor(t)}` : ""}`;
+/** A model the server converts to GLB (USD, Blender, Unreal files); `mtime` keys the browser's copy to this version of the file. */
+export const modelUrl = (node: string, path: string, mtime?: number | null) =>
+  `/api/nodes/${enc(node)}/api/fs/model?path=${enc(path)}${mtime ? `&m=${Math.floor(mtime)}` : ""}`;
 export const nodeBase = (node: string) => `/api/nodes/${enc(node)}`;
 export const fileUrl = (node: string, path: string, kind: "read" | "download" = "read") =>
   `${nodeBase(node)}/api/fs/${kind}?path=${enc(path)}`;

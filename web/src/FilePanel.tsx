@@ -8,6 +8,7 @@ import { dropEntries, enqueueUpload, gatherDrop, pickedFromInput } from "./uploa
 import { CompressDialog, ExtractDialog } from "./ArchiveDialog";
 import { getDrag, hasFiles, setDrag } from "./DragData";
 import { Preview } from "./Preview";
+import { isModelName } from "./modelFormats";
 import { isPreviewableEntry, sidePaneToggles, sidePaneView } from "./sidePane";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { ConfirmDialog, LinkDialog, NameDialog } from "./Dialogs";
@@ -641,8 +642,15 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
   };
   const pasteLabel = clip ? `Paste ${clip.items.length} item(s)${clip.items.some((i) => i.node !== node) ? ` from ${[...new Set(clip.items.map((i) => i.node))].join(", ")}` : ""}` : "Paste";
 
+  /** a 3D model opens in the side pane's viewer (double-click, Enter, "View 3D"), never as a download in a new tab */
+  const viewModel = (en: Entry) => {
+    setSel(new Set([en.path]));
+    setAnchor(en.path);
+    onPatch({ closed: undefined, wtPath: undefined, pe: undefined, pv: { dock: leaf.pv?.dock ?? "right", size: pvSize } });
+  };
   const openFile = (en: Entry) => {
     if (isDirEntry(en)) navigate(node, en.path);
+    else if (isModelName(en.name)) viewModel(en);
     else window.open(fileUrl(node, en.path), "_blank", "noopener");
   };
   const showMenu = (e: React.MouseEvent, items: MenuItem[]) => {
@@ -672,6 +680,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
         : one
           ? ([{ label: "Show in new panel", onSelect: () => onOpenPanel(node, parent(one.path), one.path) }] as MenuItem[])
           : []),
+      ...(one && !isDirEntry(one) && isModelName(one.name) ? ([{ label: "View 3D", icon: Ic.Box, onSelect: () => viewModel(one) }] as MenuItem[]) : []),
       { label: "Preview", disabled: !one || isDirEntry(one), onSelect: showPreview },
       { label: "Edit", disabled: !one || !canEdit(one), onSelect: () => one && setEditing({ node, path: one.path }) },
       ...diffItems(picked, extra),

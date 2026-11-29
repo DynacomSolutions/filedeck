@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
 import { SkeletonLines } from "./Skeleton";
 import { canEdit, fileUrl, fmtDate, fmtSize, type Entry } from "./api";
 import { ArchiveView } from "./ArchiveView";
@@ -12,6 +12,8 @@ import { PlainOrCode } from "./PlainOrCode";
 import { Tip } from "./Tooltip";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import * as Ic from "lucide-react";
+
+const ModelView = lazy(() => import("./ModelView").then((m) => ({ default: m.ModelView })));
 
 function Text({ url, path }: { url: string; path: string }) {
   const [t, setT] = useState<string | null>(null);
@@ -117,6 +119,10 @@ export function Preview({ node, entry, onEdit, extra }: { node: string; entry: E
           <OfficeView node={node} path={entry.path} ext={e} size={entry.size} />
         ) : kind === "legacy-office" ? (
           <div className="pv-empty muted">Legacy .{e} files cannot be rendered here. Use Hex to inspect, or Download.</div>
+        ) : kind === "model" ? (
+          <Suspense fallback={<SkeletonLines lines={10} />}>
+            <ModelView node={node} path={entry.path} name={entry.name} size={entry.size} mtime={entry.mtime} />
+          </Suspense>
         ) : kind === "markdown" ? (
           <MarkdownView node={node} path={entry.path} />
         ) : (
