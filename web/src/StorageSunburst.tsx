@@ -2,8 +2,8 @@ import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react"
 import useSWR from "swr";
 import { ArrowLeft, FolderOpen, HardDrive } from "lucide-react";
 import { BACKGROUND_HEADER, fmtDate, fmtSize } from "./api";
-import { ringMaximums, sliceFill, sliceHasPartialIO, sliceLabel, slicePath, sliceValue, storageModes, storageRings, storageSlices, type Slice, type StorageMode, type StorageView } from "./storageSunburst";
-import { NEUTRAL, labelInk, pressureColour, type Mode } from "./storagePalette";
+import { RADIUS, ringMaximums, ringScale, sliceHasPartialIO, sliceLabel, slicePaint, slicePath, sliceValue, storageModes, storageRings, storageSlices, type Paint, type Slice, type StorageMode, type StorageView } from "./storageSunburst";
+import { nodeTone, type Mode } from "./storagePalette";
 import type { GroupsResult, IOPressure, Statistics } from "../../server/src/group-types";
 import "./storageSunburst.css";
 
@@ -74,6 +74,28 @@ function useWidth() {
     return () => watch.disconnect();
   }, []);
   return [ref, width] as const;
+}
+
+const clipText = (text: string, max: number): string => (text.length > max ? `${text.slice(0, max - 1)}\u2026` : text);
+
+/** The font size that keeps a centre text inside the hole (geometry.ts: `fitCentreText`, simplified): at most `size`, narrower for a long text. */
+function fitText(text: string, size: number, width: number, digits = false): number {
+  const glyph = digits ? 0.6 : 0.55;
+  const fit = (width * 0.9) / Math.max(1, text.length * glyph);
+  return Math.max(6, Math.min(size, fit));
+}
+
+/** The share of a whole as the dashboard writes it (widgets/sunburst/shared.ts: `percent`). */
+const percent = (share: number): string => {
+  const p = share * 100;
+  if (p > 0 && p < 0.1) return "<0.1%";
+  return `${p.toFixed(p >= 10 ? 0 : 1)}%`;
+};
+
+/** The mark of a legend row: it matches the arc it names (LegendSwatch.tsx of the dashboard). */
+function Swatch({ paint, tone }: { paint: Paint; tone?: number }) {
+  return <i aria-hidden="true" className={`storage-swatch storage-swatch-${paint.kind}`}
+    style={paint.kind === "fill" ? { background: paint.fill } : paint.kind === "tone" ? { ["--tone" as string]: tone ?? paint.opacity } : undefined} />;
 }
 
 function PressureStats({ pressure }: { pressure: IOPressure }) {
@@ -155,8 +177,8 @@ export function StorageSunburst({ view, update, openFolder }: {
 }) {
   const { mode, selected, node } = view;
   const theme = useTheme();
-  const [plot, plotWidth] = useWidth();
-  const narrow = plotWidth > 0 && plotWidth < 420;
+  const [plot] = useWidth();
+  const [hover, setHover] = useState<string | null>(null);
   const setSelected = (selected: string) => update({ selected });
   const id = useId();
   const url = node ? `/api/groups?${new URLSearchParams({ node })}` : "/api/groups";
@@ -167,6 +189,25 @@ export function StorageSunburst({ view, update, openFolder }: {
   const focus = slices.find((slice) => slice.id === selected) ?? slices.find((s) => s.level === "drive") ?? slices[0];
   const maximums = ringMaximums(marked, mode);
   const current = data && ioMessage(data.io);
+
+  const byId = new Map(slices.map((slice) => [slice.id, slice]));
+  const driveOf = (slice: Slice) => (slice.level === "drive" ? slice.id : slice.parent);
+  // What the centre shows and what stays bright: the arc under the pointer, else the picked one (NodeRing.tsx: `shown`, `related`)
+  const shownSlice = (hover ? byId.get(hover) : undefined) ?? (selected ? byId.get(selected) : undefined);
+  const related = (slice: Slice): boolean => {
+    if (!shownSlice) return true;
+    if (slice.node !== shownSlice.node) return false;
+    return slice.level === "node" || shownSlice.level === "node" || driveOf(slice) === driveOf(shownSlice);
+  };
+  const S = ringScale;
+  const hatchStep = 3.4 * S;
+  const centreLabel = shownSlice ? clipText(shownSlice.label, 22) : "Storage";
+  const centreValue = format(shownSlice ? shownSlice.bytes : total, "size");
+  const centreSub = shownSlice
+    ? shownSlice.level === "node" ? `${percent(total ? shownSlice.bytes / total : 0)} of storage` : `${clipText(shownSlice.node, 10)} · ${percent(total ? shownSlice.bytes / total : 0)}`
+    : "allocated";
+  const paintOf = (slice: Slice) => slicePaint(slice, mode, maximums, theme);
+  const accessNote = "You do not have access to this";
 
   return <div className="storage-sunburst">
     <div className="storage-controls">
@@ -189,9 +230,13 @@ export function StorageSunburst({ view, update, openFolder }: {
             <title id={`${id}-title`}>Grouped storage sunburst</title>
             <desc id={`${id}-desc`}>Rings show nodes, drives and groups from inside out. Segment length represents allocated bytes. Node throughput is the sum for drives with samples.</desc>
             <defs>
-              <pattern id={`${id}-unknown`} width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
-                <rect width="5" height="5" className="storage-unknown-base" />
-                <path d="M0 0V5" className="storage-unknown-line" />
+              {/* the crosshatch of what is not attributed (NodeRing.tsx 37 to 38 and 239 to 240): two sets of thin lines at right angles, turned by 45 degrees */}
+              <pattern id={`${id}-hatch`} patternUnits="userSpaceOnUse" width={hatchStep} height={hatchStep} patternTransform="rotate(45)">
+                <path d={`M0 0H${hatchStep}M0 0V${hatchStep}`} className="storage-hatch-line" strokeWidth={0.4 * S} fill="none" />
+              </pattern>
+              {/* the stripes of what the account has no access to: one set of lines, a little heavier */}
+              <pattern id={`${id}-stripes`} patternUnits="userSpaceOnUse" width={hatchStep} height={hatchStep} patternTransform="rotate(45)">
+                <path d={`M0 0V${hatchStep}`} className="storage-stripe-line" strokeWidth={0.9 * S} fill="none" />
               </pattern>
               <pattern id={`${id}-partial`} width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
                 <path d="M0 0V7" className="storage-partial-line" />
@@ -202,46 +247,61 @@ export function StorageSunburst({ view, update, openFolder }: {
             </defs>
             {marked.map((slice) => {
               const value = sliceValue(slice, mode);
-              const fill = sliceFill(slice, mode, maximums, theme);
-              const colour = fill ?? `url(#${id}-unknown)`;
-              // the label ink with the best contrast on the fill (storagePalette.ts); the hatched pattern is grey, so it takes the ink of that grey
-              const ink = labelInk(fill ?? NEUTRAL[theme]);
+              const paint = paintOf(slice);
               const d = slicePath(slice);
-              const label = sliceLabel(slice, narrow);
+              const label = sliceLabel(slice);
               const flags = dataState(slice, mode);
               const name = `${slice.description}, ${fmtSize(slice.bytes)}${mode !== "size" ? `, ${value === null ? "pressure unavailable" : format(value, mode)}` : ""}${flags.length ? `, ${flags.join(", ")}` : ""}`;
+              const empty = paint.kind === "hatch" || paint.kind === "stripes";
+              const dim = shownSlice !== undefined && !related(slice);
               return <g key={slice.id}>
-                <path d={d} fill={colour} className="storage-mark" role="button" tabIndex={0}
-                  aria-label={name} aria-pressed={focus?.id === slice.id} onClick={() => setSelected(slice.id)}
+                <path d={d} className={`storage-mark storage-mark-${paint.kind}`} role="button" tabIndex={0}
+                  {...(paint.kind === "fill" ? { fill: paint.fill } : paint.kind === "tone" ? {} : { fill: `url(#${id}-${paint.kind})` })}
+                  style={{ opacity: dim ? 0.4 : 1, ...(paint.kind === "tone" ? { fillOpacity: paint.opacity } : {}) }}
+                  strokeWidth={empty ? 0.4 * S : 0.75 * S}
+                  aria-label={name} aria-pressed={selected === slice.id} onClick={() => setSelected(slice.id)}
+                  onMouseEnter={() => setHover(slice.id)} onMouseLeave={() => setHover(null)}
+                  onFocus={() => setHover(slice.id)} onBlur={() => setHover(null)}
                   onKeyDown={(event) => {
                     if (event.key === "Enter" || event.key === " ") {
                       event.preventDefault();
                       setSelected(slice.id);
                     }
-                  }}><title>{name}</title></path>
+                  }}><title>{slice.group?.restricted || slice.drive?.restricted ? `${name}. ${accessNote}` : name}</title></path>
                 {sliceHasPartialIO(slice, mode) && <path d={d} fill={`url(#${id}-partial)`} className="storage-overlay" />}
                 {(slice.group?.stale || slice.group?.notStored) && <path d={d} fill={`url(#${id}-stale)`} className="storage-overlay" />}
-                {label && <text aria-hidden="true" className="storage-mark-label" x={label.x} y={label.y} style={{ fill: ink.ink, stroke: ink.halo, fontSize: label.size }}
+                {label && <text aria-hidden="true" className="storage-mark-label" x={label.x} y={label.y} fontSize={label.size}
                   transform={`rotate(${label.angle} ${label.x} ${label.y})`}>{label.text}</text>}
               </g>;
             })}
-            <text aria-hidden="true" className="storage-centre-value" y="-3">{format(total, "size")}</text>
-            <text aria-hidden="true" className="storage-centre-label" y="14">Allocated</text>
+            <g className="storage-centre" aria-hidden="true">
+              <text className="storage-centre-label" y={-14 * S} fontSize={fitText(centreLabel, 9.5 * S, RADIUS)}>{centreLabel}</text>
+              <text className="storage-centre-value" y={8 * S} fontSize={fitText(centreValue, 22 * S, RADIUS, true)}>{centreValue}</text>
+              <text className="storage-centre-sub" y={22 * S} fontSize={fitText(centreSub, 8 * S, RADIUS)}>{centreSub}</text>
+            </g>
           </svg>
           <div className="storage-legend">
-            <ul className="storage-node-key" aria-label="Node colours">
-              {slices.filter((slice) => slice.level === "node").map((slice) =>
-                <li key={slice.id}><i aria-hidden="true" style={{ background: sliceFill({ ...slice, group: undefined }, "size", maximums, theme) ?? undefined }} />{slice.label}</li>)}
+            <ul className="storage-key" aria-label="Legend">
+              {slices.filter((slice) => slice.bytes > 0).map((slice) => {
+                const paint = paintOf(slice);
+                const restricted = slice.group?.restricted || slice.drive?.restricted;
+                return <li key={slice.id} className={`storage-key-${slice.level}`} data-dim={shownSlice !== undefined && !related(slice) ? "true" : undefined}>
+                  <button type="button" onClick={() => setSelected(slice.id)} onMouseEnter={() => setHover(slice.id)} onMouseLeave={() => setHover(null)}
+                    onFocus={() => setHover(slice.id)} onBlur={() => setHover(null)} title={restricted ? accessNote : slice.description}>
+                    <Swatch paint={paint} tone={slice.level === "node" ? nodeTone(slice.nodeIndex) : undefined} />
+                    <span className="storage-key-label">{slice.label}</span>
+                    <span className="storage-key-value">{fmtSize(slice.bytes)}</span>
+                    <span className="storage-key-share">{percent(total ? slice.bytes / total : 0)}</span>
+                  </button>
+                </li>;
+              })}
             </ul>
-            {mode !== "size" && <div><span className="storage-swatches" aria-hidden="true">{[0, 1, 2, 3].map((band) => <i key={band} style={{ background: pressureColour(NEUTRAL[theme], band, theme) }} />)}</span>
-              <span>Paler: less throughput</span></div>}
-            <ul className="storage-ring-scale">
+            {mode !== "size" && <ul className="storage-ring-scale">
               {(Object.keys(storageRings) as Slice["level"][]).map((ring) => {
                 const max = maximums[ring];
                 return <li key={ring}><span>{ring}</span> {max === null ? "Unavailable" : `${format(0, mode)} to ${format(max, mode)}`}</li>;
               })}
-            </ul>
-            <div><i className="storage-swatch-unknown" aria-hidden="true" />{mode === "size" ? "Unattributed" : "Unattributed or no IO samples"}</div>
+            </ul>}
             {mode !== "size" && marked.some((slice) => sliceHasPartialIO(slice, mode)) &&
               <div><i className="storage-swatch-partial" aria-hidden="true" />Partial IO samples</div>}
             <div><i className="storage-swatch-stale" aria-hidden="true" />Stale or incomplete size</div>

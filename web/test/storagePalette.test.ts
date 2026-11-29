@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DARK, LIGHT, NEUTRAL, SURFACE, childShade, contrast, labelInk, mix, nodeColour, pressureColour } from "../src/storagePalette";
-import { ringMaximums, sliceFill, storageSlices } from "../src/storageSunburst";
+import { ringMaximums, slicePaint, storageSlices } from "../src/storageSunburst";
 import type { StorageNode } from "../../server/src/group-types";
 
 const modes = ["light", "dark"] as const;
@@ -51,22 +51,31 @@ const node = (name: string, groups: StorageNode["drives"][number]["groups"]): St
 });
 const group = (name: string, extra = {}) => ({ name, bytes: 10, scannedAt: 1, stale: false, notStored: false, errors: 0, hardLinks: "normal" as const, ...extra });
 
-test("a node has one hue, its drives and groups have shades of it, and gaps stay hatched or grey", () => {
+test("the paint follows the dashboard's node-first sunburst: node tones, hues by sorted drive key, shades for groups, hatch and stripes", () => {
+  const drive = (id: string, groups: StorageNode["drives"][number]["groups"]) => ({ id, devices: [{ name: id, model: null }], mounts: ["/"], usedBytes: 10, capacityBytes: 20, overageBytes: 0, groups });
   const { slices } = storageSlices([
-    node("a", [group("Projects"), group("Media"), group("Unattributed", { unattributed: true }), group("No access", { restricted: true })]),
-    node("b", [group("Backups")]),
+    { node: "a", drives: [drive("nvme1", [group("Projects"), group("Media"), group("Unattributed", { unattributed: true }), group("No access", { restricted: true })]), drive("nvme0", [group("Backups")])] },
+    { node: "b", drives: [drive("nvme1", [group("Other")])] },
   ]);
   const maximums = ringMaximums(slices, "size");
-  const fill = (label: string, mode: "light" | "dark" = "light") => sliceFill(slices.find((s) => s.label === label)!, "size", maximums, mode);
-  assert.equal(fill("a"), LIGHT[0]);
-  assert.equal(fill("b"), LIGHT[1]);
-  assert.equal(fill("Projects"), childShade(LIGHT[0], 2, "light"));
-  assert.equal(fill("d"), childShade(LIGHT[0], 1, "light"));
-  assert.equal(fill("Media"), childShade(LIGHT[0], 3, "light"));
-  assert.equal(fill("Backups"), childShade(LIGHT[1], 2, "light"));
-  assert.equal(fill("a", "dark"), DARK[0]);
-  assert.equal(fill("Unattributed"), null);
-  assert.equal(fill("No access"), NEUTRAL.light);
-  // pressure views: the hatched pattern for a part with no value (a node with samples is checked in storageSunburst.test.ts)
-  assert.equal(sliceFill(slices.find((s) => s.label === "No access")!, "read", ringMaximums(slices, "read"), "light"), null);
+  const paint = (label: string, theme: "light" | "dark" = "light", node = "a") => slicePaint(slices.find((s) => s.label === label && s.node === node)!, "size", maximums, theme);
+  // nodes: the text colour at two tones in turn
+  assert.deepEqual(paint("a"), { kind: "tone", opacity: 0.2 });
+  assert.deepEqual(paint("b", "light", "b"), { kind: "tone", opacity: 0.34 });
+  // drives: the hue of the sorted key, the same on every node (nvme0 is the first key, nvme1 the second)
+  assert.deepEqual(paint("nvme0"), { kind: "fill", fill: LIGHT[0] });
+  assert.deepEqual(paint("nvme1"), { kind: "fill", fill: LIGHT[1] });
+  assert.deepEqual(paint("nvme1", "light", "b"), { kind: "fill", fill: LIGHT[1] });
+  assert.deepEqual(paint("nvme1", "dark"), { kind: "fill", fill: DARK[1] });
+  // groups: shades of their drive's hue by place
+  assert.deepEqual(paint("Projects"), { kind: "fill", fill: childShade(LIGHT[1], 0, "light") });
+  assert.deepEqual(paint("Media"), { kind: "fill", fill: childShade(LIGHT[1], 1, "light") });
+  assert.deepEqual(paint("Backups"), { kind: "fill", fill: childShade(LIGHT[0], 0, "light") });
+  assert.deepEqual(paint("Projects", "dark"), { kind: "fill", fill: childShade(DARK[1], 0, "dark") });
+  // what is not attributed is a crosshatch, and what the account has no access to is stripes
+  assert.deepEqual(paint("Unattributed"), { kind: "hatch" });
+  assert.deepEqual(paint("No access"), { kind: "stripes" });
+  // pressure views: the same hue in bands; no sample is the crosshatch; no access stays stripes
+  assert.deepEqual(slicePaint(slices.find((s) => s.label === "No access")!, "read", ringMaximums(slices, "read"), "light"), { kind: "stripes" });
+  assert.deepEqual(slicePaint(slices.find((s) => s.label === "Projects")!, "read", ringMaximums(slices, "read"), "light"), { kind: "hatch" });
 });

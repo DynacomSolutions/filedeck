@@ -42,8 +42,9 @@ test("rings partition the same space and preserve empty and unattributed states"
 
 test("single-node rings have valid paths, and pressure does not alter geometry", () => {
   const { slices } = storageSlices([nodes[0]!]);
-  assert.match(slicePath(slices[0]!), /^M [^A]+ A 95 95 0 1 1 .+ Z$/);
-  assert.equal(sliceLabel(slices[2]!)?.text, "Projects");
+  assert.match(slicePath(slices[0]!), /^M [^A]+ A 123\.42\d* 123\.42\d* 0 1 1 .+ A 95 95 0 1 0 .+ Z$/);
+  assert.equal(sliceLabel(slices[0]!)?.text, "Studio", "a node is named on its ring, as on the dashboard");
+  assert.equal(sliceLabel(slices[2]!), null, "a group is named by the legend, not on the ring");
   assert.equal(sliceValue(slices[2]!, "size"), 45);
   assert.equal(sliceValue(slices[2]!, "read"), 8);
   assert.equal(sliceValue(slices[2]!, "write"), 0);
@@ -124,20 +125,18 @@ test("the app exposes every view as a real button that opens a panel, for every 
   assert.equal(existsSync(new URL("../src/storageTypes.ts", import.meta.url)), false);
 });
 
-test("pressure views keep each node's own hue, and a ring label loses whole words, never letters", () => {
+test("pressure views keep the hue of the drive in bands, and only a node is named on the ring, whole or not at all", () => {
   const { slices } = storageSlices(nodes);
   const maximums = storage.ringMaximums(slices, "read");
   for (const theme of ["light", "dark"] as const) {
-    const projects = storage.sliceFill(slices.find((s) => s.label === "Projects")!, "read", maximums, theme)!;
-    // the group of the first node is that node's first hue (Okabe-Ito blue) at full strength, not an orange or any shared ladder
-    assert.equal(projects.toLowerCase(), theme === "light" ? "#0072b2" : "#56b4e9");
+    const projects = storage.slicePaint(slices.find((s) => s.label === "Projects")!, "read", maximums, theme);
+    // the group with the most throughput has its drive's hue at full strength ("disk" is the only key of both nodes: the first hue)
+    assert.deepEqual(projects, { kind: "fill", fill: theme === "light" ? "#0072b2" : "#56b4e9" });
   }
-  const wide = { id: "x", label: "Photo archive 2024 backups", description: "", level: "group", node: "n", nodeIndex: 0, sibling: 0, start: 0, end: 0.9, bytes: 1 } as Slice;
-  assert.equal(storage.sliceLabel(wide)!.text, "Photo archive 2024");
-  const cut = storage.sliceLabel({ ...wide, end: 0.62 } as Slice)!;
-  assert.ok(!cut.text.endsWith("…") && wide.label.startsWith(cut.text) && cut.text.split(" ").length < 3, cut.text);
-  assert.equal(storage.sliceLabel({ ...wide, label: "Unattributed", end: 0.5 } as Slice), null, "one word that does not fit hides the label");
-  assert.ok(storage.sliceLabel(wide, true)!.size > storage.sliceLabel(wide)!.size, "a narrow chart draws larger text");
+  const wide = { id: "x", label: "Studio", description: "", level: "node", node: "n", nodeIndex: 0, colourIndex: 0, sibling: 0, start: 0, end: 1.5, bytes: 1 } as Slice;
+  assert.equal(storage.sliceLabel(wide)!.text, "Studio");
+  assert.equal(storage.sliceLabel({ ...wide, label: "A node with a very long name indeed", end: 0.6 } as Slice), null, "a name that does not fit is not cut: no label");
+  assert.equal(storage.sliceLabel({ ...wide, level: "group" } as Slice), null);
 });
 
 test("a part that an account may not open has its own slice id, even beside a rule of the same name", () => {
