@@ -82,8 +82,8 @@ const mapTree = (t: Tree, fn: (l: Leaf) => Tree | null): Tree | null => {
   if (children.length === 1) return children[0] as Tree;
   return { ...t, children };
 };
-/** the panels that show a folder: a view panel does not count, so the last folder panel is never closed under it */
-const count = (t: Tree): number => folderLeaves(t).length;
+/** every panel, views too: a file panel may be closed as long as another panel (a view) stays, so a layout can hold only views */
+const count = (t: Tree): number => leaves(t).length;
 
 interface HState {
   idx: number;
@@ -435,14 +435,6 @@ export function App({ account }: { account?: Account } = {}) {
     setActiveId(l.id);
   }, [nodes, tree]);
 
-  // A tree of views only (a link to the storage view, or its last folder panel gone): a folder panel is added beside it, so there is always a place for folders.
-  useEffect(() => {
-    if (!tree || !nodes.length || folderLeaves(tree).length) return;
-    const cluster = nodes.filter((n) => n.kind !== "source");
-    const first = ((cluster.length ? cluster : nodes).find((n) => n.online) ?? nodes[0])!;
-    setTree({ kind: "split", id: id(), dir: "horizontal", children: [leaf(first.name, openPath(first, "/")), tree] });
-  }, [nodes, tree]);
-
   // Panels that no longer exist leave the cross-panel selection.
   useEffect(() => {
     if (!tree) return;
@@ -609,7 +601,9 @@ export function App({ account }: { account?: Account } = {}) {
   /** A new panel split beside the given one (default: the active one) at node:path, optionally with a file selected there. */
   const openPanel = (node: string, path: string, select?: string, beside = activeId) => {
     const fresh: Leaf = { kind: "leaf", id: id(), node, path, ...(select ? { sel: select } : {}) };
-    update((l) => (l.id === beside ? { kind: "split", id: id(), dir: "horizontal", children: [l, fresh] } : l));
+    // (a layout of views only, with no active panel left: beside the first one)
+    const at = leafOf(beside) ? beside : tree ? leaves(tree)[0]?.id : undefined;
+    update((l) => (l.id === at ? { kind: "split", id: id(), dir: "horizontal", children: [l, fresh] } : l));
     setActiveId(fresh.id);
   };
   /** A folder of a storage group: the same panel is used again for the next one, else a new panel opens beside the view. */
@@ -626,7 +620,7 @@ export function App({ account }: { account?: Account } = {}) {
     setActiveId(fresh.id);
   };
   const closePanelView = (lid: string) => {
-    const rest = tree ? folderLeaves(tree)[0]?.id : undefined;
+    const rest = tree ? leaves(tree).find((l) => l.id !== lid)?.id : undefined;
     const kind = leafOf(lid)?.view?.kind;
     update((l) => (l.id === lid ? null : l));
     if (activeId === lid) setActiveId(rest ?? "");
@@ -634,7 +628,7 @@ export function App({ account }: { account?: Account } = {}) {
     setTimeout(() => document.querySelector<HTMLElement>(phoneRef.current ? ".drawer-btn" : `.side-view-btn[data-view-kind="${kind}"]`)?.focus(), 0);
   };
   // the sidebar gives the folder to open: a machine's own row already opens the machine's home (rowOpens in nodeHome.ts)
-  const openFromSide = (node: string, path: string, how: How) => (how === "panel" ? openPanel(node, path) : openInActive(node, path));
+  const openFromSide = (node: string, path: string, how: How) => (how === "panel" || !folderTarget ? openPanel(node, path) : openInActive(node, path));
   const split = (lid: string) => (dir: "horizontal" | "vertical") =>
     update((l) => (l.id === lid ? { kind: "split", id: id(), dir, children: [l, leaf(l.node, l.path)] } : l));
 
