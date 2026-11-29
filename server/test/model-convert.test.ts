@@ -95,10 +95,10 @@ const limits = { enabled: true, maxMemoryBytes: 4 * 1024 ** 3, maxWorkBytes: 64 
 const input = (over: Partial<ModelInput> = {}): ModelInput => ({ id: "id1", name: "x.uasset", size: 6, open: async () => Readable.from([Buffer.from("UASSET")]), ...over });
 const landlock = async () => ({ state: "landlock" });
 const pids: number[] = [];
-/** Runs are counted where the program starts: the shell that sets the limits has the program as its fifth argument. */
+/** Runs are counted where the program starts: the shell that sets the limits has the program as its seventh argument (after -c, the script, the name and three limits). */
 const counting = (cmd: string, args: string[], o: Parameters<typeof spawnSandboxed>[2]) =>
   spawnSandboxed(cmd, args, o).then((c) => {
-    const prog = cmd === "/bin/sh" ? args[4]! : cmd;
+    const prog = cmd === "/bin/sh" ? args[6]! : cmd;
     started.set(prog, (started.get(prog) ?? 0) + 1);
     if (c.pid) pids.push(c.pid);
     return c;
