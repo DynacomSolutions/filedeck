@@ -7,6 +7,7 @@ import path from "node:path";
 import http from "node:http";
 import { serve } from "@hono/node-server";
 import type { AddressInfo } from "node:net";
+import { DatabaseSync } from "node:sqlite";
 import { createHub } from "../src/hub.ts";
 import { loadConfig } from "../src/config.ts";
 import { StreamDrain } from "../src/hub-ready.ts";
@@ -90,8 +91,6 @@ test("the streams of a drain: an event stream ends when told, any other answer p
   const stream = drain.track(endless());
   const reader = stream.body!.getReader();
   assert.equal(new TextDecoder().decode((await reader.read()).value), "data: x\n\n");
-  const json = new Response("{}", { headers: { "content-type": "application/json" } });
-  assert.equal(drain.track(json), json, "other answers are not wrapped");
   const pending = reader.read();
   drain.end();
   assert.equal((await pending).done, true, "the client's read ends");
@@ -102,6 +101,45 @@ test("the streams of a drain: an event stream ends when told, any other answer p
   await assert.rejects(failing.body!.getReader().read(), /cut/);
   const late = drain.track(endless());
   assert.equal((await late.body?.getReader().read())?.done ?? true, true);
+});
+
+test("a finite NDJSON answer (a listing, a search) is not ended by the drain: it finishes with every line; an event stream of the same hub is ended", async () => {
+  const agent = http.createServer((q, r) => {
+    if (q.url?.startsWith("/api/fs/list")) {
+      r.writeHead(200, { "content-type": "application/x-ndjson" });
+      r.write('{"n":1}\n');
+      setTimeout(() => r.end('{"n":2}\n{"done":true}\n'), 300);
+    } else if (q.url === "/api/events") {
+      r.writeHead(200, { "content-type": "text/event-stream" });
+      r.write("data: hello\n\n");
+    } else r.end("{}");
+  });
+  await new Promise<void>((r) => agent.listen(0, "127.0.0.1", r));
+  closers.push(() => void (agent.close(), agent.closeAllConnections()));
+  const hub = hubWith({ NODES: `n=http://127.0.0.1:${(agent.address() as AddressInfo).port}` });
+  const listing = await hub.request("/api/nodes/n/api/fs/list?path=/");
+  const events = await hub.request("/api/nodes/n/api/events");
+  const eventsReader = events.body!.getReader();
+  await eventsReader.read();
+  const eventsEnd = eventsReader.read();
+  hub.endStreams();
+  assert.equal((await eventsEnd).done, true, "the event stream ended");
+  const text = await listing.text();
+  assert.equal(text, '{"n":1}\n{"n":2}\n{"done":true}\n', "the listing finished with every line, after the drain began");
+});
+
+test("readiness reads the vault and writes nothing: no entry is purged, and the file does not change", async () => {
+  const file = path.join(tmp, "vault-ready.db");
+  const hub = hubWith({ FILEDECK_VAULT_FILE: file, FILEDECK_VAULT_KEY: "k".repeat(32), FILEDECK_VAULT_TTL_SECONDS: "1" });
+  hub.vault.put("n", "/secret.zip", "pw");
+  await sleep(1200); // the entry has expired: a read that purges would delete it
+  const before = fs.statSync(file).mtimeMs;
+  for (let i = 0; i < 5; i++) assert.equal((await hub.request("/readyz")).status, 200);
+  const db = new DatabaseSync(file, { readOnly: true });
+  const rows = (db.prepare("SELECT COUNT(*) AS n FROM entries").get() as { n: number }).n;
+  db.close();
+  assert.equal(rows, 1, "the expired entry is still in the file: readiness purged nothing");
+  assert.equal(fs.statSync(file).mtimeMs, before);
 });
 
 test("the drain order on a real listener: readiness fails first, then it stops accepting, the stream ends, the request in flight finishes, and it exits when drained", async () => {

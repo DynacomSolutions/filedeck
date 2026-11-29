@@ -348,7 +348,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   const vault = new Vault({ file: cfg.vaultFile, secret: cfg.vaultKey, ttlMs: cfg.vaultTtlMs, maxMs: cfg.vaultMaxMs });
   app.vault = vault;
   // Readiness (/readyz) and the drain on SIGTERM (`leave`, then `endStreams`): see hub-ready.ts.
-  const ready = new HubReadiness(() => vault.list());
+  const ready = new HubReadiness(() => vault.probe());
   const longStreams = new StreamDrain();
   // with sign-in on, passwords saved while it was off (no owner) serve nobody: said once at start, while there are any
   if (auth) {
@@ -978,7 +978,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
         since,
         signal: AbortSignal.any([c.req.raw.signal, upstream.signal]),
       });
-      const out = longStreams.track(new Response(body, { headers: NDJSON }));
+      const out = longStreams.track(new Response(body, { headers: NDJSON })); // (never ends by itself: the merged change feed)
       return app.streams && session !== undefined && id ? trackLive(c, out, session, upstream, id) : out;
     } catch (e) {
       if (e instanceof FsError) return c.json({ error: e.message }, e.status as 400);
@@ -1053,7 +1053,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     try {
       const r = await agents.get(t.node)!.fetch(`${DISK_PRESSURE_STREAM_PATH}?${t.rest}`, { signal: AbortSignal.any([c.req.raw.signal, upstream.signal]) });
       if (!r.ok) return new Response(r.body, { status: r.status, headers: { "content-type": r.headers.get("content-type") ?? "application/json", "cache-control": "no-store" } });
-      const out = longStreams.track(new Response(r.body, { headers: NDJSON }));
+      const out = longStreams.track(new Response(r.body, { headers: NDJSON })); // (never ends by itself: the disk pressure feed)
       return app.streams && session !== undefined && id ? trackLive(c, out, session, upstream, id) : out;
     } catch (e) {
       if ((e as Error).name === "AbortError") return new Response(null, { status: 499 });
@@ -1115,10 +1115,14 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
         return cut(new Response(r.body, { status: r.status, headers: clean(r.headers, true) }));
       }
       const r = await target.fetch(rest + url.search, init);
-      const out = longStreams.track(cut(new Response(r.body, { status: r.status, headers: clean(r.headers, true) })));
-      const id = currentUser();
       const type = (r.headers.get("content-type") ?? "").toLowerCase();
-      if (app.streams && session !== undefined && upstream && id && (type.startsWith("text/event-stream") || (type.startsWith("application/x-ndjson") && (isChanges || agentPath === DISK_PRESSURE_STREAM_PATH)))) return trackLive(c, out, session, upstream, id);
+      // an answer that never ends by itself (an event stream, the change feed, the disk pressure feed): the drain ends it. Any other answer, a finite NDJSON listing
+      // or search included, is left to finish.
+      const endless = type.startsWith("text/event-stream") || (type.startsWith("application/x-ndjson") && (isChanges || agentPath === DISK_PRESSURE_STREAM_PATH));
+      const cutOut = cut(new Response(r.body, { status: r.status, headers: clean(r.headers, true) }));
+      const out = endless ? longStreams.track(cutOut) : cutOut;
+      const id = currentUser();
+      if (app.streams && session !== undefined && upstream && id && endless) return trackLive(c, out, session, upstream, id);
       return out;
     } catch (e) {
       call?.done();

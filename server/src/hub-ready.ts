@@ -58,17 +58,16 @@ export function registerReadyz(app: Hono, sw: Readiness, warm: () => Promise<voi
 }
 
 /**
- * The proxied streams of the hub (event feeds of the agents, the merged change feed): they never end by themselves, so a drain would wait for them for ever. `track`
- * passes a long lived answer on and remembers how to end it; `end` ends them all, and each client reconnects through the router to a pod that is ready.
- * Any other answer is returned as it is.
+ * The streams of the hub that never end by themselves (the event feeds of the agents, the merged change feed, the disk pressure feed): a drain would wait for them for
+ * ever. The caller decides which answer is one (hub.ts); a finite answer, such as an NDJSON listing or search, is never given to `track` and finishes as it was.
+ * `track` passes the answer on and remembers how to end it; `end` ends them all, and each client reconnects through the router to a pod that is ready.
  */
 export class StreamDrain {
   private readonly open = new Set<() => void>();
   private ended = false;
 
   track(res: Response): Response {
-    const type = (res.headers.get("content-type") ?? "").toLowerCase();
-    if (!res.body || !(type.startsWith("text/event-stream") || type.startsWith("application/x-ndjson"))) return res;
+    if (!res.body) return res;
     if (this.ended) {
       void res.body.cancel().catch(() => undefined);
       return new Response(null, { status: res.status, statusText: res.statusText, headers: res.headers });
