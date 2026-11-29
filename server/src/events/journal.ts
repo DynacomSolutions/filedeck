@@ -153,6 +153,11 @@ export class Journal {
     return Math.max(this.pendingLastTime, this.ring.at(-1)?.time ?? 0, this.segs.at(-1)?.lastTime ?? 0);
   }
 
+  /** Entries held in memory (see EventBus.entries). */
+  structureEntries(): Record<string, number> {
+    return { "journal.ring": this.ring.length, "journal.ringBytes": this.ringBytes, "journal.pending": this.pending.length, "journal.pendingBytes": this.pendingBytes, "journal.segments": this.segs.length };
+  }
+
   /** the size limit in bytes */
   get limitBytes(): number {
     return this.o.maxBytes;

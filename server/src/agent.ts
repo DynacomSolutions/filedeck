@@ -36,6 +36,7 @@ import { registerNodeStatus, StatusEventBus } from "./node-status.ts";
 import { DirWatchers } from "./events/dirwatch.ts";
 import { LabelRules } from "./events/labels.ts";
 import { heapState } from "./heap.ts";
+import { registerDebugHeap, structureLines, type EntryCounter } from "./debug-heap.ts";
 import { sizeExcluder } from "./size-exclude.ts";
 import { journalLimit } from "./events/journal.ts";
 import { ownState } from "./events/own-state.ts";
@@ -249,6 +250,8 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
     ? new MacWatch(sizes, { root, procMounts: cfg.procMounts, bus })
     : new FanWatch(sizes, { onReady: () => void fillStale(), helper: cfg.fanwatch, root, procMounts: cfg.procMounts, handoverMs: cfg.handoverMs, commitMs: cfg.sizeCommitMs, exclude: cfg.sizeExclude, dirtyMax: cfg.sizeDirtyMax, bus, ignorePath: ownState({ node: cfg.node, root, journalDir, stateDir: cfg.indexDir, tmpDir: os.tmpdir() }) });
   const readNodeStatus = registerNodeStatus(app, cfg, sizes, fan, bus);
+  const counters: EntryCounter[] = [() => bus.structureEntries(), () => sizes.structureEntries(), () => (fan instanceof FanWatch ? fan.structureEntries() : {})];
+  registerDebugHeap(app, { auth: cfg.auth, snapshot: cfg.debugHeapSnapshot, counters });
   // the views of an account that is not an administrator: only what it may open (status-view.ts)
   registerStatusViewRoutes(app, { auth: cfg.auth, node: cfg.node, token: cfg.agentToken, access, procRoot: cfg.pressureProcRoot, cgroupRoot: cfg.pressureCgroupRoot, gone: (p) => fs.stat(path.join(cfg.root, p)).then(() => false, (e: NodeJS.ErrnoException) => e.code === "ENOENT"), status: readNodeStatus, bus, collector: pressure, fsPressure });
   const dirs = new DirWatchers(bus, (v) => fan.covers(v));
@@ -382,6 +385,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
         "# HELP filedeck_cpu_limit_cores CPU limit of the container in cores, 0 when there is none",
         "# TYPE filedeck_cpu_limit_cores gauge",
         `filedeck_cpu_limit_cores ${sizes.pace.limitCores}`,
+        ...structureLines(counters),
         ...health_,
         ...storageGroups.metrics.lines(),
         ...gauges,

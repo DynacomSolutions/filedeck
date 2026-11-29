@@ -1209,6 +1209,11 @@ export class SizeStore {
   }
 
   /** For the metrics route: is the store answering from its file, and is its file damaged beyond repair. */
+  /** Entries held by each in-memory structure (see FanWatch.entries). */
+  structureEntries(): Record<string, number> {
+    return { "sizes.marks": this.marks.size, "sizes.unsaved": this.unsaved.size, "sizes.taken": this.taken.size, "sizes.held": this.held.length, "sizes.pending": this.pending.size, "sizes.markWrites": this.markWrites.size, "sizes.minEpochWritten": this.minEpochWritten.size, "sizes.answers": this.answers.size, "sizes.walks": this.walks.length };
+  }
+
   health(): { available: boolean; damaged: boolean } {
     return { available: this.file === ":memory:" || !!this.db, damaged: this.damaged };
   }
