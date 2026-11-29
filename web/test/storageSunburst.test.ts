@@ -147,3 +147,22 @@ test("a part that an account may not open has its own slice id, even beside a ru
   assert.equal(slices.find((s) => s.group && !s.group.restricted)!.id, JSON.stringify(["n", "d", "Other (no access)", false]));
   assert.equal(storage.driveLabel({ ...drive, restricted: true, devices: [] } as never), "Other (no access)");
 });
+
+test("a group whose folders are being sized shows its progress, and the panel asks again sooner", () => {
+  const size = (n: number) => `${n} B`;
+  const base = { bytes: 0, scannedAt: null, stale: false, notStored: true, errors: 0, hardLinks: "unknown" as const };
+  const running = { ...base, name: "Run", scanning: { state: "scanning" as const, folders: 3, done: 1, entries: 1200, bytes: 4096 } };
+  const waiting = { ...base, name: "Wait", scanning: { state: "queued" as const, folders: 1, done: 0, entries: 0, bytes: 0 } };
+  const failed = { ...base, name: "Failed" };
+  assert.equal(storage.scanningLabel(running, size), "Scanning · 1 of 3 folders · 1,200 entries · 4096 B");
+  assert.equal(storage.scanningLabel(waiting, size), "Queued");
+  assert.equal(storage.scanningLabel(failed, size), null);
+  assert.equal(storage.scanningWord(running), "Scanning");
+  assert.equal(storage.scanningWord(waiting), "Queued");
+  assert.equal(storage.scanningWord(failed), null);
+  const drive = (groups: typeof running[]) => ({ id: "d", devices: [], mounts: ["/"], usedBytes: 1, capacityBytes: 2, overageBytes: 0, groups });
+  const result = (groups: typeof running[]) => ({ nodes: [{ node: "n", drives: [drive(groups)] }], unavailable: [], io: { status: "disabled" as const } });
+  assert.equal(storage.storageRefreshMs(result([running, failed])), 10_000);
+  assert.equal(storage.storageRefreshMs(result([failed])), 60_000);
+  assert.equal(storage.storageRefreshMs(null), 60_000);
+});

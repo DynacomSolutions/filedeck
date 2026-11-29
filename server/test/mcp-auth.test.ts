@@ -100,6 +100,16 @@ test("liveness and readiness fail when the hub's own listener does not answer", 
   assert.equal((await fetch(b.url + "/mcp/readyz")).status, 503);
 });
 
+test("readiness asks the hub's readiness (a warm check), liveness only its listener", async (t) => {
+  let ready = true;
+  const b = await boot({ mcp: { hubHealthy: async () => true, hubReady: async () => ready } });
+  t.after(() => b.close());
+  assert.equal((await fetch(b.url + "/mcp/readyz")).status, 200);
+  ready = false; // the hub answers, but its page shell or vault does not, or it drains
+  assert.equal((await fetch(b.url + "/mcp/readyz")).status, 503);
+  assert.equal((await fetch(b.url + "/mcp/healthz")).status, 200, "the hub is alive: no restart helps");
+});
+
 test("a browser origin that is not this host is refused", async (t) => {
   const b = await boot();
   t.after(() => b.close());

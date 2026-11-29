@@ -66,5 +66,12 @@ if (identity) servers.push(identity);
 if (metrics) servers.push(metrics);
 // The MCP server is not in `servers`: it drains on its own. Its listener closes (a new connection is refused), the calls in flight finish with no time limit (the grace period of
 // the pod is the limit), and then its streams close. The usual shutdown timers start when that ends (`hold`).
-const stop = installShutdown(servers, async () => { await mcp?.stop(); await (app as { close?: () => Promise<void> }).close?.(); }, { onSignal: () => (app as { leave?: () => Promise<void> }).leave?.(), hold: async () => { mcp?.server.close(); await mcp?.drain(); } });
+// The hub drains by work, not by time (shutdown.ts, `untimed`; docs/configuration.md, "Rollouts"): on SIGTERM readiness fails first (`leave`), the listeners stop accepting,
+// the event streams end (`endStreams`), the requests in flight finish, and the process exits when it is drained. No timer cuts a socket or exits: the grace period of the
+// pod is only the ceiling at which the process is killed. The agent keeps its timed shutdown (its own `leave` hands over its jobs and watcher).
+const stop = installShutdown(servers, async () => { await mcp?.stop(); await (app as { close?: () => Promise<void> }).close?.(); }, {
+  onSignal: () => (app as { leave?: () => Promise<void> }).leave?.(),
+  hold: async () => { mcp?.server.close(); await mcp?.drain(); },
+  ...hub ? { untimed: true, afterClose: () => hub.endStreams() } : {},
+});
 for (const sig of ["SIGTERM", "SIGINT"] as const) process.on(sig, stop);

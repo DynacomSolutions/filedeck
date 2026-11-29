@@ -1,4 +1,4 @@
-import type { IOPressure, StorageDrive, StorageGroup, StorageNode } from "../../server/src/group-types";
+import type { GroupsResult, IOPressure, StorageDrive, StorageGroup, StorageNode } from "../../server/src/group-types";
 import { NEUTRAL, childShade, nodeColour, pressureColour, type Mode } from "./storagePalette";
 
 export const storageModes = ["size", "read", "write"] as const;
@@ -172,4 +172,28 @@ export function colourBand(slice: Slice, mode: StorageMode, maximums: RingMaximu
   if (value === null || slice.group?.unattributed) return null;
   const maximum = maximums[slice.level];
   return maximum ? Math.min(3, Math.floor(value / maximum * 4)) : 0;
+}
+
+/** How often the panel asks again: slowly, and quickly while a group's folders are being sized for the first time (so its progress shows). */
+export function storageRefreshMs(result: GroupsResult | null | undefined): number {
+  const scanning = result?.nodes.some((node) => node.drives.some((drive) => drive.groups.some((group) => group.scanning)));
+  return scanning ? 10_000 : 60_000;
+}
+
+/** "Scanning" or "Queued" for a group whose first size scan is in progress, else null. */
+export function scanningWord(group: Pick<StorageGroup, "scanning"> | undefined): "Scanning" | "Queued" | null {
+  return group?.scanning ? (group.scanning.state === "queued" ? "Queued" : "Scanning") : null;
+}
+
+/**
+ * The state of a group that has no stored size yet: "Scanning" with its progress while its folders are being sized (it then reads as in progress, not as "Not stored"),
+ * "Queued" while the first scan waits for its turn (the fill runs at the lowest priority). Null when no scan runs.
+ */
+export function scanningLabel(group: Pick<StorageGroup, "scanning"> | undefined, size: (bytes: number) => string): string | null {
+  const scan = group?.scanning;
+  if (!scan) return null;
+  const parts = [scan.state === "queued" ? "Queued" : "Scanning"];
+  if (scan.folders > 1) parts.push(`${scan.done} of ${scan.folders} folders`);
+  if (scan.state === "scanning" && scan.entries > 0) parts.push(`${scan.entries.toLocaleString("en-GB")} entries`, size(scan.bytes));
+  return parts.join(" · ");
 }

@@ -34,6 +34,7 @@ import { shellCsp, staticCacheControl, textCompression, webHeaders } from "./hub
 import { isBodyTooLarge, matchesHostList, requestGuard, stripBrowserContext } from "./request-guard.ts";
 import { audit, auditRefusal, clientOf, isAdminPath, trustProxies, type AuditSink } from "./audit.ts";
 import { Vault } from "./vault.ts";
+import { HubReadiness, StreamDrain, registerReadyz } from "./hub-ready.ts";
 import { isPasswordRoute, proxyWithVault, registerVaultRoutes } from "./vault-proxy.ts";
 import { Accounts, AuthDb, bootstrapAdmin } from "./auth/store.ts";
 import { Sessions } from "./auth/sessions.ts";
@@ -194,7 +195,7 @@ export async function pushBound(auth: HubAuth, key: string): Promise<"ok" | "wai
 }
 
 export function createHub(cfg: Config, injected?: Record<string, SourceBackend>, auditSink?: AuditSink, opts?: { now?: () => number; k8sReview?: PostReview; system?: SystemAuth; nodesWaitMs?: number; streamCheckMs?: number }) {
-  const app = new Hono() as Hono & { close(): Promise<void>; vault: Vault; auth?: HubAuth; streams?: LiveStreams; systemAuth?: AgentSystemAuth; presence?: SysPresence; nodeTargets: ReadonlyMap<string, Target>; accountChanged(before: Identity): Promise<void>; accountCalls: AccountCalls };
+  const app = new Hono() as Hono & { close(): Promise<void>; vault: Vault; leave(): Promise<void>; endStreams(): void; auth?: HubAuth; streams?: LiveStreams; systemAuth?: AgentSystemAuth; presence?: SysPresence; nodeTargets: ReadonlyMap<string, Target>; accountChanged(before: Identity): Promise<void>; accountCalls: AccountCalls };
   // Sign-in state, only with auth on (off, nothing is opened or created).
   let auth: HubAuth | undefined;
   // the signed user header is keyed on the agent token, so there is no auth without one (main.ts says so first)
@@ -346,6 +347,9 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   else registerAuthOff(app);
   const vault = new Vault({ file: cfg.vaultFile, secret: cfg.vaultKey, ttlMs: cfg.vaultTtlMs, maxMs: cfg.vaultMaxMs });
   app.vault = vault;
+  // Readiness (/readyz) and the drain on SIGTERM (`leave`, then `endStreams`): see hub-ready.ts.
+  const ready = new HubReadiness(() => vault.probe());
+  const longStreams = new StreamDrain();
   // with sign-in on, passwords saved while it was off (no owner) serve nobody: said once at start, while there are any
   if (auth) {
     const unowned = vault.countUnowned();
@@ -489,6 +493,14 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   const groupIO = new GroupIO(cfg.victoriaMetricsUrl, fetch, Date.now, groupNodes,
     cfg.victoriaMetricsUrl ? loadGroupRulesByNode(cfg.groupRulesFile, groupNodes) : undefined);
   app.get("/healthz", (c) => c.text("ok"));
+  // Readiness is a real warm check, and liveness (/healthz) is not: ready means the page shell renders and the vault answers a read (same code as the vault writer
+  // switch, FileDeck #328). From the start of a drain it is 503. The drain is `leave` (SIGTERM: readiness fails), then `endStreams` (the listeners are closed: the
+  // streams that never end by themselves end, so the work in flight can finish) and the process exits when that work is done (shutdown.ts, `untimed`).
+  registerReadyz(app, ready, async () => {
+    await renderShell();
+  });
+  app.leave = async () => ready.drain();
+  app.endStreams = () => longStreams.end();
   // more metric lines, added by parts of the hub that start later (the MCP server)
   const extraMetrics: (() => string[])[] = [];
   const metrics = new Hono().get("/metrics", (c) => c.text([...groupIO.metricLines(), ...extraMetrics.flatMap((f) => f()), ""].join("\n")));
@@ -966,7 +978,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
         since,
         signal: AbortSignal.any([c.req.raw.signal, upstream.signal]),
       });
-      const out = new Response(body, { headers: NDJSON });
+      const out = longStreams.track(new Response(body, { headers: NDJSON })); // (never ends by itself: the merged change feed)
       return app.streams && session !== undefined && id ? trackLive(c, out, session, upstream, id) : out;
     } catch (e) {
       if (e instanceof FsError) return c.json({ error: e.message }, e.status as 400);
@@ -1041,7 +1053,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     try {
       const r = await agents.get(t.node)!.fetch(`${DISK_PRESSURE_STREAM_PATH}?${t.rest}`, { signal: AbortSignal.any([c.req.raw.signal, upstream.signal]) });
       if (!r.ok) return new Response(r.body, { status: r.status, headers: { "content-type": r.headers.get("content-type") ?? "application/json", "cache-control": "no-store" } });
-      const out = new Response(r.body, { headers: NDJSON });
+      const out = longStreams.track(new Response(r.body, { headers: NDJSON })); // (never ends by itself: the disk pressure feed)
       return app.streams && session !== undefined && id ? trackLive(c, out, session, upstream, id) : out;
     } catch (e) {
       if ((e as Error).name === "AbortError") return new Response(null, { status: 499 });
@@ -1103,10 +1115,14 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
         return cut(new Response(r.body, { status: r.status, headers: clean(r.headers, true) }));
       }
       const r = await target.fetch(rest + url.search, init);
-      const out = cut(new Response(r.body, { status: r.status, headers: clean(r.headers, true) }));
-      const id = currentUser();
       const type = (r.headers.get("content-type") ?? "").toLowerCase();
-      if (app.streams && session !== undefined && upstream && id && (type.startsWith("text/event-stream") || (type.startsWith("application/x-ndjson") && (isChanges || agentPath === DISK_PRESSURE_STREAM_PATH)))) return trackLive(c, out, session, upstream, id);
+      // an answer that never ends by itself (an event stream, the change feed, the disk pressure feed): the drain ends it. Any other answer, a finite NDJSON listing
+      // or search included, is left to finish.
+      const endless = type.startsWith("text/event-stream") || (type.startsWith("application/x-ndjson") && (isChanges || agentPath === DISK_PRESSURE_STREAM_PATH));
+      const cutOut = cut(new Response(r.body, { status: r.status, headers: clean(r.headers, true) }));
+      const out = endless ? longStreams.track(cutOut) : cutOut;
+      const id = currentUser();
+      if (app.streams && session !== undefined && upstream && id && endless) return trackLive(c, out, session, upstream, id);
       return out;
     } catch (e) {
       call?.done();
@@ -1119,9 +1135,10 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
 
   // SPA
   const index = path.join(cfg.staticDir, "index.html");
+  const renderShell = async () => renderIndex(await readFile(index, "utf8"), cfg.brand);
   const page = async (c: import("hono").Context) => {
     try {
-      const html = renderIndex(await readFile(index, "utf8"), cfg.brand);
+      const html = await renderShell();
       return c.html(html, 200, { "Cache-Control": "no-cache", "Content-Security-Policy": shellCsp(html, cfg.brand), "X-Frame-Options": "DENY" });
     } catch {
       return c.text("web UI not built", 503);
