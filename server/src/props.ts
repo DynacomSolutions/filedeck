@@ -8,7 +8,7 @@ import { parseMounts, networkKind, readMountTable } from "./mounts.ts";
 import { PathError, assertNotReserved, cleanVirtual, isReservedName, openChecked, resolveRead, resolveWrite } from "./paths.ts";
 import { MAX_DEPTH, assertMayChange, dirAt, openDir, pinParentW, tooDeep, walkGuard, withReadOnly } from "./pinwalk.ts";
 import { hitsReadOnly, jobMayWrite, reachesReadOnly } from "./readonly.ts";
-import type { JobCtl, JobOrigin, JobView, Jobs } from "./jobs.ts";
+import type { JobCtl, JobOrigin, JobState, JobView, Jobs } from "./jobs.ts";
 import type { Config } from "./config.ts";
 import { stream } from "hono/streaming";
 import { SizeStore, type DuEntry } from "./size-store.ts";
@@ -472,12 +472,12 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
       },
     };
   };
-  const startScan = <T,>(kind: "size" | "du", virtual: string, fresh: boolean, after?: () => Promise<T>, done?: (x: { res: SizeResult; read: number; untrusted: boolean; extra?: T }) => void, origin: JobOrigin = "ui", owner?: string) => {
+  const startScan = <T,>(kind: "size" | "du", virtual: string, fresh: boolean, after?: () => Promise<T>, done?: (x: { res: SizeResult; read: number; untrusted: boolean; extra?: T }) => void, origin: JobOrigin = "ui", owner?: string, onEnd?: (state: JobState) => void) => {
     // a scan remembers when it began: a restart keeps the folders it already read (a rescan keeps only those)
     const since = Date.now();
     const freshSince = fresh ? since : undefined;
     const p = scanParts(kind, virtual, freshSince ?? false, since, after, done);
-    return jobs.create(kind, `Size of ${path.posix.basename(virtual) || "/"}`, p.run, p.onDrop, p.gate, { params: { path: virtual, fresh, freshSince, since }, origin, owner });
+    return jobs.create(kind, `Size of ${path.posix.basename(virtual) || "/"}`, p.run, p.onDrop, p.gate, { params: { path: virtual, fresh, freshSince, since }, origin, owner, onEnd });
   };
   // An adopted scan runs again under its id, confined again and without `after` (a du client repeats its request once the job is done).
   for (const kind of ["size", "du"] as const) {
@@ -493,14 +493,25 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
     const m = (p: { path: string; fresh?: boolean }) => p.path === virtual && (!fresh || p.fresh === true);
     return jobs.findLive("du", m) ?? jobs.findLive("size", m);
   };
+  // A request that joins a scan: a scan of the fill (lowest priority) takes the origin of the person or the CLI that joined it.
+  const joinLive = (virtual: string, fresh: boolean, origin: JobOrigin) => {
+    const v = liveScan(virtual, fresh);
+    if (v?.origin !== "groups") return v;
+    jobs.setOrigin(v.id, origin);
+    return { ...v, origin };
+  };
 
   // This process is stopping (SIGTERM): a job started now would never be run here nor saved for the next process. The client retries (the du CLI waits through 503).
   const stopping = () => jobs.isStopping || sizes.stopping; // (jobs stop first on SIGTERM; the lease goes after the hand-over)
   const leaving = () => new ops.FsError(503, "this process is shutting down; try again");
-  // The fill of the group sizes (group-fill.ts): a size scan of the lowest priority (origin "groups", see Jobs.pump), made only when none is queued or running for the
-  // folder. It has no owner and no client: nobody waits for it, and with sign-in on it is the machine's own work, as the change watcher's scans are.
+  // The fill of the group sizes (group-fill.ts). It makes one scan at a time, and only when no other job is queued or running (`idle`, `onIdle`), so it never has a job
+  // that waits for a slot while it holds the lock of its folder. The scan has the origin "groups" (the lowest priority), no owner and no client: nobody waits for it,
+  // and with sign-in on it is the machine's own work, as the change watcher's scans are. A person who asks for the same folder joins it (`joinLive`) and it takes
+  // their origin.
   const groupScan: FillHost = {
-    queue: (p) => {
+    idle: () => jobs.idle,
+    onIdle: (cb) => void (jobs.onIdle = cb),
+    start: (p, ended) => {
       if (stopping()) return "refused";
       let virtual: string;
       try {
@@ -509,8 +520,8 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
         return "skipped";
       }
       if (liveScan(virtual, false)) return "live";
-      startScan("size", virtual, false, undefined, undefined, "groups");
-      return "queued";
+      startScan("size", virtual, false, undefined, undefined, "groups", undefined, (state) => ended(state === "done" ? "done" : state === "canceled" ? "canceled" : "failed"));
+      return "started";
     },
     live: (p) => {
       const v = liveScan(p, false);
@@ -544,7 +555,7 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
     await fs.stat(r.real);
     if (stopping()) throw leaving();
     // one live size job per path (while another process holds the store's writer lease the job waits for it: see the gate): a second request attaches to it
-    const same = liveScan(r.virtual, b.fresh === true);
+    const same = joinLive(r.virtual, b.fresh === true, "ui");
     const v = same ?? startScan("size", r.virtual, b.fresh === true, undefined, undefined, "ui", o.owner?.(c));
     if (o.view) return c.json(o.view(c, v), 202);
     o.follows?.(c, v.id);
@@ -678,7 +689,7 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
       // folder is live (it would queue behind it) or while REFRESH_MAX refresh scans run, but a live scan of this very folder is always joined.
       if (auto && stored) {
         const overlap = (p: { path: string }) => p.path !== r.virtual && (p.path === "/" || r.virtual === "/" || p.path.startsWith(r.virtual + "/") || r.virtual.startsWith(p.path + "/"));
-        let refreshJobId = liveScan(r.virtual, false)?.id;
+        let refreshJobId = joinLive(r.virtual, false, "cli")?.id;
         if (!refreshJobId && !stopping() && (await sizes.mayScan()) && !jobs.findLive("du", overlap) && !jobs.findLive("size", overlap)) {
           for (const id of refreshing) if (!["queued", "running"].includes(jobs.get(id)?.state ?? "")) refreshing.delete(id);
           if (refreshing.size < REFRESH_MAX) refreshing.add((refreshJobId = startScan("du", r.virtual, false, undefined, undefined, "cli", o.owner?.(c)).id));
@@ -710,7 +721,7 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
       run = mine;
       // joined: the reply tree is read once that job is done. While stopping, only a new job is refused: the answer of a finished or running one is still good
       // (refusing it would send the repeat to the next process, which walks the whole tree again).
-      v = liveScan(r.virtual, fresh) ?? (stopping() ? (() => { throw leaving(); })() : startScan("du", r.virtual, fresh, undefined, (x) => (mine.out = { read: x.read, untrusted: x.untrusted }), "cli", o.owner?.(c)));
+      v = joinLive(r.virtual, fresh, "cli") ?? (stopping() ? (() => { throw leaving(); })() : startScan("du", r.virtual, fresh, undefined, (x) => (mine.out = { read: x.read, untrusted: x.untrusted }), "cli", o.owner?.(c)));
       mine.id = v.id;
       duRuns.set(key, mine);
     }

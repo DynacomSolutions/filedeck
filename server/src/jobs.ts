@@ -90,6 +90,8 @@ interface Job extends JobView {
   urgent?: boolean;
   abort: AbortController;
   big?: boolean;
+  /** runs once, when the job reaches its end state (done, failed or canceled), also when it never started */
+  onEnd?: (state: JobState) => void;
 }
 
 const live = (s: string) => s === "queued" || s === "running";
@@ -234,7 +236,7 @@ export class Jobs {
    * is the switch's end as the hub gave it, which names the switch (the view's `asRootUntil`; `until` when not given). Both are kept in
    * the stored params (`asRootEndsAt`, `asRootUntil`) in the same way as `owner`, so an adopted job is canceled at the same time.
    */
-  create(kind: string, title: string, run: (ctl: JobCtl) => Promise<unknown>, onDrop?: () => void, gate?: (signal: AbortSignal, self: { id: string; createdAt: number }) => Promise<GateResult>, meta?: { params?: unknown; id?: string; createdAt?: number; origin?: JobOrigin; owner?: string; until?: number; rootSwitch?: number }): JobView {
+  create(kind: string, title: string, run: (ctl: JobCtl) => Promise<unknown>, onDrop?: () => void, gate?: (signal: AbortSignal, self: { id: string; createdAt: number }) => Promise<GateResult>, meta?: { params?: unknown; id?: string; createdAt?: number; origin?: JobOrigin; owner?: string; until?: number; rootSwitch?: number; onEnd?: (state: JobState) => void }): JobView {
     const owner = meta?.owner ?? ownerIn(meta?.params);
     const until = meta?.until ?? numberIn(meta?.params, "asRootEndsAt") ?? numberIn(meta?.params, "asRootUntil");
     const rootSwitch = until === undefined ? undefined : (meta?.rootSwitch ?? numberIn(meta?.params, "asRootUntil") ?? until);
@@ -253,6 +255,7 @@ export class Jobs {
       createdAt: meta?.createdAt ?? Date.now(),
       run,
       onDrop,
+      onEnd: meta?.onEnd,
       abort: new AbortController(),
     };
     this.jobs.set(job.id, job);
@@ -263,6 +266,7 @@ export class Jobs {
       job.abort.abort();
       this.save(job);
       onDrop?.();
+      this.ended(job);
       this.prune();
       return this.view(job);
     }
@@ -286,6 +290,7 @@ export class Jobs {
             if (job.state === "failed") job.error = this.mapErr(e);
             job.finishedAt = Date.now();
             this.save(job);
+            this.ended(job);
           },
         )
         .finally(() => this.pump());
@@ -389,6 +394,7 @@ export class Jobs {
       j.abort.abort();
       j.onDrop?.();
       this.save(j);
+      this.ended(j);
     } else if (j.state === "running") {
       j.abort.abort();
     }
@@ -546,6 +552,41 @@ export class Jobs {
     this.pump();
   }
 
+  /**
+   * Runs (in a microtask, after the job that ended has been saved) each time no job of this process is queued or running. The fill of the group sizes
+   * (group-fill.ts) makes its next job here: it never has a job waiting in the queue, so a job that waits holds no lock.
+   */
+  onIdle?: () => void;
+
+  /** True while no job of this process is queued or running. */
+  get idle(): boolean {
+    for (const j of this.jobs.values()) if (live(j.state)) return false;
+    return true;
+  }
+
+  private ended(j: Job) {
+    const done = j.onEnd;
+    j.onEnd = undefined;
+    try {
+      done?.(j.state);
+    } catch {
+      /* the job's own end hook must never break the queue */
+    }
+    if (this.onIdle && this.idle) queueMicrotask(() => this.onIdle?.());
+  }
+
+  /**
+   * A person (or the CLI) joined a job of the lowest priority: the job takes their origin, so it no longer waits behind other jobs, and the queue is looked at
+   * again. A job that is not live, or has that origin already, is left alone.
+   */
+  setOrigin(id: string, origin: JobOrigin): void {
+    const j = this.jobs.get(id);
+    if (!j || !live(j.state) || j.origin === origin) return;
+    j.origin = origin;
+    this.save(j);
+    this.pump();
+  }
+
   /** A job of the lowest priority: it never takes a slot that another job waits for (see `pump`). */
   private static lowest = (j: Job) => j.origin === "groups";
 
@@ -603,6 +644,7 @@ export class Jobs {
         j.finishedAt = Date.now();
         this.save(j);
         this.running--;
+        this.ended(j);
         this.prune();
         this.pump();
       });

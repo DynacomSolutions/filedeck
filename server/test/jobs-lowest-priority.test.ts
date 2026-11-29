@@ -57,3 +57,41 @@ test("a lowest priority job keeps its origin in the list, for the views", () => 
   jobs.cancel(hold.id);
   jobs.cancel(low.id);
 });
+
+test("a person who joins a lowest priority job gives it their origin: it then goes in the order of its creation", async () => {
+  const jobs = new Jobs(1);
+  const hold = jobs.create("size", "hold", hang);
+  const low = jobs.create("size", "low", async () => "low", undefined, undefined, { origin: "groups" });
+  const other = jobs.create("size", "other", async () => "other");
+  jobs.setOrigin(low.id, "ui");
+  assert.equal(jobs.get(low.id)?.origin, "ui");
+  jobs.cancel(hold.id);
+  await sleep(20);
+  assert.ok(jobs.get(low.id)!.startedAt! <= jobs.get(other.id)!.startedAt!, "the joined job starts before the job created after it");
+  // a job that is over, or has that origin already, is left alone
+  jobs.setOrigin(low.id, "cli");
+  assert.equal(jobs.get(low.id)?.origin, "ui");
+});
+
+test("the queue says when it is idle, and a job tells when it ends, whatever its end", async () => {
+  const jobs = new Jobs(2);
+  let idle = 0;
+  jobs.onIdle = () => void idle++;
+  assert.equal(jobs.idle, true);
+  const ends: string[] = [];
+  const g = gate();
+  const done = jobs.create("size", "done", g.run, undefined, undefined, { onEnd: (s) => void ends.push(`done:${s}`) });
+  assert.equal(jobs.idle, false);
+  const failing = jobs.create("size", "failing", async () => { throw new Error("x"); }, undefined, undefined, { onEnd: (s) => void ends.push(`failing:${s}`) });
+  const waiting = jobs.create("size", "queued", hang, undefined, async () => { await new Promise((r) => setTimeout(r, 5)); throw new Error("gate"); }, { onEnd: (s) => void ends.push(`gate:${s}`) });
+  const cancelled = jobs.create("size", "cancelled", hang, undefined, () => new Promise(() => undefined), { onEnd: (s) => void ends.push(`cancel:${s}`) });
+  jobs.cancel(cancelled.id);
+  await sleep(30);
+  assert.equal(idle, 0, "a job still runs");
+  g.end();
+  await sleep(20);
+  assert.equal(jobs.idle, true);
+  assert.equal(idle > 0, true, "the idle event came after the last job ended");
+  assert.deepEqual(ends.sort(), ["cancel:canceled", "done:done", "failing:failed", "gate:failed"]);
+  void [done, failing, waiting];
+});

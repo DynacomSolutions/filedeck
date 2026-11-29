@@ -38,6 +38,8 @@ export interface Config {
   procMounts: string;
   groups: GroupRule[];
   groupRulesFile?: string;
+  /** agent: fill the sizes of the group folders by size scans of the lowest priority (FILEDECK_GROUPS_FILL=on, the default; off = never scan for the groups) */
+  groupsFill: boolean;
   victoriaMetricsUrl?: string;
   maxUpload: number;
   /** Largest text file the editor will open or save (bytes) */
@@ -333,6 +335,13 @@ export function tailscaleStartup(cfg: Config, env: NodeJS.ProcessEnv = process.e
 /** `host:port`, an IPv6 host in brackets. */
 export const listenLabel = (l: { host: string; port: number }): string => (l.host.includes(":") ? `[${l.host}]:${l.port}` : `${l.host}:${l.port}`);
 
+/** An `on` or `off` setting, `on` when unset. */
+function onOff(v: string | undefined, name: string): boolean {
+  if (v === undefined || v === "" || v === "on") return true;
+  if (v === "off") return false;
+  throw new Error(`${name} must be on or off`);
+}
+
 export function loadConfig(env = process.env): Config {
   const vaultFile = env.FILEDECK_VAULT_FILE ?? "/var/lib/filedeck-vault/vault.sqlite";
   const mode = env.FILEDECK_MODE === "hub" ? "hub" : "agent";
@@ -372,6 +381,7 @@ export function loadConfig(env = process.env): Config {
     procMounts: env.FILEDECK_PROC_MOUNTS ?? defaultProcMounts(root),
     groups: mode === "agent" ? loadGroupRules(env.FILEDECK_GROUPS_FILE, env.FILEDECK_NODE ?? "local") : [],
     groupRulesFile: env.FILEDECK_GROUPS_FILE,
+    groupsFill: onOff(env.FILEDECK_GROUPS_FILL, "FILEDECK_GROUPS_FILL"),
     victoriaMetricsUrl: mode === "hub" ? env.FILEDECK_VICTORIA_METRICS_URL?.trim() || undefined : undefined,
     maxUpload: Number(env.FILEDECK_MAX_UPLOAD ?? 1024 ** 4),
     maxEdit: Number(env.FILEDECK_MAX_EDIT ?? 5 * 1024 * 1024),

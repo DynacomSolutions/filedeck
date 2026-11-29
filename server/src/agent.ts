@@ -152,13 +152,13 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   // a size scan of the lowest priority is queued for each folder that has no stored size (group-fill.ts).
   const rulesFile = cfg.groupRulesFile ? new GroupRulesFile(cfg.groupRulesFile, cfg.node, { initial: cfg.groups, log: (s) => console.error(s), onChange: (rules) => {
     storageGroups.rulesChanged();
-    void fill.load(rules).catch((e: Error) => console.error(`groups: the fill of the group sizes failed (${e.message})`));
+    if (cfg.groupsFill) void fill.load(rules).catch((e: Error) => console.error(`groups: the fill of the group sizes failed (${e.message})`));
   } }) : undefined;
   const groupRules = () => rulesFile?.current ?? cfg.groups;
   const storageGroups = new AgentGroupReader(cfg, groupRules, (p) => sizes.groupSize(p));
-  const fill = new GroupFill({ host: sizes.groupScan, survey: (rules) => storageGroups.survey(rules), log: (s) => console.error(s) });
+  const fill = new GroupFill({ host: sizes.groupScan, survey: (rules) => storageGroups.survey(rules), log: (s) => console.error(s), revalidateMs: cfg.indexRevalidateMs });
   storageGroups.fill = fill;
-  Object.assign(app, { groupFill: fill, groupRules: rulesFile }); // (tests read the fill and load a rules file)
+  Object.assign(app, { groupFill: fill, groupRules: rulesFile, sizes }); // (tests read the fill, load a rules file and take a size lock)
   app.get("/api/groups", async (c) => {
     try {
       return await groupsAnswer(c, { auth: cfg.auth, rules: groupRules(), read: () => storageGroups.read(), access });
@@ -343,7 +343,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   (app as unknown as { startWatcher: () => void }).startWatcher = () => {
     void fan.start();
     // the group sizes: scans for what has no stored size, then the watcher keeps them current; the rules file is followed from here on
-    if (groupRules().length) void fill.load(groupRules()).catch((e: Error) => console.error(`groups: the fill of the group sizes failed (${e.message})`));
+    if (cfg.groupsFill && groupRules().length) void fill.load(groupRules()).catch((e: Error) => console.error(`groups: the fill of the group sizes failed (${e.message})`));
     rulesFile?.watch();
     podSource?.start?.();
     // the node-local socket for other services on this machine (off unless FILEDECK_EVENTS_SOCKET is set)
