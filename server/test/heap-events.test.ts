@@ -34,6 +34,15 @@ const heapMiB = () => {
   return process.memoryUsage().heapUsed / 1048576;
 };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** The heap after a full garbage collection, the lowest of three readings 150 ms apart: work that is in flight (a flush that waits for the disk on a busy machine, queued timers) swings one reading by 10 MiB or more, a leak raises every reading. */
+const settledMiB = async () => {
+  let low = Infinity;
+  for (let i = 0; i < 3; i++) {
+    await sleep(150);
+    low = Math.min(low, heapMiB());
+  }
+  return low;
+};
 const cleanups: (() => Promise<void> | void)[] = [];
 after(async () => {
   for (const c of cleanups.reverse()) await c();
@@ -89,7 +98,7 @@ test("a high event rate through the change path leaves the heap flat and every s
   heapMiB();
   await burst(60_000);
   await sleep(300);
-  const first = heapMiB();
+  const first = await settledMiB();
   const maxEntries: Record<string, number> = {};
   const watchEntries = () => {
     for (const [k, v] of Object.entries({ ...watch.structureEntries(), ...store.structureEntries(), ...bus.structureEntries() })) maxEntries[k] = Math.max(maxEntries[k] ?? 0, v);
@@ -101,7 +110,7 @@ test("a high event rate through the change path leaves the heap flat and every s
       watchEntries();
     }
     await sleep(300);
-    samples.push(heapMiB());
+    samples.push(await settledMiB());
   }
   walking = false;
   const growth = samples.at(-1)! - first;
