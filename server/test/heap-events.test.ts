@@ -113,9 +113,10 @@ test("a high event rate through the change path leaves the heap flat and every s
     samples.push(await settledMiB());
   }
   walking = false;
-  const growth = samples.at(-1)! - first;
+  // (counted from the first round's reading, not from `first`: the caches that are meant to stay can still be filling at `first`: 14.7 then 28 to 34 MiB flat in the image build)
+  const growth = samples.at(-1)! - samples[1]!;
   assert.ok(got > 100_000, `the live subscriber read the events (${got})`);
-  // 600 thousand events in the rounds: a leak of even 20 bytes per event would add 11 MiB (the eu2 growth was about 10 bytes per event)
+  // 450 thousand events after the first round: a leak of even 20 bytes per event would add 9 MiB (the eu2 growth was about 10 bytes per event)
   assert.ok(growth < 6, `heap after GC: ${samples.map((s) => s.toFixed(1)).join(", ")} MiB (grew ${growth.toFixed(1)})`);
   assert.ok((maxEntries["fanwatch.buf"] ?? 0) <= 600, `buf ${maxEntries["fanwatch.buf"]}`);
   assert.ok((maxEntries["journal.ring"] ?? 0) <= 8192, `ring ${maxEntries["journal.ring"]}`);
