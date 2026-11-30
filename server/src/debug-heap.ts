@@ -115,8 +115,8 @@ export async function runCpuProfile(seconds: number, o: RunOptions = {}): Promis
   const no = begin(o.heap);
   if (no) return no;
   const session = new inspector.Session();
-  session.connect();
   try {
+    session.connect(); // (inside the try: a connect that throws must still free the lock in the finally)
     await session.post("Profiler.enable");
     await session.post("Profiler.setSamplingInterval", { interval: CPU_SAMPLING_US });
     await session.post("Profiler.start");
@@ -141,8 +141,8 @@ export async function runHeapSample(seconds: number, o: RunOptions = {}): Promis
   const no = begin(o.heap);
   if (no) return no;
   const session = new inspector.Session();
-  session.connect();
   try {
+    session.connect(); // (inside the try: a connect that throws must still free the lock in the finally)
     await session.post("HeapProfiler.enable");
     await session.post("HeapProfiler.startSampling", { samplingInterval: HEAP_SAMPLING_BYTES });
     const cut = await wait(seconds, signal);

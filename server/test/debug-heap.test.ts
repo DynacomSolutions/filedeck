@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Hono } from "hono";
-import { DEBUG_ROUTE, debugLoopback, isLoopback, profileBusy, registerDebugHeap, structureLines, type RunOptions } from "../src/debug-heap.ts";
+import inspector from "node:inspector/promises";
+import { DEBUG_ROUTE, debugLoopback, isLoopback, profileBusy, registerDebugHeap, runCpuProfile, runHeapSample, structureLines, type RunOptions } from "../src/debug-heap.ts";
 
 /** An app with the debug routes. `peer` stands for the address of the socket (the real one is read by `socketPeer`), `admin` for the claim a hub-signed call carries. */
 const make = (o: { enabled?: boolean; auth: boolean; admin?: boolean; peer?: string; run?: RunOptions }) => {
@@ -133,4 +134,25 @@ test("a CPU profile over the size limit is refused with 413 and a clear message;
   assert.match(((await t.json()) as { error: string }).error, /^the CPU profile is [\d.]+ MiB, over the 0\.002 MiB limit/);
   const h = await make({ auth: true, admin: true }).request("/api/debug/heap-sample?seconds=1");
   assert.ok((await h.text()).length < 64 * 1024, "the top 40 sites are well under the limit");
+});
+
+test("a connect that throws still frees the lock, for both profile runs (the connect is inside the try)", async () => {
+  const proto = inspector.Session.prototype;
+  const real = proto.connect;
+  proto.connect = () => {
+    throw new Error("connect refused");
+  };
+  try {
+    const app = make({ auth: true, admin: true });
+    for (const p of ["/api/debug/cpu-profile?seconds=1", "/api/debug/heap-sample?seconds=1"]) {
+      assert.equal((await app.request(p)).status, 500, `${p}: the throw is an error answer`); // (Hono answers 500 for a route that throws)
+      assert.equal(profileBusy(), false, `${p}: the lock is free after the throw`);
+    }
+    await assert.rejects(runCpuProfile(1), /connect refused/);
+    await assert.rejects(runHeapSample(1), /connect refused/);
+    assert.equal(profileBusy(), false);
+  } finally {
+    proto.connect = real;
+  }
+  assert.equal((await make({ auth: true, admin: true }).request("/api/debug/heap-sample?seconds=1")).status, 200, "a new run can start");
 });
