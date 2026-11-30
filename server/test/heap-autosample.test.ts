@@ -141,3 +141,41 @@ test("auto sample: it uses the lock of the debug routes (a run in progress refus
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("auto sample: a stale .tmp file from a crash is deleted at start (and nothing else is)", () => {
+  const dir = tmpDir();
+  try {
+    const stale = ["heap-sample-20260101T000000Z.json.tmp", "heap-sample-20260102T000000Z.json.tmp"];
+    const keep = ["heap-sample-20260103T000000Z.json", "state.json", "notes.tmp"];
+    for (const n of [...stale, ...keep]) fs.writeFileSync(path.join(dir, n), "x");
+    const a = sampler(dir);
+    a.s.stop();
+    assert.deepEqual(fs.readdirSync(dir).sort(), keep.sort());
+    // a folder that does not exist yet is not an error at start
+    const b = sampler(path.join(dir, "not-yet"));
+    b.s.stop();
+    assert.equal(fs.existsSync(path.join(dir, "not-yet")), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("auto sample: the file is forced to disk (fsync) before it is renamed into place", async () => {
+  const dir = tmpDir();
+  const order: string[] = [];
+  const { fsyncSync, renameSync } = fs;
+  fs.fsyncSync = (fd: number) => (order.push("fsync"), fsyncSync(fd));
+  fs.renameSync = (a: fs.PathLike, b: fs.PathLike) => (order.push(`rename ${path.basename(String(a))}`), renameSync(a, b));
+  try {
+    const a = sampler(dir);
+    assert.equal(await a.s.tick(), "written");
+    a.s.stop();
+  } finally {
+    fs.fsyncSync = fsyncSync;
+    fs.renameSync = renameSync;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  assert.equal(order.length, 2, order.join(", "));
+  assert.equal(order[0], "fsync");
+  assert.match(order[1]!, /^rename heap-sample-\d{8}T\d{6}Z\.json\.tmp$/);
+});

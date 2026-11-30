@@ -12,6 +12,8 @@ const CHECK_MS = 30_000;
 const SAMPLE_SECONDS = 30;
 const STATE_FILE = "state.json";
 const FILE = /^heap-sample-\d{8}T\d{6}Z\.json$/;
+/** A file that a crash left half written, between its creation and its rename. */
+const STALE_TMP = /^heap-sample-\d{8}T\d{6}Z\.json\.tmp$/;
 
 export interface AutoSampleOptions {
   /** the folder for the files and the state (`heap-samples` in the index folder on the node); none = no automatic sample */
@@ -53,6 +55,29 @@ export function rotateSamples(dir: string, keep = KEEP_SAMPLES): string[] {
   return gone;
 }
 
+/** Deletes the `.tmp` files that a crash left behind (a start of the agent, or a failed write). Returns the names deleted; a folder that does not exist yet has none. */
+export function removeStaleTmp(dir: string): string[] {
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir).filter((n) => STALE_TMP.test(n));
+  } catch {
+    return [];
+  }
+  for (const n of names) fs.rmSync(path.join(dir, n), { force: true });
+  return names;
+}
+
+/** Writes `text` to `file` and forces it to disk before it returns, so a rename of the file after it never shows a file that a power cut left empty. */
+function writeDurable(file: string, text: string): void {
+  const fd = fs.openSync(file, "w", 0o600);
+  try {
+    fs.writeSync(fd, text);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /**
  * The agent takes one heap sample itself when its heap passes `thresholdPercent` of the limit, at most once in 6 hours (the time of the last one is kept in
  * `<dir>/state.json`, so a restart does not reset it), and writes it as JSON into `dir`. It uses the lock of the debug routes (no run beside another), and no run starts
@@ -63,6 +88,7 @@ export function startAutoSample(o: AutoSampleOptions): AutoSample {
   const percent = o.heapPercent ?? (() => heapState().percent);
   const sample = o.sample ?? (() => runHeapSample(SAMPLE_SECONDS, o.maxBytes ? { maxBytes: o.maxBytes } : {}));
   let running = false;
+  removeStaleTmp(o.dir);
   const tick: AutoSample["tick"] = async () => {
     if (running || !(o.thresholdPercent > 0)) return "idle";
     const pct = percent();
@@ -87,7 +113,7 @@ export function startAutoSample(o: AutoSampleOptions): AutoSample {
         return "failed";
       }
       const file = path.join(o.dir, `heap-sample-${stamp(t)}.json`);
-      fs.writeFileSync(file + ".tmp", r.json, { mode: 0o600 });
+      writeDurable(file + ".tmp", r.json);
       fs.renameSync(file + ".tmp", file);
       rotateSamples(o.dir);
       o.log?.(`heap sample: the heap is at ${pct.toFixed(0)}% of its limit, a sample of ${r.seconds} s is in ${file}`);
