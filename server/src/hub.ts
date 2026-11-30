@@ -1103,6 +1103,11 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     const statusRoute = isChanges || isPressure || agentPath === NODE_STATUS_PATH;
     const viewRest = statusRoute && !mayReadChanges() && signedIn() && c.req.method === "GET" && agentPath !== undefined ? VIEW_OF[agentPath] : undefined;
     if (statusRoute && !mayReadChanges() && !viewRest) return c.json({ error: "administrators only" }, 403);
+    // The agent's debug routes (profiles of the process) answer an administrator's claim, or any caller on the agent's own loopback. A hub that reaches its agent over
+    // the loopback (NODES=local=http://127.0.0.1:8081) would make every proxied call a loopback call there, so the hub judges these paths itself: an administrator
+    // only, and never with sign-in off (judged on the normalised path, as for the change stream).
+    const isDebug = agentPath !== undefined && /^\/api\/debug(\/|$)/.test(agentPath);
+    if (isDebug && !(cfg.auth && mayReadChanges())) return c.json({ error: "administrators only" }, 403);
     // a request without a body (content-length 0 and no transfer-encoding) is sent as such, so it uses a pooled connection like a GET; only a real body is streamed on a connection of its own
     const len0 = c.req.header("content-length");
     const hasBody = !["GET", "HEAD"].includes(c.req.method) && (c.req.header("transfer-encoding") !== undefined || (len0 === undefined ? c.req.raw.body !== null : len0 !== "0"));
