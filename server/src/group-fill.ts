@@ -16,6 +16,9 @@ export interface LiveScan {
   bytes: number;
 }
 
+/** how often a paused fill looks again */
+const PAUSE_RECHECK_MS = 30_000;
+
 /** How a scan of the fill ended. */
 export type FillOutcome = "done" | "failed" | "canceled";
 
@@ -31,6 +34,8 @@ export interface FillHost {
    */
   start(path: string, ended: (outcome: FillOutcome) => void): "started" | "live" | "refused" | "skipped";
   live(path: string): LiveScan | undefined;
+  /** Stops the scan of this folder that this fill started (a running or queued one); its end is reported with "canceled". */
+  cancel?(path: string): void;
 }
 
 /**
@@ -56,6 +61,18 @@ export class GroupFill {
 
   private starting = false;
   private again = false;
+  /** no scan starts before this time (the gap after a scan) */
+  private notBefore = 0;
+  private wake: NodeJS.Timeout | undefined;
+  private budget: NodeJS.Timeout | undefined;
+  /** folders left out (excluded, or stopped at their time budget), and counts for metrics */
+  readonly skipped = new Set<string>();
+  excluded = 0;
+  overBudget = 0;
+  pausedChecks = 0;
+  /** scans stopped at the time budget, per folder: the retry waits longer each time (the rows a scan wrote stay, so each try goes on from there) */
+  private readonly budgetStops = new Map<string, number>();
+  private readonly retryTimers = new Set<NodeJS.Timeout>();
 
   constructor(private readonly o: {
     host: FillHost;
@@ -67,6 +84,17 @@ export class GroupFill {
     /** a stale size younger than this (the agent's revalidate interval) is not scanned again: the watcher or the next read revalidates it */
     revalidateMs?: number;
     now?: () => number;
+    /** a folder for which this says true is never scanned by the fill (build caches, container stores): it is listed in the log once */
+    exclude?: (path: string) => boolean;
+    /** wait this long after a scan before the next one starts (default 0: the agent sets 2 s, FILEDECK_GROUPS_FILL_GAP_MS) */
+    gapMs?: number;
+    /** a scan that runs longer than this is stopped; the partial rows stay, and its folder is tried again after a growing wait (retryMs) (default 0 = no limit: the agent sets 15 min, FILEDECK_GROUPS_FILL_BUDGET_MS) */
+    budgetMs?: number;
+    /** the first wait before a folder stopped at its budget is tried again (default 1 h); it doubles each time up to `retryMaxMs` (default 24 h) */
+    retryMs?: number;
+    retryMaxMs?: number;
+    /** true while the process is short of memory (heap high, the memory cgroup tight): no scan starts, and the fill looks again after 30 s */
+    paused?: () => boolean;
   }) {
     o.host.onIdle(() => this.next());
   }
@@ -96,6 +124,13 @@ export class GroupFill {
     const listed: string[] = [];
     for (const { path, row } of await this.o.survey(rules)) {
       if (this.asked.has(path)) continue;
+      if (this.o.exclude?.(path)) {
+        this.asked.add(path);
+        this.excluded++;
+        this.skipped.add(path);
+        this.o.log?.(`groups: ${path} is left out of the fill (excluded)`);
+        continue;
+      }
       // (a stale size that this load leaves alone is not decided: the load after the watcher is ready decides it)
       if (row && !staleToo && this.needs(row)) continue;
       this.asked.add(path);
@@ -130,6 +165,12 @@ export class GroupFill {
   private async run(): Promise<void> {
     while (!this.current && this.waiting.length) {
       if (!this.o.host.idle()) return;
+      const now = (this.o.now ?? Date.now)();
+      if (now < this.notBefore) return this.rest(this.notBefore - now);
+      if (this.o.paused?.()) {
+        this.pausedChecks++;
+        return this.rest(PAUSE_RECHECK_MS);
+      }
       const path = this.waiting[0]!;
       // (set before anything else is awaited or started: no other call of `next` starts a scan beside this one)
       this.current = { path, startedAt: (this.o.now ?? Date.now)() };
@@ -163,16 +204,65 @@ export class GroupFill {
       if (answer === "started") {
         if (this.current) this.current.startedAt = (this.o.now ?? Date.now)();
         this.started++;
+        this.armBudget(path);
         this.o.log?.(`groups: size scan of ${path} started`);
       }
     }
   }
 
+  /** One short timer, only while the fill waits for its gap or for memory: the queue's idle event does not come then. */
+  private rest(ms: number): void {
+    if (this.wake) return;
+    this.wake = setTimeout(() => {
+      this.wake = undefined;
+      this.next();
+    }, Math.max(10, ms));
+    this.wake.unref();
+  }
+
+  /** The time budget of one scan: past it the scan is stopped, and its folder is tried again after a wait that doubles each time. */
+  private armBudget(path: string): void {
+    const ms = this.o.budgetMs ?? 0;
+    if (!ms || !this.o.host.cancel) return;
+    clearTimeout(this.budget);
+    this.budget = setTimeout(() => {
+      if (this.current?.path !== path) return;
+      this.overBudget++;
+      this.skipped.add(path);
+      const tries = (this.budgetStops.get(path) ?? 0) + 1;
+      this.budgetStops.set(path, tries);
+      const wait = Math.min(this.o.retryMaxMs ?? 24 * 3600_000, (this.o.retryMs ?? 3600_000) * 2 ** (tries - 1));
+      this.o.log?.(`groups: size scan of ${path} stopped after ${Math.round(ms / 1000)} s (time budget); the rows it wrote stay, the fill goes on with the next folder and tries this one again in ${Math.round(wait / 60_000)} min`);
+      const t = setTimeout(() => {
+        this.retryTimers.delete(t);
+        this.skipped.delete(path);
+        if (!this.waiting.includes(path) && this.current?.path !== path) this.waiting.push(path);
+        this.next();
+      }, wait);
+      t.unref();
+      this.retryTimers.add(t);
+      this.o.host.cancel!(path);
+    }, ms);
+    this.budget.unref();
+  }
+
+  /** Stops the timers (the process is stopping). */
+  close(): void {
+    clearTimeout(this.wake);
+    clearTimeout(this.budget);
+    this.wake = this.budget = undefined;
+    for (const t of this.retryTimers) clearTimeout(t);
+    this.retryTimers.clear();
+  }
+
   private ended(path: string, outcome: FillOutcome): void {
+    clearTimeout(this.budget);
+    this.budget = undefined;
+    this.notBefore = (this.o.now ?? Date.now)() + (this.o.gapMs ?? 0);
     const seconds = Math.round(((this.o.now ?? Date.now)() - (this.current?.startedAt ?? 0)) / 100) / 10;
     this.current = undefined;
     // a scan that a person's scan cancelled (the folder overlaps it) goes back to the end of the list, for later. One that failed is asked for again at the next load.
-    if (outcome === "canceled" && !this.waiting.includes(path)) this.waiting.push(path);
+    if (outcome === "canceled" && !this.waiting.includes(path) && !this.skipped.has(path)) this.waiting.push(path);
     if (outcome === "failed") this.asked.delete(path);
     this.o.log?.(`groups: size scan of ${path} ${outcome} after ${seconds} s${this.waiting.length ? `, ${this.waiting.length} to go` : ""}`);
     this.next();

@@ -205,7 +205,7 @@ Each reader has a buffer of 1 MiB on the agent (4 MiB for a hub stream). A reade
 The agent keeps a bounded journal of the encoded lines, so a reader that was away can continue.
 
 - Place: the agent state folder, `changes-<node>/` next to the index files (`FILEDECK_INDEX_DIR`). Without that folder, the journal is a temporary folder that goes away with the process, and the epoch changes at each start.
-- Size: the smaller of 24 hours (`FILEDECK_EVENTS_JOURNAL_HOURS`) and 2 GiB (`FILEDECK_EVENTS_JOURNAL_BYTES`). The agent removes whole segment files from the old end. `0` bytes gives a journal in memory only.
+- Size: the smaller of 24 hours (`FILEDECK_EVENTS_JOURNAL_HOURS`) and 256 MiB (`FILEDECK_EVENTS_JOURNAL_BYTES`, at most a quarter of the pod memory limit). The agent removes whole segment files from the old end. `0` bytes gives a journal in memory only.
 - The last events are also in memory, so a reader that is close behind reads no file.
 - Only the process that holds the writer lease of the agent state writes the journal and serves readers. During a rolling update the new process keeps what it sees, and takes over when the old one stops. A reader that connects before that waits up to 15 seconds, then gets `503`.
 - A new epoch starts when the journal has no segment left, when its `meta.json` is damaged, and whenever the last writer did not stop cleanly: a crash, a failed write, or a lost writer lease. The journal notes `clean` in `meta.json` only after it wrote every event and stopped. A restart after a crash therefore never continues a sequence that the disk may not reach, and readers get a `reset`.

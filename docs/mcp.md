@@ -548,7 +548,7 @@ What the server keeps, and what a client gets when it is gone:
 
 | What | How long | After that |
 |---|---|---|
-| Journal events of a node | `FILEDECK_EVENTS_JOURNAL_HOURS` (default 24) and `FILEDECK_EVENTS_JOURNAL_BYTES` (default 2 GiB), whichever limit comes first. They are agent settings. | A `since` cursor older than the oldest kept event, from another epoch, or newer than the head gets a `reset` event. `needsRescan` is true. The client scans again and continues from `nextCursor`. |
+| Journal events of a node | `FILEDECK_EVENTS_JOURNAL_HOURS` (default 24) and `FILEDECK_EVENTS_JOURNAL_BYTES` (default 256 MiB, at most a quarter of the memory limit), whichever limit comes first. They are agent settings. | A `since` cursor older than the oldest kept event, from another epoch, or newer than the head gets a `reset` event. `needsRescan` is true. The client scans again and continues from `nextCursor`. |
 | Notifications (`resources/updated`, `list_changed`) | Not kept. There is no history and no replay. A notice with no open stream is dropped and counted in `missed`. | A client that missed one reads the resource: a baseline read. It starts no work from that read. |
 | Event streams | One for each session. It ends with the connection, the session or a drain. | A new stream has a new `streamId` and `seq` 1. A `GET` while the old stream is still open gets 409. |
 | A session | Until `DELETE`, a drain, a revocation, or 15 minutes with no request and no open stream. | 404 on the old session id. The client starts a new session, subscribes again and does a baseline read. |

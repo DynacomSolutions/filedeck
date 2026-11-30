@@ -366,6 +366,11 @@ export class FanWatch {
     }
   }
 
+  /** Entries held by each in-memory structure (for the heap gauge and the debug route: a structure that grows with the event rate is the owner of a heap that grows). */
+  structureEntries(): Record<string, number> {
+    return { "fanwatch.buf": this.buf.size, "fanwatch.flushing": this.flushing.size, "fanwatch.mem": this.mem.size, "fanwatch.lastRun": this.lastRun.size, "fanwatch.taken": this.taken.size, "fanwatch.marks": this.marks.length, "fanwatch.unwatched": this.unwatched.length };
+  }
+
   status() {
     return {
       running: !!this.proc,

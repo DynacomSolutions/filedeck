@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import type { MiddlewareHandler } from "hono";
 import type { Identity } from "./auth/identity.ts";
 import { runAs } from "./auth/context.ts";
+import { normaliseAgentPath } from "./agent-auth.ts";
 import { looksLikeJwt, type Reviewer } from "./k8s-auth.ts";
 
 /**
@@ -14,7 +15,7 @@ import { looksLikeJwt, type Reviewer } from "./k8s-auth.ts";
  * with scope `groups`: `GET /api/groups` (storage totals only);
  * with scope `changes`: `GET /api/v1/changes`, `GET /api/nodes/<node>/api/v1/changes` and the filesystem levels `GET /api/nodes/<node>/api/v1/pressure`;
  * with scope `disk-pressure`: `GET /api/v1/disk-pressure[/stream|/nodes]` and `GET /api/nodes/<node>/api/v1/disk-pressure[/stream]` (workload names; read only);
- * anything else answers 403. A Kubernetes ServiceAccount token never gets `changes`, `disk-pressure` or `groups`.
+ * anything else answers 403 (the debug routes always: they need a signed-in administrator, never a token). A Kubernetes ServiceAccount token never gets `changes`, `disk-pressure` or `groups`.
  * The header is removed before the request goes to an agent.
  * A Kubernetes projected ServiceAccount token (see k8s-auth.ts) may also come in this header. It is checked with `review`, may read the `du`
  * scope only (never `changes` or `groups`), and each call is written to the audit sink with the ServiceAccount. A wrong token still answers 401.
@@ -61,6 +62,13 @@ export function apiTokenAuth(token: string | undefined, account?: () => Identity
     const resources = [du && "folder sizes", changes && "change events and filesystem levels", diskPressure && "disk pressure", groups && "grouped storage sizes"].filter((resource) => typeof resource === "string");
     const permitted = new Intl.ListFormat("en-GB", { type: "conjunction" }).format(resources);
     const p = c.req.path;
+    // The debug routes (agent.debug.profiling) profile a running agent: a signed-in administrator only. A token never reaches them, whatever its scopes are and whatever
+    // account it acts as (that account may be an administrator, which the `changes` scope needs): refused here by name, not only by the lists below.
+    if (/^\/api\/(?:nodes\/[^/]+\/api\/)?debug(?:\/|$)/.test(normaliseAgentPath(p) ?? "/api/debug")) {
+      const res = c.json({ error: "forbidden: the debug routes need a signed-in administrator, not a token" }, 403);
+      after?.(403);
+      return res;
+    }
     const allowed = c.req.method === "GET" && ((du && (DU.test(p) || JOB.test(p))) || (changes && CHANGES.test(p)) || (diskPressure && DISK_PRESSURE.test(p)) || (groups && p === "/api/groups"));
     if (!allowed) {
       const res = c.json({ error: `forbidden: this token may only read ${permitted || "no resources"}` }, 403);

@@ -508,6 +508,12 @@ export class EventBus {
     this.subs.delete(s);
   }
 
+  /** Entries held by each in-memory structure (see FanWatch.entries). */
+  structureEntries(): Record<string, number> {
+    const j = this.journal.structureEntries();
+    return { "bus.subscribers": this.subs.size, "bus.listeners": this.listeners.size, "bus.stage": this.stage.length, "bus.eventKinds": Object.keys(this.events).length, ...j };
+  }
+
   subscribers(): Record<Transport, number> {
     const n: Record<Transport, number> = { socket: 0, http: 0, internal: 0 };
     for (const s of this.subs) n[s.transport]++;

@@ -152,6 +152,13 @@ spec:
             - name: FILEDECK_IOTRACE
               value: /usr/local/bin/filedeck-iotrace
             {{- end }}
+            {{- if $.Values.agent.debug.profiling }}
+            # Debug profile routes and the automatic heap sample (docs/configuration.md); nothing is set, and no pod changes, while agent.debug.profiling is false.
+            - name: FILEDECK_DEBUG_PROFILING
+              value: "on"
+            - name: FILEDECK_DEBUG_AUTO_HEAP_PERCENT
+              value: {{ $.Values.agent.debug.autoHeapPercent | int64 | quote }}
+            {{- end }}
             # Folder-size store writes (docs/configuration.md): one commit round per interval, and folders whose changes never reach the store.
             - name: FILEDECK_SIZE_COMMIT_MS
               value: {{ $.Values.agent.sizeStore.commitMs | int64 | quote }}

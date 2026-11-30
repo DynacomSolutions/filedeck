@@ -1,3 +1,5 @@
+import { heapState } from "./heap.ts";
+import { threadCpuLines } from "./thread-cpu.ts";
 import { monitorEventLoopDelay, type IntervalHistogram } from "node:perf_hooks";
 import { Deadline } from "./deadline.ts";
 import { cgroupDir } from "./memcg.ts";
@@ -56,6 +58,7 @@ export class LoopHealth {
     const lag = { p50: q(50), p99: q(99), max: have ? h.max / 1e9 : sample };
     if (have) h.reset();
     const m = process.memoryUsage();
+    const heap = heapState();
     const cpu = process.cpuUsage();
     const cs = cpuStat(this.dir);
     const out = [
@@ -70,6 +73,13 @@ export class LoopHealth {
       "# HELP filedeck_process_heap_total_bytes V8 heap reserved on the main thread",
       "# TYPE filedeck_process_heap_total_bytes gauge",
       `filedeck_process_heap_total_bytes ${m.heapTotal}`,
+      "# HELP filedeck_process_heap_limit_bytes V8 heap limit of the main thread (heap_size_limit)",
+      "# TYPE filedeck_process_heap_limit_bytes gauge",
+      `filedeck_process_heap_limit_bytes ${heap.limit}`,
+      "# HELP filedeck_process_heap_used_percent V8 heap in use as a percentage of the heap limit (alert on a high value that stays after garbage collection)",
+      "# TYPE filedeck_process_heap_used_percent gauge",
+      `filedeck_process_heap_used_percent ${heap.percent.toFixed(2)}`,
+      ...threadCpuLines(),
       "# HELP filedeck_process_rss_bytes Resident memory of the agent process (all threads)",
       "# TYPE filedeck_process_rss_bytes gauge",
       `filedeck_process_rss_bytes ${m.rss}`,

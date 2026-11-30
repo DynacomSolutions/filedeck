@@ -291,3 +291,104 @@ test("a scan that a person's scan cancelled goes back in the list, and is droppe
   assert.deepEqual(f.started, ["/a", "/b"], "the folder with a stored size is dropped, not scanned again");
   assert.deepEqual(f.fill.pending, []);
 });
+
+test("row 253: an excluded folder is never scanned, logged once, and counted", async () => {
+  const f = fixture({ "/srv/scratch/rancher": null, "/data/a": null });
+  const fill = new GroupFill({
+    host: { idle: () => true, onIdle: () => undefined, start: (p, ended) => (f.started.push(p), f.state.ends.set(p, ended), "started"), live: () => undefined },
+    now: () => 1_000_000, stored: async () => null, exclude: (p) => p.split("/").includes("rancher"), log: (l) => f.state.logs.push(l),
+    survey: async (r) => r.flatMap((rule) => rule.paths.map((path): GroupVisit => ({ path, row: null, group: rule.name }))),
+  });
+  const set = rules({ name: "A", paths: ["/srv/scratch/rancher", "/data/a"] });
+  assert.deepEqual(await fill.load(set), ["/data/a"]);
+  assert.deepEqual(await fill.load(set), []);
+  await settle();
+  assert.deepEqual(f.started, ["/data/a"]);
+  assert.equal(fill.excluded, 1);
+  assert.equal(f.state.logs.filter((l) => /rancher is left out/.test(l)).length, 1);
+});
+
+test("row 253: the fill waits the gap after a scan, and a paused fill starts nothing until memory is free", async () => {
+  let now = 1_000_000;
+  let paused = true;
+  const started: string[] = [];
+  const ends = new Map<string, (o: FillOutcome) => void>();
+  const fill = new GroupFill({
+    host: { idle: () => true, onIdle: () => undefined, start: (p, ended) => (started.push(p), ends.set(p, ended), "started"), live: () => undefined },
+    now: () => now, stored: async () => null, gapMs: 60, paused: () => paused,
+    survey: async (r) => r.flatMap((rule) => rule.paths.map((path): GroupVisit => ({ path, row: null, group: rule.name }))),
+  });
+  await fill.load(rules({ name: "A", paths: ["/a", "/b"] }));
+  await settle();
+  assert.deepEqual(started, [], "paused: nothing starts");
+  assert.equal(fill.pausedChecks, 1);
+  paused = false;
+  fill.close();
+  // the recheck timer is 30 s: a new load wakes the fill at once
+  await fill.load(rules({ name: "B", paths: ["/c"] }));
+  await settle();
+  assert.deepEqual(started, ["/a"]);
+  now += 10;
+  ends.get("/a")!("done");
+  await settle();
+  assert.deepEqual(started, ["/a"], "the gap has not passed");
+  now += 100;
+  await new Promise((r) => setTimeout(r, 120));
+  assert.deepEqual(started, ["/a", "/b"], "after the gap the next scan starts");
+  fill.close();
+});
+
+test("row 253: a scan over its time budget is cancelled, its folder does not go back in the list at once, and the fill goes on", async () => {
+  const started: string[] = [];
+  const ends = new Map<string, (o: FillOutcome) => void>();
+  const cancelled: string[] = [];
+  const logs: string[] = [];
+  const fill = new GroupFill({
+    host: {
+      idle: () => true, onIdle: () => undefined, live: () => undefined,
+      start: (p, ended) => (started.push(p), ends.set(p, ended), "started"),
+      cancel: (p) => { cancelled.push(p); ends.get(p)!("canceled"); },
+    },
+    now: Date.now, stored: async () => null, budgetMs: 100, log: (l) => logs.push(l),
+    survey: async (r) => r.flatMap((rule) => rule.paths.map((path): GroupVisit => ({ path, row: null, group: rule.name }))),
+  });
+  await fill.load(rules({ name: "A", paths: ["/huge", "/small"] }));
+  await settle();
+  assert.deepEqual(started, ["/huge"]);
+  await new Promise((r) => setTimeout(r, 160));
+  assert.deepEqual(cancelled, ["/huge"]);
+  assert.equal(fill.overBudget, 1);
+  assert.deepEqual(started, ["/huge", "/small"], "the next folder started, the huge one did not go back in the list");
+  assert.deepEqual(fill.pending, []);
+  assert.ok(logs.some((l) => /time budget/.test(l)));
+  ends.get("/small")!("done");
+  fill.close();
+});
+
+test("row 253: a folder stopped at its time budget is tried again after a wait that doubles, up to a cap", async () => {
+  const started: string[] = [];
+  const ends = new Map<string, (o: FillOutcome) => void>();
+  const fill = new GroupFill({
+    host: {
+      idle: () => true, onIdle: () => undefined, live: () => undefined,
+      start: (p, ended) => (started.push(p), ends.set(p, ended), "started"),
+      cancel: (p) => ends.get(p)!("canceled"),
+    },
+    now: Date.now, stored: async () => null, budgetMs: 30, retryMs: 80, retryMaxMs: 160,
+    survey: async (r) => r.flatMap((rule) => rule.paths.map((path): GroupVisit => ({ path, row: null, group: rule.name }))),
+  });
+  await fill.load(rules({ name: "A", paths: ["/huge"] }));
+  await settle();
+  assert.deepEqual(started, ["/huge"]);
+  await new Promise((r) => setTimeout(r, 60)); // stopped at 30 ms; the retry is due at 110 ms
+  assert.deepEqual(started, ["/huge"], "not tried again before its wait");
+  await new Promise((r) => setTimeout(r, 90));
+  assert.deepEqual(started, ["/huge", "/huge"], "tried again after the first wait (80 ms)");
+  // stopped again at about 140 ms + 30: the wait is 160 ms now (doubled), so no third start 100 ms after the stop
+  await new Promise((r) => setTimeout(r, 130));
+  assert.deepEqual(started, ["/huge", "/huge"], "the second wait is longer");
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(started.length, 3, "and the folder is tried again after it");
+  fill.close();
+  assert.equal(fill.overBudget >= 2, true);
+});

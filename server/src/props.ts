@@ -540,6 +540,9 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
       fillJobs.set(job.id, virtual);
       return "started";
     },
+    cancel: (p) => {
+      for (const [id, v] of fillJobs) if (v === p) jobs.cancel(id);
+    },
     live: (p) => {
       const v = liveScan(p, false);
       return v && { state: v.state === "running" ? "running" : "queued", entries: v.progress.entries, bytes: v.progress.bytes };

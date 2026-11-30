@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import type { MiddlewareHandler } from "hono";
+import type { Context, MiddlewareHandler } from "hono";
 import { currentUser } from "./auth/context.ts";
 import { claimFor, signClaim, verifyClaim, USER_HEADER, type Identity, type UserClaim } from "./auth/identity.ts";
 import type { Config } from "./config.ts";
@@ -44,11 +44,11 @@ const digest = (s: string) => createHash("sha256").update(s).digest();
  * pod storage (docs/configuration.md): both are off by default, and the NetworkPolicy then decides who may scrape. It sits behind the NetworkPolicy as a second layer: a pod
  * that is allowed to reach an agent still cannot use it without the secret.
  */
-export function agentAuth(token: string | undefined): MiddlewareHandler {
+export function agentAuth(token: string | undefined, open?: (c: Context) => boolean): MiddlewareHandler {
   if (!token) return (_c, next) => next();
   const want = digest(token);
   return async (c, next) => {
-    if (isOpenProbe(c.req.path)) return next();
+    if (isOpenProbe(c.req.path) || open?.(c)) return next();
     const m = /^Bearer (.+)$/.exec(c.req.header("authorization") ?? "");
     if (!m || !timingSafeEqual(digest(m[1] as string), want)) return c.json({ error: "unauthorized" }, 401);
     return next();
@@ -69,11 +69,11 @@ declare module "hono" {
  * header nor its MAC is ever logged or echoed. The verified claim is stored for the audit and the routes. Part 2 enforces
  * its `runAs` and `grants`; here it is only verified and kept. Mount it right after `agentAuth`. Off: nothing is checked.
  */
-export function agentUser(cfg: Config, sink?: AuditSink): MiddlewareHandler {
+export function agentUser(cfg: Config, sink?: AuditSink, open?: (c: Context) => boolean): MiddlewareHandler {
   if (!cfg.auth) return (_c, next) => next();
   const token = cfg.agentToken;
   return async (c, next) => {
-    if (isOpenProbe(c.req.path)) return next();
+    if (isOpenProbe(c.req.path) || open?.(c)) return next(); // (`open`: a debug route called from the agent's own loopback, debug-heap.ts; it carries no claim)
     // (the sign-in routes name nobody yet; they are still behind `agentAuth`, so only a caller with the agent token reaches them)
     if (token && isAgentAuthRoute(c.req.path)) return next();
     const value = c.req.header(USER_HEADER);

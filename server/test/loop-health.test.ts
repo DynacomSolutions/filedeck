@@ -19,6 +19,21 @@ test("a scrape reports loop lag, heap and CPU", async () => {
   }
 });
 
+test("a scrape reports the heap against its limit as a percentage, ready for an alert", async () => {
+  const h = new LoopHealth({ dir: "" });
+  try {
+    const lines = await h.lines();
+    const limit = Number(metric(lines, "filedeck_process_heap_limit_bytes")[0]!.split(" ")[1]);
+    const pct = Number(metric(lines, "filedeck_process_heap_used_percent")[0]!.split(" ")[1]);
+    const used = Number(metric(lines, "filedeck_process_heap_used_bytes")[0]!.split(" ")[1]);
+    assert.ok(limit > 64 * 1024 * 1024);
+    assert.ok(pct > 0 && pct < 100, `percent ${pct}`);
+    assert.ok(Math.abs(pct - (used / limit) * 100) < 5, "the percentage is the used heap over the limit");
+  } finally {
+    h.close();
+  }
+});
+
 test("the lag of a blocked main thread is seen by the next scrape", async () => {
   const h = new LoopHealth({ dir: "", resolutionMs: 5 });
   try {

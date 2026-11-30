@@ -109,6 +109,10 @@ spec:
             - name: FILEDECK_POD_LOGS_DIR
               value: {{ .Values.agent.podStorage.logsDir | quote }}
             {{- end }}
+            {{- if .Values.agent.debug.profiling }}
+            - {name: FILEDECK_DEBUG_PROFILING, value: "on"}
+            - {name: FILEDECK_DEBUG_AUTO_HEAP_PERCENT, value: {{ .Values.agent.debug.autoHeapPercent | int64 | quote }}}
+            {{- end }}
             - {name: FILEDECK_EVENTS_JOURNAL_BYTES, value: {{ .Values.agent.events.journal.maxBytes | int64 | quote }}}
             - {name: FILEDECK_EVENTS_JOURNAL_HOURS, value: {{ .Values.agent.events.journal.maxHours | quote }}}
             {{- if .Values.agent.events.socket.enabled }}

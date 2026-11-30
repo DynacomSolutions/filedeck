@@ -237,6 +237,13 @@ agent:
   groups:
     # Fill the sizes of the group folders (`groups` above) by size scans of the lowest priority: on or off (FILEDECK_GROUPS_FILL, docs/storage-groups.md).
     fill: "on"
+  # Debug profile routes (docs/configuration.md): ONE switch, off by default. When true the agent serves GET /api/debug/heap, /api/debug/cpu-profile and
+  # /api/debug/heap-sample (for a signed-in administrator, or a call from the agent's own loopback, for example `kubectl exec ... curl 127.0.0.1`), and takes one
+  # heap sample of its own into `heap-samples/` of the index folder when its heap passes `autoHeapPercent` of its limit (at most one in 6 hours, the newest 3 files
+  # kept; 0 = no automatic sample). When false the routes do not exist (404) and the pod gets no new setting. No heap snapshot is offered.
+  debug:
+    profiling: false
+    autoHeapPercent: 60
   # V8 heap ceiling, below the 512Mi limit (measured agent RSS stays under ~150Mi; the limit is not raised).
   nodeOptions: "--max-old-space-size=320"
   # /healthz tolerance: hostPath agents live on busy shared hosts. 5s timeout, 6 consecutive failures (~1 min) to restart.
@@ -298,8 +305,9 @@ agent:
   # reader that was away can continue from its last cursor. Needs `fanotify.enabled`. See docs/change-events.md.
   events:
     # The journal is a bounded record in the index folder (`indexHostPath`): it keeps at most `maxBytes` and at most `maxHours` of events.
+    # Its files sit in the page cache, which the pod's memory limit counts: keep `maxBytes` well under the limit (the agent cuts it to a quarter of the limit).
     journal:
-      maxBytes: "2147483648"
+      maxBytes: "268435456"
       maxHours: 24
     # Path templates that give events labels, for example "/srv/repos/{org}/{repo}": a `{name}` takes one folder name and becomes the label `name`.
     # A template with more fixed names wins over one with fewer. Example list:
