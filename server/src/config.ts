@@ -40,9 +40,11 @@ export interface Config {
   groupRulesFile?: string;
   /** agent: fill the sizes of the group folders by size scans of the lowest priority (FILEDECK_GROUPS_FILL=on, the default; off = never scan for the groups) */
   groupsFill: boolean;
-  /** agent: allow the admin-only heap snapshot download (FILEDECK_DEBUG_HEAP_SNAPSHOT=on; default off) */
-  debugHeapSnapshot: boolean;
-  /** agent: folder names, globs or runs of names the fill never scans (FILEDECK_GROUPS_FILL_EXCLUDE, default "rancher,buildkit,containerd"; empty = none) */
+  /** agent: the debug profile routes (`/api/debug/heap`, `/cpu-profile`, `/heap-sample`) and the automatic heap sample: one switch (FILEDECK_DEBUG_PROFILING=on; default off, then the routes do not exist) */
+  debugProfiling: boolean;
+  /** agent, with `debugProfiling`: the agent takes one heap sample itself when its heap passes this percentage of its limit (FILEDECK_DEBUG_AUTO_HEAP_PERCENT, default 60; 0 = never) */
+  debugAutoHeapPercent: number;
+  /** agent: folder names, globs or runs of names the fill never scans (FILEDECK_GROUPS_FILL_EXCLUDE, default empty: no folder is left out, because a name matches at any depth and would hide every folder of that name from the sizes) */
   groupsFillExclude: string[];
   /** agent: the fill waits this long after each scan (FILEDECK_GROUPS_FILL_GAP_MS, default 2000) */
   groupsFillGapMs: number;
@@ -352,6 +354,13 @@ function onOff(v: string | undefined, name: string): boolean {
   throw new Error(`${name} must be on or off`);
 }
 
+/** The one switch of the debug profile routes: off unless it says `on`. */
+function debugSwitch(v: string | undefined): boolean {
+  if (v === undefined || v === "" || v === "off") return false;
+  if (v === "on") return true;
+  throw new Error("FILEDECK_DEBUG_PROFILING must be on or off");
+}
+
 export function loadConfig(env = process.env): Config {
   const vaultFile = env.FILEDECK_VAULT_FILE ?? "/var/lib/filedeck-vault/vault.sqlite";
   const mode = env.FILEDECK_MODE === "hub" ? "hub" : "agent";
@@ -392,8 +401,9 @@ export function loadConfig(env = process.env): Config {
     groups: mode === "agent" ? loadGroupRules(env.FILEDECK_GROUPS_FILE, env.FILEDECK_NODE ?? "local") : [],
     groupRulesFile: env.FILEDECK_GROUPS_FILE,
     groupsFill: onOff(env.FILEDECK_GROUPS_FILL, "FILEDECK_GROUPS_FILL"),
-    debugHeapSnapshot: env.FILEDECK_DEBUG_HEAP_SNAPSHOT === "on",
-    groupsFillExclude: parseSizeExclude(env.FILEDECK_GROUPS_FILL_EXCLUDE ?? "rancher,buildkit,containerd"),
+    debugProfiling: debugSwitch(env.FILEDECK_DEBUG_PROFILING),
+    debugAutoHeapPercent: Math.min(100, nonNegativeSetting(env, "FILEDECK_DEBUG_AUTO_HEAP_PERCENT", 60)),
+    groupsFillExclude: parseSizeExclude(env.FILEDECK_GROUPS_FILL_EXCLUDE ?? ""),
     groupsFillGapMs: nonNegativeSetting(env, "FILEDECK_GROUPS_FILL_GAP_MS", 2000),
     groupsFillBudgetMs: nonNegativeSetting(env, "FILEDECK_GROUPS_FILL_BUDGET_MS", 15 * 60_000),
     groupsFillPauseHeapPercent: nonNegativeSetting(env, "FILEDECK_GROUPS_FILL_PAUSE_HEAP_PERCENT", 50),

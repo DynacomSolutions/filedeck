@@ -36,7 +36,8 @@ import { registerNodeStatus, StatusEventBus } from "./node-status.ts";
 import { DirWatchers } from "./events/dirwatch.ts";
 import { LabelRules } from "./events/labels.ts";
 import { heapState } from "./heap.ts";
-import { registerDebugHeap, structureLines, type EntryCounter } from "./debug-heap.ts";
+import { debugLoopback, registerDebugHeap, structureLines, type EntryCounter } from "./debug-heap.ts";
+import { startAutoSample } from "./heap-autosample.ts";
 import { sizeExcluder } from "./size-exclude.ts";
 import { journalLimit } from "./events/journal.ts";
 import { ownState } from "./events/own-state.ts";
@@ -126,8 +127,10 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   app.get("/healthz", (c) => c.text("ok"));
   app.get("/readyz", (c) => (draining ? c.text("draining", 503) : c.text("ok")));
   app.use("*", trustProxies(cfg.trustedProxies));
-  app.use("*", agentAuth(cfg.agentToken));
-  app.use("*", agentUser(cfg, auditSink)); // with auth on: a valid signed user header, or 401
+  // (a debug route called from the loopback of this machine needs neither the agent token nor a claim, and only when the debug routes are on)
+  const debugOpen = debugLoopback(cfg.debugProfiling);
+  app.use("*", agentAuth(cfg.agentToken, debugOpen));
+  app.use("*", agentUser(cfg, auditSink, debugOpen)); // with auth on: a valid signed user header, or 401
   app.use("*", requestGuard({ maxEdit: cfg.maxEdit, audit: { who: `agent:${cfg.node}`, sink: auditSink } }));
   app.use("*", audit(`agent:${cfg.node}`, auditSink));
   app.use("*", (_c, next) => withReadOnly(cfg.root, cfg.readOnly, next)); // the pinned operations re-check where their descriptors really point
@@ -251,7 +254,11 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
     : new FanWatch(sizes, { onReady: () => void fillStale(), helper: cfg.fanwatch, root, procMounts: cfg.procMounts, handoverMs: cfg.handoverMs, commitMs: cfg.sizeCommitMs, exclude: cfg.sizeExclude, dirtyMax: cfg.sizeDirtyMax, bus, ignorePath: ownState({ node: cfg.node, root, journalDir, stateDir: cfg.indexDir, tmpDir: os.tmpdir() }) });
   const readNodeStatus = registerNodeStatus(app, cfg, sizes, fan, bus);
   const counters: EntryCounter[] = [() => bus.structureEntries(), () => sizes.structureEntries(), () => (fan instanceof FanWatch ? fan.structureEntries() : {})];
-  registerDebugHeap(app, { auth: cfg.auth, snapshot: cfg.debugHeapSnapshot, counters });
+  registerDebugHeap(app, { enabled: cfg.debugProfiling, auth: cfg.auth, counters });
+  // with the same switch: one heap sample of its own when the heap passes the threshold, kept in the index folder (the node folder of the journal), at most once in 6 hours
+  if (cfg.debugProfiling && cfg.debugAutoHeapPercent > 0 && cfg.indexDir) {
+    startAutoSample({ dir: path.join(cfg.indexDir, "heap-samples"), thresholdPercent: cfg.debugAutoHeapPercent, log: (l) => console.error(l) });
+  }
   // the views of an account that is not an administrator: only what it may open (status-view.ts)
   registerStatusViewRoutes(app, { auth: cfg.auth, node: cfg.node, token: cfg.agentToken, access, procRoot: cfg.pressureProcRoot, cgroupRoot: cfg.pressureCgroupRoot, gone: (p) => fs.stat(path.join(cfg.root, p)).then(() => false, (e: NodeJS.ErrnoException) => e.code === "ENOENT"), status: readNodeStatus, bus, collector: pressure, fsPressure });
   const dirs = new DirWatchers(bus, (v) => fan.covers(v));
