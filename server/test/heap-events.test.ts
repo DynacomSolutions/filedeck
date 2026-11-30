@@ -39,6 +39,8 @@ const settledMiB = async () => {
   // first let the work in flight end (watcher commit rounds, the journal's pending lines, the bus stage): on a busy machine they are still queued, and the heap then holds them
   const inflight = () => Object.entries({ ...watch.structureEntries(), ...bus.structureEntries() }).filter(([k]) => ["fanwatch.buf", "fanwatch.flushing", "journal.pending", "bus.stage"].includes(k)).reduce((n, [, v]) => n + v, 0);
   for (let i = 0; i < 100 && inflight() > 0; i++) await sleep(100);
+  // work that is still in flight after 10 s is a failure, not a reading: a heap read now would hold it, and the test could not tell that from a leak (or hide one)
+  assert.equal(inflight(), 0, `the work in flight did not end within 10 s: ${JSON.stringify({ ...watch.structureEntries(), ...bus.structureEntries() })}`);
   let low = Infinity;
   for (let i = 0; i < 3; i++) {
     await sleep(150);
@@ -109,7 +111,7 @@ test("a high event rate through the change path leaves the heap flat and every s
     for (const [k, v] of Object.entries({ ...watch.structureEntries(), ...store.structureEntries(), ...bus.structureEntries() })) maxEntries[k] = Math.max(maxEntries[k] ?? 0, v);
   };
   const samples = [first];
-  for (let r = 0; r < 4; r++) {
+  for (let r = 0; r < 7; r++) {
     for (let i = 0; i < 5; i++) {
       await burst(30_000);
       watchEntries();
@@ -119,9 +121,10 @@ test("a high event rate through the change path leaves the heap flat and every s
   }
   walking = false;
   // (counted from the first round's reading, not from `first`: the caches that are meant to stay can still be filling at `first`: 14.7 then 28 to 34 MiB flat in the image build)
+  // (7 rounds, 6 of them counted: 900 thousand events)
   const growth = samples.at(-1)! - samples[1]!;
   assert.ok(got > 100_000, `the live subscriber read the events (${got})`);
-  // 450 thousand events after the first round: a leak of even 20 bytes per event would add 9 MiB (the eu2 growth was about 10 bytes per event)
+  // 900 thousand events after the first round: a leak of the eu2 size (about 10 bytes per event) would add 8.6 MiB, over the 6 MiB limit (the 3 counted rounds before were 4.3 MiB: under it)
   assert.ok(growth < 6, `heap after GC: ${samples.map((s) => s.toFixed(1)).join(", ")} MiB (grew ${growth.toFixed(1)})`);
   assert.ok((maxEntries["fanwatch.buf"] ?? 0) <= 600, `buf ${maxEntries["fanwatch.buf"]}`);
   assert.ok((maxEntries["journal.ring"] ?? 0) <= 8192, `ring ${maxEntries["journal.ring"]}`);
