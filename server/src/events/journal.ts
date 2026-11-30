@@ -99,6 +99,8 @@ export class Journal {
   private pendingFirst = 0;
   private pendingLastTime = 0;
   private chain: Promise<void> = Promise.resolve();
+  /** the flush that waits in `chain` and has not started: later calls join it instead of queueing one link per event while the disk lags */
+  private queuedFlush: Promise<void> | null = null;
   private timer: NodeJS.Timeout | undefined;
   private fh: fsp.FileHandle | null = null;
   private opened = false;
@@ -225,6 +227,8 @@ export class Journal {
         this.epoch = newEpoch();
         this.coveredUntil = 0;
       }
+      // a journal found over the limit (an upgrade that lowered it) shrinks now, not at the first append: old cursors then get a reset
+      await this.trim();
       await this.writeMeta(false); // (the clean mark is cleared while this process writes)
     } catch (e) {
       this.failed = true;
@@ -339,8 +343,16 @@ export class Journal {
       clearTimeout(this.timer);
       this.timer = undefined;
     }
-    this.chain = this.chain.then(() => (this.dropping ? undefined : this.doFlush())).catch((e) => this.fail(e));
-    return this.chain;
+    // (a flush that waits behind a slow disk takes all the lines that are pending when it starts, so a call now joins it: a chain link per event held 30 MiB in the CI test)
+    if (this.queuedFlush) return this.queuedFlush;
+    const queued: Promise<void> = (this.chain = this.chain
+      .then(() => {
+        if (this.queuedFlush === queued) this.queuedFlush = null;
+        return this.dropping ? undefined : this.doFlush();
+      })
+      .catch((e) => this.fail(e)));
+    this.queuedFlush = queued;
+    return queued;
   }
 
   private fail(e: unknown) {

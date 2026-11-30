@@ -8,7 +8,11 @@ export function threadGroup(name: string): "main" | "libuv" | "v8" | "other" {
   return "other";
 }
 
-/** CPU seconds of each thread group of this process, from /proc/self/task: `main`, `libuv` (the file system pool), `v8` (garbage collection helpers) and `other` (workers). */
+/**
+ * CPU seconds of each thread group of this process, from /proc/self/task: `main`, `libuv` (the file system pool), `v8` (garbage collection helpers) and `other` (workers).
+ * `ticksPerSecond` is 100: the kernel's USER_HZ, the unit of utime and stime in /proc/<pid>/task/<tid>/stat. It is 100 on every Linux the agent runs on, whatever the
+ * kernel's own tick rate is (the kernel converts), so it is not read from sysconf; a test passes another value.
+ */
 export function threadCpuSeconds(procDir = "/proc/self/task", ticksPerSecond = 100): Map<string, number> {
   const out = new Map<string, number>();
   let tids: string[];

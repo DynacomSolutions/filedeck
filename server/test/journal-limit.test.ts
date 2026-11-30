@@ -57,3 +57,50 @@ test("journal limit: the default is 256 MiB, and a journal found bigger on disk 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("journal limit: a journal over a smaller limit shrinks at open, before any append, and an old cursor gets a reset gap", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jl-"));
+  try {
+    const big = new Journal({ dir, node: "n", maxBytes: 10 * MIB, segmentBytes: 4096 });
+    await big.open();
+    const epoch = big.epoch;
+    for (let i = 1; i <= 40; i++) {
+      const { seq, cursor } = big.next();
+      big.write(seq, Date.now(), Buffer.from(`{"cursor":"${cursor}","time":${Date.now()},"pad":"${"x".repeat(900)}"}\n`));
+      await big.flush();
+    }
+    assert.ok(big.bytes > 30_000);
+    await big.close();
+    const small = new Journal({ dir, node: "n", maxBytes: 12_000, segmentBytes: 4096 });
+    await small.open();
+    assert.ok(small.bytes <= 12_000, `journal holds ${small.bytes} bytes right after open`);
+    assert.ok(small.oldest > 2, `the oldest kept sequence moved up (${small.oldest})`);
+    assert.equal(small.epoch, epoch, "a clean journal keeps its epoch");
+    const gap = small.check(epoch, 1);
+    assert.ok(gap, "an old cursor cannot be continued");
+    assert.equal(gap!.why, "old");
+    await small.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("journal: calls to flush while a flush waits join it, so a slow disk does not queue one link per event", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jl-"));
+  try {
+    const j = new Journal({ dir, node: "n" });
+    await j.open();
+    const { seq, cursor } = j.next();
+    j.write(seq, Date.now(), Buffer.from(`{"cursor":"${cursor}","time":1,"pad":"${"x".repeat(300_000)}"}\n`)); // above the size that flushes at once
+    const a = j.flush();
+    const b = j.flush();
+    assert.equal(a, b, "one waiting flush");
+    await a;
+    const c = j.flush();
+    assert.notEqual(c, a, "a flush after the first ran is a new one");
+    await c;
+    await j.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

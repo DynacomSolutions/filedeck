@@ -137,3 +137,17 @@ test("memcg relief: an unlimited cgroup, a missing cgroup and unreadable files d
     c.done();
   }
 });
+
+test("memcg relief: the still-tight check after a charge uses the file pages of that moment, not those read before it", () => {
+  const c = cgroup();
+  try {
+    c.set(String(2048 * MIB), 2000 * MIB);
+    c.stat({ anon: 800 * MIB, slab: 800 * MIB, active: 100 * MIB, inactive: 100 * MIB }); // 200 MiB of file pages: used = 1800 MiB, above the room (1638 MiB)
+    // the charge made the kernel free the file pages (and nothing else): memory.current stays, the file value falls to 0, so the use is 2000 MiB, above 90%
+    const relief = memcgRelief({ dir: c.dir, everyMs: 0, afterCharge: () => c.stat({ anon: 800 * MIB, slab: 800 * MIB }) });
+    assert.equal(relief(), true, "still tight: the pause is asked for");
+    assert.equal(relief.charges, 1);
+  } finally {
+    c.done();
+  }
+});

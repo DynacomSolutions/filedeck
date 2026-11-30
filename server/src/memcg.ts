@@ -25,6 +25,8 @@ export interface ReliefOptions {
   backoffMs?: number;
   maxBackoffMs?: number;
   now?: () => number;
+  /** called right after a charge (a test changes the cgroup files here, as the kernel does when it frees cache) */
+  afterCharge?: () => void;
 }
 
 /** The check, with what it did (for metrics). */
@@ -101,7 +103,11 @@ export function memcgRelief(o: ReliefOptions = {}): Relief {
       for (let i = 0; i < want; i += 4096) u[i] = 1; // one write per page: each one is a charge
       (ab as ArrayBuffer & { transfer(n: number): ArrayBuffer }).transfer(0); // (ES2024, Node 22) given back at once (a garbage collection may be far away while the walk waits)
       charges++;
-      const tight = Number(fs.readFileSync(dir + "/memory.current", "utf8").trim()) - file > max * 0.9;
+      o.afterCharge?.();
+      // Judged after the charge, by the file pages of now: the charge made the kernel free cache, so the `file` read before it is too high and would make the answer look low.
+      // (Two levels on purpose: a charge starts at 80% of the limit or less room than `room`, and the cgroup counts as still tight only above 90%, so one charge that frees
+      // some cache ends the pressure and does not start the back-off.)
+      const tight = Number(fs.readFileSync(dir + "/memory.current", "utf8").trim()) - reclaimable(dir).file > max * 0.9;
       if (!tight) {
         streak = 0;
         backoff = base;

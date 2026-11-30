@@ -70,6 +70,9 @@ export class GroupFill {
   excluded = 0;
   overBudget = 0;
   pausedChecks = 0;
+  /** scans stopped at the time budget, per folder: the retry waits longer each time (the rows a scan wrote stay, so each try goes on from there) */
+  private readonly budgetStops = new Map<string, number>();
+  private readonly retryTimers = new Set<NodeJS.Timeout>();
 
   constructor(private readonly o: {
     host: FillHost;
@@ -85,8 +88,11 @@ export class GroupFill {
     exclude?: (path: string) => boolean;
     /** wait this long after a scan before the next one starts (default 0: the agent sets 2 s, FILEDECK_GROUPS_FILL_GAP_MS) */
     gapMs?: number;
-    /** a scan that runs longer than this is stopped; its folder is not tried again by this process, and the partial rows stay for a later read (default 0 = no limit: the agent sets 15 min, FILEDECK_GROUPS_FILL_BUDGET_MS) */
+    /** a scan that runs longer than this is stopped; the partial rows stay, and its folder is tried again after a growing wait (retryMs) (default 0 = no limit: the agent sets 15 min, FILEDECK_GROUPS_FILL_BUDGET_MS) */
     budgetMs?: number;
+    /** the first wait before a folder stopped at its budget is tried again (default 1 h); it doubles each time up to `retryMaxMs` (default 24 h) */
+    retryMs?: number;
+    retryMaxMs?: number;
     /** true while the process is short of memory (heap high, the memory cgroup tight): no scan starts, and the fill looks again after 30 s */
     paused?: () => boolean;
   }) {
@@ -214,7 +220,7 @@ export class GroupFill {
     this.wake.unref();
   }
 
-  /** The time budget of one scan: past it the scan is stopped and its folder is not tried again by this process. */
+  /** The time budget of one scan: past it the scan is stopped, and its folder is tried again after a wait that doubles each time. */
   private armBudget(path: string): void {
     const ms = this.o.budgetMs ?? 0;
     if (!ms || !this.o.host.cancel) return;
@@ -223,7 +229,18 @@ export class GroupFill {
       if (this.current?.path !== path) return;
       this.overBudget++;
       this.skipped.add(path);
-      this.o.log?.(`groups: size scan of ${path} stopped after ${Math.round(ms / 1000)} s (time budget); the rows it wrote stay, the fill goes on with the next folder`);
+      const tries = (this.budgetStops.get(path) ?? 0) + 1;
+      this.budgetStops.set(path, tries);
+      const wait = Math.min(this.o.retryMaxMs ?? 24 * 3600_000, (this.o.retryMs ?? 3600_000) * 2 ** (tries - 1));
+      this.o.log?.(`groups: size scan of ${path} stopped after ${Math.round(ms / 1000)} s (time budget); the rows it wrote stay, the fill goes on with the next folder and tries this one again in ${Math.round(wait / 60_000)} min`);
+      const t = setTimeout(() => {
+        this.retryTimers.delete(t);
+        this.skipped.delete(path);
+        if (!this.waiting.includes(path) && this.current?.path !== path) this.waiting.push(path);
+        this.next();
+      }, wait);
+      t.unref();
+      this.retryTimers.add(t);
       this.o.host.cancel!(path);
     }, ms);
     this.budget.unref();
@@ -234,6 +251,8 @@ export class GroupFill {
     clearTimeout(this.wake);
     clearTimeout(this.budget);
     this.wake = this.budget = undefined;
+    for (const t of this.retryTimers) clearTimeout(t);
+    this.retryTimers.clear();
   }
 
   private ended(path: string, outcome: FillOutcome): void {
