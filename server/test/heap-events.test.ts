@@ -36,6 +36,9 @@ const heapMiB = () => {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** The heap after a full garbage collection, the lowest of three readings 150 ms apart: work that is in flight (a flush that waits for the disk on a busy machine, queued timers) swings one reading by 10 MiB or more, a leak raises every reading. */
 const settledMiB = async () => {
+  // first let the work in flight end (watcher commit rounds, the journal's pending lines, the bus stage): on a busy machine they are still queued, and the heap then holds them
+  const inflight = () => Object.entries({ ...watch.structureEntries(), ...bus.structureEntries() }).filter(([k]) => ["fanwatch.buf", "fanwatch.flushing", "journal.pending", "bus.stage"].includes(k)).reduce((n, [, v]) => n + v, 0);
+  for (let i = 0; i < 100 && inflight() > 0; i++) await sleep(100);
   let low = Infinity;
   for (let i = 0; i < 3; i++) {
     await sleep(150);
@@ -43,6 +46,8 @@ const settledMiB = async () => {
   }
   return low;
 };
+let watch: FanWatch;
+let bus: EventBus;
 const cleanups: (() => Promise<void> | void)[] = [];
 after(async () => {
   for (const c of cleanups.reverse()) await c();
@@ -59,8 +64,8 @@ test("a high event rate through the change path leaves the heap flat and every s
   const mounts = path.join(base, "mounts");
   fs.writeFileSync(mounts, "/dev/a / ext4 rw 0 0\n");
   const store = new SizeStore(path.join(base, "sizes.db"), { root, ttlMs: 3600_000, maxEntries: 100_000, readDelayMs: 1 });
-  const bus = new EventBus({ node: "n", labels: new LabelRules(["/{a}/{b}"]), journal: { dir: path.join(base, "journal"), maxBytes: 8 << 20 }, writer: () => store.mayWrite, disk: () => store.isWriter });
-  const watch = new FanWatch(store, { helper: "fake", root, procMounts: mounts, commitMs: 200, dirtyMax: 500, settleMs: 40, modifyMs: 100, bus, spawn: () => new Fake() as never });
+  bus = new EventBus({ node: "n", labels: new LabelRules(["/{a}/{b}"]), journal: { dir: path.join(base, "journal"), maxBytes: 8 << 20 }, writer: () => store.mayWrite, disk: () => store.isWriter });
+  watch = new FanWatch(store, { helper: "fake", root, procMounts: mounts, commitMs: 200, dirtyMax: 500, settleMs: 40, modifyMs: 100, bus, spawn: () => new Fake() as never });
   const folders = new DirWatchers(bus, () => true);
   cleanups.push(async () => {
     watch.stop();
