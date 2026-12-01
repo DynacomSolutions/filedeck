@@ -14,6 +14,8 @@ export interface Filesystem {
   loss1h: number;
   loss6h: number;
   growthBreach: boolean;
+  /** the filesystems that the account has no access to, as one (status-view.ts) */
+  restricted?: true;
 }
 export interface Filesystems {
   node: string;
@@ -46,7 +48,8 @@ export function pushPoint(history: Record<string, Point[]>, snapshot: Snapshot):
 }
 
 export function consumersOf(disk: DiskSnapshot, kind: Consumer["kind"] | undefined): Consumer[] {
-  return disk.consumers.filter((c) => !kind || c.kind === kind);
+  // (the part the account has no access to stays, whatever kind is asked for: it keeps the load true)
+  return disk.consumers.filter((c) => c.restricted || !kind || c.kind === kind);
 }
 
 /** Level of the fullest filesystem, for a heading: critical beats reserve beats ok. */

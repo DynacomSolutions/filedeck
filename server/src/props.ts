@@ -8,12 +8,13 @@ import { parseMounts, networkKind, readMountTable } from "./mounts.ts";
 import { PathError, assertNotReserved, cleanVirtual, isReservedName, openChecked, resolveRead, resolveWrite } from "./paths.ts";
 import { MAX_DEPTH, assertMayChange, dirAt, openDir, pinParentW, tooDeep, walkGuard, withReadOnly } from "./pinwalk.ts";
 import { hitsReadOnly, jobMayWrite, reachesReadOnly } from "./readonly.ts";
-import type { JobCtl, JobOrigin, JobView, Jobs } from "./jobs.ts";
+import type { JobCtl, JobOrigin, JobState, JobView, Jobs } from "./jobs.ts";
 import type { Config } from "./config.ts";
 import { stream } from "hono/streaming";
 import { SizeStore, type DuEntry } from "./size-store.ts";
 import { spillPath } from "./index-cache.ts";
 import { requestJobMeta } from "./job-meta.ts";
+import type { FillHost } from "./group-fill.ts";
 
 const bad = (m: string) => new ops.FsError(400, m);
 
@@ -393,6 +394,8 @@ export interface SizeAccess {
    * (the person cannot open it, so its links are not theirs to see); true: also with its links resolved.
    */
   inside?: (c: Context, path: string, exact: boolean) => void | Promise<void>;
+  /** the system user id the account's own worker runs as (the workloads it owns, status-view.ts) */
+  uid?: (c: Context) => Promise<number | undefined>;
   /** the owner a new size or du job gets */
   owner?: (c: Context) => string | undefined;
   /** the request is answered with a job to follow (one it joined may be another person's: they may follow it too) */
@@ -425,9 +428,9 @@ const FILTER_BATCH = 256;
  * Folder sizes (`POST /api/jobs/size`, `GET /api/du`) and their jobs. The size store lives next to the compare index; its `du` is a bounded, cancellable walk
  * that reuses unchanged folders. It stays in the agent's root process (one store and one change watcher per machine). With `o` (sign-in on), see `SizeAccess`.
  */
-export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAccess = {}): SizeStore {
+export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAccess = {}): SizeStore & { groupScan: FillHost } {
   jobs.abandonMs = cfg.duAbandonMs;
-  const sizes = new SizeStore(cfg.indexDir ? path.join(cfg.indexDir, `sizes-${cfg.node}.db`) : spillPath("sizes"), { root: cfg.root, ttlMs: cfg.indexRevalidateMs, maxEntries: cfg.walkMaxEntries });
+  const sizes = new SizeStore(cfg.indexDir ? path.join(cfg.indexDir, `sizes-${cfg.node}.db`) : spillPath("sizes"), { root: cfg.root, ttlMs: cfg.indexRevalidateMs, maxEntries: cfg.walkMaxEntries, cpuShare: cfg.walkCpuShare });
 
   // The job exists at once; it waits for the lock of its subtree (overlapping scans run one after the other) without a job slot.
   // A scan of a folder below a walk that runs does not wait for that walk (see SizeStore.lock with `nest`): its job then starts at once, outside the job limit,
@@ -471,12 +474,26 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
       },
     };
   };
-  const startScan = <T,>(kind: "size" | "du", virtual: string, fresh: boolean, after?: () => Promise<T>, done?: (x: { res: SizeResult; read: number; untrusted: boolean; extra?: T }) => void, origin: JobOrigin = "ui", owner?: string) => {
+  // The scans of the fill that live now, by job id, with their folder. A person's scan that overlaps one cancels it (`yieldFill`): the fill goes back in its list.
+  const fillJobs = new Map<string, string>();
+  const yieldFill = (virtual: string, fresh: boolean) => {
+    for (const v of jobs.liveByOrigin("groups")) {
+      const p = fillJobs.get(v.id);
+      if (p === undefined) continue;
+      // the same folder only for a fresh rescan (a request that is not fresh joins the scan: `joinLive`); a folder above or below it always
+      const overlaps = p === virtual ? fresh : virtual === "/" || p === "/" || p.startsWith(virtual + "/") || virtual.startsWith(p + "/");
+      if (overlaps) jobs.cancel(v.id);
+    }
+    for (const id of fillJobs.keys()) if (!jobs.get(id) || !["queued", "running"].includes(jobs.get(id)!.state)) fillJobs.delete(id);
+  };
+  const startScan = <T,>(kind: "size" | "du", virtual: string, fresh: boolean, after?: () => Promise<T>, done?: (x: { res: SizeResult; read: number; untrusted: boolean; extra?: T }) => void, origin: JobOrigin = "ui", owner?: string, onEnd?: (state: JobState) => void) => {
+    // a person's scan that overlaps a scan of the fill cancels it first: the fill goes back in its list, for later
+    if (origin === "ui" || origin === "cli") yieldFill(virtual, fresh);
     // a scan remembers when it began: a restart keeps the folders it already read (a rescan keeps only those)
     const since = Date.now();
     const freshSince = fresh ? since : undefined;
     const p = scanParts(kind, virtual, freshSince ?? false, since, after, done);
-    return jobs.create(kind, `Size of ${path.posix.basename(virtual) || "/"}`, p.run, p.onDrop, p.gate, { params: { path: virtual, fresh, freshSince, since }, origin, owner });
+    return jobs.create(kind, `Size of ${path.posix.basename(virtual) || "/"}`, p.run, p.onDrop, p.gate, { params: { path: virtual, fresh, freshSince, since }, origin, owner, onEnd });
   };
   // An adopted scan runs again under its id, confined again and without `after` (a du client repeats its request once the job is done).
   for (const kind of ["size", "du"] as const) {
@@ -492,10 +509,45 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
     const m = (p: { path: string; fresh?: boolean }) => p.path === virtual && (!fresh || p.fresh === true);
     return jobs.findLive("du", m) ?? jobs.findLive("size", m);
   };
+  // A request that joins a scan: a scan of the fill (lowest priority) takes the origin of the person or the CLI that joined it.
+  const joinLive = (virtual: string, fresh: boolean, origin: JobOrigin) => {
+    const v = liveScan(virtual, fresh);
+    if (v?.origin !== "groups") return v;
+    jobs.setOrigin(v.id, origin);
+    return { ...v, origin };
+  };
 
   // This process is stopping (SIGTERM): a job started now would never be run here nor saved for the next process. The client retries (the du CLI waits through 503).
   const stopping = () => jobs.isStopping || sizes.stopping; // (jobs stop first on SIGTERM; the lease goes after the hand-over)
   const leaving = () => new ops.FsError(503, "this process is shutting down; try again");
+  // The fill of the group sizes (group-fill.ts). It makes one scan at a time, and only when no other job is queued or running (`idle`, `onIdle`), so it never has a job
+  // that waits for a slot while it holds the lock of its folder. The scan has the origin "groups" (the lowest priority), no owner and no client: nobody waits for it,
+  // and with sign-in on it is the machine's own work, as the change watcher's scans are. A person who asks for the same folder joins it (`joinLive`) and it takes
+  // their origin.
+  const groupScan: FillHost = {
+    idle: () => jobs.idle,
+    onIdle: (cb) => void (jobs.onIdle = cb),
+    start: (p, ended) => {
+      if (stopping()) return "refused";
+      let virtual: string;
+      try {
+        virtual = resolveRead(cfg.root, p).virtual;
+      } catch {
+        return "skipped";
+      }
+      if (liveScan(virtual, false)) return "live";
+      const job = startScan("size", virtual, false, undefined, undefined, "groups", undefined, (state) => ended(state === "done" ? "done" : state === "canceled" ? "canceled" : "failed"));
+      fillJobs.set(job.id, virtual);
+      return "started";
+    },
+    cancel: (p) => {
+      for (const [id, v] of fillJobs) if (v === p) jobs.cancel(id);
+    },
+    live: (p) => {
+      const v = liveScan(p, false);
+      return v && { state: v.state === "running" ? "running" : "queued", entries: v.progress.entries, bytes: v.progress.bytes };
+    },
+  };
   // "Calculate" in the properties dialog: answered from the store (unchanged folders cost one lstat); `fresh: true` is the explicit rescan.
   app.post("/api/jobs/size", async (c) => {
     const b = await json<{ path?: string; fresh?: boolean }>(c);
@@ -523,7 +575,7 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
     await fs.stat(r.real);
     if (stopping()) throw leaving();
     // one live size job per path (while another process holds the store's writer lease the job waits for it: see the gate): a second request attaches to it
-    const same = liveScan(r.virtual, b.fresh === true);
+    const same = joinLive(r.virtual, b.fresh === true, "ui");
     const v = same ?? startScan("size", r.virtual, b.fresh === true, undefined, undefined, "ui", o.owner?.(c));
     if (o.view) return c.json(o.view(c, v), 202);
     o.follows?.(c, v.id);
@@ -657,7 +709,7 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
       // folder is live (it would queue behind it) or while REFRESH_MAX refresh scans run, but a live scan of this very folder is always joined.
       if (auto && stored) {
         const overlap = (p: { path: string }) => p.path !== r.virtual && (p.path === "/" || r.virtual === "/" || p.path.startsWith(r.virtual + "/") || r.virtual.startsWith(p.path + "/"));
-        let refreshJobId = liveScan(r.virtual, false)?.id;
+        let refreshJobId = joinLive(r.virtual, false, "cli")?.id;
         if (!refreshJobId && !stopping() && (await sizes.mayScan()) && !jobs.findLive("du", overlap) && !jobs.findLive("size", overlap)) {
           for (const id of refreshing) if (!["queued", "running"].includes(jobs.get(id)?.state ?? "")) refreshing.delete(id);
           if (refreshing.size < REFRESH_MAX) refreshing.add((refreshJobId = startScan("du", r.virtual, false, undefined, undefined, "cli", o.owner?.(c)).id));
@@ -689,7 +741,7 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
       run = mine;
       // joined: the reply tree is read once that job is done. While stopping, only a new job is refused: the answer of a finished or running one is still good
       // (refusing it would send the repeat to the next process, which walks the whole tree again).
-      v = liveScan(r.virtual, fresh) ?? (stopping() ? (() => { throw leaving(); })() : startScan("du", r.virtual, fresh, undefined, (x) => (mine.out = { read: x.read, untrusted: x.untrusted }), "cli", o.owner?.(c)));
+      v = joinLive(r.virtual, fresh, "cli") ?? (stopping() ? (() => { throw leaving(); })() : startScan("du", r.virtual, fresh, undefined, (x) => (mine.out = { read: x.read, untrusted: x.untrusted }), "cli", o.owner?.(c)));
       mine.id = v.id;
       duRuns.set(key, mine);
     }
@@ -768,7 +820,7 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
     }
   });
 
-  return sizes;
+  return Object.assign(sizes, { groupScan });
 }
 
 /**

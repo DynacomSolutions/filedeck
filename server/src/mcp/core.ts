@@ -297,7 +297,7 @@ class AudienceCore {
   }
 
   private async scansOf(node: string, signal?: AbortSignal): Promise<{ key: string; body: { node: string; state: string; roots: unknown[]; scans: JobSummary[] } }> {
-    // node status is for administrators when sign-in is on: for another account the roots are left out and the state says so
+    // node status holds, for an account that is not an administrator, only the roots it may open; an older agent shows as unavailable
     const [status] = await this.status(node, signal).catch((e: unknown) => (e instanceof ToolError && /^forbidden/.test(e.message) ? [{ node, state: "forbidden" as const, reason: "The account may not read node status." }] : Promise.reject(e)));
     const jobs = (await this.nodeJobs(node, signal).catch(() => [] as JobSummary[])).filter((j) => SCAN_KINDS.has(j.kind));
     const state = status?.state ?? "unavailable";
@@ -393,7 +393,7 @@ class AudienceCore {
 
     readTool(server, ctx, "filedeck_node_status", {
       title: "Node status",
-      description: "The status of each node: size store, change watcher, event journal and scanned roots. `state` is available, unsupported or unavailable. Needs an administrator account when sign-in is on.",
+      description: "The status of each node: size store, change watcher, event journal and scanned roots. `state` is available, unsupported or unavailable. With sign-in on, an account sees only what it may open (an administrator sees all).",
       input: { node: z.string().optional().describe("one node; all nodes when left out") },
       output: { nodes: z.array(record) },
     }, async (a, signal) => {
@@ -406,7 +406,7 @@ class AudienceCore {
     // ---- disk pressure (docs/disk-pressure.md): one-shot reads, no timer, no stream ----
     readTool(server, ctx, "filedeck_disk_pressure_nodes", {
       title: "Nodes with disk pressure",
-      description: "A summary of disk load for each node: `state` (ok, unsupported or unavailable) and, for each disk, `util` and `psiFull10`. Needs an administrator account when sign-in is on.",
+      description: "A summary of disk load for each node: `state` (ok, unsupported or unavailable) and, for each disk, `util` and `psiFull10`. With sign-in on, an account sees only what it may open (an administrator sees all).",
       input: { node: z.string().optional().describe("one node; every node of the grant when left out") },
       output: { nodes: z.array(record) },
     }, async (a, signal) => {
@@ -421,7 +421,7 @@ class AudienceCore {
 
     readTool(server, ctx, "filedeck_disk_pressure", {
       title: "Disk pressure of a node",
-      description: "One read of the disk load of a node: the rates of each disk, the pressure stall figures, and the top consumers (cgroups, services, processes and folders). Needs an administrator account when sign-in is on.",
+      description: "One read of the disk load of a node: the rates of each disk, the pressure stall figures, and the top consumers (cgroups, services, processes and folders). With sign-in on, an account sees only what it may open (an administrator sees all).",
       input: {
         node: nodeArg,
         disk: z.string().min(1).optional().describe("one disk name; every disk when left out"),
@@ -438,7 +438,7 @@ class AudienceCore {
 
     readTool(server, ctx, "filedeck_pressure_levels", {
       title: "Filesystem levels of a node",
-      description: "The free-space level of each local filesystem of a node now (one `statfs` for each). Needs an administrator account when sign-in is on.",
+      description: "The free-space level of each local filesystem of a node now (one `statfs` for each). With sign-in on, an account sees only what it may open (an administrator sees all).",
       input: { node: nodeArg },
       output: { node: z.string(), levels: record },
     }, async (a, signal) => {
@@ -479,7 +479,7 @@ class AudienceCore {
 
     readTool(server, ctx, "filedeck_storage_groups", {
       title: "Storage groups",
-      description: "Grouped storage totals (drives and labels) of the nodes. Needs the sign-in account to be an administrator when sign-in is on.",
+      description: "Grouped storage totals (drives and labels) of the nodes. With sign-in on, an account sees only the nodes and groups it may view (an administrator sees all).",
       input: { node: z.string().optional().describe("one node; all nodes when left out") },
       output: { groups: record },
     }, async (a, signal) => {
@@ -494,7 +494,7 @@ class AudienceCore {
       title: "Recent change events",
       description:
         "Reads change events of one node from its journal (docs/change-events.md). Give `since` (a cursor from an earlier answer) to continue. Without it the read starts at the oldest event the journal keeps. " +
-        "It ends at `limit` events, after `idleMs` with no event, or after `maxMs`. `nextCursor` is the place to continue from. Needs an administrator account when sign-in is on.",
+        "It ends at `limit` events, after `idleMs` with no event, or after `maxMs`. `nextCursor` is the place to continue from. With sign-in on, an account sees only what it may open (an administrator sees all).",
       input: {
         node: nodeArg,
         since: z.string().optional().describe("cursor <node>:<epoch>:<seq>"),

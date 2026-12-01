@@ -31,6 +31,8 @@ export interface McpOptions {
   keepAliveMs?: number;
   /** whether the hub's own listener answers (see McpHttpOptions.hubHealthy) */
   hubHealthy?: () => Promise<boolean>;
+  /** whether the hub is ready (see McpHttpOptions.hubReady) */
+  hubReady?: () => Promise<boolean>;
   /** bytes queued on one stream or one answer before the session or the connection ends (see McpHttpOptions.maxBacklog); tests set it */
   maxBacklog?: number;
   /** most open sessions in all (see McpHttpOptions.maxSessions); tests set it */
@@ -94,6 +96,7 @@ export async function createMcp(cfg: Config, hub: McpHub, o: McpOptions = {}): P
       sessionsPerGrant: cfg.mcpSessionsPerGrant,
       serverVersion: serverVersion(),
       hubHealthy: o.hubHealthy,
+      hubReady: o.hubReady,
       idleMs: o.idleMs,
       keepAliveMs: o.keepAliveMs,
       maxBacklog: o.maxBacklog,
@@ -127,7 +130,9 @@ export async function startMcp(cfg: Config, hub: McpHub, o: McpOptions = {}): Pr
   // the hub's own listener, asked on loopback: the probes of the MCP listener fail when it does not answer
   const loopback = !cfg.host || cfg.host === "0.0.0.0" || cfg.host === "::" ? "127.0.0.1" : cfg.host.includes(":") ? `[${cfg.host}]` : cfg.host;
   const hubHealthy = async () => (await fetch(`http://${loopback}:${cfg.port}/healthz`, { signal: AbortSignal.timeout(2000) })).ok;
-  const http = await createMcp(cfg, hub, { hubHealthy, ...o });
+  // readiness asks the hub's /readyz (a real warm check, and the first answer lets the pod ask for the vault writer role); liveness keeps /healthz
+  const hubReady = async () => (await fetch(`http://${loopback}:${cfg.port}/readyz`, { signal: AbortSignal.timeout(2000) })).ok;
+  const http = await createMcp(cfg, hub, { hubHealthy, hubReady, ...o });
   if (!http) {
     if (cfg.mode === "hub" && cfg.mcpPort !== undefined) throw new McpStartError();
     return undefined;

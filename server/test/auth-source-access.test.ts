@@ -320,10 +320,19 @@ test("read-only through a job: a hub job and a transfer into a read-only source 
     dst: { node: "s1", dir: "/" },
     conflict: "skip",
   });
-  assert.equal(job.status, 202, job.text);
-  const end = await jobEnd(h, guest, job.json.id);
-  assert.equal(end.state, "failed");
-  assert.match(end.error ?? "", new RegExp(READ_ONLY));
+  // a copy writes into its destination: refused when the job is made, before it starts (no job, nothing read)
+  assert.equal(job.status, 403, job.text);
+  assert.deepEqual(job.json, { error: READ_ONLY });
+  // the same for a move into it and for the destination of a sync step (copy and mkdir)
+  for (const body of [
+    { op: "move", items: [{ node: "s2", path: "/f.txt" }], dst: { node: "s1", dir: "/" }, conflict: "skip" },
+    { op: "sync", steps: [{ kind: "copy", src: { node: "s2", path: "/f.txt" }, dst: { node: "s1", dir: "/" } }] },
+    { op: "sync", steps: [{ kind: "mkdir", node: "s1", path: "/made" }] },
+  ]) {
+    const r = await send(h, "POST", "/api/ops/jobs", guest, body);
+    assert.equal(r.status, 403, r.text);
+    assert.deepEqual(r.json, { error: READ_ONLY });
+  }
   for (const body of [
     { src: { node: "s2", path: "/f.txt" }, dst: { node: "s1", dir: "/" } },
     { src: { node: "s2", path: "/d" }, dst: { node: "s1", dir: "/" } },
@@ -369,6 +378,26 @@ test("taken away mid-job: removing the grant through the admin route ends the ru
   const r = await send(h, "GET", "/api/nodes/s2/api/fs/list?path=/", again);
   assert.equal(r.status, 403);
   assert.deepEqual(r.json, { error: NO_ACCESS });
+});
+
+test("a destination that turns read-only mid-job stops the running copy: failed, read-only, and no more files than one past the switch", async () => {
+  const { h, s1, s2, grants } = world();
+  bigFolder(s1, 30);
+  s2.writeMs = 50;
+  grants.setForAccount("virt", "guest", { s1: { write: false }, s2: { write: true } });
+  const guest = await signIn(h, "guest");
+  const job = await send(h, "POST", "/api/ops/jobs", guest, { op: "copy", items: [{ node: "s1", path: "/big" }], dst: { node: "s2", dir: "/" }, conflict: "skip" });
+  assert.equal(job.status, 202, job.text);
+  await until("the copy to start writing", () => s2.writes >= 2);
+  // straight in the store (no epoch rise, the session stays): the account keeps s2, but may only read it now
+  grants.setForAccount("virt", "guest", { s1: { write: false }, s2: { write: false } });
+  const written = s2.writes;
+  const end = await jobEnd(h, guest, job.json.id);
+  assert.equal(end.state, "failed");
+  assert.match(end.error ?? "", new RegExp(READ_ONLY));
+  await sleep(200);
+  assert.ok(s2.writes <= written + 1, `the copy went on: ${s2.writes} files, ${written} when s2 turned read-only`);
+  assert.ok(s2.writes < 30, "the copy did not finish");
 });
 
 test("taken away mid-job without an account change: the check on every call stops the job at its next call", async () => {
@@ -750,17 +779,18 @@ test("a transfer the destination refuses without reading closes the source's rea
   s1.put("/big.bin", "z".repeat(1024 * 1024));
   s1.readMs = 5;
   const guest = await signIn(h, "guest");
-  for (const [access, dir, status] of [
-    [{ s1: { write: false }, s2: { write: false } }, "/", 403],
-    [{ s1: { write: false }, s2: { write: true } }, "/nope", 404],
+  for (const [access, dir, status, opens] of [
+    // into a read-only source the hub refuses before it reads anything
+    [{ s1: { write: false }, s2: { write: false } }, "/", 403, 0],
+    [{ s1: { write: false }, s2: { write: true } }, "/nope", 404, 1],
   ] as const) {
     grants.setForAccount("virt", "guest", access);
     const opened = s1.readsOpened;
     const closed = s1.readsClosed;
     const r = await send(h, "POST", "/api/transfer", guest, { src: { node: "s1", path: "/big.bin" }, dst: { node: "s2", dir } });
     assert.equal(r.status, status, r.text);
-    assert.equal(s1.readsOpened, opened + 1);
-    await until(`the read stream of the transfer into ${dir} to close`, () => s1.readsClosed === closed + 1, 2_000);
+    assert.equal(s1.readsOpened, opened + opens);
+    await until(`the read stream of the transfer into ${dir} to close`, () => s1.readsClosed === closed + opens, 2_000);
   }
 });
 

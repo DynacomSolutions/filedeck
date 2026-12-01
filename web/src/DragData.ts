@@ -3,9 +3,10 @@ export interface DragPayload {
   node: string;
   paths: string[];
 }
-export function setDrag(e: React.DragEvent, p: DragPayload) {
+/** `fromFrozen`: the drag starts in a read-only node, so it can only copy (a move would remove from it). */
+export function setDrag(e: React.DragEvent, p: DragPayload, fromFrozen = false) {
   e.dataTransfer.setData(DRAG_MIME, JSON.stringify(p));
-  e.dataTransfer.effectAllowed = "copyMove";
+  e.dataTransfer.effectAllowed = fromFrozen ? "copy" : "copyMove";
 }
 export function getDrag(e: React.DragEvent): DragPayload | null {
   const raw = e.dataTransfer.getData(DRAG_MIME);

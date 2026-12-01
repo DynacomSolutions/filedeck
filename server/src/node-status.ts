@@ -95,25 +95,38 @@ async function readStatus(cfg: Config, sizes: SizeStore, fan: FanWatch | MacWatc
   };
 }
 
-export function registerNodeStatus(app: Hono, cfg: Config, sizes: SizeStore, fan: FanWatch | MacWatch, bus: StatusEventBus) {
+/** Registers the full route and returns the reader of the snapshot (the view routes of an account that is not an administrator use it too). */
+export function registerNodeStatus(app: Hono, cfg: Config, sizes: SizeStore, fan: FanWatch | MacWatch, bus: StatusEventBus): () => Promise<NodeStatus> {
   let snapshot: NodeStatus | undefined;
   let pending: Promise<NodeStatus> | undefined;
-  app.get(NODE_STATUS_PATH, async (c) => {
-    if (cfg.auth && (c.get("user") as UserClaim | undefined)?.admin !== true) {
-      return c.json({ error: "administrators only" }, 403);
-    }
+  const read = async () => {
     if (!snapshot || Date.now() - snapshot.sampledAt >= SNAPSHOT_MS) {
       pending ??= readStatus(cfg, sizes, fan, bus).finally(() => { pending = undefined; });
       snapshot = await pending;
     }
-    return c.json(snapshot, 200, { "cache-control": "no-store" });
+    return snapshot;
+  };
+  app.get(NODE_STATUS_PATH, async (c) => {
+    if (cfg.auth && (c.get("user") as UserClaim | undefined)?.admin !== true) {
+      return c.json({ error: "administrators only" }, 403);
+    }
+    return c.json(await read(), 200, { "cache-control": "no-store" });
   });
+  return read;
 }
 
-export async function readHubNodeStatus(nodes: string[], call: (node: string, path: string, init?: RequestInit) => Promise<Response>, signal: AbortSignal): Promise<HubNodeStatus[]> {
+/**
+ * `view`: the account is not an administrator, so each agent is asked for its view route (status-view.ts). An agent that does not have it
+ * (404) or refuses (403) is older than the hub: its node is shown as unavailable, never answered unfiltered.
+ */
+export async function readHubNodeStatus(nodes: string[], call: (node: string, path: string, init?: RequestInit) => Promise<Response>, signal: AbortSignal, view?: string): Promise<HubNodeStatus[]> {
   return Promise.all(nodes.map(async (node): Promise<HubNodeStatus> => {
     try {
-      const response = await call(node, NODE_STATUS_PATH, { signal: AbortSignal.any([signal, AbortSignal.timeout(4000)]) });
+      const response = await call(node, view ?? NODE_STATUS_PATH, { signal: AbortSignal.any([signal, AbortSignal.timeout(4000)]) });
+      if (view && (response.status === 404 || response.status === 403)) {
+        await response.body?.cancel();
+        return { node, state: "unavailable", reason: "This agent must be updated before your account can see its node health." };
+      }
       if (response.status === 404) {
         await response.body?.cancel();
         return { node, state: "unsupported" };

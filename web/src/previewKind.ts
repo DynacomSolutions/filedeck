@@ -3,17 +3,20 @@ import { isArchive } from "./api";
 import { AUDIO_EXT, VIDEO_EXT } from "./MediaPlayers";
 import { LEGACY_OFFICE, OFFICE_EXT } from "./officeParse";
 import { isTextName } from "./highlight";
+import { isModelName } from "./modelFormats";
 
 export const IMG_EXT = ["png", "jpg", "jpeg", "gif", "webp", "avif", "svg", "bmp", "ico"];
 
 /** Lower-case extension without the dot; "" when the name has none ("Makefile" has none, ".env" is all extension). */
 export const extOf = (name: string) => (name.includes(".") ? name.slice(name.lastIndexOf(".") + 1).toLowerCase() : "");
 
-export type PreviewKind = "empty" | "archive" | "image" | "video" | "audio" | "pdf" | "office" | "legacy-office" | "markdown" | "text" | "unknown";
+export type PreviewKind = "empty" | "archive" | "image" | "video" | "audio" | "pdf" | "office" | "legacy-office" | "markdown" | "model" | "text" | "unknown";
 
 /** Decide from the name alone. "unknown" means the bytes must be looked at. */
 export function previewKind(name: string, size: number): PreviewKind {
   const e = extOf(name);
+  // before the archive and text checks: .3mf and .usdz are zip files, and .obj, .stl, .ply and .dae are text
+  if (isModelName(name)) return "model";
   if (isArchive(name)) return "archive";
   if (IMG_EXT.includes(e)) return "image";
   if (VIDEO_EXT.includes(e)) return "video";

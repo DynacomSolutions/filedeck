@@ -51,6 +51,55 @@ hub=$(helm template t k8s -s templates/hub.yaml --set 'groups.local[0].name=Data
 test "$(printf '%s\n' "$hub" | awk '/name: FILEDECK_GROUPS_FILE/{getline; print $2}')" = /etc/filedeck/groups/rules.json
 printf '%s\n' "$hub" | awk '/checksum\/storage-groups:/{checksum=1} /mountPath: \/etc\/filedeck\/groups/{mount=1} END {exit !(checksum && mount)}'
 
+# the fill of the group sizes: on by default, off by agent.groups.fill (a bool or a string), nothing else
+groups_agent=(helm template t k8s -s templates/agents.yaml --set 'groups.local[0].name=Data' --set 'groups.local[0].paths[0]=/data')
+fill() { awk '/name: FILEDECK_GROUPS_FILL$/{getline; print $2}' | sort -u; }
+test "$("${groups_agent[@]}" | fill)" = '"on"'
+test "$("${groups_agent[@]}" --set agent.groups.fill=false | fill)" = '"off"'
+test "$("${groups_agent[@]}" --set-string agent.groups.fill=off | fill)" = '"off"'
+if "${groups_agent[@]}" --set agent.groups.fill=maybe >/dev/null 2>&1; then echo "chart accepted agent.groups.fill=maybe" >&2; exit 1; fi
+test -z "$(helm template t k8s -s templates/agents.yaml | fill)"
+
+# hub probes: readiness is the warm check, liveness stays on the real listener with generous limits, and the grace period is only the kill ceiling
+probe() { awk -v kind="$1" '$0 ~ kind "Probe:" {on=1; next} on && /path:/ {print; exit}' | grep -q "$2"; }
+printf '%s\n' "$hub" | probe readiness 'path: /readyz'
+printf '%s\n' "$hub" | probe liveness 'path: /healthz'
+printf '%s\n' "$hub" | awk '/livenessProbe:/{l=1} l && /timeoutSeconds: 5/{t=1} l && /failureThreshold: 6/{f=1} /resources:/{l=0} END {exit !(t && f)}'
+printf '%s\n' "$hub" | awk '/terminationGracePeriodSeconds: 120/{found=1} END {exit !found}'
+
+# object stores: off by default (no sources env, no source volume); an entry becomes a source of type objectstore with its Secret mounted
+# read-only into the hub only; a bad entry fails the render
+test "$(printf '%s\n' "$hub" | grep -c 'FILEDECK_SOURCES\|/var/run/filedeck/sources' || true)" = 0 || { echo "default hub renders sources" >&2; exit 1; }
+stores=$(helm template t k8s -s templates/hub.yaml --set 'objectStores[0].name=hoarddb' --set 'objectStores[0].endpoint=http://hoarddb-objectstore.hoarddb.svc.cluster.local:8080' \
+  --set 'objectStores[0].region=auto' --set 'objectStores[0].existingSecret=filedeck-s3')
+printf '%s\n' "$stores" | python3 -c '
+import json, sys, yaml
+d = next(d for d in yaml.safe_load_all(sys.stdin) if d and d.get("kind") == "Deployment")
+spec = d["spec"]["template"]["spec"]
+c = spec["containers"][0]
+env = {e["name"]: e.get("value") for e in c["env"]}
+assert json.loads(env["FILEDECK_SOURCES"]) == [{"name": "hoarddb", "type": "objectstore", "host": "http://hoarddb-objectstore.hoarddb.svc.cluster.local:8080", "root": "/", "secretRef": "filedeck-s3", "options": {"region": "auto"}}], env["FILEDECK_SOURCES"]
+assert not any(k.startswith("AWS_") or "SECRET" in k.upper() or "ACCESS_KEY" in k.upper() for k in env), "a credential must not be an env value"
+m = [m for m in c["volumeMounts"] if m["name"] == "src-hoarddb"]
+assert m == [{"name": "src-hoarddb", "mountPath": "/var/run/filedeck/sources/hoarddb", "readOnly": True}], m
+v = [v for v in spec["volumes"] if v["name"] == "src-hoarddb"]
+assert v and v[0]["secret"]["secretName"] == "filedeck-s3" and v[0]["secret"]["optional"] is True, v
+'
+# the same name as a plain source, or twice, fails the render (a source is found by its name)
+if helm template t k8s -s templates/hub.yaml --set 'sources[0].name=hoarddb' --set 'sources[0].type=sftp' --set 'sources[0].host=h' \
+  --set 'objectStores[0].name=hoarddb' --set 'objectStores[0].endpoint=http://h:8080' --set 'objectStores[0].existingSecret=filedeck-s3' >/dev/null 2>&1; then
+  echo "an object store named like a source must fail the render" >&2; exit 1
+fi
+if helm template t k8s -s templates/hub.yaml --set 'objectStores[0].name=a' --set 'objectStores[0].endpoint=http://h:8080' --set 'objectStores[0].existingSecret=s' \
+  --set 'objectStores[1].name=a' --set 'objectStores[1].endpoint=http://h:8080' --set 'objectStores[1].existingSecret=s' >/dev/null 2>&1; then
+  echo "two object stores with one name must fail the render" >&2; exit 1
+fi
+for bad in "objectStores[0].endpoint=" "objectStores[0].existingSecret=" "objectStores[0].name=Bad_Name"; do
+  if helm template t k8s -s templates/hub.yaml --set 'objectStores[0].name=hoarddb' --set 'objectStores[0].endpoint=http://h:8080' --set 'objectStores[0].existingSecret=filedeck-s3' --set "$bad" >/dev/null 2>&1; then
+    echo "object store with $bad must fail the render" >&2; exit 1
+  fi
+done
+
 managed=$(helm template t k8s --set managedNodes.enabled=true)
 case "$managed" in *$'kind: DaemonSet\n'*) ;; *) echo "managed chart must render the agent DaemonSet" >&2; exit 1 ;; esac
 case "$managed" in *"name: filedeck-managed-reconciler"*) ;; *) echo "managed chart must render the reconciler" >&2; exit 1 ;; esac
@@ -184,6 +233,8 @@ refuse "${mcp[@]}" --set 'hub.mcp.grants[1].id=empty' --set 'hub.mcp.grants[1].t
 refuse "${mcp[@]}" --set auth.enabled=true --set agentToken.secretName=agent-tok                                                                # sign-in on, no account
 "${mcp[@]}" --set auth.enabled=true --set agentToken.secretName=agent-tok --set hub.mcp.account=svc >/dev/null
 mcphub=$("${mcp[@]}" -s templates/hub.yaml)
+printf '%s\n' "$mcphub" | probe readiness 'path: /mcp/readyz'
+printf '%s\n' "$mcphub" | probe liveness 'path: /mcp/healthz'
 test "$(printf '%s\n' "$mcphub" | awk '/name: FILEDECK_MCP_PORT/{getline; gsub(/"/, "", $2); print $2}')" = 9092
 test "$(printf '%s\n' "$mcphub" | awk '/name: FILEDECK_MCP_GRANTS_FILE/{getline; print $2}')" = /etc/filedeck/mcp/grants.json
 test "$(printf '%s\n' "$mcphub" | awk '/name: FILEDECK_MCP_TLS_CERT/{getline; print $2}')" = /var/run/filedeck/mcp-tls/tls.crt

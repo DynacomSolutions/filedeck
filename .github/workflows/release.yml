@@ -211,16 +211,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release create "$FILEDECK_RELEASE_TAG" "dist/filedeck-${FILEDECK_RELEASE_VERSION}.tgz" --repo "$GITHUB_REPOSITORY" --title "Filedeck $FILEDECK_RELEASE_TAG" --generate-notes
         timeout-minutes: 5
-      - name: Move stable tag to this release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          tag_sha=$(git rev-parse HEAD)
-          # Through the API, so the checkout does not have to keep the token in its git config.
-          if gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/stable" -f sha="$tag_sha" -F force=true >/dev/null 2>&1; then
-            echo "stable moved to $tag_sha"
-          else
-            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref=refs/tags/stable -f sha="$tag_sha" >/dev/null
-          fi
-        timeout-minutes: 5
+      # This workflow never moves a `stable` (or any other moving) git tag, and it deploys nothing. A moving tag that an Argo CD
+      # Application follows would roll production on every release: the move of `stable` at 03:44 ICT on 30 Nov 2026 rolled the hub
+      # and the agents with no plan. A deployment rolls only when its own repository changes the chart tag and the image tag
+      # in one pull request. See RELEASING.md.

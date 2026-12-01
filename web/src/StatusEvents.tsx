@@ -10,6 +10,7 @@ const STREAM_LEASE_MS = 5 * 60_000;
 const SAMPLE_MS = 150;
 
 const kindLabels: Record<string, string> = {
+  noaccess: "No access",
   create: "Create", delete: "Delete", modify: "Modify", close_write: "Close after write", attrib: "Attribute change", move: "Move",
   ready: "Watcher ready", error: "Stream error", reset: "Reset", overflow: "Overflow", offline: "Node offline", lagged: "Stream lagged",
 };
@@ -128,10 +129,11 @@ function ChangeFeed({ url }: { url: string }) {
       <p className="status-subtitle">Showing {rows.length} of up to {CHANGE_ROW_LIMIT} recent events</p>
       {rows.length === 0 && <p className="status-message">No events received.</p>}
       <ul className="status-rows status-event-list" aria-label="Recent change events">
-        {rows.slice().reverse().map((event) => (
-          <li className="status-row status-event" key={event.id}>
+        {rows.filter((event, i, all) => !(event.kind === "noaccess" && all[i + 1]?.kind === "noaccess")).reverse().map((event) => (
+          <li className="status-row status-event" key={event.id} title={event.kind === "noaccess" ? "You do not have access to this" : undefined}>
             <div><strong>{kindLabels[event.kind] ?? event.kind}</strong>{event.path && <span className="status-subtitle"> · {event.dir ? "Folder" : "File"}</span>}</div>
             {event.time !== undefined && <span className="status-subtitle"><StatusTime at={event.time} /></span>}
+            {event.kind === "noaccess" && <div className="status-event-path">You do not have access to this</div>}
             <div className="status-event-path">{event.from && <><code>{event.from}</code> → </>}{event.path && <code>{event.path}</code>}{event.reason ?? event.error}</div>
             {!!event.unwatched?.length && <div className="status-event-path">Unwatched mounts · {event.unwatched.join(", ")}</div>}
           </li>

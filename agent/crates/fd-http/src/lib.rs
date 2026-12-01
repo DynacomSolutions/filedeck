@@ -4,6 +4,7 @@
 
 mod auth;
 mod files;
+mod groups;
 mod info;
 mod jobs;
 mod locks;
@@ -47,6 +48,7 @@ pub fn router(state: AppState) -> Router {
         .route("/metrics", get(metrics::metrics))
         .route("/api/info", get(info::info))
         .route("/api/du", get(size_routes::du))
+        .route("/api/groups", get(groups::groups))
         .route("/api/node-status", get(status::node_status))
         .route("/api/v1/changes", get(status::changes))
         .route("/api/events", get(status::live_events))

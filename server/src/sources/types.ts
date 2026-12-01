@@ -12,6 +12,8 @@ export interface SourceEntry extends SourceStat {
   name: string;
   /** for symlinks: whether the target is a directory */
   linkDir?: boolean;
+  /** the entry is listed but the store refuses every request on it: "policy" = hidden by the store's policy (object stores) */
+  locked?: "policy";
 }
 
 /**
@@ -28,7 +30,11 @@ export interface SourceBackend {
   readonly type: string;
   /** Cheap reachability + auth check (used for the online dot). Throws when down. */
   ping(): Promise<void>;
-  list(path: string): Promise<SourceEntry[]>;
+  /**
+   * `signal` ends the listing when the client has gone. A backend that cut the listing (a limit, a store that would not end) returns
+   * the entries it has with `truncated: true` set on the array.
+   */
+  list(path: string, signal?: AbortSignal): Promise<SourceEntry[] & { truncated?: boolean }>;
   /** Missing -> null. Never follows a final symlink. */
   stat(path: string): Promise<SourceStat | null>;
   /**
@@ -37,7 +43,7 @@ export interface SourceBackend {
    */
   statFollow?(path: string): Promise<SourceStat | null>;
   /** Inclusive byte range when given. */
-  read(path: string, range?: { start: number; end: number }): Promise<Readable>;
+  read(path: string, range?: { start: number; end: number }, signal?: AbortSignal): Promise<Readable>;
   /**
    * Create or replace one file from a stream. Without `overwrite` an existing
    * target is an error (409). Should not leave a partial file at the target

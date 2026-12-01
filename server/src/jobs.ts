@@ -3,8 +3,12 @@ import type { JobRow, JobStore } from "./job-store.ts";
 
 export type JobState = "queued" | "running" | "done" | "failed" | "canceled";
 
-/** Who started a job: `ui` a person in the web UI, the rest run in the background (a CLI client, the file watcher, or an adopted job of one of those). */
-export type JobOrigin = "ui" | "cli" | "watcher" | "adopted";
+/**
+ * Who started a job: `ui` a person in the web UI, the rest run in the background (a CLI client, the file watcher, the fill of the group sizes, or an adopted job of
+ * one of those). A `groups` job has the lowest priority: it starts only when no other job waits for a slot, and one at a time (see `Jobs.pump`). The origin is kept in
+ * the stored view, so an adopted job keeps its priority.
+ */
+export type JobOrigin = "ui" | "cli" | "watcher" | "groups" | "adopted";
 
 export interface Progress {
   bytes: number;
@@ -86,6 +90,8 @@ interface Job extends JobView {
   urgent?: boolean;
   abort: AbortController;
   big?: boolean;
+  /** runs once, when the job reaches its end state (done, failed or canceled), also when it never started */
+  onEnd?: (state: JobState) => void;
 }
 
 const live = (s: string) => s === "queued" || s === "running";
@@ -230,7 +236,7 @@ export class Jobs {
    * is the switch's end as the hub gave it, which names the switch (the view's `asRootUntil`; `until` when not given). Both are kept in
    * the stored params (`asRootEndsAt`, `asRootUntil`) in the same way as `owner`, so an adopted job is canceled at the same time.
    */
-  create(kind: string, title: string, run: (ctl: JobCtl) => Promise<unknown>, onDrop?: () => void, gate?: (signal: AbortSignal, self: { id: string; createdAt: number }) => Promise<GateResult>, meta?: { params?: unknown; id?: string; createdAt?: number; origin?: JobOrigin; owner?: string; until?: number; rootSwitch?: number }): JobView {
+  create(kind: string, title: string, run: (ctl: JobCtl) => Promise<unknown>, onDrop?: () => void, gate?: (signal: AbortSignal, self: { id: string; createdAt: number }) => Promise<GateResult>, meta?: { params?: unknown; id?: string; createdAt?: number; origin?: JobOrigin; owner?: string; until?: number; rootSwitch?: number; onEnd?: (state: JobState) => void }): JobView {
     const owner = meta?.owner ?? ownerIn(meta?.params);
     const until = meta?.until ?? numberIn(meta?.params, "asRootEndsAt") ?? numberIn(meta?.params, "asRootUntil");
     const rootSwitch = until === undefined ? undefined : (meta?.rootSwitch ?? numberIn(meta?.params, "asRootUntil") ?? until);
@@ -249,6 +255,7 @@ export class Jobs {
       createdAt: meta?.createdAt ?? Date.now(),
       run,
       onDrop,
+      onEnd: meta?.onEnd,
       abort: new AbortController(),
     };
     this.jobs.set(job.id, job);
@@ -259,6 +266,7 @@ export class Jobs {
       job.abort.abort();
       this.save(job);
       onDrop?.();
+      this.ended(job);
       this.prune();
       return this.view(job);
     }
@@ -282,6 +290,7 @@ export class Jobs {
             if (job.state === "failed") job.error = this.mapErr(e);
             job.finishedAt = Date.now();
             this.save(job);
+            this.ended(job);
           },
         )
         .finally(() => this.pump());
@@ -385,6 +394,7 @@ export class Jobs {
       j.abort.abort();
       j.onDrop?.();
       this.save(j);
+      this.ended(j);
     } else if (j.state === "running") {
       j.abort.abort();
     }
@@ -464,6 +474,7 @@ export class Jobs {
           // adopted elsewhere: stop here and persist nothing
           this.jobs.delete(id);
           j.abort.abort();
+          this.idleCheck(); // (the job left the queue: the fill may be the next)
         }
       }
       for (const id of sh.store.canceled(this.me)) this.cancel(id);
@@ -473,6 +484,11 @@ export class Jobs {
         const seen = Math.max(r.seen_at ?? 0, v.seenAt ?? 0);
         if (this.abandonable(r.kind, v.origin) && seen > 0 && now - seen > this.abandonMs) {
           // a CLI du whose client was last seen longer ago than the grace period: it gave up, so forget the job instead of walking for no one (unknown = adopt)
+          if (sh.store.claim(r.id, r.owner, r.beat, this.me, now)) sh.store.delete(r.id, sh.scope);
+          continue;
+        }
+        if (v.origin === "groups") {
+          // a scan of the fill is never adopted: the fill of the next process lists the folders that still have no size
           if (sh.store.claim(r.id, r.owner, r.beat, this.me, now)) sh.store.delete(r.id, sh.scope);
           continue;
         }
@@ -510,12 +526,17 @@ export class Jobs {
 
   /**
    * Shutdown: abort what runs (their catch blocks clean staging), wait up to `ms`, then hand the live rows over at once (beat 0).
-   * Nothing is persisted as canceled: the next process rebuilds or fails them.
+   * Nothing is persisted as canceled: the next process rebuilds or fails them. The rows of the fill's scans (origin `groups`) are deleted instead.
    */
   async interrupt(ms = 3000) {
     this.stopping = true;
     this.unwatch?.();
-    for (const j of this.jobs.values()) if (live(j.state)) j.abort.abort();
+    for (const j of this.jobs.values()) {
+      if (!live(j.state)) continue;
+      j.abort.abort();
+      // a scan of the fill is never handed over: its row goes, and the next process lists the folders again (nothing is saved after this: `stopping`)
+      if (j.origin === "groups") this.shared?.store.delete(j.id, this.shared.scope);
+    }
     for (const end = Date.now() + ms; this.running > 0 && Date.now() < end; ) await new Promise((r) => setTimeout(r, 20));
     this.shared?.store.release(this.me);
   }
@@ -542,45 +563,111 @@ export class Jobs {
     this.pump();
   }
 
+  /**
+   * Runs (in a microtask, after the job that ended has been saved) each time no job of this process is queued or running. The fill of the group sizes
+   * (group-fill.ts) makes its next job here: it never has a job waiting in the queue, so a job that waits holds no lock.
+   */
+  onIdle?: () => void;
+
+  /** True while no job of this process is queued or running. */
+  get idle(): boolean {
+    for (const j of this.jobs.values()) if (live(j.state)) return false;
+    return true;
+  }
+
+  private ended(j: Job) {
+    const done = j.onEnd;
+    j.onEnd = undefined;
+    try {
+      done?.(j.state);
+    } catch {
+      /* the job's own end hook must never break the queue */
+    }
+    this.idleCheck();
+  }
+
+  private idleCheck() {
+    if (this.onIdle && this.idle) queueMicrotask(() => this.onIdle?.());
+  }
+
+  /** The live jobs of this process that have this origin. */
+  liveByOrigin(origin: JobOrigin): JobView[] {
+    return [...this.jobs.values()].filter((j) => live(j.state) && j.origin === origin).map((j) => this.view(j));
+  }
+
+  /**
+   * A person (or the CLI) joined a job of the lowest priority: the job takes their origin, so it no longer waits behind other jobs, and the queue is looked at
+   * again. A job that is not live, or has that origin already, is left alone.
+   */
+  setOrigin(id: string, origin: JobOrigin): void {
+    const j = this.jobs.get(id);
+    if (!j || !live(j.state) || j.origin === origin) return;
+    j.origin = origin;
+    this.save(j);
+    this.pump();
+  }
+
+  /** A job of the lowest priority: it never takes a slot that another job waits for (see `pump`). */
+  private static lowest = (j: Job) => j.origin === "groups";
+
   private pump() {
     if (this.stopping) return;
-    for (const j of this.jobs.values()) {
-      if (j.state !== "queued" || j.gated) continue;
-      // an urgent job starts whatever the limit says; the others wait for room (and a later urgent job is still looked at)
-      if (!j.urgent && !this.canStart()) continue;
-      if (this.lanes && !this.timer) {
-        this.timer = setInterval(() => this.recheck(), this.lanes.checkMs ?? 1000);
-        this.timer.unref();
+    // Two passes: every other job first, then the lowest priority ones, when no other job waits to start and none of them runs.
+    for (const lowest of [false, true]) {
+      for (const j of this.jobs.values()) {
+        if (j.state !== "queued" || j.gated || Jobs.lowest(j) !== lowest) continue;
+        if (lowest && !this.canStartLowest()) break;
+        // an urgent job starts whatever the limit says; the others wait for room (and a later urgent job is still looked at)
+        if (!j.urgent && !this.canStart()) continue;
+        this.start(j);
       }
-      this.running++;
-      j.state = "running";
-      j.startedAt = Date.now();
-      this.save(j);
-      void j
-        .run({ signal: j.abort.signal, progress: j.progress })
-        .then((r) => {
-          if (j.abort.signal.aborted) {
-            j.state = "canceled";
-          } else {
-            j.state = "done";
-            j.result = r;
-          }
-        })
-        .catch((e) => {
-          if (j.abort.signal.aborted) j.state = "canceled";
-          else {
-            j.state = "failed";
-            j.error = this.mapErr(e);
-          }
-        })
-        .finally(() => {
-          j.finishedAt = Date.now();
-          this.save(j);
-          this.running--;
-          this.prune();
-          this.pump();
-        });
     }
+  }
+
+  /** The lowest priority jobs start one at a time, and only while no other job waits for its turn. */
+  private canStartLowest(): boolean {
+    for (const j of this.jobs.values()) {
+      if (Jobs.lowest(j)) {
+        if (j.state === "running") return false;
+      } else if (j.state === "queued" && !j.gated) return false;
+    }
+    return true;
+  }
+
+  private start(j: Job) {
+    if (this.lanes && !this.timer) {
+      this.timer = setInterval(() => this.recheck(), this.lanes.checkMs ?? 1000);
+      this.timer.unref();
+    }
+    this.running++;
+    j.state = "running";
+    j.startedAt = Date.now();
+    this.save(j);
+    void j
+      .run({ signal: j.abort.signal, progress: j.progress })
+      .then((r) => {
+        if (j.abort.signal.aborted) {
+          j.state = "canceled";
+        } else {
+          j.state = "done";
+          j.result = r;
+        }
+      })
+      .catch((e) => {
+        if (j.abort.signal.aborted) j.state = "canceled";
+        else {
+          j.state = "failed";
+          j.error = this.mapErr(e);
+        }
+      })
+      .finally(() => {
+        j.finishedAt = Date.now();
+        this.save(j);
+        this.running--;
+        this.ended(j);
+        this.prune();
+        this.pump();
+      });
   }
 }
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { runGroups, GROUPS_USAGE } from "./groups-cli.ts";
-import { run, USAGE } from "./du-cli.ts";
+import { run, USAGE, type RunIo } from "./du-cli.ts";
+import { runFs, FS_USAGE, FS_COMMANDS } from "./fs-cli.ts";
 
 const HASH_USAGE = "       filedeck hash-password   (reads one line from stdin, prints a password hash)";
 
@@ -41,22 +42,28 @@ if (cmd === "hash-password") {
   process.stdout.write(`${hashPassword(pw)}\n`);
   process.exit(0);
 }
-if (cmd !== "du" && cmd !== "groups") {
-  process.stderr.write(`${USAGE}\n${GROUPS_USAGE}\n${HASH_USAGE}\n`);
+const isFs = (FS_COMMANDS as readonly string[]).includes(cmd ?? "");
+if (cmd !== "du" && cmd !== "groups" && !isFs) {
+  process.stderr.write(`${USAGE}\n${GROUPS_USAGE}\n${FS_USAGE}\n${HASH_USAGE}\n`);
   process.exit(2);
 }
 const ac = new AbortController();
 process.once("SIGINT", () => ac.abort());
-process.exitCode = await (cmd === "groups" ? runGroups : run)(args, process.env, {
+// `filedeck cat | head` closes the pipe early: that is not an error.
+process.stdout.on("error", (e: NodeJS.ErrnoException) => process.exit(e.code === "EPIPE" ? 0 : 1));
+const io: RunIo & { signal: AbortSignal } = {
   fetch,
   out: (s) => void process.stdout.write(s),
   err: (s) => void process.stderr.write(s),
   // A ref'd timer: AbortSignal.timeout is unref'd, so sleeping on it alone lets the event loop empty (exit 13).
   sleep: (ms) =>
-    new Promise((r) => {
+    new Promise<void>((r) => {
       const t = setTimeout(r, ms);
       ac.signal.addEventListener("abort", () => (clearTimeout(t), r()), { once: true });
     }),
   signal: ac.signal,
   now: Date.now,
-});
+};
+process.exitCode = isFs
+  ? await runFs(cmd as string, args, process.env, { ...io, write: (b) => new Promise<void>((res, rej) => process.stdout.write(b, (e) => (e ? rej(e) : res()))) })
+  : await (cmd === "groups" ? runGroups : run)(args, process.env, io);

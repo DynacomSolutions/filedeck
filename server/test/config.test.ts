@@ -1,3 +1,4 @@
+import { sizeExcluder } from "../src/size-exclude.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { loadConfig, tailscaleStartup } from "../src/config.ts";
@@ -122,4 +123,32 @@ test("leave steps limit: a value that is not a finite number of at least 0 gives
   } finally {
     console.error = real;
   }
+});
+
+test("FILEDECK_GROUPS_FILL is on unless it says off, and anything else is refused", () => {
+  assert.equal(loadConfig({ FILEDECK_MODE: "agent" } as never).groupsFill, true);
+  assert.equal(loadConfig({ FILEDECK_MODE: "agent", FILEDECK_GROUPS_FILL: "on" } as never).groupsFill, true);
+  assert.equal(loadConfig({ FILEDECK_MODE: "agent", FILEDECK_GROUPS_FILL: "off" } as never).groupsFill, false);
+  assert.throws(() => loadConfig({ FILEDECK_MODE: "agent", FILEDECK_GROUPS_FILL: "maybe" } as never), /FILEDECK_GROUPS_FILL must be on or off/);
+});
+
+test("FILEDECK_GROUPS_FILL_EXCLUDE is empty by default, so no group folder (rancher, a pvc-* volume) goes without a size", () => {
+  const cfg = loadConfig({ FILEDECK_MODE: "agent" } as never);
+  assert.deepEqual(cfg.groupsFillExclude, []);
+  const excluded = sizeExcluder(cfg.groupsFillExclude);
+  for (const p of ["/var/lib/rancher", "/var/lib/rancher/k3s/storage/pvc-1a2b", "/srv/buildkit", "/var/lib/containerd"]) assert.equal(excluded(p), false, p);
+  assert.deepEqual(loadConfig({ FILEDECK_MODE: "agent", FILEDECK_GROUPS_FILL_EXCLUDE: "buildkit" } as never).groupsFillExclude.length, 1, "a value still excludes");
+});
+
+test("FILEDECK_DEBUG_PROFILING is off unless it says on; the automatic sample threshold is 60 by default, at most 100", () => {
+  const c = (e: Record<string, string>) => loadConfig({ FILEDECK_MODE: "agent", ...e } as never);
+  assert.equal(c({}).debugProfiling, false);
+  assert.equal(c({ FILEDECK_DEBUG_PROFILING: "off" }).debugProfiling, false);
+  assert.equal(c({ FILEDECK_DEBUG_PROFILING: "on" }).debugProfiling, true);
+  assert.throws(() => c({ FILEDECK_DEBUG_PROFILING: "yes" }), /FILEDECK_DEBUG_PROFILING must be on or off/);
+  assert.equal(c({}).debugAutoHeapPercent, 60);
+  assert.equal(c({ FILEDECK_DEBUG_AUTO_HEAP_PERCENT: "75" }).debugAutoHeapPercent, 75);
+  assert.equal(c({ FILEDECK_DEBUG_AUTO_HEAP_PERCENT: "0" }).debugAutoHeapPercent, 0);
+  assert.equal(c({ FILEDECK_DEBUG_AUTO_HEAP_PERCENT: "500" }).debugAutoHeapPercent, 100);
+  assert.equal("debugHeapSnapshot" in c({}), false, "no heap snapshot setting exists any more");
 });

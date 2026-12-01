@@ -2,6 +2,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use fd_groups::{GroupRule, parse_group_rules};
+
 use crate::{ConfigError, Token};
 
 /// Where a setting is read from: the process environment (a lookup function, so tests need no real environment).
@@ -56,6 +58,10 @@ pub struct Config {
     pub watch_settle_ms: u64,
     /// `FILEDECK_WATCH_MODIFY_MS`: a folder with a write that goes on is read again at most this often (default 30000)
     pub watch_modify_ms: u64,
+    /// `FILEDECK_GROUPS_FILE`: the JSON file of storage group rules (`{ "<node>": [ { name, paths, exclude?, labels? } ] }`)
+    pub groups_file: Option<PathBuf>,
+    /// the rules of this node in `groups_file` (checked at start; none without a file)
+    pub groups: Vec<GroupRule>,
 }
 
 /// The keys of the TOML file. Environment settings win over the file.
@@ -85,6 +91,7 @@ struct FileConfig {
     watch: Option<String>,
     watch_settle_ms: Option<u64>,
     watch_modify_ms: Option<u64>,
+    groups_file: Option<PathBuf>,
 }
 
 /// A whole number setting: the environment value when set, else the file value, else the default.
@@ -177,7 +184,24 @@ impl Config {
                 .or(f.agent_token_file),
         )?;
 
+        let groups_file = get("FILEDECK_GROUPS_FILE")
+            .map(PathBuf::from)
+            .or(f.groups_file);
+        let groups = match &groups_file {
+            None => Vec::new(),
+            Some(path) => {
+                let text = std::fs::read_to_string(path).map_err(|e| {
+                    ConfigError::invalid("FILEDECK_GROUPS_FILE", format!("{}: {e}", path.display()))
+                })?;
+                parse_group_rules(&text, &node).map_err(|e| {
+                    ConfigError::invalid("FILEDECK_GROUPS_FILE", format!("{}: {e}", path.display()))
+                })?
+            }
+        };
+
         Ok(Self {
+            groups_file,
+            groups,
             node,
             root,
             host: get("FILEDECK_HOST").or(f.host),
@@ -356,6 +380,49 @@ mod tests {
             ),
             (10_000, 500_000, 1_800_000, 2, 120_000)
         );
+    }
+
+    #[test]
+    fn the_group_rules_of_this_node_load_from_the_file_at_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("groups.json");
+        std::fs::write(
+            &file,
+            r#"{"mac":[{"name":"Apps","paths":["/Applications"]}],"other":[{"name":"x"}]}"#,
+        )
+        .unwrap();
+        let path = file.to_str().unwrap();
+        let ok = |node: &str| {
+            load(
+                &[
+                    ("FILEDECK_AGENT_TOKEN", TOKEN),
+                    ("FILEDECK_NODE", node),
+                    ("FILEDECK_GROUPS_FILE", path),
+                ],
+                None,
+            )
+        };
+        assert_eq!(ok("mac").unwrap().groups[0].name, "Apps");
+        assert!(ok("none").unwrap().groups.is_empty());
+        let none = load(&[("FILEDECK_AGENT_TOKEN", TOKEN)], None).unwrap();
+        assert!(none.groups.is_empty() && none.groups_file.is_none());
+        // a bad file stops the start, with the file named
+        std::fs::write(&file, r#"{"mac":[{"name":"Unattributed","paths":["/a"]}]}"#).unwrap();
+        let e = ok("mac").unwrap_err().to_string();
+        assert!(
+            e.contains("FILEDECK_GROUPS_FILE") && e.contains("reserved"),
+            "{e}"
+        );
+        let e = load(
+            &[
+                ("FILEDECK_AGENT_TOKEN", TOKEN),
+                ("FILEDECK_GROUPS_FILE", "/nonexistent/groups.json"),
+            ],
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("FILEDECK_GROUPS_FILE"), "{e}");
     }
 
     #[test]

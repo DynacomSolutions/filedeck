@@ -3,6 +3,7 @@ import { loadGroupRulesByNode } from "./group-rules.ts";
 import type { AgentGroups } from "./group-agent.ts";
 import { FsError } from "./fsops.ts";
 import { fanIn } from "./events/fanin.ts";
+import { VIEW_OF, VIEW_PATHS } from "./status-view.ts";
 import { filterFromParams } from "./events/filter.ts";
 import { parseCursor } from "./events/cursor.ts";
 import { Hono } from "hono";
@@ -22,6 +23,7 @@ import { JobStore } from "./job-store.ts";
 import type { Config } from "./config.ts";
 import { makeThumbnailer } from "./thumbs.ts";
 import { createSourceApp } from "./sources/source-app.ts";
+import { OBJECT_STORE_READ_ONLY, OBJECT_STORE_TYPES } from "./sources/objectstore.ts";
 import { buildSources } from "./sources/registry.ts";
 import type { SourceBackend } from "./sources/types.ts";
 import { nodeProbe } from "./node-probe.ts";
@@ -35,6 +37,7 @@ import { shellCsp, staticCacheControl, textCompression, webHeaders } from "./hub
 import { isBodyTooLarge, matchesHostList, requestGuard, stripBrowserContext } from "./request-guard.ts";
 import { audit, auditRefusal, clientOf, isAdminPath, trustProxies, type AuditSink } from "./audit.ts";
 import { Vault } from "./vault.ts";
+import { HubReadiness, StreamDrain, registerReadyz } from "./hub-ready.ts";
 import { isPasswordRoute, proxyWithVault, registerVaultRoutes } from "./vault-proxy.ts";
 import { Accounts, AuthDb, bootstrapAdmin } from "./auth/store.ts";
 import { Sessions } from "./auth/sessions.ts";
@@ -195,7 +198,7 @@ export async function pushBound(auth: HubAuth, key: string): Promise<"ok" | "wai
 }
 
 export function createHub(cfg: Config, injected?: Record<string, SourceBackend>, auditSink?: AuditSink, opts?: { now?: () => number; k8sReview?: PostReview; system?: SystemAuth; nodesWaitMs?: number; streamCheckMs?: number }) {
-  const app = new Hono() as Hono & { close(): Promise<void>; vault: Vault; auth?: HubAuth; streams?: LiveStreams; systemAuth?: AgentSystemAuth; presence?: SysPresence; nodeTargets: ReadonlyMap<string, Target>; accountChanged(before: Identity): Promise<void>; accountCalls: AccountCalls };
+  const app = new Hono() as Hono & { close(): Promise<void>; vault: Vault; leave(): Promise<void>; endStreams(): void; auth?: HubAuth; streams?: LiveStreams; systemAuth?: AgentSystemAuth; presence?: SysPresence; nodeTargets: ReadonlyMap<string, Target>; accountChanged(before: Identity): Promise<void>; accountCalls: AccountCalls };
   // Sign-in state, only with auth on (off, nothing is opened or created).
   let auth: HubAuth | undefined;
   // the signed user header is keyed on the agent token, so there is no auth without one (main.ts says so first)
@@ -343,10 +346,17 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     const n = cfg.nodes.find((x) => x.name === node);
     return n ? agentCall(n, rest, init) : Promise.reject(new Error(`unknown node ${node}`));
   };
+  const callNodeView = (node: string, rest: string, init?: RequestInit): Promise<Response> => {
+    const n = cfg.nodes.find((x) => x.name === node);
+    return n ? agentCall(n, rest, init, "view") : Promise.reject(new Error(`unknown node ${node}`));
+  };
   if (auth) registerAuth(app, { cfg, ...auth, system: opts?.system ?? app.systemAuth ?? unavailableSystemAuth, now: opts?.now, onSignIn, onAsRootEnd: endRootJobs });
   else registerAuthOff(app);
   const vault = new Vault({ file: cfg.vaultFile, secret: cfg.vaultKey, ttlMs: cfg.vaultTtlMs, maxMs: cfg.vaultMaxMs });
   app.vault = vault;
+  // Readiness (/readyz) and the drain on SIGTERM (`leave`, then `endStreams`): see hub-ready.ts.
+  const ready = new HubReadiness(() => vault.probe());
+  const longStreams = new StreamDrain();
   // with sign-in on, passwords saved while it was off (no owner) serve nobody: said once at start, while there are any
   if (auth) {
     const unowned = vault.countUnowned();
@@ -381,7 +391,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   // probes go out without a user header: they carry no data and are made for nobody in particular.
   // With auth on the client's cookie (its session) never goes to an agent, whatever path built the headers.
   // The agents' sign-in routes are the hub's alone (signInCall above): no person's request ever reaches them through here.
-  const agentCall = (n: { name: string; url: string }, rest: string, init?: RequestInit, storageGroups = false) => {
+  const agentCall = (n: { name: string; url: string }, rest: string, init?: RequestInit, storageGroups: boolean | "view" = false) => {
     if (cfg.auth && isAgentAuthPath(rest)) return Promise.reject(new Error("the agents' sign-in routes are not forwarded"));
     if (cfg.auth) init = withoutCookie(init);
     if (isOpenProbe(rest)) return userContext.exit(() => agentFetch(n.url + rest, withAgentToken(init, cfg.agentToken, n.name)));
@@ -393,6 +403,8 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   };
   const agents = new Map<string, Target>(cfg.nodes.map((n) => [n.name, { fetch: async (rest, init) => agentCall(n, rest, init) }]));
   app.nodeTargets = agents; // (tests reach the agent calls through it)
+  // The same agents, asked with the `storageView` claim: for an account that is not an administrator, who gets the view routes (status-view.ts)
+  const viewAgents = new Map<string, Target>(cfg.nodes.map((n) => [n.name, { fetch: async (rest, init) => agentCall(n, rest, init, "view") }]));
   const sources = buildSources(cfg);
   for (const [name, backend] of Object.entries(injected ?? {})) {
     sources.set(name, { config: { name, type: backend.type, host: "test", root: "/" }, backend });
@@ -411,6 +423,8 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     if (isAdmin(cfg, auth.accounts, id)) return { write: true };
     return sourceGrants.get(source, id.kind, id.name);
   };
+  /** Source types that only ever read (object stores): changes are refused for everyone, administrators too, with sign-in on or off. */
+  const fixedReadOnly = (name: string) => OBJECT_STORE_TYPES.has(sources.get(name)?.config.type ?? "");
   const sourceOpts = { maxUpload: cfg.maxUpload, maxEdit: cfg.maxEdit, hashConcurrency: cfg.hashConcurrency, walkMaxEntries: cfg.walkMaxEntries, searchConcurrency: cfg.searchConcurrency, searchMaxFileBytes: cfg.searchMaxFileBytes, searchMaxBytes: cfg.searchMaxBytes, thumbs: makeThumbnailer(cfg) };
   for (const [name, s] of sources) {
     if (agents.has(name)) throw new Error(`source ${name} collides with a node of the same name`);
@@ -420,12 +434,13 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     // read-only grant lets only GET and HEAD through; a change is refused before the source app sees it.
     agents.set(name, {
       fetch: (rest, init) => {
-        if (cfg.auth) {
-          const access = sourceAccessOf(currentUser(), name);
-          if (!access) return Promise.reject(new NoAccessError());
-          const method = (init?.method ?? "GET").toUpperCase();
-          if (!access.write && method !== "GET" && method !== "HEAD") return Promise.resolve(Response.json({ error: SOURCE_READ_ONLY }, { status: 403 }));
-        }
+        const method = (init?.method ?? "GET").toUpperCase();
+        const changes = method !== "GET" && method !== "HEAD";
+        // the grant comes first: an account without one gets "No access", whatever it asks, and learns nothing about the store
+        const access = cfg.auth ? sourceAccessOf(currentUser(), name) : undefined;
+        if (cfg.auth && !access) return Promise.reject(new NoAccessError());
+        if (changes && fixedReadOnly(name)) return Promise.resolve(Response.json({ error: OBJECT_STORE_READ_ONLY }, { status: 403 }));
+        if (cfg.auth && access && !access.write && changes) return Promise.resolve(Response.json({ error: SOURCE_READ_ONLY }, { status: 403 }));
         return Promise.resolve(sapp.fetch(new Request("http://source" + rest, init)));
       },
     });
@@ -455,8 +470,13 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
    * has read-only. Checked up front where a request would remove from or rename on it (a move, trash, delete), so a move out of it is
    * refused before anything is copied. Access as such is `mayUse`'s question.
    */
-  const mayChange = (name: string) => !cfg.auth || !sources.has(name) || sourceAccessOf(currentUser(), name)?.write !== false;
+  const mayChange = (name: string) => !sources.has(name) || (!fixedReadOnly(name) && (!cfg.auth || sourceAccessOf(currentUser(), name)?.write !== false));
   const noAccess = (c: import("hono").Context) => c.json({ error: "no access to this machine" }, 403);
+  /**
+   * A node the account may not use and a node that does not exist get one answer on the status routes, so the status code cannot tell which
+   * names exist (sign-in on: 403 no access to this machine). With sign-in off no node is hidden, and a name that does not exist is a plain 404.
+   */
+  const noNode = (c: import("hono").Context) => (cfg.auth ? noAccess(c) : c.json({ error: "unknown node" }, 404));
 
   // Reachability of a source is cached briefly so the sidebar poll does not open a connection per request.
   const pingCache = new Map<string, { at: number; ok: boolean; reason?: string }>();
@@ -490,6 +510,14 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   const groupIO = new GroupIO(cfg.victoriaMetricsUrl, fetch, Date.now, groupNodes,
     cfg.victoriaMetricsUrl ? loadGroupRulesByNode(cfg.groupRulesFile, groupNodes) : undefined);
   app.get("/healthz", (c) => c.text("ok"));
+  // Readiness is a real warm check, and liveness (/healthz) is not: ready means the page shell renders and the vault answers a read (same code as the vault writer
+  // switch, FileDeck #328). From the start of a drain it is 503. The drain is `leave` (SIGTERM: readiness fails), then `endStreams` (the listeners are closed: the
+  // streams that never end by themselves end, so the work in flight can finish) and the process exits when that work is done (shutdown.ts, `untimed`).
+  registerReadyz(app, ready, async () => {
+    await renderShell();
+  });
+  app.leave = async () => ready.drain();
+  app.endStreams = () => longStreams.end();
   // more metric lines, added by parts of the hub that start later (the MCP server)
   const extraMetrics: (() => string[])[] = [];
   const metrics = new Hono().get("/metrics", (c) => c.text([...groupIO.metricLines(), ...extraMetrics.flatMap((f) => f()), ""].join("\n")));
@@ -497,7 +525,10 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   else app.route("/", metrics);
 
   app.get("/api/groups", async (c) => {
-    if (auth && !isAdmin(cfg, auth.accounts, currentUser())) return c.json({ error: "administrators only" }, 403);
+    // An administrator, the read-only token and sign-in off get every group. Any other account gets what it may open on the nodes it may
+    // use: each agent filters by the account's own folders (group-access.ts), so no name or path of another folder leaves a machine.
+    if (auth && !currentUser()) return c.json({ error: "administrators only" }, 403); // (a call with no account behind it: as before)
+    const full = !auth || isAdmin(cfg, auth.accounts, currentUser());
     const name = c.req.query("node");
     const visible = cfg.nodes.filter((n) => mayUse(n.name));
     const targets = name === undefined ? visible : visible.filter((n) => n.name === name);
@@ -505,7 +536,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     const signal = AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(8000)]);
     const replies = await Promise.all(targets.map(async (n): Promise<AgentGroups | null> => {
       try {
-        const res = await agentCall(n, "/api/groups", { signal }, true);
+        const res = await agentCall(n, "/api/groups", { signal }, full ? true : "view");
         if (!res.ok) {
           await res.body?.cancel();
           return null;
@@ -540,9 +571,9 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     const srcs = await Promise.all(
       [...sources.values()]
         .flatMap(({ config }) => {
-          if (!cfg.auth) return [{ config, readOnly: false }];
+          if (!cfg.auth) return [{ config, readOnly: fixedReadOnly(config.name) }];
           const access = sourceAccessOf(id, config.name);
-          return access ? [{ config, readOnly: !access.write }] : [];
+          return access ? [{ config, readOnly: !access.write || fixedReadOnly(config.name) }] : [];
         })
         .map(async ({ config, readOnly }) => {
           const s = await sourceOnline(config.name);
@@ -814,6 +845,8 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     for (const end of [b?.src, b?.dst]) if (typeof end?.node === "string" && !mayUse(end.node)) return noAccess(c);
     // a move removes the source at the end: out of a read-only source it is refused before anything is copied
     if (b?.op === "move" && typeof b.src?.node === "string" && !mayChange(b.src.node)) return c.json({ error: SOURCE_READ_ONLY }, 403);
+    // a copy or a move writes into its destination: into a read-only source it is refused before anything is read
+    if (typeof b?.dst?.node === "string" && !mayChange(b.dst.node)) return c.json({ error: SOURCE_READ_ONLY }, 403);
     const srcTarget = b?.src && agents.get(b.src.node);
     const dstTarget = b?.dst && agents.get(b.dst.node);
     if (!b?.src || !b.dst || !srcTarget || !dstTarget) return c.json({ error: "unknown node" }, 404);
@@ -916,17 +949,26 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     const endsAt = ts.endsAt !== undefined ? Math.min(absolute ?? Infinity, ts.endsAt) : absolute;
     return app.streams!.track(session, id.kind, id.name, out, { abort: () => upstream.abort(), asRoot, endsAt, ...(ts.bound ? { bound: ts.bound } : {}) });
   };
-  /** The change event streams are for administrators when sign-in is on (they name every path of a machine). */
+  /**
+   * Node health, disk pressure and the change events name every path of a machine. With sign-in on, an administrator gets the full answer;
+   * any other signed-in account gets the view routes of each agent, with only what that account may open (status-view.ts). Nobody gets
+   * either without an account behind the call.
+   */
   const mayReadChanges = () => !cfg.auth || (auth !== undefined && isAdmin(cfg, auth.accounts, currentUser()));
+  const signedIn = () => !cfg.auth || currentUser() !== undefined;
+  /** the agents to ask: the full routes for an administrator (and sign-in off), the view routes for the others */
+  const statusAgents = () => (mayReadChanges() ? agents : viewAgents);
+  const statusPath = (full: string) => (mayReadChanges() ? full : VIEW_OF[full]!);
   app.get("/api/status", async (c) => {
-    if (!mayReadChanges()) return c.json({ error: "administrators only" }, 403);
+    if (!signedIn()) return c.json({ error: "administrators only" }, 403);
     const names = cfg.nodes.map((n) => n.name).filter(mayUse);
     const node = c.req.query("node");
     if (node !== undefined && !names.includes(node)) return noAccess(c);
     const call = startCall();
     try {
       const signal = call ? AbortSignal.any([call.signal, c.req.raw.signal]) : c.req.raw.signal;
-      const nodes = await readHubNodeStatus(node === undefined ? names : [node], callNode, signal);
+      const full = mayReadChanges();
+      const nodes = await readHubNodeStatus(node === undefined ? names : [node], full ? callNode : callNodeView, signal, full ? undefined : VIEW_PATHS.nodeStatus);
       if (signal.aborted) return c.json({ error: "request ended" }, 403);
       return c.json({ nodes }, 200, { "cache-control": "no-store" });
     } finally {
@@ -938,14 +980,12 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   // The change events of several machines in one stream: the filter goes down to every agent, each machine has its own cursor (`since`, once per machine).
   const changesPath = "/api/v1/changes";
   app.get(changesPath, async (c) => {
-    if (!mayReadChanges()) return c.json({ error: "administrators only" }, 403);
+    if (!signedIn()) return c.json({ error: "administrators only" }, 403);
     const q = new URL(c.req.url).searchParams;
     const wanted = q.getAll("node").flatMap((n) => n.split(",")).map((n) => n.trim()).filter(Boolean);
     const names = wanted.length ? [...new Set(wanted)] : cfg.nodes.map((n) => n.name).filter((n) => mayUse(n));
-    for (const n of names) {
-      if (!agents.has(n)) return c.json({ error: "unknown node" }, 404);
-      if (!mayUse(n)) return noAccess(c);
-    }
+    // a node that does not exist and a node the account may not use get the same answer: the status code must not tell which names exist
+    for (const n of names) if (!mayUse(n) || !agents.has(n)) return noNode(c);
     if (!names.length) return c.json({ error: "no node" }, 404);
     const since = new Map<string, string>();
     try {
@@ -959,12 +999,13 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
       const upstream = new AbortController();
       const id = currentUser();
       const body = fanIn({
-        targets: names.map((node) => ({ node, fetch: (rest: string, init?: RequestInit) => agents.get(node)!.fetch(rest, init) })),
+        targets: names.map((node) => ({ node, fetch: (rest: string, init?: RequestInit) => statusAgents().get(node)!.fetch(rest, init) })),
+        path: statusPath(changesPath),
         filter: filter.toParams(),
         since,
         signal: AbortSignal.any([c.req.raw.signal, upstream.signal]),
       });
-      const out = new Response(body, { headers: NDJSON });
+      const out = longStreams.track(new Response(body, { headers: NDJSON })); // (never ends by itself: the merged change feed)
       return app.streams && session !== undefined && id ? trackLive(c, out, session, upstream, id) : out;
     } catch (e) {
       if (e instanceof FsError) return c.json({ error: e.message }, e.status as 400);
@@ -977,20 +1018,19 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     const q = new URL(c.req.url).searchParams;
     const node = q.get("node");
     if (!node) return c.json({ error: "node is required" }, 400);
-    if (!agents.has(node)) return c.json({ error: "unknown node" }, 404);
-    if (!mayUse(node)) return noAccess(c);
+    if (!mayUse(node) || !agents.has(node)) return noNode(c);
     const p = pressureQuery(q);
     if ("error" in p) return c.json({ error: p.error }, 400);
     return { node, rest: new URLSearchParams([...(p.disk !== undefined ? [["disk", p.disk]] : []), ["top", String(p.top)]]).toString() };
   };
   app.get(DISK_PRESSURE_PATH, async (c) => {
-    if (!mayReadChanges()) return c.json({ error: "administrators only" }, 403);
+    if (!signedIn()) return c.json({ error: "administrators only" }, 403);
     const t = pressureNode(c);
     if (t instanceof Response) return t;
     const call = startCall();
     try {
       const signal = call ? AbortSignal.any([call.signal, c.req.raw.signal, AbortSignal.timeout(15_000)]) : AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(15_000)]);
-      const r = await agents.get(t.node)!.fetch(`${DISK_PRESSURE_PATH}?${t.rest}`, { signal });
+      const r = await statusAgents().get(t.node)!.fetch(`${statusPath(DISK_PRESSURE_PATH)}?${t.rest}`, { signal });
       return new Response(r.body, { status: r.status, headers: { "content-type": r.headers.get("content-type") ?? "application/json", "cache-control": "no-store" } });
     } catch {
       return c.json({ error: "agent unreachable" }, 502);
@@ -999,12 +1039,9 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     }
   });
   app.get(`${DISK_PRESSURE_PATH}/nodes`, async (c) => {
-    if (!mayReadChanges()) return c.json({ error: "administrators only" }, 403);
+    if (!signedIn()) return c.json({ error: "administrators only" }, 403);
     const wanted = new URL(c.req.url).searchParams.getAll("node").flatMap((n) => n.split(",")).map((n) => n.trim()).filter(Boolean);
-    for (const n of wanted) {
-      if (!agents.has(n)) return c.json({ error: "unknown node" }, 404);
-      if (!mayUse(n)) return noAccess(c);
-    }
+    for (const n of wanted) if (!mayUse(n) || !agents.has(n)) return noNode(c);
     const names = wanted.length ? [...new Set(wanted)] : cfg.nodes.map((n) => n.name).filter((n) => mayUse(n));
     const call = startCall();
     try {
@@ -1012,7 +1049,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
       const rows = await Promise.all(
         names.map(async (node) => {
           try {
-            const r = await agents.get(node)!.fetch(`${DISK_PRESSURE_PATH}?top=0`, { signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]) });
+            const r = await statusAgents().get(node)!.fetch(`${statusPath(DISK_PRESSURE_PATH)}?top=0`, { signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]) });
             if (!r.ok) {
               await r.body?.cancel();
               return { node, state: r.status === 404 ? "unsupported" : "unavailable", disks: [], source: null, at: 0 };
@@ -1030,16 +1067,16 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     }
   });
   app.get(DISK_PRESSURE_STREAM_PATH, async (c) => {
-    if (!mayReadChanges()) return c.json({ error: "administrators only" }, 403);
+    if (!signedIn()) return c.json({ error: "administrators only" }, 403);
     const t = pressureNode(c);
     if (t instanceof Response) return t;
     const session = app.streams ? sessionKeyOf(c) : undefined;
     const upstream = new AbortController();
     const id = currentUser();
     try {
-      const r = await agents.get(t.node)!.fetch(`${DISK_PRESSURE_STREAM_PATH}?${t.rest}`, { signal: AbortSignal.any([c.req.raw.signal, upstream.signal]) });
+      const r = await statusAgents().get(t.node)!.fetch(`${statusPath(DISK_PRESSURE_STREAM_PATH)}?${t.rest}`, { signal: AbortSignal.any([c.req.raw.signal, upstream.signal]) });
       if (!r.ok) return new Response(r.body, { status: r.status, headers: { "content-type": r.headers.get("content-type") ?? "application/json", "cache-control": "no-store" } });
-      const out = new Response(r.body, { headers: NDJSON });
+      const out = longStreams.track(new Response(r.body, { headers: NDJSON })); // (never ends by itself: the disk pressure feed)
       return app.streams && session !== undefined && id ? trackLive(c, out, session, upstream, id) : out;
     } catch (e) {
       if ((e as Error).name === "AbortError") return new Response(null, { status: 499 });
@@ -1062,7 +1099,16 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     const agentPath = normaliseAgentPath(rest)?.replace(/\/+$/, "");
     const isPressure = agentPath === DISK_PRESSURE_PATH || agentPath === DISK_PRESSURE_STREAM_PATH || agentPath === "/api/v1/pressure";
     const isChanges = agentPath === undefined || agentPath === changesPath;
-    if ((isChanges || isPressure || agentPath === NODE_STATUS_PATH || agentPath === HOLDERS_PATH) && !mayReadChanges()) return c.json({ error: "administrators only" }, 403);
+    // the status routes of an account that is not an administrator go to the agent's view routes (only what the account may open); any other
+    // way to these routes (a method other than GET, a path the hub cannot name) stays refused
+    const statusRoute = isChanges || isPressure || agentPath === NODE_STATUS_PATH;
+    const viewRest = statusRoute && !mayReadChanges() && signedIn() && c.req.method === "GET" && agentPath !== undefined ? VIEW_OF[agentPath] : undefined;
+    if ((statusRoute && !mayReadChanges() && !viewRest) || (agentPath === HOLDERS_PATH && !mayReadChanges())) return c.json({ error: "administrators only" }, 403);
+    // The agent's debug routes (profiles of the process) answer an administrator's claim, or any caller on the agent's own loopback. A hub that reaches its agent over
+    // the loopback (NODES=local=http://127.0.0.1:8081) would make every proxied call a loopback call there, so the hub judges these paths itself: an administrator
+    // only, and never with sign-in off (judged on the normalised path, as for the change stream).
+    const isDebug = agentPath !== undefined && /^\/api\/debug(\/|$)/.test(agentPath);
+    if (isDebug && !(cfg.auth && mayReadChanges())) return c.json({ error: "administrators only" }, 403);
     // a request without a body (content-length 0 and no transfer-encoding) is sent as such, so it uses a pooled connection like a GET; only a real body is streamed on a connection of its own
     const len0 = c.req.header("content-length");
     const hasBody = !["GET", "HEAD"].includes(c.req.method) && (c.req.header("transfer-encoding") !== undefined || (len0 === undefined ? c.req.raw.body !== null : len0 !== "0"));
@@ -1092,7 +1138,8 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     // With sign-in on, every proxied request is the account's until its answer body is over, whatever its method: when the account
     // changes it is cut (a body on its way up fails, so the agent or source drops a partial upload; the answer stops).
     const call = startCall(startsAgentJob(c.req.method, rest));
-    const target = call ? cuttableTarget(base, call.signal) : base;
+    const sendTo = viewRest ? viewAgents.get(c.req.param("node"))! : base;
+    const target = call ? cuttableTarget(sendTo, call.signal) : sendTo;
     const cut = (res: Response) => (call ? cuttableResponse(res, call.signal, call.done) : res);
     try {
       if (isPasswordRoute(c.req.method, rest)) {
@@ -1100,11 +1147,15 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
         const r = await proxyWithVault({ vault, owner: cfg.auth ? vaultOwner() : undefined, ownerHolds: ownerHoldsFor(currentUser()), node: c.req.param("node"), target, method: c.req.method, rest, search: url.search, headers: init.headers as Headers, body: c.req.raw.body, signal: c.req.raw.signal });
         return cut(new Response(r.body, { status: r.status, headers: clean(r.headers, true) }));
       }
-      const r = await target.fetch(rest + url.search, init);
-      const out = cut(new Response(r.body, { status: r.status, headers: clean(r.headers, true) }));
-      const id = currentUser();
+      const r = await target.fetch((viewRest ?? rest) + url.search, init);
       const type = (r.headers.get("content-type") ?? "").toLowerCase();
-      if (app.streams && session !== undefined && upstream && id && (type.startsWith("text/event-stream") || (type.startsWith("application/x-ndjson") && (isChanges || agentPath === DISK_PRESSURE_STREAM_PATH)))) return trackLive(c, out, session, upstream, id);
+      // an answer that never ends by itself (an event stream, the change feed, the disk pressure feed): the drain ends it. Any other answer, a finite NDJSON listing
+      // or search included, is left to finish.
+      const endless = type.startsWith("text/event-stream") || (type.startsWith("application/x-ndjson") && (isChanges || agentPath === DISK_PRESSURE_STREAM_PATH));
+      const cutOut = cut(new Response(r.body, { status: r.status, headers: clean(r.headers, true) }));
+      const out = endless ? longStreams.track(cutOut) : cutOut;
+      const id = currentUser();
+      if (app.streams && session !== undefined && upstream && id && endless) return trackLive(c, out, session, upstream, id);
       return out;
     } catch (e) {
       call?.done();
@@ -1117,9 +1168,10 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
 
   // SPA
   const index = path.join(cfg.staticDir, "index.html");
+  const renderShell = async () => renderIndex(await readFile(index, "utf8"), cfg.brand);
   const page = async (c: import("hono").Context) => {
     try {
-      const html = renderIndex(await readFile(index, "utf8"), cfg.brand);
+      const html = await renderShell();
       return c.html(html, 200, { "Cache-Control": "no-cache", "Content-Security-Policy": shellCsp(html, cfg.brand), "X-Frame-Options": "DENY" });
     } catch {
       return c.text("web UI not built", 503);

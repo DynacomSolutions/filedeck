@@ -10,7 +10,7 @@ Filedeck lets you browse, preview, edit and move files on many machines from one
 
 - 🗂️ **Work in panels.** Two panels (or more) side by side, each on any machine. Use bookmarks, a folder tree and a history of recent folders.
 - 🔁 **Move files between machines.** Drag and drop, or copy and paste, from one machine to another. Bulk jobs show their progress.
-- 👀 **Preview almost anything.** Images, video (converted on the fly when the browser cannot play it), audio, PDF, Markdown, Word, Excel, PowerPoint, OpenDocument and hex.
+- 👀 **Preview almost anything.** Images, video (converted on the fly when the browser cannot play it), audio, PDF, Markdown, 3D models ([viewer](docs/model-viewer.md)), Word, Excel, PowerPoint, OpenDocument and hex.
 - ✏️ **Edit text and code.** A built-in Monaco editor (the editor from VS Code), with a diff view and Git status.
 - 🔍 **Search.** By name, glob or regular expression, and optionally by text inside files.
 - ⚖️ **Compare and sync folders.** Compare two folders by name, size, time or content, then sync them.
@@ -18,6 +18,7 @@ Filedeck lets you browse, preview, edit and move files on many machines from one
 - 🗑️ **Undo mistakes.** Deleted files go to a trash on each volume first.
 - 🌐 **Reach network storage.** SFTP, WebDAV, S3 and SMB sources sit beside your machines.
 - 📏 **Find what fills the disk.** `filedeck du` answers like `du`, from stored folder sizes.
+- 📥 **Read files from a script or an agent.** `filedeck ls`, `cat` and `cp` list, read and download, with resume.
 - 📱 **Use it anywhere.** Dark and light themes, a phone layout, and full keyboard control.
 
 ## A quick tour
@@ -111,6 +112,7 @@ To limit the risk further:
 | [Configuration](docs/configuration.md) | Every environment setting for the agent and the hub, branding |
 | [Archives and passwords](docs/archives-and-passwords.md) | Compress and extract, password-protected files, saved passwords (the vault) |
 | [`filedeck du`](docs/filedeck-du.md) | The disk usage command, its token and the stored sizes file |
+| [`filedeck ls`, `cat`, `cp`](docs/filedeck-fs.md) | Read-only file access from the command line, with resumable downloads |
 | [Grouped storage](docs/storage-groups.md) | Storage rules, the sizes API and CLI, and optional IO pressure |
 | [Change events](docs/change-events.md) | The stream of file changes for other programs: format, filters, cursor, Unix socket, hub API |
 | [Disk pressure](docs/disk-pressure.md) | Live disk load and the cgroups, services, processes and folders that cause it: API, metrics, settings, cost |

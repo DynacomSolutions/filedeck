@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
-import { parseArgs, humanSize, blocks, run, type RunIo, UsageError } from "../src/du-cli.ts";
+import { parseArgs, humanSize, blocks, run, DEFAULT_HUB, USAGE, type RunIo, UsageError } from "../src/du-cli.ts";
 
 test("flags: combined short flags, attached depth, long forms, operands", () => {
   const o = parseArgs(["-sh", "--apparent-size", "--fresh", "--json", "a:/x", "b:/y z"]);
@@ -67,6 +67,26 @@ test("output: children before parent, 1K blocks, apparent size, -h, node prefix"
   await run(["-sh", "--apparent-size", "--fresh", "n:/d"], env, h2.io);
   assert.equal(h2.out.join(""), "3.0K\tn:/d\n");
   assert.match(h2.calls[0]!, /depth=0&fresh=1$/);
+});
+
+test("the hub defaults to https://files.dynacom.dev, in a pod or not, and FILEDECK_URL overrides it", async () => {
+  assert.equal(DEFAULT_HUB, "https://files.dynacom.dev");
+  assert.match(USAGE, /default https:\/\/files\.dynacom\.dev/);
+  assert.doesNotMatch(USAGE, /filedeck\.dynacom\.svc/);
+  const body = { path: "/d", entries: [E("/d", 4096)], cached: false, truncated: false, watched: false };
+  for (const where of [{}, { KUBERNETES_SERVICE_HOST: "10.0.0.1" }]) {
+    const h = harness(() => j(body));
+    assert.equal(await run(["-s", "n:/d"], { ...where, FILEDECK_TOKEN: "tok" }, h.io), 0);
+    assert.match(h.calls[0]!, /^https:\/\/files\.dynacom\.dev\/api\/nodes\/n\/api\/du\?path=%2Fd/);
+  }
+  const g = harness(() => j(body));
+  assert.equal(await run(["-s", "n:/d"], { FILEDECK_URL: "https://other.example//", FILEDECK_TOKEN: "tok" }, g.io), 0);
+  assert.match(g.calls[0]!, /^https:\/\/other\.example\/api\/nodes\/n\/api\/du/);
+  // no token: still a configuration error, and the message does not ask for FILEDECK_URL
+  const m = harness(() => j(body));
+  assert.equal(await run(["-s", "n:/d"], {}, m.io), 2);
+  assert.equal(m.calls.length, 0);
+  assert.doesNotMatch(m.err.join(""), /FILEDECK_URL/);
 });
 
 test("-d N is sent as depth", async () => {

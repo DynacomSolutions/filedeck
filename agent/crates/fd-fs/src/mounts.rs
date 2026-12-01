@@ -345,6 +345,18 @@ fn sizes(path: &Path, network: bool) -> Option<Result<(u64, u64, u64), ()>> {
     }
 }
 
+/// Capacity and used bytes of the file system under `path`, as `statvfs` counts them. `None` when it cannot be read.
+pub fn space_of(path: &Path) -> Option<(u64, u64)> {
+    sizes(path, false)
+        .and_then(Result::ok)
+        .map(|(total, _free, used)| (total, used))
+}
+
+/// Whether a file system type is a network or FUSE one.
+pub fn is_network_fs(fstype: &str) -> bool {
+    network_kind(fstype).is_some()
+}
+
 /// One mount of the system table, with no sizes: what a change watcher needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountEntry {

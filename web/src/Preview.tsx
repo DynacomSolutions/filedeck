@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
 import { SkeletonLines } from "./Skeleton";
 import { canEdit, fileUrl, fmtDate, fmtSize, type Entry } from "./api";
 import { ArchiveView } from "./ArchiveView";
@@ -12,6 +12,8 @@ import { PlainOrCode } from "./PlainOrCode";
 import { Tip } from "./Tooltip";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import * as Ic from "lucide-react";
+
+const ModelView = lazy(() => import("./ModelView").then((m) => ({ default: m.ModelView })));
 
 function Text({ url, path }: { url: string; path: string }) {
   const [t, setT] = useState<string | null>(null);
@@ -60,7 +62,7 @@ function Img({ url, alt }: { url: string; alt: string }) {
   );
 }
 
-export function Preview({ node, entry, onEdit, extra }: { node: string; entry: Entry; onEdit: (node: string, path: string) => void; extra?: ReactNode }) {
+export function Preview({ node, entry, onEdit, extra }: { node: string; entry: Entry; onEdit?: (node: string, path: string) => void; extra?: ReactNode }) {
   const url = fileUrl(node, entry.path);
   const e = extOf(entry.name);
   const [hex, setHex] = useState(false);
@@ -85,7 +87,7 @@ export function Preview({ node, entry, onEdit, extra }: { node: string; entry: E
         <Tip label={entry.path}><b className="pv-title">{entry.name}</b></Tip>
         <span className="muted pv-meta">{fmtSize(entry.size)} · {fmtDate(entry.mtime)}</span>
         <span className="pv-acts">
-          {canEdit(entry) && (
+          {onEdit && canEdit(entry) && (
             <Tip label="Open in the editor"><button type="button" aria-label="Edit" onClick={() => onEdit(node, entry.path)}><Ic.FilePen /><span className="pv-lbl">Edit</span></button></Tip>
           )}
           <Tip label="More actions">
@@ -117,6 +119,10 @@ export function Preview({ node, entry, onEdit, extra }: { node: string; entry: E
           <OfficeView node={node} path={entry.path} ext={e} size={entry.size} />
         ) : kind === "legacy-office" ? (
           <div className="pv-empty muted">Legacy .{e} files cannot be rendered here. Use Hex to inspect, or Download.</div>
+        ) : kind === "model" ? (
+          <Suspense fallback={<SkeletonLines lines={10} />}>
+            <ModelView node={node} path={entry.path} name={entry.name} size={entry.size} mtime={entry.mtime} />
+          </Suspense>
         ) : kind === "markdown" ? (
           <MarkdownView node={node} path={entry.path} />
         ) : (

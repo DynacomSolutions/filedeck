@@ -152,7 +152,7 @@ Lost events (the cursor rules in `docs/change-events.md`):
 | `overflow`, scope node, with `window` | The kernel dropped events | Stat check of every synced prefix, hash only where the stat differs |
 | `reset`, scope filesystem, with a mount path | One mount was not watched | The same check, only for synced prefixes under that mount |
 | `reset`, scope node | The helper stopped or two agents overlapped | Same as `overflow` |
-| `reset` after `since=` | The cursor is too old or from another epoch (journal holds 24 h or 2 GiB) | Same as `overflow` |
+| `reset` after `since=` | The cursor is too old or from another epoch (journal holds 24 h or 256 MiB) | Same as `overflow` |
 | `unwatched` mounts in `ready` | Network or unreachable mounts | The folder is marked `unwatched`. It is not synced and an alert fires (3.10) |
 
 The stat check is a targeted subtree check, not a scan with hashing. For 650 k files it needs 650 k `lstat` calls on warm dentries, which is seconds, with no database write for an unchanged file. A check runs only when a lost-event signal arrives. It never runs on a clock. The metric `filedeck_sync_resync_total{reason}` counts them, and an alert fires when the rate is not near zero (3.10).

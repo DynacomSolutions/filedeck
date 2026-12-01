@@ -108,7 +108,7 @@ Chart values: `agent.pressure.enabled`, `agent.pressure.intervalMs`, `agent.pres
 
 ## API
 
-All routes need the agent token, as the change events do. With sign-in on, the hub allows them for administrators only. A hub API token can read them only with the scope `disk-pressure` (`FILEDECK_API_TOKEN_SCOPES=disk-pressure`): read only, `GET` only. A Kubernetes ServiceAccount token never gets this scope: it reads folder sizes only. The filesystem levels (`/api/v1/pressure`) are a different route and belong to the scope `changes`.
+All routes need the agent token, as the change events do. With sign-in on, an administrator gets the full answer and any other signed-in account gets its own view: the disks that hold a folder it may open, with the folders and workloads it has access to (a process that runs as the account's user id, a cgroup whose processes all do; a virtual account has none), and everything else as one "No access" disk and one "No access" consumer for each disk, with their load only. A hub API token can read them only with the scope `disk-pressure` (`FILEDECK_API_TOKEN_SCOPES=disk-pressure`): read only, `GET` only. A Kubernetes ServiceAccount token never gets this scope: it reads folder sizes only. The filesystem levels (`/api/v1/pressure`) are a different route and belong to the scope `changes`.
 
 ### Agent
 
@@ -169,7 +169,7 @@ The summary is a list of `{node, state, disks:[{name, util, psiFull10}], source,
 
 ## Web view
 
-The status page has a "Disk pressure" section for administrators. Its address is `/status/<node>/disk[/<disk>]`: the node and the disk are path segments, so the address alone reproduces the view. The query string holds the view options: `top` (consumers for each disk, 1 to 100) and `consumer` (`cgroup`, `process` or `path`). Without a node, `/status?section=disk` lists the nodes from the hub summary.
+The "Disk pressure" button in the sidebar (every account) opens the disk pressure view as a panel of the app. Its node, disk and options are part of the app address: `top` (consumers for each disk, 1 to 100), `consumer` (`cgroup`, `process` or `path`), the node and the disk. The old address `/status/<node>/disk[/<disk>]` (and `/status?section=disk`) redirects into the app with the same node, disk and options. Without a node, the panel lists the nodes from the hub summary.
 
 The view shows, for each disk, utilisation, IOPS, throughput, queue depth, await and PSI, a live graph, the filesystem level (`ok`, `reserve`, `critical`) with free space and the loss in 1 and 6 hours, and the top consumers. A folder consumer opens in the file browser.
 

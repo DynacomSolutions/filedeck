@@ -1,9 +1,8 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { SWRConfig } from "swr";
 import { createRoot } from "react-dom/client";
+import "./legacyRedirect";
 import { App } from "./App";
-import { StatusPage } from "./StatusPage";
-import { legacyStorageUrl, statusRoute } from "./statusRoute";
 import { swrConfig } from "./data";
 import "./styles.css";
 import "./accessibility.css";
@@ -24,8 +23,6 @@ import { HubUnreachable, UpdateBanner } from "./PwaScreens";
 installViewportTracking();
 installPwa();
 
-const legacyStorage = legacyStorageUrl(location.pathname, location.search, location.hash);
-if (legacyStorage) history.replaceState(history.state, "", legacyStorage);
 const SignIn = lazy(() => import("./SignIn").then((m) => ({ default: m.SignIn })));
 
 /**
@@ -139,13 +136,12 @@ function Root() {
   if (view === "offline") return <><HubUnreachable retry={() => ask().then(() => {})} /><UpdateBanner /></>;
   // the sign-in chunk loads on demand; a page of an older build may no longer find it, so a failure shows the error screen (with reload), never a blank page
   if (view === "sign-in") return <><ErrorBoundary what="Sign-in" scope="root"><Suspense fallback={null}><SignIn onSignedIn={() => void afterSignIn(shownAs.current, setView)} /></Suspense></ErrorBoundary><UpdateBanner /></>;
-  const status = statusRoute(location.pathname, location.search);
   return (
     <>
       <UpdateBanner />
-      <AccessibilityChrome statusPage={!!status} />
+      <AccessibilityChrome />
       <ErrorBoundary what="Filedeck" scope="root">
-        {status ? <StatusPage initial={status} account={view.auth ? view : undefined} /> : <App account={view.auth ? view : undefined} />}
+        <App account={view.auth ? view : undefined} />
       </ErrorBoundary>
       {retry && <TailnetBanner {...waitProps} />}
     </>

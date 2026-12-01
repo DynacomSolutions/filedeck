@@ -38,6 +38,20 @@ export interface Config {
   procMounts: string;
   groups: GroupRule[];
   groupRulesFile?: string;
+  /** agent: fill the sizes of the group folders by size scans of the lowest priority (FILEDECK_GROUPS_FILL=on, the default; off = never scan for the groups) */
+  groupsFill: boolean;
+  /** agent: the debug profile routes (`/api/debug/heap`, `/cpu-profile`, `/heap-sample`) and the automatic heap sample: one switch (FILEDECK_DEBUG_PROFILING=on; default off, then the routes do not exist) */
+  debugProfiling: boolean;
+  /** agent, with `debugProfiling`: the agent takes one heap sample itself when its heap passes this percentage of its limit (FILEDECK_DEBUG_AUTO_HEAP_PERCENT, default 60; 0 = never) */
+  debugAutoHeapPercent: number;
+  /** agent: folder names, globs or runs of names the fill never scans (FILEDECK_GROUPS_FILL_EXCLUDE, default empty: no folder is left out, because a name matches at any depth and would hide every folder of that name from the sizes) */
+  groupsFillExclude: string[];
+  /** agent: the fill waits this long after each scan (FILEDECK_GROUPS_FILL_GAP_MS, default 2000) */
+  groupsFillGapMs: number;
+  /** agent: the fill stops a scan after this long (FILEDECK_GROUPS_FILL_BUDGET_MS, default 15 min; 0 = no limit) */
+  groupsFillBudgetMs: number;
+  /** agent: no fill scan starts while the V8 heap is above this percentage of its limit (FILEDECK_GROUPS_FILL_PAUSE_HEAP_PERCENT, default 50; 0 = off) */
+  groupsFillPauseHeapPercent: number;
   victoriaMetricsUrl?: string;
   maxUpload: number;
   /** Largest text file the editor will open or save (bytes) */
@@ -50,6 +64,8 @@ export interface Config {
   /** folder diff: agent-side concurrent hash streams and walk entry ceiling */
   hashConcurrency: number;
   walkMaxEntries: number;
+  /** share of the container's CPU limit a size walk may use before it waits (0 = off); see cpu-pace.ts */
+  walkCpuShare: number;
   /** compare index: SQLite directory (empty = in memory), folders kept under change watch (memory only), concurrent directory listings; hub: session spill dir */
   indexDir: string;
   indexWatches: number;
@@ -151,7 +167,7 @@ export interface Config {
   eventsSocket: string;
   /** agent: group that may use the socket (a name or a number; FILEDECK_EVENTS_SOCKET_GROUP); empty = the process's own group */
   eventsSocketGroup: string;
-  /** agent: the event journal keeps at most this many bytes (FILEDECK_EVENTS_JOURNAL_BYTES, default 2 GiB; 0 = memory only) */
+  /** agent: the event journal keeps at most this many bytes (FILEDECK_EVENTS_JOURNAL_BYTES, default 256 MiB, cut to a quarter of the memory limit; 0 = memory only) */
   eventsJournalBytes: number;
   /** agent: and at most this many hours of events (FILEDECK_EVENTS_JOURNAL_HOURS, default 24) */
   eventsJournalHours: number;
@@ -345,6 +361,20 @@ export function tailscaleStartup(cfg: Config, env: NodeJS.ProcessEnv = process.e
 /** `host:port`, an IPv6 host in brackets. */
 export const listenLabel = (l: { host: string; port: number }): string => (l.host.includes(":") ? `[${l.host}]:${l.port}` : `${l.host}:${l.port}`);
 
+/** An `on` or `off` setting, `on` when unset. */
+function onOff(v: string | undefined, name: string): boolean {
+  if (v === undefined || v === "" || v === "on") return true;
+  if (v === "off") return false;
+  throw new Error(`${name} must be on or off`);
+}
+
+/** The one switch of the debug profile routes: off unless it says `on`. */
+function debugSwitch(v: string | undefined): boolean {
+  if (v === undefined || v === "" || v === "off") return false;
+  if (v === "on") return true;
+  throw new Error("FILEDECK_DEBUG_PROFILING must be on or off");
+}
+
 export function loadConfig(env = process.env): Config {
   const vaultFile = env.FILEDECK_VAULT_FILE ?? "/var/lib/filedeck-vault/vault.sqlite";
   const mode = env.FILEDECK_MODE === "hub" ? "hub" : "agent";
@@ -384,6 +414,13 @@ export function loadConfig(env = process.env): Config {
     procMounts: env.FILEDECK_PROC_MOUNTS ?? defaultProcMounts(root),
     groups: mode === "agent" ? loadGroupRules(env.FILEDECK_GROUPS_FILE, env.FILEDECK_NODE ?? "local") : [],
     groupRulesFile: env.FILEDECK_GROUPS_FILE,
+    groupsFill: onOff(env.FILEDECK_GROUPS_FILL, "FILEDECK_GROUPS_FILL"),
+    debugProfiling: debugSwitch(env.FILEDECK_DEBUG_PROFILING),
+    debugAutoHeapPercent: Math.min(100, nonNegativeSetting(env, "FILEDECK_DEBUG_AUTO_HEAP_PERCENT", 60)),
+    groupsFillExclude: parseSizeExclude(env.FILEDECK_GROUPS_FILL_EXCLUDE ?? ""),
+    groupsFillGapMs: nonNegativeSetting(env, "FILEDECK_GROUPS_FILL_GAP_MS", 2000),
+    groupsFillBudgetMs: nonNegativeSetting(env, "FILEDECK_GROUPS_FILL_BUDGET_MS", 15 * 60_000),
+    groupsFillPauseHeapPercent: nonNegativeSetting(env, "FILEDECK_GROUPS_FILL_PAUSE_HEAP_PERCENT", 50),
     victoriaMetricsUrl: mode === "hub" ? env.FILEDECK_VICTORIA_METRICS_URL?.trim() || undefined : undefined,
     maxUpload: Number(env.FILEDECK_MAX_UPLOAD ?? 1024 ** 4),
     maxEdit: Number(env.FILEDECK_MAX_EDIT ?? 5 * 1024 * 1024),
@@ -393,6 +430,7 @@ export function loadConfig(env = process.env): Config {
     jobConcurrency: Number(env.FILEDECK_JOB_CONCURRENCY ?? 2),
     hashConcurrency: Number(env.FILEDECK_HASH_CONCURRENCY ?? 4),
     walkMaxEntries: Number(env.FILEDECK_WALK_MAX_ENTRIES ?? 500_000),
+    walkCpuShare: Number(env.FILEDECK_WALK_CPU_SHARE ?? 0.6),
     indexDir: env.FILEDECK_INDEX_DIR ?? "",
     // the hub keeps its jobs next to the vault (a volume that survives a restart); an agent next to its index
     jobsFile:
@@ -461,7 +499,7 @@ export function loadConfig(env = process.env): Config {
     apiScopes: [...new Set((env.FILEDECK_API_TOKEN_SCOPES ?? "du").split(",").map((x) => x.trim()).filter(Boolean))],
     eventsSocket: env.FILEDECK_EVENTS_SOCKET ?? "",
     eventsSocketGroup: env.FILEDECK_EVENTS_SOCKET_GROUP ?? "",
-    eventsJournalBytes: Math.max(0, Number(env.FILEDECK_EVENTS_JOURNAL_BYTES ?? 2 * 1024 ** 3) || 0),
+    eventsJournalBytes: Math.max(0, Number(env.FILEDECK_EVENTS_JOURNAL_BYTES ?? 256 * 1024 ** 2) || 0),
     eventsJournalHours: Math.max(0, Number(env.FILEDECK_EVENTS_JOURNAL_HOURS ?? 24) || 0),
     eventsLabels: env.FILEDECK_EVENTS_LABELS ?? "",
     pressure: /^(1|on|true|yes)$/i.test(env.FILEDECK_PRESSURE ?? ""),

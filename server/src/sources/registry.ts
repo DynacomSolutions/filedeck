@@ -4,12 +4,13 @@ import type { Config } from "../config.ts";
 import { SftpBackend } from "./sftp.ts";
 import { WebdavBackend } from "./webdav.ts";
 import { S3Backend } from "./s3.ts";
+import { ObjectStoreBackend } from "./objectstore.ts";
 import { SmbBackend } from "./smb.ts";
 import type { Credentials, SourceBackend, SourceConfig } from "./types.ts";
 
 const NAME = /^[a-z0-9][a-z0-9-]{0,31}$/;
 /** Files in a source's Secret that are credentials; each becomes a key of Credentials. */
-const CRED_FILES = ["username", "password", "privateKey", "passphrase", "accessKeyId", "secretAccessKey", "domain", "token"];
+const CRED_FILES = ["username", "password", "privateKey", "passphrase", "accessKeyId", "secretAccessKey", "domain", "token", "endpoint", "region"];
 /** Single-line values lose a trailing newline (secrets created from files often carry one); keys keep theirs. */
 const MULTILINE = new Set(["privateKey"]);
 
@@ -61,6 +62,8 @@ export function createBackend(sc: SourceConfig, creds: () => Promise<Credentials
       return new WebdavBackend(sc, creds);
     case "s3":
       return new S3Backend(sc, creds);
+    case "objectstore":
+      return new ObjectStoreBackend(sc, creds);
     case "smb":
       return new SmbBackend(sc, creds);
     default:

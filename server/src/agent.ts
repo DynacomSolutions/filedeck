@@ -5,6 +5,9 @@ import { randomUUID } from "node:crypto";
 import { Hono } from "hono";
 import { makeAgentJobs, registerJobRoutes } from "./archive-routes.ts";
 import { AgentGroupReader } from "./group-agent.ts";
+import { GroupFill } from "./group-fill.ts";
+import { cgroupMemoryMax, walkRelief as relief } from "./memcg.ts";
+import { GroupRulesFile } from "./group-rules.ts";
 import { registerSizeRoutes } from "./props.ts";
 import { FanWatch, type SizeWriteStats } from "./fanwatch.ts";
 import { MacWatch } from "./macwatch.ts";
@@ -26,12 +29,19 @@ import { registerAgentAuthRoutes } from "./agent-auth-routes.ts";
 import { KeyCheck } from "./agent-keys.ts";
 import { MIN_VIRTUAL_ABI, WorkerPool, landlockForVirtual, type StartWorker } from "./worker-pool.ts";
 import { GateAnswer, accountWorkers, makeWorkerSpecs, rootRequests, workerGate, type AccountWorkers, type WorkerSpecs } from "./agent-workers.ts";
+import { groupsAnswer } from "./group-access.ts";
+import { registerStatusViewRoutes } from "./status-view.ts";
 import { Followers, registerOwnedJobRoutes, sizeAccess } from "./agent-jobs.ts";
 import { registerNodeStatus, StatusEventBus } from "./node-status.ts";
 import { Holders } from "./holders.ts";
 import { registerHolderRoutes } from "./holders-routes.ts";
 import { DirWatchers } from "./events/dirwatch.ts";
 import { LabelRules } from "./events/labels.ts";
+import { heapState } from "./heap.ts";
+import { debugLoopback, registerDebugHeap, structureLines, type EntryCounter } from "./debug-heap.ts";
+import { startAutoSample } from "./heap-autosample.ts";
+import { sizeExcluder } from "./size-exclude.ts";
+import { journalLimit } from "./events/journal.ts";
 import { ownState } from "./events/own-state.ts";
 import { sizeGaugeLines } from "./size-gauges.ts";
 import { PodWatch, inClusterOpener } from "./pod-watch.ts";
@@ -44,6 +54,7 @@ import { PressureCollector } from "./pressure/collector.ts";
 import { PressureWatcher, parseLevels, registerFsPressureRoutes } from "./events/pressure.ts";
 import { iotracePath } from "./pressure/helper.ts";
 import { pressureMetricLines, registerPressureRoutes } from "./pressure/routes.ts";
+import { LoopHealth } from "./loop-health.ts";
 
 export interface AgentOptions {
   /** the account lookup (sign-in on); default: `makeResolver` */
@@ -112,9 +123,16 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
       ),
     );
   }
+  // Liveness and readiness come first and run nothing else: no sign-in check, no audit line, no worker. They answer from the listener of the main thread, so a probe
+  // that waits is a main thread that is stuck, and it says so. `/readyz` turns to 503 from the first moment of a drain (SIGTERM), so no new request is sent here.
+  let draining = false;
+  app.get("/healthz", (c) => c.text("ok"));
+  app.get("/readyz", (c) => (draining ? c.text("draining", 503) : c.text("ok")));
   app.use("*", trustProxies(cfg.trustedProxies));
-  app.use("*", agentAuth(cfg.agentToken));
-  app.use("*", agentUser(cfg, auditSink)); // with auth on: a valid signed user header, or 401
+  // (a debug route called from the loopback of this machine needs neither the agent token nor a claim, and only when the debug routes are on)
+  const debugOpen = debugLoopback(cfg.debugProfiling);
+  app.use("*", agentAuth(cfg.agentToken, debugOpen));
+  app.use("*", agentUser(cfg, auditSink, debugOpen)); // with auth on: a valid signed user header, or 401
   app.use("*", requestGuard({ maxEdit: cfg.maxEdit, audit: { who: `agent:${cfg.node}`, sink: auditSink } }));
   app.use("*", audit(`agent:${cfg.node}`, auditSink));
   app.use("*", (_c, next) => withReadOnly(cfg.root, cfg.readOnly, next)); // the pinned operations re-check where their descriptors really point
@@ -127,7 +145,6 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
 
   app.onError((e, c) => (e instanceof GateAnswer ? e.res : agentError(e, c))); // (a GateAnswer: the account rules refused, sign-in on)
 
-  app.get("/healthz", (c) => c.text("ok"));
   if (cfg.auth && signInLookups) {
     const a = signInLookups;
     registerAgentAuthRoutes(app, { pam, keys, accounts: async () => a });
@@ -140,13 +157,51 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   const files = registerFileRoutes(app, cfg, jobs, feedRef);
   // sign-in on: sizes and jobs follow the account (agent-jobs.ts); off: as before
   const followers = pool && workers ? new Followers(jobs) : undefined;
-  const sizes = registerSizeRoutes(app, cfg, jobs, pool && workers && followers ? sizeAccess(cfg, { pool, workers, jobs, followers }) : undefined);
-  const storageGroups = new AgentGroupReader(cfg, cfg.groups, (p) => sizes.groupSize(p));
-  app.get("/api/groups", async (c) => {
-    if (cfg.auth && c.get("user")?.storageGroups !== true) return c.json({ error: "administrators only" }, 403);
+  const access = pool && workers && followers ? sizeAccess(cfg, { pool, workers, jobs, followers }) : undefined;
+  const sizes = registerSizeRoutes(app, cfg, jobs, access);
+  // The group rules (the rules file may change while the agent runs), and the fill of the group sizes: when the rules are loaded, at start or when the file changes,
+  // a size scan of the lowest priority is queued for each folder that has no stored size (group-fill.ts).
+  const rulesFile = cfg.groupRulesFile ? new GroupRulesFile(cfg.groupRulesFile, cfg.node, { initial: cfg.groups, log: (s) => console.error(s), onChange: (rules) => {
+    storageGroups.rulesChanged();
+    if (cfg.groupsFill) void fill.load(rules).catch((e: Error) => console.error(`groups: the fill of the group sizes failed (${e.message})`));
+  } }) : undefined;
+  const groupRules = () => rulesFile?.current ?? cfg.groups;
+  const storageGroups = new AgentGroupReader(cfg, groupRules, (p) => sizes.groupSize(p));
+  const fillExcluded = sizeExcluder(cfg.groupsFillExclude);
+  const fill = new GroupFill({
+    host: sizes.groupScan,
+    survey: (rules) => storageGroups.survey(rules),
+    stored: (p) => sizes.groupSize(p),
+    log: (s) => console.error(s),
+    revalidateMs: cfg.indexRevalidateMs,
+    exclude: fillExcluded,
+    gapMs: cfg.groupsFillGapMs,
+    budgetMs: cfg.groupsFillBudgetMs,
+    // no new scan while the heap is high or the memory cgroup is tight (the memory relief of the walks is in its back-off)
+    paused: () => relief.holding || (cfg.groupsFillPauseHeapPercent > 0 && heapState().percent > cfg.groupsFillPauseHeapPercent),
+  });
+  storageGroups.fill = fill;
+  // The stale sizes of the group folders are loaded once the watcher is ready and this process holds the writer lease (a size is vouched for only then, without a new
+  // walk): so a rollout does not walk every group folder again. Before that, at start, only the folders with no stored size are listed.
+  let staleWaiting = false;
+  const fillStale = async () => {
+    if (!cfg.groupsFill || !groupRules().length || staleWaiting) return;
+    staleWaiting = true;
     try {
-      return c.json(await storageGroups.read(), 200, { "cache-control": "no-store" });
-    } catch {
+      await sizes.whenWriter();
+      await fill.load(groupRules());
+    } catch (e) {
+      console.error(`groups: the fill of the group sizes failed (${(e as Error).message})`);
+    } finally {
+      staleWaiting = false;
+    }
+  };
+  Object.assign(app, { groupFill: fill, groupRules: rulesFile, sizes }); // (tests read the fill, load a rules file and take a size lock)
+  app.get("/api/groups", async (c) => {
+    try {
+      return await groupsAnswer(c, { auth: cfg.auth, rules: groupRules(), read: () => storageGroups.read(), access });
+    } catch (e) {
+      if (e instanceof GateAnswer) throw e;
       return c.json({ error: "storage groups unavailable" }, 503);
     }
   });
@@ -160,12 +215,15 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   } catch (e) {
     console.error(`FILEDECK_EVENTS_LABELS ignored: ${(e as Error).message}`);
   }
+  // The journal's files sit in the page cache of the pod: a journal as big as the memory limit fills the cgroup (row 253), so it is cut to a quarter of the limit
+  const journalCap = journalLimit(cfg.eventsJournalBytes, cgroupMemoryMax());
+  if (journalCap.clamped) console.error(`event journal: ${cfg.eventsJournalBytes} bytes asked, ${journalCap.bytes} used (a quarter of the memory limit)`);
   const ownJournalDir = cfg.eventsJournalBytes > 0 && cfg.eventsJournalHours > 0 && !cfg.indexDir;
   const journalDir = cfg.eventsJournalBytes > 0 && cfg.eventsJournalHours > 0 ? (cfg.indexDir ? path.join(cfg.indexDir, `changes-${cfg.node}`) : path.join(os.tmpdir(), `filedeck-changes-${cfg.node}-${process.pid}-${randomUUID()}`)) : null;
   const bus = new StatusEventBus({
     node: cfg.node,
     labels,
-    journal: { dir: journalDir, maxBytes: cfg.eventsJournalBytes || undefined, maxAgeMs: cfg.eventsJournalHours * 3600_000 || undefined },
+    journal: { dir: journalDir, maxBytes: journalCap.bytes || undefined, maxAgeMs: cfg.eventsJournalHours * 3600_000 || undefined },
     writer: () => sizes.mayWrite,
     disk: () => sizes.isWriter, // (no usable store, no lease: the journal stays in memory, so two processes never write one folder)
     log: (s) => console.error(s),
@@ -195,12 +253,20 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   Object.assign(app, { fsPressure });
   const fan = process.platform === "darwin"
     ? new MacWatch(sizes, { root, procMounts: cfg.procMounts, bus })
-    : new FanWatch(sizes, { helper: cfg.fanwatch, root, procMounts: cfg.procMounts, handoverMs: cfg.handoverMs, commitMs: cfg.sizeCommitMs, exclude: cfg.sizeExclude, dirtyMax: cfg.sizeDirtyMax, bus, ignorePath: ownState({ node: cfg.node, root, journalDir, stateDir: cfg.indexDir, tmpDir: os.tmpdir() }) });
-  registerNodeStatus(app, cfg, sizes, fan, bus);
+    : new FanWatch(sizes, { onReady: () => void fillStale(), helper: cfg.fanwatch, root, procMounts: cfg.procMounts, handoverMs: cfg.handoverMs, commitMs: cfg.sizeCommitMs, exclude: cfg.sizeExclude, dirtyMax: cfg.sizeDirtyMax, bus, ignorePath: ownState({ node: cfg.node, root, journalDir, stateDir: cfg.indexDir, tmpDir: os.tmpdir() }) });
+  const readNodeStatus = registerNodeStatus(app, cfg, sizes, fan, bus);
   // Who holds what, live (eBPF, docs/holders.md). Off unless the chart sets FILEDECK_HOLDERS; where the kernel or the permissions refuse it, it says so in its answers.
   const holders = new Holders({ helper: cfg.holders, root, ringMb: cfg.holdersRingMb });
   registerHolderRoutes(app, cfg, holders);
   Object.assign(app, { holders });
+  const counters: EntryCounter[] = [() => bus.structureEntries(), () => sizes.structureEntries(), () => (fan instanceof FanWatch ? fan.structureEntries() : {})];
+  registerDebugHeap(app, { enabled: cfg.debugProfiling, auth: cfg.auth, counters });
+  // with the same switch: one heap sample of its own when the heap passes the threshold, kept in the index folder (the node folder of the journal), at most once in 6 hours
+  if (cfg.debugProfiling && cfg.debugAutoHeapPercent > 0 && cfg.indexDir) {
+    startAutoSample({ dir: path.join(cfg.indexDir, "heap-samples"), thresholdPercent: cfg.debugAutoHeapPercent, log: (l) => console.error(l) });
+  }
+  // the views of an account that is not an administrator: only what it may open (status-view.ts)
+  registerStatusViewRoutes(app, { auth: cfg.auth, node: cfg.node, token: cfg.agentToken, access, procRoot: cfg.pressureProcRoot, cgroupRoot: cfg.pressureCgroupRoot, gone: (p) => fs.stat(path.join(cfg.root, p)).then(() => false, (e: NodeJS.ErrnoException) => e.code === "ENOENT"), status: readNodeStatus, bus, collector: pressure, fsPressure });
   const dirs = new DirWatchers(bus, (v) => fan.covers(v));
   feedRef.feed = dirs;
   sizes.covers = (v) => fan.covers(v);
@@ -223,7 +289,9 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
     const g = await sizes.groupSize(v);
     return g ? { bytes: g.bytes, stale: g.stale } : null;
   };
+  const health = new LoopHealth();
   app.get("/metrics", async (c) => {
+    const health_ = await health.lines();
     const gauges = await sizeGaugeLines({
       node: cfg.node,
       paths: cfg.sizeGauges,
@@ -306,6 +374,32 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
         "# HELP filedeck_size_store_write_transactions_total Write transactions sent to the size store writer",
         "# TYPE filedeck_size_store_write_transactions_total counter",
         `filedeck_size_store_write_transactions_total ${sizes.writeTransactions}`,
+        "# HELP filedeck_walk_cpu_paced_seconds_total Time the size walks waited to leave CPU headroom under the container's CPU limit (FILEDECK_WALK_CPU_SHARE)",
+        "# TYPE filedeck_walk_cpu_paced_seconds_total counter",
+        `filedeck_walk_cpu_paced_seconds_total ${(sizes.pace.pacedMs / 1000).toFixed(3)}`,
+        "# HELP filedeck_memcg_relief_charges_total Memory charges the size walks made to let the kernel free dentry and inode cache near the cgroup limit",
+        "# TYPE filedeck_memcg_relief_charges_total counter",
+        `filedeck_memcg_relief_charges_total ${relief.charges}`,
+        "# HELP filedeck_memcg_relief_backoffs_total Times the charges did not help and all walks stopped charging for a back-off",
+        "# TYPE filedeck_memcg_relief_backoffs_total counter",
+        `filedeck_memcg_relief_backoffs_total ${relief.backoffs}`,
+        "# HELP filedeck_memcg_relief_skipped_file_cache_total Checks near the cgroup limit that made no charge because file cache (the event journal) fills it",
+        "# TYPE filedeck_memcg_relief_skipped_file_cache_total counter",
+        `filedeck_memcg_relief_skipped_file_cache_total ${relief.skippedFileCache}`,
+        "# HELP filedeck_groups_fill_excluded_total Group folders the fill left out (FILEDECK_GROUPS_FILL_EXCLUDE)",
+        "# TYPE filedeck_groups_fill_excluded_total counter",
+        `filedeck_groups_fill_excluded_total ${fill.excluded}`,
+        "# HELP filedeck_groups_fill_over_budget_total Fill scans stopped at their time budget (FILEDECK_GROUPS_FILL_BUDGET_MS)",
+        "# TYPE filedeck_groups_fill_over_budget_total counter",
+        `filedeck_groups_fill_over_budget_total ${fill.overBudget}`,
+        "# HELP filedeck_groups_fill_paused_checks_total Times the fill waited because the heap was high or the memory cgroup was tight",
+        "# TYPE filedeck_groups_fill_paused_checks_total counter",
+        `filedeck_groups_fill_paused_checks_total ${fill.pausedChecks}`,
+        "# HELP filedeck_cpu_limit_cores CPU limit of the container in cores, 0 when there is none",
+        "# TYPE filedeck_cpu_limit_cores gauge",
+        `filedeck_cpu_limit_cores ${sizes.pace.limitCores}`,
+        ...structureLines(counters),
+        ...health_,
         ...storageGroups.metrics.lines(),
         ...gauges,
         ...holders.metrics(),
@@ -322,6 +416,10 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   (app as unknown as { startWatcher: () => void }).startWatcher = () => {
     void fan.start();
     holders.start();
+    // the group sizes: scans for what has no stored size, then the watcher keeps them current; the rules file is followed from here on
+    // At start only the folders with no stored size: before the watcher is ready every stored size looks stale. The stale ones are loaded when it is ready (onReady).
+    if (cfg.groupsFill && groupRules().length) void fill.load(groupRules(), { stale: false }).catch((e: Error) => console.error(`groups: the fill of the group sizes failed (${e.message})`));
+    rulesFile?.watch();
     podSource?.start?.();
     // the node-local socket for other services on this machine (off unless FILEDECK_EVENTS_SOCKET is set)
     if (cfg.eventsSocket && !socket)
@@ -335,6 +433,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   let leaving: Promise<void> | undefined;
   const leave = () =>
     (leaving ??= (async () => {
+      draining = true;
       // The slow steps have a limit, then the journal is closed whatever happened: it writes what is pending and the time the watching ended (the next
       // writer's coverage check reads it), and it must do that before the hard exit of the process. The bus is closed here once, and only here.
       await leaveBounded(
@@ -413,8 +512,11 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
 
   (app as unknown as { close: () => Promise<void> }).close = async () => {
     stopTrashWatch?.();
+    rulesFile?.close();
+    fill.close();
     podSource?.close?.();
     sweepAt.clear();
+    health.close();
     pressure?.close();
     fsPressure?.close();
     await leave();
