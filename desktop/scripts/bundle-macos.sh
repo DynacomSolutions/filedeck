@@ -1,8 +1,26 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build FileDeck.app (aarch64-apple-darwin) and package FileDeck-<version>-macos-arm64.zip + .sha256.
-# Signs and notarises when DYNACOM_APPLE_DEVELOPER_ID_P12_BASE64 is configured.
+# Build FileDeck.app (aarch64-apple-darwin) and package FileDeck-<version>-macos-arm64.dmg + .sha256.
+# Signs and notarises FileDeck.app and the DMG when Developer ID and ASC secrets are configured.
+
+if [ "${FILEDECK_REQUIRE_SIGNING:-0}" = "1" ]; then
+  missing=()
+  for var in \
+    DYNACOM_APPLE_DEVELOPER_ID_P12_BASE64 \
+    DYNACOM_APPLE_DEVELOPER_ID_P12_PASSWORD \
+    DYNACOM_APPLE_ASC_KEY_ID \
+    DYNACOM_APPLE_ASC_ISSUER_ID \
+    DYNACOM_APPLE_ASC_KEY_P8_BASE64; do
+    if [ -z "${!var:-}" ]; then
+      missing+=("$var")
+    fi
+  done
+  if [ "${#missing[@]}" -gt 0 ]; then
+    echo "ERROR: FILEDECK_REQUIRE_SIGNING=1 but required Apple signing/notarisation secrets are missing: ${missing[*]}" >&2
+    exit 1
+  fi
+fi
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 REPO_ROOT="$(cd "$ROOT/.." && pwd)"
@@ -10,8 +28,20 @@ VERSION="${FILEDECK_VERSION_NAME:-0.10.1}"
 OUT_DIR="${FILEDECK_MACOS_OUT:-$ROOT/dist}"
 TARGET="aarch64-apple-darwin"
 APP_DIR="$OUT_DIR/FileDeck.app"
+DMG="$OUT_DIR/FileDeck-${VERSION}-macos-arm64.dmg"
+DMG_STAGE="$OUT_DIR/dmg-stage"
 
-rm -rf "$APP_DIR"
+KC=""
+cleanup() {
+  if [ -n "$KC" ]; then
+    security delete-keychain "$KC" >/dev/null 2>&1 || true
+  fi
+  rm -f "$OUT_DIR/cert.p12" "$OUT_DIR/asc.p8" "$OUT_DIR/notarise.zip"
+  rm -rf "$DMG_STAGE"
+}
+trap cleanup EXIT
+
+rm -rf "$APP_DIR" "$DMG_STAGE" "$DMG" "$DMG.sha256"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
 echo "==> Building filedeck-desktop for $TARGET"
@@ -62,21 +92,26 @@ if [ -f "$REPO_ROOT/web/public/favicon.svg" ] && command -v qlmanage >/dev/null 
   rm -rf "$ICONSET" "$PNG"
 fi
 
-# Sign and notarise when Developer ID secrets are provided.
+# Sign and notarise FileDeck.app when Developer ID secrets are provided.
+IDENTITY=""
 if [ -n "${DYNACOM_APPLE_DEVELOPER_ID_P12_BASE64:-}" ]; then
   KC="$OUT_DIR/build.keychain-db"
   KC_PW="$(openssl rand -hex 16)"
-  trap 'security delete-keychain "$KC" >/dev/null 2>&1 || true; rm -f "$OUT_DIR/cert.p12" "$OUT_DIR/asc.p8"' EXIT
   printf '%s' "$DYNACOM_APPLE_DEVELOPER_ID_P12_BASE64" | base64 -d > "$OUT_DIR/cert.p12"
   security create-keychain -p "$KC_PW" "$KC"
   security set-keychain-settings -lut 21600 "$KC"
   security unlock-keychain -p "$KC_PW" "$KC"
   security import "$OUT_DIR/cert.p12" -P "${DYNACOM_APPLE_DEVELOPER_ID_P12_PASSWORD:?}" -A -t cert -f pkcs12 -k "$KC"
+  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PW" "$KC"
   security list-keychain -d user -s "$KC"
   IDENTITY="$(security find-identity -v -p codesigning "$KC" | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -n 1)"
+  if [ -z "$IDENTITY" ]; then
+    echo "ERROR: No Developer ID Application identity found in imported P12." >&2
+    exit 1
+  fi
   codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP_DIR/Contents/MacOS/filedeck"
   codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP_DIR"
-  codesign --verify --strict --verbose=2 "$APP_DIR"
+  codesign --verify --deep --strict --verbose=2 "$APP_DIR"
 
   if [ -n "${DYNACOM_APPLE_ASC_KEY_P8_BASE64:-}" ]; then
     printf '%s' "$DYNACOM_APPLE_ASC_KEY_P8_BASE64" | base64 -d > "$OUT_DIR/asc.p8"
@@ -92,8 +127,27 @@ if [ -n "${DYNACOM_APPLE_DEVELOPER_ID_P12_BASE64:-}" ]; then
   fi
 fi
 
-ZIP="$OUT_DIR/FileDeck-${VERSION}-macos-arm64.zip"
-rm -f "$ZIP" "$ZIP.sha256"
-ditto -c -k --keepParent "$APP_DIR" "$ZIP"
-shasum -a 256 "$ZIP" > "$ZIP.sha256"
-ls -lh "$ZIP" "$ZIP.sha256"
+# Package a compressed UDZO DMG installer containing FileDeck.app and /Applications symlink.
+mkdir -p "$DMG_STAGE"
+ditto "$APP_DIR" "$DMG_STAGE/FileDeck.app"
+ln -s /Applications "$DMG_STAGE/Applications"
+hdiutil create -volname "FileDeck" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG"
+rm -rf "$DMG_STAGE"
+
+# Sign and notarise the DMG when Developer ID and ASC secrets are provided.
+if [ -n "$IDENTITY" ]; then
+  codesign --force --timestamp --sign "$IDENTITY" "$DMG"
+  if [ -n "${DYNACOM_APPLE_ASC_KEY_P8_BASE64:-}" ]; then
+    xcrun notarytool submit "$DMG" \
+      --key "$OUT_DIR/asc.p8" \
+      --key-id "${DYNACOM_APPLE_ASC_KEY_ID:?}" \
+      --issuer "${DYNACOM_APPLE_ASC_ISSUER_ID:?}" \
+      --wait
+    xcrun stapler staple "$DMG"
+    xcrun stapler validate "$DMG"
+    spctl -a -t open --context context:primary-signature -vv "$DMG"
+  fi
+fi
+
+(cd "$OUT_DIR" && shasum -a 256 "$(basename "$DMG")" > "$(basename "$DMG").sha256")
+ls -lh "$DMG" "$DMG.sha256"
