@@ -120,8 +120,10 @@ jobs:
         run: yes | "${ANDROID_HOME:?}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
       - name: Install Android SDK platform 36
         run: |
-          set -euo pipefail
-          yes | "${ANDROID_HOME:?}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" > /dev/null
+          set -eu
+          # Licences are accepted in the previous step. No pipe: `yes` would fail on SIGPIPE.
+          "${ANDROID_HOME:?}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" > /dev/null
+          test -d "$ANDROID_HOME/platforms/android-36"
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.13'
