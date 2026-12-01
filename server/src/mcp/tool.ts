@@ -19,7 +19,7 @@ export function readTool<I extends z.ZodRawShape, O extends z.ZodRawShape>(
   session: McpSession,
   name: string,
   spec: ReadToolSpec<I, O>,
-  run: (args: z.objectOutputType<I, z.ZodTypeAny>, signal: AbortSignal) => Promise<Record<string, unknown>>,
+  run: (args: z.infer<z.ZodObject<I>>, signal: AbortSignal) => Promise<Record<string, unknown>>,
 ): void {
   // a tool that the grant does not name does not exist for the session: it is not listed and a call gets the SDK's "not found"
   if (!session.scope.allowsTool(name)) return;
