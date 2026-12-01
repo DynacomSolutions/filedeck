@@ -70,7 +70,7 @@ const decodePart = (v: string | string[] | undefined): string => {
 
 const denied = (what: string) => new McpError(ErrorCode.InvalidParams, `forbidden: ${what} is outside the grant`);
 
-const record = z.record(z.unknown());
+const record = z.record(z.string(), z.unknown());
 const job = z.object({
   id: z.string(), kind: z.string(), title: z.string(), state: z.string(), node: z.string().describe("the node that runs the job, or `hub` for a hub operation"),
   origin: z.string().optional(), createdAt: z.number().optional(), startedAt: z.number().optional(), finishedAt: z.number().optional(), error: z.string().optional(), progress: z.unknown().optional(),
