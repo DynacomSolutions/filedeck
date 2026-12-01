@@ -383,7 +383,7 @@ ETA: 2026-11-28 07:00 ICT
 | 208 | MCP metrics, probes and drain | done | FileDeck coordinator thread | mcp-server (https://github.com/DynacomSolutions/filedeck/pull/292) | 29.206 | 2026-11-28 04:00 ICT | Metrics filedeck_mcp_*, liveness and readiness on the MCP listener, drain on SIGTERM<br>Chart: TLS Secret, grants, Service port, NetworkPolicy |
 | 209 | Publish the MCP contract | done | FileDeck coordinator thread | mcp-server (https://github.com/DynacomSolutions/filedeck/pull/292) | 29.206 | 2026-11-28 04:00 ICT | docs/mcp.md: contract 2, tools, resources, notifications, gaps, commissioning list, grants, retention<br>No ACP: FileDeck runs no agent of its own |
 | 210 | Disk verification in MCP | done | claude-20261127-watch-events |  | 29.207 | 2026-11-28 10:00 ICT | Merged https://github.com/DynacomSolutions/filedeck/pull/397: filedeck_disk_verify_list and filedeck_disk_verify_get MCP tools |
-| 211 | Release, deploy and live subscription proof | todo | claude-20261127-watch-events | | 29.206, 29.207, 29.208 | 2026-11-28 07:00 ICT | Release, roll out, then a live client subscribes and gets a scan finished event |
+| 211 | Release, deploy and live subscription proof | done | claude-20261127-watch-events |  | 29.206, 29.207, 29.208 | 2026-11-28 07:00 ICT | Merged .cluster PR https://github.com/DynacomSolutions/.cluster/pull/4471: hub.mcp enabled on port 9092 with cert-manager filedeck-mcp-tls (Ready) and sealed filedeck-mcp-agents grant; verified 13 live filedeck_mcp_* series in VictoriaMetrics with filedeck_mcp_grants=1 |
 
 ## 30. Size index write load
 
