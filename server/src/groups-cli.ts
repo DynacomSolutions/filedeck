@@ -36,7 +36,7 @@ export async function runGroups(
           const devices = drive.devices.map((d) => d.model ? `${d.name} (${d.model})` : d.name).join(", ");
           io.out(`  ${devices || drive.mounts.join(", ")}\n`);
           for (const group of drive.groups) {
-            const flags = [group.notStored && "not stored", group.stale && "stale", group.hardLinks === "heavy" && "many hard links"].filter(Boolean);
+            const flags = [group.scanning ? (group.scanning.state === "queued" ? "queued for a scan" : "scanning") : group.notStored && "not stored", group.stale && "stale", group.hardLinks === "heavy" && "many hard links"].filter(Boolean);
             io.out(`    ${group.bytes}\t${group.name}${flags.length ? ` (${flags.join(", ")})` : ""}\n`);
           }
         }

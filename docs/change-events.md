@@ -129,7 +129,7 @@ It is off while `FILEDECK_PRESSURE_LEVELS` is empty. In the chart that is `agent
 {"node":"web1","at":1795600100000,"filesystems":[{"path":"/","level":"ok","availBytes":300000000000,"sizeBytes":500000000000,"freePercent":60,"loss1h":0,"loss6h":0,"growthBreach":false,"at":1795600100000}]}
 ```
 
-It is for administrators when sign-in is on. A hub API token needs the scope `changes` for it. A pod ServiceAccount token cannot read it.
+With sign-in on, an administrator gets every event. Any other signed-in account gets only the events of folders it may open (the agent drops the rest). A hub API token needs the scope `changes` for it. A pod ServiceAccount token cannot read it.
 
 A `pressure` event above `ok`, or a growth breach, also makes the [disk pressure](disk-pressure.md) collector read once, if that feature is on, so that its latest snapshot holds the attribution of that moment.
 
@@ -187,8 +187,8 @@ curl -N -H "X-Filedeck-Token: $TOKEN" \
 Access:
 
 - Sign-in off: the hub is behind your network boundary, as for the rest of the API.
-- Sign-in on: administrators only. Other accounts get `403`. A stream ends when its session ends, as the live feeds do.
-- API token: the token of `FILEDECK_API_TOKEN` may read the stream when `FILEDECK_API_TOKEN_SCOPES` holds `changes` (default: `du` only). With sign-in on, the token acts as `FILEDECK_API_TOKEN_ACCOUNT`, and that account must be an administrator.
+- Sign-in on: an administrator gets every event. Any other signed-in account gets only the events of the folders it may open, the same check as folder sizes. The agent filters on its side (`/api/v1/view/changes`), never the browser, and the stream carries one `noaccess` line (at most once a second, with no time) where events were hidden. The agent subscribes with the kind and the type only and applies `prefix`, `glob` and `label` to the events the account may see, so a filter on a hidden folder changes nothing it is sent. Its cursors are the account's own: opaque, in the shape `<node>:<epoch>:<digits>`, so the gaps do not show how many events were hidden. A move that left a folder the account may not open shows as a delete, and one that came from such a folder shows no `from`. `ready` lists only the mounts the account may open. A stream ends when its session ends, as the live feeds do.
+- API token: the token of `FILEDECK_API_TOKEN` may read the stream when `FILEDECK_API_TOKEN_SCOPES` holds `changes` (default: `du` only). With sign-in on, the token acts as `FILEDECK_API_TOKEN_ACCOUNT`, and the stream holds what that account may see (everything for an administrator account).
 
 ### Slow readers
 
@@ -205,7 +205,7 @@ Each reader has a buffer of 1 MiB on the agent (4 MiB for a hub stream). A reade
 The agent keeps a bounded journal of the encoded lines, so a reader that was away can continue.
 
 - Place: the agent state folder, `changes-<node>/` next to the index files (`FILEDECK_INDEX_DIR`). Without that folder, the journal is a temporary folder that goes away with the process, and the epoch changes at each start.
-- Size: the smaller of 24 hours (`FILEDECK_EVENTS_JOURNAL_HOURS`) and 2 GiB (`FILEDECK_EVENTS_JOURNAL_BYTES`). The agent removes whole segment files from the old end. `0` bytes gives a journal in memory only.
+- Size: the smaller of 24 hours (`FILEDECK_EVENTS_JOURNAL_HOURS`) and 256 MiB (`FILEDECK_EVENTS_JOURNAL_BYTES`, at most a quarter of the pod memory limit). The agent removes whole segment files from the old end. `0` bytes gives a journal in memory only.
 - The last events are also in memory, so a reader that is close behind reads no file.
 - Only the process that holds the writer lease of the agent state writes the journal and serves readers. During a rolling update the new process keeps what it sees, and takes over when the old one stops. A reader that connects before that waits up to 15 seconds, then gets `503`.
 - A new epoch starts when the journal has no segment left, when its `meta.json` is damaged, and whenever the last writer did not stop cleanly: a crash, a failed write, or a lost writer lease. The journal notes `clean` in `meta.json` only after it wrote every event and stopped. A restart after a crash therefore never continues a sequence that the disk may not reach, and readers get a `reset`.

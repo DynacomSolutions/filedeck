@@ -2,7 +2,7 @@
 
 `filedeckd` is the Rust agent of FileDeck. It replaces the TypeScript agent step by step, Mac first.
 The agent has bearer authentication, `/healthz`, `/metrics`, `/api/info`, the read only file routes (mounts, list, stat, read, download, text), the folder sizes (`du`, size jobs and the job list)
-and the change events (a change watcher, `/api/v1/changes`, `/api/events`, `/api/node-status`, the event socket).
+the storage groups (`/api/groups`) and the change events (a change watcher, `/api/v1/changes`, `/api/events`, `/api/node-status`, the event socket).
 On macOS the change watcher is FSEvents. A folder that the watcher keeps current is answered by `du` at once, with no job.
 The web app and the hub do not change.
 
@@ -15,6 +15,7 @@ The web app and the hub do not change.
 | `crates/fd-fs` | confined file access: path resolution under the root, list, stat, ranges, text, mounts |
 | `crates/fd-store` | the folder size store (SQLite), the walker and the `du` tree. Synchronous: the HTTP side runs it on blocking threads |
 | `crates/fd-watch` | the change watcher: FSEvents on macOS, an interim inotify watcher on Linux. The rules (flags, renames, replay, coverage) are plain Rust and tested everywhere |
+| `crates/fd-groups` | the storage groups: the rules file, the engine (totals per rule, the remainder), the access filter, the Linux drive map and the macOS APFS drive map. Port of `server/src/group-*.ts`. No I/O of its own besides `sysfs` |
 | `crates/fd-http` | the axum router, bearer authentication, `/healthz`, `/metrics`, `/api/info`, the file routes, `du`, the size jobs, the job queue, the change routes and the glue between the watcher, the bus and the store |
 | `crates/filedeckd` | the binary: config load, listener, signal handling |
 
@@ -75,6 +76,7 @@ The file is TOML, named by `--config <file>` or `FILEDECK_CONFIG`. Its keys are 
 | `FILEDECK_WATCH_SETTLE_MS` | `watch_settle_ms` | `1000` | a changed folder is read again this long after its last change |
 | `FILEDECK_WATCH_MODIFY_MS` | `watch_modify_ms` | `30000` | a folder with a write that goes on is read again at most this often |
 | `FILEDECK_SIZE_EXCLUDE` | `size_exclude` | `pg_wal,node_modules,target,.git/objects,cargo-target` | folders whose changes never reach the size store (the event stream still has them) |
+| `FILEDECK_GROUPS_FILE` | `groups_file` | none | the JSON file of storage group rules, `{ "<node>": [ { name, paths, exclude?, labels? } ] }`. The agent reads the entry of its own `FILEDECK_NODE` and stops at start when the file is not valid. See `docs/storage-groups.md` |
 | `FILEDECK_EVENTS_JOURNAL_BYTES` | `events_journal_bytes` | 2 GiB | size limit of the event journal; `0` = memory only |
 | `FILEDECK_EVENTS_JOURNAL_HOURS` | `events_journal_hours` | `24` | age limit of the event journal |
 | `FILEDECK_EVENTS_LABELS` | `events_labels` | none | path templates that give events labels, for example `/srv/repos/{org}/{repo}` |

@@ -81,6 +81,12 @@ spec:
             {{- if $.Values.groups }}
             - name: FILEDECK_GROUPS_FILE
               value: /etc/filedeck/groups/rules.json
+            {{- /* on or off; a YAML 1.1 reader turns an unquoted off into false */}}
+            {{- $fill := $.Values.agent.groups.fill | default "on" }}
+            {{- if kindIs "bool" $.Values.agent.groups.fill }}{{ $fill = ternary "on" "off" $.Values.agent.groups.fill }}{{ end }}
+            {{- if not (has $fill (list "on" "off")) }}{{ fail "agent.groups.fill must be on or off" }}{{ end }}
+            - name: FILEDECK_GROUPS_FILL
+              value: {{ $fill | quote }}
             {{- end }}
             - name: FILEDECK_NODE
               value: {{ .name | quote }}
@@ -145,6 +151,13 @@ spec:
             # Disk pressure attribution with eBPF (needs CAP_BPF and CAP_PERFMON, see securityContext; docs/disk-pressure.md).
             - name: FILEDECK_IOTRACE
               value: /usr/local/bin/filedeck-iotrace
+            {{- end }}
+            {{- if $.Values.agent.debug.profiling }}
+            # Debug profile routes and the automatic heap sample (docs/configuration.md); nothing is set, and no pod changes, while agent.debug.profiling is false.
+            - name: FILEDECK_DEBUG_PROFILING
+              value: "on"
+            - name: FILEDECK_DEBUG_AUTO_HEAP_PERCENT
+              value: {{ $.Values.agent.debug.autoHeapPercent | int64 | quote }}
             {{- end }}
             # Folder-size store writes (docs/configuration.md): one commit round per interval, and folders whose changes never reach the store.
             - name: FILEDECK_SIZE_COMMIT_MS

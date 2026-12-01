@@ -162,9 +162,11 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 name = "fd-core"
 version = "0.1.0"
 dependencies = [
+ "fd-groups",
  "rustix",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "toml",
 ]
@@ -193,6 +195,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fd-groups"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "fd-http"
 version = "0.1.0"
 dependencies = [
@@ -201,6 +212,7 @@ dependencies = [
  "fd-core",
  "fd-events",
  "fd-fs",
+ "fd-groups",
  "fd-store",
  "fd-watch",
  "form_urlencoded",

@@ -70,7 +70,7 @@ export function dataCell(c: ColDef, en: Entry, isDir: boolean) {
   const cls = (c.align ? "num" : "txt") + " c-" + c.id;
   switch (c.id) {
     case "size": return <td key={c.id} role="gridcell" className={cls}>{isDir ? "" : fmtSize(en.size)}</td>;
-    case "mtime": return <td key={c.id} role="gridcell" className={cls}>{fmtDate(en.mtime)}</td>;
+    case "mtime": return <td key={c.id} role="gridcell" className={cls}>{en.locked ? <span className="net-badge locked" title="The store hides this by policy (read_all_exclude_tenants): every request on it is refused">hidden by policy</span> : fmtDate(en.mtime)}</td>;
     case "type": return <td key={c.id} role="gridcell" className={cls}>{typeLabel(en, isDir)}</td>;
     case "mode": return <td key={c.id} role="gridcell" className={cls + " mono"}>{fmtMode(en.mode, en.type)}</td>;
     default: return null;

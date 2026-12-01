@@ -173,7 +173,8 @@ export class GroupIO {
   async join(nodes: AgentGroups[], unavailable: string[], sizesOnly = false): Promise<GroupsResult> {
     const bare: StorageNode[] = nodes.map(({ node, drives }) => ({
       node, drives: drives.map((drive) => ({
-        ...drive, groups: drive.groups.map(({ ioDevices: _, ...group }) => group),
+        // (the read-only token gets sizes only, as before: no folder paths)
+        ...drive, groups: drive.groups.map(({ ioDevices: _, paths, ...group }) => sizesOnly || !paths ? group : { ...group, paths }),
       })),
     }));
     if (!this.base || sizesOnly) return { nodes: bare, unavailable, io: { status: "disabled" } };
@@ -191,13 +192,15 @@ export class GroupIO {
         const series = snapshot.byNode.get(node) ?? [];
         const labelSets = new Map(labels.map(({ name, match }) => [name, Object.entries(match)]));
         return { node, drives: drives.map((drive) => {
+          // (the part an account may not open has no device and no IO labels: a size only)
+          if (drive.restricted) return { ...drive, groups: drive.groups.map(({ ioDevices: _, paths: _p, ...group }) => group) };
           const devices = new Set(drive.devices.map((d) => d.name));
           const io = pressure(series.filter((s) => s.metric.device && devices.has(s.metric.device)), "drive");
           return {
             ...drive, io,
             groups: drive.groups.map(({ ioDevices, ...group }) => {
               const match = labelSets.get(group.name);
-              if (group.unattributed || !match?.length) return group;
+              if (group.unattributed || group.restricted || !match?.length) return group;
               const groupDevices = new Set(ioDevices ?? []);
               const groupSeries = series.filter((s) =>
                 match.every(([key, value]) => s.metric[key] === value) &&

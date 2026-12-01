@@ -21,7 +21,7 @@ export interface JournalOptions {
   /** where the segments live; null = memory only */
   dir: string | null;
   node: string;
-  /** keep at most this many bytes on disk (default 2 GiB) */
+  /** keep at most this many bytes on disk (default 256 MiB; the agent cuts it to a quarter of the memory limit, see `journalLimit`) */
   maxBytes?: number;
   /** drop segments whose last event is older than this (default 24 h) */
   maxAgeMs?: number;
@@ -56,7 +56,19 @@ interface Segment {
 
 const SEG = /^seg-(\d{15})\.jsonl$/;
 const segName = (first: number) => `seg-${String(first).padStart(15, "0")}.jsonl`;
-const DEFAULT_MAX_BYTES = 2 * 1024 ** 3;
+const DEFAULT_MAX_BYTES = 256 * 1024 ** 2;
+/** The journal's files are read and written through the page cache, which the memory cgroup of the pod is charged for: it may hold at most this share of the limit. */
+export const JOURNAL_MEMORY_SHARE = 0.25;
+
+/**
+ * The size limit to use for the journal: `requested`, but at most a quarter of the memory limit of the cgroup (`memMax`, 0 = no limit). A 2 GiB journal in a
+ * 2 GiB pod fills the cgroup with page cache (row 253). `clamped` says that the request was cut.
+ */
+export function journalLimit(requested: number, memMax: number): { bytes: number; clamped: boolean } {
+  if (!(requested > 0) || !(memMax > 0)) return { bytes: requested, clamped: false };
+  const cap = Math.floor(memMax * JOURNAL_MEMORY_SHARE);
+  return requested > cap ? { bytes: cap, clamped: true } : { bytes: requested, clamped: false };
+}
 const DEFAULT_MAX_AGE = 24 * 3600_000;
 const FLUSH_BYTES = 256 * 1024;
 const READ_CHUNK = 256 * 1024;
@@ -87,6 +99,8 @@ export class Journal {
   private pendingFirst = 0;
   private pendingLastTime = 0;
   private chain: Promise<void> = Promise.resolve();
+  /** the flush that waits in `chain` and has not started: later calls join it instead of queueing one link per event while the disk lags */
+  private queuedFlush: Promise<void> | null = null;
   private timer: NodeJS.Timeout | undefined;
   private fh: fsp.FileHandle | null = null;
   private opened = false;
@@ -139,6 +153,16 @@ export class Journal {
   /** Time of the newest event on disk or in the ring (0 = none). */
   get lastTime(): number {
     return Math.max(this.pendingLastTime, this.ring.at(-1)?.time ?? 0, this.segs.at(-1)?.lastTime ?? 0);
+  }
+
+  /** Entries held in memory (see EventBus.entries). */
+  structureEntries(): Record<string, number> {
+    return { "journal.ring": this.ring.length, "journal.ringBytes": this.ringBytes, "journal.pending": this.pending.length, "journal.pendingBytes": this.pendingBytes, "journal.segments": this.segs.length };
+  }
+
+  /** the size limit in bytes */
+  get limitBytes(): number {
+    return this.o.maxBytes;
   }
 
   get bytes(): number {
@@ -203,6 +227,8 @@ export class Journal {
         this.epoch = newEpoch();
         this.coveredUntil = 0;
       }
+      // a journal found over the limit (an upgrade that lowered it) shrinks now, not at the first append: old cursors then get a reset
+      await this.trim();
       await this.writeMeta(false); // (the clean mark is cleared while this process writes)
     } catch (e) {
       this.failed = true;
@@ -317,8 +343,16 @@ export class Journal {
       clearTimeout(this.timer);
       this.timer = undefined;
     }
-    this.chain = this.chain.then(() => (this.dropping ? undefined : this.doFlush())).catch((e) => this.fail(e));
-    return this.chain;
+    // (a flush that waits behind a slow disk takes all the lines that are pending when it starts, so a call now joins it: a chain link per event held 30 MiB in the CI test)
+    if (this.queuedFlush) return this.queuedFlush;
+    const queued: Promise<void> = (this.chain = this.chain
+      .then(() => {
+        if (this.queuedFlush === queued) this.queuedFlush = null;
+        return this.dropping ? undefined : this.doFlush();
+      })
+      .catch((e) => this.fail(e)));
+    this.queuedFlush = queued;
+    return queued;
   }
 
   private fail(e: unknown) {

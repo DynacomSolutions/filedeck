@@ -234,6 +234,16 @@ agent:
   resources:
     requests: {cpu: 15m, memory: 48Mi}
     limits: {cpu: "1", memory: 512Mi}
+  groups:
+    # Fill the sizes of the group folders (`groups` above) by size scans of the lowest priority: on or off (FILEDECK_GROUPS_FILL, docs/storage-groups.md).
+    fill: "on"
+  # Debug profile routes (docs/configuration.md): ONE switch, off by default. When true the agent serves GET /api/debug/heap, /api/debug/cpu-profile and
+  # /api/debug/heap-sample (for a signed-in administrator, or a call from the agent's own loopback, for example `kubectl exec ... curl 127.0.0.1`), and takes one
+  # heap sample of its own into `heap-samples/` of the index folder when its heap passes `autoHeapPercent` of its limit (at most one in 6 hours, the newest 3 files
+  # kept; 0 = no automatic sample). When false the routes do not exist (404) and the pod gets no new setting. No heap snapshot is offered.
+  debug:
+    profiling: false
+    autoHeapPercent: 60
   # V8 heap ceiling, below the 512Mi limit (measured agent RSS stays under ~150Mi; the limit is not raised).
   nodeOptions: "--max-old-space-size=320"
   # /healthz tolerance: hostPath agents live on busy shared hosts. 5s timeout, 6 consecutive failures (~1 min) to restart.
@@ -295,8 +305,9 @@ agent:
   # reader that was away can continue from its last cursor. Needs `fanotify.enabled`. See docs/change-events.md.
   events:
     # The journal is a bounded record in the index folder (`indexHostPath`): it keeps at most `maxBytes` and at most `maxHours` of events.
+    # Its files sit in the page cache, which the pod's memory limit counts: keep `maxBytes` well under the limit (the agent cuts it to a quarter of the limit).
     journal:
-      maxBytes: "2147483648"
+      maxBytes: "268435456"
       maxHours: 24
     # Path templates that give events labels, for example "/srv/repos/{org}/{repo}": a `{name}` takes one folder name and becomes the label `name`.
     # A template with more fixed names wins over one with fewer. Example list:
@@ -386,6 +397,19 @@ managedNodes:
     pullPolicy: IfNotPresent
 
 sources: []
+
+# Object stores (S3 API, read only): every bucket of a store shows as a top folder, key prefixes as folders. Standard S3 only
+# (ListBuckets, ListObjectsV2, HeadObject, GetObject with Range), SigV4, path-style. Off by default (an empty list changes nothing).
+# Each entry: name (a-z, 0-9, -), endpoint (http(s) URL), optional region (default "auto"), and existingSecret: the name of a Secret with
+# the keys accessKeyId and secretAccessKey (optional: token, region, endpoint; the Secret's endpoint and region win over the entry's).
+# The Secret is mounted into the hub only; a missing Secret leaves the store offline instead of blocking the hub. With sign-in on, only
+# administrators and accounts with a grant to the store see it. Example for HoardDB:
+#   objectStores:
+#     - name: hoarddb
+#       endpoint: http://hoarddb-objectstore.hoarddb.svc.cluster.local:8080
+#       region: auto
+#       existingSecret: filedeck-s3
+objectStores: []
 
 # Scratch servers for exercising the network sources (SFTP, WebDAV and SMB through rclone/Samba, S3 through MinIO),
 # each on its own emptyDir, no ingress, and a NetworkPolicy that lets only the hub reach them. Off by default. When

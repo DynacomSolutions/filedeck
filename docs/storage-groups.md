@@ -1,6 +1,6 @@
 # Grouped storage
 
-The hub and `filedeck groups` show allocated bytes from completed size-store rows. They do not start a scan.
+The hub and `filedeck groups` show allocated bytes from completed size-store rows. A request for them starts no scan. The agent itself fills the sizes (see "Fill the sizes").
 
 ## Configure groups
 
@@ -20,13 +20,49 @@ groups:
 
 Use absolute folder paths relative to the agent root. The longest prefix takes precedence. An exclusion removes its subtree unless a more specific rule includes it. Without Helm, set `FILEDECK_GROUPS_FILE` on the agent to a JSON file with the same structure.
 
+### Native agents (the Mac)
+
+The Rust agent `filedeckd` answers `GET /api/groups` with the same JSON as the TypeScript agent. It reads `FILEDECK_GROUPS_FILE` at start and refuses to start on a bad file. On a Mac the install script writes the file and sets the variable in the LaunchDaemon.
+
+- The Mac maps drives from `mount` and `diskutil info -plist` (read only). The volumes of one APFS container (`/` and `/System/Volumes/Data`) share one pool of space, so they count as one file system on the container's physical store. Their used bytes are the container's used bytes, so "Unattributed" is the rest of the container.
+- Use real paths. The system volume holds `/System`, `/usr`, `/bin`, `/sbin`. The data volume holds `/Users`, `/Library`, `/Applications`, `/private` and `/opt`, through firmlinks. A rule for `/System` needs `exclude: [/System/Volumes]`.
+- When the agent starts, it queues a size scan for each rule path, exclusion and mount point that has no completed row. The scans run one at a time, and only when no other job of the agent is queued or running. No timer starts them.
+- The agent has no sign-in. A call without a `x-filedeck-user` header gets the full view. A call with `storageGroups` gets the full view. A call with `storageView` gets one "Other (no access)" part per drive, because the agent cannot check what an account may open (the view fails closed).
+
 A group's oldest contributing scan sets its date. A missing cached boundary can leave a known parent total unattributed until the next completed scan. A stale flag means the size store cannot confirm the total, or the scan reported errors. The chart includes unattributed filesystem usage and reports measured overage separately. Hard links count once per directory entry. The view flags heavily linked groups and keeps older link counts unknown until the scanner measures them.
 
 Filedeck counts each filesystem's capacity once. A bind mount's path maps back to its visible source where possible. When Linux reports several physical drives for one device, the view shows them together.
 
+## Fill the sizes
+
+A group has no size until the size store holds a completed scan of each of its folders. The agent makes these scans itself, so a new group does not stay at "Not stored":
+
+- When the agent loads its rules, it lists each folder that a group needs and that has no stored size, or a stale one. It loads them at start, and again when the rules file changes. The agent follows the file by file system events: it ignores the other files of the folder, reads a burst of events once, and watches the folder of the file, so the swap of a mounted ConfigMap counts. It has no timer. A file that does not parse leaves the rules as they were, and the agent logs it.
+- A change of the `groups` value in the chart changes the rules checksum of the agent pods, so the chart restarts them. The agents then fill at start, and each rollout would scan again. To avoid this, at start the agent lists only the folders that have no stored size at all. It lists the stale ones when the change watcher is ready and the process holds the writer lease, because a stored size can be vouched for without a new walk only then. Besides this, a stale size that is younger than the revalidate interval (`FILEDECK_INDEX_REVALIDATE_MS`, 30 minutes) is not scanned again, and a stale size whose last walk had errors is not scanned again either. A folder with no size at all is always scanned.
+- The folders are the rule paths, the exclusions, the other rule paths inside them, and each mount of another filesystem inside them. A folder that does not exist gets no scan.
+- The list is the agent's own, not the job queue. The agent makes one size scan job (job origin `groups`, the lowest priority) only when no other job is queued or running, and the next one when that job ends. So no fill job waits in the queue with the lock of its folder held, and a person's scan of a parent folder, a `du`, the watcher and `refresh=auto` never wait for a fill that has not started. Just before a scan starts, the agent reads the stored size again, and drops a folder that a person scanned while it waited.
+- A person or the CLI who asks for the same folder joins a running fill scan, and the job takes their origin. A person's scan of a folder above or below it, or a fresh rescan of the same folder, cancels the fill scan: the folder goes back to the end of the list, for later.
+- The scan of the fill is in the shared job store only while it runs. It is never handed over: when the agent stops, it deletes the row, and a process that finds such a row from a process that died deletes it too. The next process lists the folders that still have no size.
+- A folder is asked for once for the life of the process, so a rules change lists only the folders it adds. A scan that failed or was cancelled is asked for again at the next load.
+- `FILEDECK_GROUPS_FILL=off` turns the fill off (`on` is the default; the chart value is `agent.groups.fill`): the agent then makes no scan for the groups, and a group stays "Not stored" until something else scans its folders.
+- After the first scan the change watcher keeps the sizes current.
+
+While a group's folders wait or are being scanned, the answer carries `scanning` on the group: `state` (`queued` or `scanning`), `folders`, `done`, and what the running walks have counted (`entries`, `bytes`). The Storage panel shows "Scanning" with this progress, or "Queued", in place of "Not stored", and asks again every 10 seconds while a group scans. `filedeck groups` shows `scanning` or `queued for a scan`. A group with no scan waiting or running and no stored size still shows "Not stored".
+
 ## Read storage totals
 
-Use `GET /api/groups` on the hub. Add `?node=workstation` to request one node. When sign-in is on, machine-wide totals require an administrator account.
+Use `GET /api/groups` on the hub. Add `?node=workstation` to request one node. When sign-in is on, every signed-in account may ask, and each one gets only what it may view in the file panels:
+
+- An administrator sees every group of every node. The read-only token sees what its account sees (everything for an admin account), and never folder paths.
+- Any other account sees the nodes it may use. On them it sees the groups whose folders it may open, with the same check as folder sizes (the account's own rights, and for a virtual account its grants). A group needs every one of its folders open.
+- A drive shows only when the account may open one of its mount points or one of its visible groups. Its mount points show only where the account may open them. A shown drive keeps its sizes and its "Unattributed" part.
+- The bytes of every part that the account has no access to go into "No access": one part per shown drive for hidden groups, and one node-level part for hidden drives. Such a part has a size only, with no group, device, model, mount, capacity, overage or Unattributed figure, so the totals stay right and nothing leaks.
+- A rule may not be named "No access" or "Unattributed": the hub refuses the rules file.
+- A node the account may not use does not appear: not its drives, sizes or group names. `?node=` for such a node answers 404, as for a node that does not exist.
+- An account with no node gets an empty view, not an error.
+- An agent that is older than the hub answers 403 to this request, so a non-admin sees its node as unavailable. Roll the agents first, then the hub.
+
+The Storage panel of the app (the Storage button in the sidebar, or Alt+S) shows this answer. A group that the account may open also lists its folders, and a click opens one in a file panel.
 
 Enable the `groups` token scope to allow the CLI to read sizes. Configure `FILEDECK_URL` and `FILEDECK_TOKEN` as for `filedeck du`. Add `--json` for machine-readable output.
 

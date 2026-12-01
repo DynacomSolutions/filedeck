@@ -263,3 +263,24 @@ test("token scopes: `changes` reads the filesystem levels, `disk-pressure` reads
   assert.equal(await asSa("/api/v1/disk-pressure"), 403);
   assert.equal(await asSa("/api/nodes/a/api/v1/pressure"), 403);
 });
+
+test("the debug routes are never reached by the read-only token or a ServiceAccount token, whatever the scopes or the account behind them", async () => {
+  const all = ["du", "changes", "groups", "disk-pressure"];
+  const mk = (sa: boolean) => {
+    const a = new Hono();
+    // an account that is an administrator behind the token (the `changes` scope needs one): the debug routes still do not open
+    a.use("*", apiTokenAuth("tok", () => ({ kind: "sys", name: "ops", admin: true, epoch: 1 }), all, sa ? { review: async () => ({ ok: true, namespace: "ns", name: "sa" }) as never, sink: () => {} } : undefined));
+    a.all("*", (c) => c.text("reached"));
+    return a;
+  };
+  const jwt = `${Buffer.from("{}").toString("base64url")}.${Buffer.from("{}").toString("base64url")}.x`;
+  for (const [label, app, token] of [["read-only token", mk(false), "tok"], ["ServiceAccount", mk(true), jwt]] as const) {
+    for (const p of ["/api/nodes/a/api/debug/heap", "/api/nodes/a/api/debug/cpu-profile?seconds=1", "/api/nodes/a/api/debug/heap-sample", "/api/nodes/a/api/DEBUG/heap", "/api/nodes/a/api/%64ebug/heap", "/api/nodes/a/api//debug/heap", "/api/debug/heap"]) {
+      const r = await app.request(p, { headers: { "x-filedeck-token": token } });
+      assert.equal(r.status, 403, `${label} ${p}`);
+      assert.match(((await r.json()) as { error: string }).error, /debug routes need a signed-in administrator/, `${label} ${p}`);
+    }
+    // (and what the token may read still works)
+    assert.equal((await app.request("/api/nodes/a/api/du", { headers: { "x-filedeck-token": token } })).status, 200, label);
+  }
+});

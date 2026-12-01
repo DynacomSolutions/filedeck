@@ -1,0 +1,71 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import type { AddressInfo } from "node:net";
+import { serve } from "@hono/node-server";
+import { createHub } from "../src/hub.ts";
+import { loadConfig } from "../src/config.ts";
+
+/**
+ * N1 of the re-check of PR 374: a hub that reaches an agent over the loopback (NODES=local=http://127.0.0.1:8081, docs/development.md) makes every proxied call a loopback
+ * call at the agent, which lets a debug route through without a claim. So the hub itself answers 403 to /api/nodes/<node>/api/debug/* unless the caller is a signed-in
+ * administrator, and always with sign-in off. The fake agent below answers 200 to everything and records the paths it is asked for: a refused call must never arrive.
+ */
+async function fixture(t: { after(fn: () => void): void }, auth: boolean) {
+  const reached: string[] = [];
+  const url = await new Promise<string>((resolve) => {
+    const s = serve({ port: 0, hostname: "127.0.0.1", fetch: (req) => {
+      reached.push(new URL(req.url).pathname);
+      return Response.json({ ok: true });
+    } }, () => resolve(`http://127.0.0.1:${(s.address() as AddressInfo).port}`));
+    t.after(() => s.close());
+  });
+  const hub = createHub(loadConfig({ FILEDECK_MODE: "hub", NODES: `alpha=${url}`, ...(auth ? { FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: "agent-secret", FILEDECK_ADMINS: "operator" } : {}),
+    FILEDECK_VAULT_FILE: ":memory:", FILEDECK_AUTH_FILE: ":memory:", FILEDECK_JOBS_FILE: ":memory:", FILEDECK_PUSH_FILE: ":memory:" }));
+  t.after(() => hub.close());
+  const sys = (name: string) => ({ cookie: `__Host-filedeck=${hub.auth!.sessions.create("sys", name)}` });
+  const virt = (name: string) => {
+    hub.auth!.accounts.create({ name, password: `pw-${name}-123`, admin: false, nodes: { alpha: { runAs: "guest", grants: [{ path: "/srv/share", write: false }] } } });
+    return { cookie: `__Host-filedeck=${hub.auth!.sessions.create("virt", name)}` };
+  };
+  return { hub, reached, sys, virt };
+}
+
+const PATHS = [
+  "/api/nodes/alpha/api/debug/heap",
+  "/api/nodes/alpha/api/debug/cpu-profile?seconds=1",
+  "/api/nodes/alpha/api/debug/heap-sample",
+  "/api/nodes/alpha/api/debug/heap/",
+  "/api/nodes/alpha/API/Debug/heap",
+  "/api/nodes/alpha/api/%64ebug/heap",
+  "/api/nodes/alpha//api/x/../debug/heap",
+  "/api/nodes/alpha/api/debug/heap-snapshot",
+];
+
+test("hub, sign-in on: a caller that is not an administrator never reaches a debug route of an agent, an administrator does", async (t) => {
+  const f = await fixture(t, true);
+  const users = { "an account with grants": f.virt("sharer"), "a system account that is not an administrator": f.sys("bob"), "nobody": {} };
+  for (const [who, headers] of Object.entries(users)) {
+    for (const method of ["GET", "POST"]) {
+      for (const p of PATHS) {
+        const r = await f.hub.request(p, { method, headers });
+        // (nobody is refused earlier still, by the sign-in check, with 401)
+        assert.equal(r.status, who === "nobody" ? 401 : 403, `${who} ${method} ${p}`);
+      }
+    }
+  }
+  assert.deepEqual(f.reached.filter((p) => !p.startsWith("/api/auth/")), [], "a refused call never arrives at the agent (the agent's own account lookups are not calls of the caller)");
+  const admin = f.sys("operator");
+  const ok = await f.hub.request("/api/nodes/alpha/api/debug/heap", { headers: admin });
+  assert.equal(ok.status, 200);
+  assert.deepEqual(f.reached.filter((p) => !p.startsWith("/api/auth/")), ["/api/debug/heap"]);
+  // only the debug routes are judged here: another path of the agent is not made administrators-only by this guard
+  assert.equal((await f.hub.request("/api/nodes/alpha/api/debugger", { headers: users["an account with grants"] })).status, 200);
+});
+
+test("hub, sign-in off: the debug routes of an agent always answer 403 and never reach it", async (t) => {
+  const f = await fixture(t, false);
+  for (const p of PATHS) assert.equal((await f.hub.request(p)).status, 403, p);
+  assert.deepEqual(f.reached, []);
+  // the rest of the proxy is as before
+  assert.equal((await f.hub.request("/api/nodes/alpha/api/info")).status, 200);
+});

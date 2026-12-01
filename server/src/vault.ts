@@ -369,6 +369,14 @@ export class Vault {
     return this.db.prepare(`SELECT 1 FROM entries WHERE node = ?${w} LIMIT 1`).get(node, ...a) !== undefined;
   }
 
+  /**
+   * The vault answers a read: one row of the file is read. It writes nothing and purges nothing (the readiness check calls it every few seconds), and it throws when
+   * the file cannot be read.
+   */
+  probe(): void {
+    this.db.prepare("SELECT 1 FROM entries LIMIT 1").get();
+  }
+
   list(owner?: Owner): VaultEntryView[] {
     this.purge();
     if (!this.tableReady()) return [];

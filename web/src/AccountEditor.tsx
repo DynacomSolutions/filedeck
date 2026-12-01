@@ -352,11 +352,11 @@ export function AccountEditor({
               <ul className="acc-sources">
                 {overview.sources.map((s) => (
                   <li key={s.name}>
-                    <span className="acc-src-name"><bdi>{s.name}</bdi> <span className="muted">{s.type}</span></span>
+                    <span className="acc-src-name"><bdi>{s.name}</bdi> <span className="muted">{s.type === "objectstore" ? "object store, read only" : s.type}</span></span>
                     <Dropdown
                       label={`Access to ${s.name}`}
                       value={form.sources[s.name] ?? "none"}
-                      options={SOURCE_CHOICES}
+                      options={s.type === "objectstore" ? SOURCE_CHOICES.filter((c) => c.value !== "write") : SOURCE_CHOICES}
                       disabled={busy !== ""}
                       onChange={(v) => setForm((f) => ({ ...f, sources: { ...f.sources, [s.name]: v as SourceChoice } }))}
                     />

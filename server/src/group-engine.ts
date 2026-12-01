@@ -79,6 +79,9 @@ export async function groupStorage(
   isStorage: (mount: GroupMount) => boolean,
   // A missing path returns null. Other stat errors return undefined.
   statDevice: (path: string) => Promise<number | null | undefined>,
+  // Called for each folder a group needs a stored size of (its rule paths, and the exclusions and other rule paths inside them), with the stored row
+  // (null: none, or one of another device). Not called for a folder that is gone. The fill of the group sizes reads it (group-fill.ts).
+  visit?: (path: string, row: StoredGroupSize | null, group: string) => void,
 ): Promise<MeasuredDrive[]> {
   const mounts = [...mountTable].sort((a, b) => b.mountpoint.length - a.mountpoint.length);
   const devices = new Map<string, ReturnType<typeof statDevice>>();
@@ -135,7 +138,15 @@ export async function groupStorage(
     vol.groups.set(c.rule.name, group);
     const row = await get(c);
     if (row === "gone") continue;
+    visit?.(c.path, row, c.rule.name);
     if (!row) {
+      // (the folders inside it that the group needs are named too, so the fill asks for them with their parent)
+      if (visit) {
+        for (const child of children.get(c) ?? []) {
+          const item = child.mountBoundary ? "gone" : await get(child);
+          if (item !== "gone") visit(child.path, item, c.rule.name);
+        }
+      }
       group.notStored = true;
       continue;
     }
@@ -144,6 +155,7 @@ export async function groupStorage(
     for (const child of children.get(c) ?? []) {
       const item = await get(child);
       if (item === "gone") continue;
+      if (!child.mountBoundary) visit?.(child.path, item, c.rule.name);
       if (child.mountBoundary && item?.dev !== row.dev) continue;
       if (child.mountBoundary && item && item.scannedAt > row.scannedAt) group.stale = true;
       if (item) deductions.push(item);

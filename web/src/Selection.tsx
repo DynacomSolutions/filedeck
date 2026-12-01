@@ -4,6 +4,8 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { api, canEdit, fileUrl, zipFitsInUrl, zipTicketUrl, zipUrl, type Entry, type OpSpec } from "./api";
 import { setClip } from "./clipboard";
+import { useNodes } from "./data";
+import { isFrozen, selectionActions } from "./objectStore";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { CompressDialog } from "./ArchiveDialog";
 import { ConfirmDialog } from "./Dialogs";
@@ -105,6 +107,10 @@ export interface BarProps {
 }
 
 export function SelectionBar({ refs, panelCount, picked, dests, onClear, onDiff, onStatus }: BarProps) {
+  // An object store (or a source the account only reads) is never changed: a selection in one keeps Download, and nothing is copied into one.
+  const { nodes: nodeList } = useNodes();
+  const frozenNode = (node: string) => isFrozen(nodeList?.find((n) => n.name === node));
+  const anyFrozen = refs.some((r) => frozenNode(r.node));
   const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
   const [compress, setCompress] = useState(false);
   const [confirm, setConfirm] = useState(false);
@@ -121,7 +127,7 @@ export function SelectionBar({ refs, panelCount, picked, dests, onClear, onDiff,
   };
   const destItems = (op: "copy" | "move"): MenuItem[] => {
     const label = op === "copy" ? "Copy" : "Move";
-    const items: MenuItem[] = dests.map((d) => ({
+    const items: MenuItem[] = dests.filter((d) => !frozenNode(d.node)).map((d) => ({
       label: `${label} to ${d.node}:${d.path}`,
       onSelect: () => void queue(label, { op, items: refs.map((x) => ({ node: x.node, path: x.path })), dst: { node: d.node, dir: d.path }, conflict: "ask" }),
     }));
@@ -141,6 +147,8 @@ export function SelectionBar({ refs, panelCount, picked, dests, onClear, onDiff,
     { id: "download", label: "Download", tip: "Download the selection (several items or folders as a zip)", icon: <Ic.Download />, mIcon: Ic.Download, run: () => downloadRefs(refs, onStatus) },
     { id: "trash", label: "Trash", tip: "Move the selection to the trash", icon: <Ic.Trash2 />, mIcon: Ic.Trash2, run: doTrash },
   ];
+  // on a read-only node a selection can be copied out and downloaded; cut and trash would change it
+  const offered = selectionActions(primary, anyFrozen);
   // On a phone the bar is only as wide as the space between the menu and Jobs buttons: show the actions that fit, put the rest in More.
   const hasSel = refs.length > 0;
   useLayoutEffect(() => {
@@ -148,23 +156,23 @@ export function SelectionBar({ refs, panelCount, picked, dests, onClear, onDiff,
     if (!phone || !el || !hasSel) return setFit(Infinity);
     const measure = () => {
       const count = el.querySelector("b");
-      setFit(phoneActionsFit(el.clientWidth, count ? count.scrollWidth : 0, primary.length));
+      setFit(phoneActionsFit(el.clientWidth, count ? count.scrollWidth : 0, offered.length));
     };
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(measure);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [phone, hasSel, refs.length, primary.length]);
-  const shown = primary.slice(0, fit);
-  const hidden = primary.slice(shown.length);
+  }, [phone, hasSel, refs.length, offered.length]);
+  const shown = offered.slice(0, fit);
+  const hidden = offered.slice(shown.length);
   const openMore = (e: React.MouseEvent) => {
     const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
     const diffItem: MenuItem = { label: "Diff files", icon: Ic.Diff, ...(diffable ? { onSelect: () => onDiff(refs[0]!, refs[1]!) } : { disabled: true }) };
     setMenu({
       x: r.left,
       y: r.bottom + 2,
-      items: [
+      items: anyFrozen ? [...hidden.map((a): MenuItem => ({ label: a.label, icon: a.mIcon, onSelect: a.run })), ...(hidden.length ? ["sep" as const] : []), { label: "Copy to...", icon: Ic.CopyPlus, sub: destItems("copy") }, "sep", diffItem] : [
         ...hidden.map((a): MenuItem => ({ label: a.label, icon: a.mIcon, onSelect: a.run, ...(a.id === "trash" ? { danger: true } : {}) })),
         ...(hidden.length ? ["sep" as const] : []),
         { label: "Copy to...", icon: Ic.CopyPlus, sub: destItems("copy") },

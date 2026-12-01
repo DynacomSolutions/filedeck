@@ -69,7 +69,7 @@ test("hub lists node groups, reports unavailable nodes and limits the token to s
   assert.match(await (await hub.request("/metrics")).text(), /filedeck_group_io_requests_total 0/);
 });
 
-test("signed-in group totals require an admin and omit nodes without account access", async (t) => {
+test("signed-in group totals omit nodes without account access (any account may ask: groups-access.test.ts)", async (t) => {
   const groupRequests: string[] = [];
   const server = await new Promise<ReturnType<typeof serve>>((resolve) => {
     const running = serve({ port: 0, hostname: "127.0.0.1", fetch: async (req) => {
@@ -89,7 +89,7 @@ test("signed-in group totals require an admin and omit nodes without account acc
     FILEDECK_AUTH_FILE: ":memory:", FILEDECK_JOBS_FILE: ":memory:", FILEDECK_PUSH_FILE: ":memory:" }));
   t.after(() => hub.close());
   const headers = (name: string) => ({ cookie: `__Host-filedeck=${hub.auth!.sessions.create("sys", name)}` });
-  assert.equal((await hub.request("/api/groups", { headers: headers("reader") })).status, 403);
+  // any signed-in account may ask; it gets only what it may view (groups-access.test.ts). A node where the account does not exist is left out.
   await hub.presence!.refresh("operator");
   const admin = headers("operator");
   const allowed = await hub.request("/api/groups", { headers: admin });

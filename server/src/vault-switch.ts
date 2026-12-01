@@ -264,11 +264,11 @@ export class VaultSwitch implements VaultStore {
     void this.startTakeover();
   }
 
-  /** Readiness: not draining, and the vault answers a real read. */
+  /** Readiness: not draining, and the vault answers a real read without writing. */
   warm(): boolean {
     if (this.draining || this.closed) return false;
     try {
-      this.vault.list();
+      this.vault.probe();
       return true;
     } catch {
       return false;

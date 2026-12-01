@@ -4,8 +4,9 @@
 {{- $tsOn := and .Values.auth.enabled (or $sc.enabled $ts.headers $ts.socket) }}
 {{- $k8sAuth := .Values.k8sAuth }}
 {{- $k8sOn := gt (len $k8sAuth.allow) 0 }}
+{{- $sources := include "filedeck.allSources" . | fromJsonArray }}
 {{- $withSecrets := false }}
-{{- range .Values.sources }}{{ if .secretRef }}{{ $withSecrets = true }}{{ end }}{{ end }}
+{{- range $sources }}{{ if .secretRef }}{{ $withSecrets = true }}{{ end }}{{ end }}
 {{- $metricsPort := int .Values.hub.metricsPort }}
 {{- if or (lt $metricsPort 1024) (gt $metricsPort 65535) (eq $metricsPort (int .Values.port)) }}
 {{- fail "hub.metricsPort must be between 1024 and 65535 and differ from port" }}
@@ -54,7 +55,8 @@ spec:
         {{- end }}
       {{- end }}
     spec:
-      terminationGracePeriodSeconds: 30
+      # Only the ceiling at which the kubelet kills the process. The hub drains by work and not by time (see lifecycle below), so this is not a timer it relies on.
+      terminationGracePeriodSeconds: 120
       automountServiceAccountToken: false
       {{- if and $sc.enabled $sc.stateSecret }}
       serviceAccountName: {{ include "filedeck.name" . }}-hub-tailscale
@@ -252,15 +254,15 @@ spec:
               value: /var/cache/filedeck/diff
             - name: FILEDECK_INDEX_DIR
               value: /var/cache/filedeck/index
-            {{- if .Values.sources }}
+            {{- if $sources }}
             # Network sources: only non-secret fields. Credentials are read from the Secret volumes below.
             - name: FILEDECK_SOURCES
-              value: {{ .Values.sources | toJson | quote }}
+              value: {{ $sources | toJson | quote }}
             {{- end }}
           lifecycle:
-            # Let the endpoints controller drop this pod before the process stops listening (grace period is 30s;
-            # SIGTERM shutdown force-closes sockets after 5s and exits by 15s). Readiness fails at the SIGTERM, and the vault writer role
-            # goes to the new pod there (docs/vault-switchover.md).
+            # Let the endpoints controller drop this pod before the process stops listening. On SIGTERM the hub drains by work (shutdown.ts, untimed):
+            # readiness fails first, the vault writer role goes to the new pod (docs/vault-switchover.md), the listeners stop accepting, the event streams
+            # end, the requests in flight finish, and the process exits when it is drained. The grace period above is only the ceiling at which it is killed.
             preStop:
               exec: {command: ["sleep", "5"]}
           ports:
@@ -272,8 +274,10 @@ spec:
             - name: mcp
               containerPort: {{ $mcp.port }}
             {{- end }}
-          # With the MCP server on, readiness and liveness use its listener. /mcp/readyz and /mcp/healthz also ask the hub's own /healthz on
-          # loopback, so one probe covers both listeners, and /mcp/readyz fails from the first moment of a drain.
+          # With the MCP server on, readiness and liveness use its listener. /mcp/readyz asks the hub's own /readyz on loopback and /mcp/healthz its /healthz,
+          # so one probe covers both listeners, and /mcp/readyz fails from the first moment of a drain.
+          # Readiness is a real warm check (/readyz): the page shell renders and the vault answers a read; it is 503 from the start of a drain. Liveness
+          # stays on the real listener (/healthz, the path the clients use) with generous limits: a busy hub is not killed, a hung listener is within a few minutes.
           readinessProbe:
             {{- if $mcp.enabled }}
             httpGet: {path: /mcp/readyz, port: mcp, scheme: HTTPS}
@@ -282,6 +286,7 @@ spec:
             httpGet: {path: /readyz, port: http}
             {{- end }}
             periodSeconds: 5
+            timeoutSeconds: 5
           startupProbe:
             httpGet: {path: /healthz, port: http}
             periodSeconds: 10
@@ -293,6 +298,8 @@ spec:
             failureThreshold: 6
             {{- else }}
             httpGet: {path: /healthz, port: http}
+            timeoutSeconds: 5
+            failureThreshold: 6
             {{- end }}
             initialDelaySeconds: 5
             periodSeconds: 10
@@ -349,11 +356,11 @@ spec:
               subPath: theme.css
               readOnly: true
             {{- end }}
-            {{- if .Values.sources }}
+            {{- if $sources }}
             # smbclient (SMB sources) keeps small state files; the root filesystem is read-only.
             - name: tmp
               mountPath: /tmp
-            {{- range .Values.sources }}
+            {{- range $sources }}
             {{- if .secretRef }}
             - name: src-{{ .name }}
               mountPath: /var/run/filedeck/sources/{{ .name }}
@@ -510,12 +517,12 @@ spec:
           configMap:
             name: {{ include "filedeck.name" . }}-brand-css
         {{- end }}
-        {{- if .Values.sources }}
+        {{- if $sources }}
         - name: tmp
           emptyDir:
             sizeLimit: 64Mi
         {{- end }}
-        {{- range .Values.sources }}
+        {{- range $sources }}
         {{- if .secretRef }}
         # optional: a missing Secret leaves the source offline ("credentials are missing") instead of blocking the hub.
         - name: src-{{ .name }}

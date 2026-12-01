@@ -1,0 +1,20 @@
+/* The 3D model viewer of the preview pane. Colours come from the app theme (theme.css), so dark and light follow the theme menu. */
+.mv{width:100%;height:100%;min-height:260px;align-self:stretch;display:flex;flex-direction:column;min-width:0;background:var(--surface)}
+.mv-bar{display:flex;flex-wrap:wrap;gap:.3rem;align-items:center;padding:.4rem .7rem;border-bottom:1px solid var(--border);font-size:.78rem}
+.mv-bar button{min-height:26px;min-width:28px;padding:0 .55rem;border-color:transparent;color:var(--muted)}
+.mv-bar button.on{color:var(--fg);background:var(--surface-2)}
+.mv-bar svg{width:14px;height:14px}
+.mv-stage{position:relative;flex:1;min-height:200px;overflow:hidden;background:radial-gradient(ellipse at 50% 35%,var(--surface-2),var(--surface) 78%);outline-offset:-2px}
+.mv-stage:focus-visible{outline:2px solid var(--focus-ring,var(--accent))}
+.mv-canvas{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none}
+.mv-card{position:absolute;inset:0;margin:auto;width:max-content;max-width:calc(100% - 2rem);height:max-content;display:flex;flex-direction:column;align-items:center;gap:.5rem;padding:1rem 1.2rem;text-align:center;font-size:.84rem;border-radius:var(--radius);background:var(--surface);border:1px solid var(--border)}
+.mv-card b{overflow-wrap:anywhere}
+.mv-err{color:var(--fg)}.mv-err svg{color:var(--accent-text)}
+.mv-go{min-height:32px;padding:0 .9rem;margin-top:.2rem}
+.mv-spin{animation:mv-turn 1s linear infinite;color:var(--muted)}
+@keyframes mv-turn{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.mv-spin{animation:none}}
+.mv-info{display:flex;flex-wrap:wrap;gap:.2rem 1rem;padding:.4rem .8rem;border-top:1px solid var(--border);font:.74rem var(--mono,ui-monospace,monospace);color:var(--muted)}
+
+.mv:fullscreen{background:var(--surface)}
+@media (max-width:560px){.mv-lbl{display:none}}

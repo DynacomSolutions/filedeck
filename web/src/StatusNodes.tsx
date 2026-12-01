@@ -18,24 +18,29 @@ export function coveredMountCount(watcher: { covered?: number; coverage: { state
 
 function NodeFacts({ status }: { status: NodeStatus }) {
   const { watcher, journal, roots, sizeStore } = status;
-  const scanned = roots.filter((root) => root.scannedAt !== null);
-  const full = roots.filter((root) => root.fullScan).length;
+  // the roots and mounts the account has no access to are one entry for each list ("No access"): they are not counted
+  const own = roots.filter((root) => !root.restricted);
+  const hidden = roots.some((root) => root.restricted) || watcher.coverage.some((mount) => mount.restricted);
+  const scanned = own.filter((root) => root.scannedAt !== null);
+  const full = own.filter((root) => root.fullScan).length;
   const lastScan = Math.max(0, ...scanned.map((root) => root.scannedAt ?? 0));
   const watched = watcher.coverage.filter((mount) => mount.state === "watched");
   const covered = coveredMountCount(watcher);
   const unwatched = [...new Set([...watcher.unwatchedPaths, ...watcher.coverage.filter((mount) => mount.state === "unwatched").map((mount) => mount.path)])];
-  const uncertain = watcher.coverage.filter((mount) => mount.state === "unknown");
+  const uncertain = watcher.coverage.filter((mount) => mount.state === "unknown" && !mount.restricted);
   return (
     <div className="status-node-grid">
       <section className="status-card">
         <h4>Size scans</h4>
         <dl className="status-facts">
-          <div><dt>First full scan</dt><dd>{full === roots.length ? "Complete for all listed roots" : `${full} of ${roots.length} roots fully scanned`}</dd></div>
+          <div><dt>First full scan</dt><dd>{full === own.length ? "Complete for all listed roots" : `${full} of ${own.length} roots fully scanned`}</dd></div>
           <div><dt>Latest scan or refresh</dt><dd><StatusTime at={lastScan || null} /></dd></div>
           <div><dt>Size store</dt><dd>{sizeStore.damaged ? "Damaged" : sizeStore.available ? "Available" : "Unavailable"}</dd></div>
         </dl>
         <ul className="status-paths" aria-label="Scan roots">
-          {roots.map((root) => <li key={root.path}><code>{root.path}</code><div>{rootState[root.state]}{root.scannedAt !== null && <> · <StatusTime at={root.scannedAt} /></>}</div></li>)}
+          {roots.map((root) => root.restricted
+            ? <li key="restricted" title="You do not have access to this"><strong>No access</strong><div>You do not have access to this</div></li>
+            : <li key={root.path}><code>{root.path}</code><div>{rootState[root.state]}{root.scannedAt !== null && <> · <StatusTime at={root.scannedAt} /></>}</div></li>)}
         </ul>
       </section>
       <section className="status-card">
@@ -53,6 +58,7 @@ function NodeFacts({ status }: { status: NodeStatus }) {
         {watched.length > 0 && <p>Covered · {watched.map((mount) => mount.path).join(", ")}</p>}
         {unwatched.length > 0 && <p>Unwatched · {unwatched.join(", ")}</p>}
         {uncertain.length > 0 && <p>Coverage unknown · {uncertain.map((mount) => mount.path).join(", ")}</p>}
+        {hidden && <p>No access · You do not have access to this</p>}
       </section>
       <section className="status-card">
         <h4>Event journal</h4>

@@ -192,3 +192,48 @@ test("rows of another scope are not visible", () => {
   assert.equal(other.dismiss(v.id), false);
   assert.equal(new JobStore(f).get(v.id, "n")?.cancel, 0);
 });
+
+test("the scans of the fill (origin groups) are never handed over: deleted at the stop, and deleted, not adopted, from a process that died", async () => {
+  // at the stop
+  const f = file();
+  const a = mk(f, 10_000);
+  const fill = a.create("size", "fill", hang, undefined, undefined, { origin: "groups", params: { path: "/x" } });
+  const mine = a.create("size", "person", hang, undefined, undefined, { params: { path: "/y" } });
+  assert.deepEqual(new JobStore(f).list("n").map((r) => r.id).sort(), [fill.id, mine.id].sort());
+  await a.interrupt(50);
+  assert.deepEqual(new JobStore(f).list("n").map((r) => r.id), [mine.id], "the person's job is handed over, the fill's is gone");
+
+  // from a process that died: the rows stay, its lease runs out
+  const g = file();
+  const dead = mk(g);
+  const fill2 = dead.create("size", "fill", hang, undefined, undefined, { origin: "groups", params: { path: "/x" } });
+  const mine2 = dead.create("size", "person", hang, undefined, undefined, { params: { path: "/y" } });
+  const rebuilt: unknown[] = [];
+  const b = mk(g, 50, 100, { size: async (p) => (rebuilt.push(p), { run: async () => "ok" }) });
+  await sleep(70);
+  b.tick();
+  await sleep(30);
+  assert.deepEqual(rebuilt, [{ path: "/y" }], "only the person's job was rebuilt");
+  assert.equal(b.get(fill2.id), undefined);
+  assert.equal(b.get(mine2.id)?.state, "done");
+  assert.equal(new JobStore(g).list("n").some((r) => r.id === fill2.id), false, "the row of the fill is deleted");
+});
+
+test("after a pod takes a job from this one, the queue says it is idle (the fill may go on)", async () => {
+  const f = file();
+  const lease = 2000;
+  const a = mk(f, lease);
+  const b = mk(f, lease);
+  let idle = 0;
+  a.onIdle = () => void idle++;
+  const v = a.create("x", "slow", () => new Promise(() => undefined)); // (a job that does not end when it is aborted)
+  await sleep(10);
+  assert.equal(a.idle, false);
+  await sleep(lease + 100);
+  b.tick(); // b adopts the job of the silent owner
+  a.tick(); // a learns it lost the job
+  await sleep(20);
+  assert.equal(a.idle, true);
+  assert.equal(idle > 0, true, "the idle event came");
+  void v;
+});

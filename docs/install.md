@@ -7,7 +7,7 @@ helm install filedeck ./filedeck-0.3.39.tgz -n filedeck --create-namespace
 kubectl -n filedeck port-forward svc/filedeck 8080:80   # then open http://127.0.0.1:8080
 ```
 
-Each published release also moves the `stable` git tag to the released commit, so Argo CD deployments can track `targetRevision: stable`.
+Each published release adds the immutable git tag `vX.Y.Z` and the chart archive. A release does not move any other tag and does not deploy anything. Pin an Argo CD deployment to a release tag (`targetRevision: vX.Y.Z`) and set `image.tag` to the same version in the same change. Never track a moving ref such as `stable` or `main`: it rolls the deployment on its own, at the moment of the release. The `stable` tag that older releases moved is frozen at v0.8.4 and is not updated any more (see [RELEASING.md](../RELEASING.md)).
 
 The defaults give one agent (`local`, any node) that browses the node's filesystem. Values you will most likely set (all documented in `k8s/values.yaml`):
 
@@ -28,6 +28,7 @@ The defaults give one agent (`local`, any node) that browses the node's filesyst
 | `hub.affinity`, `hub.tolerations` | Hub scheduling; the chart adds a required pod affinity so a rolling update keeps both hubs on one node |
 | `hub.strategy` | Hub rollout, default `RollingUpdate` (surge 1, unavailable 0); `Recreate` stops the old hub first |
 | `sources[]` | Network sources (SFTP, WebDAV, S3, SMB) and the Secrets holding their credentials |
+| `objectStores[]` | Object stores that speak the S3 API (HoardDB): `name`, `endpoint`, `region`, `existingSecret`. Read only, every bucket is a top folder. Off by default (see [Object stores](configuration.md#object-stores)) |
 | `brand` | `name`, `title`, `icon`, `css` and `themeKey`; `cssContent` is chart-only (neutral "Filedeck" when empty) |
 | `mapping.enabled`, `mapping.host` | Optional Emissary / Ambassador Mapping to the hub; with another ingress route to the `filedeck` Service yourself |
 | `testSources.*` | Scratch SFTP, WebDAV, S3 and SMB servers for trying the sources (off; needs SealedSecret ciphertext in `testSources.sealed`) |

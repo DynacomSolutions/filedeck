@@ -7,7 +7,7 @@ import {
 } from "./diskPressure";
 import { checkSignedIn, streamRetryDelay } from "./eventStream";
 import { readNdjson } from "./ndjsonStream";
-import { CONSUMER_KINDS, statusUrl, type StatusRoute } from "./statusRoute";
+import { CONSUMER_KINDS, viewAddress, type StatusRoute } from "./statusRoute";
 
 const RECONNECT_MS = 3000;
 const DEFAULT_TOP = 20;
@@ -116,8 +116,8 @@ function Filesystems({ list }: { list: Filesystem[] }) {
   return (
     <ul className="status-rows" aria-label="Filesystem pressure">
       {list.map((f) => (
-        <li className="status-row disk-fs" key={f.path}>
-          <div><code>{f.path}</code> <Level level={f.level} />{f.growthBreach && <span className="disk-level disk-level-critical">Growth breach</span>}</div>
+        <li className="status-row disk-fs" key={f.path} title={f.restricted ? "You do not have access to this" : undefined}>
+          <div>{f.restricted ? <strong>No access</strong> : <code>{f.path}</code>} {f.restricted && <span className="status-subtitle">You do not have access to this </span>}<Level level={f.level} />{f.growthBreach && <span className="disk-level disk-level-critical">Growth breach</span>}</div>
           <dl className="status-facts">
             <div><dt>Free</dt><dd>{fmtSize(f.availBytes)} of {fmtSize(f.sizeBytes)} ({f.freePercent.toFixed(0)}%)</dd></div>
             <div><dt>Lost in 1 hour</dt><dd>{fmtSize(f.loss1h)}</dd></div>
@@ -139,6 +139,17 @@ function ConsumerTable({ node, consumers }: { node: string; consumers: Consumer[
         <tbody>
           {consumers.map((c) => {
             const folder = consumerFolder(c);
+            if (c.restricted) {
+              // the load of what the account has no access to: one row, with no name, path, process or cgroup
+              return (
+                <tr key={c.id} className="disk-restricted" title="You do not have access to this">
+                  <th scope="row">No access<span className="status-subtitle"> · You do not have access to this</span></th>
+                  <td>–</td>
+                  <td className="num">{fmtRate(c.rIops)}</td><td className="num">{fmtRate(c.wIops)}</td><td className="num">{fmtSize(c.rBps)}/s</td><td className="num">{fmtSize(c.wBps)}/s</td>
+                  <td className="num">–</td>
+                </tr>
+              );
+            }
             return (
               <tr key={c.id}>
                 <th scope="row">
@@ -166,14 +177,14 @@ function Disk({ node, disk, snapshot, points, filesystems, route, navigate }: {
   const consumers = consumersOf(disk, route.consumer);
   const { psi } = snapshot;
   return (
-    <section className="status-card disk-card" aria-labelledby={`disk-${disk.name}`}>
+    <section className="status-card disk-card" aria-labelledby={`disk-${disk.restricted ? "restricted" : disk.name}`}>
       <div className="status-node-head">
-        <h3 id={`disk-${disk.name}`}>{route.disk ? disk.name : <a data-nav href={statusUrl({ ...route, disk: disk.name })} onClick={(e) => {
+        <h3 id={`disk-${disk.restricted ? "restricted" : disk.name}`}>{route.disk || disk.restricted ? disk.name : <a data-nav href={viewAddress({ ...route, disk: disk.name })} onClick={(e) => {
           if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
           e.preventDefault();
           navigate({ ...route, disk: disk.name });
         }}>{disk.name}</a>}</h3>
-        <span className="status-subtitle">{disk.mounts.length ? disk.mounts.join(", ") : "No mount"}</span>
+        <span className="status-subtitle">{disk.restricted ? "You do not have access to this" : disk.mounts.length ? disk.mounts.join(", ") : "No mount"}</span>
         {own.length > 0 && <Level level={worstLevel(own)} />}
       </div>
       <dl className="status-facts" aria-label={`${disk.name} load`}>
@@ -191,8 +202,10 @@ function Disk({ node, disk, snapshot, points, filesystems, route, navigate }: {
       </div>
       <h4>Filesystems</h4>
       <Filesystems list={own} />
-      <h4>Top consumers</h4>
-      <ConsumerTable node={node} consumers={consumers} />
+      {!disk.restricted && <>
+        <h4>Top consumers</h4>
+        <ConsumerTable node={node} consumers={consumers} />
+      </>}
     </section>
   );
 }
@@ -211,7 +224,7 @@ function Summary({ navigate, route }: { route: StatusRoute; navigate: (route: St
       <ul className="status-rows" aria-label="Nodes">
         {data.map((n) => (
           <li className="status-row" key={n.node}>
-            <a data-nav href={statusUrl({ ...route, node: n.node, disk: undefined })} onClick={(e) => {
+            <a data-nav href={viewAddress({ ...route, node: n.node, disk: undefined })} onClick={(e) => {
               if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
               e.preventDefault();
               navigate({ ...route, node: n.node, disk: undefined });
