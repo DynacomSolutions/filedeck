@@ -91,6 +91,7 @@ COPY --from=hostbuild /out/ /usr/local/lib/filedeck/host/
 COPY --from=build /src/node_modules node_modules
 # Dependencies npm could not hoist to the root (a version the web workspace does not share) live beside the server.
 COPY --from=build /src/server/node_modules server/node_modules
+COPY --from=build /src/package.json package.json
 COPY --from=build /src/server/package.json server/package.json
 COPY --from=build /src/server/dist server/dist
 COPY --from=build /src/web/dist web

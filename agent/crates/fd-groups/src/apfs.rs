@@ -46,21 +46,28 @@ fn strip_slice(identifier: &str) -> &str {
     }
 }
 
-fn drive_of(info: &Plist, identifier: &str) -> BlockDrive {
+fn model_of(info: &Plist) -> Option<String> {
+    info.get("MediaName")
+        .and_then(Plist::as_str)
+        .map(|m| m.trim().trim_end_matches(" Media").trim().to_owned())
+        .filter(|m| !m.is_empty())
+}
+
+fn drive_of(cache: &mut Cache<'_>, info: &Plist, identifier: &str) -> BlockDrive {
     let name = info
         .get("ParentWholeDisk")
         .and_then(Plist::as_str)
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| strip_slice(identifier));
-    let model = info
-        .get("MediaName")
-        .and_then(Plist::as_str)
-        .map(|m| m.trim().trim_end_matches(" Media").trim().to_owned())
-        .filter(|m| !m.is_empty());
-    BlockDrive {
-        name: name.to_owned(),
-        model,
+        .unwrap_or_else(|| strip_slice(identifier))
+        .to_owned();
+    let mut model = model_of(info);
+    if model.is_none()
+        && name != identifier
+        && let Some(whole) = cache.info(&format!("/dev/{name}"))
+    {
+        model = model_of(whole);
     }
+    BlockDrive { name, model }
 }
 
 /// The mounts of the `mount` command (`device`, `mount point`, `type`) with the identity of each file system and its drives.
@@ -100,8 +107,8 @@ pub fn describe_apfs(
                 if let Some(c) = container {
                     fs_key = format!("apfs:{c}");
                     for store in &stores {
-                        if let Some(si) = cache.info(&format!("/dev/{store}")) {
-                            drives.push(drive_of(si, store));
+                        if let Some(si) = cache.info(&format!("/dev/{store}")).cloned() {
+                            drives.push(drive_of(&mut cache, &si, store));
                         } else {
                             drives.push(BlockDrive {
                                 name: strip_slice(store).to_owned(),
@@ -110,7 +117,7 @@ pub fn describe_apfs(
                         }
                     }
                 } else {
-                    drives.push(drive_of(&info, &identifier));
+                    drives.push(drive_of(&mut cache, &info, &identifier));
                 }
             }
         }
@@ -228,5 +235,34 @@ mod tests {
         assert_eq!(strip_slice("disk12s1"), "disk12");
         assert_eq!(strip_slice("disk3"), "disk3");
         assert_eq!(strip_slice("disk"), "disk");
+    }
+
+    #[test]
+    fn slice_without_media_name_falls_back_to_parent_whole_disk() {
+        let mut run = |d: &str| match d {
+            "/dev/disk3s5" => Some(volume("disk3", "disk0s2")),
+            "/dev/disk0s2" => Some(plist(
+                "<key>ParentWholeDisk</key><string>disk0</string><key>MediaName</key><string></string>",
+            )),
+            "/dev/disk0" => Some(plist(
+                "<key>MediaName</key><string>APPLE SSD AP2048Z Media</string>",
+            )),
+            _ => None,
+        };
+        let m = describe_apfs(
+            &[(
+                "/dev/disk3s5".to_owned(),
+                "/System/Volumes/Data".to_owned(),
+                "apfs".to_owned(),
+            )],
+            &mut run,
+        );
+        assert_eq!(
+            m[0].drives,
+            [BlockDrive {
+                name: "disk0".to_owned(),
+                model: Some("APPLE SSD AP2048Z".to_owned()),
+            }]
+        );
     }
 }
