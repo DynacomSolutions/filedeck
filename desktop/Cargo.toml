@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/fd-client",
+    "crates/fd-app",
+]
+
+[workspace.package]
+version = "0.10.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+rune = { git = "https://github.com/anomalyco/rune.git", rev = "cbe95190fa10cd69a309ffa26fa9ed92f47721e7" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune.git", rev = "cbe95190fa10cd69a309ffa26fa9ed92f47721e7" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune.git", rev = "cbe95190fa10cd69a309ffa26fa9ed92f47721e7" }
+parley_engine = { git = "https://github.com/anomalyco/rune.git", rev = "cbe95190fa10cd69a309ffa26fa9ed92f47721e7" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune.git", rev = "cbe95190fa10cd69a309ffa26fa9ed92f47721e7" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune.git", rev = "cbe95190fa10cd69a309ffa26fa9ed92f47721e7" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune.git", rev = "cbe95190fa10cd69a309ffa26fa9ed92f47721e7" }
+
+[profile.release]
+strip = true
+lto = "thin"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+unwrap_used = "warn"
+expect_used = "warn"
