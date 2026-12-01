@@ -93,8 +93,8 @@ jobs:
         with:
           name: filedeck-macos-app
           path: |
-            desktop/dist/FileDeck-*-macos-arm64.dmg
-            desktop/dist/FileDeck-*-macos-arm64.dmg.sha256
+            desktop/dist/filedeck-*-macos-arm64.dmg
+            desktop/dist/filedeck-*-macos-arm64.dmg.sha256
           retention-days: 14
 
   android-bundle:
@@ -131,26 +131,42 @@ jobs:
             printf '%s' "$FILEDECK_UPLOAD_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/upload.jks"
             echo "FILEDECK_UPLOAD_KEYSTORE_PATH=$RUNNER_TEMP/upload.jks" >> "$GITHUB_ENV"
           fi
+      - name: Derive Android version name
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          name='0.10.1'
+          if [ "$REF_TYPE" = 'tag' ]; then name="${REF_NAME#desktop-v}"; fi
+          echo "FILEDECK_VERSION_NAME=$name" >> "$GITHUB_ENV"
       - name: Build Android App Bundle (solutions.dynacom.filedeck)
         working-directory: desktop/android
         env:
           FILEDECK_UPLOAD_STORE_PASSWORD: ${{ secrets.FILEDECK_UPLOAD_STORE_PASSWORD }}
           FILEDECK_UPLOAD_KEY_ALIAS: ${{ secrets.FILEDECK_UPLOAD_KEY_ALIAS }}
           FILEDECK_UPLOAD_KEY_PASSWORD: ${{ secrets.FILEDECK_UPLOAD_KEY_PASSWORD }}
-          FILEDECK_VERSION_NAME: '0.10.1'
           FILEDECK_VERSION_CODE: '101'
         run: gradle bundleRelease
+      - name: Stage release-named AAB and checksum
+        run: |
+          set -euo pipefail
+          mkdir -p desktop/dist
+          out="desktop/dist/filedeck-${FILEDECK_VERSION_NAME}-android.aab"
+          cp desktop/android/app/build/outputs/bundle/release/app-release.aab "$out"
+          (cd desktop/dist && sha256sum "$(basename "$out")" > "$(basename "$out").sha256")
       - uses: actions/upload-artifact@v4
         with:
           name: filedeck-android-aab
-          path: desktop/android/app/build/outputs/bundle/release/app-release.aab
+          path: |
+            desktop/dist/filedeck-*-android.aab
+            desktop/dist/filedeck-*-android.aab.sha256
           retention-days: 14
       - name: Publish to Google Play track (when service account is configured)
         if: github.ref_type == 'tag' || inputs.publish == true
         env:
           PLAY_SERVICE_ACCOUNT_JSON_BASE64: ${{ secrets.FILEDECK_PLAY_SERVICE_ACCOUNT_JSON_BASE64 }}
           TRACK: ${{ inputs.track || 'internal' }}
-          FILEDECK_VERSION_NAME: '0.10.1'
           FILEDECK_VERSION_CODE: '101'
         run: |
           set -euo pipefail
@@ -159,7 +175,7 @@ jobs:
             exit 0
           fi
           node desktop/scripts/play-publish.mjs \
-            --aab desktop/android/app/build/outputs/bundle/release/app-release.aab \
+            --aab "desktop/dist/filedeck-${FILEDECK_VERSION_NAME}-android.aab" \
             --version-code "$FILEDECK_VERSION_CODE" \
             --version-name "$FILEDECK_VERSION_NAME" \
             --track "$TRACK"
@@ -189,12 +205,13 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           assets=(
-            release-assets/FileDeck-*-macos-arm64.dmg
-            release-assets/FileDeck-*-macos-arm64.dmg.sha256
-            release-assets/app-release.aab
+            release-assets/filedeck-*-macos-arm64.dmg
+            release-assets/filedeck-*-macos-arm64.dmg.sha256
+            release-assets/filedeck-*-android.aab
+            release-assets/filedeck-*-android.aab.sha256
           )
-          if [ "${#assets[@]}" -ne 3 ]; then
-            echo "ERROR: Expected 3 release assets, found ${#assets[@]}: ${assets[*]}" >&2
+          if [ "${#assets[@]}" -ne 4 ]; then
+            echo "ERROR: Expected 4 release assets, found ${#assets[@]}: ${assets[*]}" >&2
             ls -la release-assets
             exit 1
           fi

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build FileDeck.app (aarch64-apple-darwin, with the filedeckd agent daemon inside) and package FileDeck-<version>-macos-arm64.dmg + .sha256.
+# Build FileDeck.app (aarch64-apple-darwin, with the filedeckd agent daemon inside) and package filedeck-<version>-macos-arm64.dmg + .sha256.
 # Signs and notarises FileDeck.app and the DMG when Developer ID and ASC secrets are configured.
 
 if [ "${FILEDECK_REQUIRE_SIGNING:-0}" = "1" ]; then
@@ -28,7 +28,7 @@ VERSION="${FILEDECK_VERSION_NAME:-0.10.1}"
 OUT_DIR="${FILEDECK_MACOS_OUT:-$ROOT/dist}"
 TARGET="aarch64-apple-darwin"
 APP_DIR="$OUT_DIR/FileDeck.app"
-DMG="$OUT_DIR/FileDeck-${VERSION}-macos-arm64.dmg"
+DMG="$OUT_DIR/filedeck-${VERSION}-macos-arm64.dmg"
 DMG_STAGE="$OUT_DIR/dmg-stage"
 
 KC=""
