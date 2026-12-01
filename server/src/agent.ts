@@ -35,6 +35,8 @@ import { groupsAnswer } from "./group-access.ts";
 import { registerStatusViewRoutes } from "./status-view.ts";
 import { Followers, registerOwnedJobRoutes, sizeAccess } from "./agent-jobs.ts";
 import { registerNodeStatus, StatusEventBus } from "./node-status.ts";
+import { Holders } from "./holders.ts";
+import { registerHolderRoutes } from "./holders-routes.ts";
 import { DirWatchers } from "./events/dirwatch.ts";
 import { LabelRules } from "./events/labels.ts";
 import { heapState } from "./heap.ts";
@@ -258,6 +260,10 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
     ? new MacWatch(sizes, { root, procMounts: cfg.procMounts, bus })
     : new FanWatch(sizes, { onReady: () => void fillStale(), helper: cfg.fanwatch, root, procMounts: cfg.procMounts, handoverMs: cfg.handoverMs, commitMs: cfg.sizeCommitMs, exclude: cfg.sizeExclude, dirtyMax: cfg.sizeDirtyMax, bus, ignorePath: ownState({ node: cfg.node, root, journalDir, stateDir: cfg.indexDir, tmpDir: os.tmpdir() }) });
   const readNodeStatus = registerNodeStatus(app, cfg, sizes, fan, bus);
+  // Who holds what, live (eBPF, docs/holders.md). Off unless the chart sets FILEDECK_HOLDERS; where the kernel or the permissions refuse it, it says so in its answers.
+  const holders = new Holders({ helper: cfg.holders, root, ringMb: cfg.holdersRingMb });
+  registerHolderRoutes(app, cfg, holders);
+  Object.assign(app, { holders });
   const counters: EntryCounter[] = [() => bus.structureEntries(), () => sizes.structureEntries(), () => (fan instanceof FanWatch ? fan.structureEntries() : {})];
   registerDebugHeap(app, { enabled: cfg.debugProfiling, auth: cfg.auth, counters });
   // with the same switch: one heap sample of its own when the heap passes the threshold, kept in the index folder (the node folder of the journal), at most once in 6 hours
@@ -401,6 +407,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
         ...health_,
         ...storageGroups.metrics.lines(),
         ...gauges,
+        ...holders.metrics(),
         ...eventMetrics(bus, (w as { helper?: Record<string, number> }).helper, (w as { caps?: string }).caps),
         ...(pressure ? await pressureMetricLines(pressure) : []),
         "",
@@ -413,6 +420,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   let socket: EventSocket | undefined;
   (app as unknown as { startWatcher: () => void }).startWatcher = () => {
     void fan.start();
+    holders.start();
     // the group sizes: scans for what has no stored size, then the watcher keeps them current; the rules file is followed from here on
     // At start only the folders with no stored size: before the watcher is ready every stored size looks stale. The stale ones are loaded when it is ready (onReady).
     if (cfg.groupsFill && groupRules().length) void fill.load(groupRules(), { stale: false }).catch((e: Error) => console.error(`groups: the fill of the group sizes failed (${e.message})`));
@@ -435,6 +443,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
       // writer's coverage check reads it), and it must do that before the hard exit of the process. The bus is closed here once, and only here.
       await leaveBounded(
         async () => {
+          holders.close();
           await Promise.all([jobs.interrupt(), pool?.close()]);
           await specs?.close(); // (no worker runs any more)
           await fan.handover();

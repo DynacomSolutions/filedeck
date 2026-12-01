@@ -7,7 +7,7 @@ import { looksLikeJwt, type Reviewer } from "./k8s-auth.ts";
 
 /**
  * Optional read-only token (FILEDECK_API_TOKEN on the hub), sent as `X-Filedeck-Token: <token>`. What it may read is set by its scopes
- * (FILEDECK_API_TOKEN_SCOPES, default `du`): `du` is the `filedeck du` CLI, `changes` is the change event stream.
+ * (FILEDECK_API_TOKEN_SCOPES, default `du`): `du` is the `filedeck du` CLI, `changes` is the change event stream, `holders` is the table of who holds what.
  * Authorization is never read or changed, so an ingress login keeps working. When the header is present at all (any value,
  * also empty or repeated) it must equal the token exactly, else 401; this also holds when the feature is off, so an ingress
  * rule "skip login when X-Filedeck-Token is present" can never bypass login. A matching token may call only
@@ -15,7 +15,8 @@ import { looksLikeJwt, type Reviewer } from "./k8s-auth.ts";
  * with scope `groups`: `GET /api/groups` (storage totals only);
  * with scope `changes`: `GET /api/v1/changes`, `GET /api/nodes/<node>/api/v1/changes` and the filesystem levels `GET /api/nodes/<node>/api/v1/pressure`;
  * with scope `disk-pressure`: `GET /api/v1/disk-pressure[/stream|/nodes]` and `GET /api/nodes/<node>/api/v1/disk-pressure[/stream]` (workload names; read only);
- * anything else answers 403 (the debug routes always: they need a signed-in administrator, never a token). A Kubernetes ServiceAccount token never gets `changes`, `disk-pressure` or `groups`.
+ * with scope `holders`: `GET /api/nodes/<node>/api/v1/holders` (read only, the processes that hold a path);
+ * anything else answers 403 (the debug routes always: they need a signed-in administrator, never a token). A Kubernetes ServiceAccount token never gets `changes`, `disk-pressure`, `holders` or `groups`.
  * The header is removed before the request goes to an agent.
  * A Kubernetes projected ServiceAccount token (see k8s-auth.ts) may also come in this header. It is checked with `review`, may read the `du`
  * scope only (never `changes` or `groups`), and each call is written to the audit sink with the ServiceAccount. A wrong token still answers 401.
@@ -34,6 +35,7 @@ declare module "hono" {
 
 const CHANGES = /^\/api\/(?:v1\/(?:changes|pressure)|nodes\/[^/]+\/api\/v1\/(?:changes|pressure))$/;
 const DISK_PRESSURE = /^\/api\/(?:v1\/disk-pressure(?:\/stream|\/nodes)?|nodes\/[^/]+\/api\/v1\/disk-pressure(?:\/stream)?)$/;
+const HOLDERS = /^\/api\/nodes\/[^/]+\/api\/v1\/holders$/;
 const FS_READ = /^\/api\/(?:nodes|nodes\/[^/]+\/api\/fs\/(?:list|stat|read|download))$/;
 
 export function apiTokenAuth(token: string | undefined, account?: () => Identity | { error: string }, scopes: readonly string[] = ["du"], k8s?: { review: Reviewer; sink: (line: string) => void }): MiddlewareHandler {
@@ -60,8 +62,9 @@ export function apiTokenAuth(token: string | undefined, account?: () => Identity
     const changes = granted.includes("changes");
     const groups = granted.includes("groups");
     const diskPressure = granted.includes("disk-pressure");
+    const holders = granted.includes("holders");
     const fsRead = granted.includes("fs-read");
-    const resources = [du && "folder sizes", changes && "change events and filesystem levels", diskPressure && "disk pressure", groups && "grouped storage sizes", fsRead && "file reads"].filter((resource) => typeof resource === "string");
+    const resources = [du && "folder sizes", changes && "change events and filesystem levels", diskPressure && "disk pressure", groups && "grouped storage sizes", holders && "the holders of a path", fsRead && "file reads"].filter((resource) => typeof resource === "string");
     const permitted = new Intl.ListFormat("en-GB", { type: "conjunction" }).format(resources);
     const p = c.req.path;
     // The debug routes (agent.debug.profiling) profile a running agent: a signed-in administrator only. A token never reaches them, whatever its scopes are and whatever
@@ -71,7 +74,7 @@ export function apiTokenAuth(token: string | undefined, account?: () => Identity
       after?.(403);
       return res;
     }
-    const allowed = c.req.method === "GET" && ((du && (DU.test(p) || JOB.test(p))) || (changes && CHANGES.test(p)) || (diskPressure && DISK_PRESSURE.test(p)) || (groups && p === "/api/groups") || (fsRead && FS_READ.test(p)));
+    const allowed = c.req.method === "GET" && ((du && (DU.test(p) || JOB.test(p))) || (changes && CHANGES.test(p)) || (diskPressure && DISK_PRESSURE.test(p)) || (groups && p === "/api/groups") || (holders && HOLDERS.test(p)) || (fsRead && FS_READ.test(p)));
     if (!allowed) {
       const res = c.json({ error: `forbidden: this token may only read ${permitted || "no resources"}` }, 403);
       after?.(403);

@@ -17,6 +17,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { registerHubDiff } from "./diff-hub.ts";
 import { NODE_STATUS_PATH, readHubNodeStatus } from "./node-status.ts";
+import { HOLDERS_PATH } from "./holders-routes.ts";
 import { DISK_PRESSURE_PATH, DISK_PRESSURE_STREAM_PATH, pressureQuery } from "./pressure/routes.ts";
 import { registerOps } from "./ops-routes.ts";
 import type { OpQueue } from "./ops-queue.ts";
@@ -1110,7 +1111,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     // way to these routes (a method other than GET, a path the hub cannot name) stays refused
     const statusRoute = isChanges || isPressure || agentPath === NODE_STATUS_PATH;
     const viewRest = statusRoute && !mayReadChanges() && signedIn() && c.req.method === "GET" && agentPath !== undefined ? VIEW_OF[agentPath] : undefined;
-    if (statusRoute && !mayReadChanges() && !viewRest) return c.json({ error: "administrators only" }, 403);
+    if ((statusRoute && !mayReadChanges() && !viewRest) || (agentPath === HOLDERS_PATH && !mayReadChanges())) return c.json({ error: "administrators only" }, 403);
     // The agent's debug routes (profiles of the process) answer an administrator's claim, or any caller on the agent's own loopback. A hub that reaches its agent over
     // the loopback (NODES=local=http://127.0.0.1:8081) would make every proxied call a loopback call there, so the hub judges these paths itself: an administrator
     // only, and never with sign-in off (judged on the normalised path, as for the change stream).

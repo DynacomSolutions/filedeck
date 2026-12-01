@@ -61,6 +61,10 @@ spec:
       nodeSelector:
         kubernetes.io/hostname: {{ . | quote }}
       {{- end }}
+      {{- if $.Values.agent.holders.ebpf }}
+      # The eBPF holder table reports host pids: its start-up pass and its re-reads name processes by the pid namespace of the helper (docs/holders.md).
+      hostPID: true
+      {{- end }}
       {{- $tol := ternary .tolerations $.Values.agent.tolerations (hasKey . "tolerations") }}
       {{- with $tol }}
       tolerations:
@@ -157,6 +161,13 @@ spec:
             # Disk pressure attribution with eBPF (needs CAP_BPF and CAP_PERFMON, see securityContext; docs/disk-pressure.md).
             - name: FILEDECK_IOTRACE
               value: /usr/local/bin/filedeck-iotrace
+            {{- end }}
+            {{- if $.Values.agent.holders.ebpf }}
+            # The live table of which process holds which file or folder, with eBPF (needs CAP_BPF and CAP_PERFMON and hostPID, see securityContext; docs/holders.md).
+            - name: FILEDECK_HOLDERS
+              value: /usr/local/bin/filedeck-holders
+            - name: FILEDECK_HOLDERS_RING_MB
+              value: {{ $.Values.agent.holders.ringMb | int64 | quote }}
             {{- end }}
             {{- if $.Values.agent.debug.profiling }}
             # Debug profile routes and the automatic heap sample (docs/configuration.md); nothing is set, and no pod changes, while agent.debug.profiling is false.
@@ -280,7 +291,7 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
-              add: ["DAC_OVERRIDE", "DAC_READ_SEARCH", "CHOWN", "FOWNER", "SETUID", "SETGID"{{ if $.Values.agent.fanotify.enabled }}, "SYS_ADMIN"{{ end }}{{ if $.Values.agent.pressure.ebpf }}, "BPF", "PERFMON"{{ end }}{{ if $.Values.auth.enabled }}, "SYS_CHROOT"{{ end }}{{ if and $.Values.agent.pressure.enabled $.Values.agent.pressure.hostPID }}, "SYS_PTRACE"{{ end }}]
+              add: ["DAC_OVERRIDE", "DAC_READ_SEARCH", "CHOWN", "FOWNER", "SETUID", "SETGID"{{ if $.Values.agent.fanotify.enabled }}, "SYS_ADMIN"{{ end }}{{ if or $.Values.agent.pressure.ebpf $.Values.agent.holders.ebpf }}, "BPF", "PERFMON"{{ end }}{{ if $.Values.auth.enabled }}, "SYS_CHROOT"{{ end }}{{ if or (and $.Values.agent.pressure.enabled $.Values.agent.pressure.hostPID) $.Values.agent.holders.ebpf }}, "SYS_PTRACE"{{ end }}]
             readOnlyRootFilesystem: true
             runAsNonRoot: false
             runAsUser: 0
@@ -300,6 +311,12 @@ spec:
               mountPath: /var/cache/filedeck
             - name: index
               mountPath: /var/lib/filedeck
+            {{- if $.Values.agent.holders.ebpf }}
+            # The kernel's type information that the BPF program is matched against when it loads (CO-RE).
+            - name: btf
+              mountPath: /sys/kernel/btf
+              readOnly: true
+            {{- end }}
             {{- if $.Values.agent.events.socket.enabled }}
             - name: events
               mountPath: /run/filedeck-events
@@ -328,6 +345,12 @@ spec:
           hostPath:
             path: {{ default $.Values.agent.indexHostPath .indexHostPath }}
             type: DirectoryOrCreate
+        {{- if $.Values.agent.holders.ebpf }}
+        - name: btf
+          hostPath:
+            path: /sys/kernel/btf
+            type: Directory
+        {{- end }}
         {{- if $.Values.agent.events.socket.enabled }}
         - name: events
           hostPath:

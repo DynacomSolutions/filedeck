@@ -46,6 +46,9 @@ spec:
                     operator: NotIn
                     values: {{ toJson $staticKube }}
       {{- end }}
+      {{- if .Values.agent.holders.ebpf }}
+      hostPID: true
+      {{- end }}
       {{- with .Values.agent.tolerations }}
       tolerations:
         {{- toYaml . | nindent 8 }}
@@ -79,6 +82,10 @@ spec:
             {{- end }}
             {{- if .Values.agent.pressure.ebpf }}
             - {name: FILEDECK_IOTRACE, value: /usr/local/bin/filedeck-iotrace}
+            {{- end }}
+            {{- if .Values.agent.holders.ebpf }}
+            - {name: FILEDECK_HOLDERS, value: /usr/local/bin/filedeck-holders}
+            - {name: FILEDECK_HOLDERS_RING_MB, value: {{ .Values.agent.holders.ringMb | int64 | quote }}}
             {{- end }}
             {{- if .Values.agent.pressure.enabled }}
             - {name: FILEDECK_PRESSURE, value: "1"}
@@ -127,7 +134,7 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: [ALL]
-              add: [DAC_OVERRIDE, DAC_READ_SEARCH, CHOWN, FOWNER, SETUID, SETGID{{ if .Values.agent.fanotify.enabled }}, SYS_ADMIN{{ end }}{{ if .Values.agent.pressure.ebpf }}, BPF, PERFMON{{ end }}{{ if .Values.auth.enabled }}, SYS_CHROOT{{ end }}{{ if and .Values.agent.pressure.enabled .Values.agent.pressure.hostPID }}, SYS_PTRACE{{ end }}]
+              add: [DAC_OVERRIDE, DAC_READ_SEARCH, CHOWN, FOWNER, SETUID, SETGID{{ if .Values.agent.fanotify.enabled }}, SYS_ADMIN{{ end }}{{ if or .Values.agent.pressure.ebpf .Values.agent.holders.ebpf }}, BPF, PERFMON{{ end }}{{ if .Values.auth.enabled }}, SYS_CHROOT{{ end }}{{ if or (and .Values.agent.pressure.enabled .Values.agent.pressure.hostPID) .Values.agent.holders.ebpf }}, SYS_PTRACE{{ end }}]
             readOnlyRootFilesystem: true
             runAsNonRoot: false
             runAsUser: 0
@@ -136,6 +143,9 @@ spec:
             - {name: host, mountPath: /host}
             - {name: tmp, mountPath: /tmp}
             - {name: index, mountPath: /var/lib/filedeck}
+            {{- if .Values.agent.holders.ebpf }}
+            - {name: btf, mountPath: /sys/kernel/btf, readOnly: true}
+            {{- end }}
             {{- if .Values.agent.events.socket.enabled }}
             - {name: events, mountPath: /run/filedeck-events}
             {{- end }}
@@ -149,6 +159,10 @@ spec:
           emptyDir: {}
         - name: index
           hostPath: {path: {{ .Values.agent.indexHostPath }}, type: DirectoryOrCreate}
+        {{- if .Values.agent.holders.ebpf }}
+        - name: btf
+          hostPath: {path: /sys/kernel/btf, type: Directory}
+        {{- end }}
         {{- if .Values.agent.events.socket.enabled }}
         - name: events
           hostPath: {path: {{ .Values.agent.events.socket.hostPath }}, type: DirectoryOrCreate}
