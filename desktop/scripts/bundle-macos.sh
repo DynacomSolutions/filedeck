@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build FileDeck.app (aarch64-apple-darwin) and package FileDeck-<version>-macos-arm64.dmg + .sha256.
+# Build FileDeck.app (aarch64-apple-darwin, with the filedeckd agent daemon inside) and package FileDeck-<version>-macos-arm64.dmg + .sha256.
 # Signs and notarises FileDeck.app and the DMG when Developer ID and ASC secrets are configured.
 
 if [ "${FILEDECK_REQUIRE_SIGNING:-0}" = "1" ]; then
@@ -53,6 +53,21 @@ echo "==> Building filedeck-desktop for $TARGET"
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 cp "$TARGET_DIR/$TARGET/release/filedeck-desktop" "$APP_DIR/Contents/MacOS/filedeck"
 chmod 755 "$APP_DIR/Contents/MacOS/filedeck"
+
+# The agent daemon is its own cargo workspace (agent/) with its own pinned toolchain.
+echo "==> Building filedeckd for $TARGET"
+AGENT_TARGET_DIR="${FILEDECK_AGENT_TARGET_DIR:-$REPO_ROOT/agent/target}"
+(
+  cd "$REPO_ROOT/agent"
+  export CARGO_TARGET_DIR="$AGENT_TARGET_DIR"
+  cargo build --release --locked --target "$TARGET" -p filedeckd
+)
+cp "$AGENT_TARGET_DIR/$TARGET/release/filedeckd" "$APP_DIR/Contents/MacOS/filedeckd"
+chmod 755 "$APP_DIR/Contents/MacOS/filedeckd"
+
+# The migration helper replaces the old standalone daemon (see docs/macos-app-daemon.md).
+cp "$ROOT/scripts/migrate-macos-daemon.sh" "$APP_DIR/Contents/Resources/migrate-macos-daemon.sh"
+chmod 755 "$APP_DIR/Contents/Resources/migrate-macos-daemon.sh"
 
 cat > "$APP_DIR/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -109,6 +124,8 @@ if [ -n "${DYNACOM_APPLE_DEVELOPER_ID_P12_BASE64:-}" ]; then
     echo "ERROR: No Developer ID Application identity found in imported P12." >&2
     exit 1
   fi
+  # sign every inner binary before the bundle, so Gatekeeper and notarisation cover all of them
+  codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP_DIR/Contents/MacOS/filedeckd"
   codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP_DIR/Contents/MacOS/filedeck"
   codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP_DIR"
   codesign --verify --deep --strict --verbose=2 "$APP_DIR"
