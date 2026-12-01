@@ -290,4 +290,30 @@ for bad in 0 70000 -5; do
 done
 "${sidecar[@]}" --set auth.tailscale.sidecar.udpPort=65535 >/dev/null
 
+# Per-node scan deny list (FILEDECK_SCAN_DENY): off by default, per-node overrides global
+test "$(helm template t k8s -s templates/agents.yaml | grep -c 'FILEDECK_SCAN_DENY' || true)" = 0 || { echo "default agent must not render FILEDECK_SCAN_DENY" >&2; exit 1; }
+deny_node=$(helm template t k8s -s templates/agents.yaml --set 'nodes[0].name=hq0' --set 'nodes[0].scanDenyPaths[0]=/' --set 'nodes[1].name=eu3')
+printf '%s\n' "$deny_node" | python3 -c '
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(sys.stdin) if d and d.get("kind") == "Deployment"]
+by_name = {d["metadata"]["name"]: {e["name"]: e.get("value") for e in d["spec"]["template"]["spec"]["containers"][0]["env"]} for d in docs}
+assert by_name["filedeck-agent-hq0"].get("FILEDECK_SCAN_DENY") == "/", by_name["filedeck-agent-hq0"]
+assert "FILEDECK_SCAN_DENY" not in by_name["filedeck-agent-eu3"], by_name["filedeck-agent-eu3"]
+'
+
+# Per-node agent image override: agents.<node>.image or nodes[].image, digest wins over tag
+img_ov=$(helm template t k8s -s templates/agents.yaml \
+  --set 'nodes[0].name=eu4' --set 'nodes[1].name=eu2' --set 'nodes[2].name=hq0' \
+  --set 'agents.eu4.image.tag=0.8.6' \
+  --set 'agents.eu2.image.tag=0.8.6' --set 'agents.eu2.image.digest=sha256:deadbeef' \
+  --set 'nodes[2].image.tag=0.8.7')
+printf '%s\n' "$img_ov" | python3 -c '
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(sys.stdin) if d and d.get("kind") == "Deployment"]
+by_name = {d["metadata"]["name"]: d["spec"]["template"]["spec"]["containers"][0]["image"] for d in docs}
+assert by_name["filedeck-agent-eu4"].endswith(":0.8.6"), by_name
+assert by_name["filedeck-agent-eu2"].endswith("@sha256:deadbeef"), by_name
+assert by_name["filedeck-agent-hq0"].endswith(":0.8.7"), by_name
+'
+
 echo "chart render check passed"

@@ -160,6 +160,7 @@ until_ok() {
   return 1
 }
 state_is() { [[ "$(cat "$state")" == "$1" ]]; }
+hub_patches_is() { test "$(grep -c 'hub patch observed' "$log")" -eq "$1"; }
 pass_done() { [[ -e "$hb/heartbeat" ]]; }
 exited() { ! kill -0 "$pid" 2>/dev/null; }
 poke() { date +%s%N >"$streams/$1"; }
@@ -178,7 +179,7 @@ began=$(date +%s)
 poke nodes
 until_ok state_is "$joined"
 test $(($(date +%s) - began)) -le 5
-until_ok test "$(grep -c 'hub patch observed' "$log")" -eq 2
+until_ok hub_patches_is 2
 grep -q 'join-linux' "$log"
 grep -q '10.42.0.77' "$log"
 grep -q 'endpointslice' "$log"

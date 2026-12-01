@@ -226,11 +226,21 @@ hub:
     #   - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: assistants}}
     #     podSelector: {matchLabels: {app: mcp-client}}
 
+# Per-node agent overrides keyed by node name (for rolling one agent at a time).
+# Example:
+#   agents:
+#     eu4:
+#       image: {tag: "0.8.6"} # or {digest: "sha256:..."} (digest wins over tag)
+agents: {}
+
 agent:
   # Tolerations of every agent pod (static and managed). Empty by default. A `nodes` entry can set its own `tolerations`,
   # which replaces this list for that agent. For a tainted node, for example:
   #   tolerations: [{key: dynacom.dev/reserved, operator: Equal, value: hq, effect: NoSchedule}]
   tolerations: []
+  # Virtual paths (and any ancestor above them) that refuse live du/size scans (FILEDECK_SCAN_DENY); cachedOnly stays allowed.
+  # A `nodes` entry can set its own `scanDenyPaths`, which replaces this list for that agent.
+  scanDenyPaths: []
   resources:
     requests: {cpu: 15m, memory: 48Mi}
     limits: {cpu: "1", memory: 512Mi}
