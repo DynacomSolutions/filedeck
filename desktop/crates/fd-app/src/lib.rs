@@ -4,6 +4,8 @@
 //! disk pressure, cleanup candidate approval (nothing is deleted directly;
 //! approved paths become a reversible hub trash job), and hub settings.
 
+pub mod daemon;
+
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -13,6 +15,8 @@ use fd_client::{
 };
 use rune::tok::{self, motion, type_};
 use rune::{App, AppSpec, Cx, El, TextEdit, col, el, row, text, text_input};
+
+use daemon::{DaemonCtl, DaemonStatus};
 
 const DEFAULT_HUB_URL: &str = "https://files.dynacom.dev";
 
@@ -75,6 +79,11 @@ pub struct AppState {
     pub selected_cleanup: BTreeSet<String>,
     pub status_message: String,
     pub last_error: Option<String>,
+    /// The MacBook Daemon card in Settings. On by default on macOS only.
+    pub show_daemon_card: bool,
+    pub daemon_ctl: DaemonCtl,
+    pub daemon: Option<DaemonStatus>,
+    pub daemon_message: Vec<String>,
 }
 
 impl AppState {
@@ -95,7 +104,12 @@ impl AppState {
             selected_cleanup: BTreeSet::new(),
             status_message: "Ready".to_owned(),
             last_error: None,
+            show_daemon_card: cfg!(target_os = "macos"),
+            daemon_ctl: DaemonCtl::system(),
+            daemon: None,
+            daemon_message: Vec::new(),
         };
+        s.refresh_daemon();
         s.refresh_nodes();
         s
     }
@@ -109,6 +123,45 @@ impl AppState {
 
     pub fn demo() -> Self {
         Self::new(Arc::new(MockBackend::sample()), DEFAULT_HUB_URL)
+    }
+
+    pub fn refresh_daemon(&mut self) {
+        if self.show_daemon_card {
+            self.daemon = Some(self.daemon_ctl.status());
+        }
+    }
+
+    fn apply_daemon_outcome(&mut self, out: daemon::Outcome) {
+        let mut lines: Vec<String> = out.message.lines().map(str::to_owned).collect();
+        if out.needs_sudo {
+            lines.push(
+                "Root rights are needed. Run the command above in Terminal, then press Replace again."
+                    .to_owned(),
+            );
+        }
+        self.daemon_message = lines;
+        if out.ok {
+            self.status_message = "Daemon action finished".to_owned();
+            self.last_error = None;
+        } else {
+            self.last_error = Some("Daemon action failed, see Settings".to_owned());
+        }
+        self.refresh_daemon();
+    }
+
+    pub fn start_daemon(&mut self) {
+        let out = self.daemon_ctl.start_bundled();
+        self.apply_daemon_outcome(out);
+    }
+
+    pub fn stop_daemon(&mut self) {
+        let out = self.daemon_ctl.stop_bundled();
+        self.apply_daemon_outcome(out);
+    }
+
+    pub fn replace_legacy_daemon(&mut self) {
+        let out = self.daemon_ctl.replace_legacy(false);
+        self.apply_daemon_outcome(out);
     }
 
     pub fn reconnect(&mut self) {
@@ -512,10 +565,82 @@ fn view_cleanup(s: &AppState, dark: bool) -> El {
     list
 }
 
+fn view_daemon_card(s: &AppState, dark: bool) -> El {
+    let t = tok::theme(dark);
+    let accent = tok::accent(0, dark);
+    let mut card = col()
+        .w_full()
+        .gap(6.0)
+        .padding(10.0)
+        .radius(8.0)
+        .fill(t.card)
+        .child(text("MacBook Daemon").font(type_::BODY).color(t.text));
+    match &s.daemon {
+        Some(d) => {
+            for line in d.lines() {
+                card = card.child(text(line).font(type_::LABEL).color(t.text_secondary));
+            }
+        }
+        None => {
+            card = card.child(
+                text("Daemon status not read yet")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+            );
+        }
+    }
+    let legacy = s.daemon.as_ref().is_some_and(DaemonStatus::legacy_detected);
+    let replace_label = if legacy {
+        "Replace legacy daemon"
+    } else {
+        "Install app daemon"
+    };
+    let button = |key: &'static str, label: &'static str, fill| {
+        el().key(key)
+            .role("button")
+            .label(label)
+            .padding(10.0)
+            .radius(8.0)
+            .fill(fill)
+            .child(text(label).font(type_::BODY).color(t.text))
+    };
+    card = card.child(
+        row()
+            .gap(8.0)
+            .child(
+                button("btn-daemon-start", "Start", t.bg)
+                    .on_press(|s: &mut AppState| s.start_daemon()),
+            )
+            .child(
+                button("btn-daemon-stop", "Stop", t.bg)
+                    .on_press(|s: &mut AppState| s.stop_daemon()),
+            )
+            .child(
+                el().key("btn-daemon-replace")
+                    .role("button")
+                    .label(replace_label)
+                    .padding(10.0)
+                    .radius(8.0)
+                    .fill(accent)
+                    .on_press(|s: &mut AppState| s.replace_legacy_daemon())
+                    .child(text(replace_label).font(type_::BODY).color(t.knob)),
+            ),
+    );
+    card = card.child(
+        text("Grant FileDeck.app Full Disk Access in System Settings > Privacy & Security.")
+            .font(type_::LABEL)
+            .color(t.text_secondary),
+    );
+    for line in &s.daemon_message {
+        card = card.child(text(line).font(type_::LABEL).color(t.text));
+    }
+    card
+}
+
 fn view_settings(s: &AppState, dark: bool) -> El {
     let t = tok::theme(dark);
     let accent = tok::accent(0, dark);
-    col()
+    let settings = col()
         .w_full()
         .gap(10.0)
         .child(text("Hub URL").font(type_::LABEL).color(t.text_secondary))
@@ -581,7 +706,12 @@ fn view_settings(s: &AppState, dark: bool) -> El {
                             .color(t.text),
                         ),
                 ),
-        )
+        );
+    if s.show_daemon_card {
+        settings.child(view_daemon_card(s, dark))
+    } else {
+        settings
+    }
 }
 
 pub fn start() {
@@ -645,6 +775,61 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(rt.state.selected_cleanup.is_empty());
         assert!(rt.state.status_message.contains("Queued trash job"));
+    }
+
+    struct ScriptedRunner;
+
+    impl daemon::Runner for ScriptedRunner {
+        fn run(&self, program: &str, _args: &[String]) -> daemon::RunResult {
+            if program == "bash" {
+                Ok((
+                    daemon::EXIT_NEEDS_SUDO,
+                    "sudo launchctl bootout system/x\n".to_owned(),
+                ))
+            } else {
+                Ok((0, "501\n".to_owned()))
+            }
+        }
+    }
+
+    #[test]
+    fn settings_daemon_card_shows_status_and_runs_replace() {
+        let mut rt = Runtime::new(AppState::demo(), view, (700.0, 900.0), Env::new(true, 1.0));
+        rt.state.show_daemon_card = true;
+        rt.state.daemon_ctl = DaemonCtl {
+            layout: daemon::Layout {
+                exe: "/nonexistent/FileDeck.app/Contents/MacOS/filedeck".into(),
+                home: "/nonexistent/home".into(),
+                legacy_binary: "/nonexistent/legacy".into(),
+                legacy_plist_dir: "/nonexistent/daemons".into(),
+            },
+            runner: Arc::new(ScriptedRunner),
+            port: 1,
+        };
+        rt.state.refresh_daemon();
+        rt.state.tab = Tab::Settings;
+        rt.frame(0.0);
+        for key in ["btn-daemon-start", "btn-daemon-stop", "btn-daemon-replace"] {
+            assert!(rt.find(key).is_some(), "{key} missing");
+        }
+        let status = rt.state.daemon.clone();
+        assert!(status.is_some_and(|d| !d.legacy_detected() && !d.bundled_present));
+
+        // the helper is missing in this layout, so Replace reports it without running bash
+        let (x, y) = match rt.find("btn-daemon-replace") {
+            Some(pos) => pos,
+            None => panic!("replace button missing"),
+        };
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.last_error.is_some());
+        assert!(
+            rt.state
+                .daemon_message
+                .join(" ")
+                .contains("Migration helper not found")
+        );
     }
 
     #[test]
