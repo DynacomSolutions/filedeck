@@ -106,6 +106,7 @@ export function writeTargets(method: string, route: string, query: (k: string) =
     case "/api/fs/mkdir":
     case "/api/fs/symlink":
     case "/api/fs/perms":
+    case "/api/jobs/drive-test":
       return b("path");
     case "/api/fs/rename":
       return [...b("from"), ...b("to")];
@@ -242,7 +243,7 @@ export function extractBlocked(root: string, prefixes: string[], plan: { destVir
 /** POST routes whose paths come from the JSON body (see writeTargets). */
 export const BODY_ROUTES = new Set([
   "/api/fs/mkdir", "/api/fs/symlink", "/api/fs/perms", "/api/fs/rename", "/api/fs/move", "/api/fs/copy", "/api/fs/trash", "/api/fs/delete",
-  "/api/trash/restore", "/api/trash/delete", "/api/trash/empty", "/api/jobs/compress", "/api/jobs/extract",
+  "/api/trash/restore", "/api/trash/delete", "/api/trash/empty", "/api/jobs/compress", "/api/jobs/extract", "/api/jobs/drive-test",
 ]);
 
 export function readOnlyGuard(root: string, prefixes: string[]): MiddlewareHandler {

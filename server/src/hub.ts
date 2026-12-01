@@ -38,8 +38,9 @@ import { renderIndex, renderManifest } from "./brand.ts";
 import { shellCsp, staticCacheControl, textCompression, webHeaders } from "./hub-web.ts";
 import { isBodyTooLarge, matchesHostList, requestGuard, stripBrowserContext } from "./request-guard.ts";
 import { audit, auditRefusal, clientOf, isAdminPath, trustProxies, type AuditSink } from "./audit.ts";
-import { Vault } from "./vault.ts";
-import { HubReadiness, StreamDrain, registerReadyz } from "./hub-ready.ts";
+import type { Vault } from "./vault.ts";
+import { VaultSwitch, registerPeerRoutes, registerReadyz } from "./vault-switch.ts";
+import { StreamDrain } from "./hub-ready.ts";
 import { isPasswordRoute, proxyWithVault, registerVaultRoutes } from "./vault-proxy.ts";
 import { Accounts, AuthDb, bootstrapAdmin } from "./auth/store.ts";
 import { Sessions } from "./auth/sessions.ts";
@@ -200,7 +201,7 @@ export async function pushBound(auth: HubAuth, key: string): Promise<"ok" | "wai
 }
 
 export function createHub(cfg: Config, injected?: Record<string, SourceBackend>, auditSink?: AuditSink, opts?: { now?: () => number; k8sReview?: PostReview; system?: SystemAuth; nodesWaitMs?: number; streamCheckMs?: number }) {
-  const app = new Hono() as Hono & { close(): Promise<void>; vault: Vault; leave(): Promise<void>; endStreams(): void; auth?: HubAuth; streams?: LiveStreams; systemAuth?: AgentSystemAuth; presence?: SysPresence; nodeTargets: ReadonlyMap<string, Target>; accountChanged(before: Identity): Promise<void>; accountCalls: AccountCalls };
+  const app = new Hono() as Hono & { close(): Promise<void>; vault: Vault; vaultSwitch: VaultSwitch; leave(): Promise<void>; endStreams(): void; auth?: HubAuth; streams?: LiveStreams; systemAuth?: AgentSystemAuth; presence?: SysPresence; nodeTargets: ReadonlyMap<string, Target>; accountChanged(before: Identity): Promise<void>; accountCalls: AccountCalls };
   // Sign-in state, only with auth on (off, nothing is opened or created).
   let auth: HubAuth | undefined;
   // the signed user header is keyed on the agent token, so there is no auth without one (main.ts says so first)
@@ -236,7 +237,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   // Optional allowlist of Host values (DNS-rebinding guard); /healthz stays open for probes that use the pod address.
   if (cfg.allowedHosts.length) {
     app.use("*", async (c, next) => {
-      if (isOpenProbe(c.req.path)) return next();
+      if (isOpenProbe(c.req.path) || c.req.path === "/readyz") return next();
       const host = (c.req.header("host") ?? "").toLowerCase();
       if (matchesHostList(host, cfg.allowedHosts)) return next();
       // an admin call is written even when refused here, before the audit middleware (other paths stay unwritten, as before)
@@ -354,10 +355,11 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   };
   if (auth) registerAuth(app, { cfg, ...auth, system: opts?.system ?? app.systemAuth ?? unavailableSystemAuth, now: opts?.now, onSignIn, onAsRootEnd: endRootJobs });
   else registerAuthOff(app);
-  const vault = new Vault({ file: cfg.vaultFile, secret: cfg.vaultKey, ttlMs: cfg.vaultTtlMs, maxMs: cfg.vaultMaxMs });
-  app.vault = vault;
-  // Readiness (/readyz) and the drain on SIGTERM (`leave`, then `endStreams`): see hub-ready.ts.
-  const ready = new HubReadiness(() => vault.probe());
+  // The vault file is shared with the other hub pod of a rollout through the writer switch (vault-switch.ts, docs/vault-switchover.md). The peer calls
+  // go to the metrics listener, so the switch is on only where that listener exists.
+  const vault = new VaultSwitch({ file: cfg.vaultFile, secret: cfg.vaultKey, ttlMs: cfg.vaultTtlMs, maxMs: cfg.vaultMaxMs, peerUrl: cfg.hubMetricsPort ? cfg.vaultPeerUrl : undefined });
+  app.vault = vault.vault;
+  app.vaultSwitch = vault;
   const longStreams = new StreamDrain();
   // with sign-in on, passwords saved while it was off (no owner) serve nobody: said once at start, while there are any
   if (auth) {
@@ -375,7 +377,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     push?.store.close();
     app.streams?.close();
     await opq?.interrupt(); // stop at an item boundary and hand the running jobs over
-    vault.close();
+    await vault.close(); // lets go of the writer role and tells the waiting pod to take it
     auth?.db.close();
     await Promise.all([...sources.values()].map((s) => s.backend.close().catch(() => undefined)));
   };
@@ -514,13 +516,6 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   const groupIO = new GroupIO(cfg.victoriaMetricsUrl, fetch, Date.now, groupNodes,
     cfg.victoriaMetricsUrl ? loadGroupRulesByNode(cfg.groupRulesFile, groupNodes) : undefined);
   app.get("/healthz", (c) => c.text("ok"));
-  // Readiness is a real warm check, and liveness (/healthz) is not: ready means the page shell renders and the vault answers a read (same code as the vault writer
-  // switch, FileDeck #328). From the start of a drain it is 503. The drain is `leave` (SIGTERM: readiness fails), then `endStreams` (the listeners are closed: the
-  // streams that never end by themselves end, so the work in flight can finish) and the process exits when that work is done (shutdown.ts, `untimed`).
-  registerReadyz(app, ready, async () => {
-    await renderShell();
-  });
-  app.leave = async () => ready.drain();
   app.endStreams = () => longStreams.end();
   // more metric lines, added by parts of the hub that start later (the MCP server)
   const extraMetrics: (() => string[])[] = [];
@@ -528,6 +523,14 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   if (cfg.hubMetricsPort) app.get("/metrics", (c) => c.notFound());
   else app.route("/", metrics);
   app.get("/api/info", (c) => c.json({ mode: "hub", version: APP_VERSION }));
+  // Readiness is a real warm check, and liveness (/healthz) is not: ready means the page shell renders and the vault answers a read. The first 200 lets this
+  // pod ask the old one for the vault writer role; from the start of a drain it is 503 (see `leave`).
+  registerReadyz(app, vault, async () => {
+    await renderShell();
+  });
+  if (cfg.hubMetricsPort) registerPeerRoutes(metrics, vault);
+  extraMetrics.push(() => vault.metricLines());
+  app.leave = async () => vault.drain();
 
   app.get("/api/groups", async (c) => {
     // An administrator, the read-only token and sign-in off get every group. Any other account gets what it may open on the nodes it may

@@ -16,7 +16,6 @@ spec:
       app.kubernetes.io/component: hub
   policyTypes:
     - Ingress
-  {{- if or $peers $scraper }}
   ingress:
     {{- with $peers }}
     - from:
@@ -25,6 +24,15 @@ spec:
         - port: http
           protocol: TCP
     {{- end }}
+    # The two hub pods of a rollout hand the vault writer role over on the metrics port (docs/vault-switchover.md).
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ include "filedeck.name" . }}
+              app.kubernetes.io/component: hub
+      ports:
+        - port: metrics
+          protocol: TCP
     {{- with $scraper }}
     - from:
         - namespaceSelector:
@@ -33,7 +41,4 @@ spec:
         - port: metrics
           protocol: TCP
     {{- end }}
-  {{- else }}
-  ingress: []
-  {{- end }}
 {{- end }}
