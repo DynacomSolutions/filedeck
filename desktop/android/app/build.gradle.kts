@@ -10,12 +10,12 @@ val appVersionCode = providers.environmentVariable("FILEDECK_VERSION_CODE").orEl
 
 android {
     namespace = "solutions.dynacom.filedeck"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "solutions.dynacom.filedeck"
         minSdk = 26
-        targetSdk = 35
+        targetSdk = 36
         versionCode = appVersionCode
         versionName = appVersionName
     }
