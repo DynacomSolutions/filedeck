@@ -27,8 +27,11 @@ accesskit_windows = { git = "https://github.com/anomalyco/rune.git", rev = "cbe9
 accesskit_macos = { git = "https://github.com/anomalyco/rune.git", rev = "cbe95190fa10cd69a309ffa26fa9ed92f47721e7" }
 
 [profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
 strip = true
-lto = "thin"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
