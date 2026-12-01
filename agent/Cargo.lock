@@ -240,6 +240,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "fd-sync"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "fd-watch"
 version = "0.1.0"
 dependencies = [

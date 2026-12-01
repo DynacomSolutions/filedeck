@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/fd-core", "crates/fd-events", "crates/fd-fs", "crates/fd-groups", "crates/fd-http", "crates/fd-store", "crates/fd-watch", "crates/filedeckd"]
+members = ["crates/fd-core", "crates/fd-events", "crates/fd-fs", "crates/fd-groups", "crates/fd-http", "crates/fd-store", "crates/fd-sync", "crates/fd-watch", "crates/filedeckd"]
 resolver = "2"
 
 [workspace.package]
