@@ -139,6 +139,11 @@ export interface Config {
   vaultKey: string | undefined;
   vaultTtlMs: number;
   vaultMaxMs: number;
+  /**
+   * hub: how the other hub pods of a rollout reach this one (FILEDECK_VAULT_PEER_URL, for example http://10.1.2.3:8080). Set, the vault is
+   * shared with them through the writer switch (docs/vault-switchover.md); unset, this hub is always the writer.
+   */
+  vaultPeerUrl: string | undefined;
   /** sign-in: off = every request is open, as before */
   auth: boolean;
   /** system account names that are administrators */
@@ -471,6 +476,7 @@ export function loadConfig(env = process.env): Config {
     vaultKey: readSecret(env, "FILEDECK_VAULT_KEY"),
     vaultTtlMs: Number(env.FILEDECK_VAULT_TTL_SECONDS ?? 30 * 60) * 1000,
     vaultMaxMs: Number(env.FILEDECK_VAULT_MAX_HOURS ?? 24) * 3600_000,
+    vaultPeerUrl: mode === "hub" && env.FILEDECK_VAULT_PEER_URL ? env.FILEDECK_VAULT_PEER_URL : undefined,
     auth: env.FILEDECK_AUTH === "on",
     admins: (env.FILEDECK_ADMINS ?? "").split(",").map((a) => a.trim()).filter(Boolean),
     bootstrapAdminFile: env.FILEDECK_BOOTSTRAP_ADMIN_FILE || undefined,
@@ -553,6 +559,7 @@ export function workerConfig(cfg: Config, dirs: { thumbs: string; index: string 
     pushFile: "",
     pushHosts: [],
     vaultFile: "",
+    vaultPeerUrl: undefined,
     nodes: [],
     authNodes: [],
     tailscaleSocket: undefined,

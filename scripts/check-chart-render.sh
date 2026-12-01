@@ -31,25 +31,31 @@ managedtol=$(helm template t k8s --set managedNodes.enabled=true --set 'agent.to
 case "$managedtol" in *"key: x"*) ;; *) echo "managed agent must render agent.tolerations" >&2; exit 1 ;; esac
 
 policy=(helm template t k8s -s templates/hub-networkpolicy.yaml --set hub.networkPolicy.enabled=true)
+# The hub pods of a rollout always reach each other's metrics port (vault writer hand-over, docs/vault-switchover.md); nothing else without a peer or scraper.
 closed=$("${policy[@]}")
-test "$(printf '%s\n' "$closed" | awk '/ingress:/{if (NF == 1) {getline; print $1} else print $2}')" = '[]'
+test "$(printf '%s\n' "$closed" | awk '/- from:/{n++} END {print n+0}')" = 1
+printf '%s\n' "$closed" | awk '/- podSelector:/{p=1} /app.kubernetes.io\/component: hub/{h=1} /- port: metrics/{m=1} END {exit !(p && h && m)}'
 scraped=$("${policy[@]}" --set-string metrics.scrapeFrom.namespaceSelector.matchLabels.role=collector)
-test "$(printf '%s\n' "$scraped" | awk '/- port:/{print $3}')" = metrics
+test "$(printf '%s\n' "$scraped" | awk '/- port:/{print $3}')" = $'metrics\nmetrics'
 printf '%s\n' "$scraped" | awk '/role: collector/{found=1} END {exit !found}'
 both=$("${policy[@]}" --set-string metrics.scrapeFrom.namespaceSelector.matchLabels.role=collector \
   --set-string 'hub.networkPolicy.from[0].podSelector.matchLabels.role=proxy')
-test "$(printf '%s\n' "$both" | awk '/- from:/{n++} END {print n+0}')" = 2
+test "$(printf '%s\n' "$both" | awk '/- from:/{n++} END {print n+0}')" = 3
 
 test "$(printf '%s\n' "$both" | awk '
   /- from:/ { peer="" }
   /role: collector/ { peer="collector" }
   /role: proxy/ { peer="proxy" }
+  /app.kubernetes.io\/component: hub/ { peer="hub" }
   /- port:/ { print peer, $3 }
-')" = $'proxy http\ncollector metrics'
+')" = $'proxy http\nhub metrics\ncollector metrics'
 
 hub=$(helm template t k8s -s templates/hub.yaml --set 'groups.local[0].name=Data' --set 'groups.local[0].paths[0]=/data')
 test "$(printf '%s\n' "$hub" | awk '/name: FILEDECK_GROUPS_FILE/{getline; print $2}')" = /etc/filedeck/groups/rules.json
 printf '%s\n' "$hub" | awk '/checksum\/storage-groups:/{checksum=1} /mountPath: \/etc\/filedeck\/groups/{mount=1} END {exit !(checksum && mount)}'
+
+# vault writer switch: readiness is the warm check, and the peer address is the pod IP on the metrics port
+printf '%s\n' "$hub" | awk '/path: \/readyz/{r=1} /name: FILEDECK_VAULT_PEER_URL/{getline; if ($2 == "http://$(POD_IP):9091") p=1} /fieldPath: status.podIP/{i=1} END {exit !(r && p && i)}'
 
 # the fill of the group sizes: on by default, off by agent.groups.fill (a bool or a string), nothing else
 groups_agent=(helm template t k8s -s templates/agents.yaml --set 'groups.local[0].name=Data' --set 'groups.local[0].paths[0]=/data')
