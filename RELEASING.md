@@ -31,6 +31,15 @@ production again.
 Before the roll pull request merges, plan it: check the vault, check that the new hub answers `/readyz` warm, and pick a quiet time.
 Roll back with the same three changes and the previous version.
 
+## Release and roll checklist
+
+1. **Prepare PR** (FileDeck repo): bump `version` and `appVersion` in `k8s/Chart.yaml`, and `version` in `package.json` and `package-lock.json`; merge when CI is green.
+2. **Tag & publish**: push tag `vX.Y.Z` on the prepare merge commit; follow the `Release` workflow to completion and record the published image digest (`ghcr.io/<owner>/filedeck:X.Y.Z@sha256:...`).
+3. **Pre-roll vault check**: confirm vault integrity (`PRAGMA integrity_check` ok and expected row counts) before rolling the hub.
+4. **Roll PR** (deployment repo): change `targetRevision`, `image.tag`, and `allowTags` together in one PR (or use `agents.<node>.image` to roll agents one node at a time).
+5. **Argo CD tag-resolution guard** (lesson from 30 Nov v0.8.5): a tag `targetRevision` can sync once with the *old* chart before Argo CD refreshes the new git tag, causing all pods to roll twice. Hard-refresh the Argo CD `filedeck` app before merging the roll PR, or pin `targetRevision` to the release commit SHA.
+6. **Post-roll proof**: verify every hub and agent pod runs the new image digest (and `/api/info` reports `version: "X.Y.Z"`), is `Ready` with `0` restarts, `/readyz` answers `200`, vault counts are unchanged, and no alert fires.
+
 ## Rules
 
 - Never point an Argo CD `targetRevision` (or any deployment) at a branch or at a tag that moves.

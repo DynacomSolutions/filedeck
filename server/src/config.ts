@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { ProxyList } from "./auth/tailnet.ts";
 import { parseBrand, type Brand } from "./brand.ts";
-import { parseReadOnly } from "./readonly.ts";
+import { parsePathList, parseReadOnly } from "./readonly.ts";
 import { parseSources } from "./sources/registry.ts";
 import { loadGroupRules, type GroupRule } from "./group-rules.ts";
 import type { SourceConfig } from "./sources/types.ts";
@@ -115,6 +115,8 @@ export interface Config {
   brand: Brand;
   /** agent: virtual path prefixes that are read-only */
   readOnly: string[];
+  /** agent: virtual paths (and any ancestor above them) that refuse live du/size scans (FILEDECK_SCAN_DENY); cachedOnly stays allowed */
+  scanDeny: string[];
   /** shared hub-to-agent secret; empty = agents are unauthenticated (NetworkPolicy only) */
   agentToken: string | undefined;
   /** Host header values the hub answers to (host or host:port); empty = any */
@@ -455,6 +457,7 @@ export function loadConfig(env = process.env): Config {
     transcodeConcurrency: Number(env.FILEDECK_TRANSCODE_CONCURRENCY ?? 2),
     brand: parseBrand(env.FILEDECK_BRAND),
     readOnly: parseReadOnly(env.FILEDECK_READONLY),
+    scanDeny: parsePathList(env.FILEDECK_SCAN_DENY, "FILEDECK_SCAN_DENY"),
     agentToken: env.FILEDECK_AGENT_TOKEN || undefined,
     allowedHosts: (env.FILEDECK_ALLOWED_HOSTS ?? "").split(",").map((h) => h.trim().toLowerCase()).filter(Boolean),
     apiToken: mode === "hub" ? readSecret(env, "FILEDECK_API_TOKEN") : undefined,
