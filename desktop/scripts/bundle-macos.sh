@@ -31,7 +31,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 <dict>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundleExecutable</key><string>filedeck</string>
-  <key>CFBundleIdentifier</key><string>dev.dynacom.filedeck</string>
+  <key>CFBundleIdentifier</key><string>solutions.dynacom.filedeck</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>FileDeck</string>
   <key>CFBundleDisplayName</key><string>FileDeck</string>
