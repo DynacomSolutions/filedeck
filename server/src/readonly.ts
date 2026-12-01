@@ -11,7 +11,7 @@ import { MAX_JSON_BODY, isRawRoute } from "./request-guard.ts";
  * symlink into a read-only volume does not get around it. Sources of a copy,
  * archive or size job are reads and stay allowed.
  */
-export function parseReadOnly(s: string | undefined): string[] {
+export function parsePathList(s: string | undefined, envName = "FILEDECK_READONLY"): string[] {
   const out: string[] = [];
   for (const raw of (s ?? "").split(",")) {
     const x = raw.trim();
@@ -29,10 +29,19 @@ export function parseReadOnly(s: string | undefined): string[] {
       }
       parts.push(seg);
     }
-    if (!ok) throw new Error(`FILEDECK_READONLY: "${x}" is not an absolute path inside the root (use entries such as /mnt/backup)`);
+    if (!ok) throw new Error(`${envName}: "${x}" is not an absolute path inside the root (use entries such as /mnt/backup)`);
     out.push("/" + parts.join("/"));
   }
   return out;
+}
+
+export function parseReadOnly(s: string | undefined): string[] {
+  return parsePathList(s, "FILEDECK_READONLY");
+}
+
+/** Whether a live scan of `virtual` is refused by `denied` (a listed path or any ancestor above it). */
+export function isScanDenied(denied: readonly string[], virtual: string): boolean {
+  return denied.some((d) => under(d, virtual));
 }
 
 const under = (v: string, prefix: string) => prefix === "/" || v === prefix || v.startsWith(prefix + "/");

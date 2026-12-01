@@ -75,7 +75,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: agent
-          image: {{ include "filedeck.image" $ | quote }}
+          image: {{ include "filedeck.agentImage" (dict "root" $ "node" .) | quote }}
           imagePullPolicy: {{ $.Values.image.pullPolicy }}
           env:
             - name: FILEDECK_MODE
@@ -122,6 +122,12 @@ spec:
             # Virtual paths this agent refuses to change (read-only volumes).
             - name: FILEDECK_READONLY
               value: {{ join "," $ro | quote }}
+            {{- end }}
+            {{- $deny := ternary .scanDenyPaths $.Values.agent.scanDenyPaths (hasKey . "scanDenyPaths") }}
+            {{- if $deny }}
+            # Virtual paths (and ancestors) this agent refuses to live-scan; cachedOnly stays allowed.
+            - name: FILEDECK_SCAN_DENY
+              value: {{ join "," $deny | quote }}
             {{- end }}
             # Thumbnail cache: a bounded emptyDir, never inside the browsed data.
             - name: FILEDECK_THUMB_DIR

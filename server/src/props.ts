@@ -7,7 +7,7 @@ import { direntsOf } from "./dirnames.ts";
 import { parseMounts, networkKind, readMountTable } from "./mounts.ts";
 import { PathError, assertNotReserved, cleanVirtual, isReservedName, openChecked, resolveRead, resolveWrite } from "./paths.ts";
 import { MAX_DEPTH, assertMayChange, dirAt, openDir, pinParentW, tooDeep, walkGuard, withReadOnly } from "./pinwalk.ts";
-import { hitsReadOnly, jobMayWrite, reachesReadOnly } from "./readonly.ts";
+import { hitsReadOnly, isScanDenied, jobMayWrite, reachesReadOnly } from "./readonly.ts";
 import type { JobCtl, JobOrigin, JobState, JobView, Jobs } from "./jobs.ts";
 import type { Config } from "./config.ts";
 import { stream } from "hono/streaming";
@@ -573,6 +573,7 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
       if (check.length && !(await o.canList(c, check))[0]) throw new ops.FsError(403, "permission denied");
     }
     await fs.stat(r.real);
+    if (isScanDenied(cfg.scanDeny, r.virtual)) throw new ops.FsError(403, `size scan of ${r.virtual} is disabled on this node`);
     if (stopping()) throw leaving();
     // one live size job per path (while another process holds the store's writer lease the job waits for it: see the gate): a second request attaches to it
     const same = joinLive(r.virtual, b.fresh === true, "ui");
@@ -698,6 +699,7 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
       const vouched = !all && (await sizes.vouches(r.virtual));
       return answerTree(c, r.virtual, depth, all, { cached: sizes.persistent, watched: sizes.covers(r.virtual), stale: !vouched, ageMs: ageOf(top) }, vouched ? { recheck: () => sizes.vouches(r.virtual) } : {});
     }
+    if (isScanDenied(cfg.scanDeny, r.virtual)) throw new ops.FsError(403, `size scan of ${r.virtual} is disabled on this node (use cachedOnly=1 for stored sizes)`);
     if (!fresh) {
       // Watched, validated by a clean walk since the watcher became ready, and nothing pending or dirty on the folder, below it or above it: answer
       // from the store at once, no job (see SizeStore.freshTree). Only the writer vouches.

@@ -36,6 +36,7 @@ declare module "hono" {
 const CHANGES = /^\/api\/(?:v1\/(?:changes|pressure)|nodes\/[^/]+\/api\/v1\/(?:changes|pressure))$/;
 const DISK_PRESSURE = /^\/api\/(?:v1\/disk-pressure(?:\/stream|\/nodes)?|nodes\/[^/]+\/api\/v1\/disk-pressure(?:\/stream)?)$/;
 const HOLDERS = /^\/api\/nodes\/[^/]+\/api\/v1\/holders$/;
+const FS_READ = /^\/api\/(?:nodes|nodes\/[^/]+\/api\/fs\/(?:list|stat|read|download))$/;
 
 export function apiTokenAuth(token: string | undefined, account?: () => Identity | { error: string }, scopes: readonly string[] = ["du"], k8s?: { review: Reviewer; sink: (line: string) => void }): MiddlewareHandler {
   const want = token ? digest(token) : undefined;
@@ -62,7 +63,8 @@ export function apiTokenAuth(token: string | undefined, account?: () => Identity
     const groups = granted.includes("groups");
     const diskPressure = granted.includes("disk-pressure");
     const holders = granted.includes("holders");
-    const resources = [du && "folder sizes", changes && "change events and filesystem levels", diskPressure && "disk pressure", groups && "grouped storage sizes", holders && "the holders of a path"].filter((resource) => typeof resource === "string");
+    const fsRead = granted.includes("fs-read");
+    const resources = [du && "folder sizes", changes && "change events and filesystem levels", diskPressure && "disk pressure", groups && "grouped storage sizes", holders && "the holders of a path", fsRead && "file reads"].filter((resource) => typeof resource === "string");
     const permitted = new Intl.ListFormat("en-GB", { type: "conjunction" }).format(resources);
     const p = c.req.path;
     // The debug routes (agent.debug.profiling) profile a running agent: a signed-in administrator only. A token never reaches them, whatever its scopes are and whatever
@@ -72,7 +74,7 @@ export function apiTokenAuth(token: string | undefined, account?: () => Identity
       after?.(403);
       return res;
     }
-    const allowed = c.req.method === "GET" && ((du && (DU.test(p) || JOB.test(p))) || (changes && CHANGES.test(p)) || (diskPressure && DISK_PRESSURE.test(p)) || (groups && p === "/api/groups") || (holders && HOLDERS.test(p)));
+    const allowed = c.req.method === "GET" && ((du && (DU.test(p) || JOB.test(p))) || (changes && CHANGES.test(p)) || (diskPressure && DISK_PRESSURE.test(p)) || (groups && p === "/api/groups") || (holders && HOLDERS.test(p)) || (fsRead && FS_READ.test(p)));
     if (!allowed) {
       const res = c.json({ error: `forbidden: this token may only read ${permitted || "no resources"}` }, 403);
       after?.(403);

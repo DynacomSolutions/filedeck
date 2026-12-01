@@ -96,7 +96,14 @@ export function registerFileRoutes(app: Hono, cfg: Config, jobs: Jobs, feedRef: 
   app.get("/api/fs/list", async (c) => {
     const p = c.req.query("path") ?? "/";
     const hidden = c.req.query("hidden") === "1";
-    if (c.req.query("stream") !== "1") return c.json(await ops.list(root, p, hidden));
+    const after = c.req.query("after");
+    const rawLimit = c.req.query("limit");
+    let limit: number | undefined;
+    if (rawLimit !== undefined) {
+      limit = Number(rawLimit);
+      if (!Number.isInteger(limit) || limit < 1 || limit > ops.MAX_LIST) throw new ops.FsError(400, `limit must be an integer between 1 and ${ops.MAX_LIST}`);
+    }
+    if (c.req.query("stream") !== "1") return c.json(await ops.list(root, p, hidden, after !== undefined || limit !== undefined ? { after, limit } : undefined));
     // NDJSON: {"e":[entries]} batches in the default order, then {"done":{path,truncated}} (or {"error"} if it fails midway).
     const gen = ops.listStream(root, p, hidden);
     const first = await gen.next(); // a bad path fails here, with a proper status
