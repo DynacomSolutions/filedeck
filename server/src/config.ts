@@ -111,6 +111,10 @@ export interface Config {
   ffmpeg: string;
   /** concurrent on-the-fly media transcodes per agent */
   transcodeConcurrency: number;
+  /** agent: enable server-side 3D model conversion (USD/.blend/.uasset -> GLB); off by default */
+  modelConvert: boolean;
+  /** agent: converter binary (default `blender`) */
+  modelConvertBin: string;
   /** hub: name, logos, header links and theme key shown in the page */
   brand: Brand;
   /** agent: virtual path prefixes that are read-only */
@@ -460,6 +464,8 @@ export function loadConfig(env = process.env): Config {
     thumbConcurrency: Number(env.FILEDECK_THUMB_CONCURRENCY ?? 2),
     ffmpeg: env.FILEDECK_FFMPEG ?? "ffmpeg",
     transcodeConcurrency: Number(env.FILEDECK_TRANSCODE_CONCURRENCY ?? 2),
+    modelConvert: env.FILEDECK_MODEL_CONVERT === "on" || env.FILEDECK_MODEL_CONVERT === "1" || env.FILEDECK_MODEL_CONVERT === "true",
+    modelConvertBin: env.FILEDECK_BLENDER_BIN ?? "blender",
     brand: parseBrand(env.FILEDECK_BRAND),
     readOnly: parseReadOnly(env.FILEDECK_READONLY),
     scanDeny: parsePathList(env.FILEDECK_SCAN_DENY, "FILEDECK_SCAN_DENY"),
