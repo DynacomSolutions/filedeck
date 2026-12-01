@@ -1,0 +1,453 @@
+//! Typed client for the FileDeck hub HTTP API.
+//!
+//! Uses `ureq` with pure-Rust `rustls` so the client builds cleanly on macOS,
+//! Linux and Android (`aarch64-linux-android` / `x86_64-linux-android`) with no
+//! OpenSSL dependency.
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ClientError {
+    #[error("HTTP request failed: {0}")]
+    Http(String),
+    #[error("HTTP {status}: {message}")]
+    Status { status: u16, message: String },
+    #[error("invalid response JSON: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeInfo {
+    pub name: String,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default)]
+    pub os: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub watched: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountInfo {
+    pub path: String,
+    #[serde(default)]
+    pub fs_type: Option<String>,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub free_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsEntry {
+    pub name: String,
+    pub path: String,
+    #[serde(default)]
+    pub is_dir: bool,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub mtime_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DuEntry {
+    pub path: String,
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default)]
+    pub disk_bytes: u64,
+    #[serde(default)]
+    pub files: u64,
+    #[serde(default)]
+    pub dirs: u64,
+    #[serde(default)]
+    pub stale: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiskPressureItem {
+    pub name: String,
+    #[serde(default)]
+    pub util: f64,
+    #[serde(default)]
+    pub psi_full_10: f64,
+    #[serde(default)]
+    pub read_mb_s: f64,
+    #[serde(default)]
+    pub write_mb_s: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiskPressureSnapshot {
+    pub node: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub disks: Vec<DiskPressureItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanupItem {
+    pub path: String,
+    pub bytes: u64,
+    pub links: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanupGroup {
+    pub id: String,
+    pub category: String,
+    pub reason: String,
+    pub items: Vec<CleanupItem>,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrashJobRequest {
+    pub kind: String,
+    pub node: String,
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrashJobResponse {
+    pub id: String,
+    pub state: String,
+}
+
+/// Abstract backend so the Rune UI can run against either a live hub or a
+/// deterministic in-memory mock during headless tests.
+pub trait Backend: Send + Sync {
+    fn list_nodes(&self) -> Result<Vec<NodeInfo>, ClientError>;
+    fn list_dir(&self, node: &str, path: &str) -> Result<Vec<FsEntry>, ClientError>;
+    fn du(&self, node: &str, path: &str) -> Result<Vec<DuEntry>, ClientError>;
+    fn disk_pressure(&self, node: &str) -> Result<DiskPressureSnapshot, ClientError>;
+    fn cleanup_candidates(&self, node: &str) -> Result<Vec<CleanupGroup>, ClientError>;
+    fn approve_trash(&self, node: &str, paths: &[String]) -> Result<TrashJobResponse, ClientError>;
+}
+
+/// Live HTTP client talking to a FileDeck hub.
+#[derive(Debug, Clone)]
+pub struct HubClient {
+    base_url: String,
+    token: Option<String>,
+}
+
+impl HubClient {
+    pub fn new(base_url: impl Into<String>, token: Option<String>) -> Self {
+        let trimmed = base_url.into().trim_end_matches('/').to_owned();
+        Self {
+            base_url: trimmed,
+            token: token.filter(|t| !t.trim().is_empty()),
+        }
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    fn get_json<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T, ClientError> {
+        let url = format!("{}{path}", self.base_url);
+        let mut req = ureq::get(&url);
+        if let Some(tok) = &self.token {
+            req = req.header("X-Filedeck-Token", tok);
+        }
+        let mut resp = req.call().map_err(|e| ClientError::Http(e.to_string()))?;
+        let status = resp.status().as_u16();
+        let body = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| ClientError::Http(e.to_string()))?;
+        if status >= 400 {
+            return Err(ClientError::Status {
+                status,
+                message: body,
+            });
+        }
+        Ok(serde_json::from_str(&body)?)
+    }
+
+    fn post_json<B: Serialize, T: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+        payload: &B,
+    ) -> Result<T, ClientError> {
+        let url = format!("{}{path}", self.base_url);
+        let mut req = ureq::post(&url).header("Content-Type", "application/json");
+        if let Some(tok) = &self.token {
+            req = req.header("X-Filedeck-Token", tok);
+        }
+        let mut resp = req
+            .send_json(payload)
+            .map_err(|e| ClientError::Http(e.to_string()))?;
+        let status = resp.status().as_u16();
+        let body = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| ClientError::Http(e.to_string()))?;
+        if status >= 400 {
+            return Err(ClientError::Status {
+                status,
+                message: body,
+            });
+        }
+        Ok(serde_json::from_str(&body)?)
+    }
+}
+
+#[derive(Deserialize)]
+struct NodesEnvelope {
+    #[serde(default)]
+    nodes: Vec<NodeInfo>,
+}
+
+#[derive(Deserialize)]
+struct ListEnvelope {
+    #[serde(default)]
+    entries: Vec<FsEntry>,
+}
+
+#[derive(Deserialize)]
+struct DuEnvelope {
+    #[serde(default)]
+    entries: Vec<DuEntry>,
+}
+
+impl Backend for HubClient {
+    fn list_nodes(&self) -> Result<Vec<NodeInfo>, ClientError> {
+        let env: NodesEnvelope = self.get_json("/api/nodes")?;
+        Ok(env.nodes)
+    }
+
+    fn list_dir(&self, node: &str, path: &str) -> Result<Vec<FsEntry>, ClientError> {
+        let encoded_path = percent_encode(path);
+        let env: ListEnvelope = self.get_json(&format!(
+            "/api/nodes/{node}/api/fs/list?path={encoded_path}"
+        ))?;
+        Ok(env.entries)
+    }
+
+    fn du(&self, node: &str, path: &str) -> Result<Vec<DuEntry>, ClientError> {
+        let encoded_path = percent_encode(path);
+        let env: DuEnvelope = self.get_json(&format!(
+            "/api/nodes/{node}/api/du?path={encoded_path}&depth=1&cachedOnly=1"
+        ))?;
+        Ok(env.entries)
+    }
+
+    fn disk_pressure(&self, node: &str) -> Result<DiskPressureSnapshot, ClientError> {
+        self.get_json(&format!("/api/v1/disk-pressure?node={node}"))
+    }
+
+    fn cleanup_candidates(&self, node: &str) -> Result<Vec<CleanupGroup>, ClientError> {
+        self.get_json(&format!("/api/nodes/{node}/api/v1/mac/cleanup-candidates"))
+    }
+
+    fn approve_trash(&self, node: &str, paths: &[String]) -> Result<TrashJobResponse, ClientError> {
+        let body = TrashJobRequest {
+            kind: "trash".to_owned(),
+            node: node.to_owned(),
+            paths: paths.to_vec(),
+        };
+        self.post_json("/api/ops/jobs", &body)
+    }
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(b as char);
+            }
+            _ => {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+    }
+    out
+}
+
+/// Formats byte sizes in human-readable IEC units (KiB, MiB, GiB, TiB).
+pub fn format_bytes(bytes: u64) -> String {
+    const UNITS: &[&str] = &["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+    let mut value = bytes as f64;
+    let mut idx = 0usize;
+    while value >= 1024.0 && idx + 1 < UNITS.len() {
+        value /= 1024.0;
+        idx += 1;
+    }
+    if idx == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[idx])
+    }
+}
+
+/// Deterministic mock backend for offline previews and headless UI tests.
+#[derive(Debug, Default, Clone)]
+pub struct MockBackend {
+    pub nodes: Vec<NodeInfo>,
+    pub entries: Vec<FsEntry>,
+    pub du_entries: Vec<DuEntry>,
+    pub pressure: Option<DiskPressureSnapshot>,
+    pub cleanup: Vec<CleanupGroup>,
+}
+
+impl MockBackend {
+    pub fn sample() -> Self {
+        Self {
+            nodes: vec![
+                NodeInfo {
+                    name: "node-a".to_owned(),
+                    online: true,
+                    os: Some("linux".to_owned()),
+                    version: Some("0.10.0".to_owned()),
+                    watched: Some(true),
+                },
+                NodeInfo {
+                    name: "node-b".to_owned(),
+                    online: true,
+                    os: Some("darwin".to_owned()),
+                    version: Some("0.10.0".to_owned()),
+                    watched: Some(true),
+                },
+            ],
+            entries: vec![
+                FsEntry {
+                    name: "Projects".to_owned(),
+                    path: "/Projects".to_owned(),
+                    is_dir: true,
+                    size: 0,
+                    mtime_ms: 1_733_000_000_000,
+                },
+                FsEntry {
+                    name: "notes.md".to_owned(),
+                    path: "/notes.md".to_owned(),
+                    is_dir: false,
+                    size: 4096,
+                    mtime_ms: 1_733_000_000_000,
+                },
+            ],
+            du_entries: vec![
+                DuEntry {
+                    path: "/".to_owned(),
+                    bytes: 120 * 1024 * 1024 * 1024,
+                    disk_bytes: 120 * 1024 * 1024 * 1024,
+                    files: 12_400,
+                    dirs: 840,
+                    stale: false,
+                },
+                DuEntry {
+                    path: "/Projects".to_owned(),
+                    bytes: 80 * 1024 * 1024 * 1024,
+                    disk_bytes: 80 * 1024 * 1024 * 1024,
+                    files: 9_100,
+                    dirs: 520,
+                    stale: false,
+                },
+                DuEntry {
+                    path: "/Caches".to_owned(),
+                    bytes: 24 * 1024 * 1024 * 1024,
+                    disk_bytes: 24 * 1024 * 1024 * 1024,
+                    files: 2_300,
+                    dirs: 190,
+                    stale: true,
+                },
+            ],
+            pressure: Some(DiskPressureSnapshot {
+                node: "node-a".to_owned(),
+                state: "ok".to_owned(),
+                disks: vec![DiskPressureItem {
+                    name: "nvme0n1".to_owned(),
+                    util: 14.2,
+                    psi_full_10: 0.3,
+                    read_mb_s: 42.5,
+                    write_mb_s: 18.0,
+                }],
+            }),
+            cleanup: vec![CleanupGroup {
+                id: "derived-data".to_owned(),
+                category: "build-cache".to_owned(),
+                reason: "Regenerable compiler cache".to_owned(),
+                items: vec![CleanupItem {
+                    path: "/Caches/DerivedData".to_owned(),
+                    bytes: 12 * 1024 * 1024 * 1024,
+                    links: 0,
+                }],
+                total_bytes: 12 * 1024 * 1024 * 1024,
+            }],
+        }
+    }
+}
+
+impl Backend for MockBackend {
+    fn list_nodes(&self) -> Result<Vec<NodeInfo>, ClientError> {
+        Ok(self.nodes.clone())
+    }
+
+    fn list_dir(&self, _node: &str, _path: &str) -> Result<Vec<FsEntry>, ClientError> {
+        Ok(self.entries.clone())
+    }
+
+    fn du(&self, _node: &str, _path: &str) -> Result<Vec<DuEntry>, ClientError> {
+        Ok(self.du_entries.clone())
+    }
+
+    fn disk_pressure(&self, node: &str) -> Result<DiskPressureSnapshot, ClientError> {
+        Ok(self.pressure.clone().unwrap_or(DiskPressureSnapshot {
+            node: node.to_owned(),
+            state: "ok".to_owned(),
+            disks: Vec::new(),
+        }))
+    }
+
+    fn cleanup_candidates(&self, _node: &str) -> Result<Vec<CleanupGroup>, ClientError> {
+        Ok(self.cleanup.clone())
+    }
+
+    fn approve_trash(
+        &self,
+        _node: &str,
+        paths: &[String],
+    ) -> Result<TrashJobResponse, ClientError> {
+        Ok(TrashJobResponse {
+            id: format!("trash-{}", paths.len()),
+            state: "queued".to_owned(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_bytes_uses_iec_units() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2.0 KiB");
+        assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MiB");
+        assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.0 GiB");
+    }
+
+    #[test]
+    fn percent_encode_preserves_slashes_and_escapes_spaces() {
+        assert_eq!(
+            percent_encode("/Users/test/My Folder"),
+            "/Users/test/My%20Folder"
+        );
+    }
+
+    #[test]
+    fn mock_backend_returns_sample_data() {
+        let mock = MockBackend::sample();
+        assert_eq!(mock.list_nodes().map(|n| n.len()).unwrap_or(0), 2);
+        assert_eq!(mock.du("node-a", "/").map(|d| d.len()).unwrap_or(0), 3);
+        let resp = mock.approve_trash("node-a", &["/Caches/DerivedData".to_owned()]);
+        assert!(resp.is_ok());
+    }
+}

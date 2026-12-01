@@ -1,0 +1,21 @@
+[package]
+name = "fd-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "fd_app"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "filedeck-desktop"
+path = "src/main.rs"
+
+[dependencies]
+fd-client = { path = "../fd-client" }
+rune.workspace = true
+
+[lints]
+workspace = true
