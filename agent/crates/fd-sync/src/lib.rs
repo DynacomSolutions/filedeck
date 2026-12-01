@@ -1,4 +1,9 @@
+pub mod catalogue;
+pub mod chunker;
+pub mod drain;
 pub mod manifest;
+pub mod metrics;
+pub mod policy;
 pub mod reader;
 pub mod stat_cache;
 
