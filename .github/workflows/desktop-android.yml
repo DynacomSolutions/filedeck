@@ -13,6 +13,16 @@ on:
       - 'desktop/**'
       - '.github/workflows/desktop-android.yml'
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish Android bundle to Google Play track (off = build and dry-run only)
+        type: boolean
+        default: false
+      track:
+        description: Google Play track
+        type: choice
+        options: [internal, alpha]
+        default: internal
 
 concurrency:
   group: desktop-android-${{ github.ref }}
@@ -45,6 +55,37 @@ jobs:
         working-directory: desktop
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+  macos-app:
+    runs-on: macos-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+          shared-key: desktop-macos-arm64
+      - name: Build FileDeck.app (dev.dynacom.filedeck)
+        env:
+          FILEDECK_VERSION_NAME: ${{ github.ref_type == 'tag' && github.ref_name || '0.10.1' }}
+          DYNACOM_APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.DYNACOM_APPLE_DEVELOPER_ID_P12_BASE64 }}
+          DYNACOM_APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DYNACOM_APPLE_DEVELOPER_ID_P12_PASSWORD }}
+          DYNACOM_APPLE_ASC_KEY_ID: ${{ secrets.DYNACOM_APPLE_ASC_KEY_ID }}
+          DYNACOM_APPLE_ASC_ISSUER_ID: ${{ secrets.DYNACOM_APPLE_ASC_ISSUER_ID }}
+          DYNACOM_APPLE_ASC_KEY_P8_BASE64: ${{ secrets.DYNACOM_APPLE_ASC_KEY_P8_BASE64 }}
+        run: |
+          export FILEDECK_VERSION_NAME="${FILEDECK_VERSION_NAME#desktop-v}"
+          bash desktop/scripts/bundle-macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: filedeck-macos-app
+          path: |
+            desktop/dist/FileDeck-*-macos-arm64.zip
+            desktop/dist/FileDeck-*-macos-arm64.zip.sha256
+          retention-days: 14
+
   android-bundle:
     runs-on: ubuntu-latest
     timeout-minutes: 35
@@ -61,6 +102,9 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - name: Accept Android SDK licences
         run: yes | "${ANDROID_HOME:?}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
       - uses: gradle/actions/setup-gradle@v4
@@ -82,9 +126,29 @@ jobs:
           FILEDECK_UPLOAD_STORE_PASSWORD: ${{ secrets.FILEDECK_UPLOAD_STORE_PASSWORD }}
           FILEDECK_UPLOAD_KEY_ALIAS: ${{ secrets.FILEDECK_UPLOAD_KEY_ALIAS }}
           FILEDECK_UPLOAD_KEY_PASSWORD: ${{ secrets.FILEDECK_UPLOAD_KEY_PASSWORD }}
+          FILEDECK_VERSION_NAME: '0.10.1'
+          FILEDECK_VERSION_CODE: '101'
         run: gradle bundleRelease
       - uses: actions/upload-artifact@v4
         with:
           name: filedeck-android-aab
           path: desktop/android/app/build/outputs/bundle/release/app-release.aab
           retention-days: 14
+      - name: Publish to Google Play track (when service account is configured)
+        if: github.ref_type == 'tag' || inputs.publish == true
+        env:
+          PLAY_SERVICE_ACCOUNT_JSON_BASE64: ${{ secrets.FILEDECK_PLAY_SERVICE_ACCOUNT_JSON_BASE64 }}
+          TRACK: ${{ inputs.track || 'internal' }}
+          FILEDECK_VERSION_NAME: '0.10.1'
+          FILEDECK_VERSION_CODE: '101'
+        run: |
+          set -euo pipefail
+          if [ -z "$PLAY_SERVICE_ACCOUNT_JSON_BASE64" ]; then
+            echo "FILEDECK_PLAY_SERVICE_ACCOUNT_JSON_BASE64 is not set; skipping Play API upload."
+            exit 0
+          fi
+          node desktop/scripts/play-publish.mjs \
+            --aab desktop/android/app/build/outputs/bundle/release/app-release.aab \
+            --version-code "$FILEDECK_VERSION_CODE" \
+            --version-name "$FILEDECK_VERSION_NAME" \
+            --track "$TRACK"
