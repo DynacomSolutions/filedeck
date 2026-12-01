@@ -125,19 +125,91 @@ async function toEntry(root: string, parentVirtual: string, parentReal: string, 
 
 export const MAX_LIST = 20000;
 
-export async function list(root: string, p: string, hidden: boolean) {
+/** Bounded max-heap selecting the `k` lexicographically smallest names (code-unit order) without holding the whole folder in memory. */
+function smallestNames(names: string[], k: number): string[] {
+  if (names.length <= k) return names.slice().sort();
+  const heap: string[] = [];
+  const up = (i: number) => {
+    while (i > 0) {
+      const q = (i - 1) >> 1;
+      if (heap[i]! <= heap[q]!) break;
+      [heap[i], heap[q]] = [heap[q]!, heap[i]!];
+      i = q;
+    }
+  };
+  const down = (i: number) => {
+    for (;;) {
+      let m = i;
+      for (const c of [2 * i + 1, 2 * i + 2]) if (c < heap.length && heap[c]! > heap[m]!) m = c;
+      if (m === i) return;
+      [heap[i], heap[m]] = [heap[m]!, heap[i]!];
+      i = m;
+    }
+  };
+  for (const name of names) {
+    if (heap.length < k) {
+      heap.push(name);
+      up(heap.length - 1);
+    } else if (name < heap[0]!) {
+      heap[0] = name;
+      down(0);
+    }
+  }
+  return heap.sort();
+}
+
+export async function list(root: string, p: string, hidden: boolean, opts?: { after?: string; limit?: number }) {
   const r = resolveRead(root, p);
   const st = await fs.stat(r.real);
   if (!st.isDirectory()) throw new FsError(400, "not a directory");
+  const limit = opts?.limit !== undefined ? Math.max(1, Math.min(MAX_LIST, Math.floor(opts.limit))) : MAX_LIST;
+  const after = opts?.after;
+  const paged = after !== undefined || opts?.limit !== undefined;
   let truncated = false;
-  const slice: string[] = [];
-  for await (const n of direntsOf(r.real)) {
-    if (isReservedName(n.name) || (!hidden && n.name.startsWith("."))) continue;
-    if (slice.length >= MAX_LIST) {
-      truncated = true;
-      break;
+  let slice: string[] = [];
+  if (paged) {
+    let chunk: string[] = [];
+    let kept: string[] = [];
+    let count = 0;
+    for await (const n of direntsOf(r.real)) {
+      if (isReservedName(n.name) || (!hidden && n.name.startsWith("."))) continue;
+      if (after !== undefined && n.name <= after) continue;
+      count++;
+      chunk.push(n.name);
+      if (chunk.length >= 4096) {
+        kept = smallestNames([...kept, ...chunk], limit);
+        chunk = [];
+      }
     }
-    slice.push(n.name);
+    if (chunk.length) kept = smallestNames([...kept, ...chunk], limit);
+    slice = kept;
+    truncated = count > limit;
+  } else {
+    let chunk: string[] = [];
+    let kept: string[] = [];
+    let count = 0;
+    for await (const n of direntsOf(r.real)) {
+      if (isReservedName(n.name) || (!hidden && n.name.startsWith("."))) continue;
+      count++;
+      if (count <= limit) {
+        slice.push(n.name);
+      } else {
+        if (!truncated) {
+          truncated = true;
+          kept = smallestNames(slice, limit);
+          slice = [];
+        }
+        chunk.push(n.name);
+        if (chunk.length >= 4096) {
+          kept = smallestNames([...kept, ...chunk], limit);
+          chunk = [];
+        }
+      }
+    }
+    if (truncated) {
+      if (chunk.length) kept = smallestNames([...kept, ...chunk], limit);
+      slice = kept;
+    }
   }
   const out: Entry[] = [];
   // bounded concurrency
@@ -146,7 +218,8 @@ export async function list(root: string, p: string, hidden: boolean) {
     const got = await Promise.all(slice.slice(i, i + batch).map((n) => toEntry(root, r.virtual, r.real, n)));
     for (const g of got) if (g) out.push(g);
   }
-  return { path: r.virtual, entries: out, truncated };
+  const nextCursor = truncated && slice.length ? slice[slice.length - 1] : undefined;
+  return { path: r.virtual, entries: out, truncated, ...(nextCursor !== undefined ? { nextCursor } : {}) };
 }
 
 /** The order the file list shows by default (folders first, then natural name order); the web app sorts the same way. */
