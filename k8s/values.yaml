@@ -229,7 +229,7 @@ hub:
 # Per-node agent overrides keyed by node name (for rolling one agent at a time).
 # Example:
 #   agents:
-#     eu4:
+#     node-a:
 #       image: {tag: "0.8.6"} # or {digest: "sha256:..."} (digest wins over tag)
 agents: {}
 
@@ -238,12 +238,12 @@ agent:
   # which replaces this list for that agent. For a tainted node, for example:
   #   tolerations: [{key: dynacom.dev/reserved, operator: Equal, value: hq, effect: NoSchedule}]
   tolerations: []
-  # Virtual paths (and any ancestor above them) that refuse live du/size scans (FILEDECK_SCAN_DENY); cachedOnly stays allowed.
-  # A `nodes` entry can set its own `scanDenyPaths`, which replaces this list for that agent.
-  scanDenyPaths: []
   resources:
     requests: {cpu: 15m, memory: 48Mi}
     limits: {cpu: "1", memory: 512Mi}
+  # Virtual paths (and any ancestor above them) that refuse live du/size scans (FILEDECK_SCAN_DENY); cachedOnly stays allowed.
+  # A `nodes` entry can set its own `scanDenyPaths`, which replaces this list for that agent.
+  scanDenyPaths: []
   groups:
     # Fill the sizes of the group folders (`groups` above) by size scans of the lowest priority: on or off (FILEDECK_GROUPS_FILL, docs/storage-groups.md).
     fill: "on"
