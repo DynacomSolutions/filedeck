@@ -136,7 +136,12 @@ impl StatCache {
     }
 
     /// Perform ONE `lstat` on `root/rel_path` and update the cache row (never walks other paths).
-    pub fn apply_lstat(&self, folder: &str, root: &Path, rel_path: &str) -> Result<Option<CachedEntry>, SyncError> {
+    pub fn apply_lstat(
+        &self,
+        folder: &str,
+        root: &Path,
+        rel_path: &str,
+    ) -> Result<Option<CachedEntry>, SyncError> {
         let rel = normalize_rel(rel_path)?;
         if rel.is_empty() {
             return Ok(None);
@@ -224,7 +229,12 @@ impl StatCache {
 
     /// Targeted stat check after a lost-event / overflow / reset signal.
     /// Reconciles only entries under `prefix` (or the whole folder when `prefix` is empty).
-    pub fn targeted_stat_check(&self, folder: &str, root: &Path, prefix: &str) -> Result<usize, SyncError> {
+    pub fn targeted_stat_check(
+        &self,
+        folder: &str,
+        root: &Path,
+        prefix: &str,
+    ) -> Result<usize, SyncError> {
         let norm_prefix = normalize_rel(prefix)?;
         let start_dir = if norm_prefix.is_empty() {
             root.to_path_buf()

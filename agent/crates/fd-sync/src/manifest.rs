@@ -123,8 +123,16 @@ pub fn build_manifest(folder: &str, cached: &[CachedEntry]) -> Manifest {
 
 /// Compare two manifests (e.g., two nodes in observe mode) and list every difference.
 pub fn diff_manifests(left: &Manifest, right: &Manifest) -> ManifestDiff {
-    let lmap: BTreeMap<&str, &ManifestEntry> = left.entries.iter().map(|e| (e.rel_path.as_str(), e)).collect();
-    let rmap: BTreeMap<&str, &ManifestEntry> = right.entries.iter().map(|e| (e.rel_path.as_str(), e)).collect();
+    let lmap: BTreeMap<&str, &ManifestEntry> = left
+        .entries
+        .iter()
+        .map(|e| (e.rel_path.as_str(), e))
+        .collect();
+    let rmap: BTreeMap<&str, &ManifestEntry> = right
+        .entries
+        .iter()
+        .map(|e| (e.rel_path.as_str(), e))
+        .collect();
 
     let mut only_left = Vec::new();
     let mut only_right = Vec::new();

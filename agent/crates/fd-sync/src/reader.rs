@@ -55,7 +55,10 @@ pub fn apply_event_line(
             stats.targeted_checks += 1;
         }
     } else {
-        for raw_path in [ev.path.as_deref(), ev.from.as_deref()].into_iter().flatten() {
+        for raw_path in [ev.path.as_deref(), ev.from.as_deref()]
+            .into_iter()
+            .flatten()
+        {
             for f in folders {
                 if let Some(rel) = rel_under(&f.root, Path::new(raw_path))
                     && !rel.is_empty()

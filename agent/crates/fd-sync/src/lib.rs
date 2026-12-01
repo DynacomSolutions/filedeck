@@ -45,7 +45,10 @@ mod tests {
         assert_eq!(stats.events_processed, 2);
         assert_eq!(stats.lstats, 1);
         assert_eq!(stats.targeted_checks, 1);
-        assert_eq!(cache.get_cursor("node-a").ok().flatten().as_deref(), Some("c2"));
+        assert_eq!(
+            cache.get_cursor("node-a").ok().flatten().as_deref(),
+            Some("c2")
+        );
 
         let entries = match cache.list_folder("docs") {
             Ok(e) => e,
