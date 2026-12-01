@@ -10,6 +10,26 @@
 {{- end -}}
 {{- end -}}
 
+{{- /* Per-node agent image override: agents.<node>.image or nodes[].image (digest wins over tag), falling back to image.*. */ -}}
+{{- define "filedeck.agentImage" -}}
+{{- $root := .root -}}
+{{- $node := .node -}}
+{{- $mapEntry := index ($root.Values.agents | default dict) $node.name -}}
+{{- $ov := default (default dict $node.image) (and $mapEntry $mapEntry.image) -}}
+{{- if kindIs "string" $ov -}}
+{{- $ov -}}
+{{- else if or $ov.digest $ov.tag -}}
+{{- $repo := default $root.Values.image.repository $ov.repository -}}
+{{- if $ov.digest -}}
+{{- printf "%s@%s" $repo $ov.digest -}}
+{{- else -}}
+{{- printf "%s:%s" $repo $ov.tag -}}
+{{- end -}}
+{{- else -}}
+{{- include "filedeck.image" $root -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "filedeck.labels" -}}
 {{- include "filedeck.instanceLabels" (dict "root" . "instance" .Release.Name) -}}
 {{- end -}}

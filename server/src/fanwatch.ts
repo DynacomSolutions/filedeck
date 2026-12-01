@@ -204,7 +204,16 @@ export class FanWatch {
     this.modifyMs = o.modifyMs ?? 30_000;
     this.commitMs = Math.max(0, o.commitMs ?? 0);
     this.dirtyMax = Math.max(16, o.dirtyMax ?? 2000);
-    this.excluded = sizeExcluder(o.exclude ?? []);
+    const rawExcluded = sizeExcluder(o.exclude ?? []);
+    const excludedCache = new Map<string, boolean>();
+    this.excluded = (virtual: string) => {
+      const hit = excludedCache.get(virtual);
+      if (hit !== undefined) return hit;
+      const res = rawExcluded(virtual);
+      if (excludedCache.size >= 4096) excludedCache.clear();
+      excludedCache.set(virtual, res);
+      return res;
+    };
   }
 
   private warn(msg: string) {
@@ -275,11 +284,13 @@ export class FanWatch {
       p.stdout?.setEncoding?.("utf8");
       p.stdout?.on("data", (d: string | Buffer) => {
         buf += d;
+        let start = 0;
         let i;
-        while ((i = buf.indexOf("\n")) >= 0) {
-          this.line(buf.slice(0, i));
-          buf = buf.slice(i + 1);
+        while ((i = buf.indexOf("\n", start)) >= 0) {
+          this.line(buf.slice(start, i));
+          start = i + 1;
         }
+        buf = start > 0 ? buf.slice(start) : buf;
         if (buf.length > 65_536) buf = ""; // no helper line is this long
         // the store is behind: stop reading until it has taken what is in flight
         if (this.inflight >= 4 && p.stdout?.pause) {
@@ -578,9 +589,8 @@ export class FanWatch {
     const i = v.lastIndexOf("/");
     const parent = i <= 0 ? "/" : v.slice(0, i);
     // a folder inside an excluded one (or an excluded folder itself) is never handed to the size store; the event bus has already got the event
-    let kept = false;
-    if (!this.excluded(parent)) kept = this.schedule(parent, modify);
-    if (dir && !modify && !this.excluded(v)) kept = this.schedule(v, false) || kept;
+    let kept = this.schedule(parent, modify);
+    if (dir && !modify) kept = this.schedule(v, false) || kept;
     if (!kept) this.sizeStats.excludedEvents++;
   }
 
@@ -864,6 +874,7 @@ export class FanWatch {
         // folders whose lock was busy: never queue behind a long walk (that would block every walk asked after it), try them again soon.
         // (Not a dirty mark: a folder that is not stored yet has no row to mark, and a stale mark would collapse on a long busy spell.)
         const busy: string[] = [];
+        let yieldAt = Date.now() + 15;
         for (const v of batch) {
           if (this.stopped || this.handingOver) break;
           try {
@@ -871,7 +882,12 @@ export class FanWatch {
           } catch {
             /* a folder that vanished or cannot be read: the next scan deals with it */
           }
-          ends.push([v, Date.now()]);
+          const t = Date.now();
+          ends.push([v, t]);
+          if (t >= yieldAt) {
+            await new Promise<void>((r) => setImmediate(r));
+            yieldAt = Date.now() + 15;
+          }
         }
         // taken and not applied (the process is stopping): dirty, so the next process re-reads them
         const rest = batch.filter((v) => !ends.some(([e]) => e === v));

@@ -1,4 +1,6 @@
 import { GroupIO } from "./group-io.ts";
+import { LoopHealth } from "./loop-health.ts";
+import { APP_VERSION } from "./version.ts";
 import { loadGroupRulesByNode } from "./group-rules.ts";
 import type { AgentGroups } from "./group-agent.ts";
 import { FsError } from "./fsops.ts";
@@ -366,8 +368,10 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   let opq: OpQueue | undefined;
   let closed = false;
   let push: { store: PushStore; watch: PushWatch; listJobs: (who: Identity | undefined) => Promise<SourcedJob[]> } | undefined;
+  const health = new LoopHealth();
   app.close = async () => {
     closed = true;
+    health.close();
     await push?.watch.stop();
     push?.store.close();
     app.streams?.close();
@@ -514,9 +518,10 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   app.endStreams = () => longStreams.end();
   // more metric lines, added by parts of the hub that start later (the MCP server)
   const extraMetrics: (() => string[])[] = [];
-  const metrics = new Hono().get("/metrics", (c) => c.text([...groupIO.metricLines(), ...extraMetrics.flatMap((f) => f()), ""].join("\n")));
+  const metrics = new Hono().get("/metrics", async (c) => c.text([...(await health.lines()), ...groupIO.metricLines(), ...extraMetrics.flatMap((f) => f()), ""].join("\n")));
   if (cfg.hubMetricsPort) app.get("/metrics", (c) => c.notFound());
   else app.route("/", metrics);
+  app.get("/api/info", (c) => c.json({ mode: "hub", version: APP_VERSION }));
   // Readiness is a real warm check, and liveness (/healthz) is not: ready means the page shell renders and the vault answers a read. The first 200 lets this
   // pod ask the old one for the vault writer role; from the start of a drain it is 503 (see `leave`).
   registerReadyz(app, vault, async () => {

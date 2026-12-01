@@ -212,6 +212,7 @@ export async function runFs(cmd: string, argv: string[], env: Record<string, str
   }
   const base = hubBase(env);
   const token = await readToken(env);
+  const apiToken = env.FILEDECK_API_TOKEN || (env.FILEDECK_API_TOKEN_FILE ? (await fs.readFile(env.FILEDECK_API_TOKEN_FILE, "utf8").catch(() => "")).trim() || undefined : undefined);
   const label = `${o.target.node}:${o.target.path}`;
   const api = (op: string, q: Record<string, string>, node = o.target.node) =>
     `${base}/api/nodes/${encodeURIComponent(node)}/api/fs/${op}?${Object.entries(q).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&")}`;
@@ -223,6 +224,7 @@ export async function runFs(cmd: string, argv: string[], env: Record<string, str
   const send = async (url: string, headers: Record<string, string>, signal?: AbortSignal): Promise<Response> => {
     const h: Record<string, string> = { ...headers };
     if (token) h.authorization = `Bearer ${token}`; // never the agent token
+    if (apiToken) h["x-filedeck-token"] = apiToken;
     let r: Response;
     try {
       r = await io.fetch(url, { headers: h, redirect: "manual", signal: AbortSignal.any([...(io.signal ? [io.signal] : []), ...(signal ? [signal] : [])]) });
@@ -267,7 +269,26 @@ export async function runFs(cmd: string, argv: string[], env: Record<string, str
       }
     });
   const stat = (p: string) => getJson<Entry>(api("stat", { path: p }), `${o.target.node}:${p}`);
-  const list = (p: string, hidden: boolean) => getJson<ListAnswer>(api("list", hidden ? { path: p, hidden: "1" } : { path: p }), `${o.target.node}:${p}`);
+  const list = async (p: string, hidden: boolean): Promise<ListAnswer> => {
+    const all: Entry[] = [];
+    let cursor: string | undefined;
+    let resolvedPath = p;
+    let truncated = false;
+    for (;;) {
+      const q: Record<string, string> = hidden ? { path: p, hidden: "1" } : { path: p };
+      if (cursor !== undefined) q.after = cursor;
+      const page = await getJson<ListAnswer & { nextCursor?: string }>(api("list", q), `${o.target.node}:${p}`);
+      resolvedPath = page.path;
+      all.push(...page.entries);
+      if (page.nextCursor && page.nextCursor !== cursor) {
+        cursor = page.nextCursor;
+        continue;
+      }
+      truncated = Boolean(page.truncated && !page.nextCursor);
+      break;
+    }
+    return { path: resolvedPath, entries: all, truncated };
+  };
 
   /**
    * Reads bytes `start` to `end` (inclusive; to the end of the file when undefined) in order and gives each chunk to `sink`.
