@@ -12,6 +12,7 @@ import { registerSizeRoutes } from "./props.ts";
 import { FanWatch, type SizeWriteStats } from "./fanwatch.ts";
 import { MacWatch } from "./macwatch.ts";
 import { agentError, registerFileRoutes } from "./agent-routes.ts";
+import { registerDriveTestRoutes } from "./drive-test.ts";
 import { registerModelConvertRoutes } from "./model-convert.ts";
 import * as trash from "./trash.ts";
 import { onTrashed } from "./fsops.ts";
@@ -155,6 +156,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   Object.assign(app, { jobs }); // (tests read a job's owner through it)
   const feedRef: FeedRef = {}; // set below, once the watcher exists
   const files = registerFileRoutes(app, cfg, jobs, feedRef);
+  registerDriveTestRoutes(app, cfg, jobs);
   registerModelConvertRoutes(app, cfg);
   // sign-in on: sizes and jobs follow the account (agent-jobs.ts); off: as before
   const followers = pool && workers ? new Followers(jobs) : undefined;
