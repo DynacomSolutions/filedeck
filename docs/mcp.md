@@ -156,6 +156,7 @@ The grant's scope and the account's access both apply. The account decides what 
 | `filedeck_change_events` | Any account: the events of the folders it may open (an administrator sees all). |
 | `filedeck_storage_groups` | Any account: it sees the nodes and groups it may view (an administrator sees all). |
 | `filedeck_disk_pressure_nodes`, `filedeck_disk_pressure`, `filedeck_pressure_levels` | Any account: the disks and folders it may open, and the rest as one part (an administrator sees all, with workloads). |
+| `filedeck_disk_verify_list`, `filedeck_disk_verify_get` | Access to the node. Lists and inspects non-destructive drive verification (`drive-test`) runs, results, stages and disk alerts. |
 
 Each account has its own shared watches, because the jobs and the status that an account can see differ. Two grants with the same account share them.
 
@@ -588,6 +589,7 @@ Tools (all read only, `readOnlyHint: true`):
 | `filedeck_change_events` | `node` named by the grant; with sign-in on, an account sees only the events it may open |
 | `filedeck_disk_pressure_nodes` | nodes named by the grant; with sign-in on, an account sees only what it may open |
 | `filedeck_disk_pressure`, `filedeck_pressure_levels` | `node` named by the grant; with sign-in on, an account sees only what it may open |
+| `filedeck_disk_verify_list`, `filedeck_disk_verify_get` | `node` named by the grant |
 
 Concrete resource URIs. `<node>` is a node name from `filedeck_nodes`, percent-encoded. `<id>` is a job id of 1 to 128 characters of `A-Z`, `a-z`, `0-9`, `_` and `-`.
 

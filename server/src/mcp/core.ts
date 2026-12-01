@@ -448,6 +448,57 @@ class AudienceCore {
       return { node, levels: (r.body ?? {}) as Record<string, unknown> };
     });
 
+    // ---- disk verification (drive-test runs, results, stages and alerts; row 29.210) ----
+    readTool(server, ctx, "filedeck_disk_verify_list", {
+      title: "List disk verification runs",
+      description: "Non-destructive drive verification runs (`drive-test` jobs) across allowed nodes, newest first, with state, stage progress and error.",
+      input: {
+        node: z.string().optional().describe("one node; every node of the grant when left out"),
+        state: z.string().optional().describe("for example running, done or failed"),
+        limit: z.number().int().min(1).max(200).default(50),
+      },
+      output: { runs: z.array(job), total: z.number(), truncated: z.boolean(), unavailable: z.array(z.string()) },
+    }, async (a, signal) => {
+      const keys = a.node ? [nodeOk(a.node)] : names(undefined);
+      const unavailable: string[] = [];
+      const lists = await Promise.all(keys.map((k) => this.nodeJobs(k, signal).catch(() => (unavailable.push(k), [] as JobSummary[]))));
+      if (a.node && unavailable.length) throw new ToolError(`unavailable: disk verification runs of ${a.node}`);
+      const all = lists
+        .flat()
+        .filter((j) => j.kind === "drive-test" && (!a.state || j.state === a.state))
+        .sort((x, y) => (y.createdAt ?? 0) - (x.createdAt ?? 0));
+      return { runs: all.slice(0, a.limit), total: all.length, truncated: all.length > a.limit, unavailable };
+    });
+
+    readTool(server, ctx, "filedeck_disk_verify_get", {
+      title: "Get a disk verification run",
+      description: "One drive verification run by node and job id: state, stage progress, speed and legitimacy result, and disk alerts.",
+      input: {
+        node: nodeArg,
+        id: z.string().min(1).describe("job id from filedeck_disk_verify_list"),
+      },
+      output: {
+        node: z.string(),
+        run: record,
+        alerts: z.array(z.string()),
+      },
+    }, async (a, signal) => {
+      const node = nodeOk(a.node);
+      const r = await call.json(`/api/nodes/${encodeURIComponent(node)}/api/jobs/${encodeURIComponent(a.id)}`, signal);
+      if (r.status === 404) throw new ToolError(`not found: disk verification run ${a.id}`);
+      if (r.status !== 200) throw failure(`disk verification run ${a.id}`, r.status, r.body);
+      const body = (r.body ?? {}) as Record<string, unknown>;
+      if (body.kind !== "drive-test") throw new ToolError(`not found: job ${a.id} is not a disk verification run`);
+      const alerts: string[] = [];
+      const res = body.result as Record<string, unknown> | undefined;
+      if (res) {
+        if (res.legitimate === false) alerts.push("drive_legitimacy_failed");
+        if (typeof res.corruptBlocks === "number" && res.corruptBlocks > 0) alerts.push(`corrupt_blocks:${res.corruptBlocks}`);
+      }
+      if (body.state === "failed" && typeof body.error === "string" && body.error) alerts.push(`run_failed:${body.error}`);
+      return { node, run: body, alerts };
+    });
+
     const jobFilter = { node: z.string().optional().describe("a node, or `hub` for hub operations; all when left out"), state: z.string().optional().describe("for example running or done"), kind: z.string().optional().describe("for example size, du, compress") };
     readTool(server, ctx, "filedeck_jobs_list", {
       title: "List jobs",
