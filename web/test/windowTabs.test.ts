@@ -143,7 +143,7 @@ test("cross-window handshake over BroadcastChannel: the target confirms, the sou
         resolve();
       }),
     );
-    target.post({ type: "tab-transferred", tabId, sourceWindowId: "wA", targetWindowId: "wB" });
+    target.announce({ type: "tab-transferred", tabId, sourceWindowId: "wA", targetWindowId: "wB" });
     await heard;
     assert.deepEqual(removed, ["p1"]);
   } finally {
@@ -162,7 +162,7 @@ test("without BroadcastChannel the localStorage storage event carries the messag
   const got: TabMessage[] = [];
   b.subscribe((m) => got.push(m));
   const m: TabMessage = { type: "tab-transferred", tabId: "t", sourceWindowId: "wA", targetWindowId: "wB" };
-  a.post(m);
+  a.announce(m);
   assert.deepEqual(got, [m]);
   assert.equal(TAB_CHANNEL, "filedeck-window-tabs");
 });

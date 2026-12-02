@@ -697,7 +697,7 @@ export function App({ account }: { account?: Account } = {}) {
     setTree(next);
     setActiveId(fresh.id);
     setStatus(`Moved a panel here from another window (${zone === "center" ? "right" : zone})`);
-    channel.post({ type: "tab-transferred", tabId: tab.tabId, sourceWindowId: tab.windowId, targetWindowId: WINDOW_ID });
+    channel.announce({ type: "tab-transferred", tabId: tab.tabId, sourceWindowId: tab.windowId, targetWindowId: WINDOW_ID });
   };
   /** Open the panel in a new browser window and take it out of this one; a blocked pop-up leaves it here and says so. */
   const popOut = (lid: string, at?: Point | null) => {

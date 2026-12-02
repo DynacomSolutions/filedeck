@@ -152,7 +152,7 @@ export function sourceRemoval(msg: unknown, windowId: string, pending: PendingTa
 }
 
 export interface TabChannel {
-  post(msg: TabMessage): void;
+  announce(msg: TabMessage): void;
   subscribe(fn: (msg: TabMessage) => void): () => void;
   close(): void;
 }
@@ -183,7 +183,7 @@ export function openTabChannel(env: Env = globalThis as unknown as Env): TabChan
     const bc = new env.BroadcastChannel(TAB_CHANNEL);
     bc.onmessage = (e) => deliver(e.data);
     return {
-      post: (m) => bc.postMessage(m),
+      announce: (m) => bc.postMessage(m),
       subscribe: (fn) => (subs.add(fn), () => void subs.delete(fn)),
       close: () => bc.close(),
     };
@@ -199,7 +199,7 @@ export function openTabChannel(env: Env = globalThis as unknown as Env): TabChan
   };
   env.addEventListener("storage", onStorage);
   return {
-    post: (m) => {
+    announce: (m) => {
       try {
         // the value must change for every message, or the event does not fire
         env.localStorage?.setItem(key, JSON.stringify({ m, n: Math.random() }));
