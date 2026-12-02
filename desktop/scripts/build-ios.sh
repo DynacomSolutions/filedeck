@@ -74,11 +74,11 @@ LIBS_LOG="$WORK_DIR/native-static-libs.log"
 (
   cd "$ROOT"
   # The static library carries no link flags. rustc lists the system libraries that it needs.
-  cargo rustc --release --target "$TARGET" -p fd-ios --lib --crate-type staticlib \
+  CARGO_TERM_COLOR=never cargo rustc --release --target "$TARGET" -p fd-ios --lib --crate-type staticlib \
     -- --print native-static-libs 2>&1 | tee "$LIBS_LOG"
 )
 cp "$TARGET_DIR/$TARGET/release/libfd_ios.a" "$RUST_LIB_DIR/libfd_ios.a"
-NATIVE_LIBS="$(sed -n 's/^note: native-static-libs: //p' "$LIBS_LOG" | tail -n 1)"
+NATIVE_LIBS="$(sed -n 's/.*native-static-libs: //p' "$LIBS_LOG" | tail -n 1 | tr -d '\033' | sed 's/\[[0-9;]*m//g')"
 echo "==> System libraries for the link: ${NATIVE_LIBS:-<none reported>}"
 # -lfd_ios first, then what rustc reports. Rust's own -lSystem and -lc are harmless on iOS.
 LDFLAGS="-lfd_ios $NATIVE_LIBS -lc++ -framework Metal -framework QuartzCore -framework UIKit"
