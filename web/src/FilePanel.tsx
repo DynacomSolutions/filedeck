@@ -29,7 +29,7 @@ import { GitBadge, GitPill } from "./GitUi";
 import { isBookmarked, toggleBookmark, useBookmarks } from "./bookmarks";
 import { EMPTY_SEARCH, MAX_SELS, encodeState, type Dock, type Leaf, type Loc, type SearchForm, type SortKey } from "./urlState";
 import { selectAllPaths, type ClickKind } from "./panelSelection";
-import { ClipboardPaste, Copy, CopyPlus, FolderUp, Link2, ListChecks, RefreshCw, Ellipsis, Eye, EyeOff, ArrowLeft, ArrowRight, ArrowUp, Archive, ChevronDown, ChevronUp, CircleX, Columns2, CornerLeftUp, Diff, Download, FilePen, FilePlus, FolderPlus, GitBranch, GripVertical, LayoutGrid, List, PackageOpen, PanelBottom, PanelLeft, PanelRight, PanelTop, Pencil, Rows2, Search, SquareCheck, Star, Trash2, Upload, X, type LucideIcon } from "lucide-react";
+import { ClipboardPaste, Copy, CopyPlus, FolderUp, Link2, ListChecks, RefreshCw, Ellipsis, Eye, EyeOff, ArrowLeft, ArrowRight, ArrowUp, Archive, ChevronDown, ChevronUp, CircleX, Columns2, CornerLeftUp, Diff, Download, ExternalLink, FilePen, FilePlus, FolderPlus, GitBranch, GripVertical, LayoutGrid, List, PackageOpen, PanelBottom, PanelLeft, PanelRight, PanelTop, Pencil, Rows2, Search, SquareCheck, Star, Trash2, Upload, X, type LucideIcon } from "lucide-react";
 import { Tip } from "./Tooltip";
 import { FileIcon } from "./FileIcon";
 import { resolvePanelPreferences, setSettings, useSettings } from "./settings";
@@ -79,6 +79,8 @@ interface Props {
   onClose: (() => void) | null;
   /** HTML5 drag props for the panel's drag handle (the drag image is the whole panel) */
   dragProps?: React.HTMLAttributes<HTMLElement>;
+  /** open this panel in a new browser window (absent when it is the only panel) */
+  onPopOut?: () => void;
   /** Alt+Shift+Arrow: dock this panel beside its neighbour */
   onDock?: (key: string) => boolean;
   /** non-navigation state (selection, sort, preview dock...) mirrored into the URL */
@@ -139,7 +141,7 @@ function StoreSummary({ entries, complete, buckets }: { entries: Entry[]; comple
   );
 }
 
-export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, roots, onSplit, onClose, dragProps, onDock, onPatch, onDiff, onDiffHead, diffMarked, onCompare, peers, others, panelPicked, clearReq, onSelection, onClearOthers, onTogglePanel, onClickSelect, next, onSwitch, onHelp, onTrash, onStatus }: Props) {
+export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, roots, onSplit, onClose, dragProps, onPopOut, onDock, onPatch, onDiff, onDiffHead, diffMarked, onCompare, peers, others, panelPicked, clearReq, onSelection, onClearOthers, onTogglePanel, onClickSelect, next, onSwitch, onHelp, onTrash, onStatus }: Props) {
   const { node, path } = leaf;
   // An object store (or a source the account only reads) is browsed, never changed: its change actions are hidden and every route to one says so.
   const { nodes: nodeList } = useNodes();
@@ -1600,6 +1602,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
         {git?.repo && !leaf.sr && <span className="git-chip"><GitPill s={git.repo.summary} /></span>}
         <div className="fp-actions">
           <Tip label="Split this panel"><button type="button" aria-label="Split this panel" aria-haspopup="menu" onClick={(e) => menuAt(e, splitItems())}><Columns2 /></button></Tip>
+          {onPopOut && <Tip label="Pop out to new window"><button type="button" aria-label="Pop out to new window" onClick={onPopOut}><ExternalLink /></button></Tip>}
           {onClose ? (
             <Tip label="Close panel"><button type="button" aria-label="Close panel" onClick={() => onClose()}><X /></button></Tip>
           ) : (

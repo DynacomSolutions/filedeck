@@ -14,6 +14,9 @@ export function pickZone(xFrac: number, yFrac: number): DropZone {
 
 const dropSizes = (t: Tree): Tree => (t.kind === "split" && t.sizes && t.sizes.length !== t.children.length ? { ...t, sizes: undefined } : t);
 
+/** The tree without panel `id`; emptied splits collapse into their one remaining child. Null when no panel is left. */
+export const removeLeaf = (t: Tree, id: string): Tree | null => without(t, id);
+
 const without = (t: Tree, id: string): Tree | null => {
   if (t.kind === "leaf") return t.id === id ? null : t;
   const kids = t.children.map((c) => without(c, id)).filter((c): c is Tree => c !== null);
@@ -64,3 +67,15 @@ export function keyDock(order: string[], srcId: string, key: string): { target: 
   const zone = ({ ArrowLeft: "left", ArrowRight: "right", ArrowUp: "top", ArrowDown: "bottom" } as Record<string, DropZone>)[key];
   return zone ? { target: t, zone } : null;
 }
+
+/**
+ * Add a panel that came from another window beside panel `targetId`. An edge zone splits there (as `dockPanel` does); `center` has nothing to
+ * swap with, so it adds the panel to the right. With no layout at all the panel becomes the whole layout. Null when `targetId` is unknown.
+ */
+export function insertLeaf(tree: Tree | null, src: Leaf, targetId: string, zone: DropZone, mkId: () => string): Tree | null {
+  if (!tree) return src;
+  if (!findLeaf(tree, targetId)) return null;
+  return place(tree, targetId, src, zone === "center" ? "right" : zone, mkId);
+}
+
+const findLeaf = (t: Tree, id: string): boolean => (t.kind === "leaf" ? t.id === id : t.children.some((c) => findLeaf(c, id)));
