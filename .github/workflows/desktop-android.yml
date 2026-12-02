@@ -18,6 +18,10 @@ on:
         description: Publish Android bundle to Google Play track (off = build and dry-run only)
         type: boolean
         default: false
+      listing_only:
+        description: Update only the Google Play listing (label, descriptions, icon), with no new release
+        type: boolean
+        default: false
       track:
         description: Google Play track
         type: choice
@@ -208,21 +212,26 @@ jobs:
             desktop/dist/filedeck-*-android.aab.sha256
           retention-days: 14
       - name: Publish to Google Play track (when service account is configured)
-        if: github.ref_type == 'tag' || inputs.publish == true
+        if: github.ref_type == 'tag' || inputs.publish == true || inputs.listing_only == true
         env:
           PLAY_SERVICE_ACCOUNT_JSON_BASE64: ${{ secrets.FILEDECK_PLAY_SERVICE_ACCOUNT_JSON_BASE64 }}
           TRACK: ${{ inputs.track || 'internal' }}
+          LISTING_ONLY: ${{ inputs.listing_only && 'true' || 'false' }}
         run: |
           set -euo pipefail
           if [ -z "$PLAY_SERVICE_ACCOUNT_JSON_BASE64" ]; then
             echo "FILEDECK_PLAY_SERVICE_ACCOUNT_JSON_BASE64 is not set; skipping Play API upload."
             exit 0
           fi
+          extra=()
+          if [ "$LISTING_ONLY" = "true" ]; then extra+=(--listing-only); fi
           node desktop/scripts/play-publish.mjs \
             --aab "desktop/dist/filedeck-${FILEDECK_VERSION_NAME}-android.aab" \
             --version-code "$FILEDECK_VERSION_CODE" \
             --version-name "$FILEDECK_VERSION_NAME" \
-            --track "$TRACK"
+            --track "$TRACK" \
+            --icon desktop/android/play-store-icon.png \
+            "${extra[@]}"
 
   release:
     if: startsWith(github.ref, 'refs/tags/desktop-v')
