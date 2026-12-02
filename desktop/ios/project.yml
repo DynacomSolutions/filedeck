@@ -1,0 +1,41 @@
+# XcodeGen spec for the FileDeck iOS app (solutions.dynacom.filedeck).
+# `desktop/scripts/build-ios.sh` builds the Rust static library (crates/fd-ios), then runs
+# `xcodegen generate` and `xcodebuild`. Rune has no windowing backend on iOS: the Swift host owns
+# the UIKit view and display link, and draws the Rune UI through the C ABI in crates/fd-ios.
+name: FileDeck
+options:
+  bundleIdPrefix: solutions.dynacom
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    DEVELOPMENT_TEAM: 3HAUJ9AR87
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: 0.10.1
+    CURRENT_PROJECT_VERSION: 1
+targets:
+  FileDeck:
+    type: application
+    platform: iOS
+    sources:
+      - path: FileDeck
+        excludes:
+          - Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: solutions.dynacom.filedeck
+        PRODUCT_NAME: FileDeck
+        INFOPLIST_FILE: FileDeck/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_OBJC_BRIDGING_HEADER: FileDeck/FileDeck-Bridging-Header.h
+        ENABLE_BITCODE: NO
+        # build-ios.sh copies libfd_ios.a here and overrides OTHER_LDFLAGS with the exact system
+        # libraries that `rustc --print native-static-libs` reports for the static library.
+        LIBRARY_SEARCH_PATHS: $(SRCROOT)/build/rust
+        OTHER_LDFLAGS: >-
+          -lfd_ios -lc++ -lresolv
+          -framework Metal -framework QuartzCore -framework UIKit -framework Foundation
+          -framework CoreFoundation -framework CoreGraphics -framework CoreText -framework Security
+          -framework IOSurface

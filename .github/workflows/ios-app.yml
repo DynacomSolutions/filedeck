@@ -1,0 +1,116 @@
+name: iOS App
+
+# Public repository: GitHub-hosted runners only (never self-hosted or apple-builder runners).
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'desktop/**'
+      - '.github/workflows/ios-app.yml'
+    tags:
+      - 'desktop-v*'
+  pull_request:
+    paths:
+      - 'desktop/**'
+      - '.github/workflows/ios-app.yml'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Upload the signed IPA to TestFlight (off = signed build only)
+        type: boolean
+        default: false
+
+concurrency:
+  group: ios-app-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  ios-app:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+          shared-key: desktop-ios-arm64
+      - name: Select the newest stable Xcode
+        run: |
+          set -euo pipefail
+          latest="$(ls -d /Applications/Xcode_*.app | grep -viE 'beta|candidate|_RC' | sort -V | tail -n 1)"
+          echo "Using $latest"
+          sudo xcode-select -s "$latest"
+          xcodebuild -version
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Derive version and build number
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          name='0.10.1'
+          if [ "$REF_TYPE" = 'tag' ]; then name="${REF_NAME#desktop-v}"; fi
+          echo "FILEDECK_VERSION_NAME=$name" >> "$GITHUB_ENV"
+          # CFBundleVersion must rise with every TestFlight upload: use this workflow's run number.
+          echo "FILEDECK_BUILD_NUMBER=${{ github.run_number }}" >> "$GITHUB_ENV"
+      - name: Build FileDeck for iOS (solutions.dynacom.filedeck)
+        env:
+          # Tags and manual runs build the signed IPA. Pull requests and pushes to main only prove
+          # that the app compiles and links (unsigned).
+          FILEDECK_REQUIRE_SIGNING: ${{ (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && '1' || '0' }}
+          FILEDECK_UPLOAD: ${{ (github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.publish == true)) && '1' || '0' }}
+          DYNACOM_APPLE_ASC_KEY_ID: ${{ secrets.DYNACOM_APPLE_ASC_KEY_ID }}
+          DYNACOM_APPLE_ASC_ISSUER_ID: ${{ secrets.DYNACOM_APPLE_ASC_ISSUER_ID }}
+          DYNACOM_APPLE_ASC_KEY_P8_BASE64: ${{ secrets.DYNACOM_APPLE_ASC_KEY_P8_BASE64 }}
+        run: bash desktop/scripts/build-ios.sh
+      - uses: actions/upload-artifact@v4
+        if: ${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' }}
+        with:
+          name: filedeck-ios-app
+          path: |
+            desktop/dist/filedeck-*-ios.ipa
+            desktop/dist/filedeck-*-ios.ipa.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/desktop-v')
+    needs: [ios-app]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: filedeck-ios-app
+          path: release-assets
+      - name: Attach the IPA to the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          assets=(release-assets/filedeck-*-ios.ipa release-assets/filedeck-*-ios.ipa.sha256)
+          if [ "${#assets[@]}" -ne 2 ]; then
+            echo "ERROR: Expected 2 release assets, found ${#assets[@]}: ${assets[*]}" >&2
+            ls -la release-assets
+            exit 1
+          fi
+          # The desktop-android workflow creates the same release at the same time: when
+          # `gh release create` loses that race, upload to the release that now exists.
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            if gh release create "$TAG" "${assets[@]}" --title "FileDeck $TAG" --generate-notes; then
+              exit 0
+            fi
+          fi
+          gh release upload "$TAG" "${assets[@]}" --clobber
