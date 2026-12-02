@@ -64,7 +64,7 @@ jobs:
         env:
           # Tags and manual runs build the signed IPA. Pull requests and pushes to main only prove
           # that the app compiles and links (unsigned).
-          FILEDECK_REQUIRE_SIGNING: ${{ '1' }}
+          FILEDECK_REQUIRE_SIGNING: ${{ (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && '1' || '0' }}
           FILEDECK_UPLOAD: ${{ (github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.publish == true)) && '1' || '0' }}
           DYNACOM_APPLE_ASC_KEY_ID: ${{ secrets.DYNACOM_APPLE_ASC_KEY_ID }}
           DYNACOM_APPLE_ASC_ISSUER_ID: ${{ secrets.DYNACOM_APPLE_ASC_ISSUER_ID }}
