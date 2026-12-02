@@ -5,8 +5,12 @@
 //! which reads the result channel without waiting. Data is fetched per tab, on
 //! demand, so opening a server or a tab never waits for data it does not show.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
 
 use fd_client::{
     Backend, CleanupGroup, DiskPressureSnapshot, DuEntry, FsEntry, MockBackend, NodeInfo,
@@ -17,9 +21,13 @@ use rune::{TextEdit, Waker};
 use crate::config::{AppConfig, ConfigStore, LocalSettings, ServerConfig, normalise_address};
 use crate::daemon::{self, DaemonCtl};
 use crate::local::{self, Action, DeviceInfo, LocalStatus};
+use crate::multiwin::{
+    self, ExeSpawner, Incoming, Ipc, Peers, Spawner, TabSpec, TearOutcome, Transport,
+};
 use crate::worker::{Job, Jobs, Payload, Request, Response, Ticket};
+use crate::workspace::{DropTarget, Dropped, Geometry, PanelId, TabId, Workspace};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Tab {
     Devices,
     Browse,
@@ -74,7 +82,7 @@ impl Tab {
 }
 
 /// Where the files on screen come from.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Source {
     /// The daemon on this device.
     Local,
@@ -117,15 +125,10 @@ pub struct Flags {
     pub cleanup: bool,
 }
 
-pub struct AppState {
-    jobs: Jobs,
-    waker_slot: Option<Arc<Mutex<Option<Waker>>>>,
-    connector: Connector,
-    store: ConfigStore,
-    pub config: AppConfig,
-    pub tab: Tab,
-    pub dark_override: Option<bool>,
-
+/// Everything one tab shows: where it looks and what it has fetched.
+///
+/// Each tab owns one, so two panels can show two servers, or two folders, at once.
+pub struct ViewData {
     pub source: Option<Source>,
     pub conn: Conn,
     backend: Option<Arc<dyn Backend>>,
@@ -141,6 +144,93 @@ pub struct AppState {
     pub loaded: Flags,
     pub loading: Flags,
     pub loading_nodes: bool,
+}
+
+impl Default for ViewData {
+    fn default() -> Self {
+        Self {
+            source: None,
+            conn: Conn::Idle,
+            backend: None,
+            generation: 0,
+            nodes: Vec::new(),
+            selected_node: None,
+            current_path: "/".to_owned(),
+            entries: Vec::new(),
+            du_entries: Vec::new(),
+            pressure: None,
+            cleanup: Vec::new(),
+            selected_cleanup: BTreeSet::new(),
+            loaded: Flags::default(),
+            loading: Flags::default(),
+            loading_nodes: false,
+        }
+    }
+}
+
+impl ViewData {
+    fn reset_node_data(&mut self) {
+        self.entries.clear();
+        self.du_entries.clear();
+        self.pressure = None;
+        self.cleanup.clear();
+        self.selected_cleanup.clear();
+        self.loaded = Flags::default();
+        self.loading = Flags::default();
+    }
+
+    /// True while any fetch of this tab is out.
+    pub fn busy(&self) -> bool {
+        self.loading_nodes
+            || self.loading.list
+            || self.loading.du
+            || self.loading.pressure
+            || self.loading.cleanup
+    }
+}
+
+/// A tab that the pointer holds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TabDrag {
+    pub tab: TabId,
+    pub from: PanelId,
+    /// The pointer in window points.
+    pub pointer: (f32, f32),
+    /// False until the pointer has travelled far enough to be a drag and not a press.
+    pub moved: bool,
+    pub target: Option<DropTarget>,
+}
+
+/// The pointer must travel this far, in points, before a press on a tab is a drag.
+const DRAG_SLOP: f32 = 6.0;
+
+pub struct AppState {
+    jobs: Jobs,
+    waker_slot: Option<Arc<Mutex<Option<Waker>>>>,
+    connector: Connector,
+    store: ConfigStore,
+    pub config: AppConfig,
+    pub dark_override: Option<bool>,
+
+    /// The panels and tabs of this window.
+    pub ws: Workspace,
+    views: BTreeMap<TabId, ViewData>,
+    blank: ViewData,
+    /// The tab that the pointer holds, while a drag runs.
+    pub drag: Option<TabDrag>,
+    /// Which panel has its "new tab" menu open.
+    pub add_menu: Option<PanelId>,
+    geometry: Mutex<Geometry>,
+    /// False for the first window. A torn-off window closes when its last tab leaves.
+    pub torn_off: bool,
+    want_quit: bool,
+    pending_out: usize,
+    peers: Option<Peers>,
+    ipc: Option<Ipc>,
+    inbox: Receiver<Incoming>,
+    inbox_tx: Sender<Incoming>,
+    /// The content area of this window on the desktop: x, y, scale. Physical pixels.
+    origin: Option<(i32, i32, f64)>,
 
     pub status_message: String,
     pub last_error: Option<String>,
@@ -163,6 +253,10 @@ pub struct AppState {
     pub confirm_remove: Option<String>,
 }
 
+fn fail_text(what: &str, e: &fd_client::ClientError) -> String {
+    format!("{what}: {e}")
+}
+
 impl AppState {
     pub fn new(
         connector: Connector,
@@ -173,29 +267,28 @@ impl AppState {
     ) -> Self {
         let config = store.load();
         let shared = local::effective_path(&config.local);
+        let (inbox_tx, inbox) = channel();
         let mut s = Self {
             jobs,
             waker_slot: None,
             connector,
             store,
-            tab: Tab::Devices,
             dark_override: config.dark,
             config,
-            source: None,
-            conn: Conn::Idle,
-            backend: None,
-            generation: 0,
-            nodes: Vec::new(),
-            selected_node: None,
-            current_path: "/".to_owned(),
-            entries: Vec::new(),
-            du_entries: Vec::new(),
-            pressure: None,
-            cleanup: Vec::new(),
-            selected_cleanup: BTreeSet::new(),
-            loaded: Flags::default(),
-            loading: Flags::default(),
-            loading_nodes: false,
+            ws: Workspace::new(Tab::Devices),
+            views: BTreeMap::new(),
+            blank: ViewData::default(),
+            drag: None,
+            add_menu: None,
+            geometry: Mutex::new(Geometry::default()),
+            torn_off: false,
+            want_quit: false,
+            pending_out: 0,
+            peers: None,
+            ipc: None,
+            inbox,
+            inbox_tx,
+            origin: None,
             status_message: "Ready".to_owned(),
             last_error: None,
             config_error: None,
@@ -222,6 +315,9 @@ impl AppState {
     }
 
     /// The app as it runs for a user: worker threads, saved servers, the real daemon.
+    ///
+    /// On a desktop it also joins the other windows (see [`crate::multiwin`]) and opens the
+    /// tab that a tear-off passed on the command line.
     pub fn live() -> Self {
         let (jobs, waker_slot) = Jobs::threaded();
         let mut s = Self::new(
@@ -231,8 +327,46 @@ impl AppState {
             DaemonCtl::system(),
             local::device_info(),
         );
-        s.waker_slot = Some(waker_slot);
+        s.waker_slot = Some(waker_slot.clone());
+        if cfg!(not(any(target_os = "android", target_os = "ios"))) {
+            let args = multiwin::launch();
+            s.join_windows(multiwin::run_dir(), Arc::new(ExeSpawner), &waker_slot);
+            if let Some(tab) = args.open_tab {
+                s.torn_off = true;
+                s.open_here(tab);
+            }
+        }
         s
+    }
+
+    /// Starts this window's listener and registry entry. A window that cannot start them still
+    /// works, it only cannot send or receive tabs.
+    pub fn join_windows(
+        &mut self,
+        run_dir: Option<PathBuf>,
+        spawner: Arc<dyn Spawner>,
+        waker: &Arc<Mutex<Option<Waker>>>,
+    ) {
+        self.join_windows_with(run_dir, Transport::native(), spawner, waker);
+    }
+
+    pub fn join_windows_with(
+        &mut self,
+        run_dir: Option<PathBuf>,
+        transport: Transport,
+        spawner: Arc<dyn Spawner>,
+        waker: &Arc<Mutex<Option<Waker>>>,
+    ) {
+        let Some(run_dir) = run_dir else {
+            return;
+        };
+        let ipc = Ipc::start(&run_dir, transport, self.inbox_tx.clone(), waker.clone()).ok();
+        self.peers = Some(Peers {
+            run_dir,
+            own_id: ipc.as_ref().map(|i| i.id().to_owned()),
+            spawner,
+        });
+        self.ipc = ipc;
     }
 
     /// Deterministic app for headless tests: mock data, inline jobs, no config file, one saved server.
@@ -274,11 +408,43 @@ impl AppState {
         }
     }
 
+    // ---- views -----------------------------------------------------------
+
+    /// The id of the tab on screen in the focused panel.
+    pub fn cur_id(&self) -> TabId {
+        self.ws.focused_tab().map(|t| t.id).unwrap_or(0)
+    }
+
+    /// The kind of the tab on screen in the focused panel.
+    pub fn tab(&self) -> Tab {
+        self.ws
+            .focused_tab()
+            .map(|t| t.kind)
+            .unwrap_or(Tab::Devices)
+    }
+
+    /// The data of a tab.
+    pub fn view_of(&self, tab: TabId) -> &ViewData {
+        self.views.get(&tab).unwrap_or(&self.blank)
+    }
+
+    /// The data of the tab in the focused panel.
+    pub fn cur(&self) -> &ViewData {
+        self.view_of(self.cur_id())
+    }
+
+    fn vm(&mut self) -> &mut ViewData {
+        let id = self.cur_id();
+        self.views.entry(id).or_default()
+    }
+
     // ---- job plumbing -------------------------------------------------
 
-    fn send(&mut self, job: Job) {
+    fn send(&mut self, tab: TabId, job: Job) {
+        let generation = self.views.get(&tab).map_or(0, |v| v.generation);
         self.jobs.send(Request {
-            generation: self.generation,
+            generation,
+            view: tab,
             job,
         });
         if self.jobs.is_inline() {
@@ -286,131 +452,142 @@ impl AppState {
         }
     }
 
-    /// Takes every finished job from the worker without waiting. True when something changed.
+    /// Takes every finished job from the worker without waiting, and every tab that another
+    /// window sent. True when something changed.
     pub fn pump(&mut self) -> bool {
         let mut changed = false;
         while let Some(resp) = self.jobs.try_next() {
             self.apply(resp);
             changed = true;
         }
+        while let Ok(msg) = self.inbox.try_recv() {
+            self.apply_incoming(msg);
+            changed = true;
+        }
         changed
     }
 
-    fn ticket(&self) -> Option<Ticket> {
+    /// True once a torn-off window has no tab left and nothing is still on its way out.
+    pub fn should_quit(&self) -> bool {
+        self.want_quit && self.pending_out == 0
+    }
+
+    fn ticket(&self, tab: TabId) -> Option<Ticket> {
+        let v = self.views.get(&tab)?;
         Some(Ticket {
-            generation: self.generation,
-            node: self.selected_node.clone()?,
-            path: self.current_path.clone(),
+            generation: v.generation,
+            node: v.selected_node.clone()?,
+            path: v.current_path.clone(),
         })
     }
 
-    fn fresh(&self, t: &Ticket) -> bool {
-        t.generation == self.generation
-            && self.selected_node.as_deref() == Some(t.node.as_str())
-            && t.path == self.current_path
-    }
-
-    fn fail(&mut self, what: &str, e: &fd_client::ClientError) {
-        self.last_error = Some(format!("{what}: {e}"));
+    fn fresh(v: &ViewData, t: &Ticket) -> bool {
+        t.generation == v.generation
+            && v.selected_node.as_deref() == Some(t.node.as_str())
+            && t.path == v.current_path
     }
 
     pub(crate) fn apply(&mut self, resp: Response) {
         let Response {
             generation,
+            view,
             payload,
         } = resp;
-        match payload {
-            Payload::Local(status, outcome) => {
-                self.local = Some(status);
-                self.local_busy = false;
-                if let Some(out) = outcome {
-                    self.apply_daemon_outcome(out);
-                }
-                return;
+        if let Payload::Local(status, outcome) = payload {
+            self.local = Some(status);
+            self.local_busy = false;
+            if let Some(out) = outcome {
+                self.apply_daemon_outcome(out);
             }
-            _ if generation != self.generation => return,
-            _ => {}
+            return;
+        }
+        let Some(v) = self.views.get_mut(&view) else {
+            // the tab is gone: its answer has nowhere to go
+            return;
+        };
+        if generation != v.generation {
+            return;
         }
         match payload {
             Payload::Local(..) => {}
             Payload::Nodes(r) => {
-                self.loading_nodes = false;
+                v.loading_nodes = false;
                 match r {
                     Ok(nodes) => {
-                        let keep = self
+                        let keep = v
                             .selected_node
                             .as_ref()
                             .is_some_and(|n| nodes.iter().any(|x| &x.name == n));
                         if !keep {
-                            self.selected_node = nodes.first().map(|n| n.name.clone());
+                            v.selected_node = nodes.first().map(|n| n.name.clone());
                         }
                         self.status_message = format!("Loaded {} nodes", nodes.len());
-                        self.nodes = nodes;
-                        self.conn = Conn::Connected;
+                        v.nodes = nodes;
+                        v.conn = Conn::Connected;
                         self.last_error = None;
-                        self.ensure_loaded();
+                        self.ensure_loaded_in(view);
                     }
                     Err(e) => {
-                        self.conn = Conn::Failed(e.to_string());
+                        v.conn = Conn::Failed(e.to_string());
                         self.status_message = "Could not reach the server".to_owned();
-                        self.fail("Server", &e);
+                        self.last_error = Some(fail_text("Server", &e));
                     }
                 }
             }
             Payload::List(t, r) => {
-                if !self.fresh(&t) {
+                if !Self::fresh(v, &t) {
                     return;
                 }
-                self.loading.list = false;
+                v.loading.list = false;
                 match r {
                     Ok(entries) => {
-                        self.entries = entries;
-                        self.loaded.list = true;
+                        v.entries = entries;
+                        v.loaded.list = true;
                     }
-                    Err(e) => self.fail("Folder", &e),
+                    Err(e) => self.last_error = Some(fail_text("Folder", &e)),
                 }
             }
             Payload::Du(t, r) => {
-                if !self.fresh(&t) {
+                if !Self::fresh(v, &t) {
                     return;
                 }
-                self.loading.du = false;
+                v.loading.du = false;
                 match r {
                     Ok(du) => {
-                        self.du_entries = du;
-                        self.loaded.du = true;
+                        v.du_entries = du;
+                        v.loaded.du = true;
                     }
-                    Err(e) => self.fail("Sizes", &e),
+                    Err(e) => self.last_error = Some(fail_text("Sizes", &e)),
                 }
             }
             Payload::Pressure(t, r) => {
-                if t.generation != self.generation
-                    || self.selected_node.as_deref() != Some(t.node.as_str())
+                if t.generation != v.generation
+                    || v.selected_node.as_deref() != Some(t.node.as_str())
                 {
                     return;
                 }
-                self.loading.pressure = false;
+                v.loading.pressure = false;
                 match r {
                     Ok(p) => {
-                        self.pressure = Some(p);
-                        self.loaded.pressure = true;
+                        v.pressure = Some(p);
+                        v.loaded.pressure = true;
                     }
-                    Err(e) => self.fail("Disk", &e),
+                    Err(e) => self.last_error = Some(fail_text("Disk", &e)),
                 }
             }
             Payload::Cleanup(t, r) => {
-                if t.generation != self.generation
-                    || self.selected_node.as_deref() != Some(t.node.as_str())
+                if t.generation != v.generation
+                    || v.selected_node.as_deref() != Some(t.node.as_str())
                 {
                     return;
                 }
-                self.loading.cleanup = false;
+                v.loading.cleanup = false;
                 match r {
                     Ok(c) => {
-                        self.cleanup = c;
-                        self.loaded.cleanup = true;
+                        v.cleanup = c;
+                        v.loaded.cleanup = true;
                     }
-                    Err(e) => self.fail("Cleanup", &e),
+                    Err(e) => self.last_error = Some(fail_text("Cleanup", &e)),
                 }
             }
             Payload::Approve(_, paths, r) => match r {
@@ -421,71 +598,92 @@ impl AppState {
                         paths.len(),
                         resp.state
                     );
-                    self.selected_cleanup.clear();
+                    v.selected_cleanup.clear();
                     self.last_error = None;
-                    self.loaded.cleanup = false;
-                    self.ensure_loaded();
+                    v.loaded.cleanup = false;
+                    self.ensure_loaded_in(view);
                 }
-                Err(e) => self.fail("Trash job", &e),
+                Err(e) => self.last_error = Some(fail_text("Trash job", &e)),
             },
         }
     }
 
     // ---- lazy fetching ------------------------------------------------
 
-    /// Fetches what the open tab shows and does not have yet. Other tabs stay untouched.
+    /// Fetches what the focused tab shows and does not have yet. Other tabs stay untouched.
     pub fn ensure_loaded(&mut self) {
-        let (Some(backend), Some(ticket)) = (self.backend.clone(), self.ticket()) else {
-            return;
-        };
-        match self.tab {
-            Tab::Browse if !self.loaded.list && !self.loading.list => {
-                self.loading.list = true;
-                self.send(Job::List { backend, ticket });
-            }
-            Tab::Sizes if !self.loaded.du && !self.loading.du => {
-                self.loading.du = true;
-                self.send(Job::Du { backend, ticket });
-            }
-            Tab::Pressure if !self.loaded.pressure && !self.loading.pressure => {
-                self.loading.pressure = true;
-                self.send(Job::Pressure { backend, ticket });
-            }
-            Tab::Cleanup if !self.loaded.cleanup && !self.loading.cleanup => {
-                self.loading.cleanup = true;
-                self.send(Job::Cleanup { backend, ticket });
-            }
-            _ => {}
+        self.ensure_loaded_in(self.cur_id());
+    }
+
+    /// Fetches what every tab on screen shows and does not have yet.
+    pub fn ensure_visible(&mut self) {
+        let ids: Vec<TabId> = self
+            .ws
+            .panels
+            .iter()
+            .filter_map(|p| p.active_tab().map(|t| t.id))
+            .collect();
+        for id in ids {
+            self.ensure_loaded_in(id);
         }
     }
 
+    fn ensure_loaded_in(&mut self, tab: TabId) {
+        let Some(kind) = self.ws.tab(tab).map(|t| t.kind) else {
+            return;
+        };
+        let Some(ticket) = self.ticket(tab) else {
+            return;
+        };
+        let Some(v) = self.views.get_mut(&tab) else {
+            return;
+        };
+        let Some(backend) = v.backend.clone() else {
+            return;
+        };
+        let job = match kind {
+            Tab::Browse if !v.loaded.list && !v.loading.list => {
+                v.loading.list = true;
+                Job::List { backend, ticket }
+            }
+            Tab::Sizes if !v.loaded.du && !v.loading.du => {
+                v.loading.du = true;
+                Job::Du { backend, ticket }
+            }
+            Tab::Pressure if !v.loaded.pressure && !v.loading.pressure => {
+                v.loading.pressure = true;
+                Job::Pressure { backend, ticket }
+            }
+            Tab::Cleanup if !v.loaded.cleanup && !v.loading.cleanup => {
+                v.loading.cleanup = true;
+                Job::Cleanup { backend, ticket }
+            }
+            _ => return,
+        };
+        self.send(tab, job);
+    }
+
+    /// Shows another view in the focused tab, as a link in a browser tab does. The server,
+    /// node and folder stay.
     pub fn set_tab(&mut self, tab: Tab) {
-        self.tab = tab;
+        let id = self.cur_id();
+        self.ws.set_kind(id, tab);
         self.confirm_remove = None;
         self.ensure_loaded();
     }
 
-    fn reset_node_data(&mut self) {
-        self.entries.clear();
-        self.du_entries.clear();
-        self.pressure = None;
-        self.cleanup.clear();
-        self.selected_cleanup.clear();
-        self.loaded = Flags::default();
-        self.loading = Flags::default();
-    }
-
     /// Reloads the open view: the server list on Devices, the open tab's data elsewhere.
     pub fn refresh(&mut self) {
-        match self.tab {
+        match self.tab() {
             Tab::Devices | Tab::AddServer | Tab::Settings => {
                 self.local_action(Action::Probe);
                 self.fetch_nodes();
             }
             _ => {
-                self.loaded = Flags::default();
-                self.loading = Flags::default();
-                self.generation += 1;
+                let v = self.vm();
+                v.loaded = Flags::default();
+                v.loading = Flags::default();
+                v.generation += 1;
                 self.ensure_loaded();
             }
         }
@@ -510,27 +708,39 @@ impl AppState {
     }
 
     fn fetch_nodes(&mut self) {
-        let Some(backend) = self.backend.clone() else {
+        let tab = self.cur_id();
+        let Some(v) = self.views.get_mut(&tab) else {
             return;
         };
-        self.loading_nodes = true;
-        self.conn = Conn::Connecting;
-        self.send(Job::Nodes { backend });
+        let Some(backend) = v.backend.clone() else {
+            return;
+        };
+        v.loading_nodes = true;
+        v.conn = Conn::Connecting;
+        self.send(tab, Job::Nodes { backend });
     }
 
-    /// Connects to a saved server or to this device. Returns at once, the list arrives later.
+    /// Connects the focused tab to a saved server or to this device. Returns at once, the list
+    /// arrives later.
     pub fn select_source(&mut self, source: Source) {
+        self.select_source_at(source, None, "/".to_owned());
+    }
+
+    /// [`AppState::select_source`] that also opens a node and a folder, for a tab that moved here.
+    fn select_source_at(&mut self, source: Source, node: Option<String>, path: String) {
         let Some(endpoint) = self.endpoint_of(&source) else {
             self.last_error = Some("That server is no longer saved".to_owned());
             return;
         };
-        self.generation += 1;
-        self.backend = Some((self.connector)(&endpoint));
-        self.source = Some(source.clone());
-        self.nodes.clear();
-        self.selected_node = None;
-        self.current_path = "/".to_owned();
-        self.reset_node_data();
+        let backend = (self.connector)(&endpoint);
+        let v = self.vm();
+        v.generation += 1;
+        v.backend = Some(backend);
+        v.source = Some(source.clone());
+        v.nodes.clear();
+        v.selected_node = node;
+        v.current_path = path;
+        v.reset_node_data();
         self.last_error = None;
         if let Source::Server(id) = &source
             && self.config.active_server.as_deref() != Some(id.as_str())
@@ -546,28 +756,30 @@ impl AppState {
     }
 
     pub fn select_node(&mut self, name: String) {
-        self.generation += 1;
-        self.selected_node = Some(name);
-        self.current_path = "/".to_owned();
-        self.reset_node_data();
-        self.tab = Tab::Browse;
-        self.ensure_loaded();
+        let v = self.vm();
+        v.generation += 1;
+        v.selected_node = Some(name);
+        v.current_path = "/".to_owned();
+        v.reset_node_data();
+        self.set_tab(Tab::Browse);
     }
 
     pub fn open_dir(&mut self, path: String) {
-        self.generation += 1;
-        self.current_path = path;
-        self.entries.clear();
-        self.du_entries.clear();
-        self.loaded.list = false;
-        self.loaded.du = false;
-        self.loading.list = false;
-        self.loading.du = false;
+        let v = self.vm();
+        v.generation += 1;
+        v.current_path = path;
+        v.entries.clear();
+        v.du_entries.clear();
+        v.loaded.list = false;
+        v.loaded.du = false;
+        v.loading.list = false;
+        v.loading.du = false;
         self.ensure_loaded();
     }
 
     pub fn go_up(&mut self) {
-        let path = self.current_path.trim_end_matches('/');
+        let path = self.cur().current_path.clone();
+        let path = path.trim_end_matches('/');
         let parent = match path.rfind('/') {
             Some(0) | None => "/".to_owned(),
             Some(i) => path[..i].to_owned(),
@@ -623,7 +835,8 @@ impl AppState {
         });
         self.form_error = None;
         self.save_config();
-        self.tab = Tab::Devices;
+        let tab = self.cur_id();
+        self.ws.set_kind(tab, Tab::Devices);
         self.select_server(&id);
     }
 
@@ -638,14 +851,18 @@ impl AppState {
         if self.config.active_server.as_deref() == Some(id) {
             self.config.active_server = None;
         }
-        if self.source == Some(Source::Server(id.to_owned())) {
-            self.generation += 1;
-            self.source = None;
-            self.backend = None;
-            self.conn = Conn::Idle;
-            self.nodes.clear();
-            self.selected_node = None;
-            self.reset_node_data();
+        // every tab that looks at this server lets go of it
+        let gone = Some(Source::Server(id.to_owned()));
+        for v in self.views.values_mut() {
+            if v.source == gone {
+                v.generation += 1;
+                v.source = None;
+                v.backend = None;
+                v.conn = Conn::Idle;
+                v.nodes.clear();
+                v.selected_node = None;
+                v.reset_node_data();
+            }
         }
         self.save_config();
         self.status_message = "Server removed".to_owned();
@@ -680,6 +897,292 @@ impl AppState {
         self.save_config();
     }
 
+    // ---- panels and tabs ----------------------------------------------
+
+    /// Focuses a tab. Presses inside a panel call this first, so an action works on the tab
+    /// that the user pressed in, not on the one that had focus before.
+    pub fn focus_tab(&mut self, tab: TabId) {
+        if self.ws.activate(tab) {
+            self.ensure_loaded_in(tab);
+        }
+    }
+
+    /// Adds a tab to a panel. It starts at the same server, node and folder as the tab that is
+    /// active there, so "new tab" is a second look at the same place.
+    pub fn add_tab(&mut self, panel: PanelId, kind: Tab) {
+        let from = self
+            .ws
+            .panel(panel)
+            .and_then(|p| p.active_tab())
+            .map(|t| t.id);
+        let spec = from.map(|id| self.spec_of(id));
+        self.add_menu = None;
+        let Some(id) = self.ws.add_tab(panel, kind) else {
+            return;
+        };
+        self.views.entry(id).or_default();
+        if let Some(spec) = spec
+            && let Some(source) = spec.source
+        {
+            self.select_source_at(source, spec.node, spec.path);
+        }
+    }
+
+    pub fn toggle_add_menu(&mut self, panel: PanelId) {
+        self.add_menu = if self.add_menu == Some(panel) {
+            None
+        } else {
+            Some(panel)
+        };
+    }
+
+    /// Closes a tab. The last tab of a window comes back as Devices in the first window, and
+    /// closes a torn-off window.
+    pub fn close_tab(&mut self, tab: TabId) {
+        if self.ws.close_tab(tab).is_some() {
+            self.views.remove(&tab);
+            self.after_tab_left();
+        }
+    }
+
+    fn after_tab_left(&mut self) {
+        self.add_menu = None;
+        if self.ws.is_empty() {
+            if self.torn_off {
+                self.want_quit = true;
+            } else {
+                let id = self.ws.revive(Tab::Devices);
+                self.views.entry(id).or_default();
+            }
+        }
+        self.ensure_visible();
+    }
+
+    /// What a tab shows now, in a form another window can open.
+    pub fn spec_of(&self, tab: TabId) -> TabSpec {
+        let kind = self.ws.tab(tab).map_or(Tab::Devices, |t| t.kind);
+        let v = self.view_of(tab);
+        TabSpec {
+            kind,
+            source: v.source.clone(),
+            node: v.selected_node.clone(),
+            path: v.current_path.clone(),
+        }
+    }
+
+    /// Opens a tab from another window in the focused panel.
+    pub fn open_here(&mut self, spec: TabSpec) -> TabId {
+        let panel = self.ws.focus;
+        self.open_in(panel, None, spec)
+    }
+
+    fn open_in(&mut self, panel: PanelId, index: Option<usize>, spec: TabSpec) -> TabId {
+        let id = if self.ws.is_empty() {
+            self.ws.revive(spec.kind)
+        } else {
+            let panel = if self.ws.panel(panel).is_some() {
+                panel
+            } else {
+                self.ws.focus
+            };
+            let at = index.unwrap_or(usize::MAX);
+            self.ws
+                .insert_tab(panel, at, spec.kind)
+                .unwrap_or_else(|| self.ws.revive(spec.kind))
+        };
+        self.want_quit = false;
+        self.views.entry(id).or_default();
+        if let Some(source) = spec.source {
+            self.select_source_at(source, spec.node, spec.path);
+        }
+        id
+    }
+
+    // ---- dragging tabs ------------------------------------------------
+
+    /// The view calls this each frame with the panel and tab rectangles it measured.
+    pub fn set_geometry(&self, g: Geometry) {
+        if let Ok(mut slot) = self.geometry.lock() {
+            *slot = g;
+        }
+    }
+
+    pub fn geometry(&self) -> Geometry {
+        match self.geometry.lock() {
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
+        }
+    }
+
+    fn hit(&self, x: f32, y: f32, from: PanelId) -> Option<DropTarget> {
+        self.geometry().hit(x, y, from)
+    }
+
+    /// A press on a tab starts a drag. It becomes a real drag once the pointer moves.
+    pub fn tab_drag_start(&mut self, tab: TabId, x: f32, y: f32) {
+        let Some(from) = self.ws.panel_of(tab) else {
+            return;
+        };
+        self.focus_tab(tab);
+        self.add_menu = None;
+        self.drag = Some(TabDrag {
+            tab,
+            from,
+            pointer: (x, y),
+            moved: false,
+            target: None,
+        });
+    }
+
+    /// `dx` and `dy` are how far the pointer travelled since the press.
+    pub fn tab_drag_move(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
+        let Some(mut d) = self.drag else {
+            return;
+        };
+        d.pointer = (x, y);
+        d.moved = d.moved || dx.abs().max(dy.abs()) >= DRAG_SLOP;
+        d.target = if d.moved {
+            self.hit(x, y, d.from)
+        } else {
+            None
+        };
+        self.drag = Some(d);
+    }
+
+    /// Ends the drag. `screen` is the pointer on the desktop, when the system gives it.
+    pub fn tab_drag_end(&mut self, x: f32, y: f32, cancelled: bool, screen: Option<(i32, i32)>) {
+        let Some(d) = self.drag.take() else {
+            return;
+        };
+        if cancelled || !d.moved {
+            return;
+        }
+        let Some(target) = self.hit(x, y, d.from) else {
+            return;
+        };
+        match self.ws.drop_tab(d.tab, target) {
+            Dropped::Nothing => {}
+            Dropped::Moved => {
+                self.after_tab_left();
+            }
+            Dropped::Outside => self.tear_off(d.tab, screen),
+        }
+    }
+
+    /// Moves a tab out of this window: into the window under `screen`, or into a new window.
+    pub fn tear_off(&mut self, tab: TabId, screen: Option<(i32, i32)>) {
+        let Some(peers) = self.peers.clone() else {
+            self.last_error = Some("This device opens one window only".to_owned());
+            return;
+        };
+        if self.ws.tab(tab).is_none() {
+            return;
+        }
+        let spec = self.spec_of(tab);
+        self.close_tab(tab);
+        self.pending_out += 1;
+        let tx = self.inbox_tx.clone();
+        let waker = self.waker_slot.clone();
+        let sent = spec.clone();
+        let started = std::thread::Builder::new()
+            .name("filedeck-tearoff".to_owned())
+            .spawn(move || {
+                let msg = match peers.tear_off(sent.clone(), screen) {
+                    Ok(TearOutcome::Handed { .. }) => {
+                        Incoming::Sent("Moved the tab to another window".to_owned())
+                    }
+                    Ok(TearOutcome::Spawned) => {
+                        Incoming::Sent("Opened the tab in a new window".to_owned())
+                    }
+                    Err(why) => Incoming::Returned { tab: sent, why },
+                };
+                let _ = tx.send(msg);
+                if let Some(slot) = waker
+                    && let Ok(g) = slot.lock()
+                    && let Some(w) = g.clone()
+                {
+                    w();
+                }
+            });
+        if started.is_err() {
+            self.pending_out -= 1;
+            self.open_here(spec);
+            self.last_error = Some("Could not start a window".to_owned());
+        }
+    }
+
+    /// Moves the focused tab into a new window. The pop-out button and the keyboard call this.
+    pub fn pop_out(&mut self, tab: TabId) {
+        self.tear_off(tab, None);
+    }
+
+    fn apply_incoming(&mut self, msg: Incoming) {
+        match msg {
+            Incoming::Adopt { tab, at } => {
+                let place = at.and_then(|p| self.local_point(p));
+                let id = match place.and_then(|(x, y)| self.hit(x, y, 0)) {
+                    Some(DropTarget::Strip { panel, index }) => {
+                        self.open_in(panel, Some(index), tab)
+                    }
+                    Some(DropTarget::Split { panel, side }) => {
+                        let id = self.open_in(panel, None, tab);
+                        self.ws.split_tab(id, panel, side);
+                        id
+                    }
+                    _ => self.open_here(tab),
+                };
+                self.ws.activate(id);
+                self.ensure_visible();
+                self.status_message = "A tab arrived from another window".to_owned();
+            }
+            Incoming::Sent(note) => {
+                self.pending_out = self.pending_out.saturating_sub(1);
+                self.status_message = note;
+            }
+            Incoming::Returned { tab, why } => {
+                self.pending_out = self.pending_out.saturating_sub(1);
+                self.open_here(tab);
+                self.last_error = Some(why);
+            }
+        }
+    }
+
+    /// A desktop point (physical pixels) in this window's points, if the window knows where it is.
+    fn local_point(&self, (x, y): (i32, i32)) -> Option<(f32, f32)> {
+        let (ox, oy, scale) = self.origin?;
+        let scale = if scale > 0.0 { scale } else { 1.0 };
+        Some((
+            ((f64::from(x) - f64::from(ox)) / scale) as f32,
+            ((f64::from(y) - f64::from(oy)) / scale) as f32,
+        ))
+    }
+
+    /// The window moved or resized. Other windows read its place from the registry.
+    pub fn set_placement(&mut self, content: (i32, i32), size: (u32, u32), scale: f64) {
+        self.origin = Some((content.0, content.1, scale));
+        if let Some(ipc) = &self.ipc {
+            let w = i32::try_from(size.0).unwrap_or(i32::MAX);
+            let h = i32::try_from(size.1).unwrap_or(i32::MAX);
+            ipc.set_rect([content.0, content.1, w, h]);
+        }
+    }
+
+    /// Puts a message in the inbox as if another window had sent it.
+    #[cfg(test)]
+    pub(crate) fn push_incoming(&self, msg: Incoming) {
+        let _ = self.inbox_tx.send(msg);
+    }
+
+    /// True when this window can send tabs to other windows.
+    pub fn can_pop_out(&self) -> bool {
+        self.peers.is_some()
+    }
+
+    /// The registry entry of this window, when it has a channel.
+    pub fn window_entry(&self) -> Option<multiwin::Entry> {
+        self.ipc.as_ref().map(Ipc::entry)
+    }
+
     // ---- this device --------------------------------------------------
 
     pub fn local_running(&self) -> bool {
@@ -696,7 +1199,8 @@ impl AppState {
             settings: self.config.local.clone(),
             name: self.device.name.clone(),
         };
-        self.send(job);
+        let tab = self.cur_id();
+        self.send(tab, job);
     }
 
     fn apply_daemon_outcome(&mut self, out: daemon::Outcome) {
@@ -754,24 +1258,29 @@ impl AppState {
     // ---- cleanup ------------------------------------------------------
 
     pub fn toggle_cleanup_item(&mut self, path: &str) {
-        if !self.selected_cleanup.remove(path) {
-            self.selected_cleanup.insert(path.to_owned());
+        let v = self.vm();
+        if !v.selected_cleanup.remove(path) {
+            v.selected_cleanup.insert(path.to_owned());
         }
     }
 
     pub fn approve_selected_cleanup(&mut self) {
-        let (Some(backend), Some(ticket)) = (self.backend.clone(), self.ticket()) else {
+        let tab = self.cur_id();
+        let (Some(backend), Some(ticket)) = (self.cur().backend.clone(), self.ticket(tab)) else {
             return;
         };
-        if self.selected_cleanup.is_empty() {
+        if self.cur().selected_cleanup.is_empty() {
             self.status_message = "Select at least one item first".to_owned();
             return;
         }
-        let paths: Vec<String> = self.selected_cleanup.iter().cloned().collect();
-        self.send(Job::Approve {
-            backend,
-            ticket,
-            paths,
-        });
+        let paths: Vec<String> = self.cur().selected_cleanup.iter().cloned().collect();
+        self.send(
+            tab,
+            Job::Approve {
+                backend,
+                ticket,
+                paths,
+            },
+        );
     }
 }

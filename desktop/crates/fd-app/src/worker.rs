@@ -63,6 +63,8 @@ pub enum Job {
 
 pub struct Request {
     pub generation: u64,
+    /// The tab that asked. Its answer goes back to the same tab.
+    pub view: u64,
     pub job: Job,
 }
 
@@ -79,12 +81,18 @@ pub enum Payload {
 pub struct Response {
     /// The generation of the request. `Local` answers carry 0 and are never stale.
     pub generation: u64,
+    /// The tab that asked.
+    pub view: u64,
     pub payload: Payload,
 }
 
 /// Runs one job to its end. Blocks for as long as the network or system call takes.
 pub fn execute(req: Request) -> Response {
-    let Request { generation, job } = req;
+    let Request {
+        generation,
+        view,
+        job,
+    } = req;
     let payload = match job {
         Job::Nodes { backend } => Payload::Nodes(backend.list_nodes()),
         Job::List { backend, ticket } => {
@@ -123,6 +131,7 @@ pub fn execute(req: Request) -> Response {
     };
     Response {
         generation,
+        view,
         payload,
     }
 }
@@ -257,6 +266,7 @@ mod tests {
         let jobs = Jobs::inline();
         jobs.send(Request {
             generation: 1,
+            view: 1,
             job: Job::List {
                 backend: Arc::new(MockBackend::sample()),
                 ticket: ticket(),
@@ -283,6 +293,7 @@ mod tests {
         }
         jobs.send(Request {
             generation: 7,
+            view: 3,
             job: Job::Nodes {
                 backend: Arc::new(MockBackend::sample()),
             },

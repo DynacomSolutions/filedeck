@@ -6,28 +6,43 @@
 //! folder sizes (`du`), live disk pressure and cleanup approval (nothing is
 //! deleted directly; approved paths become a reversible trash job).
 //!
+//! Every window holds panels, and every panel holds tabs that the user can drag between
+//! panels and out into new windows ([`workspace`], [`multiwin`]).
+//!
 //! No server address is built in. Network and system calls run on a worker
 //! thread ([`worker`]), and each tab fetches its data only when it opens.
 
 pub mod config;
 pub mod daemon;
 pub mod local;
+pub mod multiwin;
 pub mod state;
 pub mod theme;
 pub mod ui;
 pub mod worker;
+pub mod workspace;
 
 use rune::{App, AppSpec, Tx, Waker};
 
-pub use state::{AppState, Conn, Source, Tab};
+pub use state::{AppState, Conn, Source, Tab, ViewData};
 pub use ui::view;
 
 fn setup(s: &mut AppState, waker: Waker) {
     s.set_waker(waker);
 }
 
-fn poll(s: &mut AppState, _now: f64, _tx: &mut Tx) -> bool {
-    s.pump()
+fn poll(s: &mut AppState, _now: f64, tx: &mut Tx) -> bool {
+    let changed = s.pump();
+    if s.should_quit() {
+        // a torn-off window closes when its last tab has left
+        tx.quit();
+    }
+    changed
+}
+
+fn placement(s: &mut AppState, p: rune::WindowPlacement, _tx: &mut Tx) -> bool {
+    s.set_placement(p.content_position, p.content_size, p.scale);
+    false
 }
 
 /// The window spec shared by the desktop, Android and iOS hosts.
@@ -41,7 +56,16 @@ pub fn app_spec(size: (f32, f32)) -> AppSpec<AppState> {
 }
 
 pub fn start() {
-    App::new(app_spec((960.0, 680.0))).run();
+    let mut app = App::new(app_spec((960.0, 680.0)));
+    // other windows read this window's place from the registry
+    app = app.on_placement(placement);
+    if let Some((x, y)) = multiwin::launch().window_pos {
+        app = app.window_options(rune::WindowOptions {
+            position: Some((x, y)),
+            ..rune::WindowOptions::default()
+        });
+    }
+    app.run();
 }
 
 #[cfg(target_os = "android")]
