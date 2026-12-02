@@ -39,6 +39,7 @@ impl Layout {
         Self {
             exe: std::env::current_exe().unwrap_or_default(),
             home: std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
                 .map(PathBuf::from)
                 .unwrap_or_default(),
             legacy_binary: PathBuf::from(LEGACY_BINARY),

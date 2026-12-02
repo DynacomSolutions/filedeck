@@ -97,6 +97,42 @@ jobs:
             desktop/dist/filedeck-*-macos-arm64.dmg.sha256
           retention-days: 14
 
+  windows-app:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+          shared-key: desktop-windows-x86_64
+      - name: Build filedeck-desktop (unsigned)
+        working-directory: desktop
+        run: cargo build --release --target x86_64-pc-windows-msvc -p fd-app --bin filedeck-desktop
+      - name: Stage release-named exe and checksum
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version='0.10.4'
+          if [ "$REF_TYPE" = 'tag' ]; then version="${REF_NAME#desktop-v}"; fi
+          mkdir -p desktop/dist
+          out="desktop/dist/filedeck-${version}-windows-x86_64.exe"
+          cp desktop/target/x86_64-pc-windows-msvc/release/filedeck-desktop.exe "$out"
+          (cd desktop/dist && sha256sum "$(basename "$out")" > "$(basename "$out").sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: filedeck-windows-app
+          path: |
+            desktop/dist/filedeck-*-windows-x86_64.exe
+            desktop/dist/filedeck-*-windows-x86_64.exe.sha256
+          retention-days: 14
+
   android-bundle:
     runs-on: ubuntu-latest
     timeout-minutes: 35
@@ -190,7 +226,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/desktop-v')
-    needs: [desktop-test, macos-app, android-bundle]
+    needs: [desktop-test, macos-app, windows-app, android-bundle]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -199,6 +235,10 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: filedeck-macos-app
+          path: release-assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: filedeck-windows-app
           path: release-assets
       - uses: actions/download-artifact@v4
         with:
@@ -215,11 +255,13 @@ jobs:
           assets=(
             release-assets/filedeck-*-macos-arm64.dmg
             release-assets/filedeck-*-macos-arm64.dmg.sha256
+            release-assets/filedeck-*-windows-x86_64.exe
+            release-assets/filedeck-*-windows-x86_64.exe.sha256
             release-assets/filedeck-*-android.aab
             release-assets/filedeck-*-android.aab.sha256
           )
-          if [ "${#assets[@]}" -ne 4 ]; then
-            echo "ERROR: Expected 4 release assets, found ${#assets[@]}: ${assets[*]}" >&2
+          if [ "${#assets[@]}" -ne 6 ]; then
+            echo "ERROR: Expected 6 release assets, found ${#assets[@]}: ${assets[*]}" >&2
             ls -la release-assets
             exit 1
           fi
