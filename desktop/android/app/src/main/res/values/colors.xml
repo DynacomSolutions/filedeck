@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- The dark surface of the FileDeck web theme (--surface), the background of the icon. -->
+    <!-- The dark surface of the FileDeck web theme (surface token), the background of the icon. -->
     <color name="filedeck_brand">#151518</color>
-    <!-- The page background of the web theme (--bg). -->
+    <!-- The page background of the web theme (bg token). -->
     <color name="filedeck_page">#0c0c0e</color>
 </resources>
