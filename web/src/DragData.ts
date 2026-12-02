@@ -18,3 +18,5 @@ export function getDrag(e: React.DragEvent): DragPayload | null {
   }
 }
 export const hasFiles = (e: React.DragEvent) => Array.from(e.dataTransfer.types).includes("Files");
+// A panel dragged between browser windows (see windowTabs.ts): the type and its readers live beside the file-drag ones.
+export { TAB_MIME, isTabDrag, readTab, writeTab, type TabPayload } from "./windowTabs";

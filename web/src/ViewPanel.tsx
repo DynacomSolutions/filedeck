@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useRef } from "react";
-import { Activity, Gauge, GripVertical, HardDrive, HeartPulse, Radio, X } from "lucide-react";
+import { Activity, ExternalLink, Gauge, GripVertical, HardDrive, HeartPulse, Radio, X } from "lucide-react";
 import { useNodes } from "./data";
 import type { JobsSnapshot } from "./Jobs";
 import { StatusDisk } from "./StatusDisk";
@@ -44,13 +44,15 @@ type Props = {
   onSwitch: (dir: 1 | -1) => boolean;
   onDock?: (key: string) => boolean;
   dragProps?: React.HTMLAttributes<HTMLElement>;
+  /** open this panel in a new browser window (absent when it is the only panel) */
+  onPopOut?: () => void;
 };
 
 /**
  * A status view as a panel of the app: it splits, docks and closes like a file panel, takes the keyboard focus, and its node and options
  * are part of the address. The sections are the ones the old status page showed; each reads and gives back a status route.
  */
-export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFolder, onClose, jobsSnapshot, onSwitch, onDock, dragProps }: Props) {
+export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFolder, onClose, jobsSnapshot, onSwitch, onDock, dragProps, onPopOut }: Props) {
   const section = useRef<HTMLElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const { nodes, error } = useNodes();
@@ -129,6 +131,7 @@ export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFold
             </select>
           </label>
           <div className="fp-actions">
+            {onPopOut && <Tip label="Pop out to new window"><button type="button" aria-label="Pop out to new window" onClick={onPopOut}><ExternalLink /></button></Tip>}
             <Tip label={`Close ${title.toLowerCase()}`}><button type="button" aria-label={`Close the ${title.toLowerCase()} view`} onClick={onClose}><X /></button></Tip>
           </div>
         </div>

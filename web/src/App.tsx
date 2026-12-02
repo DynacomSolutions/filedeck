@@ -26,7 +26,8 @@ import { GitCompareArrows, Keyboard, X } from "lucide-react";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { Tip } from "./Tooltip";
 import { usePhone } from "./viewport";
-import { PANEL_MIME, dockPanel, keyDock, pickZone, type DropZone } from "./dock";
+import { PANEL_MIME, dockPanel, insertLeaf, keyDock, pickZone, type DropZone } from "./dock";
+import { PendingTabs, WINDOW_ID, dragEndPoint, isTabDrag, openTabChannel, popupFeatures, readTab, releasedOutside, sourceRemoval, tearOffUrl, writeTab, type Point, type TabPayload } from "./windowTabs";
 import * as Ic from "lucide-react";
 import { AccountMenu } from "./AccountMenu";
 import { AsRootBanner, useAsRoot } from "./AsRootBanner";
@@ -34,9 +35,11 @@ import type { Account } from "./auth";
 import { openPath } from "./nodeHome";
 
 /** Wraps a panel as a drop target: while another panel is dragged, shows where it would dock (edge = split there, centre = swap places). */
-function DockSlot({ id, dragging, onDock, children }: { id: string; dragging: string | null; onDock: (src: string, target: string, zone: DropZone) => void; children: React.ReactNode }) {
+function DockSlot({ id, dragging, onDock, onDockTab, children }: { id: string; dragging: string | null; onDock: (src: string, target: string, zone: DropZone) => void; onDockTab: (tab: TabPayload, target: string, zone: DropZone) => void; children: React.ReactNode }) {
   const [zone, setZone] = useState<DropZone | null>(null);
   const foreign = dragging !== null && dragging !== id;
+  // a panel dragged from another FileDeck window: this window started no drag, yet the drag carries a panel
+  const crossing = (e: React.DragEvent) => dragging === null && isTabDrag(e.dataTransfer);
   const pick = (e: React.DragEvent) => {
     const r = e.currentTarget.getBoundingClientRect();
     return pickZone((e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height);
@@ -46,7 +49,7 @@ function DockSlot({ id, dragging, onDock, children }: { id: string; dragging: st
       className={"dock-slot" + (dragging === id ? " dock-src" : "")}
       data-dock-slot={id}
       onDragOver={(e) => {
-        if (!foreign || !e.dataTransfer.types.includes(PANEL_MIME)) return;
+        if (!(foreign && e.dataTransfer.types.includes(PANEL_MIME)) && !crossing(e)) return;
         e.preventDefault();
         e.dataTransfer.dropEffect = "move";
         setZone(pick(e));
@@ -55,16 +58,22 @@ function DockSlot({ id, dragging, onDock, children }: { id: string; dragging: st
         if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setZone(null);
       }}
       onDrop={(e) => {
-        if (!foreign || !e.dataTransfer.types.includes(PANEL_MIME)) return;
+        const cross = crossing(e);
+        if (!(foreign && e.dataTransfer.types.includes(PANEL_MIME)) && !cross) return;
         e.preventDefault();
-        const src = e.dataTransfer.getData(PANEL_MIME);
         const z = pick(e);
         setZone(null);
+        if (cross) {
+          const tab = readTab(e.dataTransfer);
+          if (tab) onDockTab(tab, id, z);
+          return;
+        }
+        const src = e.dataTransfer.getData(PANEL_MIME);
         if (src) onDock(src, id, z);
       }}
     >
       {children}
-      {foreign && zone && <div className={"dock-drop dock-drop-" + zone} aria-hidden="true" />}
+      {(foreign || dragging === null) && zone && <div className={"dock-drop dock-drop-" + zone} aria-hidden="true" />}
     </div>
   );
 }
@@ -644,12 +653,81 @@ export function App({ account }: { account?: Account } = {}) {
     setStatus(zone === "center" ? "Swapped the two panels" : `Moved panel to the ${zone}`);
     return true;
   };
+  // Panels between browser windows. A drag started here is "pending" until a target window confirms the drop (then the panel leaves this
+  // window), or the drag ends over nothing (then a window opens for it when the pointer left this one).
+  const pending = useMemo(() => new PendingTabs(WINDOW_ID), []);
+  const channel = useMemo(() => openTabChannel(), []);
+  const treeRef = useRef(tree);
+  treeRef.current = tree;
+  const lastPoint = useRef<Point | null>(null);
+  const dragTab = useRef<string | null>(null);
+  /** Take a panel out of this window. The last panel of a window that a script opened closes the window; any other window gets a fresh panel. */
+  const removePanel = (pid: string) => {
+    const t = treeRef.current;
+    if (!t) return;
+    const rest = leaves(t).filter((l) => l.id !== pid);
+    if (rest.length === 0 && window.opener && !window.opener.closed) {
+      window.close();
+      return;
+    }
+    update((l) => (l.id === pid ? null : l));
+    setActiveId((a) => (a === pid ? rest[0]?.id ?? "" : a));
+  };
+  const removePanelRef = useRef(removePanel);
+  removePanelRef.current = removePanel;
+  useEffect(() => channel.subscribe((m) => {
+    const pid = sourceRemoval(m, WINDOW_ID, pending);
+    if (pid) removePanelRef.current(pid);
+  }), [channel, pending]);
+  useEffect(() => () => channel.close(), [channel]);
+  /** A panel dropped here from another window: add it beside the target, then tell the source window to let go of it. */
+  const dockTab = (tab: TabPayload, target: string, zone: DropZone) => {
+    if (tab.windowId === WINDOW_ID) return;
+    const snap = tab.tabSnapshot;
+    if (snap.view && tree && leaves(tree).some((l) => l.view?.kind === snap.view!.kind)) {
+      setStatus(`The ${VIEWS[snap.view.kind].title.toLowerCase()} view is already open in this window`);
+      return;
+    }
+    const fresh: Leaf = { ...snap, id: id() };
+    const next = insertLeaf(tree, fresh, target, zone, id);
+    if (!next) {
+      setStatus("Cannot move the panel there");
+      return;
+    }
+    setTree(next);
+    setActiveId(fresh.id);
+    setStatus(`Moved a panel here from another window (${zone === "center" ? "right" : zone})`);
+    channel.post({ type: "tab-transferred", tabId: tab.tabId, sourceWindowId: tab.windowId, targetWindowId: WINDOW_ID });
+  };
+  /** Open the panel in a new browser window and take it out of this one; a blocked pop-up leaves it here and says so. */
+  const popOut = (lid: string, at?: Point | null) => {
+    const l = leafOf(lid);
+    if (!l) return false;
+    const w = window.open(tearOffUrl(l, window.location.pathname), "_blank", popupFeatures(at ?? undefined));
+    if (!w) {
+      setStatus("The browser blocked the new window. Allow pop-ups for this site, or use Pop out to new window.");
+      return false;
+    }
+    removePanel(lid);
+    setStatus("Moved the panel to a new window");
+    return true;
+  };
   const ghostCleanup = useRef<(() => void) | null>(null);
   /** The panel's drag handle: the drag image is the whole panel (a scaled clone), not the handle. */
   const dragProps = (lid: string): React.HTMLAttributes<HTMLElement> => ({
     draggable: true,
+    onDrag: (e) => {
+      if (e.clientX || e.clientY || e.screenX || e.screenY) lastPoint.current = { clientX: e.clientX, clientY: e.clientY, screenX: e.screenX, screenY: e.screenY };
+    },
     onDragStart: (e) => {
       e.dataTransfer.setData(PANEL_MIME, lid);
+      const l = leafOf(lid);
+      if (l) {
+        const tabId = pending.add(lid);
+        dragTab.current = tabId;
+        writeTab(e.dataTransfer, { windowId: WINDOW_ID, panelId: lid, tabId, tabSnapshot: l });
+      }
+      lastPoint.current = null;
       e.dataTransfer.effectAllowed = "move";
       const el = document.querySelector<HTMLElement>(`[data-fp="${lid}"]`);
       if (el) {
@@ -660,10 +738,19 @@ export function App({ account }: { account?: Account } = {}) {
       }
       setDragId(lid);
     },
-    onDragEnd: () => {
+    onDragEnd: (e) => {
       ghostCleanup.current?.();
       ghostCleanup.current = null;
       setDragId(null);
+      const tabId = dragTab.current;
+      dragTab.current = null;
+      // A drop that a window took ("move") is settled by its "tab-transferred" message; "none" is a drop on nothing.
+      if (!tabId || e.dataTransfer.dropEffect !== "none") return;
+      pending.drop(tabId);
+      const at = dragEndPoint({ clientX: e.clientX, clientY: e.clientY, screenX: e.screenX, screenY: e.screenY }, lastPoint.current);
+      const t = treeRef.current;
+      if (!at || !t || leaves(t).length < 2 || !releasedOutside(at, window)) return;
+      popOut(lid, at);
     },
   });
   const onKeyDock = (lid: string) => (key: string): boolean => {
@@ -686,7 +773,7 @@ export function App({ account }: { account?: Account } = {}) {
     if (t.kind === "leaf" && t.view) {
       const view = t.view;
       return (
-        <DockSlot id={t.id} dragging={dragId} onDock={dock}>
+        <DockSlot id={t.id} dragging={dragId} onDock={dock} onDockTab={dockTab}>
         <ErrorBoundary what={`The ${VIEWS[view.kind].title.toLowerCase()} view`} onClose={() => closePanelView(t.id)}>
           <ViewPanel
             leaf={{ ...t, view }}
@@ -700,6 +787,7 @@ export function App({ account }: { account?: Account } = {}) {
             onSwitch={(d) => switchPanel(t.id, d)}
             onDock={onKeyDock(t.id)}
             dragProps={dragProps(t.id)}
+            onPopOut={count(tree!) > 1 ? () => popOut(t.id) : undefined}
           />
         </ErrorBoundary>
         </DockSlot>
@@ -709,10 +797,11 @@ export function App({ account }: { account?: Account } = {}) {
       const all = folderLeaves(tree!);
       const nx = all.length > 1 ? all[(all.findIndex((l) => l.id === t.id) + 1) % all.length] : undefined;
       return (
-        <DockSlot id={t.id} dragging={dragId} onDock={dock}>
+        <DockSlot id={t.id} dragging={dragId} onDock={dock} onDockTab={dockTab}>
         <ErrorBoundary what="This panel" resetKeys={[t.node, t.path]} onClose={total > 1 ? () => update((l) => (l.id === t.id ? null : l)) : undefined}>
         <FilePanel
           dragProps={dragProps(t.id)}
+          onPopOut={total > 1 ? () => popOut(t.id) : undefined}
           onDock={onKeyDock(t.id)}
           leaf={t}
           active={t.id === activeId}

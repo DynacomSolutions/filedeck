@@ -1355,6 +1355,53 @@ async function verifyPanelTabOrder(browser) {
   }
 }
 
+// Panels move between browser windows: the pop-out button opens a window that shows only that panel (its address alone reproduces it), and a
+// panel dragged from one window and dropped on another arrives there and leaves the source once the target confirms (BroadcastChannel).
+async function verifyWindowTabs(browser) {
+  const leaf = (id, p) => ({ i: id, n: nodeName, p });
+  const { context, page } = await openPage(browser, { state: stateOf({ i: 'p9', d: 'h', k: [leaf('p1', '/work'), leaf('p2', '/work/docs'), leaf('p3', '/work/src')] }) });
+  try {
+    assert.equal(await page.locator('.fp').count(), 3, 'three panels are open');
+    const popupPromise = context.waitForEvent('page', { timeout: 10000 });
+    await page.locator('.fp[data-fp="p2"]').getByRole('button', { name: 'Pop out to new window' }).click();
+    const popup = await popupPromise;
+    await popup.locator('.fp').first().waitFor({ state: 'visible', timeout: 15000 });
+    assert.equal(await popup.locator('.fp').count(), 1, 'the new window shows only the popped-out panel');
+    const state = JSON.parse(new URL(popup.url()).searchParams.get('s'));
+    assert.equal(state.t.p, '/work/docs', 'the address of the new window names the panel folder');
+    assert.equal(await page.locator('.fp').count(), 2, 'the source window gave the panel up');
+    assert.equal(await page.locator('.fp[data-fp="p2"]').count(), 0, 'the popped-out panel left the source window');
+    assert.equal(await popup.locator('.fp-row').getByRole('button', { name: 'Pop out to new window' }).count(), 0, 'the only panel of a window cannot be popped out');
+
+    // Drag p3 from the source window and drop it on the right edge of the popup's panel.
+    const mime = 'application/x-filedeck-tab';
+    const payload = await page.evaluate((type) => {
+      const dt = new DataTransfer();
+      document.querySelector('.fp[data-fp="p3"] .fp-grip').dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }));
+      return dt.getData(type);
+    }, mime);
+    assert.ok(payload.includes('/work/src'), 'the drag carries the panel');
+    const box = await popup.locator('.dock-slot').first().boundingBox();
+    await popup.evaluate(({ type, data, x, y }) => {
+      const dt = new DataTransfer();
+      dt.setData(type, data);
+      const slot = document.querySelector('.dock-slot');
+      const init = { bubbles: true, cancelable: true, dataTransfer: dt, clientX: x, clientY: y };
+      slot.dispatchEvent(new DragEvent('dragover', init));
+      slot.dispatchEvent(new DragEvent('drop', init));
+    }, { type: mime, data: payload, x: box.x + box.width - 10, y: box.y + box.height / 2 });
+    await popup.waitForFunction(() => document.querySelectorAll('.fp').length === 2);
+    const paths = await popup.locator('.fp .addr, .fp [aria-label^="Breadcrumb"]').allInnerTexts();
+    assert.ok(paths.join(' ').includes('src'), 'the dropped panel shows its folder in the target window');
+    await page.waitForFunction(() => document.querySelectorAll('.fp').length === 1);
+    assert.equal(await page.locator('.fp[data-fp="p3"]').count(), 0, 'the source window removed the panel after the target confirmed');
+    const reloaded = JSON.parse(new URL(popup.url()).searchParams.get('s'));
+    assert.equal(reloaded.t.k.length, 2, 'the target address holds both panels');
+  } finally {
+    await context.close();
+  }
+}
+
 // The Trash view is a grid that the keyboard drives: one item can be selected and the selection moves with the arrows.
 async function verifyTrashKeyboard(browser) {
   const { context, page } = await openPage(browser, { state: directState({ r: [nodeName, ''] }) });
@@ -3986,6 +4033,7 @@ const allChecks = [
   ['context menu, tooltip', verifyMenusAndTooltips],
   ['context menu scrolls at 1366x768', verifyContextMenuScrolls],
   ['panel tab order and Alt+PageDown', verifyPanelTabOrder],
+  ['panels move between browser windows', verifyWindowTabs],
   ['Trash keyboard selection', verifyTrashKeyboard],
   ['Properties tabs', verifyProperties],
   ['Properties tab keys', verifyPropsTabKeySequence],
