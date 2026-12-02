@@ -167,7 +167,7 @@ fn empty_with(mark: &'static Icon, title: &str, body: &str, p: &Palette) -> El {
                 .w_full()
                 .gap(10.0)
                 .items_center()
-                .child(badge(mark, 36.0, p.accent_tint, p.accent_text))
+                .child(badge(mark, 40.0, p.accent_tint, p.accent_text))
                 .child(para(title, H2, p.fg).grow(1.0).shrink()),
         )
         .child(para(body, BODY, p.muted))
@@ -791,12 +791,12 @@ fn bottom_nav(s: &AppState, p: &Palette, bottom: f32) -> El {
                 .child(glyph(
                     nav_icon(tab),
                     22.0,
-                    if active { p.accent } else { p.muted },
+                    if active { p.accent_text } else { p.fg_soft },
                 ))
                 .child(text(tab.label()).font(NAV).color(if active {
                     p.accent_text
                 } else {
-                    p.muted
+                    p.fg_soft
                 })),
         );
     }
@@ -1033,22 +1033,24 @@ fn view_server_card(tc: &Tcx, p: &Palette, server: &crate::config::ServerConfig)
             .w_full()
             .gap(8.0)
             .child(
-                button(
+                icon_button(
                     &tc.k(&format!("btn-open-{}", server.id)),
                     if active { "Reconnect" } else { "Connect" },
+                    Some(&icons::REFRESH),
                     Kind::Primary,
                     p,
                 )
                 .on_press(act(tc.tid, move |s: &mut AppState| s.select_server(&id))),
             )
             .child(
-                button(
+                icon_button(
                     &tc.k(&format!("btn-remove-{}", server.id)),
                     if confirming {
                         "Confirm remove"
                     } else {
                         "Remove"
                     },
+                    Some(&icons::TRASH),
                     Kind::Danger,
                     p,
                 )
@@ -1349,15 +1351,25 @@ fn view_pressure(tc: &Tcx, p: &Palette) -> El {
         p,
     ));
     for disk in &snap.disks {
-        let line = format!(
-            "{}: util {:.1}% | PSI10 {:.2}% | R {:.1} MB/s | W {:.1} MB/s",
-            disk.name, disk.util, disk.psi_full_10, disk.read_mb_s, disk.write_mb_s
-        );
+        let stats = [
+            format!("Util {:.1}%", disk.util),
+            format!("PSI10 {:.2}%", disk.psi_full_10),
+            format!("Read {:.1} MB/s", disk.read_mb_s),
+            format!("Write {:.1} MB/s", disk.write_mb_s),
+        ];
+        let mut body = col()
+            .grow(1.0)
+            .shrink()
+            .gap(2.0)
+            .child(para(disk.name.clone(), BODY, p.fg));
+        for st in stats {
+            body = body.child(para(st, SMALL, p.fg_soft));
+        }
         list = list.child(
             row_card(p)
                 .key(tc.k(&format!("disk-{}", disk.name)))
                 .child(glyph(&icons::DISK, 20.0, p.accent_text))
-                .child(para(line, BODY, p.fg).grow(1.0).shrink()),
+                .child(body),
         );
     }
     list
@@ -1463,7 +1475,7 @@ fn view_settings(tc: &Tcx, p: &Palette) -> El {
         } else {
             "Switch to dark"
         },
-        Some(&icons::SETTINGS),
+        Some(if dark { &icons::SUN } else { &icons::MOON }),
         Kind::Secondary,
         p,
     )
