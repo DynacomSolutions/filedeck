@@ -211,6 +211,8 @@ pub struct AppState {
     store: ConfigStore,
     pub config: AppConfig,
     pub dark_override: Option<bool>,
+    /// What this device can do with a daemon. Tests set it to see the phone look on a desktop.
+    pub control: local::Control,
 
     /// The panels and tabs of this window.
     pub ws: Workspace,
@@ -274,6 +276,7 @@ impl AppState {
             connector,
             store,
             dark_override: config.dark,
+            control: local::control(),
             config,
             ws: Workspace::new(Tab::Devices),
             views: BTreeMap::new(),

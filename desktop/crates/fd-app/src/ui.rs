@@ -7,8 +7,11 @@ use std::collections::BTreeMap;
 
 use fd_client::format_bytes;
 use rune::tok::motion;
-use rune::{Color, Cx, Drag, El, Phase, ScrollSpec, Tx, col, el, row, text, text_input};
+use rune::{
+    Align, Color, Cx, Drag, El, Icon, Phase, ScrollSpec, Tx, col, el, row, text, text_input,
+};
 
+use crate::icons::{self, glyph};
 use crate::local::{self, Control};
 use crate::state::{AppState, Conn, Source, Tab, ViewData};
 use crate::theme::{
@@ -27,29 +30,39 @@ enum Kind {
 }
 
 fn button(key: &str, label: &str, kind: Kind, p: &Palette) -> El {
+    icon_button(key, label, None, kind, p)
+}
+
+/// A button with an optional icon before its label.
+fn icon_button(key: &str, label: &str, mark: Option<&'static Icon>, kind: Kind, p: &Palette) -> El {
     let (fill, fg, edge) = match kind {
         Kind::Primary => (p.accent_fill, p.on_accent, p.accent_fill),
         Kind::Secondary => (p.surface2, p.fg, p.border),
         Kind::Danger => (p.surface2, p.danger, p.border),
     };
-    row()
+    let mut b = row()
         .key(key)
         .role("button")
         .label(label)
         .h(TOUCH)
         .px(16.0)
+        .gap(8.0)
         .radius(RADIUS_BTN)
         .fill(fill)
         .border(1.0, edge)
         .items_center()
         .justify_center()
-        .motion(motion::SNAPPY)
-        .child(text(label).font(BODY).color(fg))
+        .motion(motion::SNAPPY);
+    if let Some(i) = mark {
+        b = b.child(glyph(i, 18.0, fg));
+    }
+    b.child(text(label).font(BODY).color(fg))
 }
 
 fn card(p: &Palette) -> El {
     col()
         .w_full()
+        .min_w(0.0)
         .gap(10.0)
         .padding(16.0)
         .radius(RADIUS)
@@ -57,21 +70,64 @@ fn card(p: &Palette) -> El {
         .border(1.0, p.border)
 }
 
+/// The icon of a navigation tab.
+fn nav_icon(tab: Tab) -> &'static Icon {
+    match tab.nav() {
+        Tab::Devices | Tab::AddServer => &icons::DEVICES,
+        Tab::Browse => &icons::FOLDER,
+        Tab::Sizes => &icons::SIZES,
+        Tab::Pressure => &icons::DISK,
+        Tab::Cleanup => &icons::TRASH,
+        Tab::Settings => &icons::SETTINGS,
+    }
+}
+
 fn section_label(label: &str, p: &Palette) -> El {
     text(label.to_uppercase()).font(SECTION).color(p.muted)
 }
 
+/// Text that wraps inside its parent, and breaks inside a word only when the word alone is
+/// wider than the line (a path or an address). A row that holds it must also let it
+/// [`shrink`](El::shrink), or the text pushes its siblings out of the card.
+fn para(label: impl Into<String>, style: rune::tok::TextStyle, color: Color) -> El {
+    text(label.into())
+        .font(style)
+        .color(color)
+        .wrap_anywhere()
+        .min_w(0.0)
+}
+
 fn muted(label: impl Into<String>, p: &Palette) -> El {
-    text(label.into()).font(SMALL).color(p.muted)
+    para(label, SMALL, p.muted)
+}
+
+/// A round status dot, the online and offline cue.
+fn dot(color: Color) -> El {
+    el().w(8.0).h(8.0).radius(4.0).fill(color)
+}
+
+/// A rounded square that holds one icon, the lead of a card or a row.
+fn badge(mark: &'static Icon, size: f32, tint: Color, fg: Color) -> El {
+    row()
+        .w(size)
+        .h(size)
+        .radius(RADIUS_BTN)
+        .fill(tint)
+        .items_center()
+        .justify_center()
+        .child(glyph(mark, size * 0.55, fg))
 }
 
 fn pill(label: &str, color: Color, p: &Palette) -> El {
     row()
         .px(10.0)
         .py(3.0)
+        .gap(6.0)
+        .items_center()
         .radius(10.0)
         .fill(p.surface2)
         .border(1.0, color)
+        .child(dot(color))
         .child(text(label).font(SMALL).color(color))
 }
 
@@ -87,6 +143,8 @@ fn field(
         .label(label)
         .placeholder(placeholder, p.muted)
         .color(p.fg)
+        .single_line()
+        .align_y(Align::Center)
         .w_full()
         .h(TOUCH)
         .px(12.0)
@@ -97,8 +155,22 @@ fn field(
 
 fn empty(title: &str, body: &str, p: &Palette) -> El {
     card(p)
-        .child(text(title).font(H2).color(p.fg))
-        .child(text(body).font(BODY).color(p.muted))
+        .child(para(title, H2, p.fg))
+        .child(para(body, BODY, p.muted))
+}
+
+/// [`empty`] with the icon of what is missing before the title.
+fn empty_with(mark: &'static Icon, title: &str, body: &str, p: &Palette) -> El {
+    card(p)
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .items_center()
+                .child(badge(mark, 36.0, p.accent_tint, p.accent_text))
+                .child(para(title, H2, p.fg).grow(1.0).shrink()),
+        )
+        .child(para(body, BODY, p.muted))
 }
 
 /// What one tab's view functions read: the app, the tab's own data and a key suffix.
@@ -256,7 +328,7 @@ fn status_bar(s: &AppState, p: &Palette) -> El {
         .w_full()
         .px(16.0)
         .py(4.0)
-        .child(text(msg).font(SMALL).color(color))
+        .child(para(msg, SMALL, color).grow(1.0).shrink())
 }
 
 fn drag_ghost(s: &AppState, p: &Palette) -> Option<El> {
@@ -414,6 +486,11 @@ fn tab_strip(s: &AppState, p: &Palette, panel: &Panel, lit: bool) -> El {
                     Phase::Up => s.tab_drag_end(x, y, d.cancelled(), d.screen_point()),
                 }
             })
+            .child(glyph(
+                nav_icon(t.kind),
+                14.0,
+                if active { p.accent_text } else { p.fg_soft },
+            ))
             .child(text(tab_title(s, tid, t.kind)).font(NAV).color(if active {
                 p.accent_text
             } else {
@@ -421,12 +498,17 @@ fn tab_strip(s: &AppState, p: &Palette, panel: &Panel, lit: bool) -> El {
             }));
         if active && can_pop {
             chip = chip.child(
-                tab_icon(&format!("popout-{tid}"), "Open in a new window", "↗", p)
-                    .on_press(move |s: &mut AppState| s.pop_out(tid)),
+                tab_icon(
+                    &format!("popout-{tid}"),
+                    "Open in a new window",
+                    &icons::EXTERNAL,
+                    p,
+                )
+                .on_press(move |s: &mut AppState| s.pop_out(tid)),
             );
         }
         chip = chip.child(
-            tab_icon(&format!("close-{tid}"), "Close tab", "×", p)
+            tab_icon(&format!("close-{tid}"), "Close tab", &icons::CLOSE, p)
                 .on_press(move |s: &mut AppState| s.close_tab(tid)),
         );
         strip = strip.child(chip);
@@ -434,13 +516,13 @@ fn tab_strip(s: &AppState, p: &Palette, panel: &Panel, lit: bool) -> El {
     let pid = panel.id;
     strip
         .child(
-            tab_icon(&format!("add-{pid}"), "New tab", "+", p)
+            tab_icon(&format!("add-{pid}"), "New tab", &icons::PLUS, p)
                 .on_press(move |s: &mut AppState| s.toggle_add_menu(pid)),
         )
         .child(el().grow(1.0))
 }
 
-fn tab_icon(key: &str, label: &str, glyph: &str, p: &Palette) -> El {
+fn tab_icon(key: &str, label: &str, mark: &'static Icon, p: &Palette) -> El {
     row()
         .key(key)
         .role("button")
@@ -451,7 +533,7 @@ fn tab_icon(key: &str, label: &str, glyph: &str, p: &Palette) -> El {
         .items_center()
         .justify_center()
         .motion(motion::SNAPPY)
-        .child(text(glyph).font(BODY).color(p.muted))
+        .child(glyph(mark, 14.0, p.muted))
 }
 
 /// The row of view kinds under the strip after a press on "+".
@@ -478,6 +560,8 @@ fn add_menu(s: &AppState, p: &Palette, panel: PanelId) -> Option<El> {
                 .items_center()
                 .radius(RADIUS_BTN)
                 .on_press(move |s: &mut AppState| s.add_tab(panel, kind))
+                .gap(6.0)
+                .child(glyph(nav_icon(kind), 14.0, p.accent_text))
                 .child(text(kind.label()).font(NAV).color(p.fg)),
         );
     }
@@ -560,25 +644,35 @@ fn tab_content(
         ),
         (None, _) => String::new(),
     };
-    let head = row()
-        .w_full()
-        .gap(12.0)
-        .items_center()
-        .child(
-            col()
-                .gap(2.0)
-                .child(text(title).font(H1).color(p.fg))
-                .child(muted(subtitle, p)),
-        )
-        .child(el().grow(1.0))
+    let mut head = row().key(c.k("head")).w_full().gap(10.0).items_center();
+    if !panelled {
+        // the sidebar carries the mark on a wide screen
+        head = head.child(glyph(&icons::MARK, 28.0, p.accent));
+    }
+    let mut heading = col()
+        .grow(1.0)
+        .shrink()
+        .gap(2.0)
+        .child(para(title, H1, p.fg));
+    if !subtitle.is_empty() {
+        heading = heading.child(muted(subtitle, p));
+    }
+    head = head
+        .child(heading)
         .child(if c.v.busy() {
             muted("Loading…", p)
         } else {
             el()
         })
         .child(
-            button(&c.k("btn-refresh"), "Refresh", Kind::Secondary, p)
-                .on_press(act(tid, |s| s.refresh())),
+            icon_button(
+                &c.k("btn-refresh"),
+                "Refresh",
+                Some(&icons::REFRESH),
+                Kind::Secondary,
+                p,
+            )
+            .on_press(act(tid, |s| s.refresh())),
         );
 
     let body = match kind {
@@ -634,6 +728,12 @@ fn sidebar(s: &AppState, p: &Palette, top: f32, bottom: f32) -> El {
                 })
                 .motion(motion::SNAPPY)
                 .on_press(move |s: &mut AppState| s.set_tab(tab))
+                .gap(10.0)
+                .child(glyph(
+                    nav_icon(tab),
+                    18.0,
+                    if active { p.accent_text } else { p.fg_soft },
+                ))
                 .child(text(tab.label()).font(BODY).color(if active {
                     p.accent_text
                 } else {
@@ -652,7 +752,14 @@ fn sidebar(s: &AppState, p: &Palette, top: f32, bottom: f32) -> El {
                 .pb(16.0 + bottom)
                 .px(12.0)
                 .gap(16.0)
-                .child(text("FileDeck").font(H1).color(p.fg).px(12.0))
+                .child(
+                    row()
+                        .gap(10.0)
+                        .items_center()
+                        .px(12.0)
+                        .child(glyph(&icons::MARK, 26.0, p.accent))
+                        .child(text("FileDeck").font(H1).color(p.fg)),
+                )
                 .child(section_label("Navigate", p).px(12.0))
                 .child(nav),
         )
@@ -660,7 +767,7 @@ fn sidebar(s: &AppState, p: &Palette, top: f32, bottom: f32) -> El {
 }
 
 fn bottom_nav(s: &AppState, p: &Palette, bottom: f32) -> El {
-    let mut bar = row().w_full().h(56.0);
+    let mut bar = row().w_full().h(64.0);
     let share = 1.0 / Tab::ALL.len() as f32;
     for tab in Tab::ALL {
         let active = s.tab().nav() == tab;
@@ -673,7 +780,7 @@ fn bottom_nav(s: &AppState, p: &Palette, bottom: f32) -> El {
                 .h_full()
                 .items_center()
                 .justify_center()
-                .gap(5.0)
+                .gap(3.0)
                 .motion(motion::SNAPPY)
                 .on_press(move |s: &mut AppState| s.set_tab(tab))
                 .child(el().w(24.0).h(3.0).radius(2.0).fill(if active {
@@ -681,6 +788,11 @@ fn bottom_nav(s: &AppState, p: &Palette, bottom: f32) -> El {
                 } else {
                     Color::TRANSPARENT
                 }))
+                .child(glyph(
+                    nav_icon(tab),
+                    22.0,
+                    if active { p.accent } else { p.muted },
+                ))
                 .child(text(tab.label()).font(NAV).color(if active {
                     p.accent_text
                 } else {
@@ -707,7 +819,8 @@ fn view_devices(tc: &Tcx, p: &Palette) -> El {
     list = list.child(section_label("Servers", p));
     if s.config.servers.is_empty() {
         list = list.child(
-            empty(
+            empty_with(
+                &icons::SERVER,
                 "Add a server",
                 "FileDeck connects to FileDeck servers, as Syncthing connects to its peers. \
                  Add one to browse its files and disks.",
@@ -715,8 +828,14 @@ fn view_devices(tc: &Tcx, p: &Palette) -> El {
             )
             .key(tc.k("card-add-server-empty"))
             .child(
-                button(&tc.k("btn-add-server"), "Add Server", Kind::Primary, p)
-                    .on_press(act(tc.tid, |s: &mut AppState| s.open_add_server())),
+                icon_button(
+                    &tc.k("btn-add-server"),
+                    "Add Server",
+                    Some(&icons::PLUS),
+                    Kind::Primary,
+                    p,
+                )
+                .on_press(act(tc.tid, |s: &mut AppState| s.open_add_server())),
             ),
         );
         return list;
@@ -725,15 +844,29 @@ fn view_devices(tc: &Tcx, p: &Palette) -> El {
         list = list.child(view_server_card(tc, p, server));
     }
     list.child(
-        button(&tc.k("btn-add-server"), "Add Server", Kind::Secondary, p)
-            .on_press(act(tc.tid, |s: &mut AppState| s.open_add_server())),
+        icon_button(
+            &tc.k("btn-add-server"),
+            "Add Server",
+            Some(&icons::PLUS),
+            Kind::Secondary,
+            p,
+        )
+        .on_press(act(tc.tid, |s: &mut AppState| s.open_add_server())),
     )
+}
+
+/// A phone icon for the mobile platforms, a laptop for the rest.
+fn device_icon(platform: &str) -> &'static Icon {
+    match platform {
+        "Android" | "iOS" => &icons::PHONE,
+        _ => &icons::LAPTOP,
+    }
 }
 
 fn view_this_device(tc: &Tcx, p: &Palette) -> El {
     let (s, v) = (tc.s, tc.v);
     let _ = (&s, &v);
-    let control = local::control();
+    let control = s.control;
     let running = s.local_running();
     let (state_label, state_color) = match (control, running) {
         (Control::None, _) => ("Client only", p.muted),
@@ -745,15 +878,22 @@ fn view_this_device(tc: &Tcx, p: &Palette) -> El {
         .child(
             row()
                 .w_full()
-                .gap(8.0)
+                .gap(10.0)
                 .items_center()
+                .child(badge(
+                    device_icon(&s.device.platform),
+                    40.0,
+                    p.accent_tint,
+                    p.accent_text,
+                ))
                 .child(
                     col()
+                        .grow(1.0)
+                        .shrink()
                         .gap(2.0)
-                        .child(text(&s.device.name).font(H2).color(p.fg))
+                        .child(para(&s.device.name, H2, p.fg))
                         .child(muted(format!("{} · local daemon", s.device.platform), p)),
                 )
-                .child(el().grow(1.0))
                 .child(pill(state_label, state_color, p).key(tc.k("pill-local-state"))),
         )
         .child(muted(
@@ -844,7 +984,7 @@ fn view_this_device(tc: &Tcx, p: &Palette) -> El {
             ));
     }
     for line in &s.daemon_message {
-        c = c.child(text(line).font(SMALL).color(p.fg_soft));
+        c = c.child(para(line, SMALL, p.fg_soft));
     }
     c
 }
@@ -872,19 +1012,21 @@ fn view_server_card(tc: &Tcx, p: &Palette, server: &crate::config::ServerConfig)
         .child(
             row()
                 .w_full()
-                .gap(8.0)
+                .gap(10.0)
                 .items_center()
+                .child(badge(&icons::SERVER, 40.0, p.accent_tint, p.accent_text))
                 .child(
                     col()
+                        .grow(1.0)
+                        .shrink()
                         .gap(2.0)
-                        .child(text(&server.name).font(H2).color(p.fg))
+                        .child(para(&server.name, H2, p.fg))
                         .child(muted(&server.address, p)),
                 )
-                .child(el().grow(1.0))
                 .child(pill(state, color, p)),
         );
     if let (true, Conn::Failed(e)) = (active, &v.conn) {
-        c = c.child(text(e).font(SMALL).color(p.danger));
+        c = c.child(para(e, SMALL, p.danger));
     }
     c = c.child(
         row()
@@ -938,18 +1080,28 @@ fn view_server_card(tc: &Tcx, p: &Palette, server: &crate::config::ServerConfig)
                     .min_h(TOUCH)
                     .px(12.0)
                     .py(8.0)
+                    .gap(10.0)
+                    .items_center()
                     .radius(RADIUS_BTN)
                     .fill(if selected { p.accent_tint } else { p.surface2 })
                     .border(1.0, if selected { p.accent_line } else { p.border })
                     .on_press(act(tc.tid, move |s: &mut AppState| {
                         s.select_node(name.clone())
                     }))
+                    .child(glyph(
+                        &icons::SERVER,
+                        20.0,
+                        if node.online { p.accent_text } else { p.muted },
+                    ))
                     .child(
                         col()
+                            .grow(1.0)
+                            .shrink()
                             .gap(2.0)
-                            .child(text(&node.name).font(BODY).color(p.fg))
+                            .child(para(&node.name, BODY, p.fg))
                             .child(muted(meta, p)),
-                    ),
+                    )
+                    .child(dot(if node.online { p.ok } else { p.danger })),
             );
         }
     }
@@ -963,7 +1115,7 @@ fn view_add_server(tc: &Tcx, p: &Palette) -> El {
     let _ = (&s, &v);
     let mut form = card(p)
         .key(tc.k("form-add-server"))
-        .child(text("Connect to a FileDeck server").font(H2).color(p.fg))
+        .child(para("Connect to a FileDeck server", H2, p.fg))
         .child(muted("Server name", p))
         .child(
             field(
@@ -999,15 +1151,21 @@ fn view_add_server(tc: &Tcx, p: &Palette) -> El {
             .on_edit(|s: &mut AppState| &mut s.server_token),
         );
     if let Some(e) = &s.form_error {
-        form = form.child(text(e).font(SMALL).color(p.danger).key(tc.k("form-error")));
+        form = form.child(para(e, SMALL, p.danger).key(tc.k("form-error")));
     }
     form.child(
         row()
             .w_full()
             .gap(8.0)
             .child(
-                button(&tc.k("btn-save-server"), "Add Server", Kind::Primary, p)
-                    .on_press(act(tc.tid, |s: &mut AppState| s.submit_server())),
+                icon_button(
+                    &tc.k("btn-save-server"),
+                    "Add Server",
+                    Some(&icons::PLUS),
+                    Kind::Primary,
+                    p,
+                )
+                .on_press(act(tc.tid, |s: &mut AppState| s.submit_server())),
             )
             .child(
                 button(&tc.k("btn-cancel-server"), "Cancel", Kind::Secondary, p)
@@ -1040,8 +1198,11 @@ fn need_node(tc: &Tcx, p: &Palette) -> Option<El> {
 fn row_card(p: &Palette) -> El {
     row()
         .w_full()
+        .min_w(0.0)
         .px(12.0)
         .py(10.0)
+        .gap(10.0)
+        .items_center()
         .radius(RADIUS_BTN)
         .fill(p.surface)
         .border(1.0, p.border)
@@ -1059,10 +1220,14 @@ fn view_browse(tc: &Tcx, p: &Palette) -> El {
             .gap(8.0)
             .items_center()
             .child(
-                button(&tc.k("btn-up"), "Up", Kind::Secondary, p)
+                icon_button(&tc.k("btn-up"), "Up", Some(&icons::UP), Kind::Secondary, p)
                     .on_press(act(tc.tid, |s: &mut AppState| s.go_up())),
             )
-            .child(muted(format!("Path: {}", v.current_path), p)),
+            .child(
+                muted(format!("Path: {}", v.current_path), p)
+                    .grow(1.0)
+                    .shrink(),
+            ),
     );
     if v.entries.is_empty() {
         let note = if v.loading.list {
@@ -1070,7 +1235,7 @@ fn view_browse(tc: &Tcx, p: &Palette) -> El {
         } else {
             "Folder is empty"
         };
-        return list.child(text(note).font(BODY).color(p.muted));
+        return list.child(para(note, BODY, p.muted));
     }
     for entry in &v.entries {
         let path = entry.path.clone();
@@ -1081,10 +1246,19 @@ fn view_browse(tc: &Tcx, p: &Palette) -> El {
         };
         let mut item = row_card(p)
             .key(tc.k(&format!("entry-{}", entry.path)))
+            .child(glyph(
+                if entry.is_dir {
+                    &icons::FOLDER
+                } else {
+                    &icons::FILE
+                },
+                20.0,
+                if entry.is_dir { p.accent_text } else { p.muted },
+            ))
             .child(
-                text(label)
-                    .font(BODY)
-                    .color(if entry.is_dir { p.accent_text } else { p.fg }),
+                para(label, BODY, if entry.is_dir { p.accent_text } else { p.fg })
+                    .grow(1.0)
+                    .shrink(),
             );
         if entry.is_dir {
             item = item
@@ -1118,7 +1292,7 @@ fn view_sizes(tc: &Tcx, p: &Palette) -> El {
         } else {
             "No cached sizes"
         };
-        return list.child(text(note).font(BODY).color(p.muted));
+        return list.child(para(note, BODY, p.muted));
     }
     for item in &v.du_entries {
         let size = item.disk_bytes.max(item.bytes);
@@ -1137,8 +1311,10 @@ fn view_sizes(tc: &Tcx, p: &Palette) -> El {
                 .child(
                     row()
                         .w_full()
-                        .child(text(&item.path).font(BODY).color(p.fg))
-                        .child(el().grow(1.0))
+                        .gap(10.0)
+                        .items_center()
+                        .child(glyph(&icons::FOLDER, 20.0, p.accent_text))
+                        .child(para(&item.path, BODY, p.fg).grow(1.0).shrink())
                         .child(muted(format!("{}{}", format_bytes(size), suffix), p)),
                 )
                 .child(
@@ -1166,7 +1342,7 @@ fn view_pressure(tc: &Tcx, p: &Palette) -> El {
         } else {
             "No disk pressure data"
         };
-        return list.child(text(note).font(BODY).color(p.muted));
+        return list.child(para(note, BODY, p.muted));
     };
     list = list.child(muted(
         format!("Node {} | state: {}", snap.node, snap.state),
@@ -1180,7 +1356,8 @@ fn view_pressure(tc: &Tcx, p: &Palette) -> El {
         list = list.child(
             row_card(p)
                 .key(tc.k(&format!("disk-{}", disk.name)))
-                .child(text(line).font(BODY).color(p.fg)),
+                .child(glyph(&icons::DISK, 20.0, p.accent_text))
+                .child(para(line, BODY, p.fg).grow(1.0).shrink()),
         );
     }
     list
@@ -1197,23 +1374,27 @@ fn view_cleanup(tc: &Tcx, p: &Palette) -> El {
         p,
     ));
     if v.cleanup.is_empty() && v.loading.cleanup {
-        list = list.child(text("Loading…").font(BODY).color(p.muted));
+        list = list.child(para("Loading…", BODY, p.muted));
     }
     for group in &v.cleanup {
-        list = list.child(
-            text(format!(
+        list = list.child(para(
+            format!(
                 "{} ({}) - {}",
                 group.category,
                 format_bytes(group.total_bytes),
                 group.reason
-            ))
-            .font(BODY)
-            .color(p.fg),
-        );
+            ),
+            BODY,
+            p.fg,
+        ));
         for item in &group.items {
             let checked = v.selected_cleanup.contains(&item.path);
             let path = item.path.clone();
-            let mark = if checked { "[x]" } else { "[ ]" };
+            let mark = if checked {
+                &icons::CHECK_BOX
+            } else {
+                &icons::EMPTY_BOX
+            };
             list = list.child(
                 row_card(p)
                     .key(tc.k(&format!("cleanup-{}", item.path)))
@@ -1223,14 +1404,19 @@ fn view_cleanup(tc: &Tcx, p: &Palette) -> El {
                     .on_press(act(tc.tid, move |s: &mut AppState| {
                         s.toggle_cleanup_item(&path)
                     }))
+                    .child(glyph(
+                        mark,
+                        20.0,
+                        if checked { p.accent_text } else { p.muted },
+                    ))
                     .child(
-                        text(format!(
-                            "{mark} {} ({})",
-                            item.path,
-                            format_bytes(item.bytes)
-                        ))
-                        .font(BODY)
-                        .color(p.fg),
+                        para(
+                            format!("{} ({})", item.path, format_bytes(item.bytes)),
+                            BODY,
+                            p.fg,
+                        )
+                        .grow(1.0)
+                        .shrink(),
                     ),
             );
         }
@@ -1249,6 +1435,8 @@ fn view_cleanup(tc: &Tcx, p: &Palette) -> El {
                     .h_full()
                     .items_center()
                     .justify_center()
+                    .gap(8.0)
+                    .child(glyph(&icons::TRASH, 18.0, p.on_accent))
                     .child(
                         text(format!(
                             "Move {} selected to trash",
@@ -1268,19 +1456,20 @@ fn view_settings(tc: &Tcx, p: &Palette) -> El {
     let (s, v) = (tc.s, tc.v);
     let _ = (&s, &v);
     let dark = p.dark;
-    let toggle = button(
+    let toggle = icon_button(
         "btn-toggle-theme",
         if dark {
             "Switch to light"
         } else {
             "Switch to dark"
         },
+        Some(&icons::SETTINGS),
         Kind::Secondary,
         p,
     )
     .on_press(act(tc.tid, move |s: &mut AppState| s.set_dark(!dark)));
     let mut about = card(p)
-        .child(text("About").font(H2).color(p.fg))
+        .child(para("About", H2, p.fg))
         .child(muted(format!("FileDeck {}", env!("CARGO_PKG_VERSION")), p));
     about = about.child(muted(
         match s.config_path() {
@@ -1292,10 +1481,6 @@ fn view_settings(tc: &Tcx, p: &Palette) -> El {
     col()
         .w_full()
         .gap(12.0)
-        .child(
-            card(p)
-                .child(text("Appearance").font(H2).color(p.fg))
-                .child(toggle),
-        )
+        .child(card(p).child(para("Appearance", H2, p.fg)).child(toggle))
         .child(about)
 }
