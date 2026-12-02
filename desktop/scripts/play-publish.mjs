@@ -5,9 +5,25 @@
 //   PLAY_SERVICE_ACCOUNT_JSON_BASE64=... node desktop/scripts/play-publish.mjs \
 //     --aab desktop/android/app/build/outputs/bundle/release/app-release.aab \
 //     --version-code 101 --version-name 0.10.1 [--track internal|alpha] [--dry-run]
+//     [--icon desktop/android/play-store-icon.png] [--locales en-GB,en-US] [--listing-only]
+//
+// Inside the same edit it also sets the store listing (title, descriptions) and the 512x512 app icon for each
+// locale. With --listing-only no bundle is uploaded and no release is made: only the listing and icon change.
 
 import { createSign } from "node:crypto";
 import { readFileSync } from "node:fs";
+
+const SHORT_DESCRIPTION = "Browse, inspect disk usage, and sync files across your devices.";
+const FULL_DESCRIPTION = [
+  "FileDeck helps you manage files on all your devices.",
+  "",
+  "- Browse files and folders on your servers and computers.",
+  "- See which folders use the most disk space.",
+  "- Sync files between your devices.",
+  "- Open one FileDeck view of many machines.",
+  "",
+  "FileDeck keeps your files on your own devices.",
+].join("\n");
 
 const PACKAGE = "solutions.dynacom.filedeck";
 const API = "https://androidpublisher.googleapis.com";
@@ -24,6 +40,9 @@ const aab = opt("aab");
 const versionCode = Number(opt("version-code", process.env.FILEDECK_VERSION_CODE || "100"));
 const versionName = opt("version-name", process.env.FILEDECK_VERSION_NAME || "0.10.1");
 const requestedStatus = opt("status");
+const listingOnly = args.includes("--listing-only");
+const icon = opt("icon");
+const locales = opt("locales", "en-GB,en-US").split(",").map((l) => l.trim()).filter(Boolean);
 
 const fail = (message) => {
   console.error(`play-publish: ${message}`);
@@ -32,7 +51,8 @@ const fail = (message) => {
 
 if (!TRACKS.includes(track)) fail(`--track must be one of ${TRACKS.join(", ")}`);
 if (!Number.isInteger(versionCode) || versionCode < 1) fail("--version-code must be a positive integer");
-if (!aab) fail("--aab is required");
+if (!aab && !listingOnly) fail("--aab is required (or use --listing-only)");
+if (locales.length === 0) fail("--locales needs at least one language");
 
 const encoded = process.env.PLAY_SERVICE_ACCOUNT_JSON_BASE64;
 if (!encoded) fail("PLAY_SERVICE_ACCOUNT_JSON_BASE64 is not set");
@@ -91,6 +111,49 @@ const edit = (await request("POST", edits, { token, body: "{}" })).id;
 let committed = false;
 
 try {
+  const listingUrl = (language) => `${edits}/${edit}/listings/${language}`;
+  let existing = [];
+  try {
+    existing = ((await request("GET", `${edits}/${edit}/listings`, { token })).listings ?? []).map((l) => l.language);
+  } catch (error) {
+    console.log(`could not list existing listings: ${error.message}`);
+  }
+  const targets = [...new Set([...existing, ...locales])];
+  const iconBytes = icon ? readFileSync(icon) : null;
+  if (iconBytes) {
+    const ok = iconBytes.length <= 1024 * 1024 && iconBytes.readUInt32BE(16) === 512 && iconBytes.readUInt32BE(20) === 512;
+    if (!ok) throw new Error(`${icon} must be a 512x512 PNG of at most 1024 KB`);
+  }
+  for (const language of targets) {
+    await request("PUT", listingUrl(language), {
+      token,
+      body: JSON.stringify({ language, title: "FileDeck", shortDescription: SHORT_DESCRIPTION, fullDescription: FULL_DESCRIPTION }),
+    });
+    console.log(`listing set for ${language}`);
+    if (iconBytes) {
+      await request("DELETE", `${listingUrl(language)}/icon`, { token }).catch((error) => {
+        if (!/\b404\b/.test(error.message)) throw error;
+      });
+      await request(
+        "POST",
+        `${API}/upload/androidpublisher/v3/applications/${PACKAGE}/edits/${edit}/listings/${language}/icon?uploadType=media`,
+        { token, body: iconBytes, type: "image/png" },
+      );
+      console.log(`icon uploaded for ${language}`);
+    }
+  }
+
+  if (listingOnly) {
+    if (dryRun) {
+      await request("POST", `${edits}/${edit}:validate`, { token });
+    } else {
+      await request("POST", `${edits}/${edit}:commit`, { token });
+      committed = true;
+    }
+    console.log(dryRun ? "dry run: Play accepted the listing" : "listing updated");
+    process.exit(0);
+  }
+
   const held = ((await request("GET", `${edits}/${edit}/bundles`, { token })).bundles ?? []).map((b) => b.versionCode);
   console.log(`bundles on Play: ${held.join(", ") || "none"}`);
   if (!held.includes(versionCode)) {
