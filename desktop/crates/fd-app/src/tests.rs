@@ -11,8 +11,10 @@ use rune::{Env, Runtime, TextEdit};
 use crate::config::ConfigStore;
 use crate::daemon::{self, DaemonCtl};
 use crate::local::DeviceInfo;
+use crate::multiwin::{self, Incoming, LaunchArgs, Spawner, TabSpec, Transport};
 use crate::state::{Conn, Connector, Source};
 use crate::worker::{Jobs, Payload, Response, Ticket};
+use crate::workspace::{Node, PanelId, Side, TabId};
 use crate::{AppState, Tab, view};
 
 fn pos(rt: &Runtime<AppState>, key: &str) -> (f32, f32) {
@@ -122,8 +124,8 @@ fn first_run_shows_this_device_and_an_add_server_card_and_connects_to_nothing() 
     );
     let rt = runtime(state, (390.0, 844.0));
     assert!(rt.state.config.servers.is_empty());
-    assert!(rt.state.source.is_none());
-    assert_eq!(rt.state.conn, Conn::Idle);
+    assert!(rt.state.cur().source.is_none());
+    assert_eq!(rt.state.cur().conn, Conn::Idle);
     assert!(rt.find("card-this-device").is_some());
     assert!(rt.find("card-add-server-empty").is_some());
     assert!(rt.find("btn-add-server").is_some());
@@ -143,7 +145,7 @@ fn add_server_form_validates_saves_and_connects() {
     );
     let mut rt = runtime(state, (390.0, 844.0));
     tap(&mut rt, "btn-add-server");
-    assert_eq!(rt.state.tab, Tab::AddServer);
+    assert_eq!(rt.state.tab(), Tab::AddServer);
     for key in [
         "input-server-name",
         "input-server-address",
@@ -163,13 +165,13 @@ fn add_server_form_validates_saves_and_connects() {
     rt.state.server_address = TextEdit::new("server.example.com:8080");
     rt.state.server_token = TextEdit::new("tok");
     tap(&mut rt, "btn-save-server");
-    assert_eq!(rt.state.tab, Tab::Devices);
+    assert_eq!(rt.state.tab(), Tab::Devices);
     assert_eq!(rt.state.config.servers.len(), 1);
     let saved = &rt.state.config.servers[0];
     assert_eq!(saved.name, "Office");
     assert_eq!(saved.address, "https://server.example.com:8080");
     assert_eq!(saved.token, "tok");
-    assert_eq!(rt.state.conn, Conn::Connected);
+    assert_eq!(rt.state.cur().conn, Conn::Connected);
     assert_eq!(counts.nodes.load(Ordering::SeqCst), 1);
     assert!(rt.find("server-server-1").is_some());
     assert!(rt.find("node-node-a").is_some());
@@ -184,7 +186,10 @@ fn add_server_form_validates_saves_and_connects() {
         device(),
     );
     assert_eq!(again.config.servers.len(), 1);
-    assert_eq!(again.source, Some(Source::Server("server-1".to_owned())));
+    assert_eq!(
+        again.cur().source,
+        Some(Source::Server("server-1".to_owned()))
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -194,16 +199,22 @@ fn servers_can_be_switched_and_removed_with_a_confirm_press() {
     state.server_address = TextEdit::new("https://second.example.com");
     state.submit_server();
     assert_eq!(state.config.servers.len(), 2);
-    assert_eq!(state.source, Some(Source::Server("server-2".to_owned())));
+    assert_eq!(
+        state.cur().source,
+        Some(Source::Server("server-2".to_owned()))
+    );
     let mut rt = runtime(state, (390.0, 844.0));
     tap(&mut rt, "btn-open-server-1");
-    assert_eq!(rt.state.source, Some(Source::Server("server-1".to_owned())));
+    assert_eq!(
+        rt.state.cur().source,
+        Some(Source::Server("server-1".to_owned()))
+    );
 
     tap(&mut rt, "btn-remove-server-1");
     assert_eq!(rt.state.config.servers.len(), 2, "first press only asks");
     tap(&mut rt, "btn-remove-server-1");
     assert_eq!(rt.state.config.servers.len(), 1);
-    assert!(rt.state.source.is_none());
+    assert!(rt.state.cur().source.is_none());
     assert!(rt.state.config.active_server.is_none());
 }
 
@@ -241,9 +252,9 @@ fn each_tab_fetches_only_its_own_data_and_only_once() {
     state.set_tab(Tab::Pressure);
     state.set_tab(Tab::Cleanup);
     assert_eq!([get(&counts.pressure), get(&counts.cleanup)], [1, 1]);
-    assert_eq!(state.entries.len(), 2);
-    assert!(state.pressure.is_some());
-    assert_eq!(state.cleanup.len(), 1);
+    assert_eq!(state.cur().entries.len(), 2);
+    assert!(state.cur().pressure.is_some());
+    assert_eq!(state.cur().cleanup.len(), 1);
 }
 
 #[test]
@@ -267,36 +278,38 @@ fn a_slow_server_never_blocks_the_ui_thread() {
         "actions took {:?}",
         start.elapsed()
     );
-    assert_eq!(state.conn, Conn::Connecting);
-    assert!(state.nodes.is_empty());
+    assert_eq!(state.cur().conn, Conn::Connecting);
+    assert!(state.cur().nodes.is_empty());
 
     // the answer arrives later through the channel
     let deadline = Instant::now() + Duration::from_secs(5);
-    while state.conn != Conn::Connected && Instant::now() < deadline {
+    while state.cur().conn != Conn::Connected && Instant::now() < deadline {
         state.pump();
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(state.conn, Conn::Connected);
-    assert_eq!(state.nodes.len(), 2);
+    assert_eq!(state.cur().conn, Conn::Connected);
+    assert_eq!(state.cur().nodes.len(), 2);
     // the Sizes tab was open, so its data followed the node list
     let deadline = Instant::now() + Duration::from_secs(5);
-    while state.du_entries.is_empty() && Instant::now() < deadline {
+    while state.cur().du_entries.is_empty() && Instant::now() < deadline {
         state.pump();
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(state.du_entries.len(), 3);
+    assert_eq!(state.cur().du_entries.len(), 3);
 }
 
 #[test]
 fn answers_for_a_view_that_is_gone_are_dropped() {
     let mut state = AppState::demo();
     state.set_tab(Tab::Browse);
-    let before = state.entries.clone();
+    let before = state.cur().entries.clone();
     assert_eq!(before.len(), 2);
     state.select_node("node-b".to_owned());
     // an old answer from node-a, from before the switch
+    let view = state.cur_id();
     state.apply(Response {
         generation: 0,
+        view,
         payload: Payload::List(
             Ticket {
                 generation: 0,
@@ -306,8 +319,12 @@ fn answers_for_a_view_that_is_gone_are_dropped() {
             Ok(Vec::new()),
         ),
     });
-    assert_eq!(state.selected_node.as_deref(), Some("node-b"));
-    assert_eq!(state.entries.len(), 2, "the stale empty list was ignored");
+    assert_eq!(state.cur().selected_node.as_deref(), Some("node-b"));
+    assert_eq!(
+        state.cur().entries.len(),
+        2,
+        "the stale empty list was ignored"
+    );
 }
 
 #[test]
@@ -315,13 +332,13 @@ fn browse_goes_into_a_folder_and_back_up() {
     let mut state = AppState::demo();
     state.set_tab(Tab::Browse);
     state.open_dir("/Projects/app".to_owned());
-    assert_eq!(state.current_path, "/Projects/app");
+    assert_eq!(state.cur().current_path, "/Projects/app");
     state.go_up();
-    assert_eq!(state.current_path, "/Projects");
+    assert_eq!(state.cur().current_path, "/Projects");
     state.go_up();
-    assert_eq!(state.current_path, "/");
+    assert_eq!(state.cur().current_path, "/");
     state.go_up();
-    assert_eq!(state.current_path, "/");
+    assert_eq!(state.cur().current_path, "/");
 }
 
 #[test]
@@ -376,18 +393,23 @@ fn the_bottom_bar_stays_above_the_safe_area_and_gives_way_to_the_keyboard() {
 #[test]
 fn cleanup_item_is_ticked_and_approved_through_the_worker() {
     let mut rt = runtime(AppState::demo(), (390.0, 844.0));
-    assert_eq!(rt.state.nodes.len(), 2);
-    assert_eq!(rt.state.selected_node.as_deref(), Some("node-a"));
+    assert_eq!(rt.state.cur().nodes.len(), 2);
+    assert_eq!(rt.state.cur().selected_node.as_deref(), Some("node-a"));
 
     tap(&mut rt, "tab-cleanup");
-    assert_eq!(rt.state.tab, Tab::Cleanup);
-    assert!(rt.state.selected_cleanup.is_empty());
+    assert_eq!(rt.state.tab(), Tab::Cleanup);
+    assert!(rt.state.cur().selected_cleanup.is_empty());
 
     tap(&mut rt, "cleanup-/Caches/DerivedData");
-    assert!(rt.state.selected_cleanup.contains("/Caches/DerivedData"));
+    assert!(
+        rt.state
+            .cur()
+            .selected_cleanup
+            .contains("/Caches/DerivedData")
+    );
 
     tap(&mut rt, "btn-approve-trash");
-    assert!(rt.state.selected_cleanup.is_empty());
+    assert!(rt.state.cur().selected_cleanup.is_empty());
     assert!(rt.state.status_message.contains("Queued trash job"));
 }
 
@@ -492,7 +514,7 @@ fn an_unwritable_config_folder_keeps_the_app_working() {
             .as_deref()
             .is_some_and(|e| e.contains("not saved"))
     );
-    assert_eq!(state.conn, Conn::Connected);
+    assert_eq!(state.cur().conn, Conn::Connected);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -566,4 +588,445 @@ fn android_manifest_has_icons_splash_and_no_action_bar() {
         include_str!("../../../android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml");
     assert!(adaptive.contains("adaptive-icon"));
     assert!(adaptive.contains("ic_launcher_foreground"));
+}
+
+// ---- panels, tabs and windows ---------------------------------------------------
+
+const WIDE: (f32, f32) = (1100.0, 700.0);
+
+fn frames(rt: &mut Runtime<AppState>) {
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+}
+
+fn center_of(rt: &Runtime<AppState>, key: &str) -> (f32, f32) {
+    pos(rt, key)
+}
+
+/// Presses on `from`, moves in steps to `(x, y)` and releases there.
+fn drag_to(rt: &mut Runtime<AppState>, from: &str, x: f32, y: f32) {
+    let (fx, fy) = center_of(rt, from);
+    rt.pointer_move(fx, fy);
+    rt.pointer_down(fx, fy);
+    frames(rt);
+    for i in 1..=8 {
+        let t = i as f32 / 8.0;
+        rt.pointer_move(fx + (x - fx) * t, fy + (y - fy) * t);
+        rt.frame(1.0 / 60.0);
+    }
+    rt.pointer_up(x, y);
+    frames(rt);
+}
+
+fn tab_ids(rt: &Runtime<AppState>, panel: PanelId) -> Vec<TabId> {
+    rt.state
+        .ws
+        .panel(panel)
+        .map(|p| p.tabs.iter().map(|t| t.id).collect())
+        .unwrap_or_default()
+}
+
+/// A window with one panel holding Devices, Sizes and Disk.
+fn three_tabs() -> Runtime<AppState> {
+    let mut state = AppState::empty_demo();
+    let p = state.ws.focus;
+    state.add_tab(p, Tab::Sizes);
+    state.add_tab(p, Tab::Pressure);
+    let mut rt = runtime(state, WIDE);
+    frames(&mut rt);
+    rt
+}
+
+#[test]
+fn the_window_starts_with_one_panel_and_a_tab_strip() {
+    let rt = three_tabs();
+    assert_eq!(rt.state.ws.panels.len(), 1);
+    let p = rt.state.ws.focus;
+    let ids = tab_ids(&rt, p);
+    assert_eq!(ids.len(), 3);
+    for id in &ids {
+        assert!(rt.find(&format!("ptab-{id}")).is_some());
+        assert!(rt.find(&format!("close-{id}")).is_some() || *id != ids[2]);
+    }
+    assert!(rt.find(&format!("add-{p}")).is_some());
+    assert!(rt.find(&format!("panel-{p}")).is_some());
+}
+
+#[test]
+fn dragging_a_tab_within_its_strip_reorders_it() {
+    let mut rt = three_tabs();
+    let p = rt.state.ws.focus;
+    let ids = tab_ids(&rt, p);
+    let (lx, ly) = center_of(&rt, &format!("ptab-{}", ids[2]));
+    // drop to the right of the last tab: the first tab goes to the end
+    drag_to(&mut rt, &format!("ptab-{}", ids[0]), lx + 120.0, ly);
+    assert_eq!(tab_ids(&rt, p), vec![ids[1], ids[2], ids[0]]);
+    assert!(rt.state.drag.is_none());
+    // and back to the front
+    // the left half of the first tab, from the rectangles the view measured
+    let first = rt.state.geometry().tabs[0].2;
+    drag_to(
+        &mut rt,
+        &format!("ptab-{}", ids[0]),
+        first[0] + 10.0,
+        first[1] + first[3] / 2.0,
+    );
+    assert_eq!(tab_ids(&rt, p), vec![ids[0], ids[1], ids[2]]);
+    assert_eq!(rt.state.ws.check(), Ok(()));
+}
+
+#[test]
+fn a_press_on_a_tab_without_a_drag_just_selects_it() {
+    let mut rt = three_tabs();
+    let p = rt.state.ws.focus;
+    let ids = tab_ids(&rt, p);
+    tap(&mut rt, &format!("ptab-{}", ids[0]));
+    assert_eq!(rt.state.ws.focused_tab().map(|t| t.id), Some(ids[0]));
+    assert_eq!(tab_ids(&rt, p), ids);
+    assert!(rt.state.drag.is_none());
+}
+
+#[test]
+fn a_drop_on_a_panel_edge_splits_it_and_a_drop_on_a_strip_moves_the_tab() {
+    let mut rt = three_tabs();
+    let p1 = rt.state.ws.focus;
+    let ids = tab_ids(&rt, p1);
+    // the right edge of the panel body
+    let (w, h) = WIDE;
+    drag_to(&mut rt, &format!("ptab-{}", ids[2]), w - 20.0, h / 2.0);
+    assert_eq!(rt.state.ws.panels.len(), 2, "the drop split the panel");
+    let p2 = rt.state.ws.panel_of(ids[2]).unwrap_or(0);
+    assert_ne!(p1, p2);
+    assert_eq!(tab_ids(&rt, p1), vec![ids[0], ids[1]]);
+    assert_eq!(tab_ids(&rt, p2), vec![ids[2]]);
+    assert!(matches!(rt.state.ws.root, Node::Split { .. }));
+    assert!(rt.find(&format!("panel-{p2}")).is_some());
+    // two panels show two views at once
+    assert!(rt.find("tab-body").is_some());
+
+    // move the first tab of the left panel onto the strip of the right panel
+    let (sx, sy) = center_of(&rt, &format!("ptab-{}", ids[2]));
+    drag_to(&mut rt, &format!("ptab-{}", ids[0]), sx + 150.0, sy);
+    assert_eq!(tab_ids(&rt, p2), vec![ids[2], ids[0]]);
+    assert_eq!(tab_ids(&rt, p1), vec![ids[1]]);
+    assert_eq!(rt.state.ws.check(), Ok(()));
+}
+
+#[test]
+fn moving_the_last_tab_out_of_a_panel_collapses_it() {
+    let mut rt = three_tabs();
+    let p1 = rt.state.ws.focus;
+    let ids = tab_ids(&rt, p1);
+    let (w, h) = WIDE;
+    drag_to(&mut rt, &format!("ptab-{}", ids[2]), w - 20.0, h / 2.0);
+    assert_eq!(rt.state.ws.panels.len(), 2);
+    let p2 = rt.state.ws.panel_of(ids[2]).unwrap_or(0);
+    // drag the lone tab of the right panel back onto the left strip
+    let (lx, ly) = center_of(&rt, &format!("ptab-{}", ids[1]));
+    drag_to(&mut rt, &format!("ptab-{}", ids[2]), lx + 20.0, ly);
+    assert_eq!(rt.state.ws.panels.len(), 1, "the empty panel is gone");
+    assert!(rt.state.ws.panel(p2).is_none());
+    assert!(rt.find(&format!("panel-{p2}")).is_none());
+    assert_eq!(rt.state.ws.root, Node::Leaf(p1));
+    assert_eq!(rt.state.ws.tab_count(), 3);
+}
+
+#[test]
+fn closing_tabs_keeps_at_least_one_panel_and_one_tab_in_the_first_window() {
+    let mut rt = three_tabs();
+    let p = rt.state.ws.focus;
+    for id in tab_ids(&rt, p) {
+        tap(&mut rt, &format!("close-{id}"));
+    }
+    assert_eq!(rt.state.ws.panels.len(), 1);
+    assert_eq!(
+        rt.state.ws.tab_count(),
+        1,
+        "a fresh Devices tab took its place"
+    );
+    assert_eq!(rt.state.tab(), Tab::Devices);
+    assert!(!rt.state.should_quit());
+    assert_eq!(rt.state.ws.check(), Ok(()));
+}
+
+#[test]
+fn a_torn_off_window_quits_when_its_last_tab_goes() {
+    let mut state = AppState::empty_demo();
+    state.torn_off = true;
+    let id = state.cur_id();
+    state.close_tab(id);
+    assert!(state.should_quit());
+    // a tab that arrives later keeps it open
+    state.open_here(TabSpec::new(Tab::Sizes));
+    assert!(!state.should_quit());
+    assert_eq!(state.tab(), Tab::Sizes);
+}
+
+#[test]
+fn each_tab_keeps_its_own_server_node_and_folder() {
+    let mut state = AppState::demo();
+    let p = state.ws.focus;
+    state.select_node("node-a".to_owned());
+    state.open_dir("/home".to_owned());
+    state.add_tab(p, Tab::Sizes);
+    let first = state.ws.panel(p).map(|p| p.tabs[0].id).unwrap_or(0);
+    let second = state.cur_id();
+    assert_ne!(first, second);
+    // the new tab starts at the same place
+    assert_eq!(
+        state.view_of(second).selected_node.as_deref(),
+        Some("node-a")
+    );
+    assert_eq!(state.view_of(second).current_path, "/home");
+    // moving one does not move the other
+    state.open_dir("/var".to_owned());
+    assert_eq!(state.view_of(second).current_path, "/var");
+    assert_eq!(state.view_of(first).current_path, "/home");
+    // each tab loaded its own data
+    assert!(state.view_of(second).loaded.du);
+    assert!(state.view_of(first).loaded.list);
+}
+
+#[test]
+fn a_drag_cancelled_by_the_system_changes_nothing() {
+    let mut state = AppState::empty_demo();
+    let p = state.ws.focus;
+    state.add_tab(p, Tab::Sizes);
+    let ids: Vec<TabId> = state
+        .ws
+        .panel(p)
+        .map(|p| p.tabs.iter().map(|t| t.id).collect())
+        .unwrap_or_default();
+    state.tab_drag_start(ids[0], 10.0, 10.0);
+    state.tab_drag_move(300.0, 10.0, 290.0, 0.0);
+    assert!(state.drag.is_some_and(|d| d.moved));
+    state.tab_drag_end(300.0, 10.0, true, None);
+    assert!(state.drag.is_none());
+    assert_eq!(state.ws.panel(p).map(|p| p.tabs.len()), Some(2));
+}
+
+#[test]
+fn a_narrow_window_shows_one_panel_and_the_bottom_bar() {
+    let mut state = AppState::empty_demo();
+    let p = state.ws.focus;
+    state.add_tab(p, Tab::Sizes);
+    let sizes = state.cur_id();
+    state.ws.split_tab(sizes, p, Side::Right);
+    assert_eq!(state.ws.panels.len(), 2);
+    let mut rt = runtime(state, (390.0, 844.0));
+    frames(&mut rt);
+    let shown = rt
+        .state
+        .ws
+        .panels
+        .iter()
+        .filter(|p| rt.find(&format!("panel-{}", p.id)).is_some())
+        .count();
+    assert_eq!(shown, 0, "no desktop panel chrome on a phone");
+    assert!(rt.find("tab-devices").is_some(), "the bottom bar is there");
+    assert!(rt.find("ptab-1").is_none(), "no tab strip on a phone");
+}
+
+// ---- tear-off ---------------------------------------------------------------------
+
+#[derive(Default)]
+struct Recorder(std::sync::Mutex<Vec<LaunchArgs>>);
+
+impl Spawner for Recorder {
+    fn spawn(&self, args: &LaunchArgs) -> std::io::Result<()> {
+        self.0
+            .lock()
+            .map_err(|_| std::io::Error::other("lock"))?
+            .push(args.clone());
+        Ok(())
+    }
+}
+
+fn joined(dir: &std::path::Path, rec: &Arc<Recorder>) -> AppState {
+    let mut state = AppState::demo();
+    let waker = Arc::new(std::sync::Mutex::new(None));
+    state.join_windows_with(
+        Some(dir.to_owned()),
+        Transport::native(),
+        rec.clone(),
+        &waker,
+    );
+    state
+}
+
+fn pump_until(state: &mut AppState, what: &str, done: impl Fn(&AppState) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !done(state) {
+        state.pump();
+        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn dragging_a_tab_past_the_window_opens_it_in_a_new_window() {
+    let dir = scratch("tear");
+    let rec = Arc::new(Recorder::default());
+    let mut state = joined(&dir, &rec);
+    state.select_node("node-a".to_owned());
+    state.open_dir("/home".to_owned());
+    let p = state.ws.focus;
+    state.add_tab(p, Tab::Pressure);
+    let mut rt = runtime(state, WIDE);
+    frames(&mut rt);
+    let ids = tab_ids(&rt, p);
+    assert_eq!(ids.len(), 2);
+    // release 60 points left of the window
+    drag_to(&mut rt, &format!("ptab-{}", ids[0]), -60.0, 200.0);
+    pump_until(&mut rt.state, "the new window", |s| {
+        rec.0.lock().map(|g| !g.is_empty()).unwrap_or(false) && !s.should_quit()
+    });
+    let calls = rec.0.lock().map(|g| g.clone()).unwrap_or_default();
+    assert_eq!(calls.len(), 1);
+    let spec = calls[0]
+        .open_tab
+        .clone()
+        .unwrap_or_else(|| TabSpec::new(Tab::Devices));
+    assert_eq!(spec.kind, Tab::Browse);
+    assert_eq!(spec.node.as_deref(), Some("node-a"));
+    assert_eq!(spec.path, "/home");
+    assert_eq!(spec.source, Some(Source::Server("server-1".to_owned())));
+    // the tab left this window
+    assert_eq!(rt.state.ws.tab_count(), 1);
+    assert!(rt.state.ws.tab(ids[0]).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_window_adopts_a_tab_that_another_window_sends_through_the_channel() {
+    let dir = scratch("cross");
+    let rec = Arc::new(Recorder::default());
+    let mut a = joined(&dir, &rec);
+    let mut b = joined(&dir, &rec);
+    a.select_node("node-a".to_owned());
+    a.open_dir("/media".to_owned());
+    let pa = a.ws.focus;
+    a.add_tab(pa, Tab::Sizes);
+    let moved = a.ws.panel(pa).map(|p| p.tabs[0].id).unwrap_or(0);
+    // B is on the desktop at 2000,100 and 800 x 600
+    b.set_placement((2000, 100), (800, 600), 1.0);
+    a.set_placement((0, 100), (800, 600), 1.0);
+    a.tear_off(moved, Some((2300, 300)));
+    assert_eq!(a.ws.tab_count(), 1, "A gave the tab up");
+    pump_until(&mut b, "B to adopt the tab", |s| s.ws.tab_count() == 2);
+    pump_until(&mut a, "A to hear the tab arrived", |s| {
+        s.status_message == "Moved the tab to another window"
+    });
+    assert_eq!(a.status_message, "Moved the tab to another window");
+    assert!(
+        rec.0.lock().map(|g| g.is_empty()).unwrap_or(false),
+        "no new window opened"
+    );
+    let got = b.ws.focused_tab();
+    assert_eq!(got.map(|t| t.kind), Some(Tab::Browse));
+    assert_eq!(b.cur().selected_node.as_deref(), Some("node-a"));
+    assert_eq!(b.cur().current_path, "/media");
+    assert!(b.cur().loaded.list, "B loaded the folder itself");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_tab_that_cannot_leave_comes_back() {
+    struct Broken;
+    impl Spawner for Broken {
+        fn spawn(&self, _: &LaunchArgs) -> std::io::Result<()> {
+            Err(std::io::Error::other("no exe"))
+        }
+    }
+    let dir = scratch("back");
+    let mut state = AppState::demo();
+    let waker = Arc::new(std::sync::Mutex::new(None));
+    state.join_windows_with(
+        Some(dir.clone()),
+        Transport::native(),
+        Arc::new(Broken),
+        &waker,
+    );
+    let p = state.ws.focus;
+    state.add_tab(p, Tab::Sizes);
+    let moved = state.ws.panel(p).map(|p| p.tabs[0].id).unwrap_or(0);
+    state.tear_off(moved, None);
+    pump_until(&mut state, "the tab to return", |s| s.last_error.is_some());
+    assert_eq!(state.ws.tab_count(), 2, "nothing was lost");
+    assert!(
+        state
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("no exe"))
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_window_without_a_channel_keeps_its_tabs() {
+    let mut state = AppState::empty_demo();
+    let p = state.ws.focus;
+    state.add_tab(p, Tab::Sizes);
+    let id = state.cur_id();
+    assert!(!state.can_pop_out());
+    state.tear_off(id, None);
+    assert_eq!(state.ws.tab_count(), 2);
+    assert!(state.last_error.is_some());
+}
+
+#[test]
+fn the_pop_out_button_is_shown_only_when_windows_can_talk() {
+    let dir = scratch("popout");
+    let rec = Arc::new(Recorder::default());
+    let state = joined(&dir, &rec);
+    let id = state.cur_id();
+    let mut rt = runtime(state, WIDE);
+    frames(&mut rt);
+    assert!(rt.find(&format!("popout-{id}")).is_some());
+    tap(&mut rt, &format!("popout-{id}"));
+    pump_until(&mut rt.state, "the pop-out", |_| {
+        rec.0.lock().map(|g| g.len() == 1).unwrap_or(false)
+    });
+    let alone = runtime(AppState::empty_demo(), WIDE);
+    let aid = alone.state.cur_id();
+    assert!(alone.find(&format!("popout-{aid}")).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_incoming_tab_dropped_on_a_split_zone_makes_a_new_panel() {
+    let mut rt = three_tabs();
+    frames(&mut rt);
+    let (w, h) = WIDE;
+    // the point is in desktop pixels: this window sits at 500,50
+    rt.state.set_placement((500, 50), (w as u32, h as u32), 1.0);
+    let from = rt.state.cur_id();
+    let _ = from;
+    let before = rt.state.ws.panels.len();
+    // simulate the channel: a tab arrives and is dropped on the right edge of the panel
+    rt.state.push_incoming(Incoming::Adopt {
+        tab: TabSpec::new(Tab::Settings),
+        at: Some((500 + (w as i32) - 15, 50 + (h as i32) / 2)),
+    });
+    rt.state.pump();
+    assert_eq!(rt.state.ws.panels.len(), before + 1);
+    assert_eq!(rt.state.tab(), Tab::Settings);
+    assert_eq!(rt.state.ws.check(), Ok(()));
+}
+
+#[test]
+fn the_launch_arguments_open_a_torn_off_tab() {
+    let spec = TabSpec {
+        kind: Tab::Cleanup,
+        source: None,
+        node: None,
+        path: "/".to_owned(),
+    };
+    let args = LaunchArgs {
+        open_tab: Some(spec.clone()),
+        window_pos: Some((40, 50)),
+    };
+    assert_eq!(LaunchArgs::parse(&args.to_args()), Ok(args));
+    let _ = multiwin::launch();
 }
