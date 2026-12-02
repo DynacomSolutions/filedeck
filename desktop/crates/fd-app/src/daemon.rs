@@ -1,4 +1,4 @@
-//! Local agent daemon support for `FileDeck.app` on macOS.
+//! macOS part of the local daemon: LaunchAgent control and legacy daemon migration for `FileDeck.app`.
 //!
 //! The app bundle ships `filedeckd` next to the app binary
 //! (`FileDeck.app/Contents/MacOS/filedeckd`) and a migration helper in
@@ -231,14 +231,14 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    fn ok(message: impl Into<String>) -> Self {
+    pub fn ok(message: impl Into<String>) -> Self {
         Self {
             ok: true,
             needs_sudo: false,
             message: message.into(),
         }
     }
-    fn err(message: impl Into<String>) -> Self {
+    pub fn err(message: impl Into<String>) -> Self {
         Self {
             ok: false,
             needs_sudo: false,
