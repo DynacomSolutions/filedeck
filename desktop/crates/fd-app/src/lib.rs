@@ -14,6 +14,7 @@
 
 pub mod config;
 pub mod daemon;
+pub mod icons;
 pub mod local;
 pub mod multiwin;
 pub mod state;
@@ -71,5 +72,7 @@ pub fn start() {
 #[cfg(target_os = "android")]
 rune::android_main!(start);
 
+#[cfg(test)]
+mod layout_tests;
 #[cfg(test)]
 mod tests;
