@@ -32,8 +32,7 @@ mod host {
     use std::ffi::c_void;
     use std::sync::Arc;
 
-    use fd_app::{AppState, view};
-    use rune::AppSpec;
+    use fd_app::{AppState, app_spec};
     use rune::embed::LayerHost;
 
     use super::touch_phase_from_code;
@@ -55,18 +54,13 @@ mod host {
         scale: f32,
         dark: bool,
     ) -> *mut c_void {
-        let spec = AppSpec::new(
-            "FileDeck",
-            (width.max(1.0), height.max(1.0)),
-            AppState::live_from_env,
-            view,
-        );
+        let spec = app_spec((width.max(1.0), height.max(1.0)));
         // SAFETY: the caller guarantees `layer` is a live CAMetalLayer used on the main thread.
         let host = unsafe {
             Host::from_core_animation_layer(
                 layer,
                 &spec,
-                AppState::live_from_env(),
+                AppState::live(),
                 (width, height),
                 scale,
                 dark,

@@ -1,8 +1,10 @@
-//! Typed client for the FileDeck hub HTTP API.
+//! Typed client for the HTTP API of a FileDeck server.
 //!
 //! Uses `ureq` with pure-Rust `rustls` so the client builds cleanly on macOS,
 //! Linux and Android (`aarch64-linux-android` / `x86_64-linux-android`) with no
 //! OpenSSL dependency.
+
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -119,7 +121,7 @@ pub struct TrashJobResponse {
     pub state: String,
 }
 
-/// Abstract backend so the Rune UI can run against either a live hub or a
+/// Abstract backend so the Rune UI can run against either a live server or a
 /// deterministic in-memory mock during headless tests.
 pub trait Backend: Send + Sync {
     fn list_nodes(&self) -> Result<Vec<NodeInfo>, ClientError>;
@@ -130,19 +132,29 @@ pub trait Backend: Send + Sync {
     fn approve_trash(&self, node: &str, paths: &[String]) -> Result<TrashJobResponse, ClientError>;
 }
 
-/// Live HTTP client talking to a FileDeck hub.
+/// How long one request may take. A hung server must not hold the worker thread for ever.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Live HTTP client talking to one FileDeck server.
 #[derive(Debug, Clone)]
-pub struct HubClient {
+pub struct ServerClient {
     base_url: String,
     token: Option<String>,
+    agent: ureq::Agent,
 }
 
-impl HubClient {
+impl ServerClient {
     pub fn new(base_url: impl Into<String>, token: Option<String>) -> Self {
         let trimmed = base_url.into().trim_end_matches('/').to_owned();
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(REQUEST_TIMEOUT))
+            .http_status_as_error(false)
+            .build()
+            .into();
         Self {
             base_url: trimmed,
             token: token.filter(|t| !t.trim().is_empty()),
+            agent,
         }
     }
 
@@ -152,7 +164,7 @@ impl HubClient {
 
     fn get_json<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T, ClientError> {
         let url = format!("{}{path}", self.base_url);
-        let mut req = ureq::get(&url);
+        let mut req = self.agent.get(&url);
         if let Some(tok) = &self.token {
             req = req.header("X-Filedeck-Token", tok);
         }
@@ -177,7 +189,10 @@ impl HubClient {
         payload: &B,
     ) -> Result<T, ClientError> {
         let url = format!("{}{path}", self.base_url);
-        let mut req = ureq::post(&url).header("Content-Type", "application/json");
+        let mut req = self
+            .agent
+            .post(&url)
+            .header("Content-Type", "application/json");
         if let Some(tok) = &self.token {
             req = req.header("X-Filedeck-Token", tok);
         }
@@ -217,7 +232,7 @@ struct DuEnvelope {
     entries: Vec<DuEntry>,
 }
 
-impl Backend for HubClient {
+impl Backend for ServerClient {
     fn list_nodes(&self) -> Result<Vec<NodeInfo>, ClientError> {
         let env: NodesEnvelope = self.get_json("/api/nodes")?;
         Ok(env.nodes)

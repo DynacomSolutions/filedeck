@@ -1,0 +1,149 @@
+//! FileDeck design tokens, copied from the web app (`web/public/assets/theme.css`).
+//!
+//! Dark is the default look: pure black page, raised dark surfaces, one blue
+//! accent. The light theme follows the `data-theme="light"` block of the same file.
+
+use rune::Color;
+use rune::tok::TextStyle;
+
+/// sRGB byte to linear light.
+fn lin(byte: u8) -> f32 {
+    let v = f32::from(byte) / 255.0;
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// `#rrggbb` as a colour.
+pub fn rgb(r: u8, g: u8, b: u8) -> Color {
+    rgba(r, g, b, 1.0)
+}
+
+pub fn rgba(r: u8, g: u8, b: u8, a: f32) -> Color {
+    Color {
+        r: lin(r),
+        g: lin(g),
+        b: lin(b),
+        a,
+    }
+}
+
+/// Every colour the app draws with.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Palette {
+    pub dark: bool,
+    /// Page background (`--bg`).
+    pub bg: Color,
+    /// Header, sidebar and cards (`--surface`).
+    pub surface: Color,
+    /// Controls and inputs (`--surface-2`).
+    pub surface2: Color,
+    /// Hover and pressed controls (`--surface-3`).
+    pub surface3: Color,
+    pub border: Color,
+    pub border_strong: Color,
+    pub fg: Color,
+    pub fg_soft: Color,
+    pub muted: Color,
+    pub accent: Color,
+    /// Text on the page that has the accent role (`--accent-text`).
+    pub accent_text: Color,
+    /// Fill of a primary button (`--accent-fill`).
+    pub accent_fill: Color,
+    pub accent_tint: Color,
+    pub accent_line: Color,
+    /// Text on an accent fill.
+    pub on_accent: Color,
+    pub ok: Color,
+    pub danger: Color,
+}
+
+pub fn palette(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            dark,
+            bg: rgb(0x0c, 0x0c, 0x0e),
+            surface: rgb(0x15, 0x15, 0x18),
+            surface2: rgb(0x1e, 0x1e, 0x22),
+            surface3: rgb(0x29, 0x29, 0x2e),
+            border: rgb(0x24, 0x24, 0x24),
+            border_strong: rgba(255, 255, 255, 0.18),
+            fg: rgb(0xff, 0xff, 0xff),
+            fg_soft: rgba(255, 255, 255, 0.78),
+            muted: rgb(0x73, 0x73, 0x73),
+            accent: rgb(0x4f, 0x8c, 0xff),
+            accent_text: rgb(0xa7, 0xc7, 0xff),
+            accent_fill: rgb(0x25, 0x63, 0xeb),
+            accent_tint: rgba(0x4f, 0x8c, 0xff, 0.12),
+            accent_line: rgba(0x4f, 0x8c, 0xff, 0.38),
+            on_accent: rgb(0xff, 0xff, 0xff),
+            ok: rgb(0x7e, 0xe0, 0xc0),
+            danger: rgb(0xff, 0x8f, 0x8f),
+        }
+    } else {
+        Palette {
+            dark,
+            bg: rgb(0xe9, 0xeb, 0xef),
+            surface: rgb(0xff, 0xff, 0xff),
+            surface2: rgb(0xf3, 0xf4, 0xf6),
+            surface3: rgb(0xe4, 0xe6, 0xea),
+            border: rgba(0, 0, 0, 0.13),
+            border_strong: rgba(0, 0, 0, 0.30),
+            fg: rgb(0, 0, 0),
+            fg_soft: rgba(0, 0, 0, 0.72),
+            muted: rgba(0, 0, 0, 0.58),
+            accent: rgb(0x4f, 0x8c, 0xff),
+            accent_text: rgb(0x1d, 0x3f, 0x9e),
+            accent_fill: rgb(0x25, 0x63, 0xeb),
+            accent_tint: rgba(0x4f, 0x8c, 0xff, 0.09),
+            accent_line: rgba(0x1d, 0x3f, 0x9e, 0.45),
+            on_accent: rgb(0xff, 0xff, 0xff),
+            ok: rgb(0x0f, 0x76, 0x4f),
+            danger: rgb(0xb4, 0x23, 0x18),
+        }
+    }
+}
+
+/// Corner radii from the web theme: `--radius` 8, `--radius-btn` and `--radius-sm` 6.
+pub const RADIUS: f32 = 8.0;
+pub const RADIUS_BTN: f32 = 6.0;
+
+/// The width where the sidebar takes over from the bottom bar, in points.
+pub const WIDE_BREAKPOINT: f32 = 720.0;
+/// Sidebar width. The web sidebar is 15 rem.
+pub const SIDEBAR_WIDTH: f32 = 224.0;
+/// Touch targets stay at 44 points, as in the web app's `button.btn`.
+pub const TOUCH: f32 = 44.0;
+
+pub const H1: TextStyle = TextStyle::new(20.0, 700.0);
+pub const H2: TextStyle = TextStyle::new(15.0, 700.0);
+pub const BODY: TextStyle = TextStyle::new(14.0, 500.0);
+pub const SMALL: TextStyle = TextStyle::new(12.0, 500.0);
+/// The small upper-case section label of the web sidebar (`.side h2`).
+pub const SECTION: TextStyle = TextStyle::new(11.0, 700.0);
+pub const NAV: TextStyle = TextStyle::new(11.0, 600.0);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dark_palette_matches_the_web_tokens() {
+        let p = palette(true);
+        assert_eq!(p.bg.hex(), "#0c0c0eff");
+        assert_eq!(p.surface.hex(), "#151518ff");
+        assert_eq!(p.surface2.hex(), "#1e1e22ff");
+        assert_eq!(p.accent.hex(), "#4f8cffff");
+        assert_eq!(p.accent_fill.hex(), "#2563ebff");
+    }
+
+    #[test]
+    fn light_palette_matches_the_web_tokens() {
+        let p = palette(false);
+        assert_eq!(p.bg.hex(), "#e9ebefff");
+        assert_eq!(p.surface.hex(), "#ffffffff");
+        assert_eq!(p.accent_text.hex(), "#1d3f9eff");
+    }
+}

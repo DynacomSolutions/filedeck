@@ -15,6 +15,8 @@ path = "src/main.rs"
 
 [dependencies]
 fd-client = { path = "../fd-client" }
+serde.workspace = true
+serde_json.workspace = true
 rune.workspace = true
 
 [lints]

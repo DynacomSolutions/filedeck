@@ -1,0 +1,314 @@
+//! Saved servers and local device settings.
+//!
+//! FileDeck works like Syncthing: this device runs its own daemon and connects
+//! to any number of remote FileDeck servers. The list of servers lives in one
+//! JSON file in the app config folder. No server address is built in.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+pub const CONFIG_FILE: &str = "config.json";
+pub const DEFAULT_PORT: u16 = 8080;
+
+/// One remote FileDeck server the user added.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerConfig {
+    pub id: String,
+    pub name: String,
+    pub address: String,
+    #[serde(default)]
+    pub token: String,
+}
+
+/// Settings of the daemon that runs on this device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalSettings {
+    /// The folder this device shares and indexes. Empty means the default for the platform.
+    #[serde(default)]
+    pub shared_path: String,
+    #[serde(default = "default_port")]
+    pub port: u16,
+}
+
+fn default_port() -> u16 {
+    DEFAULT_PORT
+}
+
+impl Default for LocalSettings {
+    fn default() -> Self {
+        Self {
+            shared_path: String::new(),
+            port: DEFAULT_PORT,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AppConfig {
+    #[serde(default)]
+    pub servers: Vec<ServerConfig>,
+    #[serde(default)]
+    pub active_server: Option<String>,
+    #[serde(default)]
+    pub local: LocalSettings,
+    #[serde(default)]
+    pub dark: Option<bool>,
+}
+
+impl AppConfig {
+    pub fn server(&self, id: &str) -> Option<&ServerConfig> {
+        self.servers.iter().find(|s| s.id == id)
+    }
+
+    /// A fresh id that no saved server uses.
+    pub fn next_id(&self) -> String {
+        let mut n = self.servers.len() + 1;
+        loop {
+            let id = format!("server-{n}");
+            if self.server(&id).is_none() {
+                return id;
+            }
+            n += 1;
+        }
+    }
+}
+
+/// Turns what the user typed into a base URL, or says why it cannot work.
+///
+/// A missing scheme gets `http://` for this machine and `https://` for any other host.
+pub fn normalise_address(input: &str) -> Result<String, String> {
+    let text = input.trim();
+    if text.is_empty() {
+        return Err("Enter the server address".to_owned());
+    }
+    if text.chars().any(char::is_whitespace) {
+        return Err("The address cannot contain spaces".to_owned());
+    }
+    let (scheme, rest) = match text.split_once("://") {
+        Some((scheme, rest)) => {
+            let scheme = scheme.to_ascii_lowercase();
+            if scheme != "http" && scheme != "https" {
+                return Err("Use an http:// or https:// address".to_owned());
+            }
+            (scheme, rest)
+        }
+        None => {
+            let host = text.split(['/', ':']).next().unwrap_or("");
+            let local = host == "localhost" || host.starts_with("127.") || host == "[::1]";
+            (if local { "http" } else { "https" }.to_owned(), text)
+        }
+    };
+    let rest = rest.trim_end_matches('/');
+    let host = rest.split('/').next().unwrap_or("");
+    if host.is_empty() || host.starts_with(':') {
+        return Err("The address needs a host name".to_owned());
+    }
+    Ok(format!("{scheme}://{rest}"))
+}
+
+/// The environment the config folder is found from. Tests pass their own.
+#[derive(Debug, Clone, Default)]
+pub struct DirEnv {
+    pub config_dir: Option<PathBuf>,
+    pub xdg_config_home: Option<PathBuf>,
+    pub home: Option<PathBuf>,
+    pub appdata: Option<PathBuf>,
+}
+
+impl DirEnv {
+    pub fn system() -> Self {
+        let var = |k: &str| {
+            std::env::var_os(k)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        Self {
+            config_dir: var("FILEDECK_CONFIG_DIR"),
+            xdg_config_home: var("XDG_CONFIG_HOME"),
+            home: var("HOME").or_else(|| var("USERPROFILE")),
+            appdata: var("APPDATA"),
+        }
+    }
+}
+
+/// The folder for `config.json`: `FILEDECK_CONFIG_DIR`, then the platform app data folder.
+pub fn config_dir(env: &DirEnv) -> Option<PathBuf> {
+    if let Some(dir) = &env.config_dir {
+        return Some(dir.clone());
+    }
+    if cfg!(target_os = "android") {
+        return Some(PathBuf::from(
+            "/data/data/solutions.dynacom.filedeck/files/filedeck",
+        ));
+    }
+    if cfg!(target_vendor = "apple") {
+        let home = env.home.as_ref()?;
+        return Some(home.join("Library/Application Support/FileDeck"));
+    }
+    if cfg!(windows) {
+        return env.appdata.as_ref().map(|d| d.join("FileDeck"));
+    }
+    if let Some(xdg) = &env.xdg_config_home {
+        return Some(xdg.join("filedeck"));
+    }
+    env.home.as_ref().map(|h| h.join(".config/filedeck"))
+}
+
+/// Reads and writes the config file. A store without a path keeps everything in memory.
+#[derive(Debug, Clone, Default)]
+pub struct ConfigStore {
+    path: Option<PathBuf>,
+}
+
+impl ConfigStore {
+    pub fn memory() -> Self {
+        Self { path: None }
+    }
+
+    pub fn at(dir: &Path) -> Self {
+        Self {
+            path: Some(dir.join(CONFIG_FILE)),
+        }
+    }
+
+    pub fn system() -> Self {
+        match config_dir(&DirEnv::system()) {
+            Some(dir) => Self::at(&dir),
+            None => Self::memory(),
+        }
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// The saved config, or the default when the file is missing or damaged.
+    pub fn load(&self) -> AppConfig {
+        let Some(path) = &self.path else {
+            return AppConfig::default();
+        };
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    /// Writes the config. The caller keeps working in memory when this fails.
+    pub fn save(&self, config: &AppConfig) -> Result<(), String> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let json = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, json).map_err(|e| format!("Cannot write {}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, path).map_err(|e| format!("Cannot save {}: {e}", path.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("fd-config-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn address_gets_a_scheme_and_loses_trailing_slashes() {
+        assert_eq!(
+            normalise_address("server.example.com:8080/").as_deref(),
+            Ok("https://server.example.com:8080")
+        );
+        assert_eq!(
+            normalise_address(" localhost:8080 ").as_deref(),
+            Ok("http://localhost:8080")
+        );
+        assert_eq!(
+            normalise_address("HTTP://10.0.0.5:8080").as_deref(),
+            Ok("http://10.0.0.5:8080")
+        );
+        assert!(normalise_address("").is_err());
+        assert!(normalise_address("ftp://host").is_err());
+        assert!(normalise_address("a b").is_err());
+        assert!(normalise_address("https://").is_err());
+    }
+
+    #[test]
+    fn config_dir_follows_the_override_then_xdg_then_home() {
+        let env = DirEnv {
+            config_dir: Some("/x/override".into()),
+            xdg_config_home: Some("/x/xdg".into()),
+            home: Some("/x/home".into()),
+            appdata: None,
+        };
+        assert_eq!(config_dir(&env), Some(PathBuf::from("/x/override")));
+        if cfg!(all(
+            unix,
+            not(target_vendor = "apple"),
+            not(target_os = "android")
+        )) {
+            let env = DirEnv {
+                config_dir: None,
+                ..env.clone()
+            };
+            assert_eq!(config_dir(&env), Some(PathBuf::from("/x/xdg/filedeck")));
+            let env = DirEnv {
+                xdg_config_home: None,
+                ..env
+            };
+            assert_eq!(
+                config_dir(&env),
+                Some(PathBuf::from("/x/home/.config/filedeck"))
+            );
+        }
+    }
+
+    #[test]
+    fn config_round_trips_and_survives_a_damaged_file() {
+        let dir = scratch("round");
+        let store = ConfigStore::at(&dir);
+        assert_eq!(store.load(), AppConfig::default());
+        let config = AppConfig {
+            servers: vec![ServerConfig {
+                id: "server-1".into(),
+                name: "Office".into(),
+                address: "https://office.example.com:8080".into(),
+                token: "secret".into(),
+            }],
+            active_server: Some("server-1".into()),
+            local: LocalSettings {
+                shared_path: "/data".into(),
+                port: 9090,
+            },
+            dark: Some(false),
+        };
+        assert_eq!(store.save(&config), Ok(()));
+        assert_eq!(store.load(), config);
+        assert_eq!(config.next_id(), "server-2");
+        if let Some(path) = store.path() {
+            let _ = std::fs::write(path, "{ not json");
+        }
+        assert_eq!(store.load(), AppConfig::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unwritable_folder_reports_an_error_and_a_memory_store_is_silent() {
+        let dir = scratch("blocked");
+        let _ = std::fs::create_dir_all(&dir);
+        let blocker = dir.join("file");
+        let _ = std::fs::write(&blocker, "x");
+        // a folder cannot be made below a regular file
+        let store = ConfigStore::at(&blocker.join("sub"));
+        assert!(store.save(&AppConfig::default()).is_err());
+        assert_eq!(ConfigStore::memory().save(&AppConfig::default()), Ok(()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
