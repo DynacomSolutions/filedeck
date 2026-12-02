@@ -121,7 +121,10 @@ AUTH_ARGS=(
   -authenticationKeyIssuerID "$DYNACOM_APPLE_ASC_ISSUER_ID"
 )
 
-echo "==> Archiving FileDeck $VERSION ($BUILD_NUMBER), automatic signing, team $TEAM_ID"
+# The team may have no registered devices, and an automatic Development profile needs one. So the
+# archive is built without signing, and `-exportArchive` signs it with the cloud-managed
+# distribution certificate and profile (automatic signing through the API key).
+echo "==> Archiving FileDeck $VERSION ($BUILD_NUMBER) unsigned, team $TEAM_ID"
 xcodebuild archive \
   -project "$IOS_DIR/FileDeck.xcodeproj" \
   -scheme FileDeck \
@@ -129,11 +132,12 @@ xcodebuild archive \
   -destination 'generic/platform=iOS' \
   -archivePath "$ARCHIVE" \
   -derivedDataPath "$WORK_DIR/derived" \
-  "${AUTH_ARGS[@]}" \
-  CODE_SIGN_STYLE=Automatic \
+  CODE_SIGNING_ALLOWED=NO \
+  CODE_SIGNING_REQUIRED=NO \
+  CODE_SIGN_IDENTITY="" \
   "${COMMON_SETTINGS[@]}"
 
-echo "==> Exporting the signed IPA (app-store-connect, automatic signing)"
+echo "==> Signing and exporting the IPA (app-store-connect, automatic signing)"
 xcodebuild -exportArchive \
   -archivePath "$ARCHIVE" \
   -exportPath "$EXPORT_DIR" \
