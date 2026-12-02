@@ -1,0 +1,31 @@
+[package]
+name = "fd-ios"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "C ABI that lets the FileDeck iOS app (Swift) host the Rune UI in a CAMetalLayer"
+
+[lib]
+name = "fd_ios"
+# staticlib: linked into FileDeck.app by Xcode. rlib: keeps `cargo test --workspace` working on every host.
+crate-type = ["staticlib", "rlib"]
+
+# The C ABI exists on Apple targets only. Other hosts build an empty library (and run the unit tests).
+[target.'cfg(target_vendor = "apple")'.dependencies]
+fd-app = { path = "../fd-app" }
+rune.workspace = true
+
+[dev-dependencies]
+rune.workspace = true
+
+# The C ABI needs `unsafe`. Everything else keeps the workspace lints, so this crate relaxes
+# `unsafe_code` from `forbid` to `deny` and allows it in `host` only.
+[lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+dbg_macro = "deny"
+unwrap_used = "warn"
+expect_used = "warn"

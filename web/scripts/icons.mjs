@@ -9,6 +9,7 @@
 //   central 80 % circle Android keeps for adaptive icons
 // - icon-monochrome.png: purpose "monochrome" (Android themed icons), the mark in white on transparent, same safe zone
 // - apple-touch-icon.png: 180 px, full bleed (iOS rounds the corners)
+// - desktop/ios/.../AppIcon-1024.png: the iOS app icon, 1024 px, full bleed and opaque
 // - favicon-16/32/48.png: the mark alone in dark ink, for tabs and bookmarks on a light background
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -47,3 +48,5 @@ for (const size of [192, 512]) png(`icon-maskable-${size}.png`, { size, share: 0
 png("icon-monochrome.png", { size: 512, share: 0.55, ink: "#ffffff" });
 png("apple-touch-icon.png", { size: 180, share: 0.6, bg: BG, ink: INK });
 for (const size of [16, 32, 48]) png(`favicon-${size}.png`, { size, share: 1, ink: DARK_INK });
+// The iOS app's App Store icon: 1024 px, full bleed, opaque (the App Store refuses transparency).
+png("../../desktop/ios/FileDeck/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png", { size: 1024, share: 0.6, bg: BG, ink: INK });

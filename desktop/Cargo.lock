@@ -948,6 +948,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fd-ios"
+version = "0.10.0"
+dependencies = [
+ "fd-app",
+ "rune",
+]
+
+[[package]]
 name = "fdeflate"
 version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
