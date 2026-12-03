@@ -21,8 +21,8 @@ on:
         default: false
 
 concurrency:
-  group: ios-app-${{ github.ref }}
-  cancel-in-progress: true
+  group: ios-app-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -114,3 +114,18 @@ jobs:
             fi
           fi
           gh release upload "$TAG" "${assets[@]}" --clobber
+
+  ci-gate:
+    if: always()
+    needs: [ios-app]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify iOS checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "ios-app=${{ needs.ios-app.result }}"
+          if [[ "${{ needs.ios-app.result }}" == failure || "${{ needs.ios-app.result }}" == cancelled ]]; then
+            exit 1
+          fi
