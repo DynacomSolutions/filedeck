@@ -23,6 +23,10 @@ pub mod multiwin;
 pub mod state;
 pub mod theme;
 pub mod ui;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod update_ui;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod updater;
 pub mod views;
 pub mod worker;
 pub mod workspace;
@@ -87,3 +91,5 @@ mod parity_tests;
 mod shots_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+mod update_tests;

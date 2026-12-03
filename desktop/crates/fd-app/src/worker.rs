@@ -19,6 +19,8 @@ use rune::Waker;
 use crate::config::LocalSettings;
 use crate::daemon::{DaemonCtl, Outcome};
 use crate::local::{self, Action, LocalStatus};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use crate::updater::{Stage, UpdateInfo, Updater};
 
 /// Tells the UI which view a result belongs to, so a late answer for a view that is gone is dropped.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,8 +76,20 @@ pub enum Job {
         ctl: DaemonCtl,
         settings: LocalSettings,
         name: String,
-        /// The access token of the shared server. The daemon needs it to start.
+        /// The agent token of the shared server. The daemon needs it to start.
         token: Option<String>,
+    },
+    /// Asks the releases for a newer desktop app. It belongs to no tab.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    UpdateCheck {
+        updater: Arc<dyn Updater>,
+        running: String,
+    },
+    /// Downloads, verifies and installs a release. It runs in a lane of its own.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    UpdateInstall {
+        updater: Arc<dyn Updater>,
+        info: UpdateInfo,
     },
 }
 
@@ -99,6 +113,13 @@ pub enum Payload {
     Cleanup(Ticket, Result<Vec<CleanupGroup>, ClientError>),
     Approve(Ticket, Vec<String>, Result<TrashJobResponse, ClientError>),
     Local(LocalStatus, Option<Outcome>),
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    UpdateChecked(Result<Option<UpdateInfo>, String>),
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    UpdateStage(Stage),
+    /// The install ended. `Ok` means the new app is ready and this one must quit.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    UpdateDone(Result<(), String>),
 }
 
 pub struct Response {
@@ -182,12 +203,24 @@ pub fn execute_into(req: Request, sink: &mut dyn FnMut(Response)) {
             let (status, outcome) = local::run(action, &ctl, &settings, &name, token.as_deref());
             give(Payload::Local(status, outcome));
         }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        Job::UpdateCheck { updater, running } => {
+            give(Payload::UpdateChecked(updater.check(&running)));
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        Job::UpdateInstall { updater, info } => {
+            let r = updater.install(&info, &mut |stage| give(Payload::UpdateStage(stage)));
+            give(Payload::UpdateDone(r));
+        }
     }
 }
 
 enum Lane {
     Net,
     Local,
+    /// A download of an app update can run for minutes, so it has a lane of its own.
+    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
+    Update,
     /// Size walks of this device. They can run for minutes, so they have a lane of their own.
     Scan,
 }
@@ -195,6 +228,8 @@ enum Lane {
 fn lane_of(job: &Job) -> Lane {
     match job {
         Job::Local { .. } => Lane::Local,
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        Job::UpdateCheck { .. } | Job::UpdateInstall { .. } => Lane::Update,
         Job::Du { backend, .. } if backend.is_local() => Lane::Scan,
         Job::List { backend, .. }
         | Job::Mounts { backend, .. }
@@ -217,6 +252,8 @@ enum Mode {
         net: Sender<Request>,
         local: Sender<Request>,
         scan: Sender<Request>,
+        /// Only a desktop starts it.
+        update: Option<Sender<Request>>,
     },
 }
 
@@ -277,8 +314,18 @@ impl Jobs {
         let net = spawn_lane("net", results_tx.clone(), waker.clone());
         let local = spawn_lane("local", results_tx.clone(), waker.clone());
         let scan = spawn_lane("scan", results_tx.clone(), waker.clone());
+        let update = if cfg!(any(target_os = "android", target_os = "ios")) {
+            None
+        } else {
+            spawn_lane("update", results_tx.clone(), waker.clone())
+        };
         let mode = match (net, local, scan) {
-            (Some(net), Some(local), Some(scan)) => Mode::Threaded { net, local, scan },
+            (Some(net), Some(local), Some(scan)) => Mode::Threaded {
+                net,
+                local,
+                scan,
+                update,
+            },
             // no thread could start: stay usable and run in the caller
             _ => Mode::Inline,
         };
@@ -305,11 +352,17 @@ impl Jobs {
                     let _ = tx.send(resp);
                 });
             }
-            Mode::Threaded { net, local, scan } => {
+            Mode::Threaded {
+                net,
+                local,
+                scan,
+                update,
+            } => {
                 let lane = match lane_of(&req.job) {
                     Lane::Net => net,
                     Lane::Local => local,
                     Lane::Scan => scan,
+                    Lane::Update => update.as_ref().unwrap_or(net),
                 };
                 let _ = lane.send(req);
             }

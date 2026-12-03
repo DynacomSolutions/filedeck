@@ -1071,6 +1071,10 @@ fn settings(c: &Tcx, p: &Palette) -> El {
     let mut about = card(p)
         .child(para("About", H2, p.fg))
         .child(muted(format!("FileDeck {}", version()), p));
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        about = crate::update_ui::about(c, p, about);
+    }
     // the path of the settings file means nothing on a phone, where no user can open it
     if !s.is_mobile() {
         about = about.child(muted(

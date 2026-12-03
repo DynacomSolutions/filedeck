@@ -29,6 +29,11 @@ use crate::multiwin::{
 use crate::worker::{Job, Jobs, Payload, Request, Response, Ticket};
 use crate::workspace::{DropTarget, Dropped, Geometry, PanelId, Side, TabId, Workspace};
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod update;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub use update::{Banner, UpdateModel, UpdateStatus};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Tab {
     Devices,
@@ -340,6 +345,9 @@ pub struct AppState {
     /// The change waits for the probe, so a daemon that already runs is never started twice
     /// or stopped by this app.
     sync_pending: bool,
+    /// The in-app update of the desktop app.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub update: UpdateModel,
     /// The daemon actions that this window asked for, for tests.
     #[cfg(test)]
     pub(crate) local_log: Vec<Action>,
@@ -447,6 +455,8 @@ impl AppState {
             started_for_sharing: false,
             sharing_start_pending: false,
             sync_pending: false,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            update: UpdateModel::default(),
             #[cfg(test)]
             local_log: Vec::new(),
         };
@@ -490,6 +500,15 @@ impl AppState {
             if let Some(tab) = args.open_tab {
                 s.torn_off = true;
                 s.open_here(tab);
+            }
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                // every window can check by hand, so Settings, About is right in each one
+                let first_window = !s.torn_off;
+                if first_window {
+                    crate::updater::cleanup_leftovers();
+                }
+                s.start_updates(Arc::new(crate::updater::ReleaseUpdater), first_window);
             }
         }
         s
@@ -673,7 +692,18 @@ impl AppState {
 
     /// True once a torn-off window has no tab left and nothing is still on its way out.
     pub fn should_quit(&self) -> bool {
-        self.want_quit && self.pending_out == 0
+        (self.want_quit && self.pending_out == 0) || self.update_quit()
+    }
+
+    /// True when an install finished and the new app waits for this one to quit.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn update_quit(&self) -> bool {
+        self.update.quit
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    fn update_quit(&self) -> bool {
+        false
     }
 
     fn ticket(&self, tab: TabId) -> Option<Ticket> {
@@ -720,6 +750,11 @@ impl AppState {
                 }
                 return;
             }
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            Payload::UpdateChecked(_) | Payload::UpdateStage(_) | Payload::UpdateDone(_) => {
+                self.apply_update(&payload);
+                return;
+            }
             other => payload = other,
         }
         let Some(v) = self.views.get_mut(&view) else {
@@ -731,6 +766,8 @@ impl AppState {
         }
         match payload {
             Payload::Local(..) | Payload::ServerNodes(..) | Payload::DeviceMounts(_) => {}
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            Payload::UpdateChecked(_) | Payload::UpdateStage(_) | Payload::UpdateDone(_) => {}
             Payload::DuPart(t, rows) => {
                 if !Self::fresh(v, &t) {
                     return;
