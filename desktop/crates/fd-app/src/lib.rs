@@ -14,8 +14,10 @@
 
 pub mod config;
 pub mod daemon;
+pub mod format;
 pub mod icons;
 pub mod local;
+pub mod local_fs;
 pub mod mobile;
 pub mod multiwin;
 pub mod state;

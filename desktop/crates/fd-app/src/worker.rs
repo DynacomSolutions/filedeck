@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use fd_client::{
-    Backend, CleanupGroup, ClientError, DiskPressureSnapshot, DuEntry, FsEntry, NodeInfo,
-    TrashJobResponse,
+    Backend, CleanupGroup, ClientError, DiskPressureSnapshot, DuEntry, FsEntry, MountInfo,
+    NodeInfo, TrashJobResponse,
 };
 use rune::Waker;
 
@@ -30,6 +30,19 @@ pub struct Ticket {
 
 pub enum Job {
     Nodes {
+        backend: Arc<dyn Backend>,
+    },
+    /// The nodes of a saved server, for the sidebar. They belong to no tab.
+    ServerNodes {
+        server: String,
+        backend: Arc<dyn Backend>,
+    },
+    Mounts {
+        backend: Arc<dyn Backend>,
+        ticket: Ticket,
+    },
+    /// The disks of this device, for the usage bar of the sidebar. They belong to no tab.
+    DeviceMounts {
         backend: Arc<dyn Backend>,
     },
     List {
@@ -70,6 +83,11 @@ pub struct Request {
 
 pub enum Payload {
     Nodes(Result<Vec<NodeInfo>, ClientError>),
+    ServerNodes(String, Result<Vec<NodeInfo>, ClientError>),
+    Mounts(Ticket, Result<Vec<MountInfo>, ClientError>),
+    DeviceMounts(Result<Vec<MountInfo>, ClientError>),
+    /// The sizes of a running walk so far. The final list arrives as [`Payload::Du`].
+    DuPart(Ticket, Vec<DuEntry>),
     List(Ticket, Result<Vec<FsEntry>, ClientError>),
     Du(Ticket, Result<Vec<DuEntry>, ClientError>),
     Pressure(Ticket, Result<DiskPressureSnapshot, ClientError>),
@@ -86,30 +104,55 @@ pub struct Response {
     pub payload: Payload,
 }
 
-/// Runs one job to its end. Blocks for as long as the network or system call takes.
-pub fn execute(req: Request) -> Response {
+/// Runs one job and hands every answer to `sink`. Most jobs give one answer. A size walk
+/// gives its partial lists first, and the final list last.
+pub fn execute_into(req: Request, sink: &mut dyn FnMut(Response)) {
     let Request {
         generation,
         view,
         job,
     } = req;
-    let payload = match job {
-        Job::Nodes { backend } => Payload::Nodes(backend.list_nodes()),
+    let mut give = |payload: Payload| {
+        sink(Response {
+            generation,
+            view,
+            payload,
+        });
+    };
+    match job {
+        Job::Nodes { backend } => give(Payload::Nodes(backend.list_nodes())),
+        Job::ServerNodes { server, backend } => {
+            give(Payload::ServerNodes(server, backend.list_nodes()));
+        }
+        Job::DeviceMounts { backend } => give(Payload::DeviceMounts(backend.mounts(""))),
+        Job::Mounts { backend, ticket } => {
+            let r = backend.mounts(&ticket.node);
+            give(Payload::Mounts(ticket, r));
+        }
         Job::List { backend, ticket } => {
             let r = backend.list_dir(&ticket.node, &ticket.path);
-            Payload::List(ticket, r)
+            give(Payload::List(ticket, r));
         }
         Job::Du { backend, ticket } => {
-            let r = backend.du(&ticket.node, &ticket.path);
-            Payload::Du(ticket, r)
+            let t = ticket.clone();
+            let r = backend.du_stream(&ticket.node, &ticket.path, &mut |rows, done| {
+                if done {
+                    give(Payload::Du(t.clone(), Ok(rows)));
+                } else {
+                    give(Payload::DuPart(t.clone(), rows));
+                }
+            });
+            if let Err(e) = r {
+                give(Payload::Du(ticket, Err(e)));
+            }
         }
         Job::Pressure { backend, ticket } => {
             let r = backend.disk_pressure(&ticket.node);
-            Payload::Pressure(ticket, r)
+            give(Payload::Pressure(ticket, r));
         }
         Job::Cleanup { backend, ticket } => {
             let r = backend.cleanup_candidates(&ticket.node);
-            Payload::Cleanup(ticket, r)
+            give(Payload::Cleanup(ticket, r));
         }
         Job::Approve {
             backend,
@@ -117,7 +160,7 @@ pub fn execute(req: Request) -> Response {
             paths,
         } => {
             let r = backend.approve_trash(&ticket.node, &paths);
-            Payload::Approve(ticket, paths, r)
+            give(Payload::Approve(ticket, paths, r));
         }
         Job::Local {
             action,
@@ -126,24 +169,33 @@ pub fn execute(req: Request) -> Response {
             name,
         } => {
             let (status, outcome) = local::run(action, &ctl, &settings, &name);
-            Payload::Local(status, outcome)
+            give(Payload::Local(status, outcome));
         }
-    };
-    Response {
-        generation,
-        view,
-        payload,
     }
 }
 
 enum Lane {
     Net,
     Local,
+    /// Size walks of this device. They can run for minutes, so they have a lane of their own.
+    Scan,
 }
 
 fn lane_of(job: &Job) -> Lane {
     match job {
         Job::Local { .. } => Lane::Local,
+        Job::Du { backend, .. } if backend.is_local() => Lane::Scan,
+        Job::List { backend, .. }
+        | Job::Mounts { backend, .. }
+        | Job::DeviceMounts { backend }
+        | Job::Cleanup { backend, .. }
+        | Job::Approve { backend, .. }
+        | Job::Pressure { backend, .. }
+        | Job::Nodes { backend }
+            if backend.is_local() =>
+        {
+            Lane::Local
+        }
         _ => Lane::Net,
     }
 }
@@ -153,6 +205,7 @@ enum Mode {
     Threaded {
         net: Sender<Request>,
         local: Sender<Request>,
+        scan: Sender<Request>,
     },
 }
 
@@ -173,16 +226,22 @@ fn spawn_lane(
         .name(format!("filedeck-{name}"))
         .spawn(move || {
             while let Ok(req) = rx.recv() {
-                let resp = execute(req);
-                if results.send(resp).is_err() {
+                let mut open = true;
+                execute_into(req, &mut |resp| {
+                    if results.send(resp).is_err() {
+                        open = false;
+                        return;
+                    }
+                    let wake = match waker.lock() {
+                        Ok(g) => g.clone(),
+                        Err(p) => p.into_inner().clone(),
+                    };
+                    if let Some(wake) = wake {
+                        wake();
+                    }
+                });
+                if !open {
                     break;
-                }
-                let wake = match waker.lock() {
-                    Ok(g) => g.clone(),
-                    Err(p) => p.into_inner().clone(),
-                };
-                if let Some(wake) = wake {
-                    wake();
                 }
             }
         });
@@ -206,8 +265,9 @@ impl Jobs {
         let waker: Arc<std::sync::Mutex<Option<Waker>>> = Arc::new(std::sync::Mutex::new(None));
         let net = spawn_lane("net", results_tx.clone(), waker.clone());
         let local = spawn_lane("local", results_tx.clone(), waker.clone());
-        let mode = match (net, local) {
-            (Some(net), Some(local)) => Mode::Threaded { net, local },
+        let scan = spawn_lane("scan", results_tx.clone(), waker.clone());
+        let mode = match (net, local, scan) {
+            (Some(net), Some(local), Some(scan)) => Mode::Threaded { net, local, scan },
             // no thread could start: stay usable and run in the caller
             _ => Mode::Inline,
         };
@@ -229,12 +289,16 @@ impl Jobs {
     pub fn send(&self, req: Request) {
         match &self.mode {
             Mode::Inline => {
-                let _ = self.results_tx.send(execute(req));
+                let tx = &self.results_tx;
+                execute_into(req, &mut |resp| {
+                    let _ = tx.send(resp);
+                });
             }
-            Mode::Threaded { net, local } => {
+            Mode::Threaded { net, local, scan } => {
                 let lane = match lane_of(&req.job) {
                     Lane::Net => net,
                     Lane::Local => local,
+                    Lane::Scan => scan,
                 };
                 let _ = lane.send(req);
             }

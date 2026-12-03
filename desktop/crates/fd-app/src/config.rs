@@ -19,6 +19,10 @@ pub struct ServerConfig {
     pub address: String,
     #[serde(default)]
     pub token: String,
+    /// Share this device with this server. Off until the user turns it on: a device is
+    /// browsable on its own, and only a server that has this flag gets the local daemon.
+    #[serde(default)]
+    pub share_local: bool,
 }
 
 /// Settings of the daemon that runs on this device.
@@ -281,6 +285,7 @@ mod tests {
                 name: "Office".into(),
                 address: "https://office.example.com:8080".into(),
                 token: "secret".into(),
+                share_local: true,
             }],
             active_server: Some("server-1".into()),
             local: LocalSettings {
@@ -297,6 +302,15 @@ mod tests {
         }
         assert_eq!(store.load(), AppConfig::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn share_local_is_off_when_a_saved_file_does_not_name_it() {
+        let old =
+            r#"{"servers":[{"id":"server-1","name":"Office","address":"https://o.example.com"}]}"#;
+        let config: AppConfig = serde_json::from_str(old).unwrap_or_default();
+        assert_eq!(config.servers.len(), 1);
+        assert!(!config.servers[0].share_local);
     }
 
     #[test]

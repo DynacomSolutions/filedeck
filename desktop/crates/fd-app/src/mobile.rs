@@ -54,10 +54,14 @@ impl AppState {
         self.control == Control::None
     }
 
-    /// One press of the system Back button. Closes the Add Server form, then goes up one
-    /// folder in Browse, then returns to Devices. False on Devices with nothing open, so the
+    /// One press of the system Back button. Closes the drawer, then the Add Server form, then
+    /// goes up one folder in Browse, then returns to Browse. False in Browse at the top, so the
     /// system can leave the app.
     pub fn back(&mut self) -> bool {
+        if self.drawer_open {
+            self.drawer_open = false;
+            return true;
+        }
         if self.add_menu.take().is_some() {
             return true;
         }
@@ -66,9 +70,9 @@ impl AppState {
         }
         match self.tab() {
             Tab::AddServer => self.cancel_add_server(),
-            Tab::Browse if !self.cur().current_path.trim_matches('/').is_empty() => self.go_up(),
-            Tab::Devices => return false,
-            _ => self.set_tab(Tab::Devices),
+            Tab::Browse if !self.at_top() => self.go_up(),
+            Tab::Browse => return false,
+            _ => self.set_tab(Tab::Browse),
         }
         true
     }
@@ -162,18 +166,20 @@ mod tests {
     }
 
     #[test]
-    fn back_closes_the_add_server_form_then_leaves_from_devices() {
+    fn back_closes_the_add_server_form_then_returns_to_browse_and_leaves() {
         let mut s = phone();
         s.open_add_server();
         assert_eq!(s.tab(), Tab::AddServer);
         assert!(s.back(), "the form closes");
         assert_eq!(s.tab(), Tab::Devices);
-        assert!(!s.back(), "Devices lets the app leave");
-        assert_eq!(s.tab(), Tab::Devices);
+        assert!(s.back(), "Devices returns to Browse");
+        assert_eq!(s.tab(), Tab::Browse);
+        assert!(!s.back(), "Browse at the top lets the app leave");
+        assert_eq!(s.tab(), Tab::Browse);
     }
 
     #[test]
-    fn back_goes_up_one_folder_at_a_time_then_to_devices() {
+    fn back_goes_up_one_folder_at_a_time_then_leaves() {
         let mut s = phone();
         s.select_node("laptop".to_owned());
         s.open_dir("/a/b".to_owned());
@@ -185,30 +191,51 @@ mod tests {
         );
         assert!(s.back());
         assert_eq!((s.tab(), s.cur().current_path.as_str()), (Tab::Browse, "/"));
-        assert!(s.back(), "the root folder returns to Devices");
-        assert_eq!(s.tab(), Tab::Devices);
-        assert!(!s.back());
+        assert!(!s.back(), "the top of a node leaves the app");
+        assert_eq!(s.tab(), Tab::Browse);
     }
 
     #[test]
-    fn back_from_the_other_views_returns_to_devices() {
-        for tab in [Tab::Sizes, Tab::Pressure, Tab::Cleanup, Tab::Settings] {
+    fn back_stops_climbing_at_the_home_folder_of_this_device() {
+        let home = std::env::temp_dir().join(format!("fd-back-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(home.join("sub"));
+        let mut s = phone();
+        s.set_local_home(&home.display().to_string());
+        s.open_dir(home.join("sub").display().to_string());
+        assert!(s.back(), "one folder up");
+        assert_eq!(s.cur().current_path, home.display().to_string());
+        assert!(!s.back(), "home is the top, not the file system root");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn back_from_the_other_views_returns_to_browse() {
+        for tab in [
+            Tab::Sizes,
+            Tab::Pressure,
+            Tab::Cleanup,
+            Tab::Devices,
+            Tab::Settings,
+        ] {
             let mut s = phone();
             s.set_tab(tab);
             assert!(s.back(), "{tab:?}");
-            assert_eq!(s.tab(), Tab::Devices);
+            assert_eq!(s.tab(), Tab::Browse);
         }
     }
 
     #[test]
-    fn back_closes_an_open_menu_before_it_moves() {
+    fn back_closes_an_open_drawer_or_menu_before_it_moves() {
         let mut s = phone();
         s.set_tab(Tab::Settings);
         s.add_menu = Some(0);
+        s.drawer_open = true;
         assert!(s.back());
-        assert_eq!(s.tab(), Tab::Settings, "the menu closed first");
+        assert!(!s.drawer_open, "the drawer closed first");
         assert!(s.back());
-        assert_eq!(s.tab(), Tab::Devices);
+        assert_eq!(s.tab(), Tab::Settings, "the menu closed next");
+        assert!(s.back());
+        assert_eq!(s.tab(), Tab::Browse);
     }
 
     #[test]

@@ -14,19 +14,20 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use fd_client::{
-    Backend, CleanupGroup, DiskPressureSnapshot, DuEntry, FsEntry, MockBackend, NodeInfo,
-    ServerClient,
+    Backend, CleanupGroup, DiskPressureSnapshot, DuEntry, FsEntry, MockBackend, MountInfo,
+    NodeInfo, ServerClient,
 };
 use rune::{TextEdit, Waker};
 
 use crate::config::{AppConfig, ConfigStore, LocalSettings, ServerConfig, normalise_address};
 use crate::daemon::{self, DaemonCtl};
 use crate::local::{self, Action, DeviceInfo, LocalStatus};
+use crate::local_fs::{self, LocalBackend};
 use crate::multiwin::{
     self, ExeSpawner, Incoming, Ipc, Peers, Spawner, TabSpec, TearOutcome, Transport,
 };
 use crate::worker::{Job, Jobs, Payload, Request, Response, Ticket};
-use crate::workspace::{DropTarget, Dropped, Geometry, PanelId, TabId, Workspace};
+use crate::workspace::{DropTarget, Dropped, Geometry, PanelId, Side, TabId, Workspace};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Tab {
@@ -43,11 +44,11 @@ pub enum Tab {
 impl Tab {
     /// The tabs in the navigation, in order.
     pub const ALL: [Tab; 6] = [
-        Tab::Devices,
         Tab::Browse,
         Tab::Sizes,
         Tab::Pressure,
         Tab::Cleanup,
+        Tab::Devices,
         Tab::Settings,
     ];
 
@@ -73,6 +74,14 @@ impl Tab {
         }
     }
 
+    /// True for a view of the files of one node: it needs a source.
+    pub fn is_data(self) -> bool {
+        matches!(
+            self,
+            Tab::Browse | Tab::Sizes | Tab::Pressure | Tab::Cleanup
+        )
+    }
+
     /// The navigation entry that shows as active for this view.
     pub fn nav(self) -> Tab {
         match self {
@@ -85,7 +94,7 @@ impl Tab {
 /// Where the files on screen come from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Source {
-    /// The daemon on this device.
+    /// The files of this device, read from its file system. No server and no daemon.
     Local,
     /// A saved remote server, by id.
     Server(String),
@@ -142,9 +151,27 @@ pub struct ViewData {
     pub pressure: Option<DiskPressureSnapshot>,
     pub cleanup: Vec<CleanupGroup>,
     pub selected_cleanup: BTreeSet<String>,
+    /// The disks of a local node, from the system.
+    pub mounts: Vec<MountInfo>,
+    /// The row that a press selected in Browse.
+    pub selected_entry: Option<String>,
+    /// Narrows the Browse list to the names that hold this text.
+    pub filter: TextEdit,
+    /// The address bar while the user types a path.
+    pub address: TextEdit,
+    pub editing_address: bool,
+    /// Why the folder could not be read, when it could not.
+    pub list_error: Option<String>,
     pub loaded: Flags,
     pub loading: Flags,
     pub loading_nodes: bool,
+}
+
+/// What the sidebar knows of one saved server: its connection and its nodes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServerLive {
+    pub conn: Conn,
+    pub nodes: Vec<NodeInfo>,
 }
 
 impl Default for ViewData {
@@ -162,6 +189,12 @@ impl Default for ViewData {
             pressure: None,
             cleanup: Vec::new(),
             selected_cleanup: BTreeSet::new(),
+            mounts: Vec::new(),
+            selected_entry: None,
+            filter: TextEdit::new(""),
+            address: TextEdit::new(""),
+            editing_address: false,
+            list_error: None,
             loaded: Flags::default(),
             loading: Flags::default(),
             loading_nodes: false,
@@ -176,6 +209,10 @@ impl ViewData {
         self.pressure = None;
         self.cleanup.clear();
         self.selected_cleanup.clear();
+        self.mounts.clear();
+        self.selected_entry = None;
+        self.editing_address = false;
+        self.list_error = None;
         self.loaded = Flags::default();
         self.loading = Flags::default();
     }
@@ -258,8 +295,26 @@ pub struct AppState {
     pub server_name: TextEdit,
     pub server_address: TextEdit,
     pub server_token: TextEdit,
+    /// The "Share this device with this server" switch of the Add Server form.
+    pub server_share_local: bool,
     pub form_error: Option<String>,
     pub confirm_remove: Option<String>,
+
+    /// The connection and the nodes of every saved server, for the sidebar.
+    pub servers_live: BTreeMap<String, ServerLive>,
+    /// The folder where "This Device" opens: the home folder, or the shared storage on a phone.
+    pub local_home: String,
+    /// The disks of this device, read at start, for the usage bar of the sidebar.
+    pub device_mounts: Vec<MountInfo>,
+    /// Folders of this device that the sidebar offers: Home, Downloads, the root.
+    pub quick_roots: Vec<(&'static str, String)>,
+    /// True when the window has system buttons over its top left corner (macOS). The top
+    /// then keeps [`crate::theme::MAC_TITLEBAR`] points free. Tests set it on any host.
+    pub mac_titlebar: bool,
+    /// The phone drawer that holds the device and server tree.
+    pub drawer_open: bool,
+    /// True when the app started the daemon because a server asked for sharing.
+    started_for_sharing: bool,
 }
 
 fn fail_text(what: &str, e: &fd_client::ClientError) -> String {
@@ -285,7 +340,7 @@ impl AppState {
             dark_override: config.dark,
             control: local::control(),
             config,
-            ws: Workspace::new(Tab::Devices),
+            ws: Workspace::new(Tab::Browse),
             views: BTreeMap::new(),
             blank: ViewData::default(),
             drag: None,
@@ -315,14 +370,33 @@ impl AppState {
             server_name: TextEdit::new(""),
             server_address: TextEdit::new(""),
             server_token: TextEdit::new(""),
+            server_share_local: false,
             form_error: None,
             confirm_remove: None,
+            servers_live: BTreeMap::new(),
+            local_home: local::default_shared_path(),
+            device_mounts: Vec::new(),
+            quick_roots: Vec::new(),
+            mac_titlebar: cfg!(target_os = "macos"),
+            drawer_open: false,
+            started_for_sharing: false,
         };
+        s.quick_roots = local_fs::quick_roots(&s.local_home);
         s.local_action(Action::Probe);
-        if let Some(id) = s.config.active_server.clone()
-            && s.config.server(&id).is_some()
+        // This Device opens first: it needs no server and no daemon
+        s.select_source(Source::Local);
+        s.fetch_device_mounts();
+        for id in s
+            .config
+            .servers
+            .iter()
+            .map(|x| x.id.clone())
+            .collect::<Vec<_>>()
         {
-            s.select_server(&id);
+            s.fetch_server_nodes(&id);
+        }
+        if s.config.servers.iter().any(|x| x.share_local) {
+            s.sync_sharing();
         }
         s
     }
@@ -390,7 +464,9 @@ impl AppState {
             name: "Demo server".to_owned(),
             address: "https://demo.example.com:8080".to_owned(),
             token: String::new(),
+            share_local: false,
         });
+        s.fetch_server_nodes("server-1");
         s.select_server("server-1");
         s
     }
@@ -444,6 +520,46 @@ impl AppState {
     /// The data of the tab in the focused panel.
     pub fn cur(&self) -> &ViewData {
         self.view_of(self.cur_id())
+    }
+
+    /// The address bar text of a tab.
+    pub fn address_mut(&mut self, tab: TabId) -> &mut TextEdit {
+        &mut self.views.entry(tab).or_default().address
+    }
+
+    /// The filter text of a tab.
+    pub fn filter_mut(&mut self, tab: TabId) -> &mut TextEdit {
+        &mut self.views.entry(tab).or_default().filter
+    }
+
+    /// Opens a second panel to the right of `panel` with a look at the same place.
+    pub fn split_panel(&mut self, panel: PanelId) {
+        let Some(kind) = self
+            .ws
+            .panel(panel)
+            .and_then(|p| p.active_tab())
+            .map(|t| t.kind)
+        else {
+            return;
+        };
+        let before: Vec<TabId> = self
+            .ws
+            .panels
+            .iter()
+            .flat_map(|p| p.tabs.iter().map(|t| t.id))
+            .collect();
+        self.add_tab(panel, kind);
+        let new = self
+            .ws
+            .panels
+            .iter()
+            .flat_map(|p| p.tabs.iter().map(|t| t.id))
+            .find(|id| !before.contains(id));
+        if let Some(id) = new {
+            self.ws.split_tab(id, panel, Side::Right);
+            self.ws.activate(id);
+            self.ensure_visible();
+        }
     }
 
     fn vm(&mut self) -> &mut ViewData {
@@ -504,15 +620,28 @@ impl AppState {
         let Response {
             generation,
             view,
-            payload,
+            mut payload,
         } = resp;
-        if let Payload::Local(status, outcome) = payload {
-            self.local = Some(status);
-            self.local_busy = false;
-            if let Some(out) = outcome {
-                self.apply_daemon_outcome(out);
+        match payload {
+            Payload::Local(status, outcome) => {
+                self.local = Some(status);
+                self.local_busy = false;
+                if let Some(out) = outcome {
+                    self.apply_daemon_outcome(out);
+                }
+                return;
             }
-            return;
+            Payload::ServerNodes(id, r) => {
+                self.apply_server_nodes(&id, r);
+                return;
+            }
+            Payload::DeviceMounts(r) => {
+                if let Ok(m) = r {
+                    self.device_mounts = m;
+                }
+                return;
+            }
+            other => payload = other,
         }
         let Some(v) = self.views.get_mut(&view) else {
             // the tab is gone: its answer has nowhere to go
@@ -522,7 +651,29 @@ impl AppState {
             return;
         }
         match payload {
-            Payload::Local(..) => {}
+            Payload::Local(..) | Payload::ServerNodes(..) | Payload::DeviceMounts(_) => {}
+            Payload::DuPart(t, rows) => {
+                if !Self::fresh(v, &t) {
+                    return;
+                }
+                // the walk is still running: show what it has counted
+                v.du_entries = rows;
+            }
+            Payload::Mounts(t, r) => {
+                if t.generation != v.generation
+                    || v.selected_node.as_deref() != Some(t.node.as_str())
+                {
+                    return;
+                }
+                v.loading.pressure = false;
+                match r {
+                    Ok(m) => {
+                        v.mounts = m;
+                        v.loaded.pressure = true;
+                    }
+                    Err(e) => self.last_error = Some(fail_text("Disk", &e)),
+                }
+            }
             Payload::Nodes(r) => {
                 v.loading_nodes = false;
                 match r {
@@ -555,9 +706,14 @@ impl AppState {
                 match r {
                     Ok(entries) => {
                         v.entries = entries;
+                        v.list_error = None;
                         v.loaded.list = true;
                     }
-                    Err(e) => self.last_error = Some(fail_text("Folder", &e)),
+                    Err(e) => {
+                        v.entries.clear();
+                        v.list_error = Some(e.to_string());
+                        self.last_error = Some(fail_text("Folder", &e));
+                    }
                 }
             }
             Payload::Du(t, r) => {
@@ -661,11 +817,17 @@ impl AppState {
             }
             Tab::Sizes if !v.loaded.du && !v.loading.du => {
                 v.loading.du = true;
+                // a new walk replaces the old one of this tab
+                backend.cancel_scans();
                 Job::Du { backend, ticket }
             }
             Tab::Pressure if !v.loaded.pressure && !v.loading.pressure => {
                 v.loading.pressure = true;
-                Job::Pressure { backend, ticket }
+                if backend.is_local() {
+                    Job::Mounts { backend, ticket }
+                } else {
+                    Job::Pressure { backend, ticket }
+                }
             }
             Tab::Cleanup if !v.loaded.cleanup && !v.loading.cleanup => {
                 v.loading.cleanup = true;
@@ -682,6 +844,11 @@ impl AppState {
         let id = self.cur_id();
         self.ws.set_kind(id, tab);
         self.confirm_remove = None;
+        self.drawer_open = false;
+        if tab.is_data() && self.cur().source.is_none() {
+            // a view of files always looks at something: at this device until told otherwise
+            self.select_source(Source::Local);
+        }
         self.ensure_loaded();
     }
 
@@ -690,7 +857,16 @@ impl AppState {
         match self.tab() {
             Tab::Devices | Tab::AddServer | Tab::Settings => {
                 self.local_action(Action::Probe);
-                self.fetch_nodes();
+                self.fetch_device_mounts();
+                for id in self
+                    .config
+                    .servers
+                    .iter()
+                    .map(|x| x.id.clone())
+                    .collect::<Vec<_>>()
+                {
+                    self.fetch_server_nodes(&id);
+                }
             }
             _ => {
                 let v = self.vm();
@@ -706,10 +882,8 @@ impl AppState {
 
     fn endpoint_of(&self, source: &Source) -> Option<Endpoint> {
         match source {
-            Source::Local => Some(Endpoint {
-                address: format!("http://127.0.0.1:{}", self.daemon_ctl.port),
-                token: None,
-            }),
+            // This device has no endpoint: its files are read directly
+            Source::Local => None,
             Source::Server(id) => {
                 let s = self.config.server(id)?;
                 Some(Endpoint {
@@ -718,6 +892,14 @@ impl AppState {
                 })
             }
         }
+    }
+
+    /// The backend that reads this device's files.
+    fn local_backend(&self) -> Arc<dyn Backend> {
+        Arc::new(LocalBackend::with_home(
+            self.device.name.clone(),
+            PathBuf::from(&self.local_home),
+        ))
     }
 
     fn fetch_nodes(&mut self) {
@@ -733,14 +915,110 @@ impl AppState {
         self.send(tab, Job::Nodes { backend });
     }
 
+    /// Asks a saved server for its nodes, for the sidebar. No tab is involved.
+    pub fn fetch_server_nodes(&mut self, id: &str) {
+        let Some(endpoint) = self.endpoint_of(&Source::Server(id.to_owned())) else {
+            return;
+        };
+        let backend = (self.connector)(&endpoint);
+        let live = self
+            .servers_live
+            .entry(id.to_owned())
+            .or_insert_with(|| ServerLive {
+                conn: Conn::Connecting,
+                nodes: Vec::new(),
+            });
+        live.conn = Conn::Connecting;
+        let tab = self.cur_id();
+        self.send(
+            tab,
+            Job::ServerNodes {
+                server: id.to_owned(),
+                backend,
+            },
+        );
+    }
+
+    fn apply_server_nodes(&mut self, id: &str, r: Result<Vec<NodeInfo>, fd_client::ClientError>) {
+        if self.config.server(id).is_none() {
+            // the server was removed while the call ran
+            return;
+        }
+        let live = self
+            .servers_live
+            .entry(id.to_owned())
+            .or_insert_with(|| ServerLive {
+                conn: Conn::Idle,
+                nodes: Vec::new(),
+            });
+        match r {
+            Ok(nodes) => {
+                live.conn = Conn::Connected;
+                live.nodes = nodes;
+            }
+            Err(e) => {
+                live.conn = Conn::Failed(e.to_string());
+                live.nodes.clear();
+                self.last_error = Some(fail_text("Server", &e));
+            }
+        }
+    }
+
+    /// Reads the disks of this device, for the sidebar usage bar.
+    pub fn fetch_device_mounts(&mut self) {
+        let backend = self.local_backend();
+        let tab = self.cur_id();
+        self.send(tab, Job::DeviceMounts { backend });
+    }
+
+    /// Moves "This Device" to another home folder and opens it in the focused tab.
+    pub fn set_local_home(&mut self, home: &str) {
+        self.local_home = home.to_owned();
+        self.quick_roots = local_fs::quick_roots(home);
+        self.select_source(Source::Local);
+        self.fetch_device_mounts();
+    }
+
+    /// The share of the disk of this device that is used, from 0 to 1, when it is known.
+    pub fn device_usage(&self) -> Option<f32> {
+        local_fs::usage_of(&self.device_mounts, &self.local_home)
+    }
+
     /// Connects the focused tab to a saved server or to this device. Returns at once, the list
     /// arrives later.
     pub fn select_source(&mut self, source: Source) {
-        self.select_source_at(source, None, "/".to_owned());
+        let path = match source {
+            Source::Local => self.local_home.clone(),
+            Source::Server(_) => "/".to_owned(),
+        };
+        self.select_source_at(source, None, path);
     }
 
     /// [`AppState::select_source`] that also opens a node and a folder, for a tab that moved here.
     fn select_source_at(&mut self, source: Source, node: Option<String>, path: String) {
+        self.drawer_open = false;
+        if source == Source::Local {
+            let name = self.device.name.clone();
+            let backend = self.local_backend();
+            let v = self.vm();
+            v.generation += 1;
+            v.backend = Some(backend);
+            v.source = Some(Source::Local);
+            v.conn = Conn::Connected;
+            v.nodes = vec![NodeInfo {
+                name: name.clone(),
+                online: true,
+                os: Some(std::env::consts::OS.to_owned()),
+                version: None,
+                watched: None,
+            }];
+            v.selected_node = Some(name);
+            v.current_path = path;
+            v.reset_node_data();
+            self.last_error = None;
+            self.ensure_loaded();
+            return;
+        }
         let Some(endpoint) = self.endpoint_of(&source) else {
             self.last_error = Some("That server is no longer saved".to_owned());
             return;
@@ -768,6 +1046,30 @@ impl AppState {
         self.select_source(Source::Server(id.to_owned()));
     }
 
+    /// Opens a node of a saved server in the focused tab, at its root, in Browse.
+    pub fn open_node(&mut self, server: &str, node: &str) {
+        let same = self.cur().source == Some(Source::Server(server.to_owned()))
+            && self.cur().conn == Conn::Connected;
+        if same {
+            self.select_node(node.to_owned());
+            return;
+        }
+        let id = self.cur_id();
+        self.ws.set_kind(id, Tab::Browse);
+        self.select_source_at(
+            Source::Server(server.to_owned()),
+            Some(node.to_owned()),
+            "/".to_owned(),
+        );
+    }
+
+    /// Opens this device in the focused tab, at `path`, in Browse.
+    pub fn open_local(&mut self, path: &str) {
+        let id = self.cur_id();
+        self.ws.set_kind(id, Tab::Browse);
+        self.select_source_at(Source::Local, None, path.to_owned());
+    }
+
     pub fn select_node(&mut self, name: String) {
         let v = self.vm();
         v.generation += 1;
@@ -783,6 +1085,9 @@ impl AppState {
         v.current_path = path;
         v.entries.clear();
         v.du_entries.clear();
+        v.selected_entry = None;
+        v.editing_address = false;
+        v.list_error = None;
         v.loaded.list = false;
         v.loaded.du = false;
         v.loading.list = false;
@@ -790,8 +1095,26 @@ impl AppState {
         self.ensure_loaded();
     }
 
+    /// True when the focused tab shows the files of this device.
+    pub fn is_local_view(&self) -> bool {
+        self.cur().source == Some(Source::Local)
+    }
+
+    /// True when the path of a tab is the top of what Back climbs to.
+    pub fn at_top(&self) -> bool {
+        let v = self.cur();
+        match v.source {
+            Some(Source::Local) => v.current_path == self.local_home || v.current_path == "/",
+            _ => v.current_path.trim_matches('/').is_empty(),
+        }
+    }
+
     pub fn go_up(&mut self) {
         let path = self.cur().current_path.clone();
+        if self.is_local_view() {
+            self.open_dir(local_fs::parent_path(&path));
+            return;
+        }
         let path = path.trim_end_matches('/');
         let parent = match path.rfind('/') {
             Some(0) | None => "/".to_owned(),
@@ -800,10 +1123,53 @@ impl AppState {
         self.open_dir(parent);
     }
 
+    /// A press on a row of the file table. A folder opens when it is already selected, or at
+    /// once on a touch screen. Anything else only selects.
+    pub fn press_entry(&mut self, path: &str, is_dir: bool, open_at_once: bool) {
+        let was = self.cur().selected_entry.as_deref() == Some(path);
+        if is_dir && (was || open_at_once) {
+            self.open_dir(path.to_owned());
+            return;
+        }
+        self.vm().selected_entry = Some(path.to_owned());
+    }
+
+    /// Opens the address bar of the focused tab for typing.
+    pub fn edit_address(&mut self) {
+        let text = self.cur().current_path.clone();
+        let v = self.vm();
+        v.address = TextEdit::new(&text);
+        v.editing_address = true;
+    }
+
+    pub fn cancel_address(&mut self) {
+        self.vm().editing_address = false;
+    }
+
+    /// Goes to the path that the user typed in the address bar.
+    pub fn submit_address(&mut self) {
+        let typed = self.cur().address.text.trim().to_owned();
+        self.vm().editing_address = false;
+        if typed.is_empty() {
+            return;
+        }
+        if self.is_local_view() && !std::path::Path::new(&typed).is_dir() {
+            self.last_error = Some(format!("{typed} is not a folder on this device"));
+            return;
+        }
+        let path = if self.is_local_view() || typed.starts_with('/') {
+            typed
+        } else {
+            format!("/{typed}")
+        };
+        self.open_dir(path);
+    }
+
     pub fn open_add_server(&mut self) {
         self.server_name = TextEdit::new("");
         self.server_address = TextEdit::new("");
         self.server_token = TextEdit::new("");
+        self.server_share_local = false;
         self.form_error = None;
         self.set_tab(Tab::AddServer);
     }
@@ -813,7 +1179,7 @@ impl AppState {
         self.set_tab(Tab::Devices);
     }
 
-    /// Validates the form, saves the server and connects to it.
+    /// Validates the form and saves the server. The sidebar lists it and loads its nodes.
     pub fn submit_server(&mut self) {
         let address = match normalise_address(&self.server_address.text) {
             Ok(a) => a,
@@ -840,17 +1206,55 @@ impl AppState {
             name
         };
         let id = self.config.next_id();
+        let share = self.server_share_local;
         self.config.servers.push(ServerConfig {
             id: id.clone(),
             name,
             address,
             token: self.server_token.text.trim().to_owned(),
+            share_local: share,
         });
         self.form_error = None;
         self.save_config();
         let tab = self.cur_id();
         self.ws.set_kind(tab, Tab::Devices);
-        self.select_server(&id);
+        self.fetch_server_nodes(&id);
+        self.sync_sharing();
+    }
+
+    /// Turns the sharing of this device with one server on or off.
+    pub fn set_share_local(&mut self, id: &str, on: bool) {
+        let Some(server) = self.config.servers.iter_mut().find(|s| s.id == id) else {
+            return;
+        };
+        if server.share_local == on {
+            return;
+        }
+        server.share_local = on;
+        self.save_config();
+        self.sync_sharing();
+    }
+
+    /// True when at least one saved server gets this device.
+    pub fn sharing_anywhere(&self) -> bool {
+        self.config.servers.iter().any(|s| s.share_local)
+    }
+
+    /// Makes the local daemon match the servers: it runs while a server has `share_local`.
+    /// The app stops only a daemon that it started for sharing.
+    fn sync_sharing(&mut self) {
+        if self.control == local::Control::None {
+            return;
+        }
+        if self.sharing_anywhere() {
+            if !self.local_running() {
+                self.started_for_sharing = true;
+                self.local_action(Action::Start);
+            }
+        } else if self.started_for_sharing {
+            self.started_for_sharing = false;
+            self.local_action(Action::Stop);
+        }
     }
 
     /// The first press asks, the second removes.
@@ -861,13 +1265,20 @@ impl AppState {
         }
         self.confirm_remove = None;
         self.config.servers.retain(|s| s.id != id);
+        self.servers_live.remove(id);
         if self.config.active_server.as_deref() == Some(id) {
             self.config.active_server = None;
         }
-        // every tab that looks at this server lets go of it
+        // every tab that looks at this server goes back to this device
         let gone = Some(Source::Server(id.to_owned()));
-        for v in self.views.values_mut() {
-            if v.source == gone {
+        let lost: Vec<TabId> = self
+            .views
+            .iter()
+            .filter(|(_, v)| v.source == gone)
+            .map(|(t, _)| *t)
+            .collect();
+        for t in lost {
+            if let Some(v) = self.views.get_mut(&t) {
                 v.generation += 1;
                 v.source = None;
                 v.backend = None;
@@ -876,8 +1287,18 @@ impl AppState {
                 v.selected_node = None;
                 v.reset_node_data();
             }
+            let kind = self.ws.tab(t).map(|x| x.kind);
+            if kind.is_some_and(Tab::is_data) {
+                let keep = self.ws.focused_tab().map(|t| t.id);
+                self.ws.activate(t);
+                self.select_source(Source::Local);
+                if let Some(k) = keep {
+                    self.ws.activate(k);
+                }
+            }
         }
         self.save_config();
+        self.sync_sharing();
         self.status_message = "Server removed".to_owned();
     }
 
@@ -890,6 +1311,12 @@ impl AppState {
                 .map(|s| s.name.clone())
                 .unwrap_or_else(|| "Server".to_owned()),
         }
+    }
+
+    /// Switches between the dark and the light theme.
+    pub fn toggle_dark(&mut self) {
+        let dark = self.drawn_dark().unwrap_or(true);
+        self.set_dark(!dark);
     }
 
     pub fn save_config(&mut self) {
@@ -934,10 +1361,14 @@ impl AppState {
             return;
         };
         self.views.entry(id).or_default();
-        if let Some(spec) = spec
-            && let Some(source) = spec.source
-        {
-            self.select_source_at(source, spec.node, spec.path);
+        match spec {
+            Some(spec) if spec.source.is_some() => {
+                if let Some(source) = spec.source {
+                    self.select_source_at(source, spec.node, spec.path);
+                }
+            }
+            _ if kind.is_data() => self.select_source(Source::Local),
+            _ => {}
         }
     }
 
@@ -964,8 +1395,9 @@ impl AppState {
             if self.torn_off {
                 self.want_quit = true;
             } else {
-                let id = self.ws.revive(Tab::Devices);
+                let id = self.ws.revive(Tab::Browse);
                 self.views.entry(id).or_default();
+                self.select_source(Source::Local);
             }
         }
         self.ensure_visible();
