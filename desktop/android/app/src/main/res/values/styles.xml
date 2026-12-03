@@ -4,5 +4,7 @@
         <item name="android:windowBackground">@drawable/splash_window</item>
         <item name="android:statusBarColor">@color/filedeck_page</item>
         <item name="android:navigationBarColor">@color/filedeck_page</item>
+        <item name="android:windowLightStatusBar">@bool/filedeck_light_bars</item>
+        <item name="android:windowLightNavigationBar">@bool/filedeck_light_bars</item>
     </style>
 </resources>

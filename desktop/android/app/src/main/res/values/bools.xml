@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Light page: the status and navigation bars use dark icons. -->
+    <bool name="filedeck_light_bars">true</bool>
+</resources>
