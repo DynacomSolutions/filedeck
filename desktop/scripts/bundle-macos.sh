@@ -25,6 +25,7 @@ fi
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 REPO_ROOT="$(cd "$ROOT/.." && pwd)"
 VERSION="${FILEDECK_VERSION_NAME:-0.10.1}"
+export FILEDECK_VERSION_NAME="$VERSION"  # fd-app shows it in About
 OUT_DIR="${FILEDECK_MACOS_OUT:-$ROOT/dist}"
 TARGET="aarch64-apple-darwin"
 APP_DIR="$OUT_DIR/FileDeck.app"

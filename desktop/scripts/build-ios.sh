@@ -42,6 +42,7 @@ fi
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 IOS_DIR="$ROOT/ios"
 VERSION="${FILEDECK_VERSION_NAME:-0.10.1}"
+export FILEDECK_VERSION_NAME="$VERSION"  # fd-app shows it in About
 BUILD_NUMBER="${FILEDECK_BUILD_NUMBER:-1}"
 OUT_DIR="${FILEDECK_IOS_OUT:-$ROOT/dist}"
 TEAM_ID="3HAUJ9AR87"
