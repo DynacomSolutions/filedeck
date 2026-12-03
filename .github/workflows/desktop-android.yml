@@ -29,8 +29,8 @@ on:
         default: internal
 
 concurrency:
-  group: desktop-android-${{ github.ref }}
-  cancel-in-progress: true
+  group: desktop-android-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -282,3 +282,27 @@ jobs:
               --title "FileDeck $TAG" \
               --generate-notes
           fi
+
+  ci-gate:
+    if: always()
+    needs: [desktop-test, macos-app, windows-app, android-bundle]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify desktop and Android checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "desktop-test=${{ needs.desktop-test.result }}"
+          echo "macos-app=${{ needs.macos-app.result }}"
+          echo "windows-app=${{ needs.windows-app.result }}"
+          echo "android-bundle=${{ needs.android-bundle.result }}"
+          for result in \
+            "${{ needs.desktop-test.result }}" \
+            "${{ needs.macos-app.result }}" \
+            "${{ needs.windows-app.result }}" \
+            "${{ needs.android-bundle.result }}"; do
+            if [[ "$result" == failure || "$result" == cancelled ]]; then
+              exit 1
+            fi
+          done
