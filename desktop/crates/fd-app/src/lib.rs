@@ -23,6 +23,7 @@ pub mod multiwin;
 pub mod state;
 pub mod theme;
 pub mod ui;
+pub mod views;
 pub mod worker;
 pub mod workspace;
 

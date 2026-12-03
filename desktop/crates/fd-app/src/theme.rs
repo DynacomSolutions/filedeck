@@ -113,7 +113,37 @@ pub const RADIUS_BTN: f32 = 6.0;
 /// The width where the sidebar takes over from the bottom bar, in points.
 pub const WIDE_BREAKPOINT: f32 = 720.0;
 /// Sidebar width. The web sidebar is 15 rem.
-pub const SIDEBAR_WIDTH: f32 = 224.0;
+pub const SIDEBAR_WIDTH: f32 = 240.0;
+/// The fixed header above the panels (`.site-header__inner`).
+pub const HEADER_H: f32 = 52.0;
+/// The gutter around the panels (`.main` padding).
+pub const GUTTER: f32 = 10.0;
+/// Height of the header of a file panel: the tab and address row plus the action row.
+pub const BAR_H: f32 = 72.0;
+/// Height of one row of that header.
+pub const BAR_ROW_H: f32 = 36.0;
+/// Height of a button in the header, on a desktop (`.site-header__actions`).
+pub const HEADER_BTN_H: f32 = 30.0;
+/// Height of a button in the panel toolbar, on a desktop (`.fp-actions`).
+pub const TOOL_H: f32 = 28.0;
+/// Height of a row of the file table, on a desktop. A phone uses [`TOUCH`].
+pub const ROW_H: f32 = 32.0;
+/// Height of the sticky column header of the file table.
+pub const TABLE_HEAD_H: f32 = 28.0;
+/// The strip at the top of a macOS window that the system buttons (traffic lights) cover.
+/// They sit in the top left corner, 78 points wide and 28 points high.
+pub const MAC_TITLEBAR: f32 = 28.0;
+
+/// The top inset of the app. A macOS window draws its content under the title bar, so the
+/// inset is never less than [`MAC_TITLEBAR`] there: the system buttons then sit above the
+/// logo and never over it.
+pub fn titlebar_inset(safe_top: f32, mac: bool) -> f32 {
+    if mac {
+        safe_top.max(MAC_TITLEBAR)
+    } else {
+        safe_top
+    }
+}
 /// Touch targets are 48 points, the Android minimum (the web app's `button.btn` is 44).
 pub const TOUCH: f32 = 48.0;
 /// A phone is the mobile layout until its short side reaches this size, in points.
@@ -126,6 +156,11 @@ pub const SMALL: TextStyle = TextStyle::new(12.0, 500.0);
 /// The small upper-case section label of the web sidebar (`.side h2`).
 pub const SECTION: TextStyle = TextStyle::new(11.0, 700.0);
 pub const NAV: TextStyle = TextStyle::new(11.0, 600.0);
+/// Text of a desktop control and a table cell (`13px` in the web app).
+pub const CELL: TextStyle = TextStyle::new(13.0, 500.0);
+pub const CELL_BOLD: TextStyle = TextStyle::new(13.0, 700.0);
+/// The sticky column header of the file table: 11 px upper case.
+pub const COLUMN: TextStyle = TextStyle::new(11.0, 700.0);
 
 /// Relative luminance of a colour held in linear light.
 #[cfg(test)]
@@ -156,6 +191,20 @@ mod tests {
             let ratio = contrast(p.muted, bg);
             assert!(ratio >= 4.5, "muted on {name} is {ratio:.2}:1");
         }
+    }
+
+    #[test]
+    fn a_macos_window_keeps_28_points_free_for_the_system_buttons() {
+        assert!(titlebar_inset(0.0, true) >= 28.0);
+        assert!(titlebar_inset(10.0, true) >= 28.0);
+        assert_eq!(titlebar_inset(40.0, true), 40.0);
+        assert_eq!(titlebar_inset(0.0, false), 0.0);
+    }
+
+    #[test]
+    fn the_panel_bar_is_two_rows() {
+        assert_eq!(BAR_H, BAR_ROW_H * 2.0);
+        const { assert!(TOOL_H <= 30.0 && HEADER_BTN_H <= 30.0 && ROW_H == 32.0) };
     }
 
     #[test]

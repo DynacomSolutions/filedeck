@@ -1,0 +1,974 @@
+//! The view of each tab kind: the ledger file table, sizes, disks, cleanup, the server list,
+//! the Add Server form and Settings. [`crate::ui`] draws the chrome around them.
+
+use fd_client::{FsEntry, format_bytes};
+use rune::{Align, El, ScrollSpec, col, el, row, text};
+
+use crate::format::fmt_date;
+use crate::icons::{self, glyph};
+use crate::local::{self, Control};
+use crate::state::{AppState, Conn, Source, Tab, ViewData};
+use crate::theme::{
+    BODY, CELL, CELL_BOLD, COLUMN, H2, Palette, RADIUS_BTN, ROW_H, SMALL, TABLE_HEAD_H, TOUCH,
+};
+use crate::ui::{
+    Kind, Tcx, act, badge, button, card, dot, empty_with, field, icon_button, line, muted, para,
+    pill, section_label, switch_row, version,
+};
+
+/// The view of one tab, below the header of its panel.
+pub(crate) fn tab_body(c: &Tcx, kind: Tab, p: &Palette) -> El {
+    let inner = match kind {
+        Tab::Browse => return browse(c, p),
+        Tab::Devices => devices(c, p),
+        Tab::AddServer => add_server(c, p),
+        Tab::Sizes => sizes(c, p),
+        Tab::Pressure => pressure(c, p),
+        Tab::Cleanup => cleanup(c, p),
+        Tab::Settings => settings(c, p),
+    };
+    let scroller = col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .items_center()
+        .px(if c.phone { 12.0 } else { 16.0 })
+        .py(12.0)
+        .scroll(ScrollSpec::default())
+        .child(col().w_full().max_w(880.0).gap(12.0).child(inner));
+    // a page change lands whole: the old page never fades over the new one
+    col()
+        .key(c.k("tab-body"))
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .w_full()
+        .instant_changes()
+        .child(scroller)
+}
+
+// ---- Browse: the ledger file table ---------------------------------------------
+
+fn table_head(phone: bool, p: &Palette) -> El {
+    let cell = |label: &str| text(label).font(COLUMN).color(p.muted);
+    let mut head = row()
+        .w_full()
+        .h(TABLE_HEAD_H)
+        .px(12.0)
+        .gap(10.0)
+        .items_center()
+        .fill(p.surface)
+        .child(el().w(if phone { 20.0 } else { 16.0 }))
+        .child(cell("NAME").grow(1.0));
+    if !phone {
+        head = head
+            .child(cell("SIZE").w(90.0).align(Align::End))
+            .child(row().w(130.0).child(cell("MODIFIED")));
+    }
+    col()
+        .w_full()
+        .child(head)
+        .child(el().w_full().h(1.0).fill(p.border_strong))
+}
+
+fn entry_row(c: &Tcx, p: &Palette, e: &FsEntry) -> El {
+    let selected = c.v.selected_entry.as_deref() == Some(e.path.as_str());
+    let (tid, path, is_dir, phone) = (c.tid, e.path.clone(), e.is_dir, c.phone);
+    let size = if e.is_dir {
+        "-".to_owned()
+    } else {
+        format_bytes(e.size)
+    };
+    let mark = glyph(
+        if e.is_dir {
+            &icons::FOLDER
+        } else {
+            &icons::FILE
+        },
+        if phone { 20.0 } else { 16.0 },
+        if e.is_dir { p.accent_text } else { p.muted },
+    );
+    let name_colour = if e.is_dir { p.accent_text } else { p.fg };
+    let mut line_row = row()
+        .w_full()
+        .min_w(0.0)
+        .h(if phone { TOUCH } else { ROW_H })
+        .px(12.0)
+        .gap(10.0)
+        .items_center()
+        .fill(if selected {
+            p.accent_tint
+        } else {
+            rune::Color::TRANSPARENT
+        })
+        .child(mark);
+    if phone {
+        line_row = line_row.child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(1.0)
+                .child(line(&e.name, CELL, name_colour))
+                .child(line(
+                    if e.is_dir {
+                        fmt_date(e.mtime_ms)
+                    } else {
+                        format!("{size} · {}", fmt_date(e.mtime_ms))
+                    },
+                    SMALL,
+                    p.muted,
+                )),
+        );
+    } else {
+        line_row = line_row
+            .child(line(&e.name, CELL, name_colour).grow(1.0))
+            .child(
+                text(size)
+                    .font(CELL)
+                    .color(p.fg_soft)
+                    .w(90.0)
+                    .align(Align::End),
+            )
+            .child(
+                row()
+                    .w(130.0)
+                    .child(text(fmt_date(e.mtime_ms)).font(CELL).color(p.muted)),
+            );
+    }
+    col()
+        .key(c.k(&format!("entry-{}", e.path)))
+        .role("button")
+        .label(&e.name)
+        .w_full()
+        .min_w(0.0)
+        .on_press(act(tid, move |s: &mut AppState| {
+            s.press_entry(&path, is_dir, phone)
+        }))
+        .child(line_row)
+        .child(el().w_full().h(1.0).fill(p.border))
+}
+
+/// Why a folder shows nothing: the system's reason, and on Android how to allow access.
+fn list_failure(v: &ViewData, p: &Palette) -> Option<El> {
+    let why = v.list_error.as_ref()?;
+    let mut note = col()
+        .w_full()
+        .gap(6.0)
+        .padding(16.0)
+        .child(para(why, BODY, p.danger));
+    if cfg!(target_os = "android") && v.source == Some(Source::Local) {
+        note = note.child(muted(
+            "If Android blocked this folder, open Settings > Apps > FileDeck > Permissions \
+             and allow access to files and media.",
+            p,
+        ));
+    }
+    Some(note)
+}
+
+fn browse(c: &Tcx, p: &Palette) -> El {
+    let v = c.v;
+    let needle = v.filter.text.trim().to_lowercase();
+    let shown: Vec<&FsEntry> = v
+        .entries
+        .iter()
+        .filter(|e| needle.is_empty() || e.name.to_lowercase().contains(&needle))
+        .collect();
+    let mut list = col().w_full();
+    if let Some(note) = list_failure(v, p) {
+        list = list.child(note);
+    } else if shown.is_empty() {
+        let note = if v.loading.list || v.loading_nodes {
+            "Loading…"
+        } else if v.entries.is_empty() {
+            "Folder is empty"
+        } else {
+            "No name matches the filter"
+        };
+        list = list.child(row().padding(16.0).child(para(note, BODY, p.muted)));
+    }
+    for e in shown {
+        list = list.child(entry_row(c, p, e));
+    }
+    col()
+        .key(c.k("tab-body"))
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .w_full()
+        .instant_changes()
+        .child(table_head(c.phone, p))
+        .child(
+            col()
+                .key(c.k("table-scroll"))
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(list),
+        )
+}
+
+// ---- Devices -------------------------------------------------------------------
+
+fn devices(c: &Tcx, p: &Palette) -> El {
+    let s = c.s;
+    let mut list = col().w_full().gap(12.0);
+    list = list.child(section_label("This Device", p));
+    list = list.child(this_device(c, p));
+    list = list.child(section_label("Servers", p));
+    if s.config.servers.is_empty() {
+        return list.child(
+            empty_with(
+                &icons::SERVER,
+                "Add a server",
+                "FileDeck connects to FileDeck servers, as Syncthing connects to its peers. \
+                 Add one to browse its files and disks. This device stays browsable without one.",
+                p,
+            )
+            .key(c.k("card-add-server-empty"))
+            .child(
+                icon_button(
+                    &c.k("btn-add-server"),
+                    "Add Server",
+                    Some(&icons::PLUS),
+                    Kind::Primary,
+                    p,
+                )
+                .on_press(act(c.tid, |s: &mut AppState| s.open_add_server())),
+            ),
+        );
+    }
+    for server in &s.config.servers {
+        list = list.child(server_card(c, p, server));
+    }
+    list.child(
+        icon_button(
+            &c.k("btn-add-server"),
+            "Add Server",
+            Some(&icons::PLUS),
+            Kind::Secondary,
+            p,
+        )
+        .on_press(act(c.tid, |s: &mut AppState| s.open_add_server())),
+    )
+}
+
+/// A phone icon for the mobile platforms, a laptop for the rest.
+fn device_icon(platform: &str) -> &'static rune::Icon {
+    match platform {
+        "Android" | "iOS" => &icons::PHONE,
+        _ => &icons::LAPTOP,
+    }
+}
+
+fn this_device(c: &Tcx, p: &Palette) -> El {
+    let s = c.s;
+    let shared = s.sharing_anywhere();
+    let (state_label, state_color) = if shared {
+        ("Shared", p.ok)
+    } else {
+        ("Private", p.muted)
+    };
+    card(p)
+        .key(c.k("card-this-device"))
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .items_center()
+                .child(badge(
+                    device_icon(&s.device.platform),
+                    40.0,
+                    p.accent_tint,
+                    p.accent_text,
+                ))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .gap(2.0)
+                        .child(para(&s.device.name, H2, p.fg))
+                        .child(muted(&s.device.platform, p))
+                        .child(
+                            row().pt(4.0).child(
+                                pill(state_label, state_color, p).key(c.k("pill-local-state")),
+                            ),
+                        ),
+                ),
+        )
+        .child(muted(
+            "Its files are always browsable here. A server sees this device only when you turn \
+             on sharing for that server.",
+            p,
+        ))
+        .child(
+            icon_button(
+                &c.k("btn-open-local"),
+                "Browse this device",
+                Some(&icons::FOLDER),
+                Kind::Secondary,
+                p,
+            )
+            .on_press(act(c.tid, |s: &mut AppState| {
+                let home = s.local_home.clone();
+                s.open_local(&home);
+            })),
+        )
+}
+
+fn server_card(c: &Tcx, p: &Palette, server: &crate::config::ServerConfig) -> El {
+    let s = c.s;
+    let live = s.servers_live.get(&server.id);
+    let conn = live.map_or(Conn::Idle, |l| l.conn.clone());
+    let (state, color) = match &conn {
+        Conn::Idle => ("Saved", p.muted),
+        Conn::Connected => ("Connected", p.ok),
+        Conn::Connecting => ("Connecting…", p.accent_text),
+        Conn::Failed(_) => ("Offline", p.danger),
+    };
+    let id = server.id.clone();
+    let id_remove = server.id.clone();
+    let id_share = server.id.clone();
+    let share = server.share_local;
+    let confirming = s.confirm_remove.as_deref() == Some(server.id.as_str());
+    let mut card = card(p).key(c.k(&format!("server-{}", server.id))).child(
+        row()
+            .w_full()
+            .gap(10.0)
+            .items_center()
+            .child(badge(&icons::SERVER, 40.0, p.accent_tint, p.accent_text))
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .gap(2.0)
+                    .child(para(&server.name, H2, p.fg))
+                    .child(muted(&server.address, p)),
+            )
+            .child(pill(state, color, p)),
+    );
+    if let Conn::Failed(e) = &conn {
+        card = card.child(para(e, SMALL, p.danger));
+    }
+    card = card
+        .child(
+            switch_row(
+                &c.k(&format!("share-{}", server.id)),
+                "Share this device with this server",
+                "Off by default. The server sees this device only while this is on.",
+                share,
+                p,
+            )
+            .on_press(act(c.tid, move |s: &mut AppState| {
+                let on = s.config.server(&id_share).is_some_and(|x| x.share_local);
+                s.set_share_local(&id_share, !on);
+            })),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    icon_button(
+                        &c.k(&format!("btn-open-{}", server.id)),
+                        if matches!(conn, Conn::Connected) {
+                            "Reconnect"
+                        } else {
+                            "Connect"
+                        },
+                        Some(&icons::REFRESH),
+                        Kind::Primary,
+                        p,
+                    )
+                    .on_press(act(c.tid, move |s: &mut AppState| {
+                        s.fetch_server_nodes(&id)
+                    })),
+                )
+                .child(
+                    icon_button(
+                        &c.k(&format!("btn-remove-{}", server.id)),
+                        if confirming {
+                            "Confirm remove"
+                        } else {
+                            "Remove"
+                        },
+                        Some(&icons::TRASH),
+                        Kind::Danger,
+                        p,
+                    )
+                    .on_press(act(c.tid, move |s: &mut AppState| {
+                        s.remove_server(&id_remove)
+                    })),
+                ),
+        );
+    if let Some(live) = live.filter(|l| l.conn == Conn::Connected) {
+        card = card.child(section_label("Nodes", p));
+        if live.nodes.is_empty() {
+            card = card.child(muted("This server has no nodes yet.", p));
+        }
+        for node in &live.nodes {
+            let here = c.v.source == Some(Source::Server(server.id.clone()))
+                && c.v.selected_node.as_deref() == Some(node.name.as_str());
+            let (sid, name) = (server.id.clone(), node.name.clone());
+            let meta = format!(
+                "{} | {} | {}",
+                if node.online { "online" } else { "offline" },
+                node.os.as_deref().unwrap_or("unknown"),
+                node.version.as_deref().unwrap_or("-")
+            );
+            card = card.child(
+                row()
+                    .key(c.k(&format!("node-{}", node.name)))
+                    .role("button")
+                    .label(&node.name)
+                    .w_full()
+                    .min_h(TOUCH)
+                    .px(12.0)
+                    .py(8.0)
+                    .gap(10.0)
+                    .items_center()
+                    .radius(RADIUS_BTN)
+                    .fill(if here { p.accent_tint } else { p.surface2 })
+                    .border(1.0, if here { p.accent_line } else { p.border })
+                    .on_press(act(c.tid, move |s: &mut AppState| s.open_node(&sid, &name)))
+                    .child(glyph(
+                        &icons::SERVER,
+                        20.0,
+                        if node.online { p.accent_text } else { p.muted },
+                    ))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .gap(2.0)
+                            .child(para(&node.name, BODY, p.fg))
+                            .child(muted(meta, p)),
+                    )
+                    .child(dot(if node.online { p.ok } else { p.danger })),
+            );
+        }
+    }
+    card
+}
+
+// ---- Add Server ----------------------------------------------------------------
+
+fn add_server(c: &Tcx, p: &Palette) -> El {
+    let s = c.s;
+    let mut form = card(p)
+        .key(c.k("form-add-server"))
+        .child(para("Connect to a FileDeck server", H2, p.fg))
+        .child(muted("Server name", p))
+        .child(
+            field(
+                &c.k("input-server-name"),
+                "Server name",
+                "Office server",
+                &s.server_name,
+                p,
+            )
+            .on_edit(|s: &mut AppState| &mut s.server_name),
+        )
+        .child(muted("Address", p))
+        .child(
+            field(
+                &c.k("input-server-address"),
+                "Server address",
+                "https://server.example.com:8080",
+                &s.server_address,
+                p,
+            )
+            .on_edit(|s: &mut AppState| &mut s.server_address),
+        )
+        .child(muted("Access token (optional)", p))
+        .child(
+            field(
+                &c.k("input-server-token"),
+                "Access token",
+                "Optional",
+                &s.server_token,
+                p,
+            )
+            .secure()
+            .on_edit(|s: &mut AppState| &mut s.server_token),
+        )
+        .child(
+            switch_row(
+                &c.k("toggle-share-local"),
+                "Share this device with this server",
+                "Off by default. You can change it later in the server settings.",
+                s.server_share_local,
+                p,
+            )
+            .on_press(act(c.tid, |s: &mut AppState| {
+                s.server_share_local = !s.server_share_local
+            })),
+        );
+    if s.control == Control::None {
+        form = form.child(muted(
+            "This device cannot run the sharing service yet. The choice is saved for when it can.",
+            p,
+        ));
+    }
+    if let Some(e) = &s.form_error {
+        form = form.child(para(e, SMALL, p.danger).key(c.k("form-error")));
+    }
+    form.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .child(
+                icon_button(
+                    &c.k("btn-save-server"),
+                    "Add Server",
+                    Some(&icons::PLUS),
+                    Kind::Primary,
+                    p,
+                )
+                .on_press(act(c.tid, |s: &mut AppState| s.submit_server())),
+            )
+            .child(
+                button(&c.k("btn-cancel-server"), "Cancel", Kind::Secondary, p)
+                    .on_press(act(c.tid, |s: &mut AppState| s.cancel_add_server())),
+            ),
+    )
+}
+
+// ---- Sizes, Disk and Cleanup ---------------------------------------------------
+
+fn row_card(p: &Palette) -> El {
+    row()
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(10.0)
+        .gap(10.0)
+        .items_center()
+        .radius(RADIUS_BTN)
+        .fill(p.surface)
+        .border(1.0, p.border)
+}
+
+/// The last part of a path, or the path itself for the root.
+fn leaf(path: &str) -> String {
+    match path.trim_end_matches('/').rsplit('/').next() {
+        Some(n) if !n.is_empty() => n.to_owned(),
+        _ => path.to_owned(),
+    }
+}
+
+/// A thin bar that shows a share from 0 to 1.
+fn bar(frac: f32, p: &Palette, h: f32) -> El {
+    el().w_full().h(h).radius(h / 2.0).fill(p.surface3).child(
+        el().w_frac(frac.clamp(0.02, 1.0))
+            .h(h)
+            .radius(h / 2.0)
+            .fill(p.accent),
+    )
+}
+
+fn sizes(c: &Tcx, p: &Palette) -> El {
+    let v = c.v;
+    let max_bytes = v
+        .du_entries
+        .iter()
+        .map(|d| d.disk_bytes.max(d.bytes))
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let total: u64 = v.du_entries.iter().map(|d| d.disk_bytes.max(d.bytes)).sum();
+    let files: u64 = v.du_entries.iter().map(|d| d.files).sum();
+    let mut list = col().w_full().gap(8.0);
+    let summary = if v.loading.du {
+        format!(
+            "Scanning {} … {} so far, {} files",
+            v.current_path,
+            format_bytes(total),
+            files
+        )
+    } else if v.du_entries.is_empty() {
+        "No cached sizes".to_owned()
+    } else {
+        format!(
+            "{} in {} items, {} files",
+            format_bytes(total),
+            v.du_entries.len(),
+            files
+        )
+    };
+    list = list.child(para(summary, SMALL, p.muted).key(c.k("sizes-summary")));
+    if v.du_entries.is_empty() {
+        return list;
+    }
+    for item in &v.du_entries {
+        let size = item.disk_bytes.max(item.bytes);
+        let frac = (size as f32) / (max_bytes as f32);
+        let suffix = if item.stale { " (partial)" } else { "" };
+        let is_dir = item.dirs > 0;
+        let path = item.path.clone();
+        let mut r = col()
+            .key(c.k(&format!("du-{}", item.path)))
+            .w_full()
+            .px(12.0)
+            .py(10.0)
+            .radius(RADIUS_BTN)
+            .fill(p.surface)
+            .border(1.0, p.border)
+            .gap(6.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(10.0)
+                    .items_center()
+                    .child(glyph(
+                        if is_dir { &icons::FOLDER } else { &icons::FILE },
+                        18.0,
+                        if is_dir { p.accent_text } else { p.muted },
+                    ))
+                    .child(line(leaf(&item.path), CELL, p.fg).grow(1.0))
+                    .child(
+                        text(format!("{}{suffix}", format_bytes(size)))
+                            .font(CELL)
+                            .color(p.fg_soft),
+                    ),
+            )
+            .child(bar(frac, p, 6.0));
+        if is_dir {
+            r = r
+                .role("button")
+                .label(&item.path)
+                .on_press(act(c.tid, move |s: &mut AppState| s.open_dir(path.clone())));
+        }
+        list = list.child(r);
+    }
+    list
+}
+
+fn pressure(c: &Tcx, p: &Palette) -> El {
+    let v = c.v;
+    let mut list = col().w_full().gap(8.0);
+    if v.source == Some(Source::Local) {
+        if v.mounts.is_empty() {
+            let note = if v.loading.pressure {
+                "Loading…"
+            } else if cfg!(windows) {
+                "Disk usage is not available on this platform yet."
+            } else {
+                "No disks found"
+            };
+            return list.child(para(note, BODY, p.muted));
+        }
+        for m in &v.mounts {
+            let used = m.total_bytes.saturating_sub(m.free_bytes);
+            let frac = used as f32 / m.total_bytes.max(1) as f32;
+            list = list.child(
+                col()
+                    .key(c.k(&format!("disk-{}", m.path)))
+                    .w_full()
+                    .px(12.0)
+                    .py(10.0)
+                    .radius(RADIUS_BTN)
+                    .fill(p.surface)
+                    .border(1.0, p.border)
+                    .gap(6.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(10.0)
+                            .items_center()
+                            .child(glyph(&icons::DISK, 18.0, p.accent_text))
+                            .child(line(&m.path, CELL_BOLD, p.fg).grow(1.0))
+                            .child(
+                                text(format!("{:.0}% used", frac * 100.0))
+                                    .font(CELL)
+                                    .color(p.fg_soft),
+                            ),
+                    )
+                    .child(bar(frac, p, 6.0))
+                    .child(muted(
+                        format!(
+                            "{} used of {} · {} free{}",
+                            format_bytes(used),
+                            format_bytes(m.total_bytes),
+                            format_bytes(m.free_bytes),
+                            m.fs_type
+                                .as_deref()
+                                .map(|t| format!(" · {t}"))
+                                .unwrap_or_default()
+                        ),
+                        p,
+                    )),
+            );
+        }
+        return list;
+    }
+    let Some(snap) = &v.pressure else {
+        let note = if v.loading.pressure {
+            "Loading…"
+        } else {
+            "No disk pressure data"
+        };
+        return list.child(para(note, BODY, p.muted));
+    };
+    list = list.child(muted(
+        format!("Node {} | state: {}", snap.node, snap.state),
+        p,
+    ));
+    for disk in &snap.disks {
+        let stats = [
+            format!("Util {:.1}%", disk.util),
+            format!("PSI10 {:.2}%", disk.psi_full_10),
+            format!("Read {:.1} MB/s", disk.read_mb_s),
+            format!("Write {:.1} MB/s", disk.write_mb_s),
+        ];
+        let mut body = col()
+            .grow(1.0)
+            .shrink()
+            .gap(2.0)
+            .child(para(disk.name.clone(), BODY, p.fg));
+        for st in stats {
+            body = body.child(para(st, SMALL, p.fg_soft));
+        }
+        list = list.child(
+            row_card(p)
+                .key(c.k(&format!("disk-{}", disk.name)))
+                .child(glyph(&icons::DISK, 20.0, p.accent_text))
+                .child(body),
+        );
+    }
+    list
+}
+
+fn cleanup(c: &Tcx, p: &Palette) -> El {
+    let v = c.v;
+    let mut list = col().w_full().gap(8.0).child(muted(
+        "Nothing is deleted directly. Approved items move to FileDeck trash.",
+        p,
+    ));
+    if v.cleanup.is_empty() {
+        list = list.child(para(
+            if v.loading.cleanup {
+                "Loading…"
+            } else {
+                "Nothing to clean up"
+            },
+            BODY,
+            p.muted,
+        ));
+    }
+    for group in &v.cleanup {
+        list = list.child(para(
+            format!(
+                "{} ({}) - {}",
+                group.category,
+                format_bytes(group.total_bytes),
+                group.reason
+            ),
+            BODY,
+            p.fg,
+        ));
+        for item in &group.items {
+            let checked = v.selected_cleanup.contains(&item.path);
+            let path = item.path.clone();
+            let mark = if checked {
+                &icons::CHECK_BOX
+            } else {
+                &icons::EMPTY_BOX
+            };
+            list = list.child(
+                row_card(p)
+                    .key(c.k(&format!("cleanup-{}", item.path)))
+                    .role("checkbox")
+                    .fill(if checked { p.accent_tint } else { p.surface })
+                    .border(1.0, if checked { p.accent_line } else { p.border })
+                    .on_press(act(c.tid, move |s: &mut AppState| {
+                        s.toggle_cleanup_item(&path)
+                    }))
+                    .child(glyph(
+                        mark,
+                        20.0,
+                        if checked { p.accent_text } else { p.muted },
+                    ))
+                    .child(
+                        para(
+                            format!("{} ({})", item.path, format_bytes(item.bytes)),
+                            BODY,
+                            p.fg,
+                        )
+                        .grow(1.0)
+                        .shrink(),
+                    ),
+            );
+        }
+    }
+    list.child(
+        el().key(c.k("btn-approve-trash"))
+            .role("button")
+            .label("Move selected to trash")
+            .w_full()
+            .h(TOUCH)
+            .radius(RADIUS_BTN)
+            .fill(p.accent_fill)
+            .child(
+                row()
+                    .w_full()
+                    .h_full()
+                    .items_center()
+                    .justify_center()
+                    .gap(8.0)
+                    .child(glyph(&icons::TRASH, 18.0, p.on_accent))
+                    .child(
+                        text(format!(
+                            "Move {} selected to trash",
+                            v.selected_cleanup.len()
+                        ))
+                        .font(BODY)
+                        .color(p.on_accent),
+                    ),
+            )
+            .on_press(act(c.tid, |s: &mut AppState| s.approve_selected_cleanup())),
+    )
+}
+
+// ---- Settings ------------------------------------------------------------------
+
+fn settings(c: &Tcx, p: &Palette) -> El {
+    let s = c.s;
+    let dark = p.dark;
+    let toggle = icon_button(
+        "btn-theme-settings",
+        if dark {
+            "Switch to light"
+        } else {
+            "Switch to dark"
+        },
+        Some(if dark { &icons::SUN } else { &icons::MOON }),
+        Kind::Secondary,
+        p,
+    )
+    .on_press(act(c.tid, move |s: &mut AppState| s.set_dark(!dark)));
+    let mut about = card(p)
+        .child(para("About", H2, p.fg))
+        .child(muted(format!("FileDeck {}", version()), p));
+    // the path of the settings file means nothing on a phone, where no user can open it
+    if !s.is_mobile() {
+        about = about.child(muted(
+            match s.config_path() {
+                Some(path) => format!("Settings file: {path}"),
+                None => "Settings are kept in memory only on this device.".to_owned(),
+            },
+            p,
+        ));
+    }
+    col()
+        .w_full()
+        .gap(12.0)
+        .child(card(p).child(para("Appearance", H2, p.fg)).child(toggle))
+        .child(sharing(c, p))
+        .child(about)
+}
+
+/// The service that lets a server see this device. It runs only for a server with sharing on.
+fn sharing(c: &Tcx, p: &Palette) -> El {
+    let s = c.s;
+    let names: Vec<&str> = s
+        .config
+        .servers
+        .iter()
+        .filter(|x| x.share_local)
+        .map(|x| x.name.as_str())
+        .collect();
+    let summary = if names.is_empty() {
+        "This device is not shared with any server. Its files stay browsable here.".to_owned()
+    } else {
+        format!("This device is shared with: {}.", names.join(", "))
+    };
+    let mut card = card(p)
+        .key(c.k("card-sharing"))
+        .child(para("Sharing", H2, p.fg))
+        .child(muted(summary, p));
+    match s.control {
+        Control::None => {
+            card = card.child(muted(
+                "This device cannot run the sharing service yet. You can still browse it here.",
+                p,
+            ));
+        }
+        Control::LaunchAgent | Control::Process => {
+            let running = s.local_running();
+            let (label, colour) = if running {
+                ("Running", p.ok)
+            } else {
+                ("Stopped", p.muted)
+            };
+            card = card
+                .child(row().child(pill(label, colour, p).key(c.k("pill-daemon-state"))))
+                .child(muted(
+                    format!(
+                        "Shared folder: {}",
+                        local::short_path(&s.shared_path_in_use(), 48)
+                    ),
+                    p,
+                ))
+                .child(
+                    field(
+                        &c.k("input-shared-path"),
+                        "Shared folder",
+                        "/path/to/share",
+                        &s.shared_path,
+                        p,
+                    )
+                    .on_edit(|s: &mut AppState| &mut s.shared_path),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .child(
+                            button(&c.k("btn-daemon-start"), "Start", Kind::Primary, p)
+                                .on_press(act(c.tid, |s: &mut AppState| s.start_daemon())),
+                        )
+                        .child(
+                            button(&c.k("btn-daemon-stop"), "Stop", Kind::Secondary, p)
+                                .on_press(act(c.tid, |s: &mut AppState| s.stop_daemon())),
+                        )
+                        .child(
+                            button(&c.k("btn-save-path"), "Save folder", Kind::Secondary, p)
+                                .on_press(act(c.tid, |s: &mut AppState| s.save_shared_path())),
+                        ),
+                );
+            if s.local_busy {
+                card = card.child(muted("Working…", p));
+            }
+        }
+    }
+    if s.show_daemon_card {
+        let legacy = s.local.as_ref().is_some_and(|l| l.detail.legacy_detected());
+        let replace_label = if legacy {
+            "Replace legacy daemon"
+        } else {
+            "Install app daemon"
+        };
+        card = card.child(el().w_full().h(1.0).fill(p.border));
+        if let Some(l) = &s.local {
+            for line in l.detail.lines() {
+                card = card.child(muted(line, p));
+            }
+        }
+        card = card
+            .child(
+                button(&c.k("btn-daemon-replace"), replace_label, Kind::Primary, p)
+                    .on_press(act(c.tid, |s: &mut AppState| s.replace_legacy_daemon())),
+            )
+            .child(muted(
+                "Grant FileDeck.app Full Disk Access in System Settings > Privacy & Security.",
+                p,
+            ));
+    }
+    for line in &s.daemon_message {
+        card = card.child(para(line, SMALL, p.fg_soft));
+    }
+    card
+}

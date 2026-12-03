@@ -1,45 +1,63 @@
 //! The Rune view. Colours and sizes come from [`crate::theme`].
 //!
-//! Narrow screens get a bottom navigation bar, wide screens get a sidebar.
-//! Safe areas and the keyboard inset move the content, never hide it.
+//! The look follows the web app: a 240 point sidebar with the live tree of this device and
+//! its servers, a 52 point header, and bordered file panels with a two-row header (tabs and
+//! address, then actions) over a ledger table. A phone gets a top bar with a drawer, the same
+//! panel in one column and a bottom bar. Safe areas and the keyboard inset move the content,
+//! never hide it. A macOS window keeps its top 28 points free for the system buttons.
 
 use std::collections::BTreeMap;
 
-use fd_client::format_bytes;
 use rune::tok::motion;
 use rune::{
-    Align, Color, Cx, Drag, El, Icon, Phase, ScrollSpec, Tx, col, el, row, text, text_input,
+    Align, Color, Cx, Drag, El, Icon, Phase, ScrollSpec, Tx, col, edit_access, el, row, text,
+    text_input,
 };
 
 use crate::icons::{self, glyph};
-use crate::local::{self, Control};
+use crate::local_fs;
 use crate::state::{AppState, Conn, Source, Tab, ViewData};
 use crate::theme::{
-    self, BODY, H1, H2, NAV, Palette, RADIUS, RADIUS_BTN, SECTION, SIDEBAR_WIDTH, SMALL,
-    TABLET_SHORT_SIDE, TOUCH, WIDE_BREAKPOINT,
+    self, BAR_ROW_H, BODY, CELL, CELL_BOLD, H1, H2, HEADER_BTN_H, HEADER_H, NAV, Palette, RADIUS,
+    RADIUS_BTN, SECTION, SIDEBAR_WIDTH, SMALL, TABLET_SHORT_SIDE, TOOL_H, TOUCH, WIDE_BREAKPOINT,
 };
+use crate::views;
 use crate::workspace::{
-    Axis, DropTarget, Geometry, Node, Panel, PanelId, STRIP_HEIGHT, Side, TabId,
+    Axis, BAR_HEIGHT, DropTarget, Geometry, Node, Panel, PanelId, STRIP_HEIGHT, Side, TabEntry,
+    TabId,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     Primary,
     Secondary,
     Danger,
+    /// No fill: the toolbar and the header.
+    Ghost,
 }
 
-fn button(key: &str, label: &str, kind: Kind, p: &Palette) -> El {
-    icon_button(key, label, None, kind, p)
-}
-
-/// A button with an optional icon before its label.
-fn icon_button(key: &str, label: &str, mark: Option<&'static Icon>, kind: Kind, p: &Palette) -> El {
-    let (fill, fg, edge) = match kind {
+fn colours(kind: Kind, p: &Palette) -> (Color, Color, Color) {
+    match kind {
         Kind::Primary => (p.accent_fill, p.on_accent, p.accent_fill),
         Kind::Secondary => (p.surface2, p.fg, p.border),
         Kind::Danger => (p.surface2, p.danger, p.border),
-    };
+        Kind::Ghost => (Color::TRANSPARENT, p.fg_soft, Color::TRANSPARENT),
+    }
+}
+
+pub(crate) fn button(key: &str, label: &str, kind: Kind, p: &Palette) -> El {
+    icon_button(key, label, None, kind, p)
+}
+
+/// A touch-size button with an optional icon before its label, for forms and cards.
+pub(crate) fn icon_button(
+    key: &str,
+    label: &str,
+    mark: Option<&'static Icon>,
+    kind: Kind,
+    p: &Palette,
+) -> El {
+    let (fill, fg, edge) = colours(kind, p);
     let mut b = row()
         .key(key)
         .role("button")
@@ -59,7 +77,55 @@ fn icon_button(key: &str, label: &str, mark: Option<&'static Icon>, kind: Kind, 
     b.child(text(label).font(BODY).color(fg))
 }
 
-fn card(p: &Palette) -> El {
+/// A compact control of the header and the toolbar: `h` points tall, 13 point text. With
+/// `labelled` false it is a square icon button. `on` marks the view that is open.
+pub(crate) fn tool(
+    key: &str,
+    label: &str,
+    mark: Option<&'static Icon>,
+    labelled: bool,
+    h: f32,
+    on: bool,
+    p: &Palette,
+) -> El {
+    let (kind, fg) = if on {
+        (Kind::Secondary, p.accent_text)
+    } else {
+        (Kind::Ghost, p.fg_soft)
+    };
+    let (fill, _, edge) = colours(kind, p);
+    let (fill, edge) = if on {
+        (p.accent_tint, p.accent_line)
+    } else {
+        (fill, edge)
+    };
+    let mut b = row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .h(h)
+        .gap(6.0)
+        .radius(RADIUS_BTN)
+        .fill(fill)
+        .border(1.0, edge)
+        .items_center()
+        .justify_center()
+        .motion(motion::SNAPPY);
+    b = if labelled {
+        b.px(10.0)
+    } else {
+        b.w(h).min_w(h)
+    };
+    if let Some(i) = mark {
+        b = b.child(glyph(i, if h >= TOUCH { 20.0 } else { 14.0 }, fg));
+    }
+    if labelled {
+        b = b.child(text(label).font(CELL).color(fg));
+    }
+    b
+}
+
+pub(crate) fn card(p: &Palette) -> El {
     col()
         .w_full()
         .min_w(0.0)
@@ -71,7 +137,7 @@ fn card(p: &Palette) -> El {
 }
 
 /// The icon of a navigation tab.
-fn nav_icon(tab: Tab) -> &'static Icon {
+pub(crate) fn nav_icon(tab: Tab) -> &'static Icon {
     match tab.nav() {
         Tab::Devices | Tab::AddServer => &icons::DEVICES,
         Tab::Browse => &icons::FOLDER,
@@ -82,14 +148,14 @@ fn nav_icon(tab: Tab) -> &'static Icon {
     }
 }
 
-fn section_label(label: &str, p: &Palette) -> El {
+pub(crate) fn section_label(label: &str, p: &Palette) -> El {
     text(label.to_uppercase()).font(SECTION).color(p.muted)
 }
 
 /// Text that wraps inside its parent, and breaks inside a word only when the word alone is
 /// wider than the line (a path or an address). A row that holds it must also let it
 /// [`shrink`](El::shrink), or the text pushes its siblings out of the card.
-fn para(label: impl Into<String>, style: rune::tok::TextStyle, color: Color) -> El {
+pub(crate) fn para(label: impl Into<String>, style: rune::tok::TextStyle, color: Color) -> El {
     text(label.into())
         .font(style)
         .color(color)
@@ -97,17 +163,22 @@ fn para(label: impl Into<String>, style: rune::tok::TextStyle, color: Color) -> 
         .min_w(0.0)
 }
 
-fn muted(label: impl Into<String>, p: &Palette) -> El {
+pub(crate) fn muted(label: impl Into<String>, p: &Palette) -> El {
     para(label, SMALL, p.muted)
 }
 
+/// One line of text that ends in "…" when it does not fit.
+pub(crate) fn line(label: impl Into<String>, style: rune::tok::TextStyle, color: Color) -> El {
+    text(label.into()).font(style).color(color).truncate()
+}
+
 /// A round status dot, the online and offline cue.
-fn dot(color: Color) -> El {
+pub(crate) fn dot(color: Color) -> El {
     el().w(8.0).h(8.0).radius(4.0).fill(color)
 }
 
 /// A rounded square that holds one icon, the lead of a card or a row.
-fn badge(mark: &'static Icon, size: f32, tint: Color, fg: Color) -> El {
+pub(crate) fn badge(mark: &'static Icon, size: f32, tint: Color, fg: Color) -> El {
     row()
         .w(size)
         .h(size)
@@ -118,7 +189,7 @@ fn badge(mark: &'static Icon, size: f32, tint: Color, fg: Color) -> El {
         .child(glyph(mark, size * 0.55, fg))
 }
 
-fn pill(label: &str, color: Color, p: &Palette) -> El {
+pub(crate) fn pill(label: &str, color: Color, p: &Palette) -> El {
     row()
         .px(10.0)
         .py(3.0)
@@ -131,7 +202,7 @@ fn pill(label: &str, color: Color, p: &Palette) -> El {
         .child(text(label).font(SMALL).color(color))
 }
 
-fn field(
+pub(crate) fn field(
     key: &str,
     label: &'static str,
     placeholder: &'static str,
@@ -153,14 +224,8 @@ fn field(
         .border(1.0, p.border)
 }
 
-fn empty(title: &str, body: &str, p: &Palette) -> El {
-    card(p)
-        .child(para(title, H2, p.fg))
-        .child(para(body, BODY, p.muted))
-}
-
-/// [`empty`] with the icon of what is missing before the title.
-fn empty_with(mark: &'static Icon, title: &str, body: &str, p: &Palette) -> El {
+/// A card with the icon of what is missing before the title.
+pub(crate) fn empty_with(mark: &'static Icon, title: &str, body: &str, p: &Palette) -> El {
     card(p)
         .child(
             row()
@@ -173,25 +238,71 @@ fn empty_with(mark: &'static Icon, title: &str, body: &str, p: &Palette) -> El {
         .child(para(body, BODY, p.muted))
 }
 
+/// A switch with a label and a hint under it. Pressing anywhere on the row flips it.
+pub(crate) fn switch_row(key: &str, label: &str, hint: &str, on: bool, p: &Palette) -> El {
+    let knob = el().w(16.0).h(16.0).radius(8.0).fill(p.on_accent);
+    let mut track = row()
+        .w(36.0)
+        .h(20.0)
+        .px(2.0)
+        .radius(10.0)
+        .items_center()
+        .fill(if on { p.accent_fill } else { p.surface3 });
+    if on {
+        track = track.child(el().grow(1.0));
+    }
+    track = track.child(knob);
+    row()
+        .key(key)
+        .role("checkbox")
+        .label(label)
+        .checked(on)
+        .w_full()
+        .min_w(0.0)
+        .min_h(TOUCH)
+        .px(12.0)
+        .py(8.0)
+        .gap(12.0)
+        .items_center()
+        .radius(RADIUS_BTN)
+        .fill(if on { p.accent_tint } else { p.surface2 })
+        .border(1.0, if on { p.accent_line } else { p.border })
+        .motion(motion::SNAPPY)
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .gap(2.0)
+                .child(para(label, BODY, p.fg))
+                .child(muted(hint, p)),
+        )
+        .child(track)
+}
+
 /// What one tab's view functions read: the app, the tab's own data and a key suffix.
 ///
 /// Two tabs of the same kind can be on screen at once. Element keys must stay unique, so
 /// the first tab of a kind keeps the plain key and later ones add a suffix.
-struct Tcx<'a> {
-    s: &'a AppState,
-    v: &'a ViewData,
-    tid: TabId,
-    sfx: String,
+pub(crate) struct Tcx<'a> {
+    pub s: &'a AppState,
+    pub v: &'a ViewData,
+    pub tid: TabId,
+    pub sfx: String,
+    /// A phone: touch sizes, one panel, no tab strip.
+    pub phone: bool,
 }
 
 impl Tcx<'_> {
-    fn k(&self, base: &str) -> String {
+    pub fn k(&self, base: &str) -> String {
         format!("{base}{}", self.sfx)
     }
 }
 
 /// Runs a press on the tab it happened in: the tab takes focus first.
-fn act(tid: TabId, f: impl Fn(&mut AppState) + 'static) -> impl Fn(&mut AppState) + 'static {
+pub(crate) fn act(
+    tid: TabId,
+    f: impl Fn(&mut AppState) + 'static,
+) -> impl Fn(&mut AppState) + 'static {
     move |s: &mut AppState| {
         s.focus_tab(tid);
         f(s);
@@ -203,9 +314,11 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     // the Android shell picks light or dark system bar icons from this
     s.set_drawn_dark(dark);
     let p = theme::palette(dark);
-    let [top, right, bottom, left] = cx.safe_area();
+    let [safe_top, right, bottom, left] = cx.safe_area();
     let keyboard = cx.keyboard_inset();
     let phone = cfg!(any(target_os = "android", target_os = "ios")) || s.is_mobile();
+    // a macOS window draws under its title bar: keep the system buttons clear of the logo
+    let top = theme::titlebar_inset(safe_top, s.mac_titlebar && !phone);
     // A phone turned sideways is wide but short: it keeps the bottom bar. Only a screen whose
     // short side reaches a tablet gets the sidebar.
     let wide = cx
@@ -240,13 +353,21 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let status = status_bar(s, &p);
 
     if wide {
+        let many = s.ws.panels.len() > 1;
         let work = col()
             .grow(1.0)
             .min_w(0.0)
             .h_full()
-            .pt(top)
             .pb(bottom.max(keyboard))
-            .child(workspace(s, &p, &s.ws.root, &suffix, s.ws.panels.len() > 1))
+            .child(header(s, &p, top))
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .w_full()
+                    .padding(theme::GUTTER)
+                    .child(workspace(s, &p, &s.ws.root, &suffix, many, false)),
+            )
             .child(status);
         let mut root = row()
             .key("app-root")
@@ -262,16 +383,14 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         }
         root
     } else {
-        let tab = s.ws.focused_tab();
-        let body = match tab {
-            Some(t) => tab_content(
+        let body = match s.ws.focused_tab() {
+            Some(t) => panel_of_tab(
                 s,
                 &p,
-                t.id,
-                t.kind,
+                s.ws.focus,
+                &t,
                 suffix.get(&t.id).cloned().unwrap_or_default(),
-                false,
-                top,
+                true,
             ),
             None => el(),
         };
@@ -279,6 +398,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .grow(1.0)
             .min_w(0.0)
             .h_full()
+            .child(top_bar(s, &p, top))
             .child(body)
             .child(status.px(16.0).pb(8.0));
         if keyboard > 0.0 {
@@ -287,14 +407,18 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         } else {
             page = page.child(bottom_nav(s, &p, bottom));
         }
-        row()
+        let mut root = row()
             .key("app-root")
             .w_full()
             .h_full()
             .fill(p.bg)
             .child(cutout_strip("cutout-left", left, p.surface))
             .child(page)
-            .child(cutout_strip("cutout-right", right, p.surface))
+            .child(cutout_strip("cutout-right", right, p.surface));
+        if s.drawer_open {
+            root = root.child(drawer(s, &p, top, bottom));
+        }
+        root
     }
 }
 
@@ -367,381 +491,302 @@ fn drag_ghost(s: &AppState, p: &Palette) -> Option<El> {
     )
 }
 
-/// The label on a tab: its view, and the node it looks at.
-fn tab_title(s: &AppState, tab: TabId, kind: Tab) -> String {
+/// The label on a tab: the folder that Browse shows, or the view and the node it looks at.
+pub(crate) fn tab_title(s: &AppState, tab: TabId, kind: Tab) -> String {
     let v = s.view_of(tab);
     match (&v.selected_node, kind) {
-        (Some(node), Tab::Browse | Tab::Sizes | Tab::Pressure | Tab::Cleanup) => {
+        (Some(node), Tab::Browse) => {
+            let leaf = v
+                .current_path
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or("");
+            if leaf.is_empty() {
+                node.clone()
+            } else {
+                leaf.to_owned()
+            }
+        }
+        (Some(node), Tab::Sizes | Tab::Pressure | Tab::Cleanup) => {
             format!("{} · {node}", kind.label())
         }
         _ => kind.label().to_owned(),
     }
 }
 
-// ---- the panel tree --------------------------------------------------------
+// ---- the sidebar tree --------------------------------------------------------
 
-fn workspace(
-    s: &AppState,
-    p: &Palette,
-    node: &Node,
-    suffix: &BTreeMap<TabId, String>,
-    many: bool,
-) -> El {
-    match node {
-        Node::Leaf(id) => panel(s, p, *id, suffix, many),
-        Node::Split {
-            axis,
-            ratio,
-            first,
-            second,
-        } => {
-            let a = workspace(s, p, first, suffix, many)
-                .grow(*ratio)
-                .min_w(0.0)
-                .min_h(0.0);
-            let b = workspace(s, p, second, suffix, many)
-                .grow(1.0 - *ratio)
-                .min_w(0.0)
-                .min_h(0.0);
-            match axis {
-                Axis::Row => row()
-                    .w_full()
-                    .grow(1.0)
-                    .child(a)
-                    .child(el().w(1.0).h_full().fill(p.border))
-                    .child(b),
-                Axis::Column => col()
-                    .h_full()
-                    .grow(1.0)
-                    .child(a)
-                    .child(el().h(1.0).w_full().fill(p.border))
-                    .child(b),
-            }
-        }
-    }
+/// One row of the tree.
+struct Leaf<'a> {
+    key: String,
+    mark: &'static Icon,
+    label: &'a str,
+    /// 0 for a device or a server, 1 for what is inside it.
+    level: u8,
+    here: bool,
+    dot: Option<Color>,
+    badge: Option<&'a str>,
+    /// The share of the disk that is used, drawn as a thin bar under the label.
+    bar: Option<f32>,
+    dim: bool,
 }
 
-fn panel(
-    s: &AppState,
-    p: &Palette,
-    id: PanelId,
-    suffix: &BTreeMap<TabId, String>,
-    many: bool,
-) -> El {
-    let Some(panel) = s.ws.panel(id) else {
-        return el();
-    };
-    let focused = s.ws.focus == id;
-    let body = match panel.active_tab() {
-        Some(t) => tab_content(
-            s,
-            p,
-            t.id,
-            t.kind,
-            suffix.get(&t.id).cloned().unwrap_or_default(),
-            true,
-            0.0,
-        ),
-        None => el(),
-    };
-    let mut out = col()
-        .key(format!("panel-{id}"))
+fn tree_row(l: Leaf, h: f32, p: &Palette) -> El {
+    let indent = 8.0 + f32::from(l.level) * 14.0;
+    let fg = if l.here { p.accent_text } else { p.fg_soft };
+    let mut head = row()
         .w_full()
-        .h_full()
         .min_w(0.0)
-        .min_h(0.0)
-        .fill(p.bg)
-        .child(tab_strip(s, p, panel, many && focused))
-        .child(body);
-    if let Some(menu) = add_menu(s, p, id) {
-        out = out.child(menu);
+        .h(h)
+        .gap(7.0)
+        .items_center()
+        .child(glyph(
+            l.mark,
+            15.0,
+            if l.here { p.accent_text } else { p.muted },
+        ))
+        .child(line(l.label, CELL, fg).grow(1.0));
+    if let Some(b) = l.badge {
+        head = head.child(
+            row()
+                .px(6.0)
+                .py(1.0)
+                .radius(8.0)
+                .fill(p.accent_tint)
+                .border(1.0, p.accent_line)
+                .child(text(b).font(NAV).color(p.accent_text)),
+        );
     }
-    if let Some(mark) = drop_mark(s, p, id) {
-        out = out.child(mark);
+    if let Some(c) = l.dot {
+        head = head.child(dot(c));
+    }
+    let mut out = col()
+        .key(l.key)
+        .role("button")
+        .label(l.label)
+        .w_full()
+        .min_w(0.0)
+        .pl(indent)
+        .pr(8.0)
+        .radius(RADIUS_BTN)
+        .fill(if l.here {
+            p.accent_tint
+        } else {
+            Color::TRANSPARENT
+        })
+        .motion(motion::SNAPPY)
+        .child(head);
+    if let Some(frac) = l.bar {
+        out = out.child(
+            row().w_full().pl(22.0).pb(5.0).child(
+                el().w_full().h(3.0).radius(2.0).fill(p.surface3).child(
+                    el().w_frac(frac.clamp(0.02, 1.0))
+                        .h(3.0)
+                        .radius(2.0)
+                        .fill(p.accent),
+                ),
+            ),
+        );
+    }
+    if l.dim {
+        // a node that is offline reads quieter
+        out = out.motion(motion::SNAPPY);
     }
     out
 }
 
-fn tab_strip(s: &AppState, p: &Palette, panel: &Panel, lit: bool) -> El {
-    let mut strip = row()
-        .key(format!("strip-{}", panel.id))
-        .w_full()
-        .h(STRIP_HEIGHT)
-        .px(6.0)
-        .gap(4.0)
-        .items_center()
-        .fill(p.surface)
-        .child(el().w(0.0));
-    let can_pop = s.can_pop_out();
-    for (i, t) in panel.tabs.iter().enumerate() {
-        let active = i == panel.active;
-        let tid = t.id;
-        let mut chip = row()
-            .key(format!("ptab-{tid}"))
-            .role("tab")
-            .label(tab_title(s, tid, t.kind))
-            .h(30.0)
-            .px(10.0)
-            .gap(6.0)
-            .items_center()
-            .radius(RADIUS_BTN)
-            .fill(if active {
-                p.accent_tint
-            } else {
-                Color::TRANSPARENT
-            })
-            .border(
-                1.0,
-                if active && lit {
-                    p.accent_line
-                } else {
-                    Color::TRANSPARENT
-                },
-            )
-            .on_drag(move |s: &mut AppState, d: &mut Drag, _tx: &mut Tx| {
-                let [x, y] = d.window_point();
-                match d.phase {
-                    Phase::Down => s.tab_drag_start(tid, x, y),
-                    Phase::Move => s.tab_drag_move(x, y, d.dx, d.dy),
-                    Phase::Up => s.tab_drag_end(x, y, d.cancelled(), d.screen_point()),
-                }
-            })
-            .child(glyph(
-                nav_icon(t.kind),
-                14.0,
-                if active { p.accent_text } else { p.fg_soft },
-            ))
-            .child(text(tab_title(s, tid, t.kind)).font(NAV).color(if active {
-                p.accent_text
-            } else {
-                p.fg_soft
-            }));
-        if active && can_pop {
-            chip = chip.child(
-                tab_icon(
-                    &format!("popout-{tid}"),
-                    "Open in a new window",
-                    &icons::EXTERNAL,
-                    p,
-                )
-                .on_press(move |s: &mut AppState| s.pop_out(tid)),
-            );
-        }
-        chip = chip.child(
-            tab_icon(&format!("close-{tid}"), "Close tab", &icons::CLOSE, p)
-                .on_press(move |s: &mut AppState| s.close_tab(tid)),
-        );
-        strip = strip.child(chip);
-    }
-    let pid = panel.id;
-    strip
-        .child(
-            tab_icon(&format!("add-{pid}"), "New tab", &icons::PLUS, p)
-                .on_press(move |s: &mut AppState| s.toggle_add_menu(pid)),
-        )
-        .child(el().grow(1.0))
-}
-
-fn tab_icon(key: &str, label: &str, mark: &'static Icon, p: &Palette) -> El {
+fn tree_section(label: &str, p: &Palette) -> El {
     row()
-        .key(key)
-        .role("button")
-        .label(label)
-        .w(22.0)
-        .h(22.0)
-        .radius(11.0)
+        .w_full()
+        .h(24.0)
+        .px(12.0)
         .items_center()
-        .justify_center()
-        .motion(motion::SNAPPY)
-        .child(glyph(mark, 14.0, p.muted))
+        .child(section_label(label, p))
 }
 
-/// The row of view kinds under the strip after a press on "+".
-fn add_menu(s: &AppState, p: &Palette, panel: PanelId) -> Option<El> {
-    if s.add_menu != Some(panel) {
-        return None;
-    }
-    let mut menu = row()
-        .key(format!("menu-{panel}"))
-        .absolute(8.0, STRIP_HEIGHT + 2.0)
-        .gap(4.0)
-        .padding(6.0)
-        .radius(RADIUS)
-        .fill(p.surface2)
-        .border(1.0, p.border_strong);
-    for kind in Tab::ALL {
-        menu = menu.child(
-            row()
-                .key(format!("add-{panel}-{}", kind.key()))
-                .role("button")
-                .label(kind.label())
-                .h(30.0)
-                .px(10.0)
-                .items_center()
-                .radius(RADIUS_BTN)
-                .on_press(move |s: &mut AppState| s.add_tab(panel, kind))
-                .gap(6.0)
-                .child(glyph(nav_icon(kind), 14.0, p.accent_text))
-                .child(text(kind.label()).font(NAV).color(p.fg)),
-        );
-    }
-    Some(menu)
-}
-
-/// The cue for where a dragged tab would land in this panel.
-fn drop_mark(s: &AppState, p: &Palette, panel: PanelId) -> Option<El> {
-    let d = s.drag.filter(|d| d.moved)?;
-    let target = d.target?;
-    let g = s.geometry();
-    let (_, rect) = g.panels.iter().find(|(id, _)| *id == panel)?;
-    let [w, h] = [rect[2], rect[3]];
-    let body_h = (h - STRIP_HEIGHT).max(1.0);
-    let tint = p.accent_tint;
-    match target {
-        DropTarget::Split { panel: on, side } if on == panel => {
-            let (l, t, r, b) = match side {
-                Side::Left => (0.0, STRIP_HEIGHT, w * (1.0 - 0.5), 0.0),
-                Side::Right => (w * 0.5, STRIP_HEIGHT, 0.0, 0.0),
-                Side::Top => (0.0, STRIP_HEIGHT, 0.0, body_h * 0.5),
-                Side::Bottom => (0.0, STRIP_HEIGHT + body_h * 0.5, 0.0, 0.0),
-            };
-            Some(
-                el().key(format!("drop-split-{panel}"))
-                    .pin(Some(l), Some(t), Some(r), Some(b))
-                    .radius(RADIUS)
-                    .fill(tint)
-                    .border(2.0, p.accent),
-            )
-        }
-        DropTarget::Strip { panel: on, index } if on == panel => {
-            let tabs: Vec<&(PanelId, TabId, [f32; 4])> =
-                g.tabs.iter().filter(|(pid, _, _)| *pid == panel).collect();
-            let x = match tabs.get(index) {
-                Some((_, _, r)) => r[0] - rect[0] - 2.0,
-                None => tabs
-                    .last()
-                    .map_or(6.0, |(_, _, r)| r[0] + r[2] - rect[0] + 2.0),
-            };
-            Some(
-                el().key(format!("drop-strip-{panel}"))
-                    .absolute(x.max(0.0), 6.0)
-                    .w(3.0)
-                    .h(STRIP_HEIGHT - 12.0)
-                    .radius(2.0)
-                    .fill(p.accent),
-            )
-        }
-        _ => None,
+fn conn_colour(conn: &Conn, p: &Palette) -> Color {
+    match conn {
+        Conn::Connected => p.ok,
+        Conn::Connecting => p.accent_text,
+        Conn::Failed(_) => p.danger,
+        Conn::Idle => p.muted,
     }
 }
 
-/// One tab's header and its view.
-fn tab_content(
-    s: &AppState,
-    p: &Palette,
-    tid: TabId,
-    kind: Tab,
-    sfx: String,
-    panelled: bool,
-    top: f32,
-) -> El {
-    let c = Tcx {
-        s,
-        v: s.view_of(tid),
-        tid,
-        sfx,
+/// The live tree: this device with its folders, then every saved server with its nodes.
+fn tree(s: &AppState, p: &Palette, h: f32) -> El {
+    let cur = s.cur();
+    let focus = s.tab().is_data();
+    let local_here = focus && cur.source == Some(Source::Local);
+    let device_icon = match s.device.platform.as_str() {
+        "Android" | "iOS" => &icons::PHONE,
+        _ => &icons::LAPTOP,
     };
-    let title = match kind {
-        Tab::AddServer => "Add Server",
-        other => other.label(),
-    };
-    let subtitle = match (&c.v.source, kind) {
-        (_, Tab::Devices | Tab::AddServer | Tab::Settings) => String::new(),
-        (Some(source), _) => format!(
-            "{} · {}",
-            s.server_name_of(source),
-            c.v.selected_node.as_deref().unwrap_or("no node")
-        ),
-        (None, _) => String::new(),
-    };
-    let mut head = row().key(c.k("head")).w_full().gap(10.0).items_center();
-    if !panelled {
-        // the sidebar carries the mark on a wide screen
-        head = head.child(glyph(&icons::MARK, 28.0, p.accent));
-    }
-    let mut heading = col()
-        .grow(1.0)
-        .shrink()
-        .gap(2.0)
-        .child(para(title, H1, p.fg));
-    if !subtitle.is_empty() {
-        heading = heading.child(muted(subtitle, p));
-    }
-    head = head.child(heading).child(if c.v.busy() {
-        muted("Loading…", p)
-    } else {
-        el()
-    });
-    // Settings and the Add Server form have nothing to reload
-    if !matches!(kind, Tab::Settings | Tab::AddServer) {
-        head = head.child(
-            icon_button(
-                &c.k("btn-refresh"),
-                "Refresh",
-                Some(&icons::REFRESH),
-                Kind::Secondary,
+    let mut t = col().w_full().gap(1.0).pt(10.0).pb(8.0);
+    t = t.child(tree_section("This Device", p));
+    t = t.child(
+        tree_row(
+            Leaf {
+                key: "tree-device".to_owned(),
+                mark: device_icon,
+                label: &s.device.name,
+                level: 0,
+                here: local_here && !s.quick_roots.iter().any(|(_, p)| *p == cur.current_path),
+                dot: Some(p.ok),
+                badge: None,
+                bar: s.device_usage(),
+                dim: false,
+            },
+            h,
+            p,
+        )
+        .on_press(|s: &mut AppState| {
+            let home = s.local_home.clone();
+            s.open_local(&home);
+        }),
+    );
+    for (name, path) in &s.quick_roots {
+        let target = path.clone();
+        t = t.child(
+            tree_row(
+                Leaf {
+                    key: format!("tree-root-{}", name.to_lowercase()),
+                    mark: &icons::FOLDER,
+                    label: name,
+                    level: 1,
+                    here: local_here && cur.current_path == *path,
+                    dot: None,
+                    badge: None,
+                    bar: None,
+                    dim: false,
+                },
+                h,
                 p,
             )
-            .on_press(act(tid, |s| s.refresh())),
+            .on_press(move |s: &mut AppState| s.open_local(&target)),
         );
     }
-
-    let body = match kind {
-        Tab::Devices => view_devices(&c, p),
-        Tab::AddServer => view_add_server(&c, p),
-        Tab::Browse => view_browse(&c, p),
-        Tab::Sizes => view_sizes(&c, p),
-        Tab::Pressure => view_pressure(&c, p),
-        Tab::Cleanup => view_cleanup(&c, p),
-        Tab::Settings => view_settings(&c, p),
-    };
-
-    let scroller = col()
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .items_center()
-        .scroll(ScrollSpec::default())
-        .child(col().w_full().max_w(880.0).gap(12.0).child(body));
-    // a page change lands whole: the old page never fades over the new one
-
-    col()
-        .key(c.k("tab-body"))
-        .grow(1.0)
-        .min_w(0.0)
-        .min_h(0.0)
-        .w_full()
-        .gap(12.0)
-        .pt(if panelled { 12.0 } else { 12.0 + top })
-        .px(16.0)
-        .pb(12.0)
-        .instant_changes()
-        .child(head)
-        .child(scroller)
+    t = t.child(el().h(8.0));
+    t = t.child(tree_section("Servers", p));
+    if s.config.servers.is_empty() {
+        t = t.child(
+            row()
+                .px(12.0)
+                .py(4.0)
+                .child(para("No servers yet.", SMALL, p.muted)),
+        );
+    }
+    for server in &s.config.servers {
+        let live = s.servers_live.get(&server.id);
+        let conn = live.map_or(Conn::Idle, |l| l.conn.clone());
+        let id = server.id.clone();
+        t = t.child(
+            tree_row(
+                Leaf {
+                    key: format!("tree-server-{}", server.id),
+                    mark: &icons::SERVER,
+                    label: &server.name,
+                    level: 0,
+                    here: false,
+                    dot: Some(conn_colour(&conn, p)),
+                    badge: server.share_local.then_some("Shared"),
+                    bar: None,
+                    dim: false,
+                },
+                h,
+                p,
+            )
+            .on_press(move |s: &mut AppState| {
+                s.fetch_server_nodes(&id);
+                s.set_tab(Tab::Devices);
+            }),
+        );
+        match &conn {
+            Conn::Failed(why) => {
+                t = t.child(row().px(12.0).pl(34.0).py(2.0).child(para(
+                    format!("Offline: {why}"),
+                    SMALL,
+                    p.danger,
+                )));
+            }
+            Conn::Connecting => {
+                t = t.child(
+                    row()
+                        .pl(34.0)
+                        .py(2.0)
+                        .child(para("Connecting…", SMALL, p.muted)),
+                );
+            }
+            _ => {}
+        }
+        for node in live.map(|l| l.nodes.as_slice()).unwrap_or_default() {
+            let here = focus
+                && cur.source == Some(Source::Server(server.id.clone()))
+                && cur.selected_node.as_deref() == Some(node.name.as_str());
+            let (sid, name) = (server.id.clone(), node.name.clone());
+            t = t.child(
+                tree_row(
+                    Leaf {
+                        key: format!("tree-node-{}-{}", server.id, node.name),
+                        mark: &icons::SERVER,
+                        label: &node.name,
+                        level: 1,
+                        here,
+                        dot: Some(if node.online { p.ok } else { p.danger }),
+                        badge: None,
+                        bar: None,
+                        dim: !node.online,
+                    },
+                    h,
+                    p,
+                )
+                .on_press(move |s: &mut AppState| s.open_node(&sid, &name)),
+            );
+        }
+    }
+    t.child(
+        row().w_full().px(8.0).pt(6.0).child(
+            tool(
+                "btn-add-server-side",
+                "Add Server",
+                Some(&icons::PLUS),
+                true,
+                if h >= TOUCH { TOUCH } else { TOOL_H },
+                false,
+                p,
+            )
+            .on_press(|s: &mut AppState| s.open_add_server()),
+        ),
+    )
 }
 
-fn sidebar(s: &AppState, p: &Palette, top: f32, bottom: f32) -> El {
-    let mut nav = col().w_full().gap(4.0);
-    for tab in Tab::ALL {
+/// The shortcuts to the views under the tree.
+fn shortcuts(s: &AppState, p: &Palette) -> El {
+    let mut c = col().w_full().gap(1.0).pb(10.0).child(
+        row()
+            .w_full()
+            .px(8.0)
+            .py(6.0)
+            .child(el().w_full().h(1.0).fill(p.border)),
+    );
+    for tab in [
+        Tab::Sizes,
+        Tab::Pressure,
+        Tab::Cleanup,
+        Tab::Devices,
+        Tab::Settings,
+    ] {
         let active = s.tab().nav() == tab;
-        nav = nav.child(
+        c = c.child(
             row()
                 .key(tab.key())
                 .role("tab")
                 .label(tab.label())
                 .w_full()
-                .h(40.0)
-                .px(12.0)
+                .h(30.0)
+                .px(8.0)
+                .gap(8.0)
                 .items_center()
                 .radius(RADIUS_BTN)
                 .fill(if active {
@@ -751,50 +796,283 @@ fn sidebar(s: &AppState, p: &Palette, top: f32, bottom: f32) -> El {
                 })
                 .motion(motion::SNAPPY)
                 .on_press(move |s: &mut AppState| s.set_tab(tab))
-                .gap(10.0)
                 .child(glyph(
                     nav_icon(tab),
-                    18.0,
-                    if active { p.accent_text } else { p.fg_soft },
+                    15.0,
+                    if active { p.accent_text } else { p.muted },
                 ))
-                .child(text(tab.label()).font(BODY).color(if active {
+                .child(text(tab.label()).font(CELL).color(if active {
                     p.accent_text
                 } else {
                     p.fg_soft
                 })),
         );
     }
+    c
+}
+
+fn brand(p: &Palette, top: f32) -> El {
+    col()
+        .w_full()
+        .pt(top)
+        .child(
+            row()
+                .key("brand")
+                .w_full()
+                .h(HEADER_H)
+                .px(16.0)
+                .gap(10.0)
+                .items_center()
+                .child(glyph(&icons::MARK, 24.0, p.accent).key("brand-mark"))
+                .child(text("FileDeck").font(H1).color(p.fg)),
+        )
+        .child(el().w_full().h(1.0).fill(p.border))
+}
+
+fn sidebar(s: &AppState, p: &Palette, top: f32, bottom: f32) -> El {
     row()
         .h_full()
         .child(
             col()
+                .key("sidebar")
                 .w(SIDEBAR_WIDTH)
                 .h_full()
                 .fill(p.surface)
-                .pt(16.0 + top)
-                .pb(16.0 + bottom)
-                .px(12.0)
-                .gap(16.0)
-                .child(
-                    row()
-                        .gap(10.0)
-                        .items_center()
-                        .px(12.0)
-                        .child(glyph(&icons::MARK, 26.0, p.accent))
-                        .child(text("FileDeck").font(H1).color(p.fg)),
-                )
-                .child(section_label("Navigate", p).px(12.0))
-                // a short window scrolls the list instead of clipping the last entries
+                .pb(bottom)
+                .child(brand(p, top))
+                // a short window scrolls the tree instead of clipping the last entries
                 .child(
                     col()
                         .w_full()
                         .grow(1.0)
                         .min_h(0.0)
                         .scroll(ScrollSpec::default())
-                        .child(nav),
+                        .child(tree(s, p, 30.0))
+                        .child(shortcuts(s, p)),
                 ),
         )
         .child(el().w(1.0).h_full().fill(p.border))
+}
+
+// ---- the header --------------------------------------------------------------
+
+/// The title and the line under it, for the focused tab.
+fn header_text(s: &AppState) -> (String, String) {
+    let Some(t) = s.ws.focused_tab() else {
+        return ("FileDeck".to_owned(), String::new());
+    };
+    let v = s.view_of(t.id);
+    match (t.kind, &v.source) {
+        (kind, Some(source)) if kind.is_data() => {
+            let who = match (&v.selected_node, source) {
+                (Some(node), Source::Server(_)) => {
+                    format!("{} / {node}", s.server_name_of(source))
+                }
+                _ => s.server_name_of(source),
+            };
+            (who, format!("{} · {}", kind.label(), v.current_path))
+        }
+        (Tab::AddServer, _) => (
+            "Add Server".to_owned(),
+            "Connect to a FileDeck server".to_owned(),
+        ),
+        (kind, _) => (kind.label().to_owned(), String::new()),
+    }
+}
+
+fn header(s: &AppState, p: &Palette, top: f32) -> El {
+    let (title, sub) = header_text(s);
+    let kind = s.tab();
+    let mut text_col = col().grow(1.0).shrink().min_w(0.0).gap(1.0);
+    text_col = text_col.child(line(title, H2, p.fg));
+    if !sub.is_empty() {
+        text_col = text_col.child(line(sub, SMALL, p.muted));
+    }
+    let dark = p.dark;
+    let h = HEADER_BTN_H;
+    let bar = row()
+        .key("header")
+        .w_full()
+        .h(HEADER_H)
+        .px(16.0)
+        .gap(6.0)
+        .items_center()
+        .child(text_col)
+        .child(
+            tool(
+                "hdr-sizes",
+                "Sizes",
+                Some(&icons::SIZES),
+                true,
+                h,
+                kind == Tab::Sizes,
+                p,
+            )
+            .on_press(|s: &mut AppState| s.set_tab(Tab::Sizes)),
+        )
+        .child(
+            tool(
+                "hdr-pressure",
+                "Disk",
+                Some(&icons::DISK),
+                true,
+                h,
+                kind == Tab::Pressure,
+                p,
+            )
+            .on_press(|s: &mut AppState| s.set_tab(Tab::Pressure)),
+        )
+        .child(
+            tool(
+                "hdr-cleanup",
+                "Cleanup",
+                Some(&icons::TRASH),
+                true,
+                h,
+                kind == Tab::Cleanup,
+                p,
+            )
+            .on_press(|s: &mut AppState| s.set_tab(Tab::Cleanup)),
+        )
+        .child(
+            tool(
+                "hdr-add-server",
+                "Add Server",
+                Some(&icons::PLUS),
+                true,
+                h,
+                kind == Tab::AddServer,
+                p,
+            )
+            .on_press(|s: &mut AppState| s.open_add_server()),
+        )
+        .child(
+            tool(
+                "btn-toggle-theme",
+                if dark {
+                    "Switch to light"
+                } else {
+                    "Switch to dark"
+                },
+                Some(if dark { &icons::SUN } else { &icons::MOON }),
+                false,
+                h,
+                false,
+                p,
+            )
+            .on_press(|s: &mut AppState| s.toggle_dark()),
+        )
+        .child(
+            tool(
+                "hdr-settings",
+                "Settings",
+                Some(&icons::SETTINGS),
+                false,
+                h,
+                kind == Tab::Settings,
+                p,
+            )
+            .on_press(|s: &mut AppState| s.set_tab(Tab::Settings)),
+        );
+    col()
+        .w_full()
+        .fill(p.surface)
+        .pt(top)
+        .child(bar)
+        .child(el().w_full().h(1.0).fill(p.border))
+}
+
+// ---- the phone chrome --------------------------------------------------------
+
+fn top_bar(s: &AppState, p: &Palette, top: f32) -> El {
+    let dark = p.dark;
+    let kind = s.tab();
+    col()
+        .w_full()
+        .fill(p.surface)
+        .pt(top)
+        .child(
+            row()
+                .key("top-bar")
+                .w_full()
+                .h(TOUCH)
+                .px(4.0)
+                .gap(2.0)
+                .items_center()
+                .child(
+                    tool(
+                        "btn-drawer",
+                        "Devices and servers",
+                        Some(&icons::MENU),
+                        false,
+                        TOUCH,
+                        s.drawer_open,
+                        p,
+                    )
+                    .on_press(|s: &mut AppState| s.drawer_open = !s.drawer_open),
+                )
+                .child(glyph(&icons::MARK, 22.0, p.accent).key("brand-mark"))
+                .child(text("FileDeck").font(H1).color(p.fg).truncate().grow(1.0))
+                .child(
+                    tool(
+                        "btn-toggle-theme",
+                        if dark {
+                            "Switch to light"
+                        } else {
+                            "Switch to dark"
+                        },
+                        Some(if dark { &icons::SUN } else { &icons::MOON }),
+                        false,
+                        TOUCH,
+                        false,
+                        p,
+                    )
+                    .on_press(|s: &mut AppState| s.toggle_dark()),
+                )
+                .child(
+                    tool(
+                        "hdr-settings",
+                        "Settings",
+                        Some(&icons::SETTINGS),
+                        false,
+                        TOUCH,
+                        kind == Tab::Settings,
+                        p,
+                    )
+                    .on_press(|s: &mut AppState| s.set_tab(Tab::Settings)),
+                ),
+        )
+        .child(el().w_full().h(1.0).fill(p.border))
+}
+
+/// The phone drawer: the tree of this device and its servers over a dimmed page.
+fn drawer(s: &AppState, p: &Palette, top: f32, bottom: f32) -> El {
+    let scrim = el()
+        .key("drawer-scrim")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(theme::rgba(0, 0, 0, 0.5))
+        .on_press(|s: &mut AppState| s.drawer_open = false);
+    let sheet = col()
+        .key("drawer")
+        .pin(Some(0.0), Some(0.0), None, Some(0.0))
+        .w(300.0)
+        .fill(p.surface)
+        .border(1.0, p.border)
+        .pb(bottom)
+        .child(brand(p, top))
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(tree(s, p, TOUCH)),
+        );
+    col()
+        .key("drawer-root")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .child(scrim)
+        .child(sheet)
 }
 
 fn bottom_nav(s: &AppState, p: &Palette, bottom: f32) -> El {
@@ -839,707 +1117,581 @@ fn bottom_nav(s: &AppState, p: &Palette, bottom: f32) -> El {
         .child(bar)
 }
 
-// ---- Devices -------------------------------------------------------------
+// ---- the panel tree --------------------------------------------------------
 
-fn view_devices(tc: &Tcx, p: &Palette) -> El {
-    let (s, v) = (tc.s, tc.v);
-    let _ = (&s, &v);
-    let mut list = col().w_full().gap(12.0);
-    list = list.child(section_label("This Device", p));
-    list = list.child(view_this_device(tc, p));
-    list = list.child(section_label("Servers", p));
-    if s.config.servers.is_empty() {
-        list = list.child(
-            empty_with(
-                &icons::SERVER,
-                "Add a server",
-                "FileDeck connects to FileDeck servers, as Syncthing connects to its peers. \
-                 Add one to browse its files and disks.",
-                p,
-            )
-            .key(tc.k("card-add-server-empty"))
-            .child(
-                icon_button(
-                    &tc.k("btn-add-server"),
-                    "Add Server",
-                    Some(&icons::PLUS),
-                    Kind::Primary,
-                    p,
-                )
-                .on_press(act(tc.tid, |s: &mut AppState| s.open_add_server())),
-            ),
-        );
-        return list;
-    }
-    for server in &s.config.servers {
-        list = list.child(view_server_card(tc, p, server));
-    }
-    list.child(
-        icon_button(
-            &tc.k("btn-add-server"),
-            "Add Server",
-            Some(&icons::PLUS),
-            Kind::Secondary,
-            p,
-        )
-        .on_press(act(tc.tid, |s: &mut AppState| s.open_add_server())),
-    )
-}
-
-/// A phone icon for the mobile platforms, a laptop for the rest.
-fn device_icon(platform: &str) -> &'static Icon {
-    match platform {
-        "Android" | "iOS" => &icons::PHONE,
-        _ => &icons::LAPTOP,
-    }
-}
-
-fn view_this_device(tc: &Tcx, p: &Palette) -> El {
-    let (s, v) = (tc.s, tc.v);
-    let _ = (&s, &v);
-    let control = s.control;
-    let running = s.local_running();
-    let (state_label, state_color) = match (control, running) {
-        (Control::None, _) => ("Client only", p.muted),
-        (_, true) => ("Running", p.ok),
-        (_, false) => ("Stopped", p.muted),
-    };
-    let mobile = control == Control::None;
-    let pill = pill(state_label, state_color, p).key(tc.k("pill-local-state"));
-    let mut names = col()
-        .grow(1.0)
-        .shrink()
-        .gap(2.0)
-        .child(para(&s.device.name, H2, p.fg))
-        .child(muted(
-            if mobile {
-                format!("{} · client", s.device.platform)
+fn workspace(
+    s: &AppState,
+    p: &Palette,
+    node: &Node,
+    suffix: &BTreeMap<TabId, String>,
+    many: bool,
+    phone: bool,
+) -> El {
+    match node {
+        Node::Leaf(id) => {
+            let Some(t) = s.ws.panel(*id).and_then(Panel::active_tab) else {
+                return el();
+            };
+            let sfx = suffix.get(&t.id).cloned().unwrap_or_default();
+            let mut out = panel_of_tab(s, p, *id, t, sfx, phone);
+            out = out.key(format!("panel-{id}"));
+            let mut out = if many && s.ws.focus == *id {
+                out.border(1.0, p.accent_line)
             } else {
-                format!("{} · local daemon", s.device.platform)
-            },
-            p,
-        ));
-    let mut head = row().w_full().gap(10.0).items_center().child(badge(
-        device_icon(&s.device.platform),
-        40.0,
-        p.accent_tint,
-        p.accent_text,
-    ));
-    if mobile {
-        // a narrow screen has no room beside a long name, so the pill goes below it
-        names = names.child(el().h(4.0)).child(row().child(pill));
-        head = head.child(names);
-    } else {
-        head = head.child(names).child(pill);
-    }
-    let mut c = card(p).key(tc.k("card-this-device")).child(head);
-    if !mobile {
-        c = c.child(muted(
-            format!(
-                "Shared folder: {}",
-                local::short_path(&s.shared_path_in_use(), 48)
-            ),
-            p,
-        ));
-    }
-
-    match control {
-        Control::None => {
-            c = c.child(muted(
-                "This device cannot run a background daemon. Its storage is reached through a \
-                 server.",
-                p,
-            ));
-        }
-        Control::LaunchAgent | Control::Process => {
-            c = c
-                .child(
-                    field(
-                        &tc.k("input-shared-path"),
-                        "Shared folder",
-                        "/path/to/share",
-                        &s.shared_path,
-                        p,
-                    )
-                    .on_edit(|s: &mut AppState| &mut s.shared_path),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .child(
-                            button(&tc.k("btn-daemon-start"), "Start", Kind::Primary, p)
-                                .on_press(act(tc.tid, |s: &mut AppState| s.start_daemon())),
-                        )
-                        .child(
-                            button(&tc.k("btn-daemon-stop"), "Stop", Kind::Secondary, p)
-                                .on_press(act(tc.tid, |s: &mut AppState| s.stop_daemon())),
-                        )
-                        .child(
-                            button(&tc.k("btn-save-path"), "Save folder", Kind::Secondary, p)
-                                .on_press(act(tc.tid, |s: &mut AppState| s.save_shared_path())),
-                        ),
-                );
-            if s.local_busy {
-                c = c.child(muted("Working…", p));
+                out
+            };
+            if let Some(menu) = add_menu(s, p, *id) {
+                out = out.child(menu);
             }
-            if running {
-                c = c.child(
-                    button(
-                        &tc.k("btn-open-local"),
-                        "Browse this device",
-                        Kind::Secondary,
-                        p,
-                    )
-                    .on_press(act(tc.tid, |s: &mut AppState| {
-                        s.select_source(Source::Local)
-                    })),
-                );
+            if let Some(mark) = drop_mark(s, p, *id) {
+                out = out.child(mark);
             }
+            out
         }
-    }
-
-    if s.show_daemon_card {
-        let legacy = s.local.as_ref().is_some_and(|l| l.detail.legacy_detected());
-        let replace_label = if legacy {
-            "Replace legacy daemon"
-        } else {
-            "Install app daemon"
-        };
-        c = c.child(el().w_full().h(1.0).fill(p.border));
-        if let Some(l) = &s.local {
-            for line in l.detail.lines() {
-                c = c.child(muted(line, p));
-            }
-        }
-        c = c
-            .child(
-                button(&tc.k("btn-daemon-replace"), replace_label, Kind::Primary, p)
-                    .on_press(act(tc.tid, |s: &mut AppState| s.replace_legacy_daemon())),
-            )
-            .child(muted(
-                "Grant FileDeck.app Full Disk Access in System Settings > Privacy & Security.",
-                p,
-            ));
-    }
-    for line in &s.daemon_message {
-        c = c.child(para(line, SMALL, p.fg_soft));
-    }
-    c
-}
-
-fn view_server_card(tc: &Tcx, p: &Palette, server: &crate::config::ServerConfig) -> El {
-    let (s, v) = (tc.s, tc.v);
-    let _ = (&s, &v);
-    let active = v.source == Some(Source::Server(server.id.clone()));
-    let (state, color) = match (active, &v.conn) {
-        (false, _) => ("Saved", p.muted),
-        (true, Conn::Connected) => ("Connected", p.ok),
-        (true, Conn::Connecting) => ("Connecting…", p.accent_text),
-        (true, Conn::Failed(_)) => ("Offline", p.danger),
-        (true, Conn::Idle) => ("Saved", p.muted),
-    };
-    let id = server.id.clone();
-    let id_remove = server.id.clone();
-    let confirming = s.confirm_remove.as_deref() == Some(server.id.as_str());
-    let mut c = card(p)
-        .key(tc.k(&format!("server-{}", server.id)))
-        .border(
-            if active { 1.5 } else { 1.0 },
-            if active { p.accent } else { p.border },
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(10.0)
-                .items_center()
-                .child(badge(&icons::SERVER, 40.0, p.accent_tint, p.accent_text))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .shrink()
-                        .gap(2.0)
-                        .child(para(&server.name, H2, p.fg))
-                        .child(muted(&server.address, p)),
-                )
-                .child(pill(state, color, p)),
-        );
-    if let (true, Conn::Failed(e)) = (active, &v.conn) {
-        c = c.child(para(e, SMALL, p.danger));
-    }
-    c = c.child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .child(
-                icon_button(
-                    &tc.k(&format!("btn-open-{}", server.id)),
-                    if active { "Reconnect" } else { "Connect" },
-                    Some(&icons::REFRESH),
-                    Kind::Primary,
-                    p,
-                )
-                .on_press(act(tc.tid, move |s: &mut AppState| s.select_server(&id))),
-            )
-            .child(
-                icon_button(
-                    &tc.k(&format!("btn-remove-{}", server.id)),
-                    if confirming {
-                        "Confirm remove"
-                    } else {
-                        "Remove"
-                    },
-                    Some(&icons::TRASH),
-                    Kind::Danger,
-                    p,
-                )
-                .on_press(act(tc.tid, move |s: &mut AppState| {
-                    s.remove_server(&id_remove)
-                })),
-            ),
-    );
-    if active && v.conn == Conn::Connected {
-        c = c.child(section_label("Nodes", p));
-        if v.nodes.is_empty() {
-            c = c.child(muted("This server has no nodes yet.", p));
-        }
-        for node in &v.nodes {
-            let selected = v.selected_node.as_deref() == Some(node.name.as_str());
-            let name = node.name.clone();
-            let meta = format!(
-                "{} | {} | {}",
-                if node.online { "online" } else { "offline" },
-                node.os.as_deref().unwrap_or("unknown"),
-                node.version.as_deref().unwrap_or("-")
-            );
-            c = c.child(
-                row()
-                    .key(tc.k(&format!("node-{}", node.name)))
-                    .role("button")
-                    .label(&node.name)
+        Node::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } => {
+            let a = workspace(s, p, first, suffix, many, phone)
+                .grow(*ratio)
+                .min_w(0.0)
+                .min_h(0.0);
+            let b = workspace(s, p, second, suffix, many, phone)
+                .grow(1.0 - *ratio)
+                .min_w(0.0)
+                .min_h(0.0);
+            match axis {
+                Axis::Row => row()
                     .w_full()
-                    .min_h(TOUCH)
-                    .px(12.0)
-                    .py(8.0)
-                    .gap(10.0)
-                    .items_center()
-                    .radius(RADIUS_BTN)
-                    .fill(if selected { p.accent_tint } else { p.surface2 })
-                    .border(1.0, if selected { p.accent_line } else { p.border })
-                    .on_press(act(tc.tid, move |s: &mut AppState| {
-                        s.select_node(name.clone())
-                    }))
-                    .child(glyph(
-                        &icons::SERVER,
-                        20.0,
-                        if node.online { p.accent_text } else { p.muted },
-                    ))
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .shrink()
-                            .gap(2.0)
-                            .child(para(&node.name, BODY, p.fg))
-                            .child(muted(meta, p)),
-                    )
-                    .child(dot(if node.online { p.ok } else { p.danger })),
-            );
+                    .grow(1.0)
+                    .gap(theme::GUTTER)
+                    .child(a)
+                    .child(b),
+                Axis::Column => col()
+                    .h_full()
+                    .grow(1.0)
+                    .gap(theme::GUTTER)
+                    .child(a)
+                    .child(b),
+            }
         }
     }
-    c
 }
 
-// ---- Add Server ----------------------------------------------------------
-
-fn view_add_server(tc: &Tcx, p: &Palette) -> El {
-    let (s, v) = (tc.s, tc.v);
-    let _ = (&s, &v);
-    let mut form = card(p)
-        .key(tc.k("form-add-server"))
-        .child(para("Connect to a FileDeck server", H2, p.fg))
-        .child(muted("Server name", p))
-        .child(
-            field(
-                &tc.k("input-server-name"),
-                "Server name",
-                "Office server",
-                &s.server_name,
-                p,
-            )
-            .on_edit(|s: &mut AppState| &mut s.server_name),
-        )
-        .child(muted("Address", p))
-        .child(
-            field(
-                &tc.k("input-server-address"),
-                "Server address",
-                "https://server.example.com:8080",
-                &s.server_address,
-                p,
-            )
-            .on_edit(|s: &mut AppState| &mut s.server_address),
-        )
-        .child(muted("Access token (optional)", p))
-        .child(
-            field(
-                &tc.k("input-server-token"),
-                "Access token",
-                "Optional",
-                &s.server_token,
-                p,
-            )
-            .secure()
-            .on_edit(|s: &mut AppState| &mut s.server_token),
-        );
-    if let Some(e) = &s.form_error {
-        form = form.child(para(e, SMALL, p.danger).key(tc.k("form-error")));
+/// One file panel: its two-row header over the view of its active tab.
+fn panel_of_tab(
+    s: &AppState,
+    p: &Palette,
+    id: PanelId,
+    tab: &TabEntry,
+    sfx: String,
+    phone: bool,
+) -> El {
+    let Some(panel) = s.ws.panel(id) else {
+        return el();
+    };
+    let c = Tcx {
+        s,
+        v: s.view_of(tab.id),
+        tid: tab.id,
+        sfx,
+        phone,
+    };
+    let body = views::tab_body(&c, tab.kind, p);
+    let mut out = col()
+        .key(format!("panel-{id}"))
+        .w_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .child(panel_bar(&c, panel, tab.kind, p))
+        .child(body);
+    if phone {
+        // a phone page stacks the top bar, this panel and the bottom bar: it takes what is left
+        out = out.grow(1.0).fill(p.bg);
+    } else {
+        out = out
+            .h_full()
+            .fill(p.surface)
+            .radius(RADIUS)
+            .border(1.0, p.border)
+            .clip_rounded(RADIUS);
     }
-    form.child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .child(
-                icon_button(
-                    &tc.k("btn-save-server"),
-                    "Add Server",
-                    Some(&icons::PLUS),
-                    Kind::Primary,
-                    p,
-                )
-                .on_press(act(tc.tid, |s: &mut AppState| s.submit_server())),
+    out
+}
+
+/// The header of a panel: tabs and address, then the actions.
+fn panel_bar(c: &Tcx, panel: &Panel, kind: Tab, p: &Palette) -> El {
+    let phone = c.phone;
+    let strip_h = if phone { 44.0 } else { STRIP_HEIGHT };
+    let mut strip = row()
+        .key(format!("strip-{}", panel.id))
+        .w_full()
+        .h(strip_h)
+        .px(if phone { 12.0 } else { 8.0 })
+        .gap(6.0)
+        .items_center();
+    // a panel that is alone with one tab shows its address only, as the web app does
+    let chips = !phone && (panel.tabs.len() > 1 || c.s.ws.panels.len() > 1);
+    if chips {
+        let lit = c.s.ws.focus == panel.id;
+        for (i, t) in panel.tabs.iter().enumerate() {
+            strip = strip.child(tab_chip(c.s, p, t, i == panel.active, lit));
+        }
+    }
+    strip = strip.child(if kind.is_data() {
+        address_bar(c, p)
+    } else {
+        line(
+            match kind {
+                Tab::AddServer => "Add Server",
+                other => other.label(),
+            },
+            H2,
+            p.fg,
+        )
+        .grow(1.0)
+    });
+    let mut bar = col().w_full().child(strip);
+    if let Some(actions) = actions_row(c, panel, kind, p) {
+        bar = bar.child(actions);
+    }
+    // the bar is 72 points on a desktop: 36 for the strip, 35 for the actions, 1 for the rule
+    let _ = (BAR_HEIGHT, BAR_ROW_H);
+    bar.child(el().w_full().h(1.0).fill(p.border))
+}
+
+fn tab_chip(s: &AppState, p: &Palette, t: &TabEntry, active: bool, lit: bool) -> El {
+    let tid = t.id;
+    let fg = if active { p.accent_text } else { p.fg_soft };
+    let mut chip = row()
+        .key(format!("ptab-{tid}"))
+        .role("tab")
+        .label(tab_title(s, tid, t.kind))
+        .h(26.0)
+        .px(8.0)
+        .gap(6.0)
+        .items_center()
+        .radius(RADIUS_BTN)
+        .fill(if active {
+            p.accent_tint
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if active && lit {
+                p.accent_line
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .on_drag(move |s: &mut AppState, d: &mut Drag, _tx: &mut Tx| {
+            let [x, y] = d.window_point();
+            match d.phase {
+                Phase::Down => s.tab_drag_start(tid, x, y),
+                Phase::Move => s.tab_drag_move(x, y, d.dx, d.dy),
+                Phase::Up => s.tab_drag_end(x, y, d.cancelled(), d.screen_point()),
+            }
+        })
+        .child(glyph(nav_icon(t.kind), 14.0, fg))
+        .child(line(tab_title(s, tid, t.kind), CELL, fg));
+    if active && s.can_pop_out() {
+        chip = chip.child(
+            tab_icon(
+                &format!("popout-{tid}"),
+                "Open in a new window",
+                &icons::EXTERNAL,
+                p,
             )
-            .child(
-                button(&tc.k("btn-cancel-server"), "Cancel", Kind::Secondary, p)
-                    .on_press(act(tc.tid, |s: &mut AppState| s.cancel_add_server())),
-            ),
+            .on_press(move |s: &mut AppState| s.pop_out(tid)),
+        );
+    }
+    chip.child(
+        tab_icon(&format!("close-{tid}"), "Close tab", &icons::CLOSE, p)
+            .on_press(move |s: &mut AppState| s.close_tab(tid)),
     )
 }
 
-// ---- data tabs -----------------------------------------------------------
+fn tab_icon(key: &str, label: &str, mark: &'static Icon, p: &Palette) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .w(22.0)
+        .h(22.0)
+        .radius(11.0)
+        .items_center()
+        .justify_center()
+        .motion(motion::SNAPPY)
+        .child(glyph(mark, 14.0, p.muted))
+}
 
-fn need_node(tc: &Tcx, p: &Palette) -> Option<El> {
-    let (s, v) = (tc.s, tc.v);
-    let _ = (&s, &v);
-    if v.selected_node.is_some() {
-        return None;
+/// The address bar: the path as pressable parts, or a text field while the user types.
+fn address_bar(c: &Tcx, p: &Palette) -> El {
+    let (tid, v) = (c.tid, c.v);
+    let h = if c.phone { 40.0 } else { TOOL_H };
+    if v.editing_address {
+        return text_input(&v.address, CELL)
+            .key(c.k("input-address"))
+            .label("Address")
+            .color(p.fg)
+            .single_line()
+            .align_y(Align::Center)
+            .grow(1.0)
+            .min_w(0.0)
+            .h(h)
+            .px(10.0)
+            .radius(RADIUS_BTN)
+            .fill(p.surface2)
+            .border(1.0, p.accent_line)
+            .on_edit(edit_access(move |s: &mut AppState| s.address_mut(tid)))
+            .on_submit(move |s: &mut AppState, _tx: &mut Tx| {
+                s.focus_tab(tid);
+                s.submit_address();
+            });
+    }
+    let root = match &v.source {
+        Some(Source::Local) => "This Device".to_owned(),
+        _ => v.selected_node.clone().unwrap_or_else(|| "Node".to_owned()),
+    };
+    let trail = local_fs::crumbs(&v.current_path, &root);
+    let keep = if c.phone { 3 } else { 5 };
+    let mut shown: Vec<Option<(usize, &local_fs::Crumb)>> = Vec::new();
+    if trail.len() > keep {
+        shown.push(Some((0, &trail[0])));
+        shown.push(None);
+        let from = trail.len() - (keep - 2);
+        shown.extend(trail.iter().enumerate().skip(from).map(Some));
+    } else {
+        shown.extend(trail.iter().enumerate().map(Some));
+    }
+    let last = trail.len() - 1;
+    let mut bar = row()
+        .key(c.k("crumbs"))
+        .grow(1.0)
+        .min_w(0.0)
+        .h(h)
+        .px(4.0)
+        .gap(2.0)
+        .items_center()
+        .radius(RADIUS_BTN)
+        .fill(p.surface2)
+        .border(1.0, p.border);
+    for (n, item) in shown.into_iter().enumerate() {
+        if n > 0 {
+            bar = bar.child(text("/").font(CELL).color(p.muted));
+        }
+        bar = match item {
+            None => bar.child(text("…").font(CELL).color(p.muted)),
+            Some((i, crumb)) => {
+                let path = crumb.path.clone();
+                bar.child(
+                    row()
+                        .key(c.k(&format!("crumb-{i}")))
+                        .role("button")
+                        .label(&crumb.label)
+                        .h(h - 6.0)
+                        .px(6.0)
+                        .items_center()
+                        .radius(4.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .motion(motion::SNAPPY)
+                        .on_press(act(tid, move |s: &mut AppState| s.open_dir(path.clone())))
+                        .child(line(
+                            &crumb.label,
+                            if i == last { CELL_BOLD } else { CELL },
+                            if i == last { p.fg } else { p.fg_soft },
+                        )),
+                )
+            }
+        };
+    }
+    bar.child(
+        el().key(c.k("addr-edit"))
+            .role("button")
+            .label("Edit the address")
+            .grow(1.0)
+            .h_full()
+            .min_w(8.0)
+            .on_press(act(tid, |s: &mut AppState| s.edit_address())),
+    )
+}
+
+/// The toolbar of a panel: navigation on the left, the other views and the layout on the right.
+fn actions_row(c: &Tcx, panel: &Panel, kind: Tab, p: &Palette) -> Option<El> {
+    let (tid, pid) = (c.tid, panel.id);
+    if c.phone {
+        return match kind {
+            Tab::Browse | Tab::Sizes | Tab::Pressure | Tab::Cleanup => {
+                let mut r = phone_actions().child(
+                    tool(
+                        &c.k("btn-up"),
+                        "Up",
+                        Some(&icons::UP),
+                        false,
+                        TOUCH,
+                        false,
+                        p,
+                    )
+                    .on_press(act(tid, |s: &mut AppState| s.go_up())),
+                );
+                r = r.child(
+                    tool(
+                        &c.k("btn-refresh"),
+                        "Refresh",
+                        Some(&icons::REFRESH),
+                        false,
+                        TOUCH,
+                        false,
+                        p,
+                    )
+                    .on_press(act(tid, |s: &mut AppState| s.refresh())),
+                );
+                if kind == Tab::Browse {
+                    r = r.child(filter_input(c, p, TOUCH - 8.0));
+                } else {
+                    r = r.child(busy_note(c, p));
+                }
+                Some(r)
+            }
+            Tab::Devices => Some(
+                phone_actions()
+                    .child(
+                        tool(
+                            &c.k("btn-refresh"),
+                            "Refresh",
+                            Some(&icons::REFRESH),
+                            false,
+                            TOUCH,
+                            false,
+                            p,
+                        )
+                        .on_press(act(tid, |s: &mut AppState| s.refresh())),
+                    )
+                    .child(el().grow(1.0))
+                    .child(
+                        tool(
+                            &c.k("btn-add-server-bar"),
+                            "Add Server",
+                            Some(&icons::PLUS),
+                            true,
+                            TOUCH - 8.0,
+                            false,
+                            p,
+                        )
+                        .on_press(act(tid, |s: &mut AppState| s.open_add_server())),
+                    ),
+            ),
+            Tab::Settings | Tab::AddServer => None,
+        };
+    }
+    let h = TOOL_H;
+    let mut r = row()
+        .key(c.k("actions"))
+        .w_full()
+        .h(BAR_ROW_H - 1.0)
+        .px(8.0)
+        .gap(6.0)
+        .items_center();
+    if kind.is_data() {
+        r = r.child(
+            tool(&c.k("btn-up"), "Up", Some(&icons::UP), true, h, false, p)
+                .on_press(act(tid, |s: &mut AppState| s.go_up())),
+        );
+    }
+    if !matches!(kind, Tab::Settings | Tab::AddServer) {
+        r = r.child(
+            tool(
+                &c.k("btn-refresh"),
+                "Refresh",
+                Some(&icons::REFRESH),
+                true,
+                h,
+                false,
+                p,
+            )
+            .on_press(act(tid, |s: &mut AppState| s.refresh())),
+        );
+    }
+    if kind == Tab::Browse {
+        r = r.child(filter_input(c, p, h));
+    } else {
+        r = r.child(busy_note(c, p));
+    }
+    r = r.child(el().grow(1.0));
+    if kind.is_data() {
+        for (key, label, mark, to) in [
+            ("btn-sizes", "Sizes", &icons::SIZES, Tab::Sizes),
+            ("btn-pressure", "Disk", &icons::DISK, Tab::Pressure),
+            ("btn-cleanup", "Cleanup", &icons::TRASH, Tab::Cleanup),
+        ] {
+            r = r.child(
+                tool(&c.k(key), label, Some(mark), true, h, kind == to, p)
+                    .on_press(act(tid, move |s: &mut AppState| s.set_tab(to))),
+            );
+        }
+    }
+    let chips = panel.tabs.len() > 1 || c.s.ws.panels.len() > 1;
+    if !chips && c.s.can_pop_out() {
+        r = r.child(
+            tool(
+                &format!("popout-{tid}"),
+                "Window",
+                Some(&icons::EXTERNAL),
+                true,
+                h,
+                false,
+                p,
+            )
+            .on_press(move |s: &mut AppState| s.pop_out(tid)),
+        );
     }
     Some(
-        empty(
-            "No node selected",
-            "Open Devices, connect to a server and pick a node.",
-            p,
+        r.child(
+            tool(
+                &c.k("btn-split"),
+                "Split",
+                Some(&icons::SPLIT),
+                true,
+                h,
+                false,
+                p,
+            )
+            .on_press(move |s: &mut AppState| s.split_panel(pid)),
         )
         .child(
-            button(&tc.k("btn-go-devices"), "Go to Devices", Kind::Secondary, p)
-                .on_press(act(tc.tid, |s: &mut AppState| s.set_tab(Tab::Devices))),
+            tool(
+                &format!("add-{pid}"),
+                "Tab",
+                Some(&icons::PLUS),
+                true,
+                h,
+                false,
+                p,
+            )
+            .on_press(move |s: &mut AppState| s.toggle_add_menu(pid)),
         ),
     )
 }
 
-fn row_card(p: &Palette) -> El {
-    row()
-        .w_full()
-        .min_w(0.0)
-        .px(12.0)
-        .py(10.0)
-        .gap(10.0)
-        .items_center()
+fn phone_actions() -> El {
+    row().w_full().h(52.0).px(4.0).gap(2.0).items_center()
+}
+
+/// "Loading…" while a fetch of this tab is out.
+fn busy_note(c: &Tcx, p: &Palette) -> El {
+    if c.v.busy() {
+        text("Loading…").font(SMALL).color(p.muted)
+    } else {
+        el()
+    }
+}
+
+fn filter_input(c: &Tcx, p: &Palette, h: f32) -> El {
+    let tid = c.tid;
+    let input = text_input(&c.v.filter, CELL)
+        .key(c.k("input-filter"))
+        .label("Filter")
+        .placeholder("Filter", p.muted)
+        .color(p.fg)
+        .single_line()
+        .align_y(Align::Center)
+        .h(h)
+        .px(10.0)
         .radius(RADIUS_BTN)
-        .fill(p.surface)
+        .fill(p.surface2)
         .border(1.0, p.border)
+        .on_edit(edit_access(move |s: &mut AppState| s.filter_mut(tid)));
+    if c.phone {
+        input.grow(1.0).min_w(0.0)
+    } else {
+        input.w(180.0).min_w(180.0)
+    }
 }
 
-fn view_browse(tc: &Tcx, p: &Palette) -> El {
-    let (s, v) = (tc.s, tc.v);
-    let _ = (&s, &v);
-    if let Some(e) = need_node(tc, p) {
-        return e;
+/// The row of view kinds under the bar after a press on "Tab".
+fn add_menu(s: &AppState, p: &Palette, panel: PanelId) -> Option<El> {
+    if s.add_menu != Some(panel) {
+        return None;
     }
-    let mut list = col().w_full().gap(6.0).child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .items_center()
-            .child(
-                icon_button(&tc.k("btn-up"), "Up", Some(&icons::UP), Kind::Secondary, p)
-                    .on_press(act(tc.tid, |s: &mut AppState| s.go_up())),
-            )
-            .child(
-                muted(format!("Path: {}", v.current_path), p)
-                    .grow(1.0)
-                    .shrink(),
-            ),
-    );
-    if v.entries.is_empty() {
-        let note = if v.loading.list {
-            "Loading…"
-        } else {
-            "Folder is empty"
-        };
-        return list.child(para(note, BODY, p.muted));
-    }
-    for entry in &v.entries {
-        let path = entry.path.clone();
-        let label = if entry.is_dir {
-            format!("{}/", entry.name)
-        } else {
-            format!("{} ({})", entry.name, format_bytes(entry.size))
-        };
-        let mut item = row_card(p)
-            .key(tc.k(&format!("entry-{}", entry.path)))
-            .child(glyph(
-                if entry.is_dir {
-                    &icons::FOLDER
-                } else {
-                    &icons::FILE
-                },
-                20.0,
-                if entry.is_dir { p.accent_text } else { p.muted },
-            ))
-            .child(
-                para(label, BODY, if entry.is_dir { p.accent_text } else { p.fg })
-                    .grow(1.0)
-                    .shrink(),
-            );
-        if entry.is_dir {
-            item = item
+    let mut menu = row()
+        .key(format!("menu-{panel}"))
+        .absolute(8.0, BAR_HEIGHT + 2.0)
+        .gap(4.0)
+        .padding(6.0)
+        .radius(RADIUS)
+        .fill(p.surface2)
+        .border(1.0, p.border_strong);
+    for kind in Tab::ALL {
+        menu = menu.child(
+            row()
+                .key(format!("add-{panel}-{}", kind.key()))
                 .role("button")
-                .on_press(act(tc.tid, move |s: &mut AppState| {
-                    s.open_dir(path.clone())
-                }));
-        }
-        list = list.child(item);
-    }
-    list
-}
-
-fn view_sizes(tc: &Tcx, p: &Palette) -> El {
-    let (s, v) = (tc.s, tc.v);
-    let _ = (&s, &v);
-    if let Some(e) = need_node(tc, p) {
-        return e;
-    }
-    let max_bytes = v
-        .du_entries
-        .iter()
-        .map(|d| d.disk_bytes.max(d.bytes))
-        .max()
-        .unwrap_or(1)
-        .max(1);
-    let mut list = col().w_full().gap(8.0);
-    if v.du_entries.is_empty() {
-        let note = if v.loading.du {
-            "Loading…"
-        } else {
-            "No cached sizes"
-        };
-        return list.child(para(note, BODY, p.muted));
-    }
-    for item in &v.du_entries {
-        let size = item.disk_bytes.max(item.bytes);
-        let frac = ((size as f32) / (max_bytes as f32)).clamp(0.02, 1.0);
-        let suffix = if item.stale { " (stale)" } else { "" };
-        list = list.child(
-            col()
-                .key(tc.k(&format!("du-{}", item.path)))
-                .w_full()
-                .px(12.0)
-                .py(10.0)
+                .label(kind.label())
+                .h(30.0)
+                .px(10.0)
+                .items_center()
                 .radius(RADIUS_BTN)
-                .fill(p.surface)
-                .border(1.0, p.border)
+                .on_press(move |s: &mut AppState| s.add_tab(panel, kind))
                 .gap(6.0)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(10.0)
-                        .items_center()
-                        .child(glyph(&icons::FOLDER, 20.0, p.accent_text))
-                        .child(para(&item.path, BODY, p.fg).grow(1.0).shrink())
-                        .child(muted(format!("{}{}", format_bytes(size), suffix), p)),
-                )
-                .child(
-                    el().w_full()
-                        .h(6.0)
-                        .radius(3.0)
-                        .fill(p.surface3)
-                        .child(el().w_frac(frac).h(6.0).radius(3.0).fill(p.accent)),
-                ),
+                .child(glyph(nav_icon(kind), 14.0, p.accent_text))
+                .child(text(kind.label()).font(NAV).color(p.fg)),
         );
     }
-    list
+    Some(menu)
 }
 
-fn view_pressure(tc: &Tcx, p: &Palette) -> El {
-    let (s, v) = (tc.s, tc.v);
-    let _ = (&s, &v);
-    if let Some(e) = need_node(tc, p) {
-        return e;
-    }
-    let mut list = col().w_full().gap(8.0);
-    let Some(snap) = &v.pressure else {
-        let note = if v.loading.pressure {
-            "Loading…"
-        } else {
-            "No disk pressure data"
-        };
-        return list.child(para(note, BODY, p.muted));
-    };
-    list = list.child(muted(
-        format!("Node {} | state: {}", snap.node, snap.state),
-        p,
-    ));
-    for disk in &snap.disks {
-        let stats = [
-            format!("Util {:.1}%", disk.util),
-            format!("PSI10 {:.2}%", disk.psi_full_10),
-            format!("Read {:.1} MB/s", disk.read_mb_s),
-            format!("Write {:.1} MB/s", disk.write_mb_s),
-        ];
-        let mut body = col()
-            .grow(1.0)
-            .shrink()
-            .gap(2.0)
-            .child(para(disk.name.clone(), BODY, p.fg));
-        for st in stats {
-            body = body.child(para(st, SMALL, p.fg_soft));
-        }
-        list = list.child(
-            row_card(p)
-                .key(tc.k(&format!("disk-{}", disk.name)))
-                .child(glyph(&icons::DISK, 20.0, p.accent_text))
-                .child(body),
-        );
-    }
-    list
-}
-
-fn view_cleanup(tc: &Tcx, p: &Palette) -> El {
-    let (s, v) = (tc.s, tc.v);
-    let _ = (&s, &v);
-    if let Some(e) = need_node(tc, p) {
-        return e;
-    }
-    let mut list = col().w_full().gap(8.0).child(muted(
-        "Nothing is deleted directly. Approved items move to FileDeck trash.",
-        p,
-    ));
-    if v.cleanup.is_empty() && v.loading.cleanup {
-        list = list.child(para("Loading…", BODY, p.muted));
-    }
-    for group in &v.cleanup {
-        list = list.child(para(
-            format!(
-                "{} ({}) - {}",
-                group.category,
-                format_bytes(group.total_bytes),
-                group.reason
-            ),
-            BODY,
-            p.fg,
-        ));
-        for item in &group.items {
-            let checked = v.selected_cleanup.contains(&item.path);
-            let path = item.path.clone();
-            let mark = if checked {
-                &icons::CHECK_BOX
-            } else {
-                &icons::EMPTY_BOX
+/// The cue for where a dragged tab would land in this panel.
+fn drop_mark(s: &AppState, p: &Palette, panel: PanelId) -> Option<El> {
+    let d = s.drag.filter(|d| d.moved)?;
+    let target = d.target?;
+    let g = s.geometry();
+    let (_, rect) = g.panels.iter().find(|(id, _)| *id == panel)?;
+    let [w, h] = [rect[2], rect[3]];
+    let body_h = (h - BAR_HEIGHT).max(1.0);
+    let tint = p.accent_tint;
+    match target {
+        DropTarget::Split { panel: on, side } if on == panel => {
+            let (l, t, r, b) = match side {
+                Side::Left => (0.0, BAR_HEIGHT, w * (1.0 - 0.5), 0.0),
+                Side::Right => (w * 0.5, BAR_HEIGHT, 0.0, 0.0),
+                Side::Top => (0.0, BAR_HEIGHT, 0.0, body_h * 0.5),
+                Side::Bottom => (0.0, BAR_HEIGHT + body_h * 0.5, 0.0, 0.0),
             };
-            list = list.child(
-                row_card(p)
-                    .key(tc.k(&format!("cleanup-{}", item.path)))
-                    .role("checkbox")
-                    .fill(if checked { p.accent_tint } else { p.surface })
-                    .border(1.0, if checked { p.accent_line } else { p.border })
-                    .on_press(act(tc.tid, move |s: &mut AppState| {
-                        s.toggle_cleanup_item(&path)
-                    }))
-                    .child(glyph(
-                        mark,
-                        20.0,
-                        if checked { p.accent_text } else { p.muted },
-                    ))
-                    .child(
-                        para(
-                            format!("{} ({})", item.path, format_bytes(item.bytes)),
-                            BODY,
-                            p.fg,
-                        )
-                        .grow(1.0)
-                        .shrink(),
-                    ),
-            );
-        }
-    }
-    list.child(
-        el().key(tc.k("btn-approve-trash"))
-            .role("button")
-            .label("Move selected to trash")
-            .w_full()
-            .h(TOUCH)
-            .radius(RADIUS_BTN)
-            .fill(p.accent_fill)
-            .child(
-                row()
-                    .w_full()
-                    .h_full()
-                    .items_center()
-                    .justify_center()
-                    .gap(8.0)
-                    .child(glyph(&icons::TRASH, 18.0, p.on_accent))
-                    .child(
-                        text(format!(
-                            "Move {} selected to trash",
-                            v.selected_cleanup.len()
-                        ))
-                        .font(BODY)
-                        .color(p.on_accent),
-                    ),
+            Some(
+                el().key(format!("drop-split-{panel}"))
+                    .pin(Some(l), Some(t), Some(r), Some(b))
+                    .radius(RADIUS)
+                    .fill(tint)
+                    .border(2.0, p.accent),
             )
-            .on_press(act(tc.tid, |s: &mut AppState| s.approve_selected_cleanup())),
-    )
+        }
+        DropTarget::Strip { panel: on, index } if on == panel => {
+            let tabs: Vec<&(PanelId, TabId, [f32; 4])> =
+                g.tabs.iter().filter(|(pid, _, _)| *pid == panel).collect();
+            let x = match tabs.get(index) {
+                Some((_, _, r)) => r[0] - rect[0] - 2.0,
+                None => tabs
+                    .last()
+                    .map_or(6.0, |(_, _, r)| r[0] + r[2] - rect[0] + 2.0),
+            };
+            Some(
+                el().key(format!("drop-strip-{panel}"))
+                    .absolute(x.max(0.0), 5.0)
+                    .w(3.0)
+                    .h(STRIP_HEIGHT - 10.0)
+                    .radius(2.0)
+                    .fill(p.accent),
+            )
+        }
+        _ => None,
+    }
 }
-
-// ---- Settings ------------------------------------------------------------
 
 /// The release version. The build scripts pass `FILEDECK_VERSION_NAME`, which is the tag.
 pub fn version() -> &'static str {
     option_env!("FILEDECK_VERSION_NAME").unwrap_or(env!("CARGO_PKG_VERSION"))
-}
-
-fn view_settings(tc: &Tcx, p: &Palette) -> El {
-    let (s, v) = (tc.s, tc.v);
-    let _ = (&s, &v);
-    let dark = p.dark;
-    let toggle = icon_button(
-        "btn-toggle-theme",
-        if dark {
-            "Switch to light"
-        } else {
-            "Switch to dark"
-        },
-        Some(if dark { &icons::SUN } else { &icons::MOON }),
-        Kind::Secondary,
-        p,
-    )
-    .on_press(act(tc.tid, move |s: &mut AppState| s.set_dark(!dark)));
-    let mut about = card(p)
-        .child(para("About", H2, p.fg))
-        .child(muted(format!("FileDeck {}", version()), p));
-    // the path of the settings file means nothing on a phone, where no user can open it
-    if !s.is_mobile() {
-        about = about.child(muted(
-            match s.config_path() {
-                Some(path) => format!("Settings file: {path}"),
-                None => "Settings are kept in memory only on this device.".to_owned(),
-            },
-            p,
-        ));
-    }
-    col()
-        .w_full()
-        .gap(12.0)
-        .child(card(p).child(para("Appearance", H2, p.fg)).child(toggle))
-        .child(about)
 }

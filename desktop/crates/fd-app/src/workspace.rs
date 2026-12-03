@@ -23,7 +23,9 @@ pub type TabId = u64;
 pub type PanelId = u64;
 
 /// Height of a panel's tab strip, in points.
-pub const STRIP_HEIGHT: f32 = 38.0;
+pub const STRIP_HEIGHT: f32 = crate::theme::BAR_ROW_H;
+/// Height of the whole header of a panel (the strip and the action row).
+pub const BAR_HEIGHT: f32 = crate::theme::BAR_H;
 /// How much of a panel's width (or height) is an edge drop zone.
 pub const EDGE_FRACTION: f32 = 0.25;
 
@@ -465,9 +467,9 @@ impl Geometry {
             let index = own.iter().filter(|(_, _, r)| r[0] + r[2] / 2.0 < x).count();
             return Some(DropTarget::Strip { panel, index });
         }
-        let body_h = (rect[3] - STRIP_HEIGHT).max(1.0);
+        let body_h = (rect[3] - BAR_HEIGHT).max(1.0);
         let fx = (x - rect[0]) / rect[2].max(1.0);
-        let fy = (y - rect[1] - STRIP_HEIGHT) / body_h;
+        let fy = (y - rect[1] - BAR_HEIGHT) / body_h;
         let side = if fx < EDGE_FRACTION {
             Some(Side::Left)
         } else if fx > 1.0 - EDGE_FRACTION {
