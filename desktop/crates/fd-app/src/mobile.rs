@@ -216,31 +216,37 @@ impl AppState {
         }
     }
 
-    /// Records what the shell says. A change from denied to granted loads the folder again.
-    pub fn set_storage_access(&mut self, now: StorageAccess) {
+    /// Records what the shell says. Returns true when the state changed, and reloads the folder
+    /// when access moves from denied to granted.
+    pub fn set_storage_access(&mut self, now: StorageAccess) -> bool {
         let before = std::mem::replace(&mut self.storage_access, now);
-        if before != now && now == StorageAccess::Granted && self.is_local_view() {
+        if before == now {
+            return false;
+        }
+        if now == StorageAccess::Granted && self.is_local_view() {
             self.refresh();
         }
+        true
     }
 }
 
-/// Reads the access file about once a second, on Android only. It also reads on the first poll
-/// and when the app comes back, because the poll runs again then.
-pub fn sync_storage_access(s: &mut AppState, now: f64) {
+/// Reads the access file about once a second, on Android only. Returns true when the state
+/// changed so the host redraws and arms pacing without waiting for a touch.
+pub fn sync_storage_access(s: &mut AppState, now: f64) -> bool {
     if !cfg!(target_os = "android") {
-        return;
+        return false;
     }
     if s.storage_polled
         .is_some_and(|t| now - t < STORAGE_POLL_SECS && now >= t)
     {
-        return;
+        return false;
     }
     s.storage_polled = Some(now);
     if let Some(dir) = config_dir(&DirEnv::system()) {
         let read = read_storage_access(&dir);
-        s.set_storage_access(read);
+        return s.set_storage_access(read);
     }
+    false
 }
 
 #[cfg(test)]

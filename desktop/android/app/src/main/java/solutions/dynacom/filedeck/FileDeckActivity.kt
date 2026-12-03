@@ -46,6 +46,7 @@ class FileDeckActivity : RuneActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        requestFile.delete()
         publishStorageAccess()
         scheduleBarSync()
     }

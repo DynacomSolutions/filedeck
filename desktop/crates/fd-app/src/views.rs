@@ -406,7 +406,7 @@ const AGENT_TOKEN_HINT: &str =
     "Must match the server's FILEDECK_AGENT_TOKEN (at least 16 characters).";
 
 const SHARE_HINT: &str = "Off by default. Runs the sharing service on this device with this \
-     server's access token. Add this device to the server's node list to connect.";
+     server's agent token. Add this device to the server's node list to connect.";
 
 /// The switch that shares this device with a server. A phone cannot run the sharing service,
 /// so it gets a note and no switch.
