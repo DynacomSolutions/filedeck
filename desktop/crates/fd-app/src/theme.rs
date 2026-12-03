@@ -72,7 +72,7 @@ pub fn palette(dark: bool) -> Palette {
             border_strong: rgba(255, 255, 255, 0.18),
             fg: rgb(0xff, 0xff, 0xff),
             fg_soft: rgba(255, 255, 255, 0.78),
-            muted: rgb(0x73, 0x73, 0x73),
+            muted: rgb(0x8c, 0x8c, 0x92),
             accent: rgb(0x4f, 0x8c, 0xff),
             accent_text: rgb(0xa7, 0xc7, 0xff),
             accent_fill: rgb(0x25, 0x63, 0xeb),
@@ -114,8 +114,10 @@ pub const RADIUS_BTN: f32 = 6.0;
 pub const WIDE_BREAKPOINT: f32 = 720.0;
 /// Sidebar width. The web sidebar is 15 rem.
 pub const SIDEBAR_WIDTH: f32 = 224.0;
-/// Touch targets stay at 44 points, as in the web app's `button.btn`.
-pub const TOUCH: f32 = 44.0;
+/// Touch targets are 48 points, the Android minimum (the web app's `button.btn` is 44).
+pub const TOUCH: f32 = 48.0;
+/// A phone is the mobile layout until its short side reaches this size, in points.
+pub const TABLET_SHORT_SIDE: f32 = 600.0;
 
 pub const H1: TextStyle = TextStyle::new(20.0, 700.0);
 pub const H2: TextStyle = TextStyle::new(15.0, 700.0);
@@ -125,9 +127,41 @@ pub const SMALL: TextStyle = TextStyle::new(12.0, 500.0);
 pub const SECTION: TextStyle = TextStyle::new(11.0, 700.0);
 pub const NAV: TextStyle = TextStyle::new(11.0, 600.0);
 
+/// Relative luminance of a colour held in linear light.
+#[cfg(test)]
+fn luminance(c: Color) -> f32 {
+    0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+}
+
+/// WCAG contrast ratio of `fg` on an opaque `bg`.
+#[cfg(test)]
+fn contrast(fg: Color, bg: Color) -> f32 {
+    let (a, b) = (luminance(fg), luminance(bg));
+    let (hi, lo) = if a > b { (a, b) } else { (b, a) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dark_muted_text_passes_wcag_aa_on_every_dark_surface() {
+        let p = palette(true);
+        for (name, bg) in [
+            ("bg", p.bg),
+            ("surface", p.surface),
+            ("surface2", p.surface2),
+        ] {
+            let ratio = contrast(p.muted, bg);
+            assert!(ratio >= 4.5, "muted on {name} is {ratio:.2}:1");
+        }
+    }
+
+    #[test]
+    fn touch_targets_reach_48_points() {
+        const { assert!(TOUCH >= 48.0) };
+    }
 
     #[test]
     fn dark_palette_matches_the_web_tokens() {

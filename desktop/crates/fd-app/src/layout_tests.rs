@@ -261,6 +261,149 @@ fn settings_and_status_text_wrap() {
     );
 }
 
+// ---- the Android review of 0.10.7 ------------------------------------------
+
+fn runtime_sized(state: AppState, size: (f32, f32)) -> Runtime<AppState> {
+    let mut rt = Runtime::new(state, view, size, Env::new(true, 1.0));
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    rt
+}
+
+fn rect_of(rt: &Runtime<AppState>, key: &str) -> [f32; 4] {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("{key} missing"))
+        .rect
+}
+
+fn texts(rt: &Runtime<AppState>) -> Vec<String> {
+    rt.elements()
+        .into_iter()
+        .filter(|e| !e.exiting)
+        .filter_map(|e| e.text)
+        .collect()
+}
+
+#[test]
+fn a_landscape_phone_keeps_the_bottom_bar() {
+    for size in [(800.0, 360.0), (915.0, 412.0), (599.0, 900.0)] {
+        let rt = runtime_sized(phone(false), size);
+        let nav = rect_of(&rt, Tab::Settings.key());
+        assert!(
+            nav[1] > size.1 / 2.0,
+            "{size:?}: Settings sits at y {} instead of the bottom bar",
+            nav[1]
+        );
+        assert!(
+            !texts(&rt).iter().any(|t| t == "FileDeck"),
+            "{size:?}: a sidebar drew"
+        );
+    }
+}
+
+#[test]
+fn a_tablet_gets_the_sidebar() {
+    let rt = runtime_sized(phone(false), (900.0, 700.0));
+    assert!(texts(&rt).iter().any(|t| t == "FileDeck"), "no sidebar");
+    let nav = rect_of(&rt, Tab::Settings.key());
+    assert!(nav[0] < 224.0, "Settings is not in the sidebar");
+}
+
+#[test]
+fn the_wide_rule_needs_a_tablet_short_side_on_a_phone() {
+    use crate::ui::wide_enough;
+    assert!(!wide_enough(800.0, 360.0, true));
+    assert!(
+        wide_enough(800.0, 360.0, false),
+        "a desktop window keeps the old rule"
+    );
+    assert!(wide_enough(1024.0, 768.0, true));
+    assert!(!wide_enough(599.0, 1200.0, true));
+    assert!(!wide_enough(719.0, 719.0, true));
+}
+
+#[test]
+fn a_long_device_name_never_breaks_inside_a_word_at_360() {
+    let mut s = phone(false);
+    s.device.name = "sdk_gphone64_x86_64".to_owned();
+    let rt = runtime_sized(s, (360.0, HEIGHT));
+    let name = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.text.as_deref() == Some("sdk_gphone64_x86_64"))
+        .unwrap_or_else(|| panic!("the device name is missing"));
+    assert!(
+        name.rect[3] < 30.0,
+        "the name wraps over {:.0} points",
+        name.rect[3]
+    );
+    let pill = rect_of(&rt, "pill-local-state");
+    assert!(
+        pill[1] >= bottom(name.rect),
+        "the pill sits beside the name"
+    );
+}
+
+#[test]
+fn mobile_copy_does_not_promise_a_local_daemon() {
+    let rt = runtime_sized(phone(false), (360.0, HEIGHT));
+    let all = texts(&rt);
+    assert!(all.iter().any(|t| t == "Android · client"), "{all:?}");
+    assert!(!all.iter().any(|t| t.contains("local daemon")), "{all:?}");
+    assert!(!all.iter().any(|t| t.contains("Shared folder")), "{all:?}");
+    let mut s = phone(false);
+    s.set_tab(Tab::Settings);
+    let rt = runtime_sized(s, (360.0, HEIGHT));
+    assert!(!texts(&rt).iter().any(|t| t.starts_with("Settings file")));
+}
+
+#[test]
+fn a_desktop_still_shows_its_daemon_and_folder() {
+    let mut s = phone(false);
+    s.control = Control::Process;
+    let rt = runtime_sized(s, (1000.0, 700.0));
+    let all = texts(&rt);
+    assert!(all.iter().any(|t| t.contains("local daemon")));
+    assert!(all.iter().any(|t| t.starts_with("Shared folder:")));
+}
+
+#[test]
+fn settings_and_the_add_server_form_have_no_refresh_button() {
+    for tab in [Tab::Settings, Tab::AddServer] {
+        let mut s = phone(false);
+        s.set_tab(tab);
+        let rt = runtime_sized(s, (360.0, HEIGHT));
+        assert!(rt.find("btn-refresh").is_none(), "{tab:?}");
+    }
+    let rt = runtime_sized(phone(false), (360.0, HEIGHT));
+    assert!(rt.find("btn-refresh").is_some());
+}
+
+#[test]
+fn the_main_buttons_are_48_points_tall() {
+    let rt = runtime_sized(phone(false), (360.0, HEIGHT));
+    for key in ["btn-refresh", "btn-add-server"] {
+        let r = rect_of(&rt, key);
+        assert!(r[3] >= 48.0, "{key} is {} points tall", r[3]);
+    }
+}
+
+#[test]
+fn the_cutout_strip_takes_the_surface_colour() {
+    let mut s = phone(false);
+    s.dark_override = Some(false);
+    let mut rt = Runtime::new(s, view, (800.0, 360.0), Env::new(true, 1.0));
+    rt.set_safe_area([0.0, 0.0, 0.0, 48.0]);
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    let strip = rect_of(&rt, "cutout-left");
+    assert_eq!((strip[0], strip[2]), (0.0, 48.0));
+}
+
 // ---- screenshots -----------------------------------------------------------
 
 /// Draws the runtime's frame on the CPU and returns its RGBA bytes.

@@ -70,6 +70,11 @@ pub fn device_name() -> String {
         .find_map(|k| std::env::var(k).ok().and_then(|v| first_line(&v)));
     let found = from_env
         .or_else(|| {
+            // Android denies these reads to an app (SELinux logs an avc denial each time), and
+            // `getprop` names the model instead.
+            if cfg!(target_os = "android") {
+                return None;
+            }
             ["/etc/hostname", "/proc/sys/kernel/hostname"]
                 .iter()
                 .find_map(|p| std::fs::read_to_string(p).ok().and_then(|t| first_line(&t)))

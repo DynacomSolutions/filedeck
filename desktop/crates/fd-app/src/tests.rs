@@ -560,6 +560,17 @@ fn no_fixed_server_address_is_left_in_the_app_code() {
 }
 
 #[test]
+fn about_shows_the_release_version_when_the_build_names_one() {
+    let v = crate::ui::version();
+    assert_eq!(
+        v,
+        option_env!("FILEDECK_VERSION_NAME").unwrap_or(env!("CARGO_PKG_VERSION"))
+    );
+    let ui = include_str!("ui.rs");
+    assert!(!ui.contains(r#"format!("FileDeck {}", env!("CARGO_PKG_VERSION"))"#));
+}
+
+#[test]
 fn the_ui_has_no_hub_wording() {
     let ui = include_str!("ui.rs");
     let state = include_str!("state.rs");
@@ -571,7 +582,13 @@ fn the_ui_has_no_hub_wording() {
 #[test]
 fn android_manifest_has_icons_splash_and_no_action_bar() {
     let manifest = include_str!("../../../android/app/src/main/AndroidManifest.xml");
-    assert!(manifest.contains("dev.rune.RuneActivity"));
+    assert!(manifest.contains(r#"android:name=".FileDeckActivity""#));
+    let activity = include_str!(
+        "../../../android/app/src/main/java/solutions/dynacom/filedeck/FileDeckActivity.kt"
+    );
+    assert!(activity.contains(": RuneActivity()"));
+    assert!(activity.contains("setSystemBarsAppearance"));
+    assert!(activity.contains("SYSTEM_UI_FLAG_LIGHT_STATUS_BAR"));
     assert!(manifest.contains("dev.rune.lib_name"));
     assert!(manifest.contains("fd_app"));
     assert!(manifest.contains(r#"android:icon="@mipmap/ic_launcher""#));
@@ -581,6 +598,15 @@ fn android_manifest_has_icons_splash_and_no_action_bar() {
     let base = include_str!("../../../android/app/src/main/res/values/styles.xml");
     assert!(base.contains("Theme.FileDeck"));
     assert!(base.contains("NoActionBar"));
+    assert!(base.contains("windowLightStatusBar"));
+    // light by default, dark under night mode, for the splash and the bar icons
+    let light = include_str!("../../../android/app/src/main/res/values/colors.xml");
+    let night = include_str!("../../../android/app/src/main/res/values-night/colors.xml");
+    assert!(light.contains(r#"name="filedeck_brand">#ffffff"#));
+    assert!(night.contains(r#"name="filedeck_brand">#151518"#));
+    let bars = include_str!("../../../android/app/src/main/res/values/bools.xml");
+    let bars_night = include_str!("../../../android/app/src/main/res/values-night/bools.xml");
+    assert!(bars.contains("true") && bars_night.contains("false"));
     let v31 = include_str!("../../../android/app/src/main/res/values-v31/styles.xml");
     assert!(v31.contains("android:windowSplashScreenBackground"));
     assert!(v31.contains("android:windowSplashScreenAnimatedIcon"));
