@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Dark theme. The dark surface of the FileDeck web theme (surface token), the background of the icon. -->
+    <color name="filedeck_brand">#151518</color>
+    <!-- The page background of the dark web theme (bg token). -->
+    <color name="filedeck_page">#0c0c0e</color>
+    <!-- The tint of the launch screen mark. -->
+    <color name="filedeck_mark">#e9ebef</color>
+</resources>

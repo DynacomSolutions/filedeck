@@ -10,7 +10,7 @@
         android:theme="@style/Theme.FileDeck">
 
         <activity
-            android:name="dev.rune.RuneActivity"
+            android:name=".FileDeckActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|density"
             android:exported="true"
             android:launchMode="singleTask"

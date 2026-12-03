@@ -15,8 +15,8 @@ use crate::icons::{self, glyph};
 use crate::local::{self, Control};
 use crate::state::{AppState, Conn, Source, Tab, ViewData};
 use crate::theme::{
-    self, BODY, H1, H2, NAV, Palette, RADIUS, RADIUS_BTN, SECTION, SIDEBAR_WIDTH, SMALL, TOUCH,
-    WIDE_BREAKPOINT,
+    self, BODY, H1, H2, NAV, Palette, RADIUS, RADIUS_BTN, SECTION, SIDEBAR_WIDTH, SMALL,
+    TABLET_SHORT_SIDE, TOUCH, WIDE_BREAKPOINT,
 };
 use crate::workspace::{
     Axis, DropTarget, Geometry, Node, Panel, PanelId, STRIP_HEIGHT, Side, TabId,
@@ -200,12 +200,16 @@ fn act(tid: TabId, f: impl Fn(&mut AppState) + 'static) -> impl Fn(&mut AppState
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let dark = s.dark_override.unwrap_or_else(|| cx.system_dark());
+    // the Android shell picks light or dark system bar icons from this
+    s.set_drawn_dark(dark);
     let p = theme::palette(dark);
     let [top, right, bottom, left] = cx.safe_area();
     let keyboard = cx.keyboard_inset();
-    let phone = cfg!(any(target_os = "android", target_os = "ios"));
+    let phone = cfg!(any(target_os = "android", target_os = "ios")) || s.is_mobile();
+    // A phone turned sideways is wide but short: it keeps the bottom bar. Only a screen whose
+    // short side reaches a tablet gets the sidebar.
     let wide = cx
-        .window_layout_with("app-root", |r| r[2] >= WIDE_BREAKPOINT)
+        .window_layout_with("app-root", move |r| wide_enough(r[2], r[3], phone))
         .unwrap_or(!phone);
 
     measure(s, cx);
@@ -249,10 +253,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .w_full()
             .h_full()
             .fill(p.bg)
-            .pl(left)
-            .pr(right)
+            .child(cutout_strip("cutout-left", left, p.surface))
             .child(sidebar(s, &p, top, bottom))
-            .child(work);
+            .child(work)
+            .child(cutout_strip("cutout-right", right, p.bg));
         if let Some(g) = drag_ghost(s, &p) {
             root = root.child(g);
         }
@@ -271,23 +275,39 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             ),
             None => el(),
         };
-        let mut r = col()
-            .key("app-root")
-            .w_full()
+        let mut page = col()
+            .grow(1.0)
+            .min_w(0.0)
             .h_full()
-            .fill(p.bg)
-            .pl(left)
-            .pr(right)
             .child(body)
             .child(status.px(16.0).pb(8.0));
         if keyboard > 0.0 {
             // the keyboard covers the bottom bar, so leave room for it instead
-            r = r.pb(keyboard);
+            page = page.pb(keyboard);
         } else {
-            r = r.child(bottom_nav(s, &p, bottom));
+            page = page.child(bottom_nav(s, &p, bottom));
         }
-        r
+        row()
+            .key("app-root")
+            .w_full()
+            .h_full()
+            .fill(p.bg)
+            .child(cutout_strip("cutout-left", left, p.surface))
+            .child(page)
+            .child(cutout_strip("cutout-right", right, p.surface))
     }
+}
+
+/// Whether a window of this size gets the sidebar layout. A phone also needs a short side of
+/// a tablet, so a phone turned sideways keeps its bottom bar.
+pub(crate) fn wide_enough(width: f32, height: f32, phone: bool) -> bool {
+    width >= WIDE_BREAKPOINT && (!phone || width.min(height) >= TABLET_SHORT_SIDE)
+}
+
+/// The band beside a display cutout or a gesture area, filled with a surface colour so that
+/// it does not show the page behind it.
+fn cutout_strip(key: &str, width: f32, color: Color) -> El {
+    el().key(key).w(width).h_full().fill(color)
 }
 
 /// Records the rectangles of the panels and tabs, as the last frame laid them out. A drag
@@ -657,14 +677,14 @@ fn tab_content(
     if !subtitle.is_empty() {
         heading = heading.child(muted(subtitle, p));
     }
-    head = head
-        .child(heading)
-        .child(if c.v.busy() {
-            muted("Loading…", p)
-        } else {
-            el()
-        })
-        .child(
+    head = head.child(heading).child(if c.v.busy() {
+        muted("Loading…", p)
+    } else {
+        el()
+    });
+    // Settings and the Add Server form have nothing to reload
+    if !matches!(kind, Tab::Settings | Tab::AddServer) {
+        head = head.child(
             icon_button(
                 &c.k("btn-refresh"),
                 "Refresh",
@@ -674,6 +694,7 @@ fn tab_content(
             )
             .on_press(act(tid, |s| s.refresh())),
         );
+    }
 
     let body = match kind {
         Tab::Devices => view_devices(&c, p),
@@ -692,6 +713,7 @@ fn tab_content(
         .items_center()
         .scroll(ScrollSpec::default())
         .child(col().w_full().max_w(880.0).gap(12.0).child(body));
+    // a page change lands whole: the old page never fades over the new one
 
     col()
         .key(c.k("tab-body"))
@@ -703,6 +725,7 @@ fn tab_content(
         .pt(if panelled { 12.0 } else { 12.0 + top })
         .px(16.0)
         .pb(12.0)
+        .instant_changes()
         .child(head)
         .child(scroller)
 }
@@ -761,7 +784,15 @@ fn sidebar(s: &AppState, p: &Palette, top: f32, bottom: f32) -> El {
                         .child(text("FileDeck").font(H1).color(p.fg)),
                 )
                 .child(section_label("Navigate", p).px(12.0))
-                .child(nav),
+                // a short window scrolls the list instead of clipping the last entries
+                .child(
+                    col()
+                        .w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .scroll(ScrollSpec::default())
+                        .child(nav),
+                ),
         )
         .child(el().w(1.0).h_full().fill(p.border))
 }
@@ -873,36 +904,44 @@ fn view_this_device(tc: &Tcx, p: &Palette) -> El {
         (_, true) => ("Running", p.ok),
         (_, false) => ("Stopped", p.muted),
     };
-    let mut c = card(p)
-        .key(tc.k("card-this-device"))
-        .child(
-            row()
-                .w_full()
-                .gap(10.0)
-                .items_center()
-                .child(badge(
-                    device_icon(&s.device.platform),
-                    40.0,
-                    p.accent_tint,
-                    p.accent_text,
-                ))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .shrink()
-                        .gap(2.0)
-                        .child(para(&s.device.name, H2, p.fg))
-                        .child(muted(format!("{} · local daemon", s.device.platform), p)),
-                )
-                .child(pill(state_label, state_color, p).key(tc.k("pill-local-state"))),
-        )
+    let mobile = control == Control::None;
+    let pill = pill(state_label, state_color, p).key(tc.k("pill-local-state"));
+    let mut names = col()
+        .grow(1.0)
+        .shrink()
+        .gap(2.0)
+        .child(para(&s.device.name, H2, p.fg))
         .child(muted(
+            if mobile {
+                format!("{} · client", s.device.platform)
+            } else {
+                format!("{} · local daemon", s.device.platform)
+            },
+            p,
+        ));
+    let mut head = row().w_full().gap(10.0).items_center().child(badge(
+        device_icon(&s.device.platform),
+        40.0,
+        p.accent_tint,
+        p.accent_text,
+    ));
+    if mobile {
+        // a narrow screen has no room beside a long name, so the pill goes below it
+        names = names.child(el().h(4.0)).child(row().child(pill));
+        head = head.child(names);
+    } else {
+        head = head.child(names).child(pill);
+    }
+    let mut c = card(p).key(tc.k("card-this-device")).child(head);
+    if !mobile {
+        c = c.child(muted(
             format!(
                 "Shared folder: {}",
                 local::short_path(&s.shared_path_in_use(), 48)
             ),
             p,
         ));
+    }
 
     match control {
         Control::None => {
@@ -1464,6 +1503,11 @@ fn view_cleanup(tc: &Tcx, p: &Palette) -> El {
 
 // ---- Settings ------------------------------------------------------------
 
+/// The release version. The build scripts pass `FILEDECK_VERSION_NAME`, which is the tag.
+pub fn version() -> &'static str {
+    option_env!("FILEDECK_VERSION_NAME").unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
 fn view_settings(tc: &Tcx, p: &Palette) -> El {
     let (s, v) = (tc.s, tc.v);
     let _ = (&s, &v);
@@ -1482,14 +1526,17 @@ fn view_settings(tc: &Tcx, p: &Palette) -> El {
     .on_press(act(tc.tid, move |s: &mut AppState| s.set_dark(!dark)));
     let mut about = card(p)
         .child(para("About", H2, p.fg))
-        .child(muted(format!("FileDeck {}", env!("CARGO_PKG_VERSION")), p));
-    about = about.child(muted(
-        match s.config_path() {
-            Some(path) => format!("Settings file: {path}"),
-            None => "Settings are kept in memory only on this device.".to_owned(),
-        },
-        p,
-    ));
+        .child(muted(format!("FileDeck {}", version()), p));
+    // the path of the settings file means nothing on a phone, where no user can open it
+    if !s.is_mobile() {
+        about = about.child(muted(
+            match s.config_path() {
+                Some(path) => format!("Settings file: {path}"),
+                None => "Settings are kept in memory only on this device.".to_owned(),
+            },
+            p,
+        ));
+    }
     col()
         .w_full()
         .gap(12.0)

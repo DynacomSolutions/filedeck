@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
@@ -223,6 +224,12 @@ pub struct AppState {
     /// Which panel has its "new tab" menu open.
     pub add_menu: Option<PanelId>,
     geometry: Mutex<Geometry>,
+    /// The theme the last view drew with: 0 unknown, 1 light, 2 dark.
+    drawn_dark: AtomicU8,
+    /// The theme that the Android shell was told last.
+    pub(crate) appearance_sent: Option<bool>,
+    /// Keeps frames coming while a launch or a change settles.
+    pub(crate) pacing: crate::mobile::Pacing,
     /// False for the first window. A torn-off window closes when its last tab leaves.
     pub torn_off: bool,
     want_quit: bool,
@@ -284,6 +291,9 @@ impl AppState {
             drag: None,
             add_menu: None,
             geometry: Mutex::new(Geometry::default()),
+            drawn_dark: AtomicU8::new(0),
+            appearance_sent: None,
+            pacing: crate::mobile::Pacing::default(),
             torn_off: false,
             want_quit: false,
             pending_out: 0,
@@ -1004,6 +1014,32 @@ impl AppState {
     // ---- dragging tabs ------------------------------------------------
 
     /// The view calls this each frame with the panel and tab rectangles it measured.
+    /// The view tells which theme it drew with.
+    pub fn set_drawn_dark(&self, dark: bool) {
+        let next = if dark { 2 } else { 1 };
+        let prev = self.drawn_dark.swap(next, Ordering::Relaxed);
+        if cfg!(target_os = "android")
+            && prev != next
+            && let Some(dir) = crate::config::config_dir(&crate::config::DirEnv::system())
+        {
+            let _ = crate::mobile::publish_appearance(&dir, dark);
+        }
+    }
+
+    /// The theme the last view drew with, if a view ran.
+    pub fn drawn_dark(&self) -> Option<bool> {
+        match self.drawn_dark.load(Ordering::Relaxed) {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
+    }
+
+    /// True while a fetch of any tab is out.
+    pub fn any_busy(&self) -> bool {
+        self.local_busy || self.views.values().any(ViewData::busy)
+    }
+
     pub fn set_geometry(&self, g: Geometry) {
         if let Ok(mut slot) = self.geometry.lock() {
             *slot = g;

@@ -16,6 +16,7 @@ pub mod config;
 pub mod daemon;
 pub mod icons;
 pub mod local;
+pub mod mobile;
 pub mod multiwin;
 pub mod state;
 pub mod theme;
@@ -32,8 +33,10 @@ fn setup(s: &mut AppState, waker: Waker) {
     s.set_waker(waker);
 }
 
-fn poll(s: &mut AppState, _now: f64, tx: &mut Tx) -> bool {
+fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     let changed = s.pump();
+    s.pace(now, changed, tx);
+    mobile::sync_appearance(s);
     if s.should_quit() {
         // a torn-off window closes when its last tab has left
         tx.quit();
@@ -52,6 +55,7 @@ pub fn app_spec(size: (f32, f32)) -> AppSpec<AppState> {
         min_size: Some((320.0, 480.0)),
         setup: Some(setup),
         poll: Some(poll),
+        on_key: Some(mobile::on_key),
         ..AppSpec::new("FileDeck", size, AppState::live, view)
     }
 }

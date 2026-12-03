@@ -8,6 +8,7 @@
         android:gravity="center">
         <bitmap
             android:gravity="fill"
-            android:src="@drawable/splash_icon" />
+            android:src="@drawable/splash_icon"
+            android:tint="@color/filedeck_mark" />
     </item>
 </layer-list>

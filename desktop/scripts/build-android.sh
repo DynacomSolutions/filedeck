@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# FILEDECK_VERSION_NAME (from the environment) is built into the app and shown in About.
 # Build the FileDeck Rune Android library (libfd_app.so) and stage it plus Rune's
 # Kotlin host sources into desktop/android for Gradle bundleRelease / assembleRelease.
 

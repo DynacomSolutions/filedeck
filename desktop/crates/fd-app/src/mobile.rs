@@ -1,0 +1,268 @@
+//! What only a phone needs: the Back button, frame pacing and the system bar style.
+//!
+//! The Rune Android host draws a frame only when something asks for one. These parts keep
+//! asking for a short time after a launch or a change, so a result that arrives off the
+//! input path still reaches the screen, and they tell the Android shell which bar icons to use.
+
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use rune::{Key, KeyEvent, Tx};
+
+use crate::config::{DirEnv, config_dir};
+use crate::local::Control;
+use crate::state::{AppState, Tab};
+
+/// Seconds that frames keep coming after the app starts, for the first picture.
+pub const LAUNCH_SECS: f64 = 2.0;
+/// Seconds that frames keep coming after a change, for the transition that it starts.
+pub const SETTLE_SECS: f64 = 0.8;
+
+/// Decides when the poll hook must ask for the next frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pacing {
+    awake_until: f64,
+    print: u64,
+}
+
+impl Default for Pacing {
+    fn default() -> Self {
+        Self {
+            awake_until: LAUNCH_SECS,
+            print: 0,
+        }
+    }
+}
+
+impl Pacing {
+    /// Records one poll at `now`. `print` stands for what the screen shows and `changed` is
+    /// true when a worker result arrived. True while the next frame must be asked for.
+    pub fn step(&mut self, now: f64, print: u64, changed: bool) -> bool {
+        if changed || print != self.print {
+            self.print = print;
+            self.awake_until = self.awake_until.max(now + SETTLE_SECS);
+        }
+        now < self.awake_until
+    }
+}
+
+impl AppState {
+    /// True on a device with no daemon control, a phone or a tablet.
+    pub fn is_mobile(&self) -> bool {
+        self.control == Control::None
+    }
+
+    /// One press of the system Back button. Closes the Add Server form, then goes up one
+    /// folder in Browse, then returns to Devices. False on Devices with nothing open, so the
+    /// system can leave the app.
+    pub fn back(&mut self) -> bool {
+        if self.add_menu.take().is_some() {
+            return true;
+        }
+        if self.confirm_remove.take().is_some() {
+            return true;
+        }
+        match self.tab() {
+            Tab::AddServer => self.cancel_add_server(),
+            Tab::Browse if !self.cur().current_path.trim_matches('/').is_empty() => self.go_up(),
+            Tab::Devices => return false,
+            _ => self.set_tab(Tab::Devices),
+        }
+        true
+    }
+
+    /// Asks the runtime for the next frame while a launch or a change is still settling.
+    /// Desktop hosts draw on their own, so only a phone asks.
+    pub fn pace(&mut self, now: f64, changed: bool, tx: &mut Tx) {
+        if !self.is_mobile() {
+            return;
+        }
+        let print = self.screen_print();
+        if self.pacing.step(now, print, changed) {
+            tx.wake_after(Duration::ZERO);
+        }
+    }
+
+    /// A hash of what decides the picture, to see that it changed.
+    fn screen_print(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        (self.tab() as u8).hash(&mut h);
+        self.cur_id().hash(&mut h);
+        self.ws.panels.len().hash(&mut h);
+        self.status_message.hash(&mut h);
+        self.last_error.hash(&mut h);
+        self.form_error.hash(&mut h);
+        self.any_busy().hash(&mut h);
+        self.config.servers.len().hash(&mut h);
+        self.dark_override.hash(&mut h);
+        self.add_menu.hash(&mut h);
+        self.drag.is_some().hash(&mut h);
+        self.cur().current_path.hash(&mut h);
+        h.finish()
+    }
+}
+
+/// The Back key of Android reaches the app as Escape. A phone handles it as Back. A desktop
+/// leaves Escape alone.
+pub fn on_key(s: &mut AppState, key: &KeyEvent, _tx: &mut Tx) -> bool {
+    s.is_mobile() && key.key == Key::Escape && s.back()
+}
+
+/// The file that tells the Android shell the effective theme.
+const APPEARANCE_FILE: &str = "appearance";
+
+/// The text of the appearance file for a theme.
+pub fn appearance_text(dark: bool) -> &'static str {
+    if dark { "dark" } else { "light" }
+}
+
+/// Writes the effective theme next to the settings file, where `FileDeckActivity` reads it
+/// to choose light or dark system bar icons. Returns the path written.
+pub fn publish_appearance(dir: &Path, dark: bool) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(APPEARANCE_FILE);
+    let text = appearance_text(dark);
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(text) {
+        // write a new file and rename it, so a reader never sees half a word
+        let tmp = dir.join("appearance.tmp");
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, &path)?;
+    }
+    Ok(path)
+}
+
+/// Publishes the theme the view drew last, once for each change, on Android only.
+pub fn sync_appearance(s: &mut AppState) {
+    if !cfg!(target_os = "android") {
+        return;
+    }
+    let Some(dark) = s.drawn_dark() else {
+        return;
+    };
+    if s.appearance_sent == Some(dark) {
+        return;
+    }
+    if let Some(dir) = config_dir(&DirEnv::system())
+        && publish_appearance(&dir, dark).is_ok()
+    {
+        s.appearance_sent = Some(dark);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn phone() -> AppState {
+        let mut s = AppState::demo();
+        s.control = Control::None;
+        s
+    }
+
+    #[test]
+    fn back_closes_the_add_server_form_then_leaves_from_devices() {
+        let mut s = phone();
+        s.open_add_server();
+        assert_eq!(s.tab(), Tab::AddServer);
+        assert!(s.back(), "the form closes");
+        assert_eq!(s.tab(), Tab::Devices);
+        assert!(!s.back(), "Devices lets the app leave");
+        assert_eq!(s.tab(), Tab::Devices);
+    }
+
+    #[test]
+    fn back_goes_up_one_folder_at_a_time_then_to_devices() {
+        let mut s = phone();
+        s.select_node("laptop".to_owned());
+        s.open_dir("/a/b".to_owned());
+        assert_eq!(s.tab(), Tab::Browse);
+        assert!(s.back());
+        assert_eq!(
+            (s.tab(), s.cur().current_path.as_str()),
+            (Tab::Browse, "/a")
+        );
+        assert!(s.back());
+        assert_eq!((s.tab(), s.cur().current_path.as_str()), (Tab::Browse, "/"));
+        assert!(s.back(), "the root folder returns to Devices");
+        assert_eq!(s.tab(), Tab::Devices);
+        assert!(!s.back());
+    }
+
+    #[test]
+    fn back_from_the_other_views_returns_to_devices() {
+        for tab in [Tab::Sizes, Tab::Pressure, Tab::Cleanup, Tab::Settings] {
+            let mut s = phone();
+            s.set_tab(tab);
+            assert!(s.back(), "{tab:?}");
+            assert_eq!(s.tab(), Tab::Devices);
+        }
+    }
+
+    #[test]
+    fn back_closes_an_open_menu_before_it_moves() {
+        let mut s = phone();
+        s.set_tab(Tab::Settings);
+        s.add_menu = Some(0);
+        assert!(s.back());
+        assert_eq!(s.tab(), Tab::Settings, "the menu closed first");
+        assert!(s.back());
+        assert_eq!(s.tab(), Tab::Devices);
+    }
+
+    #[test]
+    fn a_launch_keeps_frames_coming_and_then_settles() {
+        let mut p = Pacing::default();
+        assert!(p.step(0.0, 7, false), "the first picture");
+        assert!(p.step(LAUNCH_SECS - 0.1, 7, false));
+        assert!(
+            !p.step(LAUNCH_SECS + 0.1, 7, false),
+            "idle after the launch"
+        );
+    }
+
+    #[test]
+    fn a_change_or_a_worker_result_wakes_the_loop_again() {
+        let mut p = Pacing::default();
+        assert!(p.step(10.0, 1, false), "the first print counts as a change");
+        assert!(!p.step(11.0, 1, false), "no change, no frames");
+        assert!(p.step(11.0, 2, false), "the screen changed");
+        assert!(p.step(11.0 + SETTLE_SECS - 0.1, 2, false));
+        assert!(!p.step(11.0 + SETTLE_SECS + 0.1, 2, false));
+        assert!(p.step(20.0, 2, true), "a worker result arrived");
+    }
+
+    #[test]
+    fn the_screen_print_follows_the_tab() {
+        let mut s = phone();
+        let a = s.screen_print();
+        s.set_tab(Tab::Settings);
+        assert_ne!(a, s.screen_print());
+    }
+
+    #[test]
+    fn the_appearance_file_holds_the_effective_theme() {
+        let dir = std::env::temp_dir().join(format!("fd-appearance-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = publish_appearance(&dir, true).unwrap_or_else(|e| panic!("write: {e}"));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read: {e}")),
+            "dark"
+        );
+        publish_appearance(&dir, false).unwrap_or_else(|e| panic!("write: {e}"));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read: {e}")),
+            "light"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_desktop_is_not_mobile() {
+        let mut s = AppState::demo();
+        s.control = Control::Process;
+        assert!(!s.is_mobile());
+        assert!(phone().is_mobile());
+    }
+}

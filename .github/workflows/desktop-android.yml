@@ -115,7 +115,17 @@ jobs:
           shared-key: desktop-windows-x86_64
       - name: Build filedeck-desktop (unsigned)
         working-directory: desktop
-        run: cargo build --release --target x86_64-pc-windows-msvc -p fd-app --bin filedeck-desktop
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # About shows this version
+          version='0.10.4'
+          if [ "$REF_TYPE" = 'tag' ]; then version="${REF_NAME#desktop-v}"; fi
+          export FILEDECK_VERSION_NAME="$version"
+          cargo build --release --target x86_64-pc-windows-msvc -p fd-app --bin filedeck-desktop
       - name: Stage release-named exe and checksum
         shell: bash
         env:
@@ -167,16 +177,6 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.13'
-      - name: Build Rust Android library and stage Rune host
-        run: bash desktop/scripts/build-android.sh
-      - name: Decode upload keystore if configured
-        env:
-          FILEDECK_UPLOAD_KEYSTORE_BASE64: ${{ secrets.FILEDECK_UPLOAD_KEYSTORE_BASE64 }}
-        run: |
-          if [ -n "$FILEDECK_UPLOAD_KEYSTORE_BASE64" ]; then
-            printf '%s' "$FILEDECK_UPLOAD_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/upload.jks"
-            echo "FILEDECK_UPLOAD_KEYSTORE_PATH=$RUNNER_TEMP/upload.jks" >> "$GITHUB_ENV"
-          fi
       - name: Derive Android version name
         env:
           REF_TYPE: ${{ github.ref_type }}
@@ -190,6 +190,16 @@ jobs:
           core="${name%%[-+]*}"
           IFS=. read -r major minor patch <<< "$core"
           echo "FILEDECK_VERSION_CODE=$((10#$major * 10000 + 10#$minor * 100 + 10#${patch:-0}))" >> "$GITHUB_ENV"
+      - name: Build Rust Android library and stage Rune host
+        run: bash desktop/scripts/build-android.sh
+      - name: Decode upload keystore if configured
+        env:
+          FILEDECK_UPLOAD_KEYSTORE_BASE64: ${{ secrets.FILEDECK_UPLOAD_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$FILEDECK_UPLOAD_KEYSTORE_BASE64" ]; then
+            printf '%s' "$FILEDECK_UPLOAD_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/upload.jks"
+            echo "FILEDECK_UPLOAD_KEYSTORE_PATH=$RUNNER_TEMP/upload.jks" >> "$GITHUB_ENV"
+          fi
       - name: Build Android App Bundle (solutions.dynacom.filedeck)
         working-directory: desktop/android
         env:

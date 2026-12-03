@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The mark of the Android 12 launch screen, tinted to read on the light or the dark background. -->
+<bitmap xmlns:android="http://schemas.android.com/apk/res/android"
+    android:src="@drawable/splash_icon"
+    android:tint="@color/filedeck_mark" />
