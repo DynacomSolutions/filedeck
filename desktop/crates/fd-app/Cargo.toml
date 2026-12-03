@@ -18,6 +18,8 @@ fd-client = { path = "../fd-client" }
 serde.workspace = true
 serde_json.workspace = true
 rune.workspace = true
+ureq.workspace = true
+sha2.workspace = true
 
 [lints]
 workspace = true

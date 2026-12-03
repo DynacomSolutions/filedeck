@@ -359,7 +359,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .min_w(0.0)
             .h_full()
             .pb(bottom.max(keyboard))
-            .child(header(s, &p, top))
+            .child(header(s, &p, top));
+        let work = with_update_banner(work, s, &p)
             .child(
                 col()
                     .grow(1.0)
@@ -394,11 +395,12 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             ),
             None => el(),
         };
-        let mut page = col()
+        let page = col()
             .grow(1.0)
             .min_w(0.0)
             .h_full()
-            .child(top_bar(s, &p, top))
+            .child(top_bar(s, &p, top));
+        let mut page = with_update_banner(page, s, &p)
             .child(body)
             .child(status.px(16.0).pb(8.0));
         if keyboard > 0.0 {
@@ -426,6 +428,21 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 /// a tablet, so a phone turned sideways keeps its bottom bar.
 pub(crate) fn wide_enough(width: f32, height: f32, phone: bool) -> bool {
     width >= WIDE_BREAKPOINT && (!phone || width.min(height) >= TABLET_SHORT_SIDE)
+}
+
+/// `parent` with the update banner under it, when a desktop has one to show.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn with_update_banner(parent: El, s: &AppState, p: &Palette) -> El {
+    match crate::update_ui::banner(s, p) {
+        Some(b) => parent.child(b),
+        None => parent,
+    }
+}
+
+/// A phone never shows the update banner: the store updates it.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn with_update_banner(parent: El, _s: &AppState, _p: &Palette) -> El {
+    parent
 }
 
 /// The band beside a display cutout or a gesture area, filled with a surface colour so that

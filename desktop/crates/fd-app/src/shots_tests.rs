@@ -32,7 +32,7 @@ fn file(path: &Path, bytes: u64, days_old: u64) {
 }
 
 /// A home folder with a believable mix of folders and files.
-fn fixture(root: &Path) -> PathBuf {
+pub(crate) fn fixture(root: &Path) -> PathBuf {
     let home = root.join("home-fixture").join("thomas");
     let _ = fs::remove_dir_all(root.join("home-fixture"));
     for dir in [
@@ -66,7 +66,7 @@ fn fixture(root: &Path) -> PathBuf {
     home
 }
 
-fn state(home: &Path, phone: bool, dark: bool) -> AppState {
+pub(crate) fn state(home: &Path, phone: bool, dark: bool) -> AppState {
     let mut ctl = DaemonCtl::system();
     ctl.port = 1;
     let mut s = AppState::new(
@@ -97,7 +97,7 @@ fn state(home: &Path, phone: bool, dark: bool) -> AppState {
     s
 }
 
-fn write(dir: &Path, name: &str, mut rt: Runtime<AppState>, size: (f32, f32)) {
+pub(crate) fn write(dir: &Path, name: &str, mut rt: Runtime<AppState>, size: (f32, f32)) {
     for _ in 0..5 {
         rt.frame(1.0 / 60.0);
     }
