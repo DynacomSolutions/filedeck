@@ -715,7 +715,7 @@ fn the_share_hint_is_honest_about_the_token_and_the_node_list() {
     assert!(
         texts(&rt)
             .iter()
-            .any(|t| t.contains("access token") && t.contains("node list"))
+            .any(|t| t.contains("agent token") && t.contains("node list"))
     );
     let _ = std::fs::remove_dir_all(&home);
 }

@@ -146,7 +146,7 @@ pub enum Action {
 static CHILD: Mutex<Option<Child>> = Mutex::new(None);
 
 /// The environment that `filedeckd` gets. The daemon listens on every interface, so it never
-/// starts without an access token: a share with no token would be open to the whole network.
+/// starts without an agent token: a share with no token would be open to the whole network.
 pub fn daemon_env(
     settings: &LocalSettings,
     name: &str,
