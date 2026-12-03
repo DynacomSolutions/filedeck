@@ -1,11 +1,15 @@
 package solutions.dynacom.filedeck
 
+import android.content.Intent
 import android.content.res.Configuration
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.FileObserver
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.view.MotionEvent
 import android.view.View
 import dev.rune.RuneActivity
@@ -18,6 +22,11 @@ import java.io.File
  * writes `filedeck/appearance` ("dark" or "light") under [filesDir] each time the theme it draws
  * changes. This activity reads that file and sets light or dark status and navigation bar icons.
  * Without the file it follows the system night mode.
+ *
+ * The same folder carries the "All files access" handshake. This activity writes
+ * `storage_access` ("granted" or "denied") each time it starts or resumes. The Rust side shows a
+ * banner when it reads "denied". The Grant access button creates `request_storage_access`, and
+ * this activity then deletes that file and opens the system Settings page for the permission.
  */
 class FileDeckActivity : RuneActivity() {
     private val main = Handler(Looper.getMainLooper())
@@ -29,15 +38,75 @@ class FileDeckActivity : RuneActivity() {
     private val appearanceFile: File
         get() = File(appearanceDir, APPEARANCE_FILE)
 
+    private val storageAccessFile: File
+        get() = File(appearanceDir, STORAGE_ACCESS_FILE)
+
+    private val requestFile: File
+        get() = File(appearanceDir, REQUEST_STORAGE_ACCESS_FILE)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        publishStorageAccess()
         scheduleBarSync()
     }
 
     override fun onResume() {
         super.onResume()
+        // the user may have changed the permission in Settings while the app was away
+        publishStorageAccess()
         scheduleBarSync()
         watchAppearance()
+    }
+
+    /** True when the app may read the shared storage: below Android 11 the runtime grant rules. */
+    private fun hasAllFilesAccess(): Boolean =
+        Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager()
+
+    /** Writes `granted` or `denied` for the Rust side, with a rename so a reader never sees half. */
+    private fun publishStorageAccess() {
+        try {
+            val dir = appearanceDir
+            dir.mkdirs()
+            val text = if (hasAllFilesAccess()) "granted" else "denied"
+            val tmp = File(dir, "$STORAGE_ACCESS_FILE.tmp")
+            tmp.writeText(text)
+            if (!tmp.renameTo(storageAccessFile)) {
+                storageAccessFile.writeText(text)
+                tmp.delete()
+            }
+        } catch (e: Exception) {
+            // the banner then stays off: the Rust side treats a missing file as unknown
+        }
+    }
+
+    /** Opens the system page where the user allows All files access for FileDeck. */
+    private fun openStorageAccessSettings() {
+        if (Build.VERSION.SDK_INT < 30) {
+            return
+        }
+        try {
+            startActivity(
+                Intent(
+                    Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    Uri.parse("package:$packageName"),
+                ),
+            )
+        } catch (e: Exception) {
+            try {
+                startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+            } catch (e2: Exception) {
+                // no Settings page can open: the banner stays and the user can try again
+            }
+        }
+    }
+
+    /** Handles the request file that the Rust side creates: delete it, then open Settings. */
+    private fun handleStorageRequest() {
+        val file = requestFile
+        if (file.exists()) {
+            file.delete()
+            openStorageAccessSettings()
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -64,6 +133,9 @@ class FileDeckActivity : RuneActivity() {
         val handled = super.dispatchTouchEvent(ev)
         if (ev.actionMasked == MotionEvent.ACTION_UP) {
             scheduleBarSync()
+            // a tap on Grant access creates the request file: act on it at once
+            handleStorageRequest()
+            main.postDelayed({ handleStorageRequest() }, 200L)
         }
         return handled
     }
@@ -99,21 +171,23 @@ class FileDeckActivity : RuneActivity() {
         val dir = appearanceDir
         dir.mkdirs()
         val mask = FileObserver.CLOSE_WRITE or FileObserver.MOVED_TO or FileObserver.CREATE
+        val onFile = { path: String? ->
+            when (path) {
+                APPEARANCE_FILE -> main.post { applyBarIcons() }
+                REQUEST_STORAGE_ACCESS_FILE -> main.post { handleStorageRequest() }
+            }
+        }
         val next = if (Build.VERSION.SDK_INT >= 29) {
             object : FileObserver(dir, mask) {
                 override fun onEvent(event: Int, path: String?) {
-                    if (path == APPEARANCE_FILE) {
-                        main.post { applyBarIcons() }
-                    }
+                    onFile(path)
                 }
             }
         } else {
             @Suppress("DEPRECATION")
             object : FileObserver(dir.path, mask) {
                 override fun onEvent(event: Int, path: String?) {
-                    if (path == APPEARANCE_FILE) {
-                        main.post { applyBarIcons() }
-                    }
+                    onFile(path)
                 }
             }
         }
@@ -144,5 +218,7 @@ class FileDeckActivity : RuneActivity() {
 
     private companion object {
         const val APPEARANCE_FILE = "appearance"
+        const val STORAGE_ACCESS_FILE = "storage_access"
+        const val REQUEST_STORAGE_ACCESS_FILE = "request_storage_access"
     }
 }
