@@ -4,6 +4,7 @@
 //! Linux and Android (`aarch64-linux-android` / `x86_64-linux-android`) with no
 //! OpenSSL dependency.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -160,6 +161,22 @@ pub trait Backend: Send + Sync {
         let rows = self.du(node, path)?;
         emit(rows, true);
         Ok(())
+    }
+
+    /// [`Backend::du_stream`] with a flag that the caller sets to stop the walk. A queued walk
+    /// whose flag is already set does nothing. A server walks on its own side, so the default
+    /// ignores the flag.
+    fn du_stream_with(
+        &self,
+        node: &str,
+        path: &str,
+        cancel: &AtomicBool,
+        emit: &mut dyn FnMut(Vec<DuEntry>, bool),
+    ) -> Result<(), ClientError> {
+        if cancel.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.du_stream(node, path, emit)
     }
 }
 

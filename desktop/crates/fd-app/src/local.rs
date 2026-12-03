@@ -145,7 +145,37 @@ pub enum Action {
 
 static CHILD: Mutex<Option<Child>> = Mutex::new(None);
 
-fn spawn_daemon(ctl: &DaemonCtl, settings: &LocalSettings, name: &str) -> Outcome {
+/// The environment that `filedeckd` gets. The daemon listens on every interface, so it never
+/// starts without an access token: a share with no token would be open to the whole network.
+pub fn daemon_env(
+    settings: &LocalSettings,
+    name: &str,
+    index: &Path,
+    port: u16,
+    token: Option<&str>,
+) -> Result<Vec<(&'static str, String)>, String> {
+    let token = token
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| {
+            "Sharing needs an access token. Set one on a server, then start sharing again."
+                .to_owned()
+        })?;
+    Ok(vec![
+        ("FILEDECK_NODE", name.to_owned()),
+        ("FILEDECK_ROOT", effective_path(settings)),
+        ("FILEDECK_INDEX_DIR", index.display().to_string()),
+        ("PORT", port.to_string()),
+        ("FILEDECK_AGENT_TOKEN", token.to_owned()),
+    ])
+}
+
+fn spawn_daemon(
+    ctl: &DaemonCtl,
+    settings: &LocalSettings,
+    name: &str,
+    token: Option<&str>,
+) -> Outcome {
     let mut guard = match CHILD.lock() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
@@ -168,12 +198,13 @@ fn spawn_daemon(ctl: &DaemonCtl, settings: &LocalSettings, name: &str) -> Outcom
     let index = crate::config::config_dir(&crate::config::DirEnv::system())
         .map(|d| d.join("index"))
         .unwrap_or_else(|| PathBuf::from("filedeck-index"));
+    let env = match daemon_env(settings, name, &index, ctl.port, token) {
+        Ok(env) => env,
+        Err(e) => return Outcome::err(e),
+    };
     let _ = std::fs::create_dir_all(&index);
     let spawned = Command::new(&program)
-        .env("FILEDECK_NODE", name)
-        .env("FILEDECK_ROOT", effective_path(settings))
-        .env("FILEDECK_INDEX_DIR", &index)
-        .env("PORT", ctl.port.to_string())
+        .envs(env)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -211,6 +242,7 @@ pub fn run(
     ctl: &DaemonCtl,
     settings: &LocalSettings,
     name: &str,
+    token: Option<&str>,
 ) -> (LocalStatus, Option<Outcome>) {
     let outcome = match (action, control()) {
         (Action::Probe, _) => None,
@@ -219,7 +251,7 @@ pub fn run(
         }
         (Action::Start, Control::LaunchAgent) => Some(ctl.start_bundled()),
         (Action::Stop, Control::LaunchAgent) => Some(ctl.stop_bundled()),
-        (Action::Start, Control::Process) => Some(spawn_daemon(ctl, settings, name)),
+        (Action::Start, Control::Process) => Some(spawn_daemon(ctl, settings, name, token)),
         (Action::Stop, Control::Process) => Some(kill_daemon()),
         (_, Control::None) => Some(Outcome::err(
             "This device cannot run a background daemon. Use a server to reach your files.",
@@ -268,6 +300,17 @@ mod tests {
             effective_path(&LocalSettings::default()),
             default_shared_path()
         );
+    }
+
+    #[test]
+    fn the_daemon_never_starts_without_an_access_token() {
+        let index = Path::new("/tmp/idx");
+        let s = LocalSettings::default();
+        assert!(daemon_env(&s, "dev", index, 8080, None).is_err());
+        assert!(daemon_env(&s, "dev", index, 8080, Some("  ")).is_err());
+        let env = daemon_env(&s, "dev", index, 8080, Some(" tok ")).unwrap_or_default();
+        assert!(env.contains(&("FILEDECK_AGENT_TOKEN", "tok".to_owned())));
+        assert!(env.contains(&("PORT", "8080".to_owned())));
     }
 
     #[test]

@@ -74,6 +74,19 @@ fn texts(rt: &Runtime<AppState>) -> Vec<String> {
         .collect()
 }
 
+fn status(running: bool) -> crate::local::LocalStatus {
+    crate::local::LocalStatus {
+        running,
+        detail: crate::daemon::DaemonStatus {
+            legacy_binary: false,
+            legacy_plists: Vec::new(),
+            bundled_present: false,
+            agent_plist: false,
+            healthy: running,
+        },
+    }
+}
+
 fn with_server(s: &mut AppState, share: bool) {
     s.server_address = rune::TextEdit::new("https://files.example.com");
     s.server_name = rune::TextEdit::new("Office");
@@ -248,7 +261,8 @@ fn sharing_is_off_unless_the_user_turns_it_on() {
 fn the_share_switch_on_the_server_card_flips_the_saved_choice() {
     let home = scratch("switch");
     let mut s = state(&home);
-    s.control = Control::None;
+    s.control = Control::Process;
+    s.local = Some(status(false));
     with_server(&mut s, false);
     s.set_tab(Tab::Devices);
     let mut rt = run(s, (1100.0, 700.0));
@@ -256,8 +270,12 @@ fn the_share_switch_on_the_server_card_flips_the_saved_choice() {
     assert!(rt.state.config.servers[0].share_local);
     tap(&mut rt, "share-server-1");
     assert!(!rt.state.config.servers[0].share_local);
-    // the sidebar says which server gets this device
+    // the sidebar says which server gets this device once the daemon runs
     tap(&mut rt, "share-server-1");
+    rt.state.local = Some(status(true));
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
     assert!(texts(&rt).iter().any(|t| t == "Shared"));
     let _ = std::fs::remove_dir_all(&home);
 }
@@ -285,8 +303,9 @@ fn the_add_server_form_has_the_share_switch_off_by_default() {
 fn the_sidebar_lists_this_device_and_every_server_with_its_nodes() {
     let home = scratch("tree");
     let mut s = state(&home);
+    s.control = Control::Process;
+    s.local = Some(status(true));
     with_server(&mut s, true);
-    s.control = Control::None;
     let mut rt = run(s, (1100.0, 700.0));
     for key in [
         "sidebar",
@@ -428,5 +447,296 @@ fn on_macos_the_logo_and_the_header_sit_below_the_traffic_lights() {
     s.mac_titlebar = false;
     let rt = run(s, (1280.0, 800.0));
     assert!(rect(&rt, "brand-mark")[1] < MAC_TITLEBAR);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+// ---- sharing follows the real daemon ---------------------------------------------------
+
+fn tokened_server(s: &mut AppState, share: bool) {
+    s.server_token = rune::TextEdit::new("secret");
+    with_server(s, share);
+}
+
+/// The text inside the pill of the device card.
+fn pill_text(rt: &Runtime<AppState>) -> String {
+    let [x, y, w, h] = rect(rt, "pill-local-state");
+    rt.elements()
+        .into_iter()
+        .filter(|e| !e.exiting)
+        .filter(|e| {
+            let [ex, ey, ew, eh] = e.rect;
+            e.text.is_some()
+                && ex >= x - 0.5
+                && ey >= y - 0.5
+                && ex + ew <= x + w + 0.5
+                && ey + eh <= y + h + 0.5
+        })
+        .filter_map(|e| e.text)
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+#[test]
+fn the_share_switch_starts_and_stops_the_daemon_the_app_started() {
+    use crate::local::Action;
+    let home = scratch("lifecycle");
+    let mut s = state(&home);
+    s.control = Control::Process;
+    s.local = Some(status(false));
+    tokened_server(&mut s, false);
+    assert!(s.local_log.is_empty(), "no sharing, no daemon action");
+    s.set_share_local("server-1", true);
+    assert_eq!(s.local_log, [Action::Start]);
+    // the daemon is up now
+    s.local = Some(status(true));
+    s.set_share_local("server-1", false);
+    assert_eq!(s.local_log, [Action::Start, Action::Stop]);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_daemon_that_ran_before_is_never_stopped_by_the_switch() {
+    let home = scratch("preexisting");
+    let mut s = state(&home);
+    s.control = Control::Process;
+    // for example the macOS LaunchAgent, or a daemon that the user started by hand
+    s.local = Some(status(true));
+    tokened_server(&mut s, false);
+    s.set_share_local("server-1", true);
+    s.set_share_local("server-1", false);
+    assert!(s.local_log.is_empty(), "{:?}", s.local_log);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn sharing_waits_for_the_first_probe_before_it_starts_a_daemon() {
+    use crate::local::Action;
+    let home = scratch("probe-first");
+    // a probe that says the daemon runs: the app starts nothing and stops nothing
+    let mut s = state(&home);
+    s.control = Control::Process;
+    s.local = None;
+    tokened_server(&mut s, true);
+    assert!(s.local_log.is_empty(), "no start before the probe returned");
+    s.apply(Response {
+        generation: 0,
+        view: s.cur_id(),
+        payload: Payload::Local(status(true), None),
+    });
+    assert!(s.local_log.is_empty(), "{:?}", s.local_log);
+    s.set_share_local("server-1", false);
+    assert!(s.local_log.is_empty(), "a daemon that was there stays");
+
+    // a probe that says it does not run: now the app starts it
+    let mut s = state(&home);
+    s.control = Control::Process;
+    s.local = None;
+    tokened_server(&mut s, true);
+    s.apply(Response {
+        generation: 0,
+        view: s.cur_id(),
+        payload: Payload::Local(status(false), None),
+    });
+    assert_eq!(s.local_log, [Action::Start]);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn the_pill_shows_the_daemon_that_really_runs() {
+    let home = scratch("pill");
+    let mut s = state(&home);
+    s.control = Control::Process;
+    s.local = Some(status(false));
+    s.set_tab(Tab::Devices);
+    let mut rt = run(s, (1100.0, 700.0));
+    assert_eq!(pill_text(&rt), "Private");
+    // a daemon from a LaunchAgent or the Start button, and no server asked for sharing
+    rt.state.local = Some(status(true));
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(pill_text(&rt), "Shared");
+    // sharing is on, but nothing runs
+    rt.state.local = Some(status(false));
+    tokened_server(&mut rt.state, true);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(pill_text(&rt), "Not running");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_phone_never_shows_shared_and_cannot_turn_sharing_on() {
+    let home = scratch("phone-share");
+    let mut s = state(&home);
+    s.control = Control::None;
+    s.local = Some(status(true));
+    tokened_server(&mut s, true);
+    assert!(
+        !s.config.servers[0].share_local,
+        "the form switch is ignored on a phone"
+    );
+    s.set_share_local("server-1", true);
+    assert!(!s.config.servers[0].share_local);
+    assert!(s.local_log.is_empty());
+    s.set_tab(Tab::Devices);
+    let rt = run(s, (390.0, 800.0));
+    assert_eq!(pill_text(&rt), "Private");
+    assert!(rt.find("share-server-1").is_none(), "no switch on a phone");
+    assert!(
+        texts(&rt)
+            .iter()
+            .any(|t| t.contains("Phones cannot run a background sharing service"))
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn the_daemon_gets_the_token_of_a_shared_server() {
+    let home = scratch("token");
+    let mut s = state(&home);
+    s.control = Control::Process;
+    s.local = Some(status(true));
+    s.server_token = rune::TextEdit::new("first");
+    with_server(&mut s, false);
+    s.server_token = rune::TextEdit::new("second");
+    s.server_name = rune::TextEdit::new("Two");
+    s.server_address = rune::TextEdit::new("https://two.example.com");
+    s.submit_server();
+    assert_eq!(s.daemon_token().as_deref(), Some("first"));
+    s.set_share_local("server-2", true);
+    assert_eq!(s.daemon_token().as_deref(), Some("second"));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn the_share_hint_is_honest_about_the_token_and_the_node_list() {
+    let home = scratch("hint");
+    let mut s = state(&home);
+    s.control = Control::Process;
+    s.local = Some(status(false));
+    tokened_server(&mut s, false);
+    s.set_tab(Tab::Devices);
+    let rt = run(s, (1100.0, 700.0));
+    assert!(
+        texts(&rt)
+            .iter()
+            .any(|t| t.contains("access token") && t.contains("node list"))
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+// ---- local cleanup frees space ---------------------------------------------------------
+
+#[test]
+fn local_cleanup_empties_the_trash_and_the_move_button_needs_a_selection() {
+    let home = scratch("empty-trash");
+    let _ = std::fs::create_dir_all(home.join(".cache/huge"));
+    let f = std::fs::File::create(home.join(".cache/huge/blob.bin"));
+    assert!(f.and_then(|f| f.set_len(20 << 20)).is_ok());
+    let mut s = state(&home);
+    s.set_tab(Tab::Cleanup);
+    let mut rt = run(s, (1100.0, 700.0));
+    // nothing is selected: the button says so and a press does nothing
+    assert!(
+        texts(&rt)
+            .iter()
+            .any(|t| t == "Select items to move to trash")
+    );
+    tap(&mut rt, "btn-approve-trash");
+    assert!(rt.state.cur().cleanup.iter().all(|g| g.id != "local-trash"));
+    let item = rt.state.cur().cleanup[0].items[0].path.clone();
+    rt.state.toggle_cleanup_item(&item);
+    rt.state.approve_selected_cleanup();
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    // the list was read again: the trash group shows with its size and an empty button
+    assert!(rt.state.cur().cleanup.iter().any(|g| g.id == "local-trash"));
+    assert!(rt.find("btn-empty-trash").is_some());
+    assert!(texts(&rt).iter().any(|t| t.starts_with("Empty trash (")));
+    tap(&mut rt, "btn-empty-trash");
+    assert!(
+        rt.state.cur().cleanup.iter().all(|g| g.id != "local-trash"),
+        "the trash is gone and the list is fresh"
+    );
+    assert!(rt.find("btn-empty-trash").is_none());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_partial_trash_failure_still_refreshes_the_cleanup_list() {
+    let home = scratch("partial-trash");
+    for name in ["one", "two"] {
+        let dir = home.join(".cache").join(name);
+        let _ = std::fs::create_dir_all(&dir);
+        let f = std::fs::File::create(dir.join("blob.bin"));
+        assert!(f.and_then(|f| f.set_len(20 << 20)).is_ok());
+    }
+    let mut s = state(&home);
+    s.set_tab(Tab::Cleanup);
+    let paths: Vec<String> = s.cur().cleanup[0]
+        .items
+        .iter()
+        .map(|i| i.path.clone())
+        .collect();
+    assert_eq!(paths.len(), 2);
+    for p in &paths {
+        s.toggle_cleanup_item(p);
+    }
+    // one item vanished before the move: that item fails and the other one moves
+    let _ = std::fs::remove_dir_all(&paths[0]);
+    s.approve_selected_cleanup();
+    assert!(s.last_error.is_some());
+    assert!(
+        !std::path::Path::new(&paths[1]).exists(),
+        "the other item moved"
+    );
+    assert!(s.cur().selected_cleanup.is_empty());
+    let listed: Vec<&str> = s
+        .cur()
+        .cleanup
+        .iter()
+        .flat_map(|g| g.items.iter().map(|i| i.path.as_str()))
+        .collect();
+    assert!(!listed.contains(&paths[1].as_str()), "no stale row");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_blocked_android_storage_offers_the_app_storage() {
+    let home = scratch("android-denied");
+    let mut s = state(&home);
+    s.cur_mut_for_test().list_error = Some(format!(
+        "{} Allow \"All files access\" for FileDeck in Android Settings, or browse app storage.",
+        crate::local_fs::STORAGE_DENIED
+    ));
+    let rt = run(s, (390.0, 800.0));
+    assert!(texts(&rt).iter().any(|t| t.contains("All files access")));
+    assert!(rt.find("btn-app-storage").is_some());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_split_panel_keeps_cleanup_split_and_tab_inside_the_window() {
+    let home = scratch("split-bar");
+    let mut s = state(&home);
+    let panel = s.ws.focus;
+    s.split_panel(panel);
+    let rt = run(s, (1280.0, 800.0));
+    for prefix in ["btn-cleanup", "btn-split", "add-"] {
+        let found: Vec<[f32; 4]> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with(prefix)))
+            .map(|e| e.rect)
+            .collect();
+        assert!(!found.is_empty(), "{prefix} missing");
+        for [x, _, w, _] in found {
+            assert!(x >= 0.0 && x + w <= 1280.0, "{prefix} sits at {x}+{w}");
+        }
+    }
     let _ = std::fs::remove_dir_all(&home);
 }

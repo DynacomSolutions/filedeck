@@ -7,7 +7,7 @@ use rune::{Align, El, ScrollSpec, col, el, row, text};
 use crate::format::fmt_date;
 use crate::icons::{self, glyph};
 use crate::local::{self, Control};
-use crate::state::{AppState, Conn, Source, Tab, ViewData};
+use crate::state::{AppState, Conn, PHONE_SHARE_NOTE, SharingState, Source, Tab};
 use crate::theme::{
     BODY, CELL, CELL_BOLD, COLUMN, H2, Palette, RADIUS_BTN, ROW_H, SMALL, TABLE_HEAD_H, TOUCH,
 };
@@ -150,14 +150,26 @@ fn entry_row(c: &Tcx, p: &Palette, e: &FsEntry) -> El {
 }
 
 /// Why a folder shows nothing: the system's reason, and on Android how to allow access.
-fn list_failure(v: &ViewData, p: &Palette) -> Option<El> {
+fn list_failure(c: &Tcx, p: &Palette) -> Option<El> {
+    let v = c.v;
     let why = v.list_error.as_ref()?;
     let mut note = col()
         .w_full()
         .gap(6.0)
         .padding(16.0)
         .child(para(why, BODY, p.danger));
-    if cfg!(target_os = "android") && v.source == Some(Source::Local) {
+    if crate::local_fs::is_storage_denied(why) {
+        note = note.child(
+            icon_button(
+                &c.k("btn-app-storage"),
+                "Open app storage",
+                Some(&icons::FOLDER),
+                Kind::Secondary,
+                p,
+            )
+            .on_press(act(c.tid, |s: &mut AppState| s.open_app_storage())),
+        );
+    } else if cfg!(target_os = "android") && v.source == Some(Source::Local) {
         note = note.child(muted(
             "If Android blocked this folder, open Settings > Apps > FileDeck > Permissions \
              and allow access to files and media.",
@@ -176,7 +188,7 @@ fn browse(c: &Tcx, p: &Palette) -> El {
         .filter(|e| needle.is_empty() || e.name.to_lowercase().contains(&needle))
         .collect();
     let mut list = col().w_full();
-    if let Some(note) = list_failure(v, p) {
+    if let Some(note) = list_failure(c, p) {
         list = list.child(note);
     } else if shown.is_empty() {
         let note = if v.loading.list || v.loading_nodes {
@@ -265,11 +277,10 @@ fn device_icon(platform: &str) -> &'static rune::Icon {
 
 fn this_device(c: &Tcx, p: &Palette) -> El {
     let s = c.s;
-    let shared = s.sharing_anywhere();
-    let (state_label, state_color) = if shared {
-        ("Shared", p.ok)
-    } else {
-        ("Private", p.muted)
+    let (state_label, state_color) = match s.sharing_state() {
+        SharingState::Shared => ("Shared", p.ok),
+        SharingState::Waiting => ("Not running", p.accent_text),
+        SharingState::Private => ("Private", p.muted),
     };
     card(p)
         .key(c.k("card-this-device"))
@@ -318,6 +329,36 @@ fn this_device(c: &Tcx, p: &Palette) -> El {
         )
 }
 
+const SHARE_HINT: &str = "Off by default. Runs the sharing service on this device with this \
+     server's access token. Add this device to the server's node list to connect.";
+
+/// The switch that shares this device with a server. A phone cannot run the sharing service,
+/// so it gets a note and no switch.
+fn share_control(
+    c: &Tcx,
+    p: &Palette,
+    key: &str,
+    on: bool,
+    flip: impl Fn(&mut AppState) + 'static,
+) -> El {
+    if !c.s.can_share() {
+        return col()
+            .key(c.k(&format!("{key}-off")))
+            .w_full()
+            .gap(2.0)
+            .child(para("Share this device with this server", BODY, p.fg))
+            .child(muted(PHONE_SHARE_NOTE, p));
+    }
+    switch_row(
+        &c.k(key),
+        "Share this device with this server",
+        SHARE_HINT,
+        on,
+        p,
+    )
+    .on_press(act(c.tid, flip))
+}
+
 fn server_card(c: &Tcx, p: &Palette, server: &crate::config::ServerConfig) -> El {
     let s = c.s;
     let live = s.servers_live.get(&server.id);
@@ -353,19 +394,16 @@ fn server_card(c: &Tcx, p: &Palette, server: &crate::config::ServerConfig) -> El
         card = card.child(para(e, SMALL, p.danger));
     }
     card = card
-        .child(
-            switch_row(
-                &c.k(&format!("share-{}", server.id)),
-                "Share this device with this server",
-                "Off by default. The server sees this device only while this is on.",
-                share,
-                p,
-            )
-            .on_press(act(c.tid, move |s: &mut AppState| {
+        .child(share_control(
+            c,
+            p,
+            &format!("share-{}", server.id),
+            share,
+            move |s| {
                 let on = s.config.server(&id_share).is_some_and(|x| x.share_local);
                 s.set_share_local(&id_share, !on);
-            })),
-        )
+            },
+        ))
         .child(
             row()
                 .w_full()
@@ -494,24 +532,13 @@ fn add_server(c: &Tcx, p: &Palette) -> El {
             .secure()
             .on_edit(|s: &mut AppState| &mut s.server_token),
         )
-        .child(
-            switch_row(
-                &c.k("toggle-share-local"),
-                "Share this device with this server",
-                "Off by default. You can change it later in the server settings.",
-                s.server_share_local,
-                p,
-            )
-            .on_press(act(c.tid, |s: &mut AppState| {
-                s.server_share_local = !s.server_share_local
-            })),
-        );
-    if s.control == Control::None {
-        form = form.child(muted(
-            "This device cannot run the sharing service yet. The choice is saved for when it can.",
+        .child(share_control(
+            c,
             p,
+            "toggle-share-local",
+            s.server_share_local,
+            |s| s.server_share_local = !s.server_share_local,
         ));
-    }
     if let Some(e) = &s.form_error {
         form = form.child(para(e, SMALL, p.danger).key(c.k("form-error")));
     }
@@ -743,11 +770,24 @@ fn pressure(c: &Tcx, p: &Palette) -> El {
 
 fn cleanup(c: &Tcx, p: &Palette) -> El {
     let v = c.v;
+    let local = v.source == Some(Source::Local);
     let mut list = col().w_full().gap(8.0).child(muted(
-        "Nothing is deleted directly. Approved items move to FileDeck trash.",
+        if local {
+            "Nothing is deleted directly. Approved items move to the FileDeck trash on this \
+             device, and they are deleted after 7 days. Empty the trash to free the space now."
+        } else {
+            "Nothing is deleted directly. Approved items move to FileDeck trash."
+        },
         p,
     ));
-    if v.cleanup.is_empty() {
+    let trash = v
+        .cleanup
+        .iter()
+        .find(|g| g.id == crate::local_fs::TRASH_GROUP);
+    if v.cleanup
+        .iter()
+        .all(|g| g.id == crate::local_fs::TRASH_GROUP)
+    {
         list = list.child(para(
             if v.loading.cleanup {
                 "Loading…"
@@ -758,7 +798,11 @@ fn cleanup(c: &Tcx, p: &Palette) -> El {
             p.muted,
         ));
     }
-    for group in &v.cleanup {
+    for group in v
+        .cleanup
+        .iter()
+        .filter(|g| g.id != crate::local_fs::TRASH_GROUP)
+    {
         list = list.child(para(
             format!(
                 "{} ({}) - {}",
@@ -803,33 +847,70 @@ fn cleanup(c: &Tcx, p: &Palette) -> El {
             );
         }
     }
-    list.child(
-        el().key(c.k("btn-approve-trash"))
-            .role("button")
-            .label("Move selected to trash")
-            .w_full()
-            .h(TOUCH)
-            .radius(RADIUS_BTN)
-            .fill(p.accent_fill)
+    let picked = v.selected_cleanup.len();
+    let mut move_btn = el()
+        .key(c.k("btn-approve-trash"))
+        .role("button")
+        .label("Move selected to trash")
+        .w_full()
+        .h(TOUCH)
+        .radius(RADIUS_BTN)
+        .fill(if picked == 0 {
+            p.surface3
+        } else {
+            p.accent_fill
+        })
+        .child(
+            row()
+                .w_full()
+                .h_full()
+                .items_center()
+                .justify_center()
+                .gap(8.0)
+                .child(glyph(
+                    &icons::TRASH,
+                    18.0,
+                    if picked == 0 { p.muted } else { p.on_accent },
+                ))
+                .child(
+                    text(if picked == 0 {
+                        "Select items to move to trash".to_owned()
+                    } else {
+                        format!("Move {picked} selected to trash")
+                    })
+                    .font(BODY)
+                    .color(if picked == 0 { p.muted } else { p.on_accent }),
+                ),
+        );
+    if picked > 0 {
+        move_btn = move_btn.on_press(act(c.tid, |s: &mut AppState| s.approve_selected_cleanup()));
+    }
+    list = list.child(move_btn);
+    if let Some(g) = trash.filter(|_| local) {
+        let items: u64 = g.items.iter().map(|i| i.links).sum();
+        list = list
+            .child(el().w_full().h(1.0).fill(p.border))
+            .child(para(
+                format!(
+                    "Trash: {items} {}, {}. Deleted after 7 days.",
+                    if items == 1 { "item" } else { "items" },
+                    format_bytes(g.total_bytes)
+                ),
+                BODY,
+                p.fg,
+            ))
             .child(
-                row()
-                    .w_full()
-                    .h_full()
-                    .items_center()
-                    .justify_center()
-                    .gap(8.0)
-                    .child(glyph(&icons::TRASH, 18.0, p.on_accent))
-                    .child(
-                        text(format!(
-                            "Move {} selected to trash",
-                            v.selected_cleanup.len()
-                        ))
-                        .font(BODY)
-                        .color(p.on_accent),
-                    ),
-            )
-            .on_press(act(c.tid, |s: &mut AppState| s.approve_selected_cleanup())),
-    )
+                icon_button(
+                    &c.k("btn-empty-trash"),
+                    &format!("Empty trash ({})", format_bytes(g.total_bytes)),
+                    Some(&icons::TRASH),
+                    Kind::Secondary,
+                    p,
+                )
+                .on_press(act(c.tid, |s: &mut AppState| s.empty_local_trash())),
+            );
+    }
+    list
 }
 
 // ---- Settings ------------------------------------------------------------------
@@ -880,10 +961,19 @@ fn sharing(c: &Tcx, p: &Palette) -> El {
         .filter(|x| x.share_local)
         .map(|x| x.name.as_str())
         .collect();
-    let summary = if names.is_empty() {
-        "This device is not shared with any server. Its files stay browsable here.".to_owned()
-    } else {
-        format!("This device is shared with: {}.", names.join(", "))
+    let summary = match s.sharing_state() {
+        SharingState::Shared if names.is_empty() => {
+            "The sharing service runs on this device. No server is set to use it.".to_owned()
+        }
+        SharingState::Shared => format!("This device is shared with: {}.", names.join(", ")),
+        SharingState::Waiting => format!(
+            "Sharing with {} is on, but the sharing service is not running. Press Start, and \
+             set an access token on the server if it has none.",
+            names.join(", ")
+        ),
+        SharingState::Private => {
+            "This device is not shared with any server. Its files stay browsable here.".to_owned()
+        }
     };
     let mut card = card(p)
         .key(c.k("card-sharing"))
@@ -891,10 +981,7 @@ fn sharing(c: &Tcx, p: &Palette) -> El {
         .child(muted(summary, p));
     match s.control {
         Control::None => {
-            card = card.child(muted(
-                "This device cannot run the sharing service yet. You can still browse it here.",
-                p,
-            ));
+            card = card.child(muted(PHONE_SHARE_NOTE, p));
         }
         Control::LaunchAgent | Control::Process => {
             let running = s.local_running();

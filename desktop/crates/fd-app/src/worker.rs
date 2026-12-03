@@ -7,6 +7,7 @@
 //! result is ready at once, so headless tests stay deterministic.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use fd_client::{
@@ -52,6 +53,8 @@ pub enum Job {
     Du {
         backend: Arc<dyn Backend>,
         ticket: Ticket,
+        /// Set by the tab when the walk is no longer wanted: a queued walk then never starts.
+        cancel: Arc<AtomicBool>,
     },
     Pressure {
         backend: Arc<dyn Backend>,
@@ -71,6 +74,8 @@ pub enum Job {
         ctl: DaemonCtl,
         settings: LocalSettings,
         name: String,
+        /// The access token of the shared server. The daemon needs it to start.
+        token: Option<String>,
     },
 }
 
@@ -133,15 +138,20 @@ pub fn execute_into(req: Request, sink: &mut dyn FnMut(Response)) {
             let r = backend.list_dir(&ticket.node, &ticket.path);
             give(Payload::List(ticket, r));
         }
-        Job::Du { backend, ticket } => {
+        Job::Du {
+            backend,
+            ticket,
+            cancel,
+        } => {
             let t = ticket.clone();
-            let r = backend.du_stream(&ticket.node, &ticket.path, &mut |rows, done| {
-                if done {
-                    give(Payload::Du(t.clone(), Ok(rows)));
-                } else {
-                    give(Payload::DuPart(t.clone(), rows));
-                }
-            });
+            let r =
+                backend.du_stream_with(&ticket.node, &ticket.path, &cancel, &mut |rows, done| {
+                    if done {
+                        give(Payload::Du(t.clone(), Ok(rows)));
+                    } else {
+                        give(Payload::DuPart(t.clone(), rows));
+                    }
+                });
             if let Err(e) = r {
                 give(Payload::Du(ticket, Err(e)));
             }
@@ -167,8 +177,9 @@ pub fn execute_into(req: Request, sink: &mut dyn FnMut(Response)) {
             ctl,
             settings,
             name,
+            token,
         } => {
-            let (status, outcome) = local::run(action, &ctl, &settings, &name);
+            let (status, outcome) = local::run(action, &ctl, &settings, &name, token.as_deref());
             give(Payload::Local(status, outcome));
         }
     }

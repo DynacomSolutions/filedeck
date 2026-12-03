@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fd_client::{
@@ -17,8 +17,13 @@ use fd_client::{
     MountInfo, NodeInfo, TrashJobResponse,
 };
 
-/// Name of the folder (in the home folder) that approved cleanup items move into.
-pub const TRASH_DIR: &str = ".filedeck-trash";
+/// Name of the folder (in the home folder) that approved cleanup items move into. It is not the
+/// `.filedeck-trash` of the agent, which has its own layout and rules.
+pub const TRASH_DIR: &str = ".filedeck-local-trash";
+/// Trashed items older than this are deleted when the cleanup list loads.
+pub const TRASH_MAX_AGE: Duration = Duration::from_secs(7 * 86_400);
+/// The id of the cleanup group that lists what the local trash holds.
+pub const TRASH_GROUP: &str = "local-trash";
 /// A size walk stops after this many entries, and marks its rows as partial.
 const MAX_WALK_ENTRIES: u64 = 8_000_000;
 /// A size walk stops after this long, and marks its rows as partial.
@@ -39,6 +44,46 @@ pub fn home_dir() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)
+}
+
+/// The shared storage of an Android phone. Reading it needs the "All files access" permission.
+pub const ANDROID_SHARED: &str = "/storage/emulated/0";
+/// The start of the error text for a shared storage that Android does not let the app read.
+pub const STORAGE_DENIED: &str = "Storage access is not granted.";
+
+/// The text of the error for a shared storage that the app may not read.
+fn storage_denied_text() -> String {
+    format!(
+        "{STORAGE_DENIED} Allow \"All files access\" for FileDeck in Android Settings, or browse \
+         app storage."
+    )
+}
+
+/// True when `error` says that Android refused the shared storage.
+pub fn is_storage_denied(error: &str) -> bool {
+    error.contains(STORAGE_DENIED)
+}
+
+/// The private folder of the app on Android (`filesDir`): `/data/user/0/<package>/files`. The
+/// package is the name of the process. Other systems have no such folder.
+pub fn android_app_dir(cmdline: &str) -> Option<PathBuf> {
+    let package = cmdline.split('\0').next()?.trim();
+    (!package.is_empty() && package.contains('.') && !package.contains('/'))
+        .then(|| PathBuf::from("/data/user/0").join(package).join("files"))
+}
+
+/// The folder that browsing falls back to when the shared storage is not allowed: the app's own
+/// storage on Android, the home folder elsewhere.
+pub fn app_storage_dir() -> Option<PathBuf> {
+    if cfg!(target_os = "android")
+        && let Some(dir) = fs::read_to_string("/proc/self/cmdline")
+            .ok()
+            .and_then(|c| android_app_dir(&c))
+        && dir.is_dir()
+    {
+        return Some(dir);
+    }
+    home_dir()
 }
 
 /// The file system of this device as a backend. One node, named after the device.
@@ -100,18 +145,22 @@ struct Counts {
 }
 
 /// What stops a walk: a newer walk, the clock or the entry cap.
-struct Limits {
+struct Limits<'a> {
+    /// Set by the tab that asked for the walk when it does not want it any more.
+    cancel: Option<&'a AtomicBool>,
     /// The walk counter and the number this walk started with. None: nothing replaces it.
     token: Option<(Arc<AtomicU64>, u64)>,
     start: Instant,
     budget: Duration,
 }
 
-impl Limits {
+impl Limits<'_> {
     fn replaced(&self) -> bool {
-        self.token
-            .as_ref()
-            .is_some_and(|(live, mine)| live.load(Ordering::SeqCst) != *mine)
+        self.cancel.is_some_and(|c| c.load(Ordering::SeqCst))
+            || self
+                .token
+                .as_ref()
+                .is_some_and(|(live, mine)| live.load(Ordering::SeqCst) != *mine)
     }
 
     fn spent(&self, entries: u64) -> bool {
@@ -213,7 +262,13 @@ impl Backend for LocalBackend {
 
     fn list_dir(&self, _node: &str, path: &str) -> Result<Vec<FsEntry>, ClientError> {
         let dir = Path::new(path);
-        let read = fs::read_dir(dir).map_err(|e| err(dir, &e))?;
+        let read = fs::read_dir(dir).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::PermissionDenied && dir.starts_with(ANDROID_SHARED) {
+                ClientError::Local(storage_denied_text())
+            } else {
+                err(dir, &e)
+            }
+        })?;
         let mut out: Vec<FsEntry> = Vec::new();
         for item in read.flatten() {
             let p = item.path();
@@ -247,12 +302,26 @@ impl Backend for LocalBackend {
 
     fn du_stream(
         &self,
-        _node: &str,
+        node: &str,
         path: &str,
         emit: &mut dyn FnMut(Vec<DuEntry>, bool),
     ) -> Result<(), ClientError> {
+        self.du_stream_with(node, path, &AtomicBool::new(false), emit)
+    }
+
+    fn du_stream_with(
+        &self,
+        _node: &str,
+        path: &str,
+        cancel: &AtomicBool,
+        emit: &mut dyn FnMut(Vec<DuEntry>, bool),
+    ) -> Result<(), ClientError> {
+        if cancel.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         let dir = Path::new(path);
         let lim = Limits {
+            cancel: Some(cancel),
             token: Some((self.walks.clone(), self.walks.load(Ordering::SeqCst))),
             start: Instant::now(),
             budget: MAX_WALK_TIME,
@@ -327,36 +396,138 @@ impl Backend for LocalBackend {
         _node: &str,
         paths: &[String],
     ) -> Result<TrashJobResponse, ClientError> {
-        let secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
+        let secs = now_secs();
         let dest = self.home.join(TRASH_DIR).join(secs.to_string());
-        let mut moved = 0usize;
+        let (mut moved, mut deleted) = (0usize, 0usize);
+        let mut first_error: Option<ClientError> = None;
+        // one item that fails does not stop the others: they move, and the error comes last
         for text in paths {
             let src = Path::new(text);
-            if !trashable(src, &self.home) {
-                return Err(ClientError::Local(format!(
+            let step = if in_trash(src, &self.home) {
+                delete_item(src).map(|()| deleted += 1)
+            } else if trashable(src, &self.home) {
+                move_to(src, &dest).map(|()| moved += 1)
+            } else {
+                Err(ClientError::Local(format!(
                     "{text}: only items inside your home folder can go to the trash"
-                )));
+                )))
+            };
+            if let Err(e) = step
+                && first_error.is_none()
+            {
+                first_error = Some(e);
             }
-            fs::create_dir_all(&dest).map_err(|e| err(&dest, &e))?;
-            let name = src
-                .file_name()
-                .map_or_else(|| "item".to_owned(), |n| n.to_string_lossy().into_owned());
-            let mut target = dest.join(&name);
-            let mut n = 1;
-            while target.exists() {
-                target = dest.join(format!("{name}.{n}"));
-                n += 1;
-            }
-            fs::rename(src, &target).map_err(|e| err(src, &e))?;
-            moved += 1;
         }
+        if let Some(e) = first_error {
+            return Err(ClientError::Local(format!(
+                "{e} ({} of {} items done)",
+                moved + deleted,
+                paths.len()
+            )));
+        }
+        let state = if deleted > 0 && moved == 0 {
+            format!("deleted {deleted} from the trash")
+        } else {
+            format!("moved {moved} to {}", dest.display())
+        };
         Ok(TrashJobResponse {
             id: format!("local-{secs}"),
-            state: format!("moved {moved} to {}", dest.display()),
+            state,
         })
     }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn move_to(src: &Path, dest: &Path) -> Result<(), ClientError> {
+    fs::create_dir_all(dest).map_err(|e| err(dest, &e))?;
+    let name = src
+        .file_name()
+        .map_or_else(|| "item".to_owned(), |n| n.to_string_lossy().into_owned());
+    let mut target = dest.join(&name);
+    let mut n = 1;
+    while target.exists() {
+        target = dest.join(format!("{name}.{n}"));
+        n += 1;
+    }
+    fs::rename(src, &target).map_err(|e| err(src, &e))
+}
+
+fn delete_item(path: &Path) -> Result<(), ClientError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| err(path, &e))?;
+    let r = if meta.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    };
+    r.map_err(|e| err(path, &e))
+}
+
+/// True for a batch folder or an item inside the trash, which "Empty trash" deletes for good.
+fn in_trash(path: &Path, home: &Path) -> bool {
+    let root = home.join(TRASH_DIR);
+    path.is_absolute()
+        && path.starts_with(&root)
+        && path != root
+        && !path.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+/// Deletes the batches of the trash that are older than [`TRASH_MAX_AGE`]. A batch folder is
+/// named after the second it was made. Returns the number of batches removed.
+pub fn sweep_trash(home: &Path, now: u64) -> usize {
+    let Ok(read) = fs::read_dir(home.join(TRASH_DIR)) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for batch in read.flatten() {
+        let made = batch.file_name().to_string_lossy().parse::<u64>().ok();
+        if made.is_some_and(|m| now.saturating_sub(m) > TRASH_MAX_AGE.as_secs())
+            && fs::remove_dir_all(batch.path()).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// What the trash holds: its batch folders as cleanup items, so "Empty trash" can delete them.
+fn trash_group(home: &Path) -> Option<CleanupGroup> {
+    let read = fs::read_dir(home.join(TRASH_DIR)).ok()?;
+    let mut items: Vec<CleanupItem> = Vec::new();
+    for batch in read.flatten() {
+        let p = batch.path();
+        let lim = Limits {
+            cancel: None,
+            token: None,
+            start: Instant::now(),
+            budget: CLEANUP_WALK_TIME,
+        };
+        let mut c = Counts::default();
+        walk(&p, &mut c, &lim, &mut |_| true);
+        // the number of entries below the batch is the number of trashed items
+        let links = fs::read_dir(&p).map_or(0, |r| r.flatten().count());
+        items.push(CleanupItem {
+            path: path_text(&p),
+            bytes: c.disk.max(c.bytes),
+            links: links as u64,
+        });
+    }
+    if items.is_empty() {
+        return None;
+    }
+    items.sort_by(|a, b| a.path.cmp(&b.path));
+    let total_bytes = items.iter().map(|i| i.bytes).sum();
+    Some(CleanupGroup {
+        id: TRASH_GROUP.to_owned(),
+        category: "trash".to_owned(),
+        reason: "Already moved to the trash. Items are deleted after 7 days.".to_owned(),
+        items,
+        total_bytes,
+    })
 }
 
 /// An item may go to the trash when it is below the home folder and is not the trash itself.
@@ -375,6 +546,15 @@ fn real_device(source: &str) -> bool {
     source.starts_with('/') || source.contains(":/") || source.starts_with("\\\\")
 }
 
+/// Mounts that are noise in a disk list: snap and loop images, and single files that a
+/// container or a sandbox binds in (`/etc/hosts`).
+fn mount_noise(source: &str, mount: &str) -> bool {
+    source.starts_with("/dev/loop")
+        || mount == "/snap"
+        || mount.starts_with("/snap/")
+        || (mount.starts_with("/etc/") && Path::new(mount).is_file())
+}
+
 /// Reads the output of `df -P -k`. `types` maps a mount point to its file system type.
 pub fn parse_df(text: &str, types: &HashMap<String, String>) -> Vec<MountInfo> {
     let mut by_device: Vec<(String, MountInfo)> = Vec::new();
@@ -390,6 +570,9 @@ pub fn parse_df(text: &str, types: &HashMap<String, String>) -> Vec<MountInfo> {
             continue;
         }
         let mount = f[5..].join(" ");
+        if mount_noise(f[0], &mount) {
+            continue;
+        }
         let info = MountInfo {
             fs_type: types.get(&mount).cloned(),
             path: mount,
@@ -517,6 +700,7 @@ const SOURCES: &[Source] = &[
 
 /// Looks for well-known folders that are safe to clear. Missing folders give no group.
 pub fn scan_cleanup(home: &Path) -> Vec<CleanupGroup> {
+    sweep_trash(home, now_secs());
     let mut groups = Vec::new();
     for src in SOURCES {
         let dir = home.join(src.below_home);
@@ -539,6 +723,7 @@ pub fn scan_cleanup(home: &Path) -> Vec<CleanupGroup> {
             }
             // only the clock stops a cleanup scan
             let lim = Limits {
+                cancel: None,
                 token: None,
                 start: Instant::now(),
                 budget: CLEANUP_WALK_TIME,
@@ -567,6 +752,7 @@ pub fn scan_cleanup(home: &Path) -> Vec<CleanupGroup> {
             total_bytes,
         });
     }
+    groups.extend(trash_group(home));
     groups
 }
 
@@ -650,6 +836,13 @@ pub fn quick_roots(home: &str) -> Vec<(&'static str, String)> {
 mod tests {
     use super::*;
 
+    fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
+        match r {
+            Ok(v) => v,
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("fd-localfs-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -718,6 +911,7 @@ mod tests {
         write(&dir.join("d/f.bin"), 10);
         let b = LocalBackend::with_home("dev", dir.clone());
         let lim = Limits {
+            cancel: None,
             token: Some((b.walks.clone(), 0)),
             start: Instant::now(),
             budget: Duration::from_secs(5),
@@ -782,6 +976,135 @@ mod tests {
             );
         }
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_cancelled_walk_never_starts_and_a_running_one_stops() {
+        let dir = scratch("flag");
+        write(&dir.join("d/f.bin"), 10);
+        let b = LocalBackend::with_home("dev", dir.clone());
+        // set before the walk starts, as for a job that waits in the queue
+        let flag = AtomicBool::new(true);
+        let mut emitted = 0;
+        ok(b.du_stream_with("dev", &path_text(&dir), &flag, &mut |_, _| emitted += 1));
+        assert_eq!(
+            emitted, 0,
+            "a queued walk that was cancelled counts nothing"
+        );
+        let lim = Limits {
+            cancel: Some(&flag),
+            token: None,
+            start: Instant::now(),
+            budget: Duration::from_secs(5),
+        };
+        let mut c = Counts::default();
+        assert!(!walk(&dir, &mut c, &lim, &mut |_| true));
+        let free = AtomicBool::new(false);
+        let mut finals = 0;
+        ok(
+            b.du_stream_with("dev", &path_text(&dir), &free, &mut |_, done| {
+                finals += usize::from(done);
+            }),
+        );
+        assert_eq!(finals, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn df_skips_loop_images_and_bound_files() {
+        let text = "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
+                    /dev/nvme0n1p2 1000 600 400 60% /\n\
+                    /dev/loop3 100 100 0 100% /snap/core/123\n\
+                    /dev/loop4 100 100 0 100% /mnt/image\n\
+                    /dev/sdb1 2000 500 1500 25% /snap\n";
+        let m = parse_df(text, &HashMap::new());
+        let paths: Vec<&str> = m.iter().map(|m| m.path.as_str()).collect();
+        assert_eq!(paths, ["/"]);
+        // a file that a sandbox binds in is not a disk
+        let dir = scratch("bound");
+        let file = dir.join("etc/hosts");
+        write(&file, 3);
+        assert!(!mount_noise("/dev/sda1", &path_text(&dir)));
+        assert!(mount_noise("/dev/loop0", "/mnt/x"));
+        assert!(mount_noise("/dev/sda1", "/snap/x"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_trash_has_its_own_folder_and_empties_for_good() {
+        let home = scratch("empty");
+        write(&home.join(".cache/huge/a.bin"), 9 << 20);
+        let b = LocalBackend::with_home("dev", home.clone());
+        let item = ok(b.cleanup_candidates("dev"))[0].items[0].path.clone();
+        ok(b.approve_trash("dev", std::slice::from_ref(&item)));
+        assert!(home.join(".filedeck-local-trash").is_dir());
+        assert!(!home.join(".filedeck-trash").exists());
+        // the trash is its own group, with its size and item count
+        let groups = ok(b.cleanup_candidates("dev"));
+        let Some(trash) = groups.iter().find(|g| g.id == TRASH_GROUP) else {
+            panic!("no trash group");
+        };
+        assert!(trash.total_bytes >= 9 << 20);
+        assert_eq!(trash.items.iter().map(|i| i.links).sum::<u64>(), 1);
+        let batches: Vec<String> = trash.items.iter().map(|i| i.path.clone()).collect();
+        // "Empty trash" deletes the batches for good
+        ok(b.approve_trash("dev", &batches));
+        assert!(!Path::new(&batches[0]).exists());
+        assert!(
+            ok(b.cleanup_candidates("dev"))
+                .iter()
+                .all(|g| g.id != TRASH_GROUP)
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn old_trash_batches_expire_after_seven_days() {
+        let home = scratch("sweep");
+        let root = home.join(TRASH_DIR);
+        write(&root.join("1000/old.bin"), 10);
+        write(&root.join("900000/new.bin"), 10);
+        write(&root.join("not-a-time/keep.bin"), 10);
+        let now = 1000 + 7 * 86_400 + 1;
+        assert_eq!(sweep_trash(&home, now), 1);
+        assert!(!root.join("1000").exists());
+        assert!(root.join("900000").exists(), "a newer batch stays");
+        assert!(root.join("not-a-time").exists(), "an unknown folder stays");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn one_failed_item_does_not_stop_the_others() {
+        let home = scratch("partial");
+        write(&home.join("a/x.bin"), 10);
+        write(&home.join("c/z.bin"), 10);
+        let b = LocalBackend::with_home("dev", home.clone());
+        let paths = [
+            path_text(&home.join("a")),
+            path_text(&home.join("missing")),
+            path_text(&home.join("c")),
+        ];
+        let e = match b.approve_trash("dev", &paths) {
+            Ok(_) => panic!("a missing item must fail"),
+            Err(e) => e.to_string(),
+        };
+        assert!(e.contains("2 of 3"), "{e}");
+        assert!(!home.join("a").exists() && !home.join("c").exists());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn android_storage_errors_and_the_app_folder() {
+        assert!(is_storage_denied(&storage_denied_text()));
+        assert!(storage_denied_text().contains("All files access"));
+        assert!(!is_storage_denied("/x: Permission denied"));
+        assert_eq!(
+            android_app_dir("solutions.dynacom.filedeck\0"),
+            Some(PathBuf::from(
+                "/data/user/0/solutions.dynacom.filedeck/files"
+            ))
+        );
+        assert_eq!(android_app_dir("zygote"), None);
     }
 
     #[test]

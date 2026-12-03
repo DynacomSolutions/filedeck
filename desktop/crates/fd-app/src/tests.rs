@@ -241,7 +241,8 @@ fn servers_can_be_reconnected_and_removed_with_a_confirm_press() {
     state.submit_server();
     assert_eq!(state.config.servers.len(), 2);
     assert_eq!(state.servers_live.len(), 2);
-    let mut rt = runtime(state, (390.0, 844.0));
+    // tall enough for the two server cards and the longer sharing hint
+    let mut rt = runtime(state, (390.0, 1200.0));
     assert_eq!(rt.state.tab(), Tab::Devices);
     tap(&mut rt, "btn-open-server-1");
     assert_eq!(

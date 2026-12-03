@@ -87,7 +87,7 @@ fn state(home: &Path, phone: bool, dark: bool) -> AppState {
         id: "server-1".to_owned(),
         name: "Office server".to_owned(),
         address: "https://files.office.example.com:8080".to_owned(),
-        token: String::new(),
+        token: "demo-token".to_owned(),
         share_local: true,
     });
     s.fetch_server_nodes("server-1");
@@ -123,6 +123,19 @@ fn scenes() -> Vec<(&'static str, Setup)> {
         ("sizes", |s| s.set_tab(Tab::Sizes)),
         ("disk", |s| s.set_tab(Tab::Pressure)),
         ("cleanup", |s| s.set_tab(Tab::Cleanup)),
+        ("cleanup-trash", |s| {
+            s.set_tab(Tab::Cleanup);
+            let first = s
+                .cur()
+                .cleanup
+                .first()
+                .and_then(|g| g.items.first())
+                .map(|i| i.path.clone());
+            if let Some(p) = first {
+                s.toggle_cleanup_item(&p);
+                s.approve_selected_cleanup();
+            }
+        }),
         ("devices", |s| s.set_tab(Tab::Devices)),
         ("add-server", |s| {
             s.open_add_server();
@@ -132,6 +145,11 @@ fn scenes() -> Vec<(&'static str, Setup)> {
             let panel = s.ws.focus;
             s.split_panel(panel);
             s.set_tab(Tab::Sizes);
+        }),
+        ("split-cleanup", |s| {
+            let panel = s.ws.focus;
+            s.split_panel(panel);
+            s.set_tab(Tab::Cleanup);
         }),
     ]
 }
@@ -160,7 +178,10 @@ fn render_web_parity_screenshots() {
         write(&dir, &format!("desktop-{theme}-macos-inset"), rt, desk);
 
         let phone = (360.0_f32, 800.0_f32);
-        for (name, setup) in scenes().into_iter().filter(|(n, _)| *n != "split") {
+        for (name, setup) in scenes()
+            .into_iter()
+            .filter(|(n, _)| !n.starts_with("split"))
+        {
             let mut s = state(&home, true, dark);
             setup(&mut s);
             let rt = Runtime::new(s, view, phone, Env::new(true, 1.0));

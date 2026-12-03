@@ -16,7 +16,7 @@ use rune::{
 
 use crate::icons::{self, glyph};
 use crate::local_fs;
-use crate::state::{AppState, Conn, Source, Tab, ViewData};
+use crate::state::{AppState, Conn, SharingState, Source, Tab, ViewData};
 use crate::theme::{
     self, BAR_ROW_H, BODY, CELL, CELL_BOLD, H1, H2, HEADER_BTN_H, HEADER_H, NAV, Palette, RADIUS,
     RADIUS_BTN, SECTION, SIDEBAR_WIDTH, SMALL, TABLET_SHORT_SIDE, TOOL_H, TOUCH, WIDE_BREAKPOINT,
@@ -690,7 +690,8 @@ fn tree(s: &AppState, p: &Palette, h: f32) -> El {
                     level: 0,
                     here: false,
                     dot: Some(conn_colour(&conn, p)),
-                    badge: server.share_local.then_some("Shared"),
+                    badge: (server.share_local && s.sharing_state() == SharingState::Shared)
+                        .then_some("Shared"),
                     bar: None,
                     dim: false,
                 },
@@ -1489,16 +1490,20 @@ fn actions_row(c: &Tcx, panel: &Panel, kind: Tab, p: &Palette) -> Option<El> {
         };
     }
     let h = TOOL_H;
+    // beside another panel there is no room for words: the buttons keep their icons and labels
+    let words = c.s.ws.panels.len() < 2;
     let mut r = row()
         .key(c.k("actions"))
         .w_full()
         .h(BAR_ROW_H - 1.0)
         .px(8.0)
         .gap(6.0)
-        .items_center();
+        .items_center()
+        // a narrow split panel scrolls the actions instead of cutting off Split and Tab
+        .scroll_x();
     if kind.is_data() {
         r = r.child(
-            tool(&c.k("btn-up"), "Up", Some(&icons::UP), true, h, false, p)
+            tool(&c.k("btn-up"), "Up", Some(&icons::UP), words, h, false, p)
                 .on_press(act(tid, |s: &mut AppState| s.go_up())),
         );
     }
@@ -1508,7 +1513,7 @@ fn actions_row(c: &Tcx, panel: &Panel, kind: Tab, p: &Palette) -> Option<El> {
                 &c.k("btn-refresh"),
                 "Refresh",
                 Some(&icons::REFRESH),
-                true,
+                words,
                 h,
                 false,
                 p,
@@ -1529,7 +1534,7 @@ fn actions_row(c: &Tcx, panel: &Panel, kind: Tab, p: &Palette) -> Option<El> {
             ("btn-cleanup", "Cleanup", &icons::TRASH, Tab::Cleanup),
         ] {
             r = r.child(
-                tool(&c.k(key), label, Some(mark), true, h, kind == to, p)
+                tool(&c.k(key), label, Some(mark), words, h, kind == to, p)
                     .on_press(act(tid, move |s: &mut AppState| s.set_tab(to))),
             );
         }
@@ -1541,7 +1546,7 @@ fn actions_row(c: &Tcx, panel: &Panel, kind: Tab, p: &Palette) -> Option<El> {
                 &format!("popout-{tid}"),
                 "Window",
                 Some(&icons::EXTERNAL),
-                true,
+                words,
                 h,
                 false,
                 p,
@@ -1555,7 +1560,7 @@ fn actions_row(c: &Tcx, panel: &Panel, kind: Tab, p: &Palette) -> Option<El> {
                 &c.k("btn-split"),
                 "Split",
                 Some(&icons::SPLIT),
-                true,
+                words,
                 h,
                 false,
                 p,
@@ -1567,7 +1572,7 @@ fn actions_row(c: &Tcx, panel: &Panel, kind: Tab, p: &Palette) -> Option<El> {
                 &format!("add-{pid}"),
                 "Tab",
                 Some(&icons::PLUS),
-                true,
+                words,
                 h,
                 false,
                 p,

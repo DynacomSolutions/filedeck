@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
@@ -165,6 +165,8 @@ pub struct ViewData {
     pub loaded: Flags,
     pub loading: Flags,
     pub loading_nodes: bool,
+    /// Stops the size walk of this tab. Set when the tab moves on or closes.
+    walk_cancel: Option<Arc<AtomicBool>>,
 }
 
 /// What the sidebar knows of one saved server: its connection and its nodes.
@@ -198,12 +200,21 @@ impl Default for ViewData {
             loaded: Flags::default(),
             loading: Flags::default(),
             loading_nodes: false,
+            walk_cancel: None,
         }
     }
 }
 
 impl ViewData {
+    /// Stops the running or queued size walk of this tab.
+    pub(crate) fn cancel_walk(&mut self) {
+        if let Some(flag) = self.walk_cancel.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+
     fn reset_node_data(&mut self) {
+        self.cancel_walk();
         self.entries.clear();
         self.du_entries.clear();
         self.pressure = None;
@@ -315,6 +326,28 @@ pub struct AppState {
     pub drawer_open: bool,
     /// True when the app started the daemon because a server asked for sharing.
     started_for_sharing: bool,
+    /// Sharing wants a daemon change, but the first probe of the daemon has not come back.
+    /// The change waits for the probe, so a daemon that already runs is never started twice
+    /// or stopped by this app.
+    sync_pending: bool,
+    /// The daemon actions that this window asked for, for tests.
+    #[cfg(test)]
+    pub(crate) local_log: Vec<Action>,
+}
+
+/// Why a phone cannot share itself.
+pub const PHONE_SHARE_NOTE: &str =
+    "Phones cannot run a background sharing service yet, so this device stays private.";
+
+/// The state of the sharing pill of this device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SharingState {
+    /// Nothing runs and no server asked for sharing.
+    Private,
+    /// The daemon runs, so a server can reach this device.
+    Shared,
+    /// A server asked for sharing, but the daemon does not run.
+    Waiting,
 }
 
 fn fail_text(what: &str, e: &fd_client::ClientError) -> String {
@@ -380,6 +413,9 @@ impl AppState {
             mac_titlebar: cfg!(target_os = "macos"),
             drawer_open: false,
             started_for_sharing: false,
+            sync_pending: false,
+            #[cfg(test)]
+            local_log: Vec::new(),
         };
         s.quick_roots = local_fs::quick_roots(&s.local_home);
         s.local_action(Action::Probe);
@@ -562,6 +598,11 @@ impl AppState {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn cur_mut_for_test(&mut self) -> &mut ViewData {
+        self.vm()
+    }
+
     fn vm(&mut self) -> &mut ViewData {
         let id = self.cur_id();
         self.views.entry(id).or_default()
@@ -624,8 +665,12 @@ impl AppState {
         } = resp;
         match payload {
             Payload::Local(status, outcome) => {
+                let first = self.local.is_none();
                 self.local = Some(status);
                 self.local_busy = false;
+                if first && std::mem::take(&mut self.sync_pending) {
+                    self.sync_sharing();
+                }
                 if let Some(out) = outcome {
                     self.apply_daemon_outcome(out);
                 }
@@ -759,21 +804,30 @@ impl AppState {
                     Err(e) => self.last_error = Some(fail_text("Cleanup", &e)),
                 }
             }
-            Payload::Approve(_, paths, r) => match r {
-                Ok(resp) => {
-                    self.status_message = format!(
-                        "Queued trash job {} for {} items ({})",
-                        resp.id,
-                        paths.len(),
-                        resp.state
-                    );
-                    v.selected_cleanup.clear();
-                    self.last_error = None;
-                    v.loaded.cleanup = false;
-                    self.ensure_loaded_in(view);
+            Payload::Approve(_, paths, r) => {
+                let local = v.backend.as_ref().is_some_and(|b| b.is_local());
+                // the list is read again after a failure too: items that did move are gone
+                v.selected_cleanup.clear();
+                v.loaded.cleanup = false;
+                v.loaded.pressure &= !local;
+                match r {
+                    Ok(resp) => {
+                        self.status_message = format!(
+                            "Queued trash job {} for {} items ({})",
+                            resp.id,
+                            paths.len(),
+                            resp.state
+                        );
+                        self.last_error = None;
+                    }
+                    Err(e) => self.last_error = Some(fail_text("Trash job", &e)),
                 }
-                Err(e) => self.last_error = Some(fail_text("Trash job", &e)),
-            },
+                self.ensure_loaded_in(view);
+                if local {
+                    // the disk now has more room
+                    self.fetch_device_mounts();
+                }
+            }
         }
     }
 
@@ -818,8 +872,14 @@ impl AppState {
             Tab::Sizes if !v.loaded.du && !v.loading.du => {
                 v.loading.du = true;
                 // a new walk replaces the old one of this tab
-                backend.cancel_scans();
-                Job::Du { backend, ticket }
+                v.cancel_walk();
+                let cancel = Arc::new(AtomicBool::new(false));
+                v.walk_cancel = Some(cancel.clone());
+                Job::Du {
+                    backend,
+                    ticket,
+                    cancel,
+                }
             }
             Tab::Pressure if !v.loaded.pressure && !v.loading.pressure => {
                 v.loading.pressure = true;
@@ -870,6 +930,7 @@ impl AppState {
             }
             _ => {
                 let v = self.vm();
+                v.cancel_walk();
                 v.loaded = Flags::default();
                 v.loading = Flags::default();
                 v.generation += 1;
@@ -1063,6 +1124,15 @@ impl AppState {
         );
     }
 
+    /// Opens the private storage of the app, for when the shared storage is not allowed.
+    pub fn open_app_storage(&mut self) {
+        let Some(dir) = local_fs::app_storage_dir() else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(&dir);
+        self.open_local(&dir.display().to_string());
+    }
+
     /// Opens this device in the focused tab, at `path`, in Browse.
     pub fn open_local(&mut self, path: &str) {
         let id = self.cur_id();
@@ -1081,6 +1151,7 @@ impl AppState {
 
     pub fn open_dir(&mut self, path: String) {
         let v = self.vm();
+        v.cancel_walk();
         v.generation += 1;
         v.current_path = path;
         v.entries.clear();
@@ -1206,7 +1277,7 @@ impl AppState {
             name
         };
         let id = self.config.next_id();
-        let share = self.server_share_local;
+        let share = self.server_share_local && self.can_share();
         self.config.servers.push(ServerConfig {
             id: id.clone(),
             name,
@@ -1224,6 +1295,10 @@ impl AppState {
 
     /// Turns the sharing of this device with one server on or off.
     pub fn set_share_local(&mut self, id: &str, on: bool) {
+        if on && !self.can_share() {
+            self.last_error = Some(PHONE_SHARE_NOTE.to_owned());
+            return;
+        }
         let Some(server) = self.config.servers.iter_mut().find(|s| s.id == id) else {
             return;
         };
@@ -1235,6 +1310,39 @@ impl AppState {
         self.sync_sharing();
     }
 
+    /// True when this device can run the sharing daemon. A phone cannot run a background one.
+    pub fn can_share(&self) -> bool {
+        !cfg!(any(target_os = "android", target_os = "ios")) && !self.is_mobile()
+    }
+
+    /// What the pill of this device shows. It follows the daemon that really runs, so a daemon
+    /// from a LaunchAgent or from the Start button counts as shared.
+    pub fn sharing_state(&self) -> SharingState {
+        if !self.can_share() {
+            SharingState::Private
+        } else if self.local_running() {
+            SharingState::Shared
+        } else if self.sharing_anywhere() {
+            SharingState::Waiting
+        } else {
+            SharingState::Private
+        }
+    }
+
+    /// The token that the sharing daemon uses: the one of a shared server, else any saved one.
+    pub fn daemon_token(&self) -> Option<String> {
+        let tokens = |shared: bool| {
+            self.config
+                .servers
+                .iter()
+                .filter(move |s| !shared || s.share_local)
+                .map(|s| s.token.trim())
+                .find(|t| !t.is_empty())
+                .map(str::to_owned)
+        };
+        tokens(true).or_else(|| tokens(false))
+    }
+
     /// True when at least one saved server gets this device.
     pub fn sharing_anywhere(&self) -> bool {
         self.config.servers.iter().any(|s| s.share_local)
@@ -1243,7 +1351,12 @@ impl AppState {
     /// Makes the local daemon match the servers: it runs while a server has `share_local`.
     /// The app stops only a daemon that it started for sharing.
     fn sync_sharing(&mut self) {
-        if self.control == local::Control::None {
+        if !self.can_share() {
+            return;
+        }
+        if self.local.is_none() {
+            // the first probe is still out: wait for it
+            self.sync_pending = true;
             return;
         }
         if self.sharing_anywhere() {
@@ -1384,6 +1497,9 @@ impl AppState {
     /// closes a torn-off window.
     pub fn close_tab(&mut self, tab: TabId) {
         if self.ws.close_tab(tab).is_some() {
+            if let Some(v) = self.views.get_mut(&tab) {
+                v.cancel_walk();
+            }
             self.views.remove(&tab);
             self.after_tab_left();
         }
@@ -1661,6 +1777,12 @@ impl AppState {
     }
 
     fn local_action(&mut self, action: Action) {
+        // a test records Start and Stop and never starts or stops a real daemon
+        #[cfg(test)]
+        if matches!(action, Action::Start | Action::Stop) {
+            self.local_log.push(action);
+            return;
+        }
         if action != Action::Probe {
             self.local_busy = true;
         }
@@ -1669,6 +1791,7 @@ impl AppState {
             ctl: self.daemon_ctl.clone(),
             settings: self.config.local.clone(),
             name: self.device.name.clone(),
+            token: self.daemon_token(),
         };
         let tab = self.cur_id();
         self.send(tab, job);
@@ -1745,6 +1868,36 @@ impl AppState {
             return;
         }
         let paths: Vec<String> = self.cur().selected_cleanup.iter().cloned().collect();
+        self.send_approve(tab, backend, ticket, paths);
+    }
+
+    /// Deletes everything in the trash of this device for good, to free its disk space.
+    pub fn empty_local_trash(&mut self) {
+        let tab = self.cur_id();
+        let (Some(backend), Some(ticket)) = (self.cur().backend.clone(), self.ticket(tab)) else {
+            return;
+        };
+        let paths: Vec<String> = self
+            .cur()
+            .cleanup
+            .iter()
+            .filter(|g| g.id == local_fs::TRASH_GROUP)
+            .flat_map(|g| g.items.iter().map(|i| i.path.clone()))
+            .collect();
+        if paths.is_empty() {
+            self.status_message = "The trash is empty".to_owned();
+            return;
+        }
+        self.send_approve(tab, backend, ticket, paths);
+    }
+
+    fn send_approve(
+        &mut self,
+        tab: TabId,
+        backend: Arc<dyn Backend>,
+        ticket: Ticket,
+        paths: Vec<String>,
+    ) {
         self.send(
             tab,
             Job::Approve {
