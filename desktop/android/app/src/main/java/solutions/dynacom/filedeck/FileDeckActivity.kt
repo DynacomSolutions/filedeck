@@ -31,12 +31,12 @@ class FileDeckActivity : RuneActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.decorView.post { applyBarIcons() }
+        scheduleBarSync()
     }
 
     override fun onResume() {
         super.onResume()
-        window.decorView.post { applyBarIcons() }
+        scheduleBarSync()
         watchAppearance()
     }
 
@@ -57,15 +57,22 @@ class FileDeckActivity : RuneActivity() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         applyBarIcons(newConfig)
-        main.postDelayed({ applyBarIcons() }, 150L)
+        scheduleBarSync()
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         val handled = super.dispatchTouchEvent(ev)
         if (ev.actionMasked == MotionEvent.ACTION_UP) {
-            main.postDelayed({ applyBarIcons() }, 150L)
+            scheduleBarSync()
         }
         return handled
+    }
+
+    /** Re-checks after the Rust view writes the updated appearance file on fast and slow GPUs. */
+    private fun scheduleBarSync() {
+        window.decorView.post { applyBarIcons() }
+        main.postDelayed({ applyBarIcons() }, 150L)
+        main.postDelayed({ applyBarIcons() }, 600L)
     }
 
     private fun systemDark(config: Configuration = resources.configuration): Boolean =
