@@ -154,13 +154,10 @@ pub fn daemon_env(
     port: u16,
     token: Option<&str>,
 ) -> Result<Vec<(&'static str, String)>, String> {
-    let token = token
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .ok_or_else(|| {
-            "Sharing needs an access token. Set one on a server, then start sharing again."
-                .to_owned()
-        })?;
+    let token = token.map(str::trim).unwrap_or("");
+    if let Some(e) = crate::state::agent_token_problem(Some(token)) {
+        return Err(e);
+    }
     Ok(vec![
         ("FILEDECK_NODE", name.to_owned()),
         ("FILEDECK_ROOT", effective_path(settings)),
@@ -308,8 +305,10 @@ mod tests {
         let s = LocalSettings::default();
         assert!(daemon_env(&s, "dev", index, 8080, None).is_err());
         assert!(daemon_env(&s, "dev", index, 8080, Some("  ")).is_err());
-        let env = daemon_env(&s, "dev", index, 8080, Some(" tok ")).unwrap_or_default();
-        assert!(env.contains(&("FILEDECK_AGENT_TOKEN", "tok".to_owned())));
+        let env =
+            daemon_env(&s, "dev", index, 8080, Some(" 0123456789abcdef ")).unwrap_or_default();
+        assert!(env.contains(&("FILEDECK_AGENT_TOKEN", "0123456789abcdef".to_owned())));
+        assert!(daemon_env(&s, "dev", index, 8080, Some("short")).is_err());
         assert!(env.contains(&("PORT", "8080".to_owned())));
     }
 

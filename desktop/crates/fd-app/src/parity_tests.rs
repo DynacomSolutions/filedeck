@@ -9,7 +9,7 @@ use rune::{Env, Runtime};
 
 use crate::config::ConfigStore;
 use crate::daemon::DaemonCtl;
-use crate::local::{Control, DeviceInfo};
+use crate::local::{Action, Control, DeviceInfo};
 use crate::state::Source;
 use crate::theme::{BAR_H, HEADER_BTN_H, HEADER_H, MAC_TITLEBAR, ROW_H, SIDEBAR_WIDTH, TOOL_H};
 use crate::worker::{Jobs, Payload, Response, Ticket};
@@ -305,6 +305,7 @@ fn the_sidebar_lists_this_device_and_every_server_with_its_nodes() {
     let mut s = state(&home);
     s.control = Control::Process;
     s.local = Some(status(true));
+    s.server_agent_token = rune::TextEdit::new(AGENT);
     with_server(&mut s, true);
     let mut rt = run(s, (1100.0, 700.0));
     for key in [
@@ -452,8 +453,11 @@ fn on_macos_the_logo_and_the_header_sit_below_the_traffic_lights() {
 
 // ---- sharing follows the real daemon ---------------------------------------------------
 
+const AGENT: &str = "0123456789abcdef";
+
 fn tokened_server(s: &mut AppState, share: bool) {
     s.server_token = rune::TextEdit::new("secret");
+    s.server_agent_token = rune::TextEdit::new(AGENT);
     with_server(s, share);
 }
 
@@ -487,7 +491,8 @@ fn the_share_switch_starts_and_stops_the_daemon_the_app_started() {
     assert!(s.local_log.is_empty(), "no sharing, no daemon action");
     s.set_share_local("server-1", true);
     assert_eq!(s.local_log, [Action::Start]);
-    // the daemon is up now
+    // the start worked and the daemon is up now
+    s.apply_daemon_outcome(crate::daemon::Outcome::ok("started"));
     s.local = Some(status(true));
     s.set_share_local("server-1", false);
     assert_eq!(s.local_log, [Action::Start, Action::Stop]);
@@ -598,15 +603,103 @@ fn the_daemon_gets_the_token_of_a_shared_server() {
     let mut s = state(&home);
     s.control = Control::Process;
     s.local = Some(status(true));
-    s.server_token = rune::TextEdit::new("first");
+    s.server_agent_token = rune::TextEdit::new("first-agent-token-1");
     with_server(&mut s, false);
-    s.server_token = rune::TextEdit::new("second");
+    s.server_agent_token = rune::TextEdit::new("second-agent-token");
     s.server_name = rune::TextEdit::new("Two");
     s.server_address = rune::TextEdit::new("https://two.example.com");
     s.submit_server();
-    assert_eq!(s.daemon_token().as_deref(), Some("first"));
+    assert_eq!(s.daemon_token().as_deref(), Some("first-agent-token-1"));
     s.set_share_local("server-2", true);
-    assert_eq!(s.daemon_token().as_deref(), Some("second"));
+    assert_eq!(s.daemon_token().as_deref(), Some("second-agent-token"));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn the_daemon_never_gets_the_hub_api_token() {
+    let home = scratch("hubtoken");
+    let mut s = state(&home);
+    s.control = Control::Process;
+    s.local = Some(status(false));
+    s.server_token = rune::TextEdit::new("a-long-hub-api-token-123456");
+    with_server(&mut s, false);
+    assert_eq!(
+        s.daemon_token(),
+        None,
+        "the API token is not an agent token"
+    );
+    assert!(s.sharing_token_problem().is_some());
+    s.set_share_local("server-1", true);
+    assert!(s.local_log.is_empty(), "no start without an agent token");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn an_agent_token_under_sixteen_characters_is_rejected() {
+    let home = scratch("shorttoken");
+    let mut s = state(&home);
+    s.control = Control::Process;
+    s.local = Some(status(false));
+    s.server_agent_token = rune::TextEdit::new("short-15-chars!");
+    with_server(&mut s, true);
+    assert!(s.config.servers.is_empty(), "the form refuses to save");
+    assert!(
+        s.form_error
+            .as_deref()
+            .is_some_and(|e| e.contains("at least 16 characters"))
+    );
+    // a missing token is refused in the same way
+    s.server_agent_token = rune::TextEdit::new("");
+    s.submit_server();
+    assert!(
+        s.form_error
+            .as_deref()
+            .is_some_and(|e| e.contains("needs an agent token"))
+    );
+    // a saved server with a short token never starts the daemon
+    s.server_share_local = false;
+    s.server_agent_token = rune::TextEdit::new("tooshort");
+    s.submit_server();
+    s.set_share_local("server-1", true);
+    assert!(s.local_log.is_empty());
+    assert!(
+        s.sharing_token_problem()
+            .is_some_and(|e| e.contains("too short"))
+    );
+    // the card saves a valid token and sharing then starts
+    s.agent_edit_mut("server-1").text = AGENT.to_owned();
+    s.save_agent_token("server-1");
+    assert_eq!(s.daemon_token().as_deref(), Some(AGENT));
+    assert_eq!(s.local_log, vec![Action::Start]);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn started_for_sharing_is_set_only_when_the_start_works() {
+    use crate::daemon::Outcome;
+    let home = scratch("startflag");
+    let mut s = state(&home);
+    s.control = Control::Process;
+    s.local = Some(status(false));
+    s.server_agent_token = rune::TextEdit::new(AGENT);
+    with_server(&mut s, false);
+    s.set_share_local("server-1", true);
+    assert_eq!(s.local_log, vec![Action::Start]);
+    assert!(!s.started_for_sharing, "the start has not finished");
+    s.apply_daemon_outcome(Outcome::err("port busy"));
+    assert!(!s.started_for_sharing, "a failed start owns nothing");
+    // turning sharing off must not stop a daemon that this app never started
+    s.set_share_local("server-1", false);
+    assert_eq!(s.local_log, vec![Action::Start]);
+    s.set_share_local("server-1", true);
+    s.apply_daemon_outcome(Outcome::ok("started"));
+    assert!(s.started_for_sharing);
+    s.set_share_local("server-1", false);
+    assert_eq!(
+        s.local_log,
+        vec![Action::Start, Action::Start, Action::Stop]
+    );
+    assert!(!s.started_for_sharing);
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -715,6 +808,61 @@ fn a_blocked_android_storage_offers_the_app_storage() {
     let rt = run(s, (390.0, 800.0));
     assert!(texts(&rt).iter().any(|t| t.contains("All files access")));
     assert!(rt.find("btn-app-storage").is_some());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn the_storage_banner_shows_only_while_all_files_access_is_off() {
+    use crate::mobile::StorageAccess;
+    let home = scratch("banner");
+    for tab in [Tab::Browse, Tab::Sizes, Tab::Cleanup] {
+        for (access, shown) in [
+            (StorageAccess::Denied, true),
+            (StorageAccess::Granted, false),
+            (StorageAccess::Unknown, false),
+        ] {
+            let mut s = state(&home);
+            s.set_tab(tab);
+            s.set_storage_access(access);
+            let rt = run(s, (390.0, 800.0));
+            assert_eq!(
+                rt.find("banner-storage-access").is_some(),
+                shown,
+                "{tab:?} {access:?}"
+            );
+            assert_eq!(rt.find("btn-grant-storage-access").is_some(), shown);
+            assert_eq!(rt.find("btn-banner-app-storage").is_some(), shown);
+            if shown {
+                assert!(texts(&rt).iter().any(|t| t == crate::views::STORAGE_BANNER));
+            }
+        }
+    }
+    // a server view never shows it: the permission is about this device
+    let mut s = state(&home);
+    tokened_server(&mut s, false);
+    s.select_source(Source::Server("server-1".to_owned()));
+    s.set_storage_access(StorageAccess::Denied);
+    let rt = run(s, (390.0, 800.0));
+    assert!(rt.find("banner-storage-access").is_none());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_protected_folder_is_not_blamed_on_the_permission_when_it_is_granted() {
+    use crate::mobile::StorageAccess;
+    let home = scratch("protected");
+    let mut s = state(&home);
+    s.set_storage_access(StorageAccess::Granted);
+    s.cur_mut_for_test().list_error = Some(format!(
+        "{} Allow \"All files access\" for FileDeck in Android Settings, or browse app storage.",
+        crate::local_fs::STORAGE_DENIED
+    ));
+    let rt = run(s, (390.0, 800.0));
+    let all = texts(&rt);
+    assert!(all.iter().any(|t| t == crate::views::PROTECTED_FOLDER));
+    assert!(!all.iter().any(|t| t.contains("Allow \"All files access\"")));
+    assert!(rt.find("btn-app-storage").is_none());
+    assert!(rt.find("banner-storage-access").is_none());
     let _ = std::fs::remove_dir_all(&home);
 }
 

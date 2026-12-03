@@ -88,6 +88,7 @@ fn state(home: &Path, phone: bool, dark: bool) -> AppState {
         name: "Office server".to_owned(),
         address: "https://files.office.example.com:8080".to_owned(),
         token: "demo-token".to_owned(),
+        agent_token: None,
         share_local: true,
     });
     s.fetch_server_nodes("server-1");

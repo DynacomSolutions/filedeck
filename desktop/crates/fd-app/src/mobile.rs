@@ -18,7 +18,7 @@ use crate::state::{AppState, Tab};
 /// Seconds that frames keep coming after the app starts, for the first picture.
 pub const LAUNCH_SECS: f64 = 2.0;
 /// Seconds that frames keep coming after a change, for the transition that it starts.
-pub const SETTLE_SECS: f64 = 0.8;
+pub const SETTLE_SECS: f64 = 1.5;
 
 /// Decides when the poll hook must ask for the next frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -101,6 +101,7 @@ impl AppState {
         self.any_busy().hash(&mut h);
         self.config.servers.len().hash(&mut h);
         self.dark_override.hash(&mut h);
+        self.storage_access.hash(&mut h);
         self.add_menu.hash(&mut h);
         self.drag.is_some().hash(&mut h);
         self.cur().current_path.hash(&mut h);
@@ -152,6 +153,93 @@ pub fn sync_appearance(s: &mut AppState) {
         && publish_appearance(&dir, dark).is_ok()
     {
         s.appearance_sent = Some(dark);
+    }
+}
+
+/// The file where `FileDeckActivity` says whether the app has "All files access".
+const STORAGE_ACCESS_FILE: &str = "storage_access";
+/// The file that the app creates to ask `FileDeckActivity` to open the Settings page for it.
+const REQUEST_STORAGE_ACCESS_FILE: &str = "request_storage_access";
+/// Seconds between two reads of the access file, so a change made in Settings shows soon.
+const STORAGE_POLL_SECS: f64 = 1.0;
+
+/// Whether this app may read the whole shared storage of an Android phone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum StorageAccess {
+    /// The shell has not said yet, or this is not a phone.
+    #[default]
+    Unknown,
+    Granted,
+    Denied,
+}
+
+impl StorageAccess {
+    /// Reads the text of the access file.
+    pub fn parse(text: &str) -> Self {
+        match text.trim() {
+            "granted" => Self::Granted,
+            "denied" => Self::Denied,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Reads the access file in `dir`. A missing file means that the shell has not said.
+pub fn read_storage_access(dir: &Path) -> StorageAccess {
+    std::fs::read_to_string(dir.join(STORAGE_ACCESS_FILE))
+        .map(|t| StorageAccess::parse(&t))
+        .unwrap_or_default()
+}
+
+/// Creates the request file in `dir`. `FileDeckActivity` deletes it and opens Settings.
+pub fn request_storage_access(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join(REQUEST_STORAGE_ACCESS_FILE), b"1")
+}
+
+impl AppState {
+    /// True when Browse, Sizes and Cleanup of this device show the banner for the missing
+    /// "All files access" permission.
+    pub fn storage_banner(&self) -> bool {
+        self.storage_access == StorageAccess::Denied && self.is_local_view()
+    }
+
+    /// The Grant access button: asks the Android shell to open the Settings page.
+    pub fn grant_storage_access(&mut self) {
+        if !cfg!(target_os = "android") {
+            return;
+        }
+        if let Some(dir) = config_dir(&DirEnv::system())
+            && request_storage_access(&dir).is_err()
+        {
+            self.last_error = Some("Could not open the access settings".to_owned());
+        }
+    }
+
+    /// Records what the shell says. A change from denied to granted loads the folder again.
+    pub fn set_storage_access(&mut self, now: StorageAccess) {
+        let before = std::mem::replace(&mut self.storage_access, now);
+        if before != now && now == StorageAccess::Granted && self.is_local_view() {
+            self.refresh();
+        }
+    }
+}
+
+/// Reads the access file about once a second, on Android only. It also reads on the first poll
+/// and when the app comes back, because the poll runs again then.
+pub fn sync_storage_access(s: &mut AppState, now: f64) {
+    if !cfg!(target_os = "android") {
+        return;
+    }
+    if s.storage_polled
+        .is_some_and(|t| now - t < STORAGE_POLL_SECS && now >= t)
+    {
+        return;
+    }
+    s.storage_polled = Some(now);
+    if let Some(dir) = config_dir(&DirEnv::system()) {
+        let read = read_storage_access(&dir);
+        s.set_storage_access(read);
     }
 }
 
@@ -253,10 +341,10 @@ mod tests {
     fn a_change_or_a_worker_result_wakes_the_loop_again() {
         let mut p = Pacing::default();
         assert!(p.step(10.0, 1, false), "the first print counts as a change");
-        assert!(!p.step(11.0, 1, false), "no change, no frames");
-        assert!(p.step(11.0, 2, false), "the screen changed");
-        assert!(p.step(11.0 + SETTLE_SECS - 0.1, 2, false));
-        assert!(!p.step(11.0 + SETTLE_SECS + 0.1, 2, false));
+        assert!(!p.step(12.0, 1, false), "no change, no frames");
+        assert!(p.step(12.0, 2, false), "the screen changed");
+        assert!(p.step(12.0 + SETTLE_SECS - 0.1, 2, false));
+        assert!(!p.step(12.0 + SETTLE_SECS + 0.1, 2, false));
         assert!(p.step(20.0, 2, true), "a worker result arrived");
     }
 
@@ -283,6 +371,37 @@ mod tests {
             "light"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_access_file_and_the_request_file_follow_the_shell_handshake() {
+        let dir = std::env::temp_dir().join(format!("fd-storage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(read_storage_access(&dir), StorageAccess::Unknown);
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("dir: {e}"));
+        std::fs::write(dir.join("storage_access"), "denied").unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(read_storage_access(&dir), StorageAccess::Denied);
+        std::fs::write(dir.join("storage_access"), "granted\n").unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(read_storage_access(&dir), StorageAccess::Granted);
+        assert_eq!(StorageAccess::parse("what"), StorageAccess::Unknown);
+        request_storage_access(&dir).unwrap_or_else(|e| panic!("request: {e}"));
+        assert!(dir.join("request_storage_access").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_banner_needs_a_denied_permission_and_a_local_view() {
+        let mut s = phone();
+        assert!(!s.storage_banner());
+        s.set_storage_access(StorageAccess::Denied);
+        assert_eq!(s.is_local_view(), s.storage_banner());
+        s.set_storage_access(StorageAccess::Granted);
+        assert!(!s.storage_banner());
+    }
+
+    #[test]
+    fn a_slow_gpu_gets_one_and_a_half_seconds_to_settle() {
+        assert!((SETTLE_SECS - 1.5).abs() < f64::EPSILON);
     }
 
     #[test]

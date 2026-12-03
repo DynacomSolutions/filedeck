@@ -40,6 +40,7 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     let changed = s.pump();
     s.pace(now, changed, tx);
     mobile::sync_appearance(s);
+    mobile::sync_storage_access(s, now);
     if s.should_quit() {
         // a torn-off window closes when its last tab has left
         tx.quit();

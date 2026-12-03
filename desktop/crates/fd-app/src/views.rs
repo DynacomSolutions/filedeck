@@ -2,11 +2,12 @@
 //! the Add Server form and Settings. [`crate::ui`] draws the chrome around them.
 
 use fd_client::{FsEntry, format_bytes};
-use rune::{Align, El, ScrollSpec, col, el, row, text};
+use rune::{Align, El, ScrollSpec, col, edit_access, el, row, text};
 
 use crate::format::fmt_date;
 use crate::icons::{self, glyph};
 use crate::local::{self, Control};
+use crate::mobile::StorageAccess;
 use crate::state::{AppState, Conn, PHONE_SHARE_NOTE, SharingState, Source, Tab};
 use crate::theme::{
     BODY, CELL, CELL_BOLD, COLUMN, H2, Palette, RADIUS_BTN, ROW_H, SMALL, TABLE_HEAD_H, TOUCH,
@@ -22,9 +23,9 @@ pub(crate) fn tab_body(c: &Tcx, kind: Tab, p: &Palette) -> El {
         Tab::Browse => return browse(c, p),
         Tab::Devices => devices(c, p),
         Tab::AddServer => add_server(c, p),
-        Tab::Sizes => sizes(c, p),
+        Tab::Sizes => with_storage_banner(c, p, sizes(c, p)),
         Tab::Pressure => pressure(c, p),
-        Tab::Cleanup => cleanup(c, p),
+        Tab::Cleanup => with_storage_banner(c, p, cleanup(c, p)),
         Tab::Settings => settings(c, p),
     };
     let scroller = col()
@@ -45,6 +46,64 @@ pub(crate) fn tab_body(c: &Tcx, kind: Tab, p: &Palette) -> El {
         .w_full()
         .instant_changes()
         .child(scroller)
+}
+
+// ---- The banner for the missing "All files access" ----------------------------
+
+/// The text of the banner for a phone that has not allowed "All files access".
+pub const STORAGE_BANNER: &str = "All files access is off. Grant access to see every folder.";
+/// What a protected folder says when the permission is already granted.
+pub const PROTECTED_FOLDER: &str = "Android protects this system folder";
+
+/// A compact note at the top of a local view when Android has not granted "All files access".
+/// It never blocks the view below it.
+fn storage_banner(c: &Tcx, p: &Palette) -> Option<El> {
+    if !c.s.storage_banner() || c.v.source != Some(Source::Local) {
+        return None;
+    }
+    Some(
+        col()
+            .key(c.k("banner-storage-access"))
+            .w_full()
+            .gap(6.0)
+            .padding(10.0)
+            .radius(RADIUS_BTN)
+            .fill(p.surface2)
+            .border(1.0, p.border)
+            .child(para(STORAGE_BANNER, SMALL, p.fg))
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .child(
+                        button(
+                            &c.k("btn-grant-storage-access"),
+                            "Grant access",
+                            Kind::Primary,
+                            p,
+                        )
+                        .on_press(act(c.tid, |s: &mut AppState| s.grant_storage_access())),
+                    )
+                    .child(
+                        icon_button(
+                            &c.k("btn-banner-app-storage"),
+                            "Open app storage",
+                            Some(&icons::FOLDER),
+                            Kind::Secondary,
+                            p,
+                        )
+                        .on_press(act(c.tid, |s: &mut AppState| s.open_app_storage())),
+                    ),
+            ),
+    )
+}
+
+/// `body` under the storage banner, when the banner shows.
+fn with_storage_banner(c: &Tcx, p: &Palette, body: El) -> El {
+    match storage_banner(c, p) {
+        Some(b) => col().w_full().gap(12.0).child(b).child(body),
+        None => body,
+    }
 }
 
 // ---- Browse: the ledger file table ---------------------------------------------
@@ -153,12 +212,24 @@ fn entry_row(c: &Tcx, p: &Palette, e: &FsEntry) -> El {
 fn list_failure(c: &Tcx, p: &Palette) -> Option<El> {
     let v = c.v;
     let why = v.list_error.as_ref()?;
+    let denied = crate::local_fs::is_storage_denied(why);
+    if denied && c.s.storage_access == StorageAccess::Granted {
+        // the permission is on: this folder is closed by Android itself
+        return Some(
+            col()
+                .w_full()
+                .padding(16.0)
+                .child(para(PROTECTED_FOLDER, BODY, p.muted).key(c.k("note-protected-folder"))),
+        );
+    }
     let mut note = col()
         .w_full()
         .gap(6.0)
         .padding(16.0)
         .child(para(why, BODY, p.danger));
-    if crate::local_fs::is_storage_denied(why) {
+    if denied && c.s.storage_banner() {
+        // the banner above already has the buttons
+    } else if denied {
         note = note.child(
             icon_button(
                 &c.k("btn-app-storage"),
@@ -203,23 +274,25 @@ fn browse(c: &Tcx, p: &Palette) -> El {
     for e in shown {
         list = list.child(entry_row(c, p, e));
     }
-    col()
+    let mut body = col()
         .key(c.k("tab-body"))
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
         .w_full()
-        .instant_changes()
-        .child(table_head(c.phone, p))
-        .child(
-            col()
-                .key(c.k("table-scroll"))
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec::default())
-                .child(list),
-        )
+        .instant_changes();
+    if let Some(b) = storage_banner(c, p) {
+        body = body.child(el().w_full().padding(8.0).child(b));
+    }
+    body.child(table_head(c.phone, p)).child(
+        col()
+            .key(c.k("table-scroll"))
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .child(list),
+    )
 }
 
 // ---- Devices -------------------------------------------------------------------
@@ -329,6 +402,9 @@ fn this_device(c: &Tcx, p: &Palette) -> El {
         )
 }
 
+const AGENT_TOKEN_HINT: &str =
+    "Must match the server's FILEDECK_AGENT_TOKEN (at least 16 characters).";
+
 const SHARE_HINT: &str = "Off by default. Runs the sharing service on this device with this \
      server's access token. Add this device to the server's node list to connect.";
 
@@ -357,6 +433,49 @@ fn share_control(
         p,
     )
     .on_press(act(c.tid, flip))
+}
+
+/// The agent token of one server: the token that the sharing daemon of this device uses. It
+/// differs from the hub API token. Sharing with this server needs it.
+fn agent_token_block(c: &Tcx, p: &Palette, server: &crate::config::ServerConfig) -> El {
+    let s = c.s;
+    let id = server.id.clone();
+    let id_edit = server.id.clone();
+    let edit = s.agent_edit(&server.id);
+    let mut block = col()
+        .w_full()
+        .gap(6.0)
+        .child(muted("Agent token (for sharing)", p))
+        .child(
+            field(
+                &c.k(&format!("input-agent-token-{}", server.id)),
+                "Agent token for sharing",
+                "Only to share this device",
+                &edit,
+                p,
+            )
+            .secure()
+            .on_edit(edit_access(move |s: &mut AppState| {
+                s.agent_edit_mut(&id_edit)
+            })),
+        )
+        .child(muted(AGENT_TOKEN_HINT, p))
+        .child(
+            button(
+                &c.k(&format!("btn-save-agent-token-{}", server.id)),
+                "Save agent token",
+                Kind::Secondary,
+                p,
+            )
+            .on_press(act(c.tid, move |s: &mut AppState| s.save_agent_token(&id))),
+        );
+    if server.share_local
+        && let Some(e) = crate::state::agent_token_problem(server.agent_token.as_deref())
+    {
+        block = block
+            .child(para(e, SMALL, p.danger).key(c.k(&format!("agent-token-error-{}", server.id))));
+    }
+    block
 }
 
 fn server_card(c: &Tcx, p: &Palette, server: &crate::config::ServerConfig) -> El {
@@ -392,6 +511,9 @@ fn server_card(c: &Tcx, p: &Palette, server: &crate::config::ServerConfig) -> El
     );
     if let Conn::Failed(e) = &conn {
         card = card.child(para(e, SMALL, p.danger));
+    }
+    if s.can_share() {
+        card = card.child(agent_token_block(c, p, server));
     }
     card = card
         .child(share_control(
@@ -531,14 +653,30 @@ fn add_server(c: &Tcx, p: &Palette) -> El {
             )
             .secure()
             .on_edit(|s: &mut AppState| &mut s.server_token),
-        )
-        .child(share_control(
-            c,
-            p,
-            "toggle-share-local",
-            s.server_share_local,
-            |s| s.server_share_local = !s.server_share_local,
-        ));
+        );
+    if s.can_share() {
+        form = form
+            .child(muted("Agent token (for sharing)", p))
+            .child(
+                field(
+                    &c.k("input-server-agent-token"),
+                    "Agent token for sharing",
+                    "Only to share this device",
+                    &s.server_agent_token,
+                    p,
+                )
+                .secure()
+                .on_edit(|s: &mut AppState| &mut s.server_agent_token),
+            )
+            .child(muted(AGENT_TOKEN_HINT, p));
+    }
+    form = form.child(share_control(
+        c,
+        p,
+        "toggle-share-local",
+        s.server_share_local,
+        |s| s.server_share_local = !s.server_share_local,
+    ));
     if let Some(e) = &s.form_error {
         form = form.child(para(e, SMALL, p.danger).key(c.k("form-error")));
     }
@@ -967,8 +1105,8 @@ fn sharing(c: &Tcx, p: &Palette) -> El {
         }
         SharingState::Shared => format!("This device is shared with: {}.", names.join(", ")),
         SharingState::Waiting => format!(
-            "Sharing with {} is on, but the sharing service is not running. Press Start, and \
-             set an access token on the server if it has none.",
+            "Sharing with {} is on, but the sharing service is not running. Press Start. Each \
+             server needs its agent token.",
             names.join(", ")
         ),
         SharingState::Private => {
@@ -979,6 +1117,11 @@ fn sharing(c: &Tcx, p: &Palette) -> El {
         .key(c.k("card-sharing"))
         .child(para("Sharing", H2, p.fg))
         .child(muted(summary, p));
+    if s.sharing_anywhere()
+        && let Some(e) = s.sharing_token_problem()
+    {
+        card = card.child(para(e, SMALL, p.danger).key(c.k("sharing-token-error")));
+    }
     match s.control {
         Control::None => {
             card = card.child(muted(PHONE_SHARE_NOTE, p));

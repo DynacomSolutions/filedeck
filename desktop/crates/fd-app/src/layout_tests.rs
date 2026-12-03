@@ -110,6 +110,7 @@ fn phone(servers: bool) -> AppState {
             address: "https://a-very-long-server-host-name.office.example.com:8080/files"
                 .to_owned(),
             token: String::new(),
+            agent_token: None,
             share_local: false,
         });
         s.fetch_server_nodes("server-1");

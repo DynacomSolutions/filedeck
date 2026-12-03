@@ -276,6 +276,10 @@ pub struct AppState {
     drawn_dark: AtomicU8,
     /// The theme that the Android shell was told last.
     pub(crate) appearance_sent: Option<bool>,
+    /// What the Android shell says about "All files access".
+    pub storage_access: crate::mobile::StorageAccess,
+    /// The time of the last read of the access file.
+    pub(crate) storage_polled: Option<f64>,
     /// Keeps frames coming while a launch or a change settles.
     pub(crate) pacing: crate::mobile::Pacing,
     /// False for the first window. A torn-off window closes when its last tab leaves.
@@ -306,6 +310,10 @@ pub struct AppState {
     pub server_name: TextEdit,
     pub server_address: TextEdit,
     pub server_token: TextEdit,
+    /// The sharing token of the Add Server form. It is not the server access token.
+    pub server_agent_token: TextEdit,
+    /// The sharing token that is being edited in a server card, by server id.
+    pub agent_edits: BTreeMap<String, TextEdit>,
     /// The "Share this device with this server" switch of the Add Server form.
     pub server_share_local: bool,
     pub form_error: Option<String>,
@@ -325,7 +333,9 @@ pub struct AppState {
     /// The phone drawer that holds the device and server tree.
     pub drawer_open: bool,
     /// True when the app started the daemon because a server asked for sharing.
-    started_for_sharing: bool,
+    pub(crate) started_for_sharing: bool,
+    /// A Start for sharing is out. Only a Start that succeeds sets `started_for_sharing`.
+    sharing_start_pending: bool,
     /// Sharing wants a daemon change, but the first probe of the daemon has not come back.
     /// The change waits for the probe, so a daemon that already runs is never started twice
     /// or stopped by this app.
@@ -333,6 +343,24 @@ pub struct AppState {
     /// The daemon actions that this window asked for, for tests.
     #[cfg(test)]
     pub(crate) local_log: Vec<Action>,
+}
+
+/// The shortest agent token that the sharing daemon accepts.
+pub const MIN_AGENT_TOKEN: usize = 16;
+
+/// The text for an agent token that is missing or too short, else `None`.
+pub fn agent_token_problem(token: Option<&str>) -> Option<String> {
+    match token.map(str::trim).filter(|t| !t.is_empty()) {
+        None => Some(format!(
+            "Sharing needs an agent token. It must match the server's FILEDECK_AGENT_TOKEN \
+             (at least {MIN_AGENT_TOKEN} characters)."
+        )),
+        Some(t) if t.len() < MIN_AGENT_TOKEN => Some(format!(
+            "The agent token is too short. It must match the server's FILEDECK_AGENT_TOKEN \
+             (at least {MIN_AGENT_TOKEN} characters)."
+        )),
+        Some(_) => None,
+    }
 }
 
 /// Why a phone cannot share itself.
@@ -381,6 +409,8 @@ impl AppState {
             geometry: Mutex::new(Geometry::default()),
             drawn_dark: AtomicU8::new(0),
             appearance_sent: None,
+            storage_access: crate::mobile::StorageAccess::Unknown,
+            storage_polled: None,
             pacing: crate::mobile::Pacing::default(),
             torn_off: false,
             want_quit: false,
@@ -403,6 +433,8 @@ impl AppState {
             server_name: TextEdit::new(""),
             server_address: TextEdit::new(""),
             server_token: TextEdit::new(""),
+            server_agent_token: TextEdit::new(""),
+            agent_edits: BTreeMap::new(),
             server_share_local: false,
             form_error: None,
             confirm_remove: None,
@@ -413,6 +445,7 @@ impl AppState {
             mac_titlebar: cfg!(target_os = "macos"),
             drawer_open: false,
             started_for_sharing: false,
+            sharing_start_pending: false,
             sync_pending: false,
             #[cfg(test)]
             local_log: Vec::new(),
@@ -500,6 +533,7 @@ impl AppState {
             name: "Demo server".to_owned(),
             address: "https://demo.example.com:8080".to_owned(),
             token: String::new(),
+            agent_token: None,
             share_local: false,
         });
         s.fetch_server_nodes("server-1");
@@ -914,6 +948,8 @@ impl AppState {
 
     /// Reloads the open view: the server list on Devices, the open tab's data elsewhere.
     pub fn refresh(&mut self) {
+        // read the access file again at the next poll
+        self.storage_polled = None;
         match self.tab() {
             Tab::Devices | Tab::AddServer | Tab::Settings => {
                 self.local_action(Action::Probe);
@@ -1240,6 +1276,7 @@ impl AppState {
         self.server_name = TextEdit::new("");
         self.server_address = TextEdit::new("");
         self.server_token = TextEdit::new("");
+        self.server_agent_token = TextEdit::new("");
         self.server_share_local = false;
         self.form_error = None;
         self.set_tab(Tab::AddServer);
@@ -1278,11 +1315,18 @@ impl AppState {
         };
         let id = self.config.next_id();
         let share = self.server_share_local && self.can_share();
+        let agent_token = self.server_agent_token.text.trim().to_owned();
+        if share && let Some(e) = agent_token_problem(Some(&agent_token)) {
+            self.form_error = Some(e);
+            return;
+        }
+        let agent_token = (!agent_token.is_empty()).then_some(agent_token);
         self.config.servers.push(ServerConfig {
             id: id.clone(),
             name,
             address,
             token: self.server_token.text.trim().to_owned(),
+            agent_token,
             share_local: share,
         });
         self.form_error = None;
@@ -1302,6 +1346,7 @@ impl AppState {
         let Some(server) = self.config.servers.iter_mut().find(|s| s.id == id) else {
             return;
         };
+        // sharing can be switched on without a token: the card then shows the error inline
         if server.share_local == on {
             return;
         }
@@ -1329,18 +1374,58 @@ impl AppState {
         }
     }
 
-    /// The token that the sharing daemon uses: the one of a shared server, else any saved one.
+    /// The agent token that the sharing daemon uses: the one of a shared server that has a
+    /// valid one, else any shared server's, else any saved one. It is never the server access token.
     pub fn daemon_token(&self) -> Option<String> {
-        let tokens = |shared: bool| {
+        let tokens = |shared: bool, valid: bool| {
             self.config
                 .servers
                 .iter()
                 .filter(move |s| !shared || s.share_local)
-                .map(|s| s.token.trim())
-                .find(|t| !t.is_empty())
+                .filter_map(|s| s.agent_token.as_deref().map(str::trim))
+                .find(|t| !t.is_empty() && (!valid || t.len() >= MIN_AGENT_TOKEN))
                 .map(str::to_owned)
         };
-        tokens(true).or_else(|| tokens(false))
+        tokens(true, true)
+            .or_else(|| tokens(true, false))
+            .or_else(|| tokens(false, true))
+            .or_else(|| tokens(false, false))
+    }
+
+    /// Why the sharing daemon cannot start: the agent token is missing or too short.
+    pub fn sharing_token_problem(&self) -> Option<String> {
+        agent_token_problem(self.daemon_token().as_deref())
+    }
+
+    /// The text of the agent token of a server card: what the user typed, else what is saved.
+    pub fn agent_edit(&self, id: &str) -> TextEdit {
+        self.agent_edits.get(id).cloned().unwrap_or_else(|| {
+            TextEdit::new(
+                self.config
+                    .server(id)
+                    .and_then(|s| s.agent_token.as_deref())
+                    .unwrap_or(""),
+            )
+        })
+    }
+
+    /// The edit of the agent token of one server card. It starts from the saved token.
+    pub fn agent_edit_mut(&mut self, id: &str) -> &mut TextEdit {
+        let start = self.agent_edit(id);
+        self.agent_edits.entry(id.to_owned()).or_insert(start)
+    }
+
+    /// Saves the agent token that is typed in a server card.
+    pub fn save_agent_token(&mut self, id: &str) {
+        let typed = self.agent_edit(id).text.trim().to_owned();
+        let Some(server) = self.config.servers.iter_mut().find(|s| s.id == id) else {
+            return;
+        };
+        server.agent_token = (!typed.is_empty()).then_some(typed);
+        self.agent_edits.remove(id);
+        self.save_config();
+        self.status_message = "Agent token saved".to_owned();
+        self.sync_sharing();
     }
 
     /// True when at least one saved server gets this device.
@@ -1360,8 +1445,9 @@ impl AppState {
             return;
         }
         if self.sharing_anywhere() {
-            if !self.local_running() {
-                self.started_for_sharing = true;
+            // never start the daemon without a valid agent token: the card shows why
+            if !self.local_running() && self.sharing_token_problem().is_none() {
+                self.sharing_start_pending = true;
                 self.local_action(Action::Start);
             }
         } else if self.started_for_sharing {
@@ -1797,7 +1883,7 @@ impl AppState {
         self.send(tab, job);
     }
 
-    fn apply_daemon_outcome(&mut self, out: daemon::Outcome) {
+    pub(crate) fn apply_daemon_outcome(&mut self, out: daemon::Outcome) {
         let mut lines: Vec<String> = out.message.lines().map(str::to_owned).collect();
         if out.needs_sudo {
             lines.push(
@@ -1806,6 +1892,10 @@ impl AppState {
             );
         }
         self.daemon_message = lines;
+        // only a Start that worked means that this app owns the daemon
+        if std::mem::take(&mut self.sharing_start_pending) && out.ok {
+            self.started_for_sharing = true;
+        }
         if out.ok {
             self.status_message = "Daemon action finished".to_owned();
             self.last_error = None;
