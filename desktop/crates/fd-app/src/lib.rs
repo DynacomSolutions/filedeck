@@ -82,4 +82,8 @@ rune::android_main!(start);
 #[cfg(test)]
 mod layout_tests;
 #[cfg(test)]
+mod parity_tests;
+#[cfg(test)]
+mod shots_tests;
+#[cfg(test)]
 mod tests;
