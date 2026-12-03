@@ -1016,8 +1016,14 @@ impl AppState {
     /// The view calls this each frame with the panel and tab rectangles it measured.
     /// The view tells which theme it drew with.
     pub fn set_drawn_dark(&self, dark: bool) {
-        self.drawn_dark
-            .store(if dark { 2 } else { 1 }, Ordering::Relaxed);
+        let next = if dark { 2 } else { 1 };
+        let prev = self.drawn_dark.swap(next, Ordering::Relaxed);
+        if cfg!(target_os = "android")
+            && prev != next
+            && let Some(dir) = crate::config::config_dir(&crate::config::DirEnv::system())
+        {
+            let _ = crate::mobile::publish_appearance(&dir, dark);
+        }
     }
 
     /// The theme the last view drew with, if a view ran.
