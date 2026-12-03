@@ -14,13 +14,16 @@
 
 pub mod config;
 pub mod daemon;
+pub mod format;
 pub mod icons;
 pub mod local;
+pub mod local_fs;
 pub mod mobile;
 pub mod multiwin;
 pub mod state;
 pub mod theme;
 pub mod ui;
+pub mod views;
 pub mod worker;
 pub mod workspace;
 
@@ -34,7 +37,7 @@ fn setup(s: &mut AppState, waker: Waker) {
 }
 
 fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
-    let changed = s.pump();
+    let changed = s.pump() | mobile::sync_storage_access(s, now);
     s.pace(now, changed, tx);
     mobile::sync_appearance(s);
     if s.should_quit() {
@@ -78,5 +81,9 @@ rune::android_main!(start);
 
 #[cfg(test)]
 mod layout_tests;
+#[cfg(test)]
+mod parity_tests;
+#[cfg(test)]
+mod shots_tests;
 #[cfg(test)]
 mod tests;

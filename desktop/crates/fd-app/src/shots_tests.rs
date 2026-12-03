@@ -1,0 +1,197 @@
+//! Screenshots of the redesigned UI, for a visual review.
+//!
+//! Set `FD_UI_SHOTS=<dir>` to write PNGs of the desktop (1280x800) and the phone (360x800) in
+//! the dark and light themes. Without it the test does nothing. The shots read a small fixture
+//! home folder, so the file table shows real local files.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use fd_client::MockBackend;
+use rune::{Env, Runtime};
+
+use crate::config::{ConfigStore, ServerConfig};
+use crate::daemon::DaemonCtl;
+use crate::layout_tests::rasterise;
+use crate::local::{Control, DeviceInfo};
+use crate::worker::Jobs;
+use crate::{AppState, Tab, view};
+
+const DAY: u64 = 86_400;
+
+fn file(path: &Path, bytes: u64, days_old: u64) {
+    if let Some(p) = path.parent() {
+        let _ = fs::create_dir_all(p);
+    }
+    if let Ok(f) = fs::File::create(path) {
+        let _ = f.set_len(bytes);
+        let _ = f.set_modified(SystemTime::now() - Duration::from_secs(days_old * DAY + 3_600));
+    }
+}
+
+/// A home folder with a believable mix of folders and files.
+fn fixture(root: &Path) -> PathBuf {
+    let home = root.join("home-fixture").join("thomas");
+    let _ = fs::remove_dir_all(root.join("home-fixture"));
+    for dir in [
+        "Documents/Invoices",
+        "Downloads",
+        "Pictures/Holiday",
+        "Projects/filedeck/src",
+        "Music",
+        "Desktop",
+    ] {
+        let _ = fs::create_dir_all(home.join(dir));
+    }
+    file(&home.join("Documents/Invoices/2026-11.pdf"), 184_000, 12);
+    file(&home.join("Projects/filedeck/Cargo.toml"), 1_800, 2);
+    file(&home.join("Projects/filedeck/src/main.rs"), 6_400, 1);
+    file(&home.join("Pictures/Holiday/IMG_0412.jpg"), 4_200_000, 90);
+    file(&home.join("Pictures/Holiday/IMG_0413.jpg"), 3_900_000, 90);
+    file(&home.join("Music/mix-2025.flac"), 310_000_000, 200);
+    file(
+        &home.join("Downloads/ubuntu-26.04-desktop-amd64.iso"),
+        5_800_000_000,
+        30,
+    );
+    file(&home.join("Downloads/installer-old.dmg"), 940_000_000, 160);
+    file(&home.join("notes.md"), 4_096, 0);
+    file(&home.join("report-q3.pdf"), 2_400_000, 45);
+    file(&home.join("backup-2026-10.tar.gz"), 1_450_000_000, 35);
+    file(&home.join(".bashrc"), 3_800, 400);
+    file(&home.join(".cache/pip/wheel.bin"), 120_000_000, 20);
+    file(&home.join(".cache/mesa/shader.bin"), 64_000_000, 8);
+    home
+}
+
+fn state(home: &Path, phone: bool, dark: bool) -> AppState {
+    let mut ctl = DaemonCtl::system();
+    ctl.port = 1;
+    let mut s = AppState::new(
+        Arc::new(|_| Arc::new(MockBackend::sample())),
+        ConfigStore::memory(),
+        Jobs::inline(),
+        ctl,
+        DeviceInfo {
+            name: "thomas-laptop".to_owned(),
+            platform: if phone { "Android" } else { "Linux" }.to_owned(),
+        },
+    );
+    if phone {
+        s.control = Control::None;
+    }
+    s.dark_override = Some(dark);
+    s.config.servers.push(ServerConfig {
+        id: "server-1".to_owned(),
+        name: "Office server".to_owned(),
+        address: "https://files.office.example.com:8080".to_owned(),
+        token: "demo-token".to_owned(),
+        agent_token: None,
+        share_local: true,
+    });
+    s.fetch_server_nodes("server-1");
+    s.set_local_home(&home.display().to_string());
+    s.mac_titlebar = false;
+    s
+}
+
+fn write(dir: &Path, name: &str, mut rt: Runtime<AppState>, size: (f32, f32)) {
+    for _ in 0..5 {
+        rt.frame(1.0 / 60.0);
+    }
+    let (w, h) = (size.0 as u32, size.1 as u32);
+    let px = rasterise(&mut rt, w, h);
+    // the painter writes the Windows byte order; PNG wants R, G, B, A
+    let mut rgba = px;
+    for i in (0..rgba.len()).step_by(4) {
+        rgba.swap(i, i + 2);
+    }
+    rune::render::write_png(&dir.join(format!("{name}.png")), w, h, &rgba)
+        .unwrap_or_else(|e| panic!("{name}.png: {e}"));
+}
+
+type Setup = fn(&mut AppState);
+
+fn scenes() -> Vec<(&'static str, Setup)> {
+    vec![
+        ("browse", |_| {}),
+        ("browse-subfolder", |s| {
+            let p = format!("{}/Projects/filedeck", s.local_home);
+            s.open_dir(p);
+        }),
+        ("sizes", |s| s.set_tab(Tab::Sizes)),
+        ("disk", |s| s.set_tab(Tab::Pressure)),
+        ("cleanup", |s| s.set_tab(Tab::Cleanup)),
+        ("cleanup-trash", |s| {
+            s.set_tab(Tab::Cleanup);
+            let first = s
+                .cur()
+                .cleanup
+                .first()
+                .and_then(|g| g.items.first())
+                .map(|i| i.path.clone());
+            if let Some(p) = first {
+                s.toggle_cleanup_item(&p);
+                s.approve_selected_cleanup();
+            }
+        }),
+        ("devices", |s| s.set_tab(Tab::Devices)),
+        ("add-server", |s| {
+            s.open_add_server();
+            s.server_share_local = true;
+        }),
+        ("split", |s| {
+            let panel = s.ws.focus;
+            s.split_panel(panel);
+            s.set_tab(Tab::Sizes);
+        }),
+        ("split-cleanup", |s| {
+            let panel = s.ws.focus;
+            s.split_panel(panel);
+            s.set_tab(Tab::Cleanup);
+        }),
+    ]
+}
+
+#[test]
+fn render_web_parity_screenshots() {
+    let Some(dir) = std::env::var_os("FD_UI_SHOTS") else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let _ = fs::create_dir_all(&dir);
+    let home = fixture(&dir);
+    for dark in [true, false] {
+        let theme = if dark { "dark" } else { "light" };
+        let desk = (1280.0_f32, 800.0_f32);
+        for (name, setup) in scenes() {
+            let mut s = state(&home, false, dark);
+            setup(&mut s);
+            let rt = Runtime::new(s, view, desk, Env::new(true, 1.0));
+            write(&dir, &format!("desktop-{theme}-{name}"), rt, desk);
+        }
+        // the traffic lights of a macOS window sit in the top 28 points
+        let mut s = state(&home, false, dark);
+        s.mac_titlebar = true;
+        let rt = Runtime::new(s, view, desk, Env::new(true, 1.0));
+        write(&dir, &format!("desktop-{theme}-macos-inset"), rt, desk);
+
+        let phone = (360.0_f32, 800.0_f32);
+        for (name, setup) in scenes()
+            .into_iter()
+            .filter(|(n, _)| !n.starts_with("split"))
+        {
+            let mut s = state(&home, true, dark);
+            setup(&mut s);
+            let rt = Runtime::new(s, view, phone, Env::new(true, 1.0));
+            write(&dir, &format!("mobile-{theme}-{name}"), rt, phone);
+        }
+        let mut s = state(&home, true, dark);
+        s.drawer_open = true;
+        let rt = Runtime::new(s, view, phone, Env::new(true, 1.0));
+        write(&dir, &format!("mobile-{theme}-drawer"), rt, phone);
+    }
+    let _ = fs::remove_dir_all(dir.join("home-fixture"));
+}

@@ -4,6 +4,7 @@
 //! Linux and Android (`aarch64-linux-android` / `x86_64-linux-android`) with no
 //! OpenSSL dependency.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,9 @@ pub enum ClientError {
     Status { status: u16, message: String },
     #[error("invalid response JSON: {0}")]
     Json(#[from] serde_json::Error),
+    /// A read of this device's own files failed. The text names the path and the cause.
+    #[error("{0}")]
+    Local(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +134,50 @@ pub trait Backend: Send + Sync {
     fn disk_pressure(&self, node: &str) -> Result<DiskPressureSnapshot, ClientError>;
     fn cleanup_candidates(&self, node: &str) -> Result<Vec<CleanupGroup>, ClientError>;
     fn approve_trash(&self, node: &str, paths: &[String]) -> Result<TrashJobResponse, ClientError>;
+
+    /// True for a backend that reads the device the app runs on, with no server in between.
+    fn is_local(&self) -> bool {
+        false
+    }
+
+    /// Stops the size walks that this backend still runs. A server walks on its own side.
+    fn cancel_scans(&self) {}
+
+    /// The disks and mounts of a node, with their size and free space. A server reports its
+    /// disk load through [`Backend::disk_pressure`] instead, so the default is an empty list.
+    fn mounts(&self, _node: &str) -> Result<Vec<MountInfo>, ClientError> {
+        Ok(Vec::new())
+    }
+
+    /// [`Backend::du`] that hands over the sizes it has so far, so the UI can draw bars while a
+    /// long walk runs. `emit` gets the rows known so far and `true` when the list is final.
+    /// The default makes one call and emits once.
+    fn du_stream(
+        &self,
+        node: &str,
+        path: &str,
+        emit: &mut dyn FnMut(Vec<DuEntry>, bool),
+    ) -> Result<(), ClientError> {
+        let rows = self.du(node, path)?;
+        emit(rows, true);
+        Ok(())
+    }
+
+    /// [`Backend::du_stream`] with a flag that the caller sets to stop the walk. A queued walk
+    /// whose flag is already set does nothing. A server walks on its own side, so the default
+    /// ignores the flag.
+    fn du_stream_with(
+        &self,
+        node: &str,
+        path: &str,
+        cancel: &AtomicBool,
+        emit: &mut dyn FnMut(Vec<DuEntry>, bool),
+    ) -> Result<(), ClientError> {
+        if cancel.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.du_stream(node, path, emit)
+    }
 }
 
 /// How long one request may take. A hung server must not hold the worker thread for ever.

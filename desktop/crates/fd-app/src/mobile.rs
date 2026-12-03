@@ -18,7 +18,7 @@ use crate::state::{AppState, Tab};
 /// Seconds that frames keep coming after the app starts, for the first picture.
 pub const LAUNCH_SECS: f64 = 2.0;
 /// Seconds that frames keep coming after a change, for the transition that it starts.
-pub const SETTLE_SECS: f64 = 0.8;
+pub const SETTLE_SECS: f64 = 1.5;
 
 /// Decides when the poll hook must ask for the next frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -54,10 +54,14 @@ impl AppState {
         self.control == Control::None
     }
 
-    /// One press of the system Back button. Closes the Add Server form, then goes up one
-    /// folder in Browse, then returns to Devices. False on Devices with nothing open, so the
+    /// One press of the system Back button. Closes the drawer, then the Add Server form, then
+    /// goes up one folder in Browse, then returns to Browse. False in Browse at the top, so the
     /// system can leave the app.
     pub fn back(&mut self) -> bool {
+        if self.drawer_open {
+            self.drawer_open = false;
+            return true;
+        }
         if self.add_menu.take().is_some() {
             return true;
         }
@@ -66,9 +70,9 @@ impl AppState {
         }
         match self.tab() {
             Tab::AddServer => self.cancel_add_server(),
-            Tab::Browse if !self.cur().current_path.trim_matches('/').is_empty() => self.go_up(),
-            Tab::Devices => return false,
-            _ => self.set_tab(Tab::Devices),
+            Tab::Browse if !self.at_top() => self.go_up(),
+            Tab::Browse => return false,
+            _ => self.set_tab(Tab::Browse),
         }
         true
     }
@@ -97,6 +101,7 @@ impl AppState {
         self.any_busy().hash(&mut h);
         self.config.servers.len().hash(&mut h);
         self.dark_override.hash(&mut h);
+        self.storage_access.hash(&mut h);
         self.add_menu.hash(&mut h);
         self.drag.is_some().hash(&mut h);
         self.cur().current_path.hash(&mut h);
@@ -151,6 +156,99 @@ pub fn sync_appearance(s: &mut AppState) {
     }
 }
 
+/// The file where `FileDeckActivity` says whether the app has "All files access".
+const STORAGE_ACCESS_FILE: &str = "storage_access";
+/// The file that the app creates to ask `FileDeckActivity` to open the Settings page for it.
+const REQUEST_STORAGE_ACCESS_FILE: &str = "request_storage_access";
+/// Seconds between two reads of the access file, so a change made in Settings shows soon.
+const STORAGE_POLL_SECS: f64 = 1.0;
+
+/// Whether this app may read the whole shared storage of an Android phone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum StorageAccess {
+    /// The shell has not said yet, or this is not a phone.
+    #[default]
+    Unknown,
+    Granted,
+    Denied,
+}
+
+impl StorageAccess {
+    /// Reads the text of the access file.
+    pub fn parse(text: &str) -> Self {
+        match text.trim() {
+            "granted" => Self::Granted,
+            "denied" => Self::Denied,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Reads the access file in `dir`. A missing file means that the shell has not said.
+pub fn read_storage_access(dir: &Path) -> StorageAccess {
+    std::fs::read_to_string(dir.join(STORAGE_ACCESS_FILE))
+        .map(|t| StorageAccess::parse(&t))
+        .unwrap_or_default()
+}
+
+/// Creates the request file in `dir`. `FileDeckActivity` deletes it and opens Settings.
+pub fn request_storage_access(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join(REQUEST_STORAGE_ACCESS_FILE), b"1")
+}
+
+impl AppState {
+    /// True when Browse, Sizes and Cleanup of this device show the banner for the missing
+    /// "All files access" permission.
+    pub fn storage_banner(&self) -> bool {
+        self.storage_access == StorageAccess::Denied && self.is_local_view()
+    }
+
+    /// The Grant access button: asks the Android shell to open the Settings page.
+    pub fn grant_storage_access(&mut self) {
+        if !cfg!(target_os = "android") {
+            return;
+        }
+        if let Some(dir) = config_dir(&DirEnv::system())
+            && request_storage_access(&dir).is_err()
+        {
+            self.last_error = Some("Could not open the access settings".to_owned());
+        }
+    }
+
+    /// Records what the shell says. Returns true when the state changed, and reloads the folder
+    /// when access moves from denied to granted.
+    pub fn set_storage_access(&mut self, now: StorageAccess) -> bool {
+        let before = std::mem::replace(&mut self.storage_access, now);
+        if before == now {
+            return false;
+        }
+        if now == StorageAccess::Granted && self.is_local_view() {
+            self.refresh();
+        }
+        true
+    }
+}
+
+/// Reads the access file about once a second, on Android only. Returns true when the state
+/// changed so the host redraws and arms pacing without waiting for a touch.
+pub fn sync_storage_access(s: &mut AppState, now: f64) -> bool {
+    if !cfg!(target_os = "android") {
+        return false;
+    }
+    if s.storage_polled
+        .is_some_and(|t| now - t < STORAGE_POLL_SECS && now >= t)
+    {
+        return false;
+    }
+    s.storage_polled = Some(now);
+    if let Some(dir) = config_dir(&DirEnv::system()) {
+        let read = read_storage_access(&dir);
+        return s.set_storage_access(read);
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,18 +260,20 @@ mod tests {
     }
 
     #[test]
-    fn back_closes_the_add_server_form_then_leaves_from_devices() {
+    fn back_closes_the_add_server_form_then_returns_to_browse_and_leaves() {
         let mut s = phone();
         s.open_add_server();
         assert_eq!(s.tab(), Tab::AddServer);
         assert!(s.back(), "the form closes");
         assert_eq!(s.tab(), Tab::Devices);
-        assert!(!s.back(), "Devices lets the app leave");
-        assert_eq!(s.tab(), Tab::Devices);
+        assert!(s.back(), "Devices returns to Browse");
+        assert_eq!(s.tab(), Tab::Browse);
+        assert!(!s.back(), "Browse at the top lets the app leave");
+        assert_eq!(s.tab(), Tab::Browse);
     }
 
     #[test]
-    fn back_goes_up_one_folder_at_a_time_then_to_devices() {
+    fn back_goes_up_one_folder_at_a_time_then_leaves() {
         let mut s = phone();
         s.select_node("laptop".to_owned());
         s.open_dir("/a/b".to_owned());
@@ -185,30 +285,51 @@ mod tests {
         );
         assert!(s.back());
         assert_eq!((s.tab(), s.cur().current_path.as_str()), (Tab::Browse, "/"));
-        assert!(s.back(), "the root folder returns to Devices");
-        assert_eq!(s.tab(), Tab::Devices);
-        assert!(!s.back());
+        assert!(!s.back(), "the top of a node leaves the app");
+        assert_eq!(s.tab(), Tab::Browse);
     }
 
     #[test]
-    fn back_from_the_other_views_returns_to_devices() {
-        for tab in [Tab::Sizes, Tab::Pressure, Tab::Cleanup, Tab::Settings] {
+    fn back_stops_climbing_at_the_home_folder_of_this_device() {
+        let home = std::env::temp_dir().join(format!("fd-back-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(home.join("sub"));
+        let mut s = phone();
+        s.set_local_home(&home.display().to_string());
+        s.open_dir(home.join("sub").display().to_string());
+        assert!(s.back(), "one folder up");
+        assert_eq!(s.cur().current_path, home.display().to_string());
+        assert!(!s.back(), "home is the top, not the file system root");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn back_from_the_other_views_returns_to_browse() {
+        for tab in [
+            Tab::Sizes,
+            Tab::Pressure,
+            Tab::Cleanup,
+            Tab::Devices,
+            Tab::Settings,
+        ] {
             let mut s = phone();
             s.set_tab(tab);
             assert!(s.back(), "{tab:?}");
-            assert_eq!(s.tab(), Tab::Devices);
+            assert_eq!(s.tab(), Tab::Browse);
         }
     }
 
     #[test]
-    fn back_closes_an_open_menu_before_it_moves() {
+    fn back_closes_an_open_drawer_or_menu_before_it_moves() {
         let mut s = phone();
         s.set_tab(Tab::Settings);
         s.add_menu = Some(0);
+        s.drawer_open = true;
         assert!(s.back());
-        assert_eq!(s.tab(), Tab::Settings, "the menu closed first");
+        assert!(!s.drawer_open, "the drawer closed first");
         assert!(s.back());
-        assert_eq!(s.tab(), Tab::Devices);
+        assert_eq!(s.tab(), Tab::Settings, "the menu closed next");
+        assert!(s.back());
+        assert_eq!(s.tab(), Tab::Browse);
     }
 
     #[test]
@@ -226,10 +347,10 @@ mod tests {
     fn a_change_or_a_worker_result_wakes_the_loop_again() {
         let mut p = Pacing::default();
         assert!(p.step(10.0, 1, false), "the first print counts as a change");
-        assert!(!p.step(11.0, 1, false), "no change, no frames");
-        assert!(p.step(11.0, 2, false), "the screen changed");
-        assert!(p.step(11.0 + SETTLE_SECS - 0.1, 2, false));
-        assert!(!p.step(11.0 + SETTLE_SECS + 0.1, 2, false));
+        assert!(!p.step(12.0, 1, false), "no change, no frames");
+        assert!(p.step(12.0, 2, false), "the screen changed");
+        assert!(p.step(12.0 + SETTLE_SECS - 0.1, 2, false));
+        assert!(!p.step(12.0 + SETTLE_SECS + 0.1, 2, false));
         assert!(p.step(20.0, 2, true), "a worker result arrived");
     }
 
@@ -256,6 +377,37 @@ mod tests {
             "light"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_access_file_and_the_request_file_follow_the_shell_handshake() {
+        let dir = std::env::temp_dir().join(format!("fd-storage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(read_storage_access(&dir), StorageAccess::Unknown);
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("dir: {e}"));
+        std::fs::write(dir.join("storage_access"), "denied").unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(read_storage_access(&dir), StorageAccess::Denied);
+        std::fs::write(dir.join("storage_access"), "granted\n").unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(read_storage_access(&dir), StorageAccess::Granted);
+        assert_eq!(StorageAccess::parse("what"), StorageAccess::Unknown);
+        request_storage_access(&dir).unwrap_or_else(|e| panic!("request: {e}"));
+        assert!(dir.join("request_storage_access").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_banner_needs_a_denied_permission_and_a_local_view() {
+        let mut s = phone();
+        assert!(!s.storage_banner());
+        s.set_storage_access(StorageAccess::Denied);
+        assert_eq!(s.is_local_view(), s.storage_banner());
+        s.set_storage_access(StorageAccess::Granted);
+        assert!(!s.storage_banner());
+    }
+
+    #[test]
+    fn a_slow_gpu_gets_one_and_a_half_seconds_to_settle() {
+        assert!((SETTLE_SECS - 1.5).abs() < f64::EPSILON);
     }
 
     #[test]

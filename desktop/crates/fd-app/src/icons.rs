@@ -107,6 +107,12 @@ glyph!(
     "open in a window",
     r#"<path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>"#
 );
+glyph!(MENU, "menu", r#"<path d="M4 6h16M4 12h16M4 18h16"/>"#);
+glyph!(
+    SPLIT,
+    "split",
+    r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M12 3v18"/>"#
+);
 glyph!(CLOSE, "close", r#"<path d="M18 6 6 18M6 6l12 12"/>"#);
 
 /// One icon, `size` points square, in `color`.

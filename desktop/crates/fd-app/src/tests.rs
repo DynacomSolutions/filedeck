@@ -112,24 +112,50 @@ fn scratch(name: &str) -> std::path::PathBuf {
     dir
 }
 
+/// A folder with two entries, for tests that read this device.
+fn fixture_home(name: &str) -> std::path::PathBuf {
+    let dir = scratch(name);
+    let _ = std::fs::create_dir_all(dir.join("docs"));
+    let _ = std::fs::write(dir.join("notes.md"), "hello");
+    dir
+}
+
 #[test]
-fn first_run_shows_this_device_and_an_add_server_card_and_connects_to_nothing() {
+fn first_run_opens_this_device_in_browse_with_no_server_and_no_daemon() {
     let counts = Arc::new(Counts::default());
-    let state = AppState::new(
+    let home = fixture_home("first");
+    let mut state = AppState::new(
         counting(&counts, Duration::ZERO),
         ConfigStore::memory(),
         Jobs::inline(),
         ctl(),
         device(),
     );
-    let rt = runtime(state, (390.0, 844.0));
+    state.set_local_home(&home.display().to_string());
+    let mut rt = runtime(state, (390.0, 844.0));
     assert!(rt.state.config.servers.is_empty());
-    assert!(rt.state.cur().source.is_none());
-    assert_eq!(rt.state.cur().conn, Conn::Idle);
+    assert_eq!(rt.state.tab(), Tab::Browse, "Browse is the first view");
+    assert_eq!(rt.state.cur().source, Some(Source::Local));
+    assert_eq!(rt.state.cur().conn, Conn::Connected);
+    assert_eq!(rt.state.cur().selected_node.as_deref(), Some("test-device"));
+    let names: Vec<&str> = rt
+        .state
+        .cur()
+        .entries
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect();
+    assert_eq!(names, ["docs", "notes.md"], "real folders, no server");
+    assert!(rt.find(&format!("entry-{}/docs", home.display())).is_some());
+    assert!(!rt.state.local_running(), "no daemon was needed");
+    assert_eq!(counts.nodes.load(Ordering::SeqCst), 0, "no call was made");
+
+    // the Devices page still offers the first server
+    tap(&mut rt, "tab-devices");
     assert!(rt.find("card-this-device").is_some());
     assert!(rt.find("card-add-server-empty").is_some());
     assert!(rt.find("btn-add-server").is_some());
-    assert_eq!(counts.nodes.load(Ordering::SeqCst), 0, "no call was made");
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
@@ -144,12 +170,14 @@ fn add_server_form_validates_saves_and_connects() {
         device(),
     );
     let mut rt = runtime(state, (390.0, 844.0));
+    tap(&mut rt, "tab-devices");
     tap(&mut rt, "btn-add-server");
     assert_eq!(rt.state.tab(), Tab::AddServer);
     for key in [
         "input-server-name",
         "input-server-address",
         "input-server-token",
+        "toggle-share-local",
         "btn-save-server",
         "btn-cancel-server",
     ] {
@@ -164,6 +192,11 @@ fn add_server_form_validates_saves_and_connects() {
     rt.state.server_name = TextEdit::new("Office");
     rt.state.server_address = TextEdit::new("server.example.com:8080");
     rt.state.server_token = TextEdit::new("tok");
+    assert!(!rt.state.server_share_local, "sharing is off by default");
+    tap(&mut rt, "toggle-share-local");
+    assert!(rt.state.server_share_local);
+    tap(&mut rt, "toggle-share-local");
+    assert!(!rt.state.server_share_local);
     tap(&mut rt, "btn-save-server");
     assert_eq!(rt.state.tab(), Tab::Devices);
     assert_eq!(rt.state.config.servers.len(), 1);
@@ -171,13 +204,20 @@ fn add_server_form_validates_saves_and_connects() {
     assert_eq!(saved.name, "Office");
     assert_eq!(saved.address, "https://server.example.com:8080");
     assert_eq!(saved.token, "tok");
-    assert_eq!(rt.state.cur().conn, Conn::Connected);
+    assert!(!saved.share_local, "off unless the user turned it on");
+    assert_eq!(
+        rt.state
+            .servers_live
+            .get("server-1")
+            .map(|l| l.conn.clone()),
+        Some(Conn::Connected)
+    );
     assert_eq!(counts.nodes.load(Ordering::SeqCst), 1);
     assert!(rt.find("server-server-1").is_some());
     assert!(rt.find("node-node-a").is_some());
     assert!(rt.find("card-add-server-empty").is_none());
 
-    // a second state reads the saved list and reconnects to the active server
+    // a second state reads the saved list, loads its nodes and still opens this device
     let again = AppState::new(
         counting(&counts, Duration::ZERO),
         ConfigStore::at(&dir),
@@ -186,36 +226,48 @@ fn add_server_form_validates_saves_and_connects() {
         device(),
     );
     assert_eq!(again.config.servers.len(), 1);
+    assert_eq!(again.cur().source, Some(Source::Local));
     assert_eq!(
-        again.cur().source,
-        Some(Source::Server("server-1".to_owned()))
+        again.servers_live.get("server-1").map(|l| l.nodes.len()),
+        Some(2)
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn servers_can_be_switched_and_removed_with_a_confirm_press() {
+fn servers_can_be_reconnected_and_removed_with_a_confirm_press() {
     let mut state = AppState::demo();
     state.server_address = TextEdit::new("https://second.example.com");
     state.submit_server();
     assert_eq!(state.config.servers.len(), 2);
-    assert_eq!(
-        state.cur().source,
-        Some(Source::Server("server-2".to_owned()))
-    );
-    let mut rt = runtime(state, (390.0, 844.0));
+    assert_eq!(state.servers_live.len(), 2);
+    // tall enough for the two server cards and the longer sharing hint
+    let mut rt = runtime(state, (390.0, 1200.0));
+    assert_eq!(rt.state.tab(), Tab::Devices);
     tap(&mut rt, "btn-open-server-1");
     assert_eq!(
-        rt.state.cur().source,
-        Some(Source::Server("server-1".to_owned()))
+        rt.state
+            .servers_live
+            .get("server-1")
+            .map(|l| l.conn.clone()),
+        Some(Conn::Connected)
     );
+
+    // the node of a server opens in the tab, in Browse
+    tap(&mut rt, "node-node-b");
+    assert_eq!(rt.state.tab(), Tab::Browse);
+    assert_eq!(rt.state.cur().selected_node.as_deref(), Some("node-b"));
+    tap(&mut rt, "tab-devices");
 
     tap(&mut rt, "btn-remove-server-1");
     assert_eq!(rt.state.config.servers.len(), 2, "first press only asks");
     tap(&mut rt, "btn-remove-server-1");
     assert_eq!(rt.state.config.servers.len(), 1);
-    assert!(rt.state.cur().source.is_none());
+    assert!(!rt.state.servers_live.contains_key("server-1"));
     assert!(rt.state.config.active_server.is_none());
+    // the tab that looked at the removed server falls back to this device
+    rt.state.set_tab(Tab::Browse);
+    assert_eq!(rt.state.cur().source, Some(Source::Local));
 }
 
 #[test]
@@ -231,7 +283,9 @@ fn each_tab_fetches_only_its_own_data_and_only_once() {
     state.server_address = TextEdit::new("https://one.example.com");
     state.submit_server();
     let get = |c: &AtomicUsize| c.load(Ordering::SeqCst);
-    assert_eq!(get(&counts.nodes), 1);
+    assert_eq!(get(&counts.nodes), 1, "the sidebar loads the nodes");
+    state.open_node("server-1", "node-a");
+    assert_eq!(get(&counts.nodes), 2, "the tab loads them again");
     assert_eq!(
         [
             get(&counts.list),
@@ -239,11 +293,11 @@ fn each_tab_fetches_only_its_own_data_and_only_once() {
             get(&counts.pressure),
             get(&counts.cleanup)
         ],
-        [0, 0, 0, 0],
-        "connecting loads the node list and nothing else"
+        [1, 0, 0, 0],
+        "opening a node loads its folder and nothing else"
     );
     state.set_tab(Tab::Sizes);
-    assert_eq!([get(&counts.list), get(&counts.du)], [0, 1]);
+    assert_eq!([get(&counts.list), get(&counts.du)], [1, 1]);
     state.set_tab(Tab::Browse);
     assert_eq!([get(&counts.list), get(&counts.du)], [1, 1]);
     state.set_tab(Tab::Sizes);
@@ -271,7 +325,7 @@ fn a_slow_server_never_blocks_the_ui_thread() {
     state.server_address = TextEdit::new("https://slow.example.com");
     let start = Instant::now();
     state.submit_server();
-    state.set_tab(Tab::Browse);
+    state.open_node("server-1", "node-a");
     state.set_tab(Tab::Sizes);
     assert!(
         start.elapsed() < Duration::from_millis(150),
@@ -280,6 +334,10 @@ fn a_slow_server_never_blocks_the_ui_thread() {
     );
     assert_eq!(state.cur().conn, Conn::Connecting);
     assert!(state.cur().nodes.is_empty());
+    assert_eq!(
+        state.servers_live.get("server-1").map(|l| l.conn.clone()),
+        Some(Conn::Connecting)
+    );
 
     // the answer arrives later through the channel
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -289,6 +347,10 @@ fn a_slow_server_never_blocks_the_ui_thread() {
     }
     assert_eq!(state.cur().conn, Conn::Connected);
     assert_eq!(state.cur().nodes.len(), 2);
+    assert_eq!(
+        state.servers_live.get("server-1").map(|l| l.nodes.len()),
+        Some(2)
+    );
     // the Sizes tab was open, so its data followed the node list
     let deadline = Instant::now() + Duration::from_secs(5);
     while state.cur().du_entries.is_empty() && Instant::now() < deadline {
@@ -347,16 +409,18 @@ fn navigation_is_a_bottom_bar_on_phones_and_a_sidebar_on_desktops() {
     narrow.rt_frames();
     let (_, y) = pos(&narrow, "tab-devices");
     assert!(y > 700.0, "bottom bar, got y={y}");
-    let (x0, _) = pos(&narrow, "tab-devices");
+    let (x0, _) = pos(&narrow, "tab-browse");
     let (x1, _) = pos(&narrow, "tab-settings");
     assert!(x1 > x0 + 150.0, "tabs sit side by side");
+    assert!(narrow.find("btn-drawer").is_some(), "the drawer button");
+    assert!(narrow.find("sidebar").is_none());
 
     let mut wide = runtime(AppState::demo(), (1100.0, 700.0));
     wide.rt_frames();
     let (x, y0) = pos(&wide, "tab-devices");
     let (_, y1) = pos(&wide, "tab-settings");
-    assert!(x < 224.0, "sidebar, got x={x}");
-    assert!(y1 > y0 + 100.0, "tabs stack vertically");
+    assert!(x < crate::theme::SIDEBAR_WIDTH, "sidebar, got x={x}");
+    assert!(y1 > y0 + 20.0, "tabs stack vertically");
 }
 
 trait Frames {
@@ -429,7 +493,7 @@ impl daemon::Runner for ScriptedRunner {
 }
 
 #[test]
-fn this_device_card_shows_the_daemon_and_keeps_the_macos_migration() {
+fn the_sharing_card_shows_the_daemon_and_keeps_the_macos_migration() {
     let mut state = AppState::empty_demo();
     state.show_daemon_card = true;
     state.daemon_ctl = DaemonCtl {
@@ -443,10 +507,11 @@ fn this_device_card_shows_the_daemon_and_keeps_the_macos_migration() {
         port: 1,
     };
     state.refresh_daemon();
+    state.set_tab(Tab::Settings);
     let mut rt = runtime(state, (700.0, 900.0));
     for key in [
-        "card-this-device",
-        "pill-local-state",
+        "card-sharing",
+        "pill-daemon-state",
         "btn-daemon-start",
         "btn-daemon-stop",
         "btn-daemon-replace",
@@ -762,16 +827,21 @@ fn moving_the_last_tab_out_of_a_panel_collapses_it() {
 fn closing_tabs_keeps_at_least_one_panel_and_one_tab_in_the_first_window() {
     let mut rt = three_tabs();
     let p = rt.state.ws.focus;
-    for id in tab_ids(&rt, p) {
+    let ids = tab_ids(&rt, p);
+    for id in &ids[..2] {
         tap(&mut rt, &format!("close-{id}"));
     }
+    // a lone tab in a lone panel has no strip: the address bar takes its place
+    assert!(rt.find(&format!("close-{}", ids[2])).is_none());
+    rt.state.close_tab(ids[2]);
     assert_eq!(rt.state.ws.panels.len(), 1);
     assert_eq!(
         rt.state.ws.tab_count(),
         1,
-        "a fresh Devices tab took its place"
+        "a fresh Browse tab took its place"
     );
-    assert_eq!(rt.state.tab(), Tab::Devices);
+    assert_eq!(rt.state.tab(), Tab::Browse);
+    assert_eq!(rt.state.cur().source, Some(Source::Local));
     assert!(!rt.state.should_quit());
     assert_eq!(rt.state.ws.check(), Ok(()));
 }
@@ -849,7 +919,7 @@ fn a_narrow_window_shows_one_panel_and_the_bottom_bar() {
         .iter()
         .filter(|p| rt.find(&format!("panel-{}", p.id)).is_some())
         .count();
-    assert_eq!(shown, 0, "no desktop panel chrome on a phone");
+    assert_eq!(shown, 1, "a phone shows the focused panel only");
     assert!(rt.find("tab-devices").is_some(), "the bottom bar is there");
     assert!(rt.find("ptab-1").is_none(), "no tab strip on a phone");
 }

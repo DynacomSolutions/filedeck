@@ -110,7 +110,10 @@ fn phone(servers: bool) -> AppState {
             address: "https://a-very-long-server-host-name.office.example.com:8080/files"
                 .to_owned(),
             token: String::new(),
+            agent_token: None,
+            share_local: false,
         });
+        s.fetch_server_nodes("server-1");
         s.select_server("server-1");
     }
     s
@@ -185,7 +188,7 @@ fn each_width(name: &str, setup: impl Fn(&mut AppState), keys: &[&str]) {
 fn devices_text_wraps_inside_its_cards() {
     each_width(
         "devices-empty",
-        |_| {},
+        |s| s.set_tab(Tab::Devices),
         &["empty", "card-this-device", "card-add-server-empty"],
     );
     each_width(
@@ -297,19 +300,19 @@ fn a_landscape_phone_keeps_the_bottom_bar() {
             "{size:?}: Settings sits at y {} instead of the bottom bar",
             nav[1]
         );
-        assert!(
-            !texts(&rt).iter().any(|t| t == "FileDeck"),
-            "{size:?}: a sidebar drew"
-        );
+        assert!(rt.find("sidebar").is_none(), "{size:?}: a sidebar drew");
     }
 }
 
 #[test]
 fn a_tablet_gets_the_sidebar() {
     let rt = runtime_sized(phone(false), (900.0, 700.0));
-    assert!(texts(&rt).iter().any(|t| t == "FileDeck"), "no sidebar");
+    assert!(rt.find("sidebar").is_some(), "no sidebar");
     let nav = rect_of(&rt, Tab::Settings.key());
-    assert!(nav[0] < 224.0, "Settings is not in the sidebar");
+    assert!(
+        nav[0] < crate::theme::SIDEBAR_WIDTH,
+        "Settings is not in the sidebar"
+    );
 }
 
 #[test]
@@ -329,6 +332,7 @@ fn the_wide_rule_needs_a_tablet_short_side_on_a_phone() {
 fn a_long_device_name_never_breaks_inside_a_word_at_360() {
     let mut s = phone(false);
     s.device.name = "sdk_gphone64_x86_64".to_owned();
+    s.set_tab(Tab::Devices);
     let rt = runtime_sized(s, (360.0, HEIGHT));
     let name = rt
         .elements()
@@ -349,25 +353,78 @@ fn a_long_device_name_never_breaks_inside_a_word_at_360() {
 
 #[test]
 fn mobile_copy_does_not_promise_a_local_daemon() {
-    let rt = runtime_sized(phone(false), (360.0, HEIGHT));
+    let mut s = phone(false);
+    s.set_tab(Tab::Devices);
+    let rt = runtime_sized(s, (360.0, HEIGHT));
     let all = texts(&rt);
-    assert!(all.iter().any(|t| t == "Android · client"), "{all:?}");
+    assert!(all.iter().any(|t| t == "Android"), "{all:?}");
     assert!(!all.iter().any(|t| t.contains("local daemon")), "{all:?}");
     assert!(!all.iter().any(|t| t.contains("Shared folder")), "{all:?}");
+    assert!(
+        !all.iter()
+            .any(|t| t.contains("cannot run a background daemon")),
+        "the dead end is gone: {all:?}"
+    );
     let mut s = phone(false);
     s.set_tab(Tab::Settings);
     let rt = runtime_sized(s, (360.0, HEIGHT));
-    assert!(!texts(&rt).iter().any(|t| t.starts_with("Settings file")));
+    let all = texts(&rt);
+    assert!(!all.iter().any(|t| t.starts_with("Settings file")));
+    assert!(
+        !all.iter().any(|t| t.starts_with("Shared folder")),
+        "{all:?}"
+    );
+}
+
+#[test]
+fn a_phone_opens_into_the_local_file_browser() {
+    let home = std::env::temp_dir().join(format!("fd-phone-home-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(home.join("DCIM"));
+    let _ = std::fs::write(home.join("a.txt"), "x");
+    let mut s = phone(false);
+    s.set_local_home(&home.display().to_string());
+    let rt = runtime_sized(s, (360.0, HEIGHT));
+    assert_eq!(rt.state.tab(), Tab::Browse);
+    assert!(rt.find("btn-drawer").is_some(), "the drawer button");
+    assert!(rt.find(&format!("entry-{}/DCIM", home.display())).is_some());
+    let all = texts(&rt);
+    assert!(!all.iter().any(|t| t.contains("Add a server")), "{all:?}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn the_phone_drawer_lists_this_device_and_the_servers() {
+    let mut s = phone(true);
+    s.drawer_open = true;
+    let rt = runtime_sized(s, (360.0, HEIGHT));
+    for key in [
+        "drawer",
+        "tree-device",
+        "tree-server-server-1",
+        "tree-node-server-1-node-a",
+        "btn-add-server-side",
+    ] {
+        assert!(rt.find(key).is_some(), "{key} missing");
+    }
+    // every row is a touch target
+    for key in ["tree-device", "tree-node-server-1-node-a"] {
+        assert!(rect_of(&rt, key)[3] >= 48.0, "{key} is too small to press");
+    }
+    assert_text_inside(&rt, "drawer", 360.0);
 }
 
 #[test]
 fn a_desktop_still_shows_its_daemon_and_folder() {
     let mut s = phone(false);
     s.control = Control::Process;
+    s.set_tab(Tab::Settings);
     let rt = runtime_sized(s, (1000.0, 700.0));
     let all = texts(&rt);
-    assert!(all.iter().any(|t| t.contains("local daemon")));
-    assert!(all.iter().any(|t| t.starts_with("Shared folder:")));
+    assert!(
+        all.iter().any(|t| t.starts_with("Shared folder:")),
+        "{all:?}"
+    );
+    assert!(rt.find("btn-daemon-start").is_some());
 }
 
 #[test]
@@ -385,10 +442,15 @@ fn settings_and_the_add_server_form_have_no_refresh_button() {
 #[test]
 fn the_main_buttons_are_48_points_tall() {
     let rt = runtime_sized(phone(false), (360.0, HEIGHT));
-    for key in ["btn-refresh", "btn-add-server"] {
+    for key in ["btn-refresh", "btn-up", "btn-drawer", "tab-sizes"] {
         let r = rect_of(&rt, key);
         assert!(r[3] >= 48.0, "{key} is {} points tall", r[3]);
     }
+    let mut s = phone(false);
+    s.set_tab(Tab::Devices);
+    let rt = runtime_sized(s, (360.0, HEIGHT));
+    let r = rect_of(&rt, "btn-add-server");
+    assert!(r[3] >= 48.0, "btn-add-server is {} points tall", r[3]);
 }
 
 #[test]
@@ -407,7 +469,7 @@ fn the_cutout_strip_takes_the_surface_colour() {
 // ---- screenshots -----------------------------------------------------------
 
 /// Draws the runtime's frame on the CPU and returns its RGBA bytes.
-fn rasterise(rt: &mut Runtime<AppState>, width: u32, height: u32) -> Vec<u8> {
+pub(crate) fn rasterise(rt: &mut Runtime<AppState>, width: u32, height: u32) -> Vec<u8> {
     let mut buf = vec![0u8; (width * height * 4) as usize];
     let mut painter = CpuPainter::new(2);
     painter.fill_masks(&mut rt.text.atlas);
