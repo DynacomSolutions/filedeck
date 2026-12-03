@@ -65,6 +65,15 @@ impl AppState {
         self.update.updater = updater;
     }
 
+    /// Gives this window its updater. Only the first window of a start makes the quiet check,
+    /// so a torn-off window never repeats it. Every window can still check by hand.
+    pub fn start_updates(&mut self, updater: Arc<dyn Updater>, first_window: bool) {
+        self.set_updater(updater);
+        if first_window {
+            self.check_for_updates(false);
+        }
+    }
+
     /// True when this app updates itself: a desktop, never a phone.
     pub fn can_update(&self) -> bool {
         !self.is_mobile()

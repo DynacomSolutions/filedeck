@@ -20,6 +20,7 @@ fn info(version: &str, installable: bool) -> UpdateInfo {
         page_url: Some("https://github.com/DynacomSolutions/filedeck/releases".to_owned()),
         package: installable.then(|| Package {
             name: format!("filedeck-{version}-macos-arm64.dmg"),
+            tag: format!("desktop-v{version}"),
             url: "https://github.com/x/a.dmg".to_owned(),
             size: 1,
             sha_url: "https://github.com/x/a.dmg.sha256".to_owned(),
@@ -109,6 +110,26 @@ fn a_quiet_check_that_fails_shows_no_banner_but_settings_say_why() {
     s.check_for_updates(false);
     assert_eq!(s.update_banner(), None);
     assert_eq!(s.update_text(), "Network error: offline");
+}
+
+#[test]
+fn every_window_has_the_real_updater_but_only_the_first_checks_at_start() {
+    // a torn-off window: the updater is set, nothing is asked at start
+    let fake = Fake::new(Ok(Some(info("0.10.9", true))), vec![]);
+    let mut second = AppState::demo();
+    second.start_updates(fake.clone(), false);
+    assert_eq!(fake.checks.load(Ordering::SeqCst), 0);
+    assert_eq!(second.update.status, UpdateStatus::Unchecked);
+    // Settings, About asks by hand and gets the real answer, not a false "Up to date"
+    second.check_for_updates(true);
+    assert_eq!(fake.checks.load(Ordering::SeqCst), 1);
+    assert!(matches!(second.update.status, UpdateStatus::Available(_)));
+    // the first window checks once at start
+    let first_fake = Fake::new(Ok(None), vec![]);
+    let mut first = AppState::demo();
+    first.start_updates(first_fake.clone(), true);
+    assert_eq!(first_fake.checks.load(Ordering::SeqCst), 1);
+    assert_eq!(first.update.status, UpdateStatus::UpToDate);
 }
 
 #[test]

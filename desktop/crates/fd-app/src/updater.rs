@@ -18,9 +18,14 @@ use std::time::Duration;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-/// The releases of FileDeck. The newest ten are enough to find the newest desktop release.
+/// The releases of FileDeck. A page of 100 is enough that a burst of server releases cannot
+/// push the newest desktop release off the first page.
 pub const RELEASES_URL: &str =
-    "https://api.github.com/repos/DynacomSolutions/filedeck/releases?per_page=10";
+    "https://api.github.com/repos/DynacomSolutions/filedeck/releases?per_page=100";
+/// The host of the release list. A redirect of the list may only go to this host.
+pub const API_HOST: &str = "api.github.com";
+/// The path that holds every release package of FileDeck on `github.com`.
+const ASSET_PATH_PREFIX: &str = "/DynacomSolutions/filedeck/releases/download/";
 /// The biggest `.sha256` file the updater reads.
 pub const MAX_SHA_BYTES: u64 = 4 * 1024;
 /// The biggest package the updater downloads.
@@ -96,6 +101,8 @@ pub struct Release {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Package {
     pub name: String,
+    /// The tag of the release that holds the package.
+    pub tag: String,
     pub url: String,
     pub size: u64,
     pub sha_url: String,
@@ -188,34 +195,85 @@ pub fn parse_releases(json: &str) -> Result<Vec<Release>, String> {
     serde_json::from_str(json).map_err(|e| format!("The release list is not valid: {e}"))
 }
 
+/// The host of an `https://` address, with no user, port or odd characters.
+fn https_host(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("https://")?;
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() || host.contains(['@', ':', '\\', ' ']) {
+        return None;
+    }
+    if url.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+        return None;
+    }
+    Some(host)
+}
+
 /// True for an `https://` address on a trusted host, with no user, port or odd characters.
 pub fn trusted_url(url: &str) -> bool {
+    https_host(url).is_some_and(|host| TRUSTED_HOSTS.iter().any(|h| host.eq_ignore_ascii_case(h)))
+}
+
+/// True for an `https://` address on [`API_HOST`].
+pub fn api_url(url: &str) -> bool {
+    https_host(url).is_some_and(|host| host.eq_ignore_ascii_case(API_HOST))
+}
+
+/// True for the first address of a package: on `github.com`, under the release `tag` of
+/// FileDeck. Later redirects only need a trusted host.
+pub fn release_asset_url(url: &str, tag: &str) -> bool {
+    if tag.is_empty() || tag.contains(['/', '%', '?', '#']) || !trusted_url(url) {
+        return false;
+    }
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
     };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if host.is_empty() || host.contains(['@', ':', '\\', ' ']) {
+    let Some((host, path)) = rest.split_once('/') else {
+        return false;
+    };
+    if !host.eq_ignore_ascii_case("github.com") {
         return false;
     }
-    if url.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+    let path = format!("/{path}");
+    let wanted = format!("{ASSET_PATH_PREFIX}{tag}/");
+    let Some(file) = path.strip_prefix(&wanted) else {
         return false;
+    };
+    let file = file.split(['?', '#']).next().unwrap_or("");
+    !file.is_empty() && !file.contains(['%', '/']) && file != ".." && file != "."
+}
+
+/// Which addresses a request may visit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Policy {
+    /// The release list: only `api.github.com`, also after a redirect.
+    Api,
+    /// A package or its checksum. `first` is the tag the first address must sit under.
+    Download,
+}
+
+/// True when `url` may be fetched. `first` is true for the address the app asked for and
+/// false for a redirect target. `tag` is the release tag of a download.
+fn url_allowed(policy: Policy, url: &str, first: bool, tag: &str) -> bool {
+    match policy {
+        Policy::Api => api_url(url),
+        Policy::Download if first => release_asset_url(url, tag),
+        Policy::Download => trusted_url(url),
     }
-    TRUSTED_HOSTS.iter().any(|h| host.eq_ignore_ascii_case(h))
 }
 
 fn package_for(release: &Release, version: &str, platform: Platform) -> Option<Package> {
     let name = platform.asset_name(version)?;
     let sha_name = format!("{name}.sha256");
     let find = |wanted: &str| {
-        release
-            .assets
-            .iter()
-            .find(|a| a.name == wanted && trusted_url(&a.browser_download_url))
+        release.assets.iter().find(|a| {
+            a.name == wanted && release_asset_url(&a.browser_download_url, &release.tag_name)
+        })
     };
     let pack = find(&name)?;
     let sha = find(&sha_name)?;
     Some(Package {
         name,
+        tag: release.tag_name.clone(),
         url: pack.browser_download_url.clone(),
         size: pack.size,
         sha_url: sha.browser_download_url.clone(),
@@ -346,17 +404,19 @@ fn user_agent(running: &str) -> String {
     format!("filedeck-desktop/{running}")
 }
 
-/// GETs `url` and follows redirects only to trusted hosts. The body is read by the caller.
+/// GETs `url` and follows redirects only where `policy` allows. The body is read by the
+/// caller. `tag` is the release tag that the first address of a download must sit under.
 fn get(
     agent: &ureq::Agent,
     url: &str,
     accept: &str,
     running: &str,
-    check_host: bool,
+    policy: Policy,
+    tag: &str,
 ) -> Result<ureq::http::Response<ureq::Body>, String> {
     let mut url = url.to_owned();
-    for _ in 0..=MAX_REDIRECTS {
-        if !url.starts_with("https://") || (check_host && !trusted_url(&url)) {
+    for hop in 0..=MAX_REDIRECTS {
+        if !url_allowed(policy, &url, hop == 0, tag) {
             return Err("The download address is not on a trusted host.".to_owned());
         }
         let resp = agent
@@ -430,6 +490,22 @@ fn download_to(
     outcome
 }
 
+/// Checks the size of the download against the size that the release lists. A size of zero
+/// means the release does not list one. A file of another size is deleted at once.
+pub fn enforce_size(path: &Path, expected: u64) -> Result<(), String> {
+    if expected == 0 {
+        return Ok(());
+    }
+    let actual = fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX);
+    if actual != expected {
+        let _ = fs::remove_file(path);
+        return Err(format!(
+            "The download has {actual} bytes but the release lists {expected}. It was deleted."
+        ));
+    }
+    Ok(())
+}
+
 /// A new private folder for one update. The app removes it when the update ends.
 pub fn staging_dir() -> Result<PathBuf, String> {
     let stamp = std::time::SystemTime::now()
@@ -470,7 +546,8 @@ pub fn fetch_verified(
             &pack.sha_url,
             "application/octet-stream",
             running,
-            true,
+            Policy::Download,
+            &pack.tag,
         )?;
         let bytes = read_capped(resp, MAX_SHA_BYTES)?;
         String::from_utf8(bytes).map_err(|_| "The checksum file is not text.".to_owned())?
@@ -482,9 +559,11 @@ pub fn fetch_verified(
         &pack.url,
         "application/octet-stream",
         running,
-        true,
+        Policy::Download,
+        &pack.tag,
     )?;
     download_to(resp, &path, MAX_ASSET_BYTES)?;
+    enforce_size(&path, pack.size)?;
     stage(Stage::Verifying);
     verify_file(&path, &expected)?;
     Ok(path)
@@ -503,32 +582,149 @@ pub fn app_bundle_of(exe: &Path) -> Option<PathBuf> {
     is_app.then(|| bundle.to_path_buf())
 }
 
+/// The bundle identifier of FileDeck. The update must carry the same one.
+pub const BUNDLE_ID: &str = "solutions.dynacom.filedeck";
+
 /// The helper that swaps the app after this process has quit. It gets every path as an
-/// argument, so no path is ever part of the script text.
+/// argument, so no path is ever part of the script text. It only waits for the old process,
+/// swaps two folders and opens the app. The new app is already copied, checked and next to
+/// the old one.
 ///
-/// `$1` pid, `$2` mount point, `$3` target app, `$4` update folder, `$5` package.
+/// `$1` pid, `$2` target app, `$3` the new app, `$4` wait steps of 0.2 s (150 by default).
+///
+/// When the old process is still alive after the wait, the helper removes the new copy and
+/// exits. It never opens a second copy of the old app.
 const MACOS_HELPER: &str = r#"
-pid="$1"; mnt="$2"; target="$3"; stage="$4"; dmg="$5"
+pid="$1"; target="$2"; new="$3"; steps="${4:-150}"
 parent=$(dirname "$target")
-new="$parent/.FileDeck.app.new.$pid"
 old="$parent/.FileDeck.app.old.$pid"
 i=0
-while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 150 ]; do sleep 0.2; i=$((i+1)); done
-ok=0
-if ! kill -0 "$pid" 2>/dev/null; then
-  if ditto "$mnt/FileDeck.app" "$new" && mv "$target" "$old"; then
-    if mv "$new" "$target"; then ok=1; else mv "$old" "$target"; fi
-  fi
+while kill -0 "$pid" 2>/dev/null && [ "$i" -lt "$steps" ]; do sleep 0.2; i=$((i+1)); done
+if kill -0 "$pid" 2>/dev/null; then
+  rm -rf -- "$new"
+  exit 1
 fi
-rm -rf -- "$new"
-if [ "$ok" = 1 ]; then rm -rf -- "$old"; fi
-if hdiutil detach "$mnt" -quiet || hdiutil detach "$mnt" -force -quiet; then
-  rm -f -- "$dmg"
-  rmdir "$mnt"
-  case "$(basename "$stage")" in filedeck-update-*) rm -rf -- "$stage" ;; esac
+if mv "$target" "$old"; then
+  if mv "$new" "$target"; then
+    rm -rf -- "$old"
+  else
+    mv "$old" "$target"
+    rm -rf -- "$new"
+  fi
+else
+  rm -rf -- "$new"
 fi
 open -n "$target"
 "#;
+
+/// True when `path` runs from an App Translocation folder. macOS puts a quarantined app there
+/// and the app cannot replace itself from it.
+pub fn is_translocated(path: &Path) -> bool {
+    path.to_string_lossy().contains("/AppTranslocation/")
+}
+
+/// Refuses an app that runs from an App Translocation folder.
+pub fn reject_translocated(path: &Path) -> Result<(), String> {
+    if is_translocated(path) {
+        return Err("Move FileDeck.app to Applications before updating.".to_owned());
+    }
+    Ok(())
+}
+
+/// Checks that this process can make files in `dir`. The check makes and removes one file.
+pub fn ensure_writable(dir: &Path) -> Result<(), String> {
+    let probe = dir.join(format!(".filedeck-write-check.{}", std::process::id()));
+    match fs::File::create_new(&probe) {
+        Ok(file) => {
+            drop(file);
+            let _ = fs::remove_file(&probe);
+            Ok(())
+        }
+        Err(e) => Err(format!(
+            "Cannot write to the folder of FileDeck.app ({e}). \
+             Move FileDeck.app to Applications before updating."
+        )),
+    }
+}
+
+/// The text after `designated =>` in the output of `codesign -d -r- <app>`.
+fn designated_line(output: &str) -> Option<&str> {
+    output
+        .lines()
+        .map(str::trim)
+        .find_map(|l| l.strip_prefix("designated =>"))
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+}
+
+/// The Team ID in a requirement, from `certificate leaf[subject.OU] = <id>` (quotes optional).
+fn team_id(requirement: &str) -> Option<&str> {
+    let (_, rest) = requirement.split_once("certificate leaf[subject.OU]")?;
+    let value = rest.trim_start().strip_prefix('=')?.trim_start();
+    let value = value.strip_prefix('"').unwrap_or(value);
+    let id = value.split(['"', ' ', ')']).next().unwrap_or("");
+    let valid = id.len() == 10 && id.bytes().all(|b| b.is_ascii_alphanumeric());
+    valid.then_some(id)
+}
+
+/// The designated requirement of a release build from the output of `codesign -d -r-`.
+///
+/// The requirement must name [`BUNDLE_ID`], an Apple anchor and a Team ID. A build that is
+/// unsigned, ad-hoc signed (a `cdhash` only), signed under another identifier or not readable
+/// gives an error, so the update never trusts a signer that the running app does not have.
+pub fn parse_designated_requirement(output: &str) -> Result<String, String> {
+    const REFUSED: &str = "Cannot verify update signature because this copy of FileDeck is \
+                           not signed with a release Developer ID.";
+    let requirement = designated_line(output).ok_or(REFUSED)?;
+    let identifier = format!("identifier \"{BUNDLE_ID}\"");
+    let valid = requirement.starts_with(&identifier)
+        && requirement.contains("anchor apple generic")
+        && team_id(requirement).is_some()
+        && !requirement.contains("cdhash")
+        && !requirement.contains(" or ")
+        && !requirement.contains(['\n', '\r']);
+    if valid {
+        Ok(requirement.to_owned())
+    } else {
+        Err(REFUSED.to_owned())
+    }
+}
+
+/// Reads the designated requirement of the running app.
+fn running_requirement(app: &Path) -> Result<String, String> {
+    let out = Command::new("codesign")
+        .args(["-d", "-r-"])
+        .arg(app)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Cannot run the signature check: {e}"))?;
+    // codesign writes the requirement to stdout. Older versions used stderr.
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text.push('\n');
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    parse_designated_requirement(&text)
+}
+
+/// What the macOS install needs from this app, checked before anything is downloaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MacTarget {
+    /// The running `FileDeck.app`.
+    pub app: PathBuf,
+    /// The designated requirement that the update must meet.
+    pub requirement: String,
+}
+
+fn macos_preflight() -> Result<MacTarget, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("Cannot find this app: {e}"))?;
+    let app = app_bundle_of(&exe).ok_or("In-app install requires running from FileDeck.app")?;
+    reject_translocated(&app)?;
+    let parent = app
+        .parent()
+        .ok_or("Cannot find the folder of FileDeck.app.")?;
+    ensure_writable(parent)?;
+    let requirement = running_requirement(&app)?;
+    Ok(MacTarget { app, requirement })
+}
 
 fn run_ok(cmd: &mut Command, what: &str) -> Result<(), String> {
     let out = cmd
@@ -542,14 +738,19 @@ fn run_ok(cmd: &mut Command, what: &str) -> Result<(), String> {
     }
 }
 
-fn detach(mnt: &Path) {
-    let _ = Command::new("hdiutil")
-        .arg("detach")
-        .arg(mnt)
-        .arg("-force")
-        .arg("-quiet")
-        .stdin(Stdio::null())
-        .output();
+/// Unmounts the disk image. Tries a clean detach and then a forced one.
+fn detach(mnt: &Path) -> bool {
+    let run = |force: bool| {
+        let mut cmd = Command::new("hdiutil");
+        cmd.arg("detach").arg(mnt).arg("-quiet");
+        if force {
+            cmd.arg("-force");
+        }
+        cmd.stdin(Stdio::null())
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    run(false) || run(true)
 }
 
 #[cfg(unix)]
@@ -572,9 +773,14 @@ fn spawn_detached(cmd: &mut Command) -> std::io::Result<()> {
         .map(|_| ())
 }
 
-fn install_macos(dmg: &Path, dir: &Path) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| format!("Cannot find this app: {e}"))?;
-    let target = app_bundle_of(&exe).ok_or("In-app install requires running from FileDeck.app")?;
+/// Where the new copy waits next to the app until the swap.
+pub fn new_app_path(target: &Path, pid: u32) -> PathBuf {
+    target.with_file_name(format!(".FileDeck.app.new.{pid}"))
+}
+
+/// Mounts the disk image, checks the app inside against the signer of the running app and
+/// copies it next to the running app. Detaches the image on every path.
+fn stage_macos(dmg: &Path, dir: &Path, mac: &MacTarget, new: &Path) -> Result<(), String> {
     let mnt = dir.join("mnt");
     fs::create_dir(&mnt).map_err(|e| format!("Cannot create the mount folder: {e}"))?;
     run_ok(
@@ -585,33 +791,55 @@ fn install_macos(dmg: &Path, dir: &Path) -> Result<(), String> {
         "Mounting the disk image",
     )?;
     let app = mnt.join("FileDeck.app");
-    let checked = if app.is_dir() {
+    let staged = if app.is_dir() {
         run_ok(
             Command::new("codesign")
-                .args(["--verify", "--deep", "--strict"])
+                .args(["--verify", "--deep", "--strict", "-R"])
+                // a leading `=` makes codesign read the text as the requirement itself
+                .arg(format!("={}", mac.requirement))
                 .arg(&app),
             "The signature check",
         )
+        .and_then(|()| {
+            let _ = fs::remove_dir_all(new);
+            run_ok(
+                Command::new("ditto").arg(&app).arg(new),
+                "Copying the new app",
+            )
+        })
     } else {
         Err("The disk image has no FileDeck.app.".to_owned())
     };
-    if let Err(e) = checked {
-        detach(&mnt);
-        return Err(e);
+    if staged.is_err() {
+        let _ = fs::remove_dir_all(new);
     }
+    detach(&mnt);
+    staged
+}
+
+/// Removes the disk image and the empty folders. Never removes a folder that still holds a
+/// mount.
+fn cleanup_macos_staging(dir: &Path, dmg_name: &str) {
+    let _ = fs::remove_file(dir.join(dmg_name));
+    let _ = fs::remove_dir(dir.join("mnt"));
+    let _ = fs::remove_dir(dir);
+}
+
+fn install_macos(dmg: &Path, dir: &Path, mac: &MacTarget) -> Result<(), String> {
+    let pid = std::process::id();
+    let new = new_app_path(&mac.app, pid);
+    stage_macos(dmg, dir, mac, &new)?;
     let started = spawn_detached(
         Command::new("sh")
             .arg("-c")
             .arg(MACOS_HELPER)
             .arg("--")
-            .arg(std::process::id().to_string())
-            .arg(&mnt)
-            .arg(&target)
-            .arg(dir)
-            .arg(dmg),
+            .arg(pid.to_string())
+            .arg(&mac.app)
+            .arg(&new),
     );
     if let Err(e) = started {
-        detach(&mnt);
+        let _ = fs::remove_dir_all(&new);
         return Err(format!("Cannot start the installer: {e}"));
     }
     Ok(())
@@ -698,7 +926,8 @@ impl Updater for ReleaseUpdater {
             RELEASES_URL,
             "application/vnd.github+json",
             running,
-            false,
+            Policy::Api,
+            "",
         )?;
         let body = read_capped(resp, 4 * 1024 * 1024)?;
         let json = String::from_utf8(body).map_err(|_| "The release list is not text.")?;
@@ -714,27 +943,27 @@ impl Updater for ReleaseUpdater {
         else {
             return Err(MANUAL_UPDATE_NOTE.to_owned());
         };
-        if platform == Platform::MacosArm64 {
-            // refuse before any download when the app is not a bundle (`cargo run`)
-            let exe = std::env::current_exe().map_err(|e| format!("Cannot find this app: {e}"))?;
-            if app_bundle_of(&exe).is_none() {
-                return Err("In-app install requires running from FileDeck.app".to_owned());
-            }
-        }
+        // refuse before any download when this app cannot replace itself
+        let mac = if platform == Platform::MacosArm64 {
+            Some(macos_preflight()?)
+        } else {
+            None
+        };
         let dir = staging_dir()?;
         let running = crate::ui::version();
         let result = fetch_verified(pack, &dir, running, stage).and_then(|file| {
             stage(Stage::Installing);
-            match platform {
-                Platform::MacosArm64 => install_macos(&file, &dir),
-                Platform::WindowsX64 => install_windows(&file),
-                Platform::Other => Err(MANUAL_UPDATE_NOTE.to_owned()),
+            match (platform, &mac) {
+                (Platform::MacosArm64, Some(mac)) => install_macos(&file, &dir, mac),
+                (Platform::WindowsX64, _) => install_windows(&file),
+                _ => Err(MANUAL_UPDATE_NOTE.to_owned()),
             }
         });
-        match (&result, platform) {
-            // the macOS helper owns the folder now: it deletes it after the swap
-            (Ok(()), Platform::MacosArm64) => {}
-            _ => remove_staging(&dir),
+        if mac.is_some() {
+            // the image is detached and the new app is copied: only empty folders remain
+            cleanup_macos_staging(&dir, &pack.name);
+        } else {
+            remove_staging(&dir);
         }
         result
     }
@@ -745,14 +974,18 @@ impl Updater for ReleaseUpdater {
 mod tests {
     use super::*;
 
-    fn asset(name: &str) -> Asset {
+    fn asset_in(tag: &str, name: &str) -> Asset {
         Asset {
             name: name.to_owned(),
             browser_download_url: format!(
-                "https://github.com/DynacomSolutions/filedeck/releases/download/x/{name}"
+                "https://github.com/DynacomSolutions/filedeck/releases/download/{tag}/{name}"
             ),
             size: 10,
         }
+    }
+
+    fn asset(name: &str) -> Asset {
+        asset_in("desktop-v0.10.8", name)
     }
 
     fn release(tag: &str, version: &str) -> Release {
@@ -766,10 +999,10 @@ mod tests {
                 "https://github.com/DynacomSolutions/filedeck/releases/tag/{tag}"
             )),
             assets: vec![
-                asset(&mac),
-                asset(&format!("{mac}.sha256")),
-                asset(&win),
-                asset(&format!("{win}.sha256")),
+                asset_in(tag, &mac),
+                asset_in(tag, &format!("{mac}.sha256")),
+                asset_in(tag, &win),
+                asset_in(tag, &format!("{win}.sha256")),
             ],
         }
     }
@@ -1119,20 +1352,311 @@ mod tests {
 
     #[test]
     fn the_macos_helper_takes_paths_as_arguments_only() {
-        // the script text holds no path: it reads $1 to $5
-        assert!(MACOS_HELPER.contains(r#"pid="$1"; mnt="$2"; target="$3"; stage="$4"; dmg="$5""#));
+        // the script text holds no path: it reads $1 to $4
+        assert!(MACOS_HELPER.contains(r#"pid="$1"; target="$2"; new="$3"; steps="${4:-150}""#));
         assert!(!MACOS_HELPER.contains("/Users"));
         assert!(!MACOS_HELPER.contains("/Applications"));
         for step in [
-            "ditto",
-            ".FileDeck.app.new.",
             ".FileDeck.app.old.",
+            r#"mv "$target" "$old""#,
+            r#"mv "$new" "$target""#,
             r#"mv "$old" "$target""#,
-            "hdiutil detach",
             "open -n",
         ] {
             assert!(MACOS_HELPER.contains(step), "{step}");
         }
+        // the slow work is done in Rust before the app quits
+        for step in ["ditto", "hdiutil", "codesign", "dmg"] {
+            assert!(!MACOS_HELPER.contains(step), "{step}");
+        }
+    }
+
+    #[test]
+    fn the_helper_never_opens_the_app_when_the_old_process_stays() {
+        let exit = MACOS_HELPER.find("exit 1").unwrap();
+        let open = MACOS_HELPER.find("open -n").unwrap();
+        assert!(exit < open);
+        assert_eq!(MACOS_HELPER.matches("open -n").count(), 1);
+    }
+
+    /// Runs the helper with a fake `open` that writes `opened` in `dir`. Gives the target
+    /// app, the `opened` marker, the new app and whether the helper succeeded.
+    #[cfg(unix)]
+    fn run_helper(dir: &Path, pid: u32, steps: u32) -> (PathBuf, PathBuf, PathBuf, bool) {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join("bin");
+        fs::create_dir(&bin).unwrap();
+        let opened = dir.join("opened");
+        let open = bin.join("open");
+        fs::write(
+            &open,
+            format!("#!/bin/sh\necho \"$@\" > '{}'\n", opened.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
+        let target = dir.join("FileDeck.app");
+        let new = new_app_path(&target, pid);
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("v"), b"old").unwrap();
+        fs::create_dir(&new).unwrap();
+        fs::write(new.join("v"), b"new").unwrap();
+        let status = Command::new("sh")
+            .arg("-c")
+            .arg(MACOS_HELPER)
+            .arg("--")
+            .arg(pid.to_string())
+            .arg(&target)
+            .arg(&new)
+            .arg(steps.to_string())
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .status()
+            .unwrap();
+        (target, opened, new, status.success())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_helper_swaps_the_app_and_opens_it_once_the_old_process_has_quit() {
+        let dir = scratch("helper-ok");
+        let mut child = Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        let (target, opened, new, ok) = run_helper(&dir, pid, 5);
+        assert!(ok);
+        assert_eq!(fs::read(target.join("v")).unwrap(), b"new");
+        assert!(opened.exists());
+        assert!(!new.exists());
+        assert!(!dir.join(format!(".FileDeck.app.old.{pid}")).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_helper_keeps_the_old_app_and_opens_nothing_when_the_old_process_stays() {
+        let dir = scratch("helper-alive");
+        let mut child = Command::new("sleep").arg("20").spawn().unwrap();
+        let (target, opened, new, ok) = run_helper(&dir, child.id(), 2);
+        let _ = child.kill();
+        let _ = child.wait();
+        // the helper gives up with a failure status, removes the new copy and opens nothing
+        assert!(!ok);
+        assert!(!new.exists());
+        assert_eq!(fs::read(target.join("v")).unwrap(), b"old");
+        assert!(!opened.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_new_app_waits_next_to_the_old_one() {
+        assert_eq!(
+            new_app_path(Path::new("/Applications/FileDeck.app"), 42),
+            PathBuf::from("/Applications/.FileDeck.app.new.42")
+        );
+    }
+
+    #[test]
+    fn an_app_translocation_path_is_refused() {
+        let moved =
+            Path::new("/private/var/folders/ab/xyz/AppTranslocation/1234-ABCD/d/FileDeck.app");
+        let err = reject_translocated(moved).unwrap_err();
+        assert!(err.starts_with("Move FileDeck.app to Applications before updating"));
+        assert!(reject_translocated(Path::new("/Applications/FileDeck.app")).is_ok());
+        assert!(reject_translocated(Path::new("/Users/t/Downloads/FileDeck.app")).is_ok());
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_written_is_refused() {
+        let dir = scratch("writable");
+        assert!(ensure_writable(&dir).is_ok());
+        // the probe leaves nothing behind
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        let err = ensure_writable(&dir.join("missing")).unwrap_err();
+        assert!(err.contains("Move FileDeck.app to Applications before updating"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+            // a user that is root can write anyway: only check when the folder refuses
+            let can_write = fs::File::create(dir.join("probe")).is_ok();
+            if !can_write {
+                assert!(ensure_writable(&dir).is_err());
+            }
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    const DEVELOPER_ID: &str = r#"designated => identifier "solutions.dynacom.filedeck" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = ABCDE12345"#;
+
+    #[test]
+    fn a_developer_id_requirement_is_taken_as_it_is() {
+        let want = DEVELOPER_ID.strip_prefix("designated => ").unwrap();
+        assert_eq!(parse_designated_requirement(DEVELOPER_ID).unwrap(), want);
+        // codesign prints the path on another line and may quote the team
+        let noisy = format!(
+            "Executable=/Applications/FileDeck.app/Contents/MacOS/filedeck\n{}\n",
+            DEVELOPER_ID.replace("= ABCDE12345", "= \"ABCDE12345\"")
+        );
+        assert!(parse_designated_requirement(&noisy).is_ok());
+    }
+
+    #[test]
+    fn an_ad_hoc_or_unsigned_app_is_refused() {
+        for bad in [
+            "",
+            "\n\n",
+            "designated =>",
+            "designated => ",
+            "designated => cdhash H\"0123456789abcdef0123456789abcdef01234567\"",
+            "Executable=/x\n",
+            "not a requirement",
+            "code object is not signed at all",
+        ] {
+            let err = parse_designated_requirement(bad).unwrap_err();
+            assert!(
+                err.starts_with("Cannot verify update signature because this copy of FileDeck"),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_requirement_for_another_identifier_or_signer_is_refused() {
+        for bad in [
+            DEVELOPER_ID.replace("solutions.dynacom.filedeck", "com.evil.app"),
+            DEVELOPER_ID.replace("solutions.dynacom.filedeck", "solutions.dynacom.filedeck2"),
+            DEVELOPER_ID.replace("anchor apple generic", "anchor trusted"),
+            DEVELOPER_ID.replace(
+                "certificate leaf[subject.OU]",
+                "certificate leaf[subject.CN]",
+            ),
+            DEVELOPER_ID.replace("ABCDE12345", ""),
+            DEVELOPER_ID.replace("ABCDE12345", "SHORT"),
+            format!("{DEVELOPER_ID} or cdhash H\"01\""),
+            format!(
+                "designated => identifier \"com.evil.app\" or {}",
+                DEVELOPER_ID.strip_prefix("designated => ").unwrap()
+            ),
+            // an ad-hoc requirement that only mentions the identifier
+            "designated => identifier \"solutions.dynacom.filedeck\" and cdhash H\"01\"".to_owned(),
+        ] {
+            assert!(parse_designated_requirement(&bad).is_err(), "{bad}");
+        }
+    }
+
+    // ---- fetch rules ----
+
+    const TAG: &str = "desktop-v0.10.8";
+
+    #[test]
+    fn the_release_list_may_only_redirect_to_the_api_host() {
+        let api = "https://api.github.com/repos/DynacomSolutions/filedeck/releases?per_page=100";
+        assert!(url_allowed(Policy::Api, api, true, ""));
+        assert!(url_allowed(
+            Policy::Api,
+            "https://API.github.com/x",
+            false,
+            ""
+        ));
+        for bad in [
+            "https://github.com/DynacomSolutions/filedeck",
+            "https://objects.githubusercontent.com/x",
+            "https://evil.example.com/x",
+            "https://api.github.com.evil.example.com/x",
+            "https://api.github.com:8443/x",
+            "https://user@api.github.com/x",
+            "http://api.github.com/x",
+            "",
+        ] {
+            assert!(!url_allowed(Policy::Api, bad, true, ""), "{bad}");
+            assert!(!url_allowed(Policy::Api, bad, false, ""), "{bad}");
+        }
+        assert!(RELEASES_URL.starts_with("https://api.github.com/"));
+        assert!(RELEASES_URL.ends_with("per_page=100"));
+    }
+
+    #[test]
+    fn the_first_download_address_must_sit_under_the_release_tag() {
+        let base = format!("https://github.com/DynacomSolutions/filedeck/releases/download/{TAG}");
+        let good = format!("{base}/filedeck-0.10.8-macos-arm64.dmg");
+        assert!(url_allowed(Policy::Download, &good, true, TAG));
+        for bad in [
+            "https://github.com/DynacomSolutions/filedeck/releases/download/desktop-v0.10.9/a.dmg",
+            "https://github.com/DynacomSolutions/filedeck/releases/download/desktop-v0.10.8/",
+            "https://github.com/DynacomSolutions/filedeck/releases/download/desktop-v0.10.8",
+            "https://github.com/DynacomSolutions/filedeck/releases/download/desktop-v0.10.8/../../x",
+            "https://github.com/DynacomSolutions/filedeck/releases/download/desktop-v0.10.8/a%2f.dmg",
+            "https://github.com/DynacomSolutions/other/releases/download/desktop-v0.10.8/a.dmg",
+            "https://github.com/evil/filedeck/releases/download/desktop-v0.10.8/a.dmg",
+            "https://github.com/DynacomSolutions/filedeck/archive/main.zip",
+            "https://objects.githubusercontent.com/x/a.dmg",
+            "https://evil.example.com/DynacomSolutions/filedeck/releases/download/desktop-v0.10.8/a.dmg",
+        ] {
+            assert!(!url_allowed(Policy::Download, bad, true, TAG), "{bad}");
+        }
+        assert!(!url_allowed(Policy::Download, &good, true, ""));
+        assert!(!release_asset_url(&good, "desktop-v0.10.8/../x"));
+    }
+
+    #[test]
+    fn a_download_redirect_may_go_to_any_trusted_host() {
+        for ok in [
+            "https://objects.githubusercontent.com/x?y=1",
+            "https://release-assets.githubusercontent.com/github-production/a",
+            "https://github.com/anything/else",
+        ] {
+            assert!(url_allowed(Policy::Download, ok, false, TAG), "{ok}");
+        }
+        for bad in [
+            "https://evil.example.com/a",
+            "https://api.github.com/a",
+            "http://objects.githubusercontent.com/a",
+        ] {
+            assert!(!url_allowed(Policy::Download, bad, false, TAG), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_package_on_another_release_path_never_matches() {
+        let mut rel = release("desktop-v0.10.8", "0.10.8");
+        for a in &mut rel.assets {
+            a.browser_download_url = format!(
+                "https://github.com/DynacomSolutions/filedeck/releases/download/desktop-v0.10.7/{}",
+                a.name
+            );
+        }
+        assert_eq!(
+            select_update(&[rel], "0.10.7", Platform::MacosArm64).unwrap(),
+            None
+        );
+        let ok = select_update(
+            &[release("desktop-v0.10.8", "0.10.8")],
+            "0.10.7",
+            Platform::MacosArm64,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ok.package.unwrap().tag, "desktop-v0.10.8");
+    }
+
+    #[test]
+    fn a_download_of_the_wrong_size_is_deleted() {
+        let dir = scratch("size");
+        let file = dir.join("a.bin");
+        fs::write(&file, b"hello").unwrap();
+        // no size listed: nothing to compare
+        assert!(enforce_size(&file, 0).is_ok());
+        assert!(enforce_size(&file, 5).is_ok());
+        assert!(file.exists());
+        for wrong in [4, 6, 1024] {
+            fs::write(&file, b"hello").unwrap();
+            let err = enforce_size(&file, wrong).unwrap_err();
+            assert!(err.contains("5 bytes"), "{err}");
+            assert!(!file.exists());
+        }
+        // a missing file is a failure too
+        assert!(enforce_size(&file, 5).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     // ---- Windows ----

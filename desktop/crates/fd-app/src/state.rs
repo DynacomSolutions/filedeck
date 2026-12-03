@@ -502,11 +502,13 @@ impl AppState {
                 s.open_here(tab);
             }
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            if !s.torn_off {
-                // one quiet check per start, in the first window only
-                crate::updater::cleanup_leftovers();
-                s.set_updater(Arc::new(crate::updater::ReleaseUpdater));
-                s.check_for_updates(false);
+            {
+                // every window can check by hand, so Settings, About is right in each one
+                let first_window = !s.torn_off;
+                if first_window {
+                    crate::updater::cleanup_leftovers();
+                }
+                s.start_updates(Arc::new(crate::updater::ReleaseUpdater), first_window);
             }
         }
         s
