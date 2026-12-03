@@ -6,6 +6,7 @@ import android.os.Bundle
 import android.os.FileObserver
 import android.os.Handler
 import android.os.Looper
+import android.view.MotionEvent
 import android.view.View
 import dev.rune.RuneActivity
 import java.io.File
@@ -30,32 +31,49 @@ class FileDeckActivity : RuneActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        applyBarIcons()
+        window.decorView.post { applyBarIcons() }
     }
 
     override fun onResume() {
         super.onResume()
-        applyBarIcons()
+        window.decorView.post { applyBarIcons() }
         watchAppearance()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            applyBarIcons()
+        }
     }
 
     override fun onPause() {
         observer?.stopWatching()
         observer = null
+        main.removeCallbacksAndMessages(null)
         super.onPause()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        applyBarIcons()
+        applyBarIcons(newConfig)
+        main.postDelayed({ applyBarIcons() }, 150L)
     }
 
-    private fun systemDark(): Boolean =
-        (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        val handled = super.dispatchTouchEvent(ev)
+        if (ev.actionMasked == MotionEvent.ACTION_UP) {
+            main.postDelayed({ applyBarIcons() }, 150L)
+        }
+        return handled
+    }
+
+    private fun systemDark(config: Configuration = resources.configuration): Boolean =
+        (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
             Configuration.UI_MODE_NIGHT_YES
 
     /** True when the app draws the dark theme. */
-    private fun effectiveDark(): Boolean {
+    private fun effectiveDark(config: Configuration = resources.configuration): Boolean {
         val text = try {
             appearanceFile.readText().trim()
         } catch (e: Exception) {
@@ -64,21 +82,31 @@ class FileDeckActivity : RuneActivity() {
         return when (text) {
             "dark" -> true
             "light" -> false
-            else -> systemDark()
+            else -> systemDark(config)
         }
     }
 
     /** Watches the folder: the file is replaced by a rename, so a move-in event marks a change. */
-    @Suppress("DEPRECATION")
     private fun watchAppearance() {
         observer?.stopWatching()
         val dir = appearanceDir
         dir.mkdirs()
         val mask = FileObserver.CLOSE_WRITE or FileObserver.MOVED_TO or FileObserver.CREATE
-        val next = object : FileObserver(dir.path, mask) {
-            override fun onEvent(event: Int, path: String?) {
-                if (path == APPEARANCE_FILE) {
-                    main.post { applyBarIcons() }
+        val next = if (Build.VERSION.SDK_INT >= 29) {
+            object : FileObserver(dir, mask) {
+                override fun onEvent(event: Int, path: String?) {
+                    if (path == APPEARANCE_FILE) {
+                        main.post { applyBarIcons() }
+                    }
+                }
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            object : FileObserver(dir.path, mask) {
+                override fun onEvent(event: Int, path: String?) {
+                    if (path == APPEARANCE_FILE) {
+                        main.post { applyBarIcons() }
+                    }
                 }
             }
         }
@@ -88,8 +116,8 @@ class FileDeckActivity : RuneActivity() {
 
     /** Dark icons on a light page, light icons on a dark page. */
     @Suppress("DEPRECATION")
-    private fun applyBarIcons() {
-        val light = !effectiveDark()
+    private fun applyBarIcons(config: Configuration = resources.configuration) {
+        val light = !effectiveDark(config)
         if (Build.VERSION.SDK_INT >= 30) {
             val controller = window.insetsController ?: return
             val mask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
