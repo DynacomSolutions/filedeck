@@ -495,60 +495,39 @@ fn cleanup_item_is_ticked_and_approved_through_the_worker() {
 struct ScriptedRunner;
 
 impl daemon::Runner for ScriptedRunner {
-    fn run(&self, program: &str, _args: &[String]) -> daemon::RunResult {
-        if program == "bash" {
-            Ok((
-                daemon::EXIT_NEEDS_SUDO,
-                "sudo launchctl bootout system/x\n".to_owned(),
-            ))
-        } else {
-            Ok((0, "501\n".to_owned()))
-        }
+    fn run(&self, _program: &str, _args: &[String]) -> daemon::RunResult {
+        Ok((0, "501\n".to_owned()))
     }
 }
 
 #[test]
-fn the_sharing_card_shows_the_daemon_and_keeps_the_macos_migration() {
+fn the_sharing_card_is_clean_and_has_no_legacy_daemon_ui() {
     let mut state = AppState::empty_demo();
-    state.show_daemon_card = true;
     state.daemon_ctl = DaemonCtl {
         layout: daemon::Layout {
             exe: "/nonexistent/FileDeck.app/Contents/MacOS/filedeck".into(),
             home: "/nonexistent/home".into(),
-            legacy_binary: "/nonexistent/legacy".into(),
-            legacy_plist_dir: "/nonexistent/daemons".into(),
         },
         runner: Arc::new(ScriptedRunner),
         port: 1,
     };
     state.refresh_daemon();
     state.set_tab(Tab::Settings);
-    let mut rt = runtime(state, (700.0, 900.0));
+    let rt = runtime(state, (700.0, 900.0));
     for key in [
         "card-sharing",
         "pill-daemon-state",
         "btn-daemon-start",
         "btn-daemon-stop",
-        "btn-daemon-replace",
+        "btn-save-path",
     ] {
         assert!(rt.find(key).is_some(), "{key} missing");
     }
+    assert!(rt.find("btn-daemon-replace").is_none());
     let status = rt.state.local.clone();
-    assert!(
-        status.is_some_and(|l| !l.running
-            && !l.detail.legacy_detected()
-            && !l.detail.bundled_present)
-    );
-
-    // the helper is missing in this layout, so Replace reports it without running bash
-    tap(&mut rt, "btn-daemon-replace");
-    assert!(rt.state.last_error.is_some());
-    assert!(
-        rt.state
-            .daemon_message
-            .join(" ")
-            .contains("Migration helper not found")
-    );
+    assert!(status.is_some_and(|l| !l.running && !l.detail.bundled_present));
+    let text = rt.state.daemon_message.join(" ");
+    assert!(!text.contains("legacy") && !text.contains("Legacy"));
 }
 
 #[test]

@@ -22,7 +22,7 @@ New install: user LaunchAgent `~/Library/LaunchAgents/solutions.dynacom.filedeck
 
 1. Copy `FileDeck.app` to `/Applications`.
 2. Preview: `/Applications/FileDeck.app/Contents/MacOS/filedeck --migrate-daemon --dry-run`. It changes nothing and prints each step and the new plist.
-3. Apply: run the same command without `--dry-run`, or press **Replace legacy daemon** in Settings, MacBook Daemon.
+3. Apply: run the same command without `--dry-run`. The app has no button for this step.
 4. Grant Full Disk Access: System Settings, Privacy & Security, Full Disk Access, add `FileDeck.app`. Then run `launchctl kickstart -k gui/$(id -u)/solutions.dynacom.filedeck.agent`.
 
 What the helper does:
@@ -48,13 +48,10 @@ sudo cp "/Library/Application Support/dynacom-filedeck/legacy-plist-backup/"*.pl
 sudo launchctl bootstrap system /Library/LaunchDaemons/<the restored plist>
 ```
 
-## Settings card
+## Sharing card
 
-On macOS, Settings shows a **MacBook Daemon** card with:
+The migration has no UI. The Settings sharing card shows only the running state, the shared folder, **Start**, **Stop** and **Save folder**. It shows a message only when a start or stop fails.
 
-- whether the legacy standalone daemon is detected,
-- whether the daemon inside `FileDeck.app` runs (checks `GET /healthz` on `127.0.0.1:$PORT`, default 8080),
-- **Start** and **Stop** for the bundled daemon (`launchctl kickstart` and `launchctl bootout`),
-- **Replace legacy daemon** (or **Install app daemon** when there is no legacy daemon).
+**Start** uses the LaunchAgent (`launchctl kickstart`) when the migration has installed it. Without the LaunchAgent, the app starts the bundled `filedeckd` as a child process.
 
 The `macbook-ops apply` path must stop installing the old daemon, or it can bring it back.

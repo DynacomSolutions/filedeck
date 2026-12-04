@@ -1311,31 +1311,8 @@ fn sharing(c: &Tcx, p: &Palette) -> El {
             }
         }
     }
-    if s.show_daemon_card {
-        let legacy = s.local.as_ref().is_some_and(|l| l.detail.legacy_detected());
-        let replace_label = if legacy {
-            "Replace legacy daemon"
-        } else {
-            "Install app daemon"
-        };
-        card = card.child(el().w_full().h(1.0).fill(p.border));
-        if let Some(l) = &s.local {
-            for line in l.detail.lines() {
-                card = card.child(muted(line, p));
-            }
-        }
-        card = card
-            .child(
-                button(&c.k("btn-daemon-replace"), replace_label, Kind::Primary, p)
-                    .on_press(act(c.tid, |s: &mut AppState| s.replace_legacy_daemon())),
-            )
-            .child(muted(
-                "Grant FileDeck.app Full Disk Access in System Settings > Privacy & Security.",
-                p,
-            ));
-    }
     for line in &s.daemon_message {
-        card = card.child(para(line, SMALL, p.fg_soft));
+        card = card.child(para(line, SMALL, p.danger));
     }
     card
 }

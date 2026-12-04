@@ -337,8 +337,7 @@ pub struct AppState {
     pub local: Option<LocalStatus>,
     pub local_busy: bool,
     pub daemon_ctl: DaemonCtl,
-    /// The macOS legacy daemon migration block. On by default on macOS only.
-    pub show_daemon_card: bool,
+    /// Why the last Start or Stop failed. Empty when it worked.
     pub daemon_message: Vec<String>,
     pub shared_path: TextEdit,
 
@@ -468,7 +467,6 @@ impl AppState {
             local: None,
             local_busy: false,
             daemon_ctl,
-            show_daemon_card: cfg!(target_os = "macos"),
             daemon_message: Vec::new(),
             shared_path: TextEdit::new(&shared),
             server_name: TextEdit::new(""),
@@ -1963,14 +1961,12 @@ impl AppState {
     }
 
     pub(crate) fn apply_daemon_outcome(&mut self, out: daemon::Outcome) {
-        let mut lines: Vec<String> = out.message.lines().map(str::to_owned).collect();
-        if out.needs_sudo {
-            lines.push(
-                "Root rights are needed. Run the command above in Terminal, then press Replace again."
-                    .to_owned(),
-            );
-        }
-        self.daemon_message = lines;
+        // only a failure shows a message: a working daemon needs no comment
+        self.daemon_message = if out.ok {
+            Vec::new()
+        } else {
+            out.message.lines().map(str::to_owned).collect()
+        };
         // only a Start that worked means that this app owns the daemon
         if std::mem::take(&mut self.sharing_start_pending) && out.ok {
             self.started_for_sharing = true;
@@ -1989,10 +1985,6 @@ impl AppState {
 
     pub fn stop_daemon(&mut self) {
         self.local_action(Action::Stop);
-    }
-
-    pub fn replace_legacy_daemon(&mut self) {
-        self.local_action(Action::ReplaceLegacy);
     }
 
     pub fn refresh_daemon(&mut self) {

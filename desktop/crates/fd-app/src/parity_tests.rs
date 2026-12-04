@@ -87,8 +87,6 @@ fn status(running: bool) -> crate::local::LocalStatus {
     crate::local::LocalStatus {
         running,
         detail: crate::daemon::DaemonStatus {
-            legacy_binary: false,
-            legacy_plists: Vec::new(),
             bundled_present: false,
             agent_plist: false,
             healthy: running,
