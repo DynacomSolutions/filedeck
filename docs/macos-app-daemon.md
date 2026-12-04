@@ -37,7 +37,7 @@ The old daemon often ran as root. If the index folder is not writable by your us
 
 ### When sudo is needed
 
-The app cannot show a password prompt. When the helper has no passwordless `sudo` and no terminal, it writes the LaunchAgent, does not load it, prints the exact `sudo` commands and exits with code 10. The app shows them in the card. Run them in Terminal, then press **Replace legacy daemon** again.
+The app cannot show a password prompt. When the helper has no passwordless `sudo` and no terminal, it writes the LaunchAgent, does not load it, prints the exact `sudo` commands and exits with code 10. The app shows them in the card. Run them in Terminal, then run the command again.
 
 ### Roll back
 
@@ -50,8 +50,10 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/<the restored plist>
 
 ## Sharing card
 
-The migration has no UI. The Settings sharing card shows only the running state, the shared folder, **Start**, **Stop** and **Save folder**. It shows a message only when a start or stop fails.
+The migration has no UI. Sharing is automatic and has no **Start** or **Stop** button. The Settings sharing card shows a read-only summary (`Private — not shared with any server`, or `Sharing with <server names>`), a red line for each server whose sharing failed, the shared folder and **Save folder**. A new shared folder restarts every running sharing service.
 
-**Start** uses the LaunchAgent (`launchctl kickstart`) when the migration has installed it. Without the LaunchAgent, the app starts the bundled `filedeckd` as a child process.
+Each server that has **Share this device** on gets its own bundled `filedeckd` child process of the app. It has the agent token of that server, its own port and its own state folder (`sharing/<server id>` in the app config folder), so two servers never share a database. Turning the switch off, or removing the server, stops only that process. The app starts the services of all shared servers at launch and stops them all when it quits. A server with a missing or short agent token (under 16 characters) gets no service and shows the error on its card.
+
+The app does not use the LaunchAgent for sharing. The migration still installs it for the old daemon path.
 
 The `macbook-ops apply` path must stop installing the old daemon, or it can bring it back.

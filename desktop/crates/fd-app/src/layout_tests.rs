@@ -13,7 +13,6 @@ use rune::{Env, Runtime, TextEdit};
 use std::sync::Arc;
 
 use crate::config::{ConfigStore, ServerConfig};
-use crate::daemon::DaemonCtl;
 use crate::local::{Control, DeviceInfo};
 use crate::state::Connector;
 use crate::worker::Jobs;
@@ -87,13 +86,11 @@ fn connector() -> Connector {
 }
 
 fn phone(servers: bool) -> AppState {
-    let mut ctl = DaemonCtl::system();
-    ctl.port = 1;
     let mut s = AppState::new(
         connector(),
         ConfigStore::memory(),
         Jobs::inline(),
-        ctl,
+        Arc::new(crate::sharing::fake::FakeHost::default()),
         DeviceInfo {
             name: "Pixel 10 Pro XL".to_owned(),
             platform: "Android".to_owned(),
@@ -112,6 +109,7 @@ fn phone(servers: bool) -> AppState {
             token: String::new(),
             agent_token: None,
             share_local: false,
+            share_port: None,
         });
         s.fetch_server_nodes("server-1");
         s.select_server("server-1");
@@ -416,17 +414,20 @@ fn the_phone_drawer_lists_this_device_and_the_servers() {
 }
 
 #[test]
-fn a_desktop_still_shows_its_daemon_and_folder() {
+fn a_desktop_shows_the_shared_folder_and_no_start_or_stop() {
     let mut s = phone(false);
     s.control = Control::Process;
     s.set_tab(Tab::Settings);
     let rt = runtime_sized(s, (1000.0, 700.0));
     let all = texts(&rt);
     assert!(
-        all.iter().any(|t| t.starts_with("Shared folder:")),
+        all.iter().any(|t| t.starts_with("Shared folder in use:")),
         "{all:?}"
     );
-    assert!(rt.find("btn-daemon-start").is_some());
+    assert!(rt.find("input-shared-path").is_some());
+    assert!(rt.find("btn-save-path").is_some());
+    assert!(rt.find("btn-daemon-start").is_none());
+    assert!(rt.find("btn-daemon-stop").is_none());
 }
 
 #[test]

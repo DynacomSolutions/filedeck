@@ -28,6 +28,10 @@ pub struct ServerConfig {
     /// browsable on its own, and only a server that has this flag gets the local daemon.
     #[serde(default)]
     pub share_local: bool,
+    /// The port of the sharing service for this server. It is kept, so the address that the
+    /// server lists for this device stays valid after a restart.
+    #[serde(default)]
+    pub share_port: Option<u16>,
 }
 
 /// Settings of the daemon that runs on this device.
@@ -315,6 +319,7 @@ mod tests {
                 token: "secret".into(),
                 agent_token: None,
                 share_local: true,
+                share_port: None,
             }],
             active_server: Some("server-1".into()),
             local: LocalSettings {

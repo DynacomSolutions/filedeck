@@ -8,8 +8,9 @@ use fd_client::MockBackend;
 use rune::{Env, Runtime};
 
 use crate::config::ConfigStore;
-use crate::daemon::DaemonCtl;
-use crate::local::{Action, Control, DeviceInfo};
+use crate::local::{Control, DeviceInfo};
+use crate::sharing::fake::FakeHost;
+use crate::sharing::{ShareRun, ShareSpec};
 use crate::state::{SortKey, Source};
 use crate::theme::{BAR_H, HEADER_BTN_H, HEADER_H, MAC_TITLEBAR, ROW_H, SIDEBAR_WIDTH, TOOL_H};
 use crate::worker::{Jobs, Payload, Response, Ticket};
@@ -23,13 +24,17 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 fn state(home: &Path) -> AppState {
-    let mut ctl = DaemonCtl::system();
-    ctl.port = 1;
+    state_with_host(home).0
+}
+
+/// The app and the fake host behind it, so a test can see which services run.
+fn state_with_host(home: &Path) -> (AppState, Arc<FakeHost>) {
+    let host = Arc::new(FakeHost::default());
     let mut s = AppState::new(
         Arc::new(|_| Arc::new(MockBackend::sample())),
         ConfigStore::memory(),
         Jobs::inline(),
-        ctl,
+        host.clone(),
         DeviceInfo {
             name: "dev".to_owned(),
             platform: "Linux".to_owned(),
@@ -37,7 +42,7 @@ fn state(home: &Path) -> AppState {
     );
     s.mac_titlebar = false;
     s.set_local_home(&home.display().to_string());
-    s
+    (s, host)
 }
 
 fn run(s: AppState, size: (f32, f32)) -> Runtime<AppState> {
@@ -83,17 +88,6 @@ fn texts(rt: &Runtime<AppState>) -> Vec<String> {
         .collect()
 }
 
-fn status(running: bool) -> crate::local::LocalStatus {
-    crate::local::LocalStatus {
-        running,
-        detail: crate::daemon::DaemonStatus {
-            bundled_present: false,
-            agent_plist: false,
-            healthy: running,
-        },
-    }
-}
-
 fn with_server(s: &mut AppState, share: bool) {
     s.server_address = rune::TextEdit::new("https://files.example.com");
     s.server_name = rune::TextEdit::new("Office");
@@ -120,7 +114,7 @@ fn the_app_starts_in_local_browse_with_real_folders_and_no_server() {
         .collect();
     assert_eq!(rows, [("docs", true, 0), ("a.txt", false, 5)]);
     assert!(s.config.servers.is_empty());
-    assert!(!s.local_running(), "no daemon runs");
+    assert!(s.share_runs.is_empty(), "no sharing service runs");
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -251,10 +245,7 @@ fn sharing_is_off_unless_the_user_turns_it_on() {
     with_server(&mut s, false);
     assert!(!s.config.servers[0].share_local);
     assert!(!s.sharing_anywhere());
-    assert!(
-        s.daemon_message.is_empty() && !s.local_busy,
-        "no daemon action"
-    );
+    assert!(s.share_runs.is_empty(), "no sharing service");
     // a change later, in the server settings, is saved
     s.set_share_local("server-1", true);
     assert!(s.config.servers[0].share_local);
@@ -269,21 +260,19 @@ fn the_share_switch_on_the_server_card_flips_the_saved_choice() {
     let home = scratch("switch");
     let mut s = state(&home);
     s.control = Control::Process;
-    s.local = Some(status(false));
-    with_server(&mut s, false);
+    tokened_server(&mut s, false);
     s.set_tab(Tab::Devices);
     let mut rt = run(s, (1100.0, 700.0));
     tap(&mut rt, "share-server-1");
     assert!(rt.state.config.servers[0].share_local);
     tap(&mut rt, "share-server-1");
     assert!(!rt.state.config.servers[0].share_local);
-    // the sidebar says which server gets this device once the daemon runs
+    // the sidebar says which server gets this device once its service runs
     tap(&mut rt, "share-server-1");
-    rt.state.local = Some(status(true));
     rt.invalidate();
     rt.frame(1.0 / 60.0);
     rt.frame(1.0 / 60.0);
-    assert!(texts(&rt).iter().any(|t| t == "Shared"));
+    assert!(texts(&rt).iter().any(|t| t == "Sharing"));
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -311,7 +300,6 @@ fn the_sidebar_lists_this_device_and_every_server_with_its_nodes() {
     let home = scratch("tree");
     let mut s = state(&home);
     s.control = Control::Process;
-    s.local = Some(status(true));
     s.server_agent_token = rune::TextEdit::new(AGENT);
     with_server(&mut s, true);
     let mut rt = run(s, (1100.0, 700.0));
@@ -331,7 +319,7 @@ fn the_sidebar_lists_this_device_and_every_server_with_its_nodes() {
         assert!(rt.find(key).is_some(), "{key} missing");
     }
     let all = texts(&rt);
-    for label in ["NODES", "NETWORKS", "BOOKMARKS", "Shared", "dev", "Office"] {
+    for label in ["NODES", "NETWORKS", "BOOKMARKS", "Sharing", "dev", "Office"] {
         assert!(all.iter().any(|t| t == label), "{label} missing: {all:?}");
     }
     assert_eq!(rect(&rt, "sidebar")[2], SIDEBAR_WIDTH);
@@ -687,103 +675,357 @@ fn pill_text(rt: &Runtime<AppState>) -> String {
         .join("")
 }
 
-#[test]
-fn the_share_switch_starts_and_stops_the_daemon_the_app_started() {
-    use crate::local::Action;
-    let home = scratch("lifecycle");
-    let mut s = state(&home);
+const AGENT2: &str = "fedcba9876543210";
+
+/// Adds a second server, "Two", with its own agent token.
+fn second_server(s: &mut AppState, token: &str, share: bool) {
+    s.server_name = rune::TextEdit::new("Two");
+    s.server_address = rune::TextEdit::new("https://two.example.com");
+    s.server_agent_token = rune::TextEdit::new(token);
+    s.server_share_local = share;
+    s.submit_server();
+}
+
+fn two_servers(home: &Path) -> (AppState, Arc<FakeHost>) {
+    let (mut s, host) = state_with_host(home);
     s.control = Control::Process;
-    s.local = Some(status(false));
     tokened_server(&mut s, false);
-    assert!(s.local_log.is_empty(), "no sharing, no daemon action");
+    second_server(&mut s, AGENT2, false);
+    assert_eq!(s.config.servers.len(), 2);
+    (s, host)
+}
+
+fn ids(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| (*s).to_owned()).collect()
+}
+
+#[test]
+fn nothing_starts_until_sharing_is_on_for_a_server() {
+    let home = scratch("nothing");
+    let (s, host) = two_servers(&home);
+    assert!(host.calls().is_empty(), "{:?}", host.calls());
+    assert!(s.shared_with().is_empty());
+    assert_eq!(s.sharing_state(), crate::state::SharingState::Private);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn two_servers_run_two_independent_services_and_one_stops_alone() {
+    let home = scratch("two");
+    let (mut s, host) = two_servers(&home);
     s.set_share_local("server-1", true);
-    assert_eq!(s.local_log, [Action::Start]);
-    // the start worked and the daemon is up now
-    s.apply_daemon_outcome(crate::daemon::Outcome::ok("started"));
-    s.local = Some(status(true));
+    assert_eq!(host.running(), ids(&["server-1"]));
+    s.set_share_local("server-2", true);
+    assert_eq!(host.running(), ids(&["server-1", "server-2"]));
+
+    // two processes: own token, own state folder, own port, same shared folder
+    let specs = host.specs();
+    assert_eq!(specs.len(), 2);
+    assert_eq!(specs[0].token, AGENT);
+    assert_eq!(specs[1].token, AGENT2);
+    assert_ne!(specs[0].data_dir, specs[1].data_dir, "no shared database");
+    assert_eq!(specs[0].root, specs[1].root);
+    let (p1, p2) = (s.share_port_of("server-1"), s.share_port_of("server-2"));
+    assert!(p1.is_some() && p2.is_some() && p1 != p2, "{p1:?} {p2:?}");
+    // the port is saved, so the node address that the server holds stays valid
+    assert_eq!(s.config.servers[0].share_port, p1);
+    assert_eq!(s.config.servers[1].share_port, p2);
+    assert_eq!(s.shared_with().len(), 2);
+
+    // turning one off stops only that one
     s.set_share_local("server-1", false);
-    assert_eq!(s.local_log, [Action::Start, Action::Stop]);
+    assert_eq!(host.running(), ids(&["server-2"]));
+    assert!(host.calls().contains(&"stop server-1".to_owned()));
+    assert!(!host.calls().contains(&"stop server-2".to_owned()));
+    assert_eq!(
+        s.share_port_of("server-2"),
+        p2,
+        "the other service is untouched"
+    );
+    assert_eq!(
+        host.calls()
+            .iter()
+            .filter(|c| *c == "start server-2")
+            .count(),
+        1,
+        "the other service never restarted"
+    );
     let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
-fn a_daemon_that_ran_before_is_never_stopped_by_the_switch() {
-    let home = scratch("preexisting");
-    let mut s = state(&home);
-    s.control = Control::Process;
-    // for example the macOS LaunchAgent, or a daemon that the user started by hand
-    s.local = Some(status(true));
-    tokened_server(&mut s, false);
+fn removing_a_shared_server_stops_its_service_only() {
+    let home = scratch("remove");
+    let (mut s, host) = two_servers(&home);
     s.set_share_local("server-1", true);
-    s.set_share_local("server-1", false);
-    assert!(s.local_log.is_empty(), "{:?}", s.local_log);
+    s.set_share_local("server-2", true);
+    s.remove_server("server-1");
+    assert_eq!(host.running().len(), 2, "the first press only asks");
+    s.remove_server("server-1");
+    assert_eq!(host.running(), ids(&["server-2"]));
+    assert!(!s.share_runs.contains_key("server-1"));
+    assert!(host.calls().contains(&"stop server-1".to_owned()));
     let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
-fn sharing_waits_for_the_first_probe_before_it_starts_a_daemon() {
-    use crate::local::Action;
-    let home = scratch("probe-first");
-    // a probe that says the daemon runs: the app starts nothing and stops nothing
-    let mut s = state(&home);
-    s.control = Control::Process;
-    s.local = None;
-    tokened_server(&mut s, true);
-    assert!(s.local_log.is_empty(), "no start before the probe returned");
-    s.apply(Response {
-        generation: 0,
-        view: s.cur_id(),
-        payload: Payload::Local(status(true), None),
-    });
-    assert!(s.local_log.is_empty(), "{:?}", s.local_log);
-    s.set_share_local("server-1", false);
-    assert!(s.local_log.is_empty(), "a daemon that was there stays");
-
-    // a probe that says it does not run: now the app starts it
-    let mut s = state(&home);
-    s.control = Control::Process;
-    s.local = None;
-    tokened_server(&mut s, true);
-    s.apply(Response {
-        generation: 0,
-        view: s.cur_id(),
-        payload: Payload::Local(status(false), None),
-    });
-    assert_eq!(s.local_log, [Action::Start]);
+fn saving_a_new_shared_folder_restarts_every_active_service() {
+    let home = scratch("folder");
+    let (mut s, host) = two_servers(&home);
+    s.set_share_local("server-1", true);
+    s.set_share_local("server-2", true);
+    let before = host.specs().len();
+    s.shared_path = rune::TextEdit::new("/srv/new-share");
+    s.save_shared_path();
+    let specs = host.specs();
+    assert_eq!(specs.len(), before + 2, "both services started again");
+    for spec in &specs[before..] {
+        assert_eq!(spec.root, "/srv/new-share");
+    }
+    assert_eq!(host.running(), ids(&["server-1", "server-2"]));
+    // a server with sharing off starts nothing
+    s.set_share_local("server-2", false);
+    let n = host.specs().len();
+    s.shared_path = rune::TextEdit::new("/srv/third");
+    s.save_shared_path();
+    assert_eq!(host.specs().len(), n + 1);
+    assert_eq!(host.running(), ids(&["server-1"]));
+    // a path that is not absolute changes nothing
+    s.shared_path = rune::TextEdit::new("relative");
+    s.save_shared_path();
+    assert_eq!(host.specs().len(), n + 1);
     let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
-fn the_pill_shows_the_daemon_that_really_runs() {
-    let home = scratch("pill");
-    let mut s = state(&home);
-    s.control = Control::Process;
-    s.local = Some(status(false));
+fn a_missing_or_short_agent_token_fails_closed_for_that_server_only() {
+    let home = scratch("failclosed");
+    let (mut s, host) = two_servers(&home);
+    s.set_share_local("server-1", true);
+    // a third server with a short token, and a fourth with none
+    s.server_name = rune::TextEdit::new("Short");
+    s.server_address = rune::TextEdit::new("https://short.example.com");
+    s.server_agent_token = rune::TextEdit::new("tooshort");
+    s.server_share_local = false;
+    s.submit_server();
+    s.server_name = rune::TextEdit::new("None");
+    s.server_address = rune::TextEdit::new("https://none.example.com");
+    s.server_agent_token = rune::TextEdit::new("");
+    s.server_share_local = false;
+    s.submit_server();
+    assert_eq!(s.config.servers.len(), 4);
+    s.set_share_local("server-3", true);
+    s.set_share_local("server-4", true);
+
+    // nothing started for them, and the first server keeps running
+    assert_eq!(host.running(), ids(&["server-1"]));
+    assert!(
+        !host
+            .calls()
+            .iter()
+            .any(|c| c == "start server-3" || c == "start server-4")
+    );
+    assert!(
+        s.share_error_of("server-3")
+            .is_some_and(|e| e.contains("too short"))
+    );
+    assert!(
+        s.share_error_of("server-4")
+            .is_some_and(|e| e.contains("needs an agent token"))
+    );
+    assert_eq!(s.share_error_of("server-1"), None);
+    assert_eq!(s.shared_with().len(), 1);
+
+    // the error is inline on the server card and on the Sharing card
     s.set_tab(Tab::Devices);
-    let mut rt = run(s, (1100.0, 700.0));
-    assert_eq!(pill_text(&rt), "Private");
-    // a daemon from a LaunchAgent or the Start button, and no server asked for sharing
-    rt.state.local = Some(status(true));
-    rt.invalidate();
-    rt.frame(1.0 / 60.0);
-    rt.frame(1.0 / 60.0);
-    assert_eq!(pill_text(&rt), "Shared");
-    // sharing is on, but nothing runs
-    rt.state.local = Some(status(false));
-    tokened_server(&mut rt.state, true);
-    rt.invalidate();
-    rt.frame(1.0 / 60.0);
-    rt.frame(1.0 / 60.0);
-    assert_eq!(pill_text(&rt), "Not running");
+    let rt = run(s, (1100.0, 800.0));
+    assert!(rt.find("agent-token-error-server-3").is_some());
+    assert!(rt.find("agent-token-error-server-4").is_some());
+    assert!(rt.find("agent-token-error-server-1").is_none());
+    let mut s = rt.state;
+    s.set_tab(Tab::Settings);
+    let rt = run(s, (900.0, 900.0));
+    assert!(rt.find("sharing-error-0").is_some());
+    assert!(rt.find("sharing-error-1").is_some());
+    let all = texts(&rt);
+    assert!(all.iter().any(|t| t == "Sharing with Office"), "{all:?}");
     let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
-fn a_phone_never_shows_shared_and_cannot_turn_sharing_on() {
+fn a_service_that_cannot_start_shows_its_error_and_the_others_run() {
+    let home = scratch("startfail");
+    let (mut s, host) = two_servers(&home);
+    host.fail_start("server-1");
+    s.set_share_local("server-1", true);
+    s.set_share_local("server-2", true);
+    assert_eq!(host.running(), ids(&["server-2"]));
+    assert_eq!(s.share_error_of("server-1").as_deref(), Some("port busy"));
+    s.set_tab(Tab::Devices);
+    let rt = run(s, (1100.0, 800.0));
+    assert!(rt.find("share-error-server-1").is_some());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_service_that_dies_shows_private_and_an_error() {
+    let home = scratch("crash");
+    let (mut s, host) = two_servers(&home);
+    s.set_share_local("server-1", true);
+    s.set_share_local("server-2", true);
+    host.crash("server-1", "The sharing service stopped (exit 1).");
+    assert!(s.pump(), "the change is noticed");
+    assert_eq!(s.share_port_of("server-1"), None);
+    assert!(
+        s.share_error_of("server-1")
+            .is_some_and(|e| e.contains("stopped"))
+    );
+    assert_eq!(s.shared_with().len(), 1);
+    assert_eq!(s.sharing_state(), crate::state::SharingState::Shared);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn the_pills_follow_the_services_that_really_run() {
+    let home = scratch("pill");
+    let (mut s, _host) = two_servers(&home);
+    s.set_tab(Tab::Devices);
+    let mut rt = run(s, (1100.0, 800.0));
+    assert_eq!(pill_text(&rt), "Private");
+    assert!(rt.find("pill-share-server-1").is_some());
+    tap(&mut rt, "share-server-1");
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(pill_text(&rt), "Sharing");
+    let card = |rt: &Runtime<AppState>, id: &str| {
+        let [x, y, w, h] = rect(rt, &format!("pill-share-{id}"));
+        rt.elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .filter(|e| {
+                let [ex, ey, ew, eh] = e.rect;
+                e.text.is_some()
+                    && ex >= x - 0.5
+                    && ey >= y - 0.5
+                    && ex + ew <= x + w + 0.5
+                    && ey + eh <= y + h + 0.5
+            })
+            .filter_map(|e| e.text)
+            .collect::<String>()
+    };
+    assert_eq!(card(&rt, "server-1"), "Sharing");
+    assert_eq!(card(&rt, "server-2"), "Private");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn the_sharing_card_names_every_shared_server() {
+    let home = scratch("summary");
+    let (mut s, _host) = two_servers(&home);
+    s.set_tab(Tab::Settings);
+    let mut rt = run(s, (900.0, 900.0));
+    assert!(
+        texts(&rt)
+            .iter()
+            .any(|t| t == "Private — not shared with any server")
+    );
+    rt.state.set_share_local("server-1", true);
+    rt.state.set_share_local("server-2", true);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(texts(&rt).iter().any(|t| t == "Sharing with Office, Two"));
+    for key in ["btn-daemon-start", "btn-daemon-stop"] {
+        assert!(rt.find(key).is_none(), "{key} must not exist");
+    }
+    assert!(rt.find("btn-save-path").is_some());
+    assert!(rt.find("input-shared-path").is_some());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn the_app_starts_a_service_for_every_saved_shared_server_with_a_valid_token() {
+    let dir = scratch("startup");
+    let _ = std::fs::create_dir_all(&dir);
+    let server = |id: &str, token: Option<&str>, share: bool, port: Option<u16>| {
+        crate::config::ServerConfig {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            address: format!("https://{id}.example.com"),
+            token: String::new(),
+            agent_token: token.map(str::to_owned),
+            share_local: share,
+            share_port: port,
+        }
+    };
+    let config = crate::config::AppConfig {
+        servers: vec![
+            server("a", Some(AGENT), true, Some(9101)),
+            server("b", Some(AGENT2), true, None),
+            server("c", Some(AGENT), false, None),
+            server("d", Some("short"), true, None),
+            server("e", None, true, None),
+        ],
+        ..crate::config::AppConfig::default()
+    };
+    assert!(ConfigStore::at(&dir).save(&config).is_ok());
+    let host = Arc::new(FakeHost::default());
+    let mut s = AppState::new(
+        Arc::new(|_| Arc::new(MockBackend::sample())),
+        ConfigStore::at(&dir),
+        Jobs::inline(),
+        host.clone(),
+        DeviceInfo {
+            name: "dev".to_owned(),
+            platform: "Linux".to_owned(),
+        },
+    );
+    s.control = Control::Process;
+    assert!(
+        host.calls().is_empty(),
+        "the app starts nothing before start_sharing"
+    );
+    s.start_sharing();
+    assert_eq!(host.running(), ids(&["a", "b"]));
+    assert_eq!(s.share_port_of("a"), Some(9101), "the saved port is kept");
+    assert_ne!(s.share_port_of("a"), s.share_port_of("b"));
+    assert!(s.share_error_of("d").is_some());
+    assert!(s.share_error_of("e").is_some());
+    assert_eq!(s.share_error_of("c"), None, "sharing is off for c");
+    for spec in host.specs() {
+        assert!(
+            spec.data_dir.starts_with(dir.join("sharing")),
+            "{:?}",
+            spec.data_dir
+        );
+    }
+    // a clean exit stops every process
+    s.shutdown_sharing();
+    assert!(host.calls().contains(&"stop-all".to_owned()));
+    assert!(host.running().is_empty());
+    assert!(s.share_runs.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_torn_off_window_starts_no_service() {
+    let home = scratch("torn");
+    let (mut s, host) = two_servers(&home);
+    s.torn_off = true;
+    s.set_share_local("server-1", true);
+    assert!(
+        host.calls().is_empty(),
+        "the first window owns the services"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_phone_never_shows_sharing_and_cannot_turn_sharing_on() {
     let home = scratch("phone-share");
-    let mut s = state(&home);
+    let (mut s, host) = state_with_host(&home);
     s.control = Control::None;
-    s.local = Some(status(true));
     tokened_server(&mut s, true);
     assert!(
         !s.config.servers[0].share_local,
@@ -791,11 +1033,12 @@ fn a_phone_never_shows_shared_and_cannot_turn_sharing_on() {
     );
     s.set_share_local("server-1", true);
     assert!(!s.config.servers[0].share_local);
-    assert!(s.local_log.is_empty());
+    assert!(host.calls().is_empty());
     s.set_tab(Tab::Devices);
     let rt = run(s, (390.0, 800.0));
     assert_eq!(pill_text(&rt), "Private");
     assert!(rt.find("share-server-1").is_none(), "no switch on a phone");
+    assert!(rt.find("pill-share-server-1").is_none());
     assert!(
         texts(&rt)
             .iter()
@@ -805,48 +1048,56 @@ fn a_phone_never_shows_shared_and_cannot_turn_sharing_on() {
 }
 
 #[test]
-fn the_daemon_gets_the_token_of_a_shared_server() {
+fn a_service_gets_the_agent_token_of_its_server_and_never_the_hub_api_token() {
     let home = scratch("token");
-    let mut s = state(&home);
+    let (mut s, host) = state_with_host(&home);
     s.control = Control::Process;
-    s.local = Some(status(true));
-    s.server_agent_token = rune::TextEdit::new("first-agent-token-1");
+    s.server_token = rune::TextEdit::new("a-long-hub-api-token-123456");
     with_server(&mut s, false);
-    s.server_agent_token = rune::TextEdit::new("second-agent-token");
-    s.server_name = rune::TextEdit::new("Two");
-    s.server_address = rune::TextEdit::new("https://two.example.com");
-    s.submit_server();
-    assert_eq!(s.daemon_token().as_deref(), Some("first-agent-token-1"));
-    s.set_share_local("server-2", true);
-    assert_eq!(s.daemon_token().as_deref(), Some("second-agent-token"));
+    s.set_share_local("server-1", true);
+    assert!(
+        host.specs().is_empty(),
+        "the API token is not an agent token"
+    );
+    assert!(s.share_error_of("server-1").is_some());
+    s.agent_edit_mut("server-1").text = AGENT.to_owned();
+    s.save_agent_token("server-1");
+    let specs = host.specs();
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0].token, AGENT);
+    assert_ne!(specs[0].token, "a-long-hub-api-token-123456");
     let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
-fn the_daemon_never_gets_the_hub_api_token() {
-    let home = scratch("hubtoken");
-    let mut s = state(&home);
-    s.control = Control::Process;
-    s.local = Some(status(false));
-    s.server_token = rune::TextEdit::new("a-long-hub-api-token-123456");
-    with_server(&mut s, false);
-    assert_eq!(
-        s.daemon_token(),
-        None,
-        "the API token is not an agent token"
-    );
-    assert!(s.sharing_token_problem().is_some());
+fn a_new_agent_token_restarts_only_that_service() {
+    let home = scratch("newtoken");
+    let (mut s, host) = two_servers(&home);
     s.set_share_local("server-1", true);
-    assert!(s.local_log.is_empty(), "no start without an agent token");
+    s.set_share_local("server-2", true);
+    s.agent_edit_mut("server-1").text = "0000111122223333".to_owned();
+    s.save_agent_token("server-1");
+    let calls = host.calls();
+    assert_eq!(calls.iter().filter(|c| *c == "start server-1").count(), 2);
+    assert_eq!(calls.iter().filter(|c| *c == "start server-2").count(), 1);
+    assert!(calls.contains(&"stop server-1".to_owned()));
+    assert!(!calls.contains(&"stop server-2".to_owned()));
+    assert_eq!(
+        host.specs().last().map(|x| x.token.clone()).as_deref(),
+        Some("0000111122223333")
+    );
+    // the same token again restarts nothing
+    s.agent_edit_mut("server-1").text = "0000111122223333".to_owned();
+    s.save_agent_token("server-1");
+    assert_eq!(host.calls(), calls);
     let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
 fn an_agent_token_under_sixteen_characters_is_rejected() {
     let home = scratch("shorttoken");
-    let mut s = state(&home);
+    let (mut s, host) = state_with_host(&home);
     s.control = Control::Process;
-    s.local = Some(status(false));
     s.server_agent_token = rune::TextEdit::new("short-15-chars!");
     with_server(&mut s, true);
     assert!(s.config.servers.is_empty(), "the form refuses to save");
@@ -863,50 +1114,21 @@ fn an_agent_token_under_sixteen_characters_is_rejected() {
             .as_deref()
             .is_some_and(|e| e.contains("needs an agent token"))
     );
-    // a saved server with a short token never starts the daemon
+    // a saved server with a short token never starts a service
     s.server_share_local = false;
     s.server_agent_token = rune::TextEdit::new("tooshort");
     s.submit_server();
     s.set_share_local("server-1", true);
-    assert!(s.local_log.is_empty());
+    assert!(host.specs().is_empty());
     assert!(
-        s.sharing_token_problem()
+        s.share_error_of("server-1")
             .is_some_and(|e| e.contains("too short"))
     );
-    // the card saves a valid token and sharing then starts
+    // the card saves a valid token and the service then starts by itself
     s.agent_edit_mut("server-1").text = AGENT.to_owned();
     s.save_agent_token("server-1");
-    assert_eq!(s.daemon_token().as_deref(), Some(AGENT));
-    assert_eq!(s.local_log, vec![Action::Start]);
-    let _ = std::fs::remove_dir_all(&home);
-}
-
-#[test]
-fn started_for_sharing_is_set_only_when_the_start_works() {
-    use crate::daemon::Outcome;
-    let home = scratch("startflag");
-    let mut s = state(&home);
-    s.control = Control::Process;
-    s.local = Some(status(false));
-    s.server_agent_token = rune::TextEdit::new(AGENT);
-    with_server(&mut s, false);
-    s.set_share_local("server-1", true);
-    assert_eq!(s.local_log, vec![Action::Start]);
-    assert!(!s.started_for_sharing, "the start has not finished");
-    s.apply_daemon_outcome(Outcome::err("port busy"));
-    assert!(!s.started_for_sharing, "a failed start owns nothing");
-    // turning sharing off must not stop a daemon that this app never started
-    s.set_share_local("server-1", false);
-    assert_eq!(s.local_log, vec![Action::Start]);
-    s.set_share_local("server-1", true);
-    s.apply_daemon_outcome(Outcome::ok("started"));
-    assert!(s.started_for_sharing);
-    s.set_share_local("server-1", false);
-    assert_eq!(
-        s.local_log,
-        vec![Action::Start, Action::Start, Action::Stop]
-    );
-    assert!(!s.started_for_sharing);
+    assert_eq!(host.running(), ids(&["server-1"]));
+    assert_eq!(s.share_error_of("server-1"), None);
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -915,7 +1137,6 @@ fn the_share_hint_is_honest_about_the_token_and_the_node_list() {
     let home = scratch("hint");
     let mut s = state(&home);
     s.control = Control::Process;
-    s.local = Some(status(false));
     tokened_server(&mut s, false);
     s.set_tab(Tab::Devices);
     let rt = run(s, (1100.0, 700.0));
@@ -925,6 +1146,20 @@ fn the_share_hint_is_honest_about_the_token_and_the_node_list() {
             .any(|t| t.contains("agent token") && t.contains("node list"))
     );
     let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn share_spec_and_run_are_plain_values() {
+    let spec = ShareSpec {
+        server_id: "a".into(),
+        node: "n".into(),
+        root: "/r".into(),
+        data_dir: PathBuf::from("/d"),
+        token: AGENT.into(),
+        preferred_port: Some(1),
+    };
+    assert_eq!(spec.clone(), spec);
+    assert_ne!(ShareRun::Running { port: 1 }, ShareRun::Failed("x".into()));
 }
 
 // ---- local cleanup frees space ---------------------------------------------------------

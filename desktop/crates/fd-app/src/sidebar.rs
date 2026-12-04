@@ -6,7 +6,7 @@ use rune::tok::motion;
 use rune::{Color, El, Icon, ScrollSpec, col, el, row, text};
 
 use crate::icons::{self, glyph};
-use crate::state::{AppState, Conn, SharingState, Source, Tab, ThemeMode};
+use crate::state::{AppState, Conn, Source, Tab, ThemeMode};
 use crate::theme::{
     self, BRAND, CELL, HEADER_H, NAV, Palette, RADIUS_BTN, SECTION, SIDEBAR_WIDTH, SMALL,
     TREE_ROW_H,
@@ -388,8 +388,8 @@ fn servers(s: &AppState, p: &Palette, h: f32, focus: bool) -> El {
                     lead: Lead::Dot(conn_colour(&conn, p)),
                     label: &server.name,
                     here: false,
-                    badge: (server.share_local && s.sharing_state() == SharingState::Shared)
-                        .then_some("Shared"),
+                    badge: (server.share_local && s.share_port_of(&server.id).is_some())
+                        .then_some("Sharing"),
                     bar: None,
                     dim: false,
                 },

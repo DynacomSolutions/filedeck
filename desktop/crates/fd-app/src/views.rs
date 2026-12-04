@@ -484,8 +484,7 @@ fn device_icon(platform: &str) -> &'static rune::Icon {
 fn this_device(c: &Tcx, p: &Palette) -> El {
     let s = c.s;
     let (state_label, state_color) = match s.sharing_state() {
-        SharingState::Shared => ("Shared", p.ok),
-        SharingState::Waiting => ("Not running", p.accent_text),
+        SharingState::Shared => ("Sharing", p.ok),
         SharingState::Private => ("Private", p.muted),
     };
     card(p)
@@ -538,8 +537,9 @@ fn this_device(c: &Tcx, p: &Palette) -> El {
 const AGENT_TOKEN_HINT: &str =
     "Must match the server's FILEDECK_AGENT_TOKEN (at least 16 characters).";
 
-const SHARE_HINT: &str = "Off by default. Runs the sharing service on this device with this \
-     server's agent token. Add this device to the server's node list to connect.";
+const SHARE_HINT: &str = "Off by default. Starts a sharing service for this server only, with \
+     this server's agent token. It stops when you turn this off. Add this device to the \
+     server's node list to connect.";
 
 /// The switch that shares this device with a server. A phone cannot run the sharing service,
 /// so it gets a note and no switch.
@@ -611,6 +611,33 @@ fn agent_token_block(c: &Tcx, p: &Palette, server: &crate::config::ServerConfig)
     block
 }
 
+/// The live sharing state of one server: `Sharing` with the port, or `Private`, and the reason
+/// when the sharing service of this server could not start or stopped. The agent token block
+/// shows a token problem itself, so it is not said twice.
+fn share_status(c: &Tcx, p: &Palette, server: &crate::config::ServerConfig) -> El {
+    let s = c.s;
+    let port = s.share_port_of(&server.id).filter(|_| server.share_local);
+    let (label, colour) = match port {
+        Some(_) => ("Sharing", p.ok),
+        None => ("Private", p.muted),
+    };
+    let mut line = row()
+        .w_full()
+        .gap(8.0)
+        .items_center()
+        .child(pill(label, colour, p).key(c.k(&format!("pill-share-{}", server.id))));
+    if let Some(port) = port {
+        line = line.child(muted(format!("Listens on port {port}"), p));
+    }
+    let mut block = col().w_full().gap(4.0).child(line);
+    let token_shown = crate::state::agent_token_problem(server.agent_token.as_deref()).is_some();
+    if !token_shown && let Some(e) = s.share_error_of(&server.id) {
+        block =
+            block.child(para(e, SMALL, p.danger).key(c.k(&format!("share-error-{}", server.id))));
+    }
+    block
+}
+
 fn server_card(c: &Tcx, p: &Palette, server: &crate::config::ServerConfig) -> El {
     let s = c.s;
     let live = s.servers_live.get(&server.id);
@@ -648,54 +675,56 @@ fn server_card(c: &Tcx, p: &Palette, server: &crate::config::ServerConfig) -> El
     if s.can_share() {
         card = card.child(agent_token_block(c, p, server));
     }
-    card = card
-        .child(share_control(
-            c,
-            p,
-            &format!("share-{}", server.id),
-            share,
-            move |s| {
-                let on = s.config.server(&id_share).is_some_and(|x| x.share_local);
-                s.set_share_local(&id_share, !on);
-            },
-        ))
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .child(
-                    icon_button(
-                        &c.k(&format!("btn-open-{}", server.id)),
-                        if matches!(conn, Conn::Connected) {
-                            "Reconnect"
-                        } else {
-                            "Connect"
-                        },
-                        Some(&icons::REFRESH),
-                        Kind::Primary,
-                        p,
-                    )
-                    .on_press(act(c.tid, move |s: &mut AppState| {
-                        s.fetch_server_nodes(&id)
-                    })),
+    card = card.child(share_control(
+        c,
+        p,
+        &format!("share-{}", server.id),
+        share,
+        move |s| {
+            let on = s.config.server(&id_share).is_some_and(|x| x.share_local);
+            s.set_share_local(&id_share, !on);
+        },
+    ));
+    if s.can_share() {
+        card = card.child(share_status(c, p, server));
+    }
+    card = card.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .child(
+                icon_button(
+                    &c.k(&format!("btn-open-{}", server.id)),
+                    if matches!(conn, Conn::Connected) {
+                        "Reconnect"
+                    } else {
+                        "Connect"
+                    },
+                    Some(&icons::REFRESH),
+                    Kind::Primary,
+                    p,
                 )
-                .child(
-                    icon_button(
-                        &c.k(&format!("btn-remove-{}", server.id)),
-                        if confirming {
-                            "Confirm remove"
-                        } else {
-                            "Remove"
-                        },
-                        Some(&icons::TRASH),
-                        Kind::Danger,
-                        p,
-                    )
-                    .on_press(act(c.tid, move |s: &mut AppState| {
-                        s.remove_server(&id_remove)
-                    })),
-                ),
-        );
+                .on_press(act(c.tid, move |s: &mut AppState| {
+                    s.fetch_server_nodes(&id)
+                })),
+            )
+            .child(
+                icon_button(
+                    &c.k(&format!("btn-remove-{}", server.id)),
+                    if confirming {
+                        "Confirm remove"
+                    } else {
+                        "Remove"
+                    },
+                    Some(&icons::TRASH),
+                    Kind::Danger,
+                    p,
+                )
+                .on_press(act(c.tid, move |s: &mut AppState| {
+                    s.remove_server(&id_remove)
+                })),
+            ),
+    );
     if let Some(live) = live.filter(|l| l.conn == Conn::Connected) {
         card = card.child(section_label("Nodes", p));
         if live.nodes.is_empty() {
@@ -1226,59 +1255,41 @@ fn settings(c: &Tcx, p: &Palette) -> El {
         .child(about)
 }
 
-/// The service that lets a server see this device. It runs only for a server with sharing on.
+/// Sharing is automatic: a service runs for each server that has sharing on. This card shows the
+/// state and sets the folder. It has no Start or Stop button.
 fn sharing(c: &Tcx, p: &Palette) -> El {
     let s = c.s;
-    let names: Vec<&str> = s
-        .config
-        .servers
-        .iter()
-        .filter(|x| x.share_local)
-        .map(|x| x.name.as_str())
-        .collect();
-    let summary = match s.sharing_state() {
-        SharingState::Shared if names.is_empty() => {
-            "The sharing service runs on this device. No server is set to use it.".to_owned()
-        }
-        SharingState::Shared => format!("This device is shared with: {}.", names.join(", ")),
-        SharingState::Waiting => format!(
-            "Sharing with {} is on, but the sharing service is not running. Press Start. Each \
-             server needs its agent token.",
-            names.join(", ")
-        ),
-        SharingState::Private => {
-            "This device is not shared with any server. Its files stay browsable here.".to_owned()
-        }
+    let shared = s.shared_with();
+    let summary = if shared.is_empty() {
+        "Private — not shared with any server".to_owned()
+    } else {
+        format!(
+            "Sharing with {}",
+            shared
+                .iter()
+                .map(|x| x.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
     };
     let mut card = card(p)
         .key(c.k("card-sharing"))
         .child(para("Sharing", H2, p.fg))
-        .child(muted(summary, p));
-    if s.sharing_anywhere()
-        && let Some(e) = s.sharing_token_problem()
-    {
-        card = card.child(para(e, SMALL, p.danger).key(c.k("sharing-token-error")));
+        .child(muted(summary, p).key(c.k("sharing-summary")));
+    if s.can_share() {
+        for (i, (name, e)) in s.share_errors().into_iter().enumerate() {
+            card = card.child(
+                para(format!("{name}: {e}"), SMALL, p.danger)
+                    .key(c.k(&format!("sharing-error-{i}"))),
+            );
+        }
     }
     match s.control {
         Control::None => {
             card = card.child(muted(PHONE_SHARE_NOTE, p));
         }
-        Control::LaunchAgent | Control::Process => {
-            let running = s.local_running();
-            let (label, colour) = if running {
-                ("Running", p.ok)
-            } else {
-                ("Stopped", p.muted)
-            };
+        Control::Process => {
             card = card
-                .child(row().child(pill(label, colour, p).key(c.k("pill-daemon-state"))))
-                .child(muted(
-                    format!(
-                        "Shared folder: {}",
-                        local::short_path(&s.shared_path_in_use(), 48)
-                    ),
-                    p,
-                ))
                 .child(
                     field(
                         &c.k("input-shared-path"),
@@ -1289,30 +1300,20 @@ fn sharing(c: &Tcx, p: &Palette) -> El {
                     )
                     .on_edit(|s: &mut AppState| &mut s.shared_path),
                 )
+                .child(muted(
+                    format!(
+                        "Shared folder in use: {}",
+                        local::short_path(&s.shared_path_in_use(), 48)
+                    ),
+                    p,
+                ))
                 .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .child(
-                            button(&c.k("btn-daemon-start"), "Start", Kind::Primary, p)
-                                .on_press(act(c.tid, |s: &mut AppState| s.start_daemon())),
-                        )
-                        .child(
-                            button(&c.k("btn-daemon-stop"), "Stop", Kind::Secondary, p)
-                                .on_press(act(c.tid, |s: &mut AppState| s.stop_daemon())),
-                        )
-                        .child(
-                            button(&c.k("btn-save-path"), "Save folder", Kind::Secondary, p)
-                                .on_press(act(c.tid, |s: &mut AppState| s.save_shared_path())),
-                        ),
+                    row().w_full().gap(8.0).child(
+                        button(&c.k("btn-save-path"), "Save folder", Kind::Secondary, p)
+                            .on_press(act(c.tid, |s: &mut AppState| s.save_shared_path())),
+                    ),
                 );
-            if s.local_busy {
-                card = card.child(muted("Working…", p));
-            }
         }
-    }
-    for line in &s.daemon_message {
-        card = card.child(para(line, SMALL, p.danger));
     }
     card
 }

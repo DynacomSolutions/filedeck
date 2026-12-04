@@ -20,12 +20,12 @@ use fd_client::{
 use rune::{TextEdit, Waker};
 
 use crate::config::{AppConfig, ConfigStore, LocalSettings, ServerConfig, normalise_address};
-use crate::daemon::{self, DaemonCtl};
-use crate::local::{self, Action, DeviceInfo, LocalStatus};
+use crate::local::{self, DeviceInfo};
 use crate::local_fs::{self, LocalBackend};
 use crate::multiwin::{
     self, ExeSpawner, Incoming, Ipc, Peers, Spawner, TabSpec, TearOutcome, Transport,
 };
+use crate::sharing::{self, ShareHost, ShareRun, ShareSpec};
 use crate::worker::{Job, Jobs, Payload, Request, Response, Ticket};
 use crate::workspace::{DropTarget, Dropped, Geometry, PanelId, Side, TabId, Workspace};
 
@@ -334,11 +334,10 @@ pub struct AppState {
     pub config_error: Option<String>,
 
     pub device: DeviceInfo,
-    pub local: Option<LocalStatus>,
-    pub local_busy: bool,
-    pub daemon_ctl: DaemonCtl,
-    /// Why the last Start or Stop failed. Empty when it worked.
-    pub daemon_message: Vec<String>,
+    /// Starts and stops the sharing services, one for each shared server.
+    shares: Arc<dyn ShareHost>,
+    /// What the sharing service of each server does now, by server id.
+    pub share_runs: BTreeMap<String, ShareRun>,
     pub shared_path: TextEdit,
 
     pub server_name: TextEdit,
@@ -366,20 +365,9 @@ pub struct AppState {
     pub mac_titlebar: bool,
     /// The phone drawer that holds the device and server tree.
     pub drawer_open: bool,
-    /// True when the app started the daemon because a server asked for sharing.
-    pub(crate) started_for_sharing: bool,
-    /// A Start for sharing is out. Only a Start that succeeds sets `started_for_sharing`.
-    sharing_start_pending: bool,
-    /// Sharing wants a daemon change, but the first probe of the daemon has not come back.
-    /// The change waits for the probe, so a daemon that already runs is never started twice
-    /// or stopped by this app.
-    sync_pending: bool,
     /// The in-app update of the desktop app.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub update: UpdateModel,
-    /// The daemon actions that this window asked for, for tests.
-    #[cfg(test)]
-    pub(crate) local_log: Vec<Action>,
 }
 
 /// The shortest agent token that the sharing daemon accepts.
@@ -407,12 +395,10 @@ pub const PHONE_SHARE_NOTE: &str =
 /// The state of the sharing pill of this device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SharingState {
-    /// Nothing runs and no server asked for sharing.
+    /// No sharing service runs, so no server sees this device.
     Private,
-    /// The daemon runs, so a server can reach this device.
+    /// At least one sharing service runs, so a server can reach this device.
     Shared,
-    /// A server asked for sharing, but the daemon does not run.
-    Waiting,
 }
 
 fn fail_text(what: &str, e: &fd_client::ClientError) -> String {
@@ -424,7 +410,7 @@ impl AppState {
         connector: Connector,
         store: ConfigStore,
         jobs: Jobs,
-        daemon_ctl: DaemonCtl,
+        shares: Arc<dyn ShareHost>,
         device: DeviceInfo,
     ) -> Self {
         let config = store.load();
@@ -464,10 +450,8 @@ impl AppState {
             last_error: None,
             config_error: None,
             device,
-            local: None,
-            local_busy: false,
-            daemon_ctl,
-            daemon_message: Vec::new(),
+            shares,
+            share_runs: BTreeMap::new(),
             shared_path: TextEdit::new(&shared),
             server_name: TextEdit::new(""),
             server_address: TextEdit::new(""),
@@ -483,16 +467,10 @@ impl AppState {
             quick_roots: Vec::new(),
             mac_titlebar: cfg!(target_os = "macos"),
             drawer_open: false,
-            started_for_sharing: false,
-            sharing_start_pending: false,
-            sync_pending: false,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             update: UpdateModel::default(),
-            #[cfg(test)]
-            local_log: Vec::new(),
         };
         s.quick_roots = local_fs::quick_roots(&s.local_home);
-        s.local_action(Action::Probe);
         // This Device opens first: it needs no server and no daemon
         s.select_source(Source::Local);
         s.fetch_device_mounts();
@@ -505,13 +483,10 @@ impl AppState {
         {
             s.fetch_server_nodes(&id);
         }
-        if s.config.servers.iter().any(|x| x.share_local) {
-            s.sync_sharing();
-        }
         s
     }
 
-    /// The app as it runs for a user: worker threads, saved servers, the real daemon.
+    /// The app as it runs for a user: worker threads, saved servers, the real sharing services.
     ///
     /// On a desktop it also joins the other windows (see [`crate::multiwin`]) and opens the
     /// tab that a tear-off passed on the command line.
@@ -521,7 +496,7 @@ impl AppState {
             live_connector(),
             ConfigStore::system(),
             jobs,
-            DaemonCtl::system(),
+            Self::real_shares(),
             local::device_info(),
         );
         s.waker_slot = Some(waker_slot.clone());
@@ -542,7 +517,18 @@ impl AppState {
                 s.start_updates(Arc::new(crate::updater::ReleaseUpdater), first_window);
             }
         }
+        // only the first window owns the sharing services: a torn-off window is another process
+        s.start_sharing();
         s
+    }
+
+    /// The host that starts the sharing services of a desktop. A phone gets one that starts nothing.
+    fn real_shares() -> Arc<dyn ShareHost> {
+        if local::control() == local::Control::None {
+            Arc::new(sharing::NoHost)
+        } else {
+            Arc::new(sharing::ProcessHost::new(crate::daemon::Layout::system()))
+        }
     }
 
     /// Starts this window's listener and registry entry. A window that cannot start them still
@@ -585,6 +571,7 @@ impl AppState {
             token: String::new(),
             agent_token: None,
             share_local: false,
+            share_port: None,
         });
         s.fetch_server_nodes("server-1");
         s.select_server("server-1");
@@ -593,14 +580,12 @@ impl AppState {
 
     /// Like [`AppState::demo`] but with no saved server, the first-run state.
     pub fn empty_demo() -> Self {
-        let mut daemon_ctl = DaemonCtl::system();
-        // nothing listens on port 1, so tests never see a real daemon
-        daemon_ctl.port = 1;
         Self::new(
             mock_connector(),
             ConfigStore::memory(),
             Jobs::inline(),
-            daemon_ctl,
+            // tests never start a real service
+            Arc::new(sharing::NoHost),
             DeviceInfo {
                 name: "test-device".to_owned(),
                 platform: "Linux".to_owned(),
@@ -709,7 +694,7 @@ impl AppState {
     /// Takes every finished job from the worker without waiting, and every tab that another
     /// window sent. True when something changed.
     pub fn pump(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.refresh_sharing();
         while let Some(resp) = self.jobs.try_next() {
             self.apply(resp);
             changed = true;
@@ -759,18 +744,6 @@ impl AppState {
             mut payload,
         } = resp;
         match payload {
-            Payload::Local(status, outcome) => {
-                let first = self.local.is_none();
-                self.local = Some(status);
-                self.local_busy = false;
-                if first && std::mem::take(&mut self.sync_pending) {
-                    self.sync_sharing();
-                }
-                if let Some(out) = outcome {
-                    self.apply_daemon_outcome(out);
-                }
-                return;
-            }
             Payload::ServerNodes(id, r) => {
                 self.apply_server_nodes(&id, r);
                 return;
@@ -796,7 +769,7 @@ impl AppState {
             return;
         }
         match payload {
-            Payload::Local(..) | Payload::ServerNodes(..) | Payload::DeviceMounts(_) => {}
+            Payload::ServerNodes(..) | Payload::DeviceMounts(_) => {}
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             Payload::UpdateChecked(_) | Payload::UpdateStage(_) | Payload::UpdateDone(_) => {}
             Payload::DuPart(t, rows) => {
@@ -1021,7 +994,7 @@ impl AppState {
         self.storage_polled = None;
         match self.tab() {
             Tab::Devices | Tab::AddServer | Tab::Settings => {
-                self.local_action(Action::Probe);
+                self.refresh_sharing();
                 self.fetch_device_mounts();
                 for id in self
                     .config
@@ -1409,6 +1382,7 @@ impl AppState {
             token: self.server_token.text.trim().to_owned(),
             agent_token,
             share_local: share,
+            share_port: None,
         });
         self.form_error = None;
         self.save_config();
@@ -1418,7 +1392,8 @@ impl AppState {
         self.sync_sharing();
     }
 
-    /// Turns the sharing of this device with one server on or off.
+    /// Turns the sharing of this device with one server on or off. Sharing is automatic: on
+    /// starts the sharing service of this server, off stops that service only.
     pub fn set_share_local(&mut self, id: &str, on: bool) {
         if on && !self.can_share() {
             self.last_error = Some(PHONE_SHARE_NOTE.to_owned());
@@ -1427,7 +1402,6 @@ impl AppState {
         let Some(server) = self.config.servers.iter_mut().find(|s| s.id == id) else {
             return;
         };
-        // sharing can be switched on without a token: the card then shows the error inline
         if server.share_local == on {
             return;
         }
@@ -1436,46 +1410,60 @@ impl AppState {
         self.sync_sharing();
     }
 
-    /// True when this device can run the sharing daemon. A phone cannot run a background one.
+    /// True when this device can run the sharing services. A phone cannot run a background one.
     pub fn can_share(&self) -> bool {
         !cfg!(any(target_os = "android", target_os = "ios")) && !self.is_mobile()
     }
 
-    /// What the pill of this device shows. It follows the daemon that really runs, so a daemon
-    /// from a LaunchAgent or from the Start button counts as shared.
+    /// What the pill of this device shows. It follows the services that really run.
     pub fn sharing_state(&self) -> SharingState {
-        if !self.can_share() {
-            SharingState::Private
-        } else if self.local_running() {
+        if self.can_share() && !self.shared_with().is_empty() {
             SharingState::Shared
-        } else if self.sharing_anywhere() {
-            SharingState::Waiting
         } else {
             SharingState::Private
         }
     }
 
-    /// The agent token that the sharing daemon uses: the one of a shared server that has a
-    /// valid one, else any shared server's, else any saved one. It is never the server access token.
-    pub fn daemon_token(&self) -> Option<String> {
-        let tokens = |shared: bool, valid: bool| {
-            self.config
-                .servers
-                .iter()
-                .filter(move |s| !shared || s.share_local)
-                .filter_map(|s| s.agent_token.as_deref().map(str::trim))
-                .find(|t| !t.is_empty() && (!valid || t.len() >= MIN_AGENT_TOKEN))
-                .map(str::to_owned)
-        };
-        tokens(true, true)
-            .or_else(|| tokens(true, false))
-            .or_else(|| tokens(false, true))
-            .or_else(|| tokens(false, false))
+    /// The saved servers whose sharing service runs now, in list order.
+    pub fn shared_with(&self) -> Vec<&ServerConfig> {
+        self.config
+            .servers
+            .iter()
+            .filter(|s| {
+                s.share_local
+                    && matches!(self.share_runs.get(&s.id), Some(ShareRun::Running { .. }))
+            })
+            .collect()
     }
 
-    /// Why the sharing daemon cannot start: the agent token is missing or too short.
-    pub fn sharing_token_problem(&self) -> Option<String> {
-        agent_token_problem(self.daemon_token().as_deref())
+    /// The port that the sharing service of one server listens on, when it runs.
+    pub fn share_port_of(&self, id: &str) -> Option<u16> {
+        match self.share_runs.get(id) {
+            Some(ShareRun::Running { port }) => Some(*port),
+            _ => None,
+        }
+    }
+
+    /// Why the sharing of one server failed: a token that is missing or too short, or a service
+    /// that did not start or stopped. `None` while it works or when sharing is off.
+    pub fn share_error_of(&self, id: &str) -> Option<String> {
+        let server = self.config.server(id)?;
+        if !server.share_local || !self.can_share() {
+            return None;
+        }
+        match self.share_runs.get(id) {
+            Some(ShareRun::Failed(e)) => Some(e.clone()),
+            _ => agent_token_problem(server.agent_token.as_deref()),
+        }
+    }
+
+    /// Every server whose sharing failed, with the reason, for the Settings card.
+    pub fn share_errors(&self) -> Vec<(String, String)> {
+        self.config
+            .servers
+            .iter()
+            .filter_map(|s| self.share_error_of(&s.id).map(|e| (s.name.clone(), e)))
+            .collect()
     }
 
     /// The text of the agent token of a server card: what the user typed, else what is saved.
@@ -1496,17 +1484,24 @@ impl AppState {
         self.agent_edits.entry(id.to_owned()).or_insert(start)
     }
 
-    /// Saves the agent token that is typed in a server card.
+    /// Saves the agent token that is typed in a server card. A service that runs with the old
+    /// token restarts with the new one.
     pub fn save_agent_token(&mut self, id: &str) {
         let typed = self.agent_edit(id).text.trim().to_owned();
         let Some(server) = self.config.servers.iter_mut().find(|s| s.id == id) else {
             return;
         };
-        server.agent_token = (!typed.is_empty()).then_some(typed);
+        let new = (!typed.is_empty()).then_some(typed);
+        let changed = server.agent_token != new;
+        server.agent_token = new;
         self.agent_edits.remove(id);
         self.save_config();
         self.status_message = "Agent token saved".to_owned();
-        self.sync_sharing();
+        if changed {
+            self.restart_share(id);
+        } else {
+            self.sync_sharing();
+        }
     }
 
     /// True when at least one saved server gets this device.
@@ -1514,27 +1509,137 @@ impl AppState {
         self.config.servers.iter().any(|s| s.share_local)
     }
 
-    /// Makes the local daemon match the servers: it runs while a server has `share_local`.
-    /// The app stops only a daemon that it started for sharing.
+    /// The folder that holds the state folders of the sharing services.
+    fn share_state_root(&self) -> PathBuf {
+        self.store
+            .path()
+            .and_then(std::path::Path::parent)
+            .map_or_else(|| std::env::temp_dir().join("filedeck"), PathBuf::from)
+    }
+
+    /// Starts the sharing at app start: one service for each server with sharing on and a valid
+    /// agent token. Only the first window does it.
+    pub fn start_sharing(&mut self) {
+        self.sync_sharing();
+    }
+
+    /// Makes the services match the servers: a service runs for exactly the servers that have
+    /// sharing on. A service that runs is left alone, and a service of a server that is gone or
+    /// switched off stops. Other servers are never touched.
     fn sync_sharing(&mut self) {
-        if !self.can_share() {
+        if !self.can_share() || self.torn_off {
             return;
         }
-        if self.local.is_none() {
-            // the first probe is still out: wait for it
-            self.sync_pending = true;
-            return;
+        let wanted: Vec<String> = self
+            .config
+            .servers
+            .iter()
+            .filter(|s| s.share_local)
+            .map(|s| s.id.clone())
+            .collect();
+        let stale: Vec<String> = self
+            .share_runs
+            .keys()
+            .filter(|id| !wanted.contains(id))
+            .cloned()
+            .collect();
+        for id in stale {
+            self.shares.stop(&id);
+            self.share_runs.remove(&id);
         }
-        if self.sharing_anywhere() {
-            // never start the daemon without a valid agent token: the card shows why
-            if !self.local_running() && self.sharing_token_problem().is_none() {
-                self.sharing_start_pending = true;
-                self.local_action(Action::Start);
+        for id in wanted {
+            if !matches!(self.share_runs.get(&id), Some(ShareRun::Running { .. })) {
+                self.start_share(&id);
             }
-        } else if self.started_for_sharing {
-            self.started_for_sharing = false;
-            self.local_action(Action::Stop);
         }
+    }
+
+    /// Starts the service of one server. It fails closed: without a valid agent token nothing
+    /// starts, the card of this server shows why, and the other servers keep running.
+    fn start_share(&mut self, id: &str) {
+        let Some(server) = self.config.server(id).cloned() else {
+            return;
+        };
+        let token = server.agent_token.clone().unwrap_or_default();
+        if let Some(e) = agent_token_problem(Some(&token)) {
+            self.shares.stop(id);
+            self.share_runs.insert(id.to_owned(), ShareRun::Failed(e));
+            return;
+        }
+        let spec = ShareSpec {
+            server_id: id.to_owned(),
+            node: self.device.name.clone(),
+            root: local::effective_path(&self.config.local),
+            data_dir: sharing::data_dir(&self.share_state_root(), id),
+            token: token.trim().to_owned(),
+            preferred_port: server.share_port,
+        };
+        match self.shares.start(&spec) {
+            Ok(port) => {
+                self.share_runs
+                    .insert(id.to_owned(), ShareRun::Running { port });
+                if server.share_port != Some(port)
+                    && let Some(s) = self.config.servers.iter_mut().find(|s| s.id == id)
+                {
+                    s.share_port = Some(port);
+                    self.save_config();
+                }
+            }
+            Err(e) => {
+                self.share_runs.insert(id.to_owned(), ShareRun::Failed(e));
+            }
+        }
+    }
+
+    /// Stops and starts the service of one server, for a new token.
+    fn restart_share(&mut self, id: &str) {
+        if self.config.server(id).is_some_and(|s| s.share_local) && self.can_share() {
+            self.shares.stop(id);
+            self.share_runs.remove(id);
+        }
+        self.sync_sharing();
+    }
+
+    /// Restarts every running service, for a new shared folder.
+    fn restart_all_shares(&mut self) {
+        let running: Vec<String> = self
+            .share_runs
+            .iter()
+            .filter(|(_, r)| matches!(r, ShareRun::Running { .. }))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in running {
+            self.start_share(&id);
+        }
+        // a service that failed before gets another try with the new folder
+        self.sync_sharing();
+    }
+
+    /// Reads the state of the services again: a service that stopped by itself shows its error.
+    /// Quick: it only asks the child processes.
+    pub fn refresh_sharing(&mut self) -> bool {
+        let mut changed = false;
+        let running: Vec<String> = self
+            .share_runs
+            .iter()
+            .filter(|(_, r)| matches!(r, ShareRun::Running { .. }))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in running {
+            if let Some(now) = self.shares.poll(&id)
+                && self.share_runs.get(&id) != Some(&now)
+            {
+                self.share_runs.insert(id, now);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Stops every sharing service. The app calls it when it quits, so no process stays behind.
+    pub fn shutdown_sharing(&mut self) {
+        self.shares.stop_all();
+        self.share_runs.clear();
     }
 
     /// The first press asks, the second removes.
@@ -1546,6 +1651,7 @@ impl AppState {
         self.confirm_remove = None;
         self.config.servers.retain(|s| s.id != id);
         self.servers_live.remove(id);
+        self.agent_edits.remove(id);
         if self.config.active_server.as_deref() == Some(id) {
             self.config.active_server = None;
         }
@@ -1748,7 +1854,7 @@ impl AppState {
 
     /// True while a fetch of any tab is out.
     pub fn any_busy(&self) -> bool {
-        self.local_busy || self.views.values().any(ViewData::busy)
+        self.views.values().any(ViewData::busy)
     }
 
     pub fn set_geometry(&self, g: Geometry) {
@@ -1935,63 +2041,7 @@ impl AppState {
 
     // ---- this device --------------------------------------------------
 
-    pub fn local_running(&self) -> bool {
-        self.local.as_ref().is_some_and(|l| l.running)
-    }
-
-    fn local_action(&mut self, action: Action) {
-        // a test records Start and Stop and never starts or stops a real daemon
-        #[cfg(test)]
-        if matches!(action, Action::Start | Action::Stop) {
-            self.local_log.push(action);
-            return;
-        }
-        if action != Action::Probe {
-            self.local_busy = true;
-        }
-        let job = Job::Local {
-            action,
-            ctl: self.daemon_ctl.clone(),
-            settings: self.config.local.clone(),
-            name: self.device.name.clone(),
-            token: self.daemon_token(),
-        };
-        let tab = self.cur_id();
-        self.send(tab, job);
-    }
-
-    pub(crate) fn apply_daemon_outcome(&mut self, out: daemon::Outcome) {
-        // only a failure shows a message: a working daemon needs no comment
-        self.daemon_message = if out.ok {
-            Vec::new()
-        } else {
-            out.message.lines().map(str::to_owned).collect()
-        };
-        // only a Start that worked means that this app owns the daemon
-        if std::mem::take(&mut self.sharing_start_pending) && out.ok {
-            self.started_for_sharing = true;
-        }
-        if out.ok {
-            self.status_message = "Daemon action finished".to_owned();
-            self.last_error = None;
-        } else {
-            self.last_error = Some("Daemon action failed, see This Device".to_owned());
-        }
-    }
-
-    pub fn start_daemon(&mut self) {
-        self.local_action(Action::Start);
-    }
-
-    pub fn stop_daemon(&mut self) {
-        self.local_action(Action::Stop);
-    }
-
-    pub fn refresh_daemon(&mut self) {
-        self.local_action(Action::Probe);
-    }
-
-    /// Saves the folder this device shares. The daemon reads it at its next start.
+    /// Saves the folder this device shares. Every running sharing service restarts with it.
     pub fn save_shared_path(&mut self) {
         let path = self.shared_path.text.trim().to_owned();
         if !local::valid_shared_path(&path) {
@@ -2003,7 +2053,8 @@ impl AppState {
             ..self.config.local.clone()
         };
         self.save_config();
-        self.status_message = "Shared folder saved. Restart the daemon to use it.".to_owned();
+        self.restart_all_shares();
+        self.status_message = "Shared folder saved".to_owned();
     }
 
     pub fn shared_path_in_use(&self) -> String {

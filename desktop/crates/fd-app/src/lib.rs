@@ -1,9 +1,9 @@
 //! FileDeck native client built on Rune for macOS, Linux, Windows, Android and iOS.
 //!
-//! FileDeck works like Syncthing. Each device is a node that runs its own
-//! daemon ("This Device") and connects to any number of FileDeck servers that
-//! the user adds. The app covers node overview, directory browsing, cached
-//! folder sizes (`du`), live disk pressure and cleanup approval (nothing is
+//! FileDeck works like Syncthing. Each device is a node that shows its own files
+//! ("This Device") and connects to any number of FileDeck servers that the user adds. A device
+//! is shared with a server only when the user turns sharing on for that server. The app covers
+//! node overview, directory browsing, cached folder sizes (`du`), live disk pressure and cleanup approval (nothing is
 //! deleted directly; approved paths become a reversible trash job).
 //!
 //! Every window holds panels, and every panel holds tabs that the user can drag between
@@ -21,6 +21,7 @@ pub mod local_fs;
 pub mod mobile;
 pub mod multiwin;
 pub mod panelbar;
+pub mod sharing;
 pub mod sidebar;
 pub mod state;
 pub mod theme;
@@ -53,6 +54,11 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+/// The app quits: stop every sharing service, so no `filedeckd` stays behind.
+fn on_quit(s: &mut AppState, _tx: &mut Tx) {
+    s.shutdown_sharing();
+}
+
 fn placement(s: &mut AppState, p: rune::WindowPlacement, _tx: &mut Tx) -> bool {
     s.set_placement(p.content_position, p.content_size, p.scale);
     false
@@ -70,7 +76,7 @@ pub fn app_spec(size: (f32, f32)) -> AppSpec<AppState> {
 }
 
 pub fn start() {
-    let mut app = App::new(app_spec((960.0, 680.0)));
+    let mut app = App::new(app_spec((960.0, 680.0))).on_quit(on_quit);
     // other windows read this window's place from the registry
     app = app.on_placement(placement);
     if let Some((x, y)) = multiwin::launch().window_pos {

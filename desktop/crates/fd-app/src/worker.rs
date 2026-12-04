@@ -2,8 +2,8 @@
 //!
 //! The UI thread never makes a network call or a system call that can block.
 //! It sends a [`Request`] to a worker thread and reads the [`Response`] later
-//! with `try_recv()`. Two lanes keep a slow server from holding up the local
-//! daemon card. Tests use the inline mode: the job runs in the caller and the
+//! with `try_recv()`. Separate lanes keep a slow server from holding up the files of this
+//! device. Tests use the inline mode: the job runs in the caller and the
 //! result is ready at once, so headless tests stay deterministic.
 
 use std::sync::Arc;
@@ -16,9 +16,6 @@ use fd_client::{
 };
 use rune::Waker;
 
-use crate::config::LocalSettings;
-use crate::daemon::{DaemonCtl, Outcome};
-use crate::local::{self, Action, LocalStatus};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::updater::{Stage, UpdateInfo, Updater};
 
@@ -71,14 +68,6 @@ pub enum Job {
         ticket: Ticket,
         paths: Vec<String>,
     },
-    Local {
-        action: Action,
-        ctl: DaemonCtl,
-        settings: LocalSettings,
-        name: String,
-        /// The agent token of the shared server. The daemon needs it to start.
-        token: Option<String>,
-    },
     /// Asks the releases for a newer desktop app. It belongs to no tab.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     UpdateCheck {
@@ -112,7 +101,6 @@ pub enum Payload {
     Pressure(Ticket, Result<DiskPressureSnapshot, ClientError>),
     Cleanup(Ticket, Result<Vec<CleanupGroup>, ClientError>),
     Approve(Ticket, Vec<String>, Result<TrashJobResponse, ClientError>),
-    Local(LocalStatus, Option<Outcome>),
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     UpdateChecked(Result<Option<UpdateInfo>, String>),
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -123,7 +111,7 @@ pub enum Payload {
 }
 
 pub struct Response {
-    /// The generation of the request. `Local` answers carry 0 and are never stale.
+    /// The generation of the request.
     pub generation: u64,
     /// The tab that asked.
     pub view: u64,
@@ -193,16 +181,6 @@ pub fn execute_into(req: Request, sink: &mut dyn FnMut(Response)) {
             let r = backend.approve_trash(&ticket.node, &paths);
             give(Payload::Approve(ticket, paths, r));
         }
-        Job::Local {
-            action,
-            ctl,
-            settings,
-            name,
-            token,
-        } => {
-            let (status, outcome) = local::run(action, &ctl, &settings, &name, token.as_deref());
-            give(Payload::Local(status, outcome));
-        }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         Job::UpdateCheck { updater, running } => {
             give(Payload::UpdateChecked(updater.check(&running)));
@@ -227,7 +205,6 @@ enum Lane {
 
 fn lane_of(job: &Job) -> Lane {
     match job {
-        Job::Local { .. } => Lane::Local,
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         Job::UpdateCheck { .. } | Job::UpdateInstall { .. } => Lane::Update,
         Job::Du { backend, .. } if backend.is_local() => Lane::Scan,
