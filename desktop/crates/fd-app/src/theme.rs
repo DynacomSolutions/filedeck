@@ -115,7 +115,7 @@ pub fn palette(dark: bool) -> Palette {
 pub const RADIUS: f32 = 8.0;
 pub const RADIUS_BTN: f32 = 6.0;
 
-/// The width where the sidebar takes over from the bottom bar, in points.
+/// The width where the sidebar takes over from the phone drawer layout, in points.
 pub const WIDE_BREAKPOINT: f32 = 720.0;
 /// Sidebar width. The web sidebar is 15 rem.
 pub const SIDEBAR_WIDTH: f32 = 240.0;

@@ -159,6 +159,14 @@ fn scenes() -> Vec<(&'static str, Setup)> {
             let panel = s.ws.focus;
             s.toggle_menu(panel, crate::state::PanelMenu::New);
         }),
+        ("menu-view", |s| {
+            let panel = s.ws.focus;
+            s.toggle_menu(panel, crate::state::PanelMenu::View);
+        }),
+        ("menu-more", |s| {
+            let panel = s.ws.focus;
+            s.toggle_menu(panel, crate::state::PanelMenu::More);
+        }),
         ("search", |s| s.toggle_search()),
         ("starred", |s| {
             s.toggle_bookmark();

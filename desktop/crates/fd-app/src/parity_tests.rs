@@ -1097,3 +1097,152 @@ fn a_split_panel_keeps_cleanup_split_and_tab_inside_the_window() {
     }
     let _ = std::fs::remove_dir_all(&home);
 }
+
+// ---- the toolbar menus on a phone ---------------------------------------------------------
+
+const PHONE: (f32, f32) = (390.0, 844.0);
+
+fn phone_runtime(name: &str, size: (f32, f32)) -> Runtime<AppState> {
+    let dir = scratch(name);
+    let home = crate::shots_tests::fixture(&dir);
+    run(crate::shots_tests::state(&home, true, true), size)
+}
+
+#[test]
+fn a_phone_draws_the_new_view_and_more_menus_inside_the_screen() {
+    for (button, first_item, menu) in [
+        ("add-", "tab-sizes", crate::state::PanelMenu::New),
+        ("btn-view", "view-sort-name", crate::state::PanelMenu::View),
+        ("btn-more", "more-refresh", crate::state::PanelMenu::More),
+    ] {
+        let mut rt = phone_runtime("phone-menu", PHONE);
+        let id = rt.state.ws.focus;
+        let (button, first_item) = if button == "add-" {
+            (format!("add-{id}"), format!("add-{id}-{first_item}"))
+        } else {
+            (button.to_owned(), first_item.to_owned())
+        };
+        let (button, first_item) = (button.as_str(), first_item.as_str());
+        assert!(
+            rt.find(&format!("menu-{id}")).is_none(),
+            "{button}: closed at first"
+        );
+        tap(&mut rt, button);
+        assert_eq!(rt.state.panel_menu, Some((id, menu)), "{button}");
+        let card = rect(&rt, &format!("menu-{id}"));
+        assert!(card[0] >= 0.0, "{button}: left edge {card:?}");
+        assert!(
+            card[0] + card[2] <= PHONE.0,
+            "{button}: right edge {card:?}"
+        );
+        assert!(
+            card[1] + card[3] <= PHONE.1,
+            "{button}: bottom edge {card:?}"
+        );
+        let item = rect(&rt, first_item);
+        assert!(
+            item[2] > 100.0 && item[3] >= 30.0,
+            "{button}: item {item:?}"
+        );
+    }
+}
+
+#[test]
+fn a_phone_menu_answers_a_press_on_an_item_and_closes() {
+    let mut rt = phone_runtime("phone-menu-item", PHONE);
+    let id = rt.state.ws.focus;
+    tap(&mut rt, "btn-view");
+    tap(&mut rt, "view-sort-size");
+    assert_eq!(rt.state.cur().sort, SortKey::Size);
+    assert!(rt.state.panel_menu.is_none());
+    assert!(rt.find(&format!("menu-{id}")).is_none());
+}
+
+#[test]
+fn a_press_outside_a_phone_menu_closes_it() {
+    let mut rt = phone_runtime("phone-menu-outside", PHONE);
+    tap(&mut rt, "btn-more");
+    assert!(rt.state.panel_menu.is_some());
+    // a spot in the file table, left of and below the card
+    rt.pointer_down(12.0, 700.0);
+    rt.pointer_up(12.0, 700.0);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.panel_menu.is_none(), "the backdrop closed it");
+}
+
+#[test]
+fn the_node_picker_fits_a_phone() {
+    let mut rt = phone_runtime("phone-node", PHONE);
+    let id = rt.state.ws.focus;
+    tap(&mut rt, "addr-node");
+    assert_eq!(
+        rt.state.panel_menu,
+        Some((id, crate::state::PanelMenu::Node))
+    );
+    let card = rect(&rt, &format!("menu-{id}"));
+    assert!(card[0] >= 0.0 && card[0] + card[2] <= PHONE.0, "{card:?}");
+}
+
+#[test]
+fn a_press_outside_a_desktop_menu_closes_it() {
+    let dir = scratch("desk-menu-outside");
+    let home = crate::shots_tests::fixture(&dir);
+    let mut rt = run(
+        crate::shots_tests::state(&home, false, true),
+        (1280.0, 800.0),
+    );
+    tap(&mut rt, "btn-view");
+    assert!(rt.state.panel_menu.is_some());
+    rt.pointer_down(900.0, 600.0);
+    rt.pointer_up(900.0, 600.0);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.panel_menu.is_none());
+}
+
+#[test]
+fn the_first_crumb_keeps_a_windows_drive_letter() {
+    use crate::local_fs::Crumb;
+    let crumb = |label: &str, path: &str| Crumb {
+        label: label.to_owned(),
+        path: path.to_owned(),
+    };
+    assert_eq!(crate::panelbar::crumb_label(0, &crumb("/", "/")), "/");
+    assert_eq!(
+        crate::panelbar::crumb_label(0, &crumb("C:", "C:\\")),
+        "C:\\"
+    );
+    assert_eq!(
+        crate::panelbar::crumb_label(0, &crumb("D:", "D:\\")),
+        "D:\\"
+    );
+    assert_eq!(
+        crate::panelbar::crumb_label(1, &crumb("docs", "/docs")),
+        "docs"
+    );
+}
+
+#[test]
+fn the_empty_folder_notes_are_short_and_honest() {
+    let dir = scratch("empty-notes");
+    let home = crate::shots_tests::fixture(&dir);
+    let empty = home.join("Desktop");
+    let hidden = home.join("OnlyHidden");
+    let _ = std::fs::create_dir_all(&hidden);
+    let _ = std::fs::write(hidden.join(".secret"), b"x");
+    let mut s = crate::shots_tests::state(&home, false, true);
+    s.open_dir(empty.display().to_string());
+    let rt = run(s, (1280.0, 800.0));
+    let all = texts(&rt);
+    assert!(all.iter().any(|t| t == "Empty folder."), "{all:?}");
+    let mut s = crate::shots_tests::state(&home, false, true);
+    s.open_dir(hidden.display().to_string());
+    s.toggle_hidden();
+    let rt = run(s, (1280.0, 800.0));
+    let all = texts(&rt);
+    assert!(
+        all.iter().any(|t| t.starts_with("No visible items")),
+        "{all:?}"
+    );
+}

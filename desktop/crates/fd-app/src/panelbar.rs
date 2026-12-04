@@ -424,7 +424,7 @@ fn address_bar(c: &Tcx, pid: PanelId, p: &Palette) -> El {
             None => bar.child(text("…").font(CELL).color(p.muted)),
             Some((i, crumb)) => {
                 let path = crumb.path.clone();
-                let label = if i == 0 { "/" } else { crumb.label.as_str() };
+                let label = crumb_label(i, crumb);
                 bar.child(
                     row()
                         .key(c.k(&format!("crumb-{i}")))
@@ -440,7 +440,7 @@ fn address_bar(c: &Tcx, pid: PanelId, p: &Palette) -> El {
                         .motion(motion::SNAPPY)
                         .on_press(act(tid, move |s: &mut AppState| s.open_dir(path.clone())))
                         .child(line(
-                            label,
+                            &label,
                             if i == last { CELL_BOLD } else { CELL },
                             if i == last { p.fg } else { p.fg_soft },
                         )),
@@ -630,6 +630,34 @@ fn item(key: String, label: &str, mark: &'static rune::Icon, on: bool, p: &Palet
         })
 }
 
+/// The text of a crumb. The first one is the root: `/`, or a Windows drive such as `C:\`.
+pub(crate) fn crumb_label(index: usize, crumb: &local_fs::Crumb) -> String {
+    if index > 0 {
+        return crumb.label.clone();
+    }
+    if crumb.label.ends_with(':') {
+        format!("{}\\", crumb.label)
+    } else if crumb.path == "/" || crumb.label == "/" {
+        "/".to_owned()
+    } else {
+        crumb.label.clone()
+    }
+}
+
+/// The width of the menu card, and the gap that it keeps from the edge of its panel.
+const MENU_W: f32 = 220.0;
+const MENU_EDGE: f32 = 6.0;
+
+/// A layer behind the open menu of this panel. A press on it closes the menu.
+pub(crate) fn menu_backdrop(s: &AppState, panel: PanelId) -> Option<El> {
+    let (open, _) = s.panel_menu?;
+    (open == panel).then(|| {
+        el().key(format!("menu-backdrop-{panel}"))
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .on_press(|s: &mut AppState| s.panel_menu = None)
+    })
+}
+
 /// The menu that a toolbar button of this panel has open, as a card over the panel.
 pub(crate) fn menu_overlay(s: &AppState, p: &Palette, panel: PanelId, phone: bool) -> Option<El> {
     let (open, kind) = s.panel_menu?;
@@ -648,7 +676,7 @@ pub(crate) fn menu_overlay(s: &AppState, p: &Palette, panel: PanelId, phone: boo
     let size = if phone { TOUCH - 4.0 } else { TOOL_H };
     let mut menu = col()
         .key(format!("menu-{panel}"))
-        .w(220.0)
+        .w(MENU_W)
         .gap(1.0)
         .padding(4.0)
         .radius(RADIUS)
@@ -803,6 +831,8 @@ pub(crate) fn menu_overlay(s: &AppState, p: &Palette, panel: PanelId, phone: boo
             }
         }
     }
-    let x = if phone { x.min(120.0) } else { x };
+    // the card stays inside its panel, also on a phone and in a narrow split panel
+    let room = panel_width(s, panel).unwrap_or(360.0);
+    let x = x.min(room - MENU_W - MENU_EDGE).max(MENU_EDGE);
     Some(menu.absolute(x, top))
 }

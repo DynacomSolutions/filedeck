@@ -2,8 +2,8 @@
 //!
 //! The look follows the web app: a 240 point sidebar with the live tree of this device and
 //! its servers, a 52 point header, and bordered file panels with a two-row header (tabs and
-//! address, then actions) over a ledger table. A phone gets a top bar with a drawer, the same
-//! panel in one column and a bottom bar. Safe areas and the keyboard inset move the content,
+//! address, then actions) over a ledger table. A phone gets a top bar with a drawer and the same
+//! panel in one column. Safe areas and the keyboard inset move the content,
 //! never hide it. A macOS window keeps its top 28 points free for the system buttons.
 
 use std::collections::BTreeMap;
@@ -381,12 +381,18 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         root
     } else {
         let body = match s.ws.focused_tab() {
-            Some(t) => panel_of_tab(
+            Some(t) => with_menu(
+                panel_of_tab(
+                    s,
+                    &p,
+                    s.ws.focus,
+                    &t,
+                    suffix.get(&t.id).cloned().unwrap_or_default(),
+                    true,
+                ),
                 s,
                 &p,
                 s.ws.focus,
-                &t,
-                suffix.get(&t.id).cloned().unwrap_or_default(),
                 true,
             ),
             None => el(),
@@ -418,7 +424,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 }
 
 /// Whether a window of this size gets the sidebar layout. A phone also needs a short side of
-/// a tablet, so a phone turned sideways keeps its bottom bar.
+/// a tablet, so a phone turned sideways keeps the one-column layout.
 pub(crate) fn wide_enough(width: f32, height: f32, phone: bool) -> bool {
     width >= WIDE_BREAKPOINT && (!phone || width.min(height) >= TABLET_SHORT_SIDE)
 }
@@ -806,9 +812,7 @@ fn workspace(
             let sfx = suffix.get(&t.id).cloned().unwrap_or_default();
             let mut out = panel_of_tab(s, p, *id, t, sfx, phone);
             out = out.key(format!("panel-{id}"));
-            if let Some(menu) = panelbar::menu_overlay(s, p, *id, phone) {
-                out = out.child(menu);
-            }
+            out = with_menu(out, s, p, *id, phone);
             if let Some(mark) = drop_mark(s, p, *id) {
                 out = out.child(mark);
             }
@@ -844,6 +848,18 @@ fn workspace(
             }
         }
     }
+}
+
+/// `panel` with its open toolbar menu over it, and a backdrop that closes the menu.
+fn with_menu(panel: El, s: &AppState, p: &Palette, id: PanelId, phone: bool) -> El {
+    let Some(menu) = panelbar::menu_overlay(s, p, id, phone) else {
+        return panel;
+    };
+    let panel = match panelbar::menu_backdrop(s, id) {
+        Some(back) => panel.child(back),
+        None => panel,
+    };
+    panel.child(menu)
 }
 
 /// One file panel: its two-row header over the view of its active tab.

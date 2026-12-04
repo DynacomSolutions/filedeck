@@ -338,7 +338,12 @@ fn browse(c: &Tcx, p: &Palette) -> El {
         let note = if v.loading.list || v.loading_nodes {
             "Loading…"
         } else if v.entries.is_empty() {
-            "Empty folder. Drop files here to upload."
+            "Empty folder."
+        } else if !v.show_hidden
+            && v.filter.text.trim().is_empty()
+            && v.entries.iter().all(|e| e.name.starts_with('.'))
+        {
+            "No visible items. Hidden files are off."
         } else {
             "No name matches the filter"
         };
