@@ -8,7 +8,8 @@ use crate::format::fmt_date;
 use crate::icons::{self, glyph};
 use crate::local::{self, Control};
 use crate::mobile::StorageAccess;
-use crate::state::{AppState, Conn, PHONE_SHARE_NOTE, SharingState, Source, Tab};
+use crate::state::{AppState, Conn, PHONE_SHARE_NOTE, Pane, SharingState, SortKey, Source, Tab};
+use crate::theme;
 use crate::theme::{
     BODY, CELL, CELL_BOLD, COLUMN, H2, Palette, RADIUS_BTN, ROW_H, SMALL, TABLE_HEAD_H, TOUCH,
 };
@@ -108,33 +109,104 @@ fn with_storage_banner(c: &Tcx, p: &Palette, body: El) -> El {
 
 // ---- Browse: the ledger file table ---------------------------------------------
 
-fn table_head(phone: bool, p: &Palette) -> El {
-    let cell = |label: &str| text(label).font(COLUMN).color(p.muted);
+/// One column title of the table head. A press sorts by that column.
+fn head_cell(c: &Tcx, p: &Palette, label: &str, key: SortKey) -> El {
+    let v = c.v;
+    let tid = c.tid;
+    let on = v.sort == key;
+    let mut r = row()
+        .key(c.k(&format!("sort-{}", label.to_lowercase())))
+        .role("button")
+        .label(format!("Sort by {}", label.to_lowercase()))
+        .h(TABLE_HEAD_H)
+        .gap(4.0)
+        .items_center()
+        .on_press(act(tid, move |s: &mut AppState| s.sort_by(key)))
+        .child(
+            text(label)
+                .font(COLUMN)
+                .color(if on { p.fg } else { p.muted }),
+        );
+    if on {
+        r = r.child(glyph(
+            if v.sort_desc {
+                &icons::CHEVRON_DOWN
+            } else {
+                &icons::CHEVRON_UP
+            },
+            12.0,
+            p.fg,
+        ));
+    }
+    r
+}
+
+/// The column header on the `--band` colour: darker than the toolbar above and the rows below.
+fn table_head(c: &Tcx, p: &Palette) -> El {
+    let phone = c.phone;
     let mut head = row()
         .w_full()
         .h(TABLE_HEAD_H)
-        .px(12.0)
+        .px(14.0)
         .gap(10.0)
         .items_center()
-        .fill(p.surface)
+        .fill(p.band)
         .child(el().w(if phone { 20.0 } else { 16.0 }))
-        .child(cell("NAME").grow(1.0));
+        .child(head_cell(c, p, "NAME", SortKey::Name).grow(1.0));
     if !phone {
         head = head
-            .child(cell("SIZE").w(90.0).align(Align::End))
-            .child(row().w(130.0).child(cell("MODIFIED")));
+            .child(head_cell(c, p, "SIZE", SortKey::Size).w(90.0).justify_end())
+            .child(head_cell(c, p, "MODIFIED", SortKey::Modified).w(140.0));
     }
+    head
+}
+
+/// The row that goes up one folder. It shows inside every folder except the top.
+fn parent_row(c: &Tcx, p: &Palette) -> El {
+    let tid = c.tid;
+    let phone = c.phone;
     col()
+        .key(c.k("entry-up"))
+        .role("button")
+        .label("Up one folder")
         .w_full()
-        .child(head)
-        .child(el().w_full().h(1.0).fill(p.border_strong))
+        .min_w(0.0)
+        .on_press(act(tid, |s: &mut AppState| s.go_up()))
+        .child(
+            row()
+                .w_full()
+                .h(if phone { TOUCH } else { ROW_H })
+                .px(14.0)
+                .gap(10.0)
+                .items_center()
+                .hover_fill(p.surface2)
+                .child(glyph(&icons::UP, if phone { 20.0 } else { 16.0 }, p.muted))
+                .child(text("..").font(CELL_BOLD).color(p.muted)),
+        )
+        .child(el().w_full().h(1.0).fill(p.border))
+}
+
+/// True when another open Browse panel does not hold an entry of this name. Compare shows it.
+fn only_here(c: &Tcx, name: &str) -> bool {
+    if !c.s.compare {
+        return false;
+    }
+    let mut others =
+        c.s.ws
+            .panels
+            .iter()
+            .filter_map(|panel| panel.active_tab())
+            .filter(|t| t.kind == Tab::Browse && t.id != c.tid)
+            .peekable();
+    others.peek().is_some()
+        && others.all(|t| !c.s.view_of(t.id).entries.iter().any(|e| e.name == name))
 }
 
 fn entry_row(c: &Tcx, p: &Palette, e: &FsEntry) -> El {
     let selected = c.v.selected_entry.as_deref() == Some(e.path.as_str());
     let (tid, path, is_dir, phone) = (c.tid, e.path.clone(), e.is_dir, c.phone);
     let size = if e.is_dir {
-        "-".to_owned()
+        String::new()
     } else {
         format_bytes(e.size)
     };
@@ -145,21 +217,24 @@ fn entry_row(c: &Tcx, p: &Palette, e: &FsEntry) -> El {
             &icons::FILE
         },
         if phone { 20.0 } else { 16.0 },
-        if e.is_dir { p.accent_text } else { p.muted },
+        p.fg,
     );
-    let name_colour = if e.is_dir { p.accent_text } else { p.fg };
+    let fill = if selected {
+        p.accent_tint
+    } else if only_here(c, &e.name) {
+        theme::rgba(0x4f, 0x8c, 0xff, 0.07)
+    } else {
+        rune::Color::TRANSPARENT
+    };
     let mut line_row = row()
         .w_full()
         .min_w(0.0)
         .h(if phone { TOUCH } else { ROW_H })
-        .px(12.0)
+        .px(14.0)
         .gap(10.0)
         .items_center()
-        .fill(if selected {
-            p.accent_tint
-        } else {
-            rune::Color::TRANSPARENT
-        })
+        .fill(fill)
+        .hover_fill(if selected { p.accent_tint } else { p.surface2 })
         .child(mark);
     if phone {
         line_row = line_row.child(
@@ -168,7 +243,7 @@ fn entry_row(c: &Tcx, p: &Palette, e: &FsEntry) -> El {
                 .shrink()
                 .min_w(0.0)
                 .gap(1.0)
-                .child(line(&e.name, CELL, name_colour))
+                .child(line(&e.name, CELL_BOLD, p.fg))
                 .child(line(
                     if e.is_dir {
                         fmt_date(e.mtime_ms)
@@ -181,17 +256,17 @@ fn entry_row(c: &Tcx, p: &Palette, e: &FsEntry) -> El {
         );
     } else {
         line_row = line_row
-            .child(line(&e.name, CELL, name_colour).grow(1.0))
+            .child(line(&e.name, CELL_BOLD, p.fg).grow(1.0))
             .child(
                 text(size)
                     .font(CELL)
-                    .color(p.fg_soft)
+                    .color(p.muted)
                     .w(90.0)
                     .align(Align::End),
             )
             .child(
                 row()
-                    .w(130.0)
+                    .w(140.0)
                     .child(text(fmt_date(e.mtime_ms)).font(CELL).color(p.muted)),
             );
     }
@@ -252,20 +327,23 @@ fn list_failure(c: &Tcx, p: &Palette) -> Option<El> {
 
 fn browse(c: &Tcx, p: &Palette) -> El {
     let v = c.v;
-    let needle = v.filter.text.trim().to_lowercase();
-    let shown: Vec<&FsEntry> = v
-        .entries
-        .iter()
-        .filter(|e| needle.is_empty() || e.name.to_lowercase().contains(&needle))
-        .collect();
+    let shown = v.shown_entries();
     let mut list = col().w_full();
+    if !c.s.view_at_top(v) {
+        list = list.child(parent_row(c, p));
+    }
     if let Some(note) = list_failure(c, p) {
         list = list.child(note);
     } else if shown.is_empty() {
         let note = if v.loading.list || v.loading_nodes {
             "Loading…"
         } else if v.entries.is_empty() {
-            "Folder is empty"
+            "Empty folder."
+        } else if !v.show_hidden
+            && v.filter.text.trim().is_empty()
+            && v.entries.iter().all(|e| e.name.starts_with('.'))
+        {
+            "No visible items. Hidden files are off."
         } else {
             "No name matches the filter"
         };
@@ -284,7 +362,7 @@ fn browse(c: &Tcx, p: &Palette) -> El {
     if let Some(b) = storage_banner(c, p) {
         body = body.child(el().w_full().padding(8.0).child(b));
     }
-    body.child(table_head(c.phone, p)).child(
+    body = body.child(table_head(c, p)).child(
         col()
             .key(c.k("table-scroll"))
             .w_full()
@@ -292,7 +370,62 @@ fn browse(c: &Tcx, p: &Palette) -> El {
             .min_h(0.0)
             .scroll(ScrollSpec::default())
             .child(list),
-    )
+    );
+    match pane(c, p) {
+        Some(card) => body.child(card),
+        None => body,
+    }
+}
+
+/// The pane under the table: quick info of the selected row, or the properties of it (or of
+/// the folder when nothing is selected).
+fn pane(c: &Tcx, p: &Palette) -> Option<El> {
+    let v = c.v;
+    if v.pane == Pane::None {
+        return None;
+    }
+    let entry = v
+        .selected_entry
+        .as_deref()
+        .and_then(|path| v.entries.iter().find(|e| e.path == path));
+    let mut card = col()
+        .key(c.k("pane"))
+        .w_full()
+        .gap(4.0)
+        .px(14.0)
+        .py(10.0)
+        .fill(p.surface2);
+    let fact = |label: &str, value: String| {
+        row()
+            .w_full()
+            .gap(10.0)
+            .child(text(label).font(SMALL).color(p.muted).w(80.0))
+            .child(para(value, SMALL, p.fg).grow(1.0).shrink())
+    };
+    match entry {
+        Some(e) => {
+            card = card.child(line(&e.name, H2, p.fg));
+            card = card.child(fact(
+                "Kind",
+                if e.is_dir { "Folder" } else { "File" }.to_owned(),
+            ));
+            if !e.is_dir {
+                card = card.child(fact("Size", format_bytes(e.size)));
+            }
+            card = card.child(fact("Modified", fmt_date(e.mtime_ms)));
+            if v.pane == Pane::Properties {
+                card = card.child(fact("Path", e.path.clone()));
+            }
+        }
+        None => {
+            card = card.child(line("This folder", H2, p.fg));
+            card = card.child(fact("Items", v.entries.len().to_string()));
+            if v.pane == Pane::Properties {
+                card = card.child(fact("Path", v.current_path.clone()));
+            }
+        }
+    }
+    Some(card)
 }
 
 // ---- Devices -------------------------------------------------------------------
@@ -1178,31 +1311,8 @@ fn sharing(c: &Tcx, p: &Palette) -> El {
             }
         }
     }
-    if s.show_daemon_card {
-        let legacy = s.local.as_ref().is_some_and(|l| l.detail.legacy_detected());
-        let replace_label = if legacy {
-            "Replace legacy daemon"
-        } else {
-            "Install app daemon"
-        };
-        card = card.child(el().w_full().h(1.0).fill(p.border));
-        if let Some(l) = &s.local {
-            for line in l.detail.lines() {
-                card = card.child(muted(line, p));
-            }
-        }
-        card = card
-            .child(
-                button(&c.k("btn-daemon-replace"), replace_label, Kind::Primary, p)
-                    .on_press(act(c.tid, |s: &mut AppState| s.replace_legacy_daemon())),
-            )
-            .child(muted(
-                "Grant FileDeck.app Full Disk Access in System Settings > Privacy & Security.",
-                p,
-            ));
-    }
     for line in &s.daemon_message {
-        card = card.child(para(line, SMALL, p.fg_soft));
+        card = card.child(para(line, SMALL, p.danger));
     }
     card
 }

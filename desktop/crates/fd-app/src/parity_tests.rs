@@ -10,7 +10,7 @@ use rune::{Env, Runtime};
 use crate::config::ConfigStore;
 use crate::daemon::DaemonCtl;
 use crate::local::{Action, Control, DeviceInfo};
-use crate::state::Source;
+use crate::state::{SortKey, Source};
 use crate::theme::{BAR_H, HEADER_BTN_H, HEADER_H, MAC_TITLEBAR, ROW_H, SIDEBAR_WIDTH, TOOL_H};
 use crate::worker::{Jobs, Payload, Response, Ticket};
 use crate::{AppState, Tab, view};
@@ -57,6 +57,15 @@ fn rect(rt: &Runtime<AppState>, key: &str) -> [f32; 4] {
 }
 
 fn tap(rt: &mut Runtime<AppState>, key: &str) {
+    if rt.find(key).is_none() && rt.find("btn-drawer").is_some() && !rt.state.drawer_open {
+        let Some((dx, dy)) = rt.find("btn-drawer") else {
+            panic!("no drawer button");
+        };
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+    }
     let Some((x, y)) = rt.find(key) else {
         panic!("{key} missing");
     };
@@ -78,8 +87,6 @@ fn status(running: bool) -> crate::local::LocalStatus {
     crate::local::LocalStatus {
         running,
         detail: crate::daemon::DaemonStatus {
-            legacy_binary: false,
-            legacy_plists: Vec::new(),
             bundled_present: false,
             agent_plist: false,
             healthy: running,
@@ -324,7 +331,7 @@ fn the_sidebar_lists_this_device_and_every_server_with_its_nodes() {
         assert!(rt.find(key).is_some(), "{key} missing");
     }
     let all = texts(&rt);
-    for label in ["THIS DEVICE", "SERVERS", "Shared", "dev", "Office"] {
+    for label in ["NODES", "NETWORKS", "BOOKMARKS", "Shared", "dev", "Office"] {
         assert!(all.iter().any(|t| t == label), "{label} missing: {all:?}");
     }
     assert_eq!(rect(&rt, "sidebar")[2], SIDEBAR_WIDTH);
@@ -349,12 +356,20 @@ fn the_chrome_has_the_web_app_sizes_on_a_desktop() {
     let _ = std::fs::write(home.join("a.txt"), "x");
     let s = state(&home);
     let panel = s.ws.focus;
-    let rt = run(s, (1280.0, 800.0));
+    let rt = run(s, (1440.0, 900.0));
     assert_eq!(rect(&rt, "sidebar")[2], 240.0);
-    let header = rect(&rt, "header");
-    assert_eq!(header[3], HEADER_H);
+    assert_eq!(rect(&rt, "header")[3], HEADER_H);
     assert_eq!(HEADER_H, 52.0);
-    for key in [
+    assert_eq!(
+        rect(&rt, "brand")[3] + 1.0,
+        HEADER_H,
+        "the brand row is 52 with its rule"
+    );
+    for key in ["hdr-servers", "hdr-jobs"] {
+        assert_eq!(rect(&rt, key)[3], HEADER_BTN_H, "{key}");
+    }
+    // the header no longer holds the old buttons, the theme switch or Settings
+    for gone in [
         "hdr-sizes",
         "hdr-pressure",
         "hdr-cleanup",
@@ -362,23 +377,24 @@ fn the_chrome_has_the_web_app_sizes_on_a_desktop() {
         "btn-toggle-theme",
         "hdr-settings",
     ] {
-        assert_eq!(rect(&rt, key)[3], HEADER_BTN_H, "{key}");
+        assert!(rt.find(gone).is_none(), "{gone} is still in the header");
     }
-    assert_eq!(HEADER_BTN_H, 30.0);
+    // the panel header is two rows of 44 points
     assert_eq!(rect(&rt, &format!("strip-{panel}"))[3], BAR_H / 2.0);
+    assert_eq!(rect(&rt, &format!("bar-{panel}"))[3], BAR_H);
+    assert_eq!(BAR_H, 88.0);
     for key in [
         "btn-up",
         "btn-refresh",
-        "btn-sizes",
-        "btn-pressure",
-        "btn-cleanup",
         "btn-split",
-        &format!("add-{panel}"),
+        "btn-search",
+        "btn-star",
+        "btn-more",
     ] {
         assert_eq!(rect(&rt, key)[3], TOOL_H, "{key}");
     }
     let row = rect(&rt, &format!("entry-{}/a.txt", home.display()));
-    assert_eq!(row[3], ROW_H + 1.0, "32 points and a 1 point rule");
+    assert_eq!(row[3], ROW_H + 1.0, "a row and a 1 point rule");
     let panel_rect = rect(&rt, &format!("panel-{panel}"));
     assert_eq!(
         panel_rect[0],
@@ -386,34 +402,225 @@ fn the_chrome_has_the_web_app_sizes_on_a_desktop() {
         "the 10 point gutter"
     );
     let all = texts(&rt);
-    for col in ["NAME", "SIZE", "MODIFIED"] {
-        assert!(all.iter().any(|t| t == col), "{col} column");
+    for col in ["NAME", "SIZE", "MODIFIED", "FILEDECK", "No selection"] {
+        assert!(all.iter().any(|t| t == col), "{col}: {all:?}");
     }
+    for key in [
+        "theme-light",
+        "theme-dark",
+        "theme-system",
+        "tab-settings",
+        "side-status",
+        "side-views",
+    ] {
+        assert!(rt.find(key).is_some(), "{key} missing from the sidebar");
+    }
+    // the full-width status bar under the panels is gone
+    assert!(rt.find("status-bar").is_none());
     let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
-fn a_phone_has_a_top_bar_a_drawer_and_a_bottom_bar_with_six_views() {
+fn the_column_header_is_a_darker_band_than_the_toolbar_and_the_rows() {
+    use crate::theme::palette;
+    for dark in [true, false] {
+        let p = palette(dark);
+        assert_eq!(p.band, p.bg, "--band is the page background token");
+        assert_ne!(p.band, p.surface2);
+        assert_ne!(p.band, p.surface);
+    }
+}
+
+#[test]
+fn the_theme_switcher_picks_light_dark_or_system() {
+    let home = scratch("theme-seg");
+    let mut rt = run(state(&home), (1280.0, 800.0));
+    tap(&mut rt, "theme-light");
+    assert_eq!(rt.state.theme_mode(), crate::state::ThemeMode::Light);
+    tap(&mut rt, "theme-dark");
+    assert_eq!(rt.state.theme_mode(), crate::state::ThemeMode::Dark);
+    tap(&mut rt, "theme-system");
+    assert_eq!(rt.state.theme_mode(), crate::state::ThemeMode::System);
+    assert_eq!(rt.state.dark_override, None);
+    tap(&mut rt, "tab-settings");
+    assert_eq!(rt.state.tab(), Tab::Settings);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn the_sidebar_sections_fold_and_the_bookmarks_list_starred_folders() {
+    let home = scratch("fold");
+    let _ = std::fs::create_dir_all(home.join("Projects"));
+    let mut rt = run(state(&home), (1280.0, 800.0));
+    assert!(rt.find("tree-root-home").is_some());
+    tap(&mut rt, "tree-device-fold");
+    assert!(rt.find("tree-root-home").is_none(), "the device folded");
+    tap(&mut rt, "tree-device-fold");
+    assert!(rt.find("tree-root-home").is_some());
+    tap(&mut rt, "side-sec-sec-bookmarks");
+    assert!(
+        !texts(&rt)
+            .iter()
+            .any(|t| t == "Star a folder to keep it here.")
+    );
+    tap(&mut rt, "side-sec-sec-bookmarks");
+    assert!(
+        texts(&rt)
+            .iter()
+            .any(|t| t == "Star a folder to keep it here.")
+    );
+    // Star keeps the folder in Bookmarks, and a press on it opens it again
+    let projects = home.join("Projects").display().to_string();
+    rt.state.open_dir(projects.clone());
+    rt.frame(1.0 / 60.0);
+    tap(&mut rt, "btn-star");
+    assert_eq!(rt.state.config.bookmarks.len(), 1);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("bookmark-0").is_some());
+    rt.state.open_dir(home.display().to_string());
+    rt.frame(1.0 / 60.0);
+    tap(&mut rt, "bookmark-0");
+    assert_eq!(rt.state.cur().current_path, projects);
+    tap(&mut rt, "btn-star");
+    assert!(
+        rt.state.config.bookmarks.is_empty(),
+        "a second press removes the star"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn back_and_forward_walk_the_folder_history() {
+    let home = scratch("history");
+    let _ = std::fs::create_dir_all(home.join("a/b"));
+    let mut s = state(&home);
+    assert!(!s.cur().can_back());
+    s.open_dir(home.join("a").display().to_string());
+    s.open_dir(home.join("a/b").display().to_string());
+    assert!(s.cur().can_back() && !s.cur().can_forward());
+    s.go_back();
+    assert_eq!(s.cur().current_path, home.join("a").display().to_string());
+    assert!(s.cur().can_forward());
+    s.go_forward();
+    assert_eq!(s.cur().current_path, home.join("a/b").display().to_string());
+    s.go_back();
+    s.open_dir(home.display().to_string());
+    assert!(!s.cur().can_forward(), "a new folder clears Forward");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn sorting_hidden_files_and_the_filter_shape_the_table() {
+    let home = scratch("sort");
+    let _ = std::fs::write(home.join("b.txt"), vec![b'x'; 10]);
+    let _ = std::fs::write(home.join("a.txt"), vec![b'x'; 300]);
+    let _ = std::fs::write(home.join(".hidden"), "x");
+    let _ = std::fs::create_dir_all(home.join("zdir"));
+    let mut s = state(&home);
+    let names = |s: &AppState| -> Vec<String> {
+        s.cur()
+            .shown_entries()
+            .iter()
+            .map(|e| e.name.clone())
+            .collect()
+    };
+    // folders first, then by name; hidden files show by default
+    assert_eq!(names(&s), vec!["zdir", ".hidden", "a.txt", "b.txt"]);
+    s.toggle_hidden();
+    assert_eq!(names(&s), vec!["zdir", "a.txt", "b.txt"]);
+    s.sort_by(SortKey::Size);
+    assert_eq!(names(&s), vec!["zdir", "b.txt", "a.txt"]);
+    s.sort_by(SortKey::Size);
+    assert_eq!(
+        names(&s),
+        vec!["zdir", "a.txt", "b.txt"],
+        "a second press flips the order"
+    );
+    s.toggle_search();
+    s.cur_mut_for_test().filter = rune::TextEdit::new("b.");
+    assert_eq!(names(&s), vec!["b.txt"]);
+    s.toggle_search();
+    assert_eq!(names(&s).len(), 3, "closing the search clears the filter");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_phone_has_a_top_bar_a_drawer_and_no_bottom_bar() {
     let home = scratch("phone-chrome");
     let mut s = state(&home);
     s.control = Control::None;
-    let mut rt = run(s, (360.0, 800.0));
-    for key in ["top-bar", "btn-drawer", "btn-toggle-theme", "hdr-settings"] {
+    let mut rt = run(s, (390.0, 844.0));
+    for key in [
+        "top-bar",
+        "btn-drawer",
+        "brand-mark",
+        "hdr-servers",
+        "hdr-jobs",
+    ] {
         assert!(rt.find(key).is_some(), "{key} missing");
     }
+    // the views live in the drawer, not in a bottom bar
     for tab in Tab::ALL {
-        assert!(rt.find(tab.key()).is_some(), "{} missing", tab.key());
+        assert!(
+            rt.find(tab.key()).is_none() || rt.state.drawer_open,
+            "{} on screen",
+            tab.key()
+        );
     }
+    assert!(rt.find("btn-toggle-theme").is_none());
     assert_eq!(
         Tab::ALL.map(Tab::label),
-        ["Browse", "Sizes", "Disk", "Cleanup", "Devices", "Settings"]
+        [
+            "Browse",
+            "Storage",
+            "Disk pressure",
+            "Cleanup",
+            "Devices",
+            "Settings"
+        ]
     );
     assert!(rt.find("drawer").is_none());
     tap(&mut rt, "btn-drawer");
     assert!(rt.state.drawer_open);
     assert!(rt.find("drawer").is_some());
-    tap(&mut rt, "drawer-scrim");
+    for key in [
+        "tab-sizes",
+        "tab-pressure",
+        "tab-cleanup",
+        "tab-devices",
+        "tab-settings",
+        "theme-dark",
+    ] {
+        assert!(rt.find(key).is_some(), "{key} missing from the drawer");
+    }
+    // a press on the dimmed page, right of the 300 point drawer, closes it
+    rt.pointer_down(370.0, 400.0);
+    rt.pointer_up(370.0, 400.0);
+    rt.frame(1.0 / 60.0);
     assert!(!rt.state.drawer_open);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_phone_with_two_panels_shows_the_panel_strip() {
+    let home = scratch("phone-strip");
+    let mut s = state(&home);
+    s.control = Control::None;
+    let panel = s.ws.focus;
+    assert!(
+        run(state(&home), (390.0, 844.0))
+            .find("panel-strip")
+            .is_none()
+    );
+    s.split_panel(panel);
+    s.set_tab(Tab::Sizes);
+    let mut rt = run(s, (390.0, 844.0));
+    assert!(rt.find("panel-strip").is_some());
+    let all = texts(&rt);
+    assert!(all.iter().any(|t| t == "2. Storage"), "{all:?}");
+    let first = rt.state.ws.panel_order()[0];
+    tap(&mut rt, &format!("pstrip-{first}"));
+    assert_eq!(rt.state.ws.focus, first);
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -873,7 +1080,7 @@ fn a_split_panel_keeps_cleanup_split_and_tab_inside_the_window() {
     let panel = s.ws.focus;
     s.split_panel(panel);
     let rt = run(s, (1280.0, 800.0));
-    for prefix in ["btn-cleanup", "btn-split", "add-"] {
+    for prefix in ["btn-close", "btn-split", "add-"] {
         let found: Vec<[f32; 4]> = rt
             .elements()
             .into_iter()
@@ -887,4 +1094,277 @@ fn a_split_panel_keeps_cleanup_split_and_tab_inside_the_window() {
         }
     }
     let _ = std::fs::remove_dir_all(&home);
+}
+
+// ---- the toolbar menus on a phone ---------------------------------------------------------
+
+const PHONE: (f32, f32) = (390.0, 844.0);
+
+/// A scratch folder that goes away when the test ends, also when it fails.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn phone_runtime(name: &str, size: (f32, f32)) -> (Runtime<AppState>, Scratch) {
+    let dir = Scratch(scratch(name));
+    let home = crate::shots_tests::fixture(&dir.0);
+    (run(crate::shots_tests::state(&home, true, true), size), dir)
+}
+
+fn desktop_runtime(name: &str, split: bool) -> (Runtime<AppState>, Scratch) {
+    let dir = Scratch(scratch(name));
+    let home = crate::shots_tests::fixture(&dir.0);
+    let mut s = crate::shots_tests::state(&home, false, true);
+    if split {
+        let panel = s.ws.focus;
+        s.split_panel(panel);
+    }
+    (run(s, (1280.0, 800.0)), dir)
+}
+
+fn press_at(rt: &mut Runtime<AppState>, x: f32, y: f32) {
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+}
+
+fn no_menu_card(rt: &Runtime<AppState>) {
+    assert!(rt.state.panel_menu.is_none());
+    assert!(
+        !rt.elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .any(|e| e.key.as_deref().is_some_and(|k| k.starts_with("menu-"))),
+        "a menu card is still drawn"
+    );
+}
+
+#[test]
+fn a_phone_draws_the_new_view_and_more_menus_inside_the_screen() {
+    for (button, first_item, menu) in [
+        ("add-", "tab-sizes", crate::state::PanelMenu::New),
+        ("btn-view", "view-sort-name", crate::state::PanelMenu::View),
+        ("btn-more", "more-refresh", crate::state::PanelMenu::More),
+    ] {
+        let (mut rt, _dir) = phone_runtime("phone-menu", PHONE);
+        let id = rt.state.ws.focus;
+        let (button, first_item) = if button == "add-" {
+            (format!("add-{id}"), format!("add-{id}-{first_item}"))
+        } else {
+            (button.to_owned(), first_item.to_owned())
+        };
+        let (button, first_item) = (button.as_str(), first_item.as_str());
+        assert!(
+            rt.find(&format!("menu-{id}")).is_none(),
+            "{button}: closed at first"
+        );
+        tap(&mut rt, button);
+        assert_eq!(rt.state.panel_menu, Some((id, menu)), "{button}");
+        let card = rect(&rt, &format!("menu-{id}"));
+        assert!(card[0] >= 0.0, "{button}: left edge {card:?}");
+        assert!(
+            card[0] + card[2] <= PHONE.0,
+            "{button}: right edge {card:?}"
+        );
+        assert!(
+            card[1] + card[3] <= PHONE.1,
+            "{button}: bottom edge {card:?}"
+        );
+        let item = rect(&rt, first_item);
+        assert!(
+            item[2] > 100.0 && item[3] >= 30.0,
+            "{button}: item {item:?}"
+        );
+    }
+}
+
+#[test]
+fn a_phone_menu_answers_a_press_on_an_item_and_closes() {
+    let (mut rt, _dir) = phone_runtime("phone-menu-item", PHONE);
+    let id = rt.state.ws.focus;
+    tap(&mut rt, "btn-view");
+    tap(&mut rt, "view-sort-size");
+    assert_eq!(rt.state.cur().sort, SortKey::Size);
+    assert!(rt.state.panel_menu.is_none());
+    assert!(rt.find(&format!("menu-{id}")).is_none());
+}
+
+#[test]
+fn a_press_outside_a_phone_menu_closes_it() {
+    let (mut rt, _dir) = phone_runtime("phone-menu-outside", PHONE);
+    tap(&mut rt, "btn-more");
+    assert!(rt.state.panel_menu.is_some());
+    // a spot in the file table, left of and below the card
+    rt.pointer_down(12.0, 700.0);
+    rt.pointer_up(12.0, 700.0);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.panel_menu.is_none(), "the backdrop closed it");
+}
+
+#[test]
+fn a_phone_menu_closes_when_the_drawer_opens_and_a_view_opens() {
+    let (mut rt, _dir) = phone_runtime("phone-menu-drawer", PHONE);
+    tap(&mut rt, "btn-more");
+    assert!(rt.state.panel_menu.is_some());
+    // the press on the top bar reaches the backdrop first and closes the menu
+    tap(&mut rt, "btn-drawer");
+    no_menu_card(&rt);
+    // a menu that opens again closes when the drawer opens, and when the view changes
+    let id = rt.state.ws.focus;
+    rt.update(|s, _| s.toggle_menu(id, crate::state::PanelMenu::More));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.panel_menu.is_some());
+    rt.update(|s, _| s.toggle_drawer());
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    no_menu_card(&rt);
+    rt.update(|s, _| s.toggle_drawer());
+    rt.update(|s, _| s.toggle_menu(id, crate::state::PanelMenu::More));
+    rt.update(|s, _| s.set_tab(Tab::Sizes));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    no_menu_card(&rt);
+    assert_eq!(rt.state.tab(), Tab::Sizes);
+}
+
+#[test]
+fn a_press_in_another_split_panel_closes_a_desktop_menu() {
+    let (mut rt, _dir) = desktop_runtime("desk-menu-split", true);
+    let order = rt.state.ws.panel_order();
+    let (first, second) = (order[0], order[1]);
+    rt.update(|s, _| s.focus_panel(first));
+    rt.frame(1.0 / 60.0);
+    tap(&mut rt, "btn-view");
+    assert_eq!(
+        rt.state.panel_menu.map(|(p, _)| p),
+        Some(first),
+        "View opened in the first panel"
+    );
+    let [x, y, w, h] = rect(&rt, &format!("panel-{second}"));
+    press_at(&mut rt, x + w / 2.0, y + h * 0.7);
+    no_menu_card(&rt);
+}
+
+#[test]
+fn a_press_on_the_sidebar_closes_a_desktop_menu() {
+    let (mut rt, _dir) = desktop_runtime("desk-menu-sidebar", false);
+    tap(&mut rt, "btn-view");
+    assert!(rt.state.panel_menu.is_some());
+    let key = Tab::Sizes.key();
+    let Some((x, y)) = rt.find(key) else {
+        panic!("{key} missing");
+    };
+    press_at(&mut rt, x, y);
+    no_menu_card(&rt);
+}
+
+#[test]
+fn a_press_on_the_header_closes_a_desktop_menu() {
+    for target in ["hdr-servers", ""] {
+        let (mut rt, _dir) = desktop_runtime("desk-menu-header", false);
+        tap(&mut rt, "btn-view");
+        assert!(rt.state.panel_menu.is_some());
+        let (x, y) = if target.is_empty() {
+            // a blank spot of the header, right of the buttons
+            let [hx, hy, hw, hh] = rect(&rt, "header");
+            (hx + hw * 0.5, hy + hh / 2.0)
+        } else {
+            let Some(at) = rt.find(target) else {
+                panic!("{target} missing");
+            };
+            at
+        };
+        press_at(&mut rt, x, y);
+        no_menu_card(&rt);
+    }
+}
+
+#[test]
+fn a_menu_card_keeps_inside_a_very_narrow_panel() {
+    let (mut rt, _dir) = phone_runtime("narrow-menu", (200.0, 844.0));
+    let id = rt.state.ws.focus;
+    // the toolbar is wider than this panel, so the button is out of reach: open it in code
+    rt.update(|s, _| s.toggle_menu(id, crate::state::PanelMenu::More));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    let card = rect(&rt, &format!("menu-{id}"));
+    assert!(card[0] >= 0.0 && card[0] + card[2] <= 200.0, "{card:?}");
+}
+
+#[test]
+fn the_node_picker_fits_a_phone() {
+    let (mut rt, _dir) = phone_runtime("phone-node", PHONE);
+    let id = rt.state.ws.focus;
+    tap(&mut rt, "addr-node");
+    assert_eq!(
+        rt.state.panel_menu,
+        Some((id, crate::state::PanelMenu::Node))
+    );
+    let card = rect(&rt, &format!("menu-{id}"));
+    assert!(card[0] >= 0.0 && card[0] + card[2] <= PHONE.0, "{card:?}");
+}
+
+#[test]
+fn a_press_outside_a_desktop_menu_closes_it() {
+    let (mut rt, _dir) = desktop_runtime("desk-menu-outside", false);
+    tap(&mut rt, "btn-view");
+    assert!(rt.state.panel_menu.is_some());
+    rt.pointer_down(900.0, 600.0);
+    rt.pointer_up(900.0, 600.0);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.panel_menu.is_none());
+}
+
+#[test]
+fn the_first_crumb_keeps_a_windows_drive_letter() {
+    use crate::local_fs::Crumb;
+    let crumb = |label: &str, path: &str| Crumb {
+        label: label.to_owned(),
+        path: path.to_owned(),
+    };
+    assert_eq!(crate::panelbar::crumb_label(0, &crumb("/", "/")), "/");
+    assert_eq!(
+        crate::panelbar::crumb_label(0, &crumb("C:", "C:\\")),
+        "C:\\"
+    );
+    assert_eq!(
+        crate::panelbar::crumb_label(0, &crumb("D:", "D:\\")),
+        "D:\\"
+    );
+    assert_eq!(
+        crate::panelbar::crumb_label(1, &crumb("docs", "/docs")),
+        "docs"
+    );
+}
+
+#[test]
+fn the_empty_folder_notes_are_short_and_honest() {
+    let dir = scratch("empty-notes");
+    let home = crate::shots_tests::fixture(&dir);
+    let empty = home.join("Desktop");
+    let hidden = home.join("OnlyHidden");
+    let _ = std::fs::create_dir_all(&hidden);
+    let _ = std::fs::write(hidden.join(".secret"), b"x");
+    let mut s = crate::shots_tests::state(&home, false, true);
+    s.open_dir(empty.display().to_string());
+    let rt = run(s, (1280.0, 800.0));
+    let all = texts(&rt);
+    assert!(all.iter().any(|t| t == "Empty folder."), "{all:?}");
+    let mut s = crate::shots_tests::state(&home, false, true);
+    s.open_dir(hidden.display().to_string());
+    s.toggle_hidden();
+    let rt = run(s, (1280.0, 800.0));
+    let all = texts(&rt);
+    assert!(
+        all.iter().any(|t| t.starts_with("No visible items")),
+        "{all:?}"
+    );
 }

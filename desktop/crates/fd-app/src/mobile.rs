@@ -62,7 +62,7 @@ impl AppState {
             self.drawer_open = false;
             return true;
         }
-        if self.add_menu.take().is_some() {
+        if self.panel_menu.take().is_some() {
             return true;
         }
         if self.confirm_remove.take().is_some() {
@@ -102,7 +102,8 @@ impl AppState {
         self.config.servers.len().hash(&mut h);
         self.dark_override.hash(&mut h);
         self.storage_access.hash(&mut h);
-        self.add_menu.hash(&mut h);
+        self.panel_menu.hash(&mut h);
+        self.compare.hash(&mut h);
         self.drag.is_some().hash(&mut h);
         self.cur().current_path.hash(&mut h);
         h.finish()
@@ -322,7 +323,7 @@ mod tests {
     fn back_closes_an_open_drawer_or_menu_before_it_moves() {
         let mut s = phone();
         s.set_tab(Tab::Settings);
-        s.add_menu = Some(0);
+        s.panel_menu = Some((0, crate::state::PanelMenu::New));
         s.drawer_open = true;
         assert!(s.back());
         assert!(!s.drawer_open, "the drawer closed first");

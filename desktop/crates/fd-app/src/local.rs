@@ -140,7 +140,6 @@ pub enum Action {
     Probe,
     Start,
     Stop,
-    ReplaceLegacy,
 }
 
 static CHILD: Mutex<Option<Child>> = Mutex::new(None);
@@ -243,19 +242,23 @@ pub fn run(
 ) -> (LocalStatus, Option<Outcome>) {
     let outcome = match (action, control()) {
         (Action::Probe, _) => None,
-        (Action::ReplaceLegacy, Control::LaunchAgent | Control::Process) => {
-            Some(ctl.replace_legacy(false))
+        // without an installed LaunchAgent, macOS runs the daemon as a child process
+        (Action::Start, Control::LaunchAgent) if ctl.layout.agent_plist().is_file() => {
+            Some(ctl.start_bundled())
         }
-        (Action::Start, Control::LaunchAgent) => Some(ctl.start_bundled()),
-        (Action::Stop, Control::LaunchAgent) => Some(ctl.stop_bundled()),
-        (Action::Start, Control::Process) => Some(spawn_daemon(ctl, settings, name, token)),
-        (Action::Stop, Control::Process) => Some(kill_daemon()),
+        (Action::Stop, Control::LaunchAgent) if ctl.layout.agent_plist().is_file() => {
+            Some(ctl.stop_bundled())
+        }
+        (Action::Start, Control::LaunchAgent | Control::Process) => {
+            Some(spawn_daemon(ctl, settings, name, token))
+        }
+        (Action::Stop, Control::LaunchAgent | Control::Process) => Some(kill_daemon()),
         (_, Control::None) => Some(Outcome::err(
             "This device cannot run a background daemon. Use a server to reach your files.",
         )),
     };
     // a fresh process needs a moment to open its port
-    if matches!(action, Action::Start) && matches!(control(), Control::Process) {
+    if matches!(action, Action::Start) && !matches!(control(), Control::None) {
         for _ in 0..10 {
             if ctl.status().healthy {
                 break;

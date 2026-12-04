@@ -53,6 +53,27 @@ impl Default for LocalSettings {
     }
 }
 
+/// A folder that the user starred. The sidebar lists it under Bookmarks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bookmark {
+    pub source: crate::state::Source,
+    /// The node of a server. `None` for this device.
+    #[serde(default)]
+    pub node: Option<String>,
+    pub path: String,
+}
+
+impl Bookmark {
+    /// The name that the sidebar shows: the last part of the path, or the node.
+    pub fn label(&self) -> String {
+        let leaf = self.path.trim_end_matches(['/', '\\']);
+        match leaf.rsplit(['/', '\\']).next() {
+            Some(name) if !name.is_empty() => name.to_owned(),
+            _ => self.node.clone().unwrap_or_else(|| "/".to_owned()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
@@ -63,6 +84,8 @@ pub struct AppConfig {
     pub local: LocalSettings,
     #[serde(default)]
     pub dark: Option<bool>,
+    #[serde(default)]
+    pub bookmarks: Vec<Bookmark>,
 }
 
 impl AppConfig {
@@ -299,6 +322,11 @@ mod tests {
                 port: 9090,
             },
             dark: Some(false),
+            bookmarks: vec![Bookmark {
+                source: crate::state::Source::Local,
+                node: None,
+                path: "/home/a/Projects".into(),
+            }],
         };
         assert_eq!(store.save(&config), Ok(()));
         assert_eq!(store.load(), config);

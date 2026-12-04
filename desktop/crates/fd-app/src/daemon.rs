@@ -1,10 +1,10 @@
-//! macOS part of the local daemon: LaunchAgent control and legacy daemon migration for `FileDeck.app`.
+//! macOS part of the local daemon: LaunchAgent control for `FileDeck.app`.
 //!
 //! The app bundle ships `filedeckd` next to the app binary
 //! (`FileDeck.app/Contents/MacOS/filedeckd`) and a migration helper in
-//! `Contents/Resources`. This module finds both, detects the old standalone
-//! daemon, and starts, stops or replaces daemons through `launchctl` and the
-//! helper script. It compiles on every target. Everything that touches the
+//! `Contents/Resources`. This module finds both and starts or stops the bundled
+//! daemon through `launchctl`. The migration helper has no UI. The owner runs it
+//! once from the command line (`--migrate-daemon`). It compiles on every target. Everything that touches the
 //! system goes through [`Layout`] and [`Runner`], so tests run on Linux.
 
 use std::io::{Read, Write};
@@ -16,22 +16,14 @@ use std::time::Duration;
 
 /// Label of the LaunchAgent that runs the bundled daemon.
 pub const AGENT_LABEL: &str = "solutions.dynacom.filedeck.agent";
-/// Binary of the old standalone daemon.
-pub const LEGACY_BINARY: &str = "/Library/Application Support/dynacom-filedeck/bin/filedeckd";
-/// Folder with the old system LaunchDaemon plists.
-pub const LEGACY_PLIST_DIR: &str = "/Library/LaunchDaemons";
 /// Default listen port of `filedeckd`.
 pub const DEFAULT_PORT: u16 = 8080;
-/// Exit code of the migration script when root rights are needed.
-pub const EXIT_NEEDS_SUDO: i32 = 10;
 
 /// Paths that the daemon manager reads. Tests build their own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
     pub exe: PathBuf,
     pub home: PathBuf,
-    pub legacy_binary: PathBuf,
-    pub legacy_plist_dir: PathBuf,
 }
 
 impl Layout {
@@ -42,8 +34,6 @@ impl Layout {
                 .or_else(|| std::env::var_os("USERPROFILE"))
                 .map(PathBuf::from)
                 .unwrap_or_default(),
-            legacy_binary: PathBuf::from(LEGACY_BINARY),
-            legacy_plist_dir: PathBuf::from(LEGACY_PLIST_DIR),
         }
     }
 
@@ -81,86 +71,11 @@ impl Layout {
     }
 }
 
-/// Plists in `dir` that belong to the old daemon (`*filedeck*.plist`), sorted.
-pub fn legacy_plists(dir: &Path) -> Vec<PathBuf> {
-    let Ok(read) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut found: Vec<PathBuf> = read
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                n.to_ascii_lowercase().contains("filedeck") && n.ends_with(".plist")
-            })
-        })
-        .collect();
-    found.sort();
-    found
-}
-
-/// Who answers on the daemon port.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Owner {
-    Stopped,
-    Bundled,
-    Legacy,
-    Other,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DaemonStatus {
-    pub legacy_binary: bool,
-    pub legacy_plists: Vec<PathBuf>,
     pub bundled_present: bool,
     pub agent_plist: bool,
     pub healthy: bool,
-}
-
-impl DaemonStatus {
-    pub fn legacy_detected(&self) -> bool {
-        self.legacy_binary || !self.legacy_plists.is_empty()
-    }
-
-    /// A healthy port with a legacy install means the legacy daemon (the
-    /// migration removes the legacy plist, so the two cannot overlap long).
-    pub fn owner(&self) -> Owner {
-        match (self.healthy, self.legacy_detected(), self.agent_plist) {
-            (false, _, _) => Owner::Stopped,
-            (true, true, _) => Owner::Legacy,
-            (true, false, true) => Owner::Bundled,
-            (true, false, false) => Owner::Other,
-        }
-    }
-
-    /// Plain lines for the Settings card.
-    pub fn lines(&self) -> Vec<String> {
-        let legacy = if self.legacy_detected() {
-            let mut what = Vec::new();
-            if self.legacy_binary {
-                what.push(LEGACY_BINARY.to_owned());
-            }
-            what.extend(self.legacy_plists.iter().map(|p| p.display().to_string()));
-            format!("Legacy standalone daemon: detected ({})", what.join(", "))
-        } else {
-            "Legacy standalone daemon: not found".to_owned()
-        };
-        let app = match (self.bundled_present, self.owner()) {
-            (false, _) => "FileDeck.app daemon: bundled filedeckd not found (run the packaged app)",
-            (true, Owner::Bundled) => "FileDeck.app daemon: running",
-            (true, Owner::Legacy) => {
-                "FileDeck.app daemon: not running (the legacy daemon holds the port)"
-            }
-            (true, Owner::Other) => "FileDeck.app daemon: port answered by another process",
-            (true, Owner::Stopped) => "FileDeck.app daemon: stopped",
-        };
-        let agent = if self.agent_plist {
-            "LaunchAgent: installed"
-        } else {
-            "LaunchAgent: not installed"
-        };
-        vec![legacy, app.to_owned(), agent.to_owned()]
-    }
 }
 
 /// True when something on `127.0.0.1:port` answers `GET /healthz` with 200.
@@ -191,8 +106,6 @@ pub fn health_ok(port: u16) -> bool {
 
 pub fn probe(layout: &Layout, healthy: bool) -> DaemonStatus {
     DaemonStatus {
-        legacy_binary: layout.legacy_binary.is_file(),
-        legacy_plists: legacy_plists(&layout.legacy_plist_dir),
         bundled_present: layout.bundled_daemon().is_file(),
         agent_plist: layout.agent_plist().is_file(),
         healthy,
@@ -222,11 +135,10 @@ impl Runner for SystemRunner {
     }
 }
 
-/// Result of a Start, Stop or Replace action, shown in the card.
+/// Result of a Start or Stop action. The card shows it only when it failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
     pub ok: bool,
-    pub needs_sudo: bool,
     pub message: String,
 }
 
@@ -234,14 +146,12 @@ impl Outcome {
     pub fn ok(message: impl Into<String>) -> Self {
         Self {
             ok: true,
-            needs_sudo: false,
             message: message.into(),
         }
     }
     pub fn err(message: impl Into<String>) -> Self {
         Self {
             ok: false,
-            needs_sudo: false,
             message: message.into(),
         }
     }
@@ -299,9 +209,7 @@ impl DaemonCtl {
         }
         let plist = self.layout.agent_plist();
         if !plist.is_file() {
-            return Outcome::err(
-                "The LaunchAgent is not installed. Press Install or Replace daemon first.",
-            );
+            return Outcome::err("The LaunchAgent is not installed.");
         }
         let domain = match self.gui_domain() {
             Ok(d) => d,
@@ -340,42 +248,14 @@ impl DaemonCtl {
             Err(e) => Outcome::err(e),
         }
     }
-
-    /// Runs the migration helper. `dry_run` only prints the plan.
-    pub fn replace_legacy(&self, dry_run: bool) -> Outcome {
-        let script = self.layout.migration_script();
-        if !script.is_file() {
-            return Outcome::err(format!(
-                "Migration helper not found at {}. Use the packaged FileDeck.app.",
-                script.display()
-            ));
-        }
-        let mut argv = vec![script.display().to_string()];
-        argv.extend(migration_args(&self.layout, dry_run));
-        match self.runner.run("bash", &argv) {
-            Ok((0, out)) => Outcome::ok(tail(&out, 8)),
-            Ok((EXIT_NEEDS_SUDO, out)) => Outcome {
-                ok: false,
-                needs_sudo: true,
-                message: tail(&out, 8),
-            },
-            Ok((code, out)) => {
-                Outcome::err(format!("Migration failed ({code}): {}", tail(&out, 8)))
-            }
-            Err(e) => Outcome::err(e),
-        }
-    }
 }
 
-/// Arguments for the migration helper: the bundle that holds this binary and the dry-run flag.
-fn migration_args(layout: &Layout, dry_run: bool) -> Vec<String> {
+/// Arguments for the migration helper: the bundle that holds this binary.
+fn migration_args(layout: &Layout) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(app) = layout.app_bundle() {
         out.push("--app".to_owned());
         out.push(app.display().to_string());
-    }
-    if dry_run {
-        out.push("--dry-run".to_owned());
     }
     out
 }
@@ -424,7 +304,7 @@ pub fn run_cli(action: CliAction, layout: &Layout) -> i32 {
             let mut cmd = Command::new("bash");
             cmd.arg(script);
             if !own_app {
-                cmd.args(migration_args(layout, false));
+                cmd.args(migration_args(layout));
             }
             cmd.args(rest);
             match cmd.status() {
@@ -528,10 +408,6 @@ mod tests {
         Layout {
             exe: s.0.join("FileDeck.app/Contents/MacOS/filedeck"),
             home: s.0.join("home"),
-            legacy_binary: s
-                .0
-                .join("Library/Application Support/dynacom-filedeck/bin/filedeckd"),
-            legacy_plist_dir: s.0.join("Library/LaunchDaemons"),
         }
     }
 
@@ -557,30 +433,17 @@ mod tests {
     }
 
     #[test]
-    fn detects_legacy_and_agent_state() {
+    fn detects_the_bundle_and_agent_state() {
         let s = Scratch::new("detect");
         let l = bundle(&s);
         let clean = probe(&l, false);
-        assert!(!clean.legacy_detected());
         assert!(clean.bundled_present);
-        assert_eq!(clean.owner(), Owner::Stopped);
+        assert!(!clean.agent_plist);
+        assert!(!clean.healthy);
 
-        s.touch("Library/LaunchDaemons/com.example.other.plist");
-        let plist = s.touch("Library/LaunchDaemons/solutions.dynacom.filedeck.agent.plist");
-        s.touch("Library/Application Support/dynacom-filedeck/bin/filedeckd");
-        let legacy = probe(&l, true);
-        assert_eq!(legacy.legacy_plists, vec![plist]);
-        assert!(legacy.legacy_binary);
-        assert_eq!(legacy.owner(), Owner::Legacy);
-        assert!(legacy.lines()[0].contains("detected"));
-
-        let _ = std::fs::remove_file(&legacy.legacy_plists[0]);
-        let _ = std::fs::remove_file(&l.legacy_binary);
         s.touch("home/Library/LaunchAgents/solutions.dynacom.filedeck.agent.plist");
         let mine = probe(&l, true);
-        assert_eq!(mine.owner(), Owner::Bundled);
-        assert!(mine.lines()[1].contains("running"));
-        assert!(mine.lines()[2].contains("installed"));
+        assert!(mine.agent_plist && mine.healthy);
     }
 
     #[test]
@@ -603,8 +466,6 @@ mod tests {
         let l = Layout {
             exe: PathBuf::from("/nonexistent/FileDeck.app/Contents/MacOS/filedeck"),
             home: PathBuf::new(),
-            legacy_binary: PathBuf::new(),
-            legacy_plist_dir: PathBuf::new(),
         };
         assert_eq!(run_cli(CliAction::Daemon(Vec::new()), &l), 2);
         assert_eq!(run_cli(CliAction::Migrate(Vec::new()), &l), 2);
@@ -660,35 +521,6 @@ mod tests {
             calls[4],
             "launchctl bootout gui/501/solutions.dynacom.filedeck.agent"
         );
-    }
-
-    #[test]
-    fn replace_maps_exit_codes() {
-        let s = Scratch::new("replace");
-        let l = bundle(&s);
-        let app = s.0.join("FileDeck.app").display().to_string();
-        let fake = Fake::new(&[
-            (0, "done\nhealthy\n"),
-            (EXIT_NEEDS_SUDO, "run: sudo launchctl bootout x\n"),
-            (1, "boom"),
-        ]);
-        let ctl = DaemonCtl {
-            layout: l,
-            runner: fake.clone(),
-            port: 1,
-        };
-        let ok = ctl.replace_legacy(true);
-        assert!(ok.ok && ok.message.contains("healthy"));
-        let sudo = ctl.replace_legacy(false);
-        assert!(!sudo.ok && sudo.needs_sudo && sudo.message.contains("sudo launchctl"));
-        let bad = ctl.replace_legacy(false);
-        assert!(!bad.ok && !bad.needs_sudo && bad.message.contains("boom"));
-        let calls = fake.calls();
-        assert!(
-            calls[0].ends_with(&format!("--app {app} --dry-run")),
-            "{calls:?}"
-        );
-        assert!(calls[1].ends_with(&format!("--app {app}")));
     }
 
     #[test]

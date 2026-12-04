@@ -29,6 +29,9 @@ use crate::multiwin::{
 use crate::worker::{Job, Jobs, Payload, Request, Response, Ticket};
 use crate::workspace::{DropTarget, Dropped, Geometry, PanelId, Side, TabId, Workspace};
 
+mod shell;
+pub use shell::{Pane, PanelMenu, SortKey, ThemeMode};
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod update;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -61,8 +64,8 @@ impl Tab {
         match self {
             Tab::Devices | Tab::AddServer => "Devices",
             Tab::Browse => "Browse",
-            Tab::Sizes => "Sizes",
-            Tab::Pressure => "Disk",
+            Tab::Sizes => "Storage",
+            Tab::Pressure => "Disk pressure",
             Tab::Cleanup => "Cleanup",
             Tab::Settings => "Settings",
         }
@@ -170,6 +173,18 @@ pub struct ViewData {
     pub loaded: Flags,
     pub loading: Flags,
     pub loading_nodes: bool,
+    /// The folders that Back returns to, newest last.
+    pub back: Vec<String>,
+    /// The folders that Forward returns to, newest last.
+    pub forward: Vec<String>,
+    pub sort: SortKey,
+    pub sort_desc: bool,
+    /// Hidden files (names that start with a dot) show in the table.
+    pub show_hidden: bool,
+    /// The inline filter bar is open.
+    pub search_open: bool,
+    /// The preview or properties pane under the table.
+    pub pane: Pane,
     /// Stops the size walk of this tab. Set when the tab moves on or closes.
     walk_cancel: Option<Arc<AtomicBool>>,
 }
@@ -205,6 +220,13 @@ impl Default for ViewData {
             loaded: Flags::default(),
             loading: Flags::default(),
             loading_nodes: false,
+            back: Vec::new(),
+            forward: Vec::new(),
+            sort: SortKey::Name,
+            sort_desc: false,
+            show_hidden: true,
+            search_open: false,
+            pane: Pane::None,
             walk_cancel: None,
         }
     }
@@ -231,6 +253,8 @@ impl ViewData {
         self.list_error = None;
         self.loaded = Flags::default();
         self.loading = Flags::default();
+        self.back.clear();
+        self.forward.clear();
     }
 
     /// True while any fetch of this tab is out.
@@ -274,8 +298,14 @@ pub struct AppState {
     blank: ViewData,
     /// The tab that the pointer holds, while a drag runs.
     pub drag: Option<TabDrag>,
-    /// Which panel has its "new tab" menu open.
-    pub add_menu: Option<PanelId>,
+    /// The menu that a panel toolbar button has open.
+    pub panel_menu: Option<(PanelId, PanelMenu)>,
+    /// The folded parts of the sidebar, by key.
+    pub side_closed: BTreeSet<String>,
+    /// Compare the names of two folder panels.
+    pub compare: bool,
+    /// The Jobs card at the bottom of the page is open.
+    pub jobs_open: bool,
     geometry: Mutex<Geometry>,
     /// The theme the last view drew with: 0 unknown, 1 light, 2 dark.
     drawn_dark: AtomicU8,
@@ -307,8 +337,7 @@ pub struct AppState {
     pub local: Option<LocalStatus>,
     pub local_busy: bool,
     pub daemon_ctl: DaemonCtl,
-    /// The macOS legacy daemon migration block. On by default on macOS only.
-    pub show_daemon_card: bool,
+    /// Why the last Start or Stop failed. Empty when it worked.
     pub daemon_message: Vec<String>,
     pub shared_path: TextEdit,
 
@@ -413,7 +442,10 @@ impl AppState {
             views: BTreeMap::new(),
             blank: ViewData::default(),
             drag: None,
-            add_menu: None,
+            panel_menu: None,
+            side_closed: BTreeSet::new(),
+            compare: false,
+            jobs_open: false,
             geometry: Mutex::new(Geometry::default()),
             drawn_dark: AtomicU8::new(0),
             appearance_sent: None,
@@ -435,7 +467,6 @@ impl AppState {
             local: None,
             local_busy: false,
             daemon_ctl,
-            show_daemon_card: cfg!(target_os = "macos"),
             daemon_message: Vec::new(),
             shared_path: TextEdit::new(&shared),
             server_name: TextEdit::new(""),
@@ -976,6 +1007,7 @@ impl AppState {
         self.ws.set_kind(id, tab);
         self.confirm_remove = None;
         self.drawer_open = false;
+        self.panel_menu = None;
         if tab.is_data() && self.cur().source.is_none() {
             // a view of files always looks at something: at this device until told otherwise
             self.select_source(Source::Local);
@@ -1131,6 +1163,7 @@ impl AppState {
     /// [`AppState::select_source`] that also opens a node and a folder, for a tab that moved here.
     fn select_source_at(&mut self, source: Source, node: Option<String>, path: String) {
         self.drawer_open = false;
+        self.panel_menu = None;
         if source == Source::Local {
             let name = self.device.name.clone();
             let backend = self.local_backend();
@@ -1223,6 +1256,17 @@ impl AppState {
     }
 
     pub fn open_dir(&mut self, path: String) {
+        let v = self.vm();
+        if v.current_path != path {
+            let now = v.current_path.clone();
+            v.back.push(now);
+            v.forward.clear();
+        }
+        self.load_dir(path);
+    }
+
+    /// Shows a folder in the focused tab without touching the history.
+    fn load_dir(&mut self, path: String) {
         let v = self.vm();
         v.cancel_walk();
         v.generation += 1;
@@ -1578,7 +1622,11 @@ impl AppState {
     /// Focuses a tab. Presses inside a panel call this first, so an action works on the tab
     /// that the user pressed in, not on the one that had focus before.
     pub fn focus_tab(&mut self, tab: TabId) {
+        let before = self.ws.focus;
         if self.ws.activate(tab) {
+            if self.ws.focus != before {
+                self.panel_menu = None;
+            }
             self.ensure_loaded_in(tab);
         }
     }
@@ -1592,7 +1640,7 @@ impl AppState {
             .and_then(|p| p.active_tab())
             .map(|t| t.id);
         let spec = from.map(|id| self.spec_of(id));
-        self.add_menu = None;
+        self.panel_menu = None;
         let Some(id) = self.ws.add_tab(panel, kind) else {
             return;
         };
@@ -1608,14 +1656,6 @@ impl AppState {
         }
     }
 
-    pub fn toggle_add_menu(&mut self, panel: PanelId) {
-        self.add_menu = if self.add_menu == Some(panel) {
-            None
-        } else {
-            Some(panel)
-        };
-    }
-
     /// Closes a tab. The last tab of a window comes back as Devices in the first window, and
     /// closes a torn-off window.
     pub fn close_tab(&mut self, tab: TabId) {
@@ -1629,7 +1669,7 @@ impl AppState {
     }
 
     fn after_tab_left(&mut self) {
-        self.add_menu = None;
+        self.panel_menu = None;
         if self.ws.is_empty() {
             if self.torn_off {
                 self.want_quit = true;
@@ -1734,7 +1774,7 @@ impl AppState {
             return;
         };
         self.focus_tab(tab);
-        self.add_menu = None;
+        self.panel_menu = None;
         self.drag = Some(TabDrag {
             tab,
             from,
@@ -1921,14 +1961,12 @@ impl AppState {
     }
 
     pub(crate) fn apply_daemon_outcome(&mut self, out: daemon::Outcome) {
-        let mut lines: Vec<String> = out.message.lines().map(str::to_owned).collect();
-        if out.needs_sudo {
-            lines.push(
-                "Root rights are needed. Run the command above in Terminal, then press Replace again."
-                    .to_owned(),
-            );
-        }
-        self.daemon_message = lines;
+        // only a failure shows a message: a working daemon needs no comment
+        self.daemon_message = if out.ok {
+            Vec::new()
+        } else {
+            out.message.lines().map(str::to_owned).collect()
+        };
         // only a Start that worked means that this app owns the daemon
         if std::mem::take(&mut self.sharing_start_pending) && out.ok {
             self.started_for_sharing = true;
@@ -1947,10 +1985,6 @@ impl AppState {
 
     pub fn stop_daemon(&mut self) {
         self.local_action(Action::Stop);
-    }
-
-    pub fn replace_legacy_daemon(&mut self) {
-        self.local_action(Action::ReplaceLegacy);
     }
 
     pub fn refresh_daemon(&mut self) {
