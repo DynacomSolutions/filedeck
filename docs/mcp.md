@@ -559,6 +559,30 @@ What the server keeps, and what a client gets when it is gone:
 | Event ids | Not kept. An id is made from the URI and the revision: the same URI and revision give the same id. | A repeat is dropped by `eventId`. After a hub restart the client sees a gap (a new `streamId`) and does baseline reads. |
 | Domain journal cursor | In the agent: see the first row. The hub keeps none. | A `reset` event, as in the first row. It has nothing to do with the event ids of the notifications. |
 
+## Grants for runtime subscriptions
+
+Use one grant and token for each runtime, even when both runtimes follow the
+same resources. A grant can expose the node list, node status, scan lists and
+job lists with these exact resource entries.
+
+- `filedeck://nodes`
+- `filedeck://nodes/{node}/status`
+- `filedeck://nodes/{node}/scans`
+- `filedeck://nodes/{node}/jobs`
+- `filedeck://hub/jobs`
+
+List only the tools that the runtime needs. The `filedeck_nodes` tool can
+return network sources with this scope. Node names come from the
+`filedeck://nodes` resource because the grant gives no node prefix.
+The node and hub job lists include job metadata. Access to an individual job
+URI also requires a grant that names the job's node.
+
+Use `params._meta.eventId` when you dispatch work. The nested copy is for
+FileDeck clients that used it before contract 2. Read the updated resource
+to get its state, and keep the notification and read result together.
+The snapshot can have a newer revision when another update occurs before
+the read. After a stream gap, subscribe again and read a new baseline.
+
 ## Commissioning list
 
 This list is what a client records when it commissions a FileDeck connection. The names and URIs are exact.
