@@ -644,39 +644,45 @@ pub(crate) fn crumb_label(index: usize, crumb: &local_fs::Crumb) -> String {
     }
 }
 
-/// The width of the menu card, and the gap that it keeps from the edge of its panel.
+/// The widest menu card, and the gap that it keeps from the edge of its panel.
 const MENU_W: f32 = 220.0;
+const MENU_MIN_W: f32 = 120.0;
 const MENU_EDGE: f32 = 6.0;
 
-/// A layer behind the open menu of this panel. A press on it closes the menu.
-pub(crate) fn menu_backdrop(s: &AppState, panel: PanelId) -> Option<El> {
-    let (open, _) = s.panel_menu?;
-    (open == panel).then(|| {
-        el().key(format!("menu-backdrop-{panel}"))
+/// A layer over the whole window, behind the open menu card. A press anywhere outside the card
+/// closes the menu: in the header, the sidebar, the drawer or any panel.
+pub(crate) fn menu_backdrop(s: &AppState) -> Option<El> {
+    s.panel_menu?;
+    Some(
+        el().key("menu-backdrop")
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .on_press(|s: &mut AppState| s.panel_menu = None)
-    })
+            .on_press(|s: &mut AppState| s.panel_menu = None),
+    )
 }
 
-/// The menu that a toolbar button of this panel has open, as a card over the panel.
-pub(crate) fn menu_overlay(s: &AppState, p: &Palette, panel: PanelId, phone: bool) -> Option<El> {
-    let (open, kind) = s.panel_menu?;
-    if open != panel {
-        return None;
-    }
+/// The open menu as a card in window coordinates, over its panel as the last frame laid it out.
+pub(crate) fn menu_overlay(s: &AppState, p: &Palette, phone: bool) -> Option<El> {
+    let (panel, kind) = s.panel_menu?;
+    let rect = s
+        .geometry()
+        .panels
+        .iter()
+        .find(|(id, _)| *id == panel)
+        .map(|(_, r)| *r)?;
     let tab = s.ws.panel(panel)?.active_tab()?;
     let v = s.view_of(tab.id);
     let tid = tab.id;
-    let narrow = phone || panel_width(s, panel).is_some_and(|w| w < NARROW);
+    let narrow = phone || rect[2] < NARROW;
     let chips_h = if s.ws.panel(panel).is_some_and(|x| x.tabs.len() > 1) {
         CHIPS_H
     } else {
         0.0
     };
     let size = if phone { TOUCH - 4.0 } else { TOOL_H };
+    let card_w = (rect[2] - 16.0).clamp(MENU_MIN_W, MENU_W);
     let mut menu = col()
         .key(format!("menu-{panel}"))
-        .w(MENU_W)
+        .w(card_w)
         .gap(1.0)
         .padding(4.0)
         .radius(RADIUS)
@@ -832,7 +838,6 @@ pub(crate) fn menu_overlay(s: &AppState, p: &Palette, panel: PanelId, phone: boo
         }
     }
     // the card stays inside its panel, also on a phone and in a narrow split panel
-    let room = panel_width(s, panel).unwrap_or(360.0);
-    let x = x.min(room - MENU_W - MENU_EDGE).max(MENU_EDGE);
-    Some(menu.absolute(x, top))
+    let x = x.min(rect[2] - card_w - MENU_EDGE).max(MENU_EDGE);
+    Some(menu.absolute(rect[0] + x, rect[1] + top))
 }

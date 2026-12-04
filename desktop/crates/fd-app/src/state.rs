@@ -1009,6 +1009,7 @@ impl AppState {
         self.ws.set_kind(id, tab);
         self.confirm_remove = None;
         self.drawer_open = false;
+        self.panel_menu = None;
         if tab.is_data() && self.cur().source.is_none() {
             // a view of files always looks at something: at this device until told otherwise
             self.select_source(Source::Local);
@@ -1164,6 +1165,7 @@ impl AppState {
     /// [`AppState::select_source`] that also opens a node and a folder, for a tab that moved here.
     fn select_source_at(&mut self, source: Source, node: Option<String>, path: String) {
         self.drawer_open = false;
+        self.panel_menu = None;
         if source == Source::Local {
             let name = self.device.name.clone();
             let backend = self.local_backend();
@@ -1622,7 +1624,11 @@ impl AppState {
     /// Focuses a tab. Presses inside a panel call this first, so an action works on the tab
     /// that the user pressed in, not on the one that had focus before.
     pub fn focus_tab(&mut self, tab: TabId) {
+        let before = self.ws.focus;
         if self.ws.activate(tab) {
+            if self.ws.focus != before {
+                self.panel_menu = None;
+            }
             self.ensure_loaded_in(tab);
         }
     }

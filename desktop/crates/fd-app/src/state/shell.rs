@@ -224,6 +224,20 @@ impl AppState {
         };
     }
 
+    /// Focuses a panel. A menu that another panel has open closes.
+    pub fn focus_panel(&mut self, panel: PanelId) {
+        if self.ws.focus != panel {
+            self.panel_menu = None;
+        }
+        self.ws.focus_panel(panel);
+    }
+
+    /// Opens or closes the drawer of a phone. Any open toolbar menu closes.
+    pub fn toggle_drawer(&mut self) {
+        self.panel_menu = None;
+        self.drawer_open = !self.drawer_open;
+    }
+
     /// Opens a view in a new panel beside `panel`, at the same place.
     pub fn open_panel(&mut self, panel: PanelId, kind: Tab) {
         self.panel_menu = None;

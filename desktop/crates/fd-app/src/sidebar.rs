@@ -638,7 +638,10 @@ pub(crate) fn drawer(s: &AppState, p: &Palette, top: f32, bottom: f32) -> El {
         .key("drawer-scrim")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(theme::rgba(0, 0, 0, 0.5))
-        .on_press(|s: &mut AppState| s.drawer_open = false);
+        .on_press(|s: &mut AppState| {
+            s.drawer_open = false;
+            s.panel_menu = None;
+        });
     let sheet = col()
         .key("drawer")
         .pin(Some(0.0), Some(0.0), None, Some(0.0))

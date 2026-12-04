@@ -1102,10 +1102,48 @@ fn a_split_panel_keeps_cleanup_split_and_tab_inside_the_window() {
 
 const PHONE: (f32, f32) = (390.0, 844.0);
 
-fn phone_runtime(name: &str, size: (f32, f32)) -> Runtime<AppState> {
-    let dir = scratch(name);
-    let home = crate::shots_tests::fixture(&dir);
-    run(crate::shots_tests::state(&home, true, true), size)
+/// A scratch folder that goes away when the test ends, also when it fails.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn phone_runtime(name: &str, size: (f32, f32)) -> (Runtime<AppState>, Scratch) {
+    let dir = Scratch(scratch(name));
+    let home = crate::shots_tests::fixture(&dir.0);
+    (run(crate::shots_tests::state(&home, true, true), size), dir)
+}
+
+fn desktop_runtime(name: &str, split: bool) -> (Runtime<AppState>, Scratch) {
+    let dir = Scratch(scratch(name));
+    let home = crate::shots_tests::fixture(&dir.0);
+    let mut s = crate::shots_tests::state(&home, false, true);
+    if split {
+        let panel = s.ws.focus;
+        s.split_panel(panel);
+    }
+    (run(s, (1280.0, 800.0)), dir)
+}
+
+fn press_at(rt: &mut Runtime<AppState>, x: f32, y: f32) {
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+}
+
+fn no_menu_card(rt: &Runtime<AppState>) {
+    assert!(rt.state.panel_menu.is_none());
+    assert!(
+        !rt.elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .any(|e| e.key.as_deref().is_some_and(|k| k.starts_with("menu-"))),
+        "a menu card is still drawn"
+    );
 }
 
 #[test]
@@ -1115,7 +1153,7 @@ fn a_phone_draws_the_new_view_and_more_menus_inside_the_screen() {
         ("btn-view", "view-sort-name", crate::state::PanelMenu::View),
         ("btn-more", "more-refresh", crate::state::PanelMenu::More),
     ] {
-        let mut rt = phone_runtime("phone-menu", PHONE);
+        let (mut rt, _dir) = phone_runtime("phone-menu", PHONE);
         let id = rt.state.ws.focus;
         let (button, first_item) = if button == "add-" {
             (format!("add-{id}"), format!("add-{id}-{first_item}"))
@@ -1149,7 +1187,7 @@ fn a_phone_draws_the_new_view_and_more_menus_inside_the_screen() {
 
 #[test]
 fn a_phone_menu_answers_a_press_on_an_item_and_closes() {
-    let mut rt = phone_runtime("phone-menu-item", PHONE);
+    let (mut rt, _dir) = phone_runtime("phone-menu-item", PHONE);
     let id = rt.state.ws.focus;
     tap(&mut rt, "btn-view");
     tap(&mut rt, "view-sort-size");
@@ -1160,7 +1198,7 @@ fn a_phone_menu_answers_a_press_on_an_item_and_closes() {
 
 #[test]
 fn a_press_outside_a_phone_menu_closes_it() {
-    let mut rt = phone_runtime("phone-menu-outside", PHONE);
+    let (mut rt, _dir) = phone_runtime("phone-menu-outside", PHONE);
     tap(&mut rt, "btn-more");
     assert!(rt.state.panel_menu.is_some());
     // a spot in the file table, left of and below the card
@@ -1172,8 +1210,99 @@ fn a_press_outside_a_phone_menu_closes_it() {
 }
 
 #[test]
+fn a_phone_menu_closes_when_the_drawer_opens_and_a_view_opens() {
+    let (mut rt, _dir) = phone_runtime("phone-menu-drawer", PHONE);
+    tap(&mut rt, "btn-more");
+    assert!(rt.state.panel_menu.is_some());
+    // the press on the top bar reaches the backdrop first and closes the menu
+    tap(&mut rt, "btn-drawer");
+    no_menu_card(&rt);
+    // a menu that opens again closes when the drawer opens, and when the view changes
+    let id = rt.state.ws.focus;
+    rt.update(|s, _| s.toggle_menu(id, crate::state::PanelMenu::More));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.panel_menu.is_some());
+    rt.update(|s, _| s.toggle_drawer());
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    no_menu_card(&rt);
+    rt.update(|s, _| s.toggle_drawer());
+    rt.update(|s, _| s.toggle_menu(id, crate::state::PanelMenu::More));
+    rt.update(|s, _| s.set_tab(Tab::Sizes));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    no_menu_card(&rt);
+    assert_eq!(rt.state.tab(), Tab::Sizes);
+}
+
+#[test]
+fn a_press_in_another_split_panel_closes_a_desktop_menu() {
+    let (mut rt, _dir) = desktop_runtime("desk-menu-split", true);
+    let order = rt.state.ws.panel_order();
+    let (first, second) = (order[0], order[1]);
+    rt.update(|s, _| s.focus_panel(first));
+    rt.frame(1.0 / 60.0);
+    tap(&mut rt, "btn-view");
+    assert_eq!(
+        rt.state.panel_menu.map(|(p, _)| p),
+        Some(first),
+        "View opened in the first panel"
+    );
+    let [x, y, w, h] = rect(&rt, &format!("panel-{second}"));
+    press_at(&mut rt, x + w / 2.0, y + h * 0.7);
+    no_menu_card(&rt);
+}
+
+#[test]
+fn a_press_on_the_sidebar_closes_a_desktop_menu() {
+    let (mut rt, _dir) = desktop_runtime("desk-menu-sidebar", false);
+    tap(&mut rt, "btn-view");
+    assert!(rt.state.panel_menu.is_some());
+    let key = Tab::Sizes.key();
+    let Some((x, y)) = rt.find(key) else {
+        panic!("{key} missing");
+    };
+    press_at(&mut rt, x, y);
+    no_menu_card(&rt);
+}
+
+#[test]
+fn a_press_on_the_header_closes_a_desktop_menu() {
+    for target in ["hdr-servers", ""] {
+        let (mut rt, _dir) = desktop_runtime("desk-menu-header", false);
+        tap(&mut rt, "btn-view");
+        assert!(rt.state.panel_menu.is_some());
+        let (x, y) = if target.is_empty() {
+            // a blank spot of the header, right of the buttons
+            let [hx, hy, hw, hh] = rect(&rt, "header");
+            (hx + hw * 0.5, hy + hh / 2.0)
+        } else {
+            let Some(at) = rt.find(target) else {
+                panic!("{target} missing");
+            };
+            at
+        };
+        press_at(&mut rt, x, y);
+        no_menu_card(&rt);
+    }
+}
+
+#[test]
+fn a_menu_card_keeps_inside_a_very_narrow_panel() {
+    let (mut rt, _dir) = phone_runtime("narrow-menu", (200.0, 844.0));
+    let id = rt.state.ws.focus;
+    // the toolbar is wider than this panel, so the button is out of reach: open it in code
+    rt.update(|s, _| s.toggle_menu(id, crate::state::PanelMenu::More));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    let card = rect(&rt, &format!("menu-{id}"));
+    assert!(card[0] >= 0.0 && card[0] + card[2] <= 200.0, "{card:?}");
+}
+
+#[test]
 fn the_node_picker_fits_a_phone() {
-    let mut rt = phone_runtime("phone-node", PHONE);
+    let (mut rt, _dir) = phone_runtime("phone-node", PHONE);
     let id = rt.state.ws.focus;
     tap(&mut rt, "addr-node");
     assert_eq!(
@@ -1186,12 +1315,7 @@ fn the_node_picker_fits_a_phone() {
 
 #[test]
 fn a_press_outside_a_desktop_menu_closes_it() {
-    let dir = scratch("desk-menu-outside");
-    let home = crate::shots_tests::fixture(&dir);
-    let mut rt = run(
-        crate::shots_tests::state(&home, false, true),
-        (1280.0, 800.0),
-    );
+    let (mut rt, _dir) = desktop_runtime("desk-menu-outside", false);
     tap(&mut rt, "btn-view");
     assert!(rt.state.panel_menu.is_some());
     rt.pointer_down(900.0, 600.0);

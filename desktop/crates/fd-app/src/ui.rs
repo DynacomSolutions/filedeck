@@ -375,24 +375,19 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .child(sidebar::sidebar(s, &p, top, bottom))
             .child(work)
             .child(cutout_strip("cutout-right", right, p.bg));
+        root = with_menu(root, s, &p, false);
         if let Some(g) = drag_ghost(s, &p) {
             root = root.child(g);
         }
         root
     } else {
         let body = match s.ws.focused_tab() {
-            Some(t) => with_menu(
-                panel_of_tab(
-                    s,
-                    &p,
-                    s.ws.focus,
-                    &t,
-                    suffix.get(&t.id).cloned().unwrap_or_default(),
-                    true,
-                ),
+            Some(t) => panel_of_tab(
                 s,
                 &p,
                 s.ws.focus,
+                &t,
+                suffix.get(&t.id).cloned().unwrap_or_default(),
                 true,
             ),
             None => el(),
@@ -416,6 +411,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .child(cutout_strip("cutout-left", left, p.surface))
             .child(page)
             .child(cutout_strip("cutout-right", right, p.surface));
+        root = with_menu(root, s, &p, true);
         if s.drawer_open {
             root = root.child(sidebar::drawer(s, &p, top, bottom));
         }
@@ -724,7 +720,7 @@ fn top_bar(s: &AppState, p: &Palette, top: f32) -> El {
                         s.drawer_open,
                         p,
                     )
-                    .on_press(|s: &mut AppState| s.drawer_open = !s.drawer_open),
+                    .on_press(|s: &mut AppState| s.toggle_drawer()),
                 )
                 .child(el().grow(1.0))
                 .child(glyph(&icons::MARK, 22.0, p.fg).key("brand-mark"))
@@ -775,7 +771,7 @@ fn panel_strip(s: &AppState, p: &Palette) -> El {
                 .fill(if on { p.accent_tint } else { p.surface })
                 .border(1.0, if on { p.accent_line } else { p.border })
                 .motion(motion::SNAPPY)
-                .on_press(move |s: &mut AppState| s.ws.focus_panel(id))
+                .on_press(move |s: &mut AppState| s.focus_panel(id))
                 .child(text(panel_label(s, i + 1, tab)).font(CELL_BOLD).color(p.fg)),
         );
     }
@@ -812,7 +808,6 @@ fn workspace(
             let sfx = suffix.get(&t.id).cloned().unwrap_or_default();
             let mut out = panel_of_tab(s, p, *id, t, sfx, phone);
             out = out.key(format!("panel-{id}"));
-            out = with_menu(out, s, p, *id, phone);
             if let Some(mark) = drop_mark(s, p, *id) {
                 out = out.child(mark);
             }
@@ -850,16 +845,17 @@ fn workspace(
     }
 }
 
-/// `panel` with its open toolbar menu over it, and a backdrop that closes the menu.
-fn with_menu(panel: El, s: &AppState, p: &Palette, id: PanelId, phone: bool) -> El {
-    let Some(menu) = panelbar::menu_overlay(s, p, id, phone) else {
-        return panel;
+/// `root` with the open toolbar menu over the whole window, and a backdrop under the card that
+/// closes the menu on any press outside it.
+fn with_menu(root: El, s: &AppState, p: &Palette, phone: bool) -> El {
+    let root = match panelbar::menu_backdrop(s) {
+        Some(back) => root.child(back),
+        None => root,
     };
-    let panel = match panelbar::menu_backdrop(s, id) {
-        Some(back) => panel.child(back),
-        None => panel,
-    };
-    panel.child(menu)
+    match panelbar::menu_overlay(s, p, phone) {
+        Some(menu) => root.child(menu),
+        None => root,
+    }
 }
 
 /// One file panel: its two-row header over the view of its active tab.
@@ -894,7 +890,7 @@ fn panel_of_tab(
         // the active panel has a crisp 2 point accent outline; the others a quiet hairline
         .border(1.0, p.border)
         .clip_rounded(RADIUS)
-        .on_press(move |s: &mut AppState| s.ws.focus_panel(id))
+        .on_press(move |s: &mut AppState| s.focus_panel(id))
         .child(panelbar::panel_bar(&c, panel, tab.kind, p))
         .child(body);
     let out = if active {
