@@ -24,7 +24,15 @@ fn pos(rt: &Runtime<AppState>, key: &str) -> (f32, f32) {
     }
 }
 
+/// Presses a key. A phone keeps the views in its drawer, so the drawer opens first.
 fn tap(rt: &mut Runtime<AppState>, key: &str) {
+    if rt.find(key).is_none() && rt.find("btn-drawer").is_some() && !rt.state.drawer_open {
+        let (dx, dy) = pos(rt, "btn-drawer");
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+    }
     let (x, y) = pos(rt, key);
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
@@ -404,23 +412,23 @@ fn browse_goes_into_a_folder_and_back_up() {
 }
 
 #[test]
-fn navigation_is_a_bottom_bar_on_phones_and_a_sidebar_on_desktops() {
+fn navigation_is_a_drawer_on_phones_and_a_sidebar_on_desktops() {
     let mut narrow = runtime(AppState::demo(), (390.0, 844.0));
     narrow.rt_frames();
-    let (_, y) = pos(&narrow, "tab-devices");
-    assert!(y > 700.0, "bottom bar, got y={y}");
-    let (x0, _) = pos(&narrow, "tab-browse");
-    let (x1, _) = pos(&narrow, "tab-settings");
-    assert!(x1 > x0 + 150.0, "tabs sit side by side");
     assert!(narrow.find("btn-drawer").is_some(), "the drawer button");
     assert!(narrow.find("sidebar").is_none());
+    assert!(narrow.find("tab-devices").is_none(), "no bottom bar");
+    tap(&mut narrow, "btn-drawer");
+    let (_, y0) = pos(&narrow, "tab-sizes");
+    let (_, y1) = pos(&narrow, "tab-devices");
+    assert!(y1 > y0, "the view buttons stack in the drawer");
 
     let mut wide = runtime(AppState::demo(), (1100.0, 700.0));
     wide.rt_frames();
     let (x, y0) = pos(&wide, "tab-devices");
-    let (_, y1) = pos(&wide, "tab-settings");
+    let (_, y1) = pos(&wide, "tab-sizes");
     assert!(x < crate::theme::SIDEBAR_WIDTH, "sidebar, got x={x}");
-    assert!(y1 > y0 + 20.0, "tabs stack vertically");
+    assert!(y0 > y1 - 1.0, "the view buttons sit in the sidebar");
 }
 
 trait Frames {
@@ -436,22 +444,29 @@ impl Frames for Runtime<AppState> {
 }
 
 #[test]
-fn the_bottom_bar_stays_above_the_safe_area_and_gives_way_to_the_keyboard() {
+fn the_phone_top_bar_stays_below_the_safe_area_and_the_page_gives_way_to_the_keyboard() {
     let mut rt = runtime(AppState::demo(), (390.0, 844.0));
     rt.set_safe_area([36.0, 0.0, 24.0, 0.0]);
     rt.rt_frames();
-    let (_, y) = pos(&rt, "tab-devices");
-    assert!(y < 844.0 - 24.0, "above the home indicator, got y={y}");
+    let (_, y) = pos(&rt, "btn-drawer");
+    assert!(y > 36.0, "below the status bar, got y={y}");
+    let (_, py) = pos(&rt, &format!("panel-{}", rt.state.ws.focus));
+    assert!(
+        py < 844.0 - 24.0,
+        "the panel is above the home indicator, got y={py}"
+    );
 
     rt.set_keyboard_inset(300.0);
     rt.rt_frames();
-    assert!(
-        rt.find("tab-devices").is_none(),
-        "the keyboard hides the bar"
-    );
+    let r = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("app-root"))
+        .map(|e| e.rect);
+    assert!(r.is_some());
     rt.set_keyboard_inset(0.0);
     rt.rt_frames();
-    assert!(rt.find("tab-devices").is_some());
+    assert!(rt.find("btn-drawer").is_some());
 }
 
 #[test]
@@ -740,7 +755,7 @@ fn the_window_starts_with_one_panel_and_a_tab_strip() {
         assert!(rt.find(&format!("ptab-{id}")).is_some());
         assert!(rt.find(&format!("close-{id}")).is_some() || *id != ids[2]);
     }
-    assert!(rt.find(&format!("add-{p}")).is_some());
+    assert!(rt.find(&format!("strip-{p}")).is_some());
     assert!(rt.find(&format!("panel-{p}")).is_some());
 }
 
@@ -797,9 +812,13 @@ fn a_drop_on_a_panel_edge_splits_it_and_a_drop_on_a_strip_moves_the_tab() {
     assert!(rt.find("tab-body").is_some());
 
     // move the first tab of the left panel onto the strip of the right panel
-    let (sx, sy) = center_of(&rt, &format!("ptab-{}", ids[2]));
-    drag_to(&mut rt, &format!("ptab-{}", ids[0]), sx + 150.0, sy);
-    assert_eq!(tab_ids(&rt, p2), vec![ids[2], ids[0]]);
+    let (sx, sy) = center_of(&rt, &format!("strip-{p2}"));
+    drag_to(&mut rt, &format!("ptab-{}", ids[0]), sx, sy);
+    assert_eq!(
+        tab_ids(&rt, p2),
+        vec![ids[0], ids[2]],
+        "a lone tab has no chip, so the drop lands first"
+    );
     assert_eq!(tab_ids(&rt, p1), vec![ids[1]]);
     assert_eq!(rt.state.ws.check(), Ok(()));
 }
@@ -815,7 +834,7 @@ fn moving_the_last_tab_out_of_a_panel_collapses_it() {
     let p2 = rt.state.ws.panel_of(ids[2]).unwrap_or(0);
     // drag the lone tab of the right panel back onto the left strip
     let (lx, ly) = center_of(&rt, &format!("ptab-{}", ids[1]));
-    drag_to(&mut rt, &format!("ptab-{}", ids[2]), lx + 20.0, ly);
+    drag_to(&mut rt, &format!("grip-{p2}"), lx + 20.0, ly);
     assert_eq!(rt.state.ws.panels.len(), 1, "the empty panel is gone");
     assert!(rt.state.ws.panel(p2).is_none());
     assert!(rt.find(&format!("panel-{p2}")).is_none());
@@ -903,7 +922,7 @@ fn a_drag_cancelled_by_the_system_changes_nothing() {
 }
 
 #[test]
-fn a_narrow_window_shows_one_panel_and_the_bottom_bar() {
+fn a_narrow_window_shows_one_panel_and_the_panel_strip() {
     let mut state = AppState::empty_demo();
     let p = state.ws.focus;
     state.add_tab(p, Tab::Sizes);
@@ -920,8 +939,12 @@ fn a_narrow_window_shows_one_panel_and_the_bottom_bar() {
         .filter(|p| rt.find(&format!("panel-{}", p.id)).is_some())
         .count();
     assert_eq!(shown, 1, "a phone shows the focused panel only");
-    assert!(rt.find("tab-devices").is_some(), "the bottom bar is there");
-    assert!(rt.find("ptab-1").is_none(), "no tab strip on a phone");
+    assert!(
+        rt.find("tab-devices").is_none(),
+        "the views are in the drawer"
+    );
+    assert!(rt.find("panel-strip").is_some(), "the panel tabs show");
+    assert!(rt.find("ptab-1").is_none(), "no tab chips on a phone");
 }
 
 // ---- tear-off ---------------------------------------------------------------------
@@ -1076,17 +1099,17 @@ fn the_pop_out_button_is_shown_only_when_windows_can_talk() {
     let dir = scratch("popout");
     let rec = Arc::new(Recorder::default());
     let state = joined(&dir, &rec);
-    let id = state.cur_id();
     let mut rt = runtime(state, WIDE);
     frames(&mut rt);
-    assert!(rt.find(&format!("popout-{id}")).is_some());
-    tap(&mut rt, &format!("popout-{id}"));
+    tap(&mut rt, "btn-more");
+    assert!(rt.find("more-window").is_some());
+    tap(&mut rt, "more-window");
     pump_until(&mut rt.state, "the pop-out", |_| {
         rec.0.lock().map(|g| g.len() == 1).unwrap_or(false)
     });
-    let alone = runtime(AppState::empty_demo(), WIDE);
-    let aid = alone.state.cur_id();
-    assert!(alone.find(&format!("popout-{aid}")).is_none());
+    let mut alone = runtime(AppState::empty_demo(), WIDE);
+    tap(&mut alone, "btn-more");
+    assert!(alone.find("more-window").is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

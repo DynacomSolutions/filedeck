@@ -1,0 +1,271 @@
+//! State of the web-app shell: folder history, sort order, bookmarks, the folded parts of
+//! the sidebar, the open menu of a panel and the theme mode.
+
+use fd_client::FsEntry;
+
+use super::{AppState, Source, Tab, ViewData};
+use crate::config::Bookmark;
+use crate::workspace::{PanelId, TabId};
+
+/// The column that the file table sorts by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortKey {
+    #[default]
+    Name,
+    Size,
+    Modified,
+}
+
+/// The small pane under the file table of a panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Pane {
+    #[default]
+    None,
+    /// Quick info of the selected row.
+    Preview,
+    /// The properties of the folder or of the selected row.
+    Properties,
+}
+
+/// The menu that a panel toolbar button opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PanelMenu {
+    /// "New": open a view in a new panel.
+    New,
+    /// "View": sort order and hidden files.
+    View,
+    /// "More": window and layout actions.
+    More,
+    /// The node picker of the address bar.
+    Node,
+}
+
+/// What the user chose for the theme: light, dark or follow the system.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeMode {
+    Light,
+    Dark,
+    System,
+}
+
+impl ViewData {
+    /// The entries of the table in sort order, without the ones that a filter or the
+    /// hidden-file switch removes. Folders come first.
+    pub fn shown_entries(&self) -> Vec<&FsEntry> {
+        let needle = self.filter.text.trim().to_lowercase();
+        let mut out: Vec<&FsEntry> = self
+            .entries
+            .iter()
+            .filter(|e| self.show_hidden || !e.name.starts_with('.'))
+            .filter(|e| needle.is_empty() || e.name.to_lowercase().contains(&needle))
+            .collect();
+        out.sort_by(|a, b| {
+            let by = match self.sort {
+                SortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                SortKey::Size => a.size.cmp(&b.size),
+                SortKey::Modified => a.mtime_ms.cmp(&b.mtime_ms),
+            };
+            let by = if self.sort_desc { by.reverse() } else { by };
+            b.is_dir.cmp(&a.is_dir).then(by)
+        });
+        out
+    }
+
+    /// True when a folder above this one in the history exists.
+    pub fn can_back(&self) -> bool {
+        !self.back.is_empty()
+    }
+
+    pub fn can_forward(&self) -> bool {
+        !self.forward.is_empty()
+    }
+}
+
+impl AppState {
+    /// True when the path of `v` is the top of what Up climbs to.
+    pub fn view_at_top(&self, v: &ViewData) -> bool {
+        match v.source {
+            Some(Source::Local) => v.current_path == self.local_home || v.current_path == "/",
+            _ => v.current_path.trim_matches('/').is_empty(),
+        }
+    }
+
+    // ---- history ---------------------------------------------------------
+
+    /// Goes back to the folder that the focused tab showed before.
+    pub fn go_back(&mut self) {
+        let v = self.vm();
+        if let Some(prev) = v.back.pop() {
+            let now = v.current_path.clone();
+            v.forward.push(now);
+            self.load_dir(prev);
+        }
+    }
+
+    /// Goes forward again after a Back.
+    pub fn go_forward(&mut self) {
+        let v = self.vm();
+        if let Some(next) = v.forward.pop() {
+            let now = v.current_path.clone();
+            v.back.push(now);
+            self.load_dir(next);
+        }
+    }
+
+    // ---- sort, hidden files, search, panes --------------------------------
+
+    /// Sorts by a column. A second press on the same column flips the order.
+    pub fn sort_by(&mut self, key: SortKey) {
+        let v = self.vm();
+        if v.sort == key {
+            v.sort_desc = !v.sort_desc;
+        } else {
+            v.sort = key;
+            v.sort_desc = false;
+        }
+    }
+
+    pub fn toggle_hidden(&mut self) {
+        let v = self.vm();
+        v.show_hidden = !v.show_hidden;
+    }
+
+    /// Opens or closes the inline filter bar of the focused tab. Closing clears the filter.
+    pub fn toggle_search(&mut self) {
+        let v = self.vm();
+        v.search_open = !v.search_open;
+        if !v.search_open {
+            v.filter = rune::TextEdit::new("");
+        }
+    }
+
+    /// Shows the preview or properties pane of the focused tab, or hides it again.
+    pub fn toggle_pane(&mut self, pane: Pane) {
+        let v = self.vm();
+        v.pane = if v.pane == pane { Pane::None } else { pane };
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.vm().selected_entry = None;
+    }
+
+    // ---- bookmarks ---------------------------------------------------------
+
+    /// The bookmark of the folder that the focused Browse tab shows, if it has a source.
+    fn here_as_bookmark(&self) -> Option<Bookmark> {
+        let v = self.cur();
+        let source = v.source.clone()?;
+        Some(Bookmark {
+            node: match source {
+                Source::Local => None,
+                Source::Server(_) => v.selected_node.clone(),
+            },
+            source,
+            path: v.current_path.clone(),
+        })
+    }
+
+    pub fn is_bookmarked(&self) -> bool {
+        self.here_as_bookmark()
+            .is_some_and(|b| self.config.bookmarks.contains(&b))
+    }
+
+    /// Stars the folder of the focused tab, or removes its star.
+    pub fn toggle_bookmark(&mut self) {
+        let Some(b) = self.here_as_bookmark() else {
+            return;
+        };
+        if let Some(i) = self.config.bookmarks.iter().position(|x| *x == b) {
+            self.config.bookmarks.remove(i);
+        } else {
+            self.config.bookmarks.push(b);
+        }
+        self.save_config();
+    }
+
+    /// Opens a bookmark in the focused tab, in Browse.
+    pub fn open_bookmark(&mut self, index: usize) {
+        let Some(b) = self.config.bookmarks.get(index).cloned() else {
+            return;
+        };
+        let id = self.cur_id();
+        self.ws.set_kind(id, Tab::Browse);
+        self.select_source_at(b.source, b.node, b.path);
+    }
+
+    pub fn remove_bookmark(&mut self, index: usize) {
+        if index < self.config.bookmarks.len() {
+            self.config.bookmarks.remove(index);
+            self.save_config();
+        }
+    }
+
+    // ---- the sidebar -------------------------------------------------------
+
+    /// False when the user folded this part of the sidebar. Everything starts open.
+    pub fn side_open(&self, key: &str) -> bool {
+        !self.side_closed.contains(key)
+    }
+
+    pub fn toggle_side(&mut self, key: &str) {
+        if !self.side_closed.remove(key) {
+            self.side_closed.insert(key.to_owned());
+        }
+    }
+
+    // ---- panels --------------------------------------------------------------
+
+    /// Opens or closes a menu of a panel. Any other open menu closes.
+    pub fn toggle_menu(&mut self, panel: PanelId, menu: PanelMenu) {
+        self.panel_menu = if self.panel_menu == Some((panel, menu)) {
+            None
+        } else {
+            Some((panel, menu))
+        };
+    }
+
+    /// Opens a view in a new panel beside `panel`, at the same place.
+    pub fn open_panel(&mut self, panel: PanelId, kind: Tab) {
+        self.panel_menu = None;
+        self.split_panel(panel);
+        self.set_tab(kind);
+    }
+
+    /// Closes the active tab of a panel. The panel goes with its last tab.
+    pub fn close_panel(&mut self, panel: PanelId) {
+        let tab: Option<TabId> = self
+            .ws
+            .panel(panel)
+            .and_then(|p| p.active_tab())
+            .map(|t| t.id);
+        if let Some(tab) = tab {
+            self.close_tab(tab);
+        }
+    }
+
+    /// Turns the compare of two panels on or off.
+    pub fn toggle_compare(&mut self) {
+        self.compare = !self.compare;
+    }
+
+    // ---- theme ----------------------------------------------------------------
+
+    pub fn theme_mode(&self) -> ThemeMode {
+        match self.dark_override {
+            Some(true) => ThemeMode::Dark,
+            Some(false) => ThemeMode::Light,
+            None => ThemeMode::System,
+        }
+    }
+
+    pub fn set_theme_mode(&mut self, mode: ThemeMode) {
+        let dark = match mode {
+            ThemeMode::Light => Some(false),
+            ThemeMode::Dark => Some(true),
+            ThemeMode::System => None,
+        };
+        self.dark_override = dark;
+        self.config.dark = dark;
+        self.save_config();
+    }
+}

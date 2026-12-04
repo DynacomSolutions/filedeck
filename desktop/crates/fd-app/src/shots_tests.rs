@@ -112,46 +112,60 @@ pub(crate) fn write(dir: &Path, name: &str, mut rt: Runtime<AppState>, size: (f3
         .unwrap_or_else(|e| panic!("{name}.png: {e}"));
 }
 
+/// A newer release is on offer, so the banner shows.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn offer_update(s: &mut AppState) {
+    s.update.status = crate::state::UpdateStatus::Available(crate::updater::UpdateInfo {
+        version: "0.11.0".to_owned(),
+        tag: "desktop-v0.11.0".to_owned(),
+        page_url: None,
+        package: None,
+    });
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn offer_update(_s: &mut AppState) {}
+
 type Setup = fn(&mut AppState);
 
 fn scenes() -> Vec<(&'static str, Setup)> {
     vec![
-        ("browse", |_| {}),
-        ("browse-subfolder", |s| {
-            let p = format!("{}/Projects/filedeck", s.local_home);
+        ("browse", |s| {
+            let p = format!("{}/Projects", s.local_home);
             s.open_dir(p);
         }),
-        ("sizes", |s| s.set_tab(Tab::Sizes)),
-        ("disk", |s| s.set_tab(Tab::Pressure)),
-        ("cleanup", |s| s.set_tab(Tab::Cleanup)),
-        ("cleanup-trash", |s| {
-            s.set_tab(Tab::Cleanup);
-            let first = s
-                .cur()
-                .cleanup
-                .first()
-                .and_then(|g| g.items.first())
-                .map(|i| i.path.clone());
-            if let Some(p) = first {
-                s.toggle_cleanup_item(&p);
-                s.approve_selected_cleanup();
-            }
-        }),
-        ("devices", |s| s.set_tab(Tab::Devices)),
-        ("add-server", |s| {
-            s.open_add_server();
-            s.server_share_local = true;
-        }),
+        ("browse-home", |_| {}),
         ("split", |s| {
             let panel = s.ws.focus;
             s.split_panel(panel);
             s.set_tab(Tab::Sizes);
         }),
-        ("split-cleanup", |s| {
+        ("split-browse", |s| {
             let panel = s.ws.focus;
             s.split_panel(panel);
-            s.set_tab(Tab::Cleanup);
+            let p = format!("{}/Documents", s.local_home);
+            s.open_dir(p);
         }),
+        ("storage", |s| s.set_tab(Tab::Sizes)),
+        ("disk", |s| s.set_tab(Tab::Pressure)),
+        ("cleanup", |s| s.set_tab(Tab::Cleanup)),
+        ("devices", |s| s.set_tab(Tab::Devices)),
+        ("settings", |s| s.set_tab(Tab::Settings)),
+        ("add-server", |s| {
+            s.open_add_server();
+            s.server_share_local = true;
+        }),
+        ("menu-new", |s| {
+            let panel = s.ws.focus;
+            s.toggle_menu(panel, crate::state::PanelMenu::New);
+        }),
+        ("search", |s| s.toggle_search()),
+        ("starred", |s| {
+            s.toggle_bookmark();
+            let p = format!("{}/Projects", s.local_home);
+            s.open_dir(p);
+        }),
+        ("update-banner", offer_update),
     ]
 }
 
@@ -165,7 +179,7 @@ fn render_web_parity_screenshots() {
     let home = fixture(&dir);
     for dark in [true, false] {
         let theme = if dark { "dark" } else { "light" };
-        let desk = (1280.0_f32, 800.0_f32);
+        let desk = (1440.0_f32, 900.0_f32);
         for (name, setup) in scenes() {
             let mut s = state(&home, false, dark);
             setup(&mut s);
@@ -178,10 +192,10 @@ fn render_web_parity_screenshots() {
         let rt = Runtime::new(s, view, desk, Env::new(true, 1.0));
         write(&dir, &format!("desktop-{theme}-macos-inset"), rt, desk);
 
-        let phone = (360.0_f32, 800.0_f32);
+        let phone = (390.0_f32, 844.0_f32);
         for (name, setup) in scenes()
             .into_iter()
-            .filter(|(n, _)| !n.starts_with("split"))
+            .filter(|(n, _)| !n.starts_with("split") && *n != "update-banner")
         {
             let mut s = state(&home, true, dark);
             setup(&mut s);
@@ -192,6 +206,13 @@ fn render_web_parity_screenshots() {
         s.drawer_open = true;
         let rt = Runtime::new(s, view, phone, Env::new(true, 1.0));
         write(&dir, &format!("mobile-{theme}-drawer"), rt, phone);
+        // two panels on a phone show the strip of panel tabs
+        let mut s = state(&home, true, dark);
+        let panel = s.ws.focus;
+        s.split_panel(panel);
+        s.set_tab(Tab::Sizes);
+        let rt = Runtime::new(s, view, phone, Env::new(true, 1.0));
+        write(&dir, &format!("mobile-{theme}-panels"), rt, phone);
     }
     let _ = fs::remove_dir_all(dir.join("home-fixture"));
 }

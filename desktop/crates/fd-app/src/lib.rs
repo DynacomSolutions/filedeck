@@ -20,6 +20,8 @@ pub mod local;
 pub mod local_fs;
 pub mod mobile;
 pub mod multiwin;
+pub mod panelbar;
+pub mod sidebar;
 pub mod state;
 pub mod theme;
 pub mod ui;

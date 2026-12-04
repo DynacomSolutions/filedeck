@@ -36,6 +36,9 @@ pub struct Palette {
     pub dark: bool,
     /// Page background (`--bg`).
     pub bg: Color,
+    /// The duller band: sidebar section headers and the column header row (`--band`, the
+    /// page background token).
+    pub band: Color,
     /// Header, sidebar and cards (`--surface`).
     pub surface: Color,
     /// Controls and inputs (`--surface-2`).
@@ -65,6 +68,7 @@ pub fn palette(dark: bool) -> Palette {
         Palette {
             dark,
             bg: rgb(0x0c, 0x0c, 0x0e),
+            band: rgb(0x0c, 0x0c, 0x0e),
             surface: rgb(0x15, 0x15, 0x18),
             surface2: rgb(0x1e, 0x1e, 0x22),
             surface3: rgb(0x29, 0x29, 0x2e),
@@ -86,6 +90,7 @@ pub fn palette(dark: bool) -> Palette {
         Palette {
             dark,
             bg: rgb(0xe9, 0xeb, 0xef),
+            band: rgb(0xe9, 0xeb, 0xef),
             surface: rgb(0xff, 0xff, 0xff),
             surface2: rgb(0xf3, 0xf4, 0xf6),
             surface3: rgb(0xe4, 0xe6, 0xea),
@@ -118,18 +123,21 @@ pub const SIDEBAR_WIDTH: f32 = 240.0;
 pub const HEADER_H: f32 = 52.0;
 /// The gutter around the panels (`.main` padding).
 pub const GUTTER: f32 = 10.0;
-/// Height of the header of a file panel: the tab and address row plus the action row.
-pub const BAR_H: f32 = 72.0;
-/// Height of one row of that header.
-pub const BAR_ROW_H: f32 = 36.0;
-/// Height of a button in the header, on a desktop (`.site-header__actions`).
-pub const HEADER_BTN_H: f32 = 30.0;
-/// Height of a button in the panel toolbar, on a desktop (`.fp-actions`).
-pub const TOOL_H: f32 = 28.0;
+/// Height of the header of a file panel: two rows of 44 points (`.fp-bar`).
+pub const BAR_H: f32 = 88.0;
+/// Height of one row of that header (`.fp-row`, `.fp-tools`).
+pub const BAR_ROW_H: f32 = 44.0;
+/// Height of a raised pill button in the header, on a desktop (`.site-header__actions`).
+pub const HEADER_BTN_H: f32 = 36.0;
+/// Height and width of a toolbar button: the web button is 44 points with a 4 point inset
+/// highlight, so the drawn button is 36.
+pub const TOOL_H: f32 = 36.0;
+/// Height of a row of the sidebar tree and of its section bands.
+pub const TREE_ROW_H: f32 = 40.0;
 /// Height of a row of the file table, on a desktop. A phone uses [`TOUCH`].
-pub const ROW_H: f32 = 32.0;
+pub const ROW_H: f32 = 38.0;
 /// Height of the sticky column header of the file table.
-pub const TABLE_HEAD_H: f32 = 28.0;
+pub const TABLE_HEAD_H: f32 = 40.0;
 /// The strip at the top of a macOS window that the system buttons (traffic lights) cover.
 /// They sit in the top left corner, 78 points wide and 28 points high.
 pub const MAC_TITLEBAR: f32 = 28.0;
@@ -154,13 +162,15 @@ pub const H2: TextStyle = TextStyle::new(15.0, 700.0);
 pub const BODY: TextStyle = TextStyle::new(14.0, 500.0);
 pub const SMALL: TextStyle = TextStyle::new(12.0, 500.0);
 /// The small upper-case section label of the web sidebar (`.side h2`).
-pub const SECTION: TextStyle = TextStyle::new(11.0, 700.0);
+pub const SECTION: TextStyle = TextStyle::new(11.0, 700.0).tracking(1.2);
+/// The brand name in the sidebar header: bold, upper case, tracked.
+pub const BRAND: TextStyle = TextStyle::new(15.0, 700.0).tracking(2.2);
 pub const NAV: TextStyle = TextStyle::new(11.0, 600.0);
 /// Text of a desktop control and a table cell (`13px` in the web app).
 pub const CELL: TextStyle = TextStyle::new(13.0, 500.0);
 pub const CELL_BOLD: TextStyle = TextStyle::new(13.0, 700.0);
 /// The sticky column header of the file table: 11 px upper case.
-pub const COLUMN: TextStyle = TextStyle::new(11.0, 700.0);
+pub const COLUMN: TextStyle = TextStyle::new(11.0, 700.0).tracking(1.1);
 
 /// Relative luminance of a colour held in linear light.
 #[cfg(test)]
@@ -204,7 +214,7 @@ mod tests {
     #[test]
     fn the_panel_bar_is_two_rows() {
         assert_eq!(BAR_H, BAR_ROW_H * 2.0);
-        const { assert!(TOOL_H <= 30.0 && HEADER_BTN_H <= 30.0 && ROW_H == 32.0) };
+        const { assert!(TOOL_H <= 36.0 && HEADER_BTN_H <= 40.0 && ROW_H == 38.0) };
     }
 
     #[test]

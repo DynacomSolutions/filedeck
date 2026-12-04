@@ -291,14 +291,16 @@ fn texts(rt: &Runtime<AppState>) -> Vec<String> {
 }
 
 #[test]
-fn a_landscape_phone_keeps_the_bottom_bar() {
+fn a_landscape_phone_keeps_the_one_column_layout() {
     for size in [(800.0, 360.0), (915.0, 412.0), (599.0, 900.0)] {
         let rt = runtime_sized(phone(false), size);
-        let nav = rect_of(&rt, Tab::Settings.key());
         assert!(
-            nav[1] > size.1 / 2.0,
-            "{size:?}: Settings sits at y {} instead of the bottom bar",
-            nav[1]
+            rt.find("btn-drawer").is_some(),
+            "{size:?}: no drawer button"
+        );
+        assert!(
+            rt.find(Tab::Settings.key()).is_none(),
+            "{size:?}: the views belong in the drawer, not in a bottom bar"
         );
         assert!(rt.find("sidebar").is_none(), "{size:?}: a sidebar drew");
     }
@@ -406,9 +408,9 @@ fn the_phone_drawer_lists_this_device_and_the_servers() {
     ] {
         assert!(rt.find(key).is_some(), "{key} missing");
     }
-    // every row is a touch target
+    // every row is a touch target, as tall as a web button (44 points)
     for key in ["tree-device", "tree-node-server-1-node-a"] {
-        assert!(rect_of(&rt, key)[3] >= 48.0, "{key} is too small to press");
+        assert!(rect_of(&rt, key)[3] >= 44.0, "{key} is too small to press");
     }
     assert_text_inside(&rt, "drawer", 360.0);
 }
@@ -440,11 +442,11 @@ fn settings_and_the_add_server_form_have_no_refresh_button() {
 }
 
 #[test]
-fn the_main_buttons_are_48_points_tall() {
+fn the_main_buttons_are_44_points_tall() {
     let rt = runtime_sized(phone(false), (360.0, HEIGHT));
-    for key in ["btn-refresh", "btn-up", "btn-drawer", "tab-sizes"] {
+    for key in ["btn-refresh", "btn-up", "btn-drawer"] {
         let r = rect_of(&rt, key);
-        assert!(r[3] >= 48.0, "{key} is {} points tall", r[3]);
+        assert!(r[3] >= 44.0, "{key} is {} points tall", r[3]);
     }
     let mut s = phone(false);
     s.set_tab(Tab::Devices);
