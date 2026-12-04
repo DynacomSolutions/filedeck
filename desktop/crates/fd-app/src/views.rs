@@ -6,7 +6,7 @@ use rune::{Align, El, ScrollSpec, col, edit_access, el, row, text};
 
 use crate::format::fmt_date;
 use crate::icons::{self, glyph};
-use crate::local::{self, Control};
+use crate::local::Control;
 use crate::mobile::StorageAccess;
 use crate::state::{AppState, Conn, PHONE_SHARE_NOTE, Pane, SharingState, SortKey, Source, Tab};
 use crate::theme;
@@ -1261,7 +1261,7 @@ fn sharing(c: &Tcx, p: &Palette) -> El {
     let s = c.s;
     let shared = s.shared_with();
     let summary = if shared.is_empty() {
-        "Private — not shared with any server".to_owned()
+        "Private. Not shared with any server.".to_owned()
     } else {
         format!(
             "Sharing with {}",
@@ -1290,6 +1290,7 @@ fn sharing(c: &Tcx, p: &Palette) -> El {
         }
         Control::Process => {
             card = card
+                .child(muted("Shared folder", p).key(c.k("label-shared-path")))
                 .child(
                     field(
                         &c.k("input-shared-path"),
@@ -1300,13 +1301,6 @@ fn sharing(c: &Tcx, p: &Palette) -> El {
                     )
                     .on_edit(|s: &mut AppState| &mut s.shared_path),
                 )
-                .child(muted(
-                    format!(
-                        "Shared folder in use: {}",
-                        local::short_path(&s.shared_path_in_use(), 48)
-                    ),
-                    p,
-                ))
                 .child(
                     row().w_full().gap(8.0).child(
                         button(&c.k("btn-save-path"), "Save folder", Kind::Secondary, p)

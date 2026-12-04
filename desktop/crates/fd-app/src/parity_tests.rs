@@ -42,6 +42,8 @@ fn state_with_host(home: &Path) -> (AppState, Arc<FakeHost>) {
     );
     s.mac_titlebar = false;
     s.set_local_home(&home.display().to_string());
+    // settings stay in memory, but a service needs a folder for its state
+    s.share_root = Some(home.join("cfg"));
     (s, host)
 }
 
@@ -928,7 +930,7 @@ fn the_sharing_card_names_every_shared_server() {
     assert!(
         texts(&rt)
             .iter()
-            .any(|t| t == "Private — not shared with any server")
+            .any(|t| t == "Private. Not shared with any server.")
     );
     rt.state.set_share_local("server-1", true);
     rt.state.set_share_local("server-2", true);
@@ -1006,19 +1008,6 @@ fn the_app_starts_a_service_for_every_saved_shared_server_with_a_valid_token() {
     assert!(host.running().is_empty());
     assert!(s.share_runs.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn a_torn_off_window_starts_no_service() {
-    let home = scratch("torn");
-    let (mut s, host) = two_servers(&home);
-    s.torn_off = true;
-    s.set_share_local("server-1", true);
-    assert!(
-        host.calls().is_empty(),
-        "the first window owns the services"
-    );
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]

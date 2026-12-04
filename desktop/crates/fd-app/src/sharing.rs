@@ -6,12 +6,23 @@
 //! port, and one can stop while the other keeps running.
 //!
 //! [`ShareHost`] is the seam: [`ProcessHost`] starts real processes, and tests use a fake.
+//!
+//! Many app processes can run at once (torn-off windows, a second app start). Only one of them
+//! owns the services: it holds an OS file lock ([`SharingLock`]), it is the only one that starts
+//! `filedeckd`, and it writes the live state to a file ([`SharingStateFile`]) that the other
+//! processes read. If the owner exits, the OS frees the lock and another process takes over.
+//!
+//! A `filedeckd` child never outlives its owner: the owner keeps the write end of the child's
+//! stdin open, and the child stops when that pipe closes (`FILEDECK_EXIT_ON_STDIN_EOF=1`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
 
 use crate::daemon::Layout;
 
@@ -84,16 +95,24 @@ pub fn share_env(spec: &ShareSpec, port: u16) -> Result<Vec<(&'static str, Strin
         ("FILEDECK_INDEX_DIR", spec.data_dir.display().to_string()),
         ("PORT", port.to_string()),
         ("FILEDECK_AGENT_TOKEN", token.to_owned()),
+        // the service stops when the app closes its stdin, also after a crash of the app
+        ("FILEDECK_EXIT_ON_STDIN_EOF", "1".to_owned()),
     ])
 }
 
-/// Settings that the parent may hold, and that must never reach a sharing service.
-const SCRUBBED: [&str; 4] = [
-    "FILEDECK_AGENT_TOKEN_FILE",
-    "FILEDECK_CONFIG",
-    "FILEDECK_EVENTS_SOCKET",
-    "FILEDECK_HOST",
-];
+/// The `FILEDECK_*` settings of the parent. None of them may reach a sharing service: the
+/// service gets only the explicit settings of [`share_env`].
+pub fn scrubbed_keys(
+    vars: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Vec<std::ffi::OsString> {
+    vars.into_iter()
+        .filter(|k| {
+            k.to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("FILEDECK_")
+        })
+        .collect()
+}
 
 /// The first free port: the preferred one, then from [`FIRST_PORT`] upward. A port that another
 /// service of this app holds is never given out twice.
@@ -112,8 +131,120 @@ fn port_is_free(port: u16) -> bool {
     TcpListener::bind(("0.0.0.0", port)).is_ok()
 }
 
+/// The file that decides which app process owns the sharing services.
+pub const LOCK_FILE: &str = "sharing.lock";
+/// The file where the owner publishes what each service does.
+pub const STATE_FILE: &str = "sharing-state.json";
+
+/// The right to own the sharing services. It is an OS file lock, so it is freed when the
+/// process ends for any reason: a crash never leaves a stale owner.
+#[derive(Debug)]
+pub struct SharingLock {
+    _file: std::fs::File,
+}
+
+impl SharingLock {
+    /// Takes the lock, or `None` when another process holds it. A folder or a file system that
+    /// cannot lock also gives `None`: with no safe owner, nothing may start a service.
+    pub fn acquire(dir: &Path) -> Option<Self> {
+        std::fs::create_dir_all(dir).ok()?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(LOCK_FILE))
+            .ok()?;
+        file.try_lock().ok()?;
+        Some(Self { _file: file })
+    }
+}
+
+/// What one service does, as the owner writes it for the other processes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceState {
+    pub running: bool,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// The state of every service by server id. This is the content of [`STATE_FILE`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SharingStateFile(pub BTreeMap<String, ServiceState>);
+
+impl SharingStateFile {
+    pub fn from_runs(runs: &BTreeMap<String, ShareRun>) -> Self {
+        Self(
+            runs.iter()
+                .map(|(id, r)| {
+                    let st = match r {
+                        ShareRun::Running { port } => ServiceState {
+                            running: true,
+                            port: Some(*port),
+                            error: None,
+                        },
+                        ShareRun::Failed(e) => ServiceState {
+                            running: false,
+                            port: None,
+                            error: Some(e.clone()),
+                        },
+                    };
+                    (id.clone(), st)
+                })
+                .collect(),
+        )
+    }
+
+    pub fn to_runs(&self) -> BTreeMap<String, ShareRun> {
+        self.0
+            .iter()
+            .filter_map(|(id, st)| {
+                let run = match (st.running, st.port) {
+                    (true, Some(port)) => ShareRun::Running { port },
+                    (true, None) => return None,
+                    (false, _) => ShareRun::Failed(
+                        st.error
+                            .clone()
+                            .unwrap_or_else(|| "The sharing service is not running.".to_owned()),
+                    ),
+                };
+                Some((id.clone(), run))
+            })
+            .collect()
+    }
+
+    /// Writes the file in one step, so a reader never sees half of it.
+    pub fn write(&self, dir: &Path) -> Result<(), String> {
+        let json = serde_json::to_string(self).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let tmp = dir.join(format!("{STATE_FILE}.tmp"));
+        std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, dir.join(STATE_FILE)).map_err(|e| e.to_string())
+    }
+
+    /// The published state. A missing or damaged file means no service runs.
+    pub fn read(dir: &Path) -> Self {
+        std::fs::read_to_string(dir.join(STATE_FILE))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
+    /// The owner removes the file when it leaves, so nobody reads a stale state.
+    pub fn clear(dir: &Path) {
+        let _ = std::fs::remove_file(dir.join(STATE_FILE));
+    }
+}
+
+/// How long a service gets to drain after its stdin closes, before it is killed.
+const GRACE: Duration = Duration::from_secs(2);
+
 struct Slot {
     child: Child,
+    /// The write end of the stdin pipe of the child. While it is open the service runs. The OS
+    /// closes it when the app ends, for any reason, and the service then stops by itself.
+    stdin: Option<ChildStdin>,
     port: u16,
 }
 
@@ -121,6 +252,7 @@ struct Slot {
 pub struct ProcessHost {
     layout: Layout,
     slots: Mutex<BTreeMap<String, Slot>>,
+    grace: Duration,
 }
 
 impl ProcessHost {
@@ -128,6 +260,7 @@ impl ProcessHost {
         Self {
             layout,
             slots: Mutex::new(BTreeMap::new()),
+            grace: GRACE,
         }
     }
 
@@ -152,9 +285,30 @@ impl ProcessHost {
     }
 }
 
-fn end(mut slot: Slot) {
-    let _ = slot.child.kill();
-    let _ = slot.child.wait();
+/// Ends services: closes every stdin first, so the services drain together, then waits up to
+/// `grace` for each to exit, and only then kills the ones that are left.
+fn end_all(slots: Vec<Slot>, grace: Duration) {
+    let mut children: Vec<Child> = slots
+        .into_iter()
+        .map(|mut s| {
+            drop(s.stdin.take());
+            s.child
+        })
+        .collect();
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline
+        && children
+            .iter_mut()
+            .any(|c| matches!(c.try_wait(), Ok(None)))
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for c in &mut children {
+        if matches!(c.try_wait(), Ok(None)) {
+            let _ = c.kill();
+        }
+        let _ = c.wait();
+    }
 }
 
 impl ShareHost for ProcessHost {
@@ -162,7 +316,7 @@ impl ShareHost for ProcessHost {
         let mut slots = self.lock();
         // a restart: the old process goes first, so its port and its state folder are free
         if let Some(old) = slots.remove(&spec.server_id) {
-            end(old);
+            end_all(vec![old], self.grace);
         }
         let taken: BTreeSet<u16> = slots.values_mut().map(|s| s.port).collect();
         let port = pick_port(spec.preferred_port, &taken, port_is_free)
@@ -176,12 +330,12 @@ impl ShareHost for ProcessHost {
         })?;
         let program = self.program();
         let mut cmd = Command::new(&program);
-        for key in SCRUBBED {
+        for key in scrubbed_keys(std::env::vars_os().map(|(k, _)| k)) {
             cmd.env_remove(key);
         }
-        let child = cmd
+        let mut child = cmd
             .envs(env)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -191,21 +345,21 @@ impl ShareHost for ProcessHost {
                     program.display()
                 )
             })?;
-        slots.insert(spec.server_id.clone(), Slot { child, port });
+        let stdin = child.stdin.take();
+        slots.insert(spec.server_id.clone(), Slot { child, stdin, port });
         Ok(port)
     }
 
     fn stop(&self, server_id: &str) {
-        if let Some(slot) = self.lock().remove(server_id) {
-            end(slot);
+        let slot = self.lock().remove(server_id);
+        if let Some(slot) = slot {
+            end_all(vec![slot], self.grace);
         }
     }
 
     fn stop_all(&self) {
         let all = std::mem::take(&mut *self.lock());
-        for (_, slot) in all {
-            end(slot);
-        }
+        end_all(all.into_values().collect(), self.grace);
     }
 
     fn poll(&self, server_id: &str) -> Option<ShareRun> {
@@ -355,6 +509,79 @@ mod tests {
         assert!(env.contains(&("FILEDECK_INDEX_DIR", "/d/sharing/server-1".to_owned())));
         assert!(env.contains(&("FILEDECK_ROOT", "/srv".to_owned())));
         assert!(env.contains(&("FILEDECK_NODE", "dev".to_owned())));
+        assert!(env.contains(&("FILEDECK_EXIT_ON_STDIN_EOF", "1".to_owned())));
+    }
+
+    #[test]
+    fn every_filedeck_setting_of_the_parent_is_scrubbed() {
+        use std::ffi::OsString;
+        let keys = scrubbed_keys(
+            [
+                "FILEDECK_AGENT_TOKEN_FILE",
+                "FILEDECK_HOST",
+                "FILEDECK_READONLY",
+                "FILEDECK_SOMETHING_NEW",
+                "filedeck_lower",
+                "PATH",
+                "PORT",
+                "HOME",
+            ]
+            .map(OsString::from),
+        );
+        let keys: Vec<String> = keys
+            .iter()
+            .map(|k| k.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "FILEDECK_AGENT_TOKEN_FILE",
+                "FILEDECK_HOST",
+                "FILEDECK_READONLY",
+                "FILEDECK_SOMETHING_NEW",
+                "filedeck_lower"
+            ]
+        );
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("fd-share-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn only_one_process_holds_the_sharing_lock_and_it_is_freed_on_drop() {
+        let dir = scratch("lock");
+        let first = SharingLock::acquire(&dir);
+        assert!(first.is_some(), "the first one owns the services");
+        assert!(
+            SharingLock::acquire(&dir).is_none(),
+            "a second owner never exists"
+        );
+        drop(first);
+        assert!(
+            SharingLock::acquire(&dir).is_some(),
+            "the lock is free after the owner leaves"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_state_file_round_trips_and_a_missing_file_means_nothing_runs() {
+        let dir = scratch("state");
+        assert!(SharingStateFile::read(&dir).to_runs().is_empty());
+        let mut runs = BTreeMap::new();
+        runs.insert("a".to_owned(), ShareRun::Running { port: 8081 });
+        runs.insert("b".to_owned(), ShareRun::Failed("port busy".to_owned()));
+        assert!(SharingStateFile::from_runs(&runs).write(&dir).is_ok());
+        assert_eq!(SharingStateFile::read(&dir).to_runs(), runs);
+        SharingStateFile::clear(&dir);
+        assert!(SharingStateFile::read(&dir).to_runs().is_empty());
+        assert!(std::fs::write(dir.join(STATE_FILE), "not json").is_ok());
+        assert!(SharingStateFile::read(&dir).to_runs().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -393,7 +620,8 @@ mod tests {
         // a stand-in filedeckd: it records its environment and then sleeps
         let bin = dir.join("bin/filedeckd");
         let script = "#!/bin/sh\nprintf '%s %s %s\\n' \"$PORT\" \"$FILEDECK_INDEX_DIR\" \
-                      \"$FILEDECK_AGENT_TOKEN\" >> \"$FILEDECK_INDEX_DIR/env.txt\"\nexec sleep 30\n";
+                      \"$FILEDECK_AGENT_TOKEN\" >> \"$FILEDECK_INDEX_DIR/env.txt\"\n\
+                      cat > /dev/null\necho done > \"$FILEDECK_INDEX_DIR/exited.txt\"\n";
         assert!(std::fs::write(&bin, script).is_ok());
         assert!(std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).is_ok());
         let host = ProcessHost::new(Layout {
@@ -420,7 +648,16 @@ mod tests {
         // a token that is too short starts nothing and leaves the others alone
         assert!(host.start(&mk("c", "short")).is_err());
         assert_eq!(host.poll("c"), None);
+        let began = Instant::now();
         host.stop("a");
+        assert!(
+            began.elapsed() < Duration::from_millis(1500),
+            "a service that sees EOF on stdin exits by itself, with no kill"
+        );
+        assert!(
+            dir.join("sharing/a/exited.txt").is_file(),
+            "the service left because its stdin closed"
+        );
         assert_eq!(host.poll("a"), None);
         assert!(matches!(host.poll("b"), Some(ShareRun::Running { .. })));
         // each service wrote into its own folder, with its own token
@@ -433,6 +670,50 @@ mod tests {
         }
         assert!(seen("b").is_ok_and(|t| t.contains("bbbbbbbbbbbbbbbb") && !t.contains("aaaa")));
         drop(host);
+        assert!(
+            dir.join("sharing/b/exited.txt").is_file(),
+            "dropping the host closes every stdin"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_service_that_ignores_the_closed_stdin_is_killed_after_the_grace_time() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("kill");
+        let _ = std::fs::create_dir_all(dir.join("bin"));
+        let bin = dir.join("bin/filedeckd");
+        let script = "#!/bin/sh\ntouch \"$FILEDECK_INDEX_DIR/up\"\nexec sleep 30\n";
+        assert!(std::fs::write(&bin, script).is_ok());
+        assert!(std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).is_ok());
+        let mut host = ProcessHost::new(Layout {
+            exe: dir.join("bin/filedeck"),
+            home: PathBuf::new(),
+        });
+        host.grace = Duration::from_millis(200);
+        let spec = ShareSpec {
+            server_id: "k".into(),
+            node: "dev".into(),
+            root: "/srv".into(),
+            data_dir: dir.join("sharing/k"),
+            token: "kkkkkkkkkkkkkkkk".into(),
+            preferred_port: None,
+        };
+        assert!(host.start(&spec).is_ok());
+        for _ in 0..50 {
+            if dir.join("sharing/k/up").is_file() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        let began = Instant::now();
+        host.stop("k");
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "the kill came after the grace time, not after the 30 s sleep"
+        );
+        assert_eq!(host.poll("k"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

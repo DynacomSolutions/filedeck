@@ -518,7 +518,7 @@ fn the_sharing_card_has_no_start_or_stop_and_keeps_the_folder_and_status() {
         .collect();
     assert!(
         all.iter()
-            .any(|t| t == "Private — not shared with any server")
+            .any(|t| t == "Private. Not shared with any server.")
     );
     assert!(!all.iter().any(|t| t == "Start" || t == "Stop"), "{all:?}");
     assert!(!all.iter().any(|t| t.to_lowercase().contains("legacy")));

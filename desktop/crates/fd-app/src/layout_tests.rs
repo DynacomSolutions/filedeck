@@ -421,8 +421,12 @@ fn a_desktop_shows_the_shared_folder_and_no_start_or_stop() {
     let rt = runtime_sized(s, (1000.0, 700.0));
     let all = texts(&rt);
     assert!(
-        all.iter().any(|t| t.starts_with("Shared folder in use:")),
-        "{all:?}"
+        all.iter().any(|t| t == "Shared folder"),
+        "a clear label above the folder input: {all:?}"
+    );
+    assert!(
+        !all.iter().any(|t| t.starts_with("Shared folder in use")),
+        "the folder is not shown twice: {all:?}"
     );
     assert!(rt.find("input-shared-path").is_some());
     assert!(rt.find("btn-save-path").is_some());
