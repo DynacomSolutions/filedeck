@@ -47,18 +47,53 @@ fn load() -> Result<Config, String> {
     .map_err(|e| e.to_string())
 }
 
-/// Resolves on SIGTERM or SIGINT. No timer: the process waits for the signal.
-async fn shutdown_signal() {
+/// When `FILEDECK_EXIT_ON_STDIN_EOF=1`, the parent holds our stdin open. A thread reads it until
+/// end of file (or an error): then the parent has gone, by a crash or a kill, and we shut down
+/// the same way as for SIGTERM. No timer and no unsafe code: the OS closes the pipe for us.
+fn parent_gone() -> Option<tokio::sync::oneshot::Receiver<()>> {
+    use std::io::Read;
+    if std::env::var("FILEDECK_EXIT_ON_STDIN_EOF").as_deref() != Ok("1") {
+        return None;
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut stdin = std::io::stdin().lock();
+        let mut buf = [0_u8; 256];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        let _ = tx.send(());
+    });
+    Some(rx)
+}
+
+/// Resolves on SIGTERM or SIGINT, or when the parent closes our stdin (see [`parent_gone`]).
+/// No timer: the process waits for one of them.
+async fn shutdown_signal(parent: Option<tokio::sync::oneshot::Receiver<()>>) {
     use tokio::signal::unix::{SignalKind, signal};
+    let parent_closed = async {
+        match parent {
+            Some(rx) => {
+                // a sender that is dropped without a send never means "gone"
+                if rx.await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
     let (Ok(mut term), Ok(mut int)) = (
         signal(SignalKind::terminate()),
         signal(SignalKind::interrupt()),
     ) else {
-        // No signal handler can be set: never stop on our own.
-        std::future::pending::<()>().await;
+        // No signal handler can be set: only a closed stdin stops us.
+        parent_closed.await;
         return;
     };
-    tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} }
+    tokio::select! { _ = term.recv() => {}, _ = int.recv() => {}, () = parent_closed => {} }
 }
 
 #[tokio::main]
@@ -103,11 +138,12 @@ async fn main() -> ExitCode {
     state.start_watching().await;
     tracing::info!(node = %config.node, %addr, "agent started");
 
+    let parent = parent_gone();
     let stop = ready.clone();
     let leaving = state.clone();
     let served = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            shutdown_signal().await;
+            shutdown_signal(parent).await;
             // Fail readiness first, then stop accepting and finish the requests in flight.
             stop.set(false);
             // no new scan starts, the running ones stop at their next step
