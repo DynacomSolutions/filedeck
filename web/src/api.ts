@@ -32,11 +32,20 @@ export interface Mount {
   unreachable?: boolean;
   /** Included when the request asks for runtime mounts. */
   runtime?: true;
+  group?: true;
+  count?: number;
+  sampled?: true;
   /** the agent refuses changes here */
   readOnly?: boolean;
   walkedBytes?: number;
   walkedAt?: number;
   unaccountedBytes?: number;
+  alert?: "high";
+}
+export interface DiskHistory {
+  points: { time: number; total: number; used: number; free: number; alert?: "high" }[];
+  delta: number | null;
+  alert?: "high";
 }
 export interface NodeInfo {
   name: string;
@@ -622,6 +631,10 @@ export const api = {
       })
       .then((r) => (noteSources(r.nodes), r)),
   mounts: (node: string) => fetch(`${nodeBase(node)}/api/mounts`).then((r) => j<{ mounts: Mount[] }>(r)),
+  diskHistory: (node: string, mount: string, until = Date.now()) => {
+    const q = new URLSearchParams({ node, mount, since: String(until - 86_400_000), until: String(until), step: "14400" });
+    return fetch(`/api/v1/disk-history?${q}`).then((r) => j<DiskHistory>(r));
+  },
   /**
    * Stored sizes of a folder and its sub-folders; null (204) when the store has nothing. Never starts a scan. Mount points below the folder are left out:
    * another filesystem is not part of the folder's total (its size is not a share of it).

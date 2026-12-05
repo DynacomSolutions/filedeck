@@ -35,7 +35,9 @@ before(async () => {
   fs.writeFileSync(path.join(root, "big.txt"), "line of text\n".repeat(2000));
   const mounts = path.join(tmp, "mounts");
   fs.mkdirSync(path.join(root, "var/lib/containerd"), { recursive: true });
-  fs.writeFileSync(mounts, "/dev/root / ext4 rw 0 0\n/dev/images /var/lib/containerd ext4 rw 0 0\n");
+  fs.mkdirSync(path.join(root, "var/lib/kubelet/pods/a"), { recursive: true });
+  fs.mkdirSync(path.join(root, "var/lib/kubelet/pods/b"), { recursive: true });
+  fs.writeFileSync(mounts, "/dev/root / ext4 rw 0 0\n/dev/images /var/lib/containerd ext4 rw 0 0\ntmpfs /var/lib/kubelet/pods/a tmpfs rw 0 0\ntmpfs /var/lib/kubelet/pods/b tmpfs rw 0 0\n");
   agentSrv = await open(createAgent(loadConfig({ FILEDECK_ROOT: root, FILEDECK_NODE: "t", FILEDECK_PROC_MOUNTS: mounts } as never)) as never);
   const nodes = `t=http://127.0.0.1:${(agentSrv.address() as AddressInfo).port}`;
   hubSrv = await open(createHub(loadConfig({ FILEDECK_MODE: "hub", NODES: nodes, FILEDECK_STATIC: stat } as never)) as never);
@@ -160,11 +162,11 @@ test("the hub proxy takes the rest of the path as sent, whatever form the node n
   assert.equal((JSON.parse(r.body.toString()) as { entries: unknown[] }).entries.length, 82);
 });
 
-test("the hub forwards all=1, oneFileSystem and the stored mount usage", async () => {
+test("the hub forwards all=1, grouped runtime mounts, oneFileSystem and stored mount usage", async () => {
   const getMounts = async (suffix: string) => {
     const r = await get(hubPort, "/api/nodes/t/api/mounts" + suffix, { "accept-encoding": "identity" });
     assert.equal(r.status, 200);
-    return (JSON.parse(r.body.toString()) as { mounts: { mountpoint: string; runtime?: true; walkedBytes?: number; walkedAt?: number; unaccountedBytes?: number; used: number }[] }).mounts;
+    return (JSON.parse(r.body.toString()) as { mounts: { mountpoint: string; runtime?: true; group?: true; count?: number; walkedBytes?: number; walkedAt?: number; unaccountedBytes?: number; used: number }[] }).mounts;
   };
   assert.deepEqual((await getMounts("")).map((m) => m.mountpoint), ["/"]);
   const du = await get(hubPort, "/api/nodes/t/api/du?path=/var/lib/containerd&oneFileSystem=1&depth=0");
@@ -172,7 +174,11 @@ test("the hub forwards all=1, oneFileSystem and the stored mount usage", async (
   const [entry] = JSON.parse(du.body.toString()).entries;
   assert.equal(entry.mount, "/var/lib/containerd");
   const all = await getMounts("?all=1");
-  assert.deepEqual(all.map((m) => [m.mountpoint, m.runtime]), [["/", undefined], ["/var/lib/containerd", true]]);
+  assert.deepEqual(all.map((m) => [m.mountpoint, m.runtime, m.group, m.count]), [
+    ["/", undefined, undefined, undefined],
+    ["/var/lib/containerd", true, undefined, undefined],
+    ["/var/lib/kubelet/pods", true, true, 2],
+  ]);
   assert.deepEqual([all[1]!.walkedBytes, all[1]!.walkedAt, all[1]!.unaccountedBytes], [
     entry.diskBytes, entry.scannedAt, Math.max(0, all[1]!.used - entry.diskBytes),
   ]);

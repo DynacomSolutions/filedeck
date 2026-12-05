@@ -99,7 +99,11 @@ fn tree_row(l: Leaf, h: f32, p: &Palette) -> El {
                 .radius(8.0)
                 .fill(p.accent_tint)
                 .border(1.0, p.accent_line)
-                .child(text(b).font(NAV).color(p.accent_text)),
+                .child(
+                    text(b)
+                        .font(NAV)
+                        .color(if b == "!" { p.danger } else { p.accent_text }),
+                ),
         );
     }
     let mut out = col()
@@ -475,13 +479,18 @@ fn servers(s: &AppState, p: &Palette, h: f32, focus: bool) -> El {
                                 lead: Lead::Icon(&icons::DISK),
                                 label: if path == "/" { "/ (root)" } else { &path },
                                 here: s.tab() == Tab::Browse && cur.current_path == path,
-                                badge: None,
+                                badge: mount.high().then_some("!"),
                                 bar,
                                 dim: false,
                             },
                             h,
                             p,
                         )
+                        .label(if mount.high() {
+                            format!("{path}, High disk usage")
+                        } else {
+                            path.clone()
+                        })
                         .on_press(move |s: &mut AppState| s.open_mount(path.clone())),
                     );
                 }

@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use fd_client::share_link::ShareLink;
 use fd_client::{
-    Backend, CleanupGroup, DiskPressureSnapshot, DuEntry, FsEntry, MockBackend, MountInfo,
-    NodeInfo, ServerClient,
+    Backend, CleanupGroup, ClientError, DiskHistory, DiskPressureSnapshot, DuEntry, FsEntry,
+    MockBackend, MountInfo, NodeInfo, ServerClient,
 };
 use rune::{TextEdit, Waker};
 
@@ -168,6 +168,8 @@ pub struct ViewData {
     pub selected_cleanup: BTreeSet<String>,
     /// The disks of this device or the selected server node.
     pub mounts: Vec<MountInfo>,
+    pub disk_history_mount: Option<String>,
+    pub disk_history: Option<Result<DiskHistory, ClientError>>,
     /// The row that a press selected in Browse.
     pub selected_entry: Option<String>,
     /// Narrows the Browse list to the names that hold this text.
@@ -224,6 +226,8 @@ impl Default for ViewData {
             cleanup: Vec::new(),
             selected_cleanup: BTreeSet::new(),
             mounts: Vec::new(),
+            disk_history_mount: None,
+            disk_history: None,
             selected_entry: None,
             filter: TextEdit::new(""),
             address: TextEdit::new(""),
@@ -265,6 +269,8 @@ impl ViewData {
         self.cleanup.clear();
         self.selected_cleanup.clear();
         self.mounts.clear();
+        self.disk_history_mount = None;
+        self.disk_history = None;
         self.selected_entry = None;
         self.preview_closed_for = None;
         self.editing_address = false;
@@ -899,6 +905,13 @@ impl AppState {
                     v.mounts = r.unwrap_or_default();
                 }
             }
+            Payload::DiskHistory(t, mount, result) => {
+                if v.selected_node.as_deref() == Some(t.node.as_str())
+                    && v.disk_history_mount.as_deref() == Some(mount.as_str())
+                {
+                    v.disk_history = Some(result);
+                }
+            }
             Payload::Nodes(r) => {
                 v.loading_nodes = false;
                 match r {
@@ -1154,6 +1167,8 @@ impl AppState {
                 v.loaded = Flags::default();
                 v.loading = Flags::default();
                 v.generation += 1;
+                v.disk_history_mount = None;
+                v.disk_history = None;
                 self.ensure_loaded();
             }
         }
@@ -1393,6 +1408,31 @@ impl AppState {
         self.ws.set_kind(self.cur_id(), Tab::Browse);
         self.drawer_open = false;
         self.open_dir(path);
+    }
+
+    pub(crate) fn toggle_disk_history(&mut self, mount: &str) {
+        let tab = self.cur_id();
+        let Some(ticket) = self.ticket(tab) else {
+            return;
+        };
+        let v = self.vm();
+        let Some(backend) = v.backend.clone() else {
+            return;
+        };
+        v.disk_history = None;
+        if v.disk_history_mount.as_deref() == Some(mount) {
+            v.disk_history_mount = None;
+            return;
+        }
+        v.disk_history_mount = Some(mount.to_owned());
+        self.send(
+            tab,
+            Job::DiskHistory {
+                backend,
+                ticket,
+                mount: mount.to_owned(),
+            },
+        );
     }
 
     pub fn open_dir(&mut self, path: String) {

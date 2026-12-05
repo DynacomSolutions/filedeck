@@ -222,6 +222,7 @@ async function installFixture(page, opts = {}) {
     // opts.roots: the virtual account's granted folders on the one machine it may use
     if (pathname === '/api/nodes') return json(opts.roots ? { nodes: [{ name: nodeName, online: true, roots: opts.roots }] } : { nodes: [{ name: nodeName, online: true }, { name: 'fixture-dest', online: true }] });
     if (pathname === `/api/nodes/${encodeURIComponent(nodeName)}/api/mounts`) return json({ mounts: opts.mounts ?? [] });
+    if (pathname === '/api/v1/disk-history') return json(opts.diskHistory ?? { points: [], delta: null });
     if (pathname === '/api/vault') {
       if (!opts.vault) return json({ entries: [], persistent: false, ttlSeconds: 3600, maxHours: 24 });
       vaultListCalls++;
@@ -2124,13 +2125,17 @@ async function verifyTailscaleSignIn(browser, failures, schemes = ['light', 'dar
 async function verifyMountRows(browser) {
   const gib = 1024 ** 3;
   const fixtures = [
-    { mountpoint: '/', device: '/dev/root', fstype: 'ext4', unaccountedBytes: 3 * gib, walkedAt: Date.UTC(2026, 11, 6, 2, 30), walkedBytes: 37 * gib },
+    { mountpoint: '/', device: '/dev/root', fstype: 'ext4', alert: 'high', used: 53 * gib, free: 6 * gib, unaccountedBytes: 3 * gib, walkedAt: Date.UTC(2026, 11, 6, 2, 30), walkedBytes: 50 * gib },
     { mountpoint: '/srv/projects', device: '/dev/projects', fstype: 'xfs', unaccountedBytes: 2 * gib, walkedAt: Date.UTC(2026, 11, 6, 2, 30), walkedBytes: 38 * gib },
     { mountpoint: '/remote/a', device: 'remote', fstype: 'fuse.sshfs', network: true },
     { mountpoint: '/remote/b', device: 'remote', fstype: 'fuse.rclone', network: true },
   ].map((m) => ({ total: 60 * gib, used: 40 * gib, free: 19 * gib, ...m }));
   const requests = [];
-  const { context, page } = await openPage(browser, { fixture: { mounts: fixtures, requests } });
+  const diskHistory = {
+    points: [{ time: Date.UTC(2026, 11, 6, 2, 30), total: 60 * gib, used: 53 * gib, free: 6 * gib }],
+    delta: 2 * gib,
+  };
+  const { context, page } = await openPage(browser, { fixture: { mounts: fixtures, requests, diskHistory } });
   try {
     const tree = page.getByRole('tree', { name: 'Navigation' });
     await tree.locator('.st-label').getByText('/remote/b', { exact: true }).waitFor({ state: 'visible' });
@@ -2139,12 +2144,15 @@ async function verifyMountRows(browser) {
     }
     assert.ok(requests.some((r) => r.endsWith('/api/mounts')));
     assert.ok(requests.every((r) => !r.includes('/api/mounts?')));
+    assert.equal(await tree.getByRole('img', { name: 'High disk usage' }).count(), 1);
     await tree.screenshot({ path: resolve(evidenceDir, 'mount-sidebar.png'), animations: 'disabled' });
     await tree.locator('.st-label').getByText('/ (root)', { exact: true }).hover();
     const tip = page.locator('.tip-bubble').filter({ hasText: 'Not accounted for by folders' });
     await tip.waitFor({ state: 'visible' });
     assert.match(await tip.innerText(), /3\.0 GiB \(as of 2026-12-06 02:30 UTC\)/);
     assert.match(await tip.innerText(), /deleted but open files, space held by other mounts, or data not scanned yet/);
+    await tip.getByText('Used over time', { exact: true }).waitFor({ state: 'visible' });
+    assert.match(await tip.innerText(), /\+2\.0 GiB in 24 hours/);
     await page.screenshot({ path: resolve(evidenceDir, 'mount-unaccounted-space.png'), animations: 'disabled' });
   } finally {
     await context.close();
@@ -2157,7 +2165,7 @@ async function verifySidebarResize(browser, colorScheme) {
   const offline = 'a-very-long-offline-device-name-without-spaces';
   const fixture = {
     nodesBody: { nodes: [{ name: nodeName, online: true }, { name: offline, online: false }] },
-    mounts: [{ mountpoint: drive, device: '//server/backup', fstype: 'cifs', network: true, netKind: 'smb', readOnly: true, unreachable: true, total: 1024, used: 512, free: 512 }],
+    mounts: [{ mountpoint: drive, device: '//server/backup', fstype: 'cifs', network: true, netKind: 'smb', readOnly: true, unreachable: true, alert: 'high', total: 1024, used: 921, free: 103 }],
     lists: { [drive]: [{ ...entry(folder), type: 'dir' }] },
   };
   const { context, page } = await openPage(browser, { viewport: { width: 1200, height: 900 }, colorScheme, fixture });
@@ -2197,6 +2205,13 @@ async function verifySidebarResize(browser, colorScheme) {
       assert.deepEqual(overflow, [], 'each sidebar row and button fits its width');
       assert.ok(await folderRow.locator('.st-label').evaluate((label) => label.scrollWidth > label.clientWidth && getComputedStyle(label).textOverflow === 'ellipsis'));
       assert.deepEqual(await driveRow.locator('.net-badge').allTextContents(), ['smb', 'read-only']);
+      const alert = driveRow.getByRole('img', { name: 'High disk usage' });
+      await alert.waitFor({ state: 'visible' });
+      assert.ok(await alert.evaluate((el) => {
+        const marker = el.getBoundingClientRect();
+        const row = el.closest('.st-line').getBoundingClientRect();
+        return marker.left >= row.left && marker.right <= row.right;
+      }), 'high usage marker fits beside the drive name');
       await folderRow.hover();
       assert.equal(await action.evaluate((el) => getComputedStyle(el).opacity), '1', 'row actions show on hover');
       await page.mouse.move(900, 700);

@@ -32,6 +32,12 @@ pub struct Mount {
     /// A mount under a container runtime folder, included on request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sampled: Option<bool>,
     #[serde(skip)]
     pub identity: Option<(u64, u64)>,
 }
@@ -423,6 +429,59 @@ fn is_runtime(mountpoint: &str, kubelet_dir: &str) -> bool {
         })
 }
 
+const GROUP_SAMPLE_LIMIT: usize = 64;
+
+/// Find the shared folder above per-container or per-pod IDs.
+fn runtime_parent<'a>(mountpoint: &'a str, pods: &'a str) -> Option<&'a str> {
+    if !pods.is_empty() && under(mountpoint, pods) {
+        return Some(pods);
+    }
+    let mut containerd = false;
+    let mut previous: &str = "";
+    let mut end = 0;
+    let mut parts = mountpoint.split('/').skip(1);
+    while let Some(part) = parts.next() {
+        end += part.len() + 1;
+        containerd |= part == "containerd" || part.starts_with("io.containerd.");
+        if part == "io.containerd.runtime.v2.task" {
+            end += parts.next().map_or(0, |namespace| namespace.len() + 1);
+            return Some(&mountpoint[..end]);
+        }
+        if (part == "pods"
+            && (previous == "kubelet"
+                || previous
+                    .strip_suffix("-kubelet")
+                    .is_some_and(|name| !name.is_empty())))
+            || (containerd
+                && matches!(
+                    part,
+                    "sandbox" | "sandboxes" | "image-volumes" | "snapshots"
+                ))
+        {
+            return Some(&mountpoint[..end]);
+        }
+        previous = part;
+    }
+    None
+}
+
+fn is_storage(m: &Raw) -> bool {
+    is_network_fs(&m.fstype)
+        || m.device.starts_with("/dev/")
+        || matches!(
+            m.fstype.as_str(),
+            "ext2" | "ext3" | "ext4" | "xfs" | "btrfs" | "zfs" | "apfs" | "hfsplus" | "bcachefs"
+        )
+}
+
+fn mount_path(root: &str, mountpoint: &str) -> PathBuf {
+    if root == "/" {
+        PathBuf::from(mountpoint)
+    } else {
+        PathBuf::from(format!("{root}{mountpoint}"))
+    }
+}
+
 fn read_mount_info(root: &str, table: &Path) -> Vec<MountIdentity> {
     if table.file_name().and_then(|n| n.to_str()) != Some("mounts") {
         return Vec::new();
@@ -478,9 +537,36 @@ pub fn list_mounts(
         .strip_suffix("/pods")
         .filter(|p| !p.is_empty())
         .unwrap_or(pods);
-    let eligible = |m: &Raw| {
-        let runtime = is_runtime(&m.mountpoint, kubelet_dir);
-        (if runtime { all } else { normally_visible(m) }).then_some(runtime)
+    let mut groups: HashMap<(String, String), Vec<Raw>> = HashMap::new();
+    let mut select = |m: Raw| {
+        let parent = all.then(|| runtime_parent(&m.mountpoint, pods)).flatten();
+        let runtime = parent.is_some() || is_runtime(&m.mountpoint, kubelet_dir);
+        let visible = if runtime { all } else { normally_visible(&m) };
+        if !visible {
+            return None;
+        }
+        if runtime
+            && (PSEUDO.contains(&m.fstype.as_str())
+                || matches!(m.fstype.as_str(), "tmpfs" | "shm")
+                || (parent.is_some() && !is_storage(&m)))
+        {
+            let folder = parent.unwrap_or_else(|| {
+                if !kubelet_dir.is_empty() && under(&m.mountpoint, kubelet_dir) {
+                    return kubelet_dir;
+                }
+                PUBLIC_RUNTIME_PREFIXES
+                    .iter()
+                    .copied()
+                    .find(|p| under(&m.mountpoint, p))
+                    .unwrap_or_else(|| m.mountpoint.rsplit_once('/').map_or("/", |(p, _)| p))
+            });
+            groups
+                .entry((folder.to_owned(), m.fstype.clone()))
+                .or_default()
+                .push(m);
+            return None;
+        }
+        Some((m, runtime))
     };
     let mut selected: Vec<(Raw, bool)> = Vec::new();
     if info.is_empty() {
@@ -488,10 +574,7 @@ pub fn list_mounts(
             Some(t) => read_table(root, t),
             None => system_table(root),
         };
-        selected.extend(
-            raws.into_iter()
-                .filter_map(|m| eligible(&m).map(|runtime| (m, runtime))),
-        );
+        selected.extend(raws.into_iter().filter_map(&mut select));
     } else {
         let mut indices = HashMap::new();
         for entry in &info {
@@ -500,7 +583,7 @@ pub fn list_mounts(
                 mountpoint: entry.mountpoint.clone(),
                 fstype: entry.fstype.clone(),
             };
-            let Some(runtime) = eligible(&m) else {
+            let Some((m, runtime)) = select(m) else {
                 continue;
             };
             let remote =
@@ -527,14 +610,43 @@ pub fn list_mounts(
     }
 
     let mut out = Vec::new();
+    for ((parent, fstype), mut members) in groups {
+        if members.len() == 1 {
+            selected.extend(members.into_iter().map(|m| (m, true)));
+            continue;
+        }
+        members.sort_by(|a, b| a.mountpoint.encode_utf16().cmp(b.mountpoint.encode_utf16()));
+        let mut group = Mount {
+            device: fstype.clone(),
+            read_only: is_read_only(read_only, &parent).then_some(true),
+            mountpoint: parent,
+            fstype,
+            network: false,
+            net_kind: None,
+            total: 0,
+            free: 0,
+            used: 0,
+            unreachable: None,
+            runtime: Some(true),
+            group: Some(true),
+            count: Some(members.len()),
+            sampled: (members.len() > GROUP_SAMPLE_LIMIT).then_some(true),
+            identity: None,
+        };
+        for m in members.into_iter().take(GROUP_SAMPLE_LIMIT) {
+            if let Some(Ok(s)) = sizes(&mount_path(root, &m.mountpoint), false, false) {
+                group.total = group.total.saturating_add(s.total);
+                group.free = group.free.saturating_add(s.free);
+                group.used = group.used.saturating_add(s.used);
+            }
+        }
+        out.push(group);
+    }
+    let has_groups = !out.is_empty();
     for (m, runtime) in selected {
         let kind = network_kind(&m.fstype);
         let identifiable = !PSEUDO.contains(&m.fstype.as_str());
-        let real = if root == "/" {
-            PathBuf::from(&m.mountpoint)
-        } else {
-            PathBuf::from(format!("{root}{}", m.mountpoint))
-        };
+        let real = mount_path(root, &m.mountpoint);
         let base = Mount {
             device: m.device,
             mountpoint: m.mountpoint.clone(),
@@ -547,6 +659,9 @@ pub fn list_mounts(
             unreachable: None,
             read_only: is_read_only(read_only, &m.mountpoint).then_some(true),
             runtime: runtime.then_some(true),
+            group: None,
+            count: None,
+            sampled: None,
             identity: None,
         };
         match sizes(&real, kind.is_some(), identifiable) {
@@ -565,7 +680,15 @@ pub fn list_mounts(
             None => {}
         }
     }
-    out.sort_by(|a, b| collate(&a.mountpoint, &b.mountpoint, false));
+    out.sort_by(|a, b| {
+        collate(&a.mountpoint, &b.mountpoint, false).then_with(|| {
+            if has_groups {
+                collate(&a.fstype, &b.fstype, false).then_with(|| a.group.cmp(&b.group))
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+    });
     out
 }
 
@@ -694,6 +817,45 @@ mod tests {
             ]
         );
         assert_eq!(all.len(), default.len() + 2);
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_groups_count_all_members_and_sum_only_the_ordered_sample() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().to_string_lossy();
+        let pods = "/var/lib/kubelet/pods";
+        let table = dir.path().join("mounts");
+        let mut lines = Vec::new();
+        for i in (0..1000).rev() {
+            let point = format!("{pods}/{i:04}/secret");
+            lines.push(format!("tmpfs {point} tmpfs rw 0 0"));
+            if (1..=64).contains(&i) {
+                std::fs::create_dir_all(mount_path(&root, &point))?;
+            }
+        }
+        std::fs::write(&table, lines.join("\n"))?;
+        let source = MountSource { table: Some(table) };
+        assert!(list_mounts(&root, &source, &[], false, pods).is_empty());
+        let start = std::time::Instant::now();
+        let mounts = list_mounts(&root, &source, &[], true, pods);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let expected = statvfs(dir.path())?;
+        let unit = if expected.f_frsize == 0 {
+            expected.f_bsize
+        } else {
+            expected.f_frsize
+        };
+        assert_eq!(mounts.len(), 1);
+        let group = &mounts[0];
+        assert_eq!(group.mountpoint, pods);
+        assert_eq!(group.device, "tmpfs");
+        assert_eq!(group.runtime, Some(true));
+        assert_eq!(group.group, Some(true));
+        assert_eq!(group.count, Some(1000));
+        assert_eq!(group.sampled, Some(true));
+        assert_eq!(group.identity, None);
+        assert_eq!(group.total, 63 * expected.f_blocks * unit);
         Ok(())
     }
 

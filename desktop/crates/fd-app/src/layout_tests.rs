@@ -6,7 +6,7 @@
 
 use fd_client::{
     CleanupGroup, CleanupItem, DiskPressureItem, DiskPressureSnapshot, DuEntry, FsEntry,
-    MockBackend, NodeInfo,
+    MockBackend, MountInfo, NodeInfo,
 };
 use rune::render::cpu_boot::{CpuPainter, Scene, Target};
 use rune::{Env, Runtime, TextEdit};
@@ -516,6 +516,22 @@ fn sidebar_resize_keeps_each_row_and_share_action_inside() {
     });
     state.config.sidebar_width = Some(1);
     let mut rt = runtime_sized(state, (1100.0, 900.0));
+    rt.update(|s, _| s.open_node("server-1", "node-a"));
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| {
+        s.cur_mut_for_test().mounts = vec![MountInfo {
+            path: LONG_PATH.to_owned(),
+            fs_type: None,
+            total_bytes: 1024,
+            free_bytes: 103,
+            used_bytes: Some(921),
+            walked_bytes: None,
+            walked_at: None,
+            unaccounted_bytes: None,
+            alert: Some("high".to_owned()),
+        }];
+    });
+    rt.frame(1.0 / 60.0);
     let width = |rt: &Runtime<AppState>| rect_of(rt, "sidebar")[2];
     let check_rows = |rt: &Runtime<AppState>| {
         let elements = rt.elements();
@@ -535,6 +551,22 @@ fn sidebar_resize_keeps_each_row_and_share_action_inside() {
                 el.rect,
             );
         }
+        let mount_key = format!("tree-mount-server-1-node-a-{LONG_PATH}");
+        let mount = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(mount_key.as_str()) && !e.exiting)
+            .unwrap_or_else(|| panic!("high usage mount missing"));
+        assert!(
+            elements.iter().any(|e| {
+                !e.exiting
+                    && contains(&mount.path, &e.path)
+                    && e.text.as_deref() == Some("!")
+                    && e.rect[2] > 0.0
+                    && e.rect[0] >= mount.rect[0] - 0.5
+                    && right(e.rect) <= right(mount.rect) + 0.5
+            }),
+            "high usage marker fits beside the drive name"
+        );
         let share = rect_of(rt, "side-share-server-1-");
         let server = rect_of(rt, "tree-server-server-1");
         assert!(right(server) <= share[0] + 0.5, "server and Share overlap");

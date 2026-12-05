@@ -4,6 +4,7 @@ import type { Identity } from "./auth/identity.ts";
 import { runAs } from "./auth/context.ts";
 import { normaliseAgentPath } from "./agent-auth.ts";
 import { looksLikeJwt, type Reviewer } from "./k8s-auth.ts";
+import { DISK_HISTORY_PATH } from "./disk-history-types.ts";
 
 /**
  * Optional read-only token (FILEDECK_API_TOKEN on the hub), sent as `X-Filedeck-Token: <token>`. What it may read is set by its scopes
@@ -12,10 +13,10 @@ import { looksLikeJwt, type Reviewer } from "./k8s-auth.ts";
  * also empty or repeated) it must equal the token exactly, else 401; this also holds when the feature is off, so an ingress
  * rule "skip login when X-Filedeck-Token is present" can never bypass login. A matching token may call only
  * with scope `du`: `GET /api/nodes/<node>/api/du` and `GET /api/nodes/<node>/api/jobs/<id>` (du jobs only);
- * with scope `fs-read`: node and mount lists, file lists, metadata, reads and downloads;
+ * with scope `fs-read`: node and mount lists, disk history, file lists, metadata, reads and downloads;
  * with scope `groups`: `GET /api/groups` (storage totals only);
  * with scope `changes`: `GET /api/v1/changes`, `GET /api/nodes/<node>/api/v1/changes` and the filesystem levels `GET /api/nodes/<node>/api/v1/pressure`;
- * with scope `disk-pressure`: `GET /api/v1/disk-pressure[/stream|/nodes]` and `GET /api/nodes/<node>/api/v1/disk-pressure[/stream]` (workload names; read only);
+ * with scope `disk-pressure`: disk history, `GET /api/v1/disk-pressure[/stream|/nodes]` and `GET /api/nodes/<node>/api/v1/disk-pressure[/stream]`;
  * with scope `holders`: `GET /api/nodes/<node>/api/v1/holders` (read only, the processes that hold a path);
  * Any valid token can read hub information at `GET /api/info`. The dot-node routes use the same scopes as the other node routes.
  * anything else answers 403 (the debug routes always: they need a signed-in administrator, never a token). A Kubernetes ServiceAccount token never gets `changes`, `disk-pressure`, `holders` or `groups`.
@@ -76,7 +77,7 @@ export function apiTokenAuth(token: string | undefined, account?: () => Identity
       after?.(403);
       return res;
     }
-    const allowed = c.req.method === "GET" && (p === "/api/info" || (du && (DU.test(p) || JOB.test(p))) || (changes && CHANGES.test(p)) || (diskPressure && DISK_PRESSURE.test(p)) || (groups && p === "/api/groups") || (holders && HOLDERS.test(p)) || (fsRead && FS_READ.test(p)));
+    const allowed = c.req.method === "GET" && (p === "/api/info" || (du && (DU.test(p) || JOB.test(p))) || (changes && CHANGES.test(p)) || (diskPressure && DISK_PRESSURE.test(p)) || (groups && p === "/api/groups") || (holders && HOLDERS.test(p)) || (fsRead && FS_READ.test(p)) || ((fsRead || diskPressure) && p === DISK_HISTORY_PATH));
     if (!allowed) {
       const res = c.json({ error: `forbidden: this token may only read ${permitted || "no resources"}` }, 403);
       after?.(403);

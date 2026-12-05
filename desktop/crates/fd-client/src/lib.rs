@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -59,9 +59,30 @@ pub struct MountInfo {
     pub walked_at: Option<i64>,
     #[serde(default)]
     pub unaccounted_bytes: Option<u64>,
+    #[serde(default)]
+    pub alert: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+pub struct DiskHistory {
+    pub points: Vec<DiskPoint>,
+    pub delta: Option<i64>,
+    pub alert: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DiskPoint {
+    pub time: u64,
+    pub total: u64,
+    pub used: u64,
+    pub free: u64,
 }
 
 impl MountInfo {
+    pub fn high(&self) -> bool {
+        self.alert.as_deref() == Some("high")
+    }
+
     pub fn used(&self) -> u64 {
         self.used_bytes
             .unwrap_or_else(|| self.total_bytes.saturating_sub(self.free_bytes))
@@ -176,6 +197,10 @@ pub trait Backend: Send + Sync {
     /// disk load through [`Backend::disk_pressure`] instead, so the default is an empty list.
     fn mounts(&self, _node: &str) -> Result<Vec<MountInfo>, ClientError> {
         Ok(Vec::new())
+    }
+
+    fn disk_history(&self, _node: &str, _mount: &str) -> Result<DiskHistory, ClientError> {
+        Ok(DiskHistory::default())
     }
 
     /// [`Backend::du`] that hands over the sizes it has so far, so the UI can draw bars while a
@@ -423,6 +448,7 @@ struct AgentMount {
     walked_bytes: Option<u64>,
     walked_at: Option<i64>,
     unaccounted_bytes: Option<u64>,
+    alert: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -475,8 +501,22 @@ impl Backend for ServerClient {
                 walked_bytes: m.walked_bytes,
                 walked_at: m.walked_at,
                 unaccounted_bytes: m.unaccounted_bytes,
+                alert: m.alert,
             })
             .collect())
+    }
+
+    fn disk_history(&self, node: &str, mount: &str) -> Result<DiskHistory, ClientError> {
+        let until = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        self.get_json(&format!(
+            "/api/v1/disk-history?node={}&mount={}&since={}&until={until}&step=14400",
+            encode_component(node),
+            encode_component(mount),
+            until.saturating_sub(86_400_000),
+        ))
     }
 
     fn disk_pressure(&self, node: &str) -> Result<DiskPressureSnapshot, ClientError> {
@@ -774,10 +814,12 @@ mod tests {
             listener,
             vec![
                 r#"{"mounts":[
-            {"device":"/dev/disk3s1s1","mountpoint":"/","fstype":"apfs","total":1000,"free":500,"used":400,"walkedBytes":100,"walkedAt":1700000000000,"unaccountedBytes":300},
+            {"device":"/dev/disk3s1s1","mountpoint":"/","fstype":"apfs","total":1000,"free":500,"used":400,"walkedBytes":100,"walkedAt":1700000000000,"unaccountedBytes":300,"alert":"high"},
             {"device":"/dev/disk3s5","mountpoint":"/System/Volumes/Data","fstype":"apfs","total":1000,"free":500},
-            {"device":"remote","mountpoint":"/network/share","fstype":"fuse.sshfs","total":200,"free":150}
+            {"device":"remote","mountpoint":"/network/share","fstype":"fuse.sshfs","total":200,"free":150},
+            {"device":"tmpfs","mountpoint":"/var/lib/kubelet/pods","fstype":"tmpfs","total":800,"free":600,"used":200,"runtime":true,"group":true,"count":1000,"sampled":true}
         ]}"#,
+                r#"{"points":[{"time":1700000000000,"total":1000,"used":400,"free":500}],"delta":-12,"alert":"high"}"#,
             ],
         );
         let mounts = client.mounts("MacBook / test")?;
@@ -785,6 +827,8 @@ mod tests {
         assert_eq!(mounts[0].walked_bytes, Some(100));
         assert_eq!(mounts[0].walked_at, Some(1_700_000_000_000));
         assert_eq!(mounts[0].unaccounted_bytes, Some(300));
+        assert!(mounts[0].high());
+        assert!(!mounts[1].high());
         assert_eq!(mounts[1].used(), 500);
         assert_eq!(mounts[1].unaccounted_bytes, None);
         assert_eq!(
@@ -795,14 +839,22 @@ mod tests {
             [
                 ("/", 1000, 500),
                 ("/System/Volumes/Data", 1000, 500),
-                ("/network/share", 200, 150)
+                ("/network/share", 200, 150),
+                ("/var/lib/kubelet/pods", 800, 600)
             ]
         );
+        let history = client.disk_history("MacBook / test", "/a b")?;
+        assert_eq!(history.delta, Some(-12));
+        assert_eq!(history.points[0].used, 400);
+        assert_eq!(history.alert.as_deref(), Some("high"));
         let requests = wire.join().map_err(|_| "mock server panicked")??;
         assert_eq!(
             requests[0].lines().next(),
             Some("GET /filedeck/api/nodes/MacBook%20%2F%20test/api/mounts HTTP/1.1")
         );
+        assert!(requests[1].starts_with(
+            "GET /filedeck/api/v1/disk-history?node=MacBook%20%2F%20test&mount=%2Fa%20b&since="
+        ));
         Ok(())
     }
 

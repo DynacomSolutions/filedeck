@@ -18,6 +18,7 @@ import * as trash from "./trash.ts";
 import { onTrashed } from "./fsops.ts";
 import { Deadline } from "./deadline.ts";
 import { agentAuth, agentUser } from "./agent-auth.ts";
+import { MOUNT_SAMPLE_HEADER } from "./disk-history-types.ts";
 import { sandboxInfo, sandboxSummary } from "./sandbox.ts";
 import { audit, trustProxies, type AuditSink } from "./audit.ts";
 import { requestGuard } from "./request-guard.ts";
@@ -46,7 +47,7 @@ import { sizeExcluder } from "./size-exclude.ts";
 import { journalLimit } from "./events/journal.ts";
 import { ownState } from "./events/own-state.ts";
 import { sizeGaugeLines } from "./size-gauges.ts";
-import { withWalkedMount, type Mount } from "./mounts.ts";
+import { listPublicMounts, withWalkedMount, type Mount } from "./mounts.ts";
 import { PodWatch, inClusterOpener } from "./pod-watch.ts";
 import { eventMetrics } from "./events/metrics.ts";
 import { leaveBounded } from "./events/leave.ts";
@@ -136,6 +137,15 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   // (a debug route called from the loopback of this machine needs neither the agent token nor a claim, and only when the debug routes are on)
   const debugOpen = debugLoopback(cfg.debugProfiling);
   app.use("*", agentAuth(cfg.agentToken, debugOpen));
+  // The hub's own capacity poll uses only the agent credential. Public proxy calls cannot set this header.
+  app.use("/api/mounts", async (c, next) => {
+    if (c.req.method !== "GET" || c.req.header(MOUNT_SAMPLE_HEADER) !== "1" || (cfg.auth && !cfg.agentToken)) return next();
+    try {
+      return c.json({ mounts: await listPublicMounts(cfg.root, cfg.procMounts, { all: true, history: true, kubeletPodsDir: cfg.kubeletPodsDir }) });
+    } catch {
+      return c.json({ error: "mount table unavailable" }, 503);
+    }
+  });
   app.use("*", agentUser(cfg, auditSink, debugOpen)); // with auth on: a valid signed user header, or 401
   app.use("*", requestGuard({ maxEdit: cfg.maxEdit, audit: { who: `agent:${cfg.node}`, sink: auditSink } }));
   app.use("*", audit(`agent:${cfg.node}`, auditSink));
