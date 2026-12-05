@@ -4108,7 +4108,256 @@ async function verifyFolderSizes(browser, colorScheme) {
   }
 }
 
+async function verifyConnectionQrFocus(browser) {
+  const { context, page } = await openPage(browser);
+  try {
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    const opener = page.getByRole('button', { name: 'Share server' });
+    await opener.click();
+    const share = page.getByRole('dialog', { name: 'Share server' });
+    await share.waitFor();
+    await page.setViewportSize({ width: 390, height: 844 });
+    const menu = page.locator('button[aria-controls="side-drawer"]');
+    await menu.waitFor();
+    assert.equal(await menu.getAttribute('aria-expanded'), 'false');
+    await share.getByRole('button', { name: 'Close' }).click();
+    await share.waitFor({ state: 'detached' });
+    assert.equal(await menu.evaluate((button) => button === document.activeElement), true);
+  } finally {
+    await context.close();
+  }
+}
+
+async function verifyConnectionQr(browser, colorScheme) {
+  const { context, page } = await openPage(browser, {
+    viewport: colorScheme === 'dark' ? { width: 390, height: 844 } : { width: 1365, height: 900 },
+    colorScheme,
+    fixture: { status: { nodes: [{ node: nodeName, state: 'unsupported' }] }, roots: ['/work'] },
+    initScripts: [() => {
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (text) => { window.copiedUrl = text; } } });
+      Object.defineProperty(navigator.mediaDevices, 'getUserMedia', { value: async () => {
+        if (!window.cameraAllowed) throw new DOMException('Denied by fixture', 'NotAllowedError');
+        if (window.cameraAllowed === 'missing') throw new DOMException('Missing fixture camera', 'NotFoundError');
+        const canvas = document.createElement('canvas');
+        const image = window.cameraImage ? new Image() : null;
+        if (image) {
+          image.src = window.cameraImage;
+          await image.decode();
+          canvas.width = image.naturalWidth;
+          canvas.height = image.naturalHeight;
+        }
+        const stream = canvas.captureStream(1);
+        window.cameraTrack = stream.getVideoTracks()[0];
+        const context = canvas.getContext('2d');
+        if (image) context.drawImage(image, 0, 0);
+        else context.fillRect(0, 0, 20, 20);
+        return stream;
+      } });
+    }],
+  });
+  const openNav = async () => {
+    const button = page.getByRole('button', { name: 'Open navigation' });
+    if (await button.isVisible()) await button.click();
+  };
+  try {
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await openNav();
+    const opener = page.getByRole('button', { name: 'Share server' });
+    await opener.click();
+    const share = page.getByRole('dialog', { name: 'Share server' });
+    const image = share.getByRole('img', { name: /^QR code for / });
+    await image.evaluate((img) => img.decode());
+    const bounds = await image.boundingBox();
+    assert.ok(bounds && bounds.width >= 220 && Math.abs(bounds.width - bounds.height) < 1,
+      `a large square QR fits the share panel: ${JSON.stringify(bounds)}`);
+    await share.getByRole('button', { name: 'Copy URL' }).click();
+    assert.equal(await page.evaluate(() => window.copiedUrl), new URL('/', baseURL).href);
+    if (colorScheme === 'dark') {
+      assert.equal(await page.locator('button[aria-controls="side-drawer"]').getAttribute('aria-expanded'), 'true');
+    }
+    await share.getByRole('button', { name: 'Close' }).focus();
+    await page.keyboard.press('Alt+s');
+    assert.equal(await page.locator('[data-view-kind="storage"][data-open]').count(), 0);
+    await page.keyboard.press('Shift+Tab');
+    assert.equal(await share.getByRole('button', { name: 'Copy URL' }).evaluate((button) => button === document.activeElement), true);
+    await page.screenshot({ path: resolve(evidenceDir, `connection-share-${colorScheme}.png`), animations: 'disabled' });
+    assert.equal(new URL(page.url()).pathname, '/connections/share/server');
+    await page.goBack();
+    await share.waitFor({ state: 'detached' });
+    await page.goForward();
+    await share.waitFor();
+    await share.getByRole('button', { name: 'Close' }).click();
+    await share.waitFor({ state: 'detached' });
+    assert.equal(await page.locator('[data-view-kind="storage"][data-open]').count(), 0);
+    if (colorScheme === 'dark') {
+      assert.equal(await opener.evaluate((button) => button === document.activeElement), true);
+      return;
+    }
+
+    await page.getByRole('button', { name: 'Node health' }).click();
+    await page.getByRole('button', { name: `Share ${nodeName}` }).click();
+    const deviceShare = page.getByRole('dialog', { name: 'Share device' });
+    const deviceQr = deviceShare.getByRole('img', { name: `QR code for ${nodeName}` });
+    const data = await deviceQr.getAttribute('src');
+    const deviceUrl = new URL('/devices/~' + nodeName, baseURL).href;
+    assert.equal(await deviceShare.getByRole('textbox', { name: 'URL' }).inputValue(), deviceUrl);
+    await page.goto(page.url());
+    await deviceQr.waitFor();
+    await page.keyboard.press('Escape');
+    await deviceShare.waitFor({ state: 'detached' });
+    await page.getByRole('button', { name: 'Add by QR' }).click();
+    const scan = page.getByRole('dialog', { name: 'Add by QR' });
+    const upload = scan.getByLabel('Upload QR image');
+    await upload.setInputFiles({ name: 'device.gif', mimeType: 'image/gif', buffer: Buffer.from(data.split(',')[1], 'base64') });
+    await scan.getByRole('button', { name: 'Discard' }).click();
+    const jpeg = await page.evaluate(async (src) => {
+      const photo = new Image();
+      photo.src = src;
+      await photo.decode();
+      const canvas = document.createElement('canvas');
+      canvas.width = photo.naturalWidth;
+      canvas.height = photo.naturalHeight;
+      canvas.getContext('2d').drawImage(photo, 0, 0);
+      return canvas.toDataURL('image/jpeg').split(',')[1];
+    }, data);
+    await upload.setInputFiles({ name: 'device.jpg', mimeType: 'image/jpeg', buffer: Buffer.from(jpeg, 'base64') });
+    await scan.getByRole('button', { name: 'Save connection' }).click();
+    const saved = scan.getByRole('link', { name: nodeName });
+    assert.equal(await saved.getAttribute('href'), deviceUrl);
+    await scan.getByRole('button', { name: 'Start camera' }).click();
+    await scan.getByRole('alert').getByText(/Camera access was denied/).waitFor();
+    await page.evaluate(() => { window.cameraAllowed = 'missing'; });
+    await scan.getByRole('button', { name: 'Start camera' }).click();
+    await scan.getByRole('alert').getByText(/No camera was found/).waitFor();
+    await page.reload();
+    await saved.waitFor();
+    await page.screenshot({ path: resolve(evidenceDir, 'connection-scan.png'), animations: 'disabled' });
+    await page.evaluate((image) => { window.cameraAllowed = true; window.cameraImage = image; }, data);
+    await scan.getByRole('button', { name: 'Start camera' }).click();
+    await scan.getByRole('button', { name: 'Save connection' }).waitFor();
+    await page.waitForFunction(() => window.cameraTrack?.readyState === 'ended');
+    await scan.getByRole('button', { name: 'Discard' }).click();
+    await page.evaluate(() => { window.cameraImage = null; });
+    await scan.getByRole('button', { name: 'Start camera' }).click();
+    await page.waitForFunction(() => window.cameraTrack?.readyState === 'live');
+    await scan.getByRole('button', { name: 'Close' }).click();
+    await page.waitForFunction(() => window.cameraTrack?.readyState === 'ended');
+    const mountedDevice = new URL('/filedeck/devices/~' + nodeName, baseURL);
+    const folderReply = page.waitForResponse((response) =>
+      new URL(response.url()).pathname === `/api/nodes/${nodeName}/api/fs/list` && response.ok());
+    await page.goto(mountedDevice.href);
+    await folderReply;
+    await page.waitForFunction((name) => {
+      const state = new URL(location.href).searchParams.get('s');
+      return state && JSON.parse(state).t.n === name && JSON.parse(state).t.p === '/work';
+    }, nodeName);
+    await page.getByRole('button', { name: 'Share server' }).click();
+    assert.equal(await share.getByRole('textbox', { name: 'URL' }).inputValue(), new URL('/filedeck/', baseURL).href);
+    assert.equal(new URL(page.url()).pathname, '/filedeck/connections/share/server');
+    await share.getByRole('button', { name: 'Close' }).click();
+    await page.getByRole('button', { name: 'Node health' }).click();
+    await page.getByRole('button', { name: `Share ${nodeName}` }).click();
+    assert.equal(await deviceShare.getByRole('textbox', { name: 'URL' }).inputValue(), mountedDevice.href);
+    const mountedQr = await deviceQr.getAttribute('src');
+    await deviceShare.getByRole('button', { name: 'Close' }).click();
+    await page.getByRole('button', { name: 'Add by QR' }).click();
+    await upload.setInputFiles({ name: 'mounted-device.gif', mimeType: 'image/gif', buffer: Buffer.from(mountedQr.split(',')[1], 'base64') });
+    await scan.getByRole('button', { name: 'Save connection' }).click();
+    assert.deepEqual(await scan.getByRole('link', { name: nodeName }).evaluateAll((links) => links.map((link) => link.href)), [mountedDevice.href, deviceUrl]);
+
+    const oversized = Buffer.from('89504e470d0a1a0a0000000d4948445200001f4000001f40', 'hex');
+    await upload.setInputFiles({ name: 'oversized.png', mimeType: 'image/png', buffer: oversized });
+    await scan.getByRole('alert').getByText(/too many pixels/).waitFor();
+    assert.equal(await upload.isEnabled(), true);
+
+    const differentPort = new URL(baseURL);
+    differentPort.port = differentPort.port === '19443' ? '19444' : '19443';
+    await page.evaluate((connections) => {
+      localStorage.setItem('filedeck.connections', JSON.stringify(connections));
+    }, [{ name: 'Other port', url: differentPort.href }, { name: 'Other host', url: 'https://other.invalid/' }]);
+    await page.reload();
+    await scan.getByRole('button', { name: 'Other port', exact: true }).click();
+    assert.equal(await scan.getByRole('link', { name: 'Other port' }).count(), 0);
+    await scan.getByText(/is a different server.*sign-in cookie to the same hostname/).waitFor();
+    assert.equal(await scan.getByRole('link', { name: 'Open in new tab' }).count(), 0);
+    await scan.getByRole('button', { name: 'Other host', exact: true }).click();
+    await scan.getByText(/This server does not share its sign-in session/).waitFor();
+    const external = scan.getByRole('link', { name: 'Open in new tab' });
+    assert.equal(await external.getAttribute('href'), 'https://other.invalid/');
+    assert.equal(await external.getAttribute('target'), '_blank');
+    assert.equal(await external.getAttribute('rel'), 'noopener noreferrer');
+  } finally {
+    await context.close();
+  }
+}
+
+async function verifySharedNodeFolderRequests(browser) {
+  const names = [
+    ['.', 'dot-nodes/@.'], ['..', 'dot-nodes/@..'], ['@.', 'nodes/%40.'], ['@..', 'nodes/%40..'],
+    ['/', 'nodes/%2F'], ['%', 'nodes/%25'], ['Lab 1', 'nodes/Lab%201'], ['台', 'nodes/%E5%8F%B0'],
+  ];
+  let dotNodeRoutes;
+  const infoRequests = [];
+  const unsupportedRequests = [];
+  const { context, page } = await openPage(browser, {
+    fixture: { nodesBody: { nodes: names.map(([name]) => ({ name, online: true, roots: ['/work'] })) } },
+  });
+  try {
+    await page.route('**/filedeck/api/info', (route) => {
+      infoRequests.push(new URL(route.request().url()).pathname);
+      return route.fulfill({ json: { mode: 'hub', ...(dotNodeRoutes ? { dotNodeRoutes: true } : {}) } });
+    });
+    await page.route('**/api/fs/list?*', async (route) => {
+      const url = new URL(route.request().url());
+      if (!dotNodeRoutes && url.pathname.startsWith('/api/dot-nodes/')) {
+        unsupportedRequests.push(url.pathname);
+        return route.fulfill({ status: 404 });
+      }
+      const known = names.some(([, segment]) => url.pathname === `/api/${segment}/api/fs/list`);
+      if (!known || url.searchParams.get('path') !== '/work') return route.fulfill({ status: 404 });
+      return route.fulfill({ json: { path: '/work', entries: [entry(tracked)], truncated: false } });
+    });
+    for (dotNodeRoutes of [true, false]) {
+      for (const [name, segment] of names) {
+        const device = new URL('/filedeck/devices/~' + encodeURIComponent(name), baseURL);
+        if (!dotNodeRoutes && segment.startsWith('dot-nodes/')) {
+          const requests = [];
+          const record = (request) => {
+            if (new URL(request.url()).pathname.endsWith('/api/fs/list')) requests.push(request.url());
+          };
+          // A restored layout must also wait for the hub's capability.
+          device.search = stateOf({ i: 'p1', n: name, p: '/work' });
+          page.on('request', record);
+          await page.goto(device.href);
+          await page.getByRole('status').getByText(/This server does not support devices named/).waitFor();
+          const workspace = new URL('/filedeck/', device);
+          workspace.search = device.search;
+          await page.goto(workspace.href);
+          await page.getByRole('alert').getByText(/This server does not support devices named/).waitFor();
+          page.off('request', record);
+          assert.deepEqual(requests, [], `an old hub does not open ${name} or its literal @ name`);
+          continue;
+        }
+        const requested = page.waitForResponse((response) => {
+          const url = new URL(response.url());
+          return url.pathname === `/api/${segment}/api/fs/list` && url.searchParams.get('path') === '/work';
+        });
+        await page.goto(device.href);
+        assert.equal((await requested).status(), 200, `the folder request for ${name} succeeds (dot routes: ${dotNodeRoutes})`);
+        await page.getByRole('row', { name: /tracked\.txt/ }).waitFor();
+      }
+    }
+    assert.ok(infoRequests.length >= 4, 'the browser checks hub capabilities below the deployment path');
+    assert.deepEqual(unsupportedRequests, []);
+  } finally {
+    await context.close();
+  }
+}
+
 const allChecks = [
+  ['connection QR focus with a hidden opener', verifyConnectionQrFocus],
+  ...['light', 'dark'].map((scheme) => [`connection QR panels (${scheme})`, (browser) => verifyConnectionQr(browser, scheme)]),
+  ['shared device links request and render folders for encoded node names', verifySharedNodeFolderRequests],
   ...['light', 'dark'].flatMap((scheme) => [1440, 390].map((width) => [
     `grouped storage ${width}px ${scheme}`, (browser) => verifyGroupedStorage(browser, width, scheme),
   ])),

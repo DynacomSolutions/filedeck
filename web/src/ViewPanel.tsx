@@ -38,6 +38,7 @@ type Props = {
   onPatch: (view: LeafView) => void;
   /** a folder of a storage group: opened in a file panel next to this one */
   onOpenFolder: (node: string, path: string) => void;
+  onShare: (node: string) => void;
   onClose: () => void;
   /** the app's one jobs tray polls for this panel (no second poll): its latest snapshot */
   jobsSnapshot?: JobsSnapshot;
@@ -52,7 +53,7 @@ type Props = {
  * A status view as a panel of the app: it splits, docks and closes like a file panel, takes the keyboard focus, and its node and options
  * are part of the address. The sections are the ones the old status page showed; each reads and gives back a status route.
  */
-export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFolder, onClose, jobsSnapshot, onSwitch, onDock, dragProps, onPopOut }: Props) {
+export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFolder, onShare, onClose, jobsSnapshot, onSwitch, onDock, dragProps, onPopOut }: Props) {
   const section = useRef<HTMLElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const { nodes, error } = useNodes();
@@ -85,7 +86,7 @@ export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFold
     const route = routeOfView(view);
     const navigate = (next: typeof route) => onPatch(viewOfRoute(next));
     if (view.kind === "jobs") return <StatusJobsPanel snapshot={jobsSnapshot ?? NO_JOBS_YET} route={route} navigate={navigate} />;
-    if (view.kind === "nodes") return <StatusNodes node={view.node} />;
+    if (view.kind === "nodes") return <StatusNodes node={view.node} onShare={onShare} />;
     if (view.kind === "events") return <StatusEvents key={view.node ?? ""} route={route} navigate={navigate} />;
     return <StatusDisk route={route} navigate={navigate} />;
   };

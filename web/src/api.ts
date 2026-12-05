@@ -1,5 +1,6 @@
 import type { DiffMode, DiffStatus, Loc, SearchForm } from "./urlState";
 import { noteXhr } from "./auth";
+import { splitConnectionPath } from "./connectionShare";
 export interface Entry {
   name: string;
   path: string;
@@ -49,6 +50,26 @@ export interface NodeInfo {
 }
 
 const enc = encodeURIComponent;
+export const isDotNode = (name: string) => name === "." || name === "..";
+export const DOT_NODE_UNAVAILABLE = "This server does not support devices named “.” or “..”. Update the server to open this device.";
+
+export const nodeBase = (node: string) => isDotNode(node) ? `/api/dot-nodes/@${node}` : `/api/nodes/${enc(node)}`;
+
+let dotNodeSupport: Promise<boolean> | undefined;
+export function supportsDotNodeRoutes(): Promise<boolean> {
+  const { basePath } = splitConnectionPath(window.location.pathname);
+  return dotNodeSupport ??= fetch(`${basePath}/api/info`, { cache: "no-store" })
+    .then((r) => j<{ dotNodeRoutes?: boolean }>(r))
+    .then((info) => info.dotNodeRoutes === true)
+    .catch(() => {
+      dotNodeSupport = undefined;
+      return false;
+    });
+}
+
+async function requireDotNodeRoutes(): Promise<void> {
+  if (!(await supportsDotNodeRoutes())) throw new ApiError(DOT_NODE_UNAVAILABLE, 404);
+}
 export interface MediaInfo {
   duration: number | null;
   video: { codec: string; width: number; height: number } | null;
@@ -56,8 +77,7 @@ export interface MediaInfo {
 }
 /** On-the-fly transcode stream (H.264/AAC MP4 or MP3), starting `t` seconds in. */
 export const transcodeUrl = (node: string, path: string, kind: "video" | "audio", t = 0) =>
-  `/api/nodes/${enc(node)}/api/fs/transcode?path=${enc(path)}&kind=${kind}${t > 0 ? `&t=${Math.floor(t)}` : ""}`;
-export const nodeBase = (node: string) => `/api/nodes/${enc(node)}`;
+  `${nodeBase(node)}/api/fs/transcode?path=${enc(path)}&kind=${kind}${t > 0 ? `&t=${Math.floor(t)}` : ""}`;
 export const fileUrl = (node: string, path: string, kind: "read" | "download" = "read") =>
   `${nodeBase(node)}/api/fs/${kind}?path=${enc(path)}`;
 
@@ -585,6 +605,10 @@ export const api = {
     fetch("/api/nodes")
       .then((r) => j<{ nodes: NodeInfo[]; sources?: NodeInfo[] }>(r))
       .then((r) => ({ nodes: [...r.nodes.map((n) => ({ ...n, kind: "node" as const })), ...(r.sources ?? []).map((s) => ({ ...s, kind: "source" as const }))] }))
+      .then(async ({ nodes }) => {
+        if (!nodes.some((node) => isDotNode(node.name))) return { nodes };
+        return { nodes: await supportsDotNodeRoutes() ? nodes : nodes.filter((node) => !isDotNode(node.name)) };
+      })
       .then((r) => (noteSources(r.nodes), r)),
   mounts: (node: string) => fetch(`${nodeBase(node)}/api/mounts`).then((r) => j<{ mounts: Mount[] }>(r)),
   /**
@@ -595,10 +619,12 @@ export const api = {
     fetch(`${nodeBase(node)}/api/du?path=${enc(path)}&depth=1&cachedOnly=1`).then((r) =>
       r.status === 204 ? null : j<{ entries: { path: string; type?: string; bytes: number; diskBytes: number; files: number; dirs: number; scannedAt?: number }[] }>(r).then((x) => x.entries.filter((e) => e.type !== "mount")),
     ),
-  list: (node: string, path: string, hidden: boolean, signal?: AbortSignal) =>
-    fetch(`${nodeBase(node)}/api/fs/list?path=${enc(path)}${hidden ? "&hidden=1" : ""}`, { signal }).then((r) =>
+  list: async (node: string, path: string, hidden: boolean, signal?: AbortSignal) => {
+    if (isDotNode(node)) await requireDotNodeRoutes();
+    return fetch(`${nodeBase(node)}/api/fs/list?path=${enc(path)}${hidden ? "&hidden=1" : ""}`, { signal }).then((r) =>
       j<{ path: string; entries: Entry[]; truncated: boolean }>(r),
-    ),
+    );
+  },
   mkdir: (node: string, path: string) => post(node, "mkdir", { path }),
   symlink: (node: string, path: string, target: string, overwrite = false) => post(node, "symlink", { path, target, overwrite }),
   rename: (node: string, from: string, to: string) => post(node, "rename", { from, to }),
@@ -749,6 +775,7 @@ export async function listStream(
   onBatch: (entries: Entry[]) => void,
   o: { background?: boolean } = {},
 ): Promise<{ truncated: boolean }> {
+  if (isDotNode(node)) await requireDotNodeRoutes();
   const r = await fetch(`${nodeBase(node)}/api/fs/list?path=${enc(path)}&stream=1${hidden ? "&hidden=1" : ""}`, { signal, ...(o.background ? { headers: BACKGROUND_HEADER } : {}) });
   if (!r.ok) await j<unknown>(r);
   if (!(r.headers.get("content-type") ?? "").includes("ndjson") || !r.body) {
