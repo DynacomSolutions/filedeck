@@ -177,10 +177,22 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
     if (cfg.auth && !canReadWholeNode(claim?.admin, claim?.kind === "virt" ? claim.grants : undefined)) {
       return c.json({ error: "no access to this machine" }, 403);
     }
-    if (claim?.kind === "virt") await workers?.checkRunAs(claim);
-    const report = await cleanupRecent(root, cfg.node, new URL(c.req.url).searchParams);
-    if ("error" in report) return c.json(report, 400);
-    return c.json(report, 200, { "cache-control": "no-store" });
+    const current = () => !claim || !workers || workers.isCurrent(claim);
+    const denied = () => c.json({ error: "no access to this machine" }, 403);
+    if (!current()) return denied();
+    const read = claim && workers?.startRootRead(claim);
+    try {
+      if (claim?.kind === "virt") await workers?.checkRunAs(claim);
+      const report = await cleanupRecent(root, cfg.node, new URL(c.req.url).searchParams, undefined, undefined, read?.signal);
+      if (read?.signal.aborted || !current()) return denied();
+      if ("error" in report) return c.json(report, 400);
+      return c.json(report, 200, { "cache-control": "no-store" });
+    } catch (error) {
+      if (read?.signal.aborted || !current()) return denied();
+      throw error;
+    } finally {
+      read?.done();
+    }
   });
 
   app.onError((e, c) => (e instanceof GateAnswer ? e.res : agentError(e, c))); // (a GateAnswer: the account rules refused, sign-in on)

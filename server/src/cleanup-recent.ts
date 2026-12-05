@@ -163,10 +163,12 @@ export async function openCleanupFile(root: string, log: string): Promise<FileHa
   }
 }
 
-async function readTail(root: string, path: string, seenFiles: Set<string>): Promise<{ bytes: Buffer; clipped: boolean } | undefined> {
+async function readTail(root: string, path: string, seenFiles: Set<string>, signal?: AbortSignal): Promise<{ bytes: Buffer; clipped: boolean } | undefined> {
   const fh = await openCleanupFile(root, path);
   try {
+    signal?.throwIfAborted();
     const stat = await fh.stat({ bigint: true });
+    signal?.throwIfAborted();
     const identity = `${stat.dev}:${stat.ino}`;
     if (seenFiles.has(identity)) return;
     seenFiles.add(identity);
@@ -177,6 +179,7 @@ async function readTail(root: string, path: string, seenFiles: Set<string>): Pro
     const bytes = Buffer.allocUnsafe(size - start);
     let used = 0;
     while (used < bytes.length) {
+      signal?.throwIfAborted();
       const { bytesRead } = await fh.read(bytes, used, bytes.length - used, start + used);
       if (bytesRead === 0) break;
       used += bytesRead;
@@ -247,8 +250,9 @@ function sanitise(what: string): string {
 }
 
 export async function cleanupRecent(
-  root: string, node: string, query: URLSearchParams, now = Date.now(), mac = process.platform === "darwin",
+  root: string, node: string, query: URLSearchParams, now = Date.now(), mac = process.platform === "darwin", signal?: AbortSignal,
 ): Promise<Report | { error: string }> {
+  signal?.throwIfAborted();
   const since = query.get("sinceMs");
   const windowStartMs = since === null ? now - DAY_MS : whole(since);
   const askedLimit = whole(query.get("limit") ?? String(MAX_LIMIT));
@@ -265,12 +269,15 @@ export async function cleanupRecent(
   const deadline = performance.now() + PARSE_BUDGET_MS;
   const logs = mac ? [...EVENT_LOGS.map((log) => "/private" + log), MAC_LOG] : EVENT_LOGS;
   for (const [fileIndex, path] of logs.entries()) {
+    signal?.throwIfAborted();
     const isMac = path === MAC_LOG;
     const name = path.slice(path.lastIndexOf("/") + 1);
     let tail: Awaited<ReturnType<typeof readTail>>;
     try {
-      tail = await readTail(root, path, seenFiles);
+      tail = await readTail(root, path, seenFiles, signal);
+      signal?.throwIfAborted();
     } catch (err) {
+      signal?.throwIfAborted();
       const missing = (err as NodeJS.ErrnoException).code === "ENOENT";
       sources.push({ name, available: false, oldestTs: null, note: missing ? "no cleanup record" : "cleanup record unavailable" });
       if (!missing) truncated = true;
@@ -305,7 +312,7 @@ export async function cleanupRecent(
         break;
       }
       if (current >= yieldAt) {
-        await setImmediate();
+        await setImmediate(undefined, { signal });
         yieldAt = performance.now() + SLICE_MS;
         continue;
       }
@@ -336,7 +343,7 @@ export async function cleanupRecent(
           if (run) {
             for (const { order, ...deletion } of pending) {
               if (performance.now() >= yieldAt) {
-                await setImmediate();
+                await setImmediate(undefined, { signal });
                 yieldAt = performance.now() + SLICE_MS;
               }
               if (performance.now() >= deadline) {

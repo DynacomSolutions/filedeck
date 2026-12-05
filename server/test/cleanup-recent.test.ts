@@ -384,6 +384,50 @@ test("agent cleanup requires a current local account for a whole-node virtual gr
   assert.equal((await request()).status, 403);
 });
 
+test("agent cleanup stops a read when a newer claim epoch arrives", { timeout: 5000 }, async (t) => {
+  const root = await rootDir(t);
+  const log = (process.platform === "darwin" ? "private/" : "") + LOG;
+  await fixture(root, log);
+  await fixture(root, log + ".1");
+  const app = createAgent(loadConfig({ FILEDECK_ROOT: root, FILEDECK_NODE: "fixture", FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: AGENT_TOKEN }),
+    () => {}, { accounts: fakeResolver({ alice: {} }) });
+  t.after(() => (app as unknown as { close(): Promise<void> }).close());
+  const request = (url: string, epoch: number) => app.request(url, {
+    headers: {
+      authorization: `Bearer ${AGENT_TOKEN}`,
+      [USER_HEADER]: signClaim({ kind: "virt", name: "reader", runAs: "alice", grants: [{ path: "/", write: false }], epoch, iat: Date.now() }, AGENT_TOKEN),
+    },
+  });
+
+  let opened!: () => void;
+  let resume!: () => void;
+  const opening = new Promise<void>((resolve) => { opened = resolve; });
+  const paused = new Promise<void>((resolve) => { resume = resolve; });
+  let rotationOpens = 0;
+  const open = fs.open;
+  t.mock.method(fs, "open", async (...args: Parameters<typeof open>) => {
+    const file = String(args[0]);
+    if (file.endsWith("/events.jsonl")) {
+      opened();
+      await paused;
+    } else if (file.endsWith("/events.jsonl.1")) {
+      rotationOpens++;
+    }
+    return open(...args);
+  });
+  const reading = request(CLEANUP_RECENT_PATH + "?sinceMs=0", 1);
+  try {
+    await opening;
+    assert.equal((await request("/api/info", 2)).status, 200);
+  } finally {
+    resume();
+  }
+  const response = await reading;
+  assert.equal(response.status, 403);
+  assert.deepEqual(await response.json(), { error: "no access to this machine" });
+  assert.equal(rotationOpens, 0);
+});
+
 test("the hub forwards only cleanup options, excludes scoped tokens and isolates an unreachable agent", async (t) => {
   const root = await rootDir(t);
   const seen: string[] = [];

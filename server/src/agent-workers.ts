@@ -3,6 +3,7 @@ import fsc from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { MiddlewareHandler } from "hono";
+import { AccountCalls, type AccountCall } from "./auth/account-calls.ts";
 import { USER_HEADER, type UserClaim } from "./auth/identity.ts";
 import { workerConfig, type Config } from "./config.ts";
 import { type AccountResolver, type LocalAccount } from "./local-accounts.ts";
@@ -228,6 +229,9 @@ export interface AccountWorkers {
   specFor(claim: UserClaim): Promise<WorkerSpec>;
   /** Check the virtual claim's local account without starting a worker or preparing its folders. */
   checkRunAs(claim: UserClaim): Promise<void>;
+  /** Start a root read that ends when a newer epoch arrives. */
+  startRootRead(claim: UserClaim): AccountCall;
+  isCurrent(claim: UserClaim): boolean;
   /** a failure of `pool.fetch` (or `fetchLive`) as the client gets it; the text of an unknown one is only logged */
   poolError(e: unknown, key: string, signal?: AbortSignal): Response;
 }
@@ -248,6 +252,8 @@ export function accountWorkers(o: {
    * then has expired), never a younger one
    */
   const epochs = new Epochs(o.maxAccounts ?? MAX_ACCOUNTS, o.now ?? Date.now);
+  const rootReads = new AccountCalls();
+  const isCurrent = (claim: UserClaim) => claim.epoch >= (epochs.get(`${claim.kind}:${claim.name}`) ?? -Infinity);
   /** per key, the fresh lookup in progress (one at a time per key; the requests that come meanwhile share it) */
   const fresh = new Map<string, Promise<LocalAccount | null>>();
   /** fresh when no worker runs for the key (a start then uses the account as it is now), else from the resolver's cache */
@@ -288,10 +294,17 @@ export function accountWorkers(o: {
         epochs.raise(who, claim.epoch); // (before the wait, so a second request at the new epoch does not stop the account again)
         // the pool takes the old workers out of its map at once, so this request cannot reach one; a new start waits for their exit
         // (with the epoch, so a request at the old one that already waits inside the pool for a start is refused there too)
-        if (seen !== undefined) await o.pool.stopAccount(claim.kind, claim.name, claim.epoch);
+        if (seen !== undefined) {
+          rootReads.endAccount(claim.kind, claim.name);
+          await o.pool.stopAccount(claim.kind, claim.name, claim.epoch);
+        }
       }
       return null;
     },
+    startRootRead(claim) {
+      return rootReads.start(claim.kind, claim.name);
+    },
+    isCurrent,
     async checkRunAs(claim) {
       const account = await localAccount(claim, workerKey(claim), true);
       if (!epochs.matchesUid(`${claim.kind}:${claim.name}`, claim.epoch, account.uid)) {
