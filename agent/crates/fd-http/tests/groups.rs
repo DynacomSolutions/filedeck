@@ -358,6 +358,7 @@ async fn cached_du_lists_subvolume_rows_on_the_same_mount() {
         concat!(
             "1 0 8:1 / /t rw - btrfs /dev/data rw\n",
             "2 1 8:2 / /t/b rw - ext4 /dev/other rw\n",
+            "3 1 8:1 /alias /t/c rw - btrfs /dev/data rw\n",
         ),
     )
     .unwrap();
@@ -377,6 +378,11 @@ async fn cached_du_lists_subvolume_rows_on_the_same_mount() {
             .any(|e| e["path"] == "/t/a" && e["bytes"] == 20_000)
     );
     assert!(!entries.iter().any(|e| e["path"] == "/t/b"));
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["path"] == "/t/c" && e["bytes"] == 1)
+    );
 }
 
 #[tokio::test]

@@ -368,6 +368,16 @@ test("automatic scans accept a stat device change inside a data mount", async (t
   const { entries } = await response.json() as { entries: { path: string; bytes: number }[] };
   assert.deepEqual(entries.map(({ path, bytes }) => [path, bytes]), [["/data", 9], ["/data/sub", 9]]);
 
+  // A foreground scan can include a same-device bind in its result.
+  const bind = path.join(root, "data", "bind");
+  fs.mkdirSync(bind);
+  fs.writeFileSync(path.join(bind, "file"), "bind");
+  fs.appendFileSync(path.join(dir, "mountinfo"), "\n3 1 8:1 /alias /data/bind rw - btrfs /dev/data rw\n");
+  await app.sizes.scan("/data", undefined, true);
+  const foreground = await app.request("/api/du?path=/data&depth=1&cachedOnly=1&oneFileSystem=1");
+  const answer = await foreground.json() as { entries: { path: string; bytes: number }[] };
+  assert.ok(answer.entries.some((entry) => entry.path === "/data/bind" && entry.bytes === 4));
+
 });
 
 for (const tableAvailable of [true, false]) {

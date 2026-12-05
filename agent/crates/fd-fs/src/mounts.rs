@@ -697,8 +697,12 @@ impl FillMountPolicy {
         !HIDDEN_PREFIXES.iter().any(|q| under(p, q))
     }
 
+    pub fn is_mountpoint(&self, p: &str) -> bool {
+        self.mounts.contains_key(p)
+    }
+
     pub fn boundary(&self, p: &str) -> bool {
-        self.mounts.contains_key(p) || !self.eligible(p)
+        self.is_mountpoint(p) || !self.eligible(p)
     }
 
     /// Probe each component without following a symlink or entering an excluded mount.

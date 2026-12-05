@@ -383,16 +383,28 @@ impl Reader<'_> {
             }
             return Ok(());
         }
-        let up_dev = self.open.get(&r.parent).map(|u| u.dev);
-        if up_dev.is_none_or(|d| {
-            (d - r.dev).abs() > f64::EPSILON
-                && !self
+        let included = if let Some(parent) = self.open.get(&r.parent) {
+            let same_device = (parent.dev - r.dev).abs() <= f64::EPSILON;
+            let same_mount = same_device
+                || self
                     .policy
-                    .is_some_and(|p| p.same_subvolume_mount(&r.parent, &r.path))
-        }) || self
-            .policy
-            .is_some_and(|p| p.mount(&r.path).is_some_and(|m| m.mountpoint == r.path))
-        {
+                    .is_some_and(|p| p.same_subvolume_mount(&r.parent, &r.path));
+            if same_mount
+                && (parent.own.mounts > 0 || parent.partial)
+                && (!same_device || self.policy.is_some_and(|p| p.is_mountpoint(&r.path)))
+            {
+                let skipped = self.s.read(|db| {
+                    db.prepare_cached("SELECT EXISTS (SELECT 1 FROM mountpoints WHERE path = ?)")?
+                        .query_row([&r.path], |row| row.get::<_, bool>(0))
+                })?;
+                !skipped
+            } else {
+                same_mount
+            }
+        } else {
+            false
+        };
+        if !included {
             if self.skips.len() < 64 {
                 self.skips.push(r.path.clone());
             }

@@ -3127,8 +3127,8 @@ export class SizeStore {
       if (e.partial) partial = true;
       await emit(e);
     };
-    const isChild = (parent: Row, child: Row) => !policy?.points.has(child.path)
-      && (parent.dev === child.dev || policy?.sameSubvolumeMount(parent.path, child.path));
+    const sameMount = (parent: Row, child: Row) =>
+      parent.dev === child.dev || policy?.sameSubvolumeMount(parent.path, child.path);
     const asEntry = (r: Row & { partial?: boolean }): DuEntry => ({ path: r.path, type: "dir", bytes: r.tot.bytes, diskBytes: r.tot.disk, files: r.tot.files, dirs: r.tot.dirs, scannedAt: r.scanned_at, ...(r.partial ? { partial: true } : {}) });
     try {
       await out(asEntry(top));
@@ -3140,7 +3140,7 @@ export class SizeStore {
           const next: Row[] = [];
           for (const r of level) {
             if (all) await this.filesEach(r.path, out);
-            for (const k of walk.values()) if (k.parent === r.path && isChild(r, k)) next.push(k);
+            for (const k of walk.values()) if (k.parent === r.path && sameMount(r, k)) next.push(k);
           }
           for (const k of next) await out(asEntry(k));
           level = next;
@@ -3175,7 +3175,14 @@ export class SizeStore {
           return;
         }
         const up = open.get(r.parent);
-        if (!up || !isChild(up, r)) {
+        let included = up && sameMount(up, r);
+        if (included && up && (up.own.mounts || up.partial)
+          && (up.dev !== r.dev || policy?.points.has(r.path))) {
+          const mount = await this.read("treeMount", "SELECT 1 FROM mountpoints WHERE path = ?", [r.path], null);
+          if (!mount) throw new FsError(503, "the size store is busy; try again");
+          included = mount.length === 0;
+        }
+        if (!included) {
           if (skips.length < 64) skips.push(r.path);
           return;
         }
