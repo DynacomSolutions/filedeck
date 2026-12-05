@@ -231,9 +231,13 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
    Require the following staging evidence from the harness **to be built by item 9**.
 
    - Pause proof verification during a password change, key removal, tailnet unlink, deletion and recreation in separate tests.
-     Resume each proof and verify it cannot issue a session. Race touches against deletion and expiry.
+     Resume each proof and verify it cannot issue a session.
      Verify both hubs reject new protected work as soon as the primary commits the revocation.
+   - In separate tests, race a session touch against deletion and against expiry on each hub.
+     After each race, verify that the primary reports the session as invalid.
+     Verify that both hubs reject protected requests with that session.
    - Overlap auth transactions and record their commit order. Verify each transaction commits its mutation and event together.
+     Verify that change IDs increase in commit order. Verify that each hub delivers the events in that order.
      Drop a notification and restart each reader at a different cursor. Verify each hub resumes from its own durable cursor.
      Replay an event and verify cancellation is idempotent. Verify later valid work stays active.
    - Measure stream and transfer closure on both hubs from revocation commit. Require closure within 5 seconds.
@@ -248,7 +252,9 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
      Reject unauthenticated peers, caller destinations, redirects and extra hops.
      Verify the owner rejects an invalid bearer, changed fingerprint, expired lease, wrong owner UID or missing local session.
 
-   **Checkpoint.** Confirm staging proof for both directions, including restart and unknown-flip cases.
+   **Checkpoint.** Fail if event IDs or delivery on either hub differ from commit order.
+   Fail if a touch race leaves a valid session or either hub accepts it after the race.
+   Confirm staging proof for both directions, including restart and unknown-flip cases.
    Confirm the schema version matches the deployed hub revision and the old hub still serves all client traffic.
    Confirm both chart modes, capacity on the third node, retained storage and the approved network access path.
 
