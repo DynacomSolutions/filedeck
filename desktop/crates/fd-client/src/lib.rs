@@ -31,6 +31,27 @@ pub enum ClientError {
     Local(String),
 }
 
+fn transport_error(error: ureq::Error) -> ClientError {
+    use std::io::ErrorKind;
+
+    let message = match error {
+        ureq::Error::Io(error) => match error.kind() {
+            ErrorKind::ConnectionRefused => "The server refused the connection.",
+            ErrorKind::TimedOut => "The request timed out.",
+            // Rustls wraps TLS handshake errors in an InvalidData I/O error.
+            ErrorKind::InvalidData => "The TLS connection failed.",
+            _ => "The request could not be completed.",
+        },
+        ureq::Error::Timeout(_) => "The request timed out.",
+        ureq::Error::Tls(_)
+        | ureq::Error::TlsRequired
+        | ureq::Error::Rustls(_)
+        | ureq::Error::Pem(_) => "The TLS connection failed.",
+        _ => "The request could not be completed.",
+    };
+    ClientError::Http(message.to_owned())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeInfo {
     pub name: String,
@@ -309,7 +330,7 @@ impl ServerClient {
         if let Some(tok) = &self.token {
             req = req.header("X-Filedeck-Token", tok);
         }
-        let resp = req.call().map_err(|e| ClientError::Http(e.to_string()))?;
+        let resp = req.call().map_err(transport_error)?;
         self.decode_response(resp)
     }
 
@@ -345,9 +366,7 @@ impl ServerClient {
         if let Some(tok) = &self.token {
             req = req.header("X-Filedeck-Token", tok);
         }
-        let resp = req
-            .send_json(payload)
-            .map_err(|e| ClientError::Http(e.to_string()))?;
+        let resp = req.send_json(payload).map_err(transport_error)?;
         self.decode_response(resp)
     }
 
@@ -869,6 +888,51 @@ mod tests {
             );
             let request = wire.join().map_err(|_| "mock server panicked")??;
             assert!(request.to_ascii_lowercase().contains(token));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn transport_errors_use_fixed_text_for_get_and_post() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use std::io::{Error, ErrorKind};
+
+        for (error, expected) in [
+            (
+                ureq::Error::Io(Error::new(ErrorKind::ConnectionRefused, "private address")),
+                "The server refused the connection.",
+            ),
+            (
+                ureq::Error::Timeout(ureq::Timeout::Global),
+                "The request timed out.",
+            ),
+            (
+                ureq::Error::Io(Error::new(ErrorKind::InvalidData, "private certificate")),
+                "The TLS connection failed.",
+            ),
+            (
+                ureq::Error::Tls("private certificate"),
+                "The TLS connection failed.",
+            ),
+        ] {
+            assert_eq!(
+                transport_error(error).to_string(),
+                format!("HTTP request failed: {expected}")
+            );
+        }
+
+        let client = ServerClient::new("http:/private-url", Some("private-header".to_owned()));
+        for result in [
+            client.get_json::<serde_json::Value>("/api/test"),
+            client.post_json("/api/test", &serde_json::json!({})),
+        ] {
+            let Err(error) = result else {
+                return Err("Request with an invalid URL succeeded.".into());
+            };
+            assert_eq!(
+                error.to_string(),
+                "HTTP request failed: The request could not be completed."
+            );
         }
         Ok(())
     }
