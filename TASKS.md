@@ -540,3 +540,4 @@ ETA: 2026-12-06 18:00 ICT
 | 282 | Desktop tray menubar entry while the daemon runs: Windows test | todo |  |  |  |  | Untested on Windows desktop. Add the same words to the desktop release notes. |
 | 283 | Mac VM proof: the menubar entry shows while the daemon runs and quit stops it cleanly | todo |  |  |  |  | Needs the Runwarden apple-builder mac-vm. |
 | 284 | First automatic deploy: Argo follows the OCI chart and rolls the image from appVersion | todo |  |  |  |  | Hub runs 0.11.1 (checked on /api/info at 21:35 ICT, 14:35 GMT). PreSync vault Job and no-downtime proof are not yet checked. |
+| 285 | filedeck du: show the mount of a path and add a one-file-system flag (like du -x), so a root disk can be sized without counting other drives | todo |  |  |  |  | A walk of /var/lib/rancher/k3s on hq1 counts a second drive (storage and containerd are on other mounts). Needs the mount id per entry in the answer and a flag to stop at mount points. |
