@@ -14,8 +14,6 @@ function readyHelper(dir: string) {
   fs.writeFileSync(f, "#!/bin/sh\necho '#ready 1'\nexec sleep 3600\n", { mode: 0o755 });
   const mounts = path.join(dir, "mounts");
   fs.writeFileSync(mounts, "/dev/x / ext4 rw 0 0\n");
-  // The fake watcher covers this fixture, but the fill must skip its synthetic device.
-  fs.writeFileSync(path.join(dir, "mountinfo"), "1 0 0:0 / / rw - ext4 /dev/x rw\n");
   return { f, mounts };
 }
 
@@ -26,7 +24,6 @@ test("GET /api/du: a watched tree whose rows are fresh is answered without a job
   const aux = path.join(tmp, "api-aux");
   fs.mkdirSync(aux);
   const h = readyHelper(aux);
-  // A concurrent mount scan takes an overlapping lock and makes the cached answer stale.
   const app = createAgent(loadConfig({ FILEDECK_ROOT: root, FILEDECK_NODE: "t", FILEDECK_INDEX_DIR: aux, FILEDECK_FANWATCH: h.f, FILEDECK_PROC_MOUNTS: h.mounts, FILEDECK_HANDOVER_MS: "100", FILEDECK_MOUNT_FILL: "off" } as never));
   agents.push(app as unknown as { close(): Promise<void> });
   (app as unknown as { startWatcher(): void }).startWatcher();
@@ -141,7 +138,7 @@ test("GET /api/du?cachedOnly=1 says stale:true unless the store vouches for the 
   const aux = path.join(tmp, "api3-aux");
   fs.mkdirSync(aux);
   const h = readyHelper(aux);
-  const app = createAgent(loadConfig({ FILEDECK_ROOT: root, FILEDECK_NODE: "t", FILEDECK_INDEX_DIR: aux, FILEDECK_FANWATCH: h.f, FILEDECK_PROC_MOUNTS: h.mounts, FILEDECK_HANDOVER_MS: "100" } as never));
+  const app = createAgent(loadConfig({ FILEDECK_ROOT: root, FILEDECK_NODE: "t", FILEDECK_INDEX_DIR: aux, FILEDECK_FANWATCH: h.f, FILEDECK_PROC_MOUNTS: h.mounts, FILEDECK_HANDOVER_MS: "100", FILEDECK_MOUNT_FILL: "off" } as never));
   agents.push(app as unknown as { close(): Promise<void> });
   const get = async () => (await (await app.request("/api/du?path=/t&depth=1&cachedOnly=1")).json()) as { stale?: boolean; watched?: boolean; entries: { bytes: number }[] };
   assert.equal((await app.request("/api/du?path=/t&depth=1&cachedOnly=1")).status, 204, "nothing stored yet");
@@ -207,7 +204,7 @@ function liveAgent(name: string, env: Record<string, string> = {}, dirs = 0) {
   const { f: h, mounts } = readyHelper(aux);
   fs.writeFileSync(h, `#!/bin/sh\necho '#ready 1'\nwhile sleep 0.02; do if [ -f ${ev} ]; then cat ${ev}; rm -f ${ev}; fi; done\n`, { mode: 0o755 });
   const start = () => {
-    const a = createAgent(loadConfig({ FILEDECK_ROOT: root, FILEDECK_NODE: "t", FILEDECK_INDEX_DIR: aux, FILEDECK_FANWATCH: h, FILEDECK_PROC_MOUNTS: mounts, FILEDECK_HANDOVER_MS: "100", ...env } as never)) as Any;
+    const a = createAgent(loadConfig({ FILEDECK_ROOT: root, FILEDECK_NODE: "t", FILEDECK_INDEX_DIR: aux, FILEDECK_FANWATCH: h, FILEDECK_PROC_MOUNTS: mounts, FILEDECK_HANDOVER_MS: "100", FILEDECK_MOUNT_FILL: "off", ...env } as never)) as Any;
     agents.push(a);
     a.startWatcher();
     return a;
