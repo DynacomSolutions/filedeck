@@ -1231,6 +1231,7 @@ fn settings(c: &Tcx, p: &Palette) -> El {
     )
     .on_press(act(c.tid, move |s: &mut AppState| s.set_dark(!dark)));
     let mut about = card(p)
+        .key(c.k("card-about"))
         .child(para("About", H2, p.fg))
         .child(muted(format!("FileDeck {}", version()), p));
     #[cfg(not(any(target_os = "android", target_os = "ios")))]

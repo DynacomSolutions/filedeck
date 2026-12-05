@@ -183,6 +183,30 @@ fn turning_sharing_off_in_a_follower_stops_the_service_of_the_owner() {
 }
 
 #[test]
+fn a_damaged_config_keeps_the_current_settings_and_sharing() {
+    let dir = scratch("damaged-config");
+    save(&dir, vec![server("a", Some(TOKEN_A), true)]);
+    let (mut owner, host) = process(&dir);
+    owner.start_sharing();
+    let original = owner.config.clone();
+    assert_eq!(host.running(), ["a"]);
+
+    let path = dir.join(crate::config::CONFIG_FILE);
+    assert!(std::fs::write(&path, r#"{"servers":["#).is_ok());
+    assert!(!owner.sync_with_others());
+    assert!(!owner.sync_with_others());
+    assert_eq!(owner.config, original);
+    assert_eq!(host.running(), ["a"]);
+
+    save(&dir, vec![server("a", Some(TOKEN_A), false)]);
+    assert!(owner.sync_with_others());
+    assert!(!owner.config.servers[0].share_local);
+    assert!(host.running().is_empty());
+    owner.shutdown_sharing();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_token_and_a_folder_saved_in_a_follower_restart_the_services_of_the_owner() {
     let dir = scratch("restart");
     save(

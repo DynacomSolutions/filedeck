@@ -420,7 +420,7 @@ enum SharingRole {
 }
 
 /// How often a process looks at the files of the other processes.
-const OTHERS_EVERY: Duration = Duration::from_millis(500);
+pub(crate) const OTHERS_EVERY: Duration = Duration::from_millis(500);
 
 /// The state of the sharing pill of this device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1850,7 +1850,13 @@ impl AppState {
         if stamp.is_none() {
             return false;
         }
-        let saved = self.store.load();
+        let saved = match self.store.try_load() {
+            Ok(saved) => saved,
+            Err(error) => {
+                eprintln!("filedeck: keeping current settings: {error}");
+                return false;
+            }
+        };
         if saved.servers == self.config.servers && saved.local == self.config.local {
             return false;
         }

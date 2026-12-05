@@ -50,6 +50,10 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     s.sync_tray();
     s.pace(now, changed, tx);
+    if !s.is_mobile() {
+        // Wake idle windows so they can reconcile sharing with other processes.
+        tx.wake_after(state::OTHERS_EVERY);
+    }
     mobile::sync_appearance(s);
     if s.should_quit() {
         // a torn-off window closes when its last tab has left

@@ -55,7 +55,6 @@ impl Default for UpdateModel {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Banner {
     Available(UpdateInfo),
-    Checking,
     Working(Stage),
     Failed { message: String, can_retry: bool },
 }
@@ -170,7 +169,6 @@ impl AppState {
             {
                 Some(Banner::Available(info.clone()))
             }
-            UpdateStatus::Checking if self.update.manual => Some(Banner::Checking),
             UpdateStatus::Working(_, stage) => Some(Banner::Working(*stage)),
             UpdateStatus::Failed { message, info } if info.is_some() || self.update.manual => {
                 Some(Banner::Failed {
