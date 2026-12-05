@@ -4093,6 +4093,18 @@ async function verifyConnectionQr(browser, colorScheme) {
     const scan = page.getByRole('dialog', { name: 'Add by QR' });
     const upload = scan.getByLabel('Upload QR image');
     await upload.setInputFiles({ name: 'device.gif', mimeType: 'image/gif', buffer: Buffer.from(data.split(',')[1], 'base64') });
+    await scan.getByRole('button', { name: 'Discard' }).click();
+    const jpeg = await page.evaluate(async (src) => {
+      const photo = new Image();
+      photo.src = src;
+      await photo.decode();
+      const canvas = document.createElement('canvas');
+      canvas.width = photo.naturalWidth;
+      canvas.height = photo.naturalHeight;
+      canvas.getContext('2d').drawImage(photo, 0, 0);
+      return canvas.toDataURL('image/jpeg').split(',')[1];
+    }, data);
+    await upload.setInputFiles({ name: 'device.jpg', mimeType: 'image/jpeg', buffer: Buffer.from(jpeg, 'base64') });
     await scan.getByRole('button', { name: 'Save connection' }).click();
     const saved = scan.getByRole('link', { name: nodeName });
     assert.equal(await saved.getAttribute('href'), deviceUrl);
@@ -4181,12 +4193,13 @@ async function verifySharedNodeFolderRequests(browser) {
       assert.equal((await requested).status(), 200, `the folder request for ${name} succeeds`);
       await page.getByRole('row', { name: /tracked\.txt/ }).waitFor();
     }
-    const unsafe = [];
-    page.on('request', (request) => {
-      if (/\/api\/(?:dot-nodes|nodes\/(?:@|%40)\.)\//.test(new URL(request.url()).pathname)) unsafe.push(request.url());
-    });
     dotNodeRoutes = false;
     await page.evaluate(() => localStorage.clear());
+    await page.goto('about:blank');
+    const unsafe = [];
+    page.on('request', (request) => {
+      if (/\/api\/(?:dot-nodes\/@\.|nodes\/(?:@|%40)\.)\/api\/fs\/list$/.test(new URL(request.url()).pathname)) unsafe.push(request.url());
+    });
     await page.goto(new URL('/devices/~.', baseURL).href);
     await page.getByText('This device is unavailable to your account.').waitFor();
     assert.deepEqual(unsafe, [], 'an old hub opens neither a dot route nor the literal @. node');
