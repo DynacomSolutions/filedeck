@@ -162,6 +162,7 @@ jobs:
           tar -C "$tls_dir" -cf - server.key server.crt | \
             docker exec -i -u postgres "$POSTGRES_SERVICE" sh -c 'cd "$PGDATA" && tar -xf -'
           rm "$tls_dir/server.key"
+          sudo chown root:root "$tls_dir/server.crt"
 
           docker exec -i -u postgres "$POSTGRES_SERVICE" psql -X -v ON_ERROR_STOP=1 -d filedeck_test \
             -v migrator_password="$POSTGRES_MIGRATOR_PASSWORD" -v runtime_password="$POSTGRES_RUNTIME_PASSWORD" \

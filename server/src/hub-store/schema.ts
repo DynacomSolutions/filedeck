@@ -124,11 +124,36 @@ export const migrations = [{
   `,
 }];
 
-export const dataTables = [
-  "vault_entries", "hub_identity", "accounts", "account_keys", "sys_users", "retired_accounts", "hub_flags",
-  "source_grants", "tailnet_links", "sessions", "auth_challenges", "rate_limits", "rate_reservations",
-  "auth_changes", "auth_change_cursors", "root_switches", "disk_cycle", "disk_fs", "disk_sample", "disk_hour",
-  "hub_jobs", "push_vapid", "push_subs", "push_sent", "mcp_owners",
-];
+const edit = ["SELECT", "INSERT", "UPDATE", "DELETE"];
+const upsert = ["SELECT", "INSERT", "UPDATE"];
+const append = ["SELECT", "INSERT"];
+export const runtimeTablePrivileges: Record<string, readonly string[]> = {
+  schema_migrations: ["SELECT"],
+  vault_entries: edit,
+  hub_identity: append,
+  accounts: edit,
+  account_keys: ["SELECT", "INSERT", "DELETE"],
+  sys_users: upsert,
+  retired_accounts: edit,
+  hub_flags: append,
+  source_grants: edit,
+  tailnet_links: edit,
+  sessions: edit,
+  auth_challenges: ["SELECT", "INSERT", "DELETE"],
+  rate_limits: edit,
+  rate_reservations: edit,
+  auth_changes: append,
+  auth_change_cursors: upsert,
+  root_switches: upsert,
+  disk_cycle: upsert,
+  disk_fs: edit,
+  disk_sample: edit,
+  disk_hour: edit,
+  hub_jobs: edit,
+  push_vapid: append,
+  push_subs: edit,
+  push_sent: edit,
+  mcp_owners: edit,
+};
 
 export const runtimeSequences = ["auth_changes_id_seq", "root_switch_id_seq", "disk_fs_id_seq"];

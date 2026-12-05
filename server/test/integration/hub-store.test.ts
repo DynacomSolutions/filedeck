@@ -1,14 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { QueryResultRow } from "pg";
+import { escapeIdentifier, type QueryResultRow } from "pg";
 import { loadPostgresConnection } from "../../src/config.ts";
+import { authChangeTransaction, postgresRootSwitches } from "../../src/hub-store/postgres-auth.ts";
 import { migrateHubStore } from "../../src/hub-store/migrate.ts";
 import { createPostgresDatabase, openPostgresRuntime, schemaVersions, type PostgresDatabase, type PostgresSession } from "../../src/hub-store/postgres.ts";
-import { migrations, MIGRATION_LOCK } from "../../src/hub-store/schema.ts";
+import { migrations, MIGRATION_LOCK, runtimeSequences, runtimeTablePrivileges } from "../../src/hub-store/schema.ts";
 
 test("Postgres integration: concurrent migration and restricted runtime", {
   skip: process.env.FILEDECK_TEST_POSTGRES !== "1" && "Set FILEDECK_TEST_POSTGRES=1 and supply dedicated test database credentials",
-}, async () => {
+}, async (t) => {
   const env = process.env;
   const runtimeRole = env.FILEDECK_POSTGRES_RUNTIME_ROLE;
   assert.ok(runtimeRole, "Set FILEDECK_POSTGRES_RUNTIME_ROLE");
@@ -45,6 +46,120 @@ test("Postgres integration: concurrent migration and restricted runtime", {
       await assert.rejects(runtime.query("INSERT INTO filedeck.schema_migrations VALUES (999)"), { code: "42501" });
       await assert.rejects(runtime.query("ALTER TABLE filedeck.vault_entries ADD COLUMN runtime_ddl_probe integer"), { code: "42501" });
       await runtime.query("SELECT id FROM filedeck.vault_entries LIMIT 0");
+
+      await t.test("the runtime login has only the required grants", async () => {
+        const { rows } = await runtime.query<{ name: string; privileges: string[] }>(`
+          SELECT c.relname AS name, ARRAY(
+            SELECT p FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER', 'MAINTAIN']) p
+            WHERE has_table_privilege(c.oid, p) ORDER BY p
+          ) AS privileges
+          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = 'filedeck' AND c.relkind = 'r'
+        `);
+        assert.deepEqual(Object.fromEntries(rows.map(({ name, privileges }) => [name, privileges])),
+          Object.fromEntries(Object.entries(runtimeTablePrivileges).map(([name, privileges]) => [name, [...privileges].sort()])));
+        const { rows: sequences } = await runtime.query<{ name: string; privileges: string[] }>(`
+          SELECT c.relname AS name, ARRAY(
+            SELECT p FROM unnest(ARRAY['USAGE', 'SELECT', 'UPDATE']) p
+            WHERE has_sequence_privilege(c.oid, p) ORDER BY p
+          ) AS privileges
+          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = 'filedeck' AND c.relkind = 'S'
+        `);
+        assert.deepEqual(Object.fromEntries(sequences.map(({ name, privileges }) => [name, privileges])),
+          Object.fromEntries(runtimeSequences.map((name) => [name, ["USAGE"]])));
+        await migrator.transaction(async (tx) => {
+          await tx.query(`
+            CREATE TABLE filedeck.default_table_probe (id integer);
+            CREATE SEQUENCE filedeck.default_sequence_probe;
+            CREATE FUNCTION filedeck.default_function_probe() RETURNS integer LANGUAGE sql AS 'SELECT 1';
+            CREATE TYPE filedeck.default_type_probe AS ENUM ('probe');
+          `);
+          const { rows: [grants] } = await tx.query(`
+            SELECT has_table_privilege($1, 'filedeck.default_table_probe', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN') AS table_grant,
+              has_sequence_privilege($1, 'filedeck.default_sequence_probe', 'SELECT,UPDATE,USAGE') AS sequence_grant,
+              has_function_privilege($1, 'filedeck.default_function_probe()', 'EXECUTE') AS function_grant,
+              has_type_privilege($1, 'filedeck.default_type_probe', 'USAGE') AS type_grant
+          `, [runtimeRole]);
+          assert.deepEqual(grants, { table_grant: false, sequence_grant: false, function_grant: false, type_grant: false });
+          await tx.query(`
+            DROP TABLE filedeck.default_table_probe;
+            DROP SEQUENCE filedeck.default_sequence_probe;
+            DROP FUNCTION filedeck.default_function_probe();
+            DROP TYPE filedeck.default_type_probe;
+          `);
+        });
+      });
+
+      await t.test("both startups reject an existing runtime-owned table", async () => {
+        const role = escapeIdentifier(runtimeRole);
+        await migrator.query(`GRANT CREATE ON SCHEMA filedeck TO ${role}`);
+        try {
+          await runtime.query("CREATE TABLE filedeck.runtime_owner_probe (id integer)");
+        } finally {
+          await migrator.query(`REVOKE CREATE ON SCHEMA filedeck FROM ${role}`);
+        }
+        try {
+          await assert.rejects(migrateHubStore(migrator, runtimeRole), /objects must belong to the migrator/);
+          await assert.rejects(openPostgresRuntime(loadPostgresConnection(env)), /objects must belong to the migrator/);
+        } finally {
+          await runtime.query("DROP TABLE filedeck.runtime_owner_probe");
+        }
+      });
+
+      await t.test("two hubs recover the root switch and delayed revocation preserves its replacement", async () => {
+        const peer = await openPostgresRuntime(loadPostgresConnection(env));
+        const name = "switch-probe";
+        const key = "switch-session-probe";
+        let admin = true;
+        const options = { idleMs: 120_000, maxMs: 240_000, maxSwitchMs: 60_000, isAdmin: (user: string) => user === name && admin };
+        const a = postgresRootSwitches(runtime, options);
+        const b = postgresRootSwitches(peer, options);
+        try {
+          const until = Date.now() + 30_000;
+          await runtime.query("INSERT INTO filedeck.sessions(id, kind, name, created, last_used, epoch) VALUES ($1, 'sys', $2, $3, $3, 0)", [key, name, Date.now()]);
+          const first = await a.allocate(key, until);
+          assert.ok(first);
+          assert.deepEqual(await b.active(key), { switchId: first, asRootUntil: until });
+          assert.equal(await b.valid(key, first), true);
+
+          const second = await b.allocate(key, until);
+          assert.ok(second && second > first);
+          const { rows: [event] } = await runtime.query<{ event: { key: string; asRoot: true }; switch_id: string }>(
+            "SELECT event, switch_id FROM filedeck.auth_changes WHERE event->>'key' = $1 ORDER BY id", [key],
+          );
+          assert.deepEqual(event, { event: { key, asRoot: true }, switch_id: first.toString() });
+          assert.equal(await a.clear(event!.event.key, BigInt(event!.switch_id)), false);
+          assert.equal(await a.valid(key, first), false);
+          assert.equal(await a.valid(key, second), true);
+          admin = false;
+          assert.equal(await a.valid(key, second), false);
+          admin = true;
+          await runtime.query("UPDATE filedeck.sys_users SET epoch = epoch + 1 WHERE name = $1", [name]);
+          assert.equal(await b.valid(key, second), false);
+          assert.equal(await a.clear(key, second), true);
+        } finally {
+          await runtime.query("DELETE FROM filedeck.sessions WHERE id = $1", [key]);
+          await migrator.query("DELETE FROM filedeck.auth_changes WHERE event->>'key' = $1", [key]);
+          await migrator.query("DELETE FROM filedeck.root_switches WHERE name = $1", [name]);
+          await migrator.query("DELETE FROM filedeck.sys_users WHERE name = $1", [name]);
+          await peer.close();
+        }
+      });
+
+      await t.test("auth changes and the epoch roll back with related account changes", async () => {
+        const name = "auth-rollback-probe";
+        await assert.rejects(authChangeTransaction(runtime, async (tx) => {
+          await tx.query("INSERT INTO filedeck.accounts VALUES ($1, NULL, false, 1, '{}')", [name]);
+          await tx.query("INSERT INTO filedeck.source_grants VALUES ('probe', 'virt', $1, false)", [name]);
+          await tx.query("INSERT INTO filedeck.auth_changes(event, created) VALUES ($1, 0)", [JSON.stringify({ kind: "virt", name })]);
+          throw new Error("reject the change");
+        }), /reject the change/);
+        for (const table of ["accounts", "source_grants"]) {
+          assert.equal((await runtime.query(`SELECT FROM filedeck.${table} WHERE name = $1`, [name])).rowCount, 0);
+        }
+        assert.equal((await runtime.query("SELECT FROM filedeck.auth_changes WHERE event->>'name' = $1", [name])).rowCount, 0);
+      });
     } finally {
       await runtime.close();
     }

@@ -97,6 +97,22 @@ export async function runtimeRoleAllowed(session: PostgresSession, login?: strin
   return rows[0]?.valid === true;
 }
 
+/** The database owner is the migrator. Check the schema before granting access to any existing object. */
+export async function checkPostgresOwnership(session: PostgresSession): Promise<void> {
+  const { rows } = await session.query<{ valid: boolean }>(`
+    SELECT NOT EXISTS (
+      SELECT FROM pg_namespace n CROSS JOIN pg_database d
+      WHERE n.nspname = 'filedeck' AND d.datname = current_database() AND (
+        n.nspowner <> d.datdba
+        OR EXISTS (SELECT FROM pg_class c WHERE c.relnamespace = n.oid AND c.relowner <> d.datdba)
+        OR EXISTS (SELECT FROM pg_proc p WHERE p.pronamespace = n.oid AND p.proowner <> d.datdba)
+        OR EXISTS (SELECT FROM pg_type t WHERE t.typnamespace = n.oid AND t.typowner <> d.datdba)
+      )
+    ) AS valid
+  `);
+  if (rows[0]?.valid !== true) throw new Error("FileDeck Postgres objects must belong to the migrator");
+}
+
 /** Run at startup and during readiness checks through the writable pooler. */
 export async function checkPostgresSchema(session: PostgresSession): Promise<void> {
   const { rows } = await session.query<{ valid: boolean }>(`
@@ -108,6 +124,7 @@ export async function checkPostgresSchema(session: PostgresSession): Promise<voi
   if (rows[0]?.valid !== true || !await runtimeRoleAllowed(session)) {
     throw new Error("FileDeck Postgres needs a restricted runtime login on a writable database");
   }
+  await checkPostgresOwnership(session);
   const versions = await schemaVersions(session);
   if (versions.length !== migrations.length || versions.some((version, i) => version !== migrations[i]?.version)) {
     throw new Error("FileDeck Postgres schema version is incompatible");
