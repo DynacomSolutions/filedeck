@@ -601,13 +601,15 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
     Periods for different addresses can overlap. Periods for the same address must be disjoint.
 
     Define the function below. Run `check_drain "$NODE" "$EVIDENCE/targets-$NODE.tsv"` after each drain.
-    The checker allows up to 500 ms of scheduling delay beyond the 2 s interval.
-    Require contiguous cycles that span the drain and four passing results per cycle target.
+    The checker allows 500 ms of scheduling delay on the 2 s interval between cycle starts and on each cycle duration.
+    From the first cycle through the drain end, require at most 2 s between a cycle end and the next cycle start.
+    Require four passing results per cycle target.
     Require each cycle that overlaps the drain to list exactly the addresses scheduled at its start time.
     Require each in-drain result to use DNS or an address from that cycle's verified header.
     Require each DNS result to record a valid IPv4 address.
     Require each readiness result to record exactly `ready` in the detail field.
     Require each pinned request to reach its named IP. Require each request time to fall inside its cycle.
+    Require the latest request in the cycle that covers the drain end to start no more than 2 s before that end.
     Count requests as drain samples only if they start inside the drain window.
     Require all four checks inside the drain window for DNS and for each scheduled target period that overlaps the drain.
 
@@ -632,6 +634,8 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
         }
         BEGIN {
           split("info ready session stored", checks, " ")
+          interval = 2000
+          tolerance = 500
         }
         ARGIND == 1 {
           if (NF != 2 || !epoch($2) ||
@@ -676,7 +680,8 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
           if (open || NF < 5 || $2 !~ /^[1-9][0-9]*$/ || ($2 "") != sprintf("%.0f", cycle_count + 1) ||
               !epoch($3) || $4 != "dns") fail("invalid or skipped cycle")
           now = $3 + 0
-          if (cycle_count && (now <= previous || now - previous > 2500)) fail("probe gap")
+          if (cycle_count && (now <= previous || now - previous > interval + tolerance ||
+              now - completed > interval)) fail("probe gap")
           if (cycle_count && now < completed) fail("overlapping cycles")
           if (!cycle_count) first = now
           previous = now
@@ -727,6 +732,10 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
           }
           completed = $3 + 0
           open = 0
+          if (completed - previous > interval + tolerance) fail("cycle duration exceeds limit")
+          if (previous <= end && completed >= end && end - latest_request > interval) {
+            fail("last request is too early to cover the drain end")
+          }
           if (results != 4 * target_count) fail("missing probe results")
           if (previous <= end && completed >= start) {
             expected_count = 0
