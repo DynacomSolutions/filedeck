@@ -2827,14 +2827,27 @@ export class SizeStore {
   }
 
   /** Completed direct children, including independently scanned folders and mounts. */
-  async cachedChildren(virtual: string) {
+  async cachedChildren(virtual: string, canList?: (paths: string[]) => Promise<boolean[]>) {
     await this.reopen();
     const limit = 5000;
-    const rows = (await this.read("cachedChildren", "SELECT path, tot_bytes, scanned_at FROM sizes WHERE parent = ? AND path != ? AND scanned_at > 0 LIMIT ?", [virtual, virtual, limit + 1], [])) ?? [];
-    const truncated = rows.length > limit;
-    if (truncated) rows.pop();
-    const entries = rows.map((r) => ({ path: String(r.path), bytes: Number(r.tot_bytes), scannedAt: Number(r.scanned_at) }));
-    return { entries, truncated };
+    const pageSize = canList ? 512 : limit + 1;
+    const entries: { path: string; bytes: number; scannedAt: number }[] = [];
+    let after = "";
+    for (;;) {
+      const rows = (await this.read("cachedChildren",
+        "SELECT path, tot_bytes, scanned_at FROM sizes WHERE parent = ? AND path != ? AND scanned_at > 0 AND path > ? ORDER BY path LIMIT ?",
+        [virtual, virtual, after, pageSize], [])) ?? [];
+      if (!rows.length) return { entries, truncated: false };
+      const paths = rows.map((r) => String(r.path));
+      const allowed = await canList?.(paths);
+      for (const [i, r] of rows.entries()) {
+        if (allowed && !allowed[i]) continue;
+        if (entries.length === limit) return { entries, truncated: true };
+        entries.push({ path: paths[i]!, bytes: Number(r.tot_bytes), scannedAt: Number(r.scanned_at) });
+      }
+      if (rows.length < pageSize) return { entries, truncated: false };
+      after = paths.at(-1)!;
+    }
   }
 
   /** Group totals use completed directory rows only. */

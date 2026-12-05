@@ -224,17 +224,17 @@ export function sizeAccess(
   };
   return {
     canList,
-    async cachedChildren(c, paths) {
+    cachedChildren(c) {
       const claim = claimOf(c);
-      if (isAsRoot(claim)) return { allowed: new Set(paths), truncated: false };
-      if (claim.kind === "virt") {
-        const grants = grantsOf(claim);
-        paths = paths.filter((p) => grants.some((g) => g.path === "/" || p === g.path || p.startsWith(g.path + "/")));
-      }
-      // A stored row can outlive a permission change. Check at most one worker batch.
-      const checked = paths.slice(0, MAX_CAN_LIST);
-      const allowed = await canList(c, checked);
-      return { allowed: new Set(checked.filter((_, i) => allowed[i])), truncated: paths.length > checked.length };
+      if (isAsRoot(claim)) return;
+      if (claim.kind !== "virt") return (paths) => canList(c, paths);
+      const grants = grantsOf(claim);
+      return async (paths) => {
+        const granted = paths.filter((p) => grants.some((g) => g.path === "/" || p === g.path || p.startsWith(g.path + "/")));
+        const allowed = await canList(c, granted);
+        const visible = new Set(granted.filter((_, i) => allowed[i]));
+        return paths.map((p) => visible.has(p));
+      };
     },
     inside(c, p, exact) {
       const claim = claimOf(c);

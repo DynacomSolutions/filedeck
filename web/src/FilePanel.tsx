@@ -475,7 +475,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
   };
   const gitCol = !!git && (Object.keys(git.children).length > 0 || Object.keys(git.entries).length > 0 || !!git.base);
 
-  const { sizes, byPath: sizeJobs } = useListingSizes(node, path,
+  const { sizes, truncated: sizesTruncated, byPath: sizeJobs } = useListingSizes(node, path,
     listKey.current === `${node}\0${path}\0${hidden}` && !loading && !streaming && entries.some((e) => e.type === "dir"), tick, entries[0] && parent(entries[0].path));
   const sorted = useMemo(() => {
     const f = [...entries];
@@ -1260,7 +1260,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
                     )}
                   </td>
                   {gitCol && <td role="gridcell" className="git-td">{gitMark(en, isDir)}</td>}
-                  {columns.cols.slice(1).map((c) => dataCell(c, en, isDir, stored, calculating))}
+                  {columns.cols.slice(1).map((c) => dataCell(c, en, isDir, stored, calculating, sizesTruncated))}
                   <FillCell />
                 </tr>
               );

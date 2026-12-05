@@ -1,12 +1,12 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import useSWR from "swr";
 import { api, parent, type JobView } from "./api";
-import { folderJobs, readFolderSizes, sizeJobLive, type StoredSize } from "./folderSizes";
+import { folderJobs, readFolderSizes, sizeJobLive, type StoredFolderSizes } from "./folderSizes";
 
 type JobLists = Record<string, JobView[]>;
 type Start = (node: string, path: string, fresh: boolean) => Promise<JobView>;
 const FolderJobs = createContext<{ lists: JobLists; starts: ReadonlyMap<string, JobView | null>; start: Start } | null>(null);
-const empty = new Map<string, StoredSize>();
+const empty: StoredFolderSizes = { sizes: new Map(), truncated: false };
 const noJobs: JobView[] = [];
 const noLists: JobLists = {};
 
@@ -83,5 +83,5 @@ export function useListingSizes(node: string, path: string, hasFolders: boolean,
     if (hasFolders && before.hasFolders && node === before.node && path === before.path
       && (listing !== before.listing || finished > before.finished)) void mutate();
   }, [node, path, listing, finished, hasFolders, mutate]);
-  return { sizes: data ?? empty, byPath };
+  return { ...(data ?? empty), byPath };
 }

@@ -397,20 +397,50 @@ impl Store {
         })
     }
 
-    /// Completed direct children, even if the parent itself has no stored size.
-    pub fn cached_children(&self, parent: &str) -> Result<CachedChildren, StoreError> {
+    /// Completed direct children the caller can list, even if the parent has no stored size.
+    pub fn cached_children(
+        &self,
+        parent: &str,
+        can_list: impl Fn(&str) -> bool,
+    ) -> Result<CachedChildren, StoreError> {
         const LIMIT: usize = 5000;
-        self.read(|c| {
-            let mut st = c.prepare_cached(
-                "SELECT path, tot_bytes, scanned_at FROM sizes WHERE parent = ?1 AND path != ?1 AND scanned_at > 0 LIMIT ?2",
-            )?;
-            let mut entries = st
-                .query_map(params![parent, LIMIT as i64 + 1], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                .collect::<Result<Vec<_>, _>>()?;
-            let truncated = entries.len() > LIMIT;
-            entries.truncate(LIMIT);
-            Ok(CachedChildren { entries, truncated })
-        })
+        const PAGE: usize = 512;
+        let mut entries = Vec::new();
+        let mut after = String::new();
+        loop {
+            let page: Vec<(String, i64, i64)> = self.read(|c| {
+                let mut st = c.prepare_cached(
+                    "SELECT path, tot_bytes, scanned_at FROM sizes
+                     WHERE parent = ?1 AND path != ?1 AND scanned_at > 0 AND path > ?2
+                     ORDER BY path LIMIT ?3",
+                )?;
+                st.query_map(params![parent, after, PAGE as i64], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect()
+            })?;
+            let at_end = page.len() < PAGE;
+            if let Some((path, _, _)) = page.last() {
+                after.clone_from(path);
+            }
+            for entry in page {
+                if can_list(&entry.0) {
+                    if entries.len() == LIMIT {
+                        return Ok(CachedChildren {
+                            entries,
+                            truncated: true,
+                        });
+                    }
+                    entries.push(entry);
+                }
+            }
+            if at_end {
+                return Ok(CachedChildren {
+                    entries,
+                    truncated: false,
+                });
+            }
+        }
     }
 
     // ---- stale marks ----

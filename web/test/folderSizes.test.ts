@@ -5,9 +5,10 @@ import { compareEntrySize, folderJobs, readFolderSizes, sizeResult } from "../sr
 
 const dir = (name: string): Entry => ({ name, path: `/work/${name}`, type: "dir", size: 4096, mtime: 1, mode: 0o755 });
 
-test("one cache-only read finds independently stored children and sorts unknown sizes last", async (t) => {
+test("a truncated cache read keeps stored sizes and sorts children with unknown sizes last", async (t) => {
   const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({
     path: "/work",
+    truncated: true,
     entries: [
       { path: "/work/empty", bytes: 0, scannedAt: 1 },
       { path: "/work/large", bytes: 20, scannedAt: 2 },
@@ -15,7 +16,9 @@ test("one cache-only read finds independently stored children and sorts unknown 
       { path: "/work/large/nested", bytes: 40, scannedAt: 2 },
     ],
   }));
-  const sizes = await readFolderSizes("node 1", "/work");
+  const { sizes, truncated } = await readFolderSizes("node 1", "/work");
+  assert.equal(truncated, true);
+  assert.equal(sizes.get("absent"), undefined);
   assert.equal(fetch.mock.callCount(), 1);
   const url = new URL(String(fetch.mock.calls[0]?.arguments[0]), "https://example.test");
   assert.equal(url.pathname, "/api/nodes/node%201/api/du");

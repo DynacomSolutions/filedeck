@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { ContractUnsupported, agentUnderTest, contractMode, contractTest, dropFixtureRoot, fixtureRoot, type AgentUnderTest } from "./agent-under-test.ts";
+import { DatabaseSync } from "node:sqlite";
+import { ContractUnsupported, agentUnderTest, contractMode, contractTest, dropFixtureRoot, fixtureRoot, hasOpenMode, type AgentUnderTest } from "./agent-under-test.ts";
 
 // The folder size job and the du route, from test/props.test.ts. The permission and props tests stay there (write phase).
 let tmp: string, outside: string, app: AgentUnderTest;
@@ -93,6 +94,47 @@ contractTest("cached children stop at 5000 and report truncation", async () => {
   const limited = await read();
   assert.equal(limited.entries.length, 5000);
   assert.equal(limited.truncated, true);
+});
+
+// The Rust agent uses the filesystem permissions of its process for all bearer requests.
+if (!hasOpenMode()) contractTest("denied siblings do not change the Rust cached children response", async () => {
+  const index = fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-size-index-"));
+  let restricted: AgentUnderTest | undefined;
+  try {
+    const parent = path.join(tmp, "restricted");
+    fs.mkdirSync(path.join(parent, "measured"), { recursive: true });
+    restricted = await agentUnderTest({ root: tmp, env: { FILEDECK_INDEX_DIR: index } });
+    assert.equal((await finish(await post("/api/jobs/size", { path: "/restricted/measured" }, restricted), restricted)).state, "done");
+    const read = async () => {
+      const r = await restricted!.request("/api/du?path=/restricted&cachedOnly=1&children=1");
+      assert.equal(r.status, 200);
+      return r.text();
+    };
+    const expected = await read();
+    assert.deepEqual(JSON.parse(expected).entries.map((row: { path: string }) => row.path), ["/restricted/measured"]);
+    const db = new DatabaseSync(path.join(index, "sizes-t.db"));
+    try {
+      const cols = db.prepare("PRAGMA table_info(sizes)").all().map((c) => String(c.name));
+      const copy = db.prepare(`INSERT INTO sizes SELECT ${cols.map((c) => c === "path" ? "?" : c)}
+        FROM sizes WHERE path='/restricted/measured'`);
+      let inserted = 0;
+      for (const count of [0, 511, 512, 513, 5000]) {
+        db.exec("BEGIN");
+        for (; inserted < count; inserted++) {
+          const name = inserted === 0 ? "z-denied" : `denied-${String(inserted).padStart(4, "0")}`;
+          fs.symlinkSync(outside, path.join(parent, name));
+          copy.run(`/restricted/${name}`);
+        }
+        db.exec("COMMIT");
+        assert.equal(await read(), expected, `${count} denied siblings`);
+      }
+    } finally {
+      db.close();
+    }
+  } finally {
+    await restricted?.close();
+    fs.rmSync(index, { recursive: true, force: true });
+  }
 });
 
 contractTest("folder size job counts files, folders, links, skips the trash store and never follows links", async () => {

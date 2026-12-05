@@ -68,13 +68,16 @@ export const cellCount = (cols: ColDef[], git: boolean) => cols.length + (git ? 
 export const FillCell = () => <td className="colh-fill" role="gridcell" aria-hidden="true" />;
 
 /** Cell for every column except Name (which the panel renders itself). */
-export function dataCell(c: ColDef, en: Entry, isDir: boolean, stored?: StoredSize, calculating?: boolean) {
+export function dataCell(c: ColDef, en: Entry, isDir: boolean, stored?: StoredSize, calculating?: boolean, sizesTruncated?: boolean) {
   const cls = (c.align ? "num" : "txt") + " c-" + c.id;
   switch (c.id) {
     case "size": return <td key={c.id} role="gridcell" className={cls}>{
       stored ? <Tip label={calculating ? `${sizeAge(stored)} · Calculating size` : sizeAge(stored)}><span>{fmtSize(stored.bytes)}{calculating && <span className="muted"> …</span>}</span></Tip>
         : calculating ? <span className="muted">Calculating…</span>
-        : isDir ? <span className="muted" aria-label="Size unknown">–</span> : fmtSize(en.size)
+        : isDir ? (sizesTruncated
+          ? <Tip label="Size unknown. The stored size list is incomplete."><span className="muted" aria-label="Size unknown">–</span></Tip>
+          : <span className="muted" aria-label="Size unknown">–</span>)
+        : fmtSize(en.size)
     }</td>;
     case "mtime": return <td key={c.id} role="gridcell" className={cls}>{en.locked ? <span className="net-badge locked" title="The store hides this by policy (read_all_exclude_tenants): every request on it is refused">hidden by policy</span> : fmtDate(en.mtime)}</td>;
     case "type": return <td key={c.id} role="gridcell" className={cls}>{typeLabel(en, isDir)}</td>;

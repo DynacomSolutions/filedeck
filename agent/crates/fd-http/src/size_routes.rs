@@ -287,7 +287,18 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
                 "children requires cachedOnly=1 without fresh or all",
             ));
         }
-        let cached = sizes.store.cached_children(&virtual_path)?;
+        let parent = virtual_path.clone();
+        let root = state.inner.fs_root.clone();
+        let cached = tokio::task::spawn_blocking(move || {
+            // The bearer has the agent process's filesystem permissions.
+            sizes.store.cached_children(&parent, |child| {
+                fd_fs::resolve_read(&root, child)
+                    .and_then(|r| r.open_dir())
+                    .is_ok()
+            })
+        })
+        .await
+        .map_err(|_| ApiError(500, "internal error".into()))??;
         let entries: Vec<_> = cached.entries.into_iter()
             .map(|(path, bytes, scanned_at)| json!({ "path": path, "bytes": bytes, "scannedAt": scanned_at }))
             .collect();

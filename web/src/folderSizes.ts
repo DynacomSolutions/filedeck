@@ -6,15 +6,21 @@ export interface StoredSize {
   scannedAt: number;
 }
 
-export async function readFolderSizes(node: string, path: string): Promise<ReadonlyMap<string, StoredSize>> {
+export interface StoredFolderSizes {
+  sizes: ReadonlyMap<string, StoredSize>;
+  truncated: boolean;
+}
+
+export async function readFolderSizes(node: string, path: string): Promise<StoredFolderSizes> {
   const q = new URLSearchParams({ path, cachedOnly: "1", children: "1" });
   const response = await fetch(`${nodeBase(node)}/api/du?${q}`, { headers: BACKGROUND_HEADER });
-  if (!response.ok || response.status === 204) return new Map();
-  const data = await response.json() as { path: string; entries: StoredSize[] };
+  if (!response.ok || response.status === 204) return { sizes: new Map(), truncated: false };
+  const data = await response.json() as { path: string; entries: StoredSize[]; truncated?: boolean };
   // An older agent can answer with the whole depth-one tree. A partial row or an
   // unmeasured mount has no usable timestamp.
-  return new Map((data.entries ?? []).filter((e) => e.scannedAt > 0 && e.path !== data.path && parent(e.path) === data.path)
+  const sizes = new Map((data.entries ?? []).filter((e) => e.scannedAt > 0 && e.path !== data.path && parent(e.path) === data.path)
     .map((e) => [e.path.slice(e.path.lastIndexOf("/") + 1), e]));
+  return { sizes, truncated: data.truncated === true };
 }
 
 export const sizeAge = (size: StoredSize) => `As of ${fmtDate(size.scannedAt)}`;
