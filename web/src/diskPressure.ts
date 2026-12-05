@@ -1,6 +1,7 @@
 // Pure helpers of the disk pressure view (StatusDisk.tsx). The shapes are those of server/src/pressure/types.ts.
 
 import type { Consumer, DiskSnapshot, Snapshot } from "../../server/src/pressure/types.ts";
+import { nodeBase } from "./api";
 
 export type { Consumer, DiskSnapshot, Snapshot };
 
@@ -34,8 +35,8 @@ export interface Point {
 export const HISTORY_POINTS = 120;
 
 export const URL_DISK_STREAM = (node: string, disk: string | undefined, top: number) =>
-  `/api/nodes/${encodeURIComponent(node)}/api/v1/disk-pressure/stream?` + new URLSearchParams({ ...(disk ? { disk } : {}), top: String(top) });
-export const URL_FILESYSTEMS = (node: string) => `/api/nodes/${encodeURIComponent(node)}/api/v1/pressure`;
+  `${nodeBase(node)}/api/v1/disk-pressure/stream?` + new URLSearchParams({ ...(disk ? { disk } : {}), top: String(top) });
+export const URL_FILESYSTEMS = (node: string) => `${nodeBase(node)}/api/v1/pressure`;
 export const URL_PRESSURE_EVENTS = (node: string) => "/api/v1/changes?" + new URLSearchParams({ node, kind: "pressure" });
 export const URL_SUMMARY = "/api/v1/disk-pressure/nodes";
 

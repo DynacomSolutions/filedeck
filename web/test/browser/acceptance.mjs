@@ -4075,7 +4075,7 @@ async function verifyConnectionQr(browser, colorScheme) {
     await share.waitFor();
     await share.getByRole('button', { name: 'Close' }).click();
     await share.waitFor({ state: 'detached' });
-    assert.equal(await page.getByRole('button', { name: 'Storage', exact: true }).getAttribute('data-open'), null);
+    assert.equal(await page.locator('[data-view-kind="storage"][data-open]').count(), 0);
     if (colorScheme === 'dark') return;
 
     await page.getByRole('button', { name: 'Node health' }).click();
@@ -4155,8 +4155,49 @@ async function verifyConnectionQr(browser, colorScheme) {
   }
 }
 
+async function verifySharedNodeFolderRequests(browser) {
+  const names = [
+    ['.', 'dot-nodes/@.'], ['..', 'dot-nodes/@..'], ['@.', 'nodes/%40.'], ['@..', 'nodes/%40..'],
+    ['/', 'nodes/%2F'], ['%', 'nodes/%25'], ['Lab 1', 'nodes/Lab%201'], ['台', 'nodes/%E5%8F%B0'],
+  ];
+  let dotNodeRoutes = true;
+  const { context, page } = await openPage(browser, {
+    fixture: { nodesBody: { nodes: names.map(([name]) => ({ name, online: true, roots: ['/work'] })) } },
+  });
+  try {
+    await page.route('**/api/info', (route) => route.fulfill({ json: { mode: 'hub', ...(dotNodeRoutes ? { dotNodeRoutes: true } : {}) } }));
+    await page.route('**/api/fs/list?*', async (route) => {
+      const url = new URL(route.request().url());
+      const known = names.some(([, segment]) => url.pathname === `/api/${segment}/api/fs/list`);
+      if (!known || url.searchParams.get('path') !== '/work') return route.fulfill({ status: 404 });
+      return route.fulfill({ json: { path: '/work', entries: [entry(tracked)], truncated: false } });
+    });
+    for (const [name, segment] of names) {
+      const requested = page.waitForResponse((response) => {
+        const url = new URL(response.url());
+        return url.pathname === `/api/${segment}/api/fs/list` && url.searchParams.get('path') === '/work';
+      });
+      await page.goto(new URL('/devices/~' + encodeURIComponent(name), baseURL).href);
+      assert.equal((await requested).status(), 200, `the folder request for ${name} succeeds`);
+      await page.getByRole('row', { name: /tracked\.txt/ }).waitFor();
+    }
+    const unsafe = [];
+    page.on('request', (request) => {
+      if (/\/api\/(?:dot-nodes|nodes\/(?:@|%40)\.)\//.test(new URL(request.url()).pathname)) unsafe.push(request.url());
+    });
+    dotNodeRoutes = false;
+    await page.evaluate(() => localStorage.clear());
+    await page.goto(new URL('/devices/~.', baseURL).href);
+    await page.getByText('This device is unavailable to your account.').waitFor();
+    assert.deepEqual(unsafe, [], 'an old hub opens neither a dot route nor the literal @. node');
+  } finally {
+    await context.close();
+  }
+}
+
 const allChecks = [
   ...['light', 'dark'].map((scheme) => [`connection QR panels (${scheme})`, (browser) => verifyConnectionQr(browser, scheme)]),
+  ['shared device links request and render folders for encoded node names', verifySharedNodeFolderRequests],
   ...['light', 'dark'].flatMap((scheme) => [1440, 390].map((width) => [
     `grouped storage ${width}px ${scheme}`, (browser) => verifyGroupedStorage(browser, width, scheme),
   ])),
