@@ -36,10 +36,8 @@ fn webp_frames_fit(mut chunks: &[u8], allow_frame_chunks: bool) -> Option<bool> 
                     return Some(false);
                 }
             }
-            b"ANMF" if allow_frame_chunks => {
-                if !webp_frames_fit(data.get(16..)?, false)? {
-                    return Some(false);
-                }
+            b"ANMF" if allow_frame_chunks && !webp_frames_fit(data.get(16..)?, false)? => {
+                return Some(false);
             }
             _ => {}
         }
