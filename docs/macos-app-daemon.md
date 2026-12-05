@@ -50,7 +50,7 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/<the restored plist>
 
 ## Sharing card
 
-The migration has no UI. Sharing is automatic and has no **Start** or **Stop** button. The Settings sharing card shows a read-only summary (`Private — not shared with any server`, or `Sharing with <server names>`), a red line for each server whose sharing failed, the shared folder and **Save folder**. A new shared folder restarts every running sharing service.
+The migration has no UI. Sharing is automatic and has no **Start** or **Stop** button. The Settings sharing card shows a read-only summary (`Private. Not shared with any server.` or `Sharing with <server names>`), a red line for each server whose sharing failed, the shared folder and **Save folder**. A new shared folder restarts every running sharing service.
 
 Each server that has **Share this device** on gets its own bundled `filedeckd` child process of the app. It has the agent token of that server, its own port and its own state folder (`sharing/<server id>` in the app config folder), so two servers never share a database. Turning the switch off, or removing the server, stops only that process. The app starts the services of all shared servers at launch and stops them all when it quits. A server with a missing or short agent token (under 16 characters) gets no service and shows the error on its card.
 
