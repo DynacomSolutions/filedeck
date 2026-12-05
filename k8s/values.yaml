@@ -161,11 +161,9 @@ hub:
   # Eligible hostnames for a hub with two or more replicas. Reserve a spare node for rollouts.
   homeNodes: [hq, hq0, hq1]
   store:
-    # SQLite uses the built-in server default. Postgres sets FILEDECK_HUB_STORE explicitly.
+    # Use SQLite until the server supports Postgres storage.
     type: sqlite
     postgres:
-      # Override the version check for helm template tests. Never use this value for a deployment.
-      allowUnsupportedImageForRenderTests: false
       # Use the runtime login URL for the writable pooler. Include sslmode=verify-full.
       urlSecret: {name: "", key: ""}
       # PEM CA certificate for the writable pooler.

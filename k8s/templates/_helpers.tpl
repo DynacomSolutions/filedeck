@@ -174,8 +174,12 @@ helm.sh/chart: {{ printf "%s-%s" .root.Chart.Name .root.Chart.Version | replace 
 {{- end -}}
 
 {{- define "filedeck.postgresVersionCheck" -}}
+{{- /* Enable this only when the server completes HA items 2 to 5 in docs/hub-ha.md. */ -}}
+{{- $postgresServerSupported := false -}}
+{{- if not $postgresServerSupported -}}
+{{- fail "Postgres mode is disabled until the server supports it." -}}
+{{- end -}}
 {{- $minVersion := "0.14.0" -}}
-{{- if not (eq (toJson .Values.hub.store.postgres.allowUnsupportedImageForRenderTests) "true") -}}
 {{- if .Values.image.digest -}}
 {{- fail "Postgres mode requires a versioned image tag. Clear image.digest so the chart can verify the image version." -}}
 {{- end -}}
@@ -183,6 +187,5 @@ helm.sh/chart: {{ printf "%s-%s" .root.Chart.Name .root.Chart.Version | replace 
 {{- $constraint := printf ">= %s" $minVersion -}}
 {{- if not (and (regexMatch "^v?[0-9]+[.][0-9]+[.][0-9]+$" .Chart.AppVersion) (regexMatch "^v?[0-9]+[.][0-9]+[.][0-9]+$" $tag) (semverCompare $constraint .Chart.AppVersion) (semverCompare $constraint $tag)) -}}
 {{- fail (printf "Postgres mode requires both chart appVersion and image tag to be stable versions >= %s. Got appVersion %q and image tag %q." $minVersion .Chart.AppVersion $tag) -}}
-{{- end -}}
 {{- end -}}
 {{- end -}}

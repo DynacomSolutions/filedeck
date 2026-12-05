@@ -6,14 +6,14 @@ cd "$(dirname "$0")/.."
 # index_path reads all input: an early awk exit would make helm die of SIGPIPE under pipefail
 index_path() { awk '/- name: index$/ {f=1; next} f && /mountPath:/ {f=0} f && /path:/ {if (!done) print $2; done=1}'; }
 
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
 defaults=$(helm template t k8s)
 if [[ $# -gt 0 ]]; then
-  comparison=$(mktemp -d)
-  trap 'rm -f -- "$comparison/main.yaml" "$comparison/chart.yaml"; rmdir -- "$comparison"' EXIT
   compare_manifests() {
-    helm template t "$1" "${@:2}" > "$comparison/main.yaml"
-    helm template t k8s "${@:2}" > "$comparison/chart.yaml"
-    diff -u "$comparison/main.yaml" "$comparison/chart.yaml"
+    helm template t "$1" "${@:2}" > "$work/main.yaml"
+    helm template t k8s "${@:2}" > "$work/chart.yaml"
+    diff -u "$work/main.yaml" "$work/chart.yaml"
   }
   compare_manifests "$1"
   # Exercise the production SQLite placement and MCP listener with public test values.
@@ -26,10 +26,9 @@ default=$(printf '%s\n' "$defaults" | index_path)
 test "$default" = "/var/lib/filedeck" || { echo "default index hostPath is $default"; exit 1; }
 
 # Check default SQLite storage, single-replica Postgres, and Postgres with two replicas.
-postgres_store=(--set hub.store.type=postgres
+postgres=(--set hub.store.type=postgres
   --set hub.store.postgres.urlSecret.name=runtime-login --set hub.store.postgres.urlSecret.key=url
   --set hub.store.postgres.caSecret.name=pooler-ca --set hub.store.postgres.caSecret.key=ca)
-postgres=("${postgres_store[@]}" --set hub.store.postgres.allowUnsupportedImageForRenderTests=true)
 check_hub_store() {
   python3 -c '
 import sys, yaml
@@ -98,41 +97,61 @@ else:
 printf '%s\n' "$defaults" | check_hub_store sqlite 1
 helm template t k8s --set vault.persistence.protectFromPruning=true -s templates/vault-pvc.yaml |
   awk '/argocd\.argoproj\.io\/sync-options: Prune=false,Delete=false$/ {found=1} END {exit !found}'
-helm template t k8s "${postgres[@]}" | check_hub_store postgres 1
-helm template t k8s "${postgres[@]}" --set hub.replicas=2 --set hub.networkPolicy.enabled=true \
-  --set-string metrics.scrapeFrom.namespaceSelector.matchLabels.role=collector \
-  --set vaultCheck.existingClaim=filedeck-vault | check_hub_store postgres 2
-
 expect_hub_error() {
-  local expected=$1 output
-  shift
-  if output=$(helm template t k8s "$@" 2>&1) || [[ "$output" != *"$expected"* ]]; then
+  local expected=$1 chart_path=$2 output
+  shift 2
+  if output=$(helm template t "$chart_path" "$@" 2>&1) || [[ "$output" != *"$expected"* ]]; then
     printf 'Expected chart error: %s\n%s\n' "$expected" "$output" >&2
     exit 1
   fi
 }
-expect_hub_error 'hub.replicas >= 2 requires hub.store.type=postgres' --set hub.replicas=2
-expect_hub_error 'Postgres requires a name and key' --set hub.store.type=postgres
-expect_hub_error 'Postgres requires a name and key' "${postgres[@]}" --set hub.store.postgres.caSecret.key=
-expect_hub_error 'Postgres mode requires both chart appVersion and image tag' "${postgres_store[@]}"
-expect_hub_error 'Postgres mode requires both chart appVersion and image tag' "${postgres_store[@]}" --set image.tag=0.14.0
-expect_hub_error 'Postgres mode requires both chart appVersion and image tag' "${postgres_store[@]}" \
-  --set-string hub.store.postgres.allowUnsupportedImageForRenderTests=true
-expect_hub_error 'Postgres mode requires a versioned image tag' "${postgres_store[@]}" --set image.digest=sha256:deadbeef
+expect_hub_error 'hub.replicas >= 2 requires hub.store.type=postgres' k8s --set hub.replicas=2
 for bad in typo 0 -1 1.5 true 2147483648; do
-  expect_hub_error 'hub.replicas must be a positive integer' --set "hub.replicas=$bad"
+  expect_hub_error 'hub.replicas must be a positive integer' k8s --set "hub.replicas=$bad"
 done
-expect_hub_error 'at least 3 distinct hostnames' "${postgres[@]}" --set hub.replicas=2 --set 'hub.homeNodes={hq,hq,hq}'
-expect_hub_error 'at least 4 distinct hostnames' "${postgres[@]}" --set hub.replicas=3
-expect_hub_error 'hub.homeNodes must be a list of hostnames' "${postgres[@]}" --set hub.replicas=2 --set hub.homeNodes=hq
-expect_hub_error 'hub.homeNodes must contain valid' "${postgres[@]}" --set hub.replicas=2 --set 'hub.homeNodes={hq,hq0,invalid host}'
-expect_hub_error 'Clear hub.nodeSelector and required hub node affinity' "${postgres[@]}" --set hub.replicas=2 \
+
+gate_error='Postgres mode is disabled until the server supports it.'
+old_override=hub.store.postgres.allowUnsupportedImageForRenderTests
+expect_hub_error "$gate_error" k8s --set hub.store.type=postgres
+expect_hub_error "$gate_error" k8s "${postgres[@]}"
+for tag in 0.13.0 latest "" 0.14.0; do
+  expect_hub_error "$gate_error" k8s "${postgres[@]}" --set hub.replicas=2 \
+    --set "image.tag=$tag" --set "$old_override=true"
+done
+expect_hub_error "$gate_error" k8s "${postgres[@]}" --set-string "$old_override=true"
+
+# Check that a metadata-only release cannot open the gate. Then enable it in this copy for HA tests.
+future_chart="$work/future-chart"
+cp -R k8s "$future_chart"
+sed 's/^version:.*/version: 0.14.0/; s/^appVersion:.*/appVersion: "0.14.0"/' \
+  k8s/Chart.yaml > "$future_chart/Chart.yaml"
+expect_hub_error "$gate_error" "$future_chart" "${postgres[@]}" --set image.tag=
+expect_hub_error "$gate_error" "$future_chart" "${postgres[@]}" --set image.tag= --set "$old_override=true"
+sed 's/\$postgresServerSupported := false/\$postgresServerSupported := true/' \
+  k8s/templates/_helpers.tpl > "$future_chart/templates/_helpers.tpl"
+
+helm template t "$future_chart" "${postgres[@]}" | check_hub_store postgres 1
+helm template t "$future_chart" "${postgres[@]}" --set hub.replicas=2 --set hub.networkPolicy.enabled=true \
+  --set-string metrics.scrapeFrom.namespaceSelector.matchLabels.role=collector \
+  --set vaultCheck.existingClaim=filedeck-vault | check_hub_store postgres 2
+expect_hub_error 'Postgres requires a name and key' "$future_chart" --set hub.store.type=postgres
+expect_hub_error 'Postgres requires a name and key' "$future_chart" "${postgres[@]}" --set hub.store.postgres.caSecret.key=
+for tag in 0.13.0 latest 0.14.0-rc.1; do
+  expect_hub_error 'Postgres mode requires both chart appVersion and image tag' "$future_chart" "${postgres[@]}" \
+    --set "image.tag=$tag" --set "$old_override=true"
+done
+expect_hub_error 'Postgres mode requires a versioned image tag' "$future_chart" "${postgres[@]}" --set image.digest=sha256:deadbeef
+expect_hub_error 'at least 3 distinct hostnames' "$future_chart" "${postgres[@]}" --set hub.replicas=2 --set 'hub.homeNodes={hq,hq,hq}'
+expect_hub_error 'at least 4 distinct hostnames' "$future_chart" "${postgres[@]}" --set hub.replicas=3
+expect_hub_error 'hub.homeNodes must be a list of hostnames' "$future_chart" "${postgres[@]}" --set hub.replicas=2 --set hub.homeNodes=hq
+expect_hub_error 'hub.homeNodes must contain valid' "$future_chart" "${postgres[@]}" --set hub.replicas=2 --set 'hub.homeNodes={hq,hq0,invalid host}'
+expect_hub_error 'Clear hub.nodeSelector and required hub node affinity' "$future_chart" "${postgres[@]}" --set hub.replicas=2 \
   --set-string 'hub.nodeSelector.kubernetes\.io/hostname=hq0'
-expect_hub_error 'Clear hub.nodeSelector and required hub node affinity' "${postgres[@]}" --set hub.replicas=2 \
+expect_hub_error 'Clear hub.nodeSelector and required hub node affinity' "$future_chart" "${postgres[@]}" --set hub.replicas=2 \
   --set-json 'hub.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution={"nodeSelectorTerms":[{"matchExpressions":[{"key":"kubernetes.io/hostname","operator":"In","values":["hq0"]}]}]}'
-expect_hub_error 'vault.persistence.enabled must be false or unset' "${postgres[@]}" \
+expect_hub_error 'vault.persistence.enabled must be false or unset' "$future_chart" "${postgres[@]}" \
   --set hub.replicas=2 --set vault.persistence.enabled=true
-expect_hub_error 'auth.tailscale.sidecar.enabled must be false' "${postgres[@]}" \
+expect_hub_error 'auth.tailscale.sidecar.enabled must be false' "$future_chart" "${postgres[@]}" \
   --set hub.replicas=2 --set auth.enabled=true --set agentToken.secretName=agent-tok --set hub.trustedProxies=1 \
   --set auth.tailscale.sidecar.enabled=true --set auth.tailscale.sidecar.authKey.secretName=ts-key \
   --set auth.tailscale.sidecar.image.repository=ts --set auth.tailscale.sidecar.image.tag=v1
@@ -462,9 +481,10 @@ for a in agents:
 done
 # MCP server: off by default; on, it needs a TLS Secret, has its own port, HTTPS probes, a Service port, grants and a NetworkPolicy
 test -z "$(helm template t k8s | grep -E 'FILEDECK_MCP|name: mcp|hub-mcp|mcp-grants' || true)"
-mcp=(helm template t k8s --set hub.mcp.enabled=true --set hub.mcp.tls.secretName=mcp-tls
+mcp_values=(--set hub.mcp.enabled=true --set hub.mcp.tls.secretName=mcp-tls
   --set 'hub.mcp.grants[0].id=ops' --set 'hub.mcp.grants[0].tokenSecret.name=mcp-ops' --set 'hub.mcp.grants[0].tokenSecret.key=tok'
   --set 'hub.mcp.grants[0].resources[0]=filedeck://nodes/web1/' --set 'hub.mcp.grants[0].tools[0]=filedeck_du')
+mcp=(helm template t k8s "${mcp_values[@]}")
 refuse() { if "$@" >/dev/null 2>&1; then echo "chart accepted: $*"; exit 1; fi; }
 refuse helm template t k8s --set hub.mcp.enabled=true                                                    # no TLS Secret
 refuse "${mcp[@]}" --set hub.mcp.port=8080                                                                # the API port
@@ -477,7 +497,7 @@ refuse "${mcp[@]}" --set 'hub.mcp.grants[1].id=empty' --set 'hub.mcp.grants[1].t
 refuse "${mcp[@]}" --set auth.enabled=true --set agentToken.secretName=agent-tok                                                                # sign-in on, no account
 "${mcp[@]}" --set auth.enabled=true --set agentToken.secretName=agent-tok --set hub.mcp.account=svc >/dev/null
 mcphub=$("${mcp[@]}" -s templates/hub.yaml)
-postgres_mcphub=$("${mcp[@]}" "${postgres[@]}" -s templates/hub.yaml)
+postgres_mcphub=$(helm template t "$future_chart" "${mcp_values[@]}" "${postgres[@]}" -s templates/hub.yaml)
 printf '%s\n' "$postgres_mcphub" | probe startup 'path: /mcp/healthz, port: mcp, scheme: HTTPS'
 printf '%s\n' "$mcphub" | probe startup 'path: /healthz, port: http'
 printf '%s\n' "$mcphub" | probe readiness 'path: /mcp/readyz'

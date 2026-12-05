@@ -319,9 +319,9 @@ Switch the Service and DNS to the Ready SQLite hub. Confirm the reverse flip bef
 Use one PR per item. Agree on the store interfaces and schema before the store PRs integrate.
 The file list includes proposed new paths.
 
-The chart requires both its app version and the hub image tag to meet the temporary Postgres minimum of `0.14.0`.
-Item 5 must set the minimum to the first supported server version after items 2 to 5 pass the warm readiness checks.
-Use `hub.store.postgres.allowUnsupportedImageForRenderTests=true` only with `helm template` tests.
+The chart blocks Postgres mode until the server supports it.
+After items 2 to 5 pass the warm readiness checks, set `$postgresServerSupported` in the chart helper to `true`.
+Set the minimum chart app version and hub image tag to the first supported server version.
 The warm readiness check must verify the writable pooler and the required schema.
 
 | Item | Files | Dependency |

@@ -8,6 +8,9 @@
 {{- if not (or $postgres (eq $store.type "sqlite")) }}
 {{- fail "hub.store.type must be sqlite or postgres" }}
 {{- end }}
+{{- if $postgres }}
+{{- include "filedeck.postgresVersionCheck" . }}
+{{- end }}
 {{- if and $ha (not $postgres) }}
 {{- fail "hub.replicas >= 2 requires hub.store.type=postgres" }}
 {{- end }}
@@ -19,9 +22,6 @@
 {{- end }}
 {{- if and $postgres (not (and $store.postgres.urlSecret.name $store.postgres.urlSecret.key $store.postgres.caSecret.name $store.postgres.caSecret.key)) }}
 {{- fail "Postgres requires a name and key in both hub.store.postgres.urlSecret and hub.store.postgres.caSecret" }}
-{{- end }}
-{{- if $postgres }}
-{{- include "filedeck.postgresVersionCheck" . }}
 {{- end }}
 {{- $hostname := "kubernetes.io/hostname" }}
 {{- if $ha }}
