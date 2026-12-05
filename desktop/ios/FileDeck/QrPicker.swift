@@ -68,16 +68,16 @@ final class QrPicker: NSObject, PHPickerViewControllerDelegate, UIDocumentPicker
         else { finish(3); return }
         provider.loadFileRepresentation(forTypeIdentifier: type) { [weak self] url, _ in
             // The provider removes its temporary file when this callback returns.
-            let data = url.flatMap(Self.imageData)
-            DispatchQueue.main.async { self?.finish(data == nil ? 3 : 1, data) }
+            let (kind, data) = url.map(Self.imageResult) ?? (3, nil)
+            DispatchQueue.main.async { self?.finish(kind, data) }
         }
     }
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
         guard let url = urls.first else { finish(0); return }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let data = Self.imageData(url)
-            DispatchQueue.main.async { self?.finish(data == nil ? 3 : 1, data) }
+            let (kind, data) = Self.imageResult(url)
+            DispatchQueue.main.async { self?.finish(kind, data) }
         }
     }
 
@@ -86,7 +86,7 @@ final class QrPicker: NSObject, PHPickerViewControllerDelegate, UIDocumentPicker
     func presentationControllerDidDismiss(_ presentationController: UIPresentationController) { finish(0) }
 
     /// Convert UIKit photo formats, including HEIC, and apply their stored orientation.
-    private static func imageData(_ url: URL) -> Data? {
+    private static func imageResult(_ url: URL) -> (UInt8, Data?) {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         // Check the file size and first frame before ImageIO decodes pixels.
@@ -94,15 +94,16 @@ final class QrPicker: NSObject, PHPickerViewControllerDelegate, UIDocumentPicker
         let maxEdge = 4096
         let maxPixels = 12_600_000
         let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
-        guard let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
-              size > 0, size <= maxFileBytes,
-              let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions),
+        guard let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size > 0
+        else { return (3, nil) }
+        guard size <= maxFileBytes else { return (5, nil) }
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, sourceOptions) as? [CFString: Any],
               let width = properties[kCGImagePropertyPixelWidth] as? Int,
               let height = properties[kCGImagePropertyPixelHeight] as? Int,
               width > 0, height > 0, max(width, height) <= maxEdge,
               width * height <= maxPixels
-        else { return nil }
+        else { return (3, nil) }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
@@ -111,9 +112,10 @@ final class QrPicker: NSObject, PHPickerViewControllerDelegate, UIDocumentPicker
         guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
               let data = CFDataCreateMutable(nil, 0),
               let destination = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil)
-        else { return nil }
+        else { return (3, nil) }
         CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.95] as CFDictionary)
-        return CGImageDestinationFinalize(destination) ? data as Data : nil
+        guard CGImageDestinationFinalize(destination) else { return (3, nil) }
+        return (1, data as Data)
     }
 
     private func requestCamera() {

@@ -158,6 +158,14 @@ impl AppState {
     }
 
     #[cfg(target_os = "ios")]
+    pub fn ios_qr_image_too_large(&mut self, serial: u64) {
+        self.qr_file_selected(
+            serial,
+            Err("Choose an image file of 16 MiB or less.".to_owned()),
+        );
+    }
+
+    #[cfg(target_os = "ios")]
     pub fn ios_qr_camera_unavailable(&mut self, serial: u64) {
         self.qr_file_selected(
             serial,

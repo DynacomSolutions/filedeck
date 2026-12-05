@@ -190,6 +190,7 @@ mod host {
                         .is_some_and(|text| state.ios_qr_code(serial, text));
                 }
                 4 => state.ios_qr_camera_unavailable(serial),
+                5 => state.ios_qr_image_too_large(serial),
                 _ => state.ios_qr_image(serial, None, true),
             }
             accepted
