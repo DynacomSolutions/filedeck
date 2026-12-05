@@ -1,13 +1,5 @@
-.disks-panel {
-  --disks-green: #23683d;
-  --disks-amber: #835100;
-}
-:root:not([data-theme="light"]) .disks-panel {
-  --disks-green: #78d69b;
-  --disks-amber: #ffc66d;
-}
-.disks-panel [data-capacity="green"] { --capacity-colour: var(--disks-green); }
-.disks-panel [data-capacity="amber"] { --capacity-colour: var(--disks-amber); }
+.disks-panel [data-capacity="green"] { --capacity-colour: var(--capacity-green); }
+.disks-panel [data-capacity="amber"] { --capacity-colour: var(--capacity-amber); }
 .disks-panel [data-capacity="red"] { --capacity-colour: var(--danger-text); }
 .disks-panel .view-body { overflow-wrap: anywhere; }
 .disks-panel .view-node select { width: min(11rem, 100%); }

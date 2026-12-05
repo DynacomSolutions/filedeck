@@ -4,6 +4,7 @@ import useSWR from "swr";
 import { api, fmtDate, fmtSize } from "./api";
 import { diskCounts, diskPercent, disksUrl, filterDisks, type DiskMount, type DiskNode, type DiskState, type DiskTrend, type DisksRoute } from "./disks";
 import { browserUrl } from "./diskPressure";
+import { Tip } from "./Tooltip";
 import "./disksPanel.css";
 
 const badges = {
@@ -60,7 +61,7 @@ function FolderList({ consumers, node, at, base, onOpen }: {
             const href = base + browserUrl(node, folder.path);
             const owner = folder.owner?.name ?? folder.owner?.uid ?? "Unknown owner";
             return <li key={folder.path}>
-              <a href={href} onClick={(event) => follow(event, () => onOpen(node, folder.path))}><bdi>{folder.path}</bdi></a>
+              <a data-nav href={href} onClick={(event) => follow(event, () => onOpen(node, folder.path))}><bdi>{folder.path}</bdi></a>
               <span className="disks-folder-meta">
                 <strong>{fmtSize(folder.bytes)}</strong>
                 <bdi>{owner}</bdi>
@@ -146,13 +147,13 @@ function DiskSummary({ nodes, route, base, onFilter }: {
       {(["red", "amber"] as const).map((state) => {
         const next = { node: null, state };
         const { Icon, label } = badges[state];
-        return <a ref={state === "red" ? firstSummaryLink : undefined} className="disks-badge" data-capacity={state} key={state} href={disksUrl(base, next)}
+        return <a data-nav ref={state === "red" ? firstSummaryLink : undefined} className="disks-badge" data-capacity={state} key={state} href={disksUrl(base, next)}
           aria-current={route.state === state && !route.node ? "true" : undefined}
           onClick={(event) => follow(event, () => onFilter(next))}>
           <Icon aria-hidden="true" size={16} /> {counts[state]} {label.toLowerCase()} {counts[state] === 1 ? "mount" : "mounts"}
         </a>;
       })}
-      {(route.node || route.state) && <a href={disksUrl(base, showAll)} onClick={(event) => follow(event, () => {
+      {(route.node || route.state) && <a data-nav href={disksUrl(base, showAll)} onClick={(event) => follow(event, () => {
         onFilter(showAll);
         firstSummaryLink.current?.focus();
       })}>Clear filters</a>}
@@ -187,7 +188,7 @@ export function DisksPanel({ route, base, onFilter, onOpen, onClose }: {
               {nodes.map((node) => <option key={node.node} value={node.node}>{node.node}</option>)}
             </select>
           </label>
-          <div className="fp-actions"><button type="button" aria-label="Close Disks" onClick={onClose}><X aria-hidden="true" /></button></div>
+          <div className="fp-actions"><Tip label="Close Disks"><button type="button" aria-label="Close Disks" onClick={onClose}><X aria-hidden="true" /></button></Tip></div>
         </div>
       </header>
       <div className="view-body" role="region" aria-label="Disk overview" tabIndex={0}>
