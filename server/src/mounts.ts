@@ -16,6 +16,8 @@ export interface Mount {
   unreachable?: boolean;
   /** the agent refuses changes under this mount point (FILEDECK_READONLY) */
   readOnly?: boolean;
+  /** A mount under a container runtime folder, included on request. */
+  runtime?: true;
 }
 
 const NET_FS: Record<string, string> = {
@@ -59,25 +61,34 @@ const RUNTIME_PREFIXES = ["/proc", "/sys", "/dev", "/run/user", "/run/k3s", "/ru
  * manager hides those from the drive list, but a trashed item there is stored on that volume and must still be found.
  */
 export function parseMounts(text: string, opts: { all?: boolean } = {}) {
+  return parseMountTable(text).filter((m) => opts.all
+    ? !PSEUDO.has(m.fstype) && !RUNTIME_PREFIXES.some((p) => under(m.mountpoint, p))
+    : normallyVisible(m));
+}
+
+type RawMount = Pick<Mount, "device" | "mountpoint" | "fstype" | "runtime">;
+
+function under(mountpoint: string, prefix: string): boolean {
+  return mountpoint === prefix || mountpoint.startsWith(prefix + "/");
+}
+
+function normallyVisible(m: RawMount): boolean {
+  if (PSEUDO.has(m.fstype)) return false;
+  if (m.fstype === "tmpfs" && !m.mountpoint.startsWith("/tmp") && m.mountpoint !== "/dev/shm") return false;
+  return !HIDDEN_PREFIXES.some((p) => under(m.mountpoint, p));
+}
+
+function parseMountTable(text: string): RawMount[] {
   // Mounts stacked on one mount point: the table lists them in the order they were made, and the last one covers the others, so it is the one a path
   // shows. It is kept (at the place of the first), as `readMountRoots` does with mountinfo, so the device and the folder of a mount point come from one entry.
-  const visible = new Map<string, { device: string; mountpoint: string; fstype: string }>();
+  const visible = new Map<string, RawMount>();
   for (const line of text.split("\n")) {
     const f = line.split(" ");
     if (f.length < 3) continue;
     const mountpoint = unescapeMount(f[1] as string);
     visible.set(mountpoint, { device: unescapeMount(f[0] as string), mountpoint, fstype: f[2] as string });
   }
-  const out: { device: string; mountpoint: string; fstype: string }[] = [];
-  for (const m of visible.values()) {
-    if (PSEUDO.has(m.fstype)) continue;
-    if (opts.all) {
-      if (RUNTIME_PREFIXES.some((p) => m.mountpoint === p || m.mountpoint.startsWith(p + "/"))) continue;
-    } else if (m.fstype === "tmpfs" && !m.mountpoint.startsWith("/tmp") && m.mountpoint !== "/dev/shm") continue;
-    else if (HIDDEN_PREFIXES.some((p) => m.mountpoint === p || m.mountpoint.startsWith(p + "/"))) continue;
-    out.push(m);
-  }
-  return out;
+  return [...visible.values()];
 }
 
 /** Keep only the mounts under `root` and rewrite their mount points relative to it (a container-view table to host paths). */
@@ -113,8 +124,43 @@ export async function readMountTable(root: string, procMounts: string): Promise<
   }
 }
 
+interface MountInfo extends RawMount {
+  dev: string;
+  fsroot: string;
+}
+
+/** The last mount at a path covers earlier entries. */
+function parseMountInfo(text: string): Map<string, MountInfo> {
+  const mounts = new Map<string, MountInfo>();
+  for (const line of text.split("\n")) {
+    const [before, after] = line.split(" - ");
+    const [, , dev, root, point] = before?.split(" ") ?? [];
+    const [fstype, source] = after?.split(" ") ?? [];
+    if (!dev || !/^\d+:\d+$/.test(dev) || !root || !point || !fstype || !source) continue;
+    const mountpoint = unescapeMount(point);
+    mounts.set(mountpoint, { device: unescapeMount(source), mountpoint, fstype, dev, fsroot: unescapeMount(root) });
+  }
+  return mounts;
+}
+
+/** Read mountinfo beside the mount table. Rebase the process namespace when the host table is unavailable. */
+async function readMountInfoText(root: string, procMounts: string): Promise<string> {
+  const info = procMounts.endsWith("/mounts") ? procMounts.slice(0, -"mounts".length) + "mountinfo" : "";
+  if (!info) return "";
+  try {
+    return await fs.readFile(info, "utf8");
+  } catch {
+    if (root === "/" || procMounts !== `${root}/proc/1/mounts`) return "";
+  }
+  try {
+    return rebaseMountInfo(await fs.readFile(`${root}/proc/self/mountinfo`, "utf8"), root);
+  } catch {
+    return "";
+  }
+}
+
 /** Fields 4 (root) and 5 (mount point) of one /proc/<pid>/mountinfo line, unescaped. */
-export function parseMountInfo(text: string): { mountpoint: string; fsroot: string }[] {
+export function parseMountRoots(text: string): { mountpoint: string; fsroot: string }[] {
   const out: { mountpoint: string; fsroot: string }[] = [];
   for (const line of text.split("\n")) {
     const f = line.split(" ");
@@ -131,20 +177,7 @@ export function parseMountInfo(text: string): { mountpoint: string; fsroot: stri
  */
 export async function readMountRoots(root: string, procMounts: string): Promise<Map<string, string>> {
   const roots = new Map<string, string>();
-  const info = procMounts.endsWith("/mounts") ? procMounts.slice(0, -"mounts".length) + "mountinfo" : "";
-  if (!info) return roots;
-  let text = "";
-  try {
-    text = await fs.readFile(info, "utf8");
-  } catch {
-    if (root === "/" || procMounts !== `${root}/proc/1/mounts`) return roots;
-    try {
-      text = rebaseMountInfo(await fs.readFile(`${root}/proc/self/mountinfo`, "utf8"), root);
-    } catch {
-      return roots;
-    }
-  }
-  for (const m of parseMountInfo(text)) roots.set(m.mountpoint, m.fsroot);
+  for (const m of parseMountRoots(await readMountInfoText(root, procMounts))) roots.set(m.mountpoint, m.fsroot);
   return roots;
 }
 
@@ -163,21 +196,73 @@ function rebaseMountInfo(text: string, root: string): string {
 }
 
 export async function listMounts(root: string, procMounts: string): Promise<Mount[]> {
-  const text = await readMountTable(root, procMounts);
+  return mountSizes(root, parseMounts(await readMountTable(root, procMounts)));
+}
+
+const PUBLIC_RUNTIME_PREFIXES = [
+  "/var/lib/kubelet", "/var/lib/rancher", "/var/lib/containerd", "/opt/containerd", "/var/lib/docker",
+  "/run/k3s", "/run/containerd", "/run/docker",
+];
+
+function isRuntime(mountpoint: string, kubeletDir: string): boolean {
+  return (kubeletDir !== "" && under(mountpoint, kubeletDir)) || PUBLIC_RUNTIME_PREFIXES.some((p) => under(mountpoint, p))
+    || /\/(?:[^/]+-)?kubelet\/pods(?:\/|$)/.test(mountpoint)
+    || /\/k3s\/(?:agent\/)?(?:kubelet|containerd)(?:\/|$)/.test(mountpoint);
+}
+
+/** Select the mounts for the public route before probing sizes. Without mountinfo, keep each eligible mount. */
+export async function listPublicMounts(root: string, procMounts: string, opts: {
+  all: boolean;
+  kubeletPodsDir: string;
+  include?: (mountpoint: string) => boolean;
+}): Promise<Mount[]> {
+  const info = parseMountInfo(await readMountInfoText(root, procMounts));
+  const mounts = info.size ? info.values() : parseMountTable(await readMountTable(root, procMounts));
+  const pods = opts.kubeletPodsDir.replace(/\/+$/, "");
+  const kubeletDir = pods.endsWith("/pods") ? pods.slice(0, -"/pods".length) || pods : pods;
+  const selected: RawMount[] = [];
+  const indices = new Map<string, { index: number; whole: boolean }>();
+  for (const m of mounts) {
+    const { mountpoint, device, fstype } = m;
+    if (opts.include && !opts.include(mountpoint)) continue;
+    const runtime = isRuntime(mountpoint, kubeletDir);
+    if (runtime ? !opts.all : !normallyVisible(m)) continue;
+    const row: RawMount = { device, mountpoint, fstype, ...(runtime ? { runtime: true } : {}) };
+    if (!("dev" in m)) {
+      selected.push(row);
+      continue;
+    }
+    const key = networkKind(fstype) ? JSON.stringify([m.dev, fstype, device]) : m.dev;
+    const whole = m.fsroot === "/";
+    const previous = indices.get(key);
+    if (!previous) {
+      indices.set(key, { index: selected.length, whole });
+      selected.push(row);
+    } else if (!previous.whole && (whole || mountpoint.length < selected[previous.index]!.mountpoint.length)) {
+      selected[previous.index] = row;
+      previous.whole = whole;
+    }
+  }
+  return mountSizes(root, selected);
+}
+
+async function mountSizes(root: string, mounts: RawMount[]): Promise<Mount[]> {
   const res: Mount[] = [];
-  for (const m of parseMounts(text)) {
+  for (const m of mounts) {
     const kind = networkKind(m.fstype);
     const label = kind ? { network: true, netKind: kind } : { network: false };
+    const { runtime, ...fields } = m;
+    const marker = runtime ? { runtime } : {};
     try {
       const real = path.join(root, m.mountpoint);
       // A dead NFS/SMB server can hang statfs for minutes; show the mount as unreachable instead of blocking the list.
       let deadline: NodeJS.Timeout | undefined;
       const s = kind ? await Promise.race([fs.statfs(real), new Promise<never>((_, rej) => (deadline = setTimeout(() => rej(new Error("timeout")), 3000)).unref())]).finally(() => clearTimeout(deadline)) : await fs.statfs(real);
       const total = s.blocks * s.bsize;
-      res.push({ ...m, ...label, total, free: s.bavail * s.bsize, used: total - s.bfree * s.bsize });
+      res.push({ ...fields, ...label, total, free: s.bavail * s.bsize, used: total - s.bfree * s.bsize, ...marker });
     } catch (e) {
       // network mount that timed out: keep it, clearly marked; other unreadable mounts (permission) are skipped
-      if (kind && (e as Error).message === "timeout") res.push({ ...m, ...label, total: 0, free: 0, used: 0, unreachable: true });
+      if (kind && (e as Error).message === "timeout") res.push({ ...fields, ...label, total: 0, free: 0, used: 0, unreachable: true, ...marker });
     }
   }
   return res.sort((a, b) => a.mountpoint.localeCompare(b.mountpoint));

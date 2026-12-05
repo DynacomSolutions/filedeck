@@ -30,6 +30,8 @@ export interface Mount {
   netKind?: string;
   /** network mount that did not answer in time */
   unreachable?: boolean;
+  /** Included when the request asks for runtime mounts. */
+  runtime?: true;
   /** the agent refuses changes here */
   readOnly?: boolean;
 }

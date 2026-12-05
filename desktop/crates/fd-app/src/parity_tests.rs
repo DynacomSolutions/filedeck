@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use fd_client::MockBackend;
+use fd_client::{MockBackend, MountInfo};
 use rune::{Env, Runtime};
 
 use crate::config::ConfigStore;
@@ -338,6 +338,59 @@ fn the_sidebar_lists_this_device_and_every_server_with_its_nodes() {
     assert_eq!(rt.state.cur().source, Some(Source::Local));
     assert_eq!(rt.state.cur().current_path, home.display().to_string());
     let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn the_desktop_sidebar_lists_each_mount_from_the_selected_node_once() {
+    let mock = MockBackend {
+        mounts: ["/", "/srv/projects", "/network/share"]
+            .into_iter()
+            .map(|path| MountInfo {
+                path: path.to_owned(),
+                fs_type: None,
+                total_bytes: 4096,
+                free_bytes: 2048,
+            })
+            .collect(),
+        ..MockBackend::sample()
+    };
+    let mut s = AppState::new(
+        Arc::new(move |_| Arc::new(mock.clone())),
+        ConfigStore::memory(),
+        Jobs::inline(),
+        Arc::new(FakeHost::default()),
+        DeviceInfo {
+            name: "dev".to_owned(),
+            platform: "Linux".to_owned(),
+        },
+    );
+    with_server(&mut s, false);
+    let mut rt = run(s, (1300.0, 900.0));
+    tap(&mut rt, "tree-node-server-1-node-a");
+    let prefix = "tree-mount-server-1-node-a-";
+    let paths = rt
+        .elements()
+        .into_iter()
+        .filter(|e| !e.exiting)
+        .filter_map(|e| {
+            e.key
+                .and_then(|key| key.strip_prefix(prefix).map(str::to_owned))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(paths, ["/", "/srv/projects", "/network/share"]);
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    tap(&mut rt, "tree-mount-server-1-node-a-/srv/projects");
+    assert_eq!(rt.state.cur().current_path, "/srv/projects");
+    if let Some(dir) = std::env::var_os("FD_MOUNT_UI_SHOTS") {
+        crate::shots_tests::write(
+            Path::new(&dir),
+            "desktop-mount-sidebar",
+            rt,
+            (1300.0, 900.0),
+        );
+    }
 }
 
 #[test]

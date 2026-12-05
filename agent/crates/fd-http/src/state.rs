@@ -37,6 +37,7 @@ pub(crate) struct Inner {
     pub fs_root: fd_fs::Root,
     pub max_edit: u64,
     pub mounts: fd_fs::MountSource,
+    pub kubelet_pods_dir: String,
     pub token_digest: [u8; 32],
     pub build: BuildInfo,
     pub started_at: u64,
@@ -96,6 +97,7 @@ impl AppState {
                 mounts: fd_fs::MountSource {
                     table: config.proc_mounts.clone(),
                 },
+                kubelet_pods_dir: config.kubelet_pods_dir.clone(),
                 token_digest: Sha256::digest(config.token.expose().as_bytes()).into(),
                 build: BuildInfo::current(),
                 started_at,

@@ -397,6 +397,19 @@ struct DuEnvelope {
     entries: Vec<DuEntry>,
 }
 
+#[derive(Deserialize)]
+struct AgentMount {
+    mountpoint: String,
+    fstype: String,
+    total: u64,
+    free: u64,
+}
+
+#[derive(Deserialize)]
+struct MountsEnvelope {
+    mounts: Vec<AgentMount>,
+}
+
 impl Backend for ServerClient {
     fn list_nodes(&self) -> Result<Vec<NodeInfo>, ClientError> {
         let env: NodesEnvelope = self.get_json("/api/nodes")?;
@@ -426,6 +439,20 @@ impl Backend for ServerClient {
             &format!("/api/du?path={encoded_path}&depth=1&cachedOnly=1"),
         )?;
         Ok(env.entries)
+    }
+
+    fn mounts(&self, node: &str) -> Result<Vec<MountInfo>, ClientError> {
+        let env: MountsEnvelope = self.get_node_json(node, "/api/mounts")?;
+        Ok(env
+            .mounts
+            .into_iter()
+            .map(|m| MountInfo {
+                path: m.mountpoint,
+                fs_type: Some(m.fstype),
+                total_bytes: m.total,
+                free_bytes: m.free,
+            })
+            .collect())
     }
 
     fn disk_pressure(&self, node: &str) -> Result<DiskPressureSnapshot, ClientError> {
@@ -497,6 +524,7 @@ pub struct MockBackend {
     pub du_entries: Vec<DuEntry>,
     pub pressure: Option<DiskPressureSnapshot>,
     pub cleanup: Vec<CleanupGroup>,
+    pub mounts: Vec<MountInfo>,
 }
 
 impl MockBackend {
@@ -573,6 +601,7 @@ impl MockBackend {
                     write_mb_s: 18.0,
                 }],
             }),
+            mounts: Vec::new(),
             cleanup: vec![CleanupGroup {
                 id: "derived-data".to_owned(),
                 category: "build-cache".to_owned(),
@@ -599,6 +628,10 @@ impl Backend for MockBackend {
 
     fn du(&self, _node: &str, _path: &str) -> Result<Vec<DuEntry>, ClientError> {
         Ok(self.du_entries.clone())
+    }
+
+    fn mounts(&self, _node: &str) -> Result<Vec<MountInfo>, ClientError> {
+        Ok(self.mounts.clone())
     }
 
     fn disk_pressure(&self, node: &str) -> Result<DiskPressureSnapshot, ClientError> {
@@ -704,6 +737,41 @@ mod tests {
         );
         assert!(
             matches!(destination.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn remote_mounts_use_the_hub_list_and_keep_its_rows() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let client = ServerClient::new(format!("http://{}/filedeck", listener.local_addr()?), None);
+        let wire = mock_json(
+            listener,
+            vec![
+                r#"{"mounts":[
+            {"device":"/dev/disk3s1s1","mountpoint":"/","fstype":"apfs","total":1000,"free":500},
+            {"device":"/dev/disk3s5","mountpoint":"/System/Volumes/Data","fstype":"apfs","total":1000,"free":500},
+            {"device":"remote","mountpoint":"/network/share","fstype":"fuse.sshfs","total":200,"free":150}
+        ]}"#,
+            ],
+        );
+        let mounts = client.mounts("MacBook / test")?;
+        assert_eq!(
+            mounts
+                .iter()
+                .map(|m| (m.path.as_str(), m.total_bytes, m.free_bytes))
+                .collect::<Vec<_>>(),
+            [
+                ("/", 1000, 500),
+                ("/System/Volumes/Data", 1000, 500),
+                ("/network/share", 200, 150)
+            ]
+        );
+        let requests = wire.join().map_err(|_| "mock server panicked")??;
+        assert_eq!(
+            requests[0].lines().next(),
+            Some("GET /filedeck/api/nodes/MacBook%20%2F%20test/api/mounts HTTP/1.1")
         );
         Ok(())
     }

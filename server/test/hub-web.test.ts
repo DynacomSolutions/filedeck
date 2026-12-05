@@ -33,7 +33,10 @@ before(async () => {
   fs.writeFileSync(path.join(stat, "site.webmanifest"), JSON.stringify({ name: "Filedeck", short_name: "Filedeck", start_url: "/" }));
   for (let i = 0; i < 80; i++) fs.writeFileSync(path.join(root, `a-rather-long-file-name-number-${i}.txt`), "x");
   fs.writeFileSync(path.join(root, "big.txt"), "line of text\n".repeat(2000));
-  agentSrv = await open(createAgent(loadConfig({ FILEDECK_ROOT: root, FILEDECK_NODE: "t" } as never)) as never);
+  const mounts = path.join(tmp, "mounts");
+  fs.mkdirSync(path.join(root, "var/lib/containerd"), { recursive: true });
+  fs.writeFileSync(mounts, "/dev/root / ext4 rw 0 0\n/dev/images /var/lib/containerd ext4 rw 0 0\n");
+  agentSrv = await open(createAgent(loadConfig({ FILEDECK_ROOT: root, FILEDECK_NODE: "t", FILEDECK_PROC_MOUNTS: mounts } as never)) as never);
   const nodes = `t=http://127.0.0.1:${(agentSrv.address() as AddressInfo).port}`;
   hubSrv = await open(createHub(loadConfig({ FILEDECK_MODE: "hub", NODES: nodes, FILEDECK_STATIC: stat } as never)) as never);
   hubPort = (hubSrv.address() as AddressInfo).port;
@@ -102,7 +105,7 @@ test("text and JSON are gzipped, streamed lists and file reads are not", async (
   assert.equal(list.headers["content-encoding"], "gzip");
   assert.match(String(list.headers.vary), /accept-encoding/i);
   const entries = (JSON.parse(zlib.gunzipSync(list.body).toString()) as { entries: unknown[] }).entries;
-  assert.equal(entries.length, 81);
+  assert.equal(entries.length, 82);
   const plain = await get(hubPort, "/api/nodes/t/api/fs/list?path=/", { "accept-encoding": "identity" });
   assert.equal(plain.headers["content-encoding"], undefined);
   assert.ok(list.body.length < plain.body.length / 2);
@@ -154,7 +157,18 @@ test("with an allowlist the hub answers only to listed hosts (healthz stays open
 test("the hub proxy takes the rest of the path as sent, whatever form the node name has", async () => {
   const r = await get(hubPort, "/api/nodes/%74/api/fs/list?path=/", { "accept-encoding": "identity" });
   assert.equal(r.status, 200);
-  assert.equal((JSON.parse(r.body.toString()) as { entries: unknown[] }).entries.length, 81);
+  assert.equal((JSON.parse(r.body.toString()) as { entries: unknown[] }).entries.length, 82);
+});
+
+test("the hub forwards all=1 for the node mount list", async () => {
+  const getMounts = async (suffix: string) => {
+    const r = await get(hubPort, "/api/nodes/t/api/mounts" + suffix, { "accept-encoding": "identity" });
+    assert.equal(r.status, 200);
+    return (JSON.parse(r.body.toString()) as { mounts: { mountpoint: string; runtime?: true }[] }).mounts
+      .map((m) => [m.mountpoint, m.runtime]);
+  };
+  assert.deepEqual(await getMounts(""), [["/", undefined]]);
+  assert.deepEqual(await getMounts("?all=1"), [["/", undefined], ["/var/lib/containerd", true]]);
 });
 
 test("a listed host is also accepted as the Origin of a state change on that hub", async () => {

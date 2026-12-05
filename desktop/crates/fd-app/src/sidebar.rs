@@ -454,6 +454,33 @@ fn servers(s: &AppState, p: &Palette, h: f32, focus: bool) -> El {
                     )
                     .child(side_share(p, h, &server.id, Some(&node.name))),
             );
+            if here && node.online {
+                for mount in &cur.mounts {
+                    let path = mount.path.clone();
+                    let bar = (mount.total_bytes > 0).then(|| {
+                        mount.total_bytes.saturating_sub(mount.free_bytes) as f32
+                            / mount.total_bytes as f32
+                    });
+                    t = t.child(
+                        tree_row(
+                            Leaf {
+                                key: format!("tree-mount-{}-{}-{path}", server.id, node.name),
+                                level: 2,
+                                fold: None,
+                                lead: Lead::Icon(&icons::DISK),
+                                label: if path == "/" { "/ (root)" } else { &path },
+                                here: s.tab() == Tab::Browse && cur.current_path == path,
+                                badge: None,
+                                bar,
+                                dim: false,
+                            },
+                            h,
+                            p,
+                        )
+                        .on_press(move |s: &mut AppState| s.open_mount(path.clone())),
+                    );
+                }
+            }
         }
     }
     t

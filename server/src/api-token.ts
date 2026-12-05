@@ -12,6 +12,7 @@ import { looksLikeJwt, type Reviewer } from "./k8s-auth.ts";
  * also empty or repeated) it must equal the token exactly, else 401; this also holds when the feature is off, so an ingress
  * rule "skip login when X-Filedeck-Token is present" can never bypass login. A matching token may call only
  * with scope `du`: `GET /api/nodes/<node>/api/du` and `GET /api/nodes/<node>/api/jobs/<id>` (du jobs only);
+ * with scope `fs-read`: node and mount lists, file lists, metadata, reads and downloads;
  * with scope `groups`: `GET /api/groups` (storage totals only);
  * with scope `changes`: `GET /api/v1/changes`, `GET /api/nodes/<node>/api/v1/changes` and the filesystem levels `GET /api/nodes/<node>/api/v1/pressure`;
  * with scope `disk-pressure`: `GET /api/v1/disk-pressure[/stream|/nodes]` and `GET /api/nodes/<node>/api/v1/disk-pressure[/stream]` (workload names; read only);
@@ -37,7 +38,7 @@ declare module "hono" {
 const CHANGES = /^\/api\/(?:v1\/(?:changes|pressure)|nodes\/[^/]+\/api\/v1\/(?:changes|pressure))$/;
 const DISK_PRESSURE = /^\/api\/(?:v1\/disk-pressure(?:\/stream|\/nodes)?|nodes\/[^/]+\/api\/v1\/disk-pressure(?:\/stream)?)$/;
 const HOLDERS = /^\/api\/nodes\/[^/]+\/api\/v1\/holders$/;
-const FS_READ = /^\/api\/(?:nodes|nodes\/[^/]+\/api\/fs\/(?:list|stat|read|download))$/;
+const FS_READ = /^\/api\/(?:nodes|nodes\/[^/]+\/api\/(?:mounts|fs\/(?:list|stat|read|download)))$/;
 
 export function apiTokenAuth(token: string | undefined, account?: () => Identity | { error: string }, scopes: readonly string[] = ["du"], k8s?: { review: Reviewer; sink: (line: string) => void }): MiddlewareHandler {
   const want = token ? digest(token) : undefined;

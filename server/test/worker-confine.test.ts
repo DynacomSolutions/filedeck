@@ -480,6 +480,12 @@ test("a write grant inside a read-only grant can be written; the rest of the rea
 test("a virtual account sees only the mounts at or below its grants", { skip: NEED }, async () => {
   const table = path.join(work, "mounts");
   fs.writeFileSync(table, ["/dev/sda1 / ext4 rw 0 0", "/dev/sdb1 /a ext4 rw 0 0", "/dev/sdc1 /c ext4 rw 0 0", "/dev/sdd1 /a/repo ext4 rw 0 0", ""].join("\n"));
+  fs.writeFileSync(path.join(work, "mountinfo"), [
+    "10 1 8:1 / / rw - ext4 /dev/sda1 rw",
+    "11 10 8:1 /folder /a rw - ext4 /dev/sdb1 rw",
+    "12 10 8:3 / /c rw - ext4 /dev/sdc1 rw",
+    "13 11 8:4 / /a/repo rw - ext4 /dev/sdd1 rw",
+  ].join("\n"));
   const other = createAgent(
     loadConfig({ FILEDECK_ROOT: root, FILEDECK_NODE: "t", FILEDECK_AGENT_TOKEN: T, FILEDECK_AUTH: "on", FILEDECK_THUMB_DIR: thumbs, FILEDECK_INDEX_DIR: index, FILEDECK_PROC_MOUNTS: table } as never),
     () => {},

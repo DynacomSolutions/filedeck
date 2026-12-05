@@ -28,6 +28,65 @@ async function withTable(table: string, points: string[], env: Record<string, st
   }
 }
 
+contractTest("mountinfo collapses 40 project binds, keeps remotes and includes runtime mounts on request", async () => {
+  const fixtures = [
+    ["259:1", "/", "/", "ext4", "/dev/root"],
+    ...Array.from({ length: 40 }, (_, i) =>
+      ["259:2", `/repositories/org-${i}`, `/srv/projects/.worktrees/org-${i}/.base`, "xfs", "/dev/projects"]),
+    ["259:2", "/repositories", "/short", "xfs", "/dev/projects"],
+    ["259:2", "/", "/srv/projects", "xfs", "/dev/nvme0n1p2"],
+    ["259:2", "/pod", "/srv/k3s/kubelet/pods/a/volumes/x", "xfs", "/dev/projects"],
+    ["259:3", "/subdir", "/hand-off/long", "ext4", "/dev/root"],
+    ["259:3", "/file", "/hand-off", "ext4", "/dev/root"],
+    ["259:3", "/other", "/keep-tie", "ext4", "/dev/root"],
+    ["259:3", "/", "/var/lib/docker/data", "ext4", "/dev/root"],
+    ["259:4", "/only", "/one", "ext4", "/dev/root"],
+    ["0:31", "/", "/remotes/a", "fuse.sshfs", "user@a:/"],
+    ["0:31", "/", "/remotes/b", "fuse.sshfs", "user@b:/"],
+    ["0:31", "/subdir", "/remotes/bind-a", "fuse.sshfs", "user@a:/"],
+    ["0:32", "/", "/remotes/nfs-a", "nfs4", "nas:/one"],
+    ["0:32", "/", "/remotes/nfs-b", "nfs4", "nas:/two"],
+    ["0:33", "/", "/srv/k3s/kubelet/pods/a/volumes/secret", "tmpfs", "tmpfs"],
+    ["0:34", "/", "/var/lib/kubelet/pods/b/volumes/secret", "tmpfs", "tmpfs"],
+    ["0:35", "/", "/custom/runtime/plugins/x", "tmpfs", "tmpfs"],
+    ["8:20", "/", "/var/lib/rancher/k3s/agent/containerd", "ext4", "/dev/images"],
+    ["8:20", "/snapshots", "/var/lib/containerd/snapshots", "ext4", "/dev/images"],
+  ];
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "fd-mountinfo-contract-"));
+  try {
+    const table = path.join(tmp, "mounts");
+    fs.writeFileSync(table, fixtures.map(([, , mount, type, device]) => `${device} ${mount} ${type} rw 0 0\n`).join(""));
+    fs.writeFileSync(path.join(tmp, "mountinfo"), fixtures.map(([id, root, mount, type, device], i) =>
+      `${100 + i} 1 ${id} ${root} ${mount} rw,relatime shared:2 - ${type} ${device} rw\n`).join(""));
+    await withAgent({
+      env: { FILEDECK_PROC_MOUNTS: table, FILEDECK_KUBELET_PODS_DIR: "/custom/runtime/pods" },
+      setup: (root) => folders(root, ...fixtures.map((m) => m[2]!)),
+    }, async (app) => {
+      const expected = ["/", "/hand-off", "/one", "/remotes/a", "/remotes/b", "/remotes/nfs-a", "/remotes/nfs-b", "/srv/projects"];
+      for (const suffix of ["", "?all=0", "?all=true"]) {
+        const r = await getJson(app, "/api/mounts" + suffix);
+        assert.equal(r.status, 200);
+        assert.deepEqual(r.body.mounts.map((m: { mountpoint: string }) => m.mountpoint), expected);
+        assert.ok(r.body.mounts.every((m: object) => !("runtime" in m)));
+      }
+
+      const all = await getJson(app, "/api/mounts?all=1");
+      assert.equal(all.status, 200);
+      assert.deepEqual(all.body.mounts.filter((m: { runtime?: boolean }) => m.runtime).map((m: { mountpoint: string }) => m.mountpoint), [
+        "/custom/runtime/plugins/x",
+        "/srv/k3s/kubelet/pods/a/volumes/secret",
+        "/var/lib/docker/data",
+        "/var/lib/kubelet/pods/b/volumes/secret",
+        "/var/lib/rancher/k3s/agent/containerd",
+      ]);
+      assert.deepEqual(all.body.mounts.filter((m: { runtime?: boolean }) => !m.runtime).map((m: { mountpoint: string }) => m.mountpoint), expected.filter((m) => m !== "/hand-off"));
+      assert.equal(all.body.mounts.find((m: { mountpoint: string }) => m.mountpoint === "/var/lib/rancher/k3s/agent/containerd").device, "/dev/images");
+    });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 const hostTable = "/dev/nvme0n1p2 / ext4 rw 0 0\n/dev/nvme0n1p3 /home ext4 rw 0 0\nproc /proc proc rw 0 0\n";
 
 contractTest("a host table lists its real mounts, with sizes, sorted by mount point", () =>
@@ -117,9 +176,16 @@ contractTest("without a setting, a root other than / reads <root>/proc/mounts an
   return withAgent(
     {
       setup: (root) => {
-        folders(root, "proc", "home", "tmp", "var/lib/filedeck");
+        folders(root, "proc/self", "home", "h", "tmp", "var/lib/filedeck");
         const container = ["overlay / overlay rw 0 0", `/dev/nvme0n1p2 ${root} ext4 rw 0 0`, `/dev/nvme0n1p3 ${root}/home ext4 rw 0 0`, "/dev/nvme0n1p2 /tmp ext4 rw 0 0", "/dev/nvme0n1p2 /var/lib/filedeck ext4 rw 0 0", ""].join("\n");
         fs.writeFileSync(path.join(root, "proc/mounts"), container);
+        fs.writeFileSync(path.join(root, "proc/self/mountinfo"), [
+          "20 1 0:44 / / rw - overlay overlay rw",
+          `21 20 259:2 / ${root} rw - ext4 /dev/nvme0n1p2 rw`,
+          `22 21 259:3 /docs ${root}/h rw - ext4 /dev/nvme0n1p3 rw`,
+          `23 21 259:3 / ${root}/home rw - ext4 /dev/nvme0n1p3 rw`,
+          "24 20 259:2 /tmp /tmp rw - ext4 /dev/nvme0n1p2 rw",
+        ].join("\n"));
       },
       prefix: "fd-mounts-",
     },

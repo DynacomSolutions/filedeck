@@ -6,11 +6,11 @@ import { fileURLToPath } from "node:url";
 import { agentError, registerFileRoutes, registerWorkerRoutes } from "./agent-routes.ts";
 import { makeAgentJobs, registerJobRoutes } from "./archive-routes.ts";
 import { isReadOnly, readOnlyGuard } from "./readonly.ts";
-import { grantGuard, insideGrants, mayChange, mountsInGrants, type Grant } from "./grant-guard.ts";
+import { grantGuard, insideGrants, mayChange, mountInGrants, type Grant } from "./grant-guard.ts";
 import { FsError } from "./fsops.ts";
 import { TRASH_OWNER } from "./paths.ts";
 import { setTrashScope } from "./trash-scope.ts";
-import { listMounts } from "./mounts.ts";
+import { listPublicMounts } from "./mounts.ts";
 import { withReadOnly } from "./pinwalk.ts";
 import { Mux } from "./worker-proto.ts";
 import type { Config } from "./config.ts";
@@ -58,7 +58,14 @@ export function createWorkerApp(cfg: Config, grants?: Grant[]): Hono {
   app.use("*", readOnlyGuard(cfg.root, cfg.readOnly));
   app.onError(agentError);
   // a virtual account sees only the mounts at or below its grants (registered first, so this answers instead of the general route)
-  if (grants) app.get("/api/mounts", async (c) => c.json({ mounts: mountsInGrants(await listMounts(cfg.root, cfg.procMounts), grants).map((m) => (isReadOnly(cfg.readOnly, m.mountpoint) ? { ...m, readOnly: true } : m)) }));
+  if (grants) app.get("/api/mounts", async (c) => {
+    const mounts = await listPublicMounts(cfg.root, cfg.procMounts, {
+      all: c.req.query("all") === "1",
+      kubeletPodsDir: cfg.kubeletPodsDir,
+      include: (mountpoint) => mountInGrants(mountpoint, grants),
+    });
+    return c.json({ mounts: mounts.map((m) => (isReadOnly(cfg.readOnly, m.mountpoint) ? { ...m, readOnly: true } : m)) });
+  });
   registerWorkerRoutes(app, cfg, grants); // (for the root process only: its gate refuses /_ paths over HTTP)
   const files = registerFileRoutes(app, cfg, jobs);
   registerJobRoutes(app, jobs);
