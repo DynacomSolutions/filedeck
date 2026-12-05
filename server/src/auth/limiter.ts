@@ -67,6 +67,7 @@ export function addressKey(ip: string): string {
 export type NameFamily = "name" | "tailnet";
 const nameKey = (name: string, family: NameFamily = "name") => (family === "tailnet" ? "t:" : "n:") + name.slice(0, MAX_NAME);
 const ipKey = (ip: string) => "i:" + addressKey(ip);
+const tokenKey = (ip: string) => "token:" + addressKey(ip);
 
 /** An attempt counted in advance. `succeed` gives it back: the name is cleared and the address loses this one failure. */
 export interface Reservation {
@@ -94,14 +95,39 @@ export class LoginLimiter {
   /** Counts a failure now; call `succeed` on the result when the credentials turn out good. */
   reserve(name: string, ip: string, family: NameFamily = "name"): Reservation {
     const t = this.now();
-    const ik = ipKey(ip);
     this.record(nameKey(name, family), t);
+    const address = this.reserveAddress(ipKey(ip), t);
+    return {
+      succeed: () => {
+        this.succeed(name, family);
+        address.succeed();
+      },
+    };
+  }
+
+  checkToken(ip: string): { ok: true } | { ok: false; retryAfterMs: number } {
+    const t = this.now();
+    const retryAfterMs = (this.live(tokenKey(ip), t)?.until ?? t) - t;
+    return retryAfterMs > 0 ? { ok: false, retryAfterMs } : { ok: true };
+  }
+
+  /** Count a failed token check separately from sign-in. */
+  failToken(ip: string): { ok: true } | { ok: false; retryAfterMs: number } {
+    const key = tokenKey(ip);
+    const t = this.now();
+    const retryAfterMs = (this.live(key, t)?.until ?? t) - t;
+    if (retryAfterMs > 0) return { ok: false, retryAfterMs };
+    this.record(key, t);
+    if (this.keys.size > this.maxKeys) this.prune(t);
+    return { ok: true };
+  }
+
+  private reserveAddress(ik: string, t: number): Reservation {
     const own = this.record(ik, t);
     if (this.keys.size > this.maxKeys) this.prune(t);
     return {
       // Undoes only what this attempt did to the address; failures that came in meanwhile stay.
       succeed: () => {
-        this.succeed(name, family);
         const e = this.keys.get(ik);
         if (!e) return;
         const i = e.times.lastIndexOf(t);
@@ -111,6 +137,8 @@ export class LoginLimiter {
           if (e.streak < LIMIT) {
             e.streak = 0;
             e.until = 0;
+          } else if (e.until === own.until) {
+            e.until = own.previousUntil;
           }
         }
         if (e.streak === 0 && e.times.length === 0) this.keys.delete(ik);
@@ -126,8 +154,9 @@ export class LoginLimiter {
   private gen = 0;
 
   /** Adds one failure. Says whether it raised the streak, and in which streak. */
-  private record(k: string, t: number): { raised: boolean; gen: number } {
+  private record(k: string, t: number): { raised: boolean; gen: number; until: number; previousUntil: number } {
     const e = this.live(k, t) ?? { times: [], streak: 0, until: 0, gen: 0 };
+    const previousUntil = e.until;
     e.times.push(t);
     let raised = false;
     if (e.streak > 0) {
@@ -141,7 +170,7 @@ export class LoginLimiter {
     if (e.streak > 0) e.until = t + blockMs(e.streak);
     this.keys.delete(k);
     this.keys.set(k, e);
-    return { raised, gen: e.gen };
+    return { raised, gen: e.gen, until: e.until, previousUntil };
   }
 
   /** The entry with its old failures dropped, or undefined (and removed) when nothing about it is left. */

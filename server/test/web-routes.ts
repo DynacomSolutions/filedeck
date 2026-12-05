@@ -101,7 +101,7 @@ export function webWriteRoutes(srcDir: string): { routes: Set<string>; unresolve
         } else if (callee === "xhr" || callee === "xhrJson") {
           method = n.arguments[0];
           url = n.arguments[1];
-        } else if (/\.open$/.test(callee) && callee !== "window.open" && n.arguments.length >= 2) {
+        } else if (/\.open$/.test(callee) && callee !== "window.open" && callee !== "indexedDB.open" && n.arguments.length >= 2) {
           method = n.arguments[0];
           url = n.arguments[1];
         }
