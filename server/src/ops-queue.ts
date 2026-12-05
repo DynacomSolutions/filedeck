@@ -70,6 +70,12 @@ export interface OpView {
   finishedAt?: number;
 }
 
+class FencedUpload extends Error {
+  constructor() {
+    super("Storage cutover stopped the paused upload. Retry after cutover.");
+  }
+}
+
 export class OpError extends Error {
   constructor(
     public status: 400 | 403 | 404 | 409 | 502,
@@ -143,6 +149,7 @@ interface Job {
   /** the spec is in the store */
   specStored?: boolean;
   operation?: SqliteOperation;
+  uploading?: boolean;
   fencePaused?: boolean;
 }
 
@@ -235,13 +242,13 @@ export class OpQueue {
   /** Start the shared-store tick. It stops itself when this process has no job and the store holds no live row (`working`), and the next job starts it again. */
   private arm() {
     const sh = this.d.shared;
-    if (!sh || this.beatTimer || this.stopping) return;
+    if ((!sh && !this.d.access) || this.beatTimer || this.stopping) return;
     this.beatTimer = setInterval(() => {
       this.tick();
       if (this.working()) return;
       clearInterval(this.beatTimer);
       this.beatTimer = undefined;
-    }, sh.tickMs ?? 1000);
+    }, sh?.tickMs ?? 1000);
     this.beatTimer.unref();
   }
 
@@ -249,7 +256,7 @@ export class OpQueue {
   private working(): boolean {
     if (this.pendingCancels.size) return true;
     for (const j of this.jobs.values()) if (live(j.state) || j.dirty) return true;
-    return this.d.shared!.store.liveCount(SCOPE) !== 0;
+    return (this.d.shared?.store.liveCount(SCOPE) ?? 0) !== 0;
   }
 
   create(spec: OpSpec, owner?: Identity): OpView {
@@ -263,6 +270,7 @@ export class OpQueue {
       this.jobs.delete(job.id);
       throw error;
     }
+    this.arm();
     this.prune();
     this.pump();
     return this.view(job, false);
@@ -562,8 +570,17 @@ export class OpQueue {
 
   /** One heartbeat round. A busy database only skips it; nothing here waits. */
   tick() {
+    if (this.stopping) return;
+    if (!this.writable()) {
+      for (const j of this.jobs.values()) {
+        if (!j.paused || !j.uploading || !j.operation || j.abort.signal.aborted) continue;
+        j.abort.abort(new FencedUpload());
+        j.gate?.open();
+      }
+      return;
+    }
     const sh = this.d.shared;
-    if (!sh || this.stopping || !this.writable()) return;
+    if (!sh) return;
     try {
       if (this.pendingCancels.size > 0) this.retryCancels(sh);
       const now = Date.now();
@@ -678,7 +695,11 @@ export class OpQueue {
       void asOwner(j.user, () => this.exec(j))
         .catch((e) => {
           if (this.stopping || j.lost) return; // interrupted or taken over: the job is not finished, so it is not recorded as canceled
-          if (j.abort.signal.aborted || e instanceof Aborted) j.state = "canceled";
+          const reason: unknown = j.abort.signal.reason;
+          if (reason instanceof FencedUpload) {
+            j.state = "failed";
+            j.error = reason.message;
+          } else if (j.abort.signal.aborted || e instanceof Aborted) j.state = "canceled";
           else {
             j.state = "failed";
             j.error = e instanceof OpError ? e.message : "operation failed";
@@ -1353,6 +1374,7 @@ export class OpQueue {
         },
       }, { highWaterMark: 0 });
       try {
+        j.uploading = true;
         const up = await dst.fetch(
           `/api/fs/upload?dir=${q(dir)}&name=${q(name)}` + (overwrite ? "&overwrite=1" : "") + (o.preserveTimes && st.mtime ? `&mtime=${Math.floor(st.mtime)}` : ""),
           { method: "PUT", body, duplex: "half", headers, signal: ctx.sig } as RequestInit,
@@ -1366,6 +1388,8 @@ export class OpQueue {
         // a destination that failed without reading the body (unreachable, no access): the source's read stream is closed here
         await reader?.cancel().catch(() => undefined);
         throw e;
+      } finally {
+        j.uploading = false;
       }
     };
     j.pausedDuring = false;

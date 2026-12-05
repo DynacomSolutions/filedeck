@@ -227,6 +227,55 @@ test("drain waits for a running delete and its durable checkpoint", { timeout: 5
   assert.equal(existsSync(file("second")), false);
 });
 
+test("the fence aborts a paused cross-node upload before drain", { timeout: 5000 }, async (t) => {
+  const { file, publish } = fenceFixture(t);
+  publish("sqlite-writable\n");
+  const access = { readOnly: false, admission: sqliteWriteFence(file("state")).admission };
+  const controller = sqliteWriteFence(file("state"));
+  const store = new JobStore(file("jobs.sqlite"), access);
+  let start!: (signal: AbortSignal) => void;
+  const started = new Promise<AbortSignal>((resolve) => { start = resolve; });
+  const queue = new OpQueue({
+    agents: new Map([
+      ["a", { async fetch(route) {
+        if (route.startsWith("/api/fs/stat?")) return Response.json({ type: "file", size: 1 });
+        assert.match(route, /^\/api\/fs\/download/);
+        return new Response("x");
+      } }],
+      ["b", { async fetch(route, init) {
+        if (route.startsWith("/api/fs/stat?")) return new Response(null, { status: 404 });
+        assert.match(route, /^\/api\/fs\/upload/);
+        const reader = (init!.body as ReadableStream).getReader();
+        const signal = init!.signal!;
+        start(signal);
+        try {
+          while (!(await reader.read()).done) { /* Wait for the upload. */ }
+          assert.fail("The paused upload completed");
+        } finally {
+          reader.releaseLock();
+        }
+      } }],
+    ]),
+    isSource: () => false,
+    access,
+    shared: { store, tickMs: 10 },
+  });
+  t.after(async () => {
+    await queue.interrupt();
+    store.close();
+  });
+  const { id } = queue.create({ op: "copy", items: [{ node: "a", path: "/file" }], dst: { node: "b", dir: "/out" }, conflict: "overwrite" });
+  const signal = await started;
+  assert.equal(queue.pause(id)?.state, "paused");
+  assert.equal(signal.aborted, false);
+  publish("fenced\n");
+  assert.equal(controller.drained(), false);
+  while (!controller.drained()) await delay(5, undefined, { signal: t.signal });
+  assert.equal(signal.aborted, true);
+  assert.equal(store.get(id, "ops")?.state, "failed");
+  assert.match(queue.get(id)?.error ?? "", /Retry after cutover/);
+});
+
 test("a hub with persistent auth and an in-memory vault stays ready after a fenced restart", async (t) => {
   const { file, publish } = fenceFixture(t);
   publish("sqlite-writable\n");
