@@ -27,6 +27,7 @@ type AgentCall = (node: string, rest: string, init: RequestInit) => Promise<Resp
 
 export const DISK_OVERVIEW_BYTES = 2 * 1024 * 1024;
 const MAX_MOUNTS = 64;
+const MAX_HISTORY_MOUNTS = 512;
 const MAX_AGENT_CALLS = 8;
 const NODE_TIMEOUT_MS = 8_000;
 const QUEUE_TIMEOUT_MS = 16_000;
@@ -171,7 +172,7 @@ async function readConsumers(
 
 async function readNode(
   node: string, at: number, cfg: DiskHistoryConfig, store: DiskHistoryStore, call: AgentCall, signal: AbortSignal,
-  access: DiskAccess | undefined, rowBudget: number,
+  access: DiskAccess | undefined, rowBudget: number, historyBudget: number,
 ) {
   const base = {
     node, cleanup: cleanupEvents(node, at - DAY),
@@ -201,16 +202,22 @@ async function readNode(
   for (const mount of mounts) if (!distinct.has(mount.mountpoint)) distinct.set(mount.mountpoint, mount);
   const overview = [];
   const errors = new Set<string>();
-  let omittedMounts = 0;
-  let considered = 0;
-  for (const mount of distinct.values()) {
+  const limited = [...distinct.values()].slice(0, MAX_MOUNTS);
+  const withCapacity = limited.filter((mount) => !mount.unreachable && mount.total > 0);
+  const historyMounts = withCapacity.slice(0, historyBudget);
+  const histories = new Map<string, History>();
+  try {
+    const values = store.overviewHistories(node, historyMounts, at);
+    historyMounts.forEach((mount, i) => histories.set(mount.mountpoint, values[i]!));
+    if (historyMounts.length < withCapacity.length) errors.add("disk history limit reached");
+  } catch {
+    errors.add("disk history unavailable for one or more mounts");
+  }
+  let omittedMounts = distinct.size - limited.length;
+  for (const [index, mount] of limited.entries()) {
     if (signal.aborted) {
       errors.add("agent request timed out");
-      omittedMounts += distinct.size - considered;
-      break;
-    }
-    if (considered++ >= MAX_MOUNTS) {
-      omittedMounts += distinct.size - considered + 1;
+      omittedMounts += limited.length - index;
       break;
     }
     if (checkAgent) {
@@ -229,14 +236,7 @@ async function readNode(
     }
     const hasCapacity = !mount.unreachable && mount.total > 0;
     const percent = hasCapacity ? mount.used / mount.total * 100 : null;
-    let history = emptyHistory;
-    if (hasCapacity) {
-      try {
-        history = store.overviewHistory(node, mount, at);
-      } catch {
-        errors.add("disk history unavailable for one or more mounts");
-      }
-    }
+    const history = histories.get(mount.mountpoint) ?? emptyHistory;
     const result = hasCapacity ? await readConsumers(call, node, mount, signal, access, allowed) : undefined;
     if (result?.error === accessUnavailable) return { ...missing, error: accessUnavailable };
     if (result?.error) errors.add(result.error);
@@ -278,6 +278,8 @@ export async function diskOverview(
     budget -= bytes;
   }
   const rowBudget = Math.floor(budget / Math.max(1, selected.length));
+  const historyShare = Math.floor(MAX_HISTORY_MOUNTS / Math.max(1, selected.length));
+  const extraHistory = MAX_HISTORY_MOUNTS % Math.max(1, selected.length);
   const results: Awaited<ReturnType<typeof readNode>>[] = [];
   let next = 0;
   // Stop starting nodes at the queue deadline. Each started node gets its full allowance.
@@ -291,7 +293,7 @@ export async function diskOverview(
         const timer = setTimeout(() => timeout.abort(), NODE_TIMEOUT_MS);
         try {
           results[i] = await readNode(selected[i]!, at, cfg, store, call,
-            AbortSignal.any([signal, timeout.signal]), access, rowBudget);
+            AbortSignal.any([signal, timeout.signal]), access, rowBudget, historyShare + Number(i < extraHistory));
         } finally {
           clearTimeout(timer);
         }

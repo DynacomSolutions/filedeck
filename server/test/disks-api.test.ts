@@ -7,7 +7,7 @@ import { test, type TestContext } from "node:test";
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import { loadConfig } from "../src/config.ts";
-import { DiskHistoryStore } from "../src/disk-history.ts";
+import { DiskHistoryStore, OVERVIEW_HISTORY_SQL } from "../src/disk-history.ts";
 import { DAY, DISK_ACCESS_HEADER, DISKS_PATH } from "../src/disk-history-types.ts";
 import { DISK_OVERVIEW_BYTES, diskState, diskOverview, type DiskConsumers } from "../src/disk-overview.ts";
 import { runDisks } from "../src/disks-cli.ts";
@@ -57,6 +57,38 @@ test("hourly trends stay bounded and use a single filesystem identity", (t) => {
   assert.equal(store.overviewHistory("hq", mount("/data", 0), when + hour).alert, "high");
   store.record(when + 2 * hour, [{ node: "hq", mounts: [mount("/data", 800)] }]);
   assert.equal(store.overviewHistory("hq", mount("/data", 0), when + 2 * hour).alert, null);
+});
+
+test("overview history backfills existing aliases and seeks indexed identities in one query", (t) => {
+  const file = path.join(fixtures(t), "history.sqlite");
+  const old = new DiskHistoryStore(file, config);
+  old.record(when - hour, [{ node: "hq", mounts: [
+    { ...mount("/data", 700), aliases: [{ mountpoint: "/alias", device: "/dev/alias" }] },
+    mount("/other", 300),
+  ] }]);
+  old.close();
+  const db = new DatabaseSync(file);
+  t.after(() => db.close());
+  db.exec(`
+    DROP TRIGGER disk_fs_lookup_insert;
+    DROP TRIGGER disk_fs_lookup_update;
+    DROP TRIGGER disk_fs_lookup_delete;
+    DROP TABLE disk_fs_lookup;
+  `);
+  const store = new DiskHistoryStore(file, config);
+  t.after(() => store.close());
+  const mounts = [mount("/alias", 0, "/dev/alias"), mount("/other", 0), mount("/missing", 0)];
+  const hours = Math.floor(when / hour);
+  const plan = db.prepare("EXPLAIN QUERY PLAN " + OVERVIEW_HISTORY_SQL)
+    .all("hq", JSON.stringify(mounts.map((m) => [m.mountpoint, m.device])),
+      hours - 168, when - 7 * DAY, hours - 168, hours, when - 7 * DAY, when)
+    .map((row) => row.detail).join("\n");
+  assert.match(plan, /SEARCH disk_fs_lookup .*node=\? AND mountpoint=\? AND device=\?/);
+  assert.doesNotMatch(plan, /SCAN disk_fs\b|SCAN disk_fs_lookup\b/);
+  assert.deepEqual(store.overviewHistories("hq", mounts, when).map((h) => h.week.points[0]?.used),
+    [700, 300, undefined]);
+  store.record(when, [{ node: "hq", mounts: [mount("/data", 750)] }]);
+  assert.deepEqual(store.overviewHistory("hq", mounts[0]!, when).week.points, []);
 });
 
 test("the hub combines grouped local mounts, handles an offline node and shares a ten-second response", async (t) => {
@@ -164,8 +196,8 @@ test("history access is independent of consumer reads and SQLite errors stay on 
   const store = new DiskHistoryStore(":memory:", config);
   t.after(() => store.close());
   store.record(when - hour, [{ node: "ok", mounts: [mount("/data", 720)] }]);
-  const history = store.overviewHistory.bind(store);
-  t.mock.method(store, "overviewHistory", (node: string, row: Parameters<typeof history>[1], at: number) => {
+  const history = store.overviewHistories.bind(store);
+  t.mock.method(store, "overviewHistories", (node: string, row: Parameters<typeof history>[1], at: number) => {
     if (node === "failed") throw new Error("SQLite read failed");
     return history(node, row, at);
   });
@@ -182,10 +214,16 @@ test("history access is independent of consumer reads and SQLite errors stay on 
   assert.deepEqual(report.nodes[2]!.mounts, []);
 });
 
-test("the overview limits seven wide nodes, total bytes and calls in flight", async (t) => {
+test("the overview bounds lookups and response size across wide nodes", async (t) => {
   const store = new DiskHistoryStore(":memory:", config);
   t.after(() => store.close());
-  const nodes = Array.from({ length: 7 }, (_, i) => "node-" + i);
+  const nodes = Array.from({ length: 9 }, (_, i) => "node-" + i);
+  const lookup = store.overviewHistories.bind(store);
+  let historyMounts = 0;
+  t.mock.method(store, "overviewHistories", (...args: Parameters<typeof lookup>) => {
+    historyMounts += args[1].length;
+    return lookup(...args);
+  });
   const mounts = Array.from({ length: 1000 }, (_, i) => mount("/mount-" + i, 950));
   let inFlight = 0;
   let peak = 0;
@@ -202,9 +240,10 @@ test("the overview limits seven wide nodes, total bytes and calls in flight", as
       children: [consumer(p + "/child", "한".repeat(9000))], largestChildChildren: [],
     });
   }, new AbortController().signal);
-  assert.equal(report.nodes.length, 7);
+  assert.equal(report.nodes.length, nodes.length);
+  assert.equal(historyMounts, 512);
   assert.ok(peak >= 2 && peak <= 8);
-  assert.equal(duCalls, 7 * 64);
+  assert.equal(duCalls, nodes.length * 64);
   assert.ok(Buffer.byteLength(JSON.stringify(report)) <= DISK_OVERVIEW_BYTES);
   for (const n of report.nodes) {
     assert.ok(n.mounts.length > 0 && n.mounts.length < 64);
