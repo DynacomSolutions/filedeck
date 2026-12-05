@@ -35,9 +35,10 @@ type Job = { id: string; state: string; result?: Record<string, number | boolean
 async function finish(r: Response, a: AgentUnderTest = app): Promise<Job> {
   assert.equal(r.status, 202, await r.clone().text());
   let j = (await r.json()) as Job;
-  for (let i = 0; i < 200 && (j.state === "queued" || j.state === "running"); i++) {
-    await new Promise((res) => setTimeout(res, 20));
-    j = (await (await a.request(`/api/jobs/${j.id}`)).json()) as Job;
+  for (let i = 0; i < 4 && (j.state === "queued" || j.state === "running"); i++) {
+    const next = await a.request(`/api/jobs/${j.id}?wait=25`);
+    assert.equal(next.status, 200);
+    j = await next.json() as Job;
   }
   return j;
 }
