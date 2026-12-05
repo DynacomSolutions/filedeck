@@ -55,12 +55,16 @@ test("HA drain closes MCP SSE cleanly when the shared deadline expires", async (
   assert.equal(stream.status, 200);
   assert.match(stream.headers.get("content-type")!, /text\/event-stream/);
   assert.equal((await fetch(b.url + "/mcp/readyz")).status, 200);
-  b.agent.state.delay.set("/api/fs/stat", 2_000);
+  let release!: () => void;
+  b.agent.state.hold.set("/api/fs/stat", new Promise<void>((resolve) => { release = resolve; }));
   const slow = rawPost(b, sid, {
     jsonrpc: "2.0", id: 2, method: "tools/call",
     params: { name: "filedeck_stat", arguments: { node: "n", path: "/data/b.txt" } },
   });
-  t.after(() => slow.sock.destroy());
+  t.after(() => {
+    release();
+    slow.sock.destroy();
+  });
   await until(() => b.agent.state.hits.get("/api/fs/stat") === 1);
   let expire!: () => void;
   const draining = b.mcp.drain(new Promise<void>((resolve) => { expire = resolve; }));

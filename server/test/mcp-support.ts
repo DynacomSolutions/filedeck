@@ -35,6 +35,7 @@ export function fakeAgent() {
     hits: new Map<string, number>(),
     pressureQueries: [] as string[],
     delay: new Map<string, number>(),
+    hold: new Map<string, Promise<void>>(),
     /** paths that answer 500 */
     fail: new Set<string>(),
   };
@@ -44,6 +45,7 @@ export function fakeAgent() {
     state.hits.set(p, (state.hits.get(p) ?? 0) + 1);
     const d = state.delay.get(p);
     if (d) await sleep(d);
+    await state.hold.get(p);
     if (state.fail.has(p)) return c.json({ error: "broken" }, 500);
     await next();
   });

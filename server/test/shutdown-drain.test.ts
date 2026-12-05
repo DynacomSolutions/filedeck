@@ -8,7 +8,12 @@ import type { AddressInfo } from "node:net";
 import { setImmediate } from "node:timers/promises";
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
-import { HubReadiness, registerReadyz, StreamDrain } from "../src/hub-ready.ts";
+import { spawn } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { StreamDrain } from "../src/hub-ready.ts";
 import { installShutdown } from "../src/shutdown.ts";
 import { trackTimers } from "./timer-probe.ts";
 
@@ -88,58 +93,83 @@ test("untimed drain with nothing in flight exits at once, and a second signal ex
   keep.destroy();
 });
 
-test("HA drain fails readiness and keeps SSE open until admitted work finishes", { timeout: 10_000 }, async (t) => {
-  const app = new Hono();
-  const readiness = new HubReadiness(() => undefined);
-  const streams = new StreamDrain(true);
-  let releaseRequest!: () => void;
-  const work = new Promise<void>((resolve) => { releaseRequest = resolve; });
-  let requestStarted!: () => void;
-  const admitted = new Promise<void>((resolve) => { requestStarted = resolve; });
-  let upstreamClosed = false;
-  app.use("*", streams.admit);
-  registerReadyz(app, readiness, async () => {});
-  app.get("/slow", async (c) => {
-    requestStarted();
-    await work;
-    return c.text("done");
+test("HA SIGTERM finishes an in-flight request, sends the SSE reconnect event and exits cleanly", { timeout: 60_000 }, async (t) => {
+  const requestStarted = deferred();
+  const release = deferred();
+  const upstream = http.createServer((req, res) => {
+    if (req.url === "/api/events") {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write("data: live\n\n");
+    } else if (req.url === "/api/slow") {
+      requestStarted.resolve();
+      void release.promise.then(() => res.end("done"));
+    } else {
+      res.writeHead(404).end();
+    }
   });
-  app.get("/events", (c) => streams.track(new Response(new ReadableStream({
-    start: (ctl) => ctl.enqueue(new TextEncoder().encode("data: live\n\n")),
-    cancel: () => { upstreamClosed = true; },
-  }), { headers: { "content-type": "text/event-stream" } }), c));
-  const server = await new Promise<http.Server>((resolve) => {
-    const listener = serve({ fetch: app.fetch, hostname: "127.0.0.1", port: 0 }, () => resolve(listener as http.Server));
-  });
+  const upstreamPort = await listen(upstream);
   t.after(() => {
-    releaseRequest();
-    server.close();
-    server.closeAllConnections();
+    release.resolve();
+    upstream.close();
+    upstream.closeAllConnections();
   });
-  const port = (server.address() as AddressInfo).port;
-  const url = `http://127.0.0.1:${port}`;
-  let exit!: (code: number) => void;
-  const exited = new Promise<number>((resolve) => { exit = resolve; });
-  const stop = installShutdown(server, () => undefined, {
-    onSignal: () => {
-      readiness.drain();
-      streams.begin();
+  const dir = await mkdtemp(join(tmpdir(), "filedeck-ha-drain-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, "index.html"), "<!doctype html><title>FileDeck</title>");
+  const child = spawn(process.execPath, ["--import", "tsx", "src/main.ts"], {
+    cwd: join(import.meta.dirname, ".."),
+    env: {
+      PATH: process.env.PATH,
+      FILEDECK_MODE: "hub",
+      FILEDECK_HOST: "127.0.0.1",
+      FILEDECK_HUB_HA_DRAIN: "1",
+      FILEDECK_STATIC: dir,
+      FILEDECK_VAULT_FILE: ":memory:",
+      FILEDECK_JOBS_FILE: join(dir, "jobs.sqlite"),
+      FILEDECK_PUSH_FILE: join(dir, "push.sqlite"),
+      NODES: `n=http://127.0.0.1:${upstreamPort}`,
+      PORT: "0",
     },
-    hold: () => streams.finish(new Promise(() => {})),
-    boundHold: true,
-    exit,
+    stdio: ["ignore", "pipe", "inherit"],
   });
+  const exited = once(child, "exit");
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await exited;
+  });
+  const lines = createInterface({ input: child.stdout });
+  t.after(() => lines.close());
+  const listening = deferred<number>();
+  lines.on("line", (line) => {
+    const port = /^filedeck hub listening on :(\d+)/.exec(line)?.[1];
+    if (port) listening.resolve(Number(port));
+  });
+  const port = await Promise.race([
+    listening.promise,
+    exited.then(([code, signal]) => assert.fail(`hub stopped before listening: ${code ?? signal}`)),
+  ]);
+  const url = `http://127.0.0.1:${port}`;
   assert.equal((await fetch(url + "/readyz")).status, 200);
-  const sse = (await fetch(url + "/events")).body!.getReader();
+  const response = await fetch(url + "/api/nodes/n/api/events");
+  assert.equal(response.status, 200);
+  const sse = response.body!.getReader();
   const decoder = new TextDecoder();
   assert.equal(decoder.decode((await sse.read()).value), "data: live\n\n");
-  const slow = fetch(url + "/slow");
-  await admitted;
 
-  stop();
-  assert.equal((await app.request("/readyz")).status, 503);
-  assert.equal(upstreamClosed, false);
-  releaseRequest();
+  const slow = fetch(url + "/api/nodes/n/api/slow");
+  await requestStarted.promise;
+  assert.equal(child.kill("SIGTERM"), true);
+  // A fresh socket fails once the signal handler has closed the listener.
+  for (;;) {
+    const status = await fetch(url + "/healthz", { headers: { Connection: "close" }, signal: t.signal }).catch((error: NodeJS.ErrnoException) => {
+      if ((error.cause as NodeJS.ErrnoException | undefined)?.code === "ECONNREFUSED") return undefined;
+      throw error;
+    });
+    if (!status) break;
+    await status.text();
+  }
+  assert.equal(child.exitCode, null, "the admitted request holds the process open");
+  release.resolve();
   assert.equal(await (await slow).text(), "done");
   let final = "";
   for (;;) {
@@ -148,8 +178,7 @@ test("HA drain fails readiness and keeps SSE open until admitted work finishes",
     final += decoder.decode(chunk.value, { stream: true });
   }
   assert.match(final, /event: reconnect\nretry: 1000\ndata: \{\}/);
-  assert.equal(upstreamClosed, true);
-  assert.equal(await exited, 0);
+  assert.deepEqual(await exited, [0, null]);
 });
 
 test("HA shutdown keeps the store open for a handler after the client disconnects", { timeout: 10_000 }, async (t) => {
