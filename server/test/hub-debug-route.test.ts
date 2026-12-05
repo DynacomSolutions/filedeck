@@ -32,18 +32,25 @@ async function fixture(t: { after(fn: () => void): void }, auth: boolean, names 
 
 test("hub resolves escaped node segments before it checks grants", async (t) => {
   const cases = [
-    ["@.", "."], ["@..", ".."], ["%40.", "@."], ["%40..", "@.."],
-    ["Studio%20%2F%20%CE%B1", "Studio / α"], ["%252F", "%2F"],
+    ["dot-nodes/@.", "."], ["dot-nodes/@..", ".."],
+    ["nodes/%40.", "@."], ["nodes/%40..", "@.."],
+    ["nodes/@.", "@."], ["nodes/@..", "@.."],
+    ["nodes/Studio%20%2F%20%CE%B1", "Studio / α"], ["nodes/%252F", "%2F"],
   ] as const;
-  const f = await fixture(t, true, cases.map(([, name]) => name));
-  for (const [index, [, permitted]] of cases.entries()) {
+  const names = [...new Set(cases.map(([, name]) => name))];
+  const f = await fixture(t, true, names);
+  const info = await f.hub.request("/api/info", { headers: f.sys("operator") });
+  assert.equal((await info.json() as { dotNodeRoutes?: boolean }).dotNodeRoutes, true);
+  assert.equal(info.headers.get("cache-control"), "no-store");
+  assert.equal((await f.hub.request("/api/dot-nodes/%40./api/fs/list", { headers: f.sys("operator") })).status, 403);
+  for (const [index, permitted] of names.entries()) {
     const user = `route-user-${index}`;
     f.hub.auth!.accounts.create({ name: user, password: "route-password", admin: false, nodes: {
       [permitted]: { runAs: "guest", grants: [{ path: "/srv/share", write: false }] },
     } });
     const cookie = `__Host-filedeck=${f.hub.auth!.sessions.create("virt", user)}`;
     for (const [segment, name] of cases) {
-      const result = await f.hub.request(`/api/nodes/${segment}/api/fs/list?path=/srv/share`, { headers: { cookie } });
+      const result = await f.hub.request(`/api/${segment}/api/fs/list?path=/srv/share`, { headers: { cookie } });
       assert.equal(result.status, name === permitted ? 200 : 403, `${segment} with grant for ${permitted}`);
     }
   }

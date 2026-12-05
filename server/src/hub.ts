@@ -522,7 +522,10 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   const metrics = new Hono().get("/metrics", async (c) => c.text([...(await health.lines()), ...groupIO.metricLines(), ...extraMetrics.flatMap((f) => f()), ""].join("\n")));
   if (cfg.hubMetricsPort) app.get("/metrics", (c) => c.notFound());
   else app.route("/", metrics);
-  app.get("/api/info", (c) => c.json({ mode: "hub", version: APP_VERSION }));
+  app.get("/api/info", (c) => {
+    c.header("Cache-Control", "no-store");
+    return c.json({ mode: "hub", version: APP_VERSION, dotNodeRoutes: true });
+  });
   // Readiness is a real warm check, and liveness (/healthz) is not: ready means the page shell renders and the vault answers a read. The first 200 lets this
   // pod ask the old one for the vault writer role; from the start of a drain it is 503 (see `leave`).
   registerReadyz(app, vault, async () => {
@@ -1092,12 +1095,14 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     }
   });
 
-  // Reverse proxy: /api/nodes/<node>/<rest> -> <agent>/<rest>
-  app.all("/api/nodes/:node/*", async (c) => {
+  const proxyNode = async (c: import("hono").Context) => {
     const url = new URL(c.req.url);
-    // An entire dot segment would be normalised by the URL parser.
-    const [, segment, rest = "/"] = /^\/api\/nodes\/([^/]+)(\/.*)$/.exec(url.pathname) ?? [];
-    const node = segment === "@." ? "." : segment === "@.." ? ".." : c.req.param("node");
+    const [, family, segment, rest = "/"] = /^\/api\/(nodes|dot-nodes)\/([^/]+)(\/.*)$/.exec(url.pathname) ?? [];
+    // Keep the markers on a separate route so older hubs cannot select a literal node.
+    const node = family === "dot-nodes"
+      ? segment === "@." || segment === "@.." ? segment.slice(1) : undefined
+      : c.req.param("node");
+    if (node === undefined) return noAccess(c);
     // a node the caller may not use and one that does not exist look the same, so hidden node names stay hidden
     if (!mayUse(node)) return noAccess(c);
     const base = agents.get(node);
@@ -1173,7 +1178,9 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
       if (isBodyTooLarge(e)) return c.json({ error: "request body too large" }, 413);
       return c.json({ error: "agent unreachable" }, 502);
     }
-  });
+  };
+  app.all("/api/nodes/:node/*", proxyNode);
+  app.all("/api/dot-nodes/:node/*", proxyNode);
 
   // SPA
   const index = path.join(cfg.staticDir, "index.html");

@@ -19,6 +19,10 @@ pub enum ClientError {
     Status { status: u16, message: String },
     #[error("invalid response JSON: {0}")]
     Json(#[from] serde_json::Error),
+    #[error(
+        "This hub does not advertise support for dot-only device names. Update the hub to open this device."
+    )]
+    DotNodeUnsupported,
     /// A read of this device's own files failed. The text names the path and the cause.
     #[error("{0}")]
     Local(String),
@@ -215,8 +219,19 @@ impl ServerClient {
     }
 
     fn get_json<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T, ClientError> {
+        self.get_json_with_policy(path, true)
+    }
+
+    fn get_json_with_policy<T: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+        allow_redirects: bool,
+    ) -> Result<T, ClientError> {
         let url = format!("{}{path}", self.base_url);
         let mut req = self.agent.get(&url);
+        if !allow_redirects {
+            req = req.config().max_redirects(0).build();
+        }
         if let Some(tok) = &self.token {
             req = req.header("X-Filedeck-Token", tok);
         }
@@ -239,6 +254,27 @@ impl ServerClient {
             });
         }
         Ok(serde_json::from_str(&body)?)
+    }
+
+    fn get_node_json<T: for<'de> Deserialize<'de>>(
+        &self,
+        node: &str,
+        rest: &str,
+    ) -> Result<T, ClientError> {
+        let dot_node = matches!(node, "." | "..");
+        let route = if dot_node {
+            // An older hub can interpret the marker as a literal node name.
+            let supported = self
+                .get_json_with_policy::<HubInfo>("/api/info", false)
+                .is_ok_and(|info| info.dot_node_routes);
+            if !supported {
+                return Err(ClientError::DotNodeUnsupported);
+            }
+            format!("/api/dot-nodes/@{node}")
+        } else {
+            format!("/api/nodes/{}", encode_component(node))
+        };
+        self.get_json_with_policy(&format!("{route}{rest}"), !dot_node)
     }
 
     fn post_json<B: Serialize, T: for<'de> Deserialize<'de>>(
@@ -279,6 +315,12 @@ impl ServerClient {
 }
 
 #[derive(Deserialize)]
+struct HubInfo {
+    #[serde(default, rename = "dotNodeRoutes")]
+    dot_node_routes: bool,
+}
+
+#[derive(Deserialize)]
 struct NodesEnvelope {
     #[serde(default)]
     nodes: Vec<NodeInfo>,
@@ -303,20 +345,18 @@ impl Backend for ServerClient {
     }
 
     fn list_dir(&self, node: &str, path: &str) -> Result<Vec<FsEntry>, ClientError> {
-        let node = node_segment(node);
         let encoded_path = percent_encode(path);
-        let env: ListEnvelope = self.get_json(&format!(
-            "/api/nodes/{node}/api/fs/list?path={encoded_path}"
-        ))?;
+        let env: ListEnvelope =
+            self.get_node_json(node, &format!("/api/fs/list?path={encoded_path}"))?;
         Ok(env.entries)
     }
 
     fn du(&self, node: &str, path: &str) -> Result<Vec<DuEntry>, ClientError> {
-        let node = node_segment(node);
         let encoded_path = percent_encode(path);
-        let env: DuEnvelope = self.get_json(&format!(
-            "/api/nodes/{node}/api/du?path={encoded_path}&depth=1&cachedOnly=1"
-        ))?;
+        let env: DuEnvelope = self.get_node_json(
+            node,
+            &format!("/api/du?path={encoded_path}&depth=1&cachedOnly=1"),
+        )?;
         Ok(env.entries)
     }
 
@@ -328,8 +368,7 @@ impl Backend for ServerClient {
     }
 
     fn cleanup_candidates(&self, node: &str) -> Result<Vec<CleanupGroup>, ClientError> {
-        let node = node_segment(node);
-        self.get_json(&format!("/api/nodes/{node}/api/v1/mac/cleanup-candidates"))
+        self.get_node_json(node, "/api/v1/mac/cleanup-candidates")
     }
 
     fn approve_trash(&self, node: &str, paths: &[String]) -> Result<TrashJobResponse, ClientError> {
@@ -339,15 +378,6 @@ impl Backend for ServerClient {
             paths: paths.to_vec(),
         };
         self.post_json("/api/ops/jobs", &body)
-    }
-}
-
-fn node_segment(node: &str) -> String {
-    // The hub recognises the reserved marker before decoding the route parameter.
-    match node {
-        "." => "@.".to_owned(),
-        ".." => "@..".to_owned(),
-        _ => encode_component(node),
     }
 }
 
@@ -537,18 +567,43 @@ mod tests {
     ) -> std::thread::JoinHandle<std::io::Result<String>> {
         std::thread::spawn(move || {
             let (mut stream, _) = listener.accept()?;
-            stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
-            let mut reader = BufReader::new(&stream);
-            let mut request = String::new();
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line)? == 0 || line == "\r\n" {
-                    break;
-                }
-                request.push_str(&line);
+            exchange_http(&mut stream, &response)
+        })
+    }
+
+    fn exchange_http(stream: &mut std::net::TcpStream, response: &str) -> std::io::Result<String> {
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+        let mut reader = BufReader::new(&mut *stream);
+        let mut request = String::new();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 || line == "\r\n" {
+                break;
             }
-            stream.write_all(response.as_bytes())?;
-            Ok(request)
+            request.push_str(&line);
+        }
+        stream.write_all(response.as_bytes())?;
+        Ok(request)
+    }
+
+    fn mock_json(
+        listener: TcpListener,
+        bodies: Vec<&'static str>,
+    ) -> std::thread::JoinHandle<std::io::Result<Vec<String>>> {
+        std::thread::spawn(move || {
+            bodies
+                .into_iter()
+                .map(|body| {
+                    let (mut stream, _) = listener.accept()?;
+                    exchange_http(
+                        &mut stream,
+                        &format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        ),
+                    )
+                })
+                .collect()
         })
     }
 
@@ -592,18 +647,24 @@ mod tests {
                 "Studio%20%2F%20%CE%B1",
             ),
             ("%2F", "%252F", "%252F"),
-            (".", "@.", "."),
-            ("..", "@..", ".."),
-            ("@.", "%40.", "%40."),
+            (".", "dot-nodes/@.", "."),
+            ("..", "dot-nodes/@..", ".."),
+            ("@.", "nodes/%40.", "%40."),
+            ("@..", "nodes/%40..", "%40.."),
         ] {
+            let segment = if segment.contains('/') {
+                segment.to_owned()
+            } else {
+                format!("nodes/{segment}")
+            };
             for (route, body) in [
-                (format!("/api/nodes/{segment}/api/fs/list?path=/"), "{}"),
+                (format!("/api/{segment}/api/fs/list?path=/"), "{}"),
                 (
-                    format!("/api/nodes/{segment}/api/du?path=/&depth=1&cachedOnly=1"),
+                    format!("/api/{segment}/api/du?path=/&depth=1&cachedOnly=1"),
                     "{}",
                 ),
                 (
-                    format!("/api/nodes/{segment}/api/v1/mac/cleanup-candidates"),
+                    format!("/api/{segment}/api/v1/mac/cleanup-candidates"),
                     "[]",
                 ),
                 (format!("/api/v1/disk-pressure?node={query}"), "{}"),
@@ -611,13 +672,13 @@ mod tests {
                 let listener = TcpListener::bind("127.0.0.1:0")?;
                 let client =
                     ServerClient::new(format!("http://{}/filedeck", listener.local_addr()?), None);
-                let server = mock_http(
-                    listener,
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    ),
-                );
+                let checks_capability = route.starts_with("/api/dot-nodes/");
+                let mut bodies = Vec::new();
+                if checks_capability {
+                    bodies.push(r#"{"mode":"hub","dotNodeRoutes":true}"#);
+                }
+                bodies.push(body);
+                let server = mock_json(listener, bodies);
                 if route.contains("/api/fs/list") {
                     client.list_dir(node, "/")?;
                 } else if route.contains("/api/du") {
@@ -628,13 +689,62 @@ mod tests {
                     // This mock omits pressure fields. The assertion checks the request.
                     let _ = client.disk_pressure(node);
                 }
-                let request = server.join().map_err(|_| "mock server panicked")??;
+                let requests = server.join().map_err(|_| "mock server panicked")??;
+                if checks_capability {
+                    assert_eq!(
+                        requests[0].lines().next(),
+                        Some("GET /filedeck/api/info HTTP/1.1")
+                    );
+                }
                 assert_eq!(
-                    request.lines().next(),
+                    requests.last().and_then(|request| request.lines().next()),
                     Some(format!("GET /filedeck{route} HTTP/1.1").as_str())
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn old_hub_refuses_dot_names_and_still_opens_literal_at_names()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let client = ServerClient::new(format!("http://{}", listener.local_addr()?), None);
+        let server = mock_json(
+            listener,
+            vec![
+                r#"{"nodes":[{"name":"."},{"name":"@."},{"name":".."},{"name":"@.."}]}"#,
+                r#"{"mode":"hub","version":"0.11.0"}"#,
+                r#"{"mode":"hub","version":"0.11.0"}"#,
+                "{}",
+                "{}",
+            ],
+        );
+        assert_eq!(client.list_nodes()?.len(), 4);
+        for node in [".", ".."] {
+            assert!(matches!(
+                client.list_dir(node, "/"),
+                Err(ClientError::DotNodeUnsupported)
+            ));
+        }
+        for node in ["@.", "@.."] {
+            client.list_dir(node, "/")?;
+        }
+        let requests = server.join().map_err(|_| "mock server panicked")??;
+        let targets = requests
+            .iter()
+            .filter_map(|request| request.lines().next())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            targets,
+            [
+                "GET /api/nodes HTTP/1.1",
+                "GET /api/info HTTP/1.1",
+                "GET /api/info HTTP/1.1",
+                "GET /api/nodes/%40./api/fs/list?path=/ HTTP/1.1",
+                "GET /api/nodes/%40../api/fs/list?path=/ HTTP/1.1",
+            ]
+        );
         Ok(())
     }
 
