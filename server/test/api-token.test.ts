@@ -39,8 +39,11 @@ async function hub(env: Record<string, string>) {
     h.request(p, { ...init, headers: { ...(init?.token !== undefined ? { "x-filedeck-token": init.token } : {}), ...(init?.headers instanceof Headers ? Object.fromEntries(init.headers) : (init?.headers as object)) } });
 }
 
-test("token may read du and its job, nothing else", async () => {
+test("token may read du, its job and hub information", async () => {
   const req = await hub({ FILEDECK_API_TOKEN: TOKEN });
+  const info = await req("/api/info", { token: TOKEN });
+  assert.equal(info.status, 200);
+  assert.equal(((await info.json()) as { dotNodeRoutes?: boolean }).dotNodeRoutes, true);
   const du = await req("/api/nodes/n/api/du?path=/d&depth=1", { token: TOKEN });
   assert.equal(du.status, 200);
   const body = (await du.json()) as { entries: { bytes: number }[] };

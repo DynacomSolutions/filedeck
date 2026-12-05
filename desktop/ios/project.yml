@@ -39,3 +39,24 @@ targets:
           -framework Metal -framework QuartzCore -framework UIKit -framework Foundation
           -framework CoreFoundation -framework CoreGraphics -framework CoreText -framework Security
           -framework IOSurface
+  FileDeckTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: FileDeckTests
+      - path: FileDeck/QrPhotoPolicy.swift
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  FileDeck:
+    build:
+      targets:
+        FileDeck: all
+  FileDeckTests:
+    build:
+      targets:
+        FileDeckTests: [test]
+    test:
+      targets:
+        - FileDeckTests
