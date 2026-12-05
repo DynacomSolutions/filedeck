@@ -146,7 +146,7 @@ pub fn execute_into(req: Request, sink: &mut dyn FnMut(Response)) {
             cancel,
         } => give(Payload::ScanQr(
             serial,
-            crate::share_qr::scan_file(file, &cancel),
+            crate::share_qr::scan_file(file, cancel),
         )),
         Job::Nodes { backend } => give(Payload::Nodes(backend.list_nodes())),
         Job::ServerNodes { server, backend } => {

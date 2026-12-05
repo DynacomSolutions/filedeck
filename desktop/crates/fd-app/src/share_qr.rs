@@ -1,6 +1,9 @@
 use std::borrow::Cow;
 use std::io::{Cursor, Read};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use fd_client::share_link::ShareLink;
@@ -18,6 +21,8 @@ const MAX_WEBP_LOSSLESS_EDGE: u32 = 2048;
 const WEBP_HUFFMAN_BYTES_PER_BIT: u64 = 5 * 1024;
 const SCAN_BUDGET: Duration = Duration::from_secs(5);
 const SCAN_TIMEOUT: &str = "Could not read the code in time.";
+const SCAN_CANCELLED: &str = "QR scan cancelled.";
+const SCAN_FAILED: &str = "Could not scan the selected image.";
 const MAX_SCAN_EDGE: u32 = 1024;
 const MAX_FINDER_PATTERNS: usize = 32;
 const QUIET: usize = 4;
@@ -213,7 +218,7 @@ pub(crate) fn render(code: &QrCode, scale: u32, dark: u8, light: u8) -> GrayImag
 
 fn check_scan(deadline: Instant, cancel: &AtomicBool, now: Instant) -> Result<(), String> {
     if cancel.load(Ordering::Relaxed) {
-        return Err("QR scan cancelled.".to_owned());
+        return Err(SCAN_CANCELLED.to_owned());
     }
     if now >= deadline {
         return Err(SCAN_TIMEOUT.to_owned());
@@ -221,12 +226,51 @@ fn check_scan(deadline: Instant, cancel: &AtomicBool, now: Instant) -> Result<()
     Ok(())
 }
 
-pub(crate) fn scan_file(file: rune::FileHandle, cancel: &AtomicBool) -> Result<ShareLink, String> {
-    let deadline = Instant::now() + SCAN_BUDGET;
-    let check = || check_scan(deadline, cancel, Instant::now());
+pub(crate) fn scan_file(
+    file: rune::FileHandle,
+    cancel: Arc<AtomicBool>,
+) -> Result<ShareLink, String> {
+    scan_file_with_budget(file, cancel, SCAN_BUDGET)
+}
+
+fn scan_file_with_budget(
+    file: rune::FileHandle,
+    cancel: Arc<AtomicBool>,
+    budget: Duration,
+) -> Result<ShareLink, String> {
+    let deadline = Instant::now() + budget;
+    check_scan(deadline, &cancel, Instant::now())?;
+    let worker_cancel = Arc::clone(&cancel);
+    let (send, receive) = channel();
+    // A read or decode can outlast the deadline. The thread owns its buffers
+    // and drops them when the scan returns. Leave the thread detached.
+    thread::Builder::new()
+        .name("filedeck-qr-scan".to_owned())
+        .spawn(move || {
+            let result = scan_file_checked(file, || {
+                check_scan(deadline, &worker_cancel, Instant::now())
+            });
+            let _ = send.send(result);
+        })
+        .map_err(|_| SCAN_FAILED.to_owned())?;
+    match receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(result) if Instant::now() < deadline => result,
+        Ok(_) | Err(RecvTimeoutError::Timeout) => {
+            cancel.store(true, Ordering::Relaxed);
+            Err(SCAN_TIMEOUT.to_owned())
+        }
+        Err(RecvTimeoutError::Disconnected) => Err(SCAN_FAILED.to_owned()),
+    }
+}
+
+fn scan_file_checked(
+    file: rune::FileHandle,
+    check: impl Fn() -> Result<(), String>,
+) -> Result<ShareLink, String> {
     let fail = |_| "Could not read the selected image.".to_owned();
     check()?;
     let reader = file.reader().map_err(fail)?;
+    drop(file);
     check()?;
     let mut bytes = Vec::new();
     reader
@@ -500,11 +544,58 @@ mod tests {
     #[test]
     fn scan_skips_cancelled_jobs() {
         let file = rune::FileHandle::from_bytes("photo.png", Vec::new());
-        let cancel = AtomicBool::new(true);
+        let cancel = Arc::new(AtomicBool::new(true));
         assert_eq!(
-            scan_file(file, &cancel).err().as_deref(),
-            Some("QR scan cancelled.")
+            scan_file(file, cancel).err().as_deref(),
+            Some(SCAN_CANCELLED)
         );
+    }
+
+    #[test]
+    fn scan_times_out_and_worker_observes_cancellation() -> Result<(), Box<dyn std::error::Error>> {
+        struct SlowPhoto {
+            cancel: Arc<AtomicBool>,
+            observed: std::sync::mpsc::Sender<bool>,
+        }
+
+        impl rune::FileHandleProvider for SlowPhoto {
+            fn reader(&self) -> std::io::Result<Box<dyn Read + Send>> {
+                thread::sleep(Duration::from_secs(5));
+                let _ = self.observed.send(self.cancel.load(Ordering::Relaxed));
+                Ok(Box::new(std::io::empty()))
+            }
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (observed, worker_cancelled) = channel();
+        let file = rune::FileHandle::from_provider(
+            "photo.png",
+            SlowPhoto {
+                cancel: Arc::clone(&cancel),
+                observed,
+            },
+        );
+        let start = Instant::now();
+        let result = scan_file_with_budget(file, Arc::clone(&cancel), Duration::from_millis(250));
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "scan waited for the slow reader"
+        );
+        assert_eq!(result.err().as_deref(), Some(SCAN_TIMEOUT));
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(worker_cancelled.recv_timeout(Duration::from_secs(10))?);
+        Ok(())
+    }
+
+    #[test]
+    fn scan_file_decodes_png() -> Result<(), Box<dyn std::error::Error>> {
+        let link = ShareLink::new("Studio", "https://hub.example", None)?;
+        let photo = render(&QrCode::new(link.encode().as_bytes())?, 6, 0, 255);
+        let mut png = Cursor::new(Vec::new());
+        photo.write_to(&mut png, ImageFormat::Png)?;
+        let file = rune::FileHandle::from_bytes("photo.png", png.into_inner());
+        assert_eq!(scan_file(file, Arc::new(AtomicBool::new(false)))?, link);
+        Ok(())
     }
 
     #[test]
@@ -521,7 +612,10 @@ mod tests {
         });
         let mut png = Cursor::new(Vec::new());
         image.write_to(&mut png, image::ImageFormat::Png)?;
-        let result = scan_image(png.get_ref());
+        let file = rune::FileHandle::from_bytes("photo.png", png.into_inner());
+        let start = Instant::now();
+        let result = scan_file(file, Arc::new(AtomicBool::new(false)));
+        assert!(start.elapsed() < Duration::from_secs(10));
         assert_eq!(
             result.err().as_deref(),
             Some("This image has too many QR patterns. Crop it around one QR code.")
