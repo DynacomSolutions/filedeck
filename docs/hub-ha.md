@@ -184,7 +184,8 @@ Keep the original files, companions and final snapshots. Use an import ledger wi
 [Web NetworkPolicy](../k8s/templates/hub-networkpolicy.yaml) · [MCP policy fallback](../k8s/templates/hub-mcp-networkpolicy.yaml#L23) · [Current probes](../k8s/templates/hub.yaml#L277) · [Current drain](../server/src/main.ts#L70) · [Readiness and streams](../server/src/hub-ready.ts#L1)
 
 Extend the route's Envoy Gateway `BackendTrafficPolicy` with cookie consistent hash and active HTTP health checks on `/readyz`.
-Use a host-only, Secure, HttpOnly affinity cookie if the installed policy supports those attributes. Verify the emitted cookie and health check in rendered Envoy config.
+Set `Secure`, `SameSite=Lax` and `Path=/` on the host-only affinity cookie.
+Envoy generates the value and adds `HttpOnly` when it builds the affinity cookie. Verify the response header and the rendered Envoy health check in staging.
 Use a distinct cookie from the sign-in cookie. Verify the browser obtains it before starting a compare and sends it on follow-up calls.
 Check both endpoints from each edge. Exclude a failed endpoint and keep the panic threshold at zero.
 Preserve the platform retries for connection failure and refused streams. Test that a retry can select the other Ready endpoint.
@@ -355,7 +356,6 @@ The file list includes proposed new paths.
 
 ## Open questions
 
-- Does the installed Envoy Gateway policy support all required affinity cookie attributes?
 - Which supported clients need a change to retry another A record after an edge fails?
 - Which SFTP host keys from the SQLite hub must the Postgres hubs pin?
 

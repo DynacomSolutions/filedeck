@@ -51,10 +51,11 @@ spec:
       cookie:
         name: {{ .Values.hub.gateway.affinityCookieName | quote }}
         ttl: {{ .Values.hub.gateway.affinityCookieTTL | quote }}
-        # Envoy adds HttpOnly. Omit Domain to keep the cookie host-only.
+        # Envoy sets HttpOnly when it creates the cookie. Omit Domain to keep it host-only.
         attributes:
           Path: "/"
           Secure: ""
+          SameSite: Lax
   healthCheck:
     panicThreshold: 0
     active:
