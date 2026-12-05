@@ -596,10 +596,13 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
     Start each period when the probe must start pinning the address, before DNS publication.
     End each period after the last applicable TTL expires. For addresses still in use, use an end time after the drain.
     Include addresses already advertised or cached at the start of the drain.
+    Cover every millisecond from the drain start through the drain end.
+    Periods for different addresses can overlap. Periods for the same address must be disjoint.
 
     Define the function below. Run `check_drain "$NODE" "$EVIDENCE/targets-$NODE.tsv"` after each drain.
     The checker allows up to 500 ms of scheduling delay beyond the 2 s interval.
     Require contiguous cycles that span the drain and four passing results per cycle target.
+    Require each cycle that starts during the drain to list exactly the addresses scheduled at its start time.
     Require each pinned request to reach its named IP. Require each request time to fall inside its cycle.
     Count requests as drain samples only if they start inside the drain window.
     Require all four checks inside the drain window for DNS and for each scheduled target period that overlaps the drain.
@@ -648,6 +651,21 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
           }
           next
         }
+        ENDFILE {
+          if (ARGIND == 2) {
+            covered_until = start
+            asorti(pin_from, schedule, "@val_num_asc")
+            for (j = 1; j <= period; j++) {
+              p = schedule[j]
+              ip = pin_ip[p]
+              if (pin_from[p] < previous_end[ip]) fail("overlapping periods for " ip)
+              previous_end[ip] = pin_until[p]
+              if (pin_from[p] > covered_until) fail("gap in expected target schedule")
+              if (pin_until[p] > covered_until) covered_until = pin_until[p]
+            }
+            if (covered_until <= end) fail("expected target schedule ends before covering the drain")
+          }
+        }
         $1 == "C" {
           if (open || NF < 5 || $2 !~ /^[0-9]+$/ || $2 + 0 != cycle + 1 ||
               !epoch($3) || $4 != "dns") fail("invalid or skipped cycle")
@@ -671,6 +689,15 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
               targets[$i] = 1
               target_count++
             }
+          }
+          if (now >= start && now <= end) {
+            expected_count = 0
+            for (p = 1; p <= period; p++) {
+              if (now < pin_from[p] || now >= pin_until[p]) continue
+              expected_count++
+              if (!(pin_ip[p] in targets)) fail("missing expected target " pin_ip[p])
+            }
+            if (target_count > expected_count + 1) fail("unexpected target in cycle header")
           }
           next
         }
