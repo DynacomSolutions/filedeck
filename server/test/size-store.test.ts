@@ -3,10 +3,30 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { Worker } from "node:worker_threads";
 import { loadConfig } from "../src/config.ts";
 import { createAgent, SizeStore, tmp, at, sleep, mk, countReaddir, rows, agrees, makeTreeA } from "./size-store-support.ts";
 
 before(() => makeTreeA());
+
+test("a late size worker reply keeps the worker referenced during close", async (t) => {
+  const s = new SizeStore(at("close.db"), { root: tmp, ttlMs: 60_000, maxEntries: 100_000 });
+  const terminate = Worker.prototype.terminate;
+  let lateReplyUnrefs = 0;
+  const stop = t.mock.method(Worker.prototype, "terminate", function (this: Worker) {
+    const exited = terminate.call(this);
+    const unref = t.mock.method(this, "unref", () => {});
+    // Deliver a queued reply after close has settled the pending requests.
+    this.emit("message", { id: 1 });
+    lateReplyUnrefs += unref.mock.callCount();
+    unref.mock.restore();
+    return exited;
+  });
+
+  await s.close();
+  assert.ok(stop.mock.callCount() > 0);
+  assert.equal(lateReplyUnrefs, 0);
+});
 
 test("cached children stop after 20,000 stored rows", async () => {
   const file = at("cached-children.db");
