@@ -1,8 +1,8 @@
 import { GroupIO } from "./group-io.ts";
 import { LoopHealth } from "./loop-health.ts";
 import { DiskHistoryStore, DiskSampler, historyRange, readCapacities } from "./disk-history.ts";
-import { DISK_HISTORY_PATH, DISKS_PATH, MOUNT_SAMPLE_HEADER } from "./disk-history-types.ts";
-import { diskOverview } from "./disk-overview.ts";
+import { DISK_ACCESS_HEADER, DISK_HISTORY_PATH, DISKS_PATH, MOUNT_SAMPLE_HEADER } from "./disk-history-types.ts";
+import { canonicalDiskPath, diskOverview } from "./disk-overview.ts";
 import { mountInGrants } from "./grant-guard.ts";
 import type { Mount } from "./mounts.ts";
 import { APP_VERSION } from "./version.ts";
@@ -576,17 +576,18 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   app.get(DISK_HISTORY_PATH, async (c) => {
     const { node, mount } = c.req.query();
     const range = historyRange(c.req.query(), cfg.diskHistory.intervalMs);
-    if (!node || !mount?.startsWith("/") || !range) return c.json({ error: "node, mount and a bounded range of up to 2000 points are required" }, 400);
+    if (!node || !canonicalDiskPath(mount) || !range) return c.json({ error: "node, mount and a bounded range of up to 2000 points are required" }, 400);
     if (!nodeNames.has(node) || !mayUse(node)) return noNode(c);
     const id = currentUser();
     if (id?.kind === "virt" && !mountInGrants(mount, id.nodes[node]!.grants)) return noAccess(c);
-    if (id?.kind === "sys") {
+    if (id?.kind === "sys" && !asRootOk(id)) {
       // Check the mount path as the caller, without a capacity probe or a scan.
       try {
         const signal = AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(8000)]);
         const res = await callNode(node, "/api/fs/stat?" + new URLSearchParams({ path: mount }), { signal });
-        await res.body?.cancel();
+        void res.body?.cancel().catch(() => undefined);
         if (!res.ok) return noAccess(c);
+        if (res.headers.get(DISK_ACCESS_HEADER) !== "1") return c.json({ error: "access check not available" }, 503);
       } catch {
         return c.json({ error: "agent unreachable" }, 502);
       }
@@ -675,7 +676,8 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     const root = !jobRoute && id.kind === "sys" && id.asRootUntil !== undefined && asRootOk(id) ? { key: RootCalls.key(id.name, id.asRootUntil), until: id.asRootUntil } : undefined;
     return calls.start(id.kind, id.name, root, { jobStart: jobRoute });
   };
-  const diskCache = new Map<string, { expires: number; answer: ReturnType<typeof diskOverview> }>();
+  // Only sign-in off can share an answer. Signed-in requests check current access on every read.
+  let diskCache: { expires: number; json: Promise<string> } | undefined;
   app.get(DISKS_PATH, async (c) => {
     const id = currentUser();
     if (auth && !id) return noAccess(c);
@@ -683,30 +685,31 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     const now = opts?.now ?? Date.now;
     const at = now();
     const asRoot = id?.kind === "sys" && asRootOk(id);
-    const key = JSON.stringify([id, asRoot, nodes]);
     const call = startCall();
     try {
-      let hit = diskCache.get(key);
-      if (!hit || hit.expires <= at) {
-        for (const [oldKey, old] of diskCache) {
-          if (old.expires <= at) diskCache.delete(oldKey);
+      const timeout = AbortSignal.timeout(8000);
+      const read = () => diskOverview(nodes, at, cfg.diskHistory, diskHistory, callNode,
+        call ? AbortSignal.any([timeout, call.signal, c.req.raw.signal]) : timeout,
+        id?.kind === "virt" ? (node) => id.nodes[node]?.grants ?? [] : id?.kind === "sys" && !asRoot ? "system" : undefined,
+      );
+      let answer;
+      if (auth) {
+        answer = JSON.stringify(await read());
+      } else {
+        if (!diskCache || diskCache.expires <= at) {
+          const entry = { expires: Infinity, json: read().then((data) => JSON.stringify(data)) };
+          diskCache = entry;
+          void entry.json.then(() => {
+            entry.expires = now() + 10_000;
+          }, () => {
+            if (diskCache === entry) diskCache = undefined;
+          });
         }
-        if (diskCache.size >= 128) diskCache.delete(diskCache.keys().next().value!);
-        const timeout = AbortSignal.timeout(8000);
-        const signal = call ? AbortSignal.any([timeout, call.signal]) : timeout;
-        const entry = { expires: Infinity, answer: diskOverview(nodes, at, cfg.diskHistory, diskHistory, callNode, signal, id?.kind === "sys") };
-        diskCache.set(key, entry);
-        void entry.answer.then(() => {
-          entry.expires = now() + 10_000;
-          if (call?.signal.aborted && diskCache.get(key) === entry) diskCache.delete(key);
-        }, () => {
-          if (diskCache.get(key) === entry) diskCache.delete(key);
-        });
-        hit = entry;
+        answer = await diskCache.json;
       }
-      const answer = await hit.answer;
-      if (call?.signal.aborted || (asRoot && id?.kind === "sys" && !asRootOk(id))) return noAccess(c);
-      return c.json(answer, 200, { "Cache-Control": "no-store" });
+      if (call?.signal.aborted || (id && auth && auth.accounts.epochOf(id.kind, id.name) !== id.epoch) ||
+          (asRoot && id?.kind === "sys" && !asRootOk(id))) return noAccess(c);
+      return c.body(answer, 200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
     } finally {
       call?.done();
     }

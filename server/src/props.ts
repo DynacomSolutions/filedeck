@@ -22,7 +22,23 @@ const bad = (m: string) => new ops.FsError(400, m);
 async function nameTable(root: string, file: "passwd" | "group"): Promise<Map<number, string>> {
   const m = new Map<number, string>();
   try {
-    const text = await fs.readFile(resolveRead(root, `/etc/${file}`).real, "utf8");
+    const limit = 1024 * 1024;
+    const handle = await openChecked(root, resolveRead(root, `/etc/${file}`).real, C.O_RDONLY | C.O_NONBLOCK);
+    let text: string;
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.size > limit) return m;
+      const buffer = Buffer.allocUnsafe(stat.size);
+      let used = 0;
+      while (used < buffer.length) {
+        const { bytesRead } = await handle.read(buffer, used, buffer.length - used, used);
+        if (!bytesRead) break;
+        used += bytesRead;
+      }
+      text = buffer.toString("utf8", 0, used);
+    } finally {
+      await handle.close();
+    }
     for (const line of text.split("\n")) {
       const f = line.split(":");
       if (f.length < 3 || line.startsWith("#")) continue;
@@ -702,29 +718,32 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
     if (flag(q("topConsumers"))) {
       if (!flag(q("cachedOnly")) || fresh || all || flag(q("children"))) throw bad("topConsumers requires cachedOnly=1 without fresh, all or children");
       const check = o.cachedChildren ? o.cachedChildren(c) : o.canList?.bind(undefined, c);
-      const top = await sizes.treeTop(r.virtual);
-      const rootStored = top && !top.partial && top.scanned_at > 0 && top.dev === stat.dev && top.ino === stat.ino;
+      const empty = { children: [], largestChildChildren: [], truncated: false };
+      const top = await sizes.consumerRoot(r.virtual);
+      if (top === null) return c.json({ state: "unavailable", ...empty });
+      const rootStored = top && top.scanned_at > 0 && top.dev === stat.dev && top.ino === stat.ino;
       const direct = await sizes.largestStoredChildren(r.virtual, stat.dev, check);
-      if (!rootStored && !direct.entries.length && !direct.truncated) {
-        return c.json({ state: "not stored yet", children: [], largestChildChildren: [], truncated: false });
-      }
+      if (!direct) return c.json({ state: "unavailable", ...empty });
+      if (!rootStored && !direct.entries.length && !direct.truncated) return c.json({ state: "not stored yet", ...empty });
       const largest = direct.entries[0];
       const nested = largest
         ? await sizes.largestStoredChildren(largest.path, stat.dev, check)
         : { entries: [], truncated: false };
+      if (!nested) return c.json({ state: "unavailable", ...empty });
       const users = await nameTable(cfg.root, "passwd");
       const withOwner = (entries: typeof direct.entries) => Promise.all(entries.map(async ({ ino, ...entry }) => {
         let s;
         try {
-          s = await fs.lstat(resolveWrite(cfg.root, entry.path).real);
+          const resolved = resolveWrite(cfg.root, entry.path);
+          if (resolved.virtual === entry.path) s = await fs.lstat(resolved.real);
         } catch {
           return { ...entry, owner: null, stale: true };
         }
-        const same = s?.isDirectory() && s.dev === stat.dev && s.ino === ino;
+        if (!s?.isDirectory() || s.dev !== stat.dev || s.ino !== ino) return { ...entry, owner: null, stale: true };
         return {
           ...entry,
-          owner: same ? { uid: s.uid, name: users.get(s.uid) ?? null } : null,
-          stale: entry.stale || !same || s.mtimeMs !== entry.mtime,
+          owner: { uid: s.uid, name: users.get(s.uid) ?? null },
+          stale: s.mtimeMs !== entry.mtime || !(await sizes.vouches(entry.path)),
         };
       }));
       const [children, largestChildChildren] = await Promise.all([withOwner(direct.entries), withOwner(nested.entries)]);
