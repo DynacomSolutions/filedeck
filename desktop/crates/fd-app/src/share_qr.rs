@@ -23,7 +23,7 @@ const LOSSLESS_WEBP_SIZE_ERROR: &str = "Choose a WebP image up to 2,048 pixels p
 const WEBP_MEMORY_ERROR: &str =
     "This WebP needs too much memory. Choose a PNG or JPEG photo of the code.";
 const INVALID_PHOTO: &str = "Choose a supported image with a readable QR code.";
-const UNSUPPORTED_PHOTO: &str = "Use a PNG or JPEG photo of the code";
+pub(crate) const UNSUPPORTED_PHOTO: &str = "Use a PNG or JPEG photo of the code";
 
 fn image_size_allowed(width: u32, height: u32) -> bool {
     width > 0

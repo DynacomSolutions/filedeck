@@ -48,6 +48,7 @@ final class QrPicker: NSObject, PHPickerViewControllerDelegate, UIDocumentPicker
         var config = PHPickerConfiguration()
         config.filter = .images
         config.selectionLimit = 1
+        config.preferredAssetRepresentationMode = .current
         let picker = PHPickerViewController(configuration: config)
         picker.delegate = self
         picker.presentationController?.delegate = self
@@ -89,15 +90,29 @@ final class QrPicker: NSObject, PHPickerViewControllerDelegate, UIDocumentPicker
     private static func imageResult(_ url: URL) -> (UInt8, Data?) {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        // Check the file size and first frame before ImageIO decodes pixels.
-        let maxFileBytes = 16 * 1024 * 1024
         let maxEdge = 4096
         let maxPixels = 12_600_000
         let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
-        guard let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size > 0
-        else { return (3, nil) }
-        guard size <= maxFileBytes else { return (5, nil) }
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions),
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        var source: CGImageSource?
+        let rejection = qrPhotoRejection(byteCount: size) {
+            guard let original = CGImageSourceCreateWithURL(url as CFURL, sourceOptions),
+                  let type = CGImageSourceGetType(original)
+            else { return nil }
+            source = original
+            let identifier = type as String
+            var animatedWebP = false
+            if identifier == UTType.webP.identifier {
+                guard let file = try? FileHandle(forReadingFrom: url) else { return nil }
+                defer { try? file.close() }
+                guard let header = try? file.read(upToCount: 21), header.count == 21 else { return nil }
+                // An extended WebP stores its animation flag in the first chunk.
+                animatedWebP = header[12..<16].elementsEqual("VP8X".utf8) && header[20] & 0x02 != 0
+            }
+            return (identifier, CGImageSourceGetCount(original), animatedWebP)
+        }
+        if let rejection { return (rejection.rawValue, nil) }
+        guard let source,
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, sourceOptions) as? [CFString: Any],
               let width = properties[kCGImagePropertyPixelWidth] as? Int,
               let height = properties[kCGImagePropertyPixelHeight] as? Int,

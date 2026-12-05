@@ -191,6 +191,7 @@ mod host {
                 }
                 4 => state.ios_qr_camera_unavailable(serial),
                 5 => state.ios_qr_image_too_large(serial),
+                6 => state.ios_qr_image_unsupported(serial),
                 _ => state.ios_qr_image(serial, None, true),
             }
             accepted
