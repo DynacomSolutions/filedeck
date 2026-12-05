@@ -589,7 +589,7 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
 
     **Checkpoint.** Require recovered placement, valid DNS and database quorum. Apply step 21 for `HOME_C` before declaring a pass.
 
-21. **Verify the proof and retain evidence.** Keep the loop active until it completes a cycle at or after the recorded drain end.
+21. **Verify the proof and retain evidence.** Stop the loop after the first cycle that completes at or after the recorded drain end.
     Use the approved edge plan and actual DNS change times to prepare `targets-<node>.tsv` independently of the probe log.
     Record one row for each period when the probe must pin an IPv4 address. Use tab-separated start time, end time and address.
     Use UTC epoch milliseconds. The start is inclusive and the end is exclusive.
@@ -748,7 +748,7 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
         }
         { fail("unknown probe record") }
         END {
-          if (!start || end <= start || !cycle_count || first > start || previous < end || open) {
+          if (!start || end <= start || !cycle_count || first > start || completed < end || open) {
             fail("probe does not cover the drain")
           }
           for (c in checks) {
