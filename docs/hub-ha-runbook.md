@@ -40,14 +40,19 @@ export PROBE_COOKIE='<protected-Netscape-cookie-file>'
 export PROBE_ACCOUNT='<fixture-account>'
 export PROBE_PATH='/api/nodes/<fixture-node>/api/fs/read?path=<encoded-absolute-fixture-path>'
 export PROBE_FIXTURE='<local-copy-of-fixture>'
+export PROBE_TIMEOUT=1.5
+export PROBE_PERIOD=$PROBE_TIMEOUT
+export PROBE_ALLOWANCE_MS=500
 mkdir -p -m 700 "$EVIDENCE"
 printf '%s\n' '<currently-advertised-IPv4>' > "$EVIDENCE/edges"
 ```
 
 Use one IPv4 address per line in `edges`. Use a fresh evidence directory for each proof.
 Start the loop in a dedicated terminal. Keep it active until the last checkpoint for that proof.
-Each cycle starts four checks against each target. The next cycle starts after 2 s or when all checks finish, whichever is later.
-Each request has a 1.5 s timeout and uses no retries.
+Each cycle starts four checks against each target.
+Start the next cycle after `PROBE_PERIOD` seconds or when all checks finish, whichever is later.
+Use `PROBE_TIMEOUT` seconds for each request and disable retries.
+The period plus `PROBE_ALLOWANCE_MS` gives a maximum request-start gap of 2 s.
 Use GNU `date` for UTC epoch milliseconds. Use `flock` to protect the log and GNU `awk` to check it.
 When DNS changes, replace the address file with `mv` from the same directory. Add new addresses before publication.
 Keep the old addresses in the file until the previous TTL expires. Keep the normal hostname probe active throughout.
@@ -73,7 +78,7 @@ probe() (
     stored) path=$PROBE_PATH ;;
   esac
   started=$(date -u +%s%3N) || exit 1
-  result=$(curl --silent --noproxy '*' --max-time 1.5 \
+  result=$(curl --silent --noproxy '*' --retry 0 --max-time "$PROBE_TIMEOUT" \
     "${target[@]}" "${cookie[@]}" --output "$body" \
     --write-out '%{remote_ip}\t%{time_total}\t%{http_code}' "https://$HOST$path")
   rc=$?
@@ -116,7 +121,7 @@ probe() (
     {
       flock -x 9 || exit 1
       cycle_time=$(date -u +%s%3N) || exit 1
-      sleep 2 9>&- &
+      sleep "$PROBE_PERIOD" 9>&- &
       timer=$!
       probe_pids=()
       printf 'C\t%s\t%s' "$cycle" "$cycle_time"
@@ -627,24 +632,25 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
     Define the function below.
     After each drain, wait until an `E` row shows a completion time at or after the recorded drain end.
     Run `check_drain "$NODE" "$EVIDENCE/targets-$NODE.tsv"`.
-    The checker reads through the first complete cycle that reaches the recorded drain end.
-    The checker allows 500 ms of scheduling delay on the 2 s interval between cycle starts and on each cycle duration.
-    From the first cycle through the drain end, require at most 2 s between a cycle end and the next cycle start.
-    Require four passing results per cycle target.
-    Require each cycle that overlaps the drain to list exactly the addresses scheduled at its start time.
-    Require each in-drain result to use DNS or an address from that cycle's verified header.
-    Require each DNS result to record a valid IPv4 address.
+    A cycle is complete when it has a result for each check and target, and a valid `E` row.
+    The checker stops at the first complete cycle that ends at or after the drain end.
+    Require four passing results per cycle target. Each result must record HTTP 200, curl exit code 0 and `PASS`.
+    Require each result to record a valid remote IPv4 address. A pinned result must reach its named IP.
     Require each readiness result to record exactly `ready` in the detail field.
-    Require each pinned request to reach its named IP. Require each request time to fall inside its cycle.
-    Require the latest request in the cycle that covers the drain end to start no more than 2 s before that end.
-    Count requests as drain samples only if they start inside the drain window.
-    Require all four checks inside the drain window for DNS and for each scheduled target period that overlaps the drain.
+    Require each request to start within its cycle.
+    Require each curl duration to stay within the timeout and within the cycle duration plus the scheduling allowance.
+    Require each overlapping cycle to list exactly the addresses scheduled at its start.
+    For each DNS check, use the drain boundaries and the request starts inside them as coverage points.
+    For each pinned check, use the boundaries and request starts in the part of its scheduled period inside the drain.
+    Treat adjacent periods for the same address as one period.
+    Require every gap between successive coverage points to stay within the maximum request-start gap.
 
     ```bash
     check_drain() (
       test "$#" -eq 2 || exit 1
       flock -s 9 || exit 1
-      gawk -F '\t' '
+      gawk -F '\t' -v timeout="${PROBE_TIMEOUT:?}" -v period_seconds="${PROBE_PERIOD:?}" \
+        -v allowance="${PROBE_ALLOWANCE_MS:?}" '
         function fail(reason) {
           print FILENAME ":" FNR ": " reason > "/dev/stderr"
           failed = 1
@@ -659,10 +665,21 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
           }
           return 1
         }
+        function check_gaps(target, check, from, until, key, last, i, point) {
+          key = target SUBSEP check
+          last = from
+          for (i = 1; i <= sample_count[key]; i++) {
+            point = samples[key][i]
+            if (point < from) continue
+            if (point > until) break
+            if (point - last > max_gap) fail("request gap for " target " " check)
+            last = point
+          }
+          if (until - last > max_gap) fail("request gap at end for " target " " check)
+        }
         BEGIN {
           split("info ready session stored", checks, " ")
-          interval = 2000
-          tolerance = 500
+          max_gap = period_seconds * 1000 + allowance
         }
         ARGIND == 1 {
           if (NF != 2 || !epoch($2) ||
@@ -687,6 +704,7 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
           next
         }
         ENDFILE {
+          if (ARGIND == 1 && (!start || end <= start)) fail("invalid drain window")
           if (ARGIND == 2) {
             covered_until = start
             asorti(pin_from, schedule, "@val_num_asc")
@@ -696,7 +714,18 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
               if (pin_from[p] < previous_end[ip]) fail("overlapping periods for " ip)
               previous_end[ip] = pin_until[p]
               if (pin_from[p] > end || pin_until[p] <= start) continue
-              drain_period[p] = 1
+              from = pin_from[p] < start ? start : pin_from[p]
+              until = pin_until[p] > end ? end : pin_until[p]
+              window = last_window[ip]
+              if (window && window_end[window] == from) {
+                window_end[window] = until
+              } else {
+                window = ++window_count
+                last_window[ip] = window
+                window_ip[window] = ip
+                window_start[window] = from
+                window_end[window] = until
+              }
               if (pin_from[p] > covered_until) fail("gap in expected target schedule")
               if (pin_until[p] > covered_until) covered_until = pin_until[p]
             }
@@ -707,20 +736,17 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
           if (open || NF < 5 || $2 !~ /^[1-9][0-9]*$/ || ($2 "") != sprintf("%.0f", cycle_count + 1) ||
               !epoch($3) || $4 != "dns") fail("invalid or skipped cycle")
           now = $3 + 0
-          if (cycle_count && (now <= previous || now - previous > interval + tolerance ||
-              now - completed > interval)) fail("probe gap")
-          if (cycle_count && now < completed) fail("overlapping cycles")
-          if (!cycle_count) first = now
-          previous = now
+          if (cycle_count && (now <= cycle_start || now < completed)) fail("overlapping or unordered cycles")
+          cycle_start = now
           cycle_count++
           cycle_id = $2 ""
           open = 1
           delete targets
           delete seen
-          delete samples
           target_count = 0
           results = 0
           latest_request = now
+          longest_duration = 0
           for (i = 4; i <= NF; i++) {
             if ((i > 4 && !ipv4($i)) || $i in targets) {
               fail("invalid or duplicate target")
@@ -733,67 +759,61 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
         }
         $1 == "R" {
           key = $4 SUBSEP $5
+          request_time = $3 + 0
           if (!open || NF != 11 || ($2 "") != cycle_id || !($4 in targets) ||
               $5 !~ /^(info|ready|session|stored)$/ || key in seen) {
             fail("unexpected or duplicate probe result")
           } else {
             seen[key] = 1
             results++
+            if (request_time >= start && request_time <= end) {
+              samples[key][++sample_count[key]] = request_time
+            }
           }
           if ($4 == "dns" && !ipv4($6)) fail("invalid DNS remote IP")
           if ($4 != "dns" && $6 != $4) fail("pinned remote IP differs from target")
           if ($8 !~ /^200$/ || $9 !~ /^0$/ || $10 != "PASS") fail("probe failed")
           if ($5 == "ready" && $11 != "ready") fail("invalid readiness detail")
-          request_time = $3 + 0
-          if (!epoch($3) || request_time < previous) fail("request time before cycle start")
+          if (!epoch($3) || request_time < cycle_start) fail("request time before cycle start")
           if (request_time > latest_request) latest_request = request_time
-          if (request_time >= start && request_time <= end) {
-            samples[$4, $5] = request_time
-            if ($4 == "dns") dns_sample[$5] = 1
-          }
+          duration = $7 + 0
+          if ($7 !~ /^[0-9]+[.][0-9]+$/ || duration > timeout) fail("invalid curl duration or timeout")
+          if (duration > longest_duration) longest_duration = duration
           next
         }
         $1 == "E" {
-          if (!open || NF != 3 || ($2 "") != cycle_id || !epoch($3) || $3 < latest_request) {
-            fail("invalid cycle end or request after cycle end")
-          }
+          valid_end = open && NF == 3 && ($2 "") == cycle_id && epoch($3) && $3 >= latest_request
+          if (!valid_end) fail("invalid cycle end or request after cycle end")
           completed = $3 + 0
           open = 0
-          if (completed - previous > interval + tolerance) fail("cycle duration exceeds limit")
-          if (previous <= end && completed >= end && end - latest_request > interval) {
-            fail("last request is too early to cover the drain end")
+          if (longest_duration > (completed - cycle_start + allowance) / 1000) {
+            fail("curl duration exceeds cycle duration plus allowance")
           }
-          if (results != 4 * target_count) fail("missing probe results")
-          if (previous <= end && completed >= start) {
+          complete = results == 4 * target_count
+          if (!complete) fail("missing probe results")
+          if (cycle_start <= end && completed >= start) {
             expected_count = 0
             for (p = 1; p <= period; p++) {
-              if (previous < pin_from[p] || previous >= pin_until[p]) continue
+              if (cycle_start < pin_from[p] || cycle_start >= pin_until[p]) continue
               ip = pin_ip[p]
               expected_count++
               if (!(ip in targets)) fail("missing expected target " ip)
-              for (c in checks) {
-                key = ip SUBSEP checks[c]
-                if (key in samples && samples[key] < pin_until[p]) {
-                  pinned_sample[p, checks[c]] = 1
-                }
-              }
             }
             if (target_count > expected_count + 1) fail("unexpected target in cycle header")
           }
-          if (end && completed >= end) exit
+          if (valid_end && complete && completed >= end) {
+            done = 1
+            exit
+          }
           next
         }
         { fail("unknown probe record") }
         END {
-          if (!start || end <= start || !cycle_count || first > start || completed < end || open) {
-            fail("probe does not cover the drain")
-          }
+          if (!done) fail("probe does not cover the drain")
           for (c in checks) {
-            if (!(checks[c] in dns_sample)) fail("missing in-drain DNS sample for " checks[c])
-            for (p in drain_period) {
-              if (!((p SUBSEP checks[c]) in pinned_sample)) {
-                fail("missing in-drain sample for " pin_ip[p] " " checks[c])
-              }
+            check_gaps("dns", checks[c], start, end)
+            for (window = 1; window <= window_count; window++) {
+              check_gaps(window_ip[window], checks[c], window_start[window], window_end[window])
             }
           }
           exit failed ? 1 : 0
@@ -803,14 +823,22 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
     ```
 
     After the last drain, check all three against the same `probe.tsv` file.
+    Require each drain to end before the next drain starts.
 
     ```bash
     check_drain "$HOME_A" "$EVIDENCE/targets-$HOME_A.tsv" &&
       check_drain "$HOME_B" "$EVIDENCE/targets-$HOME_B.tsv" &&
-      check_drain "$HOME_C" "$EVIDENCE/targets-$HOME_C.tsv"
+      check_drain "$HOME_C" "$EVIDENCE/targets-$HOME_C.tsv" &&
+      gawk -F '\t' '
+        FNR == 1 && ARGIND > 1 && $2 <= previous_end {
+          print FILENAME ": drain must start after the previous drain ends" > "/dev/stderr"
+          exit 1
+        }
+        FNR == 2 { previous_end = $2 }
+      ' "$EVIDENCE/drain-$HOME_A.tsv" "$EVIDENCE/drain-$HOME_B.tsv" "$EVIDENCE/drain-$HOME_C.tsv"
     ```
 
-    **Checkpoint.** Require zero non-200 replies, transport failures, missing samples and lost sign-in sessions during the planned drains.
+    **Checkpoint.** Require zero non-200 replies, transport failures, excessive request gaps and lost sign-in sessions during the planned drains.
     A 200 with a wrong identity or file, a 401, a timeout, or a request error between samples fails the proof.
     Compare the independent target schedules with the DNS history. Include each advertised or still-cached address.
     Save the probe log, target schedules and each drain boundary file.
