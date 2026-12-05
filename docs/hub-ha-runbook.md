@@ -673,14 +673,15 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
           }
         }
         $1 == "C" {
-          if (open || NF < 5 || $2 !~ /^[0-9]+$/ || $2 + 0 != cycle + 1 ||
+          if (open || NF < 5 || $2 !~ /^[1-9][0-9]*$/ || ($2 "") != sprintf("%.0f", cycle_count + 1) ||
               !epoch($3) || $4 != "dns") fail("invalid or skipped cycle")
           now = $3 + 0
-          if (cycle && (now <= previous || now - previous > 2500)) fail("probe gap")
-          if (cycle && now < completed) fail("overlapping cycles")
-          if (!cycle) first = now
+          if (cycle_count && (now <= previous || now - previous > 2500)) fail("probe gap")
+          if (cycle_count && now < completed) fail("overlapping cycles")
+          if (!cycle_count) first = now
           previous = now
-          cycle = $2 + 0
+          cycle_count++
+          cycle_id = $2 ""
           open = 1
           delete targets
           delete seen
@@ -700,7 +701,7 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
         }
         $1 == "R" {
           key = $4 SUBSEP $5
-          if (!open || NF != 11 || $2 != cycle || !($4 in targets) ||
+          if (!open || NF != 11 || ($2 "") != cycle_id || !($4 in targets) ||
               $5 !~ /^(info|ready|session|stored)$/ || key in seen) {
             fail("unexpected or duplicate probe result")
           } else {
@@ -721,7 +722,7 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
           next
         }
         $1 == "E" {
-          if (!open || NF != 3 || $2 != cycle || !epoch($3) || $3 < latest_request) {
+          if (!open || NF != 3 || ($2 "") != cycle_id || !epoch($3) || $3 < latest_request) {
             fail("invalid cycle end or request after cycle end")
           }
           completed = $3 + 0
@@ -747,7 +748,7 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
         }
         { fail("unknown probe record") }
         END {
-          if (!start || end <= start || !cycle || first > start || previous < end || open) {
+          if (!start || end <= start || !cycle_count || first > start || previous < end || open) {
             fail("probe does not cover the drain")
           }
           for (c in checks) {
