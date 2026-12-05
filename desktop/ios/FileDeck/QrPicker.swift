@@ -89,13 +89,25 @@ final class QrPicker: NSObject, PHPickerViewControllerDelegate, UIDocumentPicker
     private static func imageData(_ url: URL) -> Data? {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        // Match the Rust input limits before ImageIO decodes pixels.
+        let maxEdge = 4096
+        let maxPixels = 12_600_000
+        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+              size > 0, size <= 32 * 1024 * 1024,
+              let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, sourceOptions) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int,
+              width > 0, height > 0, max(width, height) <= maxEdge,
+              width * height <= maxPixels
+        else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 4096,
+            kCGImageSourceThumbnailMaxPixelSize: 2048,
         ]
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
               let data = CFDataCreateMutable(nil, 0),
               let destination = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil)
         else { return nil }

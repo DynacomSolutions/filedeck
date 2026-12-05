@@ -1,14 +1,52 @@
 use std::io::{Cursor, Read};
 
 use fd_client::share_link::ShareLink;
-use image::{GrayImage, ImageReader, Limits};
+use image::{GrayImage, ImageDecoder, ImageReader, Limits};
 use qrcode::{Color, QrCode};
 use rune::Pixels;
 
 const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_IMAGE_EDGE: u32 = 4096;
+const MAX_IMAGE_PIXELS: u64 = 12_600_000;
+const MAX_DECODER_ALLOC: u64 = 128 * 1024 * 1024;
 const MAX_SCAN_EDGE: u32 = 1024;
 const MAX_FINDER_PATTERNS: usize = 32;
 const QUIET: usize = 4;
+const IMAGE_SIZE_ERROR: &str = "Choose an image up to 4,096 pixels per side and 12.6 megapixels.";
+
+fn image_size_allowed(width: u32, height: u32) -> bool {
+    width > 0
+        && height > 0
+        && width.max(height) <= MAX_IMAGE_EDGE
+        && u64::from(width) * u64::from(height) <= MAX_IMAGE_PIXELS
+}
+
+// The lossy WebP decoder can allocate from the frame header before comparing it
+// to the container dimensions. Check the frame headers before pixel decoding.
+fn webp_frames_fit(mut chunks: &[u8], allow_frame_chunks: bool) -> Option<bool> {
+    while !chunks.is_empty() {
+        let (header, rest) = chunks.split_at_checked(8)?;
+        let len = u32::from_le_bytes(header[4..8].try_into().ok()?) as usize;
+        let data = rest.get(..len)?;
+        match &header[..4] {
+            b"VP8 " => {
+                let width = u16::from_le_bytes(data.get(6..8)?.try_into().ok()?) & 0x3fff;
+                let height = u16::from_le_bytes(data.get(8..10)?.try_into().ok()?) & 0x3fff;
+                if !image_size_allowed(width.into(), height.into()) {
+                    return Some(false);
+                }
+            }
+            b"ANMF" if allow_frame_chunks => {
+                if !webp_frames_fit(data.get(16..)?, false)? {
+                    return Some(false);
+                }
+            }
+            _ => {}
+        }
+        chunks = rest.get(len.checked_add(len % 2)?..)?;
+    }
+    Some(true)
+}
 
 pub(crate) struct SharePanel {
     pub link: ShareLink,
@@ -72,12 +110,37 @@ pub(crate) fn scan_image(bytes: &[u8]) -> Result<ShareLink, String> {
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|_| invalid())?;
+    let webp = reader.format() == Some(image::ImageFormat::WebP);
     let mut limits = Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
-    limits.max_alloc = Some(128 * 1024 * 1024);
-    reader.limits(limits);
-    let image = reader.decode().map_err(|_| invalid())?;
+    limits.max_alloc = Some(MAX_DECODER_ALLOC);
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder().map_err(|_| invalid())?;
+    let (width, height) = decoder.dimensions();
+    // The pixel cap also limits decoder buffers outside the allocation budget.
+    // One full RGBA8 buffer can use at most 50.4 MB.
+    if !image_size_allowed(width, height) {
+        return Err(IMAGE_SIZE_ERROR.to_owned());
+    }
+    if webp {
+        let riff_len = u32::from_le_bytes(
+            bytes
+                .get(4..8)
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or_else(invalid)?,
+        ) as usize;
+        let riff_end = riff_len.checked_add(8).ok_or_else(invalid)?;
+        let chunks = bytes.get(12..riff_end).ok_or_else(invalid)?;
+        if !webp_frames_fit(chunks, true).ok_or_else(invalid)? {
+            return Err(IMAGE_SIZE_ERROR.to_owned());
+        }
+    }
+    limits.max_image_width = Some(MAX_IMAGE_EDGE);
+    limits.max_image_height = Some(MAX_IMAGE_EDGE);
+    limits
+        .reserve(decoder.total_bytes())
+        .map_err(|_| invalid())?;
+    decoder.set_limits(limits).map_err(|_| invalid())?;
+    let image = image::DynamicImage::from_decoder(decoder).map_err(|_| invalid())?;
     let gray = if image.width().max(image.height()) > MAX_SCAN_EDGE {
         image.thumbnail(MAX_SCAN_EDGE, MAX_SCAN_EDGE).into_luma8()
     } else {
@@ -126,6 +189,37 @@ mod tests {
             assert_eq!(scan_image(png.get_ref())?, link);
         }
         assert!(scan_image(b"invalid image").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn scan_checks_webp_and_png_headers_before_decoding_pixels()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut webp = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut webp).encode(
+            &vec![255; 6000 * 6000],
+            6000,
+            6000,
+            image::ExtendedColorType::L8,
+        )?;
+        let mut png = Cursor::new(Vec::new());
+        GrayImage::new(4096, 4096).write_to(&mut png, image::ImageFormat::Png)?;
+
+        for bytes in [&webp, png.get_ref()] {
+            let start = std::time::Instant::now();
+            assert_eq!(scan_image(bytes).err().as_deref(), Some(IMAGE_SIZE_ERROR));
+            assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        }
+
+        let link = ShareLink::new("Studio", "https://hub.example", None)?;
+        let code = QrCode::new(link.encode().as_bytes())?;
+        let mut jpeg = Cursor::new(Vec::new());
+        let photo = render(&code, 8, 24, 230);
+        photo.write_to(&mut jpeg, image::ImageFormat::Jpeg)?;
+        assert_eq!(scan_image(jpeg.get_ref())?, link);
+        let mut webp = Cursor::new(Vec::new());
+        photo.write_to(&mut webp, image::ImageFormat::WebP)?;
+        assert_eq!(scan_image(webp.get_ref())?, link);
         Ok(())
     }
 
