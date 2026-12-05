@@ -1,17 +1,26 @@
-import { openFile } from "./fsops.ts";
+import { constants as C } from "node:fs";
+import fs, { type FileHandle } from "node:fs/promises";
+import path from "node:path";
+import { setImmediate } from "node:timers/promises";
+import { performance } from "node:perf_hooks";
+import { openDir } from "./pinwalk.ts";
 
 export const CLEANUP_RECENT_PATH = "/api/cleanup/recent";
 const EVENT_LOG = "/var/lib/agent-cleanup/events.jsonl";
 const EVENT_LOGS = [EVENT_LOG, ...[1, 2, 3].map((n) => EVENT_LOG + "." + n)];
 const MAC_LOG = "/Library/Application Support/dynacom-mac-node/logs/cache-gc.log";
 const TAIL_BYTES = 4 * 1024 * 1024;
+const MAX_LINE_BYTES = 8192;
+const CLOCK_SKEW_MS = 5 * 60_000;
+const MAC_HEADER = "== image-cache gc";
+const SLICE_MS = 5;
 const DAY_MS = 86_400_000;
 const MAX_LIMIT = 500;
 const SOURCES = new Set(["sweep", "podsweep", "exit-cleanup", "gentle-rm", "journal", "image-gc"]);
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 type Event = { ts: string; source: string; what: string; bytesFreed: number | null };
-type TimedEvent = { at: number; event: Event };
+type TimedEvent = { at: number; order: number; event: Event };
 type Source = { name: string; available: boolean; oldestTs: string | null; note: string | null };
 type Report = {
   node: string;
@@ -23,7 +32,7 @@ type Report = {
 };
 
 function timestamp(ts: string): number {
-  if (ts.trimEnd() !== ts || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]00:00)$/i.test(ts)) return NaN;
+  if (ts.length > 35 || ts.trimEnd() !== ts || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]00:00)$/i.test(ts)) return NaN;
   const at = Date.parse(ts);
   // Date.parse can normalise an invalid day or accept 24:00.
   return Number.isFinite(at) && new Date(at).toISOString().slice(0, 19) === ts.slice(0, 19).toUpperCase() ? at : NaN;
@@ -54,29 +63,89 @@ function sizeBytes(text: string): number | null {
   return Number.isSafeInteger(bytes) ? bytes : null;
 }
 
-function macParser(): (line: string) => Event | undefined | null {
-  let ts: string | undefined;
-  return (line) => {
-    if (line.startsWith("== image-cache gc ")) {
-      ts = /^== image-cache gc (?:apply|auto) (\S+) ==$/.exec(line)?.[1];
-      if (ts === undefined || !Number.isFinite(timestamp(ts))) {
-        ts = undefined;
-        return;
+function macParser() {
+  let run: Pick<TimedEvent, "at"> & { ts: string } | undefined;
+  return {
+    clear() { run = undefined; },
+    parse(line: string): Omit<TimedEvent, "order"> | undefined | null {
+      if (line.startsWith(MAC_HEADER)) {
+        run = undefined;
+        const ts = /^== image-cache gc (?:apply|auto) (\S+) ==$/.exec(line)?.[1];
+        const at = ts === undefined ? NaN : timestamp(ts);
+        if (!Number.isFinite(at)) return;
+        run = { ts: new Date(at).toISOString(), at };
+        return null;
       }
-      return null;
-    }
-    if (line.startsWith("freed ")) ts = undefined;
-    if (!line.startsWith("deleted ")) return null;
-    if (!ts) return;
-    const match = /^deleted (.+) \(([^()]*)\)$/.exec(line);
-    if (match) return { ts, source: "mac-cache-gc", what: match[1]!, bytesFreed: sizeBytes(match[2]!) };
+      if (line.startsWith("freed ")) run = undefined;
+      if (!line.startsWith("deleted ")) return null;
+      if (!run) return;
+      const match = /^deleted ([\s\S]+) \(([^()]*)\)$/.exec(line);
+      if (!match) return;
+      const bytesFreed = sizeBytes(match[2]!);
+      if (bytesFreed === null) return;
+      return { at: run.at, event: { ts: run.ts, source: "mac-cache-gc", what: match[1]!, bytesFreed } };
+    },
   };
 }
 
-async function readTail(root: string, path: string): Promise<{ bytes: Buffer; clipped: boolean }> {
-  const { fh, size } = await openFile(root, path);
+function parseJson(line: string): Omit<TimedEvent, "order"> | undefined {
+  const event = jsonEvent(line);
+  if (!event) return;
+  const at = timestamp(event.ts);
+  if (Number.isFinite(at)) return { at, event };
+}
+
+const regularOnly = (file: { isFile(): boolean }) => {
+  if (!file.isFile()) throw new Error("not a regular cleanup file");
+};
+
+// Only the cleanup reader passes paths to this function. Start at the filesystem root.
+export async function openCleanupFile(root: string, log: string): Promise<FileHandle> {
+  const absolute = path.join(path.resolve(root), log);
+  if (process.platform === "darwin") {
+    // Darwin O_NOFOLLOW_ANY rejects symlinks in every component of this single open.
+    const noFollowAny = 0x20000000;
+    regularOnly(await fs.lstat(absolute));
+    const fh = await fs.open(absolute, C.O_RDONLY | C.O_NONBLOCK | C.O_NOCTTY | noFollowAny);
+    try {
+      regularOnly(await fh.stat());
+      return fh;
+    } catch (error) {
+      await fh.close();
+      throw error;
+    }
+  }
+  if (process.platform !== "linux") throw new Error("cleanup file access is unavailable");
+  const parts = absolute.split("/").filter(Boolean);
+  const name = parts.pop();
+  if (!name) throw new Error("missing cleanup file name");
+  let dir = await openDir("/");
   try {
+    for (const part of parts) {
+      const parent = dir;
+      dir = await openDir(`/proc/self/fd/${parent.fd}/${part}`);
+      await parent.close();
+    }
+    // Linux O_PATH pins the entry without opening a device or FIFO for I/O.
+    const entry = await fs.open(`/proc/self/fd/${dir.fd}/${name}`, 0o10000000 | C.O_NOFOLLOW);
+    try {
+      regularOnly(await entry.stat());
+      return await fs.open(`/proc/self/fd/${entry.fd}`, C.O_RDONLY | C.O_NONBLOCK);
+    } finally {
+      await entry.close();
+    }
+  } finally {
+    await dir.close();
+  }
+}
+
+async function readTail(root: string, path: string): Promise<{ bytes: Buffer; clipped: boolean }> {
+  const fh = await openCleanupFile(root, path);
+  try {
+    const { size } = await fh.stat();
     const start = Math.max(0, size - TAIL_BYTES);
+    const previous = Buffer.alloc(1);
+    const partial = start > 0 && ((await fh.read(previous, 0, 1, start - 1)).bytesRead !== 1 || previous[0] !== 10);
     const bytes = Buffer.allocUnsafe(size - start);
     let used = 0;
     while (used < bytes.length) {
@@ -85,12 +154,51 @@ async function readTail(root: string, path: string): Promise<{ bytes: Buffer; cl
       used += bytesRead;
     }
     const tail = bytes.subarray(0, used);
-    // Discard the first line when the tail starts inside the file.
-    const newline = tail.indexOf(10);
-    const firstLine = start === 0 ? 0 : newline < 0 ? tail.length : newline + 1;
+    const newline = partial ? tail.indexOf(10) : -1;
+    const firstLine = !partial ? 0 : newline < 0 ? tail.length : newline + 1;
     return { bytes: tail.subarray(firstLine), clipped: start > 0 || used < bytes.length };
   } finally {
     await fh.close();
+  }
+}
+
+function compare(a: TimedEvent, b: TimedEvent): number {
+  return a.at - b.at || a.order - b.order;
+}
+
+class RecentEvents {
+  private readonly heap: TimedEvent[] = [];
+
+  constructor(private readonly limit: number) {}
+
+  // Keep the oldest retained event at the root and return true when an event is omitted.
+  add(item: TimedEvent): boolean {
+    const heap = this.heap;
+    if (heap.length < this.limit) {
+      let i = heap.length;
+      while (i > 0) {
+        const parent = Math.floor((i - 1) / 2);
+        if (compare(heap[parent]!, item) <= 0) break;
+        heap[i] = heap[parent]!;
+        i = parent;
+      }
+      heap[i] = item;
+      return false;
+    }
+    if (compare(item, heap[0]!) <= 0) return true;
+    let i = 0;
+    for (let child = 1; child < heap.length; child = 2 * i + 1) {
+      if (child + 1 < heap.length && compare(heap[child + 1]!, heap[child]!) < 0) child++;
+      if (compare(item, heap[child]!) <= 0) break;
+      heap[i] = heap[child]!;
+      i = child;
+    }
+    heap[i] = item;
+    return true;
+  }
+
+  newest(): Event[] {
+    return this.heap.sort((a, b) => compare(b, a)).map(({ event }) => event);
   }
 }
 
@@ -121,12 +229,13 @@ export async function cleanupRecent(
   }
   const limit = Math.min(askedLimit, MAX_LIMIT);
   const sources: Source[] = [];
-  const recent: TimedEvent[] = [];
+  const recent = new RecentEvents(limit);
   let skipped = 0;
   let truncated = false;
-  for (const path of mac ? [...EVENT_LOGS, MAC_LOG] : EVENT_LOGS) {
+  const logs = mac ? [...EVENT_LOGS.map((log) => "/private" + log), MAC_LOG] : EVENT_LOGS;
+  for (const [fileIndex, path] of logs.entries()) {
     const isMac = path === MAC_LOG;
-    const parser = isMac ? macParser() : jsonEvent;
+    const parser = isMac ? macParser() : undefined;
     const name = path.slice(path.lastIndexOf("/") + 1);
     let tail: Awaited<ReturnType<typeof readTail>>;
     try {
@@ -138,35 +247,40 @@ export async function cleanupRecent(
       continue;
     }
     truncated ||= tail.clipped;
-    const inWindow: TimedEvent[] = [];
+    let yieldAt = performance.now() + SLICE_MS;
     let oldest: { at: number; ts: string } | undefined;
     for (let start = 0; start < tail.bytes.length;) {
       const newline = tail.bytes.indexOf(10, start);
       const end = newline < 0 ? tail.bytes.length : newline;
       const line = tail.bytes.subarray(start, end > start && tail.bytes[end - 1] === 13 ? end - 1 : end);
       start = end + 1;
-      let event: Event | undefined | null;
-      try { event = parser(utf8.decode(line)); } catch { /* Invalid UTF-8 is a malformed line. */ }
-      if (event === null) continue;
-      const at = event === undefined ? NaN : timestamp(event.ts);
-      if (event === undefined || !Number.isFinite(at)) {
+      if (performance.now() >= yieldAt) {
+        await setImmediate();
+        yieldAt = performance.now() + SLICE_MS;
+      }
+      let parsed: Omit<TimedEvent, "order"> | undefined | null;
+      if (line.length <= MAX_LINE_BYTES) {
+        try {
+          const text = utf8.decode(line);
+          parsed = parser ? parser.parse(text) : parseJson(text);
+        } catch { /* Invalid UTF-8 is a malformed line. */ }
+      }
+      if (parsed === undefined && parser && line.subarray(0, MAC_HEADER.length).toString() === MAC_HEADER) {
+        parser.clear();
+      }
+      if (parsed === null) continue;
+      if (parsed === undefined || parsed.at > now + CLOCK_SKEW_MS) {
         skipped++;
         continue;
       }
+      const { at, event } = parsed;
       if (!oldest || at < oldest.at) oldest = { at, ts: event.ts };
       if (at >= windowStartMs) {
         event.what = sanitise(event.what);
-        inWindow.push({ at, event });
+        if (recent.add({ at, order: start - fileIndex * (TAIL_BYTES + 2), event })) truncated = true;
       }
     }
     sources.push({ name, available: true, oldestTs: oldest?.ts ?? null, note: isMac ? "sizes are estimates" : null });
-    // Later lines come first when several events have the same timestamp.
-    for (let i = inWindow.length - 1; i >= 0; i--) recent.push(inWindow[i]!);
-    recent.sort((a, b) => b.at - a.at);
-    if (recent.length > limit) {
-      truncated = true;
-      recent.length = limit;
-    }
   }
-  return { node, windowStartMs, events: recent.map(({ event }) => event), sources, truncated, skipped };
+  return { node, windowStartMs, events: recent.newest(), sources, truncated, skipped };
 }

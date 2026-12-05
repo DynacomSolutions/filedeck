@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
+import { execFileSync } from "node:child_process";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -7,7 +8,7 @@ import { test, type TestContext } from "node:test";
 import { serve } from "@hono/node-server";
 import { createAgent } from "../src/agent.ts";
 import { signClaim, USER_HEADER } from "../src/auth/identity.ts";
-import { CLEANUP_RECENT_PATH, cleanupRecent } from "../src/cleanup-recent.ts";
+import { CLEANUP_RECENT_PATH, cleanupRecent, openCleanupFile } from "../src/cleanup-recent.ts";
 import { loadConfig } from "../src/config.ts";
 import { createHub } from "../src/hub.ts";
 import { fakeResolver } from "./worker-env.ts";
@@ -65,17 +66,91 @@ test("cleanup reads at most the last 4 MiB and sanitises Unicode paths", async (
 test("cleanup parses Mac run headers and reports estimated bytes", async (t) => {
   const root = await rootDir(t);
   await fixture(root, MAC_LOG);
+  await fixture(root, "private/" + LOG + ".3");
+  await fs.appendFile(path.join(root, MAC_LOG), [
+    "== image-cache gc apply 2026-12-05T17:20:00Z ==",
+    "== image-cache gc auto 2026-12-05T17:21:00." + "9".repeat(8192) + "Z ==",
+    "deleted cache.example/after-oversized-header:old (1 MiB)",
+    "",
+  ].join("\n"));
   const report = await cleanupRecent(root, "fixture", new URLSearchParams(), NOW, true);
   assert.ok("events" in report);
   assert.deepEqual(report.events.map((e) => [e.ts, e.source, e.what, e.bytesFreed]), [
-    ["2026-12-05T17:15:00Z", "mac-cache-gc", "cache.example/base:older", 13_107_200],
-    ["2026-12-05T15:15:00Z", "mac-cache-gc", "cache.example/other:old", null],
-    ["2026-12-05T15:15:00Z", "mac-cache-gc", "cache.example/base:old", 1_610_612_736],
+    ["2026-12-05T17:20:00.123Z", "mac-cache-gc", "cache.example/last:old", 1_048_576],
+    ["2026-12-05T17:15:00.000Z", "mac-cache-gc", "cache.example/base:older", 13_107_200],
+    ["2026-12-05T15:15:00.000Z", "mac-cache-gc", "cache.example/base:old", 1_610_612_736],
   ]);
-  assert.equal(report.skipped, 1);
+  assert.equal(report.skipped, 7);
+  assert.equal(report.sources[3]?.available, true);
   assert.deepEqual(report.sources.at(-1), {
-    name: "cache-gc.log", available: true, oldestTs: "2026-12-05T15:15:00Z", note: "sizes are estimates",
+    name: "cache-gc.log", available: true, oldestTs: "2026-12-05T15:15:00.000Z", note: "sizes are estimates",
   });
+});
+
+test("cleanup refuses symlinked files and folders, FIFOs and devices", async (t) => {
+  const root = await rootDir(t);
+  const target = path.join(root, "decoy");
+  await fs.mkdir(target);
+  await fs.copyFile(new URL("events.jsonl", FIXTURES), path.join(target, "events.jsonl"));
+  const log = path.join(root, LOG);
+  const parent = path.dirname(log);
+  await fs.mkdir(parent, { recursive: true });
+  const checkUnavailable = async () => {
+    const report = await cleanupRecent(root, "fixture", new URLSearchParams(), NOW, false);
+    assert.ok("events" in report);
+    assert.deepEqual(report.events, []);
+    assert.deepEqual(report.sources[0], {
+      name: "events.jsonl", available: false, oldestTs: null, note: "cleanup record unavailable",
+    });
+  };
+  await fs.symlink(path.join(target, "events.jsonl"), log);
+  await checkUnavailable();
+  await fs.unlink(log);
+  execFileSync("mkfifo", [log]);
+  await checkUnavailable();
+  await fs.unlink(log);
+  await fs.rmdir(parent);
+  await fs.symlink(target, parent);
+  await checkUnavailable();
+  await assert.rejects(openCleanupFile("/", "/dev/null"), /not a regular cleanup file/);
+});
+
+test("cleanup accepts the shared UTC grammar and skips future events", async (t) => {
+  const root = await rootDir(t);
+  const log = path.join(root, LOG);
+  await fs.mkdir(path.dirname(log), { recursive: true });
+  await fs.copyFile(new URL("timestamps.jsonl", FIXTURES), log);
+  const report = await cleanupRecent(root, "fixture", new URLSearchParams(), NOW, false);
+  assert.ok("events" in report);
+  assert.deepEqual(report.events.map((e) => e.what), ["skew limit", "lowercase", "UTC offset", "negative zero offset"]);
+  assert.equal(report.skipped, 5);
+});
+
+test("cleanup preserves a line at the tail boundary and retains at most 500 events", async (t) => {
+  const root = await rootDir(t);
+  const log = path.join(root, LOG);
+  await fs.mkdir(path.dirname(log), { recursive: true });
+  const line = (what: string) => JSON.stringify({
+    ts: "2026-12-06T00:00:00Z", node: "fixture", source: "sweep", what, bytesFreed: 20,
+  }) + "\n";
+  const records = Array.from({ length: 501 }, (_, i) => line(String(i))).join("");
+  const fill = Buffer.alloc(4 * 1024 * 1024 - records.length, "x");
+  await fs.writeFile(log, Buffer.concat([Buffer.from("prefix\n"), Buffer.from(records), fill]));
+  const full = await cleanupRecent(root, "fixture", new URLSearchParams("limit=501"), NOW, false);
+  assert.ok("events" in full);
+  assert.equal(full.events.length, 500);
+  assert.equal(full.events[0]?.what, "500");
+  assert.equal(full.events.at(-1)?.what, "1");
+  assert.equal(full.skipped, 1);
+  assert.equal(full.truncated, true);
+
+  const first = line("boundary");
+  const padding = Buffer.alloc(4 * 1024 * 1024 - first.length, "x");
+  await fs.writeFile(log, Buffer.concat([Buffer.from("prefix\n" + first), padding]));
+  const boundary = await cleanupRecent(root, "fixture", new URLSearchParams(), NOW, false);
+  assert.ok("events" in boundary);
+  assert.deepEqual(boundary.events.map((e) => e.what), ["boundary"]);
+  assert.equal(boundary.skipped, 1);
 });
 
 test("the agent requires the normal credentials and reads only fixed paths", async (t) => {

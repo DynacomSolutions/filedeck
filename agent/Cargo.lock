@@ -267,6 +267,7 @@ dependencies = [
  "fd-watch",
  "form_urlencoded",
  "http-body-util",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

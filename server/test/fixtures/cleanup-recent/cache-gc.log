@@ -6,3 +6,9 @@ freed 1.5 GiB, 1 failed
 == image-cache gc apply 2026-12-05T17:15:00Z ==
 deleted cache.example/base:older (12.5 MiB)
 freed 12.5 MiB, 0 failed
+== image-cache gc apply 2026-12-05T17:20:00.123456789+00:00 ==
+deleted cache.example/last:old (1 MiB)
+== image-cache gc apple 2026-12-05T17:25:00Z ==
+deleted cache.example/after-invalid-header:old (1 MiB)
+== image-cache gc auto 2026-12-06T12:05:01Z ==
+deleted cache.example/in-the-future:old (1 MiB)

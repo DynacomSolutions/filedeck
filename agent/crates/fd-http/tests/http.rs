@@ -187,7 +187,8 @@ async fn cleanup_route_requires_the_token_and_ignores_client_paths() {
         include_str!("../../../../server/test/fixtures/cleanup-recent/events.jsonl"),
     )
     .unwrap();
-    let (app, _) = app(&[("FILEDECK_ROOT", host.path().to_str().unwrap())]);
+    let root = std::fs::canonicalize(host.path()).unwrap();
+    let (app, _) = app(&[("FILEDECK_ROOT", root.to_str().unwrap())]);
     let url = "/api/cleanup/recent?path=/decoy&sinceMs=0";
     assert_eq!(call(&app, url, None).await.0, StatusCode::UNAUTHORIZED);
     let auth = bearer();

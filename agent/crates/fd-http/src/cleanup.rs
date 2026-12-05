@@ -1,10 +1,17 @@
-use std::io::{Read, Seek, SeekFrom};
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::Component;
 use std::str;
 
 use axum::extract::{RawQuery, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use fd_fs::{Root, open_file};
+use fd_fs::Root;
+#[cfg(not(target_os = "linux"))]
+use rustix::fs::{AtFlags, statat};
+use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
 use serde::Serialize;
 use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -19,11 +26,14 @@ const LOGS: [&str; 4] = [
 ];
 const MAC_LOG: &str = "/Library/Application Support/dynacom-mac-node/logs/cache-gc.log";
 const TAIL_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_LINE_BYTES: usize = 8192;
+const CLOCK_SKEW_MS: i64 = 5 * 60_000;
+const MAC_HEADER: &str = "== image-cache gc";
 const DAY_MS: i64 = 86_400_000;
 const MAX_LIMIT: usize = 500;
 const MAX_SAFE_INT: i64 = (1 << 53) - 1;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "camelCase")]
 struct Event {
     ts: String,
@@ -53,14 +63,18 @@ struct Report {
 }
 
 fn timestamp(ts: &str) -> Option<i64> {
-    // Match the UTC forms and millisecond resolution of the TypeScript reader.
-    if !matches!(ts.as_bytes().last(), Some(b'Z' | b'z'))
-        && !ts.ends_with("+00:00")
-        && !ts.ends_with("-00:00")
-    {
+    if ts.len() > 35 || !matches!(ts.as_bytes().get(10), Some(b'T' | b't')) {
         return None;
     }
-    if ts.as_bytes().get(17..19) == Some(b"60") {
+    let clock = ts
+        .strip_suffix(['Z', 'z'])
+        .or_else(|| ts.strip_suffix("+00:00"))
+        .or_else(|| ts.strip_suffix("-00:00"))?;
+    if clock.as_bytes().get(17..19) == Some(b"60") {
+        return None;
+    }
+    let (whole, fraction) = clock.split_once('.').unwrap_or((clock, "0"));
+    if whole.len() != 19 || fraction.len() > 9 || !digits(fraction) {
         return None;
     }
     let at = OffsetDateTime::parse(ts, &Rfc3339).ok()?;
@@ -115,16 +129,21 @@ fn size_bytes(text: &str) -> Option<i64> {
 }
 
 // None means malformed. Some(None) means a valid line without a deletion.
-fn mac_event<'a>(line: &'a str, run: &mut Option<&'a str>) -> Option<Option<Event>> {
-    if let Some(header) = line.strip_prefix("== image-cache gc ") {
+fn mac_event(line: &str, run: &mut Option<(i64, String)>) -> Option<Option<(i64, Event)>> {
+    if let Some(header) = line.strip_prefix(MAC_HEADER) {
         *run = None;
-        let (mode, rest) = header.split_once(' ')?;
+        let (mode, rest) = header.strip_prefix(' ')?.split_once(' ')?;
         if !matches!(mode, "apply" | "auto") {
             return None;
         }
         let ts = rest.strip_suffix(" ==")?;
-        timestamp(ts)?;
-        *run = Some(ts);
+        let at = timestamp(ts)?;
+        let ts = format!(
+            "{}.{:03}Z",
+            ts.get(..19)?.to_ascii_uppercase(),
+            at.rem_euclid(1000)
+        );
+        *run = Some((at, ts));
         return Some(None);
     }
     if line.starts_with("freed ") {
@@ -133,31 +152,104 @@ fn mac_event<'a>(line: &'a str, run: &mut Option<&'a str>) -> Option<Option<Even
     let Some(deletion) = line.strip_prefix("deleted ") else {
         return Some(None);
     };
-    let ts = (*run)?;
+    let (at, ts) = run.as_ref()?;
     let (what, size) = deletion.strip_suffix(')')?.rsplit_once(" (")?;
     if what.is_empty() || size.contains(['(', ')']) {
         return None;
     }
-    Some(Some(Event {
-        ts: ts.into(),
-        source: "mac-cache-gc".into(),
-        what: what.into(),
-        bytes_freed: size_bytes(size),
-    }))
+    Some(Some((
+        *at,
+        Event {
+            ts: ts.clone(),
+            source: "mac-cache-gc".into(),
+            what: what.into(),
+            bytes_freed: Some(size_bytes(size)?),
+        },
+    )))
 }
 
-// On error, true means that the file is absent.
-fn read_tail(root: &Root, path: &str) -> Result<(Vec<u8>, bool), bool> {
-    let opened = open_file(root, path).map_err(|error| error.status == 404)?;
-    let start = opened.size.saturating_sub(TAIL_BYTES);
-    let len = opened.size - start;
-    let mut file = opened.file;
-    file.seek(SeekFrom::Start(start)).map_err(|_| false)?;
-    let mut bytes = Vec::new();
-    file.take(len).read_to_end(&mut bytes).map_err(|_| false)?;
-    let clipped = start > 0 || bytes.len() as u64 != len;
+fn open_cleanup_file(root: &Root, log: &str) -> io::Result<File> {
+    let directory = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut dir = openat(CWD, "/", directory, Mode::empty())?;
+    let absolute = root.path().join(log.trim_start_matches('/'));
+    let mut parts = absolute.components().peekable();
+    while let Some(part) = parts.next() {
+        let Component::Normal(name) = part else {
+            if part == Component::RootDir || part == Component::CurDir {
+                continue;
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid cleanup path",
+            ));
+        };
+        if parts.peek().is_some() {
+            dir = openat(&dir, name, directory, Mode::empty())?;
+            continue;
+        }
+        let read = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        let not_regular =
+            || io::Error::new(io::ErrorKind::InvalidInput, "not a regular cleanup file");
+        #[cfg(target_os = "linux")]
+        let fd = {
+            use std::os::fd::AsRawFd;
+            // O_PATH pins the entry without opening a device or FIFO for I/O.
+            let entry = openat(
+                &dir,
+                name,
+                OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?;
+            if FileType::from_raw_mode(fstat(&entry)?.st_mode) != FileType::RegularFile {
+                return Err(not_regular());
+            }
+            openat(
+                CWD,
+                format!("/proc/self/fd/{}", entry.as_raw_fd()),
+                read,
+                Mode::empty(),
+            )?
+        };
+        #[cfg(not(target_os = "linux"))]
+        let fd = {
+            let st = statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+                return Err(not_regular());
+            }
+            openat(
+                &dir,
+                name,
+                read | OFlags::NOFOLLOW | OFlags::NOCTTY,
+                Mode::empty(),
+            )?
+        };
+        if FileType::from_raw_mode(fstat(&fd)?.st_mode) != FileType::RegularFile {
+            return Err(not_regular());
+        }
+        return Ok(File::from(fd));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "missing cleanup file name",
+    ))
+}
+
+fn read_tail(root: &Root, path: &str) -> io::Result<(Vec<u8>, bool)> {
+    let mut file = open_cleanup_file(root, path)?;
+    let size = file.metadata()?.len();
+    let start = size.saturating_sub(TAIL_BYTES);
+    let len = size - start;
+    let mut previous = [0];
     if start > 0 {
-        // Discard the first line when the tail starts inside the file.
+        file.seek(SeekFrom::Start(start - 1))?;
+        if file.read(&mut previous)? == 0 {
+            previous[0] = 0;
+        }
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.take(len).read_to_end(&mut bytes)?;
+    let clipped = start > 0 || bytes.len() as u64 != len;
+    if start > 0 && previous[0] != b'\n' {
         let first = bytes
             .iter()
             .position(|&b| b == b'\n')
@@ -167,7 +259,14 @@ fn read_tail(root: &Root, path: &str) -> Result<(Vec<u8>, bool), bool> {
     Ok((bytes, clipped))
 }
 
-fn read_recent(root: &Root, node: String, window_start_ms: i64, limit: usize, mac: bool) -> Report {
+fn read_recent(
+    root: &Root,
+    node: String,
+    window_start_ms: i64,
+    now: i64,
+    limit: usize,
+    mac: bool,
+) -> Report {
     let mut report = Report {
         node,
         window_start_ms,
@@ -176,13 +275,19 @@ fn read_recent(root: &Root, node: String, window_start_ms: i64, limit: usize, ma
         truncated: false,
         skipped: 0,
     };
-    let mut recent = Vec::new();
-    for path in LOGS.into_iter().chain(mac.then_some(MAC_LOG)) {
+    let mut recent = BinaryHeap::with_capacity(limit);
+    for (file_index, path) in LOGS.into_iter().chain(mac.then_some(MAC_LOG)).enumerate() {
         let is_mac = path == MAC_LOG;
         let name = path.rsplit('/').next().unwrap_or(path);
-        let (bytes, clipped) = match read_tail(root, path) {
+        let disk_path = if mac && !is_mac {
+            format!("/private{path}")
+        } else {
+            path.into()
+        };
+        let (bytes, clipped) = match read_tail(root, &disk_path) {
             Ok(tail) => tail,
-            Err(missing) => {
+            Err(error) => {
+                let missing = error.kind() == io::ErrorKind::NotFound;
                 let note = if missing {
                     "no cleanup record"
                 } else {
@@ -199,28 +304,36 @@ fn read_recent(root: &Root, node: String, window_start_ms: i64, limit: usize, ma
             }
         };
         report.truncated |= clipped;
-        let mut in_window = Vec::new();
         let mut oldest: Option<(i64, String)> = None;
         let mut run = None;
-        for raw in bytes.split_inclusive(|&byte| byte == b'\n') {
+        for (line_index, raw) in bytes.split_inclusive(|&byte| byte == b'\n').enumerate() {
             let raw = raw.strip_suffix(b"\n").unwrap_or(raw);
-            let line = str::from_utf8(raw.strip_suffix(b"\r").unwrap_or(raw)).ok();
-            let event = line.and_then(|s| {
-                if is_mac {
-                    mac_event(s, &mut run)
-                } else {
-                    json_event(s).map(Some)
+            let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+            let parsed = (raw.len() <= MAX_LINE_BYTES)
+                .then(|| str::from_utf8(raw).ok())
+                .flatten()
+                .and_then(|s| {
+                    if is_mac {
+                        mac_event(s, &mut run)
+                    } else {
+                        let event = json_event(s)?;
+                        Some(Some((timestamp(&event.ts)?, event)))
+                    }
+                });
+            let Some(parsed) = parsed else {
+                if is_mac && raw.starts_with(MAC_HEADER.as_bytes()) {
+                    run = None;
                 }
-            });
-            let Some(event) = event else {
                 report.skipped += 1;
                 continue;
             };
-            let Some(mut event) = event else { continue };
-            let Some(at) = timestamp(&event.ts) else {
-                report.skipped += 1;
+            let Some((at, mut event)) = parsed else {
                 continue;
             };
+            if at > now + CLOCK_SKEW_MS {
+                report.skipped += 1;
+                continue;
+            }
             if oldest.as_ref().is_none_or(|(time, _)| at < *time) {
                 oldest = Some((at, event.ts.clone()));
             }
@@ -231,7 +344,18 @@ fn read_recent(root: &Root, node: String, window_start_ms: i64, limit: usize, ma
                     .filter(|c| !c.is_control())
                     .take(512)
                     .collect();
-                in_window.push((at, event));
+                let order = line_index as i64 - file_index as i64 * (TAIL_BYTES as i64 + 2);
+                let candidate = (at, order, event);
+                if recent.len() < limit {
+                    recent.push(Reverse(candidate));
+                } else {
+                    report.truncated = true;
+                    if let Some(mut oldest) = recent.peek_mut()
+                        && candidate > oldest.0
+                    {
+                        *oldest = Reverse(candidate);
+                    }
+                }
             }
         }
         report.sources.push(Source {
@@ -240,13 +364,12 @@ fn read_recent(root: &Root, node: String, window_start_ms: i64, limit: usize, ma
             oldest_ts: oldest.map(|(_, ts)| ts),
             note: is_mac.then_some("sizes are estimates"),
         });
-        // Later lines come first when several events have the same timestamp.
-        recent.extend(in_window.into_iter().rev());
-        recent.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
-        report.truncated |= recent.len() > limit;
-        recent.truncate(limit);
     }
-    report.events = recent.into_iter().map(|(_, event)| event).collect();
+    report.events = recent
+        .into_sorted_vec()
+        .into_iter()
+        .map(|Reverse((_, _, event))| event)
+        .collect();
     report
 }
 
@@ -274,7 +397,8 @@ fn options(raw: Option<&str>, now: i64) -> Option<(i64, usize)> {
 }
 
 pub(crate) async fn recent(State(state): State<AppState>, RawQuery(raw): RawQuery) -> Response {
-    let Some((since, limit)) = options(raw.as_deref(), fd_store::now_ms()) else {
+    let now = fd_store::now_ms();
+    let Some((since, limit)) = options(raw.as_deref(), now) else {
         return json_error(
             StatusCode::BAD_REQUEST,
             "sinceMs must be a non-negative integer and limit must be a positive integer",
@@ -285,6 +409,7 @@ pub(crate) async fn recent(State(state): State<AppState>, RawQuery(raw): RawQuer
             &state.inner.fs_root,
             state.inner.node.clone(),
             since,
+            now,
             limit,
             cfg!(target_os = "macos"),
         )
@@ -324,7 +449,14 @@ mod tests {
     fn from_fixtures(root: &Path, mac: bool) -> Report {
         let now = timestamp("2026-12-06T12:00:00Z").unwrap();
         let (since, limit) = options(None, now).unwrap();
-        read_recent(&Root::new(root), "fixture".into(), since, limit, mac)
+        read_recent(
+            &Root::new(fs::canonicalize(root).unwrap()),
+            "fixture".into(),
+            since,
+            now,
+            limit,
+            mac,
+        )
     }
 
     #[test]
@@ -378,7 +510,14 @@ mod tests {
         );
         assert_eq!(report.skipped, 3);
         assert!(!report.truncated);
-        let report = read_recent(&Root::new(host.path()), "fixture".into(), 0, 1, false);
+        let report = read_recent(
+            &Root::new(fs::canonicalize(host.path()).unwrap()),
+            "fixture".into(),
+            0,
+            timestamp("2026-12-06T12:00:00Z").unwrap(),
+            1,
+            false,
+        );
         assert_eq!(report.events.len(), 1);
         assert_eq!(report.events[0].what, "newest");
         assert!(report.truncated);
@@ -411,8 +550,16 @@ mod tests {
     #[test]
     fn cleanup_parses_mac_cache_gc_runs() {
         let host = tempfile::tempdir().unwrap();
-        write(host.path(), MAC_LOG, MAC);
+        let log = format!(
+            "{MAC}== image-cache gc apply 2026-12-05T17:20:00Z ==\n\
+            == image-cache gc auto 2026-12-05T17:21:00.{}Z ==\n\
+            deleted cache.example/after-oversized-header:old (1 MiB)\n",
+            "9".repeat(MAX_LINE_BYTES)
+        );
+        write(host.path(), MAC_LOG, log);
+        write(host.path(), &format!("/private{}", LOGS[3]), ROTATIONS[2]);
         let report = from_fixtures(host.path(), true);
+        assert!(report.sources[3].available);
         let events: Vec<_> = report
             .events
             .iter()
@@ -429,30 +576,120 @@ mod tests {
             events,
             [
                 (
-                    "2026-12-05T17:15:00Z",
+                    "2026-12-05T17:20:00.123Z",
+                    "mac-cache-gc",
+                    "cache.example/last:old",
+                    Some(1_048_576),
+                ),
+                (
+                    "2026-12-05T17:15:00.000Z",
                     "mac-cache-gc",
                     "cache.example/base:older",
                     Some(13_107_200)
                 ),
                 (
-                    "2026-12-05T15:15:00Z",
-                    "mac-cache-gc",
-                    "cache.example/other:old",
-                    None
-                ),
-                (
-                    "2026-12-05T15:15:00Z",
+                    "2026-12-05T15:15:00.000Z",
                     "mac-cache-gc",
                     "cache.example/base:old",
                     Some(1_610_612_736)
                 ),
             ]
         );
-        assert_eq!(report.skipped, 1);
+        assert_eq!(report.skipped, 7);
         assert_eq!(report.sources[4].note, Some("sizes are estimates"));
         assert_eq!(
             report.sources[4].oldest_ts.as_deref(),
-            Some("2026-12-05T15:15:00Z")
+            Some("2026-12-05T15:15:00.000Z")
         );
+    }
+
+    #[test]
+    fn cleanup_refuses_symlinked_files_folders_fifos_and_devices() {
+        use std::os::unix::fs::symlink;
+        let host = tempfile::tempdir().unwrap();
+        let target = host.path().join("decoy");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("events.jsonl"), ACTIVE).unwrap();
+        let log = host.path().join(LOGS[0].trim_start_matches('/'));
+        let parent = log.parent().unwrap();
+        fs::create_dir_all(parent).unwrap();
+        let unavailable = || {
+            let report = from_fixtures(host.path(), false);
+            assert!(report.events.is_empty());
+            assert!(!report.sources[0].available);
+            assert_eq!(report.sources[0].note, Some("cleanup record unavailable"));
+        };
+        symlink(target.join("events.jsonl"), &log).unwrap();
+        unavailable();
+        fs::remove_file(&log).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&log)
+                .status()
+                .unwrap()
+                .success()
+        );
+        unavailable();
+        fs::remove_file(&log).unwrap();
+        fs::remove_dir(parent).unwrap();
+        symlink(target, parent).unwrap();
+        unavailable();
+        assert_eq!(
+            open_cleanup_file(&Root::new("/"), "/dev/null")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn cleanup_accepts_the_shared_utc_grammar_and_skips_future_events() {
+        let host = tempfile::tempdir().unwrap();
+        let fixture =
+            include_str!("../../../../server/test/fixtures/cleanup-recent/timestamps.jsonl");
+        write(host.path(), LOGS[0], fixture);
+        let report = from_fixtures(host.path(), false);
+        assert_eq!(
+            report
+                .events
+                .iter()
+                .map(|e| e.what.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "skew limit",
+                "lowercase",
+                "UTC offset",
+                "negative zero offset",
+            ]
+        );
+        assert_eq!(report.skipped, 5);
+    }
+
+    #[test]
+    fn cleanup_keeps_a_full_line_at_the_tail_boundary_and_at_most_500_events() {
+        let host = tempfile::tempdir().unwrap();
+        let record = |what: String| serde_json::json!({"ts":"2026-12-06T00:00:00Z","node":"fixture","source":"sweep","what":what,"bytesFreed":20});
+        let padded = |records: String| {
+            let mut contents = b"prefix\n".to_vec();
+            contents.extend(records.as_bytes());
+            contents.resize(TAIL_BYTES as usize + b"prefix\n".len(), b'x');
+            write(host.path(), LOGS[0], contents);
+        };
+        let records = (0..501)
+            .map(|i| format!("{}\n", record(i.to_string())))
+            .collect();
+        padded(records);
+        let report = from_fixtures(host.path(), false);
+        assert_eq!(report.events.len(), 500);
+        assert_eq!(report.events[0].what, "500");
+        assert_eq!(report.events.last().unwrap().what, "1");
+        assert_eq!(report.skipped, 1);
+        assert!(report.truncated);
+
+        padded(format!("{}\n", record("boundary".into())));
+        let report = from_fixtures(host.path(), false);
+        assert_eq!(report.events.len(), 1);
+        assert_eq!(report.events[0].what, "boundary");
+        assert_eq!(report.skipped, 1);
     }
 }

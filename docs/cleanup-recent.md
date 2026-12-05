@@ -10,11 +10,14 @@ The default start is 24 hours before the request. The default and maximum limits
 The response contains `node`, `windowStartMs`, `events`, `sources`, `truncated` and `skipped`.
 Each event contains `ts`, `source`, `what` and `bytesFreed`.
 The newest events come first. The agent removes control characters from `what` and keeps up to 512 characters.
-A null `bytesFreed` means that the size is unknown.
+The UI must render `what` as plain text. A null `bytesFreed` means that the size is unknown.
 
 The agent reads fixed paths under its configured host root. It reads `/var/lib/agent-cleanup/events.jsonl` and rotations `.1` to `.3`.
-On macOS it also reads `/Library/Application Support/dynacom-mac-node/logs/cache-gc.log`. The Mac log gives estimated sizes.
+On macOS the event log path starts with `/private/var`. The agent also reads `/Library/Application Support/dynacom-mac-node/logs/cache-gc.log`. The Mac log gives estimated sizes. The agent skips Mac entries with invalid sizes.
 
 Each entry in `sources` gives the file name in `name`, its `available` status, `oldestTs` from the part read, and a `note`.
-Missing files show `available: false` and `no cleanup record`. The agent reads at most the last 4 MiB of each file.
-`truncated` indicates a clipped tail, an unreadable file or more events than the limit. `skipped` counts malformed records in the part read.
+Missing files show `available: false` and `no cleanup record`. The agent refuses symbolic links and special files.
+The agent reads the last 4 MiB of each file and checks one preceding byte for a line boundary.
+`truncated` indicates a clipped tail, an unreadable file or more events than the limit. `skipped` counts rejected records in the part read.
+The agent skips lines over 8 KiB and records more than five minutes ahead of the request time.
+Timestamps use RFC 3339 with `T` or `t`, a UTC offset, and up to nine fractional digits. The agent rejects leap seconds.
