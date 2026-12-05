@@ -233,3 +233,35 @@ test("a poll through another process writes the shared store at most once a seco
   A.cancel(j1.id);
   A.cancel(j2.id);
 });
+
+test("mixed-owner job lists preserve the legacy queue array with linear payload size", async () => {
+  const file = path.join(tmp, `queue-list${n++}.db`);
+  const shared = () => ({ store: new JobStore(file), scope: "t", tickMs: 60_000 });
+  const local = new Jobs(1, 100, undefined, undefined, shared());
+  const peer = new Jobs(1, 100, undefined, undefined, shared());
+  const add = (jobs: Jobs, createdAt: number) => jobs.create("compare", "A queued job", async () => 1, undefined, never, { createdAt });
+  const measure = (count: number) => {
+    const list = local.list();
+    assert.equal(list.length, count);
+    const legacy = JSON.parse(JSON.stringify(list)) as { queue: { ahead: unknown[] } }[];
+    assert.equal(legacy.reduce((sum, job) => sum + job.queue.ahead.length, 0), 0);
+    for (const [i, job] of list.entries()) {
+      assert.deepEqual(job.queue, { position: count - i - 1, aheadCount: count - i - 1, ahead: [] });
+    }
+    return Buffer.byteLength(JSON.stringify(list));
+  };
+  try {
+    const first = add(local, 1);
+    const second = add(local, 2);
+    assert.deepEqual(second.queue?.ahead.map((job) => job.id), [first.id]);
+    assert.deepEqual(local.get(second.id)?.queue, second.queue);
+    assert.deepEqual(peer.get(second.id)?.queue, second.queue);
+    for (let i = 3; i <= 100; i++) add(i % 2 ? peer : local, i);
+    const small = measure(100);
+    for (let i = 101; i <= 200; i++) add(i % 2 ? peer : local, i);
+    assert.ok(measure(200) < small * 2.1);
+  } finally {
+    await local.interrupt();
+    await peer.interrupt();
+  }
+});

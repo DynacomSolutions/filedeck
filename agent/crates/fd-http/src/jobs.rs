@@ -500,7 +500,10 @@ impl Jobs {
         }
         if j.state == State::Queued {
             if let Some(position) = position {
-                m.insert("queue".into(), json!({"position": position}));
+                m.insert(
+                    "queue".into(),
+                    json!({"position": position, "aheadCount": position, "ahead": []}),
+                );
                 return Value::Object(m);
             }
             let mut order: Vec<usize> = (0..g.jobs.len()).collect();
@@ -520,7 +523,7 @@ impl Jobs {
                 .collect();
             m.insert(
                 "queue".into(),
-                json!({"position": ahead.len(), "ahead": ahead}),
+                json!({"position": ahead.len(), "aheadCount": ahead.len(), "ahead": ahead}),
             );
         }
         Value::Object(m)
@@ -723,7 +726,10 @@ mod tests {
         assert_eq!(vb["queue"]["ahead"].as_array().unwrap().len(), 1);
         let list = jobs.list();
         let listed = list.iter().find(|j| j["id"] == idb).unwrap();
-        assert_eq!(listed["queue"], json!({"position": 1}));
+        assert_eq!(
+            listed["queue"],
+            json!({"position": 1, "aheadCount": 1, "ahead": []})
+        );
         gate.notify_one();
         let end = Instant::now() + Duration::from_secs(5);
         let done = jobs.until_ended(&idb, end).await.unwrap();
@@ -763,6 +769,26 @@ mod tests {
         );
         assert!(jobs.dismiss(&idb));
         assert!(jobs.get(&idb).is_none());
+    }
+
+    #[tokio::test]
+    async fn list_queue_keeps_legacy_array_and_count() {
+        let jobs = Jobs::new(1, 0);
+        let gated = || {
+            let mut s = spec("size", Box::new(|_, _| Box::pin(async { Ok(Value::Null) })));
+            s.gate = Some(Box::pin(std::future::pending()));
+            s
+        };
+        let first = jobs.create(gated());
+        let second = jobs.create(gated());
+        assert_eq!(second["queue"]["ahead"][0]["id"], first["id"]);
+        let list = jobs.list();
+        let listed = list.iter().find(|j| j["id"] == second["id"]).unwrap();
+        assert_eq!(
+            listed["queue"],
+            json!({"position": 1, "aheadCount": 1, "ahead": []})
+        );
+        jobs.begin_stop();
     }
 
     #[tokio::test]

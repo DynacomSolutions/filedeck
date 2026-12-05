@@ -46,7 +46,7 @@ export interface JobView {
    */
   asRootUntil?: number;
   /** Queued jobs report their position. A single-job view also gives the jobs ahead. */
-  queue?: { position: number; ahead?: { id?: string; title?: string; state: JobState }[] };
+  queue?: { position: number; aheadCount: number; ahead: { id?: string; title?: string; state: JobState }[] };
 }
 
 /**
@@ -327,15 +327,14 @@ export class Jobs {
     setTimeout(fire, Math.min(Math.max(0, until - Date.now()), MAX_TIMER_MS)).unref();
   }
 
-  private view(j: Job, queue: "detail" | "none" | number = "detail"): JobView {
+  private view(j: Job, queue: "detail" | "none" = "detail"): JobView {
     const { run: _r, onDrop: _d, gated: _g, urgent: _u, abort: _a, big: _b, params: _p, dirty: _y, owner: _o, ...v } = j;
     const out: JobView = { ...v, progress: { ...j.progress } };
-    if (j.state === "queued" && typeof queue === "number") out.queue = { position: queue };
     if (j.state === "queued" && queue === "detail") {
       const all = [...this.jobs.values()].sort((a, b) => a.createdAt - b.createdAt);
       const me = all.indexOf(j);
       const ahead = all.filter((x, i) => x.state === "running" || (x.state === "queued" && i < me));
-      out.queue = { position: ahead.length, ahead: ahead.map((x) => ({ id: x.id, title: x.title, state: x.state })) };
+      out.queue = { position: ahead.length, aheadCount: ahead.length, ahead: ahead.map((x) => ({ id: x.id, title: x.title, state: x.state })) };
     }
     return out;
   }
@@ -345,15 +344,39 @@ export class Jobs {
    * With `owner`, only the jobs of that owner (a job without one is nobody's).
    */
   list(owner?: string): JobView[] {
-    const ordered = [...this.jobs.values()].sort((a, b) => a.createdAt - b.createdAt);
-    const own: JobView[] = [];
-    let position = ordered.filter((j) => j.state === "running").length;
-    for (const j of ordered) {
-      if (owner === undefined || j.owner === owner) own.push(this.view(j, position));
-      if (j.state === "queued") position++;
+    const ordered = [
+      ...Array.from(this.jobs.values(), (job) => ({ owner: job.owner, view: this.view(job, "none") })),
+      ...(this.shared?.store.list(this.shared.scope) ?? []).filter((r) => !this.jobs.has(r.id))
+        .map((row) => ({ owner: rowOwner(row), view: rowView(row) })),
+    ].sort((a, b) => a.view.createdAt - b.view.createdAt);
+    let position = ordered.filter(({ view }) => view.state === "running").length;
+    const visible: JobView[] = [];
+    for (const entry of ordered) {
+      const { view } = entry;
+      if (view.state === "queued") {
+        view.queue = { position, aheadCount: position, ahead: [] };
+        position++;
+      }
+      if (owner === undefined || entry.owner === owner) visible.push(view);
     }
-    const other = (this.shared?.store.list(this.shared.scope) ?? []).filter((r) => !this.jobs.has(r.id) && (owner === undefined || rowOwner(r) === owner)).map(rowView);
-    return [...own, ...other].sort((a, b) => b.createdAt - a.createdAt);
+    return visible.sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  private sharedView(row: JobRow, queue: "detail" | "none" = "detail"): JobView {
+    const view = rowView(row);
+    if (queue === "none" || view.state !== "queued") return view;
+    const listed = this.list();
+    const position = listed.find((j) => j.id === row.id)?.queue?.position;
+    if (position === undefined) {
+      // The row may have changed since the first read.
+      const ahead = view.queue?.ahead ?? [];
+      const count = view.queue?.position ?? ahead.length;
+      return { ...view, queue: { position: count, aheadCount: count, ahead } };
+    }
+    const ahead = listed.filter((j) => j.state === "running" || (j.state === "queued" && j.queue && j.queue.position < position))
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .map(({ id, title, state }) => ({ id, title, state }));
+    return { ...view, queue: { position, aheadCount: position, ahead } };
   }
 
   /** A queued or running job of `kind` whose params match: this process's own, or one only the shared store knows (another pod during a rollout). */
@@ -367,7 +390,7 @@ export class Jobs {
     };
     for (const j of this.jobs.values()) if (j.kind === kind && live(j.state) && ok(j.params)) return this.view(j);
     const r = this.shared?.store.list(this.shared.scope).find((x) => x.kind === kind && live(x.state) && !this.jobs.has(x.id) && ok(x.params));
-    return r && rowView(r);
+    return r && this.sharedView(r);
   }
 
   /**
@@ -406,7 +429,7 @@ export class Jobs {
     const j = this.jobs.get(id);
     if (j) return this.view(j, queue);
     const r = this.shared?.store.get(id, this.shared.scope);
-    return r && rowView(r);
+    return r && this.sharedView(r, queue);
   }
 
   cancel(id: string): JobView | undefined {
