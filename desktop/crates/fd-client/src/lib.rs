@@ -20,6 +20,8 @@ pub enum ClientError {
     Status { status: u16, message: String },
     #[error("invalid response JSON: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("The authenticated response could not be decoded.")]
+    AuthenticatedDecode,
     #[error(
         "This hub does not advertise support for dot-only device names. Update the hub to open this device."
     )]
@@ -372,14 +374,23 @@ impl ServerClient {
             };
             return Err(status_error(status, body, true));
         }
-        let body = resp
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| ClientError::Http(e.to_string()))?;
+        let body = resp.body_mut().read_to_string().map_err(|e| {
+            if self.token.is_some() {
+                ClientError::AuthenticatedDecode
+            } else {
+                ClientError::Http(e.to_string())
+            }
+        })?;
         if status >= 400 {
             return Err(status_error(status, body, false));
         }
-        Ok(serde_json::from_str(&body)?)
+        serde_json::from_str(&body).map_err(|e| {
+            if self.token.is_some() {
+                ClientError::AuthenticatedDecode
+            } else {
+                ClientError::Json(e)
+            }
+        })
     }
 }
 
@@ -859,6 +870,35 @@ mod tests {
             let request = wire.join().map_err(|_| "mock server panicked")??;
             assert!(request.to_ascii_lowercase().contains(token));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn authenticated_decode_errors_hide_the_response() -> Result<(), Box<dyn std::error::Error>> {
+        let token = "fds_IIIIIIIIIIIIIIIIIIIIII.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let client = ServerClient::new(
+            format!("http://{}", listener.local_addr()?),
+            Some(token.to_owned()),
+        );
+        let body = format!(r#"{{"nodes":"{token}"}}"#);
+        let wire = mock_http(
+            listener,
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        let Err(error) = client.list_nodes() else {
+            return Err("Malformed response succeeded.".into());
+        };
+        assert_eq!(
+            error.to_string(),
+            "The authenticated response could not be decoded."
+        );
+        assert!(!format!("{error:?}").contains(token));
+        let request = wire.join().map_err(|_| "mock server panicked")??;
+        assert!(request.contains(token));
         Ok(())
     }
 
