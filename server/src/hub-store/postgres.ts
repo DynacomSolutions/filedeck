@@ -155,6 +155,23 @@ async function checkPostgresGrants(session: PostgresSession): Promise<void> {
       SELECT c.oid, c.relname::text AS name, c.relkind = 'S' AS sequence
       FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
       WHERE n.nspname = 'filedeck' AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+    ), system_namespaces AS (
+      SELECT oid FROM pg_namespace WHERE nspname IN ('pg_catalog', 'information_schema')
+    ), system_acls AS (
+      SELECT 'pg_class'::regclass AS catalog, c.oid, 0 AS subid, c.relacl AS acl,
+        CASE WHEN n.nspname = 'information_schema' THEN 'SELECT' END AS public_default
+      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE c.relnamespace IN (SELECT oid FROM system_namespaces)
+      UNION ALL
+      SELECT 'pg_class'::regclass, c.oid, a.attnum, a.attacl, NULL
+      FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+      WHERE c.relnamespace IN (SELECT oid FROM system_namespaces) AND a.attacl IS NOT NULL
+      UNION ALL
+      SELECT 'pg_proc'::regclass, p.oid, 0, coalesce(p.proacl, acldefault('f', p.proowner)), 'EXECUTE'
+      FROM pg_proc p WHERE p.pronamespace IN (SELECT oid FROM system_namespaces)
+      UNION ALL
+      SELECT 'pg_type'::regclass, t.oid, 0, coalesce(t.typacl, acldefault('T', t.typowner)), 'USAGE'
+      FROM pg_type t WHERE t.typnamespace IN (SELECT oid FROM system_namespaces)
     )
     SELECT has_schema_privilege('filedeck', 'USAGE') AND NOT EXISTS (
       SELECT FROM expected e FULL JOIN objects o USING (name, sequence)
@@ -171,6 +188,71 @@ async function checkPostgresGrants(session: PostgresSession): Promise<void> {
             OR (NOT coalesce(p = ANY(e.privileges), false) AND has_any_column_privilege(o.oid, p))
           ELSE false END
       ) END
+    )
+    AND NOT has_schema_privilege('filedeck', 'USAGE WITH GRANT OPTION')
+    AND has_database_privilege(current_database(), 'CONNECT')
+    AND NOT has_database_privilege(current_database(), 'CONNECT WITH GRANT OPTION')
+    AND NOT EXISTS (
+      SELECT FROM pg_namespace n
+      WHERE n.nspname NOT IN ('filedeck', 'pg_catalog', 'information_schema')
+        AND has_schema_privilege(n.oid, 'USAGE')
+    )
+    AND NOT EXISTS (
+      SELECT FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname NOT IN ('filedeck', 'pg_catalog', 'information_schema')
+        AND CASE
+          WHEN c.relkind = 'S' THEN has_sequence_privilege(c.oid, 'USAGE, SELECT, UPDATE')
+          WHEN c.relkind IN ('r', 'p', 'v', 'm', 'f') THEN
+            has_table_privilege(c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER, MAINTAIN')
+            OR has_any_column_privilege(c.oid, 'SELECT, INSERT, UPDATE, REFERENCES')
+          ELSE false
+        END
+    )
+    AND NOT EXISTS (
+      SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+      WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND has_function_privilege(p.oid, 'EXECUTE')
+    )
+    AND NOT EXISTS (
+      SELECT FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+      LEFT JOIN pg_class c ON c.oid = t.typrelid
+      WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+        AND (c.oid IS NULL OR c.relkind = 'c') AND NOT (t.typcategory = 'A' AND t.typelem <> 0)
+        AND has_type_privilege(t.oid, 'USAGE')
+    )
+    AND NOT EXISTS (
+      SELECT FROM system_acls s CROSS JOIN LATERAL aclexplode(s.acl) a
+      LEFT JOIN pg_init_privs i ON i.classoid = s.catalog AND i.objoid = s.oid AND i.objsubid = s.subid
+        AND i.privtype = 'i'
+      WHERE a.grantee = 0 AND NOT (
+        (s.oid < 16384 AND s.public_default IS NOT NULL AND a.privilege_type = s.public_default)
+        OR EXISTS (
+          SELECT FROM aclexplode(i.initprivs) initial WHERE initial.grantee = 0
+            AND initial.privilege_type = a.privilege_type AND initial.is_grantable = a.is_grantable
+        )
+      )
+    )
+    AND NOT EXISTS (
+      SELECT FROM pg_default_acl d CROSS JOIN LATERAL aclexplode(d.defaclacl) a
+      WHERE a.grantee IN (0, current_user::regrole)
+    )
+    AND NOT EXISTS (
+      SELECT FROM pg_foreign_server s WHERE has_server_privilege(s.oid, 'USAGE')
+    )
+    AND NOT EXISTS (
+      SELECT FROM pg_foreign_data_wrapper w WHERE has_foreign_data_wrapper_privilege(w.oid, 'USAGE')
+    )
+    AND NOT EXISTS (
+      SELECT FROM pg_largeobject_metadata m CROSS JOIN LATERAL aclexplode(m.lomacl) a
+      WHERE a.grantee = 0
+    )
+    AND NOT EXISTS (
+      SELECT FROM pg_shdepend d CROSS JOIN pg_database b
+      WHERE b.datname = current_database() AND d.dbid IN (0, b.oid)
+        AND d.refclassid = 'pg_authid'::regclass AND d.refobjid = current_user::regrole
+        AND d.deptype IN ('a', 'o')
+        AND NOT (d.classid = 'pg_database'::regclass AND d.objid = b.oid)
+        AND NOT (d.classid = 'pg_namespace'::regclass AND d.objid = 'filedeck'::regnamespace)
+        AND NOT (d.classid = 'pg_class'::regclass AND d.objid IN (SELECT oid FROM objects))
     ) AS valid
   `, [JSON.stringify(runtimeTablePrivileges), runtimeSequences]);
   if (rows[0]?.valid !== true) throw new Error("FileDeck Postgres runtime grants do not match the grant policy");

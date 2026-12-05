@@ -109,6 +109,37 @@ test("Postgres integration: concurrent migration and restricted runtime", {
         }
       });
 
+      await t.test("runtime startup refuses privileges outside FileDeck and default grants", async () => {
+        const role = escapeIdentifier(runtimeRole);
+        await migrator.query(`
+          CREATE TABLE public.runtime_grant_probe (id integer);
+          CREATE SEQUENCE public.runtime_sequence_probe;
+          CREATE FUNCTION public.runtime_routine_probe() RETURNS integer LANGUAGE sql AS 'SELECT 1';
+        `);
+        try {
+          for (const [grant, revoke] of [
+            [`GRANT UPDATE ON public.runtime_grant_probe TO ${role}`, `REVOKE UPDATE ON public.runtime_grant_probe FROM ${role}`],
+            ["GRANT USAGE ON SEQUENCE public.runtime_sequence_probe TO PUBLIC", "REVOKE USAGE ON SEQUENCE public.runtime_sequence_probe FROM PUBLIC"],
+            ["GRANT EXECUTE ON FUNCTION public.runtime_routine_probe() TO PUBLIC", "REVOKE EXECUTE ON FUNCTION public.runtime_routine_probe() FROM PUBLIC"],
+            [`ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT UPDATE ON TABLES TO ${role}`,
+              `ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE UPDATE ON TABLES FROM ${role}`],
+          ]) {
+            await migrator.query(grant!);
+            try {
+              await assert.rejects(openPostgresRuntime(loadPostgresConnection(env)), /runtime grants do not match/);
+            } finally {
+              await migrator.query(revoke!);
+            }
+          }
+        } finally {
+          await migrator.query(`
+            DROP FUNCTION public.runtime_routine_probe();
+            DROP SEQUENCE public.runtime_sequence_probe;
+            DROP TABLE public.runtime_grant_probe;
+          `);
+        }
+      });
+
       await t.test("both startups reject an existing runtime-owned table", async () => {
         const role = escapeIdentifier(runtimeRole);
         await migrator.query(`GRANT CREATE ON SCHEMA filedeck TO ${role}`);

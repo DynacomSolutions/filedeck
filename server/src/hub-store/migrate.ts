@@ -28,7 +28,7 @@ export async function migrateHubStore(database: PostgresDatabase, runtimeRole: s
     await tx.query(`
       REVOKE CREATE, TEMPORARY ON DATABASE ${db} FROM PUBLIC, ${role};
       GRANT CONNECT ON DATABASE ${db} TO ${role};
-      REVOKE CREATE ON SCHEMA public FROM PUBLIC, ${role};
+      REVOKE ALL ON SCHEMA public FROM PUBLIC, ${role};
       ALTER DEFAULT PRIVILEGES REVOKE ALL ON TABLES FROM PUBLIC, ${role};
       ALTER DEFAULT PRIVILEGES REVOKE ALL ON SEQUENCES FROM PUBLIC, ${role};
       ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC, ${role};
