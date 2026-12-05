@@ -222,7 +222,20 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
    Require the web NetworkPolicy in the deployed chart and proof that only authorised gateway peers reach the web port.
    Verify the authorised edge path and denial from an ordinary pod to the Service and each hub.
    Verify trusted hops and header replacement. Keep tailnet sign-in disabled until the approved identity proxy is available.
-   Protect the SQLite claim and PV against pruning. Record the current Service revision and exact DNS records for rollback.
+   Set `vault.persistence.protectFromPruning` to `true` in the approved SQLite sync before cutover.
+   Verify the live SQLite claim and its bound PV before you proceed.
+
+   ```bash
+   sqlite_pv=$(kubectl -n "$NS" get pvc "$SQLITE_CLAIM" -o jsonpath='{.spec.volumeName}') &&
+     test -n "$sqlite_pv" &&
+     kubectl get pv "$sqlite_pv" -o jsonpath='{.spec.persistentVolumeReclaimPolicy}{"\n"}' &&
+     kubectl -n "$NS" get pvc "$SQLITE_CLAIM" \
+       -o jsonpath='{.metadata.annotations.argocd\.argoproj\.io/sync-options}{"\n"}'
+   ```
+
+   Require `Retain` on the first line and `Prune=false,Delete=false` on the second line.
+   Stop the cutover if either value differs or the claim has no bound volume.
+   Record the current Service revision and exact DNS records for rollback.
    Capture the Argo hook status from step 17 after each sync, including the cutover syncs.
    Inventory all configured store paths, existing companion files and feature flags. Preserve the accepted SFTP host keys.
    Run the controlled migrator before warming either hub. Its invocation is **to be built by item 1**.
