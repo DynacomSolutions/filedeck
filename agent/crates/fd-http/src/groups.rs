@@ -553,18 +553,6 @@ pub(crate) fn start_fill(state: &AppState) {
                 pending.finish(candidate, state, Instant::now());
                 continue;
             }
-            let repair = crate::sizes::lock(&watching.cache_repairs).ready(Instant::now());
-            if let Some(candidate) = repair {
-                let job =
-                    sizes.start_fill_scan(&candidate.path, None, Some(candidate.target.clone()));
-                let state = fill_state(&sizes, &job).await;
-                crate::sizes::lock(&watching.cache_repairs).finish(
-                    candidate,
-                    state,
-                    Instant::now(),
-                );
-                continue;
-            }
             if rules_pending {
                 rules_pending = false;
                 let me = Arc::clone(&g);
@@ -585,6 +573,18 @@ pub(crate) fn start_fill(state: &AppState) {
                     let state = fill_state(&sizes, &job).await;
                     rules.finish(candidate, state, Instant::now());
                 }
+                continue;
+            }
+            let repair = crate::sizes::lock(&watching.cache_repairs).ready(Instant::now());
+            if let Some(candidate) = repair {
+                let job =
+                    sizes.start_fill_scan(&candidate.path, None, Some(candidate.target.clone()));
+                let state = fill_state(&sizes, &job).await;
+                crate::sizes::lock(&watching.cache_repairs).finish(
+                    candidate,
+                    state,
+                    Instant::now(),
+                );
                 continue;
             }
             let repair_at = crate::sizes::lock(&watching.cache_repairs)

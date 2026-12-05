@@ -303,6 +303,45 @@ async fn the_mount_fill_also_supplies_sizes_for_group_rules() {
 }
 
 #[tokio::test]
+async fn configured_group_sizes_run_before_queued_cache_repairs() {
+    let f = fixture(r#"{"w":[{"name":"Cold group","paths":["/t/c"]}]}"#, "off");
+    scan(&f.app, "/t/a").await;
+    std::fs::remove_file(f._tmp.path().join("root/t/a/f")).unwrap();
+    let (status, _, cached) = call(
+        &f.app,
+        "GET",
+        "/api/du?path=/t/a&cachedOnly=1",
+        &auth(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cached["stale"], true);
+
+    f.state.start_watching().await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (_, _, answer) = call(&f.app, "GET", "/api/jobs", &auth(), None).await;
+            let mut scans = answer["jobs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|j| j["origin"] == "groups")
+                .collect::<Vec<_>>();
+            if scans.len() == 2 && scans.iter().all(|j| j["state"] == "done") {
+                scans.sort_by_key(|j| j["createdAt"].as_i64().unwrap());
+                assert_eq!(scans[0]["path"], "/t/c");
+                assert_eq!(scans[1]["path"], "/t/a");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn cached_du_lists_subvolume_rows_on_the_same_mount() {
     let f = fixture(RULES, "off");
     let base = f._tmp.path();
