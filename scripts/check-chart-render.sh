@@ -42,41 +42,82 @@ assert pre_stop_ms + hard_ms <= 100_000, (pre_stop_ms, hard_ms)
 assert pod["terminationGracePeriodSeconds"] * 1000 - pre_stop_ms - hard_ms >= 20_000
 '
 
-# Gateway passes the attributes to Envoy. An empty value emits a bare cookie attribute.
-helm template t k8s --set hub.replicas=2 --set mapping.enabled=true \
-  --set mapping.host=files.example.org -s templates/httproute.yaml | python3 -c '
-from http.cookies import SimpleCookie
+# Translate the Helm resources with the same Envoy Gateway version that runs at the edge.
+# The Gateway fixture supplies the parent of the route for the offline translation.
+gateway_resources() {
+  cat <<'YAML'
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: envoy
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: edge
+  namespace: envoy-gateway-system
+spec:
+  gatewayClassName: envoy
+  listeners:
+  - name: http
+    protocol: HTTP
+    port: 80
+---
+YAML
+  helm template t k8s --namespace envoy-gateway-system --set hub.replicas=2 \
+    --set mapping.enabled=true --set mapping.host=files.example.org \
+    -s templates/httproute.yaml -s templates/hub.yaml
+}
+
+check_gateway() {
+  python3 -c '
 import sys, yaml
 
-docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
-route = next(d for d in docs if d["kind"] == "HTTPRoute")
-policy = next(d for d in docs if d["kind"] == "BackendTrafficPolicy")
-assert any(
-    ref["kind"] == "HTTPRoute" and ref["name"] == route["metadata"]["name"]
-    for ref in policy["spec"]["targetRefs"]
-)
-balance = policy["spec"]["loadBalancer"]
-assert balance["type"] == "ConsistentHash"
-hash_policy = balance["consistentHash"]
-assert hash_policy["type"] == "Cookie"
-cookie = hash_policy["cookie"]
-name = cookie["name"]
-assert name.startswith("__Host-"), name
+configs = yaml.safe_load(sys.stdin)["xds"]["envoy-gateway-system/edge"]["configs"]
+routes = next(c["dynamicRouteConfigs"] for c in configs if c["@type"].endswith(".RoutesConfigDump"))
+route, = [
+    route["route"]
+    for entry in routes
+    for host in entry["routeConfig"]["virtualHosts"]
+    if "files.example.org" in host["domains"]
+    for route in host["routes"]
+]
+cookie, = [rule["cookie"] for rule in route["hashPolicy"] if "cookie" in rule]
+assert cookie["name"].startswith("__Host-"), cookie
 assert cookie["ttl"] == "86400s", cookie
-attributes = cookie["attributes"]
-assert all(key.lower() != "domain" for key in cookie), cookie
-assert all(key.lower() != "domain" for key in attributes), attributes
-
-# Use a sample value to parse the Set-Cookie fields Envoy would send.
-header = "; ".join([f"{name}=sample", *(
-    f"{key}={value}" if value else key for key, value in attributes.items()
-)])
-emitted = SimpleCookie(header)[name]
-assert emitted["path"] == "/", header
-assert emitted["secure"] is True, header
-assert emitted["samesite"] == "Lax", header
-assert policy["spec"]["healthCheck"]["active"]["http"]["path"] == "/readyz"
+attributes = {attribute["name"].lower(): attribute.get("value", "") for attribute in cookie.get("attributes", [])}
+assert "secure" in attributes and attributes["secure"] == "", "Envoy cookie must carry the bare Secure attribute"
+# Envoy supports a dedicated path field as well as an attribute.
+paths = [path for path in (cookie.get("path"), attributes.get("path")) if path is not None]
+assert paths == ["/"], cookie
+assert attributes.get("samesite") == "Lax", cookie
+assert "domain" not in cookie and "domain" not in attributes, cookie
+clusters = next(c["dynamicActiveClusters"] for c in configs if c["@type"].endswith(".ClustersConfigDump"))
+backend = next(entry["cluster"] for entry in clusters if entry["cluster"]["name"] == route["cluster"])
+assert backend["commonLbConfig"]["healthyPanicThreshold"].get("value", 0) == 0, backend
+health_check, = backend["healthChecks"]
+assert health_check["httpHealthCheck"]["path"] == "/readyz", health_check
 '
+}
+
+resources=$(gateway_resources)
+translate=(egctl x translate --add-missing-resources --to xds -o yaml -f /dev/stdin)
+xds=$("${translate[@]}" <<<"$resources")
+check_gateway <<<"$xds"
+
+# Prove the same check rejects a route that omits Secure.
+without_secure=$(sed '/^[[:space:]]*Secure: ""$/d' <<<"$resources")
+xds_without_secure=$("${translate[@]}" <<<"$without_secure")
+if failure=$(check_gateway <<<"$xds_without_secure" 2>&1); then
+  echo "Gateway cookie check accepted a route without Secure" >&2
+  exit 1
+fi
+if [[ "$failure" != *"Envoy cookie must carry the bare Secure attribute"* ]]; then
+  printf '%s\n' "$failure" >&2
+  exit 1
+fi
 
 # The vault check runs only for an existing claim and follows the hub's node and image.
 vault_render=(helm template t k8s --namespace dynacom)
