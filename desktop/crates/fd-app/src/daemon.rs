@@ -1,23 +1,13 @@
-//! macOS part of the local daemon: LaunchAgent control for `FileDeck.app`.
+//! Where the bundled `filedeckd` lives, and the command-line modes of the app.
 //!
 //! The app bundle ships `filedeckd` next to the app binary
 //! (`FileDeck.app/Contents/MacOS/filedeckd`) and a migration helper in
-//! `Contents/Resources`. This module finds both and starts or stops the bundled
-//! daemon through `launchctl`. The migration helper has no UI. The owner runs it
-//! once from the command line (`--migrate-daemon`). It compiles on every target. Everything that touches the
-//! system goes through [`Layout`] and [`Runner`], so tests run on Linux.
+//! `Contents/Resources`. This module finds both. The app starts and stops the daemon itself, one
+//! for each shared server (see [`crate::sharing`]). The migration helper has no UI. The owner runs
+//! it once from the command line (`--migrate-daemon`). It compiles on every target.
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
-use std::time::Duration;
-
-/// Label of the LaunchAgent that runs the bundled daemon.
-pub const AGENT_LABEL: &str = "solutions.dynacom.filedeck.agent";
-/// Default listen port of `filedeckd`.
-pub const DEFAULT_PORT: u16 = 8080;
 
 /// Paths that the daemon manager reads. Tests build their own.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,193 +50,6 @@ impl Layout {
         let app = contents.parent()?.to_path_buf();
         let is_app = app.extension().is_some_and(|e| e == "app");
         (is_app && contents.file_name().is_some_and(|n| n == "Contents")).then_some(app)
-    }
-
-    /// `~/Library/LaunchAgents/solutions.dynacom.filedeck.agent.plist`.
-    pub fn agent_plist(&self) -> PathBuf {
-        self.home
-            .join("Library")
-            .join("LaunchAgents")
-            .join(format!("{AGENT_LABEL}.plist"))
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DaemonStatus {
-    pub bundled_present: bool,
-    pub agent_plist: bool,
-    pub healthy: bool,
-}
-
-/// True when something on `127.0.0.1:port` answers `GET /healthz` with 200.
-pub fn health_ok(port: u16) -> bool {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(300)) else {
-        return false;
-    };
-    let wait = Some(Duration::from_millis(500));
-    if stream.set_read_timeout(wait).is_err() || stream.set_write_timeout(wait).is_err() {
-        return false;
-    }
-    let req = "GET /healthz HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
-    if stream.write_all(req.as_bytes()).is_err() {
-        return false;
-    }
-    let mut head = [0_u8; 32];
-    let mut got = 0;
-    while got < head.len() {
-        match stream.read(&mut head[got..]) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => got += n,
-        }
-    }
-    let head = String::from_utf8_lossy(&head[..got]);
-    head.starts_with("HTTP/1.") && head.split_whitespace().nth(1) == Some("200")
-}
-
-pub fn probe(layout: &Layout, healthy: bool) -> DaemonStatus {
-    DaemonStatus {
-        bundled_present: layout.bundled_daemon().is_file(),
-        agent_plist: layout.agent_plist().is_file(),
-        healthy,
-    }
-}
-
-/// Exit code and combined output of one command.
-pub type RunResult = Result<(i32, String), String>;
-
-/// Runs system commands. Tests replace it.
-pub trait Runner: Send + Sync {
-    fn run(&self, program: &str, args: &[String]) -> RunResult;
-}
-
-#[derive(Debug, Default)]
-pub struct SystemRunner;
-
-impl Runner for SystemRunner {
-    fn run(&self, program: &str, args: &[String]) -> RunResult {
-        let out = Command::new(program)
-            .args(args)
-            .output()
-            .map_err(|e| format!("cannot run {program}: {e}"))?;
-        let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-        text.push_str(&String::from_utf8_lossy(&out.stderr));
-        Ok((out.status.code().unwrap_or(-1), text))
-    }
-}
-
-/// Result of a Start or Stop action. The card shows it only when it failed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Outcome {
-    pub ok: bool,
-    pub message: String,
-}
-
-impl Outcome {
-    pub fn ok(message: impl Into<String>) -> Self {
-        Self {
-            ok: true,
-            message: message.into(),
-        }
-    }
-    pub fn err(message: impl Into<String>) -> Self {
-        Self {
-            ok: false,
-            message: message.into(),
-        }
-    }
-}
-
-/// Last `n` non-empty lines of `text`.
-fn tail(text: &str, n: usize) -> String {
-    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    lines[lines.len().saturating_sub(n)..].join("\n")
-}
-
-fn args(list: &[&str]) -> Vec<String> {
-    list.iter().map(|s| (*s).to_owned()).collect()
-}
-
-/// Everything the Settings card needs to act on the daemon.
-#[derive(Clone)]
-pub struct DaemonCtl {
-    pub layout: Layout,
-    pub runner: Arc<dyn Runner>,
-    pub port: u16,
-}
-
-impl DaemonCtl {
-    pub fn system() -> Self {
-        Self {
-            layout: Layout::system(),
-            runner: Arc::new(SystemRunner),
-            port: std::env::var("PORT")
-                .ok()
-                .and_then(|p| p.parse().ok())
-                .unwrap_or(DEFAULT_PORT),
-        }
-    }
-
-    pub fn status(&self) -> DaemonStatus {
-        probe(&self.layout, health_ok(self.port))
-    }
-
-    fn gui_domain(&self) -> Result<String, String> {
-        let (code, out) = self.runner.run("id", &args(&["-u"]))?;
-        let uid = out.trim();
-        if code != 0 || uid.is_empty() || !uid.chars().all(|c| c.is_ascii_digit()) {
-            return Err(format!("cannot read the user id: {}", tail(&out, 1)));
-        }
-        Ok(format!("gui/{uid}"))
-    }
-
-    /// Starts the bundled daemon through its LaunchAgent.
-    pub fn start_bundled(&self) -> Outcome {
-        if !self.layout.bundled_daemon().is_file() {
-            return Outcome::err(
-                "The bundled filedeckd is missing. Use the packaged FileDeck.app.",
-            );
-        }
-        let plist = self.layout.agent_plist();
-        if !plist.is_file() {
-            return Outcome::err("The LaunchAgent is not installed.");
-        }
-        let domain = match self.gui_domain() {
-            Ok(d) => d,
-            Err(e) => return Outcome::err(e),
-        };
-        let target = format!("{domain}/{AGENT_LABEL}");
-        // kickstart works when the agent is loaded; bootstrap loads it first otherwise
-        let kick = args(&["kickstart", "-k", &target]);
-        if let Ok((0, _)) = self.runner.run("launchctl", &kick) {
-            return Outcome::ok("Bundled daemon started.");
-        }
-        let boot = args(&["bootstrap", &domain, &plist.display().to_string()]);
-        match self.runner.run("launchctl", &boot) {
-            Ok((0, _)) => Outcome::ok("Bundled daemon loaded and started."),
-            Ok((code, out)) => Outcome::err(format!(
-                "launchctl bootstrap failed ({code}): {}",
-                tail(&out, 3)
-            )),
-            Err(e) => Outcome::err(e),
-        }
-    }
-
-    /// Stops the bundled daemon. KeepAlive means `bootout` is the only clean stop.
-    pub fn stop_bundled(&self) -> Outcome {
-        let domain = match self.gui_domain() {
-            Ok(d) => d,
-            Err(e) => return Outcome::err(e),
-        };
-        let target = format!("{domain}/{AGENT_LABEL}");
-        match self.runner.run("launchctl", &args(&["bootout", &target])) {
-            Ok((0, _)) => Outcome::ok("Bundled daemon stopped."),
-            Ok((code, out)) => Outcome::err(format!(
-                "launchctl bootout failed ({code}): {}",
-                tail(&out, 3)
-            )),
-            Err(e) => Outcome::err(e),
-        }
     }
 }
 
@@ -340,7 +143,6 @@ fn exec_or_wait(cmd: &mut Command) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
     struct Scratch(PathBuf);
 
@@ -367,40 +169,6 @@ mod tests {
         }
     }
 
-    /// Records calls and answers from a script of (exit code, output).
-    struct Fake {
-        calls: Mutex<Vec<String>>,
-        answers: Mutex<Vec<(i32, String)>>,
-    }
-
-    impl Fake {
-        fn new(answers: &[(i32, &str)]) -> Arc<Self> {
-            Arc::new(Self {
-                calls: Mutex::new(Vec::new()),
-                answers: Mutex::new(
-                    answers
-                        .iter()
-                        .rev()
-                        .map(|(c, o)| (*c, (*o).to_owned()))
-                        .collect(),
-                ),
-            })
-        }
-        fn calls(&self) -> Vec<String> {
-            self.calls.lock().map(|c| c.clone()).unwrap_or_default()
-        }
-    }
-
-    impl Runner for Fake {
-        fn run(&self, program: &str, args: &[String]) -> RunResult {
-            if let Ok(mut c) = self.calls.lock() {
-                c.push(format!("{program} {}", args.join(" ")));
-            }
-            let next = self.answers.lock().ok().and_then(|mut a| a.pop());
-            next.ok_or_else(|| "no answer scripted".to_owned())
-        }
-    }
-
     fn bundle(s: &Scratch) -> Layout {
         s.touch("FileDeck.app/Contents/MacOS/filedeck");
         s.touch("FileDeck.app/Contents/MacOS/filedeckd");
@@ -421,29 +189,11 @@ mod tests {
         );
         assert!(l.migration_script().is_file());
         assert_eq!(l.app_bundle(), Some(s.0.join("FileDeck.app")));
-        assert!(
-            l.agent_plist()
-                .ends_with("Library/LaunchAgents/solutions.dynacom.filedeck.agent.plist")
-        );
         let loose = Layout {
             exe: PathBuf::from("/usr/bin/filedeck-desktop"),
             ..l
         };
         assert_eq!(loose.app_bundle(), None);
-    }
-
-    #[test]
-    fn detects_the_bundle_and_agent_state() {
-        let s = Scratch::new("detect");
-        let l = bundle(&s);
-        let clean = probe(&l, false);
-        assert!(clean.bundled_present);
-        assert!(!clean.agent_plist);
-        assert!(!clean.healthy);
-
-        s.touch("home/Library/LaunchAgents/solutions.dynacom.filedeck.agent.plist");
-        let mine = probe(&l, true);
-        assert!(mine.agent_plist && mine.healthy);
     }
 
     #[test]
@@ -469,78 +219,5 @@ mod tests {
         };
         assert_eq!(run_cli(CliAction::Daemon(Vec::new()), &l), 2);
         assert_eq!(run_cli(CliAction::Migrate(Vec::new()), &l), 2);
-    }
-
-    #[test]
-    fn start_needs_plist_then_kickstarts() {
-        let s = Scratch::new("start");
-        let l = bundle(&s);
-        let fake = Fake::new(&[(0, "501\n"), (0, "")]);
-        let ctl = DaemonCtl {
-            layout: l.clone(),
-            runner: fake.clone(),
-            port: 1,
-        };
-        assert!(!ctl.start_bundled().ok, "no plist yet");
-        assert!(fake.calls().is_empty());
-
-        s.touch("home/Library/LaunchAgents/solutions.dynacom.filedeck.agent.plist");
-        let out = ctl.start_bundled();
-        assert!(out.ok, "{out:?}");
-        assert_eq!(
-            fake.calls(),
-            vec![
-                "id -u".to_owned(),
-                "launchctl kickstart -k gui/501/solutions.dynacom.filedeck.agent".to_owned()
-            ]
-        );
-    }
-
-    #[test]
-    fn start_bootstraps_when_not_loaded_and_stop_boots_out() {
-        let s = Scratch::new("boot");
-        let l = bundle(&s);
-        s.touch("home/Library/LaunchAgents/solutions.dynacom.filedeck.agent.plist");
-        let fake = Fake::new(&[
-            (0, "501\n"),
-            (113, "not found"),
-            (0, ""),
-            (0, "501\n"),
-            (0, ""),
-        ]);
-        let ctl = DaemonCtl {
-            layout: l,
-            runner: fake.clone(),
-            port: 1,
-        };
-        assert!(ctl.start_bundled().ok);
-        assert!(ctl.stop_bundled().ok);
-        let calls = fake.calls();
-        assert!(calls[2].starts_with("launchctl bootstrap gui/501 "));
-        assert_eq!(
-            calls[4],
-            "launchctl bootout gui/501/solutions.dynacom.filedeck.agent"
-        );
-    }
-
-    #[test]
-    fn health_probe_reads_status_line() {
-        use std::net::TcpListener;
-        let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
-            return;
-        };
-        let Ok(addr) = listener.local_addr() else {
-            return;
-        };
-        let handle = std::thread::spawn(move || {
-            if let Ok((mut conn, _)) = listener.accept() {
-                let mut buf = [0_u8; 256];
-                let _ = conn.read(&mut buf);
-                let _ = conn.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok");
-            }
-        });
-        assert!(health_ok(addr.port()));
-        let _ = handle.join();
-        assert!(!health_ok(addr.port()), "listener is gone");
     }
 }

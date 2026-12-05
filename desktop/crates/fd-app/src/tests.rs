@@ -9,7 +9,6 @@ use fd_client::{
 use rune::{Env, Runtime, TextEdit};
 
 use crate::config::ConfigStore;
-use crate::daemon::{self, DaemonCtl};
 use crate::local::DeviceInfo;
 use crate::multiwin::{self, Incoming, LaunchArgs, Spawner, TabSpec, Transport};
 use crate::state::{Conn, Connector, Source};
@@ -108,10 +107,8 @@ fn device() -> DeviceInfo {
     }
 }
 
-fn ctl() -> DaemonCtl {
-    let mut ctl = DaemonCtl::system();
-    ctl.port = 1;
-    ctl
+fn ctl() -> Arc<dyn crate::sharing::ShareHost> {
+    Arc::new(crate::sharing::fake::FakeHost::default())
 }
 
 fn scratch(name: &str) -> std::path::PathBuf {
@@ -155,7 +152,7 @@ fn first_run_opens_this_device_in_browse_with_no_server_and_no_daemon() {
         .collect();
     assert_eq!(names, ["docs", "notes.md"], "real folders, no server");
     assert!(rt.find(&format!("entry-{}/docs", home.display())).is_some());
-    assert!(!rt.state.local_running(), "no daemon was needed");
+    assert!(rt.state.share_runs.is_empty(), "no service was needed");
     assert_eq!(counts.nodes.load(Ordering::SeqCst), 0, "no call was made");
 
     // the Devices page still offers the first server
@@ -492,42 +489,39 @@ fn cleanup_item_is_ticked_and_approved_through_the_worker() {
     assert!(rt.state.status_message.contains("Queued trash job"));
 }
 
-struct ScriptedRunner;
-
-impl daemon::Runner for ScriptedRunner {
-    fn run(&self, _program: &str, _args: &[String]) -> daemon::RunResult {
-        Ok((0, "501\n".to_owned()))
-    }
-}
-
 #[test]
-fn the_sharing_card_is_clean_and_has_no_legacy_daemon_ui() {
+fn the_sharing_card_has_no_start_or_stop_and_keeps_the_folder_and_status() {
     let mut state = AppState::empty_demo();
-    state.daemon_ctl = DaemonCtl {
-        layout: daemon::Layout {
-            exe: "/nonexistent/FileDeck.app/Contents/MacOS/filedeck".into(),
-            home: "/nonexistent/home".into(),
-        },
-        runner: Arc::new(ScriptedRunner),
-        port: 1,
-    };
-    state.refresh_daemon();
     state.set_tab(Tab::Settings);
     let rt = runtime(state, (700.0, 900.0));
     for key in [
         "card-sharing",
-        "pill-daemon-state",
-        "btn-daemon-start",
-        "btn-daemon-stop",
+        "sharing-summary",
+        "input-shared-path",
         "btn-save-path",
     ] {
         assert!(rt.find(key).is_some(), "{key} missing");
     }
-    assert!(rt.find("btn-daemon-replace").is_none());
-    let status = rt.state.local.clone();
-    assert!(status.is_some_and(|l| !l.running && !l.detail.bundled_present));
-    let text = rt.state.daemon_message.join(" ");
-    assert!(!text.contains("legacy") && !text.contains("Legacy"));
+    for key in [
+        "btn-daemon-start",
+        "btn-daemon-stop",
+        "btn-daemon-replace",
+        "pill-daemon-state",
+    ] {
+        assert!(rt.find(key).is_none(), "{key} must be gone");
+    }
+    let all: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| !e.exiting)
+        .filter_map(|e| e.text)
+        .collect();
+    assert!(
+        all.iter()
+            .any(|t| t == "Private. Not shared with any server.")
+    );
+    assert!(!all.iter().any(|t| t == "Start" || t == "Stop"), "{all:?}");
+    assert!(!all.iter().any(|t| t.to_lowercase().contains("legacy")));
 }
 
 #[test]

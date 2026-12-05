@@ -13,7 +13,6 @@ use fd_client::MockBackend;
 use rune::{Env, Runtime};
 
 use crate::config::{ConfigStore, ServerConfig};
-use crate::daemon::DaemonCtl;
 use crate::layout_tests::rasterise;
 use crate::local::{Control, DeviceInfo};
 use crate::worker::Jobs;
@@ -67,13 +66,11 @@ pub(crate) fn fixture(root: &Path) -> PathBuf {
 }
 
 pub(crate) fn state(home: &Path, phone: bool, dark: bool) -> AppState {
-    let mut ctl = DaemonCtl::system();
-    ctl.port = 1;
     let mut s = AppState::new(
         Arc::new(|_| Arc::new(MockBackend::sample())),
         ConfigStore::memory(),
         Jobs::inline(),
-        ctl,
+        Arc::new(crate::sharing::fake::FakeHost::default()),
         DeviceInfo {
             name: "thomas-laptop".to_owned(),
             platform: if phone { "Android" } else { "Linux" }.to_owned(),
@@ -88,9 +85,12 @@ pub(crate) fn state(home: &Path, phone: bool, dark: bool) -> AppState {
         name: "Office server".to_owned(),
         address: "https://files.office.example.com:8080".to_owned(),
         token: "demo-token".to_owned(),
-        agent_token: None,
+        agent_token: Some("0123456789abcdef".to_owned()),
         share_local: true,
+        share_port: None,
     });
+    // a desktop starts the sharing service of the shared server, as the app does at launch
+    s.start_sharing();
     s.fetch_server_nodes("server-1");
     s.set_local_home(&home.display().to_string());
     s.mac_titlebar = false;

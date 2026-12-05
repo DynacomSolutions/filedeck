@@ -1,23 +1,18 @@
-//! "This Device": the FileDeck daemon that runs on the device itself.
+//! "This Device": the device itself, its name and the folder that it shares.
 //!
-//! On macOS the bundled `filedeckd` runs as a LaunchAgent (see [`crate::daemon`]).
-//! On other desktops the app starts `filedeckd` as a child process. Phones and
-//! tablets cannot run a background daemon, so they only show the device and its
-//! storage folder.
+//! On a desktop the app starts a `filedeckd` child process for each server that gets this
+//! device (see [`crate::sharing`]). Phones and tablets cannot run a background daemon, so they
+//! only show the device and its storage folder.
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::process::Command;
 
 use crate::config::LocalSettings;
-use crate::daemon::{DaemonCtl, DaemonStatus, Outcome};
 
 /// What kind of daemon control this device has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Control {
-    /// macOS: the LaunchAgent that the app installs.
-    LaunchAgent,
-    /// Linux and Windows: a child process of the app.
+    /// A desktop: one child process of the app for each shared server.
     Process,
     /// Android and iOS: no background daemon.
     None,
@@ -26,8 +21,6 @@ pub enum Control {
 pub fn control() -> Control {
     if cfg!(any(target_os = "android", target_os = "ios")) {
         Control::None
-    } else if cfg!(target_os = "macos") {
-        Control::LaunchAgent
     } else {
         Control::Process
     }
@@ -120,155 +113,6 @@ pub fn effective_path(settings: &LocalSettings) -> String {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LocalStatus {
-    pub running: bool,
-    pub detail: DaemonStatus,
-}
-
-/// Reads the daemon state. Blocks for a short network probe, so only the worker calls it.
-pub fn probe(ctl: &DaemonCtl) -> LocalStatus {
-    let detail = ctl.status();
-    LocalStatus {
-        running: detail.healthy,
-        detail,
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Action {
-    Probe,
-    Start,
-    Stop,
-}
-
-static CHILD: Mutex<Option<Child>> = Mutex::new(None);
-
-/// The environment that `filedeckd` gets. The daemon listens on every interface, so it never
-/// starts without an agent token: a share with no token would be open to the whole network.
-pub fn daemon_env(
-    settings: &LocalSettings,
-    name: &str,
-    index: &Path,
-    port: u16,
-    token: Option<&str>,
-) -> Result<Vec<(&'static str, String)>, String> {
-    let token = token.map(str::trim).unwrap_or("");
-    if let Some(e) = crate::state::agent_token_problem(Some(token)) {
-        return Err(e);
-    }
-    Ok(vec![
-        ("FILEDECK_NODE", name.to_owned()),
-        ("FILEDECK_ROOT", effective_path(settings)),
-        ("FILEDECK_INDEX_DIR", index.display().to_string()),
-        ("PORT", port.to_string()),
-        ("FILEDECK_AGENT_TOKEN", token.to_owned()),
-    ])
-}
-
-fn spawn_daemon(
-    ctl: &DaemonCtl,
-    settings: &LocalSettings,
-    name: &str,
-    token: Option<&str>,
-) -> Outcome {
-    let mut guard = match CHILD.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
-    if let Some(child) = guard.as_mut()
-        && matches!(child.try_wait(), Ok(None))
-    {
-        return Outcome::ok("The daemon is already running.");
-    }
-    let bundled = ctl.layout.bundled_daemon();
-    let program: PathBuf = if bundled.is_file() {
-        bundled
-    } else {
-        PathBuf::from(if cfg!(windows) {
-            "filedeckd.exe"
-        } else {
-            "filedeckd"
-        })
-    };
-    let index = crate::config::config_dir(&crate::config::DirEnv::system())
-        .map(|d| d.join("index"))
-        .unwrap_or_else(|| PathBuf::from("filedeck-index"));
-    let env = match daemon_env(settings, name, &index, ctl.port, token) {
-        Ok(env) => env,
-        Err(e) => return Outcome::err(e),
-    };
-    let _ = std::fs::create_dir_all(&index);
-    let spawned = Command::new(&program)
-        .envs(env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-    match spawned {
-        Ok(child) => {
-            *guard = Some(child);
-            Outcome::ok("Daemon started.")
-        }
-        Err(e) => Outcome::err(format!(
-            "Could not start {}: {e}. Install filedeckd next to the app.",
-            program.display()
-        )),
-    }
-}
-
-fn kill_daemon() -> Outcome {
-    let mut guard = match CHILD.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
-    match guard.take() {
-        Some(mut child) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            Outcome::ok("Daemon stopped.")
-        }
-        None => Outcome::err("This app did not start the daemon, so it cannot stop it."),
-    }
-}
-
-/// Runs one action. Blocks, so only the worker calls it.
-pub fn run(
-    action: Action,
-    ctl: &DaemonCtl,
-    settings: &LocalSettings,
-    name: &str,
-    token: Option<&str>,
-) -> (LocalStatus, Option<Outcome>) {
-    let outcome = match (action, control()) {
-        (Action::Probe, _) => None,
-        // without an installed LaunchAgent, macOS runs the daemon as a child process
-        (Action::Start, Control::LaunchAgent) if ctl.layout.agent_plist().is_file() => {
-            Some(ctl.start_bundled())
-        }
-        (Action::Stop, Control::LaunchAgent) if ctl.layout.agent_plist().is_file() => {
-            Some(ctl.stop_bundled())
-        }
-        (Action::Start, Control::LaunchAgent | Control::Process) => {
-            Some(spawn_daemon(ctl, settings, name, token))
-        }
-        (Action::Stop, Control::LaunchAgent | Control::Process) => Some(kill_daemon()),
-        (_, Control::None) => Some(Outcome::err(
-            "This device cannot run a background daemon. Use a server to reach your files.",
-        )),
-    };
-    // a fresh process needs a moment to open its port
-    if matches!(action, Action::Start) && !matches!(control(), Control::None) {
-        for _ in 0..10 {
-            if ctl.status().healthy {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(150));
-        }
-    }
-    (probe(ctl), outcome)
-}
-
 /// Shortens a path for a card, keeping the end that matters.
 pub fn short_path(path: &str, max: usize) -> String {
     let count = path.chars().count();
@@ -300,19 +144,6 @@ mod tests {
             effective_path(&LocalSettings::default()),
             default_shared_path()
         );
-    }
-
-    #[test]
-    fn the_daemon_never_starts_without_an_access_token() {
-        let index = Path::new("/tmp/idx");
-        let s = LocalSettings::default();
-        assert!(daemon_env(&s, "dev", index, 8080, None).is_err());
-        assert!(daemon_env(&s, "dev", index, 8080, Some("  ")).is_err());
-        let env =
-            daemon_env(&s, "dev", index, 8080, Some(" 0123456789abcdef ")).unwrap_or_default();
-        assert!(env.contains(&("FILEDECK_AGENT_TOKEN", "0123456789abcdef".to_owned())));
-        assert!(daemon_env(&s, "dev", index, 8080, Some("short")).is_err());
-        assert!(env.contains(&("PORT", "8080".to_owned())));
     }
 
     #[test]
