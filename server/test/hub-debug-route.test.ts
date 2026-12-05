@@ -10,6 +10,8 @@ import { loadConfig } from "../src/config.ts";
  * call at the agent, which lets a debug route through without a claim. So the hub itself answers 403 to /api/nodes/<node>/api/debug/* unless the caller is a signed-in
  * administrator, and always with sign-in off. The fake agent below answers 200 to everything and records the paths it is asked for: a refused call must never arrive.
  */
+const API_TOKEN = "scoped-test-api-token";
+
 async function fixture(t: { after(fn: () => void): void }, auth: boolean, names = ["alpha"]) {
   const calls: { node: string; path: string }[] = [];
   const nodes = await Promise.all(names.map((node) => new Promise<string>((resolve) => {
@@ -19,7 +21,8 @@ async function fixture(t: { after(fn: () => void): void }, auth: boolean, names 
     } }, () => resolve(`${node}=http://127.0.0.1:${(s.address() as AddressInfo).port}`));
     t.after(() => s.close());
   })));
-  const hub = createHub(loadConfig({ FILEDECK_MODE: "hub", NODES: nodes.join(","), ...(auth ? { FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: "agent-secret", FILEDECK_ADMINS: "operator" } : {}),
+  const hub = createHub(loadConfig({ FILEDECK_MODE: "hub", NODES: nodes.join(","), ...(auth ? { FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: "agent-secret", FILEDECK_ADMINS: "operator",
+    FILEDECK_API_TOKEN: API_TOKEN, FILEDECK_API_TOKEN_SCOPES: "fs-read", FILEDECK_API_TOKEN_ACCOUNT: "operator" } : {}),
     FILEDECK_VAULT_FILE: ":memory:", FILEDECK_AUTH_FILE: ":memory:", FILEDECK_JOBS_FILE: ":memory:", FILEDECK_PUSH_FILE: ":memory:" }));
   t.after(() => hub.close());
   const sys = (name: string) => ({ cookie: `__Host-filedeck=${hub.auth!.sessions.create("sys", name)}` });
@@ -67,17 +70,24 @@ test("hub rejects malformed dot-node paths before proxying", async (t) => {
     assert.equal((await f.hub.request(`/api/dot-nodes/${segment}/`, { headers })).status, 200);
     assert.deepEqual(f.calls.slice(start).filter(({ path }) => !path.startsWith("/api/auth/")), [{ node, path: "/" }]);
   }
-  for (const suffix of ["", "%2e", "@.", "@..", "@%2e/api/fs/list", "@%2E/api/fs/list",
+  for (const suffix of ["", "%2e", "@%2e/api/fs/list", "@%2E/api/fs/list",
     "%40./api/fs/list", "%40../api/fs/list", "%2540%252e/api/fs/list", "@%252E/api/fs/list"]) {
     const start = f.calls.length;
     assert.equal((await f.hub.request(`/api/dot-nodes/${suffix}`, { headers })).status, 404, suffix);
     assert.deepEqual(f.calls.slice(start).filter(({ path }) => !path.startsWith("/api/auth/")), [], suffix);
   }
-  const restricted = f.virt("restricted");
+  const callers = {
+    administrator: headers,
+    restricted: f.virt("restricted"),
+    token: { "x-filedeck-token": API_TOKEN },
+  };
+  assert.equal((await f.hub.request("/api/info", { headers: callers.token })).status, 200);
   const start = f.calls.length;
-  for (const segment of ["@.", "@.."]) {
-    const result = await f.hub.request(`/api/dot-nodes/${segment}`, { headers: restricted });
-    assert.equal(result.status, 404, segment);
+  for (const [caller, headers] of Object.entries(callers)) {
+    for (const segment of ["@.", "@.."]) {
+      const result = await f.hub.request(`/api/dot-nodes/${segment}`, { headers });
+      assert.equal(result.status, 404, `${caller}: ${segment}`);
+    }
   }
   assert.deepEqual(f.calls.slice(start), []);
 });
