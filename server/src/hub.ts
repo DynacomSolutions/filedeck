@@ -1,3 +1,4 @@
+import type { DrainResult } from "./shutdown.ts";
 import { GroupIO } from "./group-io.ts";
 import { LoopHealth } from "./loop-health.ts";
 import { DiskHistoryStore, DiskSampler, historyRange, readCapacities } from "./disk-history.ts";
@@ -205,7 +206,7 @@ export async function pushBound(auth: HubAuth, key: string): Promise<"ok" | "wai
 }
 
 export function createHub(cfg: Config, injected?: Record<string, SourceBackend>, auditSink?: AuditSink, opts?: { now?: () => number; k8sReview?: PostReview; system?: SystemAuth; nodesWaitMs?: number; streamCheckMs?: number }) {
-  const app = new Hono() as Hono & { close(): Promise<void>; vault: Vault; vaultSwitch: VaultSwitch; leave(): Promise<void>; endStreams(): void; drainStreams(deadline: Promise<void>): Promise<"forced" | void>; auth?: HubAuth; streams?: LiveStreams; systemAuth?: AgentSystemAuth; presence?: SysPresence; nodeTargets: ReadonlyMap<string, Target>; accountChanged(before: Identity): Promise<void>; accountCalls: AccountCalls };
+  const app = new Hono() as Hono & { close(): Promise<void>; fenceWrites(): void; vault: Vault; vaultSwitch: VaultSwitch; leave(): Promise<void>; endStreams(): void; drainStreams(deadline: Promise<void>): Promise<DrainResult>; auth?: HubAuth; streams?: LiveStreams; systemAuth?: AgentSystemAuth; presence?: SysPresence; nodeTargets: ReadonlyMap<string, Target>; accountChanged(before: Identity): Promise<void>; accountCalls: AccountCalls };
   const longStreams = new StreamDrain(cfg.hubHaDrain);
   if (cfg.hubHaDrain) app.use("*", longStreams.admit);
   // Sign-in state, only with auth on (off, nothing is opened or created).
@@ -379,6 +380,16 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   let push: { store: PushStore; watch: PushWatch; listJobs: (who: Identity | undefined) => Promise<SourcedJob[]> } | undefined;
   const health = new LoopHealth();
   const diskHistory = new DiskHistoryStore(cfg.diskHistoryFile ?? ":memory:", cfg.diskHistory);
+  app.fenceWrites = () => {
+    // SQLite applies query_only to every write, including cached statements and reads that touch a row.
+    for (const store of [vault, auth?.db, diskHistory, jobsStore, push?.store]) {
+      try {
+        store?.fenceWrites();
+      } catch (error) {
+        console.error("hub: could not fence a store", error);
+      }
+    }
+  };
   app.close = async () => {
     closed = true;
     health.close();
@@ -657,7 +668,8 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   // Folder diff jobs run here: the hub reads both agents' listings and asks each agent to hash its own files.
   const diffs = registerHubDiff(app, agents, cfg.mode === "hub" ? cfg.diffDir : "", { mayUse });
   // Bulk copy/move/trash/delete/sync run as hub jobs (survive the browser closing, pausable, conflict policy).
-  opq = registerOps(app, agents, (n) => sources.has(n), cfg.jobsFile ? { store: new JobStore(cfg.jobsFile), leaseMs: 30_000 } : undefined, mayUse, mayChange);
+  const jobsStore = cfg.jobsFile ? new JobStore(cfg.jobsFile) : undefined;
+  opq = registerOps(app, agents, (n) => sources.has(n), jobsStore ? { store: jobsStore, leaseMs: 30_000 } : undefined, mayUse, mayChange);
   const ops = opq;
   /**
    * An account changed (password, keys, admin flag, machines, grants, sources, deletion, "end all sessions"): its epoch rises, which ends

@@ -71,6 +71,8 @@ export class AuthDb {
     }
   }
 
+  fenceWrites(): void { this.db.exec("PRAGMA query_only = ON"); }
+
   close() {
     this.db.close();
   }

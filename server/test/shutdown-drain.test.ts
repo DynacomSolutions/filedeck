@@ -13,6 +13,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { VaultSwitch, VaultWriteFailed } from "../src/vault-switch.ts";
 import { StreamDrain } from "../src/hub-ready.ts";
 import { installShutdown } from "../src/shutdown.ts";
 import { trackTimers } from "./timer-probe.ts";
@@ -247,6 +248,10 @@ for (const mode of ["clean", "cancelled", "forced"] as const) {
     const exited = deferred<number>();
     const log: string[] = [];
     const cancelled = deferred();
+    const write = deferred<unknown>();
+    const store = new VaultSwitch();
+    let cleanupStarted = false;
+    t.after(() => cleanupStarted ? undefined : store.close());
     t.mock.method(console, "error", (message: string) => log.push(message));
     app.use("*", streams.admit);
     app.get("/slow", async (c) => {
@@ -256,6 +261,11 @@ for (const mode of ["clean", "cancelled", "forced"] as const) {
       }, { once: true });
       started.resolve();
       await release.promise;
+      try {
+        write.resolve(await store.put("n", "/archive.zip", "test"));
+      } catch (error) {
+        write.resolve(error);
+      }
       log.push("handler finished");
       return c.text("done");
     });
@@ -273,7 +283,13 @@ for (const mode of ["clean", "cancelled", "forced"] as const) {
       server.closeAllConnections();
     });
     const deadline = deferred();
-    const stop = installShutdown(server, () => void log.push("store closed"), {
+    const stop = installShutdown(server, async () => {
+      cleanupStarted = true;
+      assert.ok(store.get("n", "/archive.zip", undefined, false), "the handler wrote before cleanup");
+      await store.close();
+      log.push("store closed");
+    }, {
+      fenceWrites: () => store.fenceWrites(),
       onSignal: () => streams.begin(),
       hold: () => streams.finish(deadline.promise, undefined, mode === "forced" ? 20 : 5_000),
       boundHold: true,
@@ -300,8 +316,15 @@ for (const mode of ["clean", "cancelled", "forced"] as const) {
     if (mode !== "forced") release.resolve();
     assert.equal(await exited.promise, mode === "clean" ? 0 : 1);
     if (mode === "forced") {
-      assert.match(log[2]!, /forced cleanup .* handlers still active: GET \/slow/);
-      assert.deepEqual(log.slice(3), ["store closed", "exit"], "cleanup ran after the grace while the handler was still active");
+      assert.match(log[2]!, /handlers still active after the cancellation grace: GET \/slow/);
+      assert.deepEqual(log.slice(3), ["shutdown: forced exit", "exit"]);
+      assert.equal(cleanupStarted, false);
+      release.resolve();
+      const error = await write.promise;
+      assert.ok(error instanceof VaultWriteFailed);
+      assert.match(error.message, /retry/);
+      assert.equal(store.hasNode("n"), false);
+      assert.throws(() => store.vault.put("n", "/archive.zip", "test"), /readonly/);
     } else {
       assert.deepEqual(log.slice(-3), ["handler finished", "store closed", "exit"]);
     }
@@ -338,7 +361,7 @@ test("HA drain closes streams when the deadline expires with work still pending"
   streams.begin();
   let expire!: () => void;
   const deadline = new Promise<void>((resolve) => { expire = resolve; });
-  const drained = streams.finish(deadline, () => new Promise(() => {}));
+  const drained = streams.finish(deadline, () => new Promise(() => {}), 0);
   expire();
   await drained;
   assert.match(await stream.text(), /event: reconnect/);

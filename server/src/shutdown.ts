@@ -1,5 +1,7 @@
 import type { Server } from "node:http";
 
+export type DrainResult = "forced" | "active" | void;
+
 export interface ShutdownOptions {
   /** how long open requests may finish before their sockets are cut */
   drainMs?: number;
@@ -14,7 +16,9 @@ export interface ShutdownOptions {
    * Additional drain work that starts at the signal. Cleanup waits for it.
    * The hard limit starts after the hold unless `boundHold` is set.
    */
-  hold?: () => Promise<"forced" | void> | "forced" | void;
+  hold?: () => Promise<DrainResult> | DrainResult;
+  /** Fence writes before a forced exit that cannot safely close the stores. */
+  fenceWrites?: () => void;
   /**
    * Drain by work, not by time: no socket is cut after `drainMs`, and nothing exits at `hardMs`. The listeners stop accepting, idle connections close (and each
    * connection closes as soon as its request is done), and the process exits when the last request is over and `cleanup` has run. Only the kill of the process by the
@@ -35,17 +39,27 @@ export function installShutdown(servers: Server | Server[], cleanup: () => Promi
   const { drainMs = 5_000, hardMs = 15_000, exit = (c: number) => process.exit(c) } = o;
   const all = Array.isArray(servers) ? servers : [servers];
   let started = false;
+  let forcedExit = false;
+  const exitForced = () => {
+    forcedExit = true;
+    try {
+      o.fenceWrites?.();
+    } finally {
+      console.error("shutdown: forced exit");
+      exit(1);
+    }
+  };
   // Close idle connections as soon as the last response on them finishes.
   if (o.untimed || o.boundHold) for (const s of all) s.on("request", (_req, res) => void res.on("close", () => started && s.closeIdleConnections()));
   return (): void => {
-    if (started) return exit(1);
+    if (started) return exitForced();
     started = true;
     void Promise.resolve(o.onSignal?.()).catch(() => undefined);
-    const held = o.hold ? Promise.resolve(o.hold()).catch(() => undefined) : undefined;
+    const held = o.hold ? Promise.resolve(o.hold()).catch(() => "active" as const) : undefined;
     let hard: NodeJS.Timeout | undefined;
     if (!o.untimed) {
       const startHardLimit = () => {
-        hard = setTimeout(() => exit(1), hardMs);
+        hard = setTimeout(exitForced, hardMs);
         if (!o.boundHold) hard.unref();
       };
       if (held && !o.boundHold) void held.then(startHardLimit);
@@ -58,10 +72,16 @@ export function installShutdown(servers: Server | Server[], cleanup: () => Promi
     all.forEach((s) => s.closeIdleConnections());
     if (o.untimed) o.afterClose?.();
     void drained.then(() => clearTimeout(drain));
-    // Cleanup (database handles, source backends) runs only after in-flight requests are done or cut.
+    // A closed socket does not prove that its handler has stopped.
     void Promise.all([drained, held]).then(async ([, result]) => {
+      if (forcedExit) return;
+      if (result === "active") {
+        clearTimeout(hard);
+        return exitForced();
+      }
       await Promise.resolve().then(cleanup).catch(() => undefined);
       clearTimeout(hard);
+      if (forcedExit) return;
       exit(result === "forced" ? 1 : 0);
     });
   };

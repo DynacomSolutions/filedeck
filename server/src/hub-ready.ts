@@ -1,6 +1,7 @@
 import type { Context, Hono, MiddlewareHandler } from "hono";
 import { routePath } from "hono/route";
 import type { ServerResponse } from "node:http";
+import type { DrainResult } from "./shutdown.ts";
 import { setTimeout as delay } from "node:timers/promises";
 
 /**
@@ -119,11 +120,15 @@ export class StreamDrain {
     deadline: Promise<void>,
     finishWork: () => Promise<unknown> = async () => {},
     cancelMs = 4_000,
-  ): Promise<"forced" | void> {
+  ): Promise<DrainResult> {
     const responses = [...this.pending.values()].map(({ finished }) => finished);
     let expired = false;
+    let background: Promise<unknown> | undefined;
     const work = Promise.allSettled([...this.handlers.keys(), ...responses]).then(async () => {
-      if (!expired) await finishWork();
+      if (!expired) {
+        background = finishWork().finally(() => { background = undefined; });
+        await background;
+      }
       return "done" as const;
     });
     try {
@@ -136,21 +141,22 @@ export class StreamDrain {
     const active = [...this.handlers];
     console.error(`hub: forced drain at the deadline; cancelling handlers: ${active.map(([, h]) => h.route).join(", ") || "none"}`);
     for (const [, { cancel }] of active) cancel.abort(new Error("Hub drain deadline expired"));
-    if (active.length > 0) {
+    if (active.length > 0 || background) {
       const timer = new AbortController();
       try {
         await Promise.race([
-          Promise.allSettled(active.map(([handling]) => handling)),
+          Promise.allSettled([...active.map(([handling]) => handling), background]),
           delay(cancelMs, undefined, { signal: timer.signal }).catch(() => undefined),
         ]);
       } finally {
         timer.abort();
       }
       if (this.handlers.size > 0) {
-        console.error(`hub: forced cleanup after the cancellation grace; handlers still active: ${[...this.handlers.values()].map((h) => h.route).join(", ")}`);
+        console.error(`hub: handlers still active after the cancellation grace: ${[...this.handlers.values()].map((h) => h.route).join(", ")}`);
+        return "active";
       }
     }
-    return "forced";
+    return background ? "active" : "forced";
   }
 
   track(res: Response, c?: Context): Response {

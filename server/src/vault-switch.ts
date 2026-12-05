@@ -128,6 +128,7 @@ export class VaultSwitch implements VaultStore {
   readonly id = randomUUID();
   private writer: boolean;
   private draining = false;
+  private writesFenced = false;
   private closed = false;
   private readyAnswered = false;
   private taking: Promise<void> | undefined;
@@ -183,7 +184,7 @@ export class VaultSwitch implements VaultStore {
   /** Takes the role if the lock is free. Safe to call at any time; true when this pod is the writer. */
   tryAcquire(): boolean {
     if (this.writer) return true;
-    if (!this.lock || this.closed || Date.now() < this.yieldUntil || !this.lock.tryTake()) return false;
+    if (!this.lock || this.closed || this.writesFenced || Date.now() < this.yieldUntil || !this.lock.tryTake()) return false;
     this.writer = true;
     this.successor = undefined;
     try {
@@ -315,17 +316,28 @@ export class VaultSwitch implements VaultStore {
 
   /* ------------------------------------------------------------------ writes */
 
+  fenceWrites(): void {
+    this.writesFenced = true;
+    this.vault.fenceWrites();
+  }
+
+  private assertWritable(m: WriteMethod): void {
+    if (this.writesFenced) throw new VaultWriteFailed(m, "hub is shutting down; retry");
+  }
+
   private local(m: WriteMethod, args: unknown[]): unknown {
     return (this.vault[m] as (...a: unknown[]) => unknown)(...args);
   }
 
   /** The write of a peer that forwarded it here. 409 when this pod cannot take the role either, so the caller looks again. */
   applyForwarded(m: WriteMethod, args: unknown[]): { ok: true; result: unknown } | { ok: false } {
+    this.assertWritable(m);
     if (!this.writer && !this.tryAcquire()) return { ok: false };
     return { ok: true, result: this.local(m, args.map((a) => (a === null ? undefined : a))) };
   }
 
   private run<T>(m: WriteMethod, args: unknown[]): Maybe<T> {
+    this.assertWritable(m);
     if (this.writer) return this.guarded(() => this.local(m, args) as T);
     return this.forward<T>(m, args);
   }
@@ -334,6 +346,7 @@ export class VaultSwitch implements VaultStore {
     let why = "no writer";
     const until = Date.now() + WRITE_WAIT_MS;
     for (let i = 0; Date.now() < until; i++) {
+      this.assertWritable(m);
       if (this.writer) return this.guarded(() => this.local(m, args) as T);
       if (this.tryAcquire()) continue;
       const role = this.readRole();

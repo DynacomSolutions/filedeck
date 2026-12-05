@@ -87,6 +87,8 @@ export class DiskHistoryStore {
     `);
   }
 
+  fenceWrites(): void { this.db.exec("PRAGMA query_only = ON"); }
+
   close() { this.db.close(); }
 
   lastCycle(): number | undefined {

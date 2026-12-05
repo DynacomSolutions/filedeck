@@ -70,6 +70,7 @@ if (metrics) servers.push(metrics);
 // The chart gives the pod 120 seconds, including the 5-second preStop hook.
 const haDrain = hub && cfg.hubHaDrain;
 const stop = installShutdown(servers, async () => { await mcp?.stop(); await (app as { close?: () => Promise<void> }).close?.(); }, {
+  fenceWrites: hub?.fenceWrites,
   onSignal: () => {
     const leaving = hub?.leave();
     if (!mcp) mcpStartup.abort();
@@ -84,7 +85,7 @@ const stop = installShutdown(servers, async () => { await mcp?.stop(); await (ap
       const [web, mcpResult] = await Promise.allSettled([hub.drainStreams(deadline), mcp?.drain(deadline)]);
       if (web.status === "rejected" || mcpResult.status === "rejected") {
         console.error("hub: forced drain after a drain step failed");
-        return "forced";
+        return "active";
       }
       return web.value;
     } finally {
