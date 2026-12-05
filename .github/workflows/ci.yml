@@ -300,6 +300,10 @@ jobs:
         with:
           persist-credentials: false
         timeout-minutes: 5
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+        timeout-minutes: 2
       - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
         with:
           version: v3.17.3
@@ -307,6 +311,8 @@ jobs:
       - run: helm lint k8s
         timeout-minutes: 5
       - run: scripts/check-chart-render.sh
+        timeout-minutes: 2
+      - run: python3 scripts/check-release-retry.py
         timeout-minutes: 2
       - run: npm run check:neutral
         timeout-minutes: 2

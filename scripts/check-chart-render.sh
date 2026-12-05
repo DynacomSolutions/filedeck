@@ -50,6 +50,32 @@ assert container["image"] == f"ghcr.io/dynacomsolutions/filedeck:{sys.argv[1]}"
 ' "$tag"
 done
 
+# A valid SQLite database still needs the Filedeck vault schema.
+"${vault_render[@]}" "${vault_existing[@]}" -s templates/vault-check-job.yaml | python3 -c '
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import yaml
+
+container, = yaml.safe_load(sys.stdin)["spec"]["template"]["spec"]["containers"]
+with tempfile.TemporaryDirectory() as work:
+    vault = Path(work) / "vault.sqlite"
+    script = container["args"][0].replace(
+        json.dumps("/var/lib/filedeck-vault/vault.sqlite"), json.dumps(str(vault))
+    )
+    command = [*container["command"], script]
+    with sqlite3.connect(vault) as db:
+        db.execute("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)")
+        result = subprocess.run(command, capture_output=True, text=True)
+        assert result.returncode != 0 and "Error: Vault entries table is missing" in result.stderr, result
+        db.execute("CREATE TABLE entries (id INTEGER PRIMARY KEY)")
+        result = subprocess.run(command, capture_output=True, text=True)
+        assert result.returncode == 0 and "Vault integrity check: ok" in result.stdout, result
+'
+
 for scenario in new-install check-disabled memory-only; do
   case "$scenario" in
     new-install) args=() ;;
@@ -63,7 +89,7 @@ for scenario in new-install check-disabled memory-only; do
   fi
 done
 
-# A nested annotation cannot replace the top-level appVersion in a release.
+# Each top-level version must match the release, even when annotations match.
 python3 - <<'PY'
 import os
 from pathlib import Path
@@ -78,18 +104,19 @@ package = next(step["run"] for step in steps if step.get("name") == "Package and
 with tempfile.TemporaryDirectory() as work:
     chart = Path(work) / "k8s"
     shutil.copytree("k8s", chart)
-    (chart / "Chart.yaml").write_text("""
+    env = os.environ | {"RUNNER_TEMP": work, "FILEDECK_RELEASE_VERSION": "0.10.1"}
+    for version, app_version in [("0.10.1", "0.10.0"), ("0.10.0", "0.10.1")]:
+        (chart / "Chart.yaml").write_text(f"""
 apiVersion: v2
 name: filedeck
-version: 0.10.1
-appVersion: "0.10.0"
+version: {version}
+appVersion: "{app_version}"
 annotations:
   appVersion: "0.10.1"
 """)
-    env = os.environ | {"RUNNER_TEMP": work, "FILEDECK_RELEASE_VERSION": "0.10.1"}
-    result = subprocess.run(["bash", "-c", package], cwd=work, env=env, capture_output=True, text=True)
-    expected = "Found version 0.10.1 and appVersion 0.10.0"
-    assert result.returncode == 1 and expected in result.stderr, result.stdout + result.stderr
+        result = subprocess.run(["bash", "-c", package], cwd=work, env=env, capture_output=True, text=True)
+        expected = f"Found version {version} and appVersion {app_version}"
+        assert result.returncode == 1 and expected in result.stderr, result.stdout + result.stderr
 PY
 
 node=$(helm template t k8s --set 'nodes[0].name=a' --set 'nodes[0].indexHostPath=/home/filedeck' | index_path)

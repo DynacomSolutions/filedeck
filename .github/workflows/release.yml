@@ -361,11 +361,10 @@ jobs:
           test "$(registry_digest "$candidate")" = "$digest"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
         timeout-minutes: 5
-      - name: Verify staged OCI chart pull
-        if: steps.existing.outputs.chart_digest == ''
+      - name: Verify OCI chart pull
         env:
           CHART_PULL_AUTH: ${{ vars.CHART_PULL_AUTH }}
-          CHART_DIGEST: ${{ steps.stage.outputs.digest }}
+          CHART_DIGEST: ${{ steps.existing.outputs.chart_digest || steps.stage.outputs.digest }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
@@ -410,21 +409,63 @@ jobs:
           set -euo pipefail
           tag="$FILEDECK_RELEASE_TAG"
           asset="${CHART_ARCHIVE##*/}"
-          if release=$(gh release view "$tag" --json isDraft,assets 2>&1); then
-            jq -e '.isDraft == false' <<<"$release" >/dev/null
-            if jq -e --arg asset "$asset" 'any(.assets[]; .name == $asset)' <<<"$release" >/dev/null; then
-              chart_dir=$(mktemp -d "$RUNNER_TEMP/filedeck-release-asset.XXXXXX")
-              trap 'rm -rf "${chart_dir:?}"' EXIT
-              gh release download "$tag" --pattern "$asset" --dir "$chart_dir"
-              cmp "$CHART_ARCHIVE" "$chart_dir/$asset" || { echo "Existing GitHub release contains a different chart." >&2; exit 1; }
-            else
-              gh release upload "$tag" "$CHART_ARCHIVE"
+          marker="<!-- filedeck-release-workflow:$RELEASE_REVISION -->"
+          view=(gh release view "$tag" --json "tagName,isDraft,body,assets")
+          if ! release=$("${view[@]}" 2>&1); then
+            if ! grep -Eiq 'release not found' <<<"$release"; then
+              printf '%s\n' "$release" >&2
+              exit 1
             fi
-          elif grep -Eiq 'release not found' <<<"$release"; then
-            gh release create "$tag" "$CHART_ARCHIVE" --verify-tag --title "Filedeck $tag" --generate-notes
-          else
-            printf '%s\n' "$release" >&2
+            # Persist the marker before uploading. A retry can recover the draft for this tag and commit.
+            gh release create "$tag" --draft --verify-tag --title "Filedeck $tag" --notes "$marker" --generate-notes
+            release=$("${view[@]}")
+          fi
+          draft=$(jq -r '.isDraft' <<<"$release")
+          if [[ "$draft" == true ]] && ! jq -e --arg tag "$tag" --arg marker "$marker" '
+            .tagName == $tag and ((.body // "") | split("\n") | index($marker) != null)
+          ' <<<"$release" >/dev/null; then
+            echo "Draft GitHub release $tag is not marked for this workflow and release commit." >&2
             exit 1
+          fi
+
+          chart_dir=$(mktemp -d "$RUNNER_TEMP/filedeck-release-asset.XXXXXX")
+          trap 'rm -rf "${chart_dir:?}"' EXIT
+          expected="sha256:$(sha256sum "$CHART_ARCHIVE" | cut -d ' ' -f1)"
+          chart_asset_digest() {
+            local digest
+            digest=$(jq -r --arg asset "$asset" '
+              .assets[] | select(.name == $asset and .state == "uploaded") | .digest // "download"
+            ' <<<"$release") || return
+            # Older assets or CLI versions can omit the digest. Hash the downloaded bytes in that case.
+            if [[ "$digest" == download ]]; then
+              gh release download "$tag" --pattern "$asset" --dir "$chart_dir" --clobber >&2 || return
+              digest="sha256:$(sha256sum "$chart_dir/$asset" | cut -d ' ' -f1)" || return
+            fi
+            printf '%s\n' "$digest"
+          }
+
+          upload=()
+          if jq -e --arg asset "$asset" 'any(.assets[]; .name == $asset)' <<<"$release" >/dev/null; then
+            actual=$(chart_asset_digest)
+            if [[ "$actual" != "$expected" ]]; then
+              if [[ "$draft" != true ]]; then
+                echo "Existing GitHub release contains a different chart." >&2
+                exit 1
+              fi
+              # Clobber also removes a "starter" asset left by an interrupted upload.
+              upload=("$CHART_ARCHIVE" --clobber)
+            fi
+          else
+            upload=("$CHART_ARCHIVE")
+          fi
+          if (( ${#upload[@]} )); then
+            gh release upload "$tag" "${upload[@]}"
+            release=$("${view[@]}")
+            actual=$(chart_asset_digest)
+            test "$actual" = "$expected" || { echo "Uploaded GitHub release chart failed SHA-256 verification." >&2; exit 1; }
+          fi
+          if [[ "$draft" == true ]]; then
+            gh release edit "$tag" --draft=false
           fi
         timeout-minutes: 5
       - name: Publish stable OCI chart tag
