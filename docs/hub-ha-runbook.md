@@ -409,9 +409,9 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
 
    **Checkpoint.** Confirm the first Postgres write, original signed-in read and two Ready hubs.
    Measure the write pause from the start in step 4 to the first verified Postgres write.
-   Record the end time and duration. Fail the checkpoint if the pause exceeds five minutes.
+   Record the end time and duration. Start the seven-day rollback window at the confirmed flip.
+   Keep SQLite fenced. Fail the checkpoint if the pause exceeds five minutes.
    If the active writer is uncertain, keep both writers fenced.
-   After the checkpoint passes, start the seven-day rollback window. Keep SQLite fenced.
 
 10. **Abort before the flip if required.** Confirm that SQLite still owns the cutover record and Postgres accepted no production writes.
     Restore the recorded SQLite Service selector and DNS if either changed. Apply the auth transfer or hold in step 6 if needed.
@@ -545,7 +545,6 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
 18. **Drain the first home node.** Set `NODE=$HOME_A`. Review all workloads on the node before eviction.
 
     ```bash
-    NODE=$HOME_A
     kubectl get pods -A --field-selector "spec.nodeName=$NODE" -o wide
     ```
 
