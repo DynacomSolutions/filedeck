@@ -2829,8 +2829,12 @@ export class SizeStore {
   /** Completed direct children, including independently scanned folders and mounts. */
   async cachedChildren(virtual: string) {
     await this.reopen();
-    const rows = await this.read("cachedChildren", "SELECT path, tot_bytes, scanned_at FROM sizes WHERE parent = ? AND path != ? AND scanned_at > 0", [virtual, virtual], []);
-    return (rows ?? []).map((r) => ({ path: String(r.path), bytes: Number(r.tot_bytes), scannedAt: Number(r.scanned_at) }));
+    const limit = 5000;
+    const rows = (await this.read("cachedChildren", "SELECT path, tot_bytes, scanned_at FROM sizes WHERE parent = ? AND path != ? AND scanned_at > 0 LIMIT ?", [virtual, virtual, limit + 1], [])) ?? [];
+    const truncated = rows.length > limit;
+    if (truncated) rows.pop();
+    const entries = rows.map((r) => ({ path: String(r.path), bytes: Number(r.tot_bytes), scannedAt: Number(r.scanned_at) }));
+    return { entries, truncated };
   }
 
   /** Group totals use completed directory rows only. */

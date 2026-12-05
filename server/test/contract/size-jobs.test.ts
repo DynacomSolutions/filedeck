@@ -61,6 +61,26 @@ contractTest("one cached read lists stored children even when the parent has no 
   assert.deepEqual((await list()).jobs.map((j) => j.id), before.jobs.map((j) => j.id));
 });
 
+contractTest("cached children stop at 5000 and report truncation", async () => {
+  const parent = path.join(tmp, "wide");
+  fs.mkdirSync(parent);
+  for (let i = 0; i < 5000; i++) fs.mkdirSync(path.join(parent, String(i)));
+  assert.equal((await finish(await post("/api/jobs/size", { path: "/wide", fresh: true }))).state, "done");
+  const read = async () => {
+    const response = await app.request("/api/du?path=/wide&cachedOnly=1&children=1");
+    assert.equal(response.status, 200);
+    return await response.json() as { entries: { path: string }[]; truncated?: boolean };
+  };
+  const full = await read();
+  assert.equal(full.entries.length, 5000);
+  assert.equal(full.truncated, undefined);
+  fs.mkdirSync(path.join(parent, "overflow"));
+  assert.equal((await finish(await post("/api/jobs/size", { path: "/wide/overflow" }))).state, "done");
+  const limited = await read();
+  assert.equal(limited.entries.length, 5000);
+  assert.equal(limited.truncated, true);
+});
+
 contractTest("folder size job counts files, folders, links, skips the trash store and never follows links", async () => {
   const j = await finish(await post("/api/jobs/size", { path: "/tree" }));
   assert.equal(j.state, "done");

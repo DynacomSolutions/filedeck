@@ -188,31 +188,44 @@ export function sizeAccess(
     if (!p) specs.set(c, (p = o.workers.specFor(claimOf(c))));
     return p;
   };
-  return {
-    async canList(c, paths) {
-      // (act as root: the root process lists everything, and no worker is started for it)
-      if (isAsRoot(claimOf(c))) return paths.map(() => true);
-      const spec = await specOf(c);
-      const signal = c.req.raw.signal;
-      const out: boolean[] = [];
-      for (let i = 0; i < paths.length; i += MAX_CAN_LIST) {
-        const part = paths.slice(i, i + MAX_CAN_LIST);
-        const req = new Request("http://worker/_worker/can-list", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ paths: part }), signal });
-        let res: Response;
-        try {
-          res = await o.pool.fetch(spec, req);
-        } catch (e) {
-          throw new GateAnswer(o.workers.poolError(e, spec.key, signal), "the account's worker did not answer");
-        }
-        if (!res.ok) throw new GateAnswer(clientResponse(res, spec.key, log, signal), "the account's worker refused");
-        const v = (await res.json().catch(() => null)) as { ok?: unknown } | null;
-        if (!Array.isArray(v?.ok) || v.ok.length !== part.length) {
-          log(`worker ${spec.key}: bad answer to can-list`);
-          throw new GateAnswer(Response.json({ error: "bad answer from the worker" }, { status: 502 }), "bad answer from the worker");
-        }
-        out.push(...v.ok.map((x) => x === true));
+  const canList = async (c: Context, paths: string[]): Promise<boolean[]> => {
+    // (act as root: the root process lists everything, and no worker is started for it)
+    if (isAsRoot(claimOf(c))) return paths.map(() => true);
+    const spec = await specOf(c);
+    const signal = c.req.raw.signal;
+    const out: boolean[] = [];
+    for (let i = 0; i < paths.length; i += MAX_CAN_LIST) {
+      const part = paths.slice(i, i + MAX_CAN_LIST);
+      const req = new Request("http://worker/_worker/can-list", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ paths: part }), signal });
+      let res: Response;
+      try {
+        res = await o.pool.fetch(spec, req);
+      } catch (e) {
+        throw new GateAnswer(o.workers.poolError(e, spec.key, signal), "the account's worker did not answer");
       }
-      return out;
+      if (!res.ok) throw new GateAnswer(clientResponse(res, spec.key, log, signal), "the account's worker refused");
+      const v = (await res.json().catch(() => null)) as { ok?: unknown } | null;
+      if (!Array.isArray(v?.ok) || v.ok.length !== part.length) {
+        log(`worker ${spec.key}: bad answer to can-list`);
+        throw new GateAnswer(Response.json({ error: "bad answer from the worker" }, { status: 502 }), "bad answer from the worker");
+      }
+      out.push(...v.ok.map((x) => x === true));
+    }
+    return out;
+  };
+  return {
+    canList,
+    async cachedChildren(c, paths) {
+      const claim = claimOf(c);
+      if (isAsRoot(claim)) return { allowed: new Set(paths), truncated: false };
+      if (claim.kind === "virt") {
+        const grants = grantsOf(claim);
+        paths = paths.filter((p) => grants.some((g) => g.path === "/" || p === g.path || p.startsWith(g.path + "/")));
+      }
+      // A stored row can outlive a permission change. Check at most one worker batch.
+      const checked = paths.slice(0, MAX_CAN_LIST);
+      const allowed = await canList(c, checked);
+      return { allowed: new Set(checked.filter((_, i) => allowed[i])), truncated: paths.length > checked.length };
     },
     inside(c, p, exact) {
       const claim = claimOf(c);

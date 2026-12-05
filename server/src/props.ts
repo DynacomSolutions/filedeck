@@ -389,6 +389,8 @@ export interface SizeAccess {
    * of a name the person cannot see: whether it is a link must not change the answer).
    */
   canList?: (c: Context, paths: string[]) => Promise<boolean[]>;
+  /** A bounded permission check for stored direct children. */
+  cachedChildren?: (c: Context, paths: string[]) => Promise<{ allowed: Set<string>; truncated: boolean }>;
   /**
    * throws to refuse a path as the request names it (a virtual account outside its grants). `exact` false: by the path as written only
    * (the person cannot open it, so its links are not theirs to see); true: also with its links resolved.
@@ -690,12 +692,13 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
     if (auto && (fresh || flag(q("cachedOnly")))) throw bad("refresh=auto conflicts with fresh and cachedOnly");
     if (flag(q("children"))) {
       if (!flag(q("cachedOnly")) || fresh || all) throw bad("children requires cachedOnly=1 without fresh or all");
-      let entries = await sizes.cachedChildren(r.virtual);
-      if (o.canList && entries.length) {
-        const allowed = await o.canList(c, entries.map((e) => e.path));
-        entries = entries.filter((_, i) => allowed[i] === true);
+      let { entries, truncated } = await sizes.cachedChildren(r.virtual);
+      if (o.cachedChildren && entries.length) {
+        const access = await o.cachedChildren(c, entries.map((e) => e.path));
+        entries = entries.filter((e) => access.allowed.has(e.path));
+        truncated ||= access.truncated;
       }
-      return c.json({ path: r.virtual, entries });
+      return c.json({ path: r.virtual, entries, ...(truncated ? { truncated: true } : {}) });
     }
     /** how old the stored row of the folder is, when it is a finished one */
     const ageOf = (top: { scanned_at?: number; partial?: boolean } | undefined) => (top && !top.partial && top.scanned_at ? Math.max(0, Date.now() - top.scanned_at) : undefined);

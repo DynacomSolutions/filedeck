@@ -72,6 +72,11 @@ struct Lease {
     _lock: Option<File>,
 }
 
+pub struct CachedChildren {
+    pub entries: Vec<(String, i64, i64)>,
+    pub truncated: bool,
+}
+
 /// The store of folder sizes of one node.
 pub struct Store {
     pub(crate) opts: Options,
@@ -393,12 +398,18 @@ impl Store {
     }
 
     /// Completed direct children, even if the parent itself has no stored size.
-    pub fn cached_children(&self, parent: &str) -> Result<Vec<(String, i64, i64)>, StoreError> {
+    pub fn cached_children(&self, parent: &str) -> Result<CachedChildren, StoreError> {
+        const LIMIT: usize = 5000;
         self.read(|c| {
             let mut st = c.prepare_cached(
-                "SELECT path, tot_bytes, scanned_at FROM sizes WHERE parent = ?1 AND path != ?1 AND scanned_at > 0",
+                "SELECT path, tot_bytes, scanned_at FROM sizes WHERE parent = ?1 AND path != ?1 AND scanned_at > 0 LIMIT ?2",
             )?;
-            st.query_map([parent], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect()
+            let mut entries = st
+                .query_map(params![parent, LIMIT as i64 + 1], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let truncated = entries.len() > LIMIT;
+            entries.truncate(LIMIT);
+            Ok(CachedChildren { entries, truncated })
         })
     }
 

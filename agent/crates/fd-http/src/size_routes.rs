@@ -287,13 +287,15 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
                 "children requires cachedOnly=1 without fresh or all",
             ));
         }
-        let entries: Vec<_> = sizes.store.cached_children(&virtual_path)?.into_iter()
+        let cached = sizes.store.cached_children(&virtual_path)?;
+        let entries: Vec<_> = cached.entries.into_iter()
             .map(|(path, bytes, scanned_at)| json!({ "path": path, "bytes": bytes, "scannedAt": scanned_at }))
             .collect();
-        return Ok(json_response(
-            StatusCode::OK,
-            &json!({ "path": virtual_path, "entries": entries }),
-        ));
+        let mut answer = json!({ "path": virtual_path, "entries": entries });
+        if cached.truncated {
+            answer["truncated"] = json!(true);
+        }
+        return Ok(json_response(StatusCode::OK, &answer));
     }
 
     // cachedOnly=1: stored rows only. Never scans, never waits; 204 when the folder is not stored.

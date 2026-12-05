@@ -9,7 +9,9 @@ import { claimFor, signClaim, USER_HEADER, type Identity, type UserClaim } from 
 import { tokenIdentity } from "../src/auth/routes.ts";
 import { sandboxInfo } from "../src/sandbox.ts";
 import { Hono } from "hono";
-import { agentError } from "../src/agent-routes.ts";
+import { agentError, MAX_CAN_LIST } from "../src/agent-routes.ts";
+import { Followers, sizeAccess } from "../src/agent-jobs.ts";
+import type { WorkerSpec } from "../src/worker-pool.ts";
 import { Jobs } from "../src/jobs.ts";
 import { entryChain, registerSizeRoutes } from "../src/props.ts";
 import { useSandboxOrOff } from "./sandbox-env.ts";
@@ -150,6 +152,45 @@ test("a virtual account gets sizes inside its grants only, without the folders i
   assert.equal(children.status, 200);
   const direct = (await children.json() as Answer).entries.map((e) => e.path);
   assert.deepEqual(direct.sort(), ["/a/x", "/a/y"]);
+});
+
+test("cached children apply grants before one bounded worker check", async () => {
+  const cfg = loadConfig({ FILEDECK_ROOT: root } as never);
+  const jobs = new Jobs();
+  const batches: string[][] = [];
+  const access = sizeAccess(cfg, {
+    jobs, followers: new Followers(jobs),
+    pool: {
+      async fetch(_spec, req) {
+        const { paths } = await req.json() as { paths: string[] };
+        batches.push(paths);
+        return Response.json({ ok: paths.map((p) => p !== "/a/denied") });
+      },
+    },
+    workers: {
+      specFor: async () => ({ key: "virt:guest1" }) as WorkerSpec,
+      poolError: () => { throw new Error("unexpected worker error"); },
+    },
+  });
+  const a = new Hono();
+  a.use("*", async (c, next) => {
+    c.set("user" as never, virt());
+    await next();
+  });
+  const sizes = registerSizeRoutes(a, cfg, jobs, access);
+  const paths = ["/ab/outside", "/a/denied", ...Array.from({ length: MAX_CAN_LIST + 1 }, (_, i) => `/a/child-${i}`)];
+  const entries = paths.map((path) => ({ path, bytes: 42, scannedAt: 1 }));
+  sizes.cachedChildren = async () => ({ entries, truncated: false });
+  try {
+    const r = await a.request("/api/du?path=/a&cachedOnly=1&children=1");
+    assert.equal(r.status, 200);
+    const answer = await r.json() as Answer & { truncated?: boolean };
+    assert.deepEqual(batches, [["/a"], paths.slice(1, MAX_CAN_LIST + 1)]);
+    assert.deepEqual(answer.entries.map((e) => e.path), paths.slice(2, MAX_CAN_LIST + 1));
+    assert.equal(answer.truncated, true);
+  } finally {
+    sizes.close();
+  }
 });
 
 test("the API token's account gets the same filter", { skip: NEED }, async () => {
