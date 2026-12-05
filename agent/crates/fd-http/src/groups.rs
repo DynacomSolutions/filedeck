@@ -452,7 +452,7 @@ async fn fill(sizes: &Arc<Sizes>, root: &str, wanted: Vec<String>) {
         if has_row(sizes, &path) || !matches!(source.device_at(&path), DeviceAt::Dev(_)) {
             continue;
         }
-        let (job, _) = sizes.join_or_start("size", &path, false, Origin::Cli, None);
+        let (job, _) = sizes.join_or_start("size", &path, false, Origin::Cli, None, None);
         let Some(id) = job.get("id").and_then(Value::as_str).map(str::to_owned) else {
             continue;
         };

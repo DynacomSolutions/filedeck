@@ -31,7 +31,7 @@ after(async () => {
 });
 
 const post = (url: string, body: unknown, a: AgentUnderTest = app) => a.request(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-type Job = { id: string; state: string; result?: Record<string, number | boolean | string>; error?: string };
+type Job = { id: string; state: string; path?: string; requestedPath?: string; result?: Record<string, number | boolean | string>; error?: string };
 async function finish(r: Response, a: AgentUnderTest = app): Promise<Job> {
   assert.equal(r.status, 202, await r.clone().text());
   let j = (await r.json()) as Job;
@@ -60,6 +60,19 @@ contractTest("one cached read lists stored children even when the parent has no 
   assert.equal(cached.entries[0]!.bytes, 3);
   assert.ok(cached.entries[0]!.scannedAt > 0);
   assert.deepEqual((await list()).jobs.map((j) => j.id), before.jobs.map((j) => j.id));
+});
+
+contractTest("a size job restores its requested alias from the jobs list and detail", async () => {
+  fs.symlinkSync("tree", path.join(tmp, "alias"));
+  const response = await post("/api/jobs/size", { path: "/alias" });
+  assert.equal(response.status, 202);
+  const started = await response.json() as Job;
+  const list = await (await app.request("/api/jobs")).json() as { jobs: Job[] };
+  const detail = await (await app.request(`/api/jobs/${started.id}`)).json() as Job;
+  for (const view of [started, list.jobs.find((j) => j.id === started.id), detail]) {
+    assert.equal(view?.path, "/tree");
+    assert.equal(view.requestedPath, "/alias");
+  }
 });
 
 contractTest("cached children stop at 5000 and report truncation", async () => {

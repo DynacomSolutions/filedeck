@@ -443,11 +443,14 @@ impl Jobs {
     }
 
     /// A queued CLI scan joined from the UI no longer needs a client polling it.
-    pub fn keep_for_ui(&self, id: &str) -> Option<Value> {
+    pub fn keep_for_ui(&self, id: &str, requested_path: Option<&str>) -> Option<Value> {
         let mut g = lock(&self.inner);
         let i = g.jobs.iter().position(|j| j.id == id)?;
         if g.jobs[i].origin == Origin::Cli {
             g.jobs[i].origin = Origin::Ui;
+        }
+        if let Some(asked) = requested_path {
+            g.jobs[i].params["requestedPath"] = json!(asked);
         }
         Some(self.view_of(&g, i, None))
     }
@@ -459,10 +462,12 @@ impl Jobs {
         let mut m = Map::new();
         m.insert("id".into(), json!(j.id));
         m.insert("kind".into(), json!(j.kind));
-        if matches!(j.kind, "size" | "du")
-            && let Some(path) = j.params.get("path")
-        {
-            m.insert("path".into(), path.clone());
+        if matches!(j.kind, "size" | "du") {
+            for key in ["path", "requestedPath"] {
+                if let Some(path) = j.params.get(key) {
+                    m.insert(key.into(), path.clone());
+                }
+            }
         }
         m.insert("title".into(), json!(j.title));
         m.insert("state".into(), json!(j.state.name()));
@@ -788,7 +793,14 @@ mod tests {
         s3.origin = Origin::Cli;
         let joined = jobs.create(s3);
         let idj = joined["id"].as_str().unwrap();
-        assert_eq!(jobs.keep_for_ui(idj).unwrap()["origin"], "ui");
+        assert_eq!(
+            jobs.keep_for_ui(idj, Some("/alias")).unwrap()["origin"],
+            "ui"
+        );
+        assert_eq!(
+            jobs.list().iter().find(|j| j["id"] == idj).unwrap()["requestedPath"],
+            "/alias"
+        );
         for _ in 0..8 {
             tokio::time::sleep(Duration::from_millis(40)).await;
             jobs.touch(&idp);

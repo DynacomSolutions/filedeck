@@ -14,7 +14,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxPath, RawQuery, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use fd_store::{DuEntry, Row, StoreError, now_ms, resolve_read};
+use fd_store::{DuEntry, Row, StoreError, clean_virtual, now_ms, resolve_read};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -363,7 +363,7 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
                 sizes.note_refresh_ended();
                 if lock(&sizes.refreshing).len() < sizes.refresh_max {
                     let (v, started) =
-                        sizes.join_or_start("du", &virtual_path, false, Origin::Cli, None);
+                        sizes.join_or_start("du", &virtual_path, false, Origin::Cli, None, None);
                     let id = v["id"].as_str().unwrap_or_default().to_owned();
                     if started {
                         lock(&sizes.refreshing).insert(id.clone());
@@ -438,6 +438,7 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
                 fresh,
                 Origin::Cli,
                 Some(Arc::clone(&out)),
+                None,
             );
             let id = v["id"].as_str().unwrap_or_default().to_owned();
             let r = Arc::new(DuRun {
@@ -563,6 +564,7 @@ async fn size_job_inner(state: &AppState, body: Body) -> Result<Response, ApiErr
         .get("path")
         .and_then(Value::as_str)
         .ok_or_else(|| ApiError::bad("path must be a string"))?;
+    let asked = format!("/{}", clean_virtual(path)?.join("/"));
     let fresh = b.get("fresh").and_then(Value::as_bool) == Some(true);
     let r = resolve_read(&sizes.root, path)?;
     fs::metadata(&r.real).map_err(StoreError::from)?;
@@ -570,7 +572,14 @@ async fn size_job_inner(state: &AppState, body: Body) -> Result<Response, ApiErr
         return Err(leaving());
     }
     // one live size job per path: a second request attaches to it
-    let (v, _) = sizes.join_or_start("size", &r.virtual_path, fresh, Origin::Ui, None);
+    let (v, _) = sizes.join_or_start(
+        "size",
+        &r.virtual_path,
+        fresh,
+        Origin::Ui,
+        None,
+        Some(&asked),
+    );
     Ok(json_response(StatusCode::ACCEPTED, &v))
 }
 
