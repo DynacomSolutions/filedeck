@@ -429,15 +429,34 @@ fn settings_about_offers_update_now_for_a_newer_release() {
 }
 
 #[test]
-fn settings_about_shows_no_button_while_checking() {
+fn a_manual_check_keeps_the_settings_panel_and_about_card_in_place() {
     let fake = Fake::new(Ok(None), vec![]);
     let mut s = app(&fake);
-    s.update.status = UpdateStatus::Checking;
     s.set_tab(Tab::Settings);
-    let rt = runtime(s);
-    assert!(rt.find("update-status").is_some());
-    assert!(rt.find("btn-update-check").is_none());
-    assert!(rt.find("btn-update-now").is_none());
+    let before = runtime(s);
+    let panel = format!("panel-{}", before.state.ws.focus);
+
+    // The inline test worker finishes immediately. Render the in-flight state explicitly.
+    let mut s = app(&fake);
+    s.update.status = UpdateStatus::Checking;
+    s.update.manual = true;
+    s.set_tab(Tab::Settings);
+    let during = runtime(s);
+    let rect = |rt: &Runtime<AppState>, key: &str| {
+        rt.elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .unwrap_or_else(|| panic!("{key} missing"))
+            .rect
+    };
+
+    assert_eq!(rect(&before, &panel), rect(&during, &panel));
+    assert_eq!(rect(&before, "card-about"), rect(&during, "card-about"));
+    assert_eq!(during.state.update_text(), "Checking...");
+    assert!(during.find("update-status").is_some());
+    assert!(during.find("update-banner").is_none());
+    assert!(during.find("btn-update-check").is_none());
+    assert!(during.find("btn-update-now").is_none());
 }
 
 #[test]
@@ -525,6 +544,7 @@ fn render_updater_screenshots() {
         });
         shot(&dir, &home, dark, "about-checking", |s| {
             s.update.status = UpdateStatus::Checking;
+            s.update.manual = true;
             s.set_tab(Tab::Settings);
         });
     }

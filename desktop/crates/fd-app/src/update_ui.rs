@@ -4,7 +4,7 @@ use rune::{El, col, el, row, text};
 
 use crate::icons::{self, glyph};
 use crate::state::{AppState, Banner, UpdateStatus};
-use crate::theme::{self, CELL, CELL_BOLD, Palette, RADIUS_BTN, TOOL_H};
+use crate::theme::{self, CELL, CELL_BOLD, Palette, RADIUS_BTN, TOOL_H, TOUCH};
 use crate::ui::{Tcx, dot, muted, para, tool};
 use crate::updater::MANUAL_UPDATE_NOTE;
 
@@ -53,7 +53,6 @@ pub(crate) fn banner(s: &AppState, p: &Palette) -> Option<El> {
             );
             (false, message, buttons)
         }
-        Banner::Checking => (false, "Checking...".to_owned(), Vec::new()),
         Banner::Working(stage) => (false, AppState::stage_text(stage).to_owned(), Vec::new()),
         Banner::Failed { message, can_retry } => {
             let mut buttons = Vec::new();
@@ -170,8 +169,9 @@ pub(crate) fn about(c: &Tcx, p: &Palette, mut card_body: El) -> El {
             })),
         ),
     };
-    match button {
-        Some(b) => card_body.child(row().w_full().child(b)),
-        None => card_body.child(el().h(0.0)),
+    match (button, &s.update.status) {
+        (Some(b), _) => card_body.child(row().w_full().child(b)),
+        (None, UpdateStatus::Checking) => card_body.child(el().h(TOUCH)),
+        (None, _) => card_body.child(el().h(0.0)),
     }
 }
