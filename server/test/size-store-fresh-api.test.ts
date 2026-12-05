@@ -140,6 +140,8 @@ test("GET /api/du?cachedOnly=1 says stale:true unless the store vouches for the 
   const h = readyHelper(aux);
   const app = createAgent(loadConfig({ FILEDECK_ROOT: root, FILEDECK_NODE: "t", FILEDECK_INDEX_DIR: aux, FILEDECK_FANWATCH: h.f, FILEDECK_PROC_MOUNTS: h.mounts, FILEDECK_HANDOVER_MS: "100", FILEDECK_MOUNT_FILL: "off" } as never));
   agents.push(app as unknown as { close(): Promise<void> });
+  const sizeStore: SizeStore = (app as Any).sizes;
+  sizeStore.onStaleCachedSize = undefined;
   const get = async () => (await (await app.request("/api/du?path=/t&depth=1&cachedOnly=1")).json()) as { stale?: boolean; watched?: boolean; entries: { bytes: number }[] };
   assert.equal((await app.request("/api/du?path=/t&depth=1&cachedOnly=1")).status, 204, "nothing stored yet");
   assert.equal((await app.request("/api/du?path=/t&depth=1")).status, 200);
