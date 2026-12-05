@@ -2,17 +2,21 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import { loadConfig } from "../src/config.ts";
 import { DiskHistoryStore } from "../src/disk-history.ts";
-import { DAY, DISKS_PATH } from "../src/disk-history-types.ts";
-import { diskState, type DiskConsumers, type diskOverview } from "../src/disk-overview.ts";
+import { DAY, DISK_ACCESS_HEADER, DISKS_PATH } from "../src/disk-history-types.ts";
+import { DISK_OVERVIEW_BYTES, diskState, diskOverview, type DiskConsumers } from "../src/disk-overview.ts";
+import { DiskOverviewSources } from "../src/disk-overview-sources.ts";
 import { runDisks } from "../src/disks-cli.ts";
 import { createHub } from "../src/hub.ts";
 import { Jobs } from "../src/jobs.ts";
 import { registerSizeRoutes } from "../src/props.ts";
+import { RANK_FIRST, RANK_SMALLER, RANK_TIES, SizeStore } from "../src/size-store.ts";
+import { validate } from "./size-store-fresh-support.ts";
 
 const when = Date.UTC(2026, 11, 6);
 const hour = 3600_000;
@@ -108,6 +112,152 @@ test("the hub combines grouped local mounts, handles an offline node and shares 
   assert.equal(upstreamCalls, 6);
 });
 
+const consumer = (path: string, name = "owner") => ({
+  path, bytes: 42, mtime: when, scannedAt: when, stale: false, owner: { uid: 42, name },
+});
+
+test("the hub filters a bearer-only agent and reads the current virtual account grants", async (t) => {
+  const file = path.join(fixtures(t), "disks.sqlite");
+  const history = new DiskHistoryStore(file, config);
+  history.record(when - hour, [{ node: "hq", mounts: [mount("/team", 460), mount("/private", 900)] }]);
+  history.close();
+  const upstream = new Hono().get("/api/mounts", (c) => c.json({
+    mounts: [mount("/team", 500), mount("/private", 930), mount("/team/../private", 990)],
+  })).get("/api/du", (c) => c.json({
+    state: "stored", truncated: false,
+    children: [consumer("/private/folder", "private-owner"), consumer("/team/member")],
+    largestChildChildren: [consumer("/private/folder/child", "private-owner")],
+    extra: { path: "/private", owner: "private-owner" },
+  }));
+  const server = await new Promise<ReturnType<typeof serve>>((resolve) => {
+    const server = serve({ fetch: upstream.fetch, hostname: "127.0.0.1", port: 0 }, () => resolve(server));
+  });
+  t.after(() => server.close());
+  const h = createHub(loadConfig({
+    FILEDECK_MODE: "hub", FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: "agent-test-token", FILEDECK_PUSH: "off",
+    FILEDECK_DISK_HISTORY_FILE: file, NODES: "hq=http://127.0.0.1:" + (server.address() as { port: number }).port,
+  }), undefined, () => {}, { now: () => when });
+  t.after(() => h.close());
+  const nodes = (folder: string) => ({ hq: { runAs: "reader", grants: [{ path: folder, write: false }] } });
+  h.auth!.accounts.create({ name: "reader", admin: false, nodes: nodes("/team") });
+  const cookie = (kind: "sys" | "virt") => "__Host-filedeck=" + h.auth!.sessions.create(kind, "reader");
+  const get = (kind: "sys" | "virt") => h.request(DISKS_PATH, { headers: { cookie: cookie(kind) } });
+  const text = await (await get("virt")).text();
+  assert.doesNotMatch(text, /private/);
+  const first = JSON.parse(text);
+  assert.deepEqual(first.nodes[0].mounts.map((m: { path: string }) => m.path), ["/team"]);
+  assert.deepEqual(first.nodes[0].mounts[0].consumers.children, [consumer("/team/member")]);
+  assert.equal(first.nodes[0].mounts[0].week.points[0].used, 460);
+  const restricted = await (await get("sys")).json();
+  assert.equal(restricted.nodes[0].error, "access check not available");
+  assert.deepEqual(restricted.nodes[0].mounts, []);
+
+  h.auth!.accounts.update("reader", { nodes: nodes("/private") });
+  const changed = await (await get("virt")).json();
+  assert.deepEqual(changed.nodes[0].mounts.map((m: { path: string }) => m.path), ["/private"]);
+});
+
+test("history access is independent of consumer reads and SQLite errors stay on their node", async (t) => {
+  const store = new DiskHistoryStore(":memory:", config);
+  t.after(() => store.close());
+  store.record(when - hour, [{ node: "ok", mounts: [mount("/data", 720)] }]);
+  const history = store.overviewHistory.bind(store);
+  t.mock.method(store, "overviewHistory", (node: string, row: Parameters<typeof history>[1], at: number) => {
+    if (node === "failed") throw new Error("SQLite read failed");
+    return history(node, row, at);
+  });
+  const headers = { [DISK_ACCESS_HEADER]: "1" };
+  const report = await diskOverview(["ok", "failed", "denied"], when, config, store, async (node, route) => {
+    if (route.startsWith("/api/mounts")) return Response.json({ mounts: [mount("/data", 800)] }, { headers });
+    if (route.startsWith("/api/fs/stat")) return new Response(null, { status: node === "denied" ? 403 : 200, headers });
+    return new Response(null, { status: 503 });
+  }, new AbortController().signal, "system");
+  assert.equal(report.nodes[0]!.mounts[0]!.week.points[0]!.used, 720);
+  assert.equal(report.nodes[0]!.mounts[0]!.consumers.state, "unavailable");
+  assert.match(report.nodes[1]!.error!, /disk history unavailable/);
+  assert.deepEqual(report.nodes[1]!.mounts[0]!.week.points, []);
+  assert.deepEqual(report.nodes[2]!.mounts, []);
+});
+
+test("the overview limits seven wide nodes, total bytes and calls in flight", async (t) => {
+  const store = new DiskHistoryStore(":memory:", config);
+  t.after(() => store.close());
+  const nodes = Array.from({ length: 7 }, (_, i) => "node-" + i);
+  const mounts = Array.from({ length: 1000 }, (_, i) => mount("/mount-" + i, 950));
+  const sources = new DiskOverviewSources({ vlogsQueryUrl: "https://logs.test" }, new Set(nodes), async (url) => {
+    const node = /node:="([^"]+)"/.exec(new URL(String(url)).searchParams.get("query")!)?.[1];
+    const rows = Array.from({ length: 200 }, (_, i) => ({
+      node, unit: "k3s", _time: new Date(when - i).toISOString(),
+      _msg: "Removing image to free bytes " + "한".repeat(450),
+    }));
+    return new Response(rows.map((row) => JSON.stringify(row)).join("\n"));
+  });
+  let inFlight = 0;
+  let peak = 0;
+  let duCalls = 0;
+  const report = await diskOverview(nodes, when, config, store, async (_node, route) => {
+    peak = Math.max(peak, ++inFlight);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    inFlight--;
+    if (route.startsWith("/api/mounts")) return Response.json({ mounts: [...mounts, mounts[0]] });
+    duCalls++;
+    const p = new URLSearchParams(route.split("?")[1]).get("path");
+    return Response.json({
+      state: "stored", truncated: false,
+      children: [consumer(p + "/child", "한".repeat(9000))], largestChildChildren: [],
+    });
+  }, new AbortController().signal, undefined, sources);
+  assert.equal(report.nodes.length, 7);
+  assert.ok(peak >= 2 && peak <= 8);
+  assert.equal(duCalls, 7 * 64);
+  assert.ok(Buffer.byteLength(JSON.stringify(report)) <= DISK_OVERVIEW_BYTES);
+  for (const n of report.nodes) {
+    assert.ok(n.cleanup.length > 0 && n.cleanup.length < 200);
+    assert.ok(n.mounts.length > 0 && n.mounts.length < 64);
+    assert.equal(n.mounts.length + (n.omittedMounts ?? 0), 1000);
+  }
+});
+
+test("at most eight nodes can have pending agent calls", async (t) => {
+  const store = new DiskHistoryStore(":memory:", config);
+  t.after(() => store.close());
+  const nodes = Array.from({ length: 12 }, (_, i) => "node-" + i);
+  let active = 0;
+  let peak = 0;
+  const report = await diskOverview(nodes, when, config, store, async () => {
+    peak = Math.max(peak, ++active);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    active--;
+    return Response.json({ mounts: [] });
+  }, new AbortController().signal);
+  assert.equal(peak, 8);
+  assert.equal(report.nodes.length, 12);
+});
+
+test("an agent that stalls after sending headers gets a node error at the deadline", async (t) => {
+  const store = new DiskHistoryStore(":memory:", config);
+  t.after(() => store.close());
+  const controller = new AbortController();
+  let started!: () => void;
+  let cancelled = false;
+  const reading = new Promise<void>((resolve) => { started = resolve; });
+  const pending = diskOverview(["stalled", "ok"], when, config, store, async (node) => {
+    if (node === "ok") return Response.json({ mounts: [] });
+    return new Response(new ReadableStream({
+      pull() { started(); },
+      cancel() { cancelled = true; },
+    }));
+  }, controller.signal);
+  await reading;
+  // Let the healthy node finish parsing its complete reply before the deadline.
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  controller.abort(new DOMException("deadline exceeded", "TimeoutError"));
+  const report = await pending;
+  assert.equal(report.nodes[0]!.error, "agent request timed out");
+  assert.equal(report.nodes[1]!.error, undefined);
+  assert.equal(cancelled, true);
+});
+
 test("stored consumers are ranked and permission filtered, with one level under the largest", async (t) => {
   const dir = fixtures(t);
   for (let i = 0; i < 17; i++) {
@@ -118,11 +268,11 @@ test("stored consumers are ranked and permission filtered, with one level under 
   fs.mkdirSync(path.join(dir, "empty"));
   const agent = new Hono();
   const jobs = new Jobs();
-  const sizes = registerSizeRoutes(agent, loadConfig({ FILEDECK_ROOT: dir }), jobs, {
+  const sizes = registerSizeRoutes(agent, loadConfig({ FILEDECK_ROOT: dir, FILEDECK_INDEX_DIR: path.join(dir, "index") }), jobs, {
     canList: async (_c, paths) => paths.map((p) => p !== "/stored/child-16"),
   });
   t.after(() => sizes.close());
-  await sizes.scan("/stored");
+  await validate(sizes, "/stored");
   const get = async (p: string) => {
     const res = await agent.request("/api/du?cachedOnly=1&topConsumers=1&path=" + p);
     assert.equal(res.status, 200);
@@ -136,8 +286,57 @@ test("stored consumers are ranked and permission filtered, with one level under 
   const st = fs.statSync(path.join(dir, "stored/child-15"));
   assert.equal(children[0]!.mtime, st.mtimeMs);
   assert.equal(children[0]!.owner?.uid, st.uid);
-  assert.equal(children[0]!.stale, true);
+  assert.equal(children[0]!.stale, false);
+  fs.mkdirSync(path.join(dir, "etc"));
+  const passwd = path.join(dir, "etc", "passwd");
+  const account = `reader:x:${st.uid}:0::/:/bin/sh\n`;
+  fs.writeFileSync(passwd, account);
+  assert.equal((await get("/stored")).children[0]!.owner?.name, "reader");
+  fs.writeFileSync(passwd, account + "#".repeat(1024 * 1024));
+  assert.equal((await get("/stored")).children[0]!.owner?.name, null);
+  sizes.markStale("/stored/child-15/nested");
+  assert.equal((await get("/stored")).children[0]!.stale, true);
+  fs.rmSync(path.join(dir, "stored/child-15"), { recursive: true });
+  const deleted = (await get("/stored")).children[0]!;
+  assert.equal(deleted.path, "/stored/child-15");
+  assert.equal(deleted.owner, null);
+  assert.equal(deleted.stale, true);
   assert.equal(jobs.list().length, 0);
+  const db = new DatabaseSync(sizes.storeFile);
+  try {
+    db.exec("PRAGMA busy_timeout = 5000; DROP INDEX sizes_rank");
+    assert.equal((await get("/empty")).state, "unavailable");
+  } finally {
+    db.close();
+  }
+});
+
+test("the size ranking seeks through ties and smaller sizes without a sort", async (t) => {
+  const file = path.join(fixtures(t), "wide.sqlite");
+  const sizes = new SizeStore(file, { root: "/", ttlMs: hour, maxEntries: 30_000 });
+  t.after(() => sizes.close());
+  await sizes.mayScan();
+  const db = new DatabaseSync(file);
+  t.after(() => db.close());
+  db.exec("PRAGMA busy_timeout = 5000");
+  const metrics = db.prepare("PRAGMA table_info(sizes)").all().filter((c) => /^(own|tot)_/.test(String(c.name)));
+  db.exec(`
+    WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 24999)
+    INSERT INTO sizes (path, parent, dev, scanned_at, ${metrics.map((m) => m.name)})
+    SELECT printf('/wide/%05d', i), '/wide', 1, 1, ${metrics.map((m) => m.name === "tot_disk" ? "CASE WHEN i < 520 THEN 1024 ELSE 512 END" : "0")}
+    FROM n
+  `);
+  const result = await sizes.largestStoredChildren("/wide", 1, async (paths) => paths.map((p) => p > "/wide/00514"));
+  assert.deepEqual(result?.entries.map((e) => [e.path, e.bytes]), Array.from({ length: 15 }, (_, i) =>
+    ["/wide/" + String(i + 515).padStart(5, "0"), i < 5 ? 1024 : 512]));
+  const hidden = await sizes.largestStoredChildren("/wide", 1, async (paths) => paths.map(() => false));
+  assert.deepEqual(hidden, { entries: [], truncated: true });
+  const scope = ["/wide", "/wide", 1] as const;
+  for (const [sql, args] of [[RANK_FIRST, [...scope, 15]], [RANK_TIES, [...scope, 1024, "/wide/00519", 15]], [RANK_SMALLER, [...scope, 1024, 15]]] as const) {
+    const plan = db.prepare("EXPLAIN QUERY PLAN " + sql).all(...args).map((r) => r.detail).join("\n");
+    assert.match(plan, /SEARCH.*sizes_rank/);
+    assert.doesNotMatch(plan, /TEMP B-TREE/);
+  }
 });
 
 test("the overview refuses a du-only token and a sharing credential", async (t) => {

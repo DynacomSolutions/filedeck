@@ -1,6 +1,6 @@
 # Disk overview API
 
-`GET /api/disks` returns the configured machines that the caller can use. The hub caches each account's result for 10 seconds.
+`GET /api/disks` returns the configured machines that the caller can use. If sign-in is disabled, the hub caches results for 10 seconds.
 A signed-in account or a configured API token with the `fs-read` scope can use this route.
 
 | Field | Value |
@@ -68,6 +68,7 @@ The timestamp uses UTC and `what` is plain text. An unknown amount is `null`.
 VictoriaLogs supplies journal vacuum summaries and kubelet image GC messages.
 The kubelet can log an image size before removal, so the hub reports `null` for these messages.
 The hub merges the agent and VictoriaLogs results, removes exact duplicates and keeps events from a source if the other fails.
+The overview has a 2 MiB limit. To fit the limit, the hub omits the oldest cleanup events and reports an error if the Mac data exceeds its share.
 The Mac and cleanup queries each have a five-second deadline. Each upstream response has a 1 MiB limit.
 
 The journal shipper must collect vacuum completion messages with the matching `node`, `unit=systemd-journald` and the message in `_msg`.

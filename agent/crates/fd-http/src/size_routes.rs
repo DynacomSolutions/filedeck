@@ -115,23 +115,19 @@ fn top_consumers(
     }) {
         names.entry(uid).or_insert(name);
     }
-    let watch = sizes.store.watch_view();
     let to_entry = |row: Row| {
-        let fd = fd_fs::resolve_read(root, &row.path)
-            .and_then(|r| r.open_dir())
-            .ok()?;
-        let stat = fs::File::from(fd).metadata().ok();
+        let stat = fd_fs::resolve_read(root, &row.path)
+            .ok()
+            .filter(|r| r.virtual_path == row.path)
+            .and_then(|r| r.open_dir().ok())
+            .and_then(|fd| fs::File::from(fd).metadata().ok());
         let same = stat
             .as_ref()
             .filter(|m| m.dev() as f64 == row.dev && m.ino() as f64 == row.ino);
         let owner = same.map(|m| json!({"uid": m.uid(), "name": names.get(&m.uid())}));
-        let stale = row.ver == 0
-            || watch
-                .as_ref()
-                .is_none_or(|w| !w.covers(&row.path) || row.scanned_at < w.watched_since())
-            || same.is_none_or(|m| {
-                m.mtime() as f64 * 1000.0 + m.mtime_nsec() as f64 / 1e6 != row.mtime_ms
-            });
+        let stale = same.is_none_or(|m| {
+            m.mtime() as f64 * 1000.0 + m.mtime_nsec() as f64 / 1e6 != row.mtime_ms
+        }) || !sizes.vouches(&row.path);
         Some(json!({
             "path": row.path, "bytes": row.tot.disk, "scannedAt": row.scanned_at,
             "mtime": row.mtime_ms, "owner": owner, "stale": stale,
@@ -403,10 +399,16 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
             ));
         }
         let root = state.inner.fs_root.clone();
-        let answer =
-            tokio::task::spawn_blocking(move || top_consumers(&sizes, &root, &virtual_path, &stat))
-                .await
-                .map_err(|_| ApiError(500, "internal error".into()))??;
+        let answer = tokio::task::spawn_blocking(move || {
+            if !sizes.store.damaged()
+                && let Ok(answer) = top_consumers(&sizes, &root, &virtual_path, &stat)
+            {
+                return answer;
+            }
+            json!({"state": "unavailable", "children": [], "largestChildChildren": [], "truncated": false})
+        })
+        .await
+        .map_err(|_| ApiError(500, "internal error".into()))?;
         return Ok(json_response(StatusCode::OK, &answer));
     }
 

@@ -10,7 +10,7 @@ use axum::http::{Request, StatusCode, header};
 use fd_core::Config;
 use fd_fs::MountEntry;
 use fd_http::{AppState, Ready, router};
-use fd_watch::{Core, RawEvent, StreamSpec, VolumeCtx, WatchConfig, flag};
+use fd_watch::{Core, Delivery, RawEvent, Stale, StreamSpec, VolumeCtx, WatchConfig, flag};
 use http_body_util::BodyExt;
 use serde_json::Value;
 use tower::ServiceExt;
@@ -150,6 +150,21 @@ async fn top_consumers_read_stored_sizes_without_a_job() {
     assert!(report["children"][0]["owner"]["uid"].is_number());
     assert!(report["children"][0]["mtime"].is_number());
     assert_eq!(report["largestChildChildren"][0]["path"], "/t/b/nested");
+    assert_eq!(report["children"][0]["stale"], false);
+    f.state.watching().sink().deliver(Delivery {
+        stale: vec![Stale {
+            path: "/t/b/nested".into(),
+            reason: "test".into(),
+        }],
+        ..Delivery::default()
+    });
+    let (_, stale) = get(&f.app, query).await;
+    assert_eq!(stale["children"][0]["stale"], true);
+    std::fs::remove_dir_all(f.root.join("t/b")).unwrap();
+    let (_, deleted) = get(&f.app, query).await;
+    assert_eq!(deleted["children"][0]["path"], "/t/b");
+    assert!(deleted["children"][0]["owner"].is_null());
+    assert_eq!(deleted["children"][0]["stale"], true);
     let (_, after) = get(&f.app, "/api/jobs").await;
     assert_eq!(jobs(&before), jobs(&after));
 }
