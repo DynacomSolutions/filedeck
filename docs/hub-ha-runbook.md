@@ -596,13 +596,15 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
     Start each period when the probe must start pinning the address, before DNS publication.
     End each period after the last applicable TTL expires. For addresses still in use, use an end time after the drain.
     Include addresses already advertised or cached at the start of the drain.
+    Include any address scheduled at the start of a cycle that began before the drain and overlaps it.
     Cover every millisecond from the drain start through the drain end.
     Periods for different addresses can overlap. Periods for the same address must be disjoint.
 
     Define the function below. Run `check_drain "$NODE" "$EVIDENCE/targets-$NODE.tsv"` after each drain.
     The checker allows up to 500 ms of scheduling delay beyond the 2 s interval.
     Require contiguous cycles that span the drain and four passing results per cycle target.
-    Require each cycle that starts during the drain to list exactly the addresses scheduled at its start time.
+    Require each cycle that overlaps the drain to list exactly the addresses scheduled at its start time.
+    Require each in-drain result to use DNS or an address from that cycle's verified header.
     Require each DNS result to record a valid IPv4 address.
     Require each readiness result to record exactly `ready` in the detail field.
     Require each pinned request to reach its named IP. Require each request time to fall inside its cycle.
@@ -645,7 +647,7 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
         ARGIND == 2 {
           if (NF != 3 || !epoch($1) || !epoch($2) || $2 <= $1 || !ipv4($3)) {
             fail("invalid expected target period")
-          } else if ($1 <= end && $2 > start) {
+          } else {
             period++
             pin_from[period] = $1 + 0
             pin_until[period] = $2 + 0
@@ -662,6 +664,8 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
               ip = pin_ip[p]
               if (pin_from[p] < previous_end[ip]) fail("overlapping periods for " ip)
               previous_end[ip] = pin_until[p]
+              if (pin_from[p] > end || pin_until[p] <= start) continue
+              drain_period[p] = 1
               if (pin_from[p] > covered_until) fail("gap in expected target schedule")
               if (pin_until[p] > covered_until) covered_until = pin_until[p]
             }
@@ -691,15 +695,6 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
               targets[$i] = 1
               target_count++
             }
-          }
-          if (now >= start && now <= end) {
-            expected_count = 0
-            for (p = 1; p <= period; p++) {
-              if (now < pin_from[p] || now >= pin_until[p]) continue
-              expected_count++
-              if (!(pin_ip[p] in targets)) fail("missing expected target " pin_ip[p])
-            }
-            if (target_count > expected_count + 1) fail("unexpected target in cycle header")
           }
           next
         }
@@ -733,9 +728,11 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
           open = 0
           if (results != 4 * target_count) fail("missing probe results")
           if (previous <= end && completed >= start) {
+            expected_count = 0
             for (p = 1; p <= period; p++) {
               if (previous < pin_from[p] || previous >= pin_until[p]) continue
               ip = pin_ip[p]
+              expected_count++
               if (!(ip in targets)) fail("missing expected target " ip)
               for (c in checks) {
                 key = ip SUBSEP checks[c]
@@ -744,6 +741,7 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
                 }
               }
             }
+            if (target_count > expected_count + 1) fail("unexpected target in cycle header")
           }
           next
         }
@@ -752,10 +750,9 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
           if (!start || end <= start || !cycle || first > start || previous < end || open) {
             fail("probe does not cover the drain")
           }
-          if (!period) fail("no expected target periods for the drain")
           for (c in checks) {
             if (!(checks[c] in dns_sample)) fail("missing in-drain DNS sample for " checks[c])
-            for (p = 1; p <= period; p++) {
+            for (p in drain_period) {
               if (!((p SUBSEP checks[c]) in pinned_sample)) {
                 fail("missing in-drain sample for " pin_ip[p] " " checks[c])
               }
