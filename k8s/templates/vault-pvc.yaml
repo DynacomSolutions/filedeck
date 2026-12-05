@@ -9,7 +9,11 @@ metadata:
     app.kubernetes.io/component: hub
   annotations:
     helm.sh/resource-policy: keep
+    {{- if .Values.vault.persistence.protectFromPruning }}
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+    {{- else }}
     argocd.argoproj.io/sync-options: Delete=false
+    {{- end }}
 spec:
   accessModes: ["ReadWriteOnce"]
   {{- with .Values.vault.storageClass }}

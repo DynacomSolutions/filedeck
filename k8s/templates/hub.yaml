@@ -1,7 +1,7 @@
 {{- include "filedeck.tailscaleChecks" . }}
 {{- $ts := .Values.auth.tailscale }}
 {{- $sc := $ts.sidecar }}
-{{- $replicas := int .Values.hub.replicas }}
+{{- $replicas := include "filedeck.hubReplicas" . | int }}
 {{- $ha := ge $replicas 2 }}
 {{- $store := .Values.hub.store }}
 {{- $postgres := eq $store.type "postgres" }}
@@ -19,6 +19,26 @@
 {{- end }}
 {{- if and $postgres (not (and $store.postgres.urlSecret.name $store.postgres.urlSecret.key $store.postgres.caSecret.name $store.postgres.caSecret.key)) }}
 {{- fail "Postgres requires a name and key in both hub.store.postgres.urlSecret and hub.store.postgres.caSecret" }}
+{{- end }}
+{{- if $postgres }}
+{{- include "filedeck.postgresVersionCheck" . }}
+{{- end }}
+{{- $hostname := "kubernetes.io/hostname" }}
+{{- if $ha }}
+{{- if or .Values.hub.nodeSelector (dig "nodeAffinity" "requiredDuringSchedulingIgnoredDuringExecution" dict .Values.hub.affinity) }}
+{{- fail "hub.replicas >= 2 requires hub.homeNodes for node placement. Clear hub.nodeSelector and required hub node affinity." }}
+{{- end }}
+{{- if not (kindIs "slice" .Values.hub.homeNodes) }}
+{{- fail "hub.homeNodes must be a list of hostnames" }}
+{{- end }}
+{{- range .Values.hub.homeNodes }}
+{{- if not (and (kindIs "string" .) (regexMatch "^[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$" .)) }}
+{{- fail "hub.homeNodes must contain valid kubernetes.io/hostname label values" }}
+{{- end }}
+{{- end }}
+{{- if lt (len (uniq .Values.hub.homeNodes)) (add $replicas 1) }}
+{{- fail (printf "hub.homeNodes must contain at least %d distinct hostnames for %d replicas and one surge pod" (add $replicas 1) $replicas) }}
+{{- end }}
 {{- end }}
 {{- $tsOn := and .Values.auth.enabled (or $sc.enabled $ts.headers $ts.socket) }}
 {{- $k8sAuth := .Values.k8sAuth }}
@@ -91,17 +111,12 @@ spec:
         {{- toYaml .Values.hub.nodeSelector | nindent 8 }}
       {{- $aff := deepCopy (.Values.hub.affinity | default dict) }}
       {{- $hubSelector := dict "matchLabels" (dict "app.kubernetes.io/name" (include "filedeck.name" .) "app.kubernetes.io/component" "hub") }}
-      {{- $hostname := "kubernetes.io/hostname" }}
       {{- $hubTerm := dict "topologyKey" $hostname "labelSelector" $hubSelector }}
       {{- if $ha }}
       {{- $node := $aff.nodeAffinity | default dict }}
-      {{- $required := $node.requiredDuringSchedulingIgnoredDuringExecution | default dict }}
-      {{- $terms := $required.nodeSelectorTerms | default (list (dict)) }}
-      {{- $home := dict "key" $hostname "operator" "In" "values" .Values.hub.homeNodes }}
-      {{- range $terms }}
-        {{- $_ := set . "matchExpressions" (append (.matchExpressions | default list) $home) }}
-      {{- end }}
-      {{- $_ := set $node "requiredDuringSchedulingIgnoredDuringExecution" (dict "nodeSelectorTerms" $terms) }}
+      {{- $home := dict "key" $hostname "operator" "In" "values" (uniq .Values.hub.homeNodes) }}
+      {{- $term := dict "matchExpressions" (list $home) }}
+      {{- $_ := set $node "requiredDuringSchedulingIgnoredDuringExecution" (dict "nodeSelectorTerms" (list $term)) }}
       {{- $_ := set $aff "nodeAffinity" $node }}
       {{- $anti := $aff.podAntiAffinity | default dict }}
       {{- $_ := set $anti "requiredDuringSchedulingIgnoredDuringExecution" (append ($anti.requiredDuringSchedulingIgnoredDuringExecution | default list) $hubTerm) }}
@@ -114,6 +129,8 @@ spec:
           whenUnsatisfiable: DoNotSchedule
           nodeAffinityPolicy: Honor
           nodeTaintsPolicy: Honor
+          # Spread each revision. Required pod anti-affinity applies across all revisions.
+          matchLabelKeys: [pod-template-hash]
           labelSelector:
             {{- toYaml $hubSelector | nindent 12 }}
       {{- else if $postgres }}
@@ -350,6 +367,10 @@ spec:
           # so one probe covers both listeners, and /mcp/readyz fails from the first moment of a drain.
           # Readiness is a real warm check (/readyz): the page shell renders and the vault answers a read; it is 503 from the start of a drain. Liveness
           # stays on the real listener (/healthz, the path the clients use) with generous limits: a busy hub is not killed, a hung listener is within a few minutes.
+          {{- if $postgres }}
+          # Items 2 to 5 in docs/hub-ha.md require warm readiness.
+          # /readyz must verify the writable Postgres pooler and the required schema.
+          {{- end }}
           readinessProbe:
             {{- if $mcp.enabled }}
             httpGet: {path: /mcp/readyz, port: mcp, scheme: HTTPS}
@@ -362,7 +383,11 @@ spec:
             periodSeconds: 5
             timeoutSeconds: 5
           startupProbe:
+            {{- if and $postgres $mcp.enabled }}
+            httpGet: {path: /mcp/healthz, port: mcp, scheme: HTTPS}
+            {{- else }}
             httpGet: {path: /healthz, port: http}
+            {{- end }}
             periodSeconds: 10
             failureThreshold: 30
           livenessProbe:

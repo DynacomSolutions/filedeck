@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Render checks for the FileDeck chart. Pass a baseline chart path to compare default manifests.
+# Render checks for the FileDeck chart. Pass a baseline chart path to compare SQLite manifests.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -8,16 +8,28 @@ index_path() { awk '/- name: index$/ {f=1; next} f && /mountPath:/ {f=0} f && /p
 
 defaults=$(helm template t k8s)
 if [[ $# -gt 0 ]]; then
-  baseline=$(helm template t "$1")
-  diff -u <(printf '%s\n' "$baseline") <(printf '%s\n' "$defaults")
+  comparison=$(mktemp -d)
+  trap 'rm -f -- "$comparison/main.yaml" "$comparison/chart.yaml"; rmdir -- "$comparison"' EXIT
+  compare_manifests() {
+    helm template t "$1" "${@:2}" > "$comparison/main.yaml"
+    helm template t k8s "${@:2}" > "$comparison/chart.yaml"
+    diff -u "$comparison/main.yaml" "$comparison/chart.yaml"
+  }
+  compare_manifests "$1"
+  # Exercise the production SQLite placement and MCP listener with public test values.
+  compare_manifests "$1" --namespace dynacom --set-string 'hub.nodeSelector.kubernetes\.io/hostname=hq0' \
+    --set hub.mcp.enabled=true --set hub.mcp.tls.secretName=mcp-tls \
+    --set vaultCheck.existingClaim=filedeck-vault
+  echo "Default and production fixture manifests match the baseline"
 fi
 default=$(printf '%s\n' "$defaults" | index_path)
 test "$default" = "/var/lib/filedeck" || { echo "default index hostPath is $default"; exit 1; }
 
 # Check default SQLite storage, single-replica Postgres, and Postgres with two replicas.
-postgres=(--set hub.store.type=postgres
+postgres_store=(--set hub.store.type=postgres
   --set hub.store.postgres.urlSecret.name=runtime-login --set hub.store.postgres.urlSecret.key=url
   --set hub.store.postgres.caSecret.name=pooler-ca --set hub.store.postgres.caSecret.key=ca)
+postgres=("${postgres_store[@]}" --set hub.store.postgres.allowUnsupportedImageForRenderTests=true)
 check_hub_store() {
   python3 -c '
 import sys, yaml
@@ -74,8 +86,9 @@ else:
         assert pod["affinity"]["podAntiAffinity"][required] == [{"labelSelector": selector, "topologyKey": hostname}]
         spread, = pod["topologySpreadConstraints"]
         assert spread["labelSelector"] == selector and spread["topologyKey"] == hostname
+        assert spread["matchLabelKeys"] == ["pod-template-hash"]
         assert spread["maxSkew"] == 1 and spread["whenUnsatisfiable"] == "DoNotSchedule"
-        assert pdbs == [{"minAvailable": 1, "selector": selector}]
+        assert pdbs == [{"minAvailable": 1, "unhealthyPodEvictionPolicy": "AlwaysAllow", "selector": selector}]
         assert spec["strategy"] == {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 1, "maxUnavailable": 0}}
         assert policy["spec"]["podSelector"] == selector
         metrics, = [rule for rule in policy["spec"]["ingress"] if rule["ports"][0]["port"] == "metrics"]
@@ -83,6 +96,8 @@ else:
 ' "$@"
 }
 printf '%s\n' "$defaults" | check_hub_store sqlite 1
+helm template t k8s --set vault.persistence.protectFromPruning=true -s templates/vault-pvc.yaml |
+  awk '/argocd\.argoproj\.io\/sync-options: Prune=false,Delete=false$/ {found=1} END {exit !found}'
 helm template t k8s "${postgres[@]}" | check_hub_store postgres 1
 helm template t k8s "${postgres[@]}" --set hub.replicas=2 --set hub.networkPolicy.enabled=true \
   --set-string metrics.scrapeFrom.namespaceSelector.matchLabels.role=collector \
@@ -99,6 +114,22 @@ expect_hub_error() {
 expect_hub_error 'hub.replicas >= 2 requires hub.store.type=postgres' --set hub.replicas=2
 expect_hub_error 'Postgres requires a name and key' --set hub.store.type=postgres
 expect_hub_error 'Postgres requires a name and key' "${postgres[@]}" --set hub.store.postgres.caSecret.key=
+expect_hub_error 'Postgres mode requires both chart appVersion and image tag' "${postgres_store[@]}"
+expect_hub_error 'Postgres mode requires both chart appVersion and image tag' "${postgres_store[@]}" --set image.tag=0.14.0
+expect_hub_error 'Postgres mode requires both chart appVersion and image tag' "${postgres_store[@]}" \
+  --set-string hub.store.postgres.allowUnsupportedImageForRenderTests=true
+expect_hub_error 'Postgres mode requires a versioned image tag' "${postgres_store[@]}" --set image.digest=sha256:deadbeef
+for bad in typo 0 -1 1.5 true 2147483648; do
+  expect_hub_error 'hub.replicas must be a positive integer' --set "hub.replicas=$bad"
+done
+expect_hub_error 'at least 3 distinct hostnames' "${postgres[@]}" --set hub.replicas=2 --set 'hub.homeNodes={hq,hq,hq}'
+expect_hub_error 'at least 4 distinct hostnames' "${postgres[@]}" --set hub.replicas=3
+expect_hub_error 'hub.homeNodes must be a list of hostnames' "${postgres[@]}" --set hub.replicas=2 --set hub.homeNodes=hq
+expect_hub_error 'hub.homeNodes must contain valid' "${postgres[@]}" --set hub.replicas=2 --set 'hub.homeNodes={hq,hq0,invalid host}'
+expect_hub_error 'Clear hub.nodeSelector and required hub node affinity' "${postgres[@]}" --set hub.replicas=2 \
+  --set-string 'hub.nodeSelector.kubernetes\.io/hostname=hq0'
+expect_hub_error 'Clear hub.nodeSelector and required hub node affinity' "${postgres[@]}" --set hub.replicas=2 \
+  --set-json 'hub.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution={"nodeSelectorTerms":[{"matchExpressions":[{"key":"kubernetes.io/hostname","operator":"In","values":["hq0"]}]}]}'
 expect_hub_error 'vault.persistence.enabled must be false or unset' "${postgres[@]}" \
   --set hub.replicas=2 --set vault.persistence.enabled=true
 expect_hub_error 'auth.tailscale.sidecar.enabled must be false' "${postgres[@]}" \
@@ -446,6 +477,9 @@ refuse "${mcp[@]}" --set 'hub.mcp.grants[1].id=empty' --set 'hub.mcp.grants[1].t
 refuse "${mcp[@]}" --set auth.enabled=true --set agentToken.secretName=agent-tok                                                                # sign-in on, no account
 "${mcp[@]}" --set auth.enabled=true --set agentToken.secretName=agent-tok --set hub.mcp.account=svc >/dev/null
 mcphub=$("${mcp[@]}" -s templates/hub.yaml)
+postgres_mcphub=$("${mcp[@]}" "${postgres[@]}" -s templates/hub.yaml)
+printf '%s\n' "$postgres_mcphub" | probe startup 'path: /mcp/healthz, port: mcp, scheme: HTTPS'
+printf '%s\n' "$mcphub" | probe startup 'path: /healthz, port: http'
 printf '%s\n' "$mcphub" | probe readiness 'path: /mcp/readyz'
 printf '%s\n' "$mcphub" | probe liveness 'path: /mcp/healthz'
 test "$(printf '%s\n' "$mcphub" | awk '/name: FILEDECK_MCP_PORT/{getline; gsub(/"/, "", $2); print $2}')" = 9092

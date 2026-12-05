@@ -1,4 +1,4 @@
-{{- if ge (int .Values.hub.replicas) 2 }}
+{{- if ge (include "filedeck.hubReplicas" . | int) 2 }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -8,6 +8,7 @@ metadata:
     app.kubernetes.io/component: hub
 spec:
   minAvailable: 1
+  unhealthyPodEvictionPolicy: AlwaysAllow
   selector:
     matchLabels:
       app.kubernetes.io/name: {{ include "filedeck.name" . }}

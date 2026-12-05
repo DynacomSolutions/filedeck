@@ -145,6 +145,8 @@ vault:
   persistence:
     # Null creates the claim for SQLite only. Set false if you manage the SQLite claim outside this chart.
     enabled: null
+    # Enable this in a SQLite sync before cutover to protect the claim from Argo CD pruning.
+    protectFromPruning: false
   # entries expire after this many idle seconds (each use renews it) and always after maxHours; "Remember" never expires
   ttlSeconds: 1800
   maxHours: 24
@@ -162,6 +164,8 @@ hub:
     # SQLite uses the built-in server default. Postgres sets FILEDECK_HUB_STORE explicitly.
     type: sqlite
     postgres:
+      # Override the version check for helm template tests. Never use this value for a deployment.
+      allowUnsupportedImageForRenderTests: false
       # Use the runtime login URL for the writable pooler. Include sslmode=verify-full.
       urlSecret: {name: "", key: ""}
       # PEM CA certificate for the writable pooler.
@@ -185,7 +189,7 @@ hub:
     # for example:
     # from:
     #   - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ingress}}
-  # Pin the SQLite hub to a node. Clear the hostname pin for a hub with two or more replicas.
+  # Pin the SQLite hub to a node. Clear this selector and required node affinity for two or more replicas.
   nodeSelector: {}
   # Rollout: the new hub starts beside the old one on the same node (see the pod affinity in templates/hub.yaml).
   # Use {type: Recreate} if the vault volume cannot be shared by two pods.

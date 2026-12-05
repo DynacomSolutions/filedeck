@@ -161,3 +161,28 @@ helm.sh/chart: {{ printf "%s-%s" .root.Chart.Name .root.Chart.Version | replace 
 {{- end -}}
 {{- toJson $out -}}
 {{- end -}}
+
+{{- define "filedeck.hubReplicas" -}}
+{{- $replicas := toString .Values.hub.replicas -}}
+{{- if not (regexMatch "^[1-9][0-9]{0,9}$" $replicas) -}}
+{{- fail "hub.replicas must be a positive integer no greater than 2147483647" -}}
+{{- end -}}
+{{- if gt (int64 $replicas) 2147483647 -}}
+{{- fail "hub.replicas must be a positive integer no greater than 2147483647" -}}
+{{- end -}}
+{{- $replicas -}}
+{{- end -}}
+
+{{- define "filedeck.postgresVersionCheck" -}}
+{{- $minVersion := "0.14.0" -}}
+{{- if not (eq (toJson .Values.hub.store.postgres.allowUnsupportedImageForRenderTests) "true") -}}
+{{- if .Values.image.digest -}}
+{{- fail "Postgres mode requires a versioned image tag. Clear image.digest so the chart can verify the image version." -}}
+{{- end -}}
+{{- $tag := toString (default .Chart.AppVersion .Values.image.tag) -}}
+{{- $constraint := printf ">= %s" $minVersion -}}
+{{- if not (and (regexMatch "^v?[0-9]+[.][0-9]+[.][0-9]+$" .Chart.AppVersion) (regexMatch "^v?[0-9]+[.][0-9]+[.][0-9]+$" $tag) (semverCompare $constraint .Chart.AppVersion) (semverCompare $constraint $tag)) -}}
+{{- fail (printf "Postgres mode requires both chart appVersion and image tag to be stable versions >= %s. Got appVersion %q and image tag %q." $minVersion .Chart.AppVersion $tag) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
