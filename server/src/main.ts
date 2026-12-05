@@ -1,6 +1,7 @@
 import type { Server } from "node:http";
 import { homedir } from "node:os";
 import path from "node:path";
+import { setTimeout as deadlineAfter } from "node:timers/promises";
 import { serve } from "@hono/node-server";
 import { createAgent } from "./agent.ts";
 import { loadConfig, tailscaleStartup } from "./config.ts";
@@ -70,15 +71,25 @@ try {
 const servers = [server as Server];
 if (identity) servers.push(identity);
 if (metrics) servers.push(metrics);
-// The MCP server is not in `servers`: it drains on its own. Its listener closes (a new connection is refused), the calls in flight finish with no time limit (the grace period of
-// the pod is the limit), and then its streams close. The usual shutdown timers start when that ends (`hold`).
-// The hub drains by work, not by time (shutdown.ts, `untimed`; docs/configuration.md, "Rollouts"): on SIGTERM readiness fails first (`leave`), the listeners stop accepting,
-// the event streams end (`endStreams`), the requests in flight finish, and the process exits when it is drained. No timer cuts a socket or exits: the grace period of the
-// pod is only the ceiling at which the process is killed. The agent keeps its timed shutdown (its own `leave` hands over its jobs and watcher).
+// Reserve time after the HA drain deadline to send the final stream frames and close resources.
+// The chart gives the process 120 seconds before the kubelet kills it.
+const haDrain = hub && cfg.hubHaDrain;
 const stop = installShutdown(servers, async () => { await mcp?.stop(); await (app as { close?: () => Promise<void> }).close?.(); }, {
   onSignal: () => (app as { leave?: () => Promise<void> }).leave?.(),
-  hold: async () => { mcp?.server.close(); await mcp?.drain(); },
-  ...hub ? { untimed: true, afterClose: () => hub.endStreams() } : {},
+  hold: async () => {
+    mcp?.server.close();
+    if (!haDrain) return mcp?.drain();
+    const timer = new AbortController();
+    const deadline = deadlineAfter(100_000, undefined, { signal: timer.signal, ref: false }).catch(() => undefined);
+    try {
+      await Promise.all([hub.drainStreams(deadline), mcp?.drain(deadline)]);
+    } finally {
+      timer.abort();
+    }
+  },
+  ...(haDrain
+    ? { boundHold: true, drainMs: 105_000, hardMs: 115_000 }
+    : hub ? { untimed: true, afterClose: () => hub.endStreams() } : {}),
 });
 for (const sig of ["SIGTERM", "SIGINT"] as const) process.on(sig, stop);
 // A standalone hub can pass the same warm check even when no external readiness probe is configured.

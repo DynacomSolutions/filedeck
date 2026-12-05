@@ -100,7 +100,7 @@ function boundTo(t: Target, owner: Identity | undefined): Target {
   return { fetch: (rest, init) => asOwner(owner, () => t.fetch(rest, init)) };
 }
 
-export function registerHubDiff(app: Hono, agents: Map<string, Target>, diffDir = "", o: HubDiffOptions = {}): Jobs & { cancelOwner(kind: "sys" | "virt", name: string): number; visible(): JobView[] } {
+export function registerHubDiff(app: Hono, agents: Map<string, Target>, diffDir = "", o: HubDiffOptions = {}) {
   const envGrace = Number(process.env.FILEDECK_DIFF_GRACE_MS);
   const graceMs = o.graceMs ?? (envGrace > 0 ? envGrace : 120_000);
   const bigAfterMs = o.bigAfterMs ?? 8_000;
@@ -130,6 +130,7 @@ export function registerHubDiff(app: Hono, agents: Map<string, Target>, diffDir 
   const sees = (id: string) => !revoked.has(id) && seesJob(currentUser(), owners.get(id));
   /** live sessions (rows spill to one SQLite file each under diffDir); closed when their job is dismissed or evicted */
   const sessions = new Map<string, CompareSession>();
+  const active = new Set<Promise<void>>();
   if (diffDir) {
     fs.rmSync(diffDir, { recursive: true, force: true }); // leftovers of a previous process
     fs.mkdirSync(diffDir, { recursive: true });
@@ -211,11 +212,17 @@ export function registerHubDiff(app: Hono, agents: Map<string, Target>, diffDir 
       const rs = agentSource(boundTo(agents.get(right.node) as Target, owner), right.path, "right");
       const t0 = Date.now();
       const sess = new CompareSession(ls, rs, options, diffDir ? path.join(diffDir, `${randomUUID()}.db`) : spillPath("diff"));
+      let done!: () => void;
+      const finished = new Promise<void>((resolve) => { done = resolve; });
+      active.add(finished);
       const job = jobs.create("folderdiff", `Compare ${left.node}:${left.path} with ${right.node}:${right.path}`, async (ctl) => {
         const s = sess;
         await s.run(ctl.signal, ctl.progress);
         return { left, right, options, ...s.counts(), hashedFiles: s.stats.hashed, hashedBytes: s.stats.hashedBytes, warnings: s.warnings, skipped: s.skipped, incomplete: s.incomplete, durationMs: Date.now() - t0 };
-      });
+      }, undefined, undefined, { onEnd: () => {
+        active.delete(finished);
+        done();
+      } });
       sessions.set(job.id, sess);
       if (owner) owners.set(job.id, owner);
       seen.set(job.id, Date.now());
@@ -323,7 +330,17 @@ export function registerHubDiff(app: Hono, agents: Map<string, Target>, diffDir 
   };
   // the compares the current account may see (the hub's push watch asks as each account)
   const visible = () => jobs.list().filter((j) => sees(j.id));
-  return Object.assign(jobs, { cancelOwner, visible });
+  const finishWork = () => Promise.all(active);
+  const closeSessions = () => {
+    sweepAt.set(Infinity);
+    clearTimeout(dropTimer);
+    for (const [id, compare] of sessions) {
+      jobs.cancel(id);
+      compare.close();
+    }
+    sessions.clear();
+  };
+  return Object.assign(jobs, { cancelOwner, visible, finishWork, closeSessions });
 }
 
 /** Stream a generator as NDJSON, a few hundred items per chunk, so big subtrees never sit in memory at once. */

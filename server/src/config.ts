@@ -14,6 +14,7 @@ import { DEFAULT_SIZE_EXCLUDE, parseSizeExclude } from "./size-exclude.ts";
 
 export interface Config {
   mode: "agent" | "hub";
+  hubHaDrain?: boolean;
   host: string | undefined;
   port: number;
   hubMetricsPort?: number;
@@ -422,6 +423,7 @@ export function loadConfig(env = process.env): Config {
   if (!Number.isInteger(mcpSessionsPerGrant) || mcpSessionsPerGrant < 1 || mcpSessionsPerGrant > 256) throw new Error("FILEDECK_MCP_SESSIONS_PER_GRANT must be between 1 and 256");
   return {
     mode,
+    hubHaDrain: mode === "hub" && env.FILEDECK_HUB_HA_DRAIN === "1",
     host: env.FILEDECK_HOST || undefined,
     port,
     hubMetricsPort,

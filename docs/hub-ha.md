@@ -177,6 +177,8 @@ Keep the original files, companions and final snapshots. Use an import ledger wi
 - Keep liveness on `/healthz` on the client listener. Use `/mcp/healthz` with the MCP listener enabled. Database failure must not trigger a liveness restart.
 - On SIGTERM, fail readiness immediately and stop taking new work. Close reconnectable streams, stop the sampler, drain in-flight requests and release database resources.
 - Use the kubelet grace period as a ceiling. Use no fixed sleep in the drain. Keep the private MCP listener in the same drain sequence.
+- In HA mode, give admitted requests, compares and MCP calls up to 100 s to finish.
+- Send the final SSE reconnect frame when the web drain finishes. Close sockets still open at 105 s and exit by 115 s.
 
 [Web NetworkPolicy](../k8s/templates/hub-networkpolicy.yaml) · [MCP policy fallback](../k8s/templates/hub-mcp-networkpolicy.yaml#L23) · [Current probes](../k8s/templates/hub.yaml#L277) · [Current drain](../server/src/main.ts#L70) · [Readiness and streams](../server/src/hub-ready.ts#L1)
 
@@ -199,6 +201,20 @@ Preserve existing MCP client peer restrictions, certificate trust and the Servic
 Remove stale leases on drain or expiry. Return the existing session-not-found response when the owner disappears.
 The owner accepts that losing a replica ends its local compare and MCP sessions. Clients restart compare sessions and reinitialise and resubscribe to MCP.
 [Service ports](../k8s/templates/hub.yaml#L544) · [MCP TLS](../server/src/mcp/server.ts#L190) · [Session IDs](../server/src/mcp/server.ts#L383) · [MCP session lookup](../server/src/mcp/server.ts#L598)
+
+The [ownership interface](../server/src/mcp/session-owner.ts) uses the following `mcp_owners` table contract.
+
+| Column | Type | Constraint |
+| --- | --- | --- |
+| `session_id` | `text` | Primary key. Generate each ID on the server. |
+| `grant_id` | `text` | Required. Count live sessions by this ID for the grant limit. |
+| `grant_fingerprint` | `text` | Required. Match the grant revision at the owner. |
+| `owner_pod_uid` | `text` | Required. Match the authenticated owner pod. |
+| `expires_at_ms` | `bigint` | Required. Unix time in milliseconds from the writable primary. |
+
+Index expiry, grant ID with expiry, and owner pod UID. Serialise the global and grant capacity checks with each reservation.
+Only rows with expiry greater than database time use capacity. Renewal must match the live row and its previous expiry.
+The table holds lease and capacity state. Keep bearer tokens, endpoints and transports in their respective request or pod state.
 
 ## DNS and ingress
 

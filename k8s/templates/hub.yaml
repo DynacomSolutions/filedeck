@@ -55,7 +55,7 @@ spec:
         {{- end }}
       {{- end }}
     spec:
-      # Only the ceiling at which the kubelet kills the process. The hub drains by work and not by time (see lifecycle below), so this is not a timer it relies on.
+      # The kubelet kills the process if it exceeds this grace period.
       terminationGracePeriodSeconds: 120
       automountServiceAccountToken: false
       {{- if and $sc.enabled $sc.stateSecret }}
@@ -91,6 +91,10 @@ spec:
           env:
             - name: FILEDECK_MODE
               value: hub
+            {{- if ge (int (default 1 .Values.hub.replicas)) 2 }}
+            - name: FILEDECK_HUB_HA_DRAIN
+              value: "1"
+            {{- end }}
             - name: PORT
               value: {{ .Values.port | quote }}
             - name: FILEDECK_HUB_METRICS_PORT

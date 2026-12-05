@@ -205,7 +205,9 @@ export async function pushBound(auth: HubAuth, key: string): Promise<"ok" | "wai
 }
 
 export function createHub(cfg: Config, injected?: Record<string, SourceBackend>, auditSink?: AuditSink, opts?: { now?: () => number; k8sReview?: PostReview; system?: SystemAuth; nodesWaitMs?: number; streamCheckMs?: number }) {
-  const app = new Hono() as Hono & { close(): Promise<void>; vault: Vault; vaultSwitch: VaultSwitch; leave(): Promise<void>; endStreams(): void; auth?: HubAuth; streams?: LiveStreams; systemAuth?: AgentSystemAuth; presence?: SysPresence; nodeTargets: ReadonlyMap<string, Target>; accountChanged(before: Identity): Promise<void>; accountCalls: AccountCalls };
+  const app = new Hono() as Hono & { close(): Promise<void>; vault: Vault; vaultSwitch: VaultSwitch; leave(): Promise<void>; endStreams(): void; drainStreams(deadline: Promise<void>): Promise<void>; auth?: HubAuth; streams?: LiveStreams; systemAuth?: AgentSystemAuth; presence?: SysPresence; nodeTargets: ReadonlyMap<string, Target>; accountChanged(before: Identity): Promise<void>; accountCalls: AccountCalls };
+  const longStreams = new StreamDrain(cfg.hubHaDrain);
+  if (cfg.hubHaDrain) app.use("*", longStreams.admit);
   // Sign-in state, only with auth on (off, nothing is opened or created).
   let auth: HubAuth | undefined;
   // the signed user header is keyed on the agent token, so there is no auth without one (main.ts says so first)
@@ -367,7 +369,6 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   const vault = new VaultSwitch({ file: cfg.vaultFile, secret: cfg.vaultKey, ttlMs: cfg.vaultTtlMs, maxMs: cfg.vaultMaxMs, peerUrl: cfg.hubMetricsPort ? cfg.vaultPeerUrl : undefined });
   app.vault = vault.vault;
   app.vaultSwitch = vault;
-  const longStreams = new StreamDrain();
   // with sign-in on, passwords saved while it was off (no owner) serve nobody: said once at start, while there are any
   if (auth) {
     const unowned = vault.countUnowned();
@@ -380,6 +381,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   const diskHistory = new DiskHistoryStore(cfg.diskHistoryFile ?? ":memory:", cfg.diskHistory);
   app.close = async () => {
     closed = true;
+    if (cfg.hubHaDrain) diffs.closeSessions();
     health.close();
     await diskSampler.stop();
     diskHistory.close();
@@ -550,6 +552,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     cfg.victoriaMetricsUrl ? loadGroupRulesByNode(cfg.groupRulesFile, groupNodes) : undefined);
   app.get("/healthz", (c) => c.text("ok"));
   app.endStreams = () => longStreams.end();
+  app.drainStreams = (deadline) => longStreams.finish(deadline, diffs.finishWork);
   // more metric lines, added by parts of the hub that start later (the MCP server)
   const extraMetrics: (() => string[])[] = [() => diskHistory.metricLines(nodeNames)];
   const metrics = new Hono().get("/metrics", async (c) => c.text([...(await health.lines()), ...groupIO.metricLines(), ...extraMetrics.flatMap((f) => f()), ""].join("\n")));
@@ -567,9 +570,9 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   if (cfg.hubMetricsPort) registerPeerRoutes(metrics, vault);
   extraMetrics.push(() => vault.metricLines());
   app.leave = async () => {
-    const stopped = diskSampler.stop();
     vault.drain();
-    await stopped;
+    longStreams.begin();
+    await diskSampler.stop();
   };
 
   app.get(DISK_HISTORY_PATH, async (c) => {
@@ -1073,7 +1076,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
         since,
         signal: AbortSignal.any([c.req.raw.signal, upstream.signal]),
       });
-      const out = longStreams.track(new Response(body, { headers: NDJSON })); // (never ends by itself: the merged change feed)
+      const out = longStreams.track(new Response(body, { headers: NDJSON }), c); // (never ends by itself: the merged change feed)
       return app.streams && session !== undefined && id ? trackLive(c, out, session, upstream, id) : out;
     } catch (e) {
       if (e instanceof FsError) return c.json({ error: e.message }, e.status as 400);
@@ -1144,7 +1147,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     try {
       const r = await statusAgents().get(t.node)!.fetch(`${statusPath(DISK_PRESSURE_STREAM_PATH)}?${t.rest}`, { signal: AbortSignal.any([c.req.raw.signal, upstream.signal]) });
       if (!r.ok) return new Response(r.body, { status: r.status, headers: { "content-type": r.headers.get("content-type") ?? "application/json", "cache-control": "no-store" } });
-      const out = longStreams.track(new Response(r.body, { headers: NDJSON })); // (never ends by itself: the disk pressure feed)
+      const out = longStreams.track(new Response(r.body, { headers: NDJSON }), c); // (never ends by itself: the disk pressure feed)
       return app.streams && session !== undefined && id ? trackLive(c, out, session, upstream, id) : out;
     } catch (e) {
       if ((e as Error).name === "AbortError") return new Response(null, { status: 499 });
@@ -1240,7 +1243,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
       // or search included, is left to finish.
       const endless = type.startsWith("text/event-stream") || (type.startsWith("application/x-ndjson") && (isChanges || agentPath === DISK_PRESSURE_STREAM_PATH));
       const cutOut = cut(new Response(r.body, { status: r.status, headers: clean(r.headers, true) }));
-      const out = endless ? longStreams.track(cutOut) : cutOut;
+      const out = endless ? longStreams.track(cutOut, c) : cutOut;
       const id = currentUser();
       if (app.streams && session !== undefined && upstream && id && endless) return trackLive(c, out, session, upstream, id);
       return out;

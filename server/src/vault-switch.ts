@@ -265,6 +265,10 @@ export class VaultSwitch implements VaultStore {
   }
 
   /** Readiness: not draining, and the vault answers a real read without writing. */
+  get isDraining(): boolean {
+    return this.draining;
+  }
+
   warm(): boolean {
     if (this.draining || this.closed) return false;
     try {
@@ -497,23 +501,7 @@ export class VaultSwitch implements VaultStore {
   }
 }
 
-/**
- * Readiness: a real warm check (`warm`: the page shell renders, and the vault answers a read). The first 200 lets this pod ask for the writer role;
- * from the start of a drain it is 503.
- */
-export function registerReadyz(app: Hono, sw: VaultSwitch, warm: () => Promise<void>, onReady?: () => void) {
-  app.get("/readyz", async (c) => {
-    try {
-      if (!sw.warm()) return c.text("not ready", 503);
-      await warm();
-    } catch {
-      return c.text("not ready", 503);
-    }
-    sw.readyServed();
-    onReady?.();
-    return c.text("ready");
-  });
-}
+export { registerReadyz } from "./hub-ready.ts";
 
 /**
  * The three peer calls, on the metrics listener only (it is not in the public route). Each needs the peer token, which comes from the vault key

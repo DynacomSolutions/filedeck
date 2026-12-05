@@ -1,13 +1,12 @@
-import type { Hono } from "hono";
+import type { Context, Hono, MiddlewareHandler } from "hono";
+import type { ServerResponse } from "node:http";
 
 /**
  * Readiness of the hub (`/readyz`): a real warm check, and not the liveness answer. Ready means that the page shell renders and the vault answers a read. From the start
  * of a drain (SIGTERM) it is 503, so the pod gets no new work. Liveness (`/healthz`) stays a plain answer on the same listener: a hub that is draining is alive.
- *
- * `registerReadyz` is the same function as in vault-switch.ts of the vault writer switch (FileDeck #328): that branch passes its `VaultSwitch`, which has the same three
- * methods, and the two files then meet in one.
  */
 export interface Readiness {
+  readonly isDraining: boolean;
   /** not draining, and the vault answers a read */
   warm(): boolean;
   /** the readiness answer was 200 (the vault writer switch uses it to ask for the writer role; nothing here) */
@@ -44,7 +43,7 @@ export class HubReadiness implements Readiness {
 /**
  * `GET /readyz`: 200 "ready" after `warm` (the page shell renders) and the readiness' own check (the vault answers a read, not draining), else 503 "not ready".
  */
-export function registerReadyz(app: Hono, sw: Readiness, warm: () => Promise<void>) {
+export function registerReadyz(app: Hono, sw: Readiness, warm: () => Promise<void>, onReady?: () => void) {
   app.get("/readyz", async (c) => {
     try {
       if (!sw.warm()) return c.text("not ready", 503);
@@ -52,10 +51,15 @@ export function registerReadyz(app: Hono, sw: Readiness, warm: () => Promise<voi
     } catch {
       return c.text("not ready", 503);
     }
+    if (sw.isDraining) return c.text("not ready", 503);
     sw.readyServed();
+    onReady?.();
     return c.text("ready");
   });
 }
+
+const outgoing = (c: Context) => (c.env as { outgoing?: ServerResponse } | undefined)?.outgoing;
+const reconnect = new TextEncoder().encode("\n\nevent: reconnect\nretry: 1000\ndata: {}\n\n");
 
 /**
  * The streams of the hub that never end by themselves (the event feeds of the agents, the merged change feed, the disk pressure feed): a drain would wait for them for
@@ -64,13 +68,49 @@ export function registerReadyz(app: Hono, sw: Readiness, warm: () => Promise<voi
  */
 export class StreamDrain {
   private readonly open = new Set<() => void>();
+  private readonly pending = new Map<ServerResponse, { finished: Promise<void>; done: () => void }>();
+  private draining = false;
   private ended = false;
 
-  track(res: Response): Response {
+  constructor(private readonly announce = false) {}
+
+  /** Count network requests until their response finishes or becomes a tracked stream. */
+  readonly admit: MiddlewareHandler = async (c, next) => {
+    const res = outgoing(c);
+    if (!res || c.req.path === "/readyz" || c.req.path === "/healthz") return next();
+    if (this.draining) return c.text("draining", 503, { "Retry-After": "1", Connection: "close" });
+    let resolve!: () => void;
+    const finished = new Promise<void>((done) => { resolve = done; });
+    const done = () => {
+      res.off("close", done);
+      this.pending.delete(res);
+      resolve();
+    };
+    this.pending.set(res, { finished, done });
+    res.once("close", done);
+    return next();
+  };
+
+  begin(): void {
+    this.draining = true;
+  }
+
+  async finish(deadline: Promise<void>, finishWork: () => Promise<unknown> = async () => {}): Promise<void> {
+    const work = Promise.all([...this.pending.values()].map(({ finished }) => finished)).then(finishWork);
+    await Promise.race([work, deadline]);
+    this.end();
+  }
+
+  track(res: Response, c?: Context): Response {
     if (!res.body) return res;
+    const response = c && outgoing(c);
+    const notify = this.announce && res.headers.get("content-type")?.toLowerCase().startsWith("text/event-stream");
+    const headers = notify ? new Headers(res.headers) : res.headers;
+    if (notify) headers.delete("content-length");
+    const init = { status: res.status, statusText: res.statusText, headers };
     if (this.ended) {
       void res.body.cancel().catch(() => undefined);
-      return new Response(null, { status: res.status, statusText: res.statusText, headers: res.headers });
+      return new Response(notify ? reconnect : null, init);
     }
     const reader = res.body.getReader();
     let controller!: ReadableStreamDefaultController<Uint8Array>;
@@ -78,6 +118,7 @@ export class StreamDrain {
       this.open.delete(end);
       void reader.cancel().catch(() => undefined);
       try {
+        if (notify) controller.enqueue(reconnect);
         controller.close();
       } catch {
         /* already closed */
@@ -102,6 +143,7 @@ export class StreamDrain {
           }
           return;
         }
+        if (this.ended) return;
         if (next.done) {
           this.open.delete(end);
           try {
@@ -116,7 +158,8 @@ export class StreamDrain {
         return reader.cancel(reason);
       },
     });
-    return new Response(body, { status: res.status, statusText: res.statusText, headers: res.headers });
+    if (response) this.pending.get(response)?.done();
+    return new Response(body, init);
   }
 
   /** Ends every tracked stream; a stream that comes later is ended at once. */

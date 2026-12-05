@@ -5,12 +5,14 @@ export interface ShutdownOptions {
   drainMs?: number;
   /** absolute limit for the whole shutdown, whatever is still running */
   hardMs?: number;
+  /** Count the hold against the hard limit. */
+  boundHold?: boolean;
   exit?: (code: number) => void;
   /** runs at the very start of the shutdown, beside the drain: work the next process waits for (releasing a lease) must not queue behind open connections */
   onSignal?: () => Promise<void> | void;
   /**
-   * Work that has no time limit of its own, for example the drain of the MCP server (it waits for its calls in flight). It starts at the signal.
-   * `hardMs` starts when it ends, and cleanup waits for it. Until then only the kill of the process by the orchestrator (the grace period of the pod) ends it.
+   * Additional drain work that starts at the signal. Cleanup waits for it.
+   * The hard limit starts after the hold unless `boundHold` is set.
    */
   hold?: () => Promise<void> | void;
   /**
@@ -33,17 +35,19 @@ export function installShutdown(servers: Server | Server[], cleanup: () => Promi
   const { drainMs = 5_000, hardMs = 15_000, exit = (c: number) => process.exit(c) } = o;
   const all = Array.isArray(servers) ? servers : [servers];
   let started = false;
-  // untimed: a connection that finishes its request after the drain began is idle, and closes at once, so the drain ends with the last request
-  if (o.untimed) for (const s of all) s.on("request", (_req, res) => void res.on("close", () => started && s.closeIdleConnections()));
+  // Close idle connections as soon as the last response on them finishes.
+  if (o.untimed || o.boundHold) for (const s of all) s.on("request", (_req, res) => void res.on("close", () => started && s.closeIdleConnections()));
   return (): void => {
     if (started) return exit(1);
     started = true;
-    const held = o.hold ? Promise.resolve(o.hold()).catch(() => undefined) : undefined;
-    if (!o.untimed) {
-      if (held) void held.then(() => setTimeout(() => exit(1), hardMs).unref());
-      else setTimeout(() => exit(1), hardMs).unref();
-    }
     void Promise.resolve(o.onSignal?.()).catch(() => undefined);
+    const held = o.hold ? Promise.resolve(o.hold()).catch(() => undefined) : undefined;
+    let hard: NodeJS.Timeout | undefined;
+    if (!o.untimed) {
+      const startHardLimit = () => { hard = setTimeout(() => exit(1), hardMs).unref(); };
+      if (held && !o.boundHold) void held.then(startHardLimit);
+      else startHardLimit();
+    }
     const drain = o.untimed ? undefined : setTimeout(() => all.forEach((s) => s.closeAllConnections()), drainMs);
     drain?.unref();
     // Registered before close(): the callback fires only when the last socket is gone, not when listening stops.
@@ -52,6 +56,9 @@ export function installShutdown(servers: Server | Server[], cleanup: () => Promi
     if (o.untimed) o.afterClose?.();
     void drained.then(() => clearTimeout(drain));
     // Cleanup (database handles, source backends) runs only after in-flight requests are done or cut.
-    void Promise.all([drained, held]).then(() => cleanup()).catch(() => undefined).then(() => exit(0));
+    void Promise.all([drained, held]).then(() => cleanup()).catch(() => undefined).then(() => {
+      clearTimeout(hard);
+      exit(0);
+    });
   };
 }
