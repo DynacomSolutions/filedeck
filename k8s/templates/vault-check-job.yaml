@@ -49,14 +49,19 @@ spec:
           command: ["node", "--experimental-sqlite", "-e"]
           args:
             - |
+              const { statSync } = require("node:fs");
               const { DatabaseSync } = require("node:sqlite");
+              const path = "/var/lib/filedeck-vault/vault.sqlite";
+              if (statSync(path).size === 0) throw new Error("Vault database is empty");
               // Read the live WAL with a read-only connection. Use the same UID as the hub.
-              const db = new DatabaseSync("/var/lib/filedeck-vault/vault.sqlite", { readOnly: true });
+              const db = new DatabaseSync(path, { readOnly: true });
               try {
                 const rows = db.prepare("PRAGMA integrity_check").all();
                 if (rows.length !== 1 || rows[0].integrity_check !== "ok") {
                   throw new Error("Vault integrity check failed");
                 }
+                const entries = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'entries'").get();
+                if (!entries) throw new Error("Vault entries table is missing");
                 console.log("Vault integrity check: ok");
               } finally {
                 db.close();
