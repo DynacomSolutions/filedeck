@@ -94,13 +94,20 @@ export const EPOCH_KEEP_MS = 65_000;
  * past `max` while every entry is young. No account is ever refused for room.
  */
 export class Epochs {
-  private readonly map = new Map<string, { epoch: number; at: number }>();
+  private readonly map = new Map<string, { epoch: number; at: number; uid?: number }>();
   constructor(
     private readonly max: number,
     private readonly now: () => number,
   ) {}
   get(key: string): number | undefined {
     return this.map.get(key)?.epoch;
+  }
+  /** Keeps the first local UID resolved for this epoch and checks later lookups against it. */
+  matchesUid(key: string, epoch: number, uid: number): boolean {
+    const entry = this.map.get(key);
+    if (!entry || entry.epoch !== epoch) return true;
+    entry.uid ??= uid;
+    return entry.uid === uid;
   }
   get size(): number {
     return this.map.size;

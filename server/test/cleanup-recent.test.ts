@@ -362,6 +362,28 @@ test("the agent requires the normal credentials and reads only fixed paths", asy
   assert.deepEqual(await unknown.json(), { error: "no access to this machine" });
 });
 
+test("agent cleanup requires a current local account for a whole-node virtual grant", async (t) => {
+  const root = await rootDir(t);
+  const local: Record<string, { uid: number }> = {};
+  const app = createAgent(loadConfig({ FILEDECK_ROOT: root, FILEDECK_NODE: "fixture", FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: AGENT_TOKEN }),
+    () => {}, { accounts: fakeResolver(local) });
+  t.after(() => (app as unknown as { close(): Promise<void> }).close());
+  const headers = {
+    authorization: `Bearer ${AGENT_TOKEN}`,
+    [USER_HEADER]: signClaim({ kind: "virt", name: "reader", runAs: "alice", grants: [{ path: "/", write: false }], epoch: 1, iat: Date.now() }, AGENT_TOKEN),
+  };
+  const request = () => app.request(CLEANUP_RECENT_PATH, { headers });
+  assert.equal((await request()).status, 403);
+  local.alice = { uid: 1001 };
+  assert.equal((await request()).status, 200);
+  local.alice = { uid: 1002 };
+  assert.equal((await request()).status, 403);
+  local.alice = { uid: 0 };
+  assert.equal((await request()).status, 403);
+  delete local.alice;
+  assert.equal((await request()).status, 403);
+});
+
 test("the hub forwards only cleanup options, excludes scoped tokens and isolates an unreachable agent", async (t) => {
   const root = await rootDir(t);
   const seen: string[] = [];

@@ -226,6 +226,8 @@ export interface AccountWorkers {
    * `worker failed to start`, 401 `account changed` (the epoch rose meanwhile). Call `epoch` first.
    */
   specFor(claim: UserClaim): Promise<WorkerSpec>;
+  /** Check the virtual claim's local account without starting a worker or preparing its folders. */
+  checkRunAs(claim: UserClaim): Promise<void>;
   /** a failure of `pool.fetch` (or `fetchLive`) as the client gets it; the text of an unknown one is only logged */
   poolError(e: unknown, key: string, signal?: AbortSignal): Response;
 }
@@ -249,8 +251,8 @@ export function accountWorkers(o: {
   /** per key, the fresh lookup in progress (one at a time per key; the requests that come meanwhile share it) */
   const fresh = new Map<string, Promise<LocalAccount | null>>();
   /** fresh when no worker runs for the key (a start then uses the account as it is now), else from the resolver's cache */
-  const lookup = (key: string, name: string): Promise<LocalAccount | null> => {
-    if (o.pool.list().some((w) => w.key === key)) return o.accounts.resolve(name, false);
+  const lookup = (key: string, name: string, forceFresh: boolean): Promise<LocalAccount | null> => {
+    if (!forceFresh && o.pool.list().some((w) => w.key === key)) return o.accounts.resolve(name, false);
     let p = fresh.get(key);
     if (!p) {
       p = o.accounts.resolve(name, true);
@@ -265,6 +267,18 @@ export function accountWorkers(o: {
   const refuse = (error: string, status: number): never => {
     throw new GateAnswer(json(error, status), error);
   };
+  const localAccount = async (claim: UserClaim, key: string, forceFresh: boolean): Promise<LocalAccount> => {
+    const name = claim.kind === "sys" ? claim.name : claim.runAs;
+    let account: LocalAccount | null;
+    try {
+      account = typeof name === "string" ? await lookup(key, name, forceFresh) : null;
+    } catch (e) {
+      log(`worker ${key}: account lookup failed: ${e instanceof Error ? e.message : String(e)}`);
+      return refuse("account lookup failed; try again", 503);
+    }
+    if (!account || account.uid === 0 || account.gid === 0) return refuse("no account on this machine", 403);
+    return account;
+  };
   return {
     async epoch(claim) {
       const who = `${claim.kind}:${claim.name}`;
@@ -278,18 +292,17 @@ export function accountWorkers(o: {
       }
       return null;
     },
+    async checkRunAs(claim) {
+      const account = await localAccount(claim, workerKey(claim), true);
+      if (!epochs.matchesUid(`${claim.kind}:${claim.name}`, claim.epoch, account.uid)) {
+        return refuse("no account on this machine", 403);
+      }
+    },
     async specFor(claim) {
       const who = `${claim.kind}:${claim.name}`;
       const key = workerKey(claim);
-      const name = claim.kind === "sys" ? claim.name : claim.runAs;
-      let account: LocalAccount | null;
-      try {
-        account = typeof name === "string" ? await lookup(key, name) : null;
-      } catch (e) {
-        log(`worker ${key}: account lookup failed: ${e instanceof Error ? e.message : String(e)}`);
-        return refuse("account lookup failed; try again", 503);
-      }
-      if (!account || account.uid === 0 || account.gid === 0) return refuse("no account on this machine", 403);
+      const account = await localAccount(claim, key, false);
+      if (claim.kind === "virt") epochs.matchesUid(who, claim.epoch, account.uid);
       let spec: WorkerSpec;
       try {
         spec = await o.spec(claim, account);
