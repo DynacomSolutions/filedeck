@@ -48,6 +48,12 @@
 .connection-list li > div { flex: 1; min-width: 0; }
 .connection-address { display: block; overflow-wrap: anywhere; }
 .connection-candidate .connection-actions { margin-top: 0.5rem; }
-.connection-nav { display: flex; flex-wrap: wrap; gap: 0.25rem; }
+.connection-nav {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  margin: 0.35rem 0.7rem 0;
+}
 .connection-nav > button { flex: 1; min-height: 2.75rem; padding-inline: 0.35rem; }
 .status-share { margin-inline-start: auto; min-height: 2.75rem; }

@@ -287,11 +287,11 @@ function Sidebar({ nodesState, current, onOpen, onTrash, footer, drawer, onClose
       <div className="side-scroll">
         <SideTree nodesState={nodesState} current={current} onOpen={onOpen} onTrash={onTrash} onShare={(node) => onConnectionPanel({ kind: "share", node })} />
       </div>
+      <nav className="connection-nav" aria-label="Connections">
+        <button type="button" onClick={() => onConnectionPanel({ kind: "share" })}>Share server</button>
+        <button type="button" onClick={() => onConnectionPanel({ kind: "add" })}>Add by QR</button>
+      </nav>
       <nav className="side-views" aria-label="Views">
-        <div className="connection-nav">
-          <button type="button" onClick={() => onConnectionPanel({ kind: "share" })}>Share server</button>
-          <button type="button" onClick={() => onConnectionPanel({ kind: "add" })}>Add by QR</button>
-        </div>
         {views.map(({ kind, open }) => {
           const { title, Icon } = VIEWS[kind];
           return (
