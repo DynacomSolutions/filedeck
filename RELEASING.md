@@ -3,16 +3,21 @@
 1. Update `version` and `appVersion` in `k8s/Chart.yaml` and the versions in `package.json` and `package-lock.json`.
 2. Merge the prepare pull request. Push `vX.Y.Z` on the merge commit or run the Release workflow for an existing tag.
 3. Follow the Release workflow. It checks the tag against both chart versions, runs tests, and builds, scans and pushes the image.
-4. After the image push, the workflow pushes `oci://ghcr.io/dynacomsolutions/charts/filedeck` at `X.Y.Z`. The GitHub release also includes the chart archive.
+4. The workflow verifies a staged OCI chart and creates the GitHub release with the chart archive.
+5. The final step publishes `oci://ghcr.io/dynacomsolutions/charts/filedeck` at `X.Y.Z`.
 
-By default, the publish job requires an anonymous chart pull.
-Set the repository variable `CHART_PULL_AUTH=token` to allow a retry with `GITHUB_TOKEN` after an anonymous access error.
+By default, the publish job requires an anonymous pull from the chart package.
+With `CHART_PULL_AUTH=token`, the retry verifies the job token only. Verify registry access with the Argo CD credential before enabling auto sync.
+
+Release retries compare the image digest with its release record tag in GHCR. A legacy image without this record requires a new release version.
 
 ## Automatic deployment
 
 Argo CD follows a stable semver range and uses the chart's `appVersion` as the image tag. Each stable release rolls the chart and image in one sync without a deployment pull request. This removes the git tag refresh that caused two rolls on 30 November 2026.
 
 Set `vaultCheck.existingClaim: filedeck-vault` in the Dynacom deployment after the hub and its claim exist. The PreSync job mounts the claim read-only on the hub's node. Argo CD stops the sync if SQLite's `PRAGMA integrity_check` fails.
+
+For bootstrap or recovery into an empty namespace, use `--set vaultCheck.enabled=false` or the equivalent Argo CD Helm value. Enable it after the hub and vault exist. The job deadline is 120 seconds per attempt. Argo CD can retry the sync five times.
 
 After sync, verify that the hub and agents run the release image, the pods are Ready, and the hub answers `/readyz`.
 
