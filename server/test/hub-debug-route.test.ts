@@ -32,7 +32,7 @@ async function fixture(t: { after(fn: () => void): void }, auth: boolean, names 
 
 test("hub resolves escaped node segments before it checks grants", async (t) => {
   const cases = [
-    ["~%2E", "."], ["~%2E%2E", ".."], ["~.", "~."], ["~..", "~.."],
+    ["@.", "."], ["@..", ".."], ["%40.", "@."], ["%40..", "@.."],
     ["Studio%20%2F%20%CE%B1", "Studio / α"], ["%252F", "%2F"],
   ] as const;
   const f = await fixture(t, true, cases.map(([, name]) => name));

@@ -1097,7 +1097,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     const url = new URL(c.req.url);
     // An entire dot segment would be normalised by the URL parser.
     const [, segment, rest = "/"] = /^\/api\/nodes\/([^/]+)(\/.*)$/.exec(url.pathname) ?? [];
-    const node = segment === "~%2E" ? "." : segment === "~%2E%2E" ? ".." : c.req.param("node");
+    const node = segment === "@." ? "." : segment === "@.." ? ".." : c.req.param("node");
     // a node the caller may not use and one that does not exist look the same, so hidden node names stay hidden
     if (!mayUse(node)) return noAccess(c);
     const base = agents.get(node);

@@ -343,10 +343,10 @@ impl Backend for ServerClient {
 }
 
 fn node_segment(node: &str) -> String {
-    // The hub recognises these spellings before decoding the route parameter.
+    // The hub recognises the reserved marker before decoding the route parameter.
     match node {
-        "." => "~%2E".to_owned(),
-        ".." => "~%2E%2E".to_owned(),
+        "." => "@.".to_owned(),
+        ".." => "@..".to_owned(),
         _ => encode_component(node),
     }
 }
@@ -592,9 +592,9 @@ mod tests {
                 "Studio%20%2F%20%CE%B1",
             ),
             ("%2F", "%252F", "%252F"),
-            (".", "~%2E", "."),
-            ("..", "~%2E%2E", ".."),
-            ("~.", "~.", "~."),
+            (".", "@.", "."),
+            ("..", "@..", ".."),
+            ("@.", "%40.", "%40."),
         ] {
             for (route, body) in [
                 (format!("/api/nodes/{segment}/api/fs/list?path=/"), "{}"),
