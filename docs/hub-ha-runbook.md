@@ -147,6 +147,7 @@ Each `R` row records the cycle ID, request start in UTC epoch milliseconds, targ
 Each `E` row records the cycle ID and completion time in UTC epoch milliseconds.
 The detail gives the version or readiness answer. The log contains no cookie, identity response or stored file contents.
 Use `tail -F "$EVIDENCE/probe.tsv"` to watch the results. Use step 21 to verify coverage.
+Keep one instance of the probe running through all three planned drains.
 Keep the DNS record history to verify the independent target schedule. Keep edge and request logs to detect failures between samples.
 See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/routes.ts) and [file read](../server/src/agent-routes.ts).
 
@@ -589,7 +590,7 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
 
     **Checkpoint.** Require recovered placement, valid DNS and database quorum. Apply step 21 for `HOME_C` before declaring a pass.
 
-21. **Verify the proof and retain evidence.** Stop the loop after the first cycle that completes at or after the recorded drain end.
+21. **Verify the proof and retain evidence.** Keep the probe running during the check.
     Use the approved edge plan and actual DNS change times to prepare `targets-<node>.tsv` independently of the probe log.
     Record one row for each period when the probe must pin an IPv4 address. Use tab-separated start time, end time and address.
     Use UTC epoch milliseconds. The start is inclusive and the end is exclusive.
@@ -600,7 +601,10 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
     Cover every millisecond from the drain start through the drain end.
     Periods for different addresses can overlap. Periods for the same address must be disjoint.
 
-    Define the function below. Run `check_drain "$NODE" "$EVIDENCE/targets-$NODE.tsv"` after each drain.
+    Define the function below.
+    After each drain, wait until an `E` row shows a completion time at or after the recorded drain end.
+    Run `check_drain "$NODE" "$EVIDENCE/targets-$NODE.tsv"`.
+    The checker reads through the first complete cycle that reaches the recorded drain end.
     The checker allows 500 ms of scheduling delay on the 2 s interval between cycle starts and on each cycle duration.
     From the first cycle through the drain end, require at most 2 s between a cycle end and the next cycle start.
     Require four passing results per cycle target.
@@ -753,6 +757,7 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
             }
             if (target_count > expected_count + 1) fail("unexpected target in cycle header")
           }
+          if (end && completed >= end) exit
           next
         }
         { fail("unknown probe record") }
@@ -774,7 +779,7 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
     ) 9>>"$EVIDENCE/probe.lock"
     ```
 
-    After the last drain, check all three against the same probe log.
+    After the last drain, check all three against the same `probe.tsv` file.
 
     ```bash
     check_drain "$HOME_A" "$EVIDENCE/targets-$HOME_A.tsv" &&
