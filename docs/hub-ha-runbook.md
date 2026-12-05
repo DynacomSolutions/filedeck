@@ -42,7 +42,8 @@ printf '%s\n' '<currently-advertised-IPv4>' > "$EVIDENCE/edges"
 
 Use one IPv4 address per line in `edges`. Use a fresh evidence directory for each proof.
 Start the loop in a dedicated terminal. Keep it active until the last checkpoint for that proof.
-Each cycle starts four checks against each target. Each request has a 1.5 s timeout and uses no retries.
+Each cycle starts four checks against each target. The next cycle starts after 2 s or when all checks finish, whichever is later.
+Each request has a 1.5 s timeout and uses no retries.
 Use GNU `date` for UTC epoch milliseconds. Use `flock` to protect the log and GNU `awk` to check it.
 When DNS changes, replace the address file with `mv` from the same directory. Add new addresses before publication.
 Keep the old addresses in the file until the previous TTL expires. Keep the normal hostname probe active throughout.
@@ -111,7 +112,9 @@ probe() (
     {
       flock -x 9 || exit 1
       cycle_time=$(date -u +%s%3N) || exit 1
-      sleep 2 &
+      sleep 2 9>&- &
+      timer=$!
+      probe_pids=()
       printf 'C\t%s\t%s' "$cycle" "$cycle_time"
       printf '\t%s' dns "${edges[@]}"
       printf '\n'
@@ -121,10 +124,14 @@ probe() (
             row=$(probe "$endpoint" "$edge") || exit 1
             printf 'R\t%s\t%s\n' "$cycle" "$row"
           ) &
+          probe_pids+=("$!")
         done
       done
-      wait
+      for pid in "${probe_pids[@]}"; do
+        wait "$pid" || exit 1
+      done
     } 9>>"$EVIDENCE/probe.lock" >> "$EVIDENCE/probe.tsv" || exit 1
+    wait "$timer" || exit 1
   done
 )
 ```
@@ -269,7 +276,8 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
    Confirm it covers vault purges, the sampler, jobs, Web Push and maintenance.
    Confirm the old hub reports no active write transactions. Record the final SQLite write sequence.
    Keep the sequence or write ledger for every SQLite writer through the confirmed abort or reverse cutover.
-   In staging, exercise reads during the fence and verify they create no deferred writes.
+   In staging, exercise reads and attempt writes during the fence. Verify the hub rejects writes without placing them in a queue.
+   Verify neither reads nor rejected writes cause a deferred write after release.
    If a check fails or time is insufficient, stop before the flip and follow step 10.
 
 5. **Capture the final WAL-consistent snapshot.** In the approved snapshot environment, mount the fenced databases and WAL companions together.
@@ -528,14 +536,15 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
     ```
 
     **Checkpoint.** Require two Ready hubs on different home nodes, current DNS and zero failures.
-    Apply step 20 for hq0 before continuing.
+    Apply step 20 for the current drain before continuing.
 
 18. **Drain hq1.** Repeat step 17 with `NODE=hq1`. Record its own pod, Argo, route, replication and probe evidence.
 
     **Checkpoint.** Require two Ready hubs on different home nodes after recovery. Apply step 20 for hq1 before continuing.
 
-19. **Drain hq.** Repeat step 17 with `NODE=hq`. Confirm quorum and the failover plan with the database operator.
-    Before eviction, use step 21 to record a committed logout for a disposable cookie that works on both hubs.
+19. **Drain hq.** Confirm quorum and the failover plan with the database operator.
+    Use step 21 to record a committed logout for a disposable cookie that works on both hubs.
+    Repeat step 17 with `NODE=hq`. Let the drain trigger failover.
     If the primary changes, repeat step 1 and the commit checks from step 21 on the promoted primary.
     If commit proof is unavailable, keep authentication closed and record a failed proof.
     Record the primary and standby lag. Measure the time from switchover start to the first successful client read.
@@ -546,12 +555,12 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
     **Checkpoint.** Require recovered placement, valid DNS and database quorum. Apply step 20 for hq before declaring a pass.
 
 20. **Verify the proof and retain evidence.** Keep the loop active until it completes a cycle at or after the recorded drain end.
-    Set `NODE` to the node for the current drain. After all drains, run the check for hq0, hq1 and hq.
+    Define the function below. Run `check_drain "$NODE"` after each drain with that drain's node name.
     The checker allows up to 500 ms of scheduling delay beyond the 2 s interval.
     It requires contiguous cycles that span the drain and one passing result for each of the four checks per target.
 
     ```bash
-    (
+    check_drain() (
       flock -s 9 || exit 1
       gawk -F '\t' '
         function fail(reason) {
@@ -604,7 +613,7 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
             seen[key] = 1
             results++
           }
-          if ($8 != 200 || $9 != 0 || $10 != "PASS") fail("probe failed")
+          if ($8 !~ /^200$/ || $9 !~ /^0$/ || $10 != "PASS") fail("probe failed")
           next
         }
         { fail("unknown probe record") }
@@ -615,8 +624,14 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
           }
           exit failed ? 1 : 0
         }
-      ' "$EVIDENCE/drain-$NODE.tsv" "$EVIDENCE/probe.tsv"
+      ' "$EVIDENCE/drain-$1.tsv" "$EVIDENCE/probe.tsv"
     ) 9>>"$EVIDENCE/probe.lock"
+    ```
+
+    After the last drain, check all three against the same probe log.
+
+    ```bash
+    check_drain hq0 && check_drain hq1 && check_drain hq
     ```
 
     **Checkpoint.** Require zero non-200 replies, transport failures, missing samples and lost sign-in sessions during the planned drains.
@@ -630,6 +645,7 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
 21. **Test hard edge loss and database promotion separately.** Follow the approved [drain proof](hub-ha.md#drain-proof).
     Record address failover with warm and cold DNS caches for each supported client.
     In the hard edge loss test, the pinned request to the lost address must fail. Record it separately from the planned drain.
+    Install the CloudNativePG kubectl plugin approved by the database operator before the promotion test.
     In the promotion test, use a disposable session separate from the continuity probe.
     Set `LOGOUT_COOKIE` to its protected cookie file.
     Use the authorised per-hub routes from step 3 to verify the cookie authenticates as the fixture account on both hubs.
@@ -646,7 +662,6 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
     Record the durable change ID as the commit boundary. Record only the event ID and sanitised evidence.
     A logout response of 200 alone does not prove that a logout committed.
 
-    Install the database operator's approved CloudNativePG kubectl plugin. FileDeck does not supply the plugin.
     Set `TARGET_INSTANCE` to the standby approved by the database operator.
     Promote immediately after recording the logout commit boundary.
 
