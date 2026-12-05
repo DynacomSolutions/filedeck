@@ -1108,12 +1108,35 @@ fn an_incoming_tab_dropped_on_a_split_zone_makes_a_new_panel() {
 }
 
 #[test]
+fn a_transferred_tab_keeps_its_pane_layout_in_another_window() {
+    use crate::config::SidePanelPosition::{Left, Top};
+
+    let mut from = AppState::empty_demo();
+    from.set_side_panel_position(from.cur_id(), Left, false);
+    for (size, stacked) in [(300, false), (450, true)] {
+        from.resize_side_panel(from.cur_id(), size, stacked, true);
+        let tab = TabSpec::from_json(&from.spec_of(from.cur_id()).to_json())
+            .unwrap_or_else(|e| panic!("valid transfer payload: {e}"));
+
+        let mut to = AppState::empty_demo();
+        to.set_side_panel_position(to.cur_id(), Top, false);
+        to.push_incoming(Incoming::Adopt { tab, at: None });
+        to.pump();
+
+        assert_eq!(to.config.side_panel.position, Top);
+        assert_eq!(to.cur().side_panel, from.cur().side_panel);
+        assert_eq!(to.cur().side_panel.size_for(stacked), size);
+    }
+}
+
+#[test]
 fn the_launch_arguments_open_a_torn_off_tab() {
     let spec = TabSpec {
         kind: Tab::Cleanup,
         source: None,
         node: None,
         path: "/".to_owned(),
+        side_panel: None,
     };
     let args = LaunchArgs {
         open_tab: Some(spec.clone()),

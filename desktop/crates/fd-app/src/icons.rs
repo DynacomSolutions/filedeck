@@ -192,6 +192,26 @@ glyph!(
 );
 glyph!(CHECK, "checked", r#"<path d="M20 6 9 17l-5-5"/>"#);
 glyph!(CLOSE, "close", r#"<path d="M18 6 6 18M6 6l12 12"/>"#);
+glyph!(
+    PANEL_LEFT,
+    "left",
+    r#"<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/>"#
+);
+glyph!(
+    PANEL_RIGHT,
+    "right",
+    r#"<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M15 3v18"/>"#
+);
+glyph!(
+    PANEL_TOP,
+    "top",
+    r#"<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18"/>"#
+);
+glyph!(
+    PANEL_BOTTOM,
+    "bottom",
+    r#"<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 15h18"/>"#
+);
 
 /// One icon, `size` points square, in `color`.
 pub fn glyph(i: &'static Icon, size: f32, color: Color) -> El {

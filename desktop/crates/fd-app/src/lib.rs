@@ -23,6 +23,7 @@ pub mod multiwin;
 pub mod panelbar;
 mod share_qr;
 pub mod sharing;
+mod side_panel;
 pub mod sidebar;
 pub mod state;
 pub mod theme;
