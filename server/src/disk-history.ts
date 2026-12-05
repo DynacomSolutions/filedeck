@@ -13,7 +13,8 @@ const RUNTIME_PSEUDO_FILESYSTEMS = new Set([
   "tmpfs", "overlay", "nsfs", "shm", "ramfs", "proc", "sysfs", "cgroup", "cgroup2", "devtmpfs", "squashfs",
 ]);
 
-type Capacity = Pick<Mount, "mountpoint" | "device" | "total" | "used" | "free" | "unreachable" | "aliases">;
+type Capacity = Pick<Mount, "mountpoint" | "device" | "total" | "used" | "free" | "unreachable" | "aliases"> &
+  Partial<Pick<Mount, "network" | "fstype" | "runtime">>;
 type Reading = Pick<Capacity, "total" | "used" | "free"> & { time: number; high: number };
 type GaugeReading = Pick<Capacity, "mountpoint" | "device" | "total" | "used"> & { node: string; high: number };
 type NodeSample = { node: string; mounts: Capacity[] };
@@ -147,6 +148,45 @@ export class DiskHistoryStore {
       ) ORDER BY time DESC LIMIT 1
     `).get(node, m.mountpoint, m.device, m.mountpoint, m.device);
     return row?.high === 1 ? "high" : undefined;
+  }
+
+  overviewHistory(node: string, { mountpoint, device }: Pick<Mount, "mountpoint" | "device">, until: number) {
+    const week = until - 7 * DAY;
+    const day = until - DAY;
+    // Select one filesystem identity. The mount list can show an alias in place of its canonical path.
+    const rows = this.db.prepare(`
+      WITH selected AS (
+        SELECT id FROM disk_fs WHERE node = ? AND (
+          (mountpoint = ? AND device = ?) OR EXISTS (
+            SELECT 1 FROM json_each(aliases) WHERE value ->> 'mountpoint' = ? AND value ->> 'device' = ?
+          )
+        ) ORDER BY seen DESC, (mountpoint = ? AND device = ?) DESC, id DESC LIMIT 1
+      ), baseline AS (
+        SELECT time, total, used, free, high FROM disk_hour WHERE fs = (SELECT id FROM selected) AND hour <= ? AND time < ?
+        ORDER BY hour DESC LIMIT 1
+      )
+      SELECT * FROM baseline
+      UNION ALL
+      SELECT time, total, used, free, high FROM disk_hour
+        WHERE fs = (SELECT id FROM selected) AND hour BETWEEN ? AND ? AND time BETWEEN ? AND ?
+      ORDER BY time
+    `).all(node, mountpoint, device, mountpoint, device, mountpoint, device,
+      Math.floor(week / HOUR), week, Math.floor(week / HOUR), Math.floor(until / HOUR), week, until) as unknown as Reading[];
+    const window = (since: number, step: number, limit: number) => {
+      const points = new Map<number, { time: number; total: number; used: number; free: number }>();
+      let start: Reading | undefined;
+      for (const { time, total, used, free, high } of rows) {
+        if (time <= since) start = { time, total, used, free, high };
+        if (time >= since) points.set(Math.min(limit - 1, Math.floor((time - since) / step)), { time, total, used, free });
+      }
+      const last = rows.at(-1);
+      return { points: [...points.values()], changeBytes: points.size && start && last ? last.used - start.used : null };
+    };
+    return {
+      day: window(day, HOUR, 48),
+      week: window(week, 3 * HOUR, 56),
+      alert: rows.at(-1)?.high === 1 ? "high" as const : null,
+    };
   }
 
   history(node: string, mount: string, range: NonNullable<ReturnType<typeof historyRange>>) {

@@ -1,0 +1,40 @@
+# Disk overview API
+
+`GET /api/disks` returns the configured machines that the caller can use. The hub caches each account's result for 10 seconds.
+A signed-in account or a configured API token with the `fs-read` scope can use this route.
+
+| Field | Value |
+|---|---|
+| `at` | Time of the overview in Unix milliseconds. |
+| `nodes[]` | One entry per visible machine. Network sources do not appear. |
+| `nodes[].node` | Configured machine name. |
+| `nodes[].state` | `ok` if at least one mount has current capacity and recent history. Otherwise `no data`. |
+| `nodes[].error` | Optional reason when the agent or part of its data is unavailable. An offline node has an empty mount list. |
+| `nodes[].mounts[]` | Local data mounts from the grouped mount list. The hub excludes network mounts, pseudo-filesystems and grouped runtime mounts. |
+| `nodes[].cleanup` | Empty list. The cleanup data source is not wired yet. |
+| `nodes[].mac` | `null` on `macbook-m3-max` only. The Mac metrics source is not wired yet. |
+
+Each mount has these fields.
+
+| Field | Value |
+|---|---|
+| `path`, `device` | Mount path and filesystem device from the agent. |
+| `size`, `used`, `free`, `percent` | Current capacity in bytes and use as a percentage. Unavailable values are `null`. |
+| `state` | `green` below 80%, `amber` from 80% to below 85%, and `red` from 85%, with the default settings. A mount without current capacity or seven-day history has state `no data`. |
+| `alert` | The sampled alert is `high` when use reaches the high threshold. It stays `high` until use reaches or falls below the clear threshold. Otherwise it is `null`. |
+| `day`, `week` | The last 24 hours and seven days. Each has `points` and `changeBytes`. |
+| `consumers` | The largest folders from the agent's stored sizes. |
+
+Each trend point has `time`, `total`, `used` and `free`. Times use Unix milliseconds and sizes use bytes.
+The 24-hour series uses hourly samples and has at most 48 points. The seven-day series keeps the latest hourly sample in each three-hour interval, up to 56 points.
+The change is the difference between the latest sample and the sample at or before the start of the window, for the same filesystem.
+If either measurement is missing, `changeBytes` is `null`.
+
+`consumers.state` is `stored`, `not stored yet` or `unavailable`. The hub reads completed directory rows from the same store as `filedeck du --cached`.
+`children` lists up to 15 direct children by allocated bytes. `largestChildChildren` lists up to 15 direct children of the largest folder, if stored.
+Each item has `path`, `bytes`, `scannedAt`, `mtime`, `owner` and `stale`. The two timestamps use Unix milliseconds.
+`owner` contains a numeric `uid` and a name if available, or is `null` when the agent cannot verify ownership.
+The agent marks a row stale if it predates watcher coverage, has no coverage or no longer matches the directory.
+`truncated` indicates that the permission-filtered lookup reached its read limit before it could complete the ranking.
+
+Run `filedeck disks --overview [node]` to print the same report as JSON. The CLI uses the hub for all rows, including stored sizes.

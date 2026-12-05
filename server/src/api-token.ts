@@ -4,6 +4,7 @@ import type { Identity } from "./auth/identity.ts";
 import { runAs } from "./auth/context.ts";
 import { normaliseAgentPath } from "./agent-auth.ts";
 import { looksLikeJwt, type Reviewer } from "./k8s-auth.ts";
+import { DISKS_PATH } from "./disk-history-types.ts";
 import { DISK_HISTORY_PATH } from "./disk-history-types.ts";
 
 /**
@@ -13,7 +14,7 @@ import { DISK_HISTORY_PATH } from "./disk-history-types.ts";
  * also empty or repeated) it must equal the token exactly, else 401; this also holds when the feature is off, so an ingress
  * rule "skip login when X-Filedeck-Token is present" can never bypass login. A matching token may call only
  * with scope `du`: `GET /api/nodes/<node>/api/du` and `GET /api/nodes/<node>/api/jobs/<id>` (du jobs only);
- * with scope `fs-read`: node and mount lists, disk history, file lists, metadata, reads and downloads;
+ * with scope `fs-read`: node and mount lists, disk overview, disk history, file lists, metadata, reads and downloads;
  * with scope `groups`: `GET /api/groups` (storage totals only);
  * with scope `changes`: `GET /api/v1/changes`, `GET /api/nodes/<node>/api/v1/changes` and the filesystem levels `GET /api/nodes/<node>/api/v1/pressure`;
  * with scope `disk-pressure`: disk history, `GET /api/v1/disk-pressure[/stream|/nodes]` and `GET /api/nodes/<node>/api/v1/disk-pressure[/stream]`;
@@ -79,9 +80,14 @@ export function apiTokenAuth(token: string | undefined, account?: () => Identity
     }
     const allowed = c.req.method === "GET" && (p === "/api/info" || (du && (DU.test(p) || JOB.test(p))) || (changes && CHANGES.test(p)) || (diskPressure && DISK_PRESSURE.test(p)) || (groups && p === "/api/groups") || (holders && HOLDERS.test(p)) || (fsRead && FS_READ.test(p)) || ((fsRead || diskPressure) && p === DISK_HISTORY_PATH));
     if (!allowed) {
-      const res = c.json({ error: `forbidden: this token may only read ${permitted || "no resources"}` }, 403);
-      after?.(403);
-      return res;
+      // The disk overview includes history and stored sizes. It needs a configured API token.
+      const overviewAllowed = c.req.method === "GET" && p === DISKS_PATH && fsRead &&
+        want !== undefined && timingSafeEqual(digest(got), want);
+      if (!overviewAllowed) {
+        const res = c.json({ error: `forbidden: this token may only read ${permitted || "no resources"}` }, 403);
+        after?.(403);
+        return res;
+      }
     }
     if (p === "/api/groups") c.set("storageSizesOnly", true);
     c.req.raw.headers.delete("x-filedeck-token");

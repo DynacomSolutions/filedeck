@@ -2857,6 +2857,37 @@ export class SizeStore {
     return { entries, truncated: true };
   }
 
+  /** Rank completed directory rows on the mount's device. The permission check runs before any row is returned. */
+  async largestStoredChildren(virtual: string, dev: number, canList?: (paths: string[]) => Promise<boolean[]>) {
+    await this.reopen();
+    const entries: { path: string; bytes: number; scannedAt: number; mtime: number; ino: number; stale: boolean }[] = [];
+    const pageSize = canList ? 512 : 15;
+    const limit = 20_000;
+    const deadline = performance.now() + 2000;
+    for (let offset = 0; offset < limit && performance.now() < deadline; offset += pageSize) {
+      const take = Math.min(pageSize, limit - offset);
+      const rows = await this.read("largestStoredChildren", `
+        SELECT path, tot_disk, scanned_at, mtime_ms, ino, ver
+        FROM sizes WHERE parent = ? AND path <> ? AND dev = ? AND scanned_at > 0
+        ORDER BY tot_disk DESC, path LIMIT ? OFFSET ?
+      `, [virtual, virtual, dev, take, offset], []);
+      if (!rows?.length) return { entries, truncated: false };
+      const allowed = await canList?.(rows.map((r) => String(r.path)));
+      for (const [i, row] of rows.entries()) {
+        if (allowed && !allowed[i]) continue;
+        const path = String(row.path);
+        const scannedAt = Number(row.scanned_at);
+        entries.push({
+          path, bytes: Number(row.tot_disk), scannedAt, mtime: Number(row.mtime_ms), ino: Number(row.ino),
+          stale: !this.covers(path) || scannedAt < this.ready() || Number(row.ver) === 0,
+        });
+        if (entries.length === 15) return { entries, truncated: false };
+      }
+      if (rows.length < take) return { entries, truncated: false };
+    }
+    return { entries, truncated: true };
+  }
+
   /** Group totals use completed directory rows only. */
   async groupSize(virtual: string) {
     const row = await this.treeTop(virtual);

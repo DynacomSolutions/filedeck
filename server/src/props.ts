@@ -680,7 +680,7 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
     const q = c.req.query.bind(c.req);
     const depth = q("depth") === undefined ? 1 : Number(q("depth"));
     if (!Number.isInteger(depth) || depth < 0 || depth > 64) throw bad("depth must be an integer between 0 and 64");
-    for (const k of ["all", "fresh", "cachedOnly", "children", "oneFileSystem"]) if (q(k) !== undefined && q(k) !== "0" && q(k) !== "1") throw bad(`${k} must be 0 or 1`);
+    for (const k of ["all", "fresh", "cachedOnly", "children", "oneFileSystem", "topConsumers"]) if (q(k) !== undefined && q(k) !== "0" && q(k) !== "1") throw bad(`${k} must be 0 or 1`);
     // (sign-in on: before this process looks at the path, and before anything about the folder is told)
     if (o.canList && !(await o.canList(c, ["/" + cleanVirtual(q("path") ?? "/").join("/")]))[0]) {
       await o.inside?.(c, q("path") ?? "/", false);
@@ -699,6 +699,37 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
     if (q("refresh") !== undefined && q("refresh") !== "auto") throw bad("refresh must be auto");
     const auto = q("refresh") === "auto";
     if (auto && (fresh || flag(q("cachedOnly")))) throw bad("refresh=auto conflicts with fresh and cachedOnly");
+    if (flag(q("topConsumers"))) {
+      if (!flag(q("cachedOnly")) || fresh || all || flag(q("children"))) throw bad("topConsumers requires cachedOnly=1 without fresh, all or children");
+      const check = o.cachedChildren ? o.cachedChildren(c) : o.canList?.bind(undefined, c);
+      const top = await sizes.treeTop(r.virtual);
+      const rootStored = top && !top.partial && top.scanned_at > 0 && top.dev === stat.dev && top.ino === stat.ino;
+      const direct = await sizes.largestStoredChildren(r.virtual, stat.dev, check);
+      if (!rootStored && !direct.entries.length && !direct.truncated) {
+        return c.json({ state: "not stored yet", children: [], largestChildChildren: [], truncated: false });
+      }
+      const largest = direct.entries[0];
+      const nested = largest
+        ? await sizes.largestStoredChildren(largest.path, stat.dev, check)
+        : { entries: [], truncated: false };
+      const users = await nameTable(cfg.root, "passwd");
+      const withOwner = (entries: typeof direct.entries) => Promise.all(entries.map(async ({ ino, ...entry }) => {
+        let s;
+        try {
+          s = await fs.lstat(resolveWrite(cfg.root, entry.path).real);
+        } catch {
+          return { ...entry, owner: null, stale: true };
+        }
+        const same = s?.isDirectory() && s.dev === stat.dev && s.ino === ino;
+        return {
+          ...entry,
+          owner: same ? { uid: s.uid, name: users.get(s.uid) ?? null } : null,
+          stale: entry.stale || !same || s.mtimeMs !== entry.mtime,
+        };
+      }));
+      const [children, largestChildChildren] = await Promise.all([withOwner(direct.entries), withOwner(nested.entries)]);
+      return c.json({ state: "stored", children, largestChildChildren, truncated: direct.truncated || nested.truncated });
+    }
     if (flag(q("children"))) {
       if (!flag(q("cachedOnly")) || fresh || all) throw bad("children requires cachedOnly=1 without fresh or all");
       if (flag(q("oneFileSystem"))) throw bad("children conflicts with oneFileSystem");

@@ -1,7 +1,8 @@
 import { GroupIO } from "./group-io.ts";
 import { LoopHealth } from "./loop-health.ts";
 import { DiskHistoryStore, DiskSampler, historyRange, readCapacities } from "./disk-history.ts";
-import { DISK_HISTORY_PATH, MOUNT_SAMPLE_HEADER } from "./disk-history-types.ts";
+import { DISK_HISTORY_PATH, DISKS_PATH, MOUNT_SAMPLE_HEADER } from "./disk-history-types.ts";
+import { diskOverview } from "./disk-overview.ts";
 import { mountInGrants } from "./grant-guard.ts";
 import type { Mount } from "./mounts.ts";
 import { APP_VERSION } from "./version.ts";
@@ -674,6 +675,42 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     const root = !jobRoute && id.kind === "sys" && id.asRootUntil !== undefined && asRootOk(id) ? { key: RootCalls.key(id.name, id.asRootUntil), until: id.asRootUntil } : undefined;
     return calls.start(id.kind, id.name, root, { jobStart: jobRoute });
   };
+  const diskCache = new Map<string, { expires: number; answer: ReturnType<typeof diskOverview> }>();
+  app.get(DISKS_PATH, async (c) => {
+    const id = currentUser();
+    if (auth && !id) return noAccess(c);
+    const nodes = [...nodeNames].filter(mayUse);
+    const now = opts?.now ?? Date.now;
+    const at = now();
+    const asRoot = id?.kind === "sys" && asRootOk(id);
+    const key = JSON.stringify([id, asRoot, nodes]);
+    const call = startCall();
+    try {
+      let hit = diskCache.get(key);
+      if (!hit || hit.expires <= at) {
+        for (const [oldKey, old] of diskCache) {
+          if (old.expires <= at) diskCache.delete(oldKey);
+        }
+        if (diskCache.size >= 128) diskCache.delete(diskCache.keys().next().value!);
+        const timeout = AbortSignal.timeout(8000);
+        const signal = call ? AbortSignal.any([timeout, call.signal]) : timeout;
+        const entry = { expires: Infinity, answer: diskOverview(nodes, at, cfg.diskHistory, diskHistory, callNode, signal, id?.kind === "sys") };
+        diskCache.set(key, entry);
+        void entry.answer.then(() => {
+          entry.expires = now() + 10_000;
+          if (call?.signal.aborted && diskCache.get(key) === entry) diskCache.delete(key);
+        }, () => {
+          if (diskCache.get(key) === entry) diskCache.delete(key);
+        });
+        hit = entry;
+      }
+      const answer = await hit.answer;
+      if (call?.signal.aborted || (asRoot && id?.kind === "sys" && !asRootOk(id))) return noAccess(c);
+      return c.json(answer, 200, { "Cache-Control": "no-store" });
+    } finally {
+      call?.done();
+    }
+  });
   app.accountChanged = async (before: Identity): Promise<void> => {
     if (!auth) return;
     // a system administrator's act-as-root switches still on: read before the sessions go, their root jobs are cancelled below
