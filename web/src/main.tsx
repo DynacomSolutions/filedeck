@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, use, useEffect, useRef, useState } from "react";
 import { SWRConfig } from "swr";
 import { createRoot } from "react-dom/client";
 import "./legacyRedirect";
@@ -20,7 +20,7 @@ import { installPwa, resyncPush } from "./pwa";
 import { hubUnreachable } from "./pwaState";
 import { HubUnreachable, UpdateBanner } from "./PwaScreens";
 import { redeemConnection, takeShareHandoff } from "./connectionCredentials";
-import { SHARE_EXPIRED } from "./connectionShare";
+import { SHARE_EXPIRED, type ConnectionCredential } from "./connectionShare";
 
 installViewportTracking();
 installPwa();
@@ -47,20 +47,6 @@ installSignedOutWatch(
   () => tailnetDown(),
   () => show("share-inactive"),
 );
-
-let handoff = takeShareHandoff();
-let redeem: Promise<void> | undefined;
-function redeemShare(): Promise<void> | undefined {
-  if (redeem || handoff === undefined) return redeem;
-  const pending = handoff;
-  handoff = undefined;
-  return redeem = (async () => {
-    const credential = await pending;
-    if (!credential || credential.expiresAt <= Date.now()) throw new ShareInactiveError(SHARE_EXPIRED);
-    const r = await redeemConnection(credential);
-    if (!r.ok) throw new ShareInactiveError(SHARE_EXPIRED);
-  })();
-}
 
 /**
  * After a sign-in: the first one reloads the page (the URL keeps the layout). When the session ended while the app
@@ -100,7 +86,7 @@ function Root() {
   );
   /** Asks the hub who is signed in; `gone` says the caller no longer wants the answer. */
   const ask = (gone: () => boolean = () => false) =>
-    Promise.resolve(redeemShare()).then(me)
+    me()
       .then((m) => !gone() && setView((v) => (v === "sign-in" ? v : m === "signed-out" ? "sign-in" : m)))
       .catch((e: unknown) => {
         if (gone()) return;
@@ -184,6 +170,34 @@ function SharedConnectionEnded() {
   </main>;
 }
 
+function ConfirmSharedConnection({ origin, credential }: { origin: string; credential: ConnectionCredential }) {
+  const [choice, setChoice] = useState<"waiting" | "opening" | "continue" | "failed">("waiting");
+  if (choice === "continue") return <Root />;
+  if (choice === "failed") return <SharedConnectionEnded />;
+  const open = async () => {
+    setChoice("opening");
+    const response = credential.expiresAt > Date.now() ? await redeemConnection(credential).catch(() => null) : null;
+    setChoice(response?.ok ? "continue" : "failed");
+  };
+  return <main className="signin">
+    <dialog open className="modal signin-form share-confirmation" aria-labelledby="share-confirm-title">
+      <h1 id="share-confirm-title">Open this shared view from {origin}?</h1>
+      <div className="modal-actions">
+        <button type="button" onClick={() => void open()} disabled={choice === "opening"}>Yes</button>
+        <button type="button" onClick={() => setChoice("continue")} disabled={choice === "opening"} autoFocus>No</button>
+      </div>
+    </dialog>
+  </main>;
+}
+
+function ReceiveSharedConnection({ handoff }: { handoff: NonNullable<ReturnType<typeof takeShareHandoff>> }) {
+  const credential = use(handoff.credential);
+  return credential
+    ? <ConfirmSharedConnection origin={handoff.origin} credential={credential} />
+    : <SharedConnectionEnded />;
+}
+
+const handoff = takeShareHandoff();
 createRoot(document.getElementById("root") as HTMLElement).render(<SWRConfig value={swrConfig}>
-  <Root />
+  {handoff ? <Suspense fallback={null}><ReceiveSharedConnection handoff={handoff} /></Suspense> : <Root />}
 </SWRConfig>);

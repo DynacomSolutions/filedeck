@@ -4507,6 +4507,7 @@ async function verifySharingToken(browser) {
   const login = http.createServer((request, response) => {
     response.writeHead(200, { 'content-type': 'text/html' });
     response.end(`<!doctype html><title>External sign-in</title><script>
+      window.openerOnArrival = window.opener === null;
       window.addEventListener('message', (event) => {
         document.body.textContent += JSON.stringify(event.data);
       });
@@ -4594,22 +4595,32 @@ async function verifySharingToken(browser) {
     await page.goto(new URL('/connections/add', baseURL).href);
     const remote = 'https://share-hub.invalid';
     const signIn = `http://127.0.0.1:${login.address().port}`;
-    let remoteRedeemed = false;
+    let remoteRedemptions = 0;
     await reader.route(`${remote}/**`, async (route) => {
       const { pathname } = new URL(route.request().url());
       if (pathname === '/sign-in-required') return route.fulfill({ status: 302, headers: { location: signIn + '/' } });
       if (pathname === '/api/connections/share-session') {
         assert.equal(await route.request().headerValue('x-filedeck-token'), token);
-        remoteRedeemed = true;
+        remoteRedemptions++;
         return route.fulfill({ json: { ok: true } });
       }
       if (pathname === '/api/auth/me') {
-        assert.equal(remoteRedeemed, true);
-        return route.fulfill({ json: { auth: true, kind: 'virt', name: 'remote-reader', admin: false, shared: true } });
+        return remoteRedemptions
+          ? route.fulfill({ json: { auth: true, kind: 'virt', name: 'remote-reader', admin: false, shared: true } })
+          : route.fulfill({ status: 401, headers: { 'x-filedeck-auth': 'signed-out' }, json: { error: 'signed out' } });
       }
       if (pathname.startsWith('/api/')) return route.fulfill({ json: { nodes: [] } });
       return route.fulfill({ response: await reader.request.get(new URL(pathname, baseURL).href) });
     });
+    const openRemote = async (name) => {
+      const connection = scan.getByRole('button', { name, exact: true });
+      if (await connection.getAttribute('aria-expanded') === 'false') await connection.click();
+      const [opened] = await Promise.all([
+        reader.waitForEvent('page'),
+        scan.getByRole('button', { name: 'Open shared connection' }).click(),
+      ]);
+      return opened;
+    };
     const saveRemote = async (name, url) => {
       const qr = qrcode(0, 'M');
       qr.addData(`filedeck://add?v=2&name=${encodeURIComponent(name)}&url=${encodeURIComponent(url)}&token=${token}&expires=${grant.expiresAt}`);
@@ -4617,13 +4628,33 @@ async function verifySharingToken(browser) {
       await uploadQr(qr.createDataURL(8, 32));
       await candidate.getByText(name, { exact: true }).waitFor();
       await candidate.getByRole('button', { name: 'Save connection' }).click();
-      await scan.getByRole('button', { name, exact: true }).click();
-      const opened = reader.waitForEvent('page');
-      await scan.getByRole('button', { name: 'Open shared connection' }).click();
-      return opened;
+      return openRemote(name);
     };
-    const remotePage = await saveRemote('Remote hub', remote + '/');
+    const confirmation = (tab) => tab.getByRole('dialog', { name: `Open this shared view from ${new URL(baseURL).origin}?` });
+    const declined = await saveRemote('Remote hub', remote + '/');
+    const no = confirmation(declined).getByRole('button', { name: 'No', exact: true });
+    await declined.waitForFunction(() => document.activeElement?.textContent === 'No');
+    assert.equal(await no.evaluate((button) => button.tagName), 'BUTTON');
+    await declined.screenshot({ path: resolve(evidenceDir, 'connection-sharing-confirmation.png'), animations: 'disabled' });
+    await declined.keyboard.press('Enter');
+    await confirmation(declined).waitFor({ state: 'hidden' });
+    assert.equal(remoteRedemptions, 0);
+    await declined.close();
+
+    const closed = await openRemote('Remote hub');
+    await confirmation(closed).waitFor();
+    await closed.close();
+    assert.equal(remoteRedemptions, 0);
+
+    const remotePage = await openRemote('Remote hub');
+    const yes = confirmation(remotePage).getByRole('button', { name: 'Yes', exact: true });
+    await remotePage.waitForFunction(() => document.activeElement?.textContent === 'No');
+    assert.equal(remoteRedemptions, 0);
+    await remotePage.keyboard.press('Shift+Tab');
+    assert.ok(await yes.evaluate((button) => button === document.activeElement));
+    await remotePage.keyboard.press('Enter');
     await remotePage.getByRole('button', { name: 'Account: remote-reader' }).waitFor();
+    assert.equal(remoteRedemptions, 1);
     assert.equal(new URL(remotePage.url()).hash, '');
     assert.equal(await remotePage.evaluate(() => window.opener), null);
     await remotePage.close();
@@ -4631,6 +4662,7 @@ async function verifySharingToken(browser) {
     await page.reload();
     const loginPage = await saveRemote('Protected hub', remote + '/sign-in-required');
     await loginPage.waitForURL(`${signIn}/**`);
+    assert.equal(await loginPage.evaluate(() => window.openerOnArrival), true);
     await scan.getByRole('alert').getByText('Could not open the shared connection.').waitFor();
     assert.ok(!loginPage.url().includes(token));
     assert.equal(await loginPage.locator('body').innerText(), 'External sign-in');
