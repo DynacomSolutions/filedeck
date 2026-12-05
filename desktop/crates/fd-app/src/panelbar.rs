@@ -5,7 +5,7 @@
 //! on the right. The menus that these buttons open also live here.
 
 use rune::tok::motion;
-use rune::{Align, Color, Drag, El, Phase, Tx, col, edit_access, el, row, text, text_input};
+use rune::{Align, Color, Cx, Drag, El, Phase, Tx, col, edit_access, el, row, text, text_input};
 
 use crate::icons::{self, glyph};
 use crate::local_fs;
@@ -22,7 +22,7 @@ const NARROW: f32 = 430.0;
 pub(crate) const CHIPS_H: f32 = 32.0;
 
 /// The width of a panel as the last frame laid it out. A phone panel fills the window.
-fn panel_width(s: &AppState, panel: PanelId) -> Option<f32> {
+pub(crate) fn panel_width(s: &AppState, panel: PanelId) -> Option<f32> {
     s.geometry()
         .panels
         .iter()
@@ -560,9 +560,10 @@ fn tools_row(c: &Tcx, panel: &Panel, p: &Palette) -> El {
                 Some(&icons::EYE),
                 false,
                 size,
-                c.v.pane == Pane::Preview,
+                c.v.visible_pane() == Pane::Preview,
                 p,
             )
+            .press_on_return()
             .on_press(act(tid, |s: &mut AppState| s.toggle_pane(Pane::Preview))),
         )
         .child(
@@ -572,9 +573,10 @@ fn tools_row(c: &Tcx, panel: &Panel, p: &Palette) -> El {
                 Some(&icons::INFO),
                 false,
                 size,
-                c.v.pane == Pane::Properties,
+                c.v.visible_pane() == Pane::Properties,
                 p,
             )
+            .press_on_return()
             .on_press(act(tid, |s: &mut AppState| s.toggle_pane(Pane::Properties))),
         )
 }
@@ -608,7 +610,13 @@ fn search_row(c: &Tcx, p: &Palette) -> El {
 
 // ---- the menus ---------------------------------------------------------------
 
-fn item(key: String, label: &str, mark: &'static rune::Icon, on: bool, p: &Palette) -> El {
+pub(crate) fn item(
+    key: String,
+    label: &str,
+    mark: &'static rune::Icon,
+    on: bool,
+    p: &Palette,
+) -> El {
     row()
         .key(key)
         .role("button")
@@ -661,7 +669,12 @@ pub(crate) fn menu_backdrop(s: &AppState) -> Option<El> {
 }
 
 /// The open menu as a card in window coordinates, over its panel as the last frame laid it out.
-pub(crate) fn menu_overlay(s: &AppState, p: &Palette, phone: bool) -> Option<El> {
+pub(crate) fn menu_overlay(
+    s: &AppState,
+    cx: &Cx<AppState>,
+    p: &Palette,
+    phone: bool,
+) -> Option<El> {
     let (panel, kind) = s.panel_menu?;
     let rect = s
         .geometry()
@@ -697,12 +710,19 @@ pub(crate) fn menu_overlay(s: &AppState, p: &Palette, phone: bool) -> Option<El>
             let hist = if narrow { 0.0 } else { 2.0 * (size + 2.0) };
             8.0 + lead + hist + size + 2.0
         }
+        PanelMenu::SidePanelPosition => {
+            let anchor = cx.window_layout(&format!("pane-position-{tid}"))?;
+            return Some(crate::side_panel::position_menu(
+                menu, v, tid, rect, anchor, card_w, p,
+            ));
+        }
     };
     let top = match kind {
         PanelMenu::Node => chips_h + BAR_ROW_H - 4.0,
         _ => chips_h + BAR_HEIGHT - 4.0,
     };
     match kind {
+        PanelMenu::SidePanelPosition => unreachable!(),
         PanelMenu::New => {
             for k in Tab::ALL.into_iter().filter(|k| *k != Tab::Settings) {
                 menu = menu.child(

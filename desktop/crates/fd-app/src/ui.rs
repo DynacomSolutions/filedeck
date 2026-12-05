@@ -9,12 +9,12 @@
 use std::collections::BTreeMap;
 
 use rune::tok::motion;
-use rune::{Align, Color, Cx, El, Icon, col, el, row, text, text_input};
+use rune::{Align, Color, Cx, El, Icon, Key, col, el, row, text, text_input};
 
 use crate::icons::{self, glyph};
 use crate::panelbar;
 use crate::sidebar;
-use crate::state::{AppState, Tab, ViewData};
+use crate::state::{AppState, Pane, Tab, ViewData};
 use crate::theme::{
     self, BODY, CELL, CELL_BOLD, H2, HEADER_BTN_H, HEADER_H, Palette, RADIUS, RADIUS_BTN, SECTION,
     SMALL, TABLET_SHORT_SIDE, TOUCH, WIDE_BREAKPOINT,
@@ -375,7 +375,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .child(sidebar::sidebar(s, &p, top, bottom))
             .child(work)
             .child(cutout_strip("cutout-right", right, p.bg));
-        root = with_menu(root, s, &p, false);
+        root = with_menu(root, s, cx, &p, false);
         if let Some(g) = drag_ghost(s, &p) {
             root = root.child(g);
         }
@@ -411,7 +411,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .child(cutout_strip("cutout-left", left, p.surface))
             .child(page)
             .child(cutout_strip("cutout-right", right, p.surface));
-        root = with_menu(root, s, &p, true);
+        root = with_menu(root, s, cx, &p, true);
         if s.drawer_open {
             root = root.child(sidebar::drawer(s, &p, top, bottom));
         }
@@ -847,12 +847,12 @@ fn workspace(
 
 /// `root` with the open toolbar menu over the whole window, and a backdrop under the card that
 /// closes the menu on any press outside it.
-fn with_menu(root: El, s: &AppState, p: &Palette, phone: bool) -> El {
+fn with_menu(root: El, s: &AppState, cx: &Cx<AppState>, p: &Palette, phone: bool) -> El {
     let root = match panelbar::menu_backdrop(s) {
         Some(back) => root.child(back),
         None => root,
     };
-    match panelbar::menu_overlay(s, p, phone) {
+    match panelbar::menu_overlay(s, cx, p, phone) {
         Some(menu) => root.child(menu),
         None => root,
     }
@@ -879,7 +879,7 @@ fn panel_of_tab(
     };
     let body = views::tab_body(&c, tab.kind, p);
     let active = s.ws.focus == id;
-    let out = col()
+    let mut out = col()
         .key(format!("panel-{id}"))
         .w_full()
         .min_w(0.0)
@@ -890,9 +890,11 @@ fn panel_of_tab(
         // the active panel has a crisp 2 point accent outline; the others a quiet hairline
         .border(1.0, p.border)
         .clip_rounded(RADIUS)
-        .on_press(move |s: &mut AppState| s.focus_panel(id))
-        .child(panelbar::panel_bar(&c, panel, tab.kind, p))
-        .child(body);
+        .on_press(move |s: &mut AppState| s.focus_panel(id));
+    if tab.kind != Tab::Browse || !crate::side_panel::replaces_list(&c) {
+        out = out.child(panelbar::panel_bar(&c, panel, tab.kind, p));
+    }
+    let out = out.child(body);
     let out = if active {
         // the active outline is an overlay: nothing inside the panel can paint over it
         out.child(
@@ -901,6 +903,19 @@ fn panel_of_tab(
                 .radius(RADIUS)
                 .border(2.0, p.accent),
         )
+    } else {
+        out
+    };
+    let tid = tab.id;
+    let out = if tab.kind == Tab::Browse {
+        out.on_key_preview(move |s: &mut AppState, key, _| {
+            if key.key == Key::Enter && key.mods.alt && !key.mods.ctrl && !key.mods.cmd {
+                s.focus_tab(tid);
+                s.toggle_pane(Pane::Properties);
+                return true;
+            }
+            false
+        })
     } else {
         out
     };

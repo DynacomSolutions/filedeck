@@ -78,6 +78,66 @@ impl Bookmark {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SidePanelPosition {
+    Left,
+    #[default]
+    Right,
+    Top,
+    Bottom,
+}
+
+impl SidePanelPosition {
+    pub(crate) const ALL: [Self; 4] = [Self::Left, Self::Right, Self::Top, Self::Bottom];
+
+    pub(crate) fn label(self, narrow: bool) -> &'static str {
+        match (self, narrow) {
+            (Self::Left, true) => "Left (stacks on top)",
+            (Self::Right, true) => "Right (stacks below)",
+            (Self::Left, false) => "Left",
+            (Self::Right, false) => "Right",
+            (Self::Top, _) => "Top",
+            (Self::Bottom, _) => "Bottom",
+        }
+    }
+
+    pub(crate) fn effective(self, narrow: bool) -> Self {
+        match (self, narrow) {
+            (Self::Left, true) => Self::Top,
+            (Self::Right, true) => Self::Bottom,
+            _ => self,
+        }
+    }
+}
+
+/// One remembered share of the available space, measured in tenths of a percent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SidePanelLayout {
+    pub position: SidePanelPosition,
+    pub size: u16,
+}
+
+impl Default for SidePanelLayout {
+    fn default() -> Self {
+        Self {
+            position: SidePanelPosition::Right,
+            size: 400,
+        }
+    }
+}
+
+impl SidePanelLayout {
+    pub(crate) fn visible_size(size: u16, narrow: bool) -> u16 {
+        if narrow {
+            size.clamp(400, 700)
+        } else {
+            size.clamp(150, 800)
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
@@ -90,6 +150,8 @@ pub struct AppConfig {
     pub dark: Option<bool>,
     #[serde(default)]
     pub bookmarks: Vec<Bookmark>,
+    #[serde(default)]
+    pub side_panel: SidePanelLayout,
 }
 
 impl AppConfig {
@@ -343,6 +405,10 @@ mod tests {
                 node: None,
                 path: "/home/a/Projects".into(),
             }],
+            side_panel: SidePanelLayout {
+                position: SidePanelPosition::Left,
+                size: 512,
+            },
         };
         assert_eq!(store.save(&config), Ok(()));
         assert_eq!(store.load(), config);
@@ -352,6 +418,13 @@ mod tests {
         }
         assert_eq!(store.load(), AppConfig::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn older_configs_get_the_right_side_panel_at_forty_percent() {
+        let config: AppConfig = serde_json::from_str("{}").unwrap_or_default();
+        assert_eq!(config.side_panel.position, SidePanelPosition::Right);
+        assert_eq!(config.side_panel.size, 400);
     }
 
     #[test]

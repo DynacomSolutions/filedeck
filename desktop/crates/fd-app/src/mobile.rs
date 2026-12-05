@@ -68,6 +68,10 @@ impl AppState {
         if self.confirm_remove.take().is_some() {
             return true;
         }
+        if self.tab() == Tab::Browse && self.cur().visible_pane() != crate::state::Pane::None {
+            self.close_pane();
+            return true;
+        }
         match self.tab() {
             Tab::AddServer => self.cancel_add_server(),
             Tab::Browse if !self.at_top() => self.go_up(),
@@ -113,6 +117,15 @@ impl AppState {
 /// The Back key of Android reaches the app as Escape. A phone handles it as Back. A desktop
 /// leaves Escape alone.
 pub fn on_key(s: &mut AppState, key: &KeyEvent, _tx: &mut Tx) -> bool {
+    if s.tab() == Tab::Browse
+        && key.key == Key::Enter
+        && key.mods.alt
+        && !key.mods.ctrl
+        && !key.mods.cmd
+    {
+        s.toggle_pane(crate::state::Pane::Properties);
+        return true;
+    }
     s.is_mobile() && key.key == Key::Escape && s.back()
 }
 

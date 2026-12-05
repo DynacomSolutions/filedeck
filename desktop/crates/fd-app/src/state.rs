@@ -20,7 +20,9 @@ use fd_client::{
 };
 use rune::{TextEdit, Waker};
 
-use crate::config::{AppConfig, ConfigStore, LocalSettings, ServerConfig, normalise_address};
+use crate::config::{
+    AppConfig, ConfigStore, LocalSettings, ServerConfig, SidePanelLayout, normalise_address,
+};
 use crate::local::{self, DeviceInfo};
 use crate::local_fs::{self, LocalBackend};
 use crate::multiwin::{
@@ -184,8 +186,11 @@ pub struct ViewData {
     pub show_hidden: bool,
     /// The inline filter bar is open.
     pub search_open: bool,
-    /// The preview or properties pane under the table.
+    /// The explicitly opened side panel content.
     pub pane: Pane,
+    pub side_panel: SidePanelLayout,
+    narrow_pane_resized: bool,
+    preview_closed_for: Option<String>,
     /// Stops the size walk of this tab. Set when the tab moves on or closes.
     walk_cancel: Option<Arc<AtomicBool>>,
 }
@@ -228,6 +233,9 @@ impl Default for ViewData {
             show_hidden: true,
             search_open: false,
             pane: Pane::None,
+            side_panel: SidePanelLayout::default(),
+            narrow_pane_resized: false,
+            preview_closed_for: None,
             walk_cancel: None,
         }
     }
@@ -250,6 +258,7 @@ impl ViewData {
         self.selected_cleanup.clear();
         self.mounts.clear();
         self.selected_entry = None;
+        self.preview_closed_for = None;
         self.editing_address = false;
         self.list_error = None;
         self.loaded = Flags::default();
@@ -671,12 +680,12 @@ impl AppState {
 
     /// The address bar text of a tab.
     pub fn address_mut(&mut self, tab: TabId) -> &mut TextEdit {
-        &mut self.views.entry(tab).or_default().address
+        &mut self.view_mut(tab).address
     }
 
     /// The filter text of a tab.
     pub fn filter_mut(&mut self, tab: TabId) -> &mut TextEdit {
-        &mut self.views.entry(tab).or_default().filter
+        &mut self.view_mut(tab).filter
     }
 
     /// Opens a second panel to the right of `panel` with a look at the same place.
@@ -715,8 +724,15 @@ impl AppState {
     }
 
     fn vm(&mut self) -> &mut ViewData {
-        let id = self.cur_id();
-        self.views.entry(id).or_default()
+        self.view_mut(self.cur_id())
+    }
+
+    fn view_mut(&mut self, id: TabId) -> &mut ViewData {
+        let side_panel = self.config.side_panel;
+        self.views.entry(id).or_insert_with(|| ViewData {
+            side_panel,
+            ..ViewData::default()
+        })
     }
 
     // ---- job plumbing -------------------------------------------------
@@ -1291,6 +1307,7 @@ impl AppState {
         v.entries.clear();
         v.du_entries.clear();
         v.selected_entry = None;
+        v.preview_closed_for = None;
         v.editing_address = false;
         v.list_error = None;
         v.loaded.list = false;
@@ -1336,7 +1353,11 @@ impl AppState {
             self.open_dir(path.to_owned());
             return;
         }
-        self.vm().selected_entry = Some(path.to_owned());
+        let v = self.vm();
+        v.selected_entry = Some(path.to_owned());
+        if !was {
+            v.preview_closed_for = None;
+        }
     }
 
     /// Opens the address bar of the focused tab for typing.
@@ -1857,8 +1878,10 @@ impl AppState {
                 return false;
             }
         };
+        let side_panel_changed = saved.side_panel != self.config.side_panel;
+        self.config.side_panel = saved.side_panel;
         if saved.servers == self.config.servers && saved.local == self.config.local {
-            return false;
+            return side_panel_changed;
         }
         let old = std::mem::replace(&mut self.config.servers, saved.servers);
         let old_path = local::effective_path(&self.config.local);
@@ -2025,7 +2048,7 @@ impl AppState {
         let Some(id) = self.ws.add_tab(panel, kind) else {
             return;
         };
-        self.views.entry(id).or_default();
+        self.view_mut(id);
         match spec {
             Some(spec) if spec.source.is_some() => {
                 if let Some(source) = spec.source {
@@ -2056,7 +2079,7 @@ impl AppState {
                 self.want_quit = true;
             } else {
                 let id = self.ws.revive(Tab::Browse);
-                self.views.entry(id).or_default();
+                self.view_mut(id);
                 self.select_source(Source::Local);
             }
         }
@@ -2096,7 +2119,7 @@ impl AppState {
                 .unwrap_or_else(|| self.ws.revive(spec.kind))
         };
         self.want_quit = false;
-        self.views.entry(id).or_default();
+        self.view_mut(id);
         if let Some(source) = spec.source {
             self.select_source_at(source, spec.node, spec.path);
         }

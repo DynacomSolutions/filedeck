@@ -280,6 +280,76 @@ fn rect_of(rt: &Runtime<AppState>, key: &str) -> [f32; 4] {
         .rect
 }
 
+#[test]
+fn side_panel_positions_share_the_available_space() {
+    use crate::config::SidePanelPosition::{self, Left, Right, Top};
+    assert_eq!(SidePanelPosition::default(), Right);
+    for position in SidePanelPosition::ALL {
+        let mut s = phone(false);
+        if position != Right {
+            s.set_side_panel_position(s.cur_id(), position);
+        }
+        s.toggle_pane(crate::state::Pane::Properties);
+        let rt = runtime_sized(s, (1400.0, 900.0));
+        let pane = rect_of(&rt, "pane");
+        let list = rect_of(&rt, "pane-list");
+        let split = rect_of(&rt, "pane-split");
+        let separator = rect_of(&rt, "pane-separator");
+        let axis = if matches!(position, Left | Right) {
+            0
+        } else {
+            1
+        };
+        let dim = axis + 2;
+        let (first, second) = if matches!(position, Left | Top) {
+            (pane, list)
+        } else {
+            (list, pane)
+        };
+        assert!(
+            (pane[dim] - (split[dim] - separator[dim]) * 0.4).abs() <= 1.0,
+            "{position:?}"
+        );
+        assert!(
+            (first[axis] + first[dim] - separator[axis]).abs() <= 1.0,
+            "{position:?}"
+        );
+        assert!(
+            (separator[axis] + separator[dim] - second[axis]).abs() <= 1.0,
+            "{position:?}"
+        );
+        assert!(rect_of(&rt, "pane-scroll")[3] > 0.0, "{position:?}");
+    }
+}
+
+#[test]
+fn side_panel_stacks_in_a_narrow_split_and_replaces_the_phone_list() {
+    use crate::config::SidePanelPosition::{Left, Right};
+    for position in [Left, Right] {
+        let mut s = phone(false);
+        s.split_panel(s.ws.focus);
+        s.set_side_panel_position(s.cur_id(), position);
+        s.toggle_pane(crate::state::Pane::Properties);
+        let rt = runtime_sized(s, (1280.0, 900.0));
+        let suffix = format!("~{}", rt.state.cur_id());
+        let pane = rect_of(&rt, &format!("pane{suffix}"));
+        let list = rect_of(&rt, &format!("pane-list{suffix}"));
+        assert_eq!(pane[0], list[0]);
+        assert_eq!(pane[2], list[2]);
+        assert_eq!(pane[1] < list[1], position == Left);
+        assert!(pane[3] > list[3]);
+        assert_eq!(rt.state.cur().side_panel.position, position);
+        assert_eq!(rt.state.cur().side_panel.size, 400);
+    }
+    let mut s = phone(false);
+    s.toggle_pane(crate::state::Pane::Preview);
+    let rt = runtime_sized(s, (390.0, 844.0));
+    assert!(rt.find("pane").is_some());
+    assert!(rt.find("pane-list").is_none());
+    assert!(rt.find("pane-separator").is_none());
+    assert!(rt.find("actions").is_none());
+}
+
 fn texts(rt: &Runtime<AppState>) -> Vec<String> {
     rt.elements()
         .into_iter()
