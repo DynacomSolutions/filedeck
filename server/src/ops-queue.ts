@@ -809,7 +809,10 @@ export class OpQueue {
   }
 
   private async checkFence(j: Job) {
-    if (this.writable()) return;
+    if (this.writable()) {
+      j.fencePaused = false;
+      return;
+    }
     j.fencePaused = true;
     await this.flushOperation(j);
     this.release(j);
