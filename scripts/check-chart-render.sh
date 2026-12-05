@@ -156,8 +156,8 @@ for selector in \
   '{"matchLabels":{"app.kubernetes.io/name":"filedeck","app.kubernetes.io/component":"hub"}}' \
   '{"matchLabels":{"app.kubernetes.io/instance":"other"}}' \
   '{"matchExpressions":[{"key":"app.kubernetes.io/component","operator":"In","values":["hub"]}]}' \
-  '{"matchExpressions":[{"key":"app.kubernetes.io/component","operator":"NotIn","values":["hub"]}]}' \
-  '{"matchExpressions":[{"key":"app.kubernetes.io/component","operator":"DoesNotExist"}]}' \
+  '{"matchExpressions":[{"key":"app.kubernetes.io/component","operator":"NotIn","values":["agent"]}]}' \
+  '{"matchExpressions":[{"key":"app.kubernetes.io/component","operator":"Exists"}]}' \
   '{}'; do
   expect_hub_error 'required hub pod affinity must exclude hub pods' "$future_chart" "${postgres[@]}" --set hub.replicas=2 \
     --set-json "$affinity_key=[{\"topologyKey\":\"$hostname_key\",\"labelSelector\":$selector}]"
@@ -166,7 +166,9 @@ done
 for selector in \
   '{"matchLabels":{"app.kubernetes.io/name":"unrelated","app.kubernetes.io/component":"hub"}}' \
   '{"matchLabels":{"app.kubernetes.io/component":"agent"}}' \
-  '{"matchExpressions":[{"key":"app.kubernetes.io/component","operator":"In","values":["agent"]}]}'; do
+  '{"matchExpressions":[{"key":"app.kubernetes.io/component","operator":"In","values":["agent"]}]}' \
+  '{"matchExpressions":[{"key":"app.kubernetes.io/component","operator":"NotIn","values":["hub"]}]}' \
+  '{"matchExpressions":[{"key":"app.kubernetes.io/component","operator":"DoesNotExist"}]}'; do
   helm template t "$future_chart" "${postgres[@]}" --set hub.replicas=2 \
     --set-json "$affinity_key=[{\"topologyKey\":\"$hostname_key\",\"labelSelector\":$selector}]" \
     --set-json 'hub.affinity.podAffinity.preferredDuringSchedulingIgnoredDuringExecution=[{"weight":1,"podAffinityTerm":{"topologyKey":"kubernetes.io/hostname","labelSelector":{"matchLabels":{"app.kubernetes.io/component":"hub"}}}}]' \

@@ -178,8 +178,12 @@ helm.sh/chart: {{ printf "%s-%s" .root.Chart.Name .root.Chart.Version | replace 
 {{- end -}}
 {{- end -}}
 {{- range $selector.matchExpressions -}}
-{{- if and (eq .operator "In") (hasKey $hubLabels .key) (not (has (get $hubLabels .key) (.values | default list))) -}}
+{{- if hasKey $hubLabels .key -}}
+{{- $value := get $hubLabels .key -}}
+{{- $values := .values | default list -}}
+{{- if or (and (eq .operator "In") (not (has $value $values))) (and (eq .operator "NotIn") (has $value $values)) (eq .operator "DoesNotExist") -}}
 {{- $excludesHubs = true -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- if not $excludesHubs -}}
