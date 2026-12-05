@@ -147,7 +147,7 @@ interface AutomaticScan {
   policy: FillMountPolicy;
   denied: (path: string) => boolean;
   needed: () => Promise<boolean>;
-  repair: boolean;
+  skipCurrent: boolean;
   foregroundRunning: () => boolean;
 }
 
@@ -2458,7 +2458,7 @@ export class SizeStore {
         if (!(await automatic.needed()) || automatic.denied(virtual)) return unchanged();
         autoStat = await fillDirectory(this.o.root, virtual, automatic.policy);
         if (!autoStat) return unchanged();
-        if (!automatic.repair && prev && prev.scanned_at && prev.dirty === undefined
+        if (automatic.skipCurrent && prev && prev.scanned_at && prev.dirty === undefined
           && prev.dev === autoStat.dev && prev.ino === autoStat.ino && prev.mtime_ms === autoStat.mtimeMs
           && !this.missedCoverage(virtual, prev.scanned_at) && !this.markedSince(virtual, prev.scanned_at)) return unchanged();
       }

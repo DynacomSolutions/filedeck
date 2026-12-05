@@ -19,14 +19,14 @@ function deferred() {
   return { promise, resolve };
 }
 
-function setup() {
+function setup(env: Record<string, string> = {}) {
   const dir = fs.mkdtempSync(path.join(tmp, "coverage-"));
   const root = path.join(dir, "root");
   fs.mkdirSync(root);
   const config = loadConfig({
     FILEDECK_ROOT: root, FILEDECK_NODE: "test", FILEDECK_INDEX_DIR: dir,
     FILEDECK_PROC_MOUNTS: path.join(dir, "mounts"), FILEDECK_FANWATCH: "/no-helper",
-    FILEDECK_GROUPS_FILL: "off", FILEDECK_DU_WAIT_MS: "0", FILEDECK_WALK_CPU_SHARE: "0",
+    FILEDECK_GROUPS_FILL: "off", FILEDECK_DU_WAIT_MS: "0", FILEDECK_WALK_CPU_SHARE: "0", ...env,
   });
   const app = createAgent(config) as Agent;
   return { dir, root, app, config };
@@ -289,7 +289,7 @@ test("an automatic walk keeps marks below a same-device mount and cannot validat
   ].join("\n"));
   const policy = await fillMountPolicy(root, config.procMounts, "");
   const result = await app.sizes.scanRead("/data", undefined, false, undefined, undefined, undefined, {
-    policy, needed: async () => true, denied: () => false, repair: false, foregroundRunning: () => false,
+    policy, needed: async () => true, denied: () => false, skipCurrent: true, foregroundRunning: () => false,
   });
   assert.equal(result.res.bytes, 8);
   assert.equal(app.sizes.markedSince("/data/mount/child", old), true);
@@ -319,7 +319,7 @@ test("automatic scans accept a stat device change inside a data mount", async (t
   });
   const policy = await fillMountPolicy(root, config.procMounts, "");
   const scan = (p: string) => app.sizes.scanRead(p, undefined, false, undefined, undefined, undefined, {
-    policy, needed: async () => true, denied: () => false, repair: false, foregroundRunning: () => false,
+    policy, needed: async () => true, denied: () => false, skipCurrent: true, foregroundRunning: () => false,
   });
   assert.equal((await scan("/data")).res.bytes, 9);
   assert.equal((await app.sizes.treeTop("/data/sub"))?.dev, fs.statSync(sub).dev + 1);
@@ -360,12 +360,40 @@ for (const tableAvailable of [true, false]) {
       return opendir(...args);
     });
     const result = await app.sizes.scanRead("/ordinary", undefined, false, undefined, undefined, undefined, {
-      policy, needed: async () => true, denied: () => false, repair: false, foregroundRunning: () => false,
+      policy, needed: async () => true, denied: () => false, skipCurrent: true, foregroundRunning: () => false,
     });
     assert.equal(result.res.bytes, 4);
     assert.equal(app.sizes.markedSince("/ordinary/new", (await app.sizes.treeTop("/ordinary"))!.scanned_at), !tableAvailable);
   });
 }
+
+test("configured group walks skip denied children and same-device binds", async (t) => {
+  const { dir, root, app } = setup({ FILEDECK_SCAN_DENY: "/data/denied" });
+  t.after(() => app.close());
+  for (const p of ["data/allowed", "data/denied/child", "data/bind/child"]) {
+    fs.mkdirSync(path.join(root, p), { recursive: true });
+    fs.writeFileSync(path.join(root, p, "file"), "abc");
+  }
+  const dev = mountDevice(fs.statSync(root, { bigint: true }).dev);
+  fs.writeFileSync(path.join(dir, "mountinfo"), [
+    `1 0 ${dev} / /data rw - ext4 /dev/data rw`,
+    `2 1 ${dev} /source /data/bind rw - ext4 /dev/data rw`,
+  ].join("\n"));
+  const opendir = fs.promises.opendir.bind(fs.promises);
+  t.mock.method(fs.promises, "opendir", async (...args: Parameters<typeof opendir>) => {
+    assert.ok(!["denied", "bind"].some((p) => String(args[0]).startsWith(path.join(root, "data", p))));
+    return opendir(...args);
+  });
+  const groupScan = (app.sizes as SizeStore & { groupScan: Parameters<typeof mountFill>[3] }).groupScan;
+  const outcome = await new Promise<string>((resolve) => {
+    assert.equal(groupScan.start("/data", resolve), "started");
+  });
+  assert.equal(outcome, "done");
+  const response = await app.request("/api/du?path=/data&depth=3&cachedOnly=1&oneFileSystem=1");
+  assert.equal(response.status, 200);
+  const { entries } = await response.json() as { entries: { path: string; bytes: number }[] };
+  assert.deepEqual(entries.map(({ path, bytes }) => [path, bytes]), [["/data", 3], ["/data/allowed", 3]]);
+});
 
 test("a walk deadline returns an error and does not publish a result", async (t) => {
   const { root, app } = setup();

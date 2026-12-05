@@ -7,7 +7,7 @@ import { direntsOf } from "./dirnames.ts";
 import { duMountPoints, mountOf, parseMounts, networkKind, readMountTable, scanAliases, fillDirectory, fillMountPolicy, type FillMountPolicy } from "./mounts.ts";
 import { PathError, assertNotReserved, cleanVirtual, isReservedName, openChecked, resolveRead, resolveWrite } from "./paths.ts";
 import { MAX_DEPTH, assertMayChange, dirAt, openDir, pinParentW, tooDeep, walkGuard, withReadOnly } from "./pinwalk.ts";
-import { hitsReadOnly, isScanDenied, jobMayWrite, reachesReadOnly } from "./readonly.ts";
+import { hitsReadOnly, isScanDenied, isScanExcluded, jobMayWrite, reachesReadOnly } from "./readonly.ts";
 import type { JobCtl, JobOrigin, JobState, JobView, Jobs } from "./jobs.ts";
 import type { Config } from "./config.ts";
 import { stream } from "hono/streaming";
@@ -446,13 +446,13 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
       run: async (ctl: JobCtl) => {
         let x: Awaited<ReturnType<typeof sizes.scanRead<T>>>;
         try {
-          x = await sizes.scanRead(virtual, ctl, fresh, release, after, since, policy && fill ? {
+          x = await sizes.scanRead(virtual, ctl, fresh, release, after, since, policy ? {
             policy,
-            denied: (p) => isScanDenied(cfg.scanDeny, p),
-            needed: async () => fill.repair
+            denied: (p) => isScanExcluded(cfg.scanDeny, p),
+            needed: async () => !fill || (fill.repair
               ? (await repairTarget(cfg, sizes, policy!, fill.repair)) === virtual
-              : policy!.identity(virtual) === fill.identity,
-            repair: !!fill.repair,
+              : policy!.identity(virtual) === fill.identity),
+            skipCurrent: !!fill && !fill.repair,
             foregroundRunning: () => jobs.foregroundRunning,
           } : undefined);
         } catch (e) {
@@ -477,7 +477,7 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
         const overlaps = (p: { path: string }) => p.path === virtual || p.path === "/" || virtual === "/" || p.path.startsWith(virtual + "/") || virtual.startsWith(p.path + "/");
         try {
           if (fill || origin === "groups") policy = await fillMountPolicy(cfg.root, cfg.procMounts, cfg.kubeletPodsDir);
-          if (!fill && policy && (isScanDenied(cfg.scanDeny, virtual) || !(await fillDirectory(cfg.root, virtual, policy)))) {
+          if (!fill && policy && (isScanExcluded(cfg.scanDeny, virtual) || !(await fillDirectory(cfg.root, virtual, policy)))) {
             throw new ops.FsError(403, "group size scan is disabled for this path");
           }
           while (jobs.foreignAhead(["size", "du"], self, overlaps)) {

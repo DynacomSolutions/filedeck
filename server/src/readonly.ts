@@ -44,6 +44,11 @@ export function isScanDenied(denied: readonly string[], virtual: string): boolea
   return denied.some((d) => under(d, virtual));
 }
 
+/** Whether an automatic walk must skip this path and its descendants. */
+export function isScanExcluded(denied: readonly string[], virtual: string): boolean {
+  return denied.some((d) => under(virtual, d));
+}
+
 const under = (v: string, prefix: string) => prefix === "/" || v === prefix || v.startsWith(prefix + "/");
 
 /**

@@ -23,7 +23,7 @@ import { MOUNT_SAMPLE_HEADER } from "./disk-history-types.ts";
 import { sandboxInfo, sandboxSummary } from "./sandbox.ts";
 import { audit, trustProxies, type AuditSink } from "./audit.ts";
 import { requestGuard } from "./request-guard.ts";
-import { readOnlyGuard, hitsReadOnly, isScanDenied } from "./readonly.ts";
+import { readOnlyGuard, hitsReadOnly, isScanExcluded } from "./readonly.ts";
 import { withReadOnly } from "./pinwalk.ts";
 import type { Config } from "./config.ts";
 import { makeResolver, signInAccount, SignInLookups, type AccountResolver } from "./local-accounts.ts";
@@ -207,7 +207,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
     log: (s) => console.error(s),
     revalidateMs: cfg.indexRevalidateMs,
     exclude: fillExcluded,
-    eligible: async (p) => !isScanDenied(cfg.scanDeny, p) &&
+    eligible: async (p) => !isScanExcluded(cfg.scanDeny, p) &&
       !!(await fillDirectory(cfg.root, p, await fillMountPolicy(cfg.root, cfg.procMounts, cfg.kubeletPodsDir))),
     gapMs: cfg.groupsFillGapMs,
     budgetMs: cfg.groupsFillBudgetMs,
