@@ -8,6 +8,7 @@ import { openDir } from "./pinwalk.ts";
 export const CLEANUP_RECENT_PATH = "/api/cleanup/recent";
 const EVENT_LOG = "/var/lib/agent-cleanup/events.jsonl";
 const EVENT_LOGS = [EVENT_LOG, ...[1, 2, 3].map((n) => EVENT_LOG + "." + n)];
+const FREED = Buffer.from("freed ");
 const MAC_LOG = "/Library/Application Support/dynacom-mac-node/logs/cache-gc.log";
 const TAIL_BYTES = 4 * 1024 * 1024;
 const MAX_LINE_BYTES = 8192;
@@ -72,29 +73,17 @@ function sizeBytes(text: string): number | null {
   return Number.isSafeInteger(bytes) ? bytes : null;
 }
 
-function macParser() {
-  let run: Pick<TimedEvent, "at"> & { ts: string } | undefined;
-  return {
-    clear() { run = undefined; },
-    parse(line: string): Omit<TimedEvent, "order"> | undefined | null {
-      if (line.startsWith("==")) {
-        run = undefined;
-        const ts = /^== image-cache gc (?:apply|auto) (\S+) ==$/.exec(line)?.[1];
-        const at = ts === undefined ? NaN : timestamp(ts);
-        if (!Number.isFinite(at)) return;
-        run = { ts: new Date(at).toISOString(), at };
-        return null;
-      }
-      if (line.startsWith("freed ")) run = undefined;
-      if (!line.startsWith("deleted ")) return null;
-      if (!run) return;
-      const match = /^deleted ([\s\S]+) \(([^()]*)\)$/.exec(line);
-      if (!match) return;
-      const bytesFreed = sizeBytes(match[2]!);
-      if (bytesFreed === null) return;
-      return { at: run.at, event: { ts: run.ts, source: "mac-cache-gc", what: match[1]!, bytesFreed } };
-    },
-  };
+function macRun(line: string): { at: number; ts: string } | undefined {
+  const ts = /^== image-cache gc (?:apply|auto) (\S+) ==$/.exec(line)?.[1];
+  const at = ts === undefined ? NaN : timestamp(ts);
+  if (Number.isFinite(at)) return { at, ts: new Date(at).toISOString() };
+}
+
+function macDeletion(line: string): Pick<Event, "what" | "bytesFreed"> | undefined {
+  const match = /^deleted ([\s\S]+) \(([^()]*)\)$/.exec(line);
+  if (!match) return;
+  const bytesFreed = sizeBytes(match[2]!);
+  if (bytesFreed !== null) return { what: match[1]!, bytesFreed };
 }
 
 function parseJson(line: string): Omit<TimedEvent, "order"> | undefined {
@@ -112,6 +101,7 @@ const regularOnly = (file: { isFile(): boolean }) => {
 export async function openCheckedCleanupFile(absolute: string): Promise<FileHandle> {
   // Darwin O_NOFOLLOW_ANY rejects symlinks in every component of this single open.
   const noFollowAny = process.platform === "darwin" ? 0x20000000 : 0;
+  // Check the final entry before opening it for I/O.
   const expected = await fs.lstat(absolute, { bigint: true });
   regularOnly(expected);
   const fh = await fs.open(absolute, C.O_RDONLY | C.O_NONBLOCK | C.O_NOFOLLOW | C.O_NOCTTY | noFollowAny);
@@ -255,7 +245,6 @@ export async function cleanupRecent(
   const logs = mac ? [...EVENT_LOGS.map((log) => "/private" + log), MAC_LOG] : EVENT_LOGS;
   for (const [fileIndex, path] of logs.entries()) {
     const isMac = path === MAC_LOG;
-    const parser = isMac ? macParser() : undefined;
     const name = path.slice(path.lastIndexOf("/") + 1);
     let tail: Awaited<ReturnType<typeof readTail>>;
     try {
@@ -269,9 +258,24 @@ export async function cleanupRecent(
     truncated ||= tail.clipped;
     let yieldAt = performance.now() + SLICE_MS;
     let oldest: { at: number; ts: string } | undefined;
-    for (let start = 0; start < tail.bytes.length;) {
+    const record = (at: number, order: number, event: Event) => {
+      if (at > now + CLOCK_SKEW_MS) {
+        skipped++;
+        return;
+      }
+      if (!oldest || at <= oldest.at) oldest = { at, ts: event.ts };
+      if (at >= windowStartMs) {
+        event.what = sanitise(event.what);
+        if (recent.add({ at, order, event })) truncated = true;
+      }
+    };
+    // A deletion needs the run header above it in the file.
+    const pending: (Pick<Event, "what" | "bytesFreed"> & { order: number })[] = [];
+    let end = tail.bytes.length;
+    if (tail.bytes[end - 1] === 10) end--;
+    scan: while (end > 0) {
       const current = performance.now();
-      if (current >= deadline || lines >= MAX_PARSED_LINES) {
+      if (current >= deadline) {
         truncated = true;
         break;
       }
@@ -280,33 +284,57 @@ export async function cleanupRecent(
         yieldAt = performance.now() + SLICE_MS;
         continue;
       }
+      const start = tail.bytes.lastIndexOf(10, end - 1) + 1;
+      const line = tail.bytes.subarray(start, tail.bytes[end - 1] === 13 ? end - 1 : end);
+      end = start - 1;
+      if (line.every((byte) => byte === 32 || byte === 9)) continue;
+      if (lines === MAX_PARSED_LINES) {
+        truncated = true;
+        break;
+      }
       lines++;
-      const newline = tail.bytes.indexOf(10, start);
-      const end = newline < 0 ? tail.bytes.length : newline;
-      const line = tail.bytes.subarray(start, end > start && tail.bytes[end - 1] === 13 ? end - 1 : end);
-      start = end + 1;
-      let parsed: Omit<TimedEvent, "order"> | undefined | null;
-      if (line.length > 0 && line.length <= MAX_LINE_BYTES) {
+      const order = start - fileIndex * (TAIL_BYTES + 2);
+      let text: string | undefined;
+      if (line.length <= MAX_LINE_BYTES) {
         try {
-          const text = utf8.decode(line);
-          parsed = parser ? parser.parse(text) : parseJson(text);
+          text = utf8.decode(line);
         } catch { /* Invalid UTF-8 is a malformed line. */ }
       }
-      if (parsed === undefined && parser && line[0] === 61 && line[1] === 61) {
-        parser.clear();
-      }
-      if (parsed === null) continue;
-      if (parsed === undefined || parsed.at > now + CLOCK_SKEW_MS) {
-        skipped++;
-        continue;
-      }
-      const { at, event } = parsed;
-      if (!oldest || at < oldest.at) oldest = { at, ts: event.ts };
-      if (at >= windowStartMs) {
-        event.what = sanitise(event.what);
-        if (recent.add({ at, order: start - fileIndex * (TAIL_BYTES + 2), event })) truncated = true;
+      if (!isMac) {
+        const parsed = text === undefined ? undefined : parseJson(text);
+        if (parsed) record(parsed.at, order, parsed.event);
+        else skipped++;
+      } else {
+        const header = line[0] === 61 && line[1] === 61;
+        if (header || line.subarray(0, 6).equals(FREED)) {
+          const run = text === undefined ? undefined : macRun(text);
+          if (run) {
+            for (const { order, ...deletion } of pending) {
+              if (performance.now() >= yieldAt) {
+                await setImmediate();
+                yieldAt = performance.now() + SLICE_MS;
+              }
+              if (performance.now() >= deadline) {
+                truncated = true;
+                pending.length = 0;
+                break scan;
+              }
+              record(run.at, order, { ts: run.ts, source: "mac-cache-gc", ...deletion });
+            }
+          } else {
+            skipped += pending.length + Number(header || text === undefined);
+          }
+          pending.length = 0;
+        } else if (text === undefined) {
+          skipped++;
+        } else if (text.startsWith("deleted ")) {
+          const deletion = macDeletion(text);
+          if (deletion) pending.push({ order, ...deletion });
+          else skipped++;
+        }
       }
     }
+    skipped += pending.length;
     sources.push({ name, available: true, oldestTs: oldest?.ts ?? null, note: isMac ? "sizes are estimates" : null });
   }
   return { node, windowStartMs, events: recent.newest(), sources, truncated, skipped };

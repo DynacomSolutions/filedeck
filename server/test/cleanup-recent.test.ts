@@ -117,6 +117,12 @@ test("cleanup refuses symlinked files and folders, FIFOs and devices", async (t)
   await assert.rejects(openCleanupFile("/", "/dev/null"), /not a regular cleanup file/);
 });
 
+test("cleanup checked open refuses a device before opening it", async (t) => {
+  const mock = t.mock.method(fs, "open");
+  await assert.rejects(openCheckedCleanupFile("/dev/null"), /not a regular cleanup file/);
+  assert.equal(mock.mock.callCount(), 0);
+});
+
 test("cleanup checked open refuses replacements without waiting for a FIFO writer", { timeout: 2000 }, async (t) => {
   const root = await rootDir(t);
   const log = path.join(root, "events.jsonl");
@@ -175,16 +181,43 @@ test("cleanup rejects lone surrogates in the shared fixture", async (t) => {
   assert.equal(report.skipped, 4);
 });
 
-test("cleanup limits the number of parsed lines across rotations", async (t) => {
+test("cleanup ignores 50,000 blank lines before the newest record", async (t) => {
+  const root = await rootDir(t);
+  await fixture(root, LOG);
+  const records = (await fs.readFile(new URL("reverse.jsonl", FIXTURES), "utf8")).trimEnd().split("\n");
+  await fs.writeFile(path.join(root, LOG), "\n".repeat(49_999) + " \t\r\n" + records.at(-1));
+  const report = await cleanupRecent(root, "fixture", new URLSearchParams(), NOW, false);
+  assert.ok("events" in report);
+  assert.deepEqual(report.events.map((e) => e.what), ["newest"]);
+  assert.equal(report.skipped, 0);
+  assert.equal(report.truncated, false);
+});
+
+test("cleanup spends the remaining line budget on the newest records in a rotation", async (t) => {
   const root = await rootDir(t);
   const log = path.join(root, LOG);
-  await fixture(root, LOG + ".1");
-  await fs.writeFile(log, "\n".repeat(25_000));
-  await fs.writeFile(log + ".1", "\n".repeat(25_001));
+  await fixture(root, LOG);
+  const records = await fs.readFile(new URL("reverse.jsonl", FIXTURES), "utf8");
+  const old = records.slice(0, records.indexOf("\n") + 1);
+  await fs.writeFile(log, "!\n".repeat(49_998));
+  await fs.writeFile(log + ".1", old.repeat(100) + records);
   t.mock.method(performance, "now", () => 0);
   const report = await cleanupRecent(root, "fixture", new URLSearchParams(), NOW, false);
   assert.ok("events" in report);
-  assert.equal(report.skipped, 50_000);
+  assert.deepEqual(report.events.map((e) => e.what), ["newest", "new"]);
+  assert.equal(report.skipped, 49_998);
+  assert.equal(report.truncated, true);
+});
+
+test("cleanup parses the newest record before the deadline", async (t) => {
+  const root = await rootDir(t);
+  await fixture(root, LOG);
+  await fs.copyFile(new URL("reverse.jsonl", FIXTURES), path.join(root, LOG));
+  let reads = 0;
+  t.mock.method(performance, "now", () => reads++ < 3 ? 0 : 500);
+  const report = await cleanupRecent(root, "fixture", new URLSearchParams(), NOW, false);
+  assert.ok("events" in report);
+  assert.deepEqual(report.events.map((e) => e.what), ["newest"]);
   assert.equal(report.truncated, true);
 });
 

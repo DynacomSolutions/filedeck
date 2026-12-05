@@ -27,6 +27,7 @@ const LOGS: [&str; 4] = [
 const MAC_LOG: &str = "/Library/Application Support/dynacom-mac-node/logs/cache-gc.log";
 const TAIL_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 8192;
+const MAX_PARSED_LINES: usize = 50_000;
 const CLOCK_SKEW_MS: i64 = 5 * 60_000;
 const MAC_HEADER: &str = "== image-cache gc";
 const DAY_MS: i64 = 86_400_000;
@@ -128,45 +129,28 @@ fn size_bytes(text: &str) -> Option<i64> {
     safe_bytes((number.parse::<f64>().ok()? * scale as f64).round())
 }
 
-// None means malformed. Some(None) means a valid line without a deletion.
-fn mac_event(line: &str, run: &mut Option<(i64, String)>) -> Option<Option<(i64, Event)>> {
-    if line.starts_with("==") {
-        *run = None;
-        let header = line.strip_prefix(MAC_HEADER)?;
-        let (mode, rest) = header.strip_prefix(' ')?.split_once(' ')?;
-        if !matches!(mode, "apply" | "auto") {
-            return None;
-        }
-        let ts = rest.strip_suffix(" ==")?;
-        let at = timestamp(ts)?;
-        let ts = format!(
-            "{}.{:03}Z",
-            ts.get(..19)?.to_ascii_uppercase(),
-            at.rem_euclid(1000)
-        );
-        *run = Some((at, ts));
-        return Some(None);
+fn mac_run(line: &str) -> Option<(i64, String)> {
+    let header = line.strip_prefix(MAC_HEADER)?;
+    let (mode, rest) = header.strip_prefix(' ')?.split_once(' ')?;
+    if !matches!(mode, "apply" | "auto") {
+        return None;
     }
-    if line.starts_with("freed ") {
-        *run = None;
-    }
-    let Some(deletion) = line.strip_prefix("deleted ") else {
-        return Some(None);
-    };
-    let (at, ts) = run.as_ref()?;
+    let ts = rest.strip_suffix(" ==")?;
+    let at = timestamp(ts)?;
+    let ts = format!(
+        "{}.{:03}Z",
+        ts.get(..19)?.to_ascii_uppercase(),
+        at.rem_euclid(1000)
+    );
+    Some((at, ts))
+}
+
+fn mac_deletion(deletion: &str) -> Option<(&str, i64)> {
     let (what, size) = deletion.strip_suffix(')')?.rsplit_once(" (")?;
     if what.is_empty() || size.contains(['(', ')']) {
         return None;
     }
-    Some(Some((
-        *at,
-        Event {
-            ts: ts.clone(),
-            source: "mac-cache-gc".into(),
-            what: what.into(),
-            bytes_freed: Some(size_bytes(size)?),
-        },
-    )))
+    Some((what, size_bytes(size)?))
 }
 
 #[cfg(any(not(target_os = "linux"), test))]
@@ -252,6 +236,7 @@ fn open_cleanup_file(root: &Root, log: &str) -> io::Result<File> {
         }
         #[cfg(not(target_os = "linux"))]
         {
+            // Check the final entry with lstat semantics before opening it for I/O.
             let st = statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
             if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
                 return Err(not_regular());
@@ -307,6 +292,7 @@ fn read_recent(
         skipped: 0,
     };
     let mut recent = BinaryHeap::with_capacity(limit);
+    let mut lines = 0;
     for (file_index, path) in LOGS.into_iter().chain(mac.then_some(MAC_LOG)).enumerate() {
         let is_mac = path == MAC_LOG;
         let name = path.rsplit('/').next().unwrap_or(path);
@@ -336,36 +322,12 @@ fn read_recent(
         };
         report.truncated |= clipped;
         let mut oldest: Option<(i64, String)> = None;
-        let mut run = None;
-        for (line_index, raw) in bytes.split_inclusive(|&byte| byte == b'\n').enumerate() {
-            let raw = raw.strip_suffix(b"\n").unwrap_or(raw);
-            let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
-            let parsed = (raw.len() <= MAX_LINE_BYTES)
-                .then(|| str::from_utf8(raw).ok())
-                .flatten()
-                .and_then(|s| {
-                    if is_mac {
-                        mac_event(s, &mut run)
-                    } else {
-                        let event = json_event(s)?;
-                        Some(Some((timestamp(&event.ts)?, event)))
-                    }
-                });
-            let Some(parsed) = parsed else {
-                if is_mac && raw.starts_with(b"==") {
-                    run = None;
-                }
-                report.skipped += 1;
-                continue;
-            };
-            let Some((at, mut event)) = parsed else {
-                continue;
-            };
+        let mut record = |report: &mut Report, at, order, mut event: Event| {
             if at > now + CLOCK_SKEW_MS {
                 report.skipped += 1;
-                continue;
+                return;
             }
-            if oldest.as_ref().is_none_or(|(time, _)| at < *time) {
+            if oldest.as_ref().is_none_or(|(time, _)| at <= *time) {
                 oldest = Some((at, event.ts.clone()));
             }
             if at >= window_start_ms {
@@ -375,7 +337,6 @@ fn read_recent(
                     .filter(|c| !c.is_control())
                     .take(512)
                     .collect();
-                let order = line_index as i64 - file_index as i64 * (TAIL_BYTES as i64 + 2);
                 let candidate = (at, order, event);
                 if recent.len() < limit {
                     recent.push(Reverse(candidate));
@@ -388,7 +349,64 @@ fn read_recent(
                     }
                 }
             }
+        };
+        // A deletion needs the run header above it in the file.
+        let mut pending = Vec::new();
+        for (line_index, raw) in bytes.rsplit(|&byte| byte == b'\n').enumerate() {
+            let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+            if raw.iter().all(|&byte| matches!(byte, b' ' | b'\t')) {
+                continue;
+            }
+            if lines == MAX_PARSED_LINES {
+                report.truncated = true;
+                break;
+            }
+            lines += 1;
+            let order = -(line_index as i64) - file_index as i64 * (TAIL_BYTES as i64 + 2);
+            let line = (raw.len() <= MAX_LINE_BYTES)
+                .then(|| str::from_utf8(raw).ok())
+                .flatten();
+            if !is_mac {
+                match line
+                    .and_then(json_event)
+                    .and_then(|event| Some((timestamp(&event.ts)?, event)))
+                {
+                    Some((at, event)) => record(&mut report, at, order, event),
+                    None => report.skipped += 1,
+                }
+            } else if raw.starts_with(b"==") || raw.starts_with(b"freed ") {
+                if let Some((at, ts)) = line.and_then(mac_run) {
+                    for (order, what, bytes_freed) in pending.drain(..) {
+                        record(
+                            &mut report,
+                            at,
+                            order,
+                            Event {
+                                ts: ts.clone(),
+                                source: "mac-cache-gc".into(),
+                                what: String::from(what),
+                                bytes_freed: Some(bytes_freed),
+                            },
+                        );
+                    }
+                } else {
+                    report.skipped +=
+                        pending.len() + usize::from(raw.starts_with(b"==") || line.is_none());
+                    pending.clear();
+                }
+            } else if let Some(line) = line {
+                if let Some(deletion) = line.strip_prefix("deleted ") {
+                    if let Some((what, bytes_freed)) = mac_deletion(deletion) {
+                        pending.push((order, what, bytes_freed));
+                    } else {
+                        report.skipped += 1;
+                    }
+                }
+            } else {
+                report.skipped += 1;
+            }
         }
+        report.skipped += pending.len();
         report.sources.push(Source {
             name,
             available: true,
@@ -470,6 +488,9 @@ mod tests {
         include_str!("../../../../server/test/fixtures/cleanup-recent/events.jsonl.3"),
     ];
     const MAC: &str = include_str!("../../../../server/test/fixtures/cleanup-recent/cache-gc.log");
+
+    const REVERSE: &str =
+        include_str!("../../../../server/test/fixtures/cleanup-recent/reverse.jsonl");
 
     fn write(root: &Path, log: &str, data: impl AsRef<[u8]>) {
         let path = root.join(log.trim_start_matches('/'));
@@ -576,6 +597,39 @@ mod tests {
                 .iter()
                 .all(|s| !s.available && s.note == Some("no cleanup record"))
         );
+    }
+
+    #[test]
+    fn cleanup_ignores_50_000_blank_lines_before_the_newest_record() {
+        let host = tempfile::tempdir().unwrap();
+        let record = REVERSE.lines().last().unwrap();
+        write(
+            host.path(),
+            LOGS[0],
+            "\n".repeat(49_999) + " \t\r\n" + record,
+        );
+        let report = from_fixtures(host.path(), false);
+        assert_eq!(report.events.len(), 1);
+        assert_eq!(report.events[0].what, "newest");
+        assert_eq!(report.skipped, 0);
+        assert!(!report.truncated);
+    }
+
+    #[test]
+    fn cleanup_spends_the_remaining_line_budget_on_the_newest_records_in_a_rotation() {
+        let host = tempfile::tempdir().unwrap();
+        let (old, _) = REVERSE.split_once('\n').unwrap();
+        write(host.path(), LOGS[0], "!\n".repeat(49_998));
+        write(
+            host.path(),
+            LOGS[1],
+            format!("{old}\n").repeat(100) + REVERSE,
+        );
+        let report = from_fixtures(host.path(), false);
+        let names: Vec<_> = report.events.iter().map(|e| e.what.as_str()).collect();
+        assert_eq!(names, ["newest", "new"]);
+        assert_eq!(report.skipped, 49_998);
+        assert!(report.truncated);
     }
 
     #[test]

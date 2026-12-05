@@ -19,6 +19,11 @@ Each entry in `sources` gives the file name in `name`, its `available` status, `
 Missing files show `available: false` and `no cleanup record`. The agent refuses symbolic links and special files.
 The agent reads the last 4 MiB of each file and checks one preceding byte for a line boundary.
 `truncated` indicates a clipped tail, an unreadable file or more events than the limit. `skipped` counts rejected records in the part read.
-The TypeScript agent also sets `truncated` if parsing reaches 50,000 lines or the 500 ms request deadline.
+The agent scans each file from newest to oldest and counts up to 50,000 non-blank lines across the files.
+Blank lines do not count towards `skipped`. The agent sets `truncated` if the line limit stops the scan.
+The TypeScript agent also sets `truncated` if the 500 ms request deadline stops parsing.
 The agent skips lines over 8 KiB and records more than five minutes ahead of the request time.
 Timestamps use RFC 3339 with `T` or `t`, a UTC offset, and up to nine fractional digits. The agent rejects leap seconds.
+
+On macOS, UID 1000 owns the writer directory. Creating a device node there requires additional privileges.
+Before opening for reading, the agent checks that the final entry is a regular file. After the open, the agent checks the file identity again.

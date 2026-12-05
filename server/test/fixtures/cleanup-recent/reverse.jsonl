@@ -1,0 +1,4 @@
+{"ts":"2026-12-06T00:00:00Z","node":"fixture","source":"sweep","what":"old","bytesFreed":10}
+{"ts":"2026-12-06T01:00:00Z","node":"fixture","source":"sweep","what":"new","bytesFreed":20}
+
+{"ts":"2026-12-06T02:00:00Z","node":"fixture","source":"sweep","what":"newest","bytesFreed":30}
