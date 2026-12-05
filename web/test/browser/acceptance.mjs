@@ -4021,6 +4021,26 @@ async function verifyJobsStatus(browser) {
   }
 }
 
+async function verifyConnectionQrFocus(browser) {
+  const { context, page } = await openPage(browser);
+  try {
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    const opener = page.getByRole('button', { name: 'Share server' });
+    await opener.click();
+    const share = page.getByRole('dialog', { name: 'Share server' });
+    await share.waitFor();
+    await page.setViewportSize({ width: 390, height: 844 });
+    const menu = page.locator('button[aria-controls="side-drawer"]');
+    await menu.waitFor();
+    assert.equal(await menu.getAttribute('aria-expanded'), 'false');
+    await share.getByRole('button', { name: 'Close' }).click();
+    await share.waitFor({ state: 'detached' });
+    assert.equal(await menu.evaluate((button) => button === document.activeElement), true);
+  } finally {
+    await context.close();
+  }
+}
+
 async function verifyConnectionQr(browser, colorScheme) {
   const { context, page } = await openPage(browser, {
     viewport: colorScheme === 'dark' ? { width: 390, height: 844 } : { width: 1365, height: 900 },
@@ -4240,6 +4260,7 @@ async function verifySharedNodeFolderRequests(browser) {
 }
 
 const allChecks = [
+  ['connection QR focus with a hidden opener', verifyConnectionQrFocus],
   ...['light', 'dark'].map((scheme) => [`connection QR panels (${scheme})`, (browser) => verifyConnectionQr(browser, scheme)]),
   ['shared device links request and render folders for encoded node names', verifySharedNodeFolderRequests],
   ...['light', 'dark'].flatMap((scheme) => [1440, 390].map((width) => [

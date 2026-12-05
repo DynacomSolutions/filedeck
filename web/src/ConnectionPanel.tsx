@@ -244,7 +244,7 @@ export function ConnectionPanel({ route, base, serverName, onClose }: { route: C
     element.showModal();
     return () => element.close();
   }, []);
-  useDialogFocus(dialog);
+  useDialogFocus(dialog, 'button[aria-controls="side-drawer"]');
 
   const node = route.kind === "share" ? route.node : undefined;
   const shared = useMemo(() => shareConnection(base, serverName, node), [base, serverName, node]);
