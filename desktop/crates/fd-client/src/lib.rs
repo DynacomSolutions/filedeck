@@ -584,27 +584,27 @@ mod tests {
         let resp = mock.approve_trash("node-a", &["/Caches/DerivedData".to_owned()]);
         assert!(resp.is_ok());
     }
-}
-#[test]
-fn listing_uses_wire_folder_type_and_stored_zero_bytes() {
-    let listing: ListEnvelope = serde_json::from_str(
-        r#"{
+
+    #[test]
+    fn listing_uses_wire_folder_type_and_stored_zero_bytes() -> serde_json::Result<()> {
+        let listing: ListEnvelope = serde_json::from_str(
+            r#"{
             "entries": [
                 {"name":"empty","path":"/alias/empty","type":"dir","size":4096,"mtime":2.5},
                 {"name":"unknown","path":"/alias/unknown","type":"dir","size":4096}
             ]
         }"#,
-    )
-    .expect("listing");
-    let mut entries: Vec<_> = listing.entries.into_iter().map(FsEntry::from).collect();
-    let stored = serde_json::from_str(
-        r#"{
+        )?;
+        let mut entries: Vec<_> = listing.entries.into_iter().map(FsEntry::from).collect();
+        let stored = serde_json::from_str(
+            r#"{
             "path":"/resolved","entries":[{"path":"/resolved/empty","bytes":0,"scannedAt":42}]
         }"#,
-    )
-    .expect("stored sizes");
-    apply_stored_sizes(&mut entries, stored);
-    assert_eq!(entries[0].display_size(), Some(0));
-    assert_eq!(entries[0].size_scanned_at, Some(42));
-    assert_eq!(entries[1].display_size(), None);
+        )?;
+        apply_stored_sizes(&mut entries, stored);
+        assert_eq!(entries[0].display_size(), Some(0));
+        assert_eq!(entries[0].size_scanned_at, Some(42));
+        assert_eq!(entries[1].display_size(), None);
+        Ok(())
+    }
 }

@@ -508,12 +508,14 @@ fn sorting_hidden_files_and_the_filter_shape_the_table() {
     let _ = std::fs::create_dir_all(home.join("measured"));
     let _ = std::fs::create_dir_all(home.join("zdir"));
     let mut s = state(&home);
-    let measured = s
+    let Some(measured) = s
         .cur_mut_for_test()
         .entries
         .iter_mut()
         .find(|entry| entry.name == "measured")
-        .unwrap();
+    else {
+        panic!("the measured folder is missing from the listing");
+    };
     measured.size = 50;
     measured.size_scanned_at = Some(1);
     let names = |s: &AppState| -> Vec<String> {
