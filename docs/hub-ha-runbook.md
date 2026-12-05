@@ -603,6 +603,7 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
     The checker allows up to 500 ms of scheduling delay beyond the 2 s interval.
     Require contiguous cycles that span the drain and four passing results per cycle target.
     Require each cycle that starts during the drain to list exactly the addresses scheduled at its start time.
+    Require each DNS result to record a valid IPv4 address.
     Require each pinned request to reach its named IP. Require each request time to fall inside its cycle.
     Count requests as drain samples only if they start inside the drain window.
     Require all four checks inside the drain window for DNS and for each scheduled target period that overlaps the drain.
@@ -710,6 +711,7 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
             seen[key] = 1
             results++
           }
+          if ($4 == "dns" && !ipv4($6)) fail("invalid DNS remote IP")
           if ($4 != "dns" && $6 != $4) fail("pinned remote IP differs from target")
           if ($8 !~ /^200$/ || $9 !~ /^0$/ || $10 != "PASS") fail("probe failed")
           request_time = $3 + 0
