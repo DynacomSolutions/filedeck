@@ -62,7 +62,7 @@ export function connectionPanelFromPath(path: string): ConnectionPanelRoute | nu
 
 /** Split the app route from the deployment path, including on first load of a deep link. */
 export function splitConnectionPath(pathname: string): { basePath: string; routePath: string } {
-  const route = /(?:\/connections\/(?:add|share\/server|share\/devices\/~[^/]+)|\/devices\/~[^/]+)$/.exec(pathname);
+  const route = /(?:\/disks|\/connections\/(?:add|share\/server|share\/devices\/~[^/]+)|\/devices\/~[^/]+)$/.exec(pathname);
   if (route) return { basePath: pathname.slice(0, route.index), routePath: route[0] };
   return { basePath: pathname.replace(/\/index\.html$/, "").replace(/\/+$/, ""), routePath: "/" };
 }

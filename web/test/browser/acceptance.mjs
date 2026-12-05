@@ -94,6 +94,7 @@ async function installFixture(page, opts = {}) {
     if (opts.tailnetDown) return json({ error: 'tailnet identity unavailable' }, 503, TAILNET_DOWN);
     // opts.nodesBody / opts.lists: a check's own node list and folder listings (by path), answered before the shared fixtures
     if (opts.nodesBody && pathname === '/api/nodes') return json(opts.nodesBody);
+    if (opts.disks && pathname === '/api/disks') return json(opts.disks);
     if (opts.storageGroups && pathname === '/api/groups') return json(opts.storageGroups(url.searchParams.get('node')));
     if (opts.lists?.[url.searchParams.get('path')] && pathname.includes('/api/fs/list')) return json({ path: url.searchParams.get('path'), entries: opts.lists[url.searchParams.get('path')], truncated: false });
     // Sign-in is off unless a check asks for a signed-out or signed-in hub. opts.session ({ out }) lets a check end the
@@ -4508,7 +4509,141 @@ async function verifySharedNodeFolderRequests(browser) {
   }
 }
 
+function diskOverviewFixture() {
+  const GiB = 1024 ** 3;
+  const at = Date.UTC(2026, 11, 6);
+  const hour = 3600_000;
+  const mount = (path, device, percent, state, consumerState = 'not stored yet') => {
+    const size = 1024 * GiB;
+    const used = Math.round(size * percent / 100);
+    const trend = (period, values, change) => ({
+      points: values.map((value, i) => ({ time: at - period * hour * (1 - i / (values.length - 1)), used: used - value * GiB, total: size, free: size - used + value * GiB })),
+      changeBytes: change * GiB,
+    });
+    return { path, device, percent, state, size, used, free: size - used,
+      day: trend(24, [28, 22, 24, 18, 19, 9, 0], 28), week: trend(168, [94, 30, 42, 16, 25, -5, 0], 94),
+      consumers: { state: consumerState, truncated: false, children: consumerState === 'stored' ? [
+        { path: '/data/projects', bytes: 420 * GiB, owner: { name: 'alex', uid: 1000 }, scannedAt: at - 3 * hour, stale: false },
+        { path: '/data/research-archive-with-a-long-name-that-needs-to-wrap', bytes: 280 * GiB, owner: { name: 'research', uid: 1001 }, scannedAt: at - 48 * hour, stale: true },
+      ] : [] },
+    };
+  };
+  return { at, nodes: [
+    { node: nodeName, state: 'ok', mounts: [mount('/data', '/dev/nvme0n1p2', 86.8, 'red', 'stored'), mount('/archive', '/dev/sdb1', 82, 'amber')], cleanup: [] },
+    { node: 'macbook-m3-max', state: 'ok', mounts: [mount('/Volumes/Data', '/dev/disk1s2', 64, 'green')], cleanup: ['Cleared test cache'], mac: { 'Cache size': '2 GiB' } },
+    { node: 'fixture-offline', state: 'no data', error: 'Agent unavailable <b>offline</b>', mounts: [], cleanup: [] },
+  ] };
+}
+
+async function verifyDisksPanel(browser) {
+  const disks = diskOverviewFixture();
+  const fixture = { disks, lists: { '/data/projects': [entry('/data/projects/report.txt')] } };
+  const { context, page, diagnostics } = await openPage(browser, { viewport: { width: 360, height: 900 }, fixture });
+  const opener = page.getByRole('button', { name: 'Disks', exact: true });
+  const panel = page.getByRole('region', { name: 'Disks', exact: true });
+  const node = panel.getByRole('combobox', { name: 'Node' });
+  const red = panel.getByRole('link', { name: '1 red mount' });
+  const amber = panel.getByRole('link', { name: '1 amber mount' });
+  const assertUrl = (expected) => page.waitForURL(new URL(expected, baseURL).toString());
+  const assertMounts = async (headings) => {
+    await panel.getByRole('article').first().waitFor();
+    assert.deepEqual(await panel.locator('article h4').allTextContents(), headings);
+  };
+  try {
+    await opener.focus();
+    await page.keyboard.press('Enter');
+    await assertUrl('/disks');
+    await red.waitFor();
+    await focusStaysOn(page, panel.getByRole('heading', { name: 'Disks', exact: true }), 'opening focuses the panel heading');
+    for (const control of [node, panel.getByRole('button', { name: 'Close Disks' }), panel.getByRole('region', { name: 'Disk overview' }), red]) {
+      await page.keyboard.press('Tab');
+      await focusStaysOn(page, control, 'Tab follows the panel controls in order');
+    }
+    await page.keyboard.press('Enter');
+    await assertUrl('/disks?state=red');
+    await assertMounts(['/data']);
+    await page.keyboard.press('Tab');
+    await focusStaysOn(page, amber, 'the red filter keeps focus on its link');
+    await page.keyboard.press('Enter');
+    await assertUrl('/disks?state=amber');
+    await assertMounts(['/archive']);
+    assert.equal(await amber.getAttribute('aria-current'), 'true');
+    await page.goBack();
+    await panel.waitFor({ state: 'hidden' });
+    await page.goForward();
+    await assertUrl('/disks?state=amber');
+    await assertMounts(['/archive']);
+    await node.selectOption(nodeName);
+    await assertUrl('/disks?node=' + nodeName + '&state=amber');
+    await panel.getByRole('link', { name: 'Clear filters' }).click();
+    await assertUrl('/disks');
+    await assertMounts(['/data', '/archive', '/Volumes/Data']);
+    await panel.getByRole('link', { name: '/data/projects' }).click();
+    await page.getByRole('row', { name: /report\.txt/ }).waitFor();
+    await page.goBack();
+    await assertUrl('/disks');
+    await panel.waitFor();
+    await panel.getByRole('button', { name: 'Close Disks' }).focus();
+    await page.keyboard.press('Escape');
+    await panel.waitFor({ state: 'hidden' });
+    await focusStaysOn(page, opener, 'closing returns focus to the app bar');
+    await page.goto(new URL('/disks?node=macbook-m3-max', baseURL).href);
+    await assertMounts(['/Volumes/Data']);
+    await panel.getByText('Cleared test cache').waitFor();
+    await panel.getByText(/Cache size.*2 GiB/s).waitFor();
+    assert.equal(await node.inputValue(), 'macbook-m3-max');
+    await page.reload();
+    await assertMounts(['/Volumes/Data']);
+    assert.deepEqual(diagnostics.filter((entry) => entry.type === 'pageerror'), []);
+  } finally {
+    await context.close();
+  }
+}
+
+async function verifyDisksLayout(browser, width, colorScheme) {
+  const fixture = { disks: diskOverviewFixture(), account: 'fixture-user' };
+  const viewport = { width, height: width === 360 ? 1120 : 1000 };
+  const { context, page } = await openPage(browser, { viewport, colorScheme, state: '/disks', fixture });
+  const region = page.getByRole('region', { name: 'Disk overview' });
+  const engine = browser.browserType().name();
+  const shot = (suffix = '') => page.screenshot({ path: resolve(evidenceDir, `disks-${engine}-${width}-${colorScheme}${suffix}.png`), animations: 'disabled' });
+  const fits = async () => {
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, 'the page fits the viewport');
+    assert.equal(await region.evaluate((el) => el.scrollWidth <= el.clientWidth + 1), true, 'the disk cards fit the panel');
+  };
+  try {
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await region.getByRole('link', { name: '/data/projects' }).waitFor();
+    await region.getByText('Not stored yet.').first().waitFor();
+    assert.equal(await region.locator('polyline').count(), 6);
+    assert.equal(await region.getByText('Agent unavailable <b>offline</b>').count(), 1);
+    assert.equal(await region.locator('.disks-error b').count(), 0, 'API text never creates markup');
+    await fits();
+    const failures = [];
+    await runAxe(page, `Disks at ${width}px in ${colorScheme}`, failures);
+    assert.deepEqual(failures, []);
+    await shot();
+    if (width === 360) {
+      await region.getByRole('heading', { name: 'macbook-m3-max' }).scrollIntoViewIfNeeded();
+      await region.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+      await shot('-details');
+    } else {
+      const resize = page.getByRole('separator', { name: 'Resize left panel' });
+      await resize.focus();
+      await page.keyboard.press('End');
+      assert.equal(await resize.getAttribute('aria-valuenow'), await resize.getAttribute('aria-valuemax'));
+      await fits();
+    }
+  } finally {
+    await context.close();
+  }
+}
+
 const allChecks = [
+  ['Disks panel navigation and keyboard', verifyDisksPanel],
+  ...['light', 'dark'].flatMap((scheme) => [360, 768, 1280].map((width) => [
+    `Disks panel ${width}px ${scheme}`, (browser) => verifyDisksLayout(browser, width, scheme),
+  ])),
   ['connection QR focus with a hidden opener', verifyConnectionQrFocus],
   ...['light', 'dark'].map((scheme) => [`connection QR panels (${scheme})`, (browser) => verifyConnectionQr(browser, scheme)]),
   ['shared device links request and render folders for encoded node names', verifySharedNodeFolderRequests],
