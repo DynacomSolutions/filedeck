@@ -152,14 +152,19 @@ test("a bearer-only agent supplies mount totals but no virtual account consumers
   const history = new DiskHistoryStore(file, config);
   history.record(when - hour, [{ node: "hq", mounts: [mount("/team", 460), mount("/private", 900)] }]);
   history.close();
+  let permission: "unchecked" | "allowed" | "denied" = "unchecked";
   const upstream = new Hono().get("/api/mounts", (c) => c.json({
     mounts: [mount("/team", 500), mount("/private", 930), mount("/team/../private", 990)],
-  })).get("/api/du", (c) => c.json({
-    state: "stored", truncated: false,
-    children: [consumer("/private/folder", "private-owner"), consumer("/team/member")],
-    largestChildChildren: [consumer("/private/folder/child", "private-owner")],
-    extra: { path: "/private", owner: "private-owner" },
-  }));
+  })).get("/api/du", (c) => {
+    if (permission === "denied") return c.text("permission denied", 403);
+    if (permission === "allowed") c.header(DISK_ACCESS_HEADER, "1");
+    return c.json({
+      state: "stored", truncated: false,
+      children: [consumer("/private/folder", "private-owner"), consumer("/team/member")],
+      largestChildChildren: [consumer("/private/folder/child", "private-owner")],
+      extra: { path: "/private", owner: "private-owner" },
+    });
+  });
   const server = await new Promise<ReturnType<typeof serve>>((resolve) => {
     const server = serve({ fetch: upstream.fetch, hostname: "127.0.0.1", port: 0 }, () => resolve(server));
   });
@@ -173,7 +178,9 @@ test("a bearer-only agent supplies mount totals but no virtual account consumers
   h.auth!.accounts.create({ name: "reader", admin: false, nodes: nodes("/team") });
   const cookie = (kind: "sys" | "virt") => "__Host-filedeck=" + h.auth!.sessions.create(kind, "reader");
   const get = (kind: "sys" | "virt") => h.request(DISKS_PATH, { headers: { cookie: cookie(kind) } });
-  const text = await (await get("virt")).text();
+  const reader = cookie("virt");
+  const readAsReader = () => h.request(DISKS_PATH, { headers: { cookie: reader } });
+  const text = await (await readAsReader()).text();
   assert.doesNotMatch(text, /private/);
   const first = JSON.parse(text);
   assert.deepEqual(first.nodes[0].mounts.map((m: { path: string }) => m.path), ["/team"]);
@@ -186,6 +193,16 @@ test("a bearer-only agent supplies mount totals but no virtual account consumers
   const restricted = await (await get("sys")).json();
   assert.equal(restricted.nodes[0].error, "access check not available");
   assert.deepEqual(restricted.nodes[0].mounts, []);
+
+  permission = "allowed";
+  const verified = await (await readAsReader()).json();
+  assert.deepEqual(verified.nodes[0].mounts[0].consumers.children, [consumer("/team/member")]);
+  permission = "denied";
+  // A runAs permission change does not change the account epoch or grants.
+  const denied = await (await readAsReader()).json();
+  assert.deepEqual(denied.nodes[0].mounts[0].consumers.children, []);
+  assert.equal(denied.nodes[0].mounts[0].used, 500);
+  assert.equal(denied.nodes[0].error, "consumers not available for this account");
 
   h.auth!.accounts.update("reader", { nodes: nodes("/private") });
   const changed = await (await get("virt")).json();

@@ -1,6 +1,7 @@
 # Disk overview API
 
-`GET /api/disks` returns the configured machines that the caller can use. The hub caches each account's result for 10 seconds.
+`GET /api/disks` returns the configured machines that the caller can use. The hub caches the result for 10 seconds when sign-in is off.
+With sign-in on, the hub checks access for each request so changes to folder permissions take effect on the next read.
 A signed-in account or a configured API token with the `fs-read` scope can use this route.
 
 | Field | Value |
@@ -29,9 +30,12 @@ Each trend point has `time`, `total`, `used` and `free`. Times use Unix millisec
 The 24-hour series uses hourly samples and has at most 48 points. The seven-day series keeps the latest hourly sample in each three-hour interval, up to 56 points.
 The change is the difference between the latest sample and the sample at or before the start of the window, for the same filesystem.
 If either measurement is missing, `changeBytes` is `null`.
+The hub reads history for up to 512 mounts per request.
 
 `consumers.state` is `stored`, `not stored yet` or `unavailable`. The hub reads completed directory rows from the same store as `filedeck du --cached`.
 Both the TypeScript and Rust agents support this read.
+A virtual account gets folder rows only when the agent confirms that it checked the account's folder permissions.
+When the agent cannot confirm access, the mount keeps its totals and the hub reports that consumers are unavailable for the account.
 `children` lists up to 15 direct children by allocated bytes. `largestChildChildren` lists up to 15 direct children of the largest folder, if stored.
 Each item has `path`, `bytes`, `scannedAt`, `mtime`, `owner` and `stale`. The two timestamps use Unix milliseconds.
 `owner` contains a numeric `uid` and a name if available, or is `null` when the agent cannot verify ownership.
