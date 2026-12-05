@@ -24,11 +24,12 @@
 {{- fail "Postgres requires a name and key in both hub.store.postgres.urlSecret and hub.store.postgres.caSecret" }}
 {{- end }}
 {{- $hostname := "kubernetes.io/hostname" }}
+{{- $hubSelector := dict "matchLabels" (dict "app.kubernetes.io/name" (include "filedeck.name" .) "app.kubernetes.io/component" "hub") }}
 {{- if $ha }}
 {{- if or .Values.hub.nodeSelector (dig "nodeAffinity" "requiredDuringSchedulingIgnoredDuringExecution" dict .Values.hub.affinity) }}
 {{- fail "hub.replicas >= 2 requires hub.homeNodes for node placement. Clear hub.nodeSelector and required hub node affinity." }}
 {{- end }}
-{{- include "filedeck.hubPodAffinityCheck" . }}
+{{- include "filedeck.hubPodAffinityCheck" (dict "root" . "hubSelector" $hubSelector) }}
 {{- if not (kindIs "slice" .Values.hub.homeNodes) }}
 {{- fail "hub.homeNodes must be a list of hostnames" }}
 {{- end }}
@@ -111,7 +112,6 @@ spec:
       nodeSelector:
         {{- toYaml .Values.hub.nodeSelector | nindent 8 }}
       {{- $aff := deepCopy (.Values.hub.affinity | default dict) }}
-      {{- $hubSelector := dict "matchLabels" (dict "app.kubernetes.io/name" (include "filedeck.name" .) "app.kubernetes.io/component" "hub") }}
       {{- $hubTerm := dict "topologyKey" $hostname "labelSelector" $hubSelector }}
       {{- if $ha }}
       {{- $node := $aff.nodeAffinity | default dict }}
