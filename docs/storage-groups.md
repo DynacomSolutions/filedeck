@@ -58,6 +58,7 @@ The agent scans child trees before their mount roots and can scan two disjoint t
 The walks measure the full child trees, so cached reads have totals through depth three and below.
 Each walk stays on its own filesystem. A nested data mount gets its own walk.
 The fill excludes temporary filesystems, network filesystems and container runtime bind mounts.
+On the TypeScript agent, the fill honours `FILEDECK_SCAN_DENY`.
 On macOS, the fill includes the APFS Data volume and excludes the system cryptex images.
 
 The change watcher updates stored sizes after the first scan.

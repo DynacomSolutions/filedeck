@@ -302,6 +302,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   const dirs = new DirWatchers(bus, (v) => fan.covers(v));
   feedRef.feed = dirs;
   sizes.covers = (v) => fan.covers(v);
+  if (fan instanceof FanWatch) sizes.coversMount = (v) => fan.covers(v, false);
   sizes.watchedSince = () => fan.watchedSince();
   sizes.quiet = (v) => fan.settled(v);
   sizes.chainMin = () => fan.chainMin();

@@ -74,6 +74,12 @@ test("mount fill waits for idle, starts siblings together, and fills a newly mou
   await backup;
   assert.ok((await app.sizes.tree("/backup", 3, false)).entries.some((e) => e.path === "/backup/one/two/three"));
   assert.equal(app.jobs.list().filter((j) => j.path === "/projects").length, 1);
+
+  const hostRoot = idle("/");
+  fs.appendFileSync(table, disk(3, "/"));
+  onMountChange();
+  await hostRoot;
+  assert.ok(await app.sizes.treeTop("/"));
 });
 
 for (const alias of ["symlink", "bind"] as const) {

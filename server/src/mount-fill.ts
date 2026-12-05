@@ -7,7 +7,7 @@ import { isReservedName, resolveRead, virtualJoin } from "./paths.ts";
 import { isScanDenied } from "./readonly.ts";
 import type { SizeStore } from "./size-store.ts";
 
-const below = (p: string, base: string) => p.startsWith((base === "/" ? "" : base) + "/");
+const below = (p: string, base: string) => p !== base && p.startsWith((base === "/" ? "" : base) + "/");
 
 /** Seed missing mount trees from the queue's idle event and the watcher's mount event. */
 export function mountFill(cfg: Config, jobs: Jobs, sizes: SizeStore, host: FillHost) {
@@ -32,6 +32,7 @@ export function mountFill(cfg: Config, jobs: Jobs, sizes: SizeStore, host: FillH
     for (const { mountpoint: mount, dev } of mounts) {
       try {
         const { real, virtual } = resolveRead(cfg.root, mount);
+        if (isScanDenied(cfg.scanDeny, virtual)) continue;
         const stat = await fs.stat(real);
         if (!stat.isDirectory() || (dev && dev !== mountDevice(BigInt(stat.dev))) || await have(virtual, stat)) continue;
         for await (const entry of await fs.opendir(real)) {
@@ -49,7 +50,7 @@ export function mountFill(cfg: Config, jobs: Jobs, sizes: SizeStore, host: FillH
   }
 
   function kick() {
-    if (working || !jobs.idle || jobs.isStopping || (!reload && !pending.length && !repairs.size)) return;
+    if (working || !jobs.idle || jobs.isStopping || sizes.stopping || (!reload && !pending.length && !repairs.size)) return;
     working = true;
     void run().catch((e: Error) => console.error(`mount fill: ${e.message}`)).finally(() => {
       working = false;

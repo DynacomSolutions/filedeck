@@ -2315,13 +2315,14 @@ export class SizeStore {
 
   /** Set by the agent when a change watcher is running: true when it keeps the stored sizes of `virtual` current. */
   covers: (virtual: string) => boolean = () => false;
+  coversMount: (virtual: string) => boolean = (virtual) => this.covers(virtual);
   /** Rows older than this were not watched all their life (the watcher started later): they keep the TTL rule. */
   watchedSince: () => number = () => Infinity;
   onStaleCachedSize?: (paths: ReadonlySet<string>) => void;
 
   missedCoverage(virtual: string, scannedAt: number): boolean {
     const since = this.ready();
-    return Number.isFinite(since) && this.covers(virtual) && scannedAt < since;
+    return Number.isFinite(since) && this.coversMount(virtual) && scannedAt < since;
   }
 
   /** false once the database is unusable: nothing is cached any more */

@@ -408,7 +408,7 @@ export class FanWatch {
    * True when the helper is running and `virtual` lies on a watched filesystem with no unwatched one below it, so stored sizes are kept current.
    * Overflow and exit mark the rows stale, so the next read re-scans them and is current again.
    */
-  covers(virtual: string): boolean {
+  covers(virtual: string, nested = true): boolean {
     if (!this.proc || this.readyAt === Infinity) return false; // marks are not all in place yet
     const under = (dir: string, v: string) => dir === "/" || v === dir || v.startsWith(dir + "/");
     const home = (v: string, dirs: string[]) => dirs.filter((d) => under(d, v)).reduce((a, d) => Math.max(a, d.length), -1);
@@ -416,7 +416,7 @@ export class FanWatch {
     if (!localHome || !this.marks.includes(localHome)) return false;
     if (home(virtual, this.marks) < localHome.length) return false;
     if (home(virtual, this.marks) <= home(virtual, this.unwatched)) return false;
-    return !this.unwatched.some((d) => d !== virtual && under(virtual, d));
+    return !nested || !this.unwatched.some((d) => d !== virtual && under(virtual, d));
   }
 
   /**

@@ -14,6 +14,8 @@ function readyHelper(dir: string) {
   fs.writeFileSync(f, "#!/bin/sh\necho '#ready 1'\nexec sleep 3600\n", { mode: 0o755 });
   const mounts = path.join(dir, "mounts");
   fs.writeFileSync(mounts, "/dev/x / ext4 rw 0 0\n");
+  // The fake watcher covers this fixture, but the fill must skip its synthetic device.
+  fs.writeFileSync(path.join(dir, "mountinfo"), "1 0 0:0 / / rw - ext4 /dev/x rw\n");
   return { f, mounts };
 }
 
@@ -198,10 +200,8 @@ function liveAgent(name: string, env: Record<string, string> = {}, dirs = 0) {
   const aux = path.join(tmp, name, "aux");
   fs.mkdirSync(aux, { recursive: true });
   const ev = path.join(aux, "ev");
-  const h = path.join(aux, "helper.sh");
+  const { f: h, mounts } = readyHelper(aux);
   fs.writeFileSync(h, `#!/bin/sh\necho '#ready 1'\nwhile sleep 0.02; do if [ -f ${ev} ]; then cat ${ev}; rm -f ${ev}; fi; done\n`, { mode: 0o755 });
-  const mounts = path.join(aux, "mounts");
-  fs.writeFileSync(mounts, "/dev/x / ext4 rw 0 0\n");
   const start = () => {
     const a = createAgent(loadConfig({ FILEDECK_ROOT: root, FILEDECK_NODE: "t", FILEDECK_INDEX_DIR: aux, FILEDECK_FANWATCH: h, FILEDECK_PROC_MOUNTS: mounts, FILEDECK_HANDOVER_MS: "100", ...env } as never)) as Any;
     agents.push(a);
