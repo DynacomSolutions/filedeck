@@ -9,6 +9,116 @@ index_path() { awk '/- name: index$/ {f=1; next} f && /mountPath:/ {f=0} f && /p
 default=$(helm template t k8s | index_path)
 test "$default" = "/var/lib/filedeck" || { echo "default index hostPath is $default"; exit 1; }
 
+# The vault check runs only for an existing claim and follows the hub's node and image.
+vault_render=(helm template t k8s --namespace dynacom)
+vault_existing=(--set vaultCheck.existingClaim=filedeck-vault)
+vault_app_version=$(helm show chart k8s | awk '$1 == "appVersion:" { gsub(/"/, "", $2); print $2 }')
+vault_override=0.10.1
+if [[ "$vault_app_version" == "$vault_override" ]]; then
+  vault_override=0.10.2
+fi
+for tag in "$vault_app_version" "$vault_override"; do
+  image_override=()
+  if [[ "$tag" != "$vault_app_version" ]]; then
+    image_override=(--set image.tag="$tag")
+  fi
+  "${vault_render[@]}" "${vault_existing[@]}" "${image_override[@]}" | python3 -c '
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
+job = next(d for d in docs if d["kind"] == "Job" and d["metadata"]["name"] == "filedeck-vault-check")
+hub = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "filedeck-hub")
+annotations = job["metadata"]["annotations"]
+assert annotations["argocd.argoproj.io/hook"] == "PreSync"
+assert annotations["argocd.argoproj.io/hook-delete-policy"] == "BeforeHookCreation,HookSucceeded"
+assert job["metadata"]["namespace"] == "dynacom"
+assert job["spec"]["backoffLimit"] == 0
+assert job["spec"]["activeDeadlineSeconds"] == 120
+pod = job["spec"]["template"]["spec"]
+term, = pod["affinity"]["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+assert term["topologyKey"] == "kubernetes.io/hostname"
+assert term["labelSelector"] == hub["spec"]["selector"]
+claim = next(d["metadata"]["name"] for d in docs if d["kind"] == "PersistentVolumeClaim")
+assert pod["volumes"][0]["persistentVolumeClaim"] == {"claimName": claim, "readOnly": True}
+container, = pod["containers"]
+assert container["volumeMounts"][0]["readOnly"] is True
+assert container["command"] == ["node", "--experimental-sqlite", "-e"]
+assert "PRAGMA integrity_check" in container["args"][0]
+assert "name = \x27entries\x27" in container["args"][0]
+assert "statSync(path).size === 0" in container["args"][0]
+assert container["image"] == hub["spec"]["template"]["spec"]["containers"][0]["image"]
+assert container["image"] == f"ghcr.io/dynacomsolutions/filedeck:{sys.argv[1]}"
+' "$tag"
+done
+
+# A valid SQLite database still needs the Filedeck vault schema.
+"${vault_render[@]}" "${vault_existing[@]}" -s templates/vault-check-job.yaml | python3 -c '
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import yaml
+
+container, = yaml.safe_load(sys.stdin)["spec"]["template"]["spec"]["containers"]
+with tempfile.TemporaryDirectory() as work:
+    vault = Path(work) / "vault.sqlite"
+    script = container["args"][0].replace(
+        json.dumps("/var/lib/filedeck-vault/vault.sqlite"), json.dumps(str(vault))
+    )
+    command = [*container["command"], script]
+    with sqlite3.connect(vault) as db:
+        db.execute("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)")
+        result = subprocess.run(command, capture_output=True, text=True)
+        assert result.returncode != 0 and "Error: Vault entries table is missing" in result.stderr, result
+        db.execute("CREATE TABLE entries (id INTEGER PRIMARY KEY)")
+        result = subprocess.run(command, capture_output=True, text=True)
+        assert result.returncode == 0 and "Vault integrity check: ok" in result.stdout, result
+'
+
+for scenario in new-install check-disabled memory-only; do
+  case "$scenario" in
+    new-install) args=() ;;
+    check-disabled) args=("${vault_existing[@]}" --set vaultCheck.enabled=false) ;;
+    memory-only) args=("${vault_existing[@]}" --set vault.keySecret=) ;;
+  esac
+  rendered=$("${vault_render[@]}" "${args[@]}")
+  if [[ "$rendered" == *"name: filedeck-vault-check"* ]]; then
+    echo "vault check rendered for $scenario" >&2
+    exit 1
+  fi
+done
+
+# Each top-level version must match the release, even when annotations match.
+python3 - <<'PY'
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import yaml
+
+workflow = yaml.safe_load(Path(".github/workflows/release.yml").read_text())
+steps = workflow["jobs"]["verify"]["steps"]
+package = next(step["run"] for step in steps if step.get("name") == "Package and validate chart")
+with tempfile.TemporaryDirectory() as work:
+    chart = Path(work) / "k8s"
+    shutil.copytree("k8s", chart)
+    env = os.environ | {"RUNNER_TEMP": work, "FILEDECK_RELEASE_VERSION": "0.10.1"}
+    for version, app_version in [("0.10.1", "0.10.0"), ("0.10.0", "0.10.1")]:
+        (chart / "Chart.yaml").write_text(f"""
+apiVersion: v2
+name: filedeck
+version: {version}
+appVersion: "{app_version}"
+annotations:
+  appVersion: "0.10.1"
+""")
+        result = subprocess.run(["bash", "-c", package], cwd=work, env=env, capture_output=True, text=True)
+        expected = f"Found version {version} and appVersion {app_version}"
+        assert result.returncode == 1 and expected in result.stderr, result.stdout + result.stderr
+PY
+
 node=$(helm template t k8s --set 'nodes[0].name=a' --set 'nodes[0].indexHostPath=/home/filedeck' | index_path)
 test "$node" = "/home/filedeck" || { echo "node index hostPath is $node"; exit 1; }
 

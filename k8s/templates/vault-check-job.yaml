@@ -1,0 +1,86 @@
+{{- if and .Values.vaultCheck.enabled .Values.vault.keySecret .Values.vaultCheck.existingClaim }}
+{{- $claim := printf "%s-vault" (include "filedeck.name" .) }}
+{{- if ne .Values.vaultCheck.existingClaim $claim }}
+{{- fail (printf "vaultCheck.existingClaim must name the hub's claim (%s)" $claim) }}
+{{- end }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "filedeck.name" . }}-vault-check
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "filedeck.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/hook: PreSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation,HookSucceeded
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 120
+  template:
+    metadata:
+      labels:
+        {{- include "filedeck.labels" . | nindent 8 }}
+        app.kubernetes.io/component: vault-check
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: {{ include "filedeck.name" . }}
+                  app.kubernetes.io/component: hub
+      {{- with .Values.hub.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: vault-check
+          image: {{ include "filedeck.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["node", "--experimental-sqlite", "-e"]
+          args:
+            - |
+              const { statSync } = require("node:fs");
+              const { DatabaseSync } = require("node:sqlite");
+              const path = "/var/lib/filedeck-vault/vault.sqlite";
+              if (statSync(path).size === 0) throw new Error("Vault database is empty");
+              // Read the live WAL with a read-only connection. Use the same UID as the hub.
+              const db = new DatabaseSync(path, { readOnly: true });
+              try {
+                const rows = db.prepare("PRAGMA integrity_check").all();
+                if (rows.length !== 1 || rows[0].integrity_check !== "ok") {
+                  throw new Error("Vault integrity check failed");
+                }
+                const entries = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'entries'").get();
+                if (!entries) throw new Error("Vault entries table is missing");
+                console.log("Vault integrity check: ok");
+              } finally {
+                db.close();
+              }
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {cpu: 200m, memory: 128Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: vault
+              mountPath: /var/lib/filedeck-vault
+              readOnly: true
+      volumes:
+        - name: vault
+          persistentVolumeClaim:
+            claimName: {{ $claim }}
+            readOnly: true
+{{- end }}
