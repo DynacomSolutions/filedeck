@@ -142,6 +142,9 @@ vault:
     image: alpine/k8s@sha256:d50424976a0a888d2531f13035dce45c004ec2b6f877f233005ba35c0d61be5d
   storage: 64Mi
   storageClass: ""
+  persistence:
+    # Null creates the claim for SQLite only. Set false if you manage the SQLite claim outside this chart.
+    enabled: null
   # entries expire after this many idle seconds (each use renews it) and always after maxHours; "Remember" never expires
   ttlSeconds: 1800
   maxHours: 24
@@ -152,6 +155,17 @@ vaultCheck:
   existingClaim: ""
 
 hub:
+  replicas: 1
+  # Eligible hostnames for a hub with two or more replicas. Reserve a spare node for rollouts.
+  homeNodes: [hq, hq0, hq1]
+  store:
+    # SQLite uses the built-in server default. Postgres sets FILEDECK_HUB_STORE explicitly.
+    type: sqlite
+    postgres:
+      # Use the runtime login URL for the writable pooler. Include sslmode=verify-full.
+      urlSecret: {name: "", key: ""}
+      # PEM CA certificate for the writable pooler.
+      caSecret: {name: "", key: ""}
   # Port for the hub metrics listener. Use a different port from the file API.
   metricsPort: 9091
   # Optional VictoriaMetrics base URL for the storage IO view.
@@ -171,7 +185,7 @@ hub:
     # for example:
     # from:
     #   - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ingress}}
-  # Pin the hub to a node (the vault volume is ReadWriteOnce); empty means any node.
+  # Pin the SQLite hub to a node. Clear the hostname pin for a hub with two or more replicas.
   nodeSelector: {}
   # Rollout: the new hub starts beside the old one on the same node (see the pod affinity in templates/hub.yaml).
   # Use {type: Recreate} if the vault volume cannot be shared by two pods.

@@ -1,13 +1,110 @@
 #!/usr/bin/env bash
-# Render checks for the agent index volume: the default hostPath is unchanged, and a node can set its own.
+# Render checks for the FileDeck chart. Pass a baseline chart path to compare default manifests.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # index_path reads all input: an early awk exit would make helm die of SIGPIPE under pipefail
 index_path() { awk '/- name: index$/ {f=1; next} f && /mountPath:/ {f=0} f && /path:/ {if (!done) print $2; done=1}'; }
 
-default=$(helm template t k8s | index_path)
+defaults=$(helm template t k8s)
+if [[ $# -gt 0 ]]; then
+  baseline=$(helm template t "$1")
+  diff -u <(printf '%s\n' "$baseline") <(printf '%s\n' "$defaults")
+fi
+default=$(printf '%s\n' "$defaults" | index_path)
 test "$default" = "/var/lib/filedeck" || { echo "default index hostPath is $default"; exit 1; }
+
+# Check default SQLite storage, single-replica Postgres, and Postgres with two replicas.
+postgres=(--set hub.store.type=postgres
+  --set hub.store.postgres.urlSecret.name=runtime-login --set hub.store.postgres.urlSecret.key=url
+  --set hub.store.postgres.caSecret.name=pooler-ca --set hub.store.postgres.caSecret.key=ca)
+check_hub_store() {
+  python3 -c '
+import sys, yaml
+mode, count = sys.argv[1], int(sys.argv[2])
+docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
+dep = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "filedeck-hub")
+spec = dep["spec"]
+pod = spec["template"]["spec"]
+container = pod["containers"][0]
+env = {e["name"]: e.get("value") for e in container["env"]}
+volumes = {v["name"]: v for v in pod["volumes"]}
+mounts = {m["name"]: m for m in container["volumeMounts"]}
+pvcs = [d for d in docs if d["kind"] == "PersistentVolumeClaim"]
+pdbs = [d["spec"] for d in docs if d["kind"] == "PodDisruptionBudget"]
+policy = next((d for d in docs if d["kind"] == "NetworkPolicy" and d["metadata"]["name"] == "filedeck-hub"), None)
+assert spec["replicas"] == count
+assert pod["terminationGracePeriodSeconds"] == 120
+for probe, path in [("readinessProbe", "/readyz"), ("livenessProbe", "/healthz"), ("startupProbe", "/healthz")]:
+    assert container[probe]["httpGet"] == {"path": path, "port": "http"}
+assert all("hostPath" not in v for v in volumes.values())
+if mode == "sqlite":
+    assert "FILEDECK_HUB_STORE" not in env
+    assert "FILEDECK_VAULT_PEER_URL" in env and "FILEDECK_VAULT_FILE" in env
+    assert len(pvcs) == 1 and volumes["vault"]["persistentVolumeClaim"]["claimName"] == pvcs[0]["metadata"]["name"]
+    assert mounts["vault"]["mountPath"] == "/var/lib/filedeck-vault"
+    assert "preStop" in container["lifecycle"]
+    assert "podAffinity" in pod["affinity"] and not pdbs
+    assert policy is None
+else:
+    assert not pvcs and "vault" not in mounts and "vault" not in volumes
+    assert not any("persistentVolumeClaim" in v for v in volumes.values())
+    assert not any(d["kind"] == "Job" and d["metadata"]["name"] == "filedeck-vault-check" for d in docs)
+    assert "podAffinity" not in pod.get("affinity", {})
+    assert "FILEDECK_VAULT_PEER_URL" not in env and "FILEDECK_VAULT_FILE" not in env
+    assert "lifecycle" not in container
+    assert env["FILEDECK_HUB_STORE"] == "postgres"
+    assert env["FILEDECK_POSTGRES_URL_FILE"] == "/var/run/filedeck/postgres/url"
+    assert env["FILEDECK_POSTGRES_CA_FILE"] == "/var/run/filedeck/postgres/ca.crt"
+    assert mounts["postgres"] == {"name": "postgres", "mountPath": "/var/run/filedeck/postgres", "readOnly": True}
+    assert volumes["postgres"]["projected"]["sources"] == [
+        {"secret": {"name": "runtime-login", "items": [{"key": "url", "path": "url"}]}},
+        {"secret": {"name": "pooler-ca", "items": [{"key": "ca", "path": "ca.crt"}]}},
+    ]
+    if count == 1:
+        assert not pdbs and "topologySpreadConstraints" not in pod
+        assert policy is None
+    else:
+        selector = spec["selector"]
+        required = "requiredDuringSchedulingIgnoredDuringExecution"
+        hostname = "kubernetes.io/hostname"
+        assert pod["affinity"]["nodeAffinity"][required]["nodeSelectorTerms"] == [
+            {"matchExpressions": [{"key": hostname, "operator": "In", "values": ["hq", "hq0", "hq1"]}]}
+        ]
+        assert pod["affinity"]["podAntiAffinity"][required] == [{"labelSelector": selector, "topologyKey": hostname}]
+        spread, = pod["topologySpreadConstraints"]
+        assert spread["labelSelector"] == selector and spread["topologyKey"] == hostname
+        assert spread["maxSkew"] == 1 and spread["whenUnsatisfiable"] == "DoNotSchedule"
+        assert pdbs == [{"minAvailable": 1, "selector": selector}]
+        assert spec["strategy"] == {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 1, "maxUnavailable": 0}}
+        assert policy["spec"]["podSelector"] == selector
+        metrics, = [rule for rule in policy["spec"]["ingress"] if rule["ports"][0]["port"] == "metrics"]
+        assert all("namespaceSelector" in peer for peer in metrics["from"])
+' "$@"
+}
+printf '%s\n' "$defaults" | check_hub_store sqlite 1
+helm template t k8s "${postgres[@]}" | check_hub_store postgres 1
+helm template t k8s "${postgres[@]}" --set hub.replicas=2 --set hub.networkPolicy.enabled=true \
+  --set-string metrics.scrapeFrom.namespaceSelector.matchLabels.role=collector \
+  --set vaultCheck.existingClaim=filedeck-vault | check_hub_store postgres 2
+
+expect_hub_error() {
+  local expected=$1 output
+  shift
+  if output=$(helm template t k8s "$@" 2>&1) || [[ "$output" != *"$expected"* ]]; then
+    printf 'Expected chart error: %s\n%s\n' "$expected" "$output" >&2
+    exit 1
+  fi
+}
+expect_hub_error 'hub.replicas >= 2 requires hub.store.type=postgres' --set hub.replicas=2
+expect_hub_error 'Postgres requires a name and key' --set hub.store.type=postgres
+expect_hub_error 'Postgres requires a name and key' "${postgres[@]}" --set hub.store.postgres.caSecret.key=
+expect_hub_error 'vault.persistence.enabled must be false or unset' "${postgres[@]}" \
+  --set hub.replicas=2 --set vault.persistence.enabled=true
+expect_hub_error 'auth.tailscale.sidecar.enabled must be false' "${postgres[@]}" \
+  --set hub.replicas=2 --set auth.enabled=true --set agentToken.secretName=agent-tok --set hub.trustedProxies=1 \
+  --set auth.tailscale.sidecar.enabled=true --set auth.tailscale.sidecar.authKey.secretName=ts-key \
+  --set auth.tailscale.sidecar.image.repository=ts --set auth.tailscale.sidecar.image.tag=v1
 
 # The vault check runs only for an existing claim and follows the hub's node and image.
 vault_render=(helm template t k8s --namespace dynacom)
