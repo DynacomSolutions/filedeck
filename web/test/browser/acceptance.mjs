@@ -2159,6 +2159,122 @@ async function verifyMountRows(browser) {
   }
 }
 
+async function verifySidebarResize(browser, colorScheme) {
+  const drive = '/mnt/a-very-long-read-only-network-drive-without-spaces';
+  const folder = `${drive}/a-very-long-folder-name-without-spaces`;
+  const offline = 'a-very-long-offline-device-name-without-spaces';
+  const fixture = {
+    nodesBody: { nodes: [{ name: nodeName, online: true }, { name: offline, online: false }] },
+    mounts: [{ mountpoint: drive, device: '//server/backup', fstype: 'cifs', network: true, netKind: 'smb', readOnly: true, unreachable: true, alert: 'high', total: 1024, used: 921, free: 103 }],
+    lists: { [drive]: [{ ...entry(folder), type: 'dir' }] },
+  };
+  const { context, page } = await openPage(browser, { viewport: { width: 1200, height: 900 }, colorScheme, fixture });
+  try {
+    const side = page.locator('#side-drawer');
+    const handle = page.getByRole('separator', { name: 'Resize left panel' });
+    const driveRow = side.getByRole('treeitem', { name: new RegExp(drive) });
+    const folderRow = side.getByRole('treeitem', { name: folder.split('/').at(-1), exact: true });
+    await driveRow.locator('.st-chev').click();
+    await folderRow.waitFor({ state: 'visible' });
+
+    const expectWidth = async (width) => {
+      await page.waitForFunction((wanted) => document.querySelector('#side-drawer')?.getBoundingClientRect().width === wanted, width);
+      assert.equal(Number(await handle.getAttribute('aria-valuenow')), width);
+    };
+    const drag = async (x) => {
+      const box = await handle.boundingBox();
+      const y = box.y + box.height / 2;
+      await page.mouse.move(box.x + box.width / 2, y);
+      await page.mouse.down();
+      await page.mouse.move(x, y, { steps: 4 });
+      await page.mouse.up();
+    };
+    const action = side.locator(`button.st-more[aria-label="Actions for ${folder.split('/').at(-1)}"]`);
+    const checkRows = async () => {
+      const overflow = await side.evaluate((panel) => {
+        const rows = [panel, ...panel.querySelectorAll('.side-scroll,.st-row,.st-line,.st-note,.st-offline,.net-badge,.connection-nav,.side-views,.side-foot')];
+        const errors = rows.filter((row) => row.scrollWidth > row.clientWidth).map((row) => row.textContent);
+        for (const button of panel.querySelectorAll('button')) {
+          if (!button.getClientRects().length || button.closest('.sr-only')) continue;
+          const row = button.closest('.st-row') ?? panel;
+          const bounds = button.getBoundingClientRect(), within = row.getBoundingClientRect();
+          if (bounds.left < within.left || bounds.right > within.right) errors.push(button.ariaLabel ?? button.textContent);
+        }
+        return errors;
+      });
+      assert.deepEqual(overflow, [], 'each sidebar row and button fits its width');
+      assert.ok(await folderRow.locator('.st-label').evaluate((label) => label.scrollWidth > label.clientWidth && getComputedStyle(label).textOverflow === 'ellipsis'));
+      assert.deepEqual(await driveRow.locator('.net-badge').allTextContents(), ['smb', 'read-only']);
+      const alert = driveRow.getByRole('img', { name: 'High disk usage' });
+      await alert.waitFor({ state: 'visible' });
+      assert.ok(await alert.evaluate((el) => {
+        const marker = el.getBoundingClientRect();
+        const row = el.closest('.st-line').getBoundingClientRect();
+        return marker.left >= row.left && marker.right <= row.right;
+      }), 'high usage marker fits beside the drive name');
+      await folderRow.hover();
+      assert.equal(await action.evaluate((el) => getComputedStyle(el).opacity), '1', 'row actions show on hover');
+      await page.mouse.move(900, 700);
+      await folderRow.focus();
+      assert.equal(await action.evaluate((el) => getComputedStyle(el).opacity), '1', 'row actions show on keyboard focus');
+      const tip = page.getByRole('tooltip', { includeHidden: true }).filter({ hasText: folder });
+      await tip.waitFor({ state: 'visible' });
+      await folderRow.press('Shift+F10');
+      const menu = page.getByRole('menu');
+      await menu.waitFor({ state: 'visible' });
+      const box = await menu.boundingBox();
+      assert.ok(box.x >= 0 && box.x + box.width <= 1200, 'row action menu fits the viewport');
+      await page.keyboard.press('Escape');
+      if (await menu.isVisible()) await page.keyboard.press('Escape');
+      await menu.waitFor({ state: 'hidden' });
+    };
+
+    await expectWidth(240);
+    await checkRows();
+    await action.click();
+    await page.getByRole('menu').waitFor({ state: 'visible' });
+    await page.screenshot({ path: resolve(evidenceDir, `sidebar-default-${colorScheme}.png`), animations: 'disabled' });
+    await page.keyboard.press('Escape');
+    await drag(30);
+    await expectWidth(200);
+    await checkRows();
+    await handle.focus();
+    await driveRow.hover();
+    await page.getByRole('tooltip', { includeHidden: true }).filter({ hasText: '//server/backup' }).waitFor({ state: 'visible' });
+    await page.screenshot({ path: resolve(evidenceDir, `sidebar-min-${colorScheme}.png`), animations: 'disabled' });
+
+    await handle.press('ArrowRight');
+    await expectWidth(216);
+    await handle.press('ArrowLeft');
+    await expectWidth(200);
+    await handle.press('Home');
+    await expectWidth(240);
+    await drag(1000);
+    await expectWidth(600);
+    await page.reload();
+    await expectWidth(600);
+    await driveRow.waitFor({ state: 'visible' });
+    await handle.hover();
+    await page.screenshot({ path: resolve(evidenceDir, `sidebar-wide-${colorScheme}.png`), animations: 'disabled' });
+    await page.setViewportSize({ width: 900, height: 900 });
+    await expectWidth(450);
+    await page.setViewportSize({ width: 1200, height: 900 });
+    await expectWidth(600);
+    await handle.dblclick();
+    await expectWidth(240);
+    await page.reload();
+    await expectWidth(240);
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await handle.waitFor({ state: 'detached' });
+    await page.getByRole('button', { name: 'Open navigation' }).click();
+    await side.waitFor({ state: 'visible' });
+    assert.ok(Math.abs((await side.boundingBox()).width - 390) < 0.5, 'phone drawer fills the window');
+  } finally {
+    await context.close();
+  }
+}
+
 // A virtual account opens each machine at its first granted folder: with no panel in the URL the first panel shows it, the sidebar
 // lists it under the machine with the Trash, and nothing lists / or asks for the machine's mounts. axe passes in light and dark.
 async function verifyVirtualAccount(browser) {
@@ -4436,6 +4552,7 @@ const allChecks = [
   ...schemePair('sign-in screen and account menu', verifySignIn),
   ...schemePair('act as root from the account menu', verifyActAsRoot),
   ['Sidebar shows each returned mount once', verifyMountRows],
+  ...['light', 'dark'].map((scheme) => [`Sidebar resizes and keeps rows inside (${scheme})`, (b) => verifySidebarResize(b, scheme)]),
   ['Virtual account opens its first granted folder', verifyVirtualAccount],
   ...schemePair('Accounts', verifyAccounts),
   ['installable app: manifest, worker, offline start, notifications', verifyInstallableApp],

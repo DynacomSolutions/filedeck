@@ -320,9 +320,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let top = theme::titlebar_inset(safe_top, s.mac_titlebar && !phone);
     // A phone turned sideways is wide but short: it keeps the one-column layout. Only a screen
     // whose short side reaches a tablet gets the sidebar.
-    let wide = cx
-        .window_layout_with("app-root", move |r| wide_enough(r[2], r[3], phone))
-        .unwrap_or(!phone);
+    let (wide, window_width) = cx
+        .window_layout_with("app-root", move |r| (wide_enough(r[2], r[3], phone), r[2]))
+        .unwrap_or((!phone, 0.0));
 
     measure(s, cx);
 
@@ -372,7 +372,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .h_full()
             .fill(p.bg)
             .child(cutout_strip("cutout-left", left, p.surface))
-            .child(sidebar::sidebar(s, &p, top, bottom))
+            .child(sidebar::sidebar(s, &p, top, bottom, window_width))
             .child(work)
             .child(cutout_strip("cutout-right", right, p.bg));
         root = with_menu(root, s, cx, &p, false);

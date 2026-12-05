@@ -424,7 +424,10 @@ fn navigation_is_a_drawer_on_phones_and_a_sidebar_on_desktops() {
     wide.rt_frames();
     let (x, y0) = pos(&wide, "tab-devices");
     let (_, y1) = pos(&wide, "tab-sizes");
-    assert!(x < crate::theme::SIDEBAR_WIDTH, "sidebar, got x={x}");
+    assert!(
+        x < crate::sidebar::width(&wide.state, 1100.0),
+        "sidebar, got x={x}"
+    );
     assert!(y0 > y1 - 1.0, "the view buttons sit in the sidebar");
 }
 

@@ -1,5 +1,5 @@
 /* ===== Sidebar tree (SidebarTree.tsx) and jobs history (Jobs.tsx). Kept apart from styles.css to ease merging. ===== */
-.st-tree{min-width:100%;width:max-content}
+.st-tree{width:100%;min-width:0;container-type:inline-size}
 .st-tree,.st-tree ul{list-style:none;margin:0;padding:0}
 .st-item{margin:0}
 .st-row{display:flex;align-items:center;position:relative;border-radius:var(--radius-sm)}
@@ -8,14 +8,14 @@
 .st-row.here{background:var(--accent-tint)}
 .side-scroll .st-row>.tip{flex:none;width:auto;min-width:0}
 .side-scroll .st-row>.tip:has(>.st-main){flex:1 1 auto}
-.side-scroll .st-row button.st-main{flex:1 1 auto;min-width:0;display:flex;align-items:center;gap:.35rem;width:100%;padding:.28rem .35rem .28rem .2rem;font-weight:500;font-size:.82rem;background:transparent;box-shadow:none;color:var(--fg-soft);overflow:hidden}
+.side-scroll .st-row button.st-main{flex:1 1 auto;min-width:0;display:flex;align-items:center;gap:.35rem;width:100%;padding:.28rem .35rem .28rem .2rem;font-weight:500;font-size:.82rem;background:transparent;box-shadow:none;color:var(--fg-soft)}
 .side-scroll .st-row button.st-main:hover:not(:disabled){background:transparent}
 .side-scroll .st-row button.st-main:focus-visible{outline:2px solid var(--accent-text);outline-offset:-2px}
 .side-scroll .st-row button.st-sec{font-size:.68rem;font-weight:700;text-transform:uppercase;letter-spacing:.1em;color:var(--muted)}
 .st-ell .st-label{color:var(--muted)}
 .st-row:hover .st-main,.st-row:focus-within .st-main{color:var(--fg)}
 .st-row.off .st-main{opacity:.6}
-.st-guide{flex:none;align-self:stretch;width:14px;margin-left:2px;margin-right:-2px;background:linear-gradient(var(--surface-3),var(--surface-3)) 6px 0/1px 100% no-repeat}
+.st-guide{flex:none;align-self:stretch;width:var(--st-guide,14px);margin-left:2px;margin-right:-2px;background:linear-gradient(var(--surface-3),var(--surface-3)) center/1px 100% no-repeat}
 .st-chev{flex:none;display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:4px;color:var(--muted);transition:transform var(--fast) var(--ease),background var(--fast) var(--ease)}
 .st-chev:hover{background:var(--surface-3);color:var(--fg)}
 .st-chev.none{visibility:hidden}
@@ -24,26 +24,31 @@
 .st-icon{flex:none;display:inline-flex;align-items:center;gap:.3rem;color:var(--muted)}
 .st-icon svg{width:15px;height:15px}
 .st-label{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.st-sub{font-size:.68rem;margin-left:.1rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.st-sub{min-width:0;max-width:28%;font-size:.68rem;margin-left:.1rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.st-offline{flex:none;font-size:.68rem}
+.st-line .net-badge,.st-badges .net-badge{flex:none;max-width:100%;margin:0;white-space:normal;overflow-wrap:anywhere}
+.st-badges{display:flex;flex-wrap:wrap;gap:.2rem;margin-left:calc(var(--indent) * (var(--st-guide,14px) + .35rem))}
 .st-bar{display:block;height:3px;background:var(--surface-3);border-radius:2px}.st-bar i{display:block;height:100%;background:var(--accent);border-radius:2px}
 .side-scroll .st-row button.st-main{flex-direction:column;align-items:stretch;justify-content:center;gap:.2rem}
 .st-line{display:flex;align-items:center;gap:.35rem;min-width:0}
 /* the bar's left edge lines up with the folder icon: guides + chevron, each followed by the line gap */
-.st-main>.st-bar{flex:none;margin-left:calc((var(--lvl,1) - 1) * (14px + .35rem) + 18px + .35rem)}
-.st-pop{display:flex;flex-direction:column;gap:.15rem;min-width:10rem}.st-pop-tip{opacity:.75;font-weight:400}
+.st-main>.st-bar{flex:none;margin-left:calc(var(--indent) * (var(--st-guide,14px) + .35rem) + 24px + .35rem)}
+.st-pop{display:flex;flex-direction:column;gap:.15rem;min-width:0}.st-pop-tip{opacity:.75;font-weight:400}
 .st-pop .st-bar{background:color-mix(in srgb,currentColor 25%,transparent)}.st-pop .st-bar i{background:currentColor}
-.st-disk-alert{color:var(--danger-text);background:var(--danger-tint);border-radius:50%;min-width:1em;text-align:center;font-weight:700}
+.st-disk-alert{flex:none;color:var(--danger-text);background:var(--danger-tint);border-radius:50%;min-width:1em;text-align:center;font-weight:700}
 .st-history{width:100%;border-spacing:0;font-variant-numeric:tabular-nums}
 .st-history th,.st-history td{text-align:left;padding:.1rem .25rem}
 .st-history th:last-child,.st-history td:last-child{text-align:right}
 .st-sec .st-icon{display:none}
-.side-scroll .st-row button.st-more{flex:none;width:24px;height:24px;min-height:0;padding:0;margin-right:2px;justify-content:center;color:var(--muted);background:transparent;box-shadow:none;opacity:0;width:24px}
+.side-scroll .st-row button.st-more{flex:none;width:44px;padding:0;margin-right:2px;justify-content:center;color:var(--muted);background:transparent;box-shadow:none;opacity:0}
 .st-row:hover button.st-more,.st-row:focus-within button.st-more,.st-row button.st-more:focus-visible{opacity:1}
 .side-scroll .st-row button.st-more:hover:not(:disabled){background:var(--surface-3);color:var(--fg)}
 .st-more svg{width:15px;height:15px}
 .st-note{display:flex;align-items:center;gap:.4rem;padding:.2rem .4rem .2rem calc(.2rem + var(--lvl,1) * 14px + 18px + .35rem);font-size:.74rem;color:var(--muted)}
 .st-note.error{color:var(--fd-bad)}
-.side-scroll .st-note button.st-retry{display:inline-flex;width:auto;padding:.05rem .45rem;font-size:.72rem;background:var(--surface-2)}
+.st-note>span{min-width:0;overflow-wrap:anywhere}
+.side-scroll .st-note button.st-retry{display:inline-flex;flex:none;width:auto;padding:.05rem .45rem;font-size:.72rem;background:var(--surface-2)}
+@container (max-width: 220px){.st-main{--st-guide:8px}}
 @media(pointer:coarse){.side-scroll .st-row button.st-more{opacity:1}}
 
 /* Jobs: finished jobs fold into a history list */

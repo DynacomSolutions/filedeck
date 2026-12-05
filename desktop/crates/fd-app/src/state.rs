@@ -324,6 +324,8 @@ pub struct AppState {
     pub drag: Option<TabDrag>,
     /// The pane dimensions at the start of a divider drag.
     pub(crate) pane_resize: Option<crate::side_panel::PaneResize>,
+    /// The live width during a sidebar drag, before the setting is saved.
+    pub(crate) sidebar_drag_width: Option<f32>,
     /// The menu that a panel toolbar button has open.
     pub panel_menu: Option<(PanelId, PanelMenu)>,
     /// The folded parts of the sidebar, by key.
@@ -496,6 +498,7 @@ impl AppState {
             blank: ViewData::default(),
             drag: None,
             pane_resize: None,
+            sidebar_drag_width: None,
             panel_menu: None,
             side_closed: BTreeSet::new(),
             compare: false,

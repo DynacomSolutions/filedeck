@@ -187,6 +187,8 @@ pub struct AppConfig {
     pub bookmarks: Vec<Bookmark>,
     #[serde(default)]
     pub side_panel: SidePanelLayout,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_width: Option<u32>,
 }
 
 impl AppConfig {
@@ -445,6 +447,7 @@ mod tests {
                 size: 512,
                 narrow_resized: true,
             },
+            sidebar_width: Some(360),
         };
         assert_eq!(store.save(&config), Ok(()));
         assert_eq!(store.load(), config);

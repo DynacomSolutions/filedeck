@@ -442,7 +442,7 @@ export function SideTree({ nodesState, current, onOpen, onTrash, onShare }: { no
         aria-keyshortcuts={hasMenu ? "Shift+F10" : undefined}
         tabIndex={tabId === t.id ? 0 : -1}
         className={"st-main" + (t.kind === "section" ? " st-sec" : "") + (t.kind === "elided" ? " st-ell" : "")}
-        style={{ ["--lvl" as string]: level }}
+        style={{ ["--indent" as string]: Math.min(level - 1, 3) }}
         onFocus={() => setFocusId(t.id)}
         onKeyDown={(e) => onKeyDown(e, t)}
         onClick={(e) => {
@@ -465,23 +465,24 @@ export function SideTree({ nodesState, current, onOpen, onTrash, onShare }: { no
         }}
       >
         <span className="st-line">
-          {Array.from({ length: level - 1 }, (_, i) => <span key={i} className="st-guide" aria-hidden="true" />)}
+          {Array.from({ length: Math.min(level - 1, 3) }, (_, i) => <span key={i} className="st-guide" aria-hidden="true" />)}
           <span className={"st-chev" + (t.expandable ? "" : " none") + (isExp ? " open" : "")} aria-hidden="true">{t.expandable && <ChevronRight />}</span>
           <span className="st-icon" aria-hidden="true">{t.icon}</span>
           {/* names and granted paths may hold bidi characters: each label is isolated from the text around it */}
           <span className="st-label"><bdi>{t.label}</bdi></span>
           {t.mount?.alert === "high" && <DiskAlert />}
-          {t.extra}
-          {t.offline && <span className="muted st-sub">offline</span>}
+          {t.kind !== "mount" && t.extra}
+          {t.offline && <span className="muted st-offline">offline</span>}
           {known(t.size) && <span className="muted st-sub">{fmtSize(known(t.size)!.used)}</span>}
         </span>
+        {t.kind === "mount" && t.extra && <span className="st-badges">{t.extra}</span>}
         {(t.usage ?? known(t.size)) && <UsageBar usage={(t.usage ?? known(t.size))!} />}
       </button>
     );
     return (
       <li key={t.id} role="none" className={"st-item" + (t.kind === "section" ? " sec" : "")}>
         <div className={"st-row" + (tabId === t.id ? " cur" : "") + (t.id === currentId ? " here" : "") + (t.offline ? " off" : "")}>
-          {t.tip || t.usage || t.size ? <Tip label={<Popover t={t} />} besideOf=".side" when={(w) => t.kind === "elided" || !!t.usage || !!t.size || truncated(w)}>{main}</Tip> : main}
+          <Tip label={<Popover t={t} />} besideOf=".side" when={(w) => t.kind === "elided" || !!t.usage || !!t.size || truncated(w)}>{main}</Tip>
           {hasMenu && (
             <Tip label="Actions">
               <button type="button" className="st-more" tabIndex={-1} aria-label={`Actions for ${t.label}`} aria-hidden="true" disabled={!mark && t.kind !== "trash"} onClick={(e) => showMenu(t, e.currentTarget)}><Ellipsis /></button>
@@ -493,7 +494,7 @@ export function SideTree({ nodesState, current, onOpen, onTrash, onShare }: { no
             {t.children?.map((c) => renderRow(c, level + 1))}
             {t.note?.kind === "skeleton" && <SkeletonTreeRows level={level + 1} />}
             {t.note && t.note.kind !== "skeleton" && (
-              <li role="treeitem" aria-level={level + 1} aria-disabled={t.note.kind === "error" ? undefined : "true"} className={"st-note " + t.note.kind} style={{ ["--lvl" as string]: level }}>
+              <li role="treeitem" aria-level={level + 1} aria-disabled={t.note.kind === "error" ? undefined : "true"} className={"st-note " + t.note.kind} style={{ ["--lvl" as string]: Math.min(level, 3) }}>
                 <span role={t.note.kind === "error" ? "alert" : undefined}>{t.note.text}</span>
                 {t.note.kind === "error" && <button type="button" className="st-retry" onClick={() => refresh(t)}>Retry</button>}
               </li>
