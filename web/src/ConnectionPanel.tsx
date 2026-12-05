@@ -258,7 +258,6 @@ export function ConnectionPanel({ route, base, serverName, onClose }: { route: C
     <dialog
       ref={dialog}
       className="connection-panel"
-      role="dialog"
       aria-labelledby="connection-title"
       onKeyDown={(event) => event.stopPropagation()}
       onCancel={(event) => { event.preventDefault(); onClose(); }}

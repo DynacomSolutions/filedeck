@@ -52,6 +52,8 @@ function pngHeader(width: number, height: number): File {
 
 test("an oversized image is refused before bitmap decode", async () => {
   await assert.rejects(readQrImage(pngHeader(8_000, 8_000)), /too many pixels/);
+  const largeFile = { size: 25 * 1024 * 1024, slice: () => assert.fail("the file was read") };
+  await assert.rejects(readQrImage(largeFile as unknown as File), /too large/);
 });
 
 test("a timed-out bitmap decode releases a bitmap that arrives late", async (t) => {
