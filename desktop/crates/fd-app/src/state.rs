@@ -418,7 +418,7 @@ enum SharingRole {
 }
 
 /// How often a process looks at the files of the other processes.
-const OTHERS_EVERY: Duration = Duration::from_millis(500);
+pub(crate) const OTHERS_EVERY: Duration = Duration::from_millis(500);
 
 /// The state of the sharing pill of this device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
