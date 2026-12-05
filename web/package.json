@@ -13,7 +13,7 @@
   "dependencies": {
     "@monaco-editor/react": "^4.7.0",
     "bcrypt-pbkdf": "^1.0.2",
-    "dompurify": "^3.4.17",
+    "dompurify": "^3.5.0",
     "fflate": "^0.8.3",
     "lucide-react": "^1.49.0",
     "marked": "^18.0.14",
