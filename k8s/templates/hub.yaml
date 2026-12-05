@@ -28,6 +28,7 @@
 {{- if or .Values.hub.nodeSelector (dig "nodeAffinity" "requiredDuringSchedulingIgnoredDuringExecution" dict .Values.hub.affinity) }}
 {{- fail "hub.replicas >= 2 requires hub.homeNodes for node placement. Clear hub.nodeSelector and required hub node affinity." }}
 {{- end }}
+{{- include "filedeck.hubPodAffinityCheck" . }}
 {{- if not (kindIs "slice" .Values.hub.homeNodes) }}
 {{- fail "hub.homeNodes must be a list of hostnames" }}
 {{- end }}

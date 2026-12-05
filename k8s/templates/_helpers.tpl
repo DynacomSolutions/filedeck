@@ -162,6 +162,46 @@ helm.sh/chart: {{ printf "%s-%s" .root.Chart.Name .root.Chart.Version | replace 
 {{- toJson $out -}}
 {{- end -}}
 
+{{- /* Reject required pod affinity terms that can select hubs in the release namespace. */ -}}
+{{- define "filedeck.hubPodAffinityCheck" -}}
+{{- $labels := include "filedeck.labels" . | fromYaml -}}
+{{- $_ := set $labels "app.kubernetes.io/component" "hub" -}}
+{{- /* Either of these labels can differ across revisions in a rollout. */ -}}
+{{- $revisionLabels := list "helm.sh/chart" "pod-template-hash" -}}
+{{- with get (.Values.hub.affinity | default dict) "podAffinity" -}}
+{{- range .requiredDuringSchedulingIgnoredDuringExecution -}}
+{{- if or (eq .labelSelector nil) (and (eq .namespaceSelector nil) .namespaces (not (has $.Release.Namespace .namespaces))) -}}
+{{- continue -}}
+{{- end -}}
+{{- $matches := true -}}
+{{- range $key, $value := .labelSelector.matchLabels -}}
+{{- if and (not (has $key $revisionLabels)) (or (not (hasKey $labels $key)) (ne (get $labels $key) $value)) -}}
+{{- $matches = false -}}
+{{- end -}}
+{{- end -}}
+{{- range .labelSelector.matchExpressions -}}
+{{- $revisionLabel := has .key $revisionLabels -}}
+{{- $present := or $revisionLabel (hasKey $labels .key) -}}
+{{- $inValues := and (hasKey $labels .key) (has (get $labels .key) (.values | default list)) -}}
+{{- if or (and (eq .operator "In") (not $revisionLabel) (not $inValues))
+          (and (eq .operator "NotIn") (not $revisionLabel) $inValues)
+          (and (eq .operator "Exists") (not $present))
+          (and (eq .operator "DoesNotExist") $present) -}}
+{{- $matches = false -}}
+{{- end -}}
+{{- end -}}
+{{- range .mismatchLabelKeys -}}
+{{- if and (hasKey $labels .) (not (has . $revisionLabels)) -}}
+{{- $matches = false -}}
+{{- end -}}
+{{- end -}}
+{{- if $matches -}}
+{{- fail "With hub.replicas >= 2, required hub pod affinity must exclude hub pods. Remove the term or use preferred pod affinity." -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "filedeck.hubReplicas" -}}
 {{- $replicas := toString .Values.hub.replicas -}}
 {{- if not (regexMatch "^[1-9][0-9]{0,9}$" $replicas) -}}

@@ -149,6 +149,20 @@ expect_hub_error 'Clear hub.nodeSelector and required hub node affinity' "$futur
   --set-string 'hub.nodeSelector.kubernetes\.io/hostname=hq0'
 expect_hub_error 'Clear hub.nodeSelector and required hub node affinity' "$future_chart" "${postgres[@]}" --set hub.replicas=2 \
   --set-json 'hub.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution={"nodeSelectorTerms":[{"matchExpressions":[{"key":"kubernetes.io/hostname","operator":"In","values":["hq0"]}]}]}'
+affinity_key=hub.affinity.podAffinity.requiredDuringSchedulingIgnoredDuringExecution
+hostname_key=kubernetes.io/hostname
+for selector in \
+  '{"matchLabels":{"app.kubernetes.io/name":"filedeck","app.kubernetes.io/component":"hub"}}' \
+  '{"matchExpressions":[{"key":"app.kubernetes.io/component","operator":"In","values":["hub"]}]}' \
+  '{}'; do
+  expect_hub_error 'required hub pod affinity must exclude hub pods' "$future_chart" "${postgres[@]}" --set hub.replicas=2 \
+    --set-json "$affinity_key=[{\"topologyKey\":\"$hostname_key\",\"labelSelector\":$selector}]"
+done
+# Required affinity to other workloads and preferred affinity to hubs still render.
+helm template t "$future_chart" "${postgres[@]}" --set hub.replicas=2 \
+  --set-json "$affinity_key=[{\"topologyKey\":\"$hostname_key\",\"labelSelector\":{\"matchLabels\":{\"app.kubernetes.io/component\":\"agent\"}}}]" \
+  --set-json 'hub.affinity.podAffinity.preferredDuringSchedulingIgnoredDuringExecution=[{"weight":1,"podAffinityTerm":{"topologyKey":"kubernetes.io/hostname","labelSelector":{"matchLabels":{"app.kubernetes.io/component":"hub"}}}}]' \
+  > /dev/null
 expect_hub_error 'vault.persistence.enabled must be false or unset' "$future_chart" "${postgres[@]}" \
   --set hub.replicas=2 --set vault.persistence.enabled=true
 expect_hub_error 'auth.tailscale.sidecar.enabled must be false' "$future_chart" "${postgres[@]}" \
