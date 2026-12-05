@@ -48,6 +48,9 @@ export function createPostgresDatabase(connection: PostgresConnection): Postgres
       }
       const tx = session(client);
       let discard = false;
+      // A checked-out client can disconnect while the transaction awaits external work.
+      const onError = () => { discard = true; };
+      client.on("error", onError);
       try {
         await tx.query("BEGIN");
         const result = await run(tx);
@@ -61,6 +64,7 @@ export function createPostgresDatabase(connection: PostgresConnection): Postgres
         }
         throw error;
       } finally {
+        client.removeListener("error", onError);
         client.release(discard);
       }
     },

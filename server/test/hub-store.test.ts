@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { rootCertificates, type PeerCertificate } from "node:tls";
 import { inspect } from "node:util";
+import pg from "pg";
 import { loadConfig, loadPostgresConnection } from "../src/config.ts";
 import { createHubStore } from "../src/hub-store/index.ts";
 import { migrateHubStore } from "../src/hub-store/migrate.ts";
@@ -161,6 +163,36 @@ test("migration rolls back schema changes if the version cannot be recorded", as
   assert.equal(stub.sql.at(-1), "ROLLBACK");
   assert.equal(stub.runs(), 0);
   assert.deepEqual(stub.versions, []);
+});
+
+test("a checked-out Postgres client can disconnect without an unhandled error", async (t) => {
+  const file = fixture(t);
+  writeFileSync(file("ca.pem"), rootCertificates[0]!);
+  const connection = loadPostgresConnection({
+    FILEDECK_POSTGRES_URL: postgresUrl, FILEDECK_POSTGRES_CA_FILE: file("ca.pem"),
+  });
+  let disconnected = false;
+  const calls: string[] = [];
+  const client = Object.assign(new EventEmitter(), {
+    async query(sql: string) {
+      calls.push(sql);
+      if (disconnected) throw new Error(postgresUrl);
+      return { rows: [], rowCount: null };
+    },
+    release(discard: boolean) { assert.equal(discard, true); },
+  });
+  t.mock.method(pg.Pool.prototype, "connect", async () => client);
+  const db = createPostgresDatabase(connection);
+  try {
+    await assert.rejects(db.transaction(async () => {
+      disconnected = true;
+      client.emit("error", new Error(postgresUrl));
+    }), { message: "FileDeck Postgres operation failed" });
+    assert.deepEqual(calls, ["BEGIN", "COMMIT", "ROLLBACK"]);
+    assert.equal(client.listenerCount("error"), 0);
+  } finally {
+    await db.close();
+  }
 });
 
 test("Postgres integration: concurrent migration and restricted runtime", {
