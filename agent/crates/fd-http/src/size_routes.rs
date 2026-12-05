@@ -447,7 +447,7 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
         ));
     }
 
-    let running = sizes.jobs.running_scan_paths(cached_only || auto);
+    let running = sizes.jobs.running_scan_paths(cached_only);
     if !running.is_empty() {
         let aliases = fd_fs::scan_aliases(&sizes.root, &view.mount_source);
         let prefix = if virtual_path == "/" {
@@ -851,5 +851,49 @@ pub(crate) async fn job_dismiss(
         json_response(StatusCode::OK, &json!({"ok": true}))
     } else {
         json_error(StatusCode::NOT_FOUND, "not found or still active")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fd_core::Config;
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn explicit_du_queues_while_an_automatic_ancestor_waits() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap();
+        fs::create_dir_all(path.join("data/child")).unwrap();
+        let config = Config::load(
+            &|k| match k {
+                "FILEDECK_ROOT" => Some(path.to_string_lossy().into_owned()),
+                "FILEDECK_INDEX_DIR" => Some(path.join("index").to_string_lossy().into_owned()),
+                "FILEDECK_AGENT_TOKEN" => Some("test-agent-token".to_owned()),
+                "FILEDECK_DU_WAIT_MS" => Some("0".to_owned()),
+                _ => None,
+            },
+            None,
+        )
+        .unwrap();
+        let state = AppState::new(&config, crate::state::Ready::default());
+        let sizes = state.inner.sizes.as_ref().unwrap();
+        sizes
+            .store
+            .scan_read("/data/child", &fd_store::Ctl::default(), true, 0)
+            .unwrap();
+        let mut held = sizes.locks.request("/data");
+        held.ready().await;
+        let fill = sizes.start_fill_scan("/data", None, None);
+        let id = fill["id"].as_str().unwrap();
+        assert_eq!(sizes.jobs.snapshot(id).unwrap().state, JobState::Queued);
+        let answer = du(
+            State(state.clone()),
+            RawQuery(Some("path=/data/child".to_owned())),
+        )
+        .await;
+        assert_eq!(answer.status(), StatusCode::ACCEPTED);
+        assert_eq!(sizes.jobs.snapshot(id).unwrap().state, JobState::Canceled);
+        assert!(sizes.live_scan("/data/child", false).is_some());
     }
 }

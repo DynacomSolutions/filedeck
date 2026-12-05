@@ -38,6 +38,8 @@ pub struct Options {
     pub commit_chunk: usize,
     /// a running walk writes what it has finished at least this often
     pub flush_ms: i64,
+    /// Maximum duration of one walk.
+    pub walk_timeout: std::time::Duration,
 }
 
 impl Options {
@@ -48,6 +50,7 @@ impl Options {
             max_entries: 500_000,
             commit_chunk: 5000,
             flush_ms: 5000,
+            walk_timeout: std::time::Duration::from_secs(1800),
         }
     }
 }
@@ -771,13 +774,18 @@ fn delete_tree_in(w: &Connection, p: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Drop the stored child folders of `p` (on device `dev`) that the walk with `stamp` did not see.
-fn purge_stale_kids(w: &Connection, p: &str, dev: f64, stamp: i64) -> Result<(), StoreError> {
+/// Drop stored child folders that the walk with `stamp` did not see.
+fn purge_stale_kids(
+    w: &Connection,
+    p: &str,
+    dev: Option<f64>,
+    stamp: i64,
+) -> Result<(), StoreError> {
     let mut after = String::new();
     loop {
         let kids: Vec<String> = {
             let mut st = w.prepare_cached(
-                "SELECT path FROM sizes WHERE parent = ? AND dev = ? AND seen_at <> ? AND path > ? ORDER BY path LIMIT 256",
+                "SELECT path FROM sizes WHERE parent = ? AND (?2 IS NULL OR dev = ?2) AND seen_at <> ? AND path > ? ORDER BY path LIMIT 256",
             )?;
             let rows = st.query_map(params![p, dev, stamp, after], |r| r.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<_>>()?
@@ -796,7 +804,7 @@ fn purge_stale_kids(w: &Connection, p: &str, dev: f64, stamp: i64) -> Result<(),
 #[derive(Debug)]
 pub(crate) struct Item {
     pub path: String,
-    pub dev: f64,
+    pub dev: Option<f64>,
     /// only `seen_at` is refreshed (a stored child taken as it is)
     pub touch: Option<i64>,
     /// drop the stored child folders whose `seen_at` is not this stamp

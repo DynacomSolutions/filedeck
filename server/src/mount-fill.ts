@@ -13,6 +13,7 @@ export interface FillScan { identity?: string; repair?: RepairEvidence }
 
 const MAX_REPAIRS = 1024;
 const RETRY_MS = 60_000;
+const MAX_RETRIES = 3;
 const YIELD_MS = 25;
 
 /** Recheck the same evidence under the scan lock before a repair writes rows. */
@@ -39,17 +40,36 @@ export async function repairTarget(cfg: Config, sizes: SizeStore, policy: FillMo
 }
 
 /** Queue one mount at a time. The walk itself discovers and stores its children. */
-export function mountFill(cfg: Config, jobs: Jobs, sizes: SizeStore, host: FillHost) {
+export function mountFill(cfg: Config, jobs: Jobs, sizes: SizeStore, host: FillHost, retryMs = RETRY_MS) {
   let reload = false;
   let working = false;
   let active = false;
   let known = new Map<string, string | undefined>();
-  const pending = new Map<string, FillScan>();
-  const repairs = new Map<string, RepairEvidence>();
-  const failures = new Map<string, number>();
+  type Candidate = { scan: FillScan; retries: number; readyAt: number };
+  const pending = new Map<string, Candidate>();
+  const repairs = new Map<string, Candidate>();
+  let wake: NodeJS.Timeout | undefined;
+  const enqueue = (queue: Map<string, Candidate>, p: string, scan: FillScan) => {
+    queue.set(p, { scan, retries: 0, readyAt: 0 });
+  };
 
   function kick() {
-    if (working || active || !jobs.idle || jobs.isStopping || sizes.stopping || (!reload && !pending.size && !repairs.size)) return;
+    if (working || active || !jobs.idle || jobs.isStopping || sizes.stopping) return;
+    clearTimeout(wake);
+    const now = performance.now();
+    if (!reload) {
+      let next = Infinity;
+      for (const queue of [pending, repairs]) for (const candidate of queue.values()) {
+        next = Math.min(next, candidate.readyAt);
+      }
+      if (next > now) {
+        if (next < Infinity) {
+          wake = setTimeout(kick, next - now);
+          wake.unref();
+        }
+        return;
+      }
+    }
     working = true;
     void run().catch((e: Error) => console.error(`mount fill: ${e.message}`)).finally(() => {
       working = false;
@@ -67,47 +87,46 @@ export function mountFill(cfg: Config, jobs: Jobs, sizes: SizeStore, host: FillH
       const next = new Map(policy.mounts.map(({ mountpoint }) => [mountpoint, policy.identity(mountpoint)]));
       for (const p of pending.keys()) if (!next.has(p)) pending.delete(p);
       for (const [p, identity] of next) {
-        if ((!known.has(p) || known.get(p) !== identity) && !isScanDenied(cfg.scanDeny, p)) pending.set(p, { identity });
+        if ((!known.has(p) || known.get(p) !== identity) && !isScanDenied(cfg.scanDeny, p)) {
+          pending.delete(p);
+          enqueue(pending, p, { identity });
+        }
       }
       known = next;
     }
     if (!jobs.idle || jobs.isStopping) return;
-    const repair = repairs.entries().next().value;
-    const candidate = repair ? [repair[0], { repair: repair[1] }] as const : pending.entries().next().value;
-    if (!candidate) return;
-    const [p, scan] = candidate;
-    if ((failures.get(p) ?? 0) > Date.now()) {
-      repairs.delete(p);
-      pending.delete(p);
-      return;
-    }
+    const now = performance.now();
+    const ready = (queue: Map<string, Candidate>) => {
+      for (const entry of queue) if (entry[1].readyAt <= now) return entry;
+    };
+    const mount = ready(pending);
+    const queue = mount ? pending : repairs;
+    const entry = mount ?? ready(repairs);
+    if (!entry) return;
+    const [p, candidate] = entry;
     active = true;
     const result = host.start(p, (outcome) => {
       active = false;
-      if (outcome !== "canceled") {
-        if (repair) repairs.delete(p);
-        else pending.delete(p);
-      }
-      if (outcome === "failed") {
-        failures.delete(p);
-        failures.set(p, Date.now() + RETRY_MS);
-        if (failures.size > MAX_REPAIRS) failures.delete(failures.keys().next().value!);
+      queue.delete(p);
+      if (outcome === "canceled") queue.set(p, candidate);
+      if ((outcome === "failed" || outcome === "timedOut") && candidate.retries < MAX_RETRIES) {
+        const delay = retryMs * 2 ** candidate.retries;
+        queue.set(p, { ...candidate, retries: candidate.retries + 1, readyAt: performance.now() + delay });
       }
       kick();
-    }, scan);
+    }, candidate.scan);
     if (result !== "started") {
       active = false;
-      if (repair) repairs.delete(p);
-      else pending.delete(p);
+      queue.delete(p);
     }
   }
 
   jobs.onMountFillIdle = kick;
   sizes.onStaleCachedSize = (paths) => {
     for (const [p, evidence] of paths) {
-      if (repairs.has(p) || isScanDenied(cfg.scanDeny, p) || (failures.get(p) ?? 0) > Date.now()) continue;
+      if (repairs.has(p) || isScanDenied(cfg.scanDeny, p)) continue;
       if (repairs.size >= MAX_REPAIRS) break;
-      repairs.set(p, evidence);
+      enqueue(repairs, p, { repair: evidence });
     }
     kick();
   };

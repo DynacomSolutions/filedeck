@@ -2,7 +2,7 @@
 //! `group-access.ts`). The rules come from `FILEDECK_GROUPS_FILE`. The totals come from completed rows of the size store:
 //! the route starts no scan. The idle fill scans data mounts and any remaining rule paths without a row.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -23,7 +23,7 @@ use fd_groups::{
 use serde_json::Value;
 use tokio::sync::Mutex;
 
-use crate::jobs::Origin;
+use crate::jobs::State as JobState;
 use crate::json_error;
 use crate::sizes::Sizes;
 use crate::state::AppState;
@@ -395,7 +395,8 @@ const FILL_PAUSE: Duration = Duration::from_millis(25);
 
 #[derive(Default)]
 pub(crate) struct CacheRepairs {
-    pending: HashMap<String, fd_store::RepairEvidence>,
+    pending: FillQueue<fd_store::RepairEvidence>,
+    active: Option<String>,
     failed: HashMap<String, Instant>,
 }
 
@@ -405,23 +406,34 @@ impl CacheRepairs {
         self.failed.retain(|_, until| *until > now);
         let mut added = false;
         for (p, evidence) in paths {
-            if self.pending.len() >= MAX_REPAIRS {
+            if self.pending.0.len() >= MAX_REPAIRS {
                 break;
             }
-            if !self.failed.contains_key(&p) && !self.pending.contains_key(&p) {
-                self.pending.insert(p, evidence);
+            if self.active.as_ref() != Some(&p)
+                && !self.failed.contains_key(&p)
+                && !self.pending.0.iter().any(|c| c.path == p)
+            {
+                self.pending.replace(p, evidence);
                 added = true;
             }
         }
         added
     }
 
-    fn finish(&mut self, p: &str, state: Option<crate::jobs::State>) {
-        use crate::jobs::State;
-        if state != Some(State::Canceled) {
-            self.pending.remove(p);
-        }
-        if state == Some(State::Failed) {
+    fn ready(&mut self, now: Instant) -> Option<FillCandidate<fd_store::RepairEvidence>> {
+        let candidate = self.pending.ready(now)?;
+        self.active = Some(candidate.path.clone());
+        Some(candidate)
+    }
+
+    fn finish(
+        &mut self,
+        candidate: FillCandidate<fd_store::RepairEvidence>,
+        state: Option<JobState>,
+        now: Instant,
+    ) {
+        self.active = None;
+        if state == Some(JobState::Failed) && candidate.retries == MAX_FILL_RETRIES {
             if self.failed.len() >= MAX_REPAIRS
                 && let Some(oldest) = self
                     .failed
@@ -432,8 +444,59 @@ impl CacheRepairs {
                 self.failed.remove(&oldest);
             }
             self.failed
-                .insert(p.to_owned(), Instant::now() + RETRY_DELAY);
+                .insert(candidate.path.clone(), now + RETRY_DELAY);
         }
+        self.pending.finish(candidate, state, now);
+    }
+}
+
+const MAX_FILL_RETRIES: u32 = 3;
+
+struct FillCandidate<T> {
+    path: String,
+    target: T,
+    retries: u32,
+    ready_at: Instant,
+}
+
+struct FillQueue<T>(VecDeque<FillCandidate<T>>);
+
+impl<T> Default for FillQueue<T> {
+    fn default() -> Self {
+        Self(VecDeque::new())
+    }
+}
+
+impl<T> FillQueue<T> {
+    fn replace(&mut self, path: String, target: T) {
+        self.0.retain(|c| c.path != path);
+        self.0.push_back(FillCandidate {
+            path,
+            target,
+            retries: 0,
+            ready_at: Instant::now(),
+        });
+    }
+
+    fn ready(&mut self, now: Instant) -> Option<FillCandidate<T>> {
+        let i = self.0.iter().position(|c| c.ready_at <= now)?;
+        self.0.remove(i)
+    }
+
+    fn finish(&mut self, mut candidate: FillCandidate<T>, state: Option<JobState>, now: Instant) {
+        match state {
+            Some(JobState::Canceled) => self.0.push_back(candidate),
+            Some(JobState::Failed) if candidate.retries < MAX_FILL_RETRIES => {
+                candidate.ready_at = now + RETRY_DELAY * 2_u32.pow(candidate.retries);
+                candidate.retries += 1;
+                self.0.push_back(candidate);
+            }
+            _ => {}
+        }
+    }
+
+    fn next_at(&self) -> Option<Instant> {
+        self.0.iter().map(|c| c.ready_at).min()
     }
 }
 
@@ -449,7 +512,8 @@ pub(crate) fn start_fill(state: &AppState) {
         let mut rules_pending = !g.rules.is_empty();
         let mut reload = g.mount_fill;
         let mut known = BTreeMap::new();
-        let mut pending = BTreeMap::new();
+        let mut pending = FillQueue::default();
+        let mut rules = FillQueue::default();
         loop {
             if !wait_for_idle(&sizes).await {
                 return;
@@ -470,10 +534,10 @@ pub(crate) fn start_fill(state: &AppState) {
                 })
                 .await
                 {
-                    pending.retain(|p, _| next.contains_key(p));
+                    pending.0.retain(|c| next.contains_key(&c.path));
                     for (p, mount) in &next {
                         if known.get(p) != Some(mount) {
-                            pending.insert(p.clone(), mount.clone());
+                            pending.replace(p.clone(), mount.clone());
                         }
                     }
                     known = next;
@@ -482,30 +546,23 @@ pub(crate) fn start_fill(state: &AppState) {
             if sizes.jobs.live_count() != 0 {
                 continue;
             }
-            let repair = crate::sizes::lock(&watching.cache_repairs)
-                .pending
-                .iter()
-                .next()
-                .map(|(p, e)| (p.clone(), e.clone()));
-            let target = if let Some((p, e)) = repair.clone() {
-                Some((p, None, Some(e)))
-            } else {
-                pending
-                    .first_key_value()
-                    .map(|(p, m)| (p.clone(), Some(m.clone()), None))
-            };
-            if let Some((p, mount, evidence)) = target {
-                let job = sizes.start_fill_scan(&p, mount, evidence);
-                let mut state = None;
-                if let Some(id) = job["id"].as_str() {
-                    wait_for_end(&sizes, id).await;
-                    state = sizes.jobs.snapshot(id).map(|j| j.state);
-                }
-                if repair.is_some() {
-                    crate::sizes::lock(&watching.cache_repairs).finish(&p, state);
-                } else if state != Some(crate::jobs::State::Canceled) {
-                    pending.remove(&p);
-                }
+            if let Some(candidate) = pending.ready(Instant::now()) {
+                let job =
+                    sizes.start_fill_scan(&candidate.path, Some(candidate.target.clone()), None);
+                let state = fill_state(&sizes, &job).await;
+                pending.finish(candidate, state, Instant::now());
+                continue;
+            }
+            let repair = crate::sizes::lock(&watching.cache_repairs).ready(Instant::now());
+            if let Some(candidate) = repair {
+                let job =
+                    sizes.start_fill_scan(&candidate.path, None, Some(candidate.target.clone()));
+                let state = fill_state(&sizes, &job).await;
+                crate::sizes::lock(&watching.cache_repairs).finish(
+                    candidate,
+                    state,
+                    Instant::now(),
+                );
                 continue;
             }
             if rules_pending {
@@ -516,9 +573,29 @@ pub(crate) fn start_fill(state: &AppState) {
                 })
                 .await
                 {
-                    fill(&sizes, &g.root, wanted).await;
+                    for path in wanted {
+                        rules.replace(path, ());
+                    }
                 }
             }
+            if let Some(candidate) = rules.ready(Instant::now()) {
+                let p = &candidate.path;
+                if !has_row(&sizes, p) && sizes.fill_policy().eligible(p) {
+                    let job = sizes.start_fill_scan(p, None, None);
+                    let state = fill_state(&sizes, &job).await;
+                    rules.finish(candidate, state, Instant::now());
+                }
+                continue;
+            }
+            let repair_at = crate::sizes::lock(&watching.cache_repairs)
+                .pending
+                .next_at();
+            let retry = pending
+                .next_at()
+                .into_iter()
+                .chain(rules.next_at())
+                .chain(repair_at)
+                .min();
             let changed = sizes.jobs.changed().notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
@@ -529,6 +606,13 @@ pub(crate) fn start_fill(state: &AppState) {
                 () = watching.mount_changed.notified() => {},
                 () = watching.repair_changed.notified() => {},
                 () = changed => {},
+                () = async {
+                    if let Some(at) = retry {
+                        tokio::time::sleep_until(at.into()).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {},
             }
         }
     });
@@ -570,27 +654,61 @@ fn has_row(sizes: &Sizes, path: &str) -> bool {
         .is_some_and(|r| r.scanned_at != 0)
 }
 
-async fn fill(sizes: &Arc<Sizes>, root: &str, wanted: Vec<String>) {
-    let source = StoreSource { sizes: None, root };
-    for path in wanted {
-        if !wait_for_idle(sizes).await {
-            return;
-        }
-        if has_row(sizes, &path) || !matches!(source.device_at(&path), DeviceAt::Dev(_)) {
-            continue;
-        }
-        let (job, _) = sizes.join_or_start("size", &path, false, Origin::Groups, None, None);
-        let Some(id) = job.get("id").and_then(Value::as_str).map(str::to_owned) else {
-            continue;
-        };
-        wait_for_end(sizes, &id).await;
-    }
+async fn fill_state(sizes: &Sizes, job: &Value) -> Option<JobState> {
+    let id = job["id"].as_str()?;
+    wait_for_end(sizes, id).await;
+    sizes.jobs.snapshot(id).map(|j| j.state)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+
+    #[test]
+    fn cancelled_mounts_move_behind_other_mounts() {
+        let mut queue = FillQueue::default();
+        for p in ["/a", "/b", "/cold"] {
+            queue.replace(p.into(), ());
+        }
+        let now = Instant::now();
+        for p in ["/a", "/b", "/cold", "/a", "/b"] {
+            let item = queue.ready(now).unwrap();
+            assert_eq!(item.path, p);
+            let state = if p == "/cold" {
+                JobState::Done
+            } else {
+                JobState::Canceled
+            };
+            queue.finish(item, Some(state), now);
+        }
+        assert_eq!(queue.ready(now).unwrap().path, "/a");
+    }
+
+    #[test]
+    fn failed_mounts_retry_and_replacements_have_no_delay() {
+        let mut queue = FillQueue::default();
+        queue.replace("/a".into(), 1);
+        let mut now = Instant::now();
+        for retry in 0..MAX_FILL_RETRIES {
+            let item = queue.ready(now).unwrap();
+            assert_eq!((item.target, item.retries), (1, retry));
+            queue.finish(item, Some(JobState::Failed), now);
+            assert!(queue.ready(now).is_none());
+            now += RETRY_DELAY * 2_u32.pow(retry);
+            assert_eq!(queue.next_at(), Some(now));
+        }
+        let item = queue.ready(now).unwrap();
+        queue.finish(item, Some(JobState::Failed), now);
+        assert!(queue.next_at().is_none());
+
+        queue.replace("/a".into(), 1);
+        let item = queue.ready(Instant::now()).unwrap();
+        queue.finish(item, Some(JobState::Failed), Instant::now());
+        queue.replace("/a".into(), 2);
+        let replacement = queue.ready(Instant::now()).unwrap();
+        assert_eq!((replacement.target, replacement.retries), (2, 0));
+    }
 
     #[test]
     fn cache_repairs_keep_active_keys_and_back_off_after_failure() {
@@ -603,15 +721,18 @@ mod tests {
         };
         let request = || HashMap::from([("/disk".into(), evidence.clone())]);
         assert!(queue.enqueue(request()));
+        let now = Instant::now();
+        let repair = queue.ready(now).unwrap();
         assert!(!queue.enqueue(request()));
-        queue.finish("/disk", Some(State::Canceled));
+        queue.finish(repair, Some(State::Canceled), now);
         assert!(!queue.enqueue(request()));
-        queue.finish("/disk", Some(State::Failed));
+        let repair = queue.ready(now).unwrap();
+        queue.finish(repair, Some(State::Failed), now);
         assert!(!queue.enqueue(request()));
-        queue.failed.insert("/disk".into(), Instant::now());
-        assert!(queue.enqueue(request()));
-        queue.finish("/disk", Some(State::Done));
-        assert!(queue.pending.is_empty());
+        assert!(queue.ready(now).is_none());
+        let repair = queue.ready(now + RETRY_DELAY).unwrap();
+        queue.finish(repair, Some(State::Done), now + RETRY_DELAY);
+        assert!(queue.pending.0.is_empty());
     }
 
     fn claim(json: &str) -> HeaderMap {

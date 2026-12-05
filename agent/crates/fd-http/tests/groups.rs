@@ -31,6 +31,10 @@ struct Fx {
 }
 
 fn fx(rules: &str) -> Fx {
+    fixture(rules, "on")
+}
+
+fn fixture(rules: &str, mount_fill: &str) -> Fx {
     let tmp = tempfile::tempdir().unwrap();
     let base = std::fs::canonicalize(tmp.path()).unwrap();
     let root = base.join("root");
@@ -67,6 +71,7 @@ fn fx(rules: &str) -> Fx {
             base.join("groups.json").to_str().unwrap().to_owned(),
         ),
         ("FILEDECK_WATCH", "off".to_owned()),
+        ("FILEDECK_MOUNT_FILL", mount_fill.to_owned()),
     ];
     let config = Config::load(
         &|k| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone()),
@@ -326,6 +331,39 @@ async fn the_metrics_count_requests() {
 }
 
 #[tokio::test]
+async fn configured_groups_obey_the_mount_fill_policy() {
+    let allowed = "/t/allowed-group-directory";
+    let denied = "/proc/excluded";
+    let f = fixture(
+        &json!({"w":[{"name":"Allowed","paths":[allowed]},{"name":"Excluded","paths":[denied]}]})
+            .to_string(),
+        "off",
+    );
+    for p in [allowed, denied] {
+        std::fs::create_dir_all(f._tmp.path().join("root").join(p.trim_start_matches('/')))
+            .unwrap();
+    }
+    f.state.start_watching().await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (_, _, jobs) = call(&f.app, "GET", "/api/jobs", &auth(), None).await;
+            let scans = jobs["jobs"].as_array().unwrap();
+            assert!(!scans.iter().any(|j| j["path"] == denied));
+            if scans
+                .iter()
+                .any(|j| j["path"] == allowed && j["state"] == "done")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn automatic_scan_skips_a_real_same_device_runtime_bind() {
     use std::process::Command;
 
@@ -345,25 +383,23 @@ async fn automatic_scan_skips_a_real_same_device_runtime_bind() {
     let root = std::fs::canonicalize(f._tmp.path().join("root")).unwrap();
     let bind = root.join("var/lib/docker/bind");
     std::fs::create_dir_all(&bind).unwrap();
+    if std::env::var("FILEDECK_SKIP_BIND_TEST").as_deref() == Ok("1")
+        && std::env::var("FILEDECK_REQUIRE_MOUNT").as_deref() != Ok("1")
+    {
+        eprintln!("Skipping bind mount test (FILEDECK_SKIP_BIND_TEST=1)");
+        return;
+    }
     let attempt = Command::new("mount")
         .arg("--bind")
         .arg(root.join("t"))
         .arg(&bind)
-        .output();
-    match attempt {
-        Ok(out) if out.status.success() => {}
-        Ok(out) => {
-            eprintln!(
-                "Skipping bind mount test: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-            return;
-        }
-        Err(e) => {
-            eprintln!("Skipping bind mount test: {e}");
-            return;
-        }
-    }
+        .output()
+        .unwrap();
+    assert!(
+        attempt.status.success(),
+        "bind mount failed: {}",
+        String::from_utf8_lossy(&attempt.stderr).trim()
+    );
     let _bind = Bind(bind.clone());
     let table = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
     let real = bind.to_str().unwrap();

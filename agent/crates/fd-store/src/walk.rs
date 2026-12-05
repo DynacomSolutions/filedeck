@@ -409,6 +409,10 @@ struct Done {
     untrusted: bool,
 }
 
+fn keep_overlapping_marks(marks: &mut Vec<(String, i64)>, skipped: &str) {
+    marks.retain(|(p, _)| !crate::vpath::overlaps(p, skipped));
+}
+
 struct Walker<'a> {
     s: &'a Store,
     ctl: &'a Ctl,
@@ -435,6 +439,8 @@ struct Walker<'a> {
     dirty: bool,
     seen_dirty: Vec<(String, i64)>,
     too_deep: bool,
+    incomplete: bool,
+    started: Instant,
     start_marks: Vec<(String, i64)>,
     mode: Mode<'a>,
     batch: (usize, Instant),
@@ -484,6 +490,8 @@ impl<'a> Walker<'a> {
             dirty: false,
             seen_dirty: Vec::new(),
             too_deep: false,
+            incomplete: false,
+            started: Instant::now(),
             start_marks,
             mode,
             batch: (0, Instant::now()),
@@ -495,6 +503,12 @@ impl<'a> Walker<'a> {
     fn canceled(&self) -> Result<(), StoreError> {
         if self.ctl.cancel.load(Ordering::Relaxed) {
             return Err(StoreError::Canceled);
+        }
+        if self.started.elapsed() >= self.s.opts.walk_timeout {
+            return Err(StoreError::status(
+                504,
+                "size scan exceeded its time limit. Try again.",
+            ));
         }
         Ok(())
     }
@@ -535,6 +549,7 @@ impl<'a> Walker<'a> {
     }
 
     fn walk(&mut self, real: &std::path::Path, st: &Metadata) -> Result<Row, StoreError> {
+        self.canceled()?;
         let root = Child {
             virtual_path: self.virtual_path.clone(),
             real: real.to_owned(),
@@ -574,6 +589,7 @@ impl<'a> Walker<'a> {
 
     /// `n` has all its children: its totals are final. Store it and roll it into its parent.
     fn finish(&mut self, n: Node) -> Result<(), StoreError> {
+        self.canceled()?;
         let tot = n.row.tot;
         let is_root = self.frames.is_empty();
         if let Some(up) = self.frames.last_mut() {
@@ -629,7 +645,7 @@ impl<'a> Walker<'a> {
                 if n.touch {
                     Item {
                         path: n.row.path.clone(),
-                        dev: n.row.dev,
+                        dev: self.mode.automatic.is_none().then_some(n.row.dev),
                         touch: Some(n.row.seen_at),
                         purge: None,
                         mounts: None,
@@ -638,7 +654,7 @@ impl<'a> Walker<'a> {
                 } else {
                     Item {
                         path: n.row.path.clone(),
-                        dev: n.row.dev,
+                        dev: self.mode.automatic.is_none().then_some(n.row.dev),
                         touch: None,
                         purge: n.purge.then_some(n.row.seen_at),
                         mounts: (!n.reused).then(|| n.mnts.clone()),
@@ -735,6 +751,7 @@ impl<'a> Walker<'a> {
         let vouch = whole
             && !self.untrusted
             && !self.too_deep
+            && !self.incomplete
             && self.ready0 <= self.now
             && self.s.ready_at() == self.ready0
             && self.s.covers(&self.virtual_path)
@@ -786,6 +803,7 @@ impl<'a> Walker<'a> {
             cur.clone_from(&c.virtual_path);
         }
         let ino = num(c.md.ino());
+        let dev = num(c.md.dev());
         let stored = match c.stored {
             Some(s) => Some(s),
             None => self.s.get_with_kids(&c.virtual_path)?,
@@ -811,6 +829,7 @@ impl<'a> Walker<'a> {
                     && (s.ino - ino).abs() < f64::EPSILON
                     && (s.dev - self.dev).abs() < f64::EPSILON
                     && (s.mtime_ms - mtime_ms(&c.md)).abs() < f64::EPSILON
+                    && (!self.mode.whole() || s.own.mounts == 0 && s.own.errors == 0)
                     && s.scanned_at > 0
                     && s.dirty.is_none()
                     && s.scanned_at > marked
@@ -898,7 +917,7 @@ impl<'a> Walker<'a> {
             path: c.virtual_path.clone(),
             parent: parent_of(&c.virtual_path),
             ino,
-            dev: self.dev,
+            dev,
             mtime_ms: mtime_ms(&c.md),
             scanned_at: self.now,
             seen_at: self.stamp,
@@ -909,13 +928,16 @@ impl<'a> Walker<'a> {
             dirty: None,
             partial: false,
         };
-        let purge = stored_kids > 0
+        let purge = self.mode.automatic.is_some()
+            || stored_kids > 0
             || stored
                 .as_ref()
-                .is_none_or(|s| (s.dev - self.dev).abs() > f64::EPSILON);
+                .is_none_or(|s| (s.dev - dev).abs() > f64::EPSILON);
         let dir = match fs::read_dir(&c.real) {
             Ok(d) => d,
             Err(e) => {
+                self.incomplete = true;
+                keep_overlapping_marks(&mut self.start_marks, &c.virtual_path);
                 if self.mode.automatic.is_some() {
                     return Err(e.into());
                 }
@@ -989,6 +1011,8 @@ impl<'a> Walker<'a> {
                         if self.mode.automatic.is_some() {
                             return Err(e.into());
                         }
+                        self.incomplete = true;
+                        keep_overlapping_marks(&mut self.start_marks, &top.vpath);
                         top.node.purge = false;
                         top.node.row.own.errors += 1;
                         top.node.row.tot.add(&top.node.row.own, 1);
@@ -998,13 +1022,16 @@ impl<'a> Walker<'a> {
                     Some(Ok(e)) => e,
                 };
                 let name = ent.file_name().to_string_lossy().into_owned();
+                let v = virtual_join(&top.vpath, &name);
                 if is_reserved_name(&name) {
+                    keep_overlapping_marks(&mut self.start_marks, &v);
                     continue;
                 }
-                let v = virtual_join(&top.vpath, &name);
                 if let Some(FillWalk { policy, .. }) = self.mode.automatic
                     && policy.boundary(&v)
                 {
+                    self.incomplete = true;
+                    keep_overlapping_marks(&mut self.start_marks, &v);
                     let dev = policy.mount(&v).and_then(FillMount::dev).map_or(0.0, num);
                     top.node.row.own.dirs += 1;
                     top.node.row.own.mounts += 1;
@@ -1036,6 +1063,9 @@ impl<'a> Walker<'a> {
                         {
                             return Err(e.into());
                         }
+                        self.incomplete = true;
+                        keep_overlapping_marks(&mut self.start_marks, &v);
+                        top.node.purge = false;
                         top.node.row.own.errors += 1;
                         continue;
                     }
@@ -1046,7 +1076,14 @@ impl<'a> Walker<'a> {
                 let ft = md.file_type();
                 if ft.is_dir() {
                     own.dirs += 1;
-                    if (num(md.dev()) - self.dev).abs() > f64::EPSILON {
+                    if self
+                        .mode
+                        .automatic
+                        .is_none_or(|fill| fill.policy.mount(&v).is_none())
+                        && (num(md.dev()) - top.node.row.dev).abs() > f64::EPSILON
+                    {
+                        self.incomplete = true;
+                        keep_overlapping_marks(&mut self.start_marks, &v);
                         // another filesystem: like du -x, neither entered nor counted
                         own.mounts += 1;
                         if top.node.mnts.len() < MOUNTS_PER_DIR {
@@ -1155,6 +1192,8 @@ impl<'a> Walker<'a> {
                         stored: Some(k),
                     }));
                 }
+                self.incomplete = true;
+                keep_overlapping_marks(&mut self.start_marks, &k.path);
                 // gone since the check: counted as an unreadable folder, and the next scan re-reads this one
                 if let Some(top) = self.frames.last_mut() {
                     top.node.row.own.errors += 1;

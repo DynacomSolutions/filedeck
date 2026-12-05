@@ -34,11 +34,12 @@ function setup(folders: string[], env: Record<string, string> = {}) {
   const rulesFile = path.join(dir, "rules.json");
   const write = (rules: { name: string; paths: string[] }[]) => fs.writeFileSync(rulesFile, JSON.stringify({ t: rules }));
   write(folders.map((f) => ({ name: f.toUpperCase(), paths: [path.join(data, f)] })));
-  const agent = createAgent(loadConfig({
+  const config = loadConfig({
     FILEDECK_ROOT: "/", FILEDECK_NODE: "t", FILEDECK_INDEX_DIR: path.join(dir, "idx"), FILEDECK_FANWATCH: "/nonexistent-helper",
     FILEDECK_PROC_MOUNTS: path.join(dir, "proc", "mounts"), FILEDECK_GROUPS_FILE: rulesFile, FILEDECK_EVENTS_JOURNAL_BYTES: "0", FILEDECK_MOUNT_FILL: "off", ...env,
-  } as never)) as unknown as Agent;
-  return { dir, data, rulesFile, write, agent, fills: () => agent.jobs.list().filter((j) => j.origin === "groups") };
+  } as never);
+  const agent = createAgent(config) as unknown as Agent;
+  return { config, dir, data, rulesFile, write, agent, fills: () => agent.jobs.list().filter((j) => j.origin === "groups") };
 }
 
 test("a person who asks for the folder of a fill scan joins it, and the scan takes their origin; FILEDECK_GROUPS_FILL=off makes no scan", async () => {
@@ -156,4 +157,14 @@ test("rules loaded at start queue the folders without a size at the lowest prior
   assert.equal(agent.groupRules.current.length, 3);
   assert.equal(fills().length, 1);
   await until(async () => (await groups()).flatMap((d) => d.groups).some((g) => g.name === "D" && !g.notStored && g.bytes > 0));
+});
+
+test("a configured group cannot start a scan outside the mount fill policy", async () => {
+  const { config, data, agent, fills } = setup(["a", "b"]);
+  const excluded = path.join(data, "a");
+  config.scanDeny.push(excluded);
+  agent.startWatcher();
+  await until(() => fills().some((j) => j.path === path.join(data, "b") && j.state === "done"));
+  assert.deepEqual(fills().map((j) => j.path), [path.join(data, "b")]);
+  assert.equal(await agent.sizes.treeTop(excluded), undefined);
 });

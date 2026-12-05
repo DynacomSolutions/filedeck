@@ -267,3 +267,134 @@ test("the fill excludes a whole-filesystem runtime bind and admits a separate da
   assert.equal(policy.eligible("/var/lib/docker/disk/child"), true);
   assert.deepEqual(policy.mounts.map((m) => m.mountpoint), ["/", "/var/lib/docker/disk"]);
 });
+
+test("an automatic walk keeps marks below a same-device mount and cannot validate the skipped child", async (t) => {
+  const { dir, root, app, config } = setup();
+  t.after(() => app.close());
+  for (const p of ["data/mount/child", "data/other"]) {
+    fs.mkdirSync(path.join(root, p), { recursive: true });
+    fs.writeFileSync(path.join(root, p, "file"), "contents");
+  }
+  app.sizes.covers = () => true;
+  app.sizes.quiet = () => true;
+  app.sizes.watchedSince = () => 1;
+  await app.sizes.scan("/data/mount/child", undefined, true);
+  assert.equal(await app.sizes.vouches("/data/mount/child"), true);
+  const old = (await app.sizes.treeTop("/data/mount/child"))!.scanned_at;
+  app.sizes.markStale("/data/mount/child");
+  app.sizes.markStale("/data/other");
+  fs.writeFileSync(path.join(dir, "mountinfo"), [
+    "1 0 8:1 / /data rw - btrfs /dev/data rw",
+    "2 1 8:1 /source /data/mount rw - btrfs /dev/data rw",
+  ].join("\n"));
+  const policy = await fillMountPolicy(root, config.procMounts, "");
+  const result = await app.sizes.scanRead("/data", undefined, false, undefined, undefined, undefined, {
+    policy, needed: async () => true, denied: () => false, repair: false, foregroundRunning: () => false,
+  });
+  assert.equal(result.res.bytes, 8);
+  assert.equal(app.sizes.markedSince("/data/mount/child", old), true);
+  assert.equal(app.sizes.markedSince("/data/other", old), false);
+  assert.equal(await app.sizes.vouches("/data"), false);
+  assert.equal(await app.sizes.vouches("/data/other"), false);
+  assert.equal(await app.sizes.vouches("/data/mount/child"), false);
+});
+
+test("automatic scans accept a stat device change inside a data mount", async (t) => {
+  const { dir, root, app, config } = setup();
+  t.after(() => app.close());
+  const sub = path.join(root, "data/sub");
+  fs.mkdirSync(sub, { recursive: true });
+  fs.writeFileSync(path.join(sub, "file"), "subvolume");
+  fs.mkdirSync(path.join(sub, "nested"));
+  fs.writeFileSync(path.join(sub, "nested/file"), "nested mount");
+  fs.writeFileSync(path.join(dir, "mountinfo"), [
+    "1 0 8:1 / /data rw - btrfs /dev/data rw",
+    "2 1 8:2 / /data/sub/nested rw - ext4 /dev/nested rw",
+  ].join("\n"));
+  const lstat = fs.promises.lstat.bind(fs.promises);
+  t.mock.method(fs.promises, "lstat", async (...args: Parameters<typeof lstat>) => {
+    const st = await lstat(...args);
+    if (args[0] === sub && typeof st.dev === "number") st.dev += 1;
+    return st;
+  });
+  const policy = await fillMountPolicy(root, config.procMounts, "");
+  const scan = (p: string) => app.sizes.scanRead(p, undefined, false, undefined, undefined, undefined, {
+    policy, needed: async () => true, denied: () => false, repair: false, foregroundRunning: () => false,
+  });
+  assert.equal((await scan("/data")).res.bytes, 9);
+  assert.equal((await app.sizes.treeTop("/data/sub"))?.dev, fs.statSync(sub).dev + 1);
+  assert.equal((await scan("/data/sub/nested")).res.bytes, 12);
+});
+
+test("a walk deadline returns an error and does not publish a result", async (t) => {
+  const { root, app } = setup();
+  t.after(() => app.close());
+  fs.mkdirSync(path.join(root, "tree"));
+  const { SizeStore } = await import("../src/size-store.ts");
+  const sizes = new SizeStore(":memory:", { root, ttlMs: 100, maxEntries: 100, walkTimeoutMs: 0 });
+  t.after(() => sizes.close());
+  await assert.rejects(sizes.scan("/tree"), { status: 504, message: "size scan exceeded its time limit. Try again." });
+  assert.equal(await sizes.treeTop("/tree"), undefined);
+});
+
+test("mount fill rotates cancellations, retries a failure and admits a replacement during backoff", { timeout: 5000 }, async (t) => {
+  const { dir, app, config } = setup();
+  t.after(() => app.close());
+  const table = path.join(dir, "mountinfo");
+  const mounts = (id: number) => ["/a", "/b", "/cold"].map((p, i) => `${id + i} 0 8:${i + 1} / ${p} rw - ext4 /dev/d${i} rw`).join("\n");
+  fs.writeFileSync(table, mounts(1));
+  const attempts: string[] = [];
+  const terminal = deferred();
+  let reload: () => void;
+  reload = mountFill(config, app.jobs, app.sizes, {
+    idle: () => true,
+    onIdle() {},
+    live: () => undefined,
+    start(p, end, scan) {
+      attempts.push(p);
+      const n = attempts.length;
+      queueMicrotask(() => {
+        if (n === 1 || n === 2 || n === 4) return end("canceled");
+        if (n === 6) return end("failed");
+        if (n === 7) {
+          fs.writeFileSync(table, mounts(31));
+          end("failed");
+          reload();
+          return;
+        }
+        if (scan?.identity?.startsWith('["31",')) terminal.resolve();
+        end("done");
+      });
+      return "started";
+    },
+  }, 50);
+  reload();
+  await terminal.promise;
+  assert.deepEqual(attempts.slice(0, 8), ["/a", "/b", "/cold", "/a", "/b", "/a", "/a", "/a"]);
+});
+
+test("an explicit non-fresh du queues its scan while an automatic ancestor scan waits", async (t) => {
+  const { dir, root, app, config } = setup();
+  t.after(() => app.close());
+  fs.mkdirSync(path.join(root, "data/child"), { recursive: true });
+  await app.sizes.scan("/data/child");
+  fs.writeFileSync(path.join(dir, "mountinfo"), "1 0 8:1 / /data rw - ext4 /dev/data rw\n");
+  const policy = await fillMountPolicy(root, config.procMounts, config.kubeletPodsDir);
+  const release = app.sizes.tryLock("/data")!;
+  assert.ok(release);
+  try {
+    const groupScan = (app.sizes as SizeStore & { groupScan: Parameters<typeof mountFill>[3] }).groupScan;
+    const ended = deferred();
+    assert.equal(groupScan.start("/data", ended.resolve, { identity: policy.identity("/data") }), "started");
+    const fill = app.jobs.list().find((j) => j.path === "/data")!;
+    assert.equal(fill.state, "queued");
+    const response = await app.request("/api/du?path=/data/child");
+    assert.equal(response.status, 202);
+    const explicit = app.jobs.list().find((j) => j.path === "/data/child")!;
+    assert.equal(explicit.origin, "cli");
+    await ended.promise;
+    assert.equal(app.jobs.get(fill.id)?.state, "canceled");
+  } finally {
+    release();
+  }
+});

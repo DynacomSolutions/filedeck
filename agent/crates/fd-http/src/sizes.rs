@@ -241,7 +241,7 @@ impl Sizes {
     /// A rescan (`fresh`) only joins a rescan: a cached job would answer it with stale rows.
     pub(crate) fn live_scan(&self, virtual_path: &str, fresh: bool) -> Option<JobSnapshot> {
         self.jobs.find_live(&["du", "size"], |p| {
-            p["path"] == virtual_path && (!fresh || p["fresh"] == true)
+            p["path"] == virtual_path && p["automatic"] != true && (!fresh || p["fresh"] == true)
         })
     }
 
@@ -249,9 +249,10 @@ impl Sizes {
     pub(crate) fn live_overlap(&self, virtual_path: &str) -> bool {
         self.jobs
             .find_live(&["du", "size"], |p| {
-                p["path"]
-                    .as_str()
-                    .is_some_and(|q| q != virtual_path && fd_store::overlaps(q, virtual_path))
+                p["automatic"] != true
+                    && p["path"]
+                        .as_str()
+                        .is_some_and(|q| q != virtual_path && fd_store::overlaps(q, virtual_path))
             })
             .is_some()
     }

@@ -23,7 +23,7 @@ import { MOUNT_SAMPLE_HEADER } from "./disk-history-types.ts";
 import { sandboxInfo, sandboxSummary } from "./sandbox.ts";
 import { audit, trustProxies, type AuditSink } from "./audit.ts";
 import { requestGuard } from "./request-guard.ts";
-import { readOnlyGuard, hitsReadOnly } from "./readonly.ts";
+import { readOnlyGuard, hitsReadOnly, isScanDenied } from "./readonly.ts";
 import { withReadOnly } from "./pinwalk.ts";
 import type { Config } from "./config.ts";
 import { makeResolver, signInAccount, SignInLookups, type AccountResolver } from "./local-accounts.ts";
@@ -48,7 +48,7 @@ import { sizeExcluder } from "./size-exclude.ts";
 import { journalLimit } from "./events/journal.ts";
 import { ownState } from "./events/own-state.ts";
 import { sizeGaugeLines } from "./size-gauges.ts";
-import { listPublicMounts, withWalkedMount, type Mount } from "./mounts.ts";
+import { fillDirectory, fillMountPolicy, listPublicMounts, withWalkedMount, type Mount } from "./mounts.ts";
 import { PodWatch, inClusterOpener } from "./pod-watch.ts";
 import { eventMetrics } from "./events/metrics.ts";
 import { leaveBounded } from "./events/leave.ts";
@@ -207,6 +207,8 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
     log: (s) => console.error(s),
     revalidateMs: cfg.indexRevalidateMs,
     exclude: fillExcluded,
+    eligible: async (p) => !isScanDenied(cfg.scanDeny, p) &&
+      !!(await fillDirectory(cfg.root, p, await fillMountPolicy(cfg.root, cfg.procMounts, cfg.kubeletPodsDir))),
     gapMs: cfg.groupsFillGapMs,
     budgetMs: cfg.groupsFillBudgetMs,
     // no new scan while the heap is high or the memory cgroup is tight (the memory relief of the walks is in its back-off)

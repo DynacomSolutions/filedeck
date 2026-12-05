@@ -203,6 +203,71 @@ fn a_stale_mark_unvouches_only_that_subtree_until_it_is_walked_again() {
 }
 
 #[test]
+fn an_automatic_walk_keeps_marks_below_same_device_mounts() {
+    use fd_fs::{FillMountPolicy, MountSource};
+    let t = Tmp::new("mount-marks");
+    let r = t.root();
+    write(&r.join("t/mount/child/file"), 5);
+    write(&r.join("t/other/file"), 7);
+    let (s, _) = watched(&t);
+    scan(&s, "/t/mount/child", true);
+    assert!(s.vouches("/t/mount/child"));
+    let old = s.get("/t/mount/child").unwrap().unwrap().scanned_at;
+    s.mark_stale("/t/mount/child", None);
+    s.mark_stale("/t/other", None);
+    let table = t.0.join("mounts");
+    fs::write(
+        t.0.join("mountinfo"),
+        concat!(
+            "1 0 8:1 / /t rw - btrfs /dev/data rw\n",
+            "2 1 8:1 /somewhere /t/mount rw - btrfs /dev/data rw\n",
+        ),
+    )
+    .unwrap();
+    let policy =
+        FillMountPolicy::read(r.to_str().unwrap(), &MountSource { table: Some(table) }, "");
+    assert!(
+        policy
+            .directory(r.to_str().unwrap(), "/t/other")
+            .unwrap()
+            .is_some()
+    );
+    let result = s
+        .scan_fill(
+            "/t",
+            &Ctl::default(),
+            &policy,
+            policy.mount("/t"),
+            None,
+            &|| false,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.res.bytes, 7);
+    assert!(s.marked_since("/t/mount/child", old));
+    assert!(!s.marked_since("/t/other", old));
+    assert!(!s.vouches("/t"));
+    assert!(!s.vouches("/t/other"));
+    assert!(!s.vouches("/t/mount/child"));
+}
+
+#[test]
+fn a_walk_deadline_fails_before_it_can_publish_a_result() {
+    let t = Tmp::new("walk-deadline");
+    write(&t.root().join("tree/file"), 5);
+    let mut options = Options::new(t.root().to_str().unwrap());
+    options.walk_timeout = std::time::Duration::ZERO;
+    let s = Store::open(Some(&t.db()), options).unwrap();
+    let err = s
+        .scan_read("/tree", &Ctl::default(), true, 0)
+        .err()
+        .unwrap();
+    assert_eq!(err.status_code(), 504);
+    assert!(err.client_message().contains("time limit"));
+    assert!(s.tree_top("/tree").unwrap().is_none());
+}
+
+#[test]
 fn rows_older_than_the_watcher_are_not_trusted() {
     let t = Tmp::new("old");
     write(&t.root().join("t/f"), 5);
