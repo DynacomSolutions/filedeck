@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import type { StatsFs } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -20,6 +21,7 @@ export interface Mount {
   readOnly?: boolean;
   /** A mount under a container runtime folder, included on request. */
   runtime?: true;
+  aliases?: { mountpoint: string; device: string }[];
   walkedBytes?: number;
   walkedAt?: number;
   unaccountedBytes?: number;
@@ -71,7 +73,7 @@ export function parseMounts(text: string, opts: { all?: boolean } = {}) {
     : normallyVisible(m));
 }
 
-type RawMount = Pick<Mount, "device" | "mountpoint" | "fstype" | "runtime">;
+type RawMount = Pick<Mount, "device" | "mountpoint" | "fstype" | "runtime" | "aliases">;
 
 function under(mountpoint: string, prefix: string): boolean {
   return mountpoint === prefix || mountpoint.startsWith(prefix + "/");
@@ -104,6 +106,20 @@ async function probeMount<T>(network: boolean, read: Promise<T>): Promise<T> {
   return Promise.race([read, new Promise<never>((_, reject) => {
     deadline = setTimeout(() => reject(new Error("timeout")), 3000).unref();
   })]).finally(() => clearTimeout(deadline));
+}
+
+const networkSizes = new Map<string, Promise<StatsFs>>();
+
+function readMountSize(real: string, network: boolean): Promise<StatsFs> {
+  if (!network) return fs.statfs(real);
+  // A timeout does not cancel a kernel statfs. Share it until it finishes.
+  let pending = networkSizes.get(real);
+  if (!pending) {
+    const read = fs.statfs(real).finally(() => { networkSizes.delete(real); });
+    pending = probeMount(true, read);
+    networkSizes.set(real, pending);
+  }
+  return pending;
 }
 
 /** Read the current mount identity only when there is a completed size to match against it. */
@@ -257,11 +273,15 @@ function isRuntime(mountpoint: string, kubeletDir: string): boolean {
 /** Select the mounts for the public route before probing sizes. Without mountinfo, keep each eligible mount. */
 export async function listPublicMounts(root: string, procMounts: string, opts: {
   all: boolean;
+  history?: boolean;
   kubeletPodsDir: string;
   include?: (mountpoint: string) => boolean;
 }): Promise<Mount[]> {
   const info = parseMountInfo(await readMountInfoText(root, procMounts));
-  const mounts = info.size ? info.values() : parseMountTable(await readMountTable(root, procMounts));
+  const mounts: (MountInfo | RawMount)[] = info.size
+    ? [...info.values()]
+    : parseMountTable(await readMountTable(root, procMounts));
+  if (opts.history && !mounts.length) throw new Error("mount table unavailable");
   const pods = opts.kubeletPodsDir.replace(/\/+$/, "");
   const kubeletDir = pods.endsWith("/pods") ? pods.slice(0, -"/pods".length) || pods : pods;
   const selected: RawMount[] = [];
@@ -270,27 +290,39 @@ export async function listPublicMounts(root: string, procMounts: string, opts: {
     const { mountpoint, device, fstype } = m;
     if (opts.include && !opts.include(mountpoint)) continue;
     const runtime = isRuntime(mountpoint, kubeletDir);
-    if (runtime ? !opts.all : !normallyVisible(m)) continue;
+    if (runtime ? !opts.all || (opts.history && (PSEUDO.has(fstype) || fstype === "tmpfs")) : !normallyVisible(m)) continue;
     const row: RawMount = { device, mountpoint, fstype, ...(runtime ? { runtime: true } : {}) };
-    if (!("dev" in m)) {
+    if (!("dev" in m) && (!opts.history || fstype === "tmpfs")) {
       selected.push(row);
       continue;
     }
-    const key = networkKind(fstype) ? JSON.stringify([m.dev, fstype, device]) : m.dev;
-    const whole = m.fsroot === "/";
+    const key = "dev" in m
+      ? networkKind(fstype) ? JSON.stringify([m.dev, fstype, device]) : m.dev
+      : JSON.stringify([fstype, device]);
+    const whole = "fsroot" in m && m.fsroot === "/";
     const previous = indices.get(key);
     if (!previous) {
       indices.set(key, { index: selected.length, whole });
       selected.push(row);
-    } else if (!previous.whole && (whole || mountpoint.length < selected[previous.index]!.mountpoint.length)) {
-      selected[previous.index] = row;
-      previous.whole = whole;
+    } else {
+      const old = selected[previous.index]!;
+      const replace = !previous.whole && (whole || mountpoint.length < old.mountpoint.length);
+      if (opts.history) {
+        const alias = replace ? old : row;
+        const aliases = old.aliases ?? [];
+        aliases.push({ mountpoint: alias.mountpoint, device: alias.device });
+        (replace ? row : old).aliases = aliases;
+      }
+      if (replace) {
+        selected[previous.index] = row;
+        previous.whole = whole;
+      }
     }
   }
-  return mountSizes(root, selected);
+  return mountSizes(root, selected, opts.history);
 }
 
-async function mountSizes(root: string, mounts: RawMount[]): Promise<Mount[]> {
+async function mountSizes(root: string, mounts: RawMount[], history = false): Promise<Mount[]> {
   const res: Mount[] = [];
   for (const m of mounts) {
     const kind = networkKind(m.fstype);
@@ -300,12 +332,12 @@ async function mountSizes(root: string, mounts: RawMount[]): Promise<Mount[]> {
     try {
       const real = path.join(root, m.mountpoint);
       // A dead NFS/SMB server can hang statfs for minutes; show the mount as unreachable instead of blocking the list.
-      const s = await probeMount(!!kind, fs.statfs(real));
+      const s = await readMountSize(real, !!kind);
       const total = s.blocks * s.bsize;
       res.push({ ...fields, ...label, total, free: s.bavail * s.bsize, used: total - s.bfree * s.bsize, ...marker });
     } catch (e) {
       // network mount that timed out: keep it, clearly marked; other unreadable mounts (permission) are skipped
-      if (kind && (e as Error).message === "timeout") res.push({ ...fields, ...label, total: 0, free: 0, used: 0, unreachable: true, ...marker });
+      if (history || (kind && (e as Error).message === "timeout")) res.push({ ...fields, ...label, total: 0, free: 0, used: 0, unreachable: true, ...marker });
     }
   }
   return res.sort((a, b) => a.mountpoint.localeCompare(b.mountpoint));

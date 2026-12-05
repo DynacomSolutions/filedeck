@@ -9,6 +9,7 @@ import { parseSources } from "./sources/registry.ts";
 import { loadGroupRules, type GroupRule } from "./group-rules.ts";
 import type { SourceConfig } from "./sources/types.ts";
 import { parseSizeGauges } from "./size-gauges.ts";
+import type { DiskHistoryConfig } from "./disk-history-types.ts";
 import { DEFAULT_SIZE_EXCLUDE, parseSizeExclude } from "./size-exclude.ts";
 
 export interface Config {
@@ -174,6 +175,8 @@ export interface Config {
   apiTokenAccount: string | undefined;
   /** hub: what the API token may read (FILEDECK_API_TOKEN_SCOPES, comma separated): `du` (folder sizes, the default) and `changes` (the change event stream) */
   apiScopes: string[];
+  diskHistory: DiskHistoryConfig;
+  diskHistoryFile?: string;
   /** agent: path of the node-local Unix socket that serves change events (FILEDECK_EVENTS_SOCKET); empty = off. Its folder is made mode 0750 and the socket 0660 */
   eventsSocket: string;
   /** agent: group that may use the socket (a name or a number; FILEDECK_EVENTS_SOCKET_GROUP); empty = the process's own group */
@@ -283,6 +286,17 @@ function wholeSetting(env: NodeJS.ProcessEnv, name: string, fallback: number): n
   if (!v) return fallback;
   if (!/^[0-9]+$/.test(v) || Number(v) < 1) throw new Error(`${name} must be a whole number of at least 1, not "${v.slice(0, 40)}"`);
   return Number(v);
+}
+
+function diskHistorySettings(env: NodeJS.ProcessEnv): DiskHistoryConfig {
+  const interval = wholeSetting(env, "FILEDECK_DISK_HISTORY_INTERVAL_SECONDS", 300);
+  const days = wholeSetting(env, "FILEDECK_DISK_HISTORY_RETENTION_DAYS", 90);
+  const high = wholeSetting(env, "FILEDECK_DISK_HISTORY_HIGH_PERCENT", 85);
+  const clear = wholeSetting(env, "FILEDECK_DISK_HISTORY_CLEAR_PERCENT", 80);
+  if (interval < 60 || interval > 86400) throw new Error("FILEDECK_DISK_HISTORY_INTERVAL_SECONDS must be between 60 and 86400");
+  if (days > 365) throw new Error("FILEDECK_DISK_HISTORY_RETENTION_DAYS must be between 1 and 365");
+  if (high > 100 || clear >= high) throw new Error("disk history requires 1 <= clear percent < high percent <= 100");
+  return { intervalMs: interval * 1000, retentionMs: days * 86_400_000, highPercent: high, clearPercent: clear };
 }
 
 const warnedSettings = new Set<string>();
@@ -512,6 +526,8 @@ export function loadConfig(env = process.env): Config {
     sessionMaxMs: Number(env.FILEDECK_SESSION_MAX_SECONDS ?? 7 * 86400) * 1000,
     apiTokenAccount: env.FILEDECK_API_TOKEN_ACCOUNT || undefined,
     apiScopes: [...new Set((env.FILEDECK_API_TOKEN_SCOPES ?? "du").split(",").map((x) => x.trim()).filter(Boolean))],
+    diskHistory: diskHistorySettings(mode === "hub" ? env : {}),
+    diskHistoryFile: mode === "hub" ? env.FILEDECK_DISK_HISTORY_FILE || (env.FILEDECK_VAULT_FILE && vaultFile !== ":memory:" ? path.join(path.dirname(vaultFile), "disk-history.sqlite") : undefined) : undefined,
     eventsSocket: env.FILEDECK_EVENTS_SOCKET ?? "",
     eventsSocketGroup: env.FILEDECK_EVENTS_SOCKET_GROUP ?? "",
     eventsJournalBytes: Math.max(0, Number(env.FILEDECK_EVENTS_JOURNAL_BYTES ?? 256 * 1024 ** 2) || 0),

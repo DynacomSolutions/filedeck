@@ -16,7 +16,7 @@ export function parseSizeGauges(text: string): string[] {
   return [...out];
 }
 
-const esc = (s: string) => s.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n");
+export const prometheusLabel = (s: string) => s.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n");
 const unescapeMount = (s: string) => s.replace(/\\([0-7]{3})/g, (_m, o: string) => String.fromCharCode(parseInt(o, 8)));
 
 /** The mount point that holds a container id: containerd mounts a container's root at `.../<64 hex id>/rootfs`. */
@@ -73,14 +73,14 @@ export function podParts(p: PodInfo, uppers: Map<string, string>, podsDir: strin
  */
 export async function sizeGaugeLines(d: GaugeDeps): Promise<string[]> {
   const lines: string[] = [];
-  const node = esc(d.node);
+  const node = prometheusLabel(d.node);
   if (d.paths.length) {
     let missing = 0;
     const rows: string[] = [];
     for (const p of d.paths) {
       const s = await d.size(p);
       if (!s) missing++;
-      else rows.push(`filedeck_path_bytes{node="${node}",path="${esc(p)}"${s.stale ? ',stale="true"' : ""}} ${s.bytes}`);
+      else rows.push(`filedeck_path_bytes{node="${node}",path="${prometheusLabel(p)}"${s.stale ? ',stale="true"' : ""}} ${s.bytes}`);
     }
     lines.push(
       '# HELP filedeck_path_bytes Disk bytes of a configured folder, from the size store (no walk). Stale rows carry stale="true"',
@@ -112,7 +112,7 @@ export async function sizeGaugeLines(d: GaugeDeps): Promise<string[]> {
         missing++;
         continue;
       }
-      rows.push({ labels: `node="${node}",namespace="${esc(p.namespace)}",pod="${esc(p.name)}",pod_uid="${esc(p.uid)}"${stale ? ',stale="true"' : ""}`, bytes });
+      rows.push({ labels: `node="${node}",namespace="${prometheusLabel(p.namespace)}",pod="${prometheusLabel(p.name)}",pod_uid="${prometheusLabel(p.uid)}"${stale ? ',stale="true"' : ""}`, bytes });
     }
     lines.push(
       "# HELP agent_resource_pod_ephemeral_storage_used_bytes Ephemeral storage of a pod on this node, from the size store: local volumes, logs and container writable layers",

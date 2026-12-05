@@ -2,6 +2,7 @@
 import { runGroups, GROUPS_USAGE } from "./groups-cli.ts";
 import { run, USAGE, type RunIo } from "./du-cli.ts";
 import { runFs, FS_USAGE, FS_COMMANDS } from "./fs-cli.ts";
+import { runDisks, DISKS_USAGE } from "./disks-cli.ts";
 
 const HASH_USAGE = "       filedeck hash-password   (reads one line from stdin, prints a password hash)";
 
@@ -43,8 +44,8 @@ if (cmd === "hash-password") {
   process.exit(0);
 }
 const isFs = (FS_COMMANDS as readonly string[]).includes(cmd ?? "");
-if (cmd !== "du" && cmd !== "groups" && !isFs) {
-  process.stderr.write(`${USAGE}\n${GROUPS_USAGE}\n${FS_USAGE}\n${HASH_USAGE}\n`);
+if (cmd !== "du" && cmd !== "groups" && cmd !== "disks" && !isFs) {
+  process.stderr.write(`${USAGE}\n${GROUPS_USAGE}\n${DISKS_USAGE}\n${FS_USAGE}\n${HASH_USAGE}\n`);
   process.exit(2);
 }
 const ac = new AbortController();
@@ -66,4 +67,4 @@ const io: RunIo & { signal: AbortSignal } = {
 };
 process.exitCode = isFs
   ? await runFs(cmd as string, args, process.env, { ...io, write: (b) => new Promise<void>((res, rej) => process.stdout.write(b, (e) => (e ? rej(e) : res()))) })
-  : await (cmd === "groups" ? runGroups : run)(args, process.env, io);
+  : await (cmd === "groups" ? runGroups : cmd === "disks" ? runDisks : run)(args, process.env, io);
