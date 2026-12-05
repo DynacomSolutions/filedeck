@@ -1,6 +1,6 @@
 import { ErrorBoundary } from "./ErrorBoundary";
 import { brand } from "./brand";
-import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import useSWRImmutable from "swr/immutable";
 import { Group, Panel, Separator } from "react-resizable-panels";
 import { api, DOT_NODE_UNAVAILABLE, isDotNode, onJobStarted, supportsDotNodeRoutes, type Entry, type NodeInfo } from "./api";
@@ -27,7 +27,7 @@ import { SelectionBar, type SelRef } from "./Selection";
 import { GitCompareArrows, Keyboard, X } from "lucide-react";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { Tip } from "./Tooltip";
-import { usePhone } from "./viewport";
+import { PHONE_QUERY, usePhone } from "./viewport";
 import { PANEL_MIME, dockPanel, insertLeaf, keyDock, pickZone, type DropZone } from "./dock";
 import { PendingTabs, WINDOW_ID, dragEndPoint, isTabDrag, openTabChannel, popupFeatures, readTab, releasedOutside, sourceRemoval, tearOffUrl, writeTab, type Point, type TabPayload } from "./windowTabs";
 import * as Ic from "lucide-react";
@@ -276,12 +276,53 @@ const BrandMark = () => (
   </svg>
 );
 
-function Sidebar({ nodesState, current, onOpen, onTrash, footer, drawer, onCloseDrawer, views, onView, onConnectionPanel }: { nodesState: NodesState; views: { kind: LeafView["kind"]; open: boolean }[]; onView: (kind: LeafView["kind"]) => void; current?: { node: string; path: string }; onOpen: (node: string, path: string, how: How) => void; onTrash: (node: string) => void; footer: React.ReactNode; drawer: boolean; onCloseDrawer: () => void; onConnectionPanel: (route: ConnectionPanelRoute) => void }) {
+const SIDEBAR_WIDTH_KEY = "filedeck.sidebarWidth";
+const SIDEBAR_MIN = 200;
+const SIDEBAR_STEP = 16;
+const subscribeWindowSize = (update: () => void) => {
+  window.addEventListener("resize", update);
+  return () => window.removeEventListener("resize", update);
+};
+const sidebarMax = () => Math.max(SIDEBAR_MIN, Math.floor(window.innerWidth / 2));
+
+function Sidebar({ nodesState, current, onOpen, onTrash, footer, phone, drawer, onCloseDrawer, views, onView, onConnectionPanel }: { nodesState: NodesState; views: { kind: LeafView["kind"]; open: boolean }[]; onView: (kind: LeafView["kind"]) => void; current?: { node: string; path: string }; onOpen: (node: string, path: string, how: How) => void; onTrash: (node: string) => void; footer: React.ReactNode; phone: boolean; drawer: boolean; onCloseDrawer: () => void; onConnectionPanel: (route: ConnectionPanelRoute) => void }) {
   const root = useRef<HTMLElement>(null);
+  const [savedWidth, setSavedWidth] = useState<number | null>(() => {
+    try {
+      const width = Number(localStorage.getItem(SIDEBAR_WIDTH_KEY));
+      return Number.isFinite(width) && width >= SIDEBAR_MIN ? width : null;
+    } catch {
+      return null;
+    }
+  });
+  const [dragWidth, setDragWidth] = useState<number | null>(null);
+  const drag = useRef<{ id: number; x: number; width: number } | null>(null);
+  const max = useSyncExternalStore(subscribeWindowSize, sidebarMax);
+  const clamp = (width: number) => Math.max(SIDEBAR_MIN, Math.min(max, width));
+  const width = clamp(dragWidth ?? savedWidth ?? 15 * Number.parseFloat(getComputedStyle(document.documentElement).fontSize));
+  const save = (next: number | null) => {
+    setSavedWidth(next);
+    try {
+      if (next === null) localStorage.removeItem(SIDEBAR_WIDTH_KEY);
+      else localStorage.setItem(SIDEBAR_WIDTH_KEY, String(next));
+    } catch {
+      /* storage unavailable */
+    }
+  };
+  useEffect(() => {
+    const media = window.matchMedia(PHONE_QUERY);
+    const cancelDrag = () => {
+      if (!media.matches || !drag.current) return;
+      drag.current = null;
+      setDragWidth(null);
+    };
+    media.addEventListener("change", cancelDrag);
+    return () => media.removeEventListener("change", cancelDrag);
+  }, []);
   return (
     <>
     {drawer && <DrawerGuard root={root} onClose={onCloseDrawer} />}
-    <aside ref={root} id="side-drawer" className={"side" + (drawer ? " open" : "")} {...(drawer ? { role: "dialog", "aria-label": "Navigation", tabIndex: -1 } : {})}>
+    <aside ref={root} id="side-drawer" className={"side" + (drawer ? " open" : "")} style={phone ? undefined : { flexBasis: width }} {...(drawer ? { role: "dialog", "aria-label": "Navigation", tabIndex: -1 } : {})}>
       <div className="side-brand">
         <span className="brand-name">
           <BrandMark />
@@ -307,6 +348,47 @@ function Sidebar({ nodesState, current, onOpen, onTrash, footer, drawer, onClose
       </nav>
       {footer}
     </aside>
+    {!phone && <div
+      className="sep side-resize"
+      role="separator"
+      aria-label="Resize left panel"
+      aria-orientation="vertical"
+      aria-controls="side-drawer"
+      aria-valuemin={SIDEBAR_MIN}
+      aria-valuemax={max}
+      aria-valuenow={width}
+      data-separator={dragWidth !== null ? "active" : undefined}
+      tabIndex={0}
+      onPointerDown={(e) => {
+        if (e.button !== 0 || !e.isPrimary) return;
+        e.currentTarget.setPointerCapture(e.pointerId);
+        drag.current = { id: e.pointerId, x: e.clientX, width };
+      }}
+      onPointerMove={(e) => {
+        const start = drag.current;
+        if (start?.id === e.pointerId) setDragWidth(clamp(start.width + e.clientX - start.x));
+      }}
+      onPointerUp={(e) => {
+        const start = drag.current;
+        if (start?.id === e.pointerId && e.clientX !== start.x) save(clamp(start.width + e.clientX - start.x));
+      }}
+      onLostPointerCapture={() => {
+        drag.current = null;
+        setDragWidth(null);
+      }}
+      onDoubleClick={() => save(null)}
+      onKeyDown={(e) => {
+        switch (e.key) {
+          case "ArrowLeft": save(clamp(width - SIDEBAR_STEP)); break;
+          case "ArrowRight": save(clamp(width + SIDEBAR_STEP)); break;
+          case "Home": save(null); break;
+          case "End": save(max); break;
+          default: return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+      }}
+    />}
     </>
   );
 }
@@ -899,7 +981,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
     <div className="app" ref={appRef}>
       <FolderJobsProvider lists={jobsSnapshot?.jobs}>
       <CompareCtx.Provider value={routedCompare}>
-      <Sidebar views={viewButtons} onView={openView} drawer={navOpen} onCloseDrawer={closeDrawer} nodesState={nodesState} current={folderTarget && { node: folderTarget.node, path: folderTarget.path }} onConnectionPanel={setConnectionPanel} onOpen={(n, p, h) => { closeDrawer(); openFromSide(n, p, h); }} onTrash={(node) => { closeDrawer(); setTrash({ node, volume: "" }); }} footer={<>{!phone && notices}<div className="side-foot"><ThemeMenu /><Tip label="Keyboard shortcuts"><button type="button" className="phone-only side-set" aria-label="Keyboard shortcuts" onClick={() => { closeDrawer(); setHelp(true); }}><Keyboard /></button></Tip><Tip label="Settings"><button type="button" className="side-set" aria-label="Settings" aria-pressed={settingsOpen} onClick={() => { closeDrawer(); if (settingsOpen) closeView(() => setSettingsOpen(false)); else setSettingsOpen(true); }}><Ic.Settings /></button></Tip></div></>} />
+      <Sidebar views={viewButtons} onView={openView} phone={phone} drawer={navOpen} onCloseDrawer={closeDrawer} nodesState={nodesState} current={folderTarget && { node: folderTarget.node, path: folderTarget.path }} onConnectionPanel={setConnectionPanel} onOpen={(n, p, h) => { closeDrawer(); openFromSide(n, p, h); }} onTrash={(node) => { closeDrawer(); setTrash({ node, volume: "" }); }} footer={<>{!phone && notices}<div className="side-foot"><ThemeMenu /><Tip label="Keyboard shortcuts"><button type="button" className="phone-only side-set" aria-label="Keyboard shortcuts" onClick={() => { closeDrawer(); setHelp(true); }}><Keyboard /></button></Tip><Tip label="Settings"><button type="button" className="side-set" aria-label="Settings" aria-pressed={settingsOpen} onClick={() => { closeDrawer(); if (settingsOpen) closeView(() => setSettingsOpen(false)); else setSettingsOpen(true); }}><Ic.Settings /></button></Tip></div></>} />
       {connectionPanel && <Suspense fallback={null}><ConnectionPanel route={connectionPanel} base={window.location.origin + deployment.basePath} serverName={brand.name} onClose={() => {
         const entry = history.state as HState | null;
         if (entry?.routeStart !== undefined && entry.routeStart > 0) {

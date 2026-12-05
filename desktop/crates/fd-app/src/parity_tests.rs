@@ -12,7 +12,7 @@ use crate::local::{Control, DeviceInfo};
 use crate::sharing::fake::FakeHost;
 use crate::sharing::{ShareRun, ShareSpec};
 use crate::state::{SortKey, Source};
-use crate::theme::{BAR_H, HEADER_BTN_H, HEADER_H, MAC_TITLEBAR, ROW_H, SIDEBAR_WIDTH, TOOL_H};
+use crate::theme::{BAR_H, HEADER_BTN_H, HEADER_H, MAC_TITLEBAR, ROW_H, TOOL_H};
 use crate::worker::{Jobs, Payload, Response, Ticket};
 use crate::{AppState, Tab, view};
 
@@ -324,7 +324,10 @@ fn the_sidebar_lists_this_device_and_every_server_with_its_nodes() {
     for label in ["NODES", "NETWORKS", "BOOKMARKS", "Sharing", "dev", "Office"] {
         assert!(all.iter().any(|t| t == label), "{label} missing: {all:?}");
     }
-    assert_eq!(rect(&rt, "sidebar")[2], SIDEBAR_WIDTH);
+    assert_eq!(
+        rect(&rt, "sidebar")[2],
+        crate::sidebar::width(&rt.state, 1100.0)
+    );
 
     // a node opens in Browse, then This Device brings the local folder back
     tap(&mut rt, "tree-node-server-1-node-b");
@@ -445,7 +448,7 @@ fn the_chrome_has_the_web_app_sizes_on_a_desktop() {
     let panel_rect = rect(&rt, &format!("panel-{panel}"));
     assert_eq!(
         panel_rect[0],
-        SIDEBAR_WIDTH + 1.0 + crate::theme::GUTTER,
+        rect(&rt, "sidebar")[2] + 1.0 + crate::theme::GUTTER,
         "the 10 point gutter"
     );
     let all = texts(&rt);

@@ -490,6 +490,7 @@ fn a_landscape_phone_keeps_the_one_column_layout() {
             "{size:?}: the views belong in the drawer, not in a bottom bar"
         );
         assert!(rt.find("sidebar").is_none(), "{size:?}: a sidebar drew");
+        assert!(rt.find("sidebar-separator").is_none());
     }
 }
 
@@ -499,9 +500,126 @@ fn a_tablet_gets_the_sidebar() {
     assert!(rt.find("sidebar").is_some(), "no sidebar");
     let nav = rect_of(&rt, Tab::Settings.key());
     assert!(
-        nav[0] < crate::theme::SIDEBAR_WIDTH,
+        nav[0] < right(rect_of(&rt, "sidebar")),
         "Settings is not in the sidebar"
     );
+}
+
+#[test]
+fn sidebar_resize_keeps_each_row_and_share_action_inside() {
+    let mut state = phone(true);
+    state.device.name = "a-very-long-device-name-without-any-spaces".to_owned();
+    state.config.bookmarks.push(crate::config::Bookmark {
+        source: crate::state::Source::Local,
+        node: None,
+        path: LONG_PATH.to_owned(),
+    });
+    state.config.sidebar_width = Some(1);
+    let mut rt = runtime_sized(state, (1100.0, 900.0));
+    let width = |rt: &Runtime<AppState>| rect_of(rt, "sidebar")[2];
+    let check_rows = |rt: &Runtime<AppState>| {
+        let elements = rt.elements();
+        let sidebar = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("sidebar"))
+            .unwrap_or_else(|| panic!("sidebar missing"));
+        for el in elements
+            .iter()
+            .filter(|e| !e.exiting && contains(&sidebar.path, &e.path))
+        {
+            assert!(
+                el.rect[0] >= sidebar.rect[0] - 0.5 && right(el.rect) <= right(sidebar.rect) + 0.5,
+                "sidebar width {}: {:?} overflows at {:?}",
+                sidebar.rect[2],
+                el.path,
+                el.rect,
+            );
+        }
+        let share = rect_of(rt, "side-share-server-1-");
+        let server = rect_of(rt, "tree-server-server-1");
+        assert!(right(server) <= share[0] + 0.5, "server and Share overlap");
+        assert!(share[2] >= 44.0, "Share retains its target");
+    };
+    let key = |rt: &mut Runtime<AppState>, key| {
+        rt.key(rune::KeyEvent {
+            key,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+    };
+    let point = |rt: &Runtime<AppState>| {
+        let [x, y, w, h] = rect_of(rt, "sidebar-separator");
+        (x + w / 2.0, y + h / 2.0)
+    };
+
+    assert_eq!(width(&rt), 200.0);
+    check_rows(&rt);
+    rt.update(|_, tx| tx.focus("sidebar-separator", true));
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.focused && e.key.as_deref() == Some("sidebar-separator"))
+    );
+    key(&mut rt, rune::Key::Right);
+    assert_eq!(
+        width(&rt),
+        216.0,
+        "saved width: {:?}",
+        rt.state.config.sidebar_width
+    );
+    key(&mut rt, rune::Key::Left);
+    assert_eq!(width(&rt), 200.0);
+    key(&mut rt, rune::Key::Home);
+    assert_eq!(width(&rt), 240.0);
+    check_rows(&rt);
+
+    let (x, y) = point(&rt);
+    rt.pointer_down(x, y);
+    rt.pointer_move(30.0, y);
+    rt.pointer_up(30.0, y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(width(&rt), 200.0);
+    assert_eq!(rt.state.config.sidebar_width, Some(200));
+
+    let (x, y) = point(&rt);
+    rt.pointer_down(x, y);
+    rt.pointer_move(900.0, y);
+    rt.frame(0.0);
+    assert_eq!(width(&rt), 550.0);
+    assert_eq!(
+        rt.state.config.sidebar_width,
+        Some(200),
+        "a live drag has not saved"
+    );
+    rt.pointer_up(900.0, y);
+    rt.frame(0.0);
+    assert_eq!(rt.state.config.sidebar_width, Some(550));
+    check_rows(&rt);
+
+    let mut reopened = phone(true);
+    let json = serde_json::to_string(&rt.state.config)
+        .unwrap_or_else(|error| panic!("serialise settings: {error}"));
+    reopened.config =
+        serde_json::from_str(&json).unwrap_or_else(|error| panic!("load settings: {error}"));
+    let mut reopened = runtime_sized(reopened, (800.0, 900.0));
+    assert_eq!(width(&reopened), 400.0);
+    assert_eq!(reopened.state.config.sidebar_width, Some(550));
+    reopened.set_viewport((1100.0, 900.0), 1.0);
+    for _ in 0..4 {
+        reopened.frame(1.0 / 60.0);
+    }
+    assert_eq!(width(&reopened), 550.0);
+
+    rt.frame(1.0);
+    let (x, y) = point(&rt);
+    for _ in 0..2 {
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(width(&rt), 240.0);
+    assert_eq!(rt.state.config.sidebar_width, None);
 }
 
 #[test]

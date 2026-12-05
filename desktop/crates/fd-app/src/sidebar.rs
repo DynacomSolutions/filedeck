@@ -3,7 +3,7 @@
 //! theme switcher and the Settings button. A phone shows the same content in a drawer.
 
 use rune::tok::motion;
-use rune::{Color, El, Icon, ScrollSpec, col, el, row, text};
+use rune::{Color, Cursor, El, Icon, Key, Orientation, Phase, ScrollSpec, col, el, row, text};
 
 use crate::icons::{self, glyph};
 use crate::state::{AppState, Conn, Source, Tab, ThemeMode};
@@ -84,9 +84,13 @@ fn tree_row(l: Leaf, h: f32, p: &Palette) -> El {
         Lead::Icon(i) => r.child(glyph(i, 15.0, p.muted)),
         Lead::Dot(c) => r.child(row().w(15.0).justify_center().child(dot(c))),
     };
-    r = r
-        .child(el().w(7.0))
-        .child(line(l.label, CELL, fg).grow(1.0));
+    r = r.child(el().w(7.0)).child(
+        line(l.label, CELL, fg)
+            .grow(1.0)
+            .min_w(0.0)
+            .shrink()
+            .help_when_truncated(l.label),
+    );
     if let Some(b) = l.badge {
         r = r.child(
             row()
@@ -197,7 +201,7 @@ fn note(label: &str, p: &Palette) -> El {
         .pl(46.0)
         .pr(10.0)
         .py(7.0)
-        .child(para(label, SMALL, p.muted))
+        .child(para(label, SMALL, p.muted).grow(1.0).min_w(0.0).shrink())
 }
 
 fn conn_colour(conn: &Conn, p: &Palette) -> Color {
@@ -414,11 +418,14 @@ fn servers(s: &AppState, p: &Palette, h: f32, focus: bool) -> El {
         }
         match &conn {
             Conn::Failed(why) => {
-                t = t.child(row().pl(46.0).pr(10.0).py(3.0).child(para(
-                    format!("Offline: {why}"),
-                    SMALL,
-                    p.danger,
-                )));
+                t = t.child(
+                    row().w_full().pl(46.0).pr(10.0).py(3.0).child(
+                        para(format!("Offline: {why}"), SMALL, p.danger)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .shrink(),
+                    ),
+                );
             }
             Conn::Connecting => t = t.child(note("Connecting…", p)),
             _ => {}
@@ -666,21 +673,101 @@ fn body(s: &AppState, p: &Palette, row_h: f32, foot_h: f32, two_columns: bool) -
         .child(footer(s, p, foot_h))
 }
 
-/// The desktop sidebar, 240 points wide, with a hairline on its right edge.
-pub(crate) fn sidebar(s: &AppState, p: &Palette, top: f32, bottom: f32) -> El {
+const MIN_WIDTH: f32 = 200.0;
+const KEY_STEP: f32 = 16.0;
+
+fn max_width(window_width: f32) -> f32 {
+    (window_width / 2.0).floor().max(MIN_WIDTH)
+}
+
+pub(crate) fn width(s: &AppState, window_width: f32) -> f32 {
+    let preferred = s
+        .sidebar_drag_width
+        .or(s.config.sidebar_width.map(|width| width as f32))
+        .unwrap_or(SIDEBAR_WIDTH);
+    if window_width > 0.0 {
+        preferred.clamp(MIN_WIDTH, max_width(window_width))
+    } else {
+        preferred.max(MIN_WIDTH)
+    }
+}
+
+fn save_width(s: &mut AppState, width: Option<f32>) {
+    let width = width.map(|width| width as u32);
+    if width != s.config.sidebar_width {
+        s.config.sidebar_width = width;
+        s.save_config();
+    }
+}
+
+fn separator(width: f32, max: f32, p: &Palette) -> El {
+    col()
+        .key("sidebar-separator")
+        .role("separator")
+        .label("Resize left panel")
+        .orientation(Orientation::Vertical)
+        .focusable(true)
+        .w(13.0)
+        .h_full()
+        .mx(-6.0)
+        .items_center()
+        .justify_center()
+        .cursor(Cursor::ResizeColumn)
+        .paint_order(1)
+        .hover_fill(p.accent_tint)
+        .child(el().w(1.0).h_full().fill(p.border))
+        .on_drag(move |s: &mut AppState, drag, tx| {
+            if drag.phase == Phase::Down {
+                drag.data = width;
+                return;
+            }
+            let next = (drag.data + drag.dx).round().clamp(MIN_WIDTH, max);
+            if drag.phase == Phase::Up {
+                s.sidebar_drag_width = None;
+                if !drag.cancelled() && drag.dx != 0.0 {
+                    save_width(s, Some(next));
+                }
+            } else {
+                s.sidebar_drag_width = Some(next);
+            }
+            tx.instant();
+        })
+        .on_double_press_tx(|s: &mut AppState, tx| {
+            save_width(s, None);
+            tx.instant();
+        })
+        .on_key(move |s: &mut AppState, key, tx| {
+            let next = match key.key {
+                Key::Left => Some((width - KEY_STEP).max(MIN_WIDTH)),
+                Key::Right => Some((width + KEY_STEP).min(max)),
+                Key::End => Some(max),
+                Key::Home => None,
+                _ => return false,
+            };
+            if next != Some(width) {
+                save_width(s, next);
+                tx.instant();
+            }
+            true
+        })
+}
+
+/// The desktop sidebar with its resize handle on the right edge.
+pub(crate) fn sidebar(s: &AppState, p: &Palette, top: f32, bottom: f32, window_width: f32) -> El {
+    let width = width(s, window_width);
     row()
         .h_full()
         .child(
             col()
                 .key("sidebar")
-                .w(SIDEBAR_WIDTH)
+                .w(width)
                 .h_full()
                 .fill(p.surface)
                 .pb(bottom)
                 .child(brand(p, top))
                 .child(body(s, p, TREE_ROW_H, 44.0, false)),
         )
-        .child(el().w(1.0).h_full().fill(p.border))
+        .child(separator(width, max_width(window_width), p))
 }
 
 /// The phone drawer: the same sidebar over a dimmed page.
