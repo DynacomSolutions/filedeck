@@ -3,6 +3,7 @@
 //! The wire protocol is the one of the TypeScript agent, byte for byte where a client can see it.
 
 mod auth;
+mod cleanup;
 mod files;
 mod groups;
 mod info;
@@ -48,6 +49,7 @@ pub fn router(state: AppState) -> Router {
         .route("/metrics", get(metrics::metrics))
         .route("/api/info", get(info::info))
         .route("/api/du", get(size_routes::du))
+        .route("/api/cleanup/recent", get(cleanup::recent))
         .route("/api/groups", get(groups::groups))
         .route("/api/node-status", get(status::node_status))
         .route("/api/v1/changes", get(status::changes))

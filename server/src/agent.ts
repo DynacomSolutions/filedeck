@@ -48,6 +48,7 @@ import { journalLimit } from "./events/journal.ts";
 import { ownState } from "./events/own-state.ts";
 import { sizeGaugeLines } from "./size-gauges.ts";
 import { listPublicMounts, withWalkedMount, type Mount } from "./mounts.ts";
+import { CLEANUP_RECENT_PATH, cleanupRecent } from "./cleanup-recent.ts";
 import { PodWatch, inClusterOpener } from "./pod-watch.ts";
 import { eventMetrics } from "./events/metrics.ts";
 import { leaveBounded } from "./events/leave.ts";
@@ -170,6 +171,11 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   if (pool && accounts && specs) app.use("*", workerGate(cfg, { pool, accounts, spec: specs.spec, workers }));
   Object.assign(app, { pool, workerBase: specs?.base, workerSpecs: specs });
   const root = cfg.root;
+  app.get(CLEANUP_RECENT_PATH, async (c) => {
+    const report = await cleanupRecent(root, cfg.node, new URL(c.req.url).searchParams);
+    if ("error" in report) return c.json(report, 400);
+    return c.json(report, 200, { "cache-control": "no-store" });
+  });
 
   app.onError((e, c) => (e instanceof GateAnswer ? e.res : agentError(e, c))); // (a GateAnswer: the account rules refused, sign-in on)
 

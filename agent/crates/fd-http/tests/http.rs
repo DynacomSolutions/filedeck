@@ -178,3 +178,35 @@ async fn metrics_hold_no_path_node_or_token() {
         assert!(!b.contains(bad), "{bad}");
     }
 }
+
+#[tokio::test]
+async fn cleanup_route_requires_the_token_and_ignores_client_paths() {
+    let host = tempfile::tempdir().unwrap();
+    std::fs::write(
+        host.path().join("decoy"),
+        include_str!("../../../../server/test/fixtures/cleanup-recent/events.jsonl"),
+    )
+    .unwrap();
+    let (app, _) = app(&[("FILEDECK_ROOT", host.path().to_str().unwrap())]);
+    let url = "/api/cleanup/recent?path=/decoy&sinceMs=0";
+    assert_eq!(call(&app, url, None).await.0, StatusCode::UNAUTHORIZED);
+    let auth = bearer();
+    let (status, headers, body) = call(&app, url, Some(&auth)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    let report: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(report["node"], "zq-node-7");
+    assert_eq!(report["windowStartMs"], 0);
+    assert_eq!(report["events"], serde_json::json!([]));
+    assert!(
+        report["sources"].as_array().unwrap().iter().all(|source| {
+            source["available"] == false && source["note"] == "no cleanup record"
+        })
+    );
+    assert_eq!(
+        call(&app, "/api/cleanup/recent?limit=0", Some(&auth))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+}

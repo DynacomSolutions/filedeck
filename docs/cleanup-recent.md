@@ -1,0 +1,20 @@
+# Recent agent cleanup
+
+Use `GET /api/cleanup/recent?node=<name>` on the hub. Use the same sign-in and node access as for mounts and folder sizes.
+Sharing tokens and scoped API tokens cannot read this route. If the agent is unreachable, the hub returns HTTP 502 with an error in JSON.
+
+On an agent, use `GET /api/cleanup/recent` with the usual agent credentials.
+Both routes accept `sinceMs` (inclusive Unix time in milliseconds) and `limit` (a positive integer).
+The default start is 24 hours before the request. The default and maximum limits are 500 events.
+
+The response contains `node`, `windowStartMs`, `events`, `sources`, `truncated` and `skipped`.
+Each event contains `ts`, `source`, `what` and `bytesFreed`.
+The newest events come first. The agent removes control characters from `what` and keeps up to 512 characters.
+A null `bytesFreed` means that the size is unknown.
+
+The agent reads fixed paths under its configured host root. It reads `/var/lib/agent-cleanup/events.jsonl` and rotations `.1` to `.3`.
+On macOS it also reads `/Library/Application Support/dynacom-mac-node/logs/cache-gc.log`. The Mac log gives estimated sizes.
+
+Each entry in `sources` gives the file name in `name`, its `available` status, `oldestTs` from the part read, and a `note`.
+Missing files show `available: false` and `no cleanup record`. The agent reads at most the last 4 MiB of each file.
+`truncated` indicates a clipped tail, an unreadable file or more events than the limit. `skipped` counts malformed records in the part read.

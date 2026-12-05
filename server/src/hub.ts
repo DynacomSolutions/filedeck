@@ -39,6 +39,7 @@ import { ChildListError, listChildren } from "./child-list.ts";
 import { apiTokenAuth } from "./api-token.ts";
 import { createReviewer, type PostReview } from "./k8s-auth.ts";
 import { renderIndex, renderManifest } from "./brand.ts";
+import { CLEANUP_RECENT_PATH } from "./cleanup-recent.ts";
 import { shellCsp, staticCacheControl, textCompression, webHeaders } from "./hub-web.ts";
 import { isBodyTooLarge, matchesHostList, requestGuard, stripBrowserContext } from "./request-guard.ts";
 import { audit, auditRefusal, clientOf, isAdminPath, trustProxies, type AuditSink } from "./audit.ts";
@@ -1152,16 +1153,21 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     }
   });
 
-  const proxyNode = async (c: import("hono").Context, dotOnly = false) => {
+  const proxyNode = async (c: import("hono").Context, route: "node" | "dot" | "cleanup" = "node") => {
     const url = new URL(c.req.url);
-    const [, family, segment, rest = "/"] = /^\/api\/(nodes|dot-nodes)\/([^/]+)(\/.*)$/.exec(url.pathname) ?? [];
+    const cleanup = route === "cleanup";
+    const dotOnly = route === "dot";
+    const [, family, segment, nodePath = "/"] = /^\/api\/(nodes|dot-nodes)\/([^/]+)(\/.*)$/.exec(url.pathname) ?? [];
+    const rest = cleanup ? CLEANUP_RECENT_PATH : nodePath;
     // Keep the markers on a separate route so older hubs cannot select a literal node.
     const dotNode = segment === "@." || segment === "@.." ? segment.slice(1) : undefined;
     if (dotOnly && (family !== "dot-nodes" || dotNode === undefined)) {
       return c.json({ error: "not found" }, 404);
     }
-    const node = dotOnly ? dotNode : c.req.param("node");
-    if (node === undefined) return noAccess(c);
+    const node = cleanup ? url.searchParams.get("node") : dotOnly ? dotNode : c.req.param("node");
+    if (cleanup && !node) return c.json({ error: "node is required" }, 400);
+    if (node === undefined || node === null) return noAccess(c);
+    if (cleanup && !nodeNames.has(node)) return noNode(c);
     // a node the caller may not use and one that does not exist look the same, so hidden node names stay hidden
     if (!mayUse(node)) return noAccess(c);
     const base = agents.get(node);
@@ -1197,6 +1203,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
       // the zip download that redeems a one-use ticket must not be sent twice
       ...(c.req.method === "GET" && rest === "/api/fs/zip" && url.searchParams.has("ticket") ? { replay: false } : {}),
     };
+    if (cleanup) init.signal = AbortSignal.any([init.signal!, AbortSignal.timeout(8000)]);
     if (agentPath === "/api/mounts") (init.headers as Headers).set("accept-encoding", "identity");
     stripBrowserContext(init.headers as Headers); // judged above; the agent sees a hub call
     if (cfg.auth) (init.headers as Headers).delete("cookie"); // the session stays with the hub (network sources too)
@@ -1220,6 +1227,14 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
         // encrypted archives / PDFs: the vault supplies (and saves) the password
         const r = await proxyWithVault({ vault, owner: cfg.auth ? vaultOwner() : undefined, ownerHolds: ownerHoldsFor(currentUser()), node, target, method: c.req.method, rest, search: url.search, headers: init.headers as Headers, body: c.req.raw.body, signal: c.req.raw.signal });
         return cut(new Response(r.body, { status: r.status, headers: clean(r.headers, true) }));
+      }
+      if (cleanup) {
+        const query = new URLSearchParams();
+        for (const key of ["sinceMs", "limit"]) {
+          const value = url.searchParams.get(key);
+          if (value !== null) query.set(key, value);
+        }
+        url.search = query.toString();
       }
       const r = await target.fetch((viewRest ?? rest) + url.search, init);
       const type = (r.headers.get("content-type") ?? "").toLowerCase();
@@ -1252,8 +1267,9 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
       return c.json({ error: "agent unreachable" }, 502);
     }
   };
+  app.get(CLEANUP_RECENT_PATH, (c) => proxyNode(c, "cleanup"));
   app.all("/api/nodes/:node/*", (c) => proxyNode(c));
-  app.all("/api/dot-nodes/*", (c) => proxyNode(c, true));
+  app.all("/api/dot-nodes/*", (c) => proxyNode(c, "dot"));
 
   // SPA
   const index = path.join(cfg.staticDir, "index.html");
