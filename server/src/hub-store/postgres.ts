@@ -1,7 +1,7 @@
 import pg from "pg";
 import type { PoolClient, QueryResultRow } from "pg";
 import type { PostgresConnection } from "./settings.ts";
-import { migrations } from "./schema.ts";
+import { migrations, runtimeSequences, runtimeTablePrivileges } from "./schema.ts";
 
 export interface PostgresSession {
   query<Row extends QueryResultRow = QueryResultRow>(sql: string, values?: unknown[]): Promise<{ rows: Row[]; rowCount: number | null }>;
@@ -131,10 +131,43 @@ export async function checkPostgresSchema(session: PostgresSession): Promise<voi
   }
 }
 
+async function checkPostgresGrants(session: PostgresSession): Promise<void> {
+  const { rows } = await session.query<{ valid: boolean }>(`
+    WITH expected AS (
+      SELECT key AS name, false AS sequence, ARRAY(SELECT jsonb_array_elements_text(value)) AS privileges
+      FROM jsonb_each($1::jsonb)
+      UNION ALL
+      SELECT unnest($2::text[]), true, ARRAY['USAGE']
+    ), objects AS (
+      SELECT c.oid, c.relname::text AS name, c.relkind = 'S' AS sequence
+      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = 'filedeck' AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+    )
+    SELECT has_schema_privilege('filedeck', 'USAGE') AND NOT EXISTS (
+      SELECT FROM expected e FULL JOIN objects o USING (name, sequence)
+      WHERE o.oid IS NULL OR CASE WHEN o.sequence THEN EXISTS (
+        SELECT FROM unnest(ARRAY['USAGE', 'SELECT', 'UPDATE']) AS p
+        WHERE has_sequence_privilege(o.oid, p) <> coalesce(p = ANY(e.privileges), false)
+          OR has_sequence_privilege(o.oid, p || ' WITH GRANT OPTION')
+      ) ELSE EXISTS (
+        SELECT FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER', 'MAINTAIN']) AS p
+        WHERE has_table_privilege(o.oid, p) <> coalesce(p = ANY(e.privileges), false)
+          OR has_table_privilege(o.oid, p || ' WITH GRANT OPTION')
+          OR CASE WHEN p IN ('SELECT', 'INSERT', 'UPDATE', 'REFERENCES') THEN
+            has_any_column_privilege(o.oid, p || ' WITH GRANT OPTION')
+            OR (NOT coalesce(p = ANY(e.privileges), false) AND has_any_column_privilege(o.oid, p))
+          ELSE false END
+      ) END
+    ) AS valid
+  `, [JSON.stringify(runtimeTablePrivileges), runtimeSequences]);
+  if (rows[0]?.valid !== true) throw new Error("FileDeck Postgres runtime grants do not match the grant policy");
+}
+
 export async function openPostgresRuntime(connection: PostgresConnection): Promise<PostgresDatabase> {
   const database = createPostgresDatabase(connection);
   try {
     await checkPostgresSchema(database);
+    await checkPostgresGrants(database);
     return database;
   } catch (error) {
     await database.close();

@@ -91,6 +91,22 @@ test("Postgres integration: concurrent migration and restricted runtime", {
         });
       });
 
+      await t.test("runtime startup rejects excess table, column and sequence grants", async () => {
+        for (const [privilege, object, grantee] of [
+          ["UPDATE", "TABLE filedeck.auth_changes", escapeIdentifier(runtimeRole)],
+          ["DELETE", "TABLE filedeck.auth_changes", "PUBLIC"],
+          ["UPDATE (event)", "TABLE filedeck.auth_changes", escapeIdentifier(runtimeRole)],
+          ["UPDATE", "SEQUENCE filedeck.auth_changes_id_seq", "PUBLIC"],
+        ]) {
+          await migrator.query(`GRANT ${privilege} ON ${object} TO ${grantee}`);
+          try {
+            await assert.rejects(openPostgresRuntime(loadPostgresConnection(env)), /runtime grants do not match/);
+          } finally {
+            await migrator.query(`REVOKE ${privilege} ON ${object} FROM ${grantee}`);
+          }
+        }
+      });
+
       await t.test("both startups reject an existing runtime-owned table", async () => {
         const role = escapeIdentifier(runtimeRole);
         await migrator.query(`GRANT CREATE ON SCHEMA filedeck TO ${role}`);
