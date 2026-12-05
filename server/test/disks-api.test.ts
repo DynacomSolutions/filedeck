@@ -180,6 +180,9 @@ test("a bearer-only agent supplies mount totals but no virtual account consumers
   const get = (kind: "sys" | "virt") => h.request(DISKS_PATH, { headers: { cookie: cookie(kind) } });
   const reader = cookie("virt");
   const readAsReader = () => h.request(DISKS_PATH, { headers: { cookie: reader } });
+  const proxy = await h.request("/api/nodes/hq/api/du?path=/team&cachedOnly=1&topConsumers=1", { headers: { cookie: reader } });
+  assert.equal(proxy.status, 403);
+  assert.deepEqual(await proxy.json(), { error: "access check not available" });
   const text = await (await readAsReader()).text();
   assert.doesNotMatch(text, /private/);
   const first = JSON.parse(text);

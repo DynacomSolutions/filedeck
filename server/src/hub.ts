@@ -1285,6 +1285,14 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
         return cut(new Response(r.body, { status: r.status, headers: clean(r.headers, true) }));
       }
       const r = await target.fetch((viewRest ?? rest) + url.search, init);
+      const id = currentUser();
+      if (agentPath === "/api/du" && url.searchParams.getAll("topConsumers").includes("1") &&
+          (id?.kind === "virt" || (id?.kind === "sys" && !asRootOk(id))) &&
+          r.headers.get(DISK_ACCESS_HEADER) !== "1") {
+        void r.body?.cancel().catch(() => undefined);
+        done();
+        return c.json({ error: "access check not available" }, 403);
+      }
       const type = (r.headers.get("content-type") ?? "").toLowerCase();
       if (c.req.method === "GET" && agentPath === "/api/mounts" && nodeNames.has(node) && r.ok && type.startsWith("application/json")) {
         const body = await r.json() as { mounts: Mount[] };
@@ -1304,7 +1312,6 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
       const endless = type.startsWith("text/event-stream") || (type.startsWith("application/x-ndjson") && (isChanges || agentPath === DISK_PRESSURE_STREAM_PATH));
       const cutOut = cut(new Response(r.body, { status: r.status, headers: clean(r.headers, true) }));
       const out = endless ? longStreams.track(cutOut) : cutOut;
-      const id = currentUser();
       if (app.streams && session !== undefined && upstream && id && endless) return trackLive(c, out, session, upstream, id);
       return out;
     } catch (e) {
