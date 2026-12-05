@@ -195,6 +195,30 @@ test("SQLite data and WAL bytes stay unchanged after the final snapshot", { time
   assert.deepEqual(hash(), snapshot);
 });
 
+test("fenced readers see commits in a retained WAL without changing its bytes", { timeout: 5000 }, async (t) => {
+  const { file, publish } = fenceFixture(t);
+  const controller = sqliteWriteFence(file("state"));
+  const access = { admission: sqliteWriteFence(file("state")).admission, readOnly: false };
+  publish("sqlite-writable\n");
+  const db = openHubSqlite(file("store"), access);
+  db.exec("PRAGMA journal_mode = WAL; CREATE TABLE data (value integer)");
+  const reader = new DatabaseSync(file("store"), { readOnly: true });
+  t.after(() => reader.close());
+  reader.exec("BEGIN");
+  assert.deepEqual(reader.prepare("SELECT value FROM data").all(), []);
+  db.exec("INSERT INTO data VALUES (1)");
+  publish("fenced\n");
+  while (!controller.drained()) await delay(5, undefined, { signal: t.signal });
+  const wal = readFileSync(file("store-wal"));
+  const database = readFileSync(file("store"));
+  const restarted = openHubSqlite(file("store"), { ...access, readOnly: true });
+  assert.equal(restarted.prepare("SELECT value FROM data").get()?.value, 1);
+  restarted.close();
+  db.close();
+  assert.deepEqual(readFileSync(file("store-wal")), wal);
+  assert.deepEqual(readFileSync(file("store")), database);
+});
+
 test("drain waits for a running delete and its durable checkpoint", { timeout: 5000 }, async (t) => {
   const { file, publish } = fenceFixture(t);
   publish("sqlite-writable\n");

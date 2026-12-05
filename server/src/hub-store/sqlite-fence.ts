@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 
@@ -111,6 +112,12 @@ export class SqliteWriteAdmission {
     const exclusive = this.tryLock(registry);
     if (exclusive) {
       try {
+        // A reader can keep a committed WAL in place after the last writer closes.
+        if (existsSync(`${file}-wal`)) {
+          if (!existsSync(`${file}-shm`)) throw new SqliteWriteUnavailable();
+          return new DatabaseSync(file, { readOnly: true });
+        }
+        // SQLite can create WAL sidecars on a read-only open of a WAL-mode file.
         const url = pathToFileURL(file);
         url.searchParams.set("immutable", "1");
         return new DatabaseSync(url, { readOnly: true });

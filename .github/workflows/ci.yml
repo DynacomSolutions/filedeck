@@ -175,9 +175,10 @@ jobs:
           SQL
 
           docker exec -i -u postgres "$POSTGRES_SERVICE" bash -se <<'SH'
+          export PGPASSWORD="$POSTGRES_PASSWORD"
           for replica in 1 2; do
             standby="/var/lib/postgresql/filedeck-standby-$replica"
-            pg_basebackup -d "host=127.0.0.1 user=postgres application_name=filedeck-standby-$replica" -D "$standby" -R -w
+            pg_basebackup -d "host=127.0.0.1 user=postgres application_name=filedeck-standby-$replica" -D "$standby" -R -w -c fast
             pg_ctl -D "$standby" -l "$standby/startup.log" -o "-p $((5432 + replica))" -w start
           done
           psql -X -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET synchronous_standby_names = 'ANY 1 (\"filedeck-standby-1\", \"filedeck-standby-2\")'"
