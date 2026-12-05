@@ -483,7 +483,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
       }
       return readCapacities(await res.json());
     },
-    log: (reason) => console.error("disk history: sample failed", reason),
+    log: (reason) => console.error("disk history:", reason),
   });
   /**
    * What the presence cache says of a system account on a node. A stale answer still counts; a refresh is started in the background

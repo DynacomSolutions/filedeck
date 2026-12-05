@@ -8,6 +8,10 @@ import type { Mount } from "./mounts.ts";
 import { prometheusLabel } from "./size-gauges.ts";
 
 const HOUR = 3600_000;
+const MAX_FILESYSTEMS_PER_NODE = 200;
+const RUNTIME_PSEUDO_FILESYSTEMS = new Set([
+  "tmpfs", "overlay", "nsfs", "shm", "ramfs", "proc", "sysfs", "cgroup", "cgroup2", "devtmpfs", "squashfs",
+]);
 
 type Capacity = Pick<Mount, "mountpoint" | "device" | "total" | "used" | "free" | "unreachable" | "aliases">;
 type Reading = Pick<Capacity, "total" | "used" | "free"> & { time: number; high: number };
@@ -18,6 +22,7 @@ export function readCapacities(input: unknown): Capacity[] {
   if (!input || typeof input !== "object" || !("mounts" in input) || !Array.isArray(input.mounts)) throw new Error("invalid mounts answer");
   return input.mounts.filter((m): m is Capacity =>
     typeof m?.mountpoint === "string" && m.mountpoint.startsWith("/") && typeof m.device === "string" &&
+    m.group !== true && !(m.runtime === true && RUNTIME_PSEUDO_FILESYSTEMS.has(m.fstype)) &&
     [m.total, m.used, m.free].every((n) => Number.isSafeInteger(n) && n >= 0),
   ).map((m) => ({
     ...m,
@@ -127,6 +132,7 @@ export class DiskHistoryStore {
       const expires = at - this.cfg.retentionMs;
       this.db.prepare("DELETE FROM disk_sample WHERE time < ?").run(Math.max(expires, this.rawCutoff(at)));
       this.db.prepare("DELETE FROM disk_hour WHERE time < ?").run(expires);
+      // Expire old filesystem identities as well as samples to bound growth from mount churn.
       this.db.prepare("DELETE FROM disk_fs WHERE seen < ? AND NOT EXISTS (SELECT 1 FROM disk_hour WHERE fs = disk_fs.id)").run(expires);
       this.db.prepare("INSERT OR REPLACE INTO disk_cycle VALUES (1, ?)").run(at);
     });
@@ -258,7 +264,16 @@ export class DiskSampler {
         return null;
       }
     }));
-    if (!signal.aborted && this.o.writer()) this.o.store.record(at, replies.filter((r): r is NodeSample => r !== null));
+    if (signal.aborted || !this.o.writer()) return;
+    const limited: string[] = [];
+    const batch = replies.filter((r): r is NodeSample => r !== null).map(({ node, mounts }) => {
+      if (mounts.length <= MAX_FILESYSTEMS_PER_NODE) return { node, mounts };
+      limited.push(`${node} (${mounts.length})`);
+      const ordered = [...mounts].sort((a, b) => a.mountpoint.localeCompare(b.mountpoint) || a.device.localeCompare(b.device));
+      return { node, mounts: ordered.slice(0, MAX_FILESYSTEMS_PER_NODE) };
+    });
+    this.o.store.record(at, batch);
+    if (limited.length) this.o.log?.(`capped at ${MAX_FILESYSTEMS_PER_NODE} filesystems per node: ${limited.join(", ")}`);
   }
 
   async stop() {

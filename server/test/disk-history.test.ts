@@ -97,6 +97,75 @@ test("sampling skips offline nodes and unreachable mounts and preserves hysteres
   }
 });
 
+test("sampling filters volatile runtime mounts and grouped rows before storing history and gauges", async (t) => {
+  const store = new DiskHistoryStore(":memory:", cfg);
+  t.after(() => store.close());
+  const rows = (fstype: string, count: number, runtime = false) => Array.from({ length: count }, (_, i) => ({
+    ...mount(85), fstype, runtime, mountpoint: `/${runtime ? "runtime/" : ""}${fstype}/${i}`,
+  }));
+  const real = [...rows("ext4", 3), ...rows("nfs", 1), ...rows("ext4", 2, true)];
+  const tmpAndNs = [...rows("tmpfs", 661, true), ...rows("nsfs", 1, true)];
+  const overlay = rows("overlay", 443, true);
+  const reportedSize = [...tmpAndNs, ...overlay.slice(0, 403), ...real];
+  assert.equal(reportedSize.length, 1071);
+  assert.equal(readCapacities({ mounts: reportedSize }).length, 6);
+  const mixed = [...tmpAndNs, ...overlay, ...real];
+  assert.equal(mixed.length, 1111);
+  const tmpfs = rows("tmpfs", 2).map((m, i) => ({ ...m, mountpoint: i === 0 ? "/" : "/tmp" }));
+  const group = { ...mount(85), fstype: "ext4", group: true, mountpoint: "/group" };
+  const otherRuntime = ["shm", "ramfs", "proc", "sysfs", "cgroup", "cgroup2", "devtmpfs", "squashfs"]
+    .flatMap((fstype) => rows(fstype, 1, true));
+  const sampler = new DiskSampler({
+    store, intervalMs: cfg.intervalMs, nodes: ["online"], writer: () => true, now: () => THEN,
+    read: async () => readCapacities({ mounts: [...mixed, ...tmpfs, group, ...otherRuntime] }),
+  });
+  t.after(() => sampler.stop());
+  await sampler.sample();
+  const range = { since: THEN, until: THEN, step: cfg.intervalMs };
+  for (const { mountpoint } of [...real, ...tmpfs]) {
+    assert.equal(store.history("online", mountpoint, range).points.length, 1, mountpoint);
+  }
+  for (const { mountpoint } of [...mixed.slice(0, -real.length), group, ...otherRuntime]) {
+    assert.equal(store.history("online", mountpoint, range).points.length, 0, mountpoint);
+  }
+  const metrics = store.metricLines(new Set(["online"]));
+  for (const gauge of ["used_bytes", "total_bytes", "used_ratio", "alert"]) {
+    assert.equal(metrics.filter((line) => line.startsWith(`filedeck_fs_${gauge}{`)).length, 8);
+  }
+});
+
+test("sampling caps storage and gauges at 200 mounts per node and logs once per cycle", async (t) => {
+  const store = new DiskHistoryStore(":memory:", cfg);
+  t.after(() => store.close());
+  const nodes = ["wide", "wider"];
+  const mountAt = (i: number) => `/disk-${String(i).padStart(3, "0")}`;
+  const logs: unknown[] = [];
+  const sampler = new DiskSampler({
+    store, intervalMs: cfg.intervalMs, nodes, writer: () => true, now: () => THEN,
+    read: async (node) => readCapacities({
+      mounts: Array.from({ length: node === "wide" ? 201 : 202 }, (_, i) => ({
+        ...mount(85), fstype: "ext4", mountpoint: mountAt(i),
+      })).reverse(),
+    }),
+    log: (message) => logs.push(message),
+  });
+  t.after(() => sampler.stop());
+  await sampler.sample();
+  assert.deepEqual(logs, ["capped at 200 filesystems per node: wide (201), wider (202)"]);
+  const range = { since: THEN, until: THEN, step: cfg.intervalMs };
+  const metrics = store.metricLines(new Set(nodes));
+  for (const node of nodes) {
+    for (let i = 0; i < 200; i++) {
+      assert.equal(store.history(node, mountAt(i), range).points.length, 1);
+    }
+    assert.equal(store.history(node, mountAt(200), range).points.length, 0);
+    assert.equal(store.history(node, mountAt(201), range).points.length, 0);
+    for (const gauge of ["used_bytes", "total_bytes", "used_ratio", "alert"]) {
+      assert.equal(metrics.filter((line) => line.startsWith(`filedeck_fs_${gauge}{node="${node}",`)).length, 200);
+    }
+  }
+});
+
 test("the hub polls mounts after readiness with its agent credential", { timeout: 5000 }, async (t) => {
   const dir = tempDir();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

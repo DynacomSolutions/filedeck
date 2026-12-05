@@ -2,6 +2,8 @@
 
 The hub reads the agents' mount lists every five minutes. It records total, used and free bytes for each filesystem. Bind mounts share one series. The poll includes real filesystems under runtime directories.
 
+The hub skips grouped rows and runtime pseudo-filesystems, and samples up to 200 mounts per node in mount-point order.
+
 The poll starts after the hub passes readiness. An offline node or an unreachable network mount contributes no sample. The poll uses filesystem capacity counters and starts no folder scan.
 
 The hub keeps the full sampling interval for seven days, down to a whole UTC hour. It keeps the last measured sample of each older UTC hour. The default retention is 90 days. The hourly records keep their original timestamps.
