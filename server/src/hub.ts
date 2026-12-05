@@ -1094,13 +1094,14 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
 
   // Reverse proxy: /api/nodes/<node>/<rest> -> <agent>/<rest>
   app.all("/api/nodes/:node/*", async (c) => {
-    // a node the caller may not use and one that does not exist look the same, so hidden node names stay hidden
-    if (!mayUse(c.req.param("node"))) return noAccess(c);
-    const base = agents.get(c.req.param("node"));
-    if (!base) return c.json({ error: "unknown node" }, 404);
     const url = new URL(c.req.url);
-    // the node segment is matched as sent: its decoded form can have another length
-    const rest = /^\/api\/nodes\/[^/]+(\/.*)$/.exec(url.pathname)?.[1] ?? "/";
+    // An entire dot segment would be normalised by the URL parser.
+    const [, segment, rest = "/"] = /^\/api\/nodes\/([^/]+)(\/.*)$/.exec(url.pathname) ?? [];
+    const node = segment === "~%2E" ? "." : segment === "~%2E%2E" ? ".." : c.req.param("node");
+    // a node the caller may not use and one that does not exist look the same, so hidden node names stay hidden
+    if (!mayUse(node)) return noAccess(c);
+    const base = agents.get(node);
+    if (!base) return c.json({ error: "unknown node" }, 404);
     // the agents' sign-in routes answer only the hub (they would be a way past its limiter)
     if (cfg.auth && isAgentAuthPath(rest)) return c.json({ error: "not found" }, 404);
     // Apply the same administrator check to diagnostics and the change stream.
@@ -1146,13 +1147,13 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     // With sign-in on, every proxied request is the account's until its answer body is over, whatever its method: when the account
     // changes it is cut (a body on its way up fails, so the agent or source drops a partial upload; the answer stops).
     const call = startCall(startsAgentJob(c.req.method, rest));
-    const sendTo = viewRest ? viewAgents.get(c.req.param("node"))! : base;
+    const sendTo = viewRest ? viewAgents.get(node)! : base;
     const target = call ? cuttableTarget(sendTo, call.signal) : sendTo;
     const cut = (res: Response) => (call ? cuttableResponse(res, call.signal, call.done) : res);
     try {
       if (isPasswordRoute(c.req.method, rest)) {
         // encrypted archives / PDFs: the vault supplies (and saves) the password
-        const r = await proxyWithVault({ vault, owner: cfg.auth ? vaultOwner() : undefined, ownerHolds: ownerHoldsFor(currentUser()), node: c.req.param("node"), target, method: c.req.method, rest, search: url.search, headers: init.headers as Headers, body: c.req.raw.body, signal: c.req.raw.signal });
+        const r = await proxyWithVault({ vault, owner: cfg.auth ? vaultOwner() : undefined, ownerHolds: ownerHoldsFor(currentUser()), node, target, method: c.req.method, rest, search: url.search, headers: init.headers as Headers, body: c.req.raw.body, signal: c.req.raw.signal });
         return cut(new Response(r.body, { status: r.status, headers: clean(r.headers, true) }));
       }
       const r = await target.fetch((viewRest ?? rest) + url.search, init);

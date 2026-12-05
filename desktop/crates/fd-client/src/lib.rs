@@ -195,15 +195,18 @@ pub struct ServerClient {
 impl ServerClient {
     pub fn new(base_url: impl Into<String>, token: Option<String>) -> Self {
         let trimmed = base_url.into().trim_end_matches('/').to_owned();
-        let agent: ureq::Agent = ureq::Agent::config_builder()
+        let token = token.filter(|t| !t.trim().is_empty());
+        let mut config = ureq::Agent::config_builder()
             .timeout_global(Some(REQUEST_TIMEOUT))
-            .http_status_as_error(false)
-            .build()
-            .into();
+            .http_status_as_error(false);
+        if token.is_some() {
+            // The redirect policy for Authorization does not cover X-Filedeck-Token.
+            config = config.max_redirects(0);
+        }
         Self {
             base_url: trimmed,
-            token: token.filter(|t| !t.trim().is_empty()),
-            agent,
+            token,
+            agent: config.build().into(),
         }
     }
 
@@ -219,6 +222,12 @@ impl ServerClient {
         }
         let mut resp = req.call().map_err(|e| ClientError::Http(e.to_string()))?;
         let status = resp.status().as_u16();
+        if resp.status().is_redirection() {
+            return Err(ClientError::Status {
+                status,
+                message: "Unexpected redirect".to_owned(),
+            });
+        }
         let body = resp
             .body_mut()
             .read_to_string()
@@ -249,6 +258,12 @@ impl ServerClient {
             .send_json(payload)
             .map_err(|e| ClientError::Http(e.to_string()))?;
         let status = resp.status().as_u16();
+        if resp.status().is_redirection() {
+            return Err(ClientError::Status {
+                status,
+                message: "Unexpected redirect".to_owned(),
+            });
+        }
         let body = resp
             .body_mut()
             .read_to_string()
@@ -288,6 +303,7 @@ impl Backend for ServerClient {
     }
 
     fn list_dir(&self, node: &str, path: &str) -> Result<Vec<FsEntry>, ClientError> {
+        let node = node_segment(node);
         let encoded_path = percent_encode(path);
         let env: ListEnvelope = self.get_json(&format!(
             "/api/nodes/{node}/api/fs/list?path={encoded_path}"
@@ -296,6 +312,7 @@ impl Backend for ServerClient {
     }
 
     fn du(&self, node: &str, path: &str) -> Result<Vec<DuEntry>, ClientError> {
+        let node = node_segment(node);
         let encoded_path = percent_encode(path);
         let env: DuEnvelope = self.get_json(&format!(
             "/api/nodes/{node}/api/du?path={encoded_path}&depth=1&cachedOnly=1"
@@ -304,10 +321,14 @@ impl Backend for ServerClient {
     }
 
     fn disk_pressure(&self, node: &str) -> Result<DiskPressureSnapshot, ClientError> {
-        self.get_json(&format!("/api/v1/disk-pressure?node={node}"))
+        self.get_json(&format!(
+            "/api/v1/disk-pressure?node={}",
+            encode_component(node)
+        ))
     }
 
     fn cleanup_candidates(&self, node: &str) -> Result<Vec<CleanupGroup>, ClientError> {
+        let node = node_segment(node);
         self.get_json(&format!("/api/nodes/{node}/api/v1/mac/cleanup-candidates"))
     }
 
@@ -321,13 +342,31 @@ impl Backend for ServerClient {
     }
 }
 
+fn node_segment(node: &str) -> String {
+    // The hub recognises these spellings before decoding the route parameter.
+    match node {
+        "." => "~%2E".to_owned(),
+        ".." => "~%2E%2E".to_owned(),
+        _ => encode_component(node),
+    }
+}
+
+fn encode_component(input: &str) -> String {
+    encode_uri(input, false)
+}
+
 fn percent_encode(input: &str) -> String {
+    encode_uri(input, true)
+}
+
+fn encode_uri(input: &str, keep_slash: bool) -> String {
     let mut out = String::with_capacity(input.len());
     for b in input.bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 out.push(b as char);
             }
+            b'/' if keep_slash => out.push('/'),
             _ => {
                 out.push_str(&format!("%{b:02X}"));
             }
@@ -489,6 +528,115 @@ impl Backend for MockBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    fn mock_http(
+        listener: TcpListener,
+        response: String,
+    ) -> std::thread::JoinHandle<std::io::Result<String>> {
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept()?;
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+            let mut reader = BufReader::new(&stream);
+            let mut request = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line)? == 0 || line == "\r\n" {
+                    break;
+                }
+                request.push_str(&line);
+            }
+            stream.write_all(response.as_bytes())?;
+            Ok(request)
+        })
+    }
+
+    #[test]
+    fn authenticated_request_does_not_redirect_the_token_to_another_origin()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let destination = TcpListener::bind("127.0.0.1:0")?;
+        destination.set_nonblocking(true)?;
+        let origin = TcpListener::bind("127.0.0.1:0")?;
+        let base = format!("http://{}", origin.local_addr()?);
+        let redirect = mock_http(
+            origin,
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{}/api/nodes\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                destination.local_addr()?
+            ),
+        );
+        let client = ServerClient::new(base, Some("test-credential".to_owned()));
+        assert!(matches!(
+            client.list_nodes(),
+            Err(ClientError::Status { status: 302, .. })
+        ));
+        let request = redirect.join().map_err(|_| "mock server panicked")??;
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("x-filedeck-token: test-credential\r\n")
+        );
+        assert!(
+            matches!(destination.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn node_names_use_one_safe_segment_on_the_wire() -> Result<(), Box<dyn std::error::Error>> {
+        for (node, segment, query) in [
+            (
+                "Studio / α",
+                "Studio%20%2F%20%CE%B1",
+                "Studio%20%2F%20%CE%B1",
+            ),
+            ("%2F", "%252F", "%252F"),
+            (".", "~%2E", "."),
+            ("..", "~%2E%2E", ".."),
+            ("~.", "~.", "~."),
+        ] {
+            for (route, body) in [
+                (format!("/api/nodes/{segment}/api/fs/list?path=/"), "{}"),
+                (
+                    format!("/api/nodes/{segment}/api/du?path=/&depth=1&cachedOnly=1"),
+                    "{}",
+                ),
+                (
+                    format!("/api/nodes/{segment}/api/v1/mac/cleanup-candidates"),
+                    "[]",
+                ),
+                (format!("/api/v1/disk-pressure?node={query}"), "{}"),
+            ] {
+                let listener = TcpListener::bind("127.0.0.1:0")?;
+                let client =
+                    ServerClient::new(format!("http://{}/filedeck", listener.local_addr()?), None);
+                let server = mock_http(
+                    listener,
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    ),
+                );
+                if route.contains("/api/fs/list") {
+                    client.list_dir(node, "/")?;
+                } else if route.contains("/api/du") {
+                    client.du(node, "/")?;
+                } else if route.contains("/cleanup-candidates") {
+                    client.cleanup_candidates(node)?;
+                } else {
+                    // This mock omits pressure fields. The assertion checks the request.
+                    let _ = client.disk_pressure(node);
+                }
+                let request = server.join().map_err(|_| "mock server panicked")??;
+                assert_eq!(
+                    request.lines().next(),
+                    Some(format!("GET /filedeck{route} HTTP/1.1").as_str())
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn format_bytes_uses_iec_units() {
