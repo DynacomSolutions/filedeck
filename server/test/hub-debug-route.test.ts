@@ -10,7 +10,7 @@ import { loadConfig } from "../src/config.ts";
  * call at the agent, which lets a debug route through without a claim. So the hub itself answers 403 to /api/nodes/<node>/api/debug/* unless the caller is a signed-in
  * administrator, and always with sign-in off. The fake agent below answers 200 to everything and records the paths it is asked for: a refused call must never arrive.
  */
-async function fixture(t: { after(fn: () => void): void }, auth: boolean) {
+async function fixture(t: { after(fn: () => void): void }, auth: boolean, names = ["alpha"]) {
   const reached: string[] = [];
   const url = await new Promise<string>((resolve) => {
     const s = serve({ port: 0, hostname: "127.0.0.1", fetch: (req) => {
@@ -19,7 +19,7 @@ async function fixture(t: { after(fn: () => void): void }, auth: boolean) {
     } }, () => resolve(`http://127.0.0.1:${(s.address() as AddressInfo).port}`));
     t.after(() => s.close());
   });
-  const hub = createHub(loadConfig({ FILEDECK_MODE: "hub", NODES: `alpha=${url}`, ...(auth ? { FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: "agent-secret", FILEDECK_ADMINS: "operator" } : {}),
+  const hub = createHub(loadConfig({ FILEDECK_MODE: "hub", NODES: names.map((name) => `${name}=${url}`).join(","), ...(auth ? { FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: "agent-secret", FILEDECK_ADMINS: "operator" } : {}),
     FILEDECK_VAULT_FILE: ":memory:", FILEDECK_AUTH_FILE: ":memory:", FILEDECK_JOBS_FILE: ":memory:", FILEDECK_PUSH_FILE: ":memory:" }));
   t.after(() => hub.close());
   const sys = (name: string) => ({ cookie: `__Host-filedeck=${hub.auth!.sessions.create("sys", name)}` });
@@ -29,6 +29,32 @@ async function fixture(t: { after(fn: () => void): void }, auth: boolean) {
   };
   return { hub, reached, sys, virt };
 }
+
+test("hub resolves escaped node segments before it checks grants", async (t) => {
+  const cases = [
+    ["dot-nodes/@.", "."], ["dot-nodes/@..", ".."],
+    ["nodes/%40.", "@."], ["nodes/%40..", "@.."],
+    ["nodes/@.", "@."], ["nodes/@..", "@.."],
+    ["nodes/Studio%20%2F%20%CE%B1", "Studio / α"], ["nodes/%252F", "%2F"],
+  ] as const;
+  const names = [...new Set(cases.map(([, name]) => name))];
+  const f = await fixture(t, true, names);
+  const info = await f.hub.request("/api/info", { headers: f.sys("operator") });
+  assert.equal((await info.json() as { dotNodeRoutes?: boolean }).dotNodeRoutes, true);
+  assert.equal(info.headers.get("cache-control"), "no-store");
+  assert.equal((await f.hub.request("/api/dot-nodes/%40./api/fs/list", { headers: f.sys("operator") })).status, 403);
+  for (const [index, permitted] of names.entries()) {
+    const user = `route-user-${index}`;
+    f.hub.auth!.accounts.create({ name: user, password: "route-password", admin: false, nodes: {
+      [permitted]: { runAs: "guest", grants: [{ path: "/srv/share", write: false }] },
+    } });
+    const cookie = `__Host-filedeck=${f.hub.auth!.sessions.create("virt", user)}`;
+    for (const [segment, name] of cases) {
+      const result = await f.hub.request(`/api/${segment}/api/fs/list?path=/srv/share`, { headers: { cookie } });
+      assert.equal(result.status, name === permitted ? 200 : 403, `${segment} with grant for ${permitted}`);
+    }
+  }
+});
 
 const PATHS = [
   "/api/nodes/alpha/api/debug/heap",

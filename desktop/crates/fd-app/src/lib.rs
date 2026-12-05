@@ -21,6 +21,7 @@ pub mod local_fs;
 pub mod mobile;
 pub mod multiwin;
 pub mod panelbar;
+mod share_qr;
 pub mod sharing;
 pub mod sidebar;
 pub mod state;
@@ -112,6 +113,8 @@ rune::android_main!(start);
 mod layout_tests;
 #[cfg(test)]
 mod parity_tests;
+#[cfg(all(test, not(target_os = "ios")))]
+mod share_qr_tests;
 #[cfg(test)]
 mod sharing_tests;
 #[cfg(test)]

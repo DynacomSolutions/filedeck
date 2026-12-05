@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
+use fd_client::share_link::ShareLink;
 use fd_client::{
     Backend, CleanupGroup, DiskPressureSnapshot, DuEntry, FsEntry, MockBackend, MountInfo,
     NodeInfo, ServerClient,
@@ -26,10 +27,12 @@ use crate::local_fs::{self, LocalBackend};
 use crate::multiwin::{
     self, ExeSpawner, Incoming, Ipc, Peers, Spawner, TabSpec, TearOutcome, Transport,
 };
+use crate::share_qr::SharePanel;
 use crate::sharing::{self, ShareHost, ShareRun, ShareSpec, SharingLock, SharingStateFile};
 use crate::worker::{Job, Jobs, Payload, Request, Response, Ticket};
 use crate::workspace::{DropTarget, Dropped, Geometry, PanelId, Side, TabId, Workspace};
 
+mod share_links;
 mod shell;
 pub use shell::{Pane, PanelMenu, SortKey, ThemeMode};
 
@@ -186,6 +189,9 @@ pub struct ViewData {
     pub search_open: bool,
     /// The preview or properties pane under the table.
     pub pane: Pane,
+    pub(crate) share_panel: Option<Result<SharePanel, String>>,
+    pub(crate) show_licences: bool,
+    required_node: Option<String>,
     /// Stops the size walk of this tab. Set when the tab moves on or closes.
     walk_cancel: Option<Arc<AtomicBool>>,
 }
@@ -228,6 +234,9 @@ impl Default for ViewData {
             show_hidden: true,
             search_open: false,
             pane: Pane::None,
+            share_panel: None,
+            show_licences: false,
+            required_node: None,
             walk_cancel: None,
         }
     }
@@ -364,6 +373,14 @@ pub struct AppState {
     /// The "Share this device with this server" switch of the Add Server form.
     pub server_share_local: bool,
     pub form_error: Option<String>,
+    imported_link: Option<ShareLink>,
+    pub(crate) qr_credentials_cleared: bool,
+    qr_serial: u64,
+    qr_scan: Option<(TabId, u64)>,
+    #[cfg(target_os = "ios")]
+    ios_qr_picker: Option<u64>,
+    #[cfg(target_os = "ios")]
+    ios_share_copy: Option<String>,
     pub confirm_remove: Option<String>,
 
     /// The connection and the nodes of every saved server, for the sidebar.
@@ -501,6 +518,14 @@ impl AppState {
             agent_edits: BTreeMap::new(),
             server_share_local: false,
             form_error: None,
+            imported_link: None,
+            qr_credentials_cleared: false,
+            qr_serial: 0,
+            qr_scan: None,
+            #[cfg(target_os = "ios")]
+            ios_qr_picker: None,
+            #[cfg(target_os = "ios")]
+            ios_share_copy: None,
             confirm_remove: None,
             servers_live: BTreeMap::new(),
             local_home: local::default_shared_path(),
@@ -719,6 +744,11 @@ impl AppState {
         self.views.entry(id).or_default()
     }
 
+    pub(crate) fn toggle_licences(&mut self) {
+        let view = self.vm();
+        view.show_licences = !view.show_licences;
+    }
+
     // ---- job plumbing -------------------------------------------------
 
     fn send(&mut self, tab: TabId, job: Job) {
@@ -787,6 +817,10 @@ impl AppState {
             mut payload,
         } = resp;
         match payload {
+            Payload::ScanQr(serial, result) => {
+                self.apply_qr_scan(view, serial, result);
+                return;
+            }
             Payload::ServerNodes(id, r) => {
                 self.apply_server_nodes(&id, r);
                 return;
@@ -812,7 +846,7 @@ impl AppState {
             return;
         }
         match payload {
-            Payload::ServerNodes(..) | Payload::DeviceMounts(_) => {}
+            Payload::ServerNodes(..) | Payload::DeviceMounts(_) | Payload::ScanQr(..) => {}
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             Payload::UpdateChecked(_) | Payload::UpdateStage(_) | Payload::UpdateDone(_) => {}
             Payload::DuPart(t, rows) => {
@@ -841,6 +875,19 @@ impl AppState {
                 v.loading_nodes = false;
                 match r {
                     Ok(nodes) => {
+                        if let Some(required) = &v.required_node
+                            && !nodes.iter().any(|node| &node.name == required)
+                        {
+                            v.nodes = nodes;
+                            v.selected_node = None;
+                            v.conn = Conn::Connected;
+                            self.last_error =
+                                Some(format!("This server does not list the device {required}."));
+                            return;
+                        }
+                        if let Some(required) = v.required_node.take() {
+                            v.selected_node = Some(required);
+                        }
                         let keep = v
                             .selected_node
                             .as_ref()
@@ -1020,6 +1067,10 @@ impl AppState {
     /// node and folder stay.
     pub fn set_tab(&mut self, tab: Tab) {
         let id = self.cur_id();
+        if self.tab() == Tab::AddServer && tab != Tab::AddServer {
+            self.qr_scan = None;
+        }
+        self.vm().share_panel = None;
         self.ws.set_kind(id, tab);
         self.confirm_remove = None;
         self.drawer_open = false;
@@ -1179,6 +1230,16 @@ impl AppState {
 
     /// [`AppState::select_source`] that also opens a node and a folder, for a tab that moved here.
     fn select_source_at(&mut self, source: Source, node: Option<String>, path: String) {
+        self.select_endpoint(source, node, path, false);
+    }
+
+    fn select_endpoint(
+        &mut self,
+        source: Source,
+        node: Option<String>,
+        path: String,
+        require_node: bool,
+    ) {
         self.drawer_open = false;
         self.panel_menu = None;
         if source == Source::Local {
@@ -1197,6 +1258,7 @@ impl AppState {
                 watched: None,
             }];
             v.selected_node = Some(name);
+            v.required_node = None;
             v.current_path = path;
             v.reset_node_data();
             self.last_error = None;
@@ -1213,6 +1275,7 @@ impl AppState {
         v.backend = Some(backend);
         v.source = Some(source.clone());
         v.nodes.clear();
+        v.required_node = if require_node { node.clone() } else { None };
         v.selected_node = node;
         v.current_path = path;
         v.reset_node_data();
@@ -1247,6 +1310,12 @@ impl AppState {
         );
     }
 
+    fn open_imported_node(&mut self, server: String, node: String) {
+        let id = self.cur_id();
+        self.ws.set_kind(id, Tab::Browse);
+        self.select_endpoint(Source::Server(server), Some(node), "/".to_owned(), true);
+    }
+
     /// Opens the private storage of the app, for when the shared storage is not allowed.
     pub fn open_app_storage(&mut self) {
         let Some(dir) = local_fs::app_storage_dir() else {
@@ -1267,6 +1336,7 @@ impl AppState {
         let v = self.vm();
         v.generation += 1;
         v.selected_node = Some(name);
+        v.required_node = None;
         v.current_path = "/".to_owned();
         v.reset_node_data();
         self.set_tab(Tab::Browse);
@@ -1377,24 +1447,44 @@ impl AppState {
         self.server_agent_token = TextEdit::new("");
         self.server_share_local = false;
         self.form_error = None;
+        self.imported_link = None;
+        self.qr_scan = None;
+        self.qr_credentials_cleared = false;
         self.set_tab(Tab::AddServer);
     }
 
     pub fn cancel_add_server(&mut self) {
         self.form_error = None;
+        self.imported_link = None;
         self.set_tab(Tab::Devices);
     }
 
     /// Validates the form and saves the server. The sidebar lists it and loads its nodes.
     pub fn submit_server(&mut self) {
-        let address = match normalise_address(&self.server_address.text) {
+        if self.qr_scan_active(self.cur_id()) {
+            return;
+        }
+        let imported = self
+            .imported_link
+            .as_ref()
+            .filter(|link| self.server_address.text.trim() == link.url());
+        let node = imported.and_then(ShareLink::node).map(str::to_owned);
+        let base = imported.map_or(self.server_address.text.as_str(), ShareLink::base_url);
+        let address = match normalise_address(base) {
             Ok(a) => a,
             Err(e) => {
                 self.form_error = Some(e);
                 return;
             }
         };
-        if self.config.servers.iter().any(|s| s.address == address) {
+        if let Some(saved) = self.config.servers.iter().find(|s| s.address == address) {
+            if let Some(node) = &node {
+                let id = saved.id.clone();
+                self.form_error = None;
+                self.imported_link = None;
+                self.open_imported_node(id, node.clone());
+                return;
+            }
             self.form_error = Some("That server is already saved".to_owned());
             return;
         }
@@ -1429,11 +1519,15 @@ impl AppState {
             share_port: None,
         });
         self.form_error = None;
+        self.imported_link = None;
         self.save_config();
         let tab = self.cur_id();
         self.ws.set_kind(tab, Tab::Devices);
         self.fetch_server_nodes(&id);
         self.sync_sharing();
+        if let Some(node) = node {
+            self.open_imported_node(id, node);
+        }
     }
 
     /// Turns the sharing of this device with one server on or off. Sharing is automatic: on

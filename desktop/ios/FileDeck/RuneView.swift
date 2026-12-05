@@ -9,6 +9,7 @@ final class RuneView: UIView {
     private var displayLink: CADisplayLink?
     private var lastSize = CGSize.zero
     private var lastScale: CGFloat = 0
+    var pickQr: ((UInt64) -> Void)?
 
     private var metalLayer: CAMetalLayer { layer as! CAMetalLayer }
 
@@ -80,6 +81,28 @@ final class RuneView: UIView {
     @objc private func tick() {
         guard let handle else { return }
         _ = fd_ios_frame(handle)
+        let request = fd_ios_take_qr_picker(handle)
+        if request != 0 { pickQr?(request) }
+        let count = copyBuffer.withUnsafeMutableBufferPointer {
+            fd_ios_take_share_copy(handle, $0.baseAddress, $0.count)
+        }
+        if count > 0 {
+            UIPasteboard.general.string = String(decoding: copyBuffer.prefix(count), as: UTF8.self)
+        }
+    }
+
+    // A validated name and its encoded node path fit in this buffer.
+    private var copyBuffer = [UInt8](repeating: 0, count: 8192)
+
+    func finishQr(_ request: UInt64, kind: UInt8, data: Data? = nil) -> Bool {
+        guard let handle else { return false }
+        if let data {
+            return data.withUnsafeBytes { bytes in
+                fd_ios_qr_result(handle, request, kind, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
+            }
+        } else {
+            return fd_ios_qr_result(handle, request, kind, nil, 0)
+        }
     }
 
     // Metal refuses drawables while the app is in the background.

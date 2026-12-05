@@ -34,7 +34,7 @@ const AUDIT_BODY = 256 * 1024;
 
 /** The path as the agent sees it: a hub request for `/api/nodes/<node>/<rest>` is judged by `<rest>`. */
 export function agentPath(p: string): string {
-  const m = /^\/api\/nodes\/[^/]+(\/.*)$/.exec(p);
+  const m = /^\/api\/(?:nodes\/[^/]+|dot-nodes\/@\.{1,2})(\/.*)$/.exec(p);
   return m ? (m[1] as string) : p;
 }
 
