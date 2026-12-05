@@ -264,10 +264,8 @@ impl ServerClient {
         let dot_node = matches!(node, "." | "..");
         let route = if dot_node {
             // An older hub can interpret the marker as a literal node name.
-            let supported = self
-                .get_json_with_policy::<HubInfo>("/api/info", false)
-                .is_ok_and(|info| info.dot_node_routes);
-            if !supported {
+            let info = self.get_json_with_policy::<HubInfo>("/api/info", false)?;
+            if !info.dot_node_routes {
                 return Err(ClientError::DotNodeUnsupported);
             }
             format!("/api/dot-nodes/@{node}")
@@ -702,6 +700,40 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn dot_node_probe_preserves_auth_and_json_errors() -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let client = ServerClient::new(format!("http://{}", listener.local_addr()?), None);
+        let server = mock_http(
+            listener,
+            "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_owned(),
+        );
+        assert!(matches!(
+            client.list_dir(".", "/"),
+            Err(ClientError::Status { status: 401, .. })
+        ));
+        assert_eq!(
+            server
+                .join()
+                .map_err(|_| "mock server panicked")??
+                .lines()
+                .next(),
+            Some("GET /api/info HTTP/1.1")
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let client = ServerClient::new(format!("http://{}", listener.local_addr()?), None);
+        let server = mock_json(listener, vec![r#"{"dotNodeRoutes":"true"}"#]);
+        assert!(matches!(
+            client.list_dir("..", "/"),
+            Err(ClientError::Json(_))
+        ));
+        let requests = server.join().map_err(|_| "mock server panicked")??;
+        assert_eq!(requests[0].lines().next(), Some("GET /api/info HTTP/1.1"));
         Ok(())
     }
 
