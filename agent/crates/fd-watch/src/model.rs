@@ -51,6 +51,7 @@ pub struct WatchConfig {
     /// the agent's root (`/` on a Mac)
     pub root: String,
     pub mounts: MountSource,
+    pub kubelet_pods_dir: String,
     /// folder names or globs (`node_modules`, `.git/objects`) whose changes never reach the size store (events still go to the bus)
     pub exclude: Vec<String>,
     /// the agent's own state (journal, store files): never reported

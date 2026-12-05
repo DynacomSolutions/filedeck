@@ -731,6 +731,7 @@ mod tests {
         WatchConfig {
             root: "/".into(),
             mounts: MountSource { table: None },
+            kubelet_pods_dir: String::new(),
             exclude: vec!["node_modules".into()],
             ignore: Arc::new(|p: &str| p.starts_with("/state")),
             saved,

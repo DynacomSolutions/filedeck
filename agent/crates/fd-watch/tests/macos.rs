@@ -79,6 +79,7 @@ fn config(root: &Path, saved: Vec<SavedId>, since: Option<i64>) -> WatchConfig {
     WatchConfig {
         root: root.to_str().unwrap().to_owned(),
         mounts: MountSource { table: None },
+        kubelet_pods_dir: String::new(),
         exclude: vec![],
         ignore: Arc::new(|_| false),
         saved,

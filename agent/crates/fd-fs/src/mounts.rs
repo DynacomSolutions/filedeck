@@ -691,16 +691,6 @@ impl FillMountPolicy {
                 return Ok(false);
             }
             match std::fs::symlink_metadata(mount_path(root, point)) {
-                Ok(m)
-                    if self
-                        .mount(point)
-                        .and_then(FillMount::dev)
-                        .is_some_and(|dev| dev != m.dev()) =>
-                {
-                    Err(std::io::Error::other(format!(
-                        "the mount changed at {point}"
-                    )))
-                }
                 Ok(m) if m.is_dir() => {
                     stat = Some(m);
                     Ok(true)

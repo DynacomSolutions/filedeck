@@ -263,6 +263,7 @@ impl Watching {
             mounts: fd_fs::MountSource {
                 table: self.cfg.proc_mounts.clone(),
             },
+            kubelet_pods_dir: self.cfg.kubelet_pods_dir.clone(),
             exclude: fd_watch::parse_exclude(&self.cfg.size_exclude),
             ignore: Arc::new(move |p: &str| own.is_own(p)),
             saved: store.saved_ids().unwrap_or_default(),

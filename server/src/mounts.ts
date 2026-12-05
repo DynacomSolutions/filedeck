@@ -304,10 +304,6 @@ export async function fillMountPolicy(root: string, procMounts: string, kubeletP
       return Number(((major & 0xfffn) << 8n) | ((major & ~0xfffn) << 32n)
         | (minor & 0xffn) | ((minor & ~0xffn) << 12n));
     },
-    matches: (p: string, dev: number) => {
-      const expected = mount(p)?.dev;
-      return !expected || mountDevice(BigInt(dev)) === expected;
-    },
   };
 }
 export type FillMountPolicy = Awaited<ReturnType<typeof fillMountPolicy>>;
@@ -329,13 +325,12 @@ export async function fillDirectory(root: string, virtual: string, policy: FillM
       if (code === "ENOENT" || code === "ENOTDIR") return;
       throw e;
     }
-    if (!policy.matches(point, stat.dev)) throw new Error(`the mount changed at ${point}`);
     if (!stat.isDirectory()) return;
   }
   return stat;
 }
 
-/** Linux's st_dev layout, for checking that the mount table entry still matches the visible directory. */
+/** Convert Linux st_dev to the major and minor format in mountinfo. */
 export function mountDevice(dev: bigint): string {
   return `${((dev >> 8n) & 0xfffn) | ((dev >> 32n) & ~0xfffn)}:${(dev & 0xffn) | ((dev >> 12n) & 0xffffff00n)}`;
 }
