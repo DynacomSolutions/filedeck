@@ -243,9 +243,11 @@ Set `FILEDECK_SQLITE_FENCE_FILE` to the same file on the SQLite volume for every
 Complete the rollout with this setting before you start the cutover. Keep the state file and its companion lock in a protected directory.
 The controller publishes `sqlite-writable\n` or `fenced\n` by atomic replacement. Sync the replacement file and its parent directory.
 Missing or unknown state denies writes, including on restart.
-Keep the companion `<fence-file>.lock.sqlite` at the same path and inode while any hub is running.
+Keep both companion files at the same paths and inodes while any hub runs.
+The files are `<fence-file>.lock.sqlite` and `<fence-file>.lock.sqlite.writers`.
 The controller must get a successful `sqliteWriteFence(file).drained()` result before it records the final write sequence.
-Every admitted writer holds the companion lock through commit or rollback. The controller checks that it can acquire the same lock.
+Every admitted writer holds the companion lock through commit or rollback. Each writable connection holds a shared lock on the writer registry until it closes.
+The controller must acquire both locks in exclusive mode before it confirms the drain.
 Hub file jobs retain the lock until the admitted agent mutation returns and SQLite records its checkpoint.
 Jobs pause before the next agent request when the fence closes. The controller reports a pending drain while that work or its checkpoint remains active.
 Use a volume with working SQLite file locks. Restart any hub started in read-only mode after a confirmed return to SQLite writes.

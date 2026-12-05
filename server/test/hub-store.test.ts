@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { chmodSync, chownSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -16,7 +17,7 @@ import { migrations, MIGRATION_LOCK } from "../src/hub-store/schema.ts";
 import { createHub } from "../src/hub.ts";
 import { COOKIE } from "../src/auth/routes.ts";
 import { DiskHistoryStore } from "../src/disk-history.ts";
-import { guardSqliteWrites, SqliteWriteUnavailable } from "../src/hub-store/sqlite-fence.ts";
+import { openHubSqlite, SqliteWriteUnavailable } from "../src/hub-store/sqlite-fence.ts";
 import { readPostgresFile } from "../src/hub-store/settings.ts";
 import { JobStore } from "../src/job-store.ts";
 import { setTimeout as delay } from "node:timers/promises";
@@ -127,13 +128,13 @@ function fenceFixture(t: Parameters<typeof fixture>[0]) {
   return { file, publish };
 }
 
-test("the cutover waits for a SQLite transaction paused across the fence", (t) => {
+test("the cutover waits for a SQLite transaction paused across the fence", async (t) => {
   const { file, publish } = fenceFixture(t);
   const writer = sqliteWriteFence(file("state"));
   const controller = sqliteWriteFence(file("state"));
   assert.equal(writer.allowsWrites(), false);
   publish("sqlite-writable\n");
-  const db = guardSqliteWrites(new DatabaseSync(file("store")), writer.admission, false);
+  const db = openHubSqlite(file("store"), { admission: writer.admission, readOnly: false });
   t.after(() => db.close());
   db.exec("CREATE TABLE data (value integer)");
   for (const finish of ["COMMIT", "ROLLBACK"]) {
@@ -142,7 +143,7 @@ test("the cutover waits for a SQLite transaction paused across the fence", (t) =
     publish("fenced\n");
     assert.equal(controller.drained(), false);
     db.exec(finish);
-    assert.equal(controller.drained(), true);
+    while (!controller.drained()) await delay(5, undefined, { signal: t.signal });
     assert.throws(() => db.prepare("INSERT INTO data VALUES (2)").run(), SqliteWriteUnavailable);
     assert.deepEqual(db.prepare("SELECT value FROM data").all().map(({ value }) => value), [1]);
     publish("sqlite-writable\n");
@@ -152,22 +153,46 @@ test("the cutover waits for a SQLite transaction paused across the fence", (t) =
   assert.throws(() => db.exec("DELETE FROM data"), SqliteWriteUnavailable);
 });
 
-test("the fence rejects the first write of a deferred SQLite transaction", (t) => {
+test("the fence rejects the first write of a deferred SQLite transaction", async (t) => {
   const { file, publish } = fenceFixture(t);
   const writer = sqliteWriteFence(file("state"));
   const controller = sqliteWriteFence(file("state"));
   publish("sqlite-writable\n");
-  const db = guardSqliteWrites(new DatabaseSync(file("store")), writer.admission, false);
+  const db = openHubSqlite(file("store"), { admission: writer.admission, readOnly: false });
   t.after(() => db.close());
   db.exec("CREATE TABLE data (value integer)");
   const insert = db.prepare("INSERT INTO data VALUES (1)");
   db.exec("BEGIN");
   assert.deepEqual(db.prepare("SELECT * FROM data").all(), []);
   publish("fenced\n");
-  assert.equal(controller.drained(), true);
+  assert.equal(controller.drained(), false);
   assert.throws(() => insert.run(), SqliteWriteUnavailable);
   db.exec("COMMIT");
+  while (!controller.drained()) await delay(5, undefined, { signal: t.signal });
   assert.deepEqual(db.prepare("SELECT * FROM data").all(), []);
+});
+
+test("SQLite data and WAL bytes stay unchanged after the final snapshot", { timeout: 5000 }, async (t) => {
+  const { file, publish } = fenceFixture(t);
+  const controller = sqliteWriteFence(file("state"));
+  const access = { admission: sqliteWriteFence(file("state")).admission, readOnly: false };
+  publish("sqlite-writable\n");
+  const db = openHubSqlite(file("store"), access);
+  db.exec("PRAGMA journal_mode = WAL; CREATE TABLE data (value integer); INSERT INTO data VALUES (1)");
+  const read = db.prepare("SELECT value FROM data");
+  assert.equal(existsSync(file("store-wal")), true);
+  publish("fenced\n");
+  assert.equal(controller.drained(), false);
+  while (!controller.drained()) await delay(5, undefined, { signal: t.signal });
+  const hash = () => ["store", "store-wal", "store-shm"].map((name) => existsSync(file(name))
+    ? createHash("sha256").update(readFileSync(file(name))).digest("hex") : undefined);
+  const snapshot = hash();
+  assert.equal(read.get()?.value, 1);
+  db.close();
+  const restarted = openHubSqlite(file("store"), { ...access, readOnly: true });
+  assert.equal(restarted.prepare("SELECT value FROM data").get()?.value, 1);
+  restarted.close();
+  assert.deepEqual(hash(), snapshot);
 });
 
 test("drain waits for a running delete and its durable checkpoint", { timeout: 5000 }, async (t) => {
@@ -348,7 +373,8 @@ test("signed-in reads use all five SQLite stores during the fence and after rest
 
   now += 65_000;
   publish("fenced\n");
-  assert.equal(sqliteWriteFence(file("state")).drained(), true);
+  const controller = sqliteWriteFence(file("state"));
+  while (!controller.drained()) await delay(5, undefined, { signal: t.signal });
   const read = async () => {
     assert.equal((await request("/readyz")).status, 200);
     const me = await request("/api/auth/me");
