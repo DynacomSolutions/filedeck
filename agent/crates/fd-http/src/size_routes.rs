@@ -99,11 +99,19 @@ fn top_consumers(
         .store
         .get(virtual_path)?
         .is_some_and(|row| row.scanned_at > 0 && row.dev == dev && row.ino == stat.ino() as f64);
+    const PASSWD_LIMIT: usize = 1024 * 1024;
     let mut passwd = String::new();
     if let Ok(fd) = fd_fs::resolve_read(root, "/etc/passwd").and_then(|r| r.open_read()) {
         let file = fs::File::from(fd);
-        if file.metadata().is_ok_and(|m| m.is_file()) {
-            let _ = file.take(1024 * 1024).read_to_string(&mut passwd);
+        if file
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() <= PASSWD_LIMIT as u64)
+            && !file
+                .take(PASSWD_LIMIT as u64 + 1)
+                .read_to_string(&mut passwd)
+                .is_ok_and(|bytes| bytes <= PASSWD_LIMIT)
+        {
+            passwd.clear();
         }
     }
     let mut names = HashMap::new();
