@@ -1,6 +1,7 @@
 import type { DiskHistoryStore } from "./disk-history.ts";
 import { readCapacities } from "./disk-history.ts";
-import { DAY, type DiskHistoryConfig } from "./disk-history-types.ts";
+import type { DiskOverviewSources } from "./disk-overview-sources.ts";
+import type { DiskHistoryConfig } from "./disk-history-types.ts";
 import { isDataMount } from "./mounts.ts";
 
 export interface DiskConsumer {
@@ -30,10 +31,6 @@ const emptyHistory: History = {
 };
 const unavailable: DiskConsumers = { state: "unavailable", children: [], largestChildChildren: [], truncated: false };
 
-// Later sources can supply these fields without changing the overview route.
-function cleanupEvents(_node: string, _sinceMs: number): unknown[] { return []; }
-function macMetrics(): null { return null; }
-
 export function diskState(percent: number | null, hasHistory: boolean, cfg: DiskHistoryConfig) {
   if (percent === null || !hasHistory) return "no data";
   if (percent >= cfg.highPercent) return "red";
@@ -61,54 +58,62 @@ async function readConsumers(call: AgentCall, node: string, mount: Mount, signal
   }
 }
 
+async function readStorage(
+  node: string, at: number, cfg: DiskHistoryConfig, store: DiskHistoryStore, call: AgentCall, signal: AbortSignal, checkMountRead: boolean,
+) {
+  const missing = { state: "no data" as const, mounts: [] };
+  let mounts: Mount[];
+  try {
+    const res = await call(node, "/api/mounts?all=1", { headers: { "accept-encoding": "identity" }, signal });
+    if (!res.ok) {
+      await res.body?.cancel();
+      return { ...missing, error: res.status >= 500 ? "agent unavailable" : "mounts unavailable" };
+    }
+    mounts = readCapacities(await res.json()).filter(isDataMount);
+  } catch {
+    return { ...missing, error: "agent unreachable" };
+  }
+  let consumerError = false;
+  const overview = [];
+  for (let i = 0; i < mounts.length; i += 4) {
+    overview.push(...await Promise.all(mounts.slice(i, i + 4).map(async (mount) => {
+      const hasCapacity = !mount.unreachable && mount.total > 0;
+      const percent = hasCapacity ? mount.used / mount.total * 100 : null;
+      const result = hasCapacity ? await readConsumers(call, node, mount, signal) : undefined;
+      consumerError ||= result?.error === true;
+      // The du path check supplies the same read check as the disk history route.
+      const { alert, day, week } = hasCapacity && (!checkMountRead || result?.readable)
+        ? store.overviewHistory(node, mount, at) : emptyHistory;
+      return {
+        path: mount.mountpoint, device: mount.device, percent,
+        size: hasCapacity ? mount.total : null,
+        used: hasCapacity ? mount.used : null,
+        free: hasCapacity ? mount.free : null,
+        state: diskState(percent, week.points.length > 0, cfg),
+        alert: week.points.length ? alert : null, day, week, consumers: result?.consumers ?? unavailable,
+      };
+    })));
+  }
+  return {
+    mounts: overview,
+    state: overview.some((m) => m.state !== "no data") ? "ok" as const : "no data" as const,
+    ...(consumerError ? { error: "stored sizes unavailable for one or more mounts" } : {}),
+  };
+}
+
 export async function diskOverview(
   nodes: readonly string[], at: number, cfg: DiskHistoryConfig, store: DiskHistoryStore, call: AgentCall, signal: AbortSignal, checkMountRead = false,
+  sources?: DiskOverviewSources, includeCleanup = true,
 ) {
   return {
     at,
     nodes: await Promise.all(nodes.map(async (node) => {
-      const base = {
-        node, cleanup: cleanupEvents(node, at - DAY),
-        ...(node === "macbook-m3-max" ? { mac: macMetrics() } : {}),
-      };
-      const missing = { ...base, state: "no data" as const, mounts: [] };
-      let mounts: Mount[];
-      try {
-        const res = await call(node, "/api/mounts?all=1", { headers: { "accept-encoding": "identity" }, signal });
-        if (!res.ok) {
-          await res.body?.cancel();
-          return { ...missing, error: res.status >= 500 ? "agent unavailable" : "mounts unavailable" };
-        }
-        mounts = readCapacities(await res.json()).filter(isDataMount);
-      } catch {
-        return { ...missing, error: "agent unreachable" };
-      }
-      let consumerError = false;
-      const overview = [];
-      for (let i = 0; i < mounts.length; i += 4) {
-        overview.push(...await Promise.all(mounts.slice(i, i + 4).map(async (mount) => {
-          const hasCapacity = !mount.unreachable && mount.total > 0;
-          const percent = hasCapacity ? mount.used / mount.total * 100 : null;
-          const result = hasCapacity ? await readConsumers(call, node, mount, signal) : undefined;
-          consumerError ||= result?.error === true;
-          // The du path check supplies the same read check as the disk history route.
-          const { alert, day, week } = hasCapacity && (!checkMountRead || result?.readable)
-            ? store.overviewHistory(node, mount, at) : emptyHistory;
-          return {
-            path: mount.mountpoint, device: mount.device, percent,
-            size: hasCapacity ? mount.total : null,
-            used: hasCapacity ? mount.used : null,
-            free: hasCapacity ? mount.free : null,
-            state: diskState(percent, week.points.length > 0, cfg),
-            alert: week.points.length ? alert : null, day, week, consumers: result?.consumers ?? unavailable,
-          };
-        })));
-      }
-      return {
-        ...base, mounts: overview,
-        state: overview.some((m) => m.state !== "no data") ? "ok" as const : "no data" as const,
-        ...(consumerError ? { error: "stored sizes unavailable for one or more mounts" } : {}),
-      };
+      const isMac = node === "macbook-m3-max";
+      const macResult = isMac ? sources?.macMetrics(at, signal) : undefined;
+      const cleanupResult = includeCleanup ? sources?.cleanupEvents(node, at, signal, call) : undefined;
+      const storageResult = readStorage(node, at, cfg, store, call, signal, checkMountRead);
+      const [mac, cleanup, storage] = await Promise.all([macResult, cleanupResult, storageResult]);
+      return { node, cleanup: cleanup ?? [], ...(isMac ? { mac: mac ?? null } : {}), ...storage };
     })),
   };
 }

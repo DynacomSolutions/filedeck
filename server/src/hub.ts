@@ -3,6 +3,7 @@ import { LoopHealth } from "./loop-health.ts";
 import { DiskHistoryStore, DiskSampler, historyRange, readCapacities } from "./disk-history.ts";
 import { DISK_HISTORY_PATH, DISKS_PATH, MOUNT_SAMPLE_HEADER } from "./disk-history-types.ts";
 import { diskOverview } from "./disk-overview.ts";
+import { DiskOverviewSources } from "./disk-overview-sources.ts";
 import { mountInGrants } from "./grant-guard.ts";
 import type { Mount } from "./mounts.ts";
 import { APP_VERSION } from "./version.ts";
@@ -675,6 +676,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     const root = !jobRoute && id.kind === "sys" && id.asRootUntil !== undefined && asRootOk(id) ? { key: RootCalls.key(id.name, id.asRootUntil), until: id.asRootUntil } : undefined;
     return calls.start(id.kind, id.name, root, { jobStart: jobRoute });
   };
+  const diskSources = new DiskOverviewSources(cfg, nodeNames);
   const diskCache = new Map<string, { expires: number; answer: ReturnType<typeof diskOverview> }>();
   app.get(DISKS_PATH, async (c) => {
     const id = currentUser();
@@ -683,7 +685,8 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     const now = opts?.now ?? Date.now;
     const at = now();
     const asRoot = id?.kind === "sys" && asRootOk(id);
-    const key = JSON.stringify([id, asRoot, nodes]);
+    const includeCleanup = !c.get("disksToken");
+    const key = JSON.stringify([id, asRoot, nodes, includeCleanup]);
     const call = startCall();
     try {
       let hit = diskCache.get(key);
@@ -694,7 +697,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
         if (diskCache.size >= 128) diskCache.delete(diskCache.keys().next().value!);
         const timeout = AbortSignal.timeout(8000);
         const signal = call ? AbortSignal.any([timeout, call.signal]) : timeout;
-        const entry = { expires: Infinity, answer: diskOverview(nodes, at, cfg.diskHistory, diskHistory, callNode, signal, id?.kind === "sys") };
+        const entry = { expires: Infinity, answer: diskOverview(nodes, at, cfg.diskHistory, diskHistory, callNode, signal, id?.kind === "sys", diskSources, includeCleanup) };
         diskCache.set(key, entry);
         void entry.answer.then(() => {
           entry.expires = now() + 10_000;

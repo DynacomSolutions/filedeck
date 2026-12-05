@@ -34,6 +34,7 @@ const JOB = /^\/api\/nodes\/[^/]+\/api\/jobs\/[^/]+$/;
 declare module "hono" {
   interface ContextVariableMap {
     storageSizesOnly?: true;
+    disksToken?: true;
   }
 }
 
@@ -89,6 +90,7 @@ export function apiTokenAuth(token: string | undefined, account?: () => Identity
         return res;
       }
     }
+    if (p === DISKS_PATH) c.set("disksToken", true);
     if (p === "/api/groups") c.set("storageSizesOnly", true);
     c.req.raw.headers.delete("x-filedeck-token");
     if (account) {

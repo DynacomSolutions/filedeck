@@ -180,6 +180,18 @@ spec:
             - name: FILEDECK_VICTORIA_METRICS_URL
               value: {{ . | quote }}
             {{- end }}
+            {{- with .Values.hub.vmQueryUrl }}
+            - name: FILEDECK_VM_QUERY_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.hub.vlogsQueryUrl }}
+            - name: FILEDECK_VLOGS_QUERY_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if .Values.hub.diskAgentCleanup }}
+            - name: FILEDECK_DISK_AGENT_CLEANUP
+              value: "on"
+            {{- end }}
             {{- if .Values.hub.trustedProxies }}
             - name: FILEDECK_TRUSTED_PROXIES
               value: {{ .Values.hub.trustedProxies | quote }}

@@ -54,6 +54,9 @@ export interface Config {
   /** agent: no fill scan starts while the V8 heap is above this percentage of its limit (FILEDECK_GROUPS_FILL_PAUSE_HEAP_PERCENT, default 50; 0 = off) */
   groupsFillPauseHeapPercent: number;
   victoriaMetricsUrl?: string;
+  vmQueryUrl?: string;
+  vlogsQueryUrl?: string;
+  diskAgentCleanup?: boolean;
   maxUpload: number;
   /** Largest text file the editor will open or save (bytes) */
   maxEdit: number;
@@ -446,6 +449,9 @@ export function loadConfig(env = process.env): Config {
     groupsFillGapMs: nonNegativeSetting(env, "FILEDECK_GROUPS_FILL_GAP_MS", 2000),
     groupsFillBudgetMs: nonNegativeSetting(env, "FILEDECK_GROUPS_FILL_BUDGET_MS", 15 * 60_000),
     groupsFillPauseHeapPercent: nonNegativeSetting(env, "FILEDECK_GROUPS_FILL_PAUSE_HEAP_PERCENT", 50),
+    vmQueryUrl: mode === "hub" ? env.FILEDECK_VM_QUERY_URL?.trim() || undefined : undefined,
+    vlogsQueryUrl: mode === "hub" ? env.FILEDECK_VLOGS_QUERY_URL?.trim() || undefined : undefined,
+    diskAgentCleanup: mode === "hub" && env.FILEDECK_DISK_AGENT_CLEANUP === "on",
     victoriaMetricsUrl: mode === "hub" ? env.FILEDECK_VICTORIA_METRICS_URL?.trim() || undefined : undefined,
     maxUpload: Number(env.FILEDECK_MAX_UPLOAD ?? 1024 ** 4),
     maxEdit: Number(env.FILEDECK_MAX_EDIT ?? 5 * 1024 * 1024),
