@@ -165,7 +165,7 @@ Keep the original files, companions and final snapshots. Use an import ledger wi
 - Reserve capacity on the third home node for the surge. With two eligible nodes, a strict anti-affinity rollout waits without evicting a Ready hub.
 - In Postgres mode omit the vault mount, claim template and required same-node affinity. Protect the former claim and PV from GitOps pruning before the change.
 - Keep the SQLite install at one replica with its current PVC and rollout behaviour. Leave node agents as independent workloads, one per node.
-- Require the platform web NetworkPolicy before cutover. It enables `hub.networkPolicy.enabled` after the edge moves to the pod network. [Platform PR 4904](https://github.com/DynacomSolutions/.cluster/pull/4904)
+- Require the platform web NetworkPolicy before cutover. It enables `hub.networkPolicy.enabled` after the edge moves to the pod network. The DynacomSolutions/.cluster repository holds the platform gateway configuration.
 - The draft also admits labelled Agent Runtime clients directly. For HA, route those clients through the authorised gateway and remove the direct web-port exception.
 - Verify that only authorised gateway peers can reach the web port on both HA replicas. Check enforcement on the actual gateway path.
 - The deployment inherits the chart default of `false`. With that default, the MCP policy allows the web and metrics ports from any peer.
@@ -186,6 +186,7 @@ Keep the original files, companions and final snapshots. Use an import ledger wi
 Extend the route's Envoy Gateway `BackendTrafficPolicy` with cookie consistent hash and active HTTP health checks on `/readyz`.
 Set `Secure`, `SameSite=Lax` and `Path=/` on the host-only affinity cookie.
 Envoy generates the value and adds `HttpOnly` when it builds the affinity cookie. Verify the response header and the rendered Envoy health check in staging.
+Run `scripts/check-chart-render.sh` with `egctl` v1.10.0 on the path to verify the translated route and health check offline.
 Use a distinct cookie from the sign-in cookie. Verify the browser obtains it before starting a compare and sends it on follow-up calls.
 Check both endpoints from each edge. Exclude a failed endpoint and keep the panic threshold at zero.
 Preserve the platform retries for connection failure and refused streams. Test that a retry can select the other Ready endpoint.
