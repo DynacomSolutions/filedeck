@@ -18,7 +18,7 @@ fd-client = { path = "../fd-client" }
 serde.workspace = true
 serde_json.workspace = true
 rune.workspace = true
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 qrcode = { version = "0.14", default-features = false }
 quircs = "0.10.3"
 

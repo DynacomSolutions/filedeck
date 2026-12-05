@@ -52,10 +52,7 @@ impl AppState {
         }
         #[cfg(not(target_os = "ios"))]
         tx.pick_file(
-            rune::FileDialogOptions::default().filter(
-                "Images",
-                &["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff"],
-            ),
+            rune::FileDialogOptions::default().filter("Images", &["png", "jpg", "jpeg", "webp"]),
             move |s: &mut Self, result, _| {
                 s.qr_file_selected(serial, result.map_err(|error| error.to_string()));
             },
