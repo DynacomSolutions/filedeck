@@ -669,7 +669,12 @@ impl Store {
     ) -> Result<(), StoreError> {
         let mut anc: Vec<String> = Vec::new();
         let mut a = parent_of(&last.path);
-        while !a.is_empty() {
+        while !a.is_empty()
+            && last
+                .mount
+                .as_ref()
+                .is_none_or(|m| crate::vpath::at_or_below(&a, m))
+        {
             let row: Option<f64> = w
                 .prepare_cached("SELECT dev FROM sizes WHERE path = ?")?
                 .query_row([&a], |r| r.get::<_, Option<f64>>(0))
@@ -805,6 +810,7 @@ pub(crate) struct Item {
 #[derive(Debug)]
 pub(crate) struct Last {
     pub path: String,
+    pub mount: Option<String>,
     pub dev: f64,
     pub tot: Sums,
 }

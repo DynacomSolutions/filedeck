@@ -1,3 +1,4 @@
+import type { FillScan } from "./mount-fill.ts";
 import type { StoredGroupSize } from "./group-engine.ts";
 import type { GroupRule } from "./group-rules.ts";
 import type { GroupScanning, StorageDrive, StorageGroup } from "./group-types.ts";
@@ -32,7 +33,7 @@ export interface FillHost {
    * Starts one size scan of the lowest priority, and calls `ended` once when the job reaches its end. "live": a scan is queued or runs for this folder already, so none is
    * made. "refused": this process is stopping. "skipped": the folder cannot be scanned (it is outside the agent's root).
    */
-  start(path: string, ended: (outcome: FillOutcome) => void, mountFill?: boolean): "started" | "live" | "refused" | "skipped";
+  start(path: string, ended: (outcome: FillOutcome) => void, mountFill?: FillScan): "started" | "live" | "refused" | "skipped";
   live(path: string): LiveScan | undefined;
   /** Stops the scan of this folder that this fill started (a running or queued one); its end is reported with "canceled". */
   cancel?(path: string): void;

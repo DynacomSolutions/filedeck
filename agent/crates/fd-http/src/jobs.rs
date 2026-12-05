@@ -169,6 +169,13 @@ impl Jobs {
             .count()
     }
 
+    pub(crate) fn foreground_running(&self) -> bool {
+        lock(&self.inner)
+            .jobs
+            .iter()
+            .any(|j| j.state == State::Running && j.origin != Origin::Groups)
+    }
+
     /// Wake-ups of every change of a job (a job made, started or ended, and the stop).
     pub(crate) fn changed(&self) -> &Notify {
         &self.changed
@@ -314,12 +321,17 @@ impl Jobs {
     }
 
     fn can_start(&self, g: &Inner) -> bool {
+        let fills = g
+            .jobs
+            .iter()
+            .filter(|j| j.state == State::Running && j.origin == Origin::Groups)
+            .count();
         let big = g
             .jobs
             .iter()
-            .filter(|j| j.state == State::Running && j.big)
+            .filter(|j| j.state == State::Running && j.big && j.origin != Origin::Groups)
             .count();
-        g.running - big < self.concurrency && g.running < self.concurrency + 2
+        g.running - fills - big < self.concurrency && g.running - fills < self.concurrency + 2
     }
 
     /// Start what may start.
@@ -343,7 +355,9 @@ impl Jobs {
                         pick = Some(i);
                         break;
                     }
-                    pick = pick.or(Some(i));
+                    if !g.jobs.iter().any(|j| j.state == State::Running) {
+                        pick = pick.or(Some(i));
+                    }
                 }
                 let Some(i) = pick else { return };
                 g.running += 1;
@@ -587,12 +601,37 @@ impl Jobs {
         self.snapshot(&id)
     }
 
-    pub fn running_scan_paths(&self) -> Vec<String> {
+    pub(crate) fn cancel_group_overlaps(
+        &self,
+        paths: &[String],
+        aliases: &impl Fn(&str) -> Vec<String>,
+    ) {
+        let ids: Vec<_> = lock(&self.inner)
+            .jobs
+            .iter()
+            .filter(|j| j.origin == Origin::Groups && j.state.live())
+            .filter(|j| {
+                j.params["path"].as_str().is_some_and(|p| {
+                    aliases(p)
+                        .iter()
+                        .any(|p| paths.iter().any(|q| fd_store::overlaps(p, q)))
+                })
+            })
+            .map(|j| j.id.clone())
+            .collect();
+        for id in ids {
+            self.cancel(&id);
+        }
+    }
+
+    pub fn running_scan_paths(&self, include_background: bool) -> Vec<String> {
         lock(&self.inner)
             .jobs
             .iter()
             .filter_map(|j| {
-                (j.state == State::Running && matches!(j.kind, "size" | "du"))
+                (j.state == State::Running
+                    && matches!(j.kind, "size" | "du")
+                    && (include_background || j.params["automatic"] != true))
                     .then(|| j.params["path"].as_str().map(str::to_owned))
                     .flatten()
             })

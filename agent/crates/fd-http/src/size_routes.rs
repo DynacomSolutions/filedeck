@@ -17,8 +17,7 @@ use axum::extract::{Path as AxPath, RawQuery, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use fd_store::{
-    DuEntry, EntryType, PartialView, Row, StoreError, clean_virtual, now_ms, parent_of,
-    resolve_read,
+    DuEntry, EntryType, PartialView, Row, StoreError, clean_virtual, now_ms, resolve_read,
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
@@ -146,38 +145,6 @@ fn missing(e: &std::io::Error) -> bool {
     )
 }
 
-fn existing_parent(sizes: &Sizes, path: &str) -> String {
-    let mut p = parent_of(path);
-    while p != "/" && !p.is_empty() {
-        if resolve_read(&sizes.root, &p).is_ok_and(|r| r.real.is_dir()) {
-            return p;
-        }
-        p = parent_of(&p);
-    }
-    "/".to_owned()
-}
-
-fn check_cached_size(sizes: &Sizes, e: &DuEntry) -> Option<String> {
-    let scanned_at = e.scanned_at?;
-    if e.partial || !matches!(e.kind, EntryType::Dir | EntryType::Mount) {
-        return None;
-    }
-    let r = resolve_read(&sizes.root, &e.path).ok()?;
-    match fs::symlink_metadata(&r.real) {
-        Err(err) if missing(&err) => return Some(existing_parent(sizes, &e.path)),
-        Err(_) => return None,
-        Ok(stat) if !stat.is_dir() => return Some(existing_parent(sizes, &e.path)),
-        Ok(_) => {}
-    }
-    if sizes.store.missed_coverage(&e.path, scanned_at)
-        || ((e.bytes != 0 || e.disk_bytes != 0 || e.files != 0 || e.dirs != 0)
-            && fs::read_dir(r.real).is_ok_and(|mut dir| dir.next().is_none()))
-    {
-        return Some(e.path.clone());
-    }
-    None
-}
-
 /// The answer, streamed from the store as it is read: the agent never holds a whole answer, whatever its size.
 /// `{path, cached, watched, entries: [...], truncated, partial?, stale?, error?}`. `recheck` runs after the last entry
 /// (stale when it says no). An error after the first byte cannot change the status: it ends the answer with `error`.
@@ -230,17 +197,29 @@ fn answer_tree(
             Ok(())
         };
         let mut found = false;
-        let mut repairs = HashSet::new();
+        let mut repairs = HashMap::new();
+        let mut probes = 0;
+        let policy = head.cache_repair.as_ref().map(|_| sizes.fill_policy());
         let r = {
             let mut sink = buf.clone();
             buf.clear();
             let mut collect = |e: DuEntry| {
                 found = true;
-                if head.cache_repair.is_some()
-                    && repairs.len() < 1024
-                    && let Some(p) = check_cached_size(&sizes, &e)
+                if let Some(policy) = &policy
+                    && probes < 1024
+                    && !e.partial
+                    && matches!(e.kind, EntryType::Dir | EntryType::Mount)
+                    && let Some(scanned_at) = e.scanned_at
                 {
-                    repairs.insert(p);
+                    probes += 1;
+                    let evidence = fd_store::RepairEvidence {
+                        path: e.path.clone(),
+                        scanned_at,
+                        mount: policy.mount(&e.path).cloned(),
+                    };
+                    if let Ok(Some(p)) = sizes.store.repair_target(policy, &evidence) {
+                        repairs.insert(p, evidence);
+                    }
                 }
                 put(e, &mut sink)
             };
@@ -468,7 +447,7 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
         ));
     }
 
-    let running = sizes.jobs.running_scan_paths();
+    let running = sizes.jobs.running_scan_paths(cached_only || auto);
     if !running.is_empty() {
         let aliases = fd_fs::scan_aliases(&sizes.root, &view.mount_source);
         let prefix = if virtual_path == "/" {

@@ -97,7 +97,6 @@ interface Job extends JobView {
   big?: boolean;
   /** runs once, when the job reaches its end state (done, failed or canceled), also when it never started */
   onEnd?: (state: JobState) => void;
-  parallelFill?: boolean;
 }
 
 const live = (s: string) => s === "queued" || s === "running";
@@ -253,7 +252,7 @@ export class Jobs {
    * is the switch's end as the hub gave it, which names the switch (the view's `asRootUntil`; `until` when not given). Both are kept in
    * the stored params (`asRootEndsAt`, `asRootUntil`) in the same way as `owner`, so an adopted job is canceled at the same time.
    */
-  create(kind: string, title: string, run: (ctl: JobCtl) => Promise<unknown>, onDrop?: () => void, gate?: (signal: AbortSignal, self: { id: string; createdAt: number }) => Promise<GateResult>, meta?: { params?: unknown; id?: string; createdAt?: number; origin?: JobOrigin; owner?: string; until?: number; rootSwitch?: number; onEnd?: (state: JobState) => void; parallelFill?: boolean }): JobView {
+  create(kind: string, title: string, run: (ctl: JobCtl) => Promise<unknown>, onDrop?: () => void, gate?: (signal: AbortSignal, self: { id: string; createdAt: number }) => Promise<GateResult>, meta?: { params?: unknown; id?: string; createdAt?: number; origin?: JobOrigin; owner?: string; until?: number; rootSwitch?: number; onEnd?: (state: JobState) => void }): JobView {
     const owner = meta?.owner ?? ownerIn(meta?.params);
     const until = meta?.until ?? numberIn(meta?.params, "asRootEndsAt") ?? numberIn(meta?.params, "asRootUntil");
     const rootSwitch = until === undefined ? undefined : (meta?.rootSwitch ?? numberIn(meta?.params, "asRootUntil") ?? until);
@@ -275,7 +274,6 @@ export class Jobs {
       run,
       onDrop,
       onEnd: meta?.onEnd,
-      parallelFill: meta?.parallelFill,
       abort: new AbortController(),
     };
     this.jobs.set(job.id, job);
@@ -620,10 +618,12 @@ export class Jobs {
   }
 
   private canStart(): boolean {
-    if (!this.lanes) return this.running < this.concurrency;
+    let fills = 0;
+    for (const j of this.jobs.values()) if (j.state === "running" && Jobs.lowest(j)) fills++;
+    if (!this.lanes) return this.running - fills < this.concurrency;
     let big = 0;
-    for (const j of this.jobs.values()) if (j.state === "running" && j.big) big++;
-    return this.running - big < this.concurrency && this.running < this.lanes.maxTotal;
+    for (const j of this.jobs.values()) if (j.state === "running" && j.big && !Jobs.lowest(j)) big++;
+    return this.running - fills - big < this.concurrency && this.running - fills < this.lanes.maxTotal;
   }
 
   /** Mark long-running jobs big (sticky) and start what that frees room for. */
@@ -652,6 +652,11 @@ export class Jobs {
   get idle(): boolean {
     for (const j of this.jobs.values()) if (live(j.state)) return false;
     return true;
+  }
+
+  get foregroundRunning(): boolean {
+    for (const j of this.jobs.values()) if (j.state === "running" && !Jobs.lowest(j)) return true;
+    return false;
   }
 
   private ended(j: Job) {
@@ -706,7 +711,7 @@ export class Jobs {
     for (const lowest of [false, true]) {
       for (const j of this.jobs.values()) {
         if (j.state !== "queued" || j.gated || Jobs.lowest(j) !== lowest) continue;
-        if (lowest && !this.canStartLowest(j)) continue;
+        if (lowest && !this.canStartLowest()) continue;
         // an urgent job starts whatever the limit says; the others wait for room (and a later urgent job is still looked at)
         if (!j.urgent && !this.canStart()) continue;
         this.start(j);
@@ -714,12 +719,11 @@ export class Jobs {
     }
   }
 
-  /** Only a batch of disjoint mount scans can use more than one low-priority slot. */
-  private canStartLowest(next: Job): boolean {
+  private canStartLowest(): boolean {
     for (const j of this.jobs.values()) {
       if (Jobs.lowest(j)) {
-        if (j.state === "running" && !(next.parallelFill && j.parallelFill)) return false;
-      } else if (j.state === "queued" && !j.gated) return false;
+        if (j.state === "running") return false;
+      } else if (j.state === "running" || (j.state === "queued" && !j.gated)) return false;
     }
     return true;
   }

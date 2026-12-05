@@ -9,10 +9,12 @@
 use std::collections::VecDeque;
 use std::fs::{self, Metadata, ReadDir};
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+use fd_fs::{FillMount, FillMountPolicy};
 
 use rusqlite::types::Value;
 use serde::Serialize;
@@ -21,7 +23,9 @@ use crate::error::StoreError;
 use crate::rows::Row;
 use crate::store::{Commit, Item, Last, Store, now_ms};
 use crate::sums::Sums;
-use crate::vpath::{base_name, is_reserved_name, parent_of, resolve_read, virtual_join};
+use crate::vpath::{
+    base_name, clean_virtual, is_reserved_name, parent_of, resolve_read, virtual_join,
+};
 
 /// Deepest folder a walk enters (one open directory per level); deeper folders count as an error.
 const DU_MAX_DEPTH: usize = 256;
@@ -36,8 +40,8 @@ const DIRTY_SEEN_MAX: usize = 50_000;
 const RESUME_MAX_MS: i64 = 24 * 3_600_000;
 
 /// How a walk treats the stored rows.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Mode {
+#[derive(Clone, Copy)]
+pub(crate) struct Mode<'a> {
     /// re-read every folder (`du --fresh`)
     pub fresh: bool,
     /// when the scan's job began: rows written since are its own (0 = unknown)
@@ -46,15 +50,23 @@ pub(crate) struct Mode {
     pub force: bool,
     /// the watcher's re-read of one changed folder: stored child folders are trusted, and the walk validates nothing
     pub trust: bool,
+    automatic: Option<FillWalk<'a>>,
 }
 
-impl Mode {
+#[derive(Clone, Copy)]
+struct FillWalk<'a> {
+    policy: &'a FillMountPolicy,
+    foreground_running: &'a dyn Fn() -> bool,
+}
+
+impl Mode<'_> {
     pub(crate) fn scan(fresh: bool, since: i64) -> Self {
         Self {
             fresh,
             since,
             force: false,
             trust: false,
+            automatic: None,
         }
     }
 
@@ -64,6 +76,7 @@ impl Mode {
             since: 0,
             force: true,
             trust: true,
+            automatic: None,
         }
     }
 
@@ -190,6 +203,13 @@ fn result(n: &Row) -> SizeResult {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct RepairEvidence {
+    pub path: String,
+    pub scanned_at: i64,
+    pub mount: Option<FillMount>,
+}
+
 impl Store {
     /// `du` of one folder through the store. A single file is answered directly and not stored.
     /// `fresh` re-reads every folder; `since` is when the scan's job began (rows written since are its own).
@@ -248,6 +268,104 @@ impl Store {
         })
     }
 
+    pub fn repair_target(
+        &self,
+        policy: &FillMountPolicy,
+        evidence: &RepairEvidence,
+    ) -> Result<Option<String>, StoreError> {
+        let p = &evidence.path;
+        if !policy.eligible(p) || policy.mount(p) != evidence.mount.as_ref() {
+            return Ok(None);
+        }
+        let Some(row) = self
+            .get(p)?
+            .filter(|r| !r.partial && r.scanned_at == evidence.scanned_at)
+        else {
+            return Ok(None);
+        };
+        if policy.directory(&self.opts.root, p)?.is_none() {
+            let mut parent = parent_of(p);
+            while !parent.is_empty() {
+                if policy.directory(&self.opts.root, &parent)?.is_some() {
+                    return Ok(Some(parent));
+                }
+                parent = parent_of(&parent);
+            }
+            return Ok(None);
+        }
+        if self.missed_coverage(p, row.scanned_at) || self.marked_since(p, row.scanned_at) {
+            return Ok(Some(p.clone()));
+        }
+        let t = row.tot;
+        if t.bytes != 0 || t.disk != 0 || t.files != 0 || t.dirs != 0 {
+            let real = Path::new(&self.opts.root).join(p.trim_start_matches('/'));
+            if fs::read_dir(real)?.next().transpose()?.is_none() {
+                return Ok(Some(p.clone()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The caller holds the scan lock. Check the mount and the queued evidence before writing.
+    pub fn scan_fill(
+        &self,
+        p: &str,
+        ctl: &Ctl,
+        policy: &FillMountPolicy,
+        expected: Option<&FillMount>,
+        repair: Option<&RepairEvidence>,
+        foreground_running: &dyn Fn() -> bool,
+    ) -> Result<Option<ScanOut>, StoreError> {
+        if !self.is_writer() {
+            return Err(StoreError::status(
+                503,
+                "another process holds the size store writer lease",
+            ));
+        }
+        if clean_virtual(p)?.into_iter().any(is_reserved_name) {
+            return Ok(None);
+        }
+        if expected.is_some_and(|m| policy.mount(p) != Some(m)) {
+            return Ok(None);
+        }
+        if let Some(evidence) = repair
+            && self.repair_target(policy, evidence)?.as_deref() != Some(p)
+        {
+            return Ok(None);
+        }
+        let Some(st) = policy.directory(&self.opts.root, p)? else {
+            return Ok(None);
+        };
+        if repair.is_none()
+            && self.get(p)?.is_some_and(|r| {
+                !r.partial
+                    && r.scanned_at != 0
+                    && r.dirty.is_none()
+                    && r.dev == num(st.dev())
+                    && r.ino == num(st.ino())
+                    && r.mtime_ms == mtime_ms(&st)
+                    && !self.missed_coverage(p, r.scanned_at)
+                    && !self.marked_since(p, r.scanned_at)
+            })
+        {
+            return Ok(None);
+        }
+        let real = Path::new(&self.opts.root).join(p.trim_start_matches('/'));
+        let mode = Mode {
+            automatic: Some(FillWalk {
+                policy,
+                foreground_running,
+            }),
+            ..Mode::scan(false, 0)
+        };
+        let (root, w) = self.walk_folder_out(p, &real, &st, ctl, mode)?;
+        Ok(Some(ScanOut {
+            res: result(&root),
+            read: w.read,
+            untrusted: w.untrusted && self.covers(p),
+        }))
+    }
+
     /// Walk one folder under `mode` and give the number of folders read.
     pub(crate) fn walk_folder(
         &self,
@@ -255,7 +373,7 @@ impl Store {
         real: &std::path::Path,
         st: &Metadata,
         ctl: &Ctl,
-        mode: Mode,
+        mode: Mode<'_>,
     ) -> Result<u64, StoreError> {
         Ok(self
             .walk_folder_out(virtual_path, real, st, ctl, mode)?
@@ -269,7 +387,7 @@ impl Store {
         real: &std::path::Path,
         st: &Metadata,
         ctl: &Ctl,
-        mode: Mode,
+        mode: Mode<'_>,
     ) -> Result<(Row, Done), StoreError> {
         // busy until it ends: a folder that is being read is never vouched for
         let _active = self.begin_walk(virtual_path);
@@ -318,7 +436,8 @@ struct Walker<'a> {
     seen_dirty: Vec<(String, i64)>,
     too_deep: bool,
     start_marks: Vec<(String, i64)>,
-    mode: Mode,
+    mode: Mode<'a>,
+    batch: (usize, Instant),
     /// the time the watcher became ready when the walk began (`i64::MAX` without a watcher)
     ready0: i64,
     /// a stored folder was reused on the age rule alone, not because the watcher kept it current: the walk cannot vouch for the tree
@@ -326,7 +445,7 @@ struct Walker<'a> {
 }
 
 impl<'a> Walker<'a> {
-    fn new(s: &'a Store, ctl: &'a Ctl, virtual_path: &str, st: &Metadata, mode: Mode) -> Self {
+    fn new(s: &'a Store, ctl: &'a Ctl, virtual_path: &str, st: &Metadata, mode: Mode<'a>) -> Self {
         let (fresh, since) = (mode.fresh, mode.since);
         let real_now = now_ms();
         let since = (since > 0 && real_now - since < RESUME_MAX_MS).then_some(since);
@@ -367,6 +486,7 @@ impl<'a> Walker<'a> {
             too_deep: false,
             start_marks,
             mode,
+            batch: (0, Instant::now()),
             ready0: s.ready_at(),
             untrusted: false,
         }
@@ -375,6 +495,23 @@ impl<'a> Walker<'a> {
     fn canceled(&self) -> Result<(), StoreError> {
         if self.ctl.cancel.load(Ordering::Relaxed) {
             return Err(StoreError::Canceled);
+        }
+        Ok(())
+    }
+
+    fn checkpoint(&mut self) -> Result<(), StoreError> {
+        self.canceled()?;
+        if let Some(fill) = self.mode.automatic {
+            self.batch.0 += 1;
+            if self.batch.0 >= 128 || self.batch.1.elapsed() >= Duration::from_millis(20) {
+                std::thread::sleep(Duration::from_millis(25));
+                self.canceled()?;
+                while (fill.foreground_running)() {
+                    std::thread::sleep(Duration::from_millis(100));
+                    self.canceled()?;
+                }
+                self.batch = (0, Instant::now());
+            }
         }
         Ok(())
     }
@@ -406,7 +543,7 @@ impl<'a> Walker<'a> {
         };
         self.open_in(root, true)?;
         while !self.frames.is_empty() {
-            self.canceled()?;
+            self.checkpoint()?;
             match self.next_child()? {
                 Some(c) => {
                     if self.frames.len() >= DU_MAX_DEPTH {
@@ -515,6 +652,11 @@ impl<'a> Walker<'a> {
                 path: r.path.clone(),
                 dev: r.dev,
                 tot: r.tot,
+                mount: self
+                    .mode
+                    .automatic
+                    .and_then(|fill| fill.policy.mount(&r.path))
+                    .map(|m| m.mountpoint.clone()),
             })
         } else {
             None
@@ -662,20 +804,21 @@ impl<'a> Walker<'a> {
             .as_ref()
             .is_some_and(|s| s.ver > 0 && s.scanned_at >= self.s.ready_at())
             && self.s.covers(&c.virtual_path);
-        let mut reusable = stored.as_ref().is_some_and(|s| {
-            (!self.fresh || s.scanned_at >= since)
-                && !(is_root && self.mode.force)
-                && (s.ino - ino).abs() < f64::EPSILON
-                && (s.dev - self.dev).abs() < f64::EPSILON
-                && (s.mtime_ms - mtime_ms(&c.md)).abs() < f64::EPSILON
-                && s.scanned_at > 0
-                && s.dirty.is_none()
-                && s.scanned_at > marked
-                && (watched_trust
-                    || self.now - s.scanned_at < self.s.opts.ttl_ms
-                    || s.scanned_at >= since)
-                && stored_kids == s.own.dirs - s.own.mounts
-        });
+        let mut reusable = self.mode.automatic.is_none()
+            && stored.as_ref().is_some_and(|s| {
+                (!self.fresh || s.scanned_at >= since)
+                    && !(is_root && self.mode.force)
+                    && (s.ino - ino).abs() < f64::EPSILON
+                    && (s.dev - self.dev).abs() < f64::EPSILON
+                    && (s.mtime_ms - mtime_ms(&c.md)).abs() < f64::EPSILON
+                    && s.scanned_at > 0
+                    && s.dirty.is_none()
+                    && s.scanned_at > marked
+                    && (watched_trust
+                        || self.now - s.scanned_at < self.s.opts.ttl_ms
+                        || s.scanned_at >= since)
+                    && stored_kids == s.own.dirs - s.own.mounts
+            });
         let mut first: VecDeque<(Row, Option<Metadata>)> = VecDeque::new();
         let mut first_complete = false;
         if reusable && let Some(st) = &stored {
@@ -772,14 +915,17 @@ impl<'a> Walker<'a> {
                 .is_none_or(|s| (s.dev - self.dev).abs() > f64::EPSILON);
         let dir = match fs::read_dir(&c.real) {
             Ok(d) => d,
-            Err(_) => {
+            Err(e) => {
+                if self.mode.automatic.is_some() {
+                    return Err(e.into());
+                }
                 row.own.errors += 1;
                 row.tot = row.own;
                 // the folder is finished at once: roll it into its parent
                 let n = Node {
                     row,
                     reused: false,
-                    purge,
+                    purge: false,
                     touch: false,
                     own_in: true,
                     mnts: Vec::new(),
@@ -828,7 +974,7 @@ impl<'a> Walker<'a> {
     fn advance(&mut self, cur: &mut Cursor) -> Result<Option<Child>, StoreError> {
         match cur {
             Cursor::Read { dir, rpath } => loop {
-                self.canceled()?;
+                self.checkpoint()?;
                 let at_root = self.frames.len() == 1;
                 let Some(top) = self.frames.last_mut() else {
                     return Ok(None);
@@ -839,7 +985,11 @@ impl<'a> Walker<'a> {
                         top.node.own_in = true;
                         return Ok(None);
                     }
-                    Some(Err(_)) => {
+                    Some(Err(e)) => {
+                        if self.mode.automatic.is_some() {
+                            return Err(e.into());
+                        }
+                        top.node.purge = false;
                         top.node.row.own.errors += 1;
                         top.node.row.tot.add(&top.node.row.own, 1);
                         top.node.own_in = true;
@@ -851,9 +1001,44 @@ impl<'a> Walker<'a> {
                 if is_reserved_name(&name) {
                     continue;
                 }
-                let Ok(md) = ent.metadata() else {
-                    top.node.row.own.errors += 1;
+                let v = virtual_join(&top.vpath, &name);
+                if let Some(FillWalk { policy, .. }) = self.mode.automatic
+                    && policy.boundary(&v)
+                {
+                    let dev = policy.mount(&v).and_then(FillMount::dev).map_or(0.0, num);
+                    top.node.row.own.dirs += 1;
+                    top.node.row.own.mounts += 1;
+                    if top.node.mnts.len() < MOUNTS_PER_DIR
+                        && policy.mount(&v).is_some_and(|m| m.mountpoint == v)
+                    {
+                        top.node.mnts.push((v.clone(), dev));
+                    }
+                    if let Some(mut row) = self.s.get(&v)? {
+                        row.seen_at = self.stamp;
+                        self.buf.push(Node {
+                            row,
+                            reused: true,
+                            purge: false,
+                            touch: true,
+                            own_in: true,
+                            mnts: Vec::new(),
+                        });
+                    }
+                    if self.due() && !self.buf.is_empty() {
+                        self.flush(false)?;
+                    }
                     continue;
+                }
+                let md = match ent.metadata() {
+                    Ok(md) => md,
+                    Err(e) => {
+                        if self.mode.automatic.is_some() && e.kind() != std::io::ErrorKind::NotFound
+                        {
+                            return Err(e.into());
+                        }
+                        top.node.row.own.errors += 1;
+                        continue;
+                    }
                 };
                 self.seen += 1;
                 let disk = disk_of(&md);
@@ -871,7 +1056,6 @@ impl<'a> Walker<'a> {
                         }
                     } else {
                         own.disk += disk;
-                        let v = virtual_join(&top.vpath, &name);
                         // the watcher's re-read of one folder trusts the stored rows of its child folders: a folder deleted and recreated
                         // under the same name is not the stored one, even with the same inode number, and its mtime tells
                         if self.mode.trust

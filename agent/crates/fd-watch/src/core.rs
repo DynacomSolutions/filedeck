@@ -174,7 +174,7 @@ impl Core {
 
     // ---- mounts and streams ----
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn mount_changed(&self) {
         self.sink.deliver(Delivery {
             mount_changed: true,

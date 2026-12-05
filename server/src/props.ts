@@ -4,7 +4,7 @@ import path from "node:path";
 import type { Context, Hono } from "hono";
 import * as ops from "./fsops.ts";
 import { direntsOf } from "./dirnames.ts";
-import { duMountPoints, mountOf, parseMounts, networkKind, readMountTable, scanAliases } from "./mounts.ts";
+import { duMountPoints, mountOf, parseMounts, networkKind, readMountTable, scanAliases, fillMountPolicy, type FillMountPolicy } from "./mounts.ts";
 import { PathError, assertNotReserved, cleanVirtual, isReservedName, openChecked, resolveRead, resolveWrite } from "./paths.ts";
 import { MAX_DEPTH, assertMayChange, dirAt, openDir, pinParentW, tooDeep, walkGuard, withReadOnly } from "./pinwalk.ts";
 import { hitsReadOnly, isScanDenied, jobMayWrite, reachesReadOnly } from "./readonly.ts";
@@ -14,6 +14,7 @@ import { stream } from "hono/streaming";
 import { SizeStore, type DuEntry } from "./size-store.ts";
 import { spillPath } from "./index-cache.ts";
 import { requestJobMeta } from "./job-meta.ts";
+import { repairTarget, type FillScan, type RepairEvidence } from "./mount-fill.ts";
 import type { FillHost } from "./group-fill.ts";
 
 const bad = (m: string) => new ops.FsError(400, m);
@@ -438,13 +439,22 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
   // A scan of a folder below a walk that runs does not wait for that walk (see SizeStore.lock with `nest`): its job then starts at once, outside the job limit,
   // because the walk may hold the free slots while it waits for this scan.
   // `since`: when the job began. Rows written since are the job's own: when the job runs again after a restart (adopted), the walk keeps them instead of starting over.
-  const scanParts = <T,>(kind: "size" | "du", virtual: string, fresh: boolean | number, since: number | undefined, after?: () => Promise<T>, done?: (x: { res: SizeResult; read: number; untrusted: boolean; extra?: T }) => void) => {
+  const scanParts = <T,>(kind: "size" | "du", virtual: string, fresh: boolean | number, since: number | undefined, after?: () => Promise<T>, done?: (x: { res: SizeResult; read: number; untrusted: boolean; extra?: T }) => void, origin?: JobOrigin, fill?: FillScan) => {
     let release: (() => void) | undefined;
+    let policy: FillMountPolicy | undefined;
     return {
       run: async (ctl: JobCtl) => {
         let x: Awaited<ReturnType<typeof sizes.scanRead<T>>>;
         try {
-          x = await sizes.scanRead(virtual, ctl, fresh, release, after, since);
+          x = await sizes.scanRead(virtual, ctl, fresh, release, after, since, policy && fill ? {
+            policy,
+            denied: (p) => isScanDenied(cfg.scanDeny, p),
+            needed: async () => fill.repair
+              ? (await repairTarget(cfg, sizes, policy!, fill.repair)) === virtual
+              : policy!.identity(virtual) === fill.identity,
+            repair: !!fill.repair,
+            foregroundRunning: () => jobs.foregroundRunning,
+          } : undefined);
         } catch (e) {
           // (sign-in on: the text may name what the walk met, which is the machine's, not the person's)
           if (!o.canList || ctl.signal.aborted) throw e;
@@ -459,11 +469,14 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
       gate: async (signal: AbortSignal, self: { id: string; createdAt: number }): Promise<{ urgent?: boolean }> => {
         // an adopted job waits here while another process holds the store's writer lease (a rolling deploy): only the writer walks
         await sizes.whenWriter(signal);
-        release = await sizes.lock(virtual, signal, false, { nest: true });
+        const aliases = await scanAliases(cfg.root, cfg.procMounts);
+        if (origin === "ui" || origin === "cli") yieldFill(virtual, !!fresh, aliases);
+        release = await sizes.lock(virtual, signal, false, { nest: true, aliases: aliases(virtual) });
         // Compatibility with 0.3.31 (removable once no such process can share the store file, together with Jobs.foreignAhead): its lock is per process, and it walks without the
         // writer lease, so during a rollout wait for its overlapping walks too.
         const overlaps = (p: { path: string }) => p.path === virtual || p.path === "/" || virtual === "/" || p.path.startsWith(virtual + "/") || virtual.startsWith(p.path + "/");
         try {
+          if (fill) policy = await fillMountPolicy(cfg.root, cfg.procMounts, cfg.kubeletPodsDir);
           while (jobs.foreignAhead(["size", "du"], self, overlaps)) {
             await new Promise((res) => setTimeout(res, 250));
             if (signal.aborted) throw new ops.FsError(400, "canceled");
@@ -477,25 +490,21 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
     };
   };
   // The scans of the fill that live now, by job id, with their folder. A person's scan that overlaps one cancels it (`yieldFill`): the fill goes back in its list.
-  const fillJobs = new Map<string, string>();
-  const yieldFill = (virtual: string, fresh: boolean) => {
-    for (const v of jobs.liveByOrigin("groups")) {
-      const p = fillJobs.get(v.id);
-      if (p === undefined) continue;
-      // the same folder only for a fresh rescan (a request that is not fresh joins the scan: `joinLive`); a folder above or below it always
-      const overlaps = p === virtual ? fresh : virtual === "/" || p === "/" || p.startsWith(virtual + "/") || virtual.startsWith(p + "/");
-      if (overlaps) jobs.cancel(v.id);
+  const fillJobs = new Map<string, { path: string; automatic: boolean }>();
+  const yieldFill = (virtual: string, fresh: boolean, aliases: (p: string) => string[]) => {
+    const paths = aliases(virtual);
+    for (const [id, { path: p, automatic }] of fillJobs) {
+      if (p === virtual && !fresh && !automatic) continue;
+      if (jobs.get(id)?.origin !== "groups") continue;
+      if (aliases(p).some((a) => paths.some((b) => a === b || a === "/" || b === "/" || a.startsWith(b + "/") || b.startsWith(a + "/")))) jobs.cancel(id);
     }
-    for (const id of fillJobs.keys()) if (!jobs.get(id) || !["queued", "running"].includes(jobs.get(id)!.state)) fillJobs.delete(id);
   };
-  const startScan = <T,>(kind: "size" | "du", virtual: string, fresh: boolean, after?: () => Promise<T>, done?: (x: { res: SizeResult; read: number; untrusted: boolean; extra?: T }) => void, origin: JobOrigin = "ui", owner?: string, onEnd?: (state: JobState) => void, requestedPath?: string, parallelFill?: boolean) => {
-    // a person's scan that overlaps a scan of the fill cancels it first: the fill goes back in its list, for later
-    if (origin === "ui" || origin === "cli") yieldFill(virtual, fresh);
+  const startScan = <T,>(kind: "size" | "du", virtual: string, fresh: boolean, after?: () => Promise<T>, done?: (x: { res: SizeResult; read: number; untrusted: boolean; extra?: T }) => void, origin: JobOrigin = "ui", owner?: string, onEnd?: (state: JobState) => void, requestedPath?: string, fill?: FillScan) => {
     // a scan remembers when it began: a restart keeps the folders it already read (a rescan keeps only those)
     const since = Date.now();
     const freshSince = fresh ? since : undefined;
-    const p = scanParts(kind, virtual, freshSince ?? false, since, after, done);
-    return jobs.create(kind, `Size of ${path.posix.basename(virtual) || "/"}`, p.run, p.onDrop, p.gate, { params: { path: virtual, requestedPath, fresh, freshSince, since }, origin, owner, onEnd, parallelFill });
+    const p = scanParts(kind, virtual, freshSince ?? false, since, after, done, origin, fill);
+    return jobs.create(kind, `Size of ${path.posix.basename(virtual) || "/"}`, p.run, p.onDrop, p.gate, { params: { path: virtual, requestedPath, fresh, freshSince, since }, origin, owner, onEnd });
   };
   // An adopted scan runs again under its id, confined again and without `after` (a du client repeats its request once the job is done).
   for (const kind of ["size", "du"] as const) {
@@ -517,6 +526,7 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
   const joinLive = (virtual: string, fresh: boolean, origin: "cli" | "ui") => {
     const join = (v?: JobView) => {
       if (!v || (v.origin !== "groups" && !(v.origin === "cli" && origin === "ui"))) return v;
+      if (fillJobs.get(v.id)?.automatic) return undefined;
       const promoted = jobs.setOrigin(v.id, origin);
       if (!promoted) throw new ops.FsError(503, "could not join the size scan; try again");
       return promoted;
@@ -539,7 +549,7 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
       if (stopping()) return "refused";
       let virtual: string;
       try {
-        virtual = resolveRead(cfg.root, p).virtual;
+        virtual = mountFill ? p : resolveRead(cfg.root, p).virtual;
       } catch {
         return "skipped";
       }
@@ -548,11 +558,11 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
         fillJobs.delete(job.id);
         ended(state === "done" ? "done" : state === "canceled" ? "canceled" : "failed");
       }, undefined, mountFill);
-      fillJobs.set(job.id, virtual);
+      fillJobs.set(job.id, { path: virtual, automatic: !!mountFill });
       return "started";
     },
     cancel: (p) => {
-      for (const [id, v] of fillJobs) if (v === p) jobs.cancel(id);
+      for (const [id, v] of fillJobs) if (v.path === p) jobs.cancel(id);
     },
     live: (p) => {
       const v = liveScan(p, false);
@@ -626,11 +636,16 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
       let found = false;
       let tail: Record<string, unknown> = {};
       let points: ReadonlySet<string>;
-      const repairs = new Set<string>();
+      const repairs = new Map<string, RepairEvidence>();
+      let probes = 0;
+      const policy = t.checkCached ? fillMountPolicy(cfg.root, cfg.procMounts, cfg.kubeletPodsDir) : undefined;
       const put = async (e: DuEntry) => {
-        if (t.checkCached && repairs.size < 1024 && e.scannedAt && !e.partial && (e.type === "dir" || e.type === "mount")) {
-          const target = await checkCachedSize(e);
-          if (target) repairs.add(target);
+        if (t.checkCached && probes < 1024 && e.scannedAt && !e.partial && (e.type === "dir" || e.type === "mount")) {
+          probes++;
+          const snapshot = await policy!;
+          const evidence = { path: e.path, scannedAt: e.scannedAt, identity: snapshot.identity(e.path) };
+          const target = await repairTarget(cfg, sizes, snapshot, evidence).catch(() => undefined);
+          if (target) repairs.set(target, evidence);
         }
         buf += (first ? "" : ",") + JSON.stringify({ ...e, mount: e.type === "mount" ? e.path : mountOf(points, e.path) });
         first = false;
@@ -686,31 +701,6 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
     });
   };
   const duRuns = new Map<string, DuRun>();
-  async function existingParent(p: string): Promise<string> {
-    for (let parent = path.posix.dirname(p); parent !== "/"; parent = path.posix.dirname(parent)) {
-      const stat = await fs.stat(resolveRead(cfg.root, parent).real).catch(() => undefined);
-      if (stat?.isDirectory()) return parent;
-    }
-    return "/";
-  }
-  async function checkCachedSize(e: DuEntry): Promise<string | undefined> {
-    try {
-      const { real } = resolveRead(cfg.root, e.path);
-      const stat = await fs.lstat(real);
-      if (!stat.isDirectory()) return existingParent(e.path);
-      if (sizes.missedCoverage(e.path, e.scannedAt!)) return e.path;
-      if (!e.bytes && !e.diskBytes && !e.files && !e.dirs) return;
-      const dir = await fs.opendir(real);
-      try {
-        if (!(await dir.read())) return e.path;
-      } finally {
-        await dir.close();
-      }
-    } catch (e2) {
-      const code = (e2 as NodeJS.ErrnoException).code;
-      if (code === "ENOENT" || code === "ENOTDIR") return existingParent(e.path);
-    }
-  }
   /** refresh=auto scans this process started, and how many may run at once (a burst of readers never starts a walk storm) */
   const refreshing = new Set<string>();
   const REFRESH_MAX = Math.max(1, cfg.jobConcurrency);
@@ -759,7 +749,7 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
       if (top && (!top.dev || top.dev !== stat.dev)) throw new ops.FsError(409, "stored size has no matching device ID; use --fresh to rescan");
     }
     if (!cachedOnly && isScanDenied(cfg.scanDeny, r.virtual)) throw new ops.FsError(403, `size scan of ${r.virtual} is disabled on this node (use cachedOnly=1 for stored sizes)`);
-    const running = jobs.runningScans().filter((job) => job.path && job.path !== r.virtual);
+    const running = jobs.runningScans().filter((job) => job.path && job.path !== r.virtual && (cachedOnly || auto || !fillJobs.get(job.id)?.automatic));
     if (running.length) {
       const aliases = await scanAliases(cfg.root, cfg.procMounts);
       const below = (p: string) => p.startsWith((r.virtual === "/" ? "" : r.virtual) + "/");

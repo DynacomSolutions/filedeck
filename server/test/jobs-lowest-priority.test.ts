@@ -30,9 +30,11 @@ test("a lowest priority job (origin groups) starts after every other job, and on
   assert.equal(jobs.get(low2.id)?.state, "queued");
   b.end();
   await sleep(10);
+  assert.equal(jobs.get(low2.id)?.state, "queued");
+  a.end();
+  await sleep(10);
   assert.equal(jobs.get(low2.id)?.state, "running");
   c.end();
-  a.end();
   await sleep(10);
   assert.deepEqual(order, ["low 1", "first", "second", "low 2"]);
 });

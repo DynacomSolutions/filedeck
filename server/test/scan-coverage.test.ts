@@ -32,8 +32,9 @@ function setup() {
   return { dir, root, app, config };
 }
 
-test("mount fill waits for idle, starts siblings together, and fills a newly mounted disk to depth three", async () => {
+test("mount fill waits for idle and stores children of a newly mounted disk", async (t) => {
   const { dir, root, app } = setup();
+  t.after(() => app.close());
   const table = path.join(dir, "mountinfo");
   const dev = mountDevice(fs.statSync(root, { bigint: true }).dev);
   const disk = (id: number, mount: string) => `${id} 0 ${dev} / ${mount} rw - ext4 /dev/fixture${id} rw\n`;
@@ -61,11 +62,7 @@ test("mount fill waits for idle, starts siblings together, and fills a newly mou
   assert.equal(app.jobs.list().length, 1);
   foreground.resolve();
   await projects;
-  const scans = new Map(app.jobs.list().filter((j) => j.kind === "size").map((j) => [j.path, j]));
-  const one = scans.get("/projects/one")!;
-  const peer = scans.get("/projects/peer")!;
-  assert.ok(one.startedAt! <= peer.finishedAt! && peer.startedAt! <= one.finishedAt!, "siblings overlap in time");
-  assert.ok(Math.max(one.finishedAt!, peer.finishedAt!) <= scans.get("/projects")!.startedAt!, "children finish before their mount");
+  assert.deepEqual(app.jobs.list().filter((j) => j.kind === "size").map((j) => j.path), ["/projects"]);
   assert.ok((await app.sizes.tree("/projects", 3, false)).entries.some((e) => e.path === "/projects/one/two/three"));
 
   const backup = idle("/backup");
@@ -186,4 +183,68 @@ test("cached sizes from before a watcher gap are repaired at idle after a restar
   assert.equal((await next.sizes.treeTop("/empty"))?.tot.bytes, 0);
   assert.ok((await next.sizes.treeTop("/older"))!.scanned_at >= coverage);
   assert.equal(await next.sizes.treeTop("/parent/gone"), undefined);
+});
+
+test("failed repair preserves rows and repeated requests respect backoff", async (t) => {
+  const { root, app } = setup();
+  t.after(() => app.close());
+  fs.mkdirSync(path.join(root, "data/child"), { recursive: true });
+  fs.writeFileSync(path.join(root, "data/child/file"), "contents");
+  await app.sizes.scan("/data");
+  const original = (await app.sizes.treeTop("/data"))!;
+  const child = (await app.sizes.treeTop("/data/child"))!;
+  app.sizes.covers = () => true;
+  app.sizes.watchedSince = () => original.scanned_at + 1;
+  const fsp = (await import("node:fs/promises")).default;
+  const opendir = fsp.opendir;
+  t.mock.method(fsp, "opendir", async (p: string, options?: Parameters<typeof opendir>[1]) => {
+    if (p === path.join(root, "data")) throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+    return opendir(p, options);
+  });
+  const evidence = new Map([["/data", { path: "/data", scannedAt: original.scanned_at }]]);
+  const finished = deferred();
+  const idle = app.jobs.onMountFillIdle!;
+  app.jobs.onMountFillIdle = () => {
+    idle();
+    if (app.jobs.list().some((j) => j.path === "/data" && j.state === "failed")) finished.resolve();
+  };
+  app.sizes.onStaleCachedSize!(evidence);
+  app.sizes.onStaleCachedSize!(evidence);
+  await finished.promise;
+  assert.equal((await app.sizes.treeTop("/data"))?.scanned_at, original.scanned_at);
+  assert.equal((await app.sizes.treeTop("/data"))?.tot.bytes, 8);
+  assert.equal((await app.sizes.treeTop("/data/child"))?.scanned_at, child.scanned_at);
+  app.sizes.onStaleCachedSize!(evidence);
+  idle();
+  assert.equal(app.jobs.list().filter((j) => j.path === "/data").length, 1);
+});
+
+test("automatic walks do not enter a real same-device runtime bind", async (t) => {
+  if (process.platform !== "linux") return t.skip("Linux bind mounts are required");
+  const { spawnSync } = await import("node:child_process");
+  const { dir, root, app } = setup();
+  t.after(() => app.close());
+  const source = path.join(root, "data");
+  const bind = path.join(root, "var/lib/docker/bind");
+  fs.mkdirSync(path.join(source, "child"), { recursive: true });
+  fs.mkdirSync(bind, { recursive: true });
+  fs.writeFileSync(path.join(source, "child/file"), "contents");
+  const mounted = spawnSync("mount", ["--bind", source, bind], { encoding: "utf8" });
+  if (mounted.status !== 0) return t.skip(`bind mount unavailable: ${mounted.error?.message ?? mounted.stderr.trim()}`);
+  t.after(() => {
+    const unmount = spawnSync("umount", [bind], { encoding: "utf8" });
+    assert.equal(unmount.status, 0, unmount.stderr);
+  });
+  const point = fs.readFileSync("/proc/self/mountinfo", "utf8").split("\n").findLast((line) => line.split(" ")[4] === bind)!;
+  assert.ok(point);
+  const dev = mountDevice(fs.statSync(root, { bigint: true }).dev);
+  fs.writeFileSync(path.join(dir, "mountinfo"), `1 0 ${dev} / / rw - ext4 /dev/fixture rw\n${point.replace(bind, "/var/lib/docker/bind")}\n`);
+  const finished = deferred();
+  mountFill(loadConfig({ FILEDECK_ROOT: root, FILEDECK_PROC_MOUNTS: path.join(dir, "mounts") }), app.jobs, app.sizes, (app.sizes as SizeStore & { groupScan: Parameters<typeof mountFill>[3] }).groupScan)();
+  app.jobs.onMountFillIdle = () => {
+    if (app.jobs.list().some((j) => j.path === "/" && j.state === "done")) finished.resolve();
+  };
+  await finished.promise;
+  assert.equal((await app.sizes.treeTop("/"))?.tot.bytes, 8);
+  assert.equal(await app.sizes.treeTop("/var/lib/docker/bind"), undefined);
 });

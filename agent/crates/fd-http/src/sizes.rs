@@ -7,7 +7,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use fd_core::Config;
-use fd_store::{Options, SizeResult, Store, StoreError, base_name, now_ms};
+use fd_fs::{FillMount, FillMountPolicy, MountSource, scan_aliases};
+use fd_store::{Options, RepairEvidence, SizeResult, Store, StoreError, base_name, now_ms};
 use serde_json::{Value, json};
 
 use crate::jobs::{JobError, JobSnapshot, JobSpec, Jobs, Origin, Permit};
@@ -30,6 +31,8 @@ pub struct Sizes {
     pub(crate) runs: Mutex<HashMap<String, Arc<DuRun>>>,
     pub(crate) refreshing: Mutex<HashSet<String>>,
     pub(crate) root: String,
+    mounts: MountSource,
+    kubelet_pods_dir: String,
     pub(crate) du_wait_ms: u64,
     pub(crate) refresh_max: usize,
     /// makes "find the live scan of this path, else start one" one step
@@ -65,6 +68,10 @@ impl Sizes {
             runs: Mutex::new(HashMap::new()),
             refreshing: Mutex::new(HashSet::new()),
             root: config.root.clone(),
+            mounts: MountSource {
+                table: config.proc_mounts.clone(),
+            },
+            kubelet_pods_dir: config.kubelet_pods_dir.clone(),
             du_wait_ms: config.du_wait_ms,
             refresh_max: config.job_concurrency.max(1),
             start_lock: Mutex::new(()),
@@ -103,7 +110,12 @@ impl Sizes {
             params["requestedPath"] = json!(asked);
         }
         // the place in line is taken now, so scans start in the order they were asked for
-        let mut guard = self.locks.request(virtual_path);
+        let aliases = scan_aliases(&self.root, &self.mounts);
+        let paths = aliases(virtual_path);
+        if matches!(origin, Origin::Ui | Origin::Cli) {
+            self.jobs.cancel_group_overlaps(&paths, &aliases);
+        }
+        let mut guard = self.locks.request_with_aliases(virtual_path, paths);
         let gate = Box::pin(async move {
             guard.ready().await;
             Ok((Some(Box::new(guard) as Box<dyn Any + Send>), false))
@@ -137,6 +149,60 @@ impl Sizes {
         })
     }
 
+    pub(crate) fn fill_policy(&self) -> FillMountPolicy {
+        FillMountPolicy::read(&self.root, &self.mounts, &self.kubelet_pods_dir)
+    }
+
+    pub(crate) fn start_fill_scan(
+        self: &Arc<Self>,
+        p: &str,
+        expected: Option<FillMount>,
+        repair: Option<RepairEvidence>,
+    ) -> Value {
+        let aliases = scan_aliases(&self.root, &self.mounts)(p);
+        let mut guard = self.locks.request_with_aliases(p, aliases);
+        let gate = Box::pin(async move {
+            guard.ready().await;
+            Ok((Some(Box::new(guard) as Box<dyn Any + Send>), false))
+        });
+        let sizes = Arc::clone(self);
+        let v = p.to_owned();
+        let run = Box::new(move |ctl: fd_store::Ctl, permit: Permit| {
+            Box::pin(async move {
+                let _held = permit;
+                let scan = tokio::task::spawn_blocking(move || {
+                    let policy = sizes.fill_policy();
+                    sizes.store.scan_fill(
+                        &v,
+                        &ctl,
+                        &policy,
+                        expected.as_ref(),
+                        repair.as_ref(),
+                        &|| sizes.jobs.foreground_running(),
+                    )
+                })
+                .await
+                .map_err(|_| JobError {
+                    status: 500,
+                    message: "internal error".to_owned(),
+                })?
+                .map_err(|e| job_error(&e))?;
+                Ok(scan.map_or(Value::Null, |s| {
+                    result_json("size", &s.res, s.read, s.untrusted)
+                }))
+            }) as crate::jobs::BoxFut<Result<Value, JobError>>
+        });
+        let name = base_name(p);
+        self.jobs.create(JobSpec {
+            kind: "size",
+            title: format!("Size of {}", if name.is_empty() { "/" } else { name }),
+            origin: Origin::Groups,
+            params: json!({ "path": p, "automatic": true }),
+            run,
+            gate: Some(gate),
+        })
+    }
+
     /// Join the live scan of the path, or start one. The two steps are one, so two requests at once share one job.
     /// Returns the job view and whether this call started it.
     pub(crate) fn join_or_start(
@@ -150,7 +216,12 @@ impl Sizes {
     ) -> (Value, bool) {
         let _one = lock(&self.start_lock);
         match self
-            .live_scan(virtual_path, fresh && kind != "size")
+            .jobs
+            .find_live(&["du", "size"], |p| {
+                p["path"] == virtual_path
+                    && (!(fresh && kind != "size") || p["fresh"] == true)
+                    && (!matches!(origin, Origin::Ui | Origin::Cli) || p["automatic"] != true)
+            })
             .and_then(|j| {
                 if kind == "size" && origin == Origin::Ui {
                     self.jobs.keep_for_ui(&j.id, requested_path)

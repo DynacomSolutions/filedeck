@@ -126,7 +126,9 @@ pub struct Watching {
     handle: Option<Handle>,
     notify: Notify,
     pub(crate) mount_changed: Notify,
-    pub(crate) cache_repairs: Mutex<HashSet<String>>,
+    pub(crate) mount_reload: AtomicBool,
+    pub(crate) repair_changed: Notify,
+    pub(crate) cache_repairs: Mutex<crate::groups::CacheRepairs>,
     stopping: AtomicBool,
     verify: Mutex<HashSet<String>>,
     core: Mutex<Option<Arc<Core>>>,
@@ -197,7 +199,9 @@ impl Watching {
             handle: Handle::try_current().ok(),
             notify: Notify::new(),
             mount_changed: Notify::new(),
-            cache_repairs: Mutex::new(HashSet::new()),
+            mount_reload: AtomicBool::new(false),
+            repair_changed: Notify::new(),
+            cache_repairs: Mutex::new(crate::groups::CacheRepairs::default()),
             stopping: AtomicBool::new(false),
             verify: Mutex::new(HashSet::new()),
             core: Mutex::new(None),
@@ -316,9 +320,7 @@ impl Watching {
             return;
         }
         let ready_flip = d.lifecycle.clone();
-        let notify_fill = d.mount_changed
-            || !d.stale.is_empty()
-            || matches!(ready_flip, Some(Lifecycle::Ready { .. }));
+        let notify_fill = d.mount_changed;
         if !d.events.is_empty() {
             self.bus.publish_batch(d.events);
         }
@@ -392,15 +394,19 @@ impl Watching {
             None => {}
         }
         if notify_fill {
-            self.mount_changed.notify_one();
+            self.notify_mount_change();
         }
     }
 
-    pub(crate) fn repair_cached_sizes(&self, paths: HashSet<String>) {
-        let mut pending = lock(&self.cache_repairs);
-        let room = 1024usize.saturating_sub(pending.len());
-        pending.extend(paths.into_iter().take(room));
+    pub(crate) fn notify_mount_change(&self) {
+        self.mount_reload.store(true, Ordering::Release);
         self.mount_changed.notify_one();
+    }
+
+    pub(crate) fn repair_cached_sizes(&self, paths: HashMap<String, fd_store::RepairEvidence>) {
+        if lock(&self.cache_repairs).enqueue(paths) {
+            self.repair_changed.notify_one();
+        }
     }
 
     /// Check a subtree that may have missed events: one targeted read, never a walk of everything.

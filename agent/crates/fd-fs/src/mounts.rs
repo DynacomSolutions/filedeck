@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -510,6 +510,10 @@ fn system_mount_info(root: &str, source: &MountSource) -> Vec<MountIdentity> {
 /// Resolve bind aliases in the same mount namespace. A symlink is resolved by the caller.
 pub fn scan_aliases(root: &str, source: &MountSource) -> impl Fn(&str) -> Vec<String> + use<> {
     let table = system_mount_info(root, source);
+    move |p| aliases_for(&table, p)
+}
+
+fn aliases_for(table: &[MountIdentity], p: &str) -> Vec<String> {
     fn mounted<'a>(table: &'a [MountIdentity], p: &Path) -> Option<&'a MountIdentity> {
         table
             .iter()
@@ -519,10 +523,10 @@ pub fn scan_aliases(root: &str, source: &MountSource) -> impl Fn(&str) -> Vec<St
     fn coordinate(m: &MountIdentity, p: &Path) -> PathBuf {
         Path::new(&m.root).join(p.strip_prefix(&m.mountpoint).unwrap_or(p))
     }
-    move |p| {
+    {
         let path = Path::new(p);
         let mut aliases = vec![p.to_owned()];
-        let Some(from) = mounted(&table, path) else {
+        let Some(from) = mounted(table, path) else {
             return aliases;
         };
         let at = coordinate(from, path);
@@ -534,7 +538,7 @@ pub fn scan_aliases(root: &str, source: &MountSource) -> impl Fn(&str) -> Vec<St
                 continue;
             };
             let alias = Path::new(&m.mountpoint).join(suffix);
-            if mounted(&table, &alias)
+            if mounted(table, &alias)
                 .is_some_and(|v| v.dev == from.dev && coordinate(v, &alias) == at)
                 && let Some(p) = alias.to_str()
             {
@@ -547,6 +551,194 @@ pub fn scan_aliases(root: &str, source: &MountSource) -> impl Fn(&str) -> Vec<St
         }
         aliases
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FillMount {
+    pub mountpoint: String,
+    device: String,
+    fstype: String,
+    identity: Option<MountIdentity>,
+    eligible: bool,
+}
+
+impl FillMount {
+    pub fn dev(&self) -> Option<u64> {
+        let (major, minor) = self.identity.as_ref()?.dev.split_once(':')?;
+        let major: u64 = major.parse().ok()?;
+        let minor: u64 = minor.parse().ok()?;
+        Some(
+            ((major & 0xfff) << 8)
+                | ((major & !0xfff) << 32)
+                | (minor & 0xff)
+                | ((minor & !0xff) << 12),
+        )
+    }
+}
+
+/// A mount snapshot for automatic scans. Keep excluded mounts so the walker can avoid probing them.
+#[derive(Debug)]
+pub struct FillMountPolicy {
+    mounts: BTreeMap<String, FillMount>,
+    pods: String,
+}
+
+impl FillMountPolicy {
+    pub fn read(root: &str, source: &MountSource, pods: &str) -> Self {
+        let info = system_mount_info(root, source);
+        let pods = pods.trim_end_matches('/').to_owned();
+        let raws = if info.is_empty() {
+            match &source.table {
+                Some(t) => read_table(root, t),
+                #[cfg(target_os = "macos")]
+                None => rebase(system_table(root), root),
+                #[cfg(not(target_os = "macos"))]
+                None => system_table(root),
+            }
+        } else {
+            info.iter()
+                .map(|m| Raw {
+                    device: m.device.clone(),
+                    mountpoint: m.mountpoint.clone(),
+                    fstype: m.fstype.clone(),
+                })
+                .collect()
+        };
+        let identities: HashMap<_, _> = info.iter().map(|m| (m.mountpoint.as_str(), m)).collect();
+        let mounts = visible(raws)
+            .into_iter()
+            .map(|m| {
+                let identity = identities.get(m.mountpoint.as_str()).map(|m| (*m).clone());
+                let runtime = is_runtime(&m.mountpoint, &pods)
+                    || runtime_parent(&m.mountpoint, &pods).is_some();
+                let whole_runtime = runtime && identity.as_ref().is_some_and(|m| m.root == "/");
+                let eligible = is_storage(&m)
+                    && !is_network_fs(&m.fstype)
+                    && !PSEUDO.contains(&m.fstype.as_str())
+                    && !fill_system_path(&m.mountpoint)
+                    && (!runtime || whole_runtime)
+                    && (!HIDDEN_PREFIXES.iter().any(|p| under(&m.mountpoint, p)) || whole_runtime);
+                (
+                    m.mountpoint.clone(),
+                    FillMount {
+                        mountpoint: m.mountpoint,
+                        device: m.device,
+                        fstype: m.fstype,
+                        identity,
+                        eligible,
+                    },
+                )
+            })
+            .collect();
+        Self { mounts, pods }
+    }
+
+    pub fn data_mounts(&self) -> impl Iterator<Item = &FillMount> {
+        self.mounts.values().filter(|m| m.eligible)
+    }
+
+    pub fn mount(&self, p: &str) -> Option<&FillMount> {
+        Path::new(p)
+            .ancestors()
+            .filter_map(Path::to_str)
+            .find_map(|p| self.mounts.get(p))
+    }
+
+    fn excluded_mount(&self, p: &str) -> bool {
+        self.mount(p).is_some_and(|m| {
+            if m.mountpoint == "/" {
+                is_network_fs(&m.fstype)
+                    || (m.fstype != "overlay" && PSEUDO.contains(&m.fstype.as_str()))
+            } else {
+                !m.eligible
+            }
+        })
+    }
+
+    fn runtime(&self, p: &str) -> bool {
+        is_runtime(p, &self.pods) || runtime_parent(p, &self.pods).is_some()
+    }
+
+    pub fn eligible(&self, p: &str) -> bool {
+        if self.excluded_mount(p) || fill_system_path(p) {
+            return false;
+        }
+        if self.runtime(p) {
+            return self.mount(p).is_some_and(|m| {
+                m.identity.as_ref().is_some_and(|i| i.root == "/") && self.runtime(&m.mountpoint)
+            });
+        }
+        !HIDDEN_PREFIXES.iter().any(|q| under(p, q))
+    }
+
+    pub fn boundary(&self, p: &str) -> bool {
+        self.mounts.contains_key(p) || !self.eligible(p)
+    }
+
+    /// Probe each component without following a symlink or entering an excluded mount.
+    pub fn directory(&self, root: &str, p: &str) -> std::io::Result<Option<std::fs::Metadata>> {
+        if !self.eligible(p) {
+            return Ok(None);
+        }
+        let mut stat = None;
+        let mut point = PathBuf::from("/");
+        let mut read = |point: &Path| -> std::io::Result<bool> {
+            let Some(point) = point.to_str() else {
+                return Ok(false);
+            };
+            if self.excluded_mount(point) {
+                return Ok(false);
+            }
+            match std::fs::symlink_metadata(mount_path(root, point)) {
+                Ok(m)
+                    if self
+                        .mount(point)
+                        .and_then(FillMount::dev)
+                        .is_some_and(|dev| dev != m.dev()) =>
+                {
+                    Err(std::io::Error::other(format!(
+                        "the mount changed at {point}"
+                    )))
+                }
+                Ok(m) if m.is_dir() => {
+                    stat = Some(m);
+                    Ok(true)
+                }
+                Ok(_) => Ok(false),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    Ok(false)
+                }
+                Err(e) => Err(e),
+            }
+        };
+        for part in Path::new(p).components() {
+            if let std::path::Component::Normal(part) = part {
+                point.push(part);
+                if !read(&point)? {
+                    return Ok(None);
+                }
+            } else if part != std::path::Component::RootDir {
+                return Ok(None);
+            }
+        }
+        if p == "/" && !read(&point)? {
+            return Ok(None);
+        }
+        Ok(stat)
+    }
+}
+
+fn fill_system_path(p: &str) -> bool {
+    under(p, "/private/var/run/com.apple.security.cryptexd")
+        || under(p, "/private/var/vm")
+        || HIDDEN_PREFIXES
+            .iter()
+            .any(|q| q.starts_with("/System/Volumes/") && under(p, q))
 }
 
 /// Mount paths for `du`, including binds and runtime mounts.

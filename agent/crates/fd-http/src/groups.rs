@@ -2,8 +2,7 @@
 //! `group-access.ts`). The rules come from `FILEDECK_GROUPS_FILE`. The totals come from completed rows of the size store:
 //! the route starts no scan. The idle fill scans data mounts and any remaining rule paths without a row.
 
-use std::collections::BTreeSet;
-use std::fs;
+use std::collections::{BTreeMap, HashMap};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -390,9 +389,55 @@ pub(crate) async fn groups(State(state): State<AppState>, headers: HeaderMap) ->
 
 // ---- the groups fill ----
 
-/// Queue a size scan for each path of a rule that has no completed row. They run one after the other, and a scan starts only when
-/// no other job of this agent is queued or running, so the fill never delays a scan that a person asked for. No timer: each step waits
-/// for the next change of the job list.
+const MAX_REPAIRS: usize = 1024;
+const RETRY_DELAY: Duration = Duration::from_secs(60);
+const FILL_PAUSE: Duration = Duration::from_millis(25);
+
+#[derive(Default)]
+pub(crate) struct CacheRepairs {
+    pending: HashMap<String, fd_store::RepairEvidence>,
+    failed: HashMap<String, Instant>,
+}
+
+impl CacheRepairs {
+    pub(crate) fn enqueue(&mut self, paths: HashMap<String, fd_store::RepairEvidence>) -> bool {
+        let now = Instant::now();
+        self.failed.retain(|_, until| *until > now);
+        let mut added = false;
+        for (p, evidence) in paths {
+            if self.pending.len() >= MAX_REPAIRS {
+                break;
+            }
+            if !self.failed.contains_key(&p) && !self.pending.contains_key(&p) {
+                self.pending.insert(p, evidence);
+                added = true;
+            }
+        }
+        added
+    }
+
+    fn finish(&mut self, p: &str, state: Option<crate::jobs::State>) {
+        use crate::jobs::State;
+        if state != Some(State::Canceled) {
+            self.pending.remove(p);
+        }
+        if state == Some(State::Failed) {
+            if self.failed.len() >= MAX_REPAIRS
+                && let Some(oldest) = self
+                    .failed
+                    .iter()
+                    .min_by_key(|(_, until)| *until)
+                    .map(|(p, _)| p.clone())
+            {
+                self.failed.remove(&oldest);
+            }
+            self.failed
+                .insert(p.to_owned(), Instant::now() + RETRY_DELAY);
+        }
+    }
+}
+
+/// Keep a cursor over the mount table and one active job. The walker discovers children as it reads them.
 pub(crate) fn start_fill(state: &AppState) {
     let g = Arc::clone(&state.inner.groups);
     let watching = Arc::clone(&state.inner.watching);
@@ -402,164 +447,91 @@ pub(crate) fn start_fill(state: &AppState) {
     }
     tokio::spawn(async move {
         let mut rules_pending = !g.rules.is_empty();
+        let mut reload = g.mount_fill;
+        let mut known = BTreeMap::new();
+        let mut pending = BTreeMap::new();
         loop {
             if !wait_for_idle(&sizes).await {
                 return;
             }
-            let repairs = std::mem::take(&mut *crate::sizes::lock(&watching.cache_repairs));
-            let me = Arc::clone(&g);
-            let (mounts, wanted) = tokio::task::spawn_blocking(move || {
-                let mut mounts: BTreeSet<_> = if me.mount_fill {
-                    me.mount_paths().into_iter().collect()
-                } else {
-                    BTreeSet::new()
-                };
-                if let Some(sizes) = &me.sizes {
-                    for p in repairs {
-                        sizes.store.mark_stale(&p, None);
-                        mounts.insert(p);
+            tokio::time::sleep(FILL_PAUSE).await;
+            if sizes.jobs.live_count() != 0 {
+                continue;
+            }
+            reload |= g.mount_fill && watching.mount_reload.swap(false, Ordering::AcqRel);
+            if reload {
+                reload = false;
+                let me = Arc::clone(&sizes);
+                if let Ok(next) = tokio::task::spawn_blocking(move || {
+                    me.fill_policy()
+                        .data_mounts()
+                        .map(|m| (m.mountpoint.clone(), m.clone()))
+                        .collect::<BTreeMap<_, _>>()
+                })
+                .await
+                {
+                    pending.retain(|p, _| next.contains_key(p));
+                    for (p, mount) in &next {
+                        if known.get(p) != Some(mount) {
+                            pending.insert(p.clone(), mount.clone());
+                        }
                     }
+                    known = next;
                 }
-                let wanted = if rules_pending {
-                    wanted_paths(&me.group_mounts().unwrap_or_default(), &me.rules)
-                } else {
-                    Vec::new()
-                };
-                (mounts.into_iter().collect(), wanted)
-            })
-            .await
-            .unwrap_or_default();
-            if !fill_mounts(&sizes, &g.mounts, mounts).await {
-                return;
+            }
+            if sizes.jobs.live_count() != 0 {
+                continue;
+            }
+            let repair = crate::sizes::lock(&watching.cache_repairs)
+                .pending
+                .iter()
+                .next()
+                .map(|(p, e)| (p.clone(), e.clone()));
+            let target = if let Some((p, e)) = repair.clone() {
+                Some((p, None, Some(e)))
+            } else {
+                pending
+                    .first_key_value()
+                    .map(|(p, m)| (p.clone(), Some(m.clone()), None))
+            };
+            if let Some((p, mount, evidence)) = target {
+                let job = sizes.start_fill_scan(&p, mount, evidence);
+                let mut state = None;
+                if let Some(id) = job["id"].as_str() {
+                    wait_for_end(&sizes, id).await;
+                    state = sizes.jobs.snapshot(id).map(|j| j.state);
+                }
+                if repair.is_some() {
+                    crate::sizes::lock(&watching.cache_repairs).finish(&p, state);
+                } else if state != Some(crate::jobs::State::Canceled) {
+                    pending.remove(&p);
+                }
+                continue;
             }
             if rules_pending {
                 rules_pending = false;
-                fill(&sizes, &g.root, wanted).await;
+                let me = Arc::clone(&g);
+                if let Ok(wanted) = tokio::task::spawn_blocking(move || {
+                    wanted_paths(&me.group_mounts().unwrap_or_default(), &me.rules)
+                })
+                .await
+                {
+                    fill(&sizes, &g.root, wanted).await;
+                }
             }
-            loop {
-                let changed = sizes.jobs.changed().notified();
-                tokio::pin!(changed);
-                changed.as_mut().enable();
-                if sizes.stopping() {
-                    return;
-                }
-                tokio::select! {
-                    () = watching.mount_changed.notified() => break,
-                    () = changed => {}
-                }
+            let changed = sizes.jobs.changed().notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if sizes.stopping() {
+                return;
+            }
+            tokio::select! {
+                () = watching.mount_changed.notified() => {},
+                () = watching.repair_changed.notified() => {},
+                () = changed => {},
             }
         }
     });
-}
-
-impl Groups {
-    fn mount_paths(&self) -> Vec<String> {
-        let Some(sizes) = &self.sizes else {
-            return Vec::new();
-        };
-        let mut paths = BTreeSet::new();
-        for mount in fd_fs::mount_entries(&self.root, &self.mounts) {
-            if !storage_device(&mount.fstype, &mount.device)
-                || HIDDEN_FOR_GROUPS
-                    .iter()
-                    .any(|p| under(&mount.mountpoint, p))
-            {
-                continue;
-            }
-            let Ok(r) = fd_store::resolve_read(&self.root, &mount.mountpoint) else {
-                continue;
-            };
-            let Ok(meta) = fs::metadata(&r.real) else {
-                continue;
-            };
-            if !meta.is_dir() || matches_row(sizes, &r.virtual_path, &meta) {
-                continue;
-            }
-            if let Ok(entries) = fs::read_dir(&r.real) {
-                for item in entries.flatten() {
-                    let Ok(name) = item.file_name().into_string() else {
-                        continue;
-                    };
-                    if fd_store::is_reserved_name(&name) {
-                        continue;
-                    }
-                    let p = fd_store::virtual_join(&r.virtual_path, &name);
-                    let Ok(child) = fs::symlink_metadata(item.path()) else {
-                        continue;
-                    };
-                    if child.is_dir()
-                        && child.dev() == meta.dev()
-                        && !matches_row(sizes, &p, &child)
-                    {
-                        paths.insert(p);
-                    }
-                }
-            }
-            paths.insert(r.virtual_path);
-        }
-        let mut paths: Vec<_> = paths.into_iter().collect();
-        paths.sort_by_key(|p| std::cmp::Reverse(p.len()));
-        paths
-    }
-}
-
-fn matches_row(sizes: &Sizes, p: &str, meta: &fs::Metadata) -> bool {
-    sizes.store.get(p).ok().flatten().is_some_and(|r| {
-        r.scanned_at != 0
-            && r.dev == meta.dev() as f64
-            && r.ino == meta.ino() as f64
-            && !sizes.store.missed_coverage(p, r.scanned_at)
-            && !sizes.store.marked_since(p, r.scanned_at)
-    })
-}
-
-async fn fill_mounts(
-    sizes: &Arc<Sizes>,
-    source: &fd_fs::MountSource,
-    mut pending: Vec<String>,
-) -> bool {
-    let aliases = fd_fs::scan_aliases(&sizes.root, source);
-    while !pending.is_empty() {
-        if !wait_for_idle(sizes).await {
-            return false;
-        }
-        let mut batch = Vec::new();
-        for p in &pending {
-            if pending
-                .iter()
-                .any(|q| q != p && fd_store::overlaps(q, p) && q.len() > p.len())
-            {
-                continue;
-            }
-            if batch.iter().any(|q: &String| {
-                aliases(p).iter().any(|p| fd_store::overlaps(p, q))
-                    || aliases(q).iter().any(|q| fd_store::overlaps(q, p))
-            }) {
-                continue;
-            }
-            batch.push(p.clone());
-            if batch.len() == sizes.refresh_max.min(2) {
-                break;
-            }
-        }
-        pending.retain(|p| !batch.contains(p));
-        for p in batch {
-            if let Ok(r) = fd_store::resolve_read(&sizes.root, &p)
-                && let Ok(meta) = fs::metadata(r.real)
-                && meta.is_dir()
-                && !matches_row(sizes, &p, &meta)
-            {
-                if let Ok(Some(row)) = sizes.store.get(&p)
-                    && sizes.store.missed_coverage(&p, row.scanned_at)
-                    && let Some(view) = sizes.store.watch_view()
-                {
-                    sizes.store.mark_stale(&p, Some(view.watched_since()));
-                }
-                sizes.join_or_start("size", &p, false, Origin::Groups, None, None);
-            }
-        }
-    }
-    true
 }
 
 async fn wait_for_idle(sizes: &Sizes) -> bool {
@@ -619,6 +591,28 @@ async fn fill(sizes: &Arc<Sizes>, root: &str, wanted: Vec<String>) {
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+
+    #[test]
+    fn cache_repairs_keep_active_keys_and_back_off_after_failure() {
+        use crate::jobs::State;
+        let mut queue = CacheRepairs::default();
+        let evidence = fd_store::RepairEvidence {
+            path: "/disk".into(),
+            scanned_at: 1,
+            mount: None,
+        };
+        let request = || HashMap::from([("/disk".into(), evidence.clone())]);
+        assert!(queue.enqueue(request()));
+        assert!(!queue.enqueue(request()));
+        queue.finish("/disk", Some(State::Canceled));
+        assert!(!queue.enqueue(request()));
+        queue.finish("/disk", Some(State::Failed));
+        assert!(!queue.enqueue(request()));
+        queue.failed.insert("/disk".into(), Instant::now());
+        assert!(queue.enqueue(request()));
+        queue.finish("/disk", Some(State::Done));
+        assert!(queue.pending.is_empty());
+    }
 
     fn claim(json: &str) -> HeaderMap {
         // base64url without padding, as the hub writes it

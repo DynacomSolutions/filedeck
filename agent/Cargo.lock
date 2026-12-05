@@ -276,6 +276,7 @@ dependencies = [
 name = "fd-store"
 version = "0.1.0"
 dependencies = [
+ "fd-fs",
  "rusqlite",
  "rustix",
  "serde",
