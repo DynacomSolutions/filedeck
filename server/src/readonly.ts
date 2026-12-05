@@ -1,5 +1,5 @@
 import type { MiddlewareHandler } from "hono";
-import { lstatSync, realpathSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { PathError, resolveInRoot } from "./paths.ts";
 import { MAX_JSON_BODY, isRawRoute } from "./request-guard.ts";
@@ -273,4 +273,42 @@ export function readOnlyGuard(root: string, prefixes: string[]): MiddlewareHandl
 
 export function isReadOnly(prefixes: string[], mountpoint: string): boolean {
   return prefixes.some((p) => under(mountpoint, p));
+}
+
+/**
+ * Read the durable cutover state on every check. The cutover controller must
+ * publish `sqlite-writable\n` or `fenced\n` by atomic replacement on durable
+ * storage. Only confirmed SQLite ownership permits a transition to writable.
+ *
+ * Check before opening a writer, including bootstrap and schema migration.
+ * When fenced, open read-only and skip incidental writes during reads, such
+ * as touches and expiry cleanup. Check again before each write transaction.
+ * After publishing the fence, drain admitted transactions and close or make
+ * old connections read-only before taking the final snapshot.
+ */
+export function sqliteWriteFence(file: string) {
+  const allowsWrites = (): boolean => {
+    try {
+      const fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK);
+      try {
+        const writable = "sqlite-writable\n";
+        const stat = fstatSync(fd);
+        if (!stat.isFile() || stat.size !== writable.length) return false;
+        const state = Buffer.alloc(writable.length);
+        return readSync(fd, state) === state.length && state.toString("utf8") === writable;
+      } finally {
+        closeSync(fd);
+      }
+    } catch {
+      return false;
+    }
+  };
+  return {
+    allowsWrites,
+    /** Use on operations that require a write, regardless of the HTTP method. */
+    rejectWrite(): Response | undefined {
+      if (allowsWrites()) return undefined;
+      return Response.json({ error: "Hub storage is read-only" }, { status: 503, headers: { "Retry-After": "5" } });
+    },
+  };
 }
