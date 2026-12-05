@@ -397,7 +397,7 @@ impl ServerClient {
             if self.token.is_some() {
                 ClientError::AuthenticatedDecode
             } else {
-                ClientError::Http(e.to_string())
+                transport_error(e)
             }
         })?;
         if status >= 400 {
@@ -928,6 +928,34 @@ mod tests {
         ] {
             let Err(error) = result else {
                 return Err("Request with an invalid URL succeeded.".into());
+            };
+            assert_eq!(
+                error.to_string(),
+                "HTTP request failed: The request could not be completed."
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unauthenticated_body_read_errors_use_fixed_text() -> Result<(), Box<dyn std::error::Error>> {
+        for method in ["GET", "POST"] {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let client = ServerClient::new(format!("http://{}", listener.local_addr()?), None);
+            let wire = mock_http(
+                listener,
+                "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nprivate body"
+                    .to_owned(),
+            );
+            let result: Result<serde_json::Value, _> = if method == "POST" {
+                client.post_json("/api/test", &serde_json::json!({}))
+            } else {
+                client.get_json("/api/test")
+            };
+            let request = wire.join().map_err(|_| "mock server panicked")??;
+            assert!(request.starts_with(method));
+            let Err(error) = result else {
+                return Err("The client accepted a truncated response.".into());
             };
             assert_eq!(
                 error.to_string(),
