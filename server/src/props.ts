@@ -18,12 +18,14 @@ import type { FillHost } from "./group-fill.ts";
 
 const bad = (m: string) => new ops.FsError(400, m);
 
-async function readConsumerPasswd(root: string, real: string): Promise<string> {
+async function readNameTable(root: string, real: string, forConsumer: boolean): Promise<string> {
   const limit = 1024 * 1024;
   const handle = await openChecked(root, real, C.O_RDONLY | C.O_NONBLOCK);
   try {
     const stat = await handle.stat();
-    if (!stat.isFile() || stat.size > limit) return "";
+    if (!stat.isFile()) return "";
+    if (!forConsumer) return await handle.readFile("utf8");
+    if (stat.size > limit) return "";
     const buffer = Buffer.allocUnsafe(stat.size);
     let used = 0;
     while (used < buffer.length) {
@@ -42,7 +44,7 @@ async function nameTable(root: string, file: "passwd" | "group", forConsumer = f
   const m = new Map<number, string>();
   try {
     const { real } = resolveRead(root, `/etc/${file}`);
-    const text = forConsumer ? await readConsumerPasswd(root, real) : await fs.readFile(real, "utf8");
+    const text = await readNameTable(root, real, forConsumer);
     for (const line of text.split("\n")) {
       const f = line.split(":");
       if (f.length < 3 || line.startsWith("#")) continue;
