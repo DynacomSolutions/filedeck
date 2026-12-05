@@ -73,6 +73,13 @@ test("hub rejects malformed dot-node paths before proxying", async (t) => {
     assert.equal((await f.hub.request(`/api/dot-nodes/${suffix}`, { headers })).status, 404, suffix);
     assert.deepEqual(f.calls.slice(start).filter(({ path }) => !path.startsWith("/api/auth/")), [], suffix);
   }
+  const restricted = f.virt("restricted");
+  const start = f.calls.length;
+  for (const segment of ["@.", "@.."]) {
+    const result = await f.hub.request(`/api/dot-nodes/${segment}`, { headers: restricted });
+    assert.equal(result.status, 404, segment);
+  }
+  assert.deepEqual(f.calls.slice(start), []);
 });
 
 const PATHS = [
