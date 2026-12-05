@@ -3046,7 +3046,7 @@ export class SizeStore {
    * what it counted so far stands in for them (`partial: true` on the entry and in the result). Mount points are entries of type "mount" with the size of their own
    * scan when there is one; they are never part of a folder's totals.
    */
-  async treeEach(virtual: string, depth: number, all: boolean, emit: (e: DuEntry) => void | Promise<void>, oneFileSystem = false): Promise<{ found: boolean; truncated: boolean; partial: boolean }> {
+  async treeEach(virtual: string, depth: number, all: boolean, emit: (e: DuEntry) => void | Promise<void>, oneFileSystem = false, policy?: FillMountPolicy): Promise<{ found: boolean; truncated: boolean; partial: boolean }> {
     const top = await this.treeTop(virtual);
     if (!top) return { found: false, truncated: false, partial: false };
     let budget = this.o.maxEntries;
@@ -3057,6 +3057,8 @@ export class SizeStore {
       if (e.partial) partial = true;
       await emit(e);
     };
+    const isChild = (parent: Row, child: Row) => !policy?.points.has(child.path)
+      && (parent.dev === child.dev || policy?.sameSubvolumeMount(parent.path, child.path));
     const asEntry = (r: Row & { partial?: boolean }): DuEntry => ({ path: r.path, type: "dir", bytes: r.tot.bytes, diskBytes: r.tot.disk, files: r.tot.files, dirs: r.tot.dirs, scannedAt: r.scanned_at, ...(r.partial ? { partial: true } : {}) });
     try {
       await out(asEntry(top));
@@ -3068,7 +3070,7 @@ export class SizeStore {
           const next: Row[] = [];
           for (const r of level) {
             if (all) await this.filesEach(r.path, out);
-            for (const k of walk.values()) if (k.parent === r.path && k.dev === r.dev) next.push(k);
+            for (const k of walk.values()) if (k.parent === r.path && isChild(r, k)) next.push(k);
           }
           for (const k of next) await out(asEntry(k));
           level = next;
@@ -3076,8 +3078,7 @@ export class SizeStore {
         return { found: true, truncated: false, partial };
       }
       // One range scan of the subtree in path order (the table's key), a page at a time: a folder comes before everything below it, but not always right before
-      // it (names such as "x-1" sort between "x" and "x/..."). A row is part of the answer when its parent was taken (same device: a row of another device is a
-      // mount point scanned on its own, never part of it) and it is no deeper than `depth`. `open` holds the folders taken whose subtree, [p + "/", p + "0"), is
+      // it (names such as "x-1" sort between "x" and "x/..."). A row is part of the answer when its parent was taken, it belongs to the same mount, and it is no deeper than `depth`. `open` holds the folders taken whose subtree, [p + "/", p + "0"), is
       // still ahead of the scan: a few per level.
       const [lo, hi] = below(virtual);
       const open = new Map<string, Row & { partial?: boolean }>([[top.path, top]]);
@@ -3104,7 +3105,7 @@ export class SizeStore {
           return;
         }
         const up = open.get(r.parent);
-        if (!up || r.dev !== up.dev) {
+        if (!up || !isChild(up, r)) {
           if (skips.length < 64) skips.push(r.path);
           return;
         }

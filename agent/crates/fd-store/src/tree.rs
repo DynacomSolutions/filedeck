@@ -268,6 +268,7 @@ struct Reader<'a> {
     swept: String,
     skips: Vec<String>,
     jump: Option<String>,
+    policy: Option<&'a fd_fs::FillMountPolicy>,
 }
 
 impl Reader<'_> {
@@ -383,7 +384,15 @@ impl Reader<'_> {
             return Ok(());
         }
         let up_dev = self.open.get(&r.parent).map(|u| u.dev);
-        if up_dev.is_none_or(|d| (d - r.dev).abs() > f64::EPSILON) {
+        if up_dev.is_none_or(|d| {
+            (d - r.dev).abs() > f64::EPSILON
+                && !self
+                    .policy
+                    .is_some_and(|p| p.same_subvolume_mount(&r.parent, &r.path))
+        }) || self
+            .policy
+            .is_some_and(|p| p.mount(&r.path).is_some_and(|m| m.mountpoint == r.path))
+        {
             if self.skips.len() < 64 {
                 self.skips.push(r.path.clone());
             }
@@ -434,6 +443,18 @@ impl Store {
         one_file_system: bool,
         emit: &mut Emit<'_>,
     ) -> Result<TreeEnd, StoreError> {
+        self.tree_each_with_policy(virtual_path, depth, all, one_file_system, None, emit)
+    }
+
+    pub fn tree_each_with_policy(
+        &self,
+        virtual_path: &str,
+        depth: u32,
+        all: bool,
+        one_file_system: bool,
+        policy: Option<&fd_fs::FillMountPolicy>,
+        emit: &mut Emit<'_>,
+    ) -> Result<TreeEnd, StoreError> {
         let Some(top) = self.tree_top(virtual_path)? else {
             return Ok(TreeEnd {
                 found: false,
@@ -462,6 +483,7 @@ impl Store {
             swept: String::new(),
             skips: Vec::new(),
             jump: None,
+            policy,
         };
         match run(&mut rd, virtual_path) {
             Ok(()) => Ok(TreeEnd {

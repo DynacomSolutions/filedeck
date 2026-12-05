@@ -642,11 +642,11 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
       let points: ReadonlySet<string>;
       const repairs = new Map<string, RepairEvidence>();
       let probes = 0;
-      const policy = t.checkCached ? fillMountPolicy(cfg.root, cfg.procMounts, cfg.kubeletPodsDir) : undefined;
+      const policy = fillMountPolicy(cfg.root, cfg.procMounts, cfg.kubeletPodsDir);
       const put = async (e: DuEntry) => {
         if (t.checkCached && probes < 1024 && e.scannedAt && !e.partial && (e.type === "dir" || e.type === "mount")) {
           probes++;
-          const snapshot = await policy!;
+          const snapshot = await policy;
           const evidence = { path: e.path, scannedAt: e.scannedAt, identity: snapshot.identity(e.path) };
           const target = await repairTarget(cfg, sizes, snapshot, evidence).catch(() => undefined);
           if (target) repairs.set(target, evidence);
@@ -689,7 +689,7 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
         const oneFileSystem = flag(c.req.query("oneFileSystem"));
         const r = t.partial
           ? await sizes.partialTreeEach(virtual, t.partial.dev, depth, all, oneFileSystem, t.partial.walks, collect)
-          : await sizes.treeEach(virtual, depth, all, collect, oneFileSystem);
+          : await sizes.treeEach(virtual, depth, all, collect, oneFileSystem, await policy);
         await flush();
         // the folder's rows went between the check before the answer and its read (a change removed them): never an empty answer that looks complete
         if (!found) throw new ops.FsError(404, "the sizes of this folder were removed while the answer was read; ask again");

@@ -653,6 +653,12 @@ impl FillMountPolicy {
             .find_map(|p| self.mounts.get(p))
     }
 
+    /// Btrfs subvolumes can report a different device from their parent directory.
+    pub fn same_subvolume_mount(&self, parent: &str, child: &str) -> bool {
+        self.mount(child)
+            .is_some_and(|m| m.fstype == "btrfs" && self.mount(parent) == Some(m))
+    }
+
     fn excluded_mount(&self, p: &str) -> bool {
         self.mount(p)
             .is_some_and(|m| !(m.eligible || (m.mountpoint == "/" && m.fstype == "overlay")))

@@ -199,13 +199,13 @@ fn answer_tree(
         let mut found = false;
         let mut repairs = HashMap::new();
         let mut probes = 0;
-        let policy = head.cache_repair.as_ref().map(|_| sizes.fill_policy());
+        let policy = sizes.fill_policy();
         let r = {
             let mut sink = buf.clone();
             buf.clear();
             let mut collect = |e: DuEntry| {
                 found = true;
-                if let Some(policy) = &policy
+                if head.cache_repair.is_some()
                     && probes < 1024
                     && !e.partial
                     && matches!(e.kind, EntryType::Dir | EntryType::Mount)
@@ -217,7 +217,7 @@ fn answer_tree(
                         scanned_at,
                         mount: policy.mount(&e.path).cloned(),
                     };
-                    if let Ok(Some(p)) = sizes.store.repair_target(policy, &evidence) {
+                    if let Ok(Some(p)) = sizes.store.repair_target(&policy, &evidence) {
                         repairs.insert(p, evidence);
                     }
                 }
@@ -236,11 +236,12 @@ fn answer_tree(
                     &mut collect,
                 )
             } else {
-                sizes.store.tree_each(
+                sizes.store.tree_each_with_policy(
                     &virtual_path,
                     view.depth,
                     view.all,
                     view.one_file_system,
+                    Some(&policy),
                     &mut collect,
                 )
             };

@@ -324,6 +324,11 @@ test("automatic scans accept a stat device change inside a data mount", async (t
   assert.equal((await scan("/data")).res.bytes, 9);
   assert.equal((await app.sizes.treeTop("/data/sub"))?.dev, fs.statSync(sub).dev + 1);
   assert.equal((await scan("/data/sub/nested")).res.bytes, 12);
+  const response = await app.request("/api/du?path=/data&depth=3&cachedOnly=1&oneFileSystem=1");
+  assert.equal(response.status, 200);
+  const { entries } = await response.json() as { entries: { path: string; bytes: number }[] };
+  assert.deepEqual(entries.map(({ path, bytes }) => [path, bytes]), [["/data", 9], ["/data/sub", 9]]);
+
 });
 
 test("a walk deadline returns an error and does not publish a result", async (t) => {

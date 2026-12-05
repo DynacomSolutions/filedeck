@@ -303,6 +303,44 @@ async fn the_mount_fill_also_supplies_sizes_for_group_rules() {
 }
 
 #[tokio::test]
+async fn cached_du_lists_subvolume_rows_on_the_same_mount() {
+    let f = fixture(RULES, "off");
+    let base = f._tmp.path();
+    // Store the directory totals before changing the simulated mount layout.
+    scan(&f.app, "/t").await;
+    let db = rusqlite::Connection::open(base.join("state/sizes-w.db")).unwrap();
+    db.execute(
+        "UPDATE sizes SET dev = 123456 WHERE path IN ('/t/a', '/t/b')",
+        [],
+    )
+    .unwrap();
+    std::fs::write(
+        base.join("mountinfo"),
+        concat!(
+            "1 0 8:1 / /t rw - btrfs /dev/data rw\n",
+            "2 1 8:2 / /t/b rw - ext4 /dev/other rw\n",
+        ),
+    )
+    .unwrap();
+    let (status, _, body) = call(
+        &f.app,
+        "GET",
+        "/api/du?path=/t&depth=3&cachedOnly=1&oneFileSystem=1",
+        &auth(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let entries = body["entries"].as_array().unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["path"] == "/t/a" && e["bytes"] == 20_000)
+    );
+    assert!(!entries.iter().any(|e| e["path"] == "/t/b"));
+}
+
+#[tokio::test]
 async fn the_metrics_count_requests() {
     let f = fx(RULES);
     call(&f.app, "GET", "/api/groups", &auth(), None).await;
