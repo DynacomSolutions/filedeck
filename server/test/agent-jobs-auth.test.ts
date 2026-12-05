@@ -123,6 +123,10 @@ test("a size job belongs to the account that started it", async () => {
   assert.equal(view.progress.current, "");
   assert.equal(view.queue, undefined);
   assert.ok(!(await listOf(app, "bob")).some((j) => j.id === job.id));
+  const followed = "/api/jobs?followedSizes=1";
+  const bobJobs = (await (await get(app, followed, "bob")).json()).jobs;
+  assert.deepEqual(bobJobs.map((j: { id: string; path: string; cancelable: boolean }) => [j.id, j.path, j.cancelable]), [[job.id, "/d", false]]);
+  assert.deepEqual((await (await get(app, followed, "carol")).json()).jobs, []);
   assert.equal((await post(app, `/api/jobs/${job.id}/cancel`, "bob")).status, 404);
   assert.equal((await get(app, `/api/jobs/${job.id}`, "carol")).status, 404, "a third account still gets 404");
   // alice sees it and cancels it

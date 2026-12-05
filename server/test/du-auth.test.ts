@@ -146,6 +146,10 @@ test("a virtual account gets sizes inside its grants only, without the folders i
   const cached = await get("/api/du?path=/a&depth=2&all=1&cachedOnly=1", claim);
   assert.equal(cached.status, 200);
   assert.ok(!((await cached.json()) as Answer).entries.some((e) => e.path === "/a/z" || e.path.startsWith("/a/z/")));
+  const children = await get("/api/du?path=/a&cachedOnly=1&children=1", claim);
+  assert.equal(children.status, 200);
+  const direct = (await children.json() as Answer).entries.map((e) => e.path);
+  assert.deepEqual(direct.sort(), ["/a/x", "/a/y"]);
 });
 
 test("the API token's account gets the same filter", { skip: NEED }, async () => {

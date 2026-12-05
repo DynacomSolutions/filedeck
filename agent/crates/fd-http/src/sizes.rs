@@ -145,9 +145,14 @@ impl Sizes {
     ) -> (Value, bool) {
         let _one = lock(&self.start_lock);
         match self
-            .live_scan(virtual_path, fresh)
-            .and_then(|j| self.jobs.get(&j.id))
-        {
+            .live_scan(virtual_path, fresh && kind != "size")
+            .and_then(|j| {
+                if kind == "size" {
+                    self.jobs.keep_for_ui(&j.id)
+                } else {
+                    self.jobs.get(&j.id)
+                }
+            }) {
             Some(v) => (v, false),
             None => (
                 self.start_scan(kind, virtual_path, fresh, origin, out),

@@ -270,15 +270,17 @@ impl Jobs {
                     let Some(j) = g.jobs.iter().find(|j| j.id == id) else {
                         return;
                     };
-                    if j.state != State::Queued {
+                    if j.state != State::Queued || !me.abandonable(j.kind, j.origin) {
                         return;
                     }
                     j.seen_at.unwrap_or(0).max(j.created_at) + grace
                 };
                 let wait = u64::try_from(due - now_ms()).unwrap_or(0);
                 if wait == 0 {
-                    me.forget(&id);
-                    return;
+                    if me.forget_abandoned(&id, grace) {
+                        return;
+                    }
+                    continue;
                 }
                 tokio::select! {
                     () = tokio::time::sleep(Duration::from_millis(wait)) => {}
@@ -289,12 +291,24 @@ impl Jobs {
     }
 
     /// Forget a job at once: a returning client gets 404 and asks for the scan again.
-    fn forget(&self, id: &str) {
-        self.cancel(id);
+    fn forget_abandoned(&self, id: &str, grace: i64) -> bool {
         let mut g = lock(&self.inner);
-        g.jobs.retain(|j| j.id != id || j.state.live());
+        let Some(at) = g.jobs.iter().position(|j| {
+            j.id == id
+                && j.state == State::Queued
+                && self.abandonable(j.kind, j.origin)
+                && j.seen_at.unwrap_or(0).max(j.created_at) + grace <= now_ms()
+        }) else {
+            return false;
+        };
+        let j = g.jobs.remove(at);
+        j.ctl.cancel.store(true, Ordering::SeqCst);
+        j.stop_gate.notify_one();
+        j.ended.notify_waiters();
         drop(g);
         self.changed.notify_waiters();
+        self.idle.notify_waiters();
+        true
     }
 
     fn can_start(&self, g: &Inner) -> bool {
@@ -428,6 +442,16 @@ impl Jobs {
         }
     }
 
+    /// A queued CLI scan joined from the UI no longer needs a client polling it.
+    pub fn keep_for_ui(&self, id: &str) -> Option<Value> {
+        let mut g = lock(&self.inner);
+        let i = g.jobs.iter().position(|j| j.id == id)?;
+        if g.jobs[i].origin == Origin::Cli {
+            g.jobs[i].origin = Origin::Ui;
+        }
+        Some(self.view_of(&g, i))
+    }
+
     fn view_of(&self, g: &Inner, i: usize) -> Value {
         let j = &g.jobs[i];
         let p: &Progress = &j.ctl.progress;
@@ -435,6 +459,11 @@ impl Jobs {
         let mut m = Map::new();
         m.insert("id".into(), json!(j.id));
         m.insert("kind".into(), json!(j.kind));
+        if matches!(j.kind, "size" | "du")
+            && let Some(path) = j.params.get("path")
+        {
+            m.insert("path".into(), path.clone());
+        }
         m.insert("title".into(), json!(j.title));
         m.insert("state".into(), json!(j.state.name()));
         m.insert("origin".into(), json!(j.origin.name()));
@@ -738,11 +767,17 @@ mod tests {
             kept["id"].as_str().unwrap().to_owned(),
             polled["id"].as_str().unwrap().to_owned(),
         );
+        let mut s3 = spec("du", Box::new(|_, _| Box::pin(async { Ok(Value::Null) })));
+        s3.origin = Origin::Cli;
+        let joined = jobs.create(s3);
+        let idj = joined["id"].as_str().unwrap();
+        assert_eq!(jobs.keep_for_ui(idj).unwrap()["origin"], "ui");
         for _ in 0..8 {
             tokio::time::sleep(Duration::from_millis(40)).await;
             jobs.touch(&idp);
         }
         assert!(jobs.get(&idk).is_none(), "forgotten");
+        assert_eq!(jobs.get(idj).unwrap()["state"], "queued");
         assert_eq!(
             jobs.get(&idp).unwrap()["state"],
             "queued",

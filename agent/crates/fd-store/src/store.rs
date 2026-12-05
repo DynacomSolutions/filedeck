@@ -392,6 +392,16 @@ impl Store {
         })
     }
 
+    /// Completed direct children, even if the parent itself has no stored size.
+    pub fn cached_children(&self, parent: &str) -> Result<Vec<(String, i64, i64)>, StoreError> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT path, tot_bytes, scanned_at FROM sizes WHERE parent = ?1 AND path != ?1 AND scanned_at > 0",
+            )?;
+            st.query_map([parent], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect()
+        })
+    }
+
     // ---- stale marks ----
 
     /// A time later than every mark, validation and stamp so far: rows and marks written after it order correctly.

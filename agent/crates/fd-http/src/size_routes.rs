@@ -253,7 +253,7 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
             .ok_or_else(|| ApiError::bad("depth must be an integer between 0 and 64"))?,
     };
     let depth = u32::try_from(depth).unwrap_or(1);
-    for k in ["all", "fresh", "cachedOnly"] {
+    for k in ["all", "fresh", "cachedOnly", "children"] {
         if let Some(v) = q.get(k)
             && v != "0"
             && v != "1"
@@ -280,6 +280,21 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
     }
     let virtual_path = r.virtual_path;
     let persistent = sizes.store.persistent();
+
+    if flag(q.get("children")) {
+        if !flag(q.get("cachedOnly")) || fresh || all {
+            return Err(ApiError::bad(
+                "children requires cachedOnly=1 without fresh or all",
+            ));
+        }
+        let entries: Vec<_> = sizes.store.cached_children(&virtual_path)?.into_iter()
+            .map(|(path, bytes, scanned_at)| json!({ "path": path, "bytes": bytes, "scannedAt": scanned_at }))
+            .collect();
+        return Ok(json_response(
+            StatusCode::OK,
+            &json!({ "path": virtual_path, "entries": entries }),
+        ));
+    }
 
     // cachedOnly=1: stored rows only. Never scans, never waits; 204 when the folder is not stored.
     if flag(q.get("cachedOnly")) {

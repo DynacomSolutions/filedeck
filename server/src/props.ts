@@ -401,7 +401,7 @@ export interface SizeAccess {
   /** the request is answered with a job to follow (one it joined may be another person's: they may follow it too) */
   follows?: (c: Context, id: string) => void;
   /** the job as the request's answer shows it (also calls `follows`) */
-  view?: (c: Context, v: JobView) => JobView;
+  view?: (c: Context, v: JobView, sizePath: string) => JobView;
   /** where the real text of a failed scan goes (the job says only `size scan failed`) */
   log?: (s: string) => void;
 }
@@ -512,7 +512,7 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
   // A request that joins a scan: a scan of the fill (lowest priority) takes the origin of the person or the CLI that joined it.
   const joinLive = (virtual: string, fresh: boolean, origin: JobOrigin) => {
     const v = liveScan(virtual, fresh);
-    if (v?.origin !== "groups") return v;
+    if (!v || (v.origin !== "groups" && !(v.origin === "cli" && origin === "ui"))) return v;
     jobs.setOrigin(v.id, origin);
     return { ...v, origin };
   };
@@ -576,9 +576,9 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
     if (isScanDenied(cfg.scanDeny, r.virtual)) throw new ops.FsError(403, `size scan of ${r.virtual} is disabled on this node`);
     if (stopping()) throw leaving();
     // one live size job per path (while another process holds the store's writer lease the job waits for it: see the gate): a second request attaches to it
-    const same = joinLive(r.virtual, b.fresh === true, "ui");
+    const same = joinLive(r.virtual, false, "ui");
     const v = same ?? startScan("size", r.virtual, b.fresh === true, undefined, undefined, "ui", o.owner?.(c));
-    if (o.view) return c.json(o.view(c, v), 202);
+    if (o.view) return c.json(o.view(c, v, asked), 202);
     o.follows?.(c, v.id);
     return c.json(v, 202);
   });
@@ -670,7 +670,7 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
     const q = c.req.query.bind(c.req);
     const depth = q("depth") === undefined ? 1 : Number(q("depth"));
     if (!Number.isInteger(depth) || depth < 0 || depth > 64) throw bad("depth must be an integer between 0 and 64");
-    for (const k of ["all", "fresh", "cachedOnly"]) if (q(k) !== undefined && q(k) !== "0" && q(k) !== "1") throw bad(`${k} must be 0 or 1`);
+    for (const k of ["all", "fresh", "cachedOnly", "children"]) if (q(k) !== undefined && q(k) !== "0" && q(k) !== "1") throw bad(`${k} must be 0 or 1`);
     // (sign-in on: before this process looks at the path, and before anything about the folder is told)
     if (o.canList && !(await o.canList(c, ["/" + cleanVirtual(q("path") ?? "/").join("/")]))[0]) {
       await o.inside?.(c, q("path") ?? "/", false);
@@ -688,6 +688,15 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
     if (q("refresh") !== undefined && q("refresh") !== "auto") throw bad("refresh must be auto");
     const auto = q("refresh") === "auto";
     if (auto && (fresh || flag(q("cachedOnly")))) throw bad("refresh=auto conflicts with fresh and cachedOnly");
+    if (flag(q("children"))) {
+      if (!flag(q("cachedOnly")) || fresh || all) throw bad("children requires cachedOnly=1 without fresh or all");
+      let entries = await sizes.cachedChildren(r.virtual);
+      if (o.canList && entries.length) {
+        const allowed = await o.canList(c, entries.map((e) => e.path));
+        entries = entries.filter((_, i) => allowed[i] === true);
+      }
+      return c.json({ path: r.virtual, entries });
+    }
     /** how old the stored row of the folder is, when it is a finished one */
     const ageOf = (top: { scanned_at?: number; partial?: boolean } | undefined) => (top && !top.partial && top.scanned_at ? Math.max(0, Date.now() - top.scanned_at) : undefined);
     // cachedOnly=1: answer from stored rows only. Never scans, never waits for a lock; 204 when the folder is not stored.

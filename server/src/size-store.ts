@@ -2826,6 +2826,13 @@ export class SizeStore {
     return p && this.partialRow(p);
   }
 
+  /** Completed direct children, including independently scanned folders and mounts. */
+  async cachedChildren(virtual: string) {
+    await this.reopen();
+    const rows = await this.read("cachedChildren", "SELECT path, tot_bytes, scanned_at FROM sizes WHERE parent = ? AND path != ? AND scanned_at > 0", [virtual, virtual], []);
+    return (rows ?? []).map((r) => ({ path: String(r.path), bytes: Number(r.tot_bytes), scannedAt: Number(r.scanned_at) }));
+  }
+
   /** Group totals use completed directory rows only. */
   async groupSize(virtual: string) {
     const row = await this.treeTop(virtual);

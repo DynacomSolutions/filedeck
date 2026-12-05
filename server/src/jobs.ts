@@ -26,6 +26,9 @@ export interface JobView {
   state: JobState;
   /** who started it; views stored before origins existed are filled in on read */
   origin: JobOrigin;
+  /** The root of a size scan, independent of its current progress path. */
+  path?: string;
+  cancelable?: false;
   progress: Progress;
   error?: string;
   result?: unknown;
@@ -95,6 +98,11 @@ interface Job extends JobView {
 }
 
 const live = (s: string) => s === "queued" || s === "running";
+const scanPath = (kind: string, params: unknown): string | undefined => {
+  if (kind !== "size" && kind !== "du") return undefined;
+  const p = (params as { path?: unknown } | null)?.path;
+  return typeof p === "string" ? p : undefined;
+};
 /** The owner kept in a job's stored params (see `Jobs.create`). */
 const ownerIn = (params: unknown): string | undefined => {
   const o = params && typeof params === "object" ? (params as { owner?: unknown }).owner : undefined;
@@ -118,7 +126,11 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
 /** Stored views from before origins existed: a du job came from the CLI, anything else from the UI. */
 const rowView = (r: JobRow): JobView => {
   const v = JSON.parse(r.view) as JobView;
-  return v.origin ? v : { ...v, origin: r.kind === "du" ? "cli" : "ui" };
+  v.origin ??= r.kind === "du" ? "cli" : "ui";
+  if (v.path === undefined && r.params && (r.kind === "du" || r.kind === "size")) {
+    try { v.path = scanPath(r.kind, JSON.parse(r.params)); } catch { /* old or unreadable params */ }
+  }
+  return v;
 };
 
 /** Seam for tests: the clock `Jobs.touch` reads for its once-a-second limit on shared writes (the default is the real clock). */
@@ -249,6 +261,7 @@ export class Jobs {
       params: params === undefined ? null : JSON.stringify(params),
       kind,
       title,
+      path: scanPath(kind, params),
       state: "queued",
       origin: meta?.origin ?? "ui",
       progress: { bytes: 0, totalBytes: 0, entries: 0, totalEntries: 0, current: "" },

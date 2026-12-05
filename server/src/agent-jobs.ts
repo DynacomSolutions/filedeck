@@ -29,7 +29,7 @@ const workerOf = (claim: UserClaim) => ({ key: workerKey(claim), kind: claim.kin
 const notFound = () => Response.json({ error: "not found" }, { status: 404 });
 /** what a person who follows a job of another account sees of it: not the path the scan is at, not the queue (other people's jobs) */
 const followerView = (v: JobView): JobView => {
-  const { queue: _q, ...rest } = v;
+  const { queue: _q, path: _p, ...rest } = v;
   return { ...rest, progress: { ...v.progress, current: "" } };
 };
 /**
@@ -46,15 +46,24 @@ const MAX_FOLLOWED = 1024;
 
 /** Per root job, the accounts other than its owner who may follow it (their size or du request joined its scan). Shared by the size and job routes. */
 export class Followers {
-  private readonly by = new Map<string, Set<string>>();
+  private readonly by = new Map<string, Map<string, string | undefined>>();
   constructor(private readonly jobs: Pick<Jobs, "ownerOf" | "get">) {}
-  add(owner: string, id: string): void {
+  add(owner: string, id: string, sizePath?: string): void {
     if (this.jobs.ownerOf(id) === owner) return;
-    if (this.by.size >= MAX_FOLLOWED) for (const k of this.by.keys()) if (!this.jobs.get(k)) this.by.delete(k);
-    if (this.by.size >= MAX_FOLLOWED) this.by.delete(this.by.keys().next().value!);
-    let s = this.by.get(id);
-    if (!s) this.by.set(id, (s = new Set()));
-    s.add(owner);
+    if (this.by.size >= MAX_FOLLOWED) for (const k of this.by.keys()) if (!this.jobs.get(k)) this.delete(k);
+    if (this.by.size >= MAX_FOLLOWED) this.delete(this.by.keys().next().value!);
+    let paths = this.by.get(id);
+    if (!paths) this.by.set(id, (paths = new Map()));
+    paths.set(owner, sizePath ?? paths.get(owner));
+  }
+  sizesFor(owner: string): JobView[] {
+    const list: JobView[] = [];
+    for (const [id, paths] of this.by) {
+      const path = paths.get(owner);
+      const job = path === undefined ? undefined : this.jobs.get(id);
+      if (job) list.push({ ...followerView(job), path, cancelable: false });
+    }
+    return list;
   }
   has(owner: string, id: string): boolean {
     return this.by.get(id)?.has(owner) === true;
@@ -69,7 +78,8 @@ export class Followers {
  * the jobs of the account's worker when one runs (none is ever started for this). `GET`, `POST .../cancel` and `DELETE` on an id: a job
  * the root process knows (its own, or one in the shared job file) is the owner's only, else 404 `{"error":"not found"}`; an id it does not
  * know goes to the account's worker, 404 when none runs. A person whose size or du request joined another account's scan may follow
- * that job (`GET`, without its current path), but it is not listed to them and they cannot cancel or dismiss it (`follows`). A claim with
+ * that job (`GET`, without its current path) and they cannot cancel or dismiss it. The web job list includes scans joined through
+ * Calculate size (`followedSizes=1`). A claim with
  * `asRoot` sees, cancels and dismisses every job of the root process, shown in full as with sign-in off.
  *
  * (The brief gave `specFor`; no spec is needed, since these routes never start a worker: only the key and the epoch of the claim.)
@@ -100,6 +110,7 @@ export function registerOwnedJobRoutes(
     const me = ownerOf(claim);
     // (act as root: every job of the root process, as with sign-in off)
     const all = isAsRoot(claim) ? jobs.list() : jobs.list(me).map((v) => ownView(jobs, me, v));
+    if (!isAsRoot(claim) && c.req.query("followedSizes") === "1") all.push(...followers.sizesFor(me));
     const res = await toWorker(c, claim, "/api/jobs", "GET");
     if (res && res.status === 401) return res; // (the account changed)
     if (res?.ok) {
@@ -221,12 +232,12 @@ export function sizeAccess(
     },
     owner: (c) => ownerOf(claimOf(c)),
     follows: (c, id) => o.followers.add(ownerOf(claimOf(c)), id),
-    view(c, v) {
+    view(c, v, sizePath) {
       const claim = claimOf(c);
       const me = ownerOf(claim);
-      o.followers.add(me, v.id);
+      o.followers.add(me, v.id, sizePath);
       if (isAsRoot(claim)) return v;
-      return o.jobs.ownerOf(v.id) === me ? ownView(o.jobs, me, v) : followerView(v);
+      return o.jobs.ownerOf(v.id) === me ? ownView(o.jobs, me, v) : { ...followerView(v), path: sizePath, cancelable: false };
     },
     log,
   };

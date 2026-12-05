@@ -12,6 +12,9 @@ before(async () => {
   tmp = fixtureRoot("filedeck-props-");
   outside = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-props-out-")));
   fs.mkdirSync(path.join(tmp, "tree/sub/deep"), { recursive: true });
+  fs.mkdirSync(path.join(tmp, "independent/measured"), { recursive: true });
+  fs.mkdirSync(path.join(tmp, "independent/unknown"));
+  fs.writeFileSync(path.join(tmp, "independent/measured/content"), "123");
   fs.writeFileSync(path.join(tmp, "tree/a.txt"), "12345");
   fs.writeFileSync(path.join(tmp, "tree/sub/b.txt"), "1234567890");
   fs.writeFileSync(path.join(tmp, "tree/sub/deep/c.txt"), "x");
@@ -39,6 +42,25 @@ async function finish(r: Response, a: AgentUnderTest = app): Promise<Job> {
   return j;
 }
 
+contractTest("one cached read lists stored children even when the parent has no stored size", async () => {
+  const url = "/api/du?path=/independent&cachedOnly=1&children=1";
+  assert.deepEqual(await (await app.request(url)).json(), { path: "/independent", entries: [] });
+  assert.equal((await app.request("/api/du?path=/independent&children=1")).status, 400);
+  const job = await finish(await post("/api/jobs/size", { path: "/independent/measured" }));
+  assert.equal(job.state, "done");
+  const list = async () => (await (await app.request("/api/jobs")).json()) as { jobs: (Job & { path?: string })[] };
+  const before = await list();
+  assert.equal(before.jobs.find((j) => j.id === job.id)?.path, "/independent/measured");
+  assert.equal((await app.request("/api/du?path=/independent&cachedOnly=1")).status, 204);
+  const cached = await (await app.request(url)).json() as { path: string; entries: { path: string; bytes: number; scannedAt: number }[] };
+  assert.equal(cached.path, "/independent");
+  assert.equal(cached.entries.length, 1);
+  assert.equal(cached.entries[0]!.path, "/independent/measured");
+  assert.equal(cached.entries[0]!.bytes, 3);
+  assert.ok(cached.entries[0]!.scannedAt > 0);
+  assert.deepEqual((await list()).jobs.map((j) => j.id), before.jobs.map((j) => j.id));
+});
+
 contractTest("folder size job counts files, folders, links, skips the trash store and never follows links", async () => {
   const j = await finish(await post("/api/jobs/size", { path: "/tree" }));
   assert.equal(j.state, "done");
@@ -51,7 +73,7 @@ contractTest("folder size job counts files, folders, links, skips the trash stor
 });
 
 contractTest("two size requests for one path share one job and one walk", async () => {
-  const [a, b] = await Promise.all([post("/api/jobs/size", { path: "/tree/sub" }), post("/api/jobs/size", { path: "/tree/sub" })]);
+  const [a, b] = await Promise.all([post("/api/jobs/size", { path: "/tree/sub" }), post("/api/jobs/size", { path: "/tree/sub", fresh: true })]);
   const [ja, jb] = [(await a.json()) as Job, (await b.json()) as Job];
   if (ja.id !== jb.id) {
     // A fast agent can finish the first walk before the second request arrives: then the second one rightly starts a new job.
