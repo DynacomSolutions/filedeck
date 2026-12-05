@@ -1095,13 +1095,15 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     }
   });
 
-  const proxyNode = async (c: import("hono").Context) => {
+  const proxyNode = async (c: import("hono").Context, dotOnly = false) => {
     const url = new URL(c.req.url);
     const [, family, segment, rest = "/"] = /^\/api\/(nodes|dot-nodes)\/([^/]+)(\/.*)$/.exec(url.pathname) ?? [];
     // Keep the markers on a separate route so older hubs cannot select a literal node.
-    const node = family === "dot-nodes"
-      ? segment === "@." || segment === "@.." ? segment.slice(1) : undefined
-      : c.req.param("node");
+    const dotNode = segment === "@." || segment === "@.." ? segment.slice(1) : undefined;
+    if (dotOnly && (family !== "dot-nodes" || dotNode === undefined)) {
+      return c.json({ error: "not found" }, 404);
+    }
+    const node = dotOnly ? dotNode : c.req.param("node");
     if (node === undefined) return noAccess(c);
     // a node the caller may not use and one that does not exist look the same, so hidden node names stay hidden
     if (!mayUse(node)) return noAccess(c);
@@ -1179,8 +1181,8 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
       return c.json({ error: "agent unreachable" }, 502);
     }
   };
-  app.all("/api/nodes/:node/*", proxyNode);
-  app.all("/api/dot-nodes/:node/*", proxyNode);
+  app.all("/api/nodes/:node/*", (c) => proxyNode(c));
+  app.all("/api/dot-nodes/*", (c) => proxyNode(c, true));
 
   // SPA
   const index = path.join(cfg.staticDir, "index.html");
