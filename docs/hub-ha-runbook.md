@@ -377,6 +377,16 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
    Require only Ready Postgres endpoints and accepted route references. Use the backend identity from the durable cutover record.
    Verify the Envoy policy uses active `/readyz` checks and excludes an unhealthy endpoint. See [gateway requirements](hub-ha.md#chart-probes-and-edge).
 
+   Rehearse affinity through the staging gateway with two Ready hubs and the same staging hostname for all three requests.
+   Send a request to `/readyz` with an empty cookie jar. Require HTTP 200 and the affinity `Set-Cookie` header.
+   Verify the configured cookie name. The chart default is `__Host-filedeck-affinity`.
+   Verify `Secure`, `HttpOnly`, `Path=/` and `SameSite=Lax`. Verify that the header has no `Domain` attribute.
+   Send a second request on a new connection with the affinity cookie from the first response. Require HTTP 200.
+   Send a third request without cookies. Require HTTP 200 from either Ready hub.
+   Use a distinct query parameter value on each request to identify it in the gateway access logs.
+   Match the upstream addresses of the first two requests to the same Ready pod in the EndpointSlices.
+   Record status codes and pod names. Keep cookie values out of the evidence.
+
    Set `ZONE` and `AUTH_NS` to the DNS zone and one of its authoritative nameservers.
    Record the exact host records with `cf dns records list --zone "$ZONE" --name "$HOST"`.
    For each Ready home node, set `EDGE_IP` to its Tailscale IPv4. Create a missing record or edit the record by its verified ID.
