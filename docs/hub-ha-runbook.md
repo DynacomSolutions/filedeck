@@ -40,8 +40,10 @@ mkdir -p -m 700 "$EVIDENCE"
 printf '%s\n' '<currently-advertised-IPv4>' > "$EVIDENCE/edges"
 ```
 
-Use one IPv4 address per line in `edges`. Start this loop in a dedicated terminal.
-The loop sends each endpoint request every 2 s. On each request it applies a 1.5 s timeout and uses no retries.
+Use one IPv4 address per line in `edges`. Use a fresh evidence directory for each proof.
+Start the loop in a dedicated terminal. Keep it active until the last checkpoint for that proof.
+Each cycle starts four checks against each target. Each request has a 1.5 s timeout and uses no retries.
+Use GNU `date` for UTC epoch milliseconds. Use `flock` to protect the log and GNU `awk` to check it.
 When DNS changes, replace the address file with `mv` from the same directory. Add new addresses before publication.
 Keep the old addresses in the file until the previous TTL expires. Keep the normal hostname probe active throughout.
 
@@ -97,27 +99,41 @@ probe() (
     detail='not ready'
   fi
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-    "$started" "$edge" "$endpoint" "$result" "$rc" "$verdict" "$detail" >> "$EVIDENCE/probe.tsv"
+    "$started" "$edge" "$endpoint" "$result" "$rc" "$verdict" "$detail"
 )
 
-while :; do
-  mapfile -t edges < "$EVIDENCE/edges" || break
-  sleep 2 &
-  tick=$!
-  for edge in dns "${edges[@]}"; do
-    for endpoint in info ready session stored; do
-      probe "$endpoint" "$edge" &
-    done
+(
+  (set -o noclobber; : > "$EVIDENCE/probe.tsv") || exit 1
+  cycle=0
+  while :; do
+    mapfile -t edges < "$EVIDENCE/edges" || exit 1
+    ((cycle += 1))
+    {
+      flock -x 9 || exit 1
+      cycle_time=$(date -u +%s%3N) || exit 1
+      sleep 2 &
+      printf 'C\t%s\t%s' "$cycle" "$cycle_time"
+      printf '\t%s' dns "${edges[@]}"
+      printf '\n'
+      for edge in dns "${edges[@]}"; do
+        for endpoint in info ready session stored; do
+          (
+            row=$(probe "$endpoint" "$edge") || exit 1
+            printf 'R\t%s\t%s\n' "$cycle" "$row"
+          ) &
+        done
+      done
+      wait
+    } 9>>"$EVIDENCE/probe.lock" >> "$EVIDENCE/probe.tsv" || exit 1
   done
-  wait "$tick"
-  wait
-done
+)
 ```
 
-The log columns are UTC time, requested edge, check, remote IP, seconds, HTTP status, curl exit, result and detail.
+Each `C` row records the cycle ID, UTC epoch milliseconds and expected targets from the address file.
+Each `R` row records the cycle ID, UTC request time, target, check, remote IP, latency, HTTP status, curl exit, verdict and detail.
 The detail gives the version or readiness answer. The log contains no cookie, identity response or stored file contents.
-In another terminal, use `tail -F "$EVIDENCE/probe.tsv"`. Check all four rows per target per cycle.
-Treat a missing row or probe gap as failed evidence. Keep edge and request logs to detect failures between samples.
+Use `tail -F "$EVIDENCE/probe.tsv"` to watch the results. Use step 20 to verify coverage.
+Keep the DNS record history to verify the expected targets. Keep edge and request logs to detect failures between samples.
 See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/routes.ts) and [file read](../server/src/agent-routes.ts).
 
 ## Cutover
@@ -167,7 +183,10 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
    **Checkpoint.** Verify 3 instances, `any`, `number: 1`, `dataDurability: required` and `failoverQuorum: true`.
    Verify `ANY 1` lists both standbys and both are streaming members in state `quorum`.
    Verify `synchronous_commit` is `on` or `remote_apply` for auth transactions.
-   Verify the pooler validates the CA and hostname with `verify-full`. In staging, a wrong CA and hostname must fail.
+   Verify the pooler validates the CA and hostname with `verify-full`.
+   In staging, configure a deployed hub with a wrong CA and verify it rejects the connection.
+   Repeat with a trusted CA and a wrong pooler hostname. Verify the hub stays unready in both cases.
+   Inspect hub errors and traces for both failures. Verify they redact connection strings.
    Verify the migrator owns the database. Verify the runtime login has only the required connection, schema, table and sequence privileges.
 
 2. **Verify the deployment preconditions.** Use these checks with the reviewed resource names.
@@ -192,13 +211,38 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
    Capture the Argo hook status from step 16 after each sync, including the cutover syncs.
    Inventory all configured store paths, existing companion files and feature flags. Preserve the accepted SFTP host keys.
    Run the controlled migrator before warming either hub. Its invocation is **to be built by item 1**.
+   Set `EXPECTED_SCHEMA_VERSION` to the version required by the deployed hub revision.
+   The version query is **to be built by item 1**. Use this form if item 1 defines a numeric `version` column.
 
    ```bash
-   psql -X -v ON_ERROR_STOP=1 -c 'SELECT count(*) FROM schema_migrations;'
+   actual_schema_version=$(psql -XAt -v ON_ERROR_STOP=1 \
+     -c 'SELECT max(version) FROM schema_migrations;') &&
+     test -n "$EXPECTED_SCHEMA_VERSION" &&
+     test "$actual_schema_version" = "$EXPECTED_SCHEMA_VERSION"
    ```
 
+   Require the following staging evidence from the harness **to be built by item 9**.
+
+   - Pause proof verification during a password change, key removal, tailnet unlink, deletion and recreation in separate tests.
+     Resume each proof and verify it cannot issue a session. Race touches against deletion and expiry.
+     Verify both hubs reject new protected work as soon as the primary commits the revocation.
+   - Overlap auth transactions and record their commit order. Verify each transaction commits its mutation and event together.
+     Drop a notification and restart each reader at a different cursor. Verify each hub resumes from its own durable cursor.
+     Replay an event and verify cancellation is idempotent. Verify later valid work stays active.
+   - Measure stream and transfer closure on both hubs from revocation commit. Require closure within 5 seconds.
+     Repeat with a disconnected reader. Verify its local deadline closes affected streams and transfers within 5 seconds.
+   - Start concurrent root switches for one account on both hubs. Confirm the durable allocator gives them distinct IDs.
+     Verify the revocation event identifies the ended switch. Verify that ID cannot authorise privileged calls.
+     Repeat with clear, logout, expiry and restart. Verify the primary checks session, epoch, administrator membership, switch ID and deadline.
+   - Start MCP on one hub and send a follow-up through the other. Verify both workloads authenticate.
+     Verify the server issues the session ID and reserves grant capacity atomically.
+     Verify the expiring lease records the current grant fingerprint and owner pod UID.
+     Verify forwarding resolves that UID to a verified FileDeck hub on the fixed MCP port and binds the peer identity.
+     Reject unauthenticated peers, caller destinations, redirects and extra hops.
+     Verify the owner rejects an invalid bearer, changed fingerprint, expired lease, wrong owner UID or missing local session.
+
    **Checkpoint.** Confirm staging proof for both directions, including restart and unknown-flip cases.
-   Confirm the expected migration version with the migrator result. Confirm the old hub still serves all client traffic.
+   Confirm the schema version matches the deployed hub revision and the old hub still serves all client traffic.
    Confirm both chart modes, capacity on the third node, retained storage and the approved network access path.
 
 3. **Warm two Postgres hubs in read-only mode.** Use the warm chart values **to be built by items 1 and 6**.
@@ -223,7 +267,9 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
    **Checkpoint.** Verify reads continue and writes return 503 with `Retry-After`.
    Confirm the fence covers restart, bootstrap, vault handover, session touches and expiry, and system-account epoch creation.
    Confirm it covers vault purges, the sampler, jobs, Web Push and maintenance.
-   Confirm the old hub reports no active write transactions. Record the final write sequence.
+   Confirm the old hub reports no active write transactions. Record the final SQLite write sequence.
+   Keep the sequence or write ledger for every SQLite writer through the confirmed abort or reverse cutover.
+   In staging, exercise reads during the fence and verify they create no deferred writes.
    If a check fails or time is insufficient, stop before the flip and follow step 10.
 
 5. **Capture the final WAL-consistent snapshot.** In the approved snapshot environment, mount the fenced databases and WAL companions together.
@@ -269,6 +315,22 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
    Transfer the unexpired challenges, counter windows, reservations, streaks and block deadlines.
    If the state is unavailable, discard outstanding challenges. Deny new sign-in, challenge and root proofs for 16 minutes.
    Measure the hold from the last possible reservation. Persist the deadline and continue serving valid sessions.
+
+   Require the following staging evidence from the harness **to be built by item 9**.
+
+   - Submit a bad signature and try the same challenge on the other hub. Verify it was consumed before signature verification.
+     Repeat for sign-in and root proofs. Race two consumers and verify only one can consume the challenge.
+   - Split attempts across both hubs. Verify they share the configured limits and active blocks.
+     Verify the 60-second challenge lifetime, five outstanding challenges per address and name pair, and 10,000 overall.
+     Verify the limit of 20 challenge requests per address per minute and the 15-minute maximum block.
+   - Race name and address reservations across hubs. Verify both reserve atomically before verification and neither reserves if either limit rejects.
+     Verify the configured name and address limits and the caps on tracked keys.
+     Verify IPv6 /64 grouping and separate key families for typed and tailnet names.
+     Verify success clears the name and refunds only that attempt's address reservation. Verify concurrent failures retain their reservations.
+   - Rehearse transfer in both directions with live challenges, counters, reservations, streaks and active blocks.
+     Verify the destination enforces the transferred state and deadlines after restart.
+     If a direction uses the hold, verify the destination discards outstanding challenges and persists the deadline across restart.
+     Verify it denies new sign-in, challenge and root proofs for the full hold and continues to accept valid sessions.
 
    **Checkpoint.** Require matching checksums and manifests, zero vault failures and a complete import ledger.
    Verify the auth limits or the durable hold on both hubs. Verify the final sequence still matches.
@@ -330,11 +392,15 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
 10. **Abort before the flip if required.** Confirm that SQLite still owns the cutover record and Postgres accepted no production writes.
     Restore the recorded SQLite Service selector and DNS if either changed. Apply the auth transfer or hold in step 6 if needed.
     The durable abort and fence release invocations are **to be built by item 1**.
-    Release the SQLite fence only after the old route and writer are confirmed. Keep Postgres fenced.
     If the flip result is unknown, reconcile the record, route and write ledgers before releasing either fence.
     The five-minute deadline never authorises a fence release.
 
-    **Checkpoint.** Verify the original session, a disposable write and the confirmed SQLite writer. Record the failure and elapsed time.
+    **Checkpoint before release.** Confirm the old route and the durable abort record.
+    Use the SQLite sequence or write ledger to prove zero writes from the final sequence through the confirmed abort.
+    Confirm no deferred writes from the window can run after release. Reject release if the proof fails.
+    Release the SQLite fence. Keep Postgres fenced.
+
+    Verify the original session and a disposable write through the confirmed SQLite writer. Record the failure and elapsed time.
 
 ## Seven-day rollback
 
@@ -363,13 +429,18 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
     ```
 
     Transfer active auth limits or apply the 16-minute durable hold. Preserve root allocator state separately if SQLite cannot represent it.
-    If the ledger proves zero Postgres writes, verify the retained SQLite files against the forward snapshot instead.
-    Use `(cd "$SNAPSHOT" && sha256sum -c SHA256SUMS)` to verify the retained snapshot.
+    If the ledger proves zero Postgres writes, use the forward snapshot as the verified source.
+    Use `(cd "$SNAPSHOT" && sha256sum -c SHA256SUMS)` to verify every snapshot file and both inventory lists.
+    Verify the store counts, canonical checksums, vault manifest and decryption against the forward evidence.
 
     **Checkpoint.** Confirm every store and vault row passed verification. Confirm the auth limits or hold and allocator state.
     On error, keep SQLite fenced. Restore Postgres writes only after the record and route confirm a reverse abort.
 
-14. **Install and route to SQLite.** Install the verified offline files while SQLite connections are read-only or closed.
+14. **Install and route to SQLite.** Keep SQLite connections read-only or closed during installation.
+    Install the verified reverse export if Postgres accepted writes.
+    Otherwise, install the verified forward snapshot or verify the actual files on the SQLite claim against it.
+    Verify the files at the effective store paths against the selected manifest before routing.
+    Verify WAL companions cannot restore stale data and absent stores remain absent.
     The install and read-only warm controls are **to be built by items 6 and 8**.
     Use the reviewed SQLite GitOps revision. Wait for readiness and verify the Service selects only the SQLite pod.
 
@@ -381,13 +452,23 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
     Restore the recorded SQLite DNS set with the step 7 commands. Verify the route, DNS and original session.
     Keep both writers fenced if the reverse routing result is unknown.
 
-    **Checkpoint.** Record the verified SQLite sequence, Ready endpoint, DNS answers and confirmed reverse flip.
+    **Checkpoint.** Record the Ready endpoint, DNS answers and confirmed reverse flip.
+    Use the original SQLite sequence or write ledger to prove zero SQLite writes from the forward fence through the confirmed reverse flip.
+    Record the restored SQLite sequence separately. An offline export or install must not replace the original fence evidence.
 
-15. **Restore SQLite writes.** Release the SQLite fence only after the durable reverse flip names SQLite as the active writer.
-    The fence release invocation is **to be built by item 1**. Keep Postgres fenced and drain its hubs through GitOps.
-    Perform the disposable write and signed-in read from step 9 with a fresh test path.
+15. **Restore SQLite writes.** The fence release invocation is **to be built by item 1**.
 
-    **Checkpoint.** Verify a single active writer, zero probe failures and continuity of the original session. Record the reverse write pause.
+    **Checkpoint before release.** Verify the durable reverse flip names SQLite as the active writer.
+    Recheck the zero-write evidence through the confirmed reverse flip. Confirm no deferred writes from either read-only window can run.
+    Release the SQLite fence only if the checkpoint passes. Keep Postgres fenced and drain its hubs through GitOps.
+
+    Perform the disposable file write and signed-in read from step 9 with a fresh test path.
+    Use the harness **to be built by item 9** for a disposable SQLite-backed mutation through the Service.
+    Read the result through the Service. Compare the SQLite sequence with the restored sequence from step 14.
+    Verify the sequence advanced. Verify its ledger identifies the committed mutation.
+
+    **Checkpoint.** Verify a single active writer, zero probe failures and continuity of the original session.
+    Record the reverse write pause after the SQLite mutation and sequence checks pass.
 
 ## Node drain proof
 
@@ -395,6 +476,9 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
     Verify current Ready endpoints, PDB, primary, standbys, DNS set and remaining node capacity.
     Confirm the fixture account needs no sign-in or cookie renewal during the proof.
     Start the pod and event captures in separate terminals before any drain.
+    Run the probe through one complete cycle before recording the first drain start.
+    Record each drain boundary in a separate file named `drain-<node>.tsv`.
+    Use the same UTC clock as the probe. Record the start before eviction and the end after recovery.
 
     ```bash
     kubectl -n "$NS" get pods -l "$NEW_SELECTOR" -o wide --watch > "$EVIDENCE/pods.log"
@@ -414,12 +498,19 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
     **Checkpoint.** Record UTC phase boundaries. Verify all planned probes pass. Require successful phases for each expected Argo hook.
     If no hook runs during a drain, record the active revision and that no new hook ran.
 
-17. **Drain hq0.** Set `NODE=hq0` and run the block below in order. Review all workloads on the node before eviction.
-    Obtain approval for the loss of their `emptyDir` contents. Respect disruption budgets. Treat a blocked eviction or timeout as a failed drain.
+17. **Drain hq0.** Set `NODE=hq0`. Review all workloads on the node before eviction.
 
     ```bash
     NODE=hq0
     kubectl get pods -A --field-selector "spec.nodeName=$NODE" -o wide
+    ```
+
+    Get approval for the loss of workload `emptyDir` contents.
+    Respect disruption budgets. Treat a blocked eviction or timeout as a failed drain.
+    Record the start from the probe workstation immediately before eviction.
+
+    ```bash
+    printf 'start\t%s\n' "$(date -u +%s%3N)" > "$EVIDENCE/drain-$NODE.tsv"
     kubectl drain "$NODE" --ignore-daemonsets --delete-emptydir-data --timeout=10m
     kubectl -n "$NS" rollout status "deployment/$NEW_DEPLOY" --timeout=120s
     kubectl -n "$NS" get pods -l "$NEW_SELECTOR" -o wide
@@ -427,51 +518,153 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
     ```
 
     Refresh DNS as in step 7 when placement changes. Keep the probe on all cached addresses until expiry.
-    After collecting the evidence, run `kubectl uncordon "$NODE"`. Verify node, database and FileDeck recovery before the next drain.
+    Collect the drain evidence, then run `kubectl uncordon "$NODE"`.
+    Verify node, database and FileDeck recovery before the next drain.
+    For hq, finish the promotion and failback checks in step 19 before you record the end.
+    Record the end from the probe workstation after all recovery checks.
 
-    **Checkpoint.** Require two Ready hubs on different home nodes, current DNS and zero failures. Apply step 20 before continuing.
+    ```bash
+    printf 'end\t%s\n' "$(date -u +%s%3N)" >> "$EVIDENCE/drain-$NODE.tsv"
+    ```
+
+    **Checkpoint.** Require two Ready hubs on different home nodes, current DNS and zero failures.
+    Apply step 20 for hq0 before continuing.
 
 18. **Drain hq1.** Repeat step 17 with `NODE=hq1`. Record its own pod, Argo, route, replication and probe evidence.
 
-    **Checkpoint.** Uncordon hq1 and verify recovery. Require two Ready hubs on different home nodes and apply step 20.
+    **Checkpoint.** Require two Ready hubs on different home nodes after recovery. Apply step 20 for hq1 before continuing.
 
-19. **Drain hq.** Repeat step 17 with `NODE=hq`. Confirm quorum and the failover plan with the database operator before eviction.
-    If the primary changes, repeat step 1 on the promoted primary. Prove that it contains all acknowledged auth commits.
-    If this proof is unavailable, keep authentication closed and record a failed proof. Record primary and standby lag.
-    Measure the time from switchover start to the first successful client read and verified disposable write.
-    After uncordon, confirm automatic failback to hq and repeat the database checks.
+19. **Drain hq.** Repeat step 17 with `NODE=hq`. Confirm quorum and the failover plan with the database operator.
+    Before eviction, use step 21 to record a committed logout for a disposable cookie that works on both hubs.
+    If the primary changes, repeat step 1 and the commit checks from step 21 on the promoted primary.
+    If commit proof is unavailable, keep authentication closed and record a failed proof.
+    Record the primary and standby lag. Measure the time from switchover start to the first successful client read.
+    Record the time to the first verified disposable write.
+    After uncordon, confirm automatic failback to hq and repeat the database and commit checks.
+    Complete step 17 by recording the end after failback and recovery.
 
-    **Checkpoint.** Require recovered placement, valid DNS and database quorum. Apply step 20 before declaring a pass.
+    **Checkpoint.** Require recovered placement, valid DNS and database quorum. Apply step 20 for hq before declaring a pass.
 
-20. **Verify the proof and retain evidence.** Use the log field count and result to detect recorded failures.
+20. **Verify the proof and retain evidence.** Keep the loop active until it completes a cycle at or after the recorded drain end.
+    Set `NODE` to the node for the current drain. After all drains, run the check for hq0, hq1 and hq.
+    The checker allows up to 500 ms of scheduling delay beyond the 2 s interval.
+    It requires contiguous cycles that span the drain and one passing result for each of the four checks per target.
 
     ```bash
-    awk -F '\t' 'NF != 9 || $6 != 200 || $7 != 0 || $8 != "PASS" { print; failed++ }
-      END { exit (!NR || failed) }' "$EVIDENCE/probe.tsv"
+    (
+      flock -s 9 || exit 1
+      gawk -F '\t' '
+        function fail(reason) {
+          print FILENAME ":" FNR ": " reason > "/dev/stderr"
+          failed = 1
+        }
+        function finish_cycle() {
+          if (cycle && results != 4 * targets) fail("missing probe results")
+        }
+        FILENAME == ARGV[1] {
+          if (NF != 2 || $2 !~ /^[0-9]{13}$/ ||
+              (FNR == 1 && $1 != "start") || (FNR == 2 && $1 != "end") || FNR > 2) {
+            fail("invalid drain boundary")
+          } else if (FNR == 1) {
+            start = $2 + 0
+          } else {
+            end = $2 + 0
+          }
+          next
+        }
+        $1 == "C" {
+          finish_cycle()
+          if (NF < 5 || $2 !~ /^[0-9]+$/ || $2 + 0 != cycle + 1 ||
+              $3 !~ /^[0-9]{13}$/ || $4 != "dns") fail("invalid or skipped cycle")
+          now = $3 + 0
+          if (cycle && (now <= previous || now - previous > 2500)) fail("probe gap")
+          if (!cycle) first = now
+          previous = now
+          cycle = $2 + 0
+          for (key in expected) delete expected[key]
+          for (key in seen) delete seen[key]
+          targets = 0
+          results = 0
+          for (i = 4; i <= NF; i++) {
+            if ((i > 4 && $i !~ /^[0-9.]+$/) || $i in expected) {
+              fail("invalid or duplicate target")
+            } else {
+              expected[$i] = 1
+              targets++
+            }
+          }
+          next
+        }
+        $1 == "R" {
+          key = $4 SUBSEP $5
+          if (!cycle || NF != 11 || $2 != cycle || !($4 in expected) ||
+              $5 !~ /^(info|ready|session|stored)$/ || key in seen) {
+            fail("unexpected or duplicate probe result")
+          } else {
+            seen[key] = 1
+            results++
+          }
+          if ($8 != 200 || $9 != 0 || $10 != "PASS") fail("probe failed")
+          next
+        }
+        { fail("unknown probe record") }
+        END {
+          finish_cycle()
+          if (!start || end <= start || !cycle || first > start || previous < end) {
+            fail("probe does not cover the drain")
+          }
+          exit failed ? 1 : 0
+        }
+      ' "$EVIDENCE/drain-$NODE.tsv" "$EVIDENCE/probe.tsv"
+    ) 9>>"$EVIDENCE/probe.lock"
     ```
 
     **Checkpoint.** Require zero non-200 replies, transport failures, missing samples and lost sign-in sessions during the planned drains.
     A 200 with a wrong identity or file, a 401, a timeout, or a request error between samples fails the proof.
-    Record the full probe log, Argo hook phases, pod events, endpoint and DNS changes, job results and disk sample gaps.
+    Compare the cycle targets with the DNS history. Require the hostname and each advertised or still-cached address.
+    Save the probe log and each drain boundary file.
+    Save the Argo hook phases, pod events, endpoint and DNS changes, job results and disk sample gaps.
     Record whether interrupted file operations require reconciliation. Compare acknowledged writes and sampler cycles on both hubs.
     Verify the final DNS set, primary, replication lag and session continuity after recovery.
 
 21. **Test hard edge loss and database promotion separately.** Follow the approved [drain proof](hub-ha.md#drain-proof).
     Record address failover with warm and cold DNS caches for each supported client.
     In the hard edge loss test, the pinned request to the lost address must fail. Record it separately from the planned drain.
-    In the promotion test, use a separate disposable session. Set `LOGOUT_COOKIE` to its protected cookie file.
-    Set `TARGET_INSTANCE` to the standby approved by the database operator.
+    In the promotion test, use a disposable session separate from the continuity probe.
+    Set `LOGOUT_COOKIE` to its protected cookie file.
+    Use the authorised per-hub routes from step 3 to verify the cookie authenticates as the fixture account on both hubs.
+    Submit logout once. Record and require HTTP 200 before you query the commit evidence.
 
     ```bash
-    curl --fail-with-body --silent --show-error --cookie "$LOGOUT_COOKIE" \
-      --header "Origin: https://$HOST" --request POST "https://$HOST/api/auth/logout" &&
-      kubectl cnpg promote pg-shared "$TARGET_INSTANCE" -n "$DB_NS"
+    curl --fail --silent --show-error --cookie "$LOGOUT_COOKIE" \
+      --output /dev/null --write-out '%{http_code}\n' \
+      --header "Origin: https://$HOST" --request POST "https://$HOST/api/auth/logout"
     ```
 
-    Verify each hub rejects the old cookie with 401 through the authorised edge path.
-    Use the staging route for each hub from step 3. Check both replicas explicitly.
-    Use a different cookie for this deliberate revocation. Keep the original continuity probe running.
-    Recheck the replication settings and prove the new primary holds the acknowledged logout.
+    Use the commit evidence query **to be built by item 3** on the writable primary.
+    Verify logout invalidated that session and committed its matching revocation event.
+    Record the durable change ID as the commit boundary. Record only the event ID and sanitised evidence.
+    A logout response of 200 alone does not prove that a logout committed.
+
+    Install the database operator's approved CloudNativePG kubectl plugin. FileDeck does not supply the plugin.
+    Set `TARGET_INSTANCE` to the standby approved by the database operator.
+    Promote immediately after recording the logout commit boundary.
+
+    ```bash
+    kubectl cnpg promote pg-shared "$TARGET_INSTANCE" -n "$DB_NS"
+    ```
+
+    Recheck step 1 on the promoted primary. Verify synchronous commit and failover quorum.
+    Require the database operator's proof that the promoted primary contains all acknowledged auth commits.
+    Verify the promoted primary contains the recorded logout event. Verify the corresponding session is invalid.
+    Use a protected read on each authorised per-hub route. Verify both hubs reject the old cookie with 401.
+    Keep the original continuity probe active and verify its cookie still works.
+
+    In a separate staging drill, withhold promotion commit evidence from both hubs using the harness **to be built by item 9**.
+    Verify both hubs keep authentication closed while commit evidence is unavailable.
+    Test new sign-in and protected requests with a different, previously valid cookie on both hubs.
+    Restore valid evidence and verify authentication recovers. Record the denial and recovery on each hub.
 
     **Checkpoint.** Record time to the first client HTTP 200 through a surviving edge and all failed requests.
-    Confirm the deliberate logout survives promotion and the original session survives the test.
+    Require the durable logout proof, both cookie rejections and continuity of the original session in the promotion test.
+    Require both hubs to deny authentication during the separate missing-evidence drill.
