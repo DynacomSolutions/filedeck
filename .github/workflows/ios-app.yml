@@ -49,6 +49,20 @@ jobs:
           xcodebuild -version
       - name: Install XcodeGen
         run: brew install xcodegen
+      - name: Test QR photo policy
+        if: github.event_name == 'pull_request'
+        working-directory: desktop/ios
+        run: |
+          set -euo pipefail
+          xcodegen generate
+          device="$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          devices = json.load(sys.stdin)["devices"]
+          print(next(d["udid"] for runtime in reversed(sorted(devices)) for d in devices[runtime]
+                     if ".iOS-" in runtime and d["name"].startswith("iPhone")))
+          ')"
+          xcodebuild test -project FileDeck.xcodeproj -scheme FileDeckTests \
+            -destination "id=$device" CODE_SIGNING_ALLOWED=NO
       - name: Derive version and build number
         env:
           REF_TYPE: ${{ github.ref_type }}

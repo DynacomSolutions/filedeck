@@ -68,6 +68,10 @@ impl AppState {
         if self.confirm_remove.take().is_some() {
             return true;
         }
+        if self.cur().share_panel.is_some() {
+            self.close_share_panel();
+            return true;
+        }
         match self.tab() {
             Tab::AddServer => self.cancel_add_server(),
             Tab::Browse if !self.at_top() => self.go_up(),
