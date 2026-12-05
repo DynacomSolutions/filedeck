@@ -105,7 +105,10 @@ impl AppState {
                     .as_ref()
                     .filter(|previous| previous.url() == current)
                     .map(|previous| previous.base_url().to_owned())
-                    .or_else(|| super::normalise_address(current).ok());
+                    .or_else(|| {
+                        let address = super::normalise_address(current).ok()?;
+                        ShareLink::canonical_base_url(&address).ok()
+                    });
                 if previous.as_deref() != Some(link.base_url())
                     && (!self.server_token.text.is_empty()
                         || !self.server_agent_token.text.is_empty()

@@ -40,12 +40,13 @@ impl ShareLink {
         if let Some(node) = node {
             validate_name(node)?;
         }
+        Ok(Self::at(name, Self::canonical_base_url(address)?, node))
+    }
+
+    /// Canonical URL for the connection, including its base path.
+    pub fn canonical_base_url(address: &str) -> Result<String, LinkError> {
         let url = parse_url(address)?;
-        Ok(Self::at(
-            name,
-            url.as_str().trim_end_matches('/').to_owned(),
-            node,
-        ))
+        Ok(url.as_str().trim_end_matches('/').to_owned())
     }
 
     fn at(name: &str, base_url: String, node: Option<&str>) -> Self {

@@ -168,6 +168,36 @@ fn camera_keeps_the_scan_active_until_rust_accepts_a_link() {
 }
 
 #[test]
+fn scan_preserves_credentials_for_the_same_canonical_hub_and_path()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut rt = runtime();
+    tap(&mut rt, "btn-add-server-side");
+    rt.state.server_address = TextEdit::new("HTTPS://Hub.Example:443/filedeck/");
+    rt.state.server_token = TextEdit::new("existing-access");
+    rt.state.server_agent_token = TextEdit::new("existing-agent");
+    rt.state.server_share_local = true;
+    for (base, saved) in [
+        ("https://hub.example/filedeck", true),
+        ("https://hub.example/other", false),
+    ] {
+        tap(&mut rt, "btn-add-by-qr");
+        rt.resolve_file_dialog_handle(Some(qr_file("node-b", base)?))?;
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.server_share_local, saved);
+        assert_eq!(
+            rt.state.server_token.text,
+            if saved { "existing-access" } else { "" }
+        );
+        assert_eq!(
+            rt.state.server_agent_token.text,
+            if saved { "existing-agent" } else { "" }
+        );
+        assert_eq!(rt.find("qr-credentials-cleared").is_none(), saved);
+    }
+    Ok(())
+}
+
+#[test]
 fn reports_a_bad_image_and_drops_a_late_picker_response() -> Result<(), Box<dyn std::error::Error>>
 {
     let mut rt = runtime();
