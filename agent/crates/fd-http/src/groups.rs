@@ -1,7 +1,9 @@
 //! `GET /api/groups`: the storage groups of this node, as the TypeScript agent answers them (`server/src/group-agent.ts`,
 //! `group-access.ts`). The rules come from `FILEDECK_GROUPS_FILE`. The totals come from completed rows of the size store:
-//! the route starts no scan. A scan of each rule path that has no row is queued once, at start, when nothing else runs.
+//! the route starts no scan. The idle fill scans data mounts and any remaining rule paths without a row.
 
+use std::collections::BTreeSet;
+use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -391,20 +393,167 @@ pub(crate) async fn groups(State(state): State<AppState>, headers: HeaderMap) ->
 /// for the next change of the job list.
 pub(crate) fn start_fill(state: &AppState) {
     let g = Arc::clone(&state.inner.groups);
+    let watching = Arc::clone(&state.inner.watching);
     let Some(sizes) = g.sizes.clone() else { return };
-    if g.rules.is_empty() || !sizes.may_scan() {
+    if !sizes.may_scan() {
         return;
     }
     tokio::spawn(async move {
-        let me = Arc::clone(&g);
-        let wanted = tokio::task::spawn_blocking(move || {
-            let mounts = me.group_mounts().unwrap_or_default();
-            wanted_paths(&mounts, &me.rules)
-        })
-        .await
-        .unwrap_or_default();
-        fill(&sizes, &g.root, wanted).await;
+        let mut rules_pending = !g.rules.is_empty();
+        loop {
+            if !wait_for_idle(&sizes).await {
+                return;
+            }
+            let repairs = std::mem::take(&mut *crate::sizes::lock(&watching.cache_repairs));
+            let me = Arc::clone(&g);
+            let (mounts, wanted) = tokio::task::spawn_blocking(move || {
+                let mut mounts: BTreeSet<_> = me.mount_paths().into_iter().collect();
+                if let Some(sizes) = &me.sizes {
+                    for p in repairs {
+                        sizes.store.mark_stale(&p, None);
+                        mounts.insert(p);
+                    }
+                }
+                let wanted = if rules_pending {
+                    wanted_paths(&me.group_mounts().unwrap_or_default(), &me.rules)
+                } else {
+                    Vec::new()
+                };
+                (mounts.into_iter().collect(), wanted)
+            })
+            .await
+            .unwrap_or_default();
+            if !fill_mounts(&sizes, &g.mounts, mounts).await {
+                return;
+            }
+            if rules_pending {
+                rules_pending = false;
+                fill(&sizes, &g.root, wanted).await;
+            }
+            loop {
+                let changed = sizes.jobs.changed().notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if sizes.stopping() {
+                    return;
+                }
+                tokio::select! {
+                    () = watching.mount_changed.notified() => break,
+                    () = changed => {}
+                }
+            }
+        }
     });
+}
+
+impl Groups {
+    fn mount_paths(&self) -> Vec<String> {
+        let Some(sizes) = &self.sizes else {
+            return Vec::new();
+        };
+        let mut paths = BTreeSet::new();
+        for mount in fd_fs::mount_entries(&self.root, &self.mounts) {
+            if !storage_device(&mount.fstype, &mount.device)
+                || HIDDEN_FOR_GROUPS
+                    .iter()
+                    .any(|p| under(&mount.mountpoint, p))
+            {
+                continue;
+            }
+            let Ok(r) = fd_store::resolve_read(&self.root, &mount.mountpoint) else {
+                continue;
+            };
+            let Ok(meta) = fs::metadata(&r.real) else {
+                continue;
+            };
+            if !meta.is_dir() || matches_row(sizes, &r.virtual_path, &meta) {
+                continue;
+            }
+            if let Ok(entries) = fs::read_dir(&r.real) {
+                for item in entries.flatten() {
+                    let Ok(name) = item.file_name().into_string() else {
+                        continue;
+                    };
+                    if fd_store::is_reserved_name(&name) {
+                        continue;
+                    }
+                    let p = fd_store::virtual_join(&r.virtual_path, &name);
+                    let Ok(child) = fs::symlink_metadata(item.path()) else {
+                        continue;
+                    };
+                    if child.is_dir()
+                        && child.dev() == meta.dev()
+                        && !matches_row(sizes, &p, &child)
+                    {
+                        paths.insert(p);
+                    }
+                }
+            }
+            paths.insert(r.virtual_path);
+        }
+        let mut paths: Vec<_> = paths.into_iter().collect();
+        paths.sort_by_key(|p| std::cmp::Reverse(p.len()));
+        paths
+    }
+}
+
+fn matches_row(sizes: &Sizes, p: &str, meta: &fs::Metadata) -> bool {
+    sizes.store.get(p).ok().flatten().is_some_and(|r| {
+        r.scanned_at != 0
+            && r.dev == meta.dev() as f64
+            && r.ino == meta.ino() as f64
+            && !sizes.store.missed_coverage(p, r.scanned_at)
+            && !sizes.store.marked_since(p, r.scanned_at)
+    })
+}
+
+async fn fill_mounts(
+    sizes: &Arc<Sizes>,
+    source: &fd_fs::MountSource,
+    mut pending: Vec<String>,
+) -> bool {
+    let aliases = fd_fs::scan_aliases(&sizes.root, source);
+    while !pending.is_empty() {
+        if !wait_for_idle(sizes).await {
+            return false;
+        }
+        let mut batch = Vec::new();
+        for p in &pending {
+            if pending
+                .iter()
+                .any(|q| q != p && fd_store::overlaps(q, p) && q.len() > p.len())
+            {
+                continue;
+            }
+            if batch.iter().any(|q: &String| {
+                aliases(p).iter().any(|p| fd_store::overlaps(p, q))
+                    || aliases(q).iter().any(|q| fd_store::overlaps(q, p))
+            }) {
+                continue;
+            }
+            batch.push(p.clone());
+            if batch.len() == sizes.refresh_max.min(2) {
+                break;
+            }
+        }
+        pending.retain(|p| !batch.contains(p));
+        for p in batch {
+            if let Ok(r) = fd_store::resolve_read(&sizes.root, &p)
+                && let Ok(meta) = fs::metadata(r.real)
+                && meta.is_dir()
+                && !matches_row(sizes, &p, &meta)
+            {
+                if let Ok(Some(row)) = sizes.store.get(&p)
+                    && sizes.store.missed_coverage(&p, row.scanned_at)
+                    && let Some(view) = sizes.store.watch_view()
+                {
+                    sizes.store.mark_stale(&p, Some(view.watched_since()));
+                }
+                sizes.join_or_start("size", &p, false, Origin::Groups, None, None);
+            }
+        }
+    }
+    true
 }
 
 async fn wait_for_idle(sizes: &Sizes) -> bool {
@@ -452,7 +601,7 @@ async fn fill(sizes: &Arc<Sizes>, root: &str, wanted: Vec<String>) {
         if has_row(sizes, &path) || !matches!(source.device_at(&path), DeviceAt::Dev(_)) {
             continue;
         }
-        let (job, _) = sizes.join_or_start("size", &path, false, Origin::Cli, None, None);
+        let (job, _) = sizes.join_or_start("size", &path, false, Origin::Groups, None, None);
         let Some(id) = job.get("id").and_then(Value::as_str).map(str::to_owned) else {
             continue;
         };

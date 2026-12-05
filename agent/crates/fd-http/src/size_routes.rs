@@ -16,7 +16,10 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxPath, RawQuery, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use fd_store::{DuEntry, EntryType, Row, StoreError, clean_virtual, now_ms, resolve_read};
+use fd_store::{
+    DuEntry, EntryType, PartialView, Row, StoreError, clean_virtual, now_ms, parent_of,
+    resolve_read,
+};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -26,6 +29,7 @@ use crate::jobs::{JobSnapshot, Origin, State as JobState};
 use crate::json_error;
 use crate::sizes::{DuOut, DuRun, Sizes, lock};
 use crate::state::AppState;
+use crate::watching::Watching;
 
 /// A failure with its status.
 pub(crate) struct ApiError(u16, String);
@@ -103,6 +107,8 @@ struct Head {
     stale: bool,
     age_ms: Option<i64>,
     refresh_job_id: Option<String>,
+    partial: Option<(f64, HashMap<String, String>)>,
+    cache_repair: Option<Arc<Watching>>,
 }
 
 struct DuView {
@@ -132,6 +138,45 @@ fn age_of(top: &Row) -> Option<i64> {
 }
 
 type After = Box<dyn FnOnce() -> bool + Send>;
+
+fn missing(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
+}
+
+fn existing_parent(sizes: &Sizes, path: &str) -> String {
+    let mut p = parent_of(path);
+    while p != "/" && !p.is_empty() {
+        if resolve_read(&sizes.root, &p).is_ok_and(|r| r.real.is_dir()) {
+            return p;
+        }
+        p = parent_of(&p);
+    }
+    "/".to_owned()
+}
+
+fn check_cached_size(sizes: &Sizes, e: &DuEntry) -> Option<String> {
+    let scanned_at = e.scanned_at?;
+    if e.partial || !matches!(e.kind, EntryType::Dir | EntryType::Mount) {
+        return None;
+    }
+    let r = resolve_read(&sizes.root, &e.path).ok()?;
+    match fs::symlink_metadata(&r.real) {
+        Err(err) if missing(&err) => return Some(existing_parent(sizes, &e.path)),
+        Err(_) => return None,
+        Ok(stat) if !stat.is_dir() => return Some(existing_parent(sizes, &e.path)),
+        Ok(_) => {}
+    }
+    if sizes.store.missed_coverage(&e.path, scanned_at)
+        || ((e.bytes != 0 || e.disk_bytes != 0 || e.files != 0 || e.dirs != 0)
+            && fs::read_dir(r.real).is_ok_and(|mut dir| dir.next().is_none()))
+    {
+        return Some(e.path.clone());
+    }
+    None
+}
 
 /// The answer, streamed from the store as it is read: the agent never holds a whole answer, whatever its size.
 /// `{path, cached, watched, entries: [...], truncated, partial?, stale?, error?}`. `recheck` runs after the last entry
@@ -185,19 +230,41 @@ fn answer_tree(
             Ok(())
         };
         let mut found = false;
+        let mut repairs = HashSet::new();
         let r = {
             let mut sink = buf.clone();
             buf.clear();
-            let out = sizes.store.tree_each(
-                &virtual_path,
-                view.depth,
-                view.all,
-                view.one_file_system,
-                &mut |e| {
-                    found = true;
-                    put(e, &mut sink)
-                },
-            );
+            let mut collect = |e: DuEntry| {
+                found = true;
+                if head.cache_repair.is_some()
+                    && repairs.len() < 1024
+                    && let Some(p) = check_cached_size(&sizes, &e)
+                {
+                    repairs.insert(p);
+                }
+                put(e, &mut sink)
+            };
+            let out = if let Some((dev, walks)) = &head.partial {
+                sizes.store.partial_tree_each(
+                    &virtual_path,
+                    PartialView {
+                        depth: view.depth,
+                        all: view.all,
+                        one_file_system: view.one_file_system,
+                        dev: *dev,
+                        walks,
+                    },
+                    &mut collect,
+                )
+            } else {
+                sizes.store.tree_each(
+                    &virtual_path,
+                    view.depth,
+                    view.all,
+                    view.one_file_system,
+                    &mut collect,
+                )
+            };
             buf = sink;
             out
         };
@@ -206,7 +273,7 @@ fn answer_tree(
         }
         let tail: Value = match r {
             Ok(end) if found => {
-                let stale = head.stale || recheck.is_some_and(|f| !f());
+                let stale = head.stale || !repairs.is_empty() || recheck.is_some_and(|f| !f());
                 let mut m = Map::new();
                 m.insert("truncated".into(), json!(end.truncated));
                 if end.partial {
@@ -214,6 +281,11 @@ fn answer_tree(
                 }
                 if stale {
                     m.insert("stale".into(), json!(true));
+                }
+                if let Some((_, walks)) = &head.partial {
+                    let mut paths: Vec<_> = walks.keys().collect();
+                    paths.sort();
+                    m.insert("blockedBy".into(), json!(paths));
                 }
                 Value::Object(m)
             }
@@ -226,6 +298,11 @@ fn answer_tree(
         buf.push_str("],");
         buf.push_str(&text[1..]);
         let _ = tx.blocking_send(Ok(Bytes::from(buf)));
+        if let Some(w) = head.cache_repair
+            && !repairs.is_empty()
+        {
+            w.repair_cached_sizes(repairs);
+        }
     });
     let mut res = Response::new(Body::from_stream(ReceiverStream::new(rx)));
     res.headers_mut().insert(
@@ -298,8 +375,13 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
         }
     }
     let r = resolve_read(&sizes.root, q.get("path").map_or("/", String::as_str))?;
-    let stat = fs::metadata(&r.real).map_err(StoreError::from)?;
-    if !stat.is_dir() {
+    let cached_only = flag(q.get("cachedOnly"));
+    let stat = match fs::metadata(&r.real) {
+        Ok(stat) => Some(stat),
+        Err(e) if missing(&e) && cached_only && !flag(q.get("children")) => None,
+        Err(e) => return Err(StoreError::from(e).into()),
+    };
+    if stat.as_ref().is_some_and(|s| !s.is_dir()) {
         return Err(ApiError::bad("not a directory"));
     }
     let all = flag(q.get("all"));
@@ -324,6 +406,26 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
     }
     let virtual_path = r.virtual_path;
     let persistent = sizes.store.persistent();
+    let Some(stat) = stat else {
+        let Some(top) = sizes.store.tree_top(&virtual_path)? else {
+            return Err(ApiError(404, "no such file or directory".into()));
+        };
+        return Ok(answer_tree(
+            &sizes,
+            virtual_path,
+            view,
+            Head {
+                cached: persistent,
+                watched: false,
+                stale: true,
+                age_ms: age_of(&top),
+                refresh_job_id: None,
+                partial: None,
+                cache_repair: Some(Arc::clone(&state.inner.watching)),
+            },
+            None,
+        ));
+    };
 
     if flag(q.get("children")) {
         if !flag(q.get("cachedOnly")) || fresh || all {
@@ -366,8 +468,46 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
         ));
     }
 
-    // cachedOnly=1: stored rows only. Never scans, never waits; 204 when the folder is not stored.
-    if flag(q.get("cachedOnly")) {
+    let running = sizes.jobs.running_scan_paths();
+    if !running.is_empty() {
+        let aliases = fd_fs::scan_aliases(&sizes.root, &view.mount_source);
+        let prefix = if virtual_path == "/" {
+            "/".to_owned()
+        } else {
+            format!("{virtual_path}/")
+        };
+        let walks: HashMap<_, _> = running
+            .into_iter()
+            .filter(|p| p != &virtual_path)
+            .filter_map(|p| {
+                aliases(&p)
+                    .into_iter()
+                    .find(|a| a != &virtual_path && a.starts_with(&prefix))
+                    .map(|a| (a, p))
+            })
+            .collect();
+        if !walks.is_empty() {
+            let watched = sizes.store.covers(&virtual_path);
+            return Ok(answer_tree(
+                &sizes,
+                virtual_path,
+                view,
+                Head {
+                    cached: persistent,
+                    watched,
+                    stale: true,
+                    age_ms: None,
+                    refresh_job_id: None,
+                    partial: Some((stat.dev() as f64, walks)),
+                    cache_repair: None,
+                },
+                None,
+            ));
+        }
+    }
+
+    // cachedOnly=1 reads stored rows without a walk lock. It reports stale rows to the idle fill.
+    if cached_only {
         let Some(top) = sizes.store.tree_top(&virtual_path)? else {
             return Ok(StatusCode::NO_CONTENT.into_response());
         };
@@ -389,6 +529,8 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
                 stale: !vouched,
                 age_ms: age_of(&top),
                 refresh_job_id: None,
+                partial: None,
+                cache_repair: Some(Arc::clone(&state.inner.watching)),
             },
             recheck,
         ));
@@ -413,6 +555,8 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
                     stale: false,
                     age_ms: age_of(top),
                     refresh_job_id: None,
+                    partial: None,
+                    cache_repair: None,
                 },
                 Some(Box::new(move || s2.vouches(&vp))),
             ));
@@ -451,6 +595,8 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
                     stale: true,
                     age_ms: age_of(stored),
                     refresh_job_id,
+                    partial: None,
+                    cache_repair: None,
                 },
                 None,
             ));
@@ -469,6 +615,8 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
                     stale: true,
                     age_ms: None,
                     refresh_job_id: None,
+                    partial: None,
+                    cache_repair: None,
                 },
                 None,
             ));
@@ -599,6 +747,8 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
             stale,
             age_ms: None,
             refresh_job_id: None,
+            partial: None,
+            cache_repair: None,
         },
         Some(Box::new(move || {
             !s2.locks.busy_since(&vp, mark) && !s2.store.marked_since(&vp, t0)

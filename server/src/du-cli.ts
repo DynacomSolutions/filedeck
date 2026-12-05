@@ -13,7 +13,7 @@ export interface DuOptions {
   apparent: boolean;
   fresh: boolean;
   json: boolean;
-  /** Only answer from stored sizes (`cachedOnly=1`): never starts a scan. */
+  /** Answer from stored sizes without waiting for a scan (`cachedOnly=1`). */
   cached: boolean;
   /** Answer from stored sizes at once (`refresh=auto`); the hub starts one background scan for parts that are out of date. Never waits for it. The default; `--fresh` and `--cached` turn it off. */
   refreshAuto: boolean;
@@ -34,7 +34,7 @@ export const USAGE = `usage: filedeck du [-s] [-h] [-d N] [-a] [-x] [--apparent-
       --apparent-size print apparent sizes (bytes) instead of disk usage
       (default)       answer from stored sizes at once; if they are out of date, the hub also starts one background scan (not waited for)
       --fresh         wait for a walk: re-read every folder instead of reusing stored sizes
-      --cached        answer from stored sizes only; never starts a scan (reports folders that are not stored)
+      --cached        answer from stored sizes only, without waiting for a scan
       --refresh-auto  accepted; the same as the default
       --json          print the hub's answer as JSON, with the mount point for each entry
       --timeout SECONDS  give up after this long in total (default: 600; 0 follows a live job until it ends)
@@ -142,6 +142,8 @@ export interface DuAnswer {
   ageMs?: number;
   /** with `refresh=auto` on stale rows: the background scan that was started or joined */
   refreshJobId?: string;
+  /** Descendant scans that must end before a complete walk can start. */
+  blockedBy?: string[];
   /**
    * the rows may be out of date: another process is writing the store (a rolling deploy) or a scan of an overlapping folder is running (no job was started),
    * the walk reused rows on their age while the change watcher was running, or a change was reported after the scan
@@ -344,6 +346,7 @@ export async function run(argv: string[], env: Record<string, string | undefined
       else for (const l of formatLines(t.node, ans, o)) io.out(l + "\n");
       for (const l of mountNotes(t.node, ans)) io.err(l + "\n");
       if (ans.partial) io.err(`filedeck du: ${label}: a scan has not finished some of these folders (it is running, or an agent restart stopped it); their sizes count only what it has finished so far\n`);
+      if (ans.blockedBy) io.err(`filedeck du: ${label}: a complete scan waits for running descendant scans${ans.blockedBy.length ? " of " + ans.blockedBy.join(", ") : ""}; run the command again after they finish\n`);
       if (ans.error) throw new Error(`the answer is incomplete: ${ans.error}`);
       if (ans.truncated) io.err(`filedeck du: ${label}: the answer hit the entry limit, not every folder is listed\n`);
       if (o.refreshAuto && ans.stale) io.err(`filedeck du: ${label}: answered from stored sizes${ans.ageMs !== undefined ? ` (${Math.round(ans.ageMs / 1000)} s old)` : ""}; ${ans.refreshJobId ? `a refresh scan runs (job ${ans.refreshJobId}); run the command again later for newer sizes` : "no refresh scan was started"}\n`);

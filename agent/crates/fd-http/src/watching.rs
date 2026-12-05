@@ -125,6 +125,8 @@ pub struct Watching {
     cfg: Config,
     handle: Option<Handle>,
     notify: Notify,
+    pub(crate) mount_changed: Notify,
+    pub(crate) cache_repairs: Mutex<HashSet<String>>,
     stopping: AtomicBool,
     verify: Mutex<HashSet<String>>,
     core: Mutex<Option<Arc<Core>>>,
@@ -194,6 +196,8 @@ impl Watching {
             cfg: cfg.clone(),
             handle: Handle::try_current().ok(),
             notify: Notify::new(),
+            mount_changed: Notify::new(),
+            cache_repairs: Mutex::new(HashSet::new()),
             stopping: AtomicBool::new(false),
             verify: Mutex::new(HashSet::new()),
             core: Mutex::new(None),
@@ -312,6 +316,9 @@ impl Watching {
             return;
         }
         let ready_flip = d.lifecycle.clone();
+        let notify_fill = d.mount_changed
+            || !d.stale.is_empty()
+            || matches!(ready_flip, Some(Lifecycle::Ready { .. }));
         if !d.events.is_empty() {
             self.bus.publish_batch(d.events);
         }
@@ -384,6 +391,16 @@ impl Watching {
             Some(Lifecycle::NotReady) => self.bus.set_ready(false),
             None => {}
         }
+        if notify_fill {
+            self.mount_changed.notify_one();
+        }
+    }
+
+    pub(crate) fn repair_cached_sizes(&self, paths: HashSet<String>) {
+        let mut pending = lock(&self.cache_repairs);
+        let room = 1024usize.saturating_sub(pending.len());
+        pending.extend(paths.into_iter().take(room));
+        self.mount_changed.notify_one();
     }
 
     /// Check a subtree that may have missed events: one targeted read, never a walk of everything.

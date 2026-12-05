@@ -4,7 +4,7 @@ import path from "node:path";
 import type { Context, Hono } from "hono";
 import * as ops from "./fsops.ts";
 import { direntsOf } from "./dirnames.ts";
-import { duMountPoints, mountOf, parseMounts, networkKind, readMountTable } from "./mounts.ts";
+import { duMountPoints, mountOf, parseMounts, networkKind, readMountTable, scanAliases } from "./mounts.ts";
 import { PathError, assertNotReserved, cleanVirtual, isReservedName, openChecked, resolveRead, resolveWrite } from "./paths.ts";
 import { MAX_DEPTH, assertMayChange, dirAt, openDir, pinParentW, tooDeep, walkGuard, withReadOnly } from "./pinwalk.ts";
 import { hitsReadOnly, isScanDenied, jobMayWrite, reachesReadOnly } from "./readonly.ts";
@@ -488,14 +488,14 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
     }
     for (const id of fillJobs.keys()) if (!jobs.get(id) || !["queued", "running"].includes(jobs.get(id)!.state)) fillJobs.delete(id);
   };
-  const startScan = <T,>(kind: "size" | "du", virtual: string, fresh: boolean, after?: () => Promise<T>, done?: (x: { res: SizeResult; read: number; untrusted: boolean; extra?: T }) => void, origin: JobOrigin = "ui", owner?: string, onEnd?: (state: JobState) => void, requestedPath?: string) => {
+  const startScan = <T,>(kind: "size" | "du", virtual: string, fresh: boolean, after?: () => Promise<T>, done?: (x: { res: SizeResult; read: number; untrusted: boolean; extra?: T }) => void, origin: JobOrigin = "ui", owner?: string, onEnd?: (state: JobState) => void, requestedPath?: string, parallelFill?: boolean) => {
     // a person's scan that overlaps a scan of the fill cancels it first: the fill goes back in its list, for later
     if (origin === "ui" || origin === "cli") yieldFill(virtual, fresh);
     // a scan remembers when it began: a restart keeps the folders it already read (a rescan keeps only those)
     const since = Date.now();
     const freshSince = fresh ? since : undefined;
     const p = scanParts(kind, virtual, freshSince ?? false, since, after, done);
-    return jobs.create(kind, `Size of ${path.posix.basename(virtual) || "/"}`, p.run, p.onDrop, p.gate, { params: { path: virtual, requestedPath, fresh, freshSince, since }, origin, owner, onEnd });
+    return jobs.create(kind, `Size of ${path.posix.basename(virtual) || "/"}`, p.run, p.onDrop, p.gate, { params: { path: virtual, requestedPath, fresh, freshSince, since }, origin, owner, onEnd, parallelFill });
   };
   // An adopted scan runs again under its id, confined again and without `after` (a du client repeats its request once the job is done).
   for (const kind of ["size", "du"] as const) {
@@ -535,7 +535,7 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
   const groupScan: FillHost = {
     idle: () => jobs.idle,
     onIdle: (cb) => void (jobs.onIdle = cb),
-    start: (p, ended) => {
+    start: (p, ended, mountFill) => {
       if (stopping()) return "refused";
       let virtual: string;
       try {
@@ -544,7 +544,10 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
         return "skipped";
       }
       if (liveScan(virtual, false)) return "live";
-      const job = startScan("size", virtual, false, undefined, undefined, "groups", undefined, (state) => ended(state === "done" ? "done" : state === "canceled" ? "canceled" : "failed"));
+      const job = startScan("size", virtual, false, undefined, undefined, "groups", undefined, (state) => {
+        fillJobs.delete(job.id);
+        ended(state === "done" ? "done" : state === "canceled" ? "canceled" : "failed");
+      }, undefined, mountFill);
       fillJobs.set(job.id, virtual);
       return "started";
     },
@@ -607,7 +610,9 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
    * between `virtual` and the entry, the entry itself when it is a folder): a folder they may pass through but not list hides what is below it.
    * Each folder is asked once for the whole answer.
    */
-  const answerTree = (c: Context, virtual: string, depth: number, all: boolean, head: { cached: boolean; watched: boolean; stale?: boolean; ageMs?: number; refreshJobId?: string }, t: { recheck?: () => Promise<boolean>; done?: () => void } = {}) => {
+  const answerTree = (c: Context, virtual: string, depth: number, all: boolean, head: { cached: boolean; watched: boolean; stale?: boolean; ageMs?: number; refreshJobId?: string }, t: {
+    recheck?: () => Promise<boolean>; done?: () => void; checkCached?: boolean; partial?: { dev: number; walks: ReadonlyMap<string, string>; blockedBy: string[] };
+  } = {}) => {
     c.header("Content-Type", "application/json; charset=UTF-8");
     let ended = false;
     const end = () => {
@@ -621,7 +626,12 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
       let found = false;
       let tail: Record<string, unknown> = {};
       let points: ReadonlySet<string>;
+      const repairs = new Set<string>();
       const put = async (e: DuEntry) => {
+        if (t.checkCached && repairs.size < 1024 && e.scannedAt && !e.partial && (e.type === "dir" || e.type === "mount")) {
+          const target = await checkCachedSize(e);
+          if (target) repairs.add(target);
+        }
         buf += (first ? "" : ",") + JSON.stringify({ ...e, mount: e.type === "mount" ? e.path : mountOf(points, e.path) });
         first = false;
         if (buf.length >= 64 * 1024) {
@@ -651,26 +661,56 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
       };
       try {
         points = await duMountPoints(cfg.root, cfg.procMounts);
-        const r = await sizes.treeEach(virtual, depth, all, async (e) => {
+        const collect = async (e: DuEntry) => {
           found = true;
           if (!canList) return put(e);
           batch.push(e);
           if (batch.length >= FILTER_BATCH) await flush();
-        }, flag(c.req.query("oneFileSystem")));
+        };
+        const oneFileSystem = flag(c.req.query("oneFileSystem"));
+        const r = t.partial
+          ? await sizes.partialTreeEach(virtual, t.partial.dev, depth, all, oneFileSystem, t.partial.walks, collect)
+          : await sizes.treeEach(virtual, depth, all, collect, oneFileSystem);
         await flush();
         // the folder's rows went between the check before the answer and its read (a change removed them): never an empty answer that looks complete
         if (!found) throw new ops.FsError(404, "the sizes of this folder were removed while the answer was read; ask again");
-        const stale = head.stale || (t.recheck ? !(await t.recheck()) : false);
-        tail = { truncated: r.truncated, ...(r.partial ? { partial: true } : {}), ...(stale ? { stale: true } : {}) };
+        const stale = head.stale || repairs.size > 0 || (t.recheck ? !(await t.recheck()) : false);
+        tail = { truncated: r.truncated, ...(r.partial ? { partial: true } : {}), ...(stale ? { stale: true } : {}), ...(t.partial ? { blockedBy: t.partial.blockedBy } : {}) };
       } catch (e) {
         tail = { truncated: true, error: e instanceof Error ? e.message : String(e) };
       } finally {
+        if (repairs.size) sizes.onStaleCachedSize?.(repairs);
         end();
       }
       if (!s.aborted) await s.write(buf + "]," + JSON.stringify(tail).slice(1));
     });
   };
   const duRuns = new Map<string, DuRun>();
+  async function existingParent(p: string): Promise<string> {
+    for (let parent = path.posix.dirname(p); parent !== "/"; parent = path.posix.dirname(parent)) {
+      const stat = await fs.stat(resolveRead(cfg.root, parent).real).catch(() => undefined);
+      if (stat?.isDirectory()) return parent;
+    }
+    return "/";
+  }
+  async function checkCachedSize(e: DuEntry): Promise<string | undefined> {
+    try {
+      const { real } = resolveRead(cfg.root, e.path);
+      const stat = await fs.lstat(real);
+      if (!stat.isDirectory()) return existingParent(e.path);
+      if (sizes.missedCoverage(e.path, e.scannedAt!)) return e.path;
+      if (!e.bytes && !e.diskBytes && !e.files && !e.dirs) return;
+      const dir = await fs.opendir(real);
+      try {
+        if (!(await dir.read())) return e.path;
+      } finally {
+        await dir.close();
+      }
+    } catch (e2) {
+      const code = (e2 as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") return existingParent(e.path);
+    }
+  }
   /** refresh=auto scans this process started, and how many may run at once (a burst of readers never starts a walk storm) */
   const refreshing = new Set<string>();
   const REFRESH_MAX = Math.max(1, cfg.jobConcurrency);
@@ -691,14 +731,22 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
     // (the answer is for the folder this process resolved: when that is not the path the worker was asked about, it is asked about it too, so
     // the answer's own folder, which `answerTree` takes as checked, always is)
     if (o.canList && r.virtual !== "/" + cleanVirtual(q("path") ?? "/").join("/") && !(await o.canList(c, [r.virtual]))[0]) throw new ops.FsError(403, "permission denied");
-    const stat = await fs.stat(r.real);
-    if (!stat.isDirectory()) throw bad("not a directory");
+    const cachedOnly = flag(q("cachedOnly"));
+    const stat = await fs.stat(r.real).catch((e: NodeJS.ErrnoException) => {
+      if (cachedOnly && !flag(q("children")) && (e.code === "ENOENT" || e.code === "ENOTDIR")) return undefined;
+      throw e;
+    });
+    if (stat && !stat.isDirectory()) throw bad("not a directory");
     const all = flag(q("all"));
     const fresh = flag(q("fresh"));
     // refresh=auto: answer from the stored rows at once; a part that is not vouched for also starts (or joins) one background scan of this folder
     if (q("refresh") !== undefined && q("refresh") !== "auto") throw bad("refresh must be auto");
     const auto = q("refresh") === "auto";
     if (auto && (fresh || flag(q("cachedOnly")))) throw bad("refresh=auto conflicts with fresh and cachedOnly");
+    if (!stat) {
+      if (!(await sizes.treeTop(r.virtual))) throw new ops.FsError(404, "no such file or directory");
+      return answerTree(c, r.virtual, depth, all, { cached: sizes.persistent, watched: false, stale: true }, { checkCached: true });
+    }
     if (flag(q("children"))) {
       if (!flag(q("cachedOnly")) || fresh || all) throw bad("children requires cachedOnly=1 without fresh or all");
       if (flag(q("oneFileSystem"))) throw bad("children conflicts with oneFileSystem");
@@ -710,18 +758,39 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
       const top = await sizes.treeTop(r.virtual);
       if (top && (!top.dev || top.dev !== stat.dev)) throw new ops.FsError(409, "stored size has no matching device ID; use --fresh to rescan");
     }
+    if (!cachedOnly && isScanDenied(cfg.scanDeny, r.virtual)) throw new ops.FsError(403, `size scan of ${r.virtual} is disabled on this node (use cachedOnly=1 for stored sizes)`);
+    const running = jobs.runningScans().filter((job) => job.path && job.path !== r.virtual);
+    if (running.length) {
+      const aliases = await scanAliases(cfg.root, cfg.procMounts);
+      const below = (p: string) => p.startsWith((r.virtual === "/" ? "" : r.virtual) + "/");
+      const walks = new Map<string, string>();
+      for (const { path: source } of running) {
+        const matches = aliases(source!).filter(below);
+        // Count a live walk once if this view has more than one name for its path.
+        if (matches.length) walks.set(matches[0]!, source!);
+      }
+      if (walks.size) {
+        const paths = [...walks.keys()];
+        const chains = paths.map((p) => entryChain(r.virtual, { path: p, type: "dir" }) ?? []);
+        const checks = [...new Set(chains.flat())];
+        const allowed = await o.canList?.(c, checks);
+        const visible = new Set(checks.filter((_, i) => !allowed || allowed[i]));
+        return answerTree(c, r.virtual, depth, all, { cached: sizes.persistent, watched: sizes.covers(r.virtual), stale: true }, {
+          partial: { dev: stat.dev, walks, blockedBy: paths.filter((_, i) => chains[i]!.every((p) => visible.has(p))) },
+        });
+      }
+    }
     /** how old the stored row of the folder is, when it is a finished one */
     const ageOf = (top: { scanned_at?: number; partial?: boolean } | undefined) => (top && !top.partial && top.scanned_at ? Math.max(0, Date.now() - top.scanned_at) : undefined);
-    // cachedOnly=1: answer from stored rows only. Never scans, never waits for a lock; 204 when the folder is not stored.
+    // cachedOnly=1: answer from the store without a walk lock. Repair stale rows after reading the answer.
     if (flag(q("cachedOnly"))) {
       // `stale: true` unless the store can vouch for the rows (the same test as the fast path below). A folder a running scan has not finished is
       // answered with what it has counted so far (`partial`), not "not stored".
       const top = await sizes.treeTop(r.virtual);
       if (!top) return c.body(null, 204);
       const vouched = !all && (await sizes.vouches(r.virtual));
-      return answerTree(c, r.virtual, depth, all, { cached: sizes.persistent, watched: sizes.covers(r.virtual), stale: !vouched, ageMs: ageOf(top) }, vouched ? { recheck: () => sizes.vouches(r.virtual) } : {});
+      return answerTree(c, r.virtual, depth, all, { cached: sizes.persistent, watched: sizes.covers(r.virtual), stale: !vouched, ageMs: ageOf(top) }, { checkCached: true, recheck: vouched ? () => sizes.vouches(r.virtual) : undefined });
     }
-    if (isScanDenied(cfg.scanDeny, r.virtual)) throw new ops.FsError(403, `size scan of ${r.virtual} is disabled on this node (use cachedOnly=1 for stored sizes)`);
     if (!fresh) {
       // Watched, validated by a clean walk since the watcher became ready, and nothing pending or dirty on the folder, below it or above it: answer
       // from the store at once, no job (see SizeStore.freshTree). Only the writer vouches.

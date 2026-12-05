@@ -6,6 +6,7 @@ import { Hono } from "hono";
 import { makeAgentJobs, registerJobRoutes } from "./archive-routes.ts";
 import { AgentGroupReader } from "./group-agent.ts";
 import { GroupFill } from "./group-fill.ts";
+import { mountFill } from "./mount-fill.ts";
 import { cgroupMemoryMax, walkRelief as relief } from "./memcg.ts";
 import { GroupRulesFile } from "./group-rules.ts";
 import { registerSizeRoutes } from "./props.ts";
@@ -189,6 +190,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   const followers = pool && workers ? new Followers(jobs) : undefined;
   const access = pool && workers && followers ? sizeAccess(cfg, { pool, workers, jobs, followers }) : undefined;
   const sizes = registerSizeRoutes(app, cfg, jobs, access);
+  const fillMounts = mountFill(cfg, jobs, sizes, sizes.groupScan);
   // The group rules (the rules file may change while the agent runs), and the fill of the group sizes: when the rules are loaded, at start or when the file changes,
   // a size scan of the lowest priority is queued for each folder that has no stored size (group-fill.ts).
   const rulesFile = cfg.groupRulesFile ? new GroupRulesFile(cfg.groupRulesFile, cfg.node, { initial: cfg.groups, log: (s) => console.error(s), onChange: (rules) => {
@@ -283,7 +285,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   Object.assign(app, { fsPressure });
   const fan = process.platform === "darwin"
     ? new MacWatch(sizes, { root, procMounts: cfg.procMounts, bus })
-    : new FanWatch(sizes, { onReady: () => void fillStale(), helper: cfg.fanwatch, root, procMounts: cfg.procMounts, handoverMs: cfg.handoverMs, commitMs: cfg.sizeCommitMs, exclude: cfg.sizeExclude, dirtyMax: cfg.sizeDirtyMax, bus, ignorePath: ownState({ node: cfg.node, root, journalDir, stateDir: cfg.indexDir, tmpDir: os.tmpdir() }) });
+    : new FanWatch(sizes, { onReady: () => { fillMounts(); void fillStale(); }, onMountChange: fillMounts, helper: cfg.fanwatch, root, procMounts: cfg.procMounts, handoverMs: cfg.handoverMs, commitMs: cfg.sizeCommitMs, exclude: cfg.sizeExclude, dirtyMax: cfg.sizeDirtyMax, bus, ignorePath: ownState({ node: cfg.node, root, journalDir, stateDir: cfg.indexDir, tmpDir: os.tmpdir() }) });
   const readNodeStatus = registerNodeStatus(app, cfg, sizes, fan, bus);
   // Who holds what, live (eBPF, docs/holders.md). Off unless the chart sets FILEDECK_HOLDERS; where the kernel or the permissions refuse it, it says so in its answers.
   const holders = new Holders({ helper: cfg.holders, root, ringMb: cfg.holdersRingMb });
@@ -445,6 +447,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   let socket: EventSocket | undefined;
   (app as unknown as { startWatcher: () => void }).startWatcher = () => {
     void fan.start();
+    fillMounts();
     holders.start();
     // the group sizes: scans for what has no stored size, then the watcher keeps them current; the rules file is followed from here on
     // At start only the folders with no stored size: before the watcher is ready every stored size looks stale. The stale ones are loaded when it is ready (onReady).

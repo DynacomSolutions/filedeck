@@ -390,6 +390,10 @@ impl Store {
         if let Some(r) = self.get(virtual_path)? {
             return Ok(Some(r));
         }
+        self.partial_top(virtual_path)
+    }
+
+    pub(crate) fn partial_top(&self, virtual_path: &str) -> Result<Option<Row>, StoreError> {
         self.read(|c| {
             let mut st = c.prepare_cached(SQL_PARTIAL_ONE)?;
             let mut rows = st.query_map([virtual_path], partial_from_sql)?;

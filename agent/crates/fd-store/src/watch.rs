@@ -135,6 +135,13 @@ impl Store {
         self.watch_view().is_some_and(|v| v.covers(virtual_path))
     }
 
+    pub fn missed_coverage(&self, path: &str, scanned_at: i64) -> bool {
+        self.watch_view().is_some_and(|v| {
+            let since = v.watched_since();
+            since != i64::MAX && scanned_at < since && v.covers(path)
+        })
+    }
+
     /// Rows older than this were not watched all their life.
     pub(crate) fn ready_at(&self) -> i64 {
         self.watch_view().map_or(i64::MAX, |v| v.watched_since())

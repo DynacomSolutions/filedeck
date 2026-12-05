@@ -31,6 +31,8 @@ pub enum Lifecycle {
 /// What one batch of kernel events means for the agent. Delivered in one call, so the pending folders and the saved event ids are written together.
 #[derive(Debug, Clone, Default)]
 pub struct Delivery {
+    /// The native mount watcher received a mount or unmount event.
+    pub mount_changed: bool,
     pub events: Vec<NewEvent>,
     pub folders: Vec<Folder>,
     pub stale: Vec<Stale>,

@@ -206,6 +206,48 @@ function parseMountInfo(text: string): Map<string, MountInfo> {
   return mounts;
 }
 
+/** Use filesystem coordinates to find the other paths of a bind-mounted folder. */
+export async function scanAliases(root: string, procMounts: string): Promise<(virtual: string) => string[]> {
+  const table = parseMountInfo(await readMountInfoText(root, procMounts));
+  const points = new Set(table.keys());
+  const underRoot = (p: string, base: string) => base === "/" || under(p, base);
+  const coordinate = (p: string, m: MountInfo) => path.posix.join(m.fsroot, path.posix.relative(m.mountpoint, p));
+  const devices = new Map<string, MountInfo[]>();
+  for (const m of table.values()) {
+    const mounts = devices.get(m.dev) ?? [];
+    mounts.push(m);
+    devices.set(m.dev, mounts);
+  }
+  return (virtual) => {
+    const source = table.get(mountOf(points, virtual));
+    if (!source) return [virtual];
+    const at = coordinate(virtual, source);
+    const aliases = [virtual];
+    for (const m of devices.get(source.dev) ?? []) {
+      if (m === source || !underRoot(at, m.fsroot)) continue;
+      const alias = path.posix.join(m.mountpoint, path.posix.relative(m.fsroot, at));
+      const visible = table.get(mountOf(points, alias));
+      if (visible?.dev === source.dev && coordinate(alias, visible) === at && !aliases.includes(alias)) aliases.push(alias);
+    }
+    return aliases;
+  };
+}
+
+/** Local data mounts, including bind paths. Ignore ephemeral and container runtime mounts. */
+export async function dataMounts(root: string, procMounts: string, kubeletPodsDir: string): Promise<(RawMount & { dev?: string })[]> {
+  const info = parseMountInfo(await readMountInfoText(root, procMounts));
+  const mounts = info.size ? [...info.values()] : parseMountTable(await readMountTable(root, procMounts));
+  const pods = kubeletPodsDir.replace(/\/+$/, "");
+  return mounts.filter((m) => !PSEUDO.has(m.fstype) && !networkKind(m.fstype) && isStorage(m)
+    && (!isRuntime(m.mountpoint, pods) || ("fsroot" in m && m.fsroot === "/"))
+    && !under(m.mountpoint, "/private/var/run/com.apple.security.cryptexd"));
+}
+
+/** Linux's st_dev layout, for checking that the mount table entry still matches the visible directory. */
+export function mountDevice(dev: bigint): string {
+  return `${((dev >> 8n) & 0xfffn) | ((dev >> 32n) & ~0xfffn)}:${(dev & 0xffn) | ((dev >> 12n) & 0xffffff00n)}`;
+}
+
 /** Read mountinfo beside the mount table. Rebase the process namespace when the host table is unavailable. */
 async function readMountInfoText(root: string, procMounts: string): Promise<string> {
   const info = procMounts.endsWith("/mounts") ? procMounts.slice(0, -"mounts".length) + "mountinfo" : "";

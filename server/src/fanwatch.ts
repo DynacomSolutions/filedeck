@@ -54,6 +54,7 @@ export interface FanWatchOptions {
    * its stale folders here (agent.ts). Without a store that keeps sessions it runs at once when the helper is ready. Runs at each ready.
    */
   onReady?: () => void;
+  onMountChange?: () => void;
   /**
    * The agent's own state files (the event journal, the stores): a change there is not published, else every write of the journal would be an event that
    * is written to the journal. Gets an agent path; true = leave the entry out (see events/own-state.ts: it must be the agent's own folder, not a name alike).
@@ -370,6 +371,7 @@ export class FanWatch {
       for (const m of affected) this.store.markStale(m);
       this.note(`mount table changed, restarting coverage for ${affected.size} mount roots`);
       this.mountSignature = signature;
+      this.o.onMountChange?.();
       this.proc.kill();
     } catch (e) {
       this.reconcileError = String((e as Error)?.message ?? e);

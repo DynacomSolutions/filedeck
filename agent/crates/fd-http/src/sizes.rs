@@ -152,7 +152,7 @@ impl Sizes {
         match self
             .live_scan(virtual_path, fresh && kind != "size")
             .and_then(|j| {
-                if kind == "size" {
+                if kind == "size" && origin == Origin::Ui {
                     self.jobs.keep_for_ui(&j.id, requested_path)
                 } else {
                     self.jobs.get(&j.id)

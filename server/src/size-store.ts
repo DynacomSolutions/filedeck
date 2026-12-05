@@ -2317,6 +2317,12 @@ export class SizeStore {
   covers: (virtual: string) => boolean = () => false;
   /** Rows older than this were not watched all their life (the watcher started later): they keep the TTL rule. */
   watchedSince: () => number = () => Infinity;
+  onStaleCachedSize?: (paths: ReadonlySet<string>) => void;
+
+  missedCoverage(virtual: string, scannedAt: number): boolean {
+    const since = this.ready();
+    return Number.isFinite(since) && this.covers(virtual) && scannedAt < since;
+  }
 
   /** false once the database is unusable: nothing is cached any more */
   get persistent(): boolean {
@@ -2819,13 +2825,79 @@ export class SizeStore {
   }
 
   /** The stored row of `virtual`, else what a running (or killed) walk has counted of it so far (`partial`), else undefined. */
-  async treeTop(virtual: string): Promise<(Row & { partial?: boolean }) | undefined> {
+  async treeTop(virtual: string, preferPartial = false): Promise<(Row & { partial?: boolean }) | undefined> {
     await this.reopen();
     if (!this.db) return [...this.walks].reverse().find((w) => w.has(virtual))?.get(virtual);
     const row = await this.get(virtual);
-    if (row) return row;
+    if (row && !preferPartial) return row;
     const p = (await this.read("partialRow", "SELECT * FROM partial WHERE path = ?", [virtual], null))?.[0];
-    return p && this.partialRow(p);
+    return p ? this.partialRow(p) : row;
+  }
+
+  /** A cold ancestor has no totals of its own. Read the known parts without taking a walk lock. */
+  async partialTreeEach(
+    virtual: string, dev: number, depth: number, all: boolean, oneFileSystem: boolean,
+    walks: ReadonlyMap<string, string>, emit: (entry: DuEntry) => Promise<void>,
+  ): Promise<{ truncated: boolean; partial: true }> {
+    let remaining = this.o.maxEntries;
+    let readBudget = Math.max(1, Math.min(this.o.maxEntries, 20_000));
+    let truncated = false;
+    const send = async (e: DuEntry) => {
+      if (remaining-- > 0) await emit(e);
+      else truncated = true;
+    };
+    const make = async (p: string, d: number, parentDev: number): Promise<{ top: DuEntry; read: () => Promise<void> }> => {
+      const source = walks.get(p);
+      // Rebuild the chain to a live walk instead of adding it to an older ancestor total.
+      const branches = [...walks.keys()].filter((k) => above(p, k));
+      if (p !== virtual && !branches.length) {
+        const row = await this.treeTop(source ?? p, !!source);
+        const mount = row !== undefined && row.dev !== parentDev;
+        const top: DuEntry = { path: p, type: mount ? "mount" : "dir", bytes: row?.tot.bytes ?? 0, diskBytes: row?.tot.disk ?? 0,
+          files: row?.tot.files ?? 0, dirs: row?.tot.dirs ?? 0, scannedAt: row?.scanned_at,
+          ...(source || row?.partial ? { partial: true } : {}) };
+        return { top, read: async () => {
+          if (d < 0 || (mount && oneFileSystem)) return;
+          await send(top);
+          if (d > 0 && row && !mount) {
+            const from = source ?? p;
+            const result = await this.treeEach(from, d, all, async (e) => {
+              if (e.path !== from && remaining > 0) await send({ ...e, path: p + e.path.slice(from.length) });
+            }, oneFileSystem);
+            truncated ||= result.truncated || remaining <= 0;
+          }
+        } };
+      }
+      const stat = p === virtual ? undefined : await fs.stat(resolveRead(this.o.root, p).real).catch(() => undefined);
+      const currentDev = stat?.dev ?? parentDev;
+      const mount = currentDev !== parentDev;
+      const limit = Math.min(readBudget, 5000);
+      const rows = (await this.read("partialChildren", "SELECT path FROM sizes WHERE parent = ? AND path != ? ORDER BY path LIMIT ?", [p, p, limit + 1], [])) ?? [];
+      truncated ||= rows.length > limit;
+      readBudget -= Math.min(limit, rows.length);
+      const prefix = p === "/" ? "" : p;
+      // Always include the path to a live scan, even before it has flushed a row.
+      const paths = new Set(branches.map((k) => prefix + "/" + k.slice(prefix.length + 1).split("/")[0]));
+      for (const r of rows.slice(0, limit)) paths.add(String(r.path));
+      const children: Awaited<ReturnType<typeof make>>[] = [];
+      for (const child of paths) children.push(await make(child, d - 1, currentDev));
+      const top: DuEntry = { path: p, type: mount ? "mount" : "dir", bytes: 0, diskBytes: 0, files: 0, dirs: 0, partial: true };
+      for (const { top: child } of children) {
+        if (child.type === "mount") continue;
+        top.bytes += child.bytes;
+        top.diskBytes += child.diskBytes;
+        top.files += child.files;
+        top.dirs += child.dirs + 1;
+      }
+      return { top, read: async () => {
+        if (d < 0 || (mount && oneFileSystem)) return;
+        await send(top);
+        if (!mount) for (const child of children) await child.read();
+      } };
+    };
+    await this.reopen();
+    await (await make(virtual, depth, dev)).read();
+    return { truncated, partial: true };
   }
 
   /** Completed direct children, including independently scanned folders and mounts. */

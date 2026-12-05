@@ -307,6 +307,7 @@ test("mount points: a stored one prints its own size, every one is named on stde
       truncated: false,
       watched: false,
       partial: true,
+      blockedBy: ["/srv/projects/repositories"],
     }),
   );
   assert.equal(await run(["n:/"], env, h.io), 0);
@@ -315,6 +316,7 @@ test("mount points: a stored one prints its own size, every one is named on stde
   assert.match(e, /n:\/srv\/projects: another filesystem \(mount point\), not counted in the folders above it; its line shows its own stored size/);
   assert.match(e, /n:\/mnt\/usb: another filesystem \(mount point\), not counted in the folders above it; run filedeck du n:\/mnt\/usb for its size/);
   assert.match(e, /a scan has not finished some of these folders/);
+  assert.match(e, /a complete scan waits for running descendant scans of \/srv\/projects\/repositories/);
   const x = harness(() => j({ path: "/", entries: [E("/", 1)], cached: false, truncated: true, watched: false, error: "the size store is busy; try again" }));
   assert.equal(await run(["n:/"], env, x.io), 1);
   assert.match(x.err.join(""), /the answer is incomplete: the size store is busy/);

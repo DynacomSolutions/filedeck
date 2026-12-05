@@ -49,6 +49,23 @@ A group has no size until the size store holds a completed scan of each of its f
 
 While a group's folders wait or are being scanned, the answer carries `scanning` on the group: `state` (`queued` or `scanning`), `folders`, `done`, and what the running walks have counted (`entries`, `bytes`). The Storage panel shows "Scanning" with this progress, or "Queued", in place of "Not stored", and asks again every 10 seconds while a group scans. `filedeck groups` shows `scanning` or `queued for a scan`. A group with no scan waiting or running and no stored size still shows "Not stored".
 
+## Fill data mount sizes
+
+The Linux and macOS agents discover local data mounts at startup and when their mount watcher reports a change.
+This fill also runs on nodes without group rules.
+The queue's idle event starts scans of missing trees at the lowest priority.
+The agent scans child trees before their mount roots and can scan two disjoint trees in parallel.
+The walks measure the full child trees, so cached reads have totals through depth three and below.
+Each walk stays on its own filesystem. A nested data mount gets its own walk.
+The fill excludes temporary filesystems, network filesystems and container runtime bind mounts.
+On macOS, the fill includes the APFS Data volume and excludes the system cryptex images.
+
+The change watcher updates stored sizes after the first scan.
+When watcher coverage starts, the fill checks for mount rows from before that coverage.
+It reads those trees again at idle so missed events do not leave old totals in the store.
+Use `filedeck du` for an on-demand refresh and `filedeck du --cached` to read stored results.
+The mount fill uses queue and filesystem events. It has no refresh timer or cron schedule.
+
 ## Read storage totals
 
 Use `GET /api/groups` on the hub. Add `?node=workstation` to request one node. When sign-in is on, every signed-in account may ask, and each one gets only what it may view in the file panels:

@@ -36,6 +36,7 @@ type GateFut = BoxFut<Result<(Permit, bool), JobError>>;
 pub enum Origin {
     Ui,
     Cli,
+    Groups,
 }
 
 impl Origin {
@@ -43,6 +44,7 @@ impl Origin {
         match self {
             Self::Ui => "ui",
             Self::Cli => "cli",
+            Self::Groups => "groups",
         }
     }
 }
@@ -337,8 +339,11 @@ impl Jobs {
                     if !j.urgent && !self.can_start(&g) {
                         continue;
                     }
-                    pick = Some(i);
-                    break;
+                    if j.origin != Origin::Groups {
+                        pick = Some(i);
+                        break;
+                    }
+                    pick = pick.or(Some(i));
                 }
                 let Some(i) = pick else { return };
                 g.running += 1;
@@ -446,7 +451,7 @@ impl Jobs {
     pub fn keep_for_ui(&self, id: &str, requested_path: Option<&str>) -> Option<Value> {
         let mut g = lock(&self.inner);
         let i = g.jobs.iter().position(|j| j.id == id)?;
-        if g.jobs[i].origin == Origin::Cli {
+        if g.jobs[i].origin != Origin::Ui {
             g.jobs[i].origin = Origin::Ui;
         }
         if let Some(asked) = requested_path {
@@ -580,6 +585,18 @@ impl Jobs {
                 .map(|j| j.id.clone())?
         };
         self.snapshot(&id)
+    }
+
+    pub fn running_scan_paths(&self) -> Vec<String> {
+        lock(&self.inner)
+            .jobs
+            .iter()
+            .filter_map(|j| {
+                (j.state == State::Running && matches!(j.kind, "size" | "du"))
+                    .then(|| j.params["path"].as_str().map(str::to_owned))
+                    .flatten()
+            })
+            .collect()
     }
 
     /// Cancel a job: a queued one ends at once, a running one stops at its next step.

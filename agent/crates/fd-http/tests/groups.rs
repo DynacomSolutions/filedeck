@@ -259,16 +259,16 @@ async fn no_rules_means_one_unattributed_part_per_drive() {
 }
 
 #[tokio::test]
-async fn the_groups_fill_scans_each_rule_path_once_and_runs_nothing_else() {
+async fn the_mount_fill_also_supplies_sizes_for_group_rules() {
     let f = fx(RULES);
     f.state.start_watching().await;
-    // the fill runs one scan at a time; wait for the three rule paths to have rows
+    // A child scan supplies the group rows before the mount root runs.
     let mut done = false;
     for _ in 0..400 {
         let (_, _, jobs) = call(&f.app, "GET", "/api/jobs", &auth(), None).await;
         let list = jobs["jobs"].as_array().unwrap();
         let finished = list.iter().filter(|j| j["state"] == "done").count();
-        if finished >= 3 && list.iter().all(|j| j["state"] == "done") {
+        if finished >= 2 && list.iter().all(|j| j["state"] == "done") {
             done = true;
             break;
         }
@@ -279,8 +279,8 @@ async fn the_groups_fill_scans_each_rule_path_once_and_runs_nothing_else() {
     let list = jobs["jobs"].as_array().unwrap();
     let mut titles: Vec<&str> = list.iter().map(|j| j["title"].as_str().unwrap()).collect();
     titles.sort_unstable();
-    assert_eq!(titles, ["Size of a", "Size of b", "Size of c"]);
-    assert!(list.iter().all(|j| j["origin"] == "cli"));
+    assert_eq!(titles, ["Size of /", "Size of t"]);
+    assert!(list.iter().all(|j| j["origin"] == "groups"));
     let (_, _, body) = call(&f.app, "GET", "/api/groups", &auth(), None).await;
     let d = &body["drives"][0];
     for name in ["Alpha", "Beta", "Idle"] {

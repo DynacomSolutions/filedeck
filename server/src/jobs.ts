@@ -97,6 +97,7 @@ interface Job extends JobView {
   big?: boolean;
   /** runs once, when the job reaches its end state (done, failed or canceled), also when it never started */
   onEnd?: (state: JobState) => void;
+  parallelFill?: boolean;
 }
 
 const live = (s: string) => s === "queued" || s === "running";
@@ -252,7 +253,7 @@ export class Jobs {
    * is the switch's end as the hub gave it, which names the switch (the view's `asRootUntil`; `until` when not given). Both are kept in
    * the stored params (`asRootEndsAt`, `asRootUntil`) in the same way as `owner`, so an adopted job is canceled at the same time.
    */
-  create(kind: string, title: string, run: (ctl: JobCtl) => Promise<unknown>, onDrop?: () => void, gate?: (signal: AbortSignal, self: { id: string; createdAt: number }) => Promise<GateResult>, meta?: { params?: unknown; id?: string; createdAt?: number; origin?: JobOrigin; owner?: string; until?: number; rootSwitch?: number; onEnd?: (state: JobState) => void }): JobView {
+  create(kind: string, title: string, run: (ctl: JobCtl) => Promise<unknown>, onDrop?: () => void, gate?: (signal: AbortSignal, self: { id: string; createdAt: number }) => Promise<GateResult>, meta?: { params?: unknown; id?: string; createdAt?: number; origin?: JobOrigin; owner?: string; until?: number; rootSwitch?: number; onEnd?: (state: JobState) => void; parallelFill?: boolean }): JobView {
     const owner = meta?.owner ?? ownerIn(meta?.params);
     const until = meta?.until ?? numberIn(meta?.params, "asRootEndsAt") ?? numberIn(meta?.params, "asRootUntil");
     const rootSwitch = until === undefined ? undefined : (meta?.rootSwitch ?? numberIn(meta?.params, "asRootUntil") ?? until);
@@ -274,6 +275,7 @@ export class Jobs {
       run,
       onDrop,
       onEnd: meta?.onEnd,
+      parallelFill: meta?.parallelFill,
       abort: new AbortController(),
     };
     this.jobs.set(job.id, job);
@@ -393,6 +395,14 @@ export class Jobs {
     for (const j of this.jobs.values()) if (j.kind === kind && live(j.state) && ok(j.params)) return this.view(j);
     const r = this.shared?.store.list(this.shared.scope).find((x) => x.kind === kind && live(x.state) && !this.jobs.has(x.id) && ok(x.params));
     return r && this.sharedView(r);
+  }
+
+  runningScans(): JobView[] {
+    const scan = (j: { kind: string; state: string }) => j.state === "running" && (j.kind === "size" || j.kind === "du");
+    return [
+      ...[...this.jobs.values()].filter(scan).map((j) => this.view(j, "none")),
+      ...(this.shared?.store.list(this.shared.scope) ?? []).filter((j) => !this.jobs.has(j.id) && scan(j)).map((j) => this.sharedView(j)),
+    ];
   }
 
   /**
@@ -636,6 +646,7 @@ export class Jobs {
    * (group-fill.ts) makes its next job here: it never has a job waiting in the queue, so a job that waits holds no lock.
    */
   onIdle?: () => void;
+  onMountFillIdle?: () => void;
 
   /** True while no job of this process is queued or running. */
   get idle(): boolean {
@@ -655,7 +666,10 @@ export class Jobs {
   }
 
   private idleCheck() {
-    if (this.onIdle && this.idle) queueMicrotask(() => this.onIdle?.());
+    if ((this.onIdle || this.onMountFillIdle) && this.idle) queueMicrotask(() => {
+      this.onMountFillIdle?.();
+      this.onIdle?.();
+    });
   }
 
   /** The live jobs of this process that have this origin. */
@@ -692,7 +706,7 @@ export class Jobs {
     for (const lowest of [false, true]) {
       for (const j of this.jobs.values()) {
         if (j.state !== "queued" || j.gated || Jobs.lowest(j) !== lowest) continue;
-        if (lowest && !this.canStartLowest()) break;
+        if (lowest && !this.canStartLowest(j)) continue;
         // an urgent job starts whatever the limit says; the others wait for room (and a later urgent job is still looked at)
         if (!j.urgent && !this.canStart()) continue;
         this.start(j);
@@ -700,11 +714,11 @@ export class Jobs {
     }
   }
 
-  /** The lowest priority jobs start one at a time, and only while no other job waits for its turn. */
-  private canStartLowest(): boolean {
+  /** Only a batch of disjoint mount scans can use more than one low-priority slot. */
+  private canStartLowest(next: Job): boolean {
     for (const j of this.jobs.values()) {
       if (Jobs.lowest(j)) {
-        if (j.state === "running") return false;
+        if (j.state === "running" && !(next.parallelFill && j.parallelFill)) return false;
       } else if (j.state === "queued" && !j.gated) return false;
     }
     return true;

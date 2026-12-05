@@ -507,6 +507,48 @@ fn system_mount_info(root: &str, source: &MountSource) -> Vec<MountIdentity> {
     Vec::new()
 }
 
+/// Resolve bind aliases in the same mount namespace. A symlink is resolved by the caller.
+pub fn scan_aliases(root: &str, source: &MountSource) -> impl Fn(&str) -> Vec<String> + use<> {
+    let table = system_mount_info(root, source);
+    fn mounted<'a>(table: &'a [MountIdentity], p: &Path) -> Option<&'a MountIdentity> {
+        table
+            .iter()
+            .filter(|m| p.starts_with(&m.mountpoint))
+            .max_by_key(|m| m.mountpoint.len())
+    }
+    fn coordinate(m: &MountIdentity, p: &Path) -> PathBuf {
+        Path::new(&m.root).join(p.strip_prefix(&m.mountpoint).unwrap_or(p))
+    }
+    move |p| {
+        let path = Path::new(p);
+        let mut aliases = vec![p.to_owned()];
+        let Some(from) = mounted(&table, path) else {
+            return aliases;
+        };
+        let at = coordinate(from, path);
+        for m in table
+            .iter()
+            .filter(|m| m.dev == from.dev && m.id != from.id)
+        {
+            let Ok(suffix) = at.strip_prefix(&m.root) else {
+                continue;
+            };
+            let alias = Path::new(&m.mountpoint).join(suffix);
+            if mounted(&table, &alias)
+                .is_some_and(|v| v.dev == from.dev && coordinate(v, &alias) == at)
+                && let Some(p) = alias.to_str()
+            {
+                let p = p.trim_end_matches('/');
+                let p = if p.is_empty() { "/" } else { p };
+                if !aliases.iter().any(|a| a == p) {
+                    aliases.push(p.to_owned());
+                }
+            }
+        }
+        aliases
+    }
+}
+
 /// Mount paths for `du`, including binds and runtime mounts.
 pub fn du_mount_points(root: &str, source: &MountSource) -> std::collections::HashSet<String> {
     let info = system_mount_info(root, source);
