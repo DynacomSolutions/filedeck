@@ -368,9 +368,17 @@ test("mount fill rotates cancellations, retries a failure and admits a replaceme
       return "started";
     },
   }, 50);
-  reload();
-  await terminal.promise;
-  assert.deepEqual(attempts.slice(0, 8), ["/a", "/b", "/cold", "/a", "/b", "/a", "/a", "/a"]);
+  let deadline: NodeJS.Timeout | undefined;
+  const timedOut = new Promise<never>((_, reject) => {
+    deadline = setTimeout(() => reject(new Error("the replacement mount did not start")), 4500);
+  });
+  try {
+    reload();
+    await Promise.race([terminal.promise, timedOut]);
+    assert.deepEqual(attempts.slice(0, 8), ["/a", "/b", "/cold", "/a", "/b", "/a", "/a", "/a"]);
+  } finally {
+    clearTimeout(deadline);
+  }
 });
 
 test("an explicit non-fresh du queues its scan while an automatic ancestor scan waits", async (t) => {
