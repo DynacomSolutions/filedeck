@@ -776,7 +776,8 @@ mod tests {
                 r#"{"mounts":[
             {"device":"/dev/disk3s1s1","mountpoint":"/","fstype":"apfs","total":1000,"free":500,"used":400,"walkedBytes":100,"walkedAt":1700000000000,"unaccountedBytes":300},
             {"device":"/dev/disk3s5","mountpoint":"/System/Volumes/Data","fstype":"apfs","total":1000,"free":500},
-            {"device":"remote","mountpoint":"/network/share","fstype":"fuse.sshfs","total":200,"free":150}
+            {"device":"remote","mountpoint":"/network/share","fstype":"fuse.sshfs","total":200,"free":150},
+            {"device":"tmpfs","mountpoint":"/var/lib/kubelet/pods","fstype":"tmpfs","total":800,"free":600,"used":200,"runtime":true,"group":true,"count":1000,"sampled":true}
         ]}"#,
             ],
         );
@@ -795,7 +796,8 @@ mod tests {
             [
                 ("/", 1000, 500),
                 ("/System/Volumes/Data", 1000, 500),
-                ("/network/share", 200, 150)
+                ("/network/share", 200, 150),
+                ("/var/lib/kubelet/pods", 800, 600)
             ]
         );
         let requests = wire.join().map_err(|_| "mock server panicked")??;

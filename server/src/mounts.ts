@@ -20,6 +20,9 @@ export interface Mount {
   readOnly?: boolean;
   /** A mount under a container runtime folder, included on request. */
   runtime?: true;
+  group?: true;
+  count?: number;
+  sampled?: true;
   walkedBytes?: number;
   walkedAt?: number;
   unaccountedBytes?: number;
@@ -108,7 +111,7 @@ async function probeMount<T>(network: boolean, read: Promise<T>): Promise<T> {
 
 /** Read the current mount identity only when there is a completed size to match against it. */
 export async function withWalkedMount(root: string, mount: Mount, read: (p: string) => Promise<{ dev: number; ino: number; scanned_at: number; tot: { disk: number }; partial?: boolean } | undefined>): Promise<Mount> {
-  if (mount.unreachable || PSEUDO.has(mount.fstype)) return mount;
+  if (mount.group || mount.unreachable || PSEUDO.has(mount.fstype)) return mount;
   const row = await read(mount.mountpoint).catch(() => undefined);
   if (!row || row.partial || !row.scanned_at || !row.dev) return mount;
   const stat = await probeMount(mount.network, fs.stat(path.join(root, mount.mountpoint))).catch(() => undefined);
@@ -254,6 +257,28 @@ function isRuntime(mountpoint: string, kubeletDir: string): boolean {
     || /\/k3s\/(?:agent\/)?(?:kubelet|containerd)(?:\/|$)/.test(mountpoint);
 }
 
+const GROUP_SAMPLE_LIMIT = 64;
+
+/** Find the shared folder above per-container or per-pod IDs. */
+function runtimeParent(mountpoint: string, pods: string): string | undefined {
+  if (pods && under(mountpoint, pods)) return pods;
+  const parts = mountpoint.split("/");
+  let containerd = false;
+  for (const [i, part] of parts.entries()) {
+    containerd ||= part === "containerd" || part.startsWith("io.containerd.");
+    if (part === "pods" && /^(?:.+-)?kubelet$/.test(parts[i - 1] ?? "")) return parts.slice(0, i + 1).join("/");
+    if (part === "io.containerd.runtime.v2.task") return parts.slice(0, i + 2).join("/");
+    if (containerd && ["sandbox", "sandboxes", "image-volumes", "snapshots"].includes(part)) {
+      return parts.slice(0, i + 1).join("/");
+    }
+  }
+}
+
+function isStorage(m: RawMount): boolean {
+  return networkKind(m.fstype) !== null || m.device.startsWith("/dev/")
+    || /^(ext[234]|xfs|btrfs|zfs|apfs|hfsplus|bcachefs)$/.test(m.fstype);
+}
+
 /** Select the mounts for the public route before probing sizes. Without mountinfo, keep each eligible mount. */
 export async function listPublicMounts(root: string, procMounts: string, opts: {
   all: boolean;
@@ -266,12 +291,25 @@ export async function listPublicMounts(root: string, procMounts: string, opts: {
   const kubeletDir = pods.endsWith("/pods") ? pods.slice(0, -"/pods".length) || pods : pods;
   const selected: RawMount[] = [];
   const indices = new Map<string, { index: number; whole: boolean }>();
+  const groups = new Map<string, { parent: string; members: RawMount[] }>();
   for (const m of mounts) {
     const { mountpoint, device, fstype } = m;
     if (opts.include && !opts.include(mountpoint)) continue;
-    const runtime = isRuntime(mountpoint, kubeletDir);
+    const parent = opts.all ? runtimeParent(mountpoint, pods) : undefined;
+    const runtime = parent !== undefined || isRuntime(mountpoint, kubeletDir);
     if (runtime ? !opts.all : !normallyVisible(m)) continue;
     const row: RawMount = { device, mountpoint, fstype, ...(runtime ? { runtime: true } : {}) };
+    if (runtime && (PSEUDO.has(fstype) || fstype === "tmpfs" || fstype === "shm" || (parent && !isStorage(row)))) {
+      const folder = parent ?? (kubeletDir && under(mountpoint, kubeletDir) ? kubeletDir
+        : PUBLIC_RUNTIME_PREFIXES.find((p) => under(mountpoint, p)) ?? path.posix.dirname(mountpoint));
+      if (!opts.include || opts.include(folder)) {
+        const key = JSON.stringify([fstype, folder]);
+        const existing = groups.get(key);
+        if (existing) existing.members.push(row);
+        else groups.set(key, { parent: folder, members: [row] });
+        continue;
+      }
+    }
     if (!("dev" in m)) {
       selected.push(row);
       continue;
@@ -287,28 +325,58 @@ export async function listPublicMounts(root: string, procMounts: string, opts: {
       previous.whole = whole;
     }
   }
-  return mountSizes(root, selected);
+  const folded: Mount[] = [];
+  for (const { parent, members } of groups.values()) {
+    const [first] = members;
+    if (members.length === 1) {
+      selected.push(first!);
+      continue;
+    }
+    members.sort((a, b) => (a.mountpoint > b.mountpoint ? 1 : a.mountpoint < b.mountpoint ? -1 : 0));
+    const group: Mount = {
+      device: first!.fstype, mountpoint: parent, fstype: first!.fstype, network: false,
+      total: 0, free: 0, used: 0, runtime: true, group: true, count: members.length,
+      ...(members.length > GROUP_SAMPLE_LIMIT ? { sampled: true } : {}),
+    };
+    for (const m of members.slice(0, GROUP_SAMPLE_LIMIT)) {
+      const size = await mountSize(root, m);
+      if (!size) continue;
+      group.total += size.total;
+      group.free += size.free;
+      group.used += size.used;
+    }
+    folded.push(group);
+  }
+  const sized = await mountSizes(root, selected);
+  if (!folded.length) return sized;
+  return sized.concat(folded).sort((a, b) => a.mountpoint.localeCompare(b.mountpoint)
+    || a.fstype.localeCompare(b.fstype) || Number(!!a.group) - Number(!!b.group));
 }
 
 async function mountSizes(root: string, mounts: RawMount[]): Promise<Mount[]> {
   const res: Mount[] = [];
   for (const m of mounts) {
-    const kind = networkKind(m.fstype);
-    const label = kind ? { network: true, netKind: kind } : { network: false };
-    const { runtime, ...fields } = m;
-    const marker = runtime ? { runtime } : {};
-    try {
-      const real = path.join(root, m.mountpoint);
-      // A dead NFS/SMB server can hang statfs for minutes; show the mount as unreachable instead of blocking the list.
-      const s = await probeMount(!!kind, fs.statfs(real));
-      const total = s.blocks * s.bsize;
-      res.push({ ...fields, ...label, total, free: s.bavail * s.bsize, used: total - s.bfree * s.bsize, ...marker });
-    } catch (e) {
-      // network mount that timed out: keep it, clearly marked; other unreadable mounts (permission) are skipped
-      if (kind && (e as Error).message === "timeout") res.push({ ...fields, ...label, total: 0, free: 0, used: 0, unreachable: true, ...marker });
-    }
+    const size = await mountSize(root, m);
+    if (size) res.push(size);
   }
   return res.sort((a, b) => a.mountpoint.localeCompare(b.mountpoint));
+}
+
+async function mountSize(root: string, m: RawMount): Promise<Mount | undefined> {
+  const kind = networkKind(m.fstype);
+  const label = kind ? { network: true, netKind: kind } : { network: false };
+  const { runtime, ...fields } = m;
+  const marker = runtime ? { runtime } : {};
+  try {
+    const real = path.join(root, m.mountpoint);
+    // A dead NFS/SMB server can hang statfs for minutes; show the mount as unreachable instead of blocking the list.
+    const s = await probeMount(!!kind, fs.statfs(real));
+    const total = s.blocks * s.bsize;
+    return { ...fields, ...label, total, free: s.bavail * s.bsize, used: total - s.bfree * s.bsize, ...marker };
+  } catch (e) {
+    // Keep timed-out network mounts. Skip other unreadable mounts.
+    if (kind && (e as Error).message === "timeout") return { ...fields, ...label, total: 0, free: 0, used: 0, unreachable: true, ...marker };
+  }
 }
 
 /** Count mount-table entries excluded because they are virtual or deliberately hidden runtime filesystems. */
