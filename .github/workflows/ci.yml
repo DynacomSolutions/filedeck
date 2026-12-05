@@ -208,11 +208,26 @@ jobs:
       - name: Let worker accounts reach the checkout
         if: matrix.suite == 'root'
         run: chmod o+x "$HOME" "$HOME/work" "$GITHUB_WORKSPACE/.."
+      - name: Run the Postgres integration test as root
+        if: matrix.suite == 'root'
+        shell: bash
+        env:
+          POSTGRES_SERVICE: ${{ job.services.postgres.id }}
+        run: |
+          set -o pipefail
+          sudo --preserve-env=FILEDECK_TEST_POSTGRES,FILEDECK_POSTGRES_RUNTIME_ROLE,FILEDECK_POSTGRES_CA_FILE,FILEDECK_POSTGRES_MIGRATOR_URL,FILEDECK_POSTGRES_URL \
+            env "PATH=$PATH" node --import tsx --test --test-reporter=tap server/test/integration/hub-store.test.ts | node scripts/check-test-skips.mjs
+        timeout-minutes: 2
+      - name: Stop Postgres before the root server suite
+        if: matrix.suite == 'root'
+        env:
+          POSTGRES_SERVICE: ${{ job.services.postgres.id }}
+        # File-holder tests inspect the host mount table and require the service's overlay mount to be gone.
+        run: docker stop "$POSTGRES_SERVICE"
+        timeout-minutes: 1
       - name: Run the server tests as root, as the image build does
         if: matrix.suite == 'root'
-        run: |
-          sudo --preserve-env=FILEDECK_TEST_POSTGRES,FILEDECK_POSTGRES_RUNTIME_ROLE,FILEDECK_POSTGRES_CA_FILE,FILEDECK_POSTGRES_MIGRATOR_URL,FILEDECK_POSTGRES_URL \
-            env "PATH=$PATH" FILEDECK_REQUIRE_FANWATCH=1 FILEDECK_REQUIRE_SANDBOX=1 FILEDECK_REQUIRE_HOST_HELPERS=1 FILEDECK_REQUIRE_MOUNT=1 FILEDECK_REQUIRE_HOLDERS=1 FILEDECK_REQUIRE_HOLDERS_LIVE=1 npm test -- test/integration/hub-store.test.ts
+        run: sudo env "PATH=$PATH" FILEDECK_REQUIRE_FANWATCH=1 FILEDECK_REQUIRE_SANDBOX=1 FILEDECK_REQUIRE_HOST_HELPERS=1 FILEDECK_REQUIRE_MOUNT=1 FILEDECK_REQUIRE_HOLDERS=1 FILEDECK_REQUIRE_HOLDERS_LIVE=1 npm test
         working-directory: server
         timeout-minutes: 10
 
