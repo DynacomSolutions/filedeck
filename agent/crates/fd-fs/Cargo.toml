@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 fd-core.workspace = true
+fd-groups.workspace = true
 rustix.workspace = true
 serde.workspace = true
 

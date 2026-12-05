@@ -26,6 +26,8 @@ pub struct Config {
     pub read_only: Vec<String>,
     /// `FILEDECK_PROC_MOUNTS`: a mount table to read instead of the system's own
     pub proc_mounts: Option<PathBuf>,
+    /// Per-pod folders under the kubelet root on the host.
+    pub kubelet_pods_dir: String,
     /// `FILEDECK_MAX_EDIT`: the largest file `/api/fs/text` returns, in bytes (default 5 MiB)
     pub max_edit: u64,
     pub token: Token,
@@ -211,6 +213,9 @@ impl Config {
             proc_mounts: get("FILEDECK_PROC_MOUNTS")
                 .map(PathBuf::from)
                 .or(f.proc_mounts),
+            kubelet_pods_dir: get("FILEDECK_KUBELET_PODS_DIR")
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "/var/lib/kubelet/pods".to_owned()),
             max_edit,
             token,
             du_wait_ms: whole(

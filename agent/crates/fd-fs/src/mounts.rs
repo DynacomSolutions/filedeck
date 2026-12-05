@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
+use fd_groups::{MountIdentity, parse_mount_info};
 use rustix::fs::statvfs;
 use serde::Serialize;
 
@@ -27,6 +28,9 @@ pub struct Mount {
     /// The agent refuses changes under this mount point
     #[serde(rename = "readOnly", skip_serializing_if = "Option::is_none")]
     pub read_only: Option<bool>,
+    /// A mount under a container runtime folder, included on request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,21 +198,18 @@ fn parse_table(text: &str) -> Vec<Raw> {
     order
 }
 
+fn normally_visible(m: &Raw) -> bool {
+    if PSEUDO.contains(&m.fstype.as_str()) {
+        return false;
+    }
+    if m.fstype == "tmpfs" && !m.mountpoint.starts_with("/tmp") && m.mountpoint != "/dev/shm" {
+        return false;
+    }
+    !HIDDEN_PREFIXES.iter().any(|p| under(&m.mountpoint, p))
+}
+
 fn visible(raws: Vec<Raw>) -> Vec<Raw> {
-    raws.into_iter()
-        .filter(|m| {
-            if PSEUDO.contains(&m.fstype.as_str()) {
-                return false;
-            }
-            if m.fstype == "tmpfs"
-                && !m.mountpoint.starts_with("/tmp")
-                && m.mountpoint != "/dev/shm"
-            {
-                return false;
-            }
-            !HIDDEN_PREFIXES.iter().any(|p| under(&m.mountpoint, p))
-        })
-        .collect()
+    raws.into_iter().filter(normally_visible).collect()
 }
 
 /// The mounts of a table in `/proc/mounts` format, as `GET /api/mounts` sees them: `(device, mount point, type)`.
@@ -384,14 +385,119 @@ pub fn mount_entries(root: &str, source: &MountSource) -> Vec<MountEntry> {
         .collect()
 }
 
-/// The mounts under `root`, with sizes, sorted by mount point. `read_only` are the prefixes that refuse changes.
-pub fn list_mounts(root: &str, source: &MountSource, read_only: &[String]) -> Vec<Mount> {
-    let raws = match &source.table {
-        Some(t) => read_table(root, t),
-        None => system_table(root),
+const PUBLIC_RUNTIME_PREFIXES: &[&str] = &[
+    "/var/lib/kubelet",
+    "/var/lib/rancher",
+    "/var/lib/containerd",
+    "/opt/containerd",
+    "/var/lib/docker",
+    "/run/k3s",
+    "/run/containerd",
+    "/run/docker",
+];
+
+fn is_runtime(mountpoint: &str, kubelet_dir: &str) -> bool {
+    let parts = mountpoint.split('/');
+    (!kubelet_dir.is_empty() && under(mountpoint, kubelet_dir))
+        || PUBLIC_RUNTIME_PREFIXES.iter().any(|p| under(mountpoint, p))
+        || parts.clone().zip(parts.skip(1)).any(|(parent, child)| {
+            child == "pods" && (parent == "kubelet" || parent.ends_with("-kubelet"))
+        })
+        || mountpoint.split("/k3s/").skip(1).any(|p| {
+            let path = p.strip_prefix("agent/").unwrap_or(p);
+            under(path, "containerd") || under(path, "kubelet")
+        })
+}
+
+fn read_mount_info(root: &str, table: &Path) -> Vec<MountIdentity> {
+    if table.file_name().and_then(|n| n.to_str()) != Some("mounts") {
+        return Vec::new();
+    }
+    if let Ok(text) = std::fs::read_to_string(table.with_file_name("mountinfo")) {
+        return parse_mount_info(&text, "/");
+    }
+    if root == "/" || table != Path::new(&format!("{root}/proc/1/mounts")) {
+        return Vec::new();
+    }
+    std::fs::read_to_string(format!("{root}/proc/self/mountinfo"))
+        .map(|text| parse_mount_info(&text, root))
+        .unwrap_or_default()
+}
+
+fn system_mount_info(root: &str, source: &MountSource) -> Vec<MountIdentity> {
+    if let Some(table) = &source.table {
+        return read_mount_info(root, table);
+    }
+    #[cfg(not(target_os = "macos"))]
+    return read_mount_info(root, &default_table(root));
+    #[cfg(target_os = "macos")]
+    Vec::new()
+}
+
+/// Include one mount per filesystem. Without mountinfo, use the existing table, including APFS volumes on macOS.
+pub fn list_mounts(
+    root: &str,
+    source: &MountSource,
+    read_only: &[String],
+    all: bool,
+    kubelet_pods_dir: &str,
+) -> Vec<Mount> {
+    let info = system_mount_info(root, source);
+    let pods = kubelet_pods_dir.trim_end_matches('/');
+    let kubelet_dir = pods
+        .strip_suffix("/pods")
+        .filter(|p| !p.is_empty())
+        .unwrap_or(pods);
+    let eligible = |m: &Raw| {
+        let runtime = is_runtime(&m.mountpoint, kubelet_dir);
+        (if runtime { all } else { normally_visible(m) }).then_some(runtime)
     };
+    let mut selected: Vec<(Raw, bool)> = Vec::new();
+    if info.is_empty() {
+        let raws = match &source.table {
+            Some(t) => read_table(root, t),
+            None => system_table(root),
+        };
+        selected.extend(
+            raws.into_iter()
+                .filter_map(|m| eligible(&m).map(|runtime| (m, runtime))),
+        );
+    } else {
+        let mut indices = HashMap::new();
+        for entry in &info {
+            let m = Raw {
+                device: entry.device.clone(),
+                mountpoint: entry.mountpoint.clone(),
+                fstype: entry.fstype.clone(),
+            };
+            let Some(runtime) = eligible(&m) else {
+                continue;
+            };
+            let remote =
+                network_kind(&entry.fstype).map(|_| (entry.fstype.as_str(), entry.device.as_str()));
+            let whole = entry.root == "/";
+            match indices.entry((entry.dev.as_str(), remote)) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert((selected.len(), whole));
+                    selected.push((m, runtime));
+                }
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    let (i, kept_whole) = slot.get_mut();
+                    if !*kept_whole
+                        && (whole
+                            || m.mountpoint.encode_utf16().count()
+                                < selected[*i].0.mountpoint.encode_utf16().count())
+                    {
+                        selected[*i] = (m, runtime);
+                        *kept_whole = whole;
+                    }
+                }
+            }
+        }
+    }
+
     let mut out = Vec::new();
-    for m in visible(raws) {
+    for (m, runtime) in selected {
         let kind = network_kind(&m.fstype);
         let real = if root == "/" {
             PathBuf::from(&m.mountpoint)
@@ -409,6 +515,7 @@ pub fn list_mounts(root: &str, source: &MountSource, read_only: &[String]) -> Ve
             used: 0,
             unreachable: None,
             read_only: is_read_only(read_only, &m.mountpoint).then_some(true),
+            runtime: runtime.then_some(true),
         };
         match sizes(&real, kind.is_some()) {
             Some(Ok((total, free, used))) => out.push(Mount {
@@ -471,6 +578,90 @@ mod tests {
             ]
         );
         assert!(parse_mounts("/dev/a /x ext4 rw 0 0\nproc /x proc rw 0 0\n").is_empty());
+    }
+
+    #[test]
+    fn public_mounts_choose_one_representative_and_mark_runtime_mounts() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().to_string_lossy();
+        let mut info = String::new();
+        let mut add = |dev: &str, fs_root: &str, point: &str, fstype: &str, source: &str| {
+            std::fs::create_dir_all(dir.path().join(point.trim_start_matches('/')))?;
+            let id = info.lines().count() + 100;
+            info.push_str(&format!(
+                "{id} 1 {dev} {fs_root} {point} rw shared:2 - {fstype} {source} rw\n"
+            ));
+            Ok::<_, std::io::Error>(())
+        };
+        add("259:1", "/", "/", "xfs", "/dev/root")?;
+        for i in 0..40 {
+            add(
+                "259:2",
+                &format!("/repo-{i}"),
+                &format!("/srv/projects/bind-{i}"),
+                "xfs",
+                "/dev/alias",
+            )?;
+        }
+        add("259:2", "/", "/srv/projects", "xfs", "/dev/projects")?;
+        add("259:3", "/sub", "/data/long", "ext4", "/dev/root")?;
+        add("259:3", "/sub", "/data", "ext4", "/dev/root")?;
+        add("259:4", "/sub", "/alone", "ext4", "/dev/root")?;
+        add("0:44", "/", "/a", "fuse.sshfs", "user@a:/")?;
+        add("0:44", "/", "/b", "fuse.sshfs", "user@b:/")?;
+        add(
+            "259:2",
+            "/pod",
+            "/srv/k3s/kubelet/pods/a/volume",
+            "xfs",
+            "/dev/projects",
+        )?;
+        add(
+            "259:5",
+            "/",
+            "/var/lib/containerd/images",
+            "ext4",
+            "/dev/images",
+        )?;
+        add(
+            "0:45",
+            "/",
+            "/srv/k3s/kubelet/pods/a/secret",
+            "tmpfs",
+            "tmpfs",
+        )?;
+        std::fs::write(dir.path().join("mountinfo"), info)?;
+        let source = MountSource {
+            table: Some(dir.path().join("mounts")),
+        };
+        let default = list_mounts(&root, &source, &[], false, "/var/lib/kubelet/pods");
+        assert_eq!(
+            default
+                .iter()
+                .map(|m| (m.mountpoint.as_str(), m.runtime))
+                .collect::<Vec<_>>(),
+            [
+                ("/", None),
+                ("/a", None),
+                ("/alone", None),
+                ("/b", None),
+                ("/data", None),
+                ("/srv/projects", None)
+            ]
+        );
+        let all = list_mounts(&root, &source, &[], true, "/var/lib/kubelet/pods");
+        assert_eq!(
+            all.iter()
+                .filter(|m| m.runtime == Some(true))
+                .map(|m| m.mountpoint.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "/srv/k3s/kubelet/pods/a/secret",
+                "/var/lib/containerd/images"
+            ]
+        );
+        assert_eq!(all.len(), default.len() + 2);
+        Ok(())
     }
 
     #[test]

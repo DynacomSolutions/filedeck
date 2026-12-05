@@ -153,4 +153,4 @@ export function grantGuard(root: string, grants: Grant[]): MiddlewareHandler {
 }
 
 /** The mounts a virtual account's worker shows: those at or below one of its grants. */
-export const mountsInGrants = <T extends { mountpoint: string }>(mounts: T[], grants: Grant[]): T[] => mounts.filter((m) => grants.some((g) => under(m.mountpoint, g.path)));
+export const mountInGrants = (mountpoint: string, grants: Grant[]): boolean => grants.some((g) => under(mountpoint, g.path));

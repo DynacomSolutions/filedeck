@@ -221,7 +221,7 @@ async function installFixture(page, opts = {}) {
     }
     // opts.roots: the virtual account's granted folders on the one machine it may use
     if (pathname === '/api/nodes') return json(opts.roots ? { nodes: [{ name: nodeName, online: true, roots: opts.roots }] } : { nodes: [{ name: nodeName, online: true }, { name: 'fixture-dest', online: true }] });
-    if (pathname === `/api/nodes/${encodeURIComponent(nodeName)}/api/mounts`) return json({ mounts: [] });
+    if (pathname === `/api/nodes/${encodeURIComponent(nodeName)}/api/mounts`) return json({ mounts: opts.mounts ?? [] });
     if (pathname === '/api/vault') {
       if (!opts.vault) return json({ entries: [], persistent: false, ttlSeconds: 3600, maxHours: 24 });
       vaultListCalls++;
@@ -2118,6 +2118,29 @@ async function verifyTailscaleSignIn(browser, failures, schemes = ['light', 'dar
     } finally {
       await context.close();
     }
+  }
+}
+
+async function verifyMountRows(browser) {
+  const fixtures = [
+    { mountpoint: '/', device: '/dev/root', fstype: 'ext4' },
+    { mountpoint: '/srv/projects', device: '/dev/projects', fstype: 'xfs' },
+    { mountpoint: '/remote/a', device: 'remote', fstype: 'fuse.sshfs', network: true },
+    { mountpoint: '/remote/b', device: 'remote', fstype: 'fuse.rclone', network: true },
+  ].map((m) => ({ total: 4096, used: 1024, free: 3072, ...m }));
+  const requests = [];
+  const { context, page } = await openPage(browser, { fixture: { mounts: fixtures, requests } });
+  try {
+    const tree = page.getByRole('tree', { name: 'Navigation' });
+    await tree.locator('.st-label').getByText('/remote/b', { exact: true }).waitFor({ state: 'visible' });
+    for (const label of ['/ (root)', '/srv/projects', '/remote/a', '/remote/b']) {
+      assert.equal(await tree.locator('.st-label').getByText(label, { exact: true }).count(), 1);
+    }
+    assert.ok(requests.some((r) => r.endsWith('/api/mounts')));
+    assert.ok(requests.every((r) => !r.includes('/api/mounts?')));
+    await tree.screenshot({ path: resolve(evidenceDir, 'mount-sidebar.png'), animations: 'disabled' });
+  } finally {
+    await context.close();
   }
 }
 
@@ -4397,6 +4420,7 @@ const allChecks = [
   // The three long checks run once per colour scheme, as two checks. Parts that do not depend on the scheme run with the light one.
   ...schemePair('sign-in screen and account menu', verifySignIn),
   ...schemePair('act as root from the account menu', verifyActAsRoot),
+  ['Sidebar shows each returned mount once', verifyMountRows],
   ['Virtual account opens its first granted folder', verifyVirtualAccount],
   ...schemePair('Accounts', verifyAccounts),
   ['installable app: manifest, worker, offline start, notifications', verifyInstallableApp],

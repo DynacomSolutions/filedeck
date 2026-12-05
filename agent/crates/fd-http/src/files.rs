@@ -89,9 +89,19 @@ struct MountsOut {
     mounts: Vec<fd_fs::Mount>,
 }
 
-async fn mounts(State(s): State<AppState>) -> Response {
+async fn mounts(State(s): State<AppState>, Query(q): Params) -> Response {
     let i = s.inner.clone();
-    let r = blocking(move || Ok(fd_fs::list_mounts(&i.root, &i.mounts, &i.read_only))).await;
+    let all = param(&q, "all") == Some("1");
+    let r = blocking(move || {
+        Ok(fd_fs::list_mounts(
+            &i.root,
+            &i.mounts,
+            &i.read_only,
+            all,
+            &i.kubelet_pods_dir,
+        ))
+    })
+    .await;
     match r {
         Ok(mounts) => Json(MountsOut { mounts }).into_response(),
         Err(e) => fs_error(&e),

@@ -146,6 +146,7 @@ pub struct Flags {
     pub list: bool,
     pub du: bool,
     pub pressure: bool,
+    pub mounts: bool,
     pub cleanup: bool,
 }
 
@@ -165,7 +166,7 @@ pub struct ViewData {
     pub pressure: Option<DiskPressureSnapshot>,
     pub cleanup: Vec<CleanupGroup>,
     pub selected_cleanup: BTreeSet<String>,
-    /// The disks of a local node, from the system.
+    /// The disks of this device or the selected server node.
     pub mounts: Vec<MountInfo>,
     /// The row that a press selected in Browse.
     pub selected_entry: Option<String>,
@@ -879,13 +880,20 @@ impl AppState {
                 {
                     return;
                 }
-                v.loading.pressure = false;
-                match r {
-                    Ok(m) => {
-                        v.mounts = m;
-                        v.loaded.pressure = true;
+                if v.source == Some(Source::Local) {
+                    v.loading.pressure = false;
+                    match r {
+                        Ok(m) => {
+                            v.mounts = m;
+                            v.loaded.pressure = true;
+                        }
+                        Err(e) => self.last_error = Some(fail_text("Disk", &e)),
                     }
-                    Err(e) => self.last_error = Some(fail_text("Disk", &e)),
+                } else {
+                    v.loading.mounts = false;
+                    // Retry on refresh or a node change. An older server can lack this route.
+                    v.loaded.mounts = true;
+                    v.mounts = r.unwrap_or_default();
                 }
             }
             Payload::Nodes(r) => {
@@ -1046,10 +1054,24 @@ impl AppState {
         let Some(backend) = v.backend.clone() else {
             return;
         };
+        let sidebar_mounts = if kind.is_data()
+            && !backend.is_local()
+            && !v.loaded.mounts
+            && !v.loading.mounts
+            && v.nodes.iter().any(|n| n.name == ticket.node && n.online)
+        {
+            v.loading.mounts = true;
+            Some(Job::Mounts {
+                backend: backend.clone(),
+                ticket: ticket.clone(),
+            })
+        } else {
+            None
+        };
         let job = match kind {
             Tab::Browse if !v.loaded.list && !v.loading.list => {
                 v.loading.list = true;
-                Job::List { backend, ticket }
+                Some(Job::List { backend, ticket })
             }
             Tab::Sizes if !v.loaded.du && !v.loading.du => {
                 v.loading.du = true;
@@ -1057,27 +1079,32 @@ impl AppState {
                 v.cancel_walk();
                 let cancel = Arc::new(AtomicBool::new(false));
                 v.walk_cancel = Some(cancel.clone());
-                Job::Du {
+                Some(Job::Du {
                     backend,
                     ticket,
                     cancel,
-                }
+                })
             }
             Tab::Pressure if !v.loaded.pressure && !v.loading.pressure => {
                 v.loading.pressure = true;
                 if backend.is_local() {
-                    Job::Mounts { backend, ticket }
+                    Some(Job::Mounts { backend, ticket })
                 } else {
-                    Job::Pressure { backend, ticket }
+                    Some(Job::Pressure { backend, ticket })
                 }
             }
             Tab::Cleanup if !v.loaded.cleanup && !v.loading.cleanup => {
                 v.loading.cleanup = true;
-                Job::Cleanup { backend, ticket }
+                Some(Job::Cleanup { backend, ticket })
             }
-            _ => return,
+            _ => None,
         };
-        self.send(tab, job);
+        if let Some(job) = job {
+            self.send(tab, job);
+        }
+        if let Some(job) = sidebar_mounts {
+            self.send(tab, job);
+        }
     }
 
     /// Shows another view in the focused tab, as a link in a browser tab does. The server,
@@ -1359,6 +1386,12 @@ impl AppState {
         self.set_tab(Tab::Browse);
     }
 
+    pub(crate) fn open_mount(&mut self, path: String) {
+        self.ws.set_kind(self.cur_id(), Tab::Browse);
+        self.drawer_open = false;
+        self.open_dir(path);
+    }
+
     pub fn open_dir(&mut self, path: String) {
         let v = self.vm();
         if v.current_path != path {
@@ -1385,6 +1418,7 @@ impl AppState {
         v.loaded.du = false;
         v.loading.list = false;
         v.loading.du = false;
+        v.loading.mounts = false;
         self.ensure_loaded();
     }
 

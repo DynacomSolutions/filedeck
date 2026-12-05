@@ -20,6 +20,7 @@ test("apiTokenAuth: fs-read scope permits GET file read routes and refuses write
     app.request(p, { method, headers: { "x-filedeck-token": "secret-token-1234" } });
 
   assert.equal((await req("GET", "/api/nodes")).status, 200);
+  assert.equal((await req("GET", "/api/nodes/hq0/api/mounts")).status, 200);
   assert.equal((await req("GET", "/api/nodes/hq0/api/fs/list?path=/")).status, 200);
   assert.equal((await req("GET", "/api/nodes/hq0/api/fs/stat?path=/a")).status, 200);
   assert.equal((await req("GET", "/api/nodes/hq0/api/fs/read?path=/a")).status, 200);

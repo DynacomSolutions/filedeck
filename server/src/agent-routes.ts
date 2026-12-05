@@ -3,7 +3,7 @@ import { streamSSE } from "hono/streaming";
 import { Readable } from "node:stream";
 import path from "node:path";
 import * as ops from "./fsops.ts";
-import { listMounts } from "./mounts.ts";
+import { listPublicMounts } from "./mounts.ts";
 import { constants as FS } from "node:fs";
 import { openChecked, resolveRead } from "./paths.ts";
 import { insideGrants, type Grant } from "./grant-guard.ts";
@@ -91,7 +91,7 @@ export function registerFileRoutes(app: Hono, cfg: Config, jobs: Jobs, feedRef: 
   const watches = new Watches();
   const root = cfg.root;
 
-  app.get("/api/mounts", async (c) => c.json({ mounts: (await listMounts(root, cfg.procMounts)).map((m) => (isReadOnly(cfg.readOnly, m.mountpoint) ? { ...m, readOnly: true } : m)) }));
+  app.get("/api/mounts", async (c) => c.json({ mounts: (await listPublicMounts(root, cfg.procMounts, { all: c.req.query("all") === "1", kubeletPodsDir: cfg.kubeletPodsDir })).map((m) => (isReadOnly(cfg.readOnly, m.mountpoint) ? { ...m, readOnly: true } : m)) }));
 
   app.get("/api/fs/list", async (c) => {
     const p = c.req.query("path") ?? "/";
