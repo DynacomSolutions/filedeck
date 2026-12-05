@@ -566,6 +566,7 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
     Confirm the fixture account needs no sign-in or cookie renewal during the proof.
     Start the pod and event captures in separate terminals before any drain.
     Run the probe through one complete cycle before recording the first drain start.
+    Start the drain within 2 s of the preceding request for every required target and check.
     Record each drain boundary in a separate file named `drain-<node>.tsv`.
     Use the same UTC clock as the probe. Record the start before eviction and the end after recovery.
 
@@ -639,27 +640,37 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
     Record one row for each period when the probe must pin an IPv4 address. Use tab-separated start time, end time and address.
     Use UTC epoch milliseconds. The start is inclusive and the end is exclusive.
     Start each period when the probe must start pinning the address, before DNS publication.
-    End each period after the last applicable TTL expires. For addresses still in use, use an end time after the drain.
+    End each period after the last applicable TTL expires.
+    Keep pinning addresses due at the drain end until a complete cycle records their closing requests.
     Include addresses already advertised or cached at the start of the drain.
-    Include any address scheduled at the start of a cycle that began before the drain and overlaps it.
+    Include every address scheduled at the start of a cycle that overlaps the drain or its 2 s margins.
     Cover every millisecond from the drain start through the drain end.
     Periods for different addresses can overlap. Periods for the same address must be disjoint.
 
     Define the function below.
-    After each drain, wait until an `E` row shows a completion time at or after the recorded drain end.
+    After each drain, wait for a complete cycle with closing requests for DNS and each address due at the drain end.
+    A closing request starts at or after the drain end.
     Run `check_drain "$NODE" "$EVIDENCE/targets-$NODE.tsv"`.
     A cycle is complete when it has a result for each check and target, and a valid `E` row.
-    The checker stops at the first complete cycle that ends at or after the drain end.
+    The checker stops at the first complete cycle that supplies the last required closing request.
     Require four passing results per cycle target. Each result must record HTTP 200, curl exit code 0 and `PASS`.
     Require each result to record a valid remote IPv4 address. A pinned result must reach its named IP.
     Require each readiness result to record exactly `ready` in the detail field.
     Require each request to start within its cycle.
     Require each curl duration to stay within the timeout and within the cycle duration plus the scheduling allowance.
-    Require each overlapping cycle to list exactly the addresses scheduled at its start.
-    For each DNS check, use the drain boundaries and the request starts inside them as coverage points.
-    For each pinned check, use the boundaries and request starts in the part of its scheduled period inside the drain.
+    Each cycle that overlaps the drain or its 2 s margins must list the addresses scheduled at its start.
+
+    For each DNS check, require a request at or before the drain start and another at or after the drain end.
+    Apply the same rule to pinned checks due at each drain boundary.
+    Each of these requests must start within 2 s of its drain boundary. This also applies to drains shorter than one probe period.
+    Use the last request before the drain and the first request after it as the outer points of the sequence.
+    Require a gap of at most 2 s between successive request starts in the sequence.
+    Ignore request starts outside the drain and its 2 s margins when you measure gaps.
+
+    For each pinned check, measure gaps only in the part of its scheduled period inside the drain.
     Treat adjacent periods for the same address as one period.
-    Require every gap between successive coverage points to stay within the maximum request-start gap.
+    Use a schedule boundary inside the drain to measure the gap to the nearest request in the scheduled period.
+    Require at least one real request for each check in a period that starts and ends inside the drain.
 
     ```bash
     check_drain() (
@@ -681,17 +692,31 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
           }
           return 1
         }
-        function check_gaps(target, check, from, until, key, last, i, point) {
+        function check_gaps(target, check, from, until, need_after, key, last, i, point, sampled) {
           key = target SUBSEP check
-          last = from
+          last = from == start ? 0 : from
           for (i = 1; i <= sample_count[key]; i++) {
             point = samples[key][i]
+            if (point <= from && from == start) {
+              last = point
+              sampled = 1
+              continue
+            }
             if (point < from) continue
-            if (point > until) break
-            if (point - last > max_gap) fail("request gap for " target " " check)
+            if (point > until && !need_after) break
+            if (!last) fail("missing request at or before drain start for " target " " check)
+            if (last && point - last > max_gap) fail("request gap for " target " " check)
             last = point
+            sampled = 1
+            if (point >= until) break
           }
-          if (until - last > max_gap) fail("request gap at end for " target " " check)
+          if (need_after && last < end) {
+            fail("missing request at or after drain end for " target " " check)
+          }
+          if (!need_after && until - last > max_gap) {
+            fail("request gap at end of scheduled period for " target " " check)
+          }
+          if (!sampled) fail("no requests for " target " " check)
         }
         BEGIN {
           split("info ready session stored", checks, " ")
@@ -742,16 +767,24 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
                 window_start[window] = from
                 window_end[window] = until
               }
+              if (pin_until[p] > end) window_closes_after_drain[window] = 1
               if (pin_from[p] > covered_until) fail("gap in expected target schedule")
               if (pin_until[p] > covered_until) covered_until = pin_until[p]
             }
             if (covered_until <= end) fail("expected target schedule ends before covering the drain")
+            for (c in checks) {
+              closing["dns" SUBSEP checks[c]] = 1
+              for (window = 1; window <= window_count; window++) {
+                if (window_closes_after_drain[window]) closing[window_ip[window] SUBSEP checks[c]] = 1
+              }
+            }
           }
         }
         $1 == "C" {
+          now = $3 + 0
+          if (epoch($3) && now > end + max_gap) exit
           if (open || NF < 5 || $2 !~ /^[1-9][0-9]*$/ || ($2 "") != sprintf("%.0f", cycle_count + 1) ||
               !epoch($3) || $4 != "dns") fail("invalid or skipped cycle")
-          now = $3 + 0
           if (cycle_count && (now <= cycle_start || now < completed)) fail("overlapping or unordered cycles")
           cycle_start = now
           cycle_count++
@@ -782,8 +815,9 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
           } else {
             seen[key] = 1
             results++
-            if (request_time >= start && request_time <= end) {
+            if (request_time >= start - max_gap && request_time <= end + max_gap) {
               samples[key][++sample_count[key]] = request_time
+              if (request_time >= end) delete closing[key]
             }
           }
           if ($4 == "dns" && !ipv4($6)) fail("invalid DNS remote IP")
@@ -807,7 +841,7 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
           }
           complete = results == 4 * target_count
           if (!complete) fail("missing probe results")
-          if (cycle_start <= end && completed >= start) {
+          if (cycle_start <= end + max_gap && completed >= start - max_gap) {
             expected_count = 0
             for (p = 1; p <= period; p++) {
               if (cycle_start < pin_from[p] || cycle_start >= pin_until[p]) continue
@@ -817,7 +851,7 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
             }
             if (target_count > expected_count + 1) fail("unexpected target in cycle header")
           }
-          if (valid_end && complete && completed >= end) {
+          if (valid_end && complete && !length(closing)) {
             done = 1
             exit
           }
@@ -827,9 +861,10 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
         END {
           if (!done) fail("probe does not cover the drain")
           for (c in checks) {
-            check_gaps("dns", checks[c], start, end)
+            check_gaps("dns", checks[c], start, end, 1)
             for (window = 1; window <= window_count; window++) {
-              check_gaps(window_ip[window], checks[c], window_start[window], window_end[window])
+              check_gaps(window_ip[window], checks[c], window_start[window], window_end[window],
+                         window_closes_after_drain[window])
             }
           }
           exit failed ? 1 : 0
