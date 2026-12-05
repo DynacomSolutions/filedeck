@@ -89,12 +89,13 @@ final class QrPicker: NSObject, PHPickerViewControllerDelegate, UIDocumentPicker
     private static func imageData(_ url: URL) -> Data? {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        // Match the Rust input limits before ImageIO decodes pixels.
+        // Check the file size and first frame before ImageIO decodes pixels.
+        let maxFileBytes = 16 * 1024 * 1024
         let maxEdge = 4096
         let maxPixels = 12_600_000
         let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
         guard let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
-              size > 0, size <= 32 * 1024 * 1024,
+              size > 0, size <= maxFileBytes,
               let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, sourceOptions) as? [CFString: Any],
               let width = properties[kCGImagePropertyPixelWidth] as? Int,
