@@ -25,6 +25,8 @@ pub mod sharing;
 pub mod sidebar;
 pub mod state;
 pub mod theme;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+mod tray;
 pub mod ui;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod update_ui;
@@ -45,6 +47,8 @@ fn setup(s: &mut AppState, waker: Waker) {
 
 fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     let changed = s.pump() | mobile::sync_storage_access(s, now);
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    s.sync_tray();
     s.pace(now, changed, tx);
     mobile::sync_appearance(s);
     if s.should_quit() {
@@ -83,6 +87,15 @@ pub fn start() {
         app = app.window_options(rune::WindowOptions {
             position: Some((x, y)),
             ..rune::WindowOptions::default()
+        });
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    if !rune::is_headless() {
+        let handle = app.handle();
+        app = app.init(move || {
+            let mut s = AppState::live();
+            s.tray = Some(tray::SharingTray::new(handle));
+            s
         });
     }
     app.run();
