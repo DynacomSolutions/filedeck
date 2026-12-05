@@ -1344,6 +1344,23 @@ fn settings(c: &Tcx, p: &Palette) -> El {
             p,
         ));
     }
+    let show_licences = c.v.show_licences;
+    about = about.child(
+        button(
+            &c.k("btn-third-party-licences"),
+            if show_licences {
+                "Hide third-party licences"
+            } else {
+                "Third-party licences"
+            },
+            Kind::Secondary,
+            p,
+        )
+        .on_press(act(c.tid, AppState::toggle_licences)),
+    );
+    if show_licences {
+        about = about.child(muted(include_str!("../../../THIRD_PARTY_NOTICES"), p));
+    }
     col()
         .w_full()
         .gap(12.0)

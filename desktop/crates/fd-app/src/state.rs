@@ -190,6 +190,7 @@ pub struct ViewData {
     /// The preview or properties pane under the table.
     pub pane: Pane,
     pub(crate) share_panel: Option<Result<SharePanel, String>>,
+    pub(crate) show_licences: bool,
     required_node: Option<String>,
     /// Stops the size walk of this tab. Set when the tab moves on or closes.
     walk_cancel: Option<Arc<AtomicBool>>,
@@ -234,6 +235,7 @@ impl Default for ViewData {
             search_open: false,
             pane: Pane::None,
             share_panel: None,
+            show_licences: false,
             required_node: None,
             walk_cancel: None,
         }
@@ -740,6 +742,11 @@ impl AppState {
     fn vm(&mut self) -> &mut ViewData {
         let id = self.cur_id();
         self.views.entry(id).or_default()
+    }
+
+    pub(crate) fn toggle_licences(&mut self) {
+        let view = self.vm();
+        view.show_licences = !view.show_licences;
     }
 
     // ---- job plumbing -------------------------------------------------

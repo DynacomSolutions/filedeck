@@ -6,6 +6,8 @@ use qrcode::{Color, QrCode};
 use rune::Pixels;
 
 const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_SCAN_EDGE: u32 = 1024;
+const MAX_FINDER_PATTERNS: usize = 32;
 const QUIET: usize = 4;
 
 pub(crate) struct SharePanel {
@@ -75,14 +77,19 @@ pub(crate) fn scan_image(bytes: &[u8]) -> Result<ShareLink, String> {
     limits.max_image_height = Some(8192);
     limits.max_alloc = Some(128 * 1024 * 1024);
     reader.limits(limits);
-    let gray = reader.decode().map_err(|_| invalid())?.into_luma8();
-    let mut prepared = rqrr::PreparedImage::prepare(gray);
+    let image = reader.decode().map_err(|_| invalid())?;
+    let gray = if image.width().max(image.height()) > MAX_SCAN_EDGE {
+        image.thumbnail(MAX_SCAN_EDGE, MAX_SCAN_EDGE).into_luma8()
+    } else {
+        image.into_luma8()
+    };
+    let mut scanner = quircs::Quirc::default();
     let mut link = None;
-    for grid in prepared.detect_grids() {
-        let Ok((_, text)) = grid.decode() else {
-            continue;
-        };
-        let Ok(decoded) = ShareLink::decode(&text) else {
+    for code in scanner.identify(gray.width() as usize, gray.height() as usize, gray.as_raw()) {
+        let Some(decoded) = code.ok().and_then(|code| {
+            let data = code.decode().ok()?;
+            ShareLink::decode(std::str::from_utf8(&data.payload).ok()?).ok()
+        }) else {
             continue;
         };
         if link.as_ref().is_some_and(|previous| previous != &decoded) {
@@ -91,6 +98,10 @@ pub(crate) fn scan_image(bytes: &[u8]) -> Result<ShareLink, String> {
             );
         }
         link = Some(decoded);
+    }
+    // quircs stops recording locator patterns at this limit. Other codes can be hidden.
+    if scanner.num_capstones() >= MAX_FINDER_PATTERNS {
+        return Err("This image has too many QR patterns. Crop it around one QR code.".to_owned());
     }
     link.ok_or_else(|| "No readable FileDeck QR code found in this image.".to_owned())
 }
@@ -108,12 +119,37 @@ mod tests {
             standard.clone(),
             image::imageops::rotate90(&standard),
             render(&code, 6, 118, 163),
+            render(&code, 48, 0, 255),
         ] {
             let mut png = Cursor::new(Vec::new());
             image.write_to(&mut png, image::ImageFormat::Png)?;
             assert_eq!(scan_image(png.get_ref())?, link);
         }
         assert!(scan_image(b"invalid image").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn scan_bounds_work_for_a_large_finder_pattern_image() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let image = GrayImage::from_fn(3072, 3072, |x, y| {
+            let edge = |coord: u32| ((coord / 6) % 10).abs_diff(4);
+            let distance = edge(x).max(edge(y));
+            image::Luma([if distance == 3 || distance <= 1 {
+                0
+            } else {
+                255
+            }])
+        });
+        let mut png = Cursor::new(Vec::new());
+        image.write_to(&mut png, image::ImageFormat::Png)?;
+        let start = std::time::Instant::now();
+        let result = scan_image(png.get_ref());
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(
+            result.err().as_deref(),
+            Some("This image has too many QR patterns. Crop it around one QR code.")
+        );
         Ok(())
     }
 }

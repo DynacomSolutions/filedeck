@@ -98,18 +98,22 @@ pub(crate) fn state(home: &Path, phone: bool, dark: bool) -> AppState {
 }
 
 pub(crate) fn write(dir: &Path, name: &str, mut rt: Runtime<AppState>, size: (f32, f32)) {
+    let (w, h) = (size.0 as u32, size.1 as u32);
+    let rgba = render_rgba(&mut rt, w, h);
+    rune::render::write_png(&dir.join(format!("{name}.png")), w, h, &rgba)
+        .unwrap_or_else(|e| panic!("{name}.png: {e}"));
+}
+
+fn render_rgba(rt: &mut Runtime<AppState>, w: u32, h: u32) -> Vec<u8> {
     for _ in 0..5 {
         rt.frame(1.0 / 60.0);
     }
-    let (w, h) = (size.0 as u32, size.1 as u32);
-    let px = rasterise(&mut rt, w, h);
     // the painter writes the Windows byte order; PNG wants R, G, B, A
-    let mut rgba = px;
+    let mut rgba = rasterise(rt, w, h);
     for i in (0..rgba.len()).step_by(4) {
         rgba.swap(i, i + 2);
     }
-    rune::render::write_png(&dir.join(format!("{name}.png")), w, h, &rgba)
-        .unwrap_or_else(|e| panic!("{name}.png: {e}"));
+    rgba
 }
 
 /// A newer release is on offer, so the banner shows.
@@ -130,11 +134,10 @@ type Setup = fn(&mut AppState);
 
 #[test]
 fn render_share_panel_screenshots() -> Result<(), Box<dyn std::error::Error>> {
-    let Some(dir) = std::env::var_os("FD_SHARE_QR_SHOTS") else {
-        return Ok(());
-    };
-    let dir = PathBuf::from(dir);
-    fs::create_dir_all(&dir)?;
+    let dir = std::env::var_os("FD_SHARE_QR_SHOTS").map(PathBuf::from);
+    if let Some(dir) = &dir {
+        fs::create_dir_all(dir)?;
+    }
     for (theme, dark) in [("dark", true), ("light", false)] {
         for (device, phone, size) in [
             ("desktop", false, (1440.0, 900.0)),
@@ -142,11 +145,20 @@ fn render_share_panel_screenshots() -> Result<(), Box<dyn std::error::Error>> {
         ] {
             let mut s = state(Path::new("/"), phone, dark);
             s.open_share_panel("server-1", Some("node-b"));
-            let rt = Runtime::new(s, view, size, Env::new(dark, 1.0));
-            let name = format!("{device}-{theme}-share");
-            write(&dir, &name, rt, size);
-            let link = crate::share_qr::scan_image(&fs::read(dir.join(format!("{name}.png")))?)?;
+            let mut rt = Runtime::new(s, view, size, Env::new(dark, 1.0));
+            let (w, h) = (size.0 as u32, size.1 as u32);
+            let rgba = render_rgba(&mut rt, w, h);
+            let mut png = std::io::Cursor::new(Vec::new());
+            let image = image::RgbaImage::from_raw(w, h, rgba).ok_or("invalid screenshot")?;
+            image.write_to(&mut png, image::ImageFormat::Png)?;
+            let link = crate::share_qr::scan_image(png.get_ref())?;
             assert_eq!(link.node(), Some("node-b"));
+            if let Some(dir) = &dir {
+                fs::write(
+                    dir.join(format!("{device}-{theme}-share.png")),
+                    png.into_inner(),
+                )?;
+            }
         }
     }
     Ok(())
