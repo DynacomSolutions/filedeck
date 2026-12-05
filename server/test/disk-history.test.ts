@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { AddressInfo } from "node:net";
@@ -12,6 +13,7 @@ import { DiskHistoryStore, DiskSampler, readCapacities } from "../src/disk-histo
 import { DAY, DISK_HISTORY_PATH, MOUNT_SAMPLE_HEADER } from "../src/disk-history-types.ts";
 import { parseDisks, runDisks } from "../src/disks-cli.ts";
 import { createHub } from "../src/hub.ts";
+import { listPublicMounts } from "../src/mounts.ts";
 
 const THEN = Date.UTC(2026, 11, 5, 1, 0);
 const cfg = { intervalMs: 300_000, retentionMs: 90 * DAY, highPercent: 85, clearPercent: 80 };
@@ -247,6 +249,39 @@ test("internal mount sampling requires the agent token and returns capacity with
   const { mounts } = await reply.json();
   assert.equal(mounts[0].device, "/dev/test");
   assert.equal(mounts[0].walkedBytes, undefined);
+});
+
+test("capacity reads local filesystems before network probes and does not add their timeouts", { timeout: 5000 }, async (t) => {
+  const root = tempDir();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const table = path.join(root, "mounts");
+  fs.writeFileSync(table, [
+    "host:/first /first nfs rw 0 0",
+    "host:/second /second nfs rw 0 0",
+    "/dev/data /run/user/1000/volume ext4 rw 0 0",
+  ].join("\n"));
+  const calls: string[] = [];
+  const firstRemote = deferred<void>();
+  const remoteResult = deferred<void>();
+  t.mock.method(fsp, "statfs", async (real: string) => {
+    calls.push(path.relative(root, real));
+    if (real.endsWith("/first") || real.endsWith("/second")) {
+      firstRemote.resolve();
+      await remoteResult.promise;
+      throw new Error("unreachable");
+    }
+    return { blocks: 100, bsize: 1, bfree: 15, bavail: 15 };
+  });
+  const pending = listPublicMounts(root, table, { all: true, history: true, kubeletPodsDir: "" });
+  await firstRemote.promise;
+  remoteResult.resolve();
+  assert.deepEqual(calls, ["run/user/1000/volume", "first", "second"]);
+  const mounts = await pending;
+  assert.deepEqual(mounts.map((m) => [m.mountpoint, m.unreachable ?? false, m.used]), [
+    ["/first", true, 0],
+    ["/run/user/1000/volume", false, 85],
+    ["/second", true, 0],
+  ]);
 });
 
 test("disks CLI parses a duration and reads the scoped mounts and history APIs", async () => {

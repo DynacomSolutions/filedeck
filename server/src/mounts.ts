@@ -290,7 +290,9 @@ export async function listPublicMounts(root: string, procMounts: string, opts: {
     const { mountpoint, device, fstype } = m;
     if (opts.include && !opts.include(mountpoint)) continue;
     const runtime = isRuntime(mountpoint, kubeletDir);
-    if (runtime ? !opts.all || (opts.history && (PSEUDO.has(fstype) || fstype === "tmpfs")) : !normallyVisible(m)) continue;
+    if (opts.history) {
+      if (PSEUDO.has(fstype) || (fstype === "tmpfs" && (runtime || !normallyVisible(m)))) continue;
+    } else if (runtime ? !opts.all : !normallyVisible(m)) continue;
     const row: RawMount = { device, mountpoint, fstype, ...(runtime ? { runtime: true } : {}) };
     if (!("dev" in m) && (!opts.history || fstype === "tmpfs")) {
       selected.push(row);
@@ -323,8 +325,7 @@ export async function listPublicMounts(root: string, procMounts: string, opts: {
 }
 
 async function mountSizes(root: string, mounts: RawMount[], history = false): Promise<Mount[]> {
-  const res: Mount[] = [];
-  for (const m of mounts) {
+  const size = async (m: RawMount): Promise<Mount | undefined> => {
     const kind = networkKind(m.fstype);
     const label = kind ? { network: true, netKind: kind } : { network: false };
     const { runtime, ...fields } = m;
@@ -334,13 +335,23 @@ async function mountSizes(root: string, mounts: RawMount[], history = false): Pr
       // A dead NFS/SMB server can hang statfs for minutes; show the mount as unreachable instead of blocking the list.
       const s = await readMountSize(real, !!kind);
       const total = s.blocks * s.bsize;
-      res.push({ ...fields, ...label, total, free: s.bavail * s.bsize, used: total - s.bfree * s.bsize, ...marker });
+      return { ...fields, ...label, total, free: s.bavail * s.bsize, used: total - s.bfree * s.bsize, ...marker };
     } catch (e) {
       // network mount that timed out: keep it, clearly marked; other unreadable mounts (permission) are skipped
-      if (history || (kind && (e as Error).message === "timeout")) res.push({ ...fields, ...label, total: 0, free: 0, used: 0, unreachable: true, ...marker });
+      if (history || (kind && (e as Error).message === "timeout")) return { ...fields, ...label, total: 0, free: 0, used: 0, unreachable: true, ...marker };
     }
+  };
+  const res: (Mount | undefined)[] = [];
+  if (history) {
+    // Read local capacity first. Network timeouts then run together, so they do not add up.
+    const local = mounts.filter((m) => !networkKind(m.fstype));
+    const network = mounts.filter((m) => networkKind(m.fstype));
+    res.push(...await Promise.all(local.map(size)));
+    res.push(...await Promise.all(network.map(size)));
+  } else {
+    for (const m of mounts) res.push(await size(m));
   }
-  return res.sort((a, b) => a.mountpoint.localeCompare(b.mountpoint));
+  return res.filter((m) => m !== undefined).sort((a, b) => a.mountpoint.localeCompare(b.mountpoint));
 }
 
 /** Count mount-table entries excluded because they are virtual or deliberately hidden runtime filesystems. */
