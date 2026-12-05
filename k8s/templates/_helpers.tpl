@@ -165,10 +165,28 @@ helm.sh/chart: {{ printf "%s-%s" .root.Chart.Name .root.Chart.Version | replace 
 {{- /* Reject required pod affinity unless it excludes the generated anti-affinity selector. */ -}}
 {{- define "filedeck.hubPodAffinityCheck" -}}
 {{- $hubLabels := .hubSelector.matchLabels -}}
+{{- $namespace := .root.Release.Namespace -}}
+{{- $namespaceNameKey := "kubernetes.io/metadata.name" -}}
 {{- with get (.root.Values.hub.affinity | default dict) "podAffinity" -}}
 {{- range .requiredDuringSchedulingIgnoredDuringExecution -}}
-{{- if and (eq .namespaceSelector nil) .namespaces (not (has $.root.Release.Namespace .namespaces)) -}}
+{{- /* Kubernetes uses the union of namespaces and namespaceSelector. */ -}}
+{{- if not (has $namespace (.namespaces | default list)) -}}
+{{- if eq .namespaceSelector nil -}}
+{{- if .namespaces -}}
 {{- continue -}}
+{{- end -}}
+{{- else -}}
+{{- $names := .namespaceSelector.matchLabels | default dict -}}
+{{- $excludesNamespace := and (hasKey $names $namespaceNameKey) (ne (get $names $namespaceNameKey) $namespace) -}}
+{{- range .namespaceSelector.matchExpressions -}}
+{{- if and (eq .key $namespaceNameKey) (eq .operator "In") (not (has $namespace (.values | default list))) -}}
+{{- $excludesNamespace = true -}}
+{{- end -}}
+{{- end -}}
+{{- if $excludesNamespace -}}
+{{- continue -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- $selector := .labelSelector | default dict -}}
 {{- $excludesHubs := false -}}

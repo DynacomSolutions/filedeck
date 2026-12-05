@@ -174,6 +174,22 @@ for selector in \
     --set-json 'hub.affinity.podAffinity.preferredDuringSchedulingIgnoredDuringExecution=[{"weight":1,"podAffinityTerm":{"topologyKey":"kubernetes.io/hostname","labelSelector":{"matchLabels":{"app.kubernetes.io/component":"hub"}}}}]' \
     > /dev/null
 done
+hub_term='{"topologyKey":"kubernetes.io/hostname","labelSelector":{"matchLabels":{"app.kubernetes.io/component":"hub"}}'
+for scope in \
+  '"namespaces":["other"]' \
+  '"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"other"}}' \
+  '"namespaceSelector":{"matchExpressions":[{"key":"kubernetes.io/metadata.name","operator":"In","values":["other","another"]}]}'; do
+  helm template t "$future_chart" "${postgres[@]}" --set hub.replicas=2 --namespace default \
+    --set-json "$affinity_key=[$hub_term,$scope}]" > /dev/null
+done
+for scope in \
+  '"namespaces":["default","other"],"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"other"}}' \
+  '"namespaces":["other"],"namespaceSelector":{}' \
+  '"namespaceSelector":{"matchLabels":{"team":"other"}}' \
+  '"namespaceSelector":{"matchExpressions":[{"key":"kubernetes.io/metadata.name","operator":"In","values":["default","other"]}]}'; do
+  expect_hub_error 'required hub pod affinity must exclude hub pods' "$future_chart" "${postgres[@]}" --set hub.replicas=2 \
+    --namespace default --set-json "$affinity_key=[$hub_term,$scope}]"
+done
 expect_hub_error 'vault.persistence.enabled must be false or unset' "$future_chart" "${postgres[@]}" \
   --set hub.replicas=2 --set vault.persistence.enabled=true
 expect_hub_error 'auth.tailscale.sidecar.enabled must be false' "$future_chart" "${postgres[@]}" \
