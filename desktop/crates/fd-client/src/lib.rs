@@ -409,9 +409,10 @@ impl Backend for ServerClient {
             self.get_node_json(node, &format!("/api/fs/list?path={encoded_path}"))?;
         let mut entries: Vec<_> = env.entries.into_iter().map(FsEntry::from).collect();
         if entries.iter().any(|e| e.is_dir)
-            && let Ok(stored) = self.get_json(&format!(
-                "/api/nodes/{node}/api/du?path={encoded_path}&cachedOnly=1&children=1"
-            ))
+            && let Ok(stored) = self.get_node_json(
+                node,
+                &format!("/api/du?path={encoded_path}&cachedOnly=1&children=1"),
+            )
         {
             apply_stored_sizes(&mut entries, stored);
         }
@@ -727,7 +728,10 @@ mod tests {
                 format!("nodes/{segment}")
             };
             for (route, body) in [
-                (format!("/api/{segment}/api/fs/list?path=/"), "{}"),
+                (
+                    format!("/api/{segment}/api/fs/list?path=/"),
+                    r#"{"entries":[{"name":"child","path":"/child","type":"dir","size":4096}]}"#,
+                ),
                 (
                     format!("/api/{segment}/api/du?path=/&depth=1&cachedOnly=1"),
                     "{}",
@@ -742,14 +746,32 @@ mod tests {
                 let client =
                     ServerClient::new(format!("http://{}/filedeck", listener.local_addr()?), None);
                 let checks_capability = route.starts_with("/api/dot-nodes/");
+                let listing = route.contains("/api/fs/list");
                 let mut bodies = Vec::new();
+                let mut expected = Vec::new();
+                let capability = r#"{"mode":"hub","dotNodeRoutes":true}"#;
                 if checks_capability {
-                    bodies.push(r#"{"mode":"hub","dotNodeRoutes":true}"#);
+                    bodies.push(capability);
+                    expected.push("/api/info".to_owned());
                 }
                 bodies.push(body);
+                expected.push(route.clone());
+                if listing {
+                    if checks_capability {
+                        bodies.push(capability);
+                        expected.push("/api/info".to_owned());
+                    }
+                    bodies.push(
+                        r#"{"path":"/","entries":[{"path":"/child","bytes":123,"scannedAt":42}]}"#,
+                    );
+                    expected.push(format!(
+                        "/api/{segment}/api/du?path=/&cachedOnly=1&children=1"
+                    ));
+                }
                 let server = mock_json(listener, bodies);
-                if route.contains("/api/fs/list") {
-                    client.list_dir(node, "/")?;
+                if listing {
+                    let entries = client.list_dir(node, "/")?;
+                    assert_eq!(entries[0].display_size(), Some(123));
                 } else if route.contains("/api/du") {
                     client.du(node, "/")?;
                 } else if route.contains("/cleanup-candidates") {
@@ -759,16 +781,12 @@ mod tests {
                     let _ = client.disk_pressure(node);
                 }
                 let requests = server.join().map_err(|_| "mock server panicked")??;
-                if checks_capability {
-                    assert_eq!(
-                        requests[0].lines().next(),
-                        Some("GET /filedeck/api/info HTTP/1.1")
-                    );
-                }
-                assert_eq!(
-                    requests.last().and_then(|request| request.lines().next()),
-                    Some(format!("GET /filedeck{route} HTTP/1.1").as_str())
-                );
+                let expected: Vec<_> = expected
+                    .iter()
+                    .map(|route| format!("GET /filedeck{route} HTTP/1.1"))
+                    .collect();
+                let requests: Vec<_> = requests.iter().filter_map(|r| r.lines().next()).collect();
+                assert_eq!(requests, expected);
             }
         }
         Ok(())
