@@ -4497,9 +4497,20 @@ async function verifySharingToken(browser) {
   const owner = await openPage(browser, { fixture: { account: 'fixture-owner' } });
   const reader = await browser.newContext({ serviceWorkers: 'block' });
   let active;
-  const token = 'fds_' + 'A'.repeat(43);
+  const token = `fds_${'I'.repeat(22)}.${'A'.repeat(43)}`;
   const grant = { id: 'share-1', node: null, expiresAt: Date.now() + 3_600_000, label: '' };
   let redeemCount = 0;
+  const login = http.createServer((request, response) => {
+    response.writeHead(200, { 'content-type': 'text/html' });
+    response.end(`<!doctype html><title>External sign-in</title><script>
+      window.addEventListener('message', (event) => {
+        document.body.textContent += JSON.stringify(event.data);
+      });
+      const params = new URLSearchParams(location.hash.slice(1));
+      opener?.postMessage({ type: 'filedeck-share-ready', nonce: params.get('filedeck-share') }, ${JSON.stringify(new URL(baseURL).origin)});
+    </script><body>External sign-in</body>`);
+  });
+  await new Promise((ready) => login.listen(0, '127.0.0.1', ready));
   try {
     await owner.page.route('**/api/connections/share-tokens**', (route) => {
       const request = route.request();
@@ -4576,6 +4587,51 @@ async function verifySharingToken(browser) {
     assert.equal(new URL(page.url()).hash, '');
     assert.equal(redeemCount, 1);
 
+    await page.goto(new URL('/connections/add', baseURL).href);
+    const remote = 'https://share-hub.invalid';
+    const signIn = `http://127.0.0.1:${login.address().port}`;
+    let remoteRedeemed = false;
+    await reader.route(`${remote}/**`, async (route) => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname === '/sign-in-required') return route.fulfill({ status: 302, headers: { location: signIn + '/' } });
+      if (pathname === '/api/connections/share-session') {
+        assert.equal(await route.request().headerValue('x-filedeck-token'), token);
+        remoteRedeemed = true;
+        return route.fulfill({ json: { ok: true } });
+      }
+      if (pathname === '/api/auth/me') {
+        assert.equal(remoteRedeemed, true);
+        return route.fulfill({ json: { auth: true, kind: 'virt', name: 'remote-reader', admin: false, shared: true } });
+      }
+      if (pathname.startsWith('/api/')) return route.fulfill({ json: { nodes: [] } });
+      return route.fulfill({ response: await reader.request.get(new URL(pathname, baseURL).href) });
+    });
+    const saveRemote = async (name, url) => {
+      const qr = qrcode(0, 'M');
+      qr.addData(`filedeck://add?v=2&name=${encodeURIComponent(name)}&url=${encodeURIComponent(url)}&token=${token}&expires=${grant.expiresAt}`);
+      qr.make();
+      await uploadQr(qr.createDataURL(8, 32));
+      await candidate.getByText(name, { exact: true }).waitFor();
+      await candidate.getByRole('button', { name: 'Save connection' }).click();
+      await scan.getByRole('button', { name, exact: true }).click();
+      const opened = reader.waitForEvent('page');
+      await scan.getByRole('button', { name: 'Open shared connection' }).click();
+      return opened;
+    };
+    const remotePage = await saveRemote('Remote hub', remote + '/');
+    await remotePage.getByRole('button', { name: 'Account: remote-reader' }).waitFor();
+    assert.equal(new URL(remotePage.url()).hash, '');
+    assert.equal(await remotePage.evaluate(() => window.opener), null);
+    await remotePage.close();
+
+    await page.reload();
+    const loginPage = await saveRemote('Protected hub', remote + '/sign-in-required');
+    await loginPage.waitForURL(`${signIn}/**`);
+    await scan.getByRole('alert').getByText('Could not open the shared connection.').waitFor();
+    assert.ok(!loginPage.url().includes(token));
+    assert.equal(await loginPage.locator('body').innerText(), 'External sign-in');
+    await loginPage.close();
+
     await share.getByRole('button', { name: 'Manage sharing tokens' }).click();
     await share.getByRole('button', { name: `Revoke ${grant.label}` }).click();
     await share.getByRole('status').getByText('Sharing token revoked.').waitFor();
@@ -4594,6 +4650,8 @@ async function verifySharingToken(browser) {
   } finally {
     await owner.context.close();
     await reader.close();
+    login.close();
+    login.closeAllConnections();
   }
 }
 

@@ -121,4 +121,8 @@ test("version 2 shares carry a token and expiry outside the web address", () => 
   assert.equal(decodeConnection(code.replace("https", "http")), null);
   assert.equal(decodeConnection(code + "&token=fds_repeat"), null);
   assert.deepEqual(decodeConnection(code.replace("1900000000000", "1"))?.credential?.expiresAt, 1);
+  const identified = "fds_" + "I".repeat(22) + "." + "S".repeat(43);
+  const withLookup = { ...connection, credential: { ...connection.credential, token: identified } };
+  assert.deepEqual(decodeConnection(encodeConnection(withLookup)), withLookup);
+  assert.equal(decodeConnection(code.replace(connection.credential.token, identified + ".")), null);
 });

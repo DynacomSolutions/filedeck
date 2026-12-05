@@ -253,22 +253,19 @@ impl std::fmt::Debug for ServerClient {
     }
 }
 
-fn status_error(status: u16, body: String) -> ClientError {
+fn status_error(status: u16, body: String, authenticated: bool) -> ClientError {
     let inactive = status == 401
         && serde_json::from_str::<serde_json::Value>(&body).is_ok_and(|json| {
             json.get("code").and_then(serde_json::Value::as_str) == Some("share_token_inactive")
         });
-    if inactive {
-        ClientError::Status {
-            status,
-            message: share_link::SHARE_INACTIVE.to_owned(),
-        }
+    let message = if inactive {
+        share_link::SHARE_INACTIVE.to_owned()
+    } else if authenticated {
+        "The server refused the authenticated request.".to_owned()
     } else {
-        ClientError::Status {
-            status,
-            message: body,
-        }
-    }
+        body
+    };
+    ClientError::Status { status, message }
 }
 
 impl ServerClient {
@@ -310,22 +307,8 @@ impl ServerClient {
         if let Some(tok) = &self.token {
             req = req.header("X-Filedeck-Token", tok);
         }
-        let mut resp = req.call().map_err(|e| ClientError::Http(e.to_string()))?;
-        let status = resp.status().as_u16();
-        if resp.status().is_redirection() {
-            return Err(ClientError::Status {
-                status,
-                message: "Unexpected redirect".to_owned(),
-            });
-        }
-        let body = resp
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| ClientError::Http(e.to_string()))?;
-        if status >= 400 {
-            return Err(status_error(status, body));
-        }
-        Ok(serde_json::from_str(&body)?)
+        let resp = req.call().map_err(|e| ClientError::Http(e.to_string()))?;
+        self.decode_response(resp)
     }
 
     fn get_node_json<T: for<'de> Deserialize<'de>>(
@@ -360,9 +343,16 @@ impl ServerClient {
         if let Some(tok) = &self.token {
             req = req.header("X-Filedeck-Token", tok);
         }
-        let mut resp = req
+        let resp = req
             .send_json(payload)
             .map_err(|e| ClientError::Http(e.to_string()))?;
+        self.decode_response(resp)
+    }
+
+    fn decode_response<T: for<'de> Deserialize<'de>>(
+        &self,
+        mut resp: ureq::http::Response<ureq::Body>,
+    ) -> Result<T, ClientError> {
         let status = resp.status().as_u16();
         if resp.status().is_redirection() {
             return Err(ClientError::Status {
@@ -370,12 +360,24 @@ impl ServerClient {
                 message: "Unexpected redirect".to_owned(),
             });
         }
+        if status >= 400 && self.token.is_some() {
+            let body = if status == 401 {
+                resp.body_mut()
+                    .with_config()
+                    .limit(4096)
+                    .read_to_string()
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            return Err(status_error(status, body, true));
+        }
         let body = resp
             .body_mut()
             .read_to_string()
             .map_err(|e| ClientError::Http(e.to_string()))?;
         if status >= 400 {
-            return Err(status_error(status, body));
+            return Err(status_error(status, body, false));
         }
         Ok(serde_json::from_str(&body)?)
     }
@@ -822,6 +824,41 @@ mod tests {
         assert!(
             matches!(destination.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn authenticated_errors_use_safe_text() -> Result<(), Box<dyn std::error::Error>> {
+        let token = "test-credential";
+        for (status, expected, post) in [
+            (403, "The server refused the authenticated request.", false),
+            (401, share_link::SHARE_INACTIVE, true),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let client = ServerClient::new(
+                format!("http://{}", listener.local_addr()?),
+                Some(token.to_owned()),
+            );
+            let body = format!(r#"{{"code":"share_token_inactive","error":"Echo: {token}"}}"#);
+            let wire = mock_http(
+                listener,
+                format!(
+                    "HTTP/1.1 {status} Refused\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ),
+            );
+            let result: Result<serde_json::Value, _> = if post {
+                client.post_json("/api/test", &serde_json::json!({}))
+            } else {
+                client.get_json("/api/test")
+            };
+            assert!(
+                matches!(result, Err(ClientError::Status { status: code, message })
+                if code == status && message == expected)
+            );
+            let request = wire.join().map_err(|_| "mock server panicked")??;
+            assert!(request.to_ascii_lowercase().contains(token));
+        }
         Ok(())
     }
 

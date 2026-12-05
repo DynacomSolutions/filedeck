@@ -102,7 +102,7 @@ export function parseConnection(value: unknown): Connection | null {
 export function parseConnectionCredential(value: unknown): ConnectionCredential | null {
   if (!value || typeof value !== "object") return null;
   const { token, expiresAt } = value as Partial<ConnectionCredential>;
-  return typeof token === "string" && /^fds_[A-Za-z0-9_-]{43}$/.test(token) &&
+  return typeof token === "string" && /^fds_(?:[A-Za-z0-9_-]{22}\.)?[A-Za-z0-9_-]{43}$/.test(token) &&
     typeof expiresAt === "number" && Number.isSafeInteger(expiresAt) && expiresAt > 0 && expiresAt <= 8.64e15
     ? { token, expiresAt } : null;
 }

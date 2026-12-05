@@ -19,7 +19,7 @@ import { TailnetBanner, TailnetWaiting } from "./TailnetWait";
 import { installPwa, resyncPush } from "./pwa";
 import { hubUnreachable } from "./pwaState";
 import { HubUnreachable, UpdateBanner } from "./PwaScreens";
-import { takeShareHandoff } from "./connectionCredentials";
+import { redeemConnection, takeShareHandoff } from "./connectionCredentials";
 import { SHARE_EXPIRED } from "./connectionShare";
 
 installViewportTracking();
@@ -52,16 +52,12 @@ let handoff = takeShareHandoff();
 let redeem: Promise<void> | undefined;
 function redeemShare(): Promise<void> | undefined {
   if (redeem || handoff === undefined) return redeem;
-  const credential = handoff;
+  const pending = handoff;
   handoff = undefined;
   return redeem = (async () => {
+    const credential = await pending;
     if (!credential || credential.expiresAt <= Date.now()) throw new ShareInactiveError(SHARE_EXPIRED);
-    const r = await fetch("/api/connections/share-session", {
-      method: "POST",
-      redirect: "error",
-      headers: { "content-type": "application/json", "x-filedeck-token": credential.token },
-      body: "{}",
-    });
+    const r = await redeemConnection(credential);
     if (!r.ok) throw new ShareInactiveError(SHARE_EXPIRED);
   })();
 }

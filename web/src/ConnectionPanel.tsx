@@ -4,7 +4,7 @@ import { decodeConnection, parseConnectionCredential, savedConnectionTarget, sec
 import { connectionQr } from "./connectionQr";
 import { useDialogFocus } from "./dialogFocus";
 import { createQrReader, QrImageError, readQrImage } from "./qrDecoder";
-import { openSharedConnection, readConnectionCredential, writeConnectionCredential } from "./connectionCredentials";
+import { openSharedConnection, writeConnectionCredential } from "./connectionCredentials";
 import { removeConnection, saveConnection, useSavedConnections, type SavedConnection } from "./savedConnections";
 
 type ShareToken = { id: string; label: string; node: string | null; expiresAt: number };
@@ -213,12 +213,7 @@ function SavedConnectionLink({ connection, origin, onError }: { connection: Save
   const [confirm, setConfirm] = useState(false);
   const target = savedConnectionTarget(connection.url, origin);
   const name = <bdi>{connection.name}</bdi>;
-  const open = async () => {
-    const credential = await readConnectionCredential(connection.url);
-    if (!credential) onError("This sharing token is unavailable. Scan the QR code again.");
-    else if (credential.expiresAt <= Date.now()) onError(SHARE_EXPIRED);
-    else openSharedConnection(connection.url, credential);
-  };
+  const open = () => openSharedConnection(connection.url).catch((error: Error) => onError(error.message));
   if (target === "local" && connection.expiresAt) return <button type="button" onClick={() => void open()}>{name}</button>;
   if (target === "local") return <a href={connection.url} data-nav>{name}</a>;
   return (

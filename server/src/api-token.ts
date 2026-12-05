@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Context, Hono, MiddlewareHandler } from "hono";
 import { getCookie } from "hono/cookie";
 import type { DatabaseSync } from "node:sqlite";
@@ -7,6 +7,9 @@ import { currentUser, runAs } from "./auth/context.ts";
 import { normaliseAgentPath } from "./agent-auth.ts";
 import { looksLikeJwt, type Reviewer } from "./k8s-auth.ts";
 import { DISK_HISTORY_PATH } from "./disk-history-types.ts";
+import { clientOf } from "./audit.ts";
+import { LoginLimiter } from "./auth/limiter.ts";
+import type { AccountCall } from "./auth/account-calls.ts";
 
 /**
  * Optional read-only token (FILEDECK_API_TOKEN on the hub), sent as `X-Filedeck-Token: <token>`. What it may read is set by its scopes
@@ -33,8 +36,9 @@ const digest = (s: string) => createHash("sha256").update(s).digest();
 const SHARE_COOKIE = "__Host-filedeck-share";
 const COOKIE_FLAGS = "Path=/; HttpOnly; Secure; SameSite=Strict";
 const SHARE_SESSION = "/api/connections/share-session";
-const SHARE_TOKEN = /^fds_[A-Za-z0-9_-]{43}$/;
-const DAY_MS = 86_400_000;
+const SHARE_TOKEN = /^fds_(?:([A-Za-z0-9_-]{22})\.)?([A-Za-z0-9_-]{43})$/;
+const SHARE_LIMIT = 20;
+const HOUR_MS = 3_600_000;
 
 type ShareRecord = {
   id: string;
@@ -45,9 +49,14 @@ type ShareRecord = {
   name: string;
   epoch: number;
 };
+type ReadGrant = Pick<ShareRecord, "id" | "node" | "expiresAt">;
+type ActiveRead = { abort: AbortController; timer: NodeJS.Timeout; count: number };
 
 export class ShareTokens {
   private readonly cookieKey: Buffer;
+  private readonly reads = new Map<string, ActiveRead>();
+  private readonly pruneTimer: NodeJS.Timeout;
+  private readonly checkTimer: NodeJS.Timeout;
 
   constructor(
     private readonly db: DatabaseSync,
@@ -63,28 +72,104 @@ export class ShareTokens {
         label TEXT NOT NULL, node TEXT, expiresAt INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS share_tokens_owner ON share_tokens(kind, name);
+      CREATE INDEX IF NOT EXISTS share_tokens_expiry ON share_tokens(expiresAt);
+      CREATE INDEX IF NOT EXISTS share_tokens_legacy_lookup
+        ON share_tokens(substr(hex(digest), 1, 24)) WHERE length(id) = 36;
     `);
+    const prune = () => db.prepare("DELETE FROM share_tokens WHERE expiresAt <= ?").run(this.now() - HOUR_MS);
+    prune();
+    this.pruneTimer = setInterval(() => {
+      try {
+        prune();
+      } catch {
+        console.warn("Could not prune expired sharing tokens.");
+      }
+    }, 5 * 60_000).unref();
+    // Two hubs can share the database while one drains during a rollout.
+    const live = db.prepare("SELECT 1 FROM share_tokens WHERE id = ? AND expiresAt > ?");
+    this.checkTimer = setInterval(() => {
+      const now = this.now();
+      for (const id of this.reads.keys()) {
+        try {
+          if (live.get(id, now)) continue;
+        } catch {
+          console.warn("Could not verify an active sharing token.");
+        }
+        this.endReads(id);
+      }
+    }, 1000).unref();
   }
 
   mint(owner: Identity, label: string, node: string | null, hours: number) {
-    const id = randomUUID();
-    const token = "fds_" + randomBytes(32).toString("base64url");
+    const id = randomBytes(16).toString("base64url");
+    const secret = randomBytes(32).toString("base64url");
     const now = this.now();
-    const expiresAt = now + hours * 3_600_000;
-    this.db.prepare("DELETE FROM share_tokens WHERE expiresAt <= ?").run(now - 7 * DAY_MS);
-    this.db.prepare("INSERT INTO share_tokens VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-      .run(id, digest(token), owner.kind, owner.name, owner.epoch, label, node, expiresAt);
-    return { id, label, node, expiresAt, token };
+    const expiresAt = now + hours * HOUR_MS;
+    // SQLite serialises the count and insertion in this single write statement.
+    const inserted = this.db.prepare(`
+      INSERT INTO share_tokens
+      SELECT ?, ?, ?, ?, ?, ?, ?, ?
+      WHERE (SELECT COUNT(*) FROM share_tokens WHERE kind = ? AND name = ? AND epoch = ? AND expiresAt > ?) < ?
+    `).run(id, digest(secret), owner.kind, owner.name, owner.epoch, label, node, expiresAt,
+      owner.kind, owner.name, owner.epoch, now, SHARE_LIMIT);
+    if (inserted.changes === 0) return;
+    return { id, label, node, expiresAt, token: `fds_${id}.${secret}` };
   }
 
   list(owner: Identity) {
-    return this.db.prepare("SELECT id, label, node, expiresAt FROM share_tokens WHERE kind = ? AND name = ? AND epoch = ? ORDER BY expiresAt DESC")
-      .all(owner.kind, owner.name, owner.epoch);
+    return this.db.prepare("SELECT id, label, node, expiresAt FROM share_tokens WHERE kind = ? AND name = ? AND epoch = ? ORDER BY expiresAt DESC, id LIMIT ?")
+      .all(owner.kind, owner.name, owner.epoch, SHARE_LIMIT);
   }
 
   revoke(owner: Identity, id: string) {
-    return this.db.prepare("DELETE FROM share_tokens WHERE id = ? AND kind = ? AND name = ? AND epoch = ?")
+    const revoked = this.db.prepare("DELETE FROM share_tokens WHERE id = ? AND kind = ? AND name = ? AND epoch = ?")
       .run(id, owner.kind, owner.name, owner.epoch).changes !== 0;
+    if (revoked) this.endReads(id);
+    return revoked;
+  }
+
+  startRead(share: ReadGrant): AccountCall | undefined {
+    const { id, expiresAt } = share;
+    const remaining = expiresAt - this.now();
+    // Authentication can precede async middleware. Check again before starting the upstream call.
+    if (remaining <= 0 || !this.db.prepare("SELECT 1 FROM share_tokens WHERE id = ?").get(id)) return;
+    let active = this.reads.get(id);
+    if (!active) {
+      active = {
+        abort: new AbortController(),
+        timer: setTimeout(() => this.endReads(id), remaining).unref(),
+        count: 0,
+      };
+      this.reads.set(id, active);
+    }
+    const read = active;
+    read.count++;
+    let done = false;
+    return {
+      signal: read.abort.signal,
+      done: () => {
+        if (done) return;
+        done = true;
+        if (--read.count === 0 && this.reads.get(id) === read) {
+          clearTimeout(read.timer);
+          this.reads.delete(id);
+        }
+      },
+    };
+  }
+
+  private endReads(id: string) {
+    const read = this.reads.get(id);
+    if (!read) return;
+    this.reads.delete(id);
+    clearTimeout(read.timer);
+    read.abort.abort(new DOMException("Sharing token is inactive", "AbortError"));
+  }
+
+  close() {
+    clearInterval(this.pruneTimer);
+    clearInterval(this.checkTimer);
+    for (const id of this.reads.keys()) this.endReads(id);
   }
 
   seal(raw: string): string {
@@ -95,7 +180,7 @@ export class ShareTokens {
   }
 
   unseal(cookie: string): string {
-    if (!/^[A-Za-z0-9_-]{100}$/.test(cookie)) return "";
+    if (!/^(?:[A-Za-z0-9_-]{100}|[A-Za-z0-9_-]{131})$/.test(cookie)) return "";
     try {
       const data = Buffer.from(cookie, "base64url");
       const decipher = createDecipheriv("aes-256-gcm", this.cookieKey, data.subarray(0, 12));
@@ -107,9 +192,17 @@ export class ShareTokens {
   }
 
   authenticate(raw: string) {
-    if (!SHARE_TOKEN.test(raw)) return;
-    const share = this.db.prepare("SELECT id, label, node, expiresAt, kind, name, epoch FROM share_tokens WHERE digest = ?")
-      .get(digest(raw)) as ShareRecord | undefined;
+    const match = SHARE_TOKEN.exec(raw);
+    if (!match) return;
+    const lookup = match[1];
+    const candidate = digest(lookup ? match[2]! : raw);
+    type StoredShare = ShareRecord & { digest: Uint8Array };
+    const shares = lookup
+      ? this.db.prepare("SELECT * FROM share_tokens WHERE id = ?").all(lookup)
+      // Old tokens have no public field. Use their indexed digest prefix to find candidates.
+      : this.db.prepare("SELECT * FROM share_tokens WHERE length(id) = 36 AND substr(hex(digest), 1, 24) = ?")
+        .all(candidate.subarray(0, 12).toString("hex").toUpperCase());
+    const share = (shares as StoredShare[]).find((row) => timingSafeEqual(row.digest, candidate));
     if (!share || share.expiresAt <= this.now()) return;
     const id = this.identity(share.kind, share.name);
     if (!id || id.epoch !== share.epoch) return;
@@ -135,7 +228,8 @@ export function registerShareTokens(app: Hono, tokens: ShareTokens, sessionKey: 
       return c.json({ error: "Invalid share details." }, 400);
     }
     if (node !== null && !mayUse(node)) return c.json({ error: "No access to this device." }, 403);
-    return c.json(tokens.mint(id, label.trim(), node, hours), 201);
+    const minted = tokens.mint(id, label.trim(), node, hours);
+    return minted ? c.json(minted, 201) : c.json({ error: "Revoke a sharing token before you create another." }, 409);
   });
   app.delete(`${path}/:id`, (c) => {
     const id = owner(c);
@@ -149,7 +243,7 @@ const JOB = /^\/api\/nodes\/[^/]+\/api\/jobs\/[^/]+$/;
 declare module "hono" {
   interface ContextVariableMap {
     storageSizesOnly?: true;
-    sharedRead?: { node: string | null };
+    sharedRead?: ReadGrant;
   }
 }
 
@@ -158,7 +252,11 @@ const DISK_PRESSURE = /^\/api\/(?:v1\/disk-pressure(?:\/stream|\/nodes)?|nodes\/
 const HOLDERS = /^\/api\/nodes\/[^/]+\/api\/v1\/holders$/;
 const FS_READ = /^\/api\/(?:nodes|nodes\/[^/]+\/api\/(?:mounts|fs\/(?:list|stat|read|download)))$/;
 
-export function apiTokenAuth(token: string | undefined, account?: () => Identity | { error: string }, scopes: readonly string[] = ["du"], k8s?: { review: Reviewer; sink: (line: string) => void }, shares?: ShareTokens): MiddlewareHandler {
+export function inactiveShare(c: Context) {
+  return c.json({ error: "This sharing token has expired or been revoked.", code: "share_token_inactive" }, 401, { "x-filedeck-auth": "share-inactive" });
+}
+
+export function apiTokenAuth(token: string | undefined, account?: () => Identity | { error: string }, scopes: readonly string[] = ["du"], k8s?: { review: Reviewer; sink: (line: string) => void }, shares?: ShareTokens, limiter = new LoginLimiter()): MiddlewareHandler {
   const want = token ? digest(token) : undefined;
   return async (c, next) => {
     // Headers.get joins repeated headers with ", ", which can never equal the token.
@@ -170,12 +268,17 @@ export function apiTokenAuth(token: string | undefined, account?: () => Identity
     if (shares && shareSession && c.req.method === "DELETE" && header === null) {
       return c.json({ ok: true }, 200, { "set-cookie": `${SHARE_COOKIE}=; Max-Age=0; ${COOKIE_FLAGS}` });
     }
-    const got = header ?? (cookie !== undefined ? shares!.unseal(cookie) : undefined);
-    if (got == null) return next();
+    if (header === null && cookie === undefined) return next();
+    const attempt = limiter.reserveToken(clientOf(c).ip ?? "");
+    if (!attempt.ok) {
+      return c.json({ error: "Too many failed token attempts." }, 429, { "retry-after": String(Math.ceil(attempt.retryAfterMs / 1000)) });
+    }
+    const got = header ?? shares!.unseal(cookie!);
     const shared = shares?.authenticate(got);
     const configured = !!want && timingSafeEqual(digest(got), want);
+    if (shared || configured) attempt.succeed();
     if (!shared && !configured && ((cookie !== undefined && header === null) || SHARE_TOKEN.test(got))) {
-      return c.json({ error: "This sharing token has expired or been revoked.", code: "share_token_inactive" }, 401, { "x-filedeck-auth": "share-inactive" });
+      return inactiveShare(c);
     }
     if (shared && shareSession && header !== null && c.req.method === "POST") {
       return c.json({ ok: true }, 200, { "set-cookie": `${SHARE_COOKIE}=${shares!.seal(got)}; ${COOKIE_FLAGS}` });
@@ -190,6 +293,7 @@ export function apiTokenAuth(token: string | undefined, account?: () => Identity
         line({ status: r.status, caller: r.who ?? null, reason: r.reason });
         return c.json({ error: r.status === 403 ? "forbidden: this ServiceAccount may not use FileDeck" : "unauthorized" }, r.status);
       }
+      attempt.succeed();
       const sa = `${r.namespace}/${r.name}`;
       granted = ["du"];
       after = (status) => line({ status, caller: sa });
@@ -222,7 +326,10 @@ export function apiTokenAuth(token: string | undefined, account?: () => Identity
     if (shared && p === "/api/auth/me") {
       return c.json({ auth: true, kind: shared.id.kind, name: shared.id.name, admin: false, shared: true });
     }
-    if (shared) c.set("sharedRead", { node: shared.share.node });
+    if (shared) {
+      const { id, node, expiresAt } = shared.share;
+      c.set("sharedRead", { id, node, expiresAt });
+    }
     if (account || shared) {
       const id = shared?.id ?? account!();
       if ("error" in id) {

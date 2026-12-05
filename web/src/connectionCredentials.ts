@@ -1,4 +1,4 @@
-import { parseConnectionCredential, type ConnectionCredential } from "./connectionShare";
+import { parseConnectionCredential, SHARE_EXPIRED, type ConnectionCredential } from "./connectionShare";
 
 type StoredCredential = { key: CryptoKey; iv: Uint8Array<ArrayBuffer>; encrypted: ArrayBuffer };
 
@@ -57,23 +57,77 @@ export async function readConnectionCredential(url: string): Promise<ConnectionC
 }
 
 const HANDOFF = "#filedeck-share=";
+const HANDOFF_TIMEOUT = 15_000;
+const OPEN_FAILED = "Could not open the shared connection.";
 
-export function openSharedConnection(url: string, credential: ConnectionCredential) {
-  const target = url + HANDOFF + encodeURIComponent(JSON.stringify(credential));
-  const here = location.origin + location.pathname + location.search;
-  if (url === here) {
-    history.replaceState(history.state, "", target);
-    location.reload();
-  } else location.assign(target);
+export function redeemConnection(credential: ConnectionCredential): Promise<Response> {
+  return fetch("/api/connections/share-session", {
+    method: "POST",
+    redirect: "error",
+    headers: { "content-type": "application/json", "x-filedeck-token": credential.token },
+    body: "{}",
+  });
 }
 
-export function takeShareHandoff(): ConnectionCredential | null | undefined {
+export async function openSharedConnection(url: string): Promise<void> {
+  const target = new URL(url);
+  const external = target.origin !== location.origin;
+  // Open during the click so the browser can apply its usual popup rules.
+  const popup = external ? window.open("about:blank", "_blank") : null;
+  if (external && !popup) throw new Error(OPEN_FAILED);
+  const credential = await readConnectionCredential(url);
+  if (!credential || credential.expiresAt <= Date.now()) {
+    popup?.close();
+    throw new Error(credential ? SHARE_EXPIRED : "This sharing token is unavailable. Scan the QR code again.");
+  }
+  if (!popup) {
+    const response = await redeemConnection(credential).catch(() => null);
+    if (response?.status === 401) throw new Error(SHARE_EXPIRED);
+    if (!response?.ok) throw new Error(OPEN_FAILED);
+    if (target.href === location.href) location.reload();
+    else location.assign(target.href);
+    return;
+  }
+  const nonce = crypto.randomUUID();
+  const ready = waitForHandoff(popup, target.origin, nonce, "filedeck-share-ready");
+  target.hash = new URLSearchParams({ "filedeck-share": nonce, from: location.origin }).toString();
+  popup.location.replace(target.href);
+  if (!await ready) throw new Error(OPEN_FAILED);
+  // The browser checks the destination again at delivery, even if the tab has just navigated.
+  popup.postMessage({ type: "filedeck-share-grant", nonce, credential }, target.origin);
+}
+
+function waitForHandoff(peer: Window, origin: string, nonce: string, type: string): Promise<MessageEvent | null> {
+  return new Promise((resolve) => {
+    const finish = (event: MessageEvent | null) => {
+      clearTimeout(timer);
+      window.removeEventListener("message", receive);
+      resolve(event);
+    };
+    const receive = (event: MessageEvent) => {
+      if (event.source === peer && event.origin === origin && event.data?.nonce === nonce && event.data?.type === type) finish(event);
+    };
+    const timer = window.setTimeout(() => finish(null), HANDOFF_TIMEOUT);
+    window.addEventListener("message", receive);
+  });
+}
+
+export function takeShareHandoff(): Promise<ConnectionCredential | null> | undefined {
   const { hash, pathname, search } = location;
   if (!hash.startsWith(HANDOFF)) return undefined;
   history.replaceState(history.state, "", pathname + search);
+  const params = new URLSearchParams(hash.slice(1));
+  const nonce = params.get("filedeck-share");
+  const origin = params.get("from");
+  const opener: Window | null = window.opener;
+  if (!opener || !nonce || !/^[0-9a-f-]{36}$/.test(nonce) || !origin) return;
   try {
-    return parseConnectionCredential(JSON.parse(decodeURIComponent(hash.slice(HANDOFF.length))));
+    if (new URL(origin).origin !== origin || !/^https?:\/\//.test(origin)) return;
   } catch {
-    return null;
+    return;
   }
+  const grant = waitForHandoff(opener, origin, nonce, "filedeck-share-grant");
+  window.opener = null;
+  opener.postMessage({ type: "filedeck-share-ready", nonce }, origin);
+  return grant.then((event) => parseConnectionCredential(event?.data.credential));
 }

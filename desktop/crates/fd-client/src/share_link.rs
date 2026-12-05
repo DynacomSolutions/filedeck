@@ -46,10 +46,17 @@ impl ShareCredential {
 }
 
 pub fn is_share_token(value: &str) -> bool {
-    value.strip_prefix("fds_").is_some_and(|s| {
-        s.len() == 43
-            && s.bytes()
+    let valid = |part: &str, length| {
+        part.len() == length
+            && part
+                .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    };
+    value.strip_prefix("fds_").is_some_and(|s| {
+        s.split_once('.').map_or_else(
+            || valid(s, 43),
+            |(id, secret)| valid(id, 22) && valid(secret, 43),
+        )
     })
 }
 
@@ -309,6 +316,22 @@ mod tests {
             ShareLink::decode("https://hub.example/filedeck")?.base_url(),
             "https://hub.example/filedeck"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn round_trips_share_tokens_with_public_identifiers() -> Result<(), LinkError> {
+        let token = format!("fds_{}.{}", "A".repeat(22), "B".repeat(43));
+        let payload = format!(
+            "{PREFIX}v=2&name=Hub&url=https%3A%2F%2Fhub.example%2F&token={token}&expires=1"
+        );
+        let link = ShareLink::decode(&payload)?;
+        assert_eq!(
+            link.credential().map(|grant| grant.token.as_str()),
+            Some(token.as_str())
+        );
+        assert_eq!(link.encode(), payload);
+        assert!(!is_share_token(&format!("{token}.")));
         Ok(())
     }
 
