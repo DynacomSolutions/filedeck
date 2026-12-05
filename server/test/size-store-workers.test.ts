@@ -124,16 +124,14 @@ test("a joined du request does not wait for a later walk that holds the lock", a
   }
 });
 
-test("a rescan does not join a cached size job", async () => {
+test("a rescan joins an active size job", async () => {
   const root = fs.mkdtempSync(path.join(tmp, "rescan-join-"));
   fs.mkdirSync(path.join(root, "d"), { recursive: true });
   const app = createAgent(loadConfig({ FILEDECK_ROOT: root, FILEDECK_NODE: "t" } as never));
   const post = async (fresh: boolean) => ((await (await app.request("/api/jobs/size", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ path: "/d", fresh }) })).json()) as { id: string }).id;
-  const a = await post(false);
-  assert.equal(await post(false), a, "a cached request joins");
-  const b = await post(true);
-  assert.notEqual(b, a, "a rescan queues its own job");
-  assert.equal(await post(true), b, "a second rescan joins the rescan");
+  const [first, second, rescan] = await Promise.all([post(false), post(false), post(true)]);
+  assert.equal(second, first);
+  assert.equal(rescan, first, "a rescan joins the active job");
 });
 
 test("a slow store read does not block the event loop", async () => {

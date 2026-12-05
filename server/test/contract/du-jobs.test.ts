@@ -172,7 +172,7 @@ contractTest("the replay of a finished du still works, and the poll marks the jo
   }
 });
 
-contractTest("a size job and a du of one path share one live job; a rescan joins only a rescan", async () => {
+contractTest("size requests for one path share one live job, including rescans", async () => {
   const app = await agentUnderTest({ root: tmp, env: { FILEDECK_JOB_CONCURRENCY: "1", FILEDECK_DU_WAIT_MS: "60000" } });
   try {
     // keep the slot busy so the jobs below stay queued while the requests are made
@@ -182,10 +182,13 @@ contractTest("a size job and a du of one path share one live job; a rescan joins
     if (plain.state !== "queued") return; // (the agent was fast enough to finish them: nothing to join)
     assert.equal(again.id, plain.id, "the same path joins the live job");
     const rescan = (await (await post(app, "/api/jobs/size", { path: "/tree", fresh: true })).json()) as Job;
-    assert.notEqual(rescan.id, plain.id, "a rescan does not join a job that may answer from stored rows");
+    assert.equal(rescan.id, plain.id, "a rescan joins the live job");
     const rescan2 = (await (await post(app, "/api/jobs/size", { path: "/tree", fresh: true })).json()) as Job;
     assert.equal(rescan2.id, rescan.id);
-    for (const j of [busy, plain, rescan]) await settle(app, j.id);
+    for (const j of [busy, plain]) await settle(app, j.id);
+    const later = (await (await post(app, "/api/jobs/size", { path: "/tree", fresh: true })).json()) as Job;
+    assert.notEqual(later.id, plain.id, "a rescan after completion starts a new job");
+    await settle(app, later.id);
   } finally {
     await app.close();
   }
