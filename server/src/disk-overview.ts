@@ -172,7 +172,7 @@ async function readConsumers(
 
 async function readNode(
   node: string, at: number, cfg: DiskHistoryConfig, store: DiskHistoryStore, call: AgentCall, signal: AbortSignal,
-  access: DiskAccess | undefined, rowBudget: number, historyBudget: number,
+  access: DiskAccess | undefined, rowBudget: number, historyBudget: { remaining: number },
 ) {
   const base = {
     node, cleanup: cleanupEvents(node, at - DAY),
@@ -204,7 +204,9 @@ async function readNode(
   const errors = new Set<string>();
   const limited = [...distinct.values()].slice(0, MAX_MOUNTS);
   const withCapacity = limited.filter((mount) => !mount.unreachable && mount.total > 0);
-  const historyMounts = withCapacity.slice(0, historyBudget);
+  // Reserve only the mounts this node can query. No await separates the read and update.
+  const historyMounts = withCapacity.slice(0, historyBudget.remaining);
+  historyBudget.remaining -= historyMounts.length;
   const histories = new Map<string, History>();
   try {
     const values = store.overviewHistories(node, historyMounts, at);
@@ -278,8 +280,7 @@ export async function diskOverview(
     budget -= bytes;
   }
   const rowBudget = Math.floor(budget / Math.max(1, selected.length));
-  const historyShare = Math.floor(MAX_HISTORY_MOUNTS / Math.max(1, selected.length));
-  const extraHistory = MAX_HISTORY_MOUNTS % Math.max(1, selected.length);
+  const historyBudget = { remaining: MAX_HISTORY_MOUNTS };
   const results: Awaited<ReturnType<typeof readNode>>[] = [];
   let next = 0;
   // Stop starting nodes at the queue deadline. Each started node gets its full allowance.
@@ -293,7 +294,7 @@ export async function diskOverview(
         const timer = setTimeout(() => timeout.abort(), NODE_TIMEOUT_MS);
         try {
           results[i] = await readNode(selected[i]!, at, cfg, store, call,
-            AbortSignal.any([signal, timeout.signal]), access, rowBudget, historyShare + Number(i < extraHistory));
+            AbortSignal.any([signal, timeout.signal]), access, rowBudget, historyBudget);
         } finally {
           clearTimeout(timer);
         }

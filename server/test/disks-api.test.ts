@@ -239,7 +239,7 @@ test("history access is independent of consumer reads and SQLite errors stay on 
 test("the overview bounds lookups and response size across wide nodes", async (t) => {
   const store = new DiskHistoryStore(":memory:", config);
   t.after(() => store.close());
-  const nodes = Array.from({ length: 9 }, (_, i) => "node-" + i);
+  const nodes = Array.from({ length: 10 }, (_, i) => "node-" + i);
   const lookup = store.overviewHistories.bind(store);
   let historyMounts = 0;
   t.mock.method(store, "overviewHistories", (...args: Parameters<typeof lookup>) => {
@@ -250,11 +250,11 @@ test("the overview bounds lookups and response size across wide nodes", async (t
   let inFlight = 0;
   let peak = 0;
   let duCalls = 0;
-  const report = await diskOverview(nodes, when, config, store, async (_node, route) => {
+  const report = await diskOverview(nodes, when, config, store, async (node, route) => {
     peak = Math.max(peak, ++inFlight);
     await new Promise<void>((resolve) => setImmediate(resolve));
     inFlight--;
-    if (route.startsWith("/api/mounts")) return Response.json({ mounts: [...mounts, mounts[0]] });
+    if (route.startsWith("/api/mounts")) return Response.json({ mounts: node === nodes[0] ? [] : [...mounts, mounts[0]] });
     duCalls++;
     const p = new URLSearchParams(route.split("?")[1]).get("path");
     return Response.json({
@@ -265,9 +265,10 @@ test("the overview bounds lookups and response size across wide nodes", async (t
   assert.equal(report.nodes.length, nodes.length);
   assert.equal(historyMounts, 512);
   assert.ok(peak >= 2 && peak <= 8);
-  assert.equal(duCalls, nodes.length * 64);
+  assert.equal(duCalls, (nodes.length - 1) * 64);
   assert.ok(Buffer.byteLength(JSON.stringify(report)) <= DISK_OVERVIEW_BYTES);
-  for (const n of report.nodes) {
+  assert.deepEqual(report.nodes[0]!.mounts, []);
+  for (const n of report.nodes.slice(1)) {
     assert.ok(n.mounts.length > 0 && n.mounts.length < 64);
     assert.equal(n.mounts.length + (n.omittedMounts ?? 0), 1000);
   }
