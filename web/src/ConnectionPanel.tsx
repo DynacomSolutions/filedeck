@@ -202,7 +202,7 @@ export function AddConnection() {
         {saved.map((connection) => (
           <li key={connection.url}>
             <div>
-              <a href={connection.url}><bdi>{connection.name}</bdi></a>
+              <a href={connection.url} data-nav><bdi>{connection.name}</bdi></a>
               <span className="connection-address" dir="ltr">{connection.url}</span>
             </div>
             <button type="button" aria-label={`Remove ${connection.name}`} onClick={() => {
