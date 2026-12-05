@@ -39,6 +39,7 @@ import { nodeProbe } from "./node-probe.ts";
 import { canUseNode, isAgentAuthPath, isOpenProbe, NoAccessError, normaliseAgentPath, withAgentToken } from "./agent-auth.ts";
 import { agentFetch, type AgentFetchInit } from "./agent-fetch.ts";
 import { ChildListError, listChildren } from "./child-list.ts";
+import { sqliteShareTokens } from "./hub-store/sharing.ts";
 import { apiTokenAuth, inactiveShare, registerShareTokens, ShareTokens } from "./api-token.ts";
 import { createReviewer, type PostReview } from "./k8s-auth.ts";
 import { renderIndex, renderManifest } from "./brand.ts";
@@ -327,10 +328,10 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   app.all("/api/dot-nodes/@..", (c) => c.json({ error: "not found" }, 404));
   const shareTokens = auth && (!access?.readOnly || auth.db.db.prepare(
     "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'share_tokens'",
-  ).get()) ? new ShareTokens(auth.db.db, cfg.agentToken!, (kind, name) =>
+  ).get()) ? new ShareTokens(sqliteShareTokens(auth.db.db, access), cfg.agentToken!, (kind, name) =>
     kind === "virt" ? auth.accounts.identity(kind, name) ?? undefined
       : { kind, name, admin: cfg.admins.includes(name), epoch: auth.accounts.epochOf(kind, name) },
-    opts?.now, access) : undefined;
+    opts?.now) : undefined;
   app.use("*", apiTokenAuth(cfg.apiToken, auth ? () => tokenIdentity(cfg, auth.accounts) : undefined,
     cfg.apiScopes, k8s, shareTokens, auth?.limiter ?? new LoginLimiter(opts?.now)));
   // System sign-in asks the agents in the sign-in order (auth/system.ts). Each call carries the agent token and nothing else of the
@@ -1271,7 +1272,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     }
     // With sign-in on, every proxied request is the account's until its answer body is over, whatever its method: when the account
     // changes it is cut (a body on its way up fails, so the agent or source drops a partial upload; the answer stops).
-    const shareRead = shared && shareTokens?.startRead(shared);
+    const shareRead = shared && await shareTokens?.startRead(shared);
     if (shared && !shareRead) return inactiveShare(c);
     const call = startCall(startsAgentJob(c.req.method, rest));
     const sendTo = viewRest ? viewAgents.get(node)! : base;

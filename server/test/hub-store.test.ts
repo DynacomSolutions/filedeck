@@ -469,6 +469,16 @@ test("migration locks before DDL and applies each version once", async () => {
   assert.equal(stub.sql.at(-1), "ROLLBACK");
 });
 
+test("migration adds sharing tokens to a database at version 1", async () => {
+  const stub = migrationStub();
+  stub.versions.push(1);
+  await migrateHubStore(stub.db, "runtime");
+  assert.equal(stub.runs(), 0);
+  assert.deepEqual(stub.versions, [1, 2]);
+  assert.ok(stub.sql.some((sql) => sql.includes("CREATE INDEX sharing_tokens_expiry")));
+  assert.ok(stub.sql.some((sql) => sql.includes("GRANT SELECT, INSERT, DELETE ON TABLE filedeck.sharing_tokens")));
+});
+
 test("migration rolls back schema changes if the version cannot be recorded", async () => {
   const stub = migrationStub();
   stub.failInsert();

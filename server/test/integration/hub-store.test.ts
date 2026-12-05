@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { escapeIdentifier, type QueryResultRow } from "pg";
+import { ShareTokens } from "../../src/api-token.ts";
 import { loadPostgresConnection } from "../../src/config.ts";
 import { authChangeTransaction, postgresRootSwitches } from "../../src/hub-store/postgres-auth.ts";
 import { migrateHubStore } from "../../src/hub-store/migrate.ts";
 import { createPostgresDatabase, openPostgresRuntime, schemaVersions, type PostgresDatabase, type PostgresSession } from "../../src/hub-store/postgres.ts";
+import { postgresShareTokens } from "../../src/hub-store/sharing.ts";
 import { migrations, MIGRATION_LOCK, runtimeSequences, runtimeTablePrivileges } from "../../src/hub-store/schema.ts";
 
 test("Postgres integration: concurrent migration and restricted runtime", {
@@ -120,6 +122,47 @@ test("Postgres integration: concurrent migration and restricted runtime", {
           await assert.rejects(openPostgresRuntime(loadPostgresConnection(env)), /objects must belong to the migrator/);
         } finally {
           await runtime.query("DROP TABLE filedeck.runtime_owner_probe");
+        }
+      });
+
+      await t.test("Postgres sharing tokens expire, revoke across hubs and enforce the owner limit", async () => {
+        const owner = { kind: "sys", name: "sharing-probe", epoch: 1, admin: false } as const;
+        let epoch = owner.epoch as number;
+        let now = Date.now();
+        const identity = () => ({ ...owner, epoch });
+        const peer = await openPostgresRuntime(loadPostgresConnection(env));
+        const first = new ShareTokens(postgresShareTokens(runtime), "test-agent-key", identity, () => now);
+        const second = new ShareTokens(postgresShareTokens(peer), "test-agent-key", identity, () => now);
+        try {
+          assert.match((await runtime.query("SELECT to_regclass('filedeck.sharing_tokens_expiry') AS name")).rows[0]?.name, /sharing_tokens_expiry/);
+          await assert.rejects(runtime.query("UPDATE filedeck.sharing_tokens SET label = 'forbidden'"), { code: "42501" });
+          const share = await first.mint(owner, "Probe", "node-a", 1);
+          assert.ok(share);
+          const authenticated = await second.authenticate(share.token);
+          assert.equal(authenticated?.share.node, "node-a");
+          assert.equal(authenticated?.id.epoch, 1);
+          epoch++;
+          assert.equal(await second.authenticate(share.token), undefined);
+          epoch--;
+          assert.equal(await first.revoke({ ...owner, epoch: 2 }, share.id), false);
+          assert.equal(await first.revoke(owner, share.id), true);
+          assert.equal(await second.authenticate(share.token), undefined);
+          assert.equal(await second.startRead(authenticated!.share), undefined);
+
+          const expired = await second.mint(owner, "Expires", null, 1);
+          assert.ok(expired);
+          now = expired.expiresAt;
+          assert.equal(await first.authenticate(expired.token), undefined);
+          assert.equal(await first.startRead(expired), undefined);
+
+          const results = await Promise.all(Array.from({ length: 24 }, (_, i) =>
+            (i % 2 ? first : second).mint(owner, "Concurrent", null, 1)));
+          assert.equal(results.filter(Boolean).length, 20);
+        } finally {
+          first.close();
+          second.close();
+          await runtime.query("DELETE FROM filedeck.sharing_tokens WHERE kind = $1 AND name = $2", [owner.kind, owner.name]);
+          await peer.close();
         }
       });
 

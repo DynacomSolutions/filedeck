@@ -99,6 +99,7 @@ Measure FileDeck recovery through the current pooler in the drain proof.
 | --- | --- |
 | `vault_entries` | Keep the entry ID primary key. Use a unique expression index on `coalesce(owner, ''), node, scope, path`. Index `(node, fid)`. Store ciphertext as `bytea`. |
 | `hub_identity`, `accounts`, `account_keys`, `sys_users`, `retired_accounts`, `hub_flags`, `source_grants`, `tailnet_links`, `sessions` | Preserve the stable hub ID, identity keys, links, grants and unique session hashes. Index session ownership and expiry. Preserve epoch and root expiry checks. |
+| `sharing_tokens` | Keep the digest, public ID, owner and epoch, node scope and expiry. Index expiry. |
 | `auth_challenges`, `rate_limits` | Use unique challenge IDs. Key limits by rule and subject. Give each reservation its own ID for refunds. |
 | `auth_changes`, reader cursors, root switches | Use commit-ordered change IDs and one durable cursor per hub. Keep the per-account switch allocator independent of session rows. |
 | `disk_cycle`, `disk_fs`, `disk_sample`, `disk_hour` | Keep the singleton cycle row. Keep filesystem IDs and the unique node, mountpoint and device key. Keep sample and hour compound keys, foreign keys and retention indexes. |

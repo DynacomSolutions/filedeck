@@ -122,6 +122,19 @@ export const migrations = [{
     );
     CREATE INDEX mcp_owners_grant ON filedeck.mcp_owners (grant_fingerprint, lease_until);
   `,
+}, {
+  version: 2,
+  sql: `
+    CREATE TABLE filedeck.sharing_tokens (
+      digest bytea PRIMARY KEY CHECK (octet_length(digest) = 32),
+      id text NOT NULL UNIQUE, kind text NOT NULL CHECK (kind IN ('sys', 'virt')),
+      name text NOT NULL, epoch bigint NOT NULL CHECK (epoch BETWEEN -9007199254740991 AND 9007199254740991),
+      label text NOT NULL, node text,
+      expires_at bigint NOT NULL CHECK (expires_at BETWEEN -9007199254740991 AND 9007199254740991)
+    );
+    CREATE INDEX sharing_tokens_owner ON filedeck.sharing_tokens (kind, name, epoch, expires_at);
+    CREATE INDEX sharing_tokens_expiry ON filedeck.sharing_tokens (expires_at);
+  `,
 }];
 
 const edit = ["SELECT", "INSERT", "UPDATE", "DELETE"];
@@ -139,6 +152,7 @@ export const runtimeTablePrivileges: Record<string, readonly string[]> = {
   source_grants: edit,
   tailnet_links: edit,
   sessions: edit,
+  sharing_tokens: ["SELECT", "INSERT", "DELETE"],
   auth_challenges: ["SELECT", "INSERT", "DELETE"],
   rate_limits: edit,
   rate_reservations: edit,
