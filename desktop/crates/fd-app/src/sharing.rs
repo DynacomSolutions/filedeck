@@ -140,7 +140,7 @@ pub const STATE_FILE: &str = "sharing-state.json";
 /// process ends for any reason: a crash never leaves a stale owner.
 #[derive(Debug)]
 pub struct SharingLock {
-    _file: std::fs::File,
+    file: std::fs::File,
 }
 
 impl SharingLock {
@@ -155,7 +155,15 @@ impl SharingLock {
             .open(dir.join(LOCK_FILE))
             .ok()?;
         file.try_lock().ok()?;
-        Some(Self { _file: file })
+        Some(Self { file })
+    }
+}
+
+impl Drop for SharingLock {
+    fn drop(&mut self) {
+        // A forked child can hold a copy of the descriptor until exec.
+        // Release the lock even if that copy is still open.
+        let _ = self.file.unlock();
     }
 }
 
@@ -565,6 +573,27 @@ mod tests {
             SharingLock::acquire(&dir).is_some(),
             "the lock is free after the owner leaves"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_the_owner_releases_the_lock_before_a_child_closes_its_copy() {
+        let dir = scratch("lock-inherited");
+        let Some(owner) = SharingLock::acquire(&dir) else {
+            panic!("the first owner could not take the lock");
+        };
+        // A forked child shares the same open file description until it calls exec.
+        let Ok(inherited) = owner.file.try_clone() else {
+            panic!("could not duplicate the owner's file descriptor");
+        };
+        drop(owner);
+        let Some(follower) = SharingLock::acquire(&dir) else {
+            panic!("the follower could not take the lock while the duplicate was open");
+        };
+        drop(inherited);
+        assert!(SharingLock::acquire(&dir).is_none());
+        drop(follower);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
