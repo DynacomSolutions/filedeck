@@ -1252,10 +1252,12 @@ export class SizeStore {
       };
       nw.on("message", (r: { id: number; err?: string; busy?: boolean; rows?: Record<string, unknown>[] }) => {
         const p = this.pending.get(r.id);
+        // Close settles pending requests before terminating the worker. A late reply must leave terminate's reference in place until exit.
+        if (!p) return;
         this.pending.delete(r.id);
         if (![...this.pending.values()].some((q) => q.w === nw)) nw.unref(); // idle: an idle worker must not keep the process alive
-        if (r.err) p?.rej(Object.assign(new Error(r.err), { busy: r.busy }));
-        else p?.res(r.rows);
+        if (r.err) p.rej(Object.assign(new Error(r.err), { busy: r.busy }));
+        else p.res(r.rows);
       });
       nw.once("error", fail);
       nw.once("exit", (code) => fail(new Error(`size writer exit ${code}`)));
