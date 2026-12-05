@@ -42,21 +42,39 @@ assert pre_stop_ms + hard_ms <= 100_000, (pre_stop_ms, hard_ms)
 assert pod["terminationGracePeriodSeconds"] * 1000 - pre_stop_ms - hard_ms >= 20_000
 '
 
-# Envoy generates the cookie value and adds HttpOnly when it writes Set-Cookie.
+# Gateway passes the attributes to Envoy. An empty value emits a bare cookie attribute.
 helm template t k8s --set hub.replicas=2 --set mapping.enabled=true \
   --set mapping.host=files.example.org -s templates/httproute.yaml | python3 -c '
+from http.cookies import SimpleCookie
 import sys, yaml
 
-policy = next(d for d in yaml.safe_load_all(sys.stdin) if d and d["kind"] == "BackendTrafficPolicy")
+docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
+route = next(d for d in docs if d["kind"] == "HTTPRoute")
+policy = next(d for d in docs if d["kind"] == "BackendTrafficPolicy")
+assert any(
+    ref["kind"] == "HTTPRoute" and ref["name"] == route["metadata"]["name"]
+    for ref in policy["spec"]["targetRefs"]
+)
 balance = policy["spec"]["loadBalancer"]
 assert balance["type"] == "ConsistentHash"
 hash_policy = balance["consistentHash"]
 assert hash_policy["type"] == "Cookie"
-assert hash_policy["cookie"] == {
-    "name": "__Host-filedeck-affinity",
-    "ttl": "86400s",
-    "attributes": {"Path": "/", "Secure": "", "SameSite": "Lax"},
-}, hash_policy
+cookie = hash_policy["cookie"]
+name = cookie["name"]
+assert name.startswith("__Host-"), name
+assert cookie["ttl"] == "86400s", cookie
+attributes = cookie["attributes"]
+assert all(key.lower() != "domain" for key in cookie), cookie
+assert all(key.lower() != "domain" for key in attributes), attributes
+
+# Use a sample value to parse the Set-Cookie fields Envoy would send.
+header = "; ".join([f"{name}=sample", *(
+    f"{key}={value}" if value else key for key, value in attributes.items()
+)])
+emitted = SimpleCookie(header)[name]
+assert emitted["path"] == "/", header
+assert emitted["secure"] is True, header
+assert emitted["samesite"] == "Lax", header
 assert policy["spec"]["healthCheck"]["active"]["http"]["path"] == "/readyz"
 '
 
