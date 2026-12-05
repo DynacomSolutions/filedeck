@@ -446,6 +446,7 @@ ETA: 2026-11-30 18:00 ICT
 | 264 | FileDeck.app bundled daemon and MacBook legacy daemon migration route | done | FileDeck coordinator | | 33.236 | | `FileDeck.app` ships `filedeckd` and a migration helper, and the Settings view has a MacBook Daemon card<br>`filedeck-desktop --daemon` runs the bundled daemon, `--migrate-daemon` runs the helper<br>Route and rollback: `docs/macos-app-daemon.md`<br>Owner still runs the helper on the MacBook after the DMG release |
 | 265 | Create App Store Connect app record for FileDeck iOS | blocked_on_owner | Thomas | | | | Apple API cannot create app records; neither AIS Browser profile is signed into App Store Connect<br>Open https://appstoreconnect.apple.com/apps -> My Apps -> + -> New App<br>Platform: iOS, Name: FileDeck, Bundle ID: solutions.dynacom.filedeck, SKU: solutions.dynacom.filedeck<br>Once created, rerun iOS App workflow to upload signed IPA to TestFlight |
 | 266 | Windows exe and signed iOS build in CI | done | FileDeck coordinator | | | | Unsigned Windows x86_64 exe attached to releases: https://github.com/DynacomSolutions/filedeck/pull/410<br>Signed iOS build with Rune and TestFlight upload: https://github.com/DynacomSolutions/filedeck/pull/411<br>Upload waits on 33.265 |
+| 267 | Show a macOS menu bar entry while the FileDeck daemon runs | todo |  |  |  |  | The tray implementation and daemon lifecycle tests merged in https://github.com/DynacomSolutions/filedeck/pull/427. Native macOS menu bar acceptance still needs a desktop check. |
 
 ## 34. Object stores and 3D models
 
@@ -494,3 +495,29 @@ ETA: 2026-11-30 18:00 ICT
 | 254 | Server conversion of USD, .blend and .uasset to GLB, with a safe design | done | FileDeck coordinator thread | | 34.242 | 2026-12-02 18:00 ICT | Removed from #354 after the Opus re-check (05:00 ICT): output.glb symlink as root, FIFO in a world-writable lock folder, worker lock folder with sign-in on, soft rlimits<br>Design: a root broker or flock locks, O_NOFOLLOW reads, hard rlimits, an input deadline<br>Needs a real converter (Blender toolset) and one real run under Landlock<br>Re-check notes also: M1 stale-lock clean-up can delete a live lock, M2 input copy has no deadline, M3 lock path follows parent symlinks as root, L1-L6 (group kill on exit, pid reuse, folder size count, RLIMIT_CPU per thread, open() fallback, blender --version before the sandbox check)<br>1 Dec 2026: Merged in https://github.com/DynacomSolutions/filedeck/pull/393 (687e8a2): safe server-side 3D conversion (O_NOFOLLOW, private 0700 workdir, deadlines, process-group kill, off by default). Ships in v0.9.0. |
 | 251 | Remove the one-off vault Job file and the hand-made Jobs filedeck-vault-check-2 and -3 | done | FileDeck coordinator thread | | | 2026-11-30 12:00 ICT | The one-off Job filedeck-vault-integrity-manual-20261130 passed at 04:04 ICT: remove its manifest in the next .cluster PR<br>The hand-made Jobs filedeck-vault-check-2 and -3 keep the Argo app OutOfSync: remove them by a proper GitOps route<br>1 Dec 2026: Merged in https://github.com/DynacomSolutions/.cluster/pull/4365 (c52e2c8): removed completed vault-integrity-manual-20261130.yaml manifest. |
 | 252 | A version field on the hub and agents | done | FileDeck coordinator thread | | | 2026-11-30 18:00 ICT | Today no pod reports its version; the image digest is the only version proof<br>Add the version to /api/info on the agents and to a hub info route<br>1 Dec 2026: Merged in https://github.com/DynacomSolutions/filedeck/pull/390 (5e045bf): APP_VERSION reported on agent /api/info and hub GET /api/info. Ships in v0.9.0. |
+| 269 | Prompt for and install FileDeck desktop updates in the app | todo |  |  |  |  | implementation merged. later panel-jump correction unverified https://github.com/DynacomSolutions/filedeck/pull/421 |
+
+## 37. Desktop shell and window management
+
+ETA: 2026-12-12 18:00 ICT
+
+| ID | Task | Status | Owner | Branch | Depends | ETA | Notes |
+|---|---|---|---|---|---|---|---|
+| 268 | Tear off FileDeck tabs and drag panels between desktop or browser windows | todo |  |  |  |  | Implementation merged. Live desktop and browser acceptance unverified https://github.com/DynacomSolutions/filedeck/pull/415 |
+| 271 | Match the native FileDeck shell to the web layout | todo |  |  |  |  | implementation merged. final rendered owner acceptance unverified https://github.com/DynacomSolutions/filedeck/pull/420 |
+
+## 38. Android distribution
+
+ETA: 2026-12-12 18:00 ICT
+
+| ID | Task | Status | Owner | Branch | Depends | ETA | Notes |
+|---|---|---|---|---|---|---|---|
+| 270 | Publish the FileDeck name and icon in Google Play through CI | done |  |  |  |  | Merged into main. https://github.com/DynacomSolutions/filedeck/pull/414 |
+
+## 39. Desktop file access and sharing
+
+ETA: 2026-12-12 18:00 ICT
+
+| ID | Task | Status | Owner | Branch | Depends | ETA | Notes |
+|---|---|---|---|---|---|---|---|
+| 272 | Browse the local device by default and opt in to sharing per server | todo |  |  |  |  | implementation merged. final rendered owner acceptance unverified https://github.com/DynacomSolutions/filedeck/pull/420 |
