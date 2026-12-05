@@ -43,7 +43,7 @@ function fakeReview(calls: object[] = []): PostReview {
   };
 }
 const ALLOW = ["agents/worker"];
-async function hub(calls: object[] = [], audit: string[] = []) {
+async function hub(calls: object[] = [], audit: string[] = [], now?: () => number) {
   const made = makeAgent(loadConfig({ FILEDECK_ROOT: tmp, FILEDECK_NODE: "t", FILEDECK_AGENT_TOKEN: "agent-secret" } as never));
   agents.push(made as unknown as { close(): Promise<void> });
   const agent = await open(made as never);
@@ -51,7 +51,7 @@ async function hub(calls: object[] = [], audit: string[] = []) {
     loadConfig({ FILEDECK_MODE: "hub", FILEDECK_STATIC: tmp, FILEDECK_AGENT_TOKEN: "agent-secret", FILEDECK_K8S_ALLOW: ALLOW.join(","), NODES: `n=http://127.0.0.1:${(agent.address() as AddressInfo).port}` } as never),
     undefined,
     (l) => audit.push(l),
-    { k8sReview: fakeReview(calls) },
+    { k8sReview: fakeReview(calls), now },
   );
   return (p: string, token: string, method = "GET") => h.request(p, { method, headers: { "x-filedeck-token": token } });
 }
@@ -73,6 +73,28 @@ test("rejected, wrong audience and unreviewable tokens answer 401", async () => 
   assert.equal((await req("/api/nodes/n/api/du?path=/d", jwt(farExp, "bad"))).status, 401);
   assert.equal((await req("/api/nodes/n/api/du?path=/d", jwt(farExp, "aud"))).status, 401);
   assert.equal((await req("/api/nodes/n/api/du?path=/d", "not-a-jwt")).status, 401);
+});
+
+test("a token block audits an uncached refusal without reviewing it and permits a cached valid token", async () => {
+  const calls: object[] = [];
+  const audit: string[] = [];
+  const now = Date.now();
+  const req = await hub(calls, audit, () => now);
+  const route = "/api/info";
+  const valid = jwt(farExp);
+  assert.equal((await req(route, valid)).status, 200);
+  for (let i = 0; i < 5; i++) assert.equal((await req(route, "invalid")).status, 401);
+
+  const denied = await req(route, jwt(farExp, "uncached"));
+  assert.equal(denied.status, 429);
+  assert.equal(denied.headers.get("retry-after"), "1");
+  const refusal = audit.map((line) => JSON.parse(line)).find((line) => line.auth === "k8s" && line.status === 429);
+  assert.equal(refusal?.route, route);
+  assert.equal(refusal?.caller, null);
+  assert.equal(refusal?.reason, "Too many failed token attempts.");
+  assert.equal(calls.length, 1);
+  assert.equal((await req(route, valid)).status, 200);
+  assert.equal(calls.length, 1);
 });
 
 test("a ServiceAccount outside the allowlist answers 403", async () => {
@@ -120,6 +142,34 @@ test("an API server failure is not cached", async () => {
   const t = jwt(farExp);
   assert.equal((await review(t)).ok, false);
   assert.equal((await review(t)).ok, true);
+});
+
+test("the reviewer bounds distinct reviews and coalesces pending reviews for the same token", async () => {
+  const calls: object[] = [];
+  const respond = fakeReview(calls);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const review = createReviewer({ allow: ALLOW, audience: "filedeck", api: "", tokenFile: "", caFile: "" }, async (body) => {
+    const answer = await respond(body);
+    await gate;
+    return answer;
+  });
+  const tokens = Array.from({ length: 24 }, (_, i) => jwt(farExp, String(i)));
+  const reviews = tokens.map((token) => review(token));
+  const duplicate = review(tokens[0]!);
+  try {
+    assert.equal(calls.length, 8);
+    for (const refused of reviews.slice(8)) {
+      assert.deepEqual(await refused, { ok: false, status: 503, reason: "TokenReview capacity reached." });
+    }
+  } finally {
+    release();
+  }
+  assert.ok((await Promise.all(reviews.slice(0, 8))).every((result) => result.ok));
+  assert.deepEqual(await duplicate, await reviews[0]);
+  assert.equal(calls.length, 8);
+  assert.equal((await review(tokens[8]!)).ok, true);
+  assert.equal(calls.length, 9);
 });
 
 test("a namespace wildcard allows every ServiceAccount in it", async () => {

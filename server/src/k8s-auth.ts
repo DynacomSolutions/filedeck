@@ -18,12 +18,13 @@ export interface K8sAuthConfig {
   caFile: string;
 }
 
-export type Reviewed = { ok: true; namespace: string; name: string } | { ok: false; status: 401 | 403; reason: string; who?: string };
+export type Reviewed = { ok: true; namespace: string; name: string } | { ok: false; status: 401 | 403 | 429 | 503; reason: string; who?: string };
 export type PostReview = (body: object) => Promise<{ status: number; json: unknown }>;
 
 const MAX_TTL_MS = 5 * 60_000;
 const DENY_TTL_MS = 30_000;
 const MAX_ENTRIES = 1000;
+const MAX_PENDING = 8;
 
 /** A projected token is a JWT: three base64url parts. */
 export const looksLikeJwt = (t: string): boolean => /^[\w-]+\.[\w-]+\.[\w-]*$/.test(t);
@@ -56,6 +57,7 @@ export function defaultPost(cfg: K8sAuthConfig): PostReview {
         },
         (res) => {
           const chunks: Buffer[] = [];
+          res.on("error", reject);
           res.on("data", (c: Buffer) => chunks.push(c));
           res.on("end", () => {
             try {
@@ -74,13 +76,8 @@ export function defaultPost(cfg: K8sAuthConfig): PostReview {
 
 export function createReviewer(cfg: K8sAuthConfig, post: PostReview = defaultPost(cfg), now: () => number = Date.now) {
   const cache = new Map<string, { until: number; result: Reviewed }>();
-  return async (token: string): Promise<Reviewed> => {
-    const key = createHash("sha256").update(token).digest("hex");
-    const hit = cache.get(key);
-    if (hit) {
-      if (hit.until > now()) return hit.result;
-      cache.delete(key);
-    }
+  const pending = new Map<string, Promise<Reviewed>>();
+  async function reviewUncached(token: string, key: string): Promise<Reviewed> {
     const remember = (result: Reviewed, until: number) => {
       if (cache.size >= MAX_ENTRIES) cache.delete(cache.keys().next().value as string);
       cache.set(key, { until, result });
@@ -103,6 +100,25 @@ export function createReviewer(cfg: K8sAuthConfig, post: PostReview = defaultPos
     const [, namespace, name] = m as unknown as [string, string, string];
     if (!allowed(cfg.allow, namespace, name)) return deny(403, "ServiceAccount is not allowed", `${namespace}/${name}`);
     return remember({ ok: true, namespace, name }, Math.min(expiryMs(token) ?? Infinity, now() + MAX_TTL_MS));
+  }
+  return async (token: string, cachedOnly = false): Promise<Reviewed> => {
+    const key = createHash("sha256").update(token).digest("hex");
+    const hit = cache.get(key);
+    if (hit && hit.until <= now()) cache.delete(key);
+    else if (hit && (!cachedOnly || hit.result.ok)) return hit.result;
+    if (cachedOnly) return { ok: false, status: 429, reason: "Too many failed token attempts." };
+
+    const existing = pending.get(key);
+    if (existing) return existing;
+    // Refuse excess requests immediately so no queued review can start after its client is blocked.
+    if (pending.size >= MAX_PENDING) return { ok: false, status: 503, reason: "TokenReview capacity reached." };
+    const call = reviewUncached(token, key);
+    pending.set(key, call);
+    try {
+      return await call;
+    } finally {
+      pending.delete(key);
+    }
   };
 }
 

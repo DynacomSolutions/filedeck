@@ -273,11 +273,12 @@ export function apiTokenAuth(token: string | undefined, account?: () => Identity
     const got = header ?? shares!.unseal(cookie!);
     const shared = shares?.authenticate(got);
     const configured = !!want && timingSafeEqual(digest(got), want);
+    const client = clientOf(c).ip ?? "";
+    const tooMany = (retryAfterMs: number) =>
+      c.json({ error: "Too many failed token attempts." }, 429, { "retry-after": String(Math.ceil(retryAfterMs / 1000)) });
     const limitFailure = () => {
-      const attempt = limiter.failToken(clientOf(c).ip ?? "");
-      if (!attempt.ok) {
-        return c.json({ error: "Too many failed token attempts." }, 429, { "retry-after": String(Math.ceil(attempt.retryAfterMs / 1000)) });
-      }
+      const attempt = limiter.failToken(client);
+      if (!attempt.ok) return tooMany(attempt.retryAfterMs);
     };
     if (shared && shareSession && header !== null && c.req.method === "POST") {
       return c.json({ ok: true }, 200, { "set-cookie": `${SHARE_COOKIE}=${shares!.seal(got)}; ${COOKIE_FLAGS}` });
@@ -289,12 +290,14 @@ export function apiTokenAuth(token: string | undefined, account?: () => Identity
         return limitFailure() ?? inactiveShare(c);
       }
       if (!k8s || !looksLikeJwt(got)) return limitFailure() ?? c.json({ error: "unauthorized" }, 401);
-      const r = await k8s.review(got);
+      const block = limiter.checkToken(client);
+      const r = await k8s.review(got, !block.ok);
       const line = (extra: object) => k8s.sink(JSON.stringify({ audit: true, who: "hub", auth: "k8s", method: c.req.method, route: c.req.path, ...extra }));
       if (!r.ok) {
-        const limited = limitFailure();
+        const limited = !block.ok ? tooMany(block.retryAfterMs) : r.status === 503 ? undefined : limitFailure();
+        line({ status: limited?.status ?? r.status, caller: r.who ?? null, reason: r.reason });
         if (limited) return limited;
-        line({ status: r.status, caller: r.who ?? null, reason: r.reason });
+        if (r.status === 503) return c.json({ error: "Kubernetes token review is busy." }, 503);
         return c.json({ error: r.status === 403 ? "forbidden: this ServiceAccount may not use FileDeck" : "unauthorized" }, r.status);
       }
       const sa = `${r.namespace}/${r.name}`;

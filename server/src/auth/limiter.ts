@@ -67,6 +67,7 @@ export function addressKey(ip: string): string {
 export type NameFamily = "name" | "tailnet";
 const nameKey = (name: string, family: NameFamily = "name") => (family === "tailnet" ? "t:" : "n:") + name.slice(0, MAX_NAME);
 const ipKey = (ip: string) => "i:" + addressKey(ip);
+const tokenKey = (ip: string) => "token:" + addressKey(ip);
 
 /** An attempt counted in advance. `succeed` gives it back: the name is cleared and the address loses this one failure. */
 export interface Reservation {
@@ -104,9 +105,15 @@ export class LoginLimiter {
     };
   }
 
+  checkToken(ip: string): { ok: true } | { ok: false; retryAfterMs: number } {
+    const t = this.now();
+    const retryAfterMs = (this.live(tokenKey(ip), t)?.until ?? t) - t;
+    return retryAfterMs > 0 ? { ok: false, retryAfterMs } : { ok: true };
+  }
+
   /** Count a failed token check separately from sign-in. */
   failToken(ip: string): { ok: true } | { ok: false; retryAfterMs: number } {
-    const key = "token:" + addressKey(ip);
+    const key = tokenKey(ip);
     const t = this.now();
     const retryAfterMs = (this.live(key, t)?.until ?? t) - t;
     if (retryAfterMs > 0) return { ok: false, retryAfterMs };
