@@ -86,6 +86,18 @@ test("chmod on one entry, with guards", async () => {
   assert.equal(fs.statSync(path.join(outside, "target.txt")).mode & 0o777, 0o600);
 });
 
+test("chown by name resolves accounts in a large passwd file", async () => {
+  const passwd = path.join(tmp, "etc/passwd");
+  const original = fs.readFileSync(passwd, "utf8");
+  try {
+    fs.writeFileSync(passwd, "#".repeat(1024 * 1024) + "\n" + original);
+    const response = await post("/api/fs/perms", { path: "/tree/a.txt", owner: "tester" });
+    assert.equal(response.status, 200, await response.text());
+  } finally {
+    fs.writeFileSync(passwd, original);
+  }
+});
+
 test("recursive chmod is a job, scoped, and does not follow links or touch the trash store", async () => {
   fs.chmodSync(path.join(tmp, "tree/.filedeck-trash/x/data"), 0o600);
   fs.chmodSync(path.join(tmp, "tree/.filedeck-trash/x"), 0o700);

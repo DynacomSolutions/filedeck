@@ -18,27 +18,31 @@ import type { FillHost } from "./group-fill.ts";
 
 const bad = (m: string) => new ops.FsError(400, m);
 
+async function readConsumerPasswd(root: string, real: string): Promise<string> {
+  const limit = 1024 * 1024;
+  const handle = await openChecked(root, real, C.O_RDONLY | C.O_NONBLOCK);
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size > limit) return "";
+    const buffer = Buffer.allocUnsafe(stat.size);
+    let used = 0;
+    while (used < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, used, buffer.length - used, used);
+      if (!bytesRead) break;
+      used += bytesRead;
+    }
+    return buffer.toString("utf8", 0, used);
+  } finally {
+    await handle.close();
+  }
+}
+
 /** id -> name from the host's own passwd/group (read through the confined resolver, never the container's). */
-async function nameTable(root: string, file: "passwd" | "group"): Promise<Map<number, string>> {
+async function nameTable(root: string, file: "passwd" | "group", forConsumer = false): Promise<Map<number, string>> {
   const m = new Map<number, string>();
   try {
-    const limit = 1024 * 1024;
-    const handle = await openChecked(root, resolveRead(root, `/etc/${file}`).real, C.O_RDONLY | C.O_NONBLOCK);
-    let text: string;
-    try {
-      const stat = await handle.stat();
-      if (!stat.isFile() || stat.size > limit) return m;
-      const buffer = Buffer.allocUnsafe(stat.size);
-      let used = 0;
-      while (used < buffer.length) {
-        const { bytesRead } = await handle.read(buffer, used, buffer.length - used, used);
-        if (!bytesRead) break;
-        used += bytesRead;
-      }
-      text = buffer.toString("utf8", 0, used);
-    } finally {
-      await handle.close();
-    }
+    const { real } = resolveRead(root, `/etc/${file}`);
+    const text = forConsumer ? await readConsumerPasswd(root, real) : await fs.readFile(real, "utf8");
     for (const line of text.split("\n")) {
       const f = line.split(":");
       if (f.length < 3 || line.startsWith("#")) continue;
@@ -730,7 +734,7 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
         ? await sizes.largestStoredChildren(largest.path, stat.dev, check)
         : { entries: [], truncated: false };
       if (!nested) return c.json({ state: "unavailable", ...empty });
-      const users = await nameTable(cfg.root, "passwd");
+      const users = await nameTable(cfg.root, "passwd", true);
       const withOwner = (entries: typeof direct.entries) => Promise.all(entries.map(async ({ ino, ...entry }) => {
         let s;
         try {
