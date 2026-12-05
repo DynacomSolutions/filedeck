@@ -123,6 +123,31 @@ test("Postgres integration: concurrent migration and restricted runtime", {
         }
       });
 
+      await t.test("unsafe synchronous commit closes startup and root revocation", async () => {
+        const runtimeConnection = loadPostgresConnection(env);
+        const { rows: [db] } = await migrator.query<{ name: string }>("SELECT current_database() AS name");
+        const database = escapeIdentifier(db!.name);
+        await migrator.query(`ALTER DATABASE ${database} SET synchronous_commit = off`);
+        try {
+          await assert.rejects(openPostgresRuntime(runtimeConnection), /cannot verify synchronous authentication commits/);
+        } finally {
+          await migrator.query(`ALTER DATABASE ${database} RESET synchronous_commit`);
+        }
+        const unsafe: PostgresDatabase = {
+          ...runtime,
+          transaction: (run) => runtime.transaction(async (tx) => {
+            await tx.query("SET LOCAL synchronous_commit = off");
+            return run(tx);
+          }),
+        };
+        const switches = postgresRootSwitches(unsafe, { idleMs: 1, maxMs: 1, maxSwitchMs: 1, isAdmin: () => true });
+        await assert.rejects(switches.clear("unsafe", 1n), /cannot verify synchronous authentication commits/);
+        await authChangeTransaction(runtime, async (tx) => {
+          const { rows } = await tx.query("SHOW synchronous_commit");
+          assert.deepEqual(rows, [{ synchronous_commit: "on" }]);
+        });
+      });
+
       await t.test("two hubs recover the root switch and delayed revocation preserves its replacement", async () => {
         const peer = await openPostgresRuntime(loadPostgresConnection(env));
         const name = "switch-probe";

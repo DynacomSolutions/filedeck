@@ -1,14 +1,20 @@
 import type { ActiveRootSwitch, HubAuthStore, RootSwitchEnd } from "./auth.ts";
-import type { PostgresDatabase, PostgresSession } from "./postgres.ts";
+import { checkPostgresAuthDurability, type PostgresDatabase, type PostgresSession } from "./postgres.ts";
 import { AUTH_CHANGE_LOCK } from "./schema.ts";
 
 /** Use for each auth transaction that publishes changes. This lock stays held through commit. */
-export function authChangeTransaction<T>(db: PostgresDatabase, run: (tx: PostgresSession) => Promise<T>): Promise<T> {
-  return db.transaction(async (tx) => {
+export async function authChangeTransaction<T>(db: PostgresDatabase, run: (tx: PostgresSession) => Promise<T>): Promise<T> {
+  const result = await db.transaction(async (tx) => {
     await tx.query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
     await tx.query("SELECT pg_advisory_xact_lock($1::bigint)", [AUTH_CHANGE_LOCK]);
-    return run(tx);
+    await checkPostgresAuthDurability(tx);
+    await tx.query("SET LOCAL synchronous_commit = on");
+    const value = await run(tx);
+    await checkPostgresAuthDurability(tx);
+    return value;
   });
+  await checkPostgresAuthDurability(db);
+  return result;
 }
 
 type RootSession = { name: string; root_switch_id: string | null; as_root_until: string | null; now: string; created: string };
@@ -38,6 +44,7 @@ export function postgresRootSwitches(db: PostgresDatabase, options: {
     return row && options.isAdmin(row.name) ? row : undefined;
   };
   const active = async (key: string): Promise<ActiveRootSwitch | undefined> => {
+    await checkPostgresAuthDurability(db);
     const row = await live(db, key);
     if (!row?.root_switch_id || row.as_root_until === null) return undefined;
     const until = Number(row.as_root_until);

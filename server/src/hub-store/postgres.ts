@@ -113,6 +113,18 @@ export async function checkPostgresOwnership(session: PostgresSession): Promise<
   if (rows[0]?.valid !== true) throw new Error("FileDeck Postgres objects must belong to the migrator");
 }
 
+/** CNPG must verify the failover quorum before it exposes a promoted primary. */
+export async function checkPostgresAuthDurability(session: PostgresSession): Promise<void> {
+  const { rows } = await session.query<{ valid: boolean }>(`
+    SELECT NOT pg_is_in_recovery() AND current_setting('transaction_read_only') = 'off'
+      AND current_setting('synchronous_commit') IN ('on', 'remote_apply')
+      AND current_setting('synchronous_standby_names') ~*
+        '^ANY[[:space:]]+1[[:space:]]*\\([[:space:]]*"?[a-z0-9_-]+"?[[:space:]]*,[[:space:]]*"?[a-z0-9_-]+"?[[:space:]]*\\)[[:space:]]*$'
+      AS valid
+  `);
+  if (rows[0]?.valid !== true) throw new Error("FileDeck Postgres cannot verify synchronous authentication commits");
+}
+
 /** Run at startup and during readiness checks through the writable pooler. */
 export async function checkPostgresSchema(session: PostgresSession): Promise<void> {
   const { rows } = await session.query<{ valid: boolean }>(`
@@ -124,6 +136,7 @@ export async function checkPostgresSchema(session: PostgresSession): Promise<voi
   if (rows[0]?.valid !== true || !await runtimeRoleAllowed(session)) {
     throw new Error("FileDeck Postgres needs a restricted runtime login on a writable database");
   }
+  await checkPostgresAuthDurability(session);
   await checkPostgresOwnership(session);
   const versions = await schemaVersions(session);
   if (versions.length !== migrations.length || versions.some((version, i) => version !== migrations[i]?.version)) {
