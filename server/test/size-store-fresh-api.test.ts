@@ -26,7 +26,8 @@ test("GET /api/du: a watched tree whose rows are fresh is answered without a job
   const aux = path.join(tmp, "api-aux");
   fs.mkdirSync(aux);
   const h = readyHelper(aux);
-  const app = createAgent(loadConfig({ FILEDECK_ROOT: root, FILEDECK_NODE: "t", FILEDECK_INDEX_DIR: aux, FILEDECK_FANWATCH: h.f, FILEDECK_PROC_MOUNTS: h.mounts, FILEDECK_HANDOVER_MS: "100" } as never));
+  // A concurrent mount scan takes an overlapping lock and makes the cached answer stale.
+  const app = createAgent(loadConfig({ FILEDECK_ROOT: root, FILEDECK_NODE: "t", FILEDECK_INDEX_DIR: aux, FILEDECK_FANWATCH: h.f, FILEDECK_PROC_MOUNTS: h.mounts, FILEDECK_HANDOVER_MS: "100", FILEDECK_MOUNT_FILL: "off" } as never));
   agents.push(app as unknown as { close(): Promise<void> });
   (app as unknown as { startWatcher(): void }).startWatcher();
   const jobs = async () => ((await (await app.request("/api/jobs")).json()) as { jobs: { kind: string }[] }).jobs.length;
