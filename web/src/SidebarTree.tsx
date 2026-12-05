@@ -11,6 +11,7 @@ import { addBookmark, bookmarkLabel, isBookmarked, removeBookmark, useBookmarks,
 import { copyText } from "./clipboard";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { Tip } from "./Tooltip";
+import { DiskAlert, DriveHistory } from "./DiskHistory";
 import { useSettings } from "./settings";
 import { EXPANDED_KEY, ancestorPaths, elide, flatten, folderSizes, heldIds, hold, isOpen, navigate, parseExpanded, rovingId, serverUsage, setOpen, shownOpen, usagePct, type ExpandState, type Held, type FolderSize, type TreeNodeBase, type Usage } from "./sidebarTree";
 
@@ -122,9 +123,11 @@ export function Popover({ t }: { t: TNode }) {
         <>
           <span>{fmtSize(t.usage.used)} of {fmtSize(t.usage.total)} used ({usagePct(t.usage)}%){t.mount && ` · ${fmtSize(t.mount.free)} free`}</span>
           <UsageBar usage={t.usage} />
+          {t.mount?.alert === "high" && <span>High disk usage</span>}
           {t.mount && <UnaccountedSpace mount={t.mount} />}
         </>
       )}
+      {t.mount && t.node && <DriveHistory node={t.node} mount={t.mount.mountpoint} />}
       {t.size === "unknown" && <span>size not calculated yet</span>}
       {known(t.size) && (
         <>
@@ -467,6 +470,7 @@ export function SideTree({ nodesState, current, onOpen, onTrash, onShare }: { no
           <span className="st-icon" aria-hidden="true">{t.icon}</span>
           {/* names and granted paths may hold bidi characters: each label is isolated from the text around it */}
           <span className="st-label"><bdi>{t.label}</bdi></span>
+          {t.mount?.alert === "high" && <DiskAlert />}
           {t.extra}
           {t.offline && <span className="muted st-sub">offline</span>}
           {known(t.size) && <span className="muted st-sub">{fmtSize(known(t.size)!.used)}</span>}

@@ -1,7 +1,7 @@
 //! The view of each tab kind: the ledger file table, sizes, disks, cleanup, the server list,
 //! the Add Server form and Settings. [`crate::ui`] draws the chrome around them.
 
-use fd_client::{FsEntry, MountInfo, format_bytes};
+use fd_client::{DiskHistory, FsEntry, MountInfo, format_bytes};
 use rune::{Align, El, ScrollSpec, col, edit_access, el, row, text};
 
 use crate::config::SidePanelPosition;
@@ -1074,6 +1074,40 @@ fn unaccounted_space(m: &MountInfo) -> Option<String> {
     ))
 }
 
+fn disk_history_table(history: &DiskHistory, p: &Palette) -> El {
+    let mut list = col().w_full().gap(4.0);
+    if let Some(delta) = history.delta {
+        let sign = if delta < 0 {
+            "−"
+        } else if delta > 0 {
+            "+"
+        } else {
+            ""
+        };
+        list = list.child(muted(
+            format!("{sign}{} in 24 hours", format_bytes(delta.unsigned_abs())),
+            p,
+        ));
+    }
+    if history.points.is_empty() {
+        return list.child(muted("No samples in the last 24 hours", p));
+    }
+    let cells = |time: &str, used: &str| {
+        row()
+            .w_full()
+            .gap(16.0)
+            .child(line(time, SMALL, p.fg).grow(1.0))
+            .child(line(used, SMALL, p.fg))
+    };
+    list = list.child(cells("Time (UTC)", "Used"));
+    for point in &history.points {
+        let minutes = (point.time / 60_000) % (24 * 60);
+        let time = format!("{:02}:{:02}", minutes / 60, minutes % 60);
+        list = list.child(cells(&time, &format_bytes(point.used)));
+    }
+    list
+}
+
 fn pressure(c: &Tcx, p: &Palette) -> El {
     let v = c.v;
     let mut list = col().w_full().gap(8.0);
@@ -1091,6 +1125,20 @@ fn pressure(c: &Tcx, p: &Palette) -> El {
     for m in &v.mounts {
         let used = m.used();
         let frac = used as f32 / m.total_bytes.max(1) as f32;
+        let mut heading = row()
+            .w_full()
+            .gap(10.0)
+            .items_center()
+            .child(glyph(&icons::DISK, 18.0, p.accent_text))
+            .child(line(&m.path, CELL_BOLD, p.fg).grow(1.0));
+        if m.high() {
+            heading = heading.child(
+                text("!")
+                    .font(CELL_BOLD)
+                    .color(p.danger)
+                    .label("High disk usage"),
+            );
+        }
         let mut drive = col()
             .key(c.k(&format!("disk-{}", m.path)))
             .w_full()
@@ -1101,17 +1149,11 @@ fn pressure(c: &Tcx, p: &Palette) -> El {
             .border(1.0, p.border)
             .gap(6.0)
             .child(
-                row()
-                    .w_full()
-                    .gap(10.0)
-                    .items_center()
-                    .child(glyph(&icons::DISK, 18.0, p.accent_text))
-                    .child(line(&m.path, CELL_BOLD, p.fg).grow(1.0))
-                    .child(
-                        text(format!("{:.0}% used", frac * 100.0))
-                            .font(CELL)
-                            .color(p.fg_soft),
-                    ),
+                heading.child(
+                    text(format!("{:.0}% used", frac * 100.0))
+                        .font(CELL)
+                        .color(p.fg_soft),
+                ),
             )
             .child(bar(frac, p, 6.0))
             .child(muted(
@@ -1132,6 +1174,27 @@ fn pressure(c: &Tcx, p: &Palette) -> El {
                 "This can include deleted but open files, space held by other mounts, or data not scanned yet.",
                 p,
             ));
+        }
+        if !local {
+            let mount = m.path.clone();
+            drive = drive.child(
+                button(
+                    &c.k(&format!("disk-history-{mount}")),
+                    "Used over time",
+                    Kind::Secondary,
+                    p,
+                )
+                .on_press(act(c.tid, move |s: &mut AppState| {
+                    s.toggle_disk_history(&mount)
+                })),
+            );
+            if v.disk_history_mount.as_deref() == Some(m.path.as_str()) {
+                drive = drive.child(match &v.disk_history {
+                    Some(Ok(history)) => disk_history_table(history, p),
+                    Some(Err(_)) => muted("Disk history unavailable", p),
+                    None => muted("Loading disk history…", p),
+                });
+            }
         }
         list = list.child(drive);
     }

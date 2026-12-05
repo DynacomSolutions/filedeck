@@ -501,7 +501,7 @@ export class VaultSwitch implements VaultStore {
  * Readiness: a real warm check (`warm`: the page shell renders, and the vault answers a read). The first 200 lets this pod ask for the writer role;
  * from the start of a drain it is 503.
  */
-export function registerReadyz(app: Hono, sw: VaultSwitch, warm: () => Promise<void>) {
+export function registerReadyz(app: Hono, sw: VaultSwitch, warm: () => Promise<void>, onReady?: () => void) {
   app.get("/readyz", async (c) => {
     try {
       if (!sw.warm()) return c.text("not ready", 503);
@@ -510,6 +510,7 @@ export function registerReadyz(app: Hono, sw: VaultSwitch, warm: () => Promise<v
       return c.text("not ready", 503);
     }
     sw.readyServed();
+    onReady?.();
     return c.text("ready");
   });
 }

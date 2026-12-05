@@ -11,8 +11,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use fd_client::{
-    Backend, CleanupGroup, ClientError, DiskPressureSnapshot, DuEntry, FsEntry, MountInfo,
-    NodeInfo, TrashJobResponse,
+    Backend, CleanupGroup, ClientError, DiskHistory, DiskPressureSnapshot, DuEntry, FsEntry,
+    MountInfo, NodeInfo, TrashJobResponse,
 };
 use rune::Waker;
 
@@ -45,6 +45,11 @@ pub enum Job {
     Mounts {
         backend: Arc<dyn Backend>,
         ticket: Ticket,
+    },
+    DiskHistory {
+        backend: Arc<dyn Backend>,
+        ticket: Ticket,
+        mount: String,
     },
     /// The disks of this device, for the usage bar of the sidebar. They belong to no tab.
     DeviceMounts {
@@ -99,6 +104,7 @@ pub enum Payload {
     Nodes(Result<Vec<NodeInfo>, ClientError>),
     ServerNodes(String, Result<Vec<NodeInfo>, ClientError>),
     Mounts(Ticket, Result<Vec<MountInfo>, ClientError>),
+    DiskHistory(Ticket, String, Result<DiskHistory, ClientError>),
     DeviceMounts(Result<Vec<MountInfo>, ClientError>),
     /// The sizes of a running walk so far. The final list arrives as [`Payload::Du`].
     DuPart(Ticket, Vec<DuEntry>),
@@ -156,6 +162,14 @@ pub fn execute_into(req: Request, sink: &mut dyn FnMut(Response)) {
         Job::Mounts { backend, ticket } => {
             let r = backend.mounts(&ticket.node);
             give(Payload::Mounts(ticket, r));
+        }
+        Job::DiskHistory {
+            backend,
+            ticket,
+            mount,
+        } => {
+            let result = backend.disk_history(&ticket.node, &mount);
+            give(Payload::DiskHistory(ticket, mount, result));
         }
         Job::List { backend, ticket } => {
             let r = backend.list_dir(&ticket.node, &ticket.path);

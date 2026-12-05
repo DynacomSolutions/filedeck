@@ -32,6 +32,10 @@
 .st-main>.st-bar{flex:none;margin-left:calc((var(--lvl,1) - 1) * (14px + .35rem) + 18px + .35rem)}
 .st-pop{display:flex;flex-direction:column;gap:.15rem;min-width:10rem}.st-pop-tip{opacity:.75;font-weight:400}
 .st-pop .st-bar{background:color-mix(in srgb,currentColor 25%,transparent)}.st-pop .st-bar i{background:currentColor}
+.st-disk-alert{color:var(--danger-text);background:var(--danger-tint);border-radius:50%;min-width:1em;text-align:center;font-weight:700}
+.st-history{width:100%;border-spacing:0;font-variant-numeric:tabular-nums}
+.st-history th,.st-history td{text-align:left;padding:.1rem .25rem}
+.st-history th:last-child,.st-history td:last-child{text-align:right}
 .st-sec .st-icon{display:none}
 .side-scroll .st-row button.st-more{flex:none;width:24px;height:24px;min-height:0;padding:0;margin-right:2px;justify-content:center;color:var(--muted);background:transparent;box-shadow:none;opacity:0;width:24px}
 .st-row:hover button.st-more,.st-row:focus-within button.st-more,.st-row button.st-more:focus-visible{opacity:1}

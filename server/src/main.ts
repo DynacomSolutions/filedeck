@@ -1,4 +1,6 @@
 import type { Server } from "node:http";
+import { homedir } from "node:os";
+import path from "node:path";
 import { serve } from "@hono/node-server";
 import { createAgent } from "./agent.ts";
 import { loadConfig, tailscaleStartup } from "./config.ts";
@@ -23,6 +25,10 @@ if (tailscale.stop) {
 }
 if (cfg.mode === "agent") void initSandbox().then(() => selfCheckTools()); // says once at start-up when helper programs are not confined by the kernel
 if (cfg.mode === "agent") void noReplaceWarning().then((w) => w && console.warn(w)); // says once at start-up when the rename helper is missing
+if (cfg.mode === "hub" && cfg.vaultFile !== ":memory:") {
+  const state = process.env.XDG_STATE_HOME || path.join(homedir(), ".local", "state");
+  cfg.diskHistoryFile ??= path.join(state, "filedeck", "disk-history.sqlite");
+}
 const hub = cfg.mode === "hub" ? createHub(cfg) : undefined;
 const app = hub ?? createAgent(cfg);
 const server = serve({ fetch: app.fetch, hostname: cfg.host, port: cfg.port }, (i) => {
@@ -75,3 +81,5 @@ const stop = installShutdown(servers, async () => { await mcp?.stop(); await (ap
   ...hub ? { untimed: true, afterClose: () => hub.endStreams() } : {},
 });
 for (const sig of ["SIGTERM", "SIGINT"] as const) process.on(sig, stop);
+// A standalone hub can pass the same warm check even when no external readiness probe is configured.
+void hub?.request("/readyz");

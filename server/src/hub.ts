@@ -1,5 +1,9 @@
 import { GroupIO } from "./group-io.ts";
 import { LoopHealth } from "./loop-health.ts";
+import { DiskHistoryStore, DiskSampler, historyRange, readCapacities } from "./disk-history.ts";
+import { DISK_HISTORY_PATH, MOUNT_SAMPLE_HEADER } from "./disk-history-types.ts";
+import { mountInGrants } from "./grant-guard.ts";
+import type { Mount } from "./mounts.ts";
 import { APP_VERSION } from "./version.ts";
 import { loadGroupRulesByNode } from "./group-rules.ts";
 import type { AgentGroups } from "./group-agent.ts";
@@ -84,7 +88,7 @@ export interface Target {
 /** The header the hub sets for the agent with the client address it saw itself; any copy a client sends is dropped. */
 export const CLIENT_HEADER = "x-filedeck-client";
 /** The client's copies of these are dropped: the hub sets its own (the user header is signed per node, see withAgentToken). */
-const HOP = new Set([CLIENT_HEADER, USER_HEADER, "connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "proxy-authorization", "proxy-authenticate", "host", "content-length"]);
+const HOP = new Set([CLIENT_HEADER, USER_HEADER, MOUNT_SAMPLE_HEADER, "connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "proxy-authorization", "proxy-authenticate", "host", "content-length"]);
 
 /** A copy of `init` without a Cookie header. */
 function withoutCookie(init: RequestInit | undefined): RequestInit {
@@ -373,9 +377,12 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   let closed = false;
   let push: { store: PushStore; watch: PushWatch; listJobs: (who: Identity | undefined) => Promise<SourcedJob[]> } | undefined;
   const health = new LoopHealth();
+  const diskHistory = new DiskHistoryStore(cfg.diskHistoryFile ?? ":memory:", cfg.diskHistory);
   app.close = async () => {
     closed = true;
     health.close();
+    await diskSampler.stop();
+    diskHistory.close();
     await push?.watch.stop();
     push?.store.close();
     app.streams?.close();
@@ -455,6 +462,29 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     });
   }
   const nodeNames = new Set(cfg.nodes.map((n) => n.name));
+  const probe = nodeProbe();
+  const diskSampler = new DiskSampler({
+    store: diskHistory,
+    intervalMs: cfg.diskHistory.intervalMs,
+    nodes: [...nodeNames],
+    writer: () => vault.tryAcquire(),
+    now: opts?.now,
+    read: async (name, signal) => {
+      const node = cfg.nodes.find((n) => n.name === name)!;
+      if (!await probe(name, node.url, signal) || signal.aborted) return;
+      const init = withAgentToken({
+        headers: { [MOUNT_SAMPLE_HEADER]: "1" },
+        signal: AbortSignal.any([signal, AbortSignal.timeout(45_000)]),
+      }, cfg.agentToken, name);
+      const res = await agentFetch(node.url + "/api/mounts?all=1", init);
+      if (!res.ok) {
+        await res.body?.cancel();
+        return;
+      }
+      return readCapacities(await res.json());
+    },
+    log: (reason) => console.error("disk history:", reason),
+  });
   /**
    * What the presence cache says of a system account on a node. A stale answer still counts; a refresh is started in the background
    * when one is due, and no request waits for it here (only /api/nodes waits, at most 2 s).
@@ -521,7 +551,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   app.get("/healthz", (c) => c.text("ok"));
   app.endStreams = () => longStreams.end();
   // more metric lines, added by parts of the hub that start later (the MCP server)
-  const extraMetrics: (() => string[])[] = [];
+  const extraMetrics: (() => string[])[] = [() => diskHistory.metricLines(nodeNames)];
   const metrics = new Hono().get("/metrics", async (c) => c.text([...(await health.lines()), ...groupIO.metricLines(), ...extraMetrics.flatMap((f) => f()), ""].join("\n")));
   if (cfg.hubMetricsPort) app.get("/metrics", (c) => c.notFound());
   else app.route("/", metrics);
@@ -533,10 +563,35 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   // pod ask the old one for the vault writer role; from the start of a drain it is 503 (see `leave`).
   registerReadyz(app, vault, async () => {
     await renderShell();
-  });
+  }, () => userContext.exit(() => diskSampler.start()));
   if (cfg.hubMetricsPort) registerPeerRoutes(metrics, vault);
   extraMetrics.push(() => vault.metricLines());
-  app.leave = async () => vault.drain();
+  app.leave = async () => {
+    const stopped = diskSampler.stop();
+    vault.drain();
+    await stopped;
+  };
+
+  app.get(DISK_HISTORY_PATH, async (c) => {
+    const { node, mount } = c.req.query();
+    const range = historyRange(c.req.query(), cfg.diskHistory.intervalMs);
+    if (!node || !mount?.startsWith("/") || !range) return c.json({ error: "node, mount and a bounded range of up to 2000 points are required" }, 400);
+    if (!nodeNames.has(node) || !mayUse(node)) return noNode(c);
+    const id = currentUser();
+    if (id?.kind === "virt" && !mountInGrants(mount, id.nodes[node]!.grants)) return noAccess(c);
+    if (id?.kind === "sys") {
+      // Check the mount path as the caller, without a capacity probe or a scan.
+      try {
+        const signal = AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(8000)]);
+        const res = await callNode(node, "/api/fs/stat?" + new URLSearchParams({ path: mount }), { signal });
+        await res.body?.cancel();
+        if (!res.ok) return noAccess(c);
+      } catch {
+        return c.json({ error: "agent unreachable" }, 502);
+      }
+    }
+    return c.json(diskHistory.history(node, mount, range), 200, { "Cache-Control": "no-store" });
+  });
 
   app.get("/api/groups", async (c) => {
     // An administrator, the read-only token and sign-in off get every group. Any other account gets what it may open on the nodes it may
@@ -567,7 +622,6 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     return c.json(await groupIO.join(nodes, unavailable, c.get("storageSizesOnly")), 200);
   });
 
-  const probe = nodeProbe();
   app.get("/api/nodes", async (c) => {
     // a system account sees only the machines where it exists: wait (at most 2 s) for answers that are missing or old
     const id = currentUser();
@@ -1143,6 +1197,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
       // the zip download that redeems a one-use ticket must not be sent twice
       ...(c.req.method === "GET" && rest === "/api/fs/zip" && url.searchParams.has("ticket") ? { replay: false } : {}),
     };
+    if (agentPath === "/api/mounts") (init.headers as Headers).set("accept-encoding", "identity");
     stripBrowserContext(init.headers as Headers); // judged above; the agent sees a hub call
     if (cfg.auth) (init.headers as Headers).delete("cookie"); // the session stays with the hub (network sources too)
     // who is asking, as this hub saw it (the last hop of the forwarded chain behind a proxy, else the socket's peer: what the audit log records)
@@ -1168,6 +1223,18 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
       }
       const r = await target.fetch((viewRest ?? rest) + url.search, init);
       const type = (r.headers.get("content-type") ?? "").toLowerCase();
+      if (c.req.method === "GET" && agentPath === "/api/mounts" && nodeNames.has(node) && r.ok && type.startsWith("application/json")) {
+        const body = await r.json() as { mounts: Mount[] };
+        const mounts = body.mounts.map((m) => {
+          const alert = diskHistory.alert(node, m);
+          return alert ? { ...m, alert } : m;
+        });
+        const headers = clean(r.headers, false);
+        headers.delete("content-encoding");
+        headers.delete("etag");
+        headers.set("cache-control", "no-store");
+        return cut(Response.json({ ...body, mounts }, { status: r.status, headers }));
+      }
       // an answer that never ends by itself (an event stream, the change feed, the disk pressure feed): the drain ends it. Any other answer, a finite NDJSON listing
       // or search included, is left to finish.
       const endless = type.startsWith("text/event-stream") || (type.startsWith("application/x-ndjson") && (isChanges || agentPath === DISK_PRESSURE_STREAM_PATH));
