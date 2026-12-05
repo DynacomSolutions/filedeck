@@ -382,6 +382,11 @@ export class Jobs {
     });
   }
 
+  /** Null means the shared store could not confirm the job's state. */
+  stateOf(id: string): JobState | undefined | null {
+    return this.jobs.get(id)?.state ?? this.shared?.store.stateOf(id, this.shared.scope);
+  }
+
   /** The account that started a job (`create`'s `owner`), of this process or only in the shared store; undefined for none or an unknown id. */
   ownerOf(id: string): string | undefined {
     const j = this.jobs.get(id);
@@ -615,12 +620,15 @@ export class Jobs {
    * A person (or the CLI) joined a job of the lowest priority: the job takes their origin, so it no longer waits behind other jobs, and the queue is looked at
    * again. A job that is not live, or has that origin already, is left alone.
    */
-  setOrigin(id: string, origin: JobOrigin): void {
+  setOrigin(id: string, origin: JobOrigin): JobView | undefined {
     const j = this.jobs.get(id);
-    if (!j || !live(j.state) || j.origin === origin) return;
-    j.origin = origin;
-    this.save(j);
-    this.pump();
+    if (!j || !live(j.state) || this.stopping) return;
+    if (j.origin !== origin) {
+      j.origin = origin;
+      this.save(j);
+      this.pump();
+    }
+    return this.view(j);
   }
 
   /** A job of the lowest priority: it never takes a slot that another job waits for (see `pump`). */

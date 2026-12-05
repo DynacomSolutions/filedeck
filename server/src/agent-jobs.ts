@@ -47,13 +47,22 @@ const MAX_FOLLOWED = 1024;
 /** Per root job, the accounts other than its owner who may follow it (their size or du request joined its scan). Shared by the size and job routes. */
 export class Followers {
   private readonly by = new Map<string, Map<string, string | undefined>>();
-  constructor(private readonly jobs: Pick<Jobs, "ownerOf" | "get">) {}
+  constructor(private readonly jobs: Pick<Jobs, "ownerOf" | "get" | "stateOf">) {}
   add(owner: string, id: string, sizePath?: string): void {
     if (this.jobs.ownerOf(id) === owner) return;
-    if (this.by.size >= MAX_FOLLOWED) for (const k of this.by.keys()) if (!this.jobs.get(k)) this.delete(k);
-    if (this.by.size >= MAX_FOLLOWED) this.delete(this.by.keys().next().value!);
     let paths = this.by.get(id);
-    if (!paths) this.by.set(id, (paths = new Map()));
+    if (!paths) {
+      if (this.by.size >= MAX_FOLLOWED) {
+        for (const k of this.by.keys()) {
+          const state = this.jobs.stateOf(k);
+          if (state === null || state === "queued" || state === "running") continue;
+          this.delete(k);
+          break;
+        }
+        if (this.by.size >= MAX_FOLLOWED) throw new FsError(503, "too many jobs are being followed");
+      }
+      this.by.set(id, (paths = new Map()));
+    }
     paths.set(owner, sizePath ?? paths.get(owner));
   }
   sizesFor(owner: string): JobView[] {

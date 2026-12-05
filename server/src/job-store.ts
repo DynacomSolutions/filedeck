@@ -1,3 +1,4 @@
+import type { JobState } from "./jobs.ts";
 import fs from "node:fs";
 import path from "node:path";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
@@ -131,6 +132,11 @@ export class JobStore {
   /** When a client was last recorded for the job (0 = never, or unknown). */
   seenAt(id: string, scope: string): number {
     return this.run("SELECT seen_at FROM jobs WHERE id=? AND scope=?", (s) => Number((s.get(id, scope) as { seen_at?: number } | undefined)?.seen_at ?? 0), 0);
+  }
+
+  stateOf(id: string, scope: string): JobState | undefined | null {
+    return this.run("SELECT state FROM jobs WHERE id=? AND scope=?",
+      (s) => (s.get(id, scope) as { state: JobState } | undefined)?.state, null);
   }
 
   get(id: string, scope: string): JobRow | undefined {

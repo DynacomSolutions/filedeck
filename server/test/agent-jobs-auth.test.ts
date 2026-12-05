@@ -7,7 +7,8 @@ import path from "node:path";
 import { createAgent } from "../src/agent.ts";
 import { loadConfig } from "../src/config.ts";
 import { signClaim, USER_HEADER, type UserClaim } from "../src/auth/identity.ts";
-import { Jobs } from "../src/jobs.ts";
+import { Jobs, type JobState } from "../src/jobs.ts";
+import { Followers } from "../src/agent-jobs.ts";
 import { JobStore } from "../src/job-store.ts";
 import { SizeStore } from "../src/size-store.ts";
 import { createWorkerApp, JOBS_HEADER } from "../src/worker.ts";
@@ -97,6 +98,27 @@ async function agentBehindHolder(): Promise<{ app: Agent; h: SizeStore }> {
   assert.equal(await h.mayScan(), true, "the holder took the lease");
   return { app: made({}, index, jobsFile).app, h };
 }
+
+test("follower capacity preserves live jobs and reclaims finished jobs", () => {
+  const states = new Map<string, JobState | null>();
+  const followers = new Followers({ ownerOf: () => "sys:alice", get: () => undefined, stateOf: (id) => states.get(id) });
+  for (let i = 0; i < 1024; i++) {
+    const id = String(i);
+    states.set(id, i === 1 ? "queued" : "running");
+    followers.add("sys:bob", id);
+  }
+  followers.add("sys:carol", "0");
+  assert.ok(followers.has("sys:bob", "0"));
+  assert.ok(followers.has("sys:carol", "0"));
+  states.set("0", null); // a temporary shared-store failure cannot confirm the job has finished
+  assert.throws(() => followers.add("sys:bob", "overflow"), { status: 503, message: "too many jobs are being followed" });
+  assert.ok(followers.has("sys:bob", "0"));
+  states.set("1", "done");
+  followers.add("sys:bob", "overflow");
+  assert.equal(followers.has("sys:bob", "1"), false);
+  assert.ok(followers.has("sys:bob", "overflow"));
+  assert.ok(followers.has("sys:bob", "0"));
+});
 
 test("a size job belongs to the account that started it", async () => {
   const { app } = await agentBehindHolder();

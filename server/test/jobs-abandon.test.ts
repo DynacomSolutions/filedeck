@@ -102,6 +102,37 @@ test("a client polling through another process keeps the owner's queued job aliv
   assert.equal(new JobStore(file).get(j.id, "t"), undefined);
 });
 
+test("joining a foreign CLI scan creates one UI job that survives CLI expiry", async () => {
+  const a = agent({ FILEDECK_DU_ABANDON_MS: "50" });
+  const owner = new Jobs(1, 100, undefined, undefined, { store: new JobStore(a.jobsFile), scope: "t" });
+  try {
+    owner.abandonMs = 60_000;
+    const cli = owner.create("du", "t", async () => 1, undefined, never, {
+      origin: "cli", params: { path: "/tree", fresh: false }, createdAt: Date.now() - 1000,
+    });
+    const calculate = async () => {
+      const r = await a.app.request("/api/jobs/size", {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ path: "/tree" }),
+      });
+      assert.equal(r.status, 202);
+      return await r.json() as Job;
+    };
+    const ui = await calculate();
+    assert.notEqual(ui.id, cli.id);
+    assert.equal(ui.origin, "ui");
+    assert.equal((await calculate()).id, ui.id);
+    assert.equal(owner.get(cli.id)?.origin, "cli");
+    // Run the owner's reaper with an expired grace period and no client polls.
+    owner.abandonMs = 50;
+    (owner as unknown as { reap(): void }).reap();
+    assert.equal(owner.get(cli.id), undefined);
+    assert.equal((await settle(a, ui.id)).state, "done");
+  } finally {
+    await owner.interrupt();
+    await a.close();
+  }
+});
+
 test("after a restart a CLI du job whose client was last seen long ago is forgotten, one seen recently or never recorded is adopted, UI jobs are adopted", async () => {
   const a = agent({ FILEDECK_DU_ABANDON_MS: "60000" });
   orphan(a.jobsFile, "q-stale", "queued", "cli", "du", 5_000);

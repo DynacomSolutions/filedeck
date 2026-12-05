@@ -507,16 +507,22 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
 
   // The live size or du job of a path, own, adopted or only in the shared store: a second request joins it instead of queuing another walk.
   // A rescan (`fresh`) only joins a rescan: a cached job would answer it with stale rows.
+  const sameScan = (virtual: string, fresh: boolean) =>
+    (p: { path: string; fresh?: boolean }) => p.path === virtual && (!fresh || p.fresh === true);
   const liveScan = (virtual: string, fresh: boolean) => {
-    const m = (p: { path: string; fresh?: boolean }) => p.path === virtual && (!fresh || p.fresh === true);
+    const m = sameScan(virtual, fresh);
     return jobs.findLive("du", m) ?? jobs.findLive("size", m);
   };
   // A request that joins a scan: a scan of the fill (lowest priority) takes the origin of the person or the CLI that joined it.
   const joinLive = (virtual: string, fresh: boolean, origin: JobOrigin) => {
-    const v = liveScan(virtual, fresh);
-    if (!v || (v.origin !== "groups" && !(v.origin === "cli" && origin === "ui"))) return v;
-    jobs.setOrigin(v.id, origin);
-    return { ...v, origin };
+    const join = (v?: JobView) => {
+      if (!v || (v.origin !== "groups" && !(v.origin === "cli" && origin === "ui"))) return v;
+      // Only the process running the job can change its origin. If it is foreign,
+      // use an existing UI scan or let the caller start one.
+      return jobs.setOrigin(v.id, origin);
+    };
+    const m = sameScan(virtual, fresh);
+    return join(jobs.findLive("du", m)) ?? join(jobs.findLive("size", m));
   };
 
   // This process is stopping (SIGTERM): a job started now would never be run here nor saved for the next process. The client retries (the du CLI waits through 503).
