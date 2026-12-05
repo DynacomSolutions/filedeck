@@ -107,6 +107,83 @@ test("untimed drain with nothing in flight exits at once, and a second signal ex
   keep.destroy();
 });
 
+test("agent SIGTERM withdraws readiness for all pipelined probes on an active connection", { timeout: 30_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "filedeck-agent-drain-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const preload = `
+    import { Server } from "node:http";
+    const emit = Server.prototype.emit;
+    let held;
+    Server.prototype.emit = function (event, ...args) {
+      if (event === "request") {
+        const [req, res] = args;
+        if (req.url === "/hold") {
+          held = res;
+          console.log("agent request held");
+          return true;
+        }
+        if (held && req.url === "/readyz" && req.headers.connection === "close") {
+          held.end("done");
+          held = undefined;
+        }
+      }
+      return emit.call(this, event, ...args);
+    };
+  `;
+  const child = spawn(process.execPath, ["--import", "tsx", "--import", `data:text/javascript,${encodeURIComponent(preload)}`, "src/main.ts"], {
+    cwd: join(import.meta.dirname, ".."),
+    env: {
+      PATH: process.env.PATH,
+      FILEDECK_MODE: "agent",
+      FILEDECK_HOST: "127.0.0.1",
+      FILEDECK_ROOT: dir,
+      FILEDECK_GROUPS_FILL: "off",
+      XDG_STATE_HOME: dir,
+      PORT: "0",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let errors = "";
+  child.stderr.setEncoding("utf8").on("data", (chunk: string) => { errors += chunk; });
+  const exited = once(child, "close");
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await exited;
+  });
+  const lines = createInterface({ input: child.stdout });
+  t.after(() => lines.close());
+  const listening = deferred<number>();
+  const held = deferred();
+  lines.on("line", (line) => {
+    const port = /^filedeck agent listening on :(\d+)/.exec(line)?.[1];
+    if (port) listening.resolve(Number(port));
+    if (line === "agent request held") held.resolve();
+  });
+  const port = await Promise.race([
+    listening.promise,
+    exited.then(([code, signal]) => assert.fail(`agent stopped early (${code ?? signal}): ${errors}`)),
+  ]);
+  const url = `http://127.0.0.1:${port}`;
+  assert.equal((await fetch(url + "/readyz")).status, 200);
+  const socket = createConnection({ port, host: "127.0.0.1" });
+  t.after(() => socket.destroy());
+  let replies = "";
+  socket.setEncoding("utf8").on("data", (chunk: string) => { replies += chunk; });
+  const ended = once(socket, "end");
+  void ended.catch(() => undefined);
+  socket.write("GET /hold HTTP/1.1\r\nHost: localhost\r\n\r\n");
+  await held.promise;
+  assert.equal(child.kill("SIGTERM"), true);
+  await waitForListenerToClose(url, t.signal);
+  socket.write(
+    "GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n" +
+    "GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+  );
+  await ended;
+  assert.deepEqual([...replies.matchAll(/HTTP\/1\.1 (\d+)/g)].map((match) => match[1]), ["200", "503", "503"]);
+  assert.deepEqual(await exited, [0, null], errors);
+});
+
 for (const mcpStarting of [false, true]) {
   test(mcpStarting
     ? "HA SIGTERM while MCP waits for grants withdraws readiness and finishes an admitted request"

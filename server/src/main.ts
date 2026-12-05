@@ -31,7 +31,8 @@ if (cfg.mode === "hub" && cfg.vaultFile !== ":memory:") {
   cfg.diskHistoryFile ??= path.join(state, "filedeck", "disk-history.sqlite");
 }
 const hub = cfg.mode === "hub" ? createHub(cfg) : undefined;
-const app = hub ?? createAgent(cfg);
+const agent = cfg.mode === "agent" ? createAgent(cfg) : undefined;
+const app = (hub ?? agent)!;
 let mcp: Awaited<ReturnType<typeof startMcp>>;
 const mcpStartup = new AbortController();
 // Listener setup and assignment of stop run in the same turn.
@@ -69,10 +70,10 @@ if (metrics) servers.push(metrics);
 // Reserve time after the HA drain deadline to send the final stream frames and close resources.
 // The chart gives the pod 120 seconds, including the 5-second preStop hook.
 const haDrain = hub && cfg.hubHaDrain;
-const stop = installShutdown(servers, async () => { await mcp?.stop(); await (app as { close?: () => Promise<void> }).close?.(); }, {
+const stop = installShutdown(servers, async () => { await mcp?.stop(); await app.close(); }, {
   fenceWrites: hub?.fenceWrites,
   onSignal: () => {
-    const leaving = hub?.leave();
+    const leaving = agent?.leave() ?? hub?.leave();
     if (!mcp) mcpStartup.abort();
     return leaving;
   },
