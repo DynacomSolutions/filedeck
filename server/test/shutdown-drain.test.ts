@@ -38,6 +38,19 @@ const fetchText = (port: number, a: http.Agent, p = "/") =>
     }).on("error", reject),
   );
 
+// A fresh connection can fail before headers while the listener closes.
+async function waitForListenerToClose(url: string, signal: AbortSignal): Promise<void> {
+  for (;;) {
+    const response = await fetch(url + "/healthz", { headers: { Connection: "close" }, signal: signal }).catch((error: NodeJS.ErrnoException) => {
+      const code = (error.cause as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ECONNREFUSED" || code === "ECONNRESET" || code === "UND_ERR_SOCKET") return undefined;
+      throw error;
+    });
+    if (!response) return;
+    await response.text();
+  }
+}
+
 test("untimed drain: it waits for the request in flight with no timer, closes idle connections, and exits when drained", async () => {
   const log: string[] = [];
   let finish!: () => void;
@@ -159,15 +172,7 @@ test("HA SIGTERM finishes an in-flight request, sends the SSE reconnect event an
   const slow = fetch(url + "/api/nodes/n/api/slow");
   await requestStarted.promise;
   assert.equal(child.kill("SIGTERM"), true);
-  // A fresh socket fails once the signal handler has closed the listener.
-  for (;;) {
-    const status = await fetch(url + "/healthz", { headers: { Connection: "close" }, signal: t.signal }).catch((error: NodeJS.ErrnoException) => {
-      if ((error.cause as NodeJS.ErrnoException | undefined)?.code === "ECONNREFUSED") return undefined;
-      throw error;
-    });
-    if (!status) break;
-    await status.text();
-  }
+  await waitForListenerToClose(url, t.signal);
   assert.equal(child.exitCode, null, "the admitted request holds the process open");
   release.resolve();
   assert.equal(await (await slow).text(), "done");
