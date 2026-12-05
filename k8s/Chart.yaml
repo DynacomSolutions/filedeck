@@ -4,3 +4,5 @@ description: Web file manager - per-node agents (hostPath /) plus a hub serving 
 type: application
 version: 0.10.1
 appVersion: "0.10.1"
+annotations:
+  org.opencontainers.image.source: https://github.com/DynacomSolutions/filedeck

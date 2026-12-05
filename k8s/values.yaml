@@ -5,9 +5,9 @@
 fullnameOverride: ""
 
 image:
-  # Public container image; use a pinned tag or immutable digest for production deployments.
+  # Public container image. An empty tag uses the chart's appVersion.
   repository: ghcr.io/dynacomsolutions/filedeck
-  tag: "0.5.5"
+  tag: ""
   # When set, the pods run repository@digest and `tag` is ignored.
   digest: ""
   pullPolicy: IfNotPresent
@@ -145,6 +145,11 @@ vault:
   # entries expire after this many idle seconds (each use renews it) and always after maxHours; "Remember" never expires
   ttlSeconds: 1800
   maxHours: 24
+
+vaultCheck:
+  enabled: true
+  # Argo CD renders without cluster access. Set the claim name after the hub and vault exist.
+  existingClaim: ""
 
 hub:
   # Port for the hub metrics listener. Use a different port from the file API.
