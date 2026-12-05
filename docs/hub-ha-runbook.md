@@ -23,6 +23,7 @@ Run the full procedure in staging with production-sized data. Record the duratio
 
 ## Prepare the probe before step 1
 
+Set the home node variables in drain order. Set `HOME_C` to the usual database primary node.
 Use a trusted tailnet client outside the cluster. Use Bash and a private directory with mode 0700.
 Substitute the values below. Use approved kubeconfig contexts on the operator workstation and verify the context before each change.
 Keep the cookie file outside the evidence directory. Use the same valid, non-admin sign-in cookie throughout each proof.
@@ -30,6 +31,9 @@ Use a small, fixed file readable by that account. Place it on a source that stay
 
 ```bash
 umask 077
+export HOME_A='<first-home-node>'
+export HOME_B='<second-home-node>'
+export HOME_C='<database-primary-home-node>'
 export EVIDENCE='<private-evidence-directory>'
 export HOST='<filedeck-host>'
 export PROBE_COOKIE='<protected-Netscape-cookie-file>'
@@ -535,10 +539,10 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
     **Checkpoint.** Record UTC phase boundaries. Verify all planned probes pass. Require successful phases for each expected Argo hook.
     If no hook runs during a drain, record the active revision and that no new hook ran.
 
-18. **Drain hq0.** Set `NODE=hq0`. Review all workloads on the node before eviction.
+18. **Drain the first home node.** Set `NODE=$HOME_A`. Review all workloads on the node before eviction.
 
     ```bash
-    NODE=hq0
+    NODE=$HOME_A
     kubectl get pods -A --field-selector "spec.nodeName=$NODE" -o wide
     ```
 
@@ -557,7 +561,7 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
     Refresh DNS as in step 7 when placement changes. Keep the probe on all cached addresses until expiry.
     Collect the drain evidence, then run `kubectl uncordon "$NODE"`.
     Verify node, database and FileDeck recovery before the next drain.
-    For hq, finish the promotion and failback checks in step 20 before you record the end.
+    For `HOME_C`, finish the promotion and failback checks in step 20 before you record the end.
     Record the end from the probe workstation after all recovery checks.
 
     ```bash
@@ -567,21 +571,21 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
     **Checkpoint.** Require two Ready hubs on different home nodes, current DNS and zero failures.
     Apply step 21 for the current drain before continuing.
 
-19. **Drain hq1.** Repeat step 18 with `NODE=hq1`. Record its own pod, Argo, route, replication and probe evidence.
+19. **Drain the second home node.** Repeat step 18 with `NODE=$HOME_B`. Record its own pod, Argo, route, replication and probe evidence.
 
-    **Checkpoint.** Require two Ready hubs on different home nodes after recovery. Apply step 21 for hq1 before continuing.
+    **Checkpoint.** Require two Ready hubs on different home nodes after recovery. Apply step 21 for `HOME_B` before continuing.
 
-20. **Drain hq.** Confirm quorum and the failover plan with the database operator.
+20. **Drain the database primary home node.** Confirm quorum and the failover plan with the database operator.
     Use step 22 to record a committed logout for a disposable cookie that works on both hubs.
-    Repeat step 18 with `NODE=hq`. Let the drain trigger failover.
+    Repeat step 18 with `NODE=$HOME_C`. Let the drain trigger failover.
     If the primary changes, repeat step 1 and the commit checks from step 22 on the promoted primary.
     If commit proof is unavailable, keep authentication closed and record a failed proof.
     Record the primary and standby lag. Measure the time from switchover start to the first successful client read.
     Record the time to the first verified disposable write.
-    After uncordon, confirm automatic failback to hq and repeat the database and commit checks.
+    After uncordon, confirm automatic failback to `HOME_C` and repeat the database and commit checks.
     Complete step 18 by recording the end after failback and recovery.
 
-    **Checkpoint.** Require recovered placement, valid DNS and database quorum. Apply step 21 for hq before declaring a pass.
+    **Checkpoint.** Require recovered placement, valid DNS and database quorum. Apply step 21 for `HOME_C` before declaring a pass.
 
 21. **Verify the proof and retain evidence.** Keep the loop active until it completes a cycle at or after the recorded drain end.
     Define the function below. Run `check_drain "$NODE"` after each drain with that drain's node name.
@@ -660,7 +664,7 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
     After the last drain, check all three against the same probe log.
 
     ```bash
-    check_drain hq0 && check_drain hq1 && check_drain hq
+    check_drain "$HOME_A" && check_drain "$HOME_B" && check_drain "$HOME_C"
     ```
 
     **Checkpoint.** Require zero non-200 replies, transport failures, missing samples and lost sign-in sessions during the planned drains.
