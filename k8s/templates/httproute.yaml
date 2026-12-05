@@ -43,6 +43,29 @@ spec:
       kind: HTTPRoute
       name: {{ $name }}
   mergeType: StrategicMerge
+  {{- if ge (int (default 1 .Values.hub.replicas)) 2 }}
+  loadBalancer:
+    type: ConsistentHash
+    consistentHash:
+      type: Cookie
+      cookie:
+        name: {{ .Values.hub.gateway.affinityCookieName | quote }}
+        ttl: {{ .Values.hub.gateway.affinityCookieTTL | quote }}
+        # Envoy adds HttpOnly. Omit Domain to keep the cookie host-only.
+        attributes:
+          Path: "/"
+          Secure: ""
+  healthCheck:
+    panicThreshold: 0
+    active:
+      type: HTTP
+      interval: {{ .Values.hub.gateway.healthCheckInterval | quote }}
+      timeout: {{ .Values.hub.gateway.healthCheckTimeout | quote }}
+      healthyThreshold: 1
+      unhealthyThreshold: 1
+      http:
+        path: /readyz
+  {{- end }}
   timeout:
     http:
       streamIdleTimeout: 1h
