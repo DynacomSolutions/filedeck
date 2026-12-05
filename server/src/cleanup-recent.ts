@@ -12,6 +12,7 @@ const FREED = Buffer.from("freed ");
 const MAC_LOG = "/Library/Application Support/dynacom-mac-node/logs/cache-gc.log";
 const TAIL_BYTES = 4 * 1024 * 1024;
 const MAX_LINE_BYTES = 8192;
+const MAX_JSON_DEPTH = 64;
 const CLOCK_SKEW_MS = 5 * 60_000;
 const SLICE_MS = 5;
 const PARSE_BUDGET_MS = 500;
@@ -44,6 +45,21 @@ function timestamp(ts: string): number {
 const jsonEscapes = /\\u[dD][89aAbB][\da-fA-F]{2}\\u[dD][c-fC-F][\da-fA-F]{2}|(\\u[dD][89a-fA-F][\da-fA-F]{2})|\\./g;
 
 function jsonEvent(line: string): Event | undefined {
+  let depth = 0;
+  let inString = false;
+  for (let i = 0; i < line.length; i++) {
+    const char = line[i];
+    if (inString) {
+      if (char === "\\") i++;
+      else if (char === '"') inString = false;
+    } else if (char === '"') {
+      inString = true;
+    } else if (char === "{" || char === "[") {
+      if (++depth > MAX_JSON_DEPTH) return;
+    } else if (char === "}" || char === "]") {
+      depth--;
+    }
+  }
   if (line.includes("\\u")) {
     for (const match of line.matchAll(jsonEscapes)) {
       if (match[1]) return;

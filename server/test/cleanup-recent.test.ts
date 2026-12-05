@@ -183,6 +183,18 @@ test("cleanup accepts the shared UTC grammar and skips future events", async (t)
   assert.equal(report.skipped, 5);
 });
 
+test("cleanup bounds JSON depth in the shared fixture", async (t) => {
+  const root = await rootDir(t);
+  const log = path.join(root, LOG);
+  await fs.mkdir(path.dirname(log), { recursive: true });
+  await fs.copyFile(new URL("depth.jsonl", FIXTURES), log);
+  const report = await cleanupRecent(root, "fixture", new URLSearchParams(), NOW, false);
+  assert.ok("events" in report);
+  assert.deepEqual(report.events.map((e) => e.what), ["depth 64"]);
+  assert.equal(report.skipped, 2);
+  assert.equal(report.truncated, false);
+});
+
 test("cleanup rejects lone surrogates in the shared fixture", async (t) => {
   const root = await rootDir(t);
   const log = path.join(root, LOG);

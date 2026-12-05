@@ -25,6 +25,7 @@ The agent scans each file from newest to oldest and counts up to 50,000 non-blan
 Blank lines do not count towards `skipped`. The agent sets `truncated` if the line limit stops the scan.
 The TypeScript agent also sets `truncated` if the 500 ms request deadline stops parsing.
 The agent skips lines over 8 KiB and records more than five minutes ahead of the request time.
+The agent also skips JSON records with more than 64 levels of nested objects or arrays.
 Timestamps use RFC 3339 with `T` or `t`, a UTC offset, and up to nine fractional digits. The agent rejects leap seconds.
 
 On macOS, UID 1000 owns the writer directory. Creating a device node there requires additional privileges.

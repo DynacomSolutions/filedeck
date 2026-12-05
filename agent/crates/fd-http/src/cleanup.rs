@@ -28,6 +28,7 @@ const LOGS: [&str; 4] = [
 const MAC_LOG: &str = "/Library/Application Support/dynacom-mac-node/logs/cache-gc.log";
 const TAIL_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 8192;
+const MAX_JSON_DEPTH: i32 = 64;
 const MAX_PARSED_LINES: usize = 50_000;
 const CLOCK_SKEW_MS: i64 = 5 * 60_000;
 const MAC_HEADER: &str = "== image-cache gc";
@@ -88,6 +89,32 @@ fn safe_bytes(bytes: f64) -> Option<i64> {
 }
 
 fn json_event(line: &str) -> Option<Event> {
+    let mut depth = 0;
+    let mut in_string = false;
+    let mut bytes = line.bytes();
+    while let Some(byte) = bytes.next() {
+        if in_string {
+            match byte {
+                b'\\' => {
+                    bytes.next();
+                }
+                b'"' => in_string = false,
+                _ => {}
+            }
+        } else {
+            match byte {
+                b'"' => in_string = true,
+                b'{' | b'[' => {
+                    depth += 1;
+                    if depth > MAX_JSON_DEPTH {
+                        return None;
+                    }
+                }
+                b'}' | b']' => depth -= 1,
+                _ => {}
+            }
+        }
+    }
     let value: Value = serde_json::from_str(line).ok()?;
     value.get("node")?.as_str()?;
     let source = value.get("source")?.as_str()?;
@@ -841,6 +868,18 @@ mod tests {
             ]
         );
         assert_eq!(report.skipped, 5);
+    }
+
+    #[test]
+    fn cleanup_bounds_json_depth_in_the_shared_fixture() {
+        let host = tempfile::tempdir().unwrap();
+        let records = include_str!("../../../../server/test/fixtures/cleanup-recent/depth.jsonl");
+        write(host.path(), LOGS[0], records);
+        let report = from_fixtures(host.path(), false);
+        assert_eq!(report.events.len(), 1);
+        assert_eq!(report.events[0].what, "depth 64");
+        assert_eq!(report.skipped, 2);
+        assert!(!report.truncated);
     }
 
     #[test]
