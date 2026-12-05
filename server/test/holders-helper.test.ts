@@ -98,6 +98,19 @@ const start = (cmd: string, args: string[], cwd = work): ChildProcess => {
 };
 const holdersOf = async (h: Holders, p: string): Promise<HoldersAnswer> => h.query(p, p);
 
+async function afterSharingClears(h: Holders, p: string, first?: HoldersAnswer): Promise<HoldersAnswer> {
+  const deadline = Date.now() + 15_000;
+  let answer = first ?? await holdersOf(h, p);
+  // The helper sees the entire host. A concurrent fork can briefly share an address space or table, even when it holds nothing in this fixture.
+  while (answer.reasons.length === 1 && /^\d+ processes share a file table or folders /.test(answer.reasons[0]!)) {
+    const remaining = deadline - Date.now();
+    assert.ok(remaining > 0, answer.reasons.join("; "));
+    await until(async () => h.table.gaps().shared.length === 0, remaining, "the host processes stop sharing");
+    answer = await holdersOf(h, p);
+  }
+  return answer;
+}
+
 test("holders helper: with the privilege, the table sees what processes hold, as the kernel has it", { skip: liveSkip, timeout: 120_000 }, async () => {
   assert.equal(allowed, true, `this suite must run with BPF allowed (FILEDECK_REQUIRE_HOLDERS_LIVE is set); the helper said: ${probed?.line}`);
   const h = new Holders({ helper: bin, root: "/", ringMb: 4, settleMs: 20_000, log: (s) => console.log(`# ${s}`) });
@@ -115,7 +128,7 @@ test("holders helper: with the privilege, the table sees what processes hold, as
     fs.mkdirSync(path.join(tree, "sub/deep"), { recursive: true });
     fs.writeFileSync(path.join(tree, "sub/deep/file"), "data");
     const kindsOf = async (pid: number): Promise<string[]> => (await holdersOf(h, tree)).holders.find((x) => x.pid === pid)?.kinds ?? [];
-    const first = await holdersOf(h, tree);
+    const first = await afterSharingClears(h, tree);
     assert.equal(first.proven, true, first.reasons.join("; "));
     assert.deepEqual(first.holders, [], "nothing holds the new tree");
 
@@ -153,7 +166,7 @@ test("holders helper: with the privilege, the table sees what processes hold, as
     // a process that ends is forgotten, and then the answer is a proof of no holder
     killAll();
     await until(async () => (await holdersOf(h, tree)).holders.length === 0, 20_000, "every holder gone");
-    const done = await holdersOf(h, tree);
+    const done = await afterSharingClears(h, tree);
     assert.equal(done.proven, true, done.reasons.join("; "));
     assert.equal(done.held, false);
     assert.ok(h.helperEvents > 0 || h.table.events > 0);
@@ -261,9 +274,10 @@ test("holders helper: a file opened just before the question is in the answer (t
     const ready = path.join(work, "barrier.ready");
     const p = start("sh", ["-c", `exec 3< ${tree}/file; : > ${ready}; sleep 300`]);
     await waitFile(ready, "the descriptor is open");
-    const a = await holdersOf(h, tree); // one question, no waiting for the table: the barrier must make it complete
+    const a = await holdersOf(h, tree); // the barrier must report the descriptor in the first answer
     assert.ok(a.holders.some((x) => x.pid === p.pid && x.kinds.includes("fd")), `the descriptor is in the answer: ${JSON.stringify(a.holders)} ${a.reasons.join("; ")}`);
-    assert.equal(a.proven, true, a.reasons.join("; "));
+    const proof = await afterSharingClears(h, tree, a);
+    assert.equal(proof.proven, true, proof.reasons.join("; "));
   } finally {
     h.close();
     killAll();
@@ -296,7 +310,7 @@ test("holders helper: a process in another network namespace does not leave the 
   assert.equal(other.exitCode, null);
   const h = await liveHolders();
   try {
-    const a = await holdersOf(h, work);
+    const a = await afterSharingClears(h, work);
     // the helper has CAP_SYS_ADMIN in this suite (root): it enters the namespace and reads its unix sockets, so the answer is a proof
     assert.equal(a.proven, true, a.reasons.join("; "));
   } finally {
@@ -352,6 +366,7 @@ test("holders helper: a child that shares the file table makes the answer unprov
     const a = await holdersOf(h, tree);
     assert.equal(a.proven, false);
     assert.ok(a.reasons.some((r) => /share a file table/.test(r)), a.reasons.join("; "));
+    assert.ok(h.table.gaps().shared.includes(p.pid!), "the probe is in the sharing group");
     process.kill(-p.pid!, "SIGKILL");
     await until(async () => (await holdersOf(h, tree)).proven, 20_000, "the answer is a proof again when both ended");
   } finally {
