@@ -457,3 +457,29 @@ test("the CLI requests the overview once through the hub", async () => {
   assert.equal(requests, 1);
   assert.deepEqual(JSON.parse(output), { at: when, nodes: [{ node: "hq" }] });
 });
+
+test("the CLI reports omissions and distinguishes omitted nodes from unknown nodes", async () => {
+  const report = { at: when, nodes: [{ node: "hq" }], omittedNodes: 1 };
+  for (const [node, message] of [[undefined, ""], ["eu4", "node eu4 was omitted from the overview"], ["typo", "unknown node"]] as const) {
+    const requests: string[] = [];
+    let output = "";
+    let errors = "";
+    const code = await runDisks(node ? ["--overview", node] : ["--overview"], {
+      FILEDECK_URL: "https://example.test", FILEDECK_TOKEN: "token",
+    }, {
+      fetch: async (url) => {
+        const route = new URL(String(url)).pathname;
+        requests.push(route);
+        if (route === DISKS_PATH) return Response.json(report);
+        assert.equal(route, "/api/nodes");
+        return Response.json({ nodes: [{ name: "hq" }, { name: "eu4" }] });
+      },
+      now: () => when, sleep: async () => {}, out: (s) => { output += s; }, err: (s) => { errors += s; },
+    });
+    assert.equal(code, 1);
+    assert.equal(errors, "filedeck disks: the hub omitted 1 node\n" + (message ? `filedeck disks: ${message}\n` : ""));
+    assert.deepEqual(requests, node ? [DISKS_PATH, "/api/nodes"] : [DISKS_PATH]);
+    if (node) assert.equal(output, "");
+    else assert.deepEqual(JSON.parse(output), report);
+  }
+});
