@@ -376,7 +376,7 @@ pub struct AppState {
     imported_link: Option<ShareLink>,
     pub(crate) qr_credentials_cleared: bool,
     qr_serial: u64,
-    qr_scan: Option<(TabId, u64)>,
+    qr_scan: Option<(TabId, u64, Arc<AtomicBool>)>,
     #[cfg(target_os = "ios")]
     ios_qr_picker: Option<u64>,
     #[cfg(target_os = "ios")]
@@ -1068,7 +1068,7 @@ impl AppState {
     pub fn set_tab(&mut self, tab: Tab) {
         let id = self.cur_id();
         if self.tab() == Tab::AddServer && tab != Tab::AddServer {
-            self.qr_scan = None;
+            self.cancel_qr_scan();
         }
         self.vm().share_panel = None;
         self.ws.set_kind(id, tab);
@@ -1448,7 +1448,7 @@ impl AppState {
         self.server_share_local = false;
         self.form_error = None;
         self.imported_link = None;
-        self.qr_scan = None;
+        self.cancel_qr_scan();
         self.qr_credentials_cleared = false;
         self.set_tab(Tab::AddServer);
     }
@@ -2135,6 +2135,9 @@ impl AppState {
     /// closes a torn-off window.
     pub fn close_tab(&mut self, tab: TabId) {
         if self.ws.close_tab(tab).is_some() {
+            if self.qr_scan_active(tab) {
+                self.cancel_qr_scan();
+            }
             if let Some(v) = self.views.get_mut(&tab) {
                 v.cancel_walk();
             }

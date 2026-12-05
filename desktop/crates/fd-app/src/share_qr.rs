@@ -1,5 +1,7 @@
 use std::borrow::Cow;
 use std::io::{Cursor, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use fd_client::share_link::ShareLink;
 use image::{GrayImage, ImageDecoder, ImageFormat, ImageReader, Limits};
@@ -11,6 +13,8 @@ const MAX_IMAGE_EDGE: u32 = 4096;
 const MAX_IMAGE_PIXELS: u64 = 12_600_000;
 const MAX_DECODER_ALLOC: u64 = 128 * 1024 * 1024;
 const MAX_WEBP_LOSSLESS_EDGE: u32 = 2048;
+const SCAN_BUDGET: Duration = Duration::from_secs(5);
+const SCAN_TIMEOUT: &str = "Could not read the code in time.";
 const MAX_SCAN_EDGE: u32 = 1024;
 const MAX_FINDER_PATTERNS: usize = 32;
 const QUIET: usize = 4;
@@ -171,23 +175,49 @@ pub(crate) fn render(code: &QrCode, scale: u32, dark: u8, light: u8) -> GrayImag
     })
 }
 
-pub(crate) fn scan_file(file: rune::FileHandle) -> Result<ShareLink, String> {
+fn check_scan(deadline: Instant, cancel: &AtomicBool, now: Instant) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("QR scan cancelled.".to_owned());
+    }
+    if now >= deadline {
+        return Err(SCAN_TIMEOUT.to_owned());
+    }
+    Ok(())
+}
+
+pub(crate) fn scan_file(file: rune::FileHandle, cancel: &AtomicBool) -> Result<ShareLink, String> {
+    let deadline = Instant::now() + SCAN_BUDGET;
+    let check = || check_scan(deadline, cancel, Instant::now());
     let fail = |_| "Could not read the selected image.".to_owned();
+    check()?;
+    let reader = file.reader().map_err(fail)?;
+    check()?;
     let mut bytes = Vec::new();
-    file.reader()
-        .map_err(fail)?
+    reader
         .take(MAX_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(fail)?;
-    scan_image(&bytes)
+    scan_image_checked(&bytes, check)
 }
 
+#[cfg(test)]
 pub(crate) fn scan_image(bytes: &[u8]) -> Result<ShareLink, String> {
+    let deadline = Instant::now() + SCAN_BUDGET;
+    let cancel = AtomicBool::new(false);
+    scan_image_checked(bytes, || check_scan(deadline, &cancel, Instant::now()))
+}
+
+fn scan_image_checked(
+    bytes: &[u8],
+    check: impl Fn() -> Result<(), String>,
+) -> Result<ShareLink, String> {
+    check()?;
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err("Choose an image smaller than 32 MB.".to_owned());
     }
     let invalid = || INVALID_PHOTO.to_owned();
     let format = image::guess_format(bytes).map_err(|_| invalid())?;
+    check()?;
     let bytes = match format {
         ImageFormat::Png => png_pixels(bytes)?,
         ImageFormat::Jpeg => Cow::Borrowed(bytes),
@@ -208,6 +238,7 @@ pub(crate) fn scan_image(bytes: &[u8]) -> Result<ShareLink, String> {
             .map_err(|_| invalid())?;
     }
     reader.limits(header_limits);
+    check()?;
     let mut decoder = reader.into_decoder().map_err(|_| invalid())?;
     let (width, height) = decoder.dimensions();
     // The pixel cap also limits decoder buffers outside the allocation budget.
@@ -221,19 +252,26 @@ pub(crate) fn scan_image(bytes: &[u8]) -> Result<ShareLink, String> {
         .reserve(decoder.total_bytes())
         .map_err(|_| invalid())?;
     decoder.set_limits(limits).map_err(|_| invalid())?;
-    let image = image::DynamicImage::from_decoder(decoder).map_err(|_| invalid())?;
+    check()?;
+    let image = image::DynamicImage::from_decoder(decoder);
+    check()?;
+    let image = image.map_err(|_| invalid())?;
     let gray = if image.width().max(image.height()) > MAX_SCAN_EDGE {
         image.thumbnail(MAX_SCAN_EDGE, MAX_SCAN_EDGE).into_luma8()
     } else {
         image.into_luma8()
     };
+    check()?;
     let mut scanner = quircs::Quirc::default();
     let mut link = None;
     for code in scanner.identify(gray.width() as usize, gray.height() as usize, gray.as_raw()) {
-        let Some(decoded) = code.ok().and_then(|code| {
+        check()?;
+        let decoded = code.ok().and_then(|code| {
             let data = code.decode().ok()?;
             ShareLink::decode(std::str::from_utf8(&data.payload).ok()?).ok()
-        }) else {
+        });
+        check()?;
+        let Some(decoded) = decoded else {
             continue;
         };
         if link.as_ref().is_some_and(|previous| previous != &decoded) {
@@ -243,6 +281,7 @@ pub(crate) fn scan_image(bytes: &[u8]) -> Result<ShareLink, String> {
         }
         link = Some(decoded);
     }
+    check()?;
     // quircs stops recording locator patterns at this limit. Other codes can be hidden.
     if scanner.num_capstones() >= MAX_FINDER_PATTERNS {
         return Err("This image has too many QR patterns. Crop it around one QR code.".to_owned());
@@ -383,6 +422,39 @@ mod tests {
     }
 
     #[test]
+    fn scan_stops_when_deadline_expires() -> Result<(), Box<dyn std::error::Error>> {
+        let start = Instant::now();
+        let cancel = AtomicBool::new(false);
+        let checks = std::cell::Cell::new(0);
+        let mut png = Cursor::new(Vec::new());
+        GrayImage::new(1, 1).write_to(&mut png, ImageFormat::Png)?;
+        let result = scan_image_checked(png.get_ref(), || {
+            // Let the header check start, then expire before the decoder opens.
+            let step = checks.get() + 1;
+            checks.set(step);
+            let elapsed = if step < 3 {
+                Duration::ZERO
+            } else {
+                SCAN_BUDGET
+            };
+            check_scan(start + SCAN_BUDGET, &cancel, start + elapsed)
+        });
+        assert_eq!(result.err().as_deref(), Some(SCAN_TIMEOUT));
+        assert_eq!(checks.get(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn scan_skips_cancelled_jobs() {
+        let file = rune::FileHandle::from_bytes("photo.png", Vec::new());
+        let cancel = AtomicBool::new(true);
+        assert_eq!(
+            scan_file(file, &cancel).err().as_deref(),
+            Some("QR scan cancelled.")
+        );
+    }
+
+    #[test]
     fn scan_bounds_work_for_a_large_finder_pattern_image() -> Result<(), Box<dyn std::error::Error>>
     {
         let image = GrayImage::from_fn(3072, 3072, |x, y| {
@@ -396,9 +468,7 @@ mod tests {
         });
         let mut png = Cursor::new(Vec::new());
         image.write_to(&mut png, image::ImageFormat::Png)?;
-        let start = std::time::Instant::now();
         let result = scan_image(png.get_ref());
-        assert!(start.elapsed() < std::time::Duration::from_secs(5));
         assert_eq!(
             result.err().as_deref(),
             Some("This image has too many QR patterns. Crop it around one QR code.")

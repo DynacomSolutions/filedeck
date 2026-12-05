@@ -32,6 +32,7 @@ pub enum Job {
     ScanQr {
         serial: u64,
         file: rune::FileHandle,
+        cancel: Arc<AtomicBool>,
     },
     Nodes {
         backend: Arc<dyn Backend>,
@@ -139,9 +140,14 @@ pub fn execute_into(req: Request, sink: &mut dyn FnMut(Response)) {
         });
     };
     match job {
-        Job::ScanQr { serial, file } => {
-            give(Payload::ScanQr(serial, crate::share_qr::scan_file(file)))
-        }
+        Job::ScanQr {
+            serial,
+            file,
+            cancel,
+        } => give(Payload::ScanQr(
+            serial,
+            crate::share_qr::scan_file(file, &cancel),
+        )),
         Job::Nodes { backend } => give(Payload::Nodes(backend.list_nodes())),
         Job::ServerNodes { server, backend } => {
             give(Payload::ServerNodes(server, backend.list_nodes()));

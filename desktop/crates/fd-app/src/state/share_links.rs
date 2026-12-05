@@ -1,3 +1,6 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use fd_client::share_link::ShareLink;
 
 use crate::share_qr::SharePanel;
@@ -33,7 +36,15 @@ impl AppState {
     }
 
     pub(crate) fn qr_scan_active(&self, tab: TabId) -> bool {
-        self.qr_scan.is_some_and(|(target, _)| target == tab)
+        self.qr_scan
+            .as_ref()
+            .is_some_and(|(target, _, _)| *target == tab)
+    }
+
+    pub(super) fn cancel_qr_scan(&mut self) {
+        if let Some((_, _, cancel)) = self.qr_scan.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn begin_qr_scan(&mut self, tx: &mut rune::Tx) {
@@ -43,7 +54,8 @@ impl AppState {
         }
         self.qr_serial = self.qr_serial.wrapping_add(1);
         let serial = self.qr_serial;
-        self.qr_scan = Some((tab, serial));
+        self.cancel_qr_scan();
+        self.qr_scan = Some((tab, serial, Arc::new(AtomicBool::new(false))));
         self.form_error = None;
         #[cfg(target_os = "ios")]
         {
@@ -64,14 +76,21 @@ impl AppState {
         serial: u64,
         result: Result<Option<rune::FileHandle>, String>,
     ) {
-        let Some((tab, current)) = self.qr_scan else {
+        let Some((tab, current, cancel)) = self.qr_scan.clone() else {
             return;
         };
         if serial != current {
             return;
         }
         match result {
-            Ok(Some(file)) => self.send(tab, Job::ScanQr { serial, file }),
+            Ok(Some(file)) => self.send(
+                tab,
+                Job::ScanQr {
+                    serial,
+                    file,
+                    cancel,
+                },
+            ),
             Ok(None) => self.qr_scan = None,
             Err(error) => self.apply_qr_scan(tab, serial, Err(error)),
         }
@@ -83,7 +102,11 @@ impl AppState {
         serial: u64,
         result: Result<ShareLink, String>,
     ) {
-        if self.qr_scan != Some((tab, serial)) {
+        if !self
+            .qr_scan
+            .as_ref()
+            .is_some_and(|(target, current, _)| (*target, *current) == (tab, serial))
+        {
             return;
         }
         self.qr_scan = None;
@@ -147,11 +170,11 @@ impl AppState {
 
     #[cfg(any(target_os = "ios", test))]
     pub fn ios_qr_code(&mut self, serial: u64, value: &str) -> bool {
-        if let Some((tab, current)) = self.qr_scan
-            && serial == current
+        if let Some((tab, current, _)) = self.qr_scan.as_ref()
+            && serial == *current
             && let Ok(link) = ShareLink::decode(value)
         {
-            self.apply_qr_scan(tab, serial, Ok(link));
+            self.apply_qr_scan(*tab, serial, Ok(link));
             return true;
         }
         false
