@@ -131,7 +131,7 @@ export interface NodesState {
   reload: () => void;
 }
 
-export function SideTree({ nodesState, current, onOpen, onTrash }: { nodesState: NodesState; current?: { node: string; path: string }; onOpen: (node: string, path: string, how: How) => void; onTrash: (node: string) => void }) {
+export function SideTree({ nodesState, current, onOpen, onTrash, onShare }: { nodesState: NodesState; current?: { node: string; path: string }; onOpen: (node: string, path: string, how: How) => void; onTrash: (node: string) => void; onShare: (node: string) => void }) {
   const { treeFold } = useSettings();
   const [expanded, setExpanded] = useState<ExpandState>(loadStored);
   const [listings, setListings] = useState<Record<string, Listing>>({});
@@ -382,6 +382,7 @@ export function SideTree({ nodesState, current, onOpen, onTrash }: { nodesState:
       { label: "Copy path", onSelect: () => void copyText(b.path).catch(() => undefined) },
     ];
     if (t.expandable && !t.offline) items.push({ label: "Refresh", onSelect: () => refresh(t) });
+    if (t.kind === "node") items.push({ label: "Share device", onSelect: () => onShare(b.node) });
     // an object store has no trash: nothing in it is ever removed
     if (t.kind === "node" && !stores.some((x) => x.name === b.node)) items.push("sep", { label: "Open trash", onSelect: () => onTrash(b.node) });
     return items;

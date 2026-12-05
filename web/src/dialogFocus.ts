@@ -1,6 +1,7 @@
 import { useEffect, useRef, type RefObject } from "react";
 
 const FOCUSABLE = "input:not([disabled]),select:not([disabled]),textarea:not([disabled]),button:not([disabled]),a[href],[tabindex]:not([tabindex='-1'])";
+const DIALOG = 'dialog[open],[role="dialog"]';
 
 /** First visible control of a dialog, or the dialog itself. */
 function firstControl(el: HTMLElement): HTMLElement {
@@ -25,9 +26,9 @@ export function backdropClose(onClose: () => void, isDirty: () => boolean = () =
 }
 
 /** Focus a dialog on open, keep Tab inside its active layer, and return focus on close. */
-export function useDialogFocus<T extends HTMLElement>(root: RefObject<T | null>) {
+export function useDialogFocus<T extends HTMLElement>(root: RefObject<T | null>, fallbackSelector?: string) {
   // Capture during render, before children with autoFocus move focus during commit.
-  const opener = useRef<HTMLElement | null>(document.activeElement instanceof HTMLElement ? document.activeElement : null);
+  const opener = useRef<HTMLElement | null>(typeof document !== "undefined" && document.activeElement instanceof HTMLElement ? document.activeElement : null);
   useEffect(() => {
     const frame = requestAnimationFrame(() => {
       const el = root.current;
@@ -41,16 +42,16 @@ export function useDialogFocus<T extends HTMLElement>(root: RefObject<T | null>)
     const observer = new MutationObserver(() => {
       const el = root.current;
       if (!el || !el.isConnected || (document.activeElement && document.activeElement !== document.body)) return;
-      const dialogs = document.querySelectorAll('[role="dialog"]');
+      const dialogs = document.querySelectorAll(DIALOG);
       if (dialogs[dialogs.length - 1] !== el) return;
       firstControl(el).focus({ preventScroll: true });
     });
     if (root.current) observer.observe(root.current, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled", "hidden"] });
     const trap = (event: KeyboardEvent) => {
       const el = root.current;
-      if (!el || event.key !== "Tab" || (event.target as Element | null)?.closest('[role="dialog"]') !== el) return;
+      if (!el || event.key !== "Tab" || (event.target as Element | null)?.closest(DIALOG) !== el) return;
       const focusable = Array.from(el.querySelectorAll<HTMLElement>("button,input,select,textarea,a[href],[tabindex]:not([tabindex='-1'])"))
-        .filter((x) => !((x as HTMLButtonElement).disabled) && x.getClientRects().length > 0 && getComputedStyle(x).visibility !== "hidden" && (x.closest('[role="dialog"]') === el || !x.closest('[role="dialog"]')));
+        .filter((x) => !((x as HTMLButtonElement).disabled) && x.getClientRects().length > 0 && getComputedStyle(x).visibility !== "hidden" && x.closest(DIALOG) === el);
       if (!focusable.length) {
         event.preventDefault();
         el.focus({ preventScroll: true });
@@ -71,7 +72,12 @@ export function useDialogFocus<T extends HTMLElement>(root: RefObject<T | null>)
       cancelAnimationFrame(frame);
       observer.disconnect();
       document.removeEventListener("keydown", trap, true);
-      if (opener.current?.isConnected) opener.current.focus({ preventScroll: true });
+      const target = opener.current;
+      if (target?.isConnected && target !== document.body && target.getClientRects().length && getComputedStyle(target).visibility === "visible") {
+        target.focus({ preventScroll: true });
+        if (document.activeElement === target) return;
+      }
+      if (fallbackSelector) document.querySelector<HTMLElement>(fallbackSelector)?.focus({ preventScroll: true });
     };
-  }, [root]);
+  }, [root, fallbackSelector]);
 }
