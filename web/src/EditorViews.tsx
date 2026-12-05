@@ -57,7 +57,8 @@ function useCtrlS(save: () => void) {
   ref.current = save;
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "s") {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "s"
+        && !(e.target as Element | null)?.closest("dialog:modal")) {
         e.preventDefault();
         ref.current();
       }

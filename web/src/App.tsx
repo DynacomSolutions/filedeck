@@ -33,6 +33,10 @@ import { AccountMenu } from "./AccountMenu";
 import { AsRootBanner, useAsRoot } from "./AsRootBanner";
 import type { Account } from "./auth";
 import { openPath } from "./nodeHome";
+import { connectionPanelFromPath, connectionPanelPath, deviceFromPath, devicePath, splitConnectionPath, type ConnectionPanelRoute } from "./connectionShare";
+import "./connectionPanel.css";
+
+const ConnectionPanel = lazy(() => import("./ConnectionPanel").then((m) => ({ default: m.ConnectionPanel })));
 
 /** Wraps a panel as a drop target: while another panel is dragged, shows where it would dock (edge = split there, centre = swap places). */
 function DockSlot({ id, dragging, onDock, onDockTab, children }: { id: string; dragging: string | null; onDock: (src: string, target: string, zone: DropZone) => void; onDockTab: (tab: TabPayload, target: string, zone: DropZone) => void; children: React.ReactNode }) {
@@ -79,7 +83,10 @@ function DockSlot({ id, dragging, onDock, onDockTab, children }: { id: string; d
 }
 
 // Restored from the URL before first render so panel ids keep matching.
-const initial = decodeState(window.location.search);
+const deployment = splitConnectionPath(window.location.pathname);
+const initialDevice = deviceFromPath(deployment.routePath);
+const urlState = decodeState(window.location.search);
+const initial = initialDevice && urlState && !folderLeaves(urlState.tree).some((panel) => panel.node === initialDevice) ? null : urlState;
 let seq = initial ? maxId(initial.tree) + 1 : 1;
 const id = () => `p${seq++}`;
 const leaf = (node: string, path = "/"): Leaf => ({ kind: "leaf", id: id(), node, path });
@@ -114,7 +121,7 @@ const pathsOf = (t: Tree) => Object.fromEntries(leaves(t).map((l) => [l.id, { no
  * preview, editor) replaces the current entry. Back/forward only walks the entries
  * made by the focused panel and restores that panel's own folder.
  */
-function useUrlHistory(tree: Tree | null, active: string, diff: { left: FileRef; right: FileRef } | null, folder: FolderState | null, trash: TrashState | null, panelSel: string[], settings: boolean, help: boolean, sync: SyncState | null, setTree: React.Dispatch<React.SetStateAction<Tree | null>>, setStatus: (m: string) => void, restoreRoute: (state: NonNullable<ReturnType<typeof decodeState>>) => void, replaceOnClose: React.MutableRefObject<boolean>, closeAtRoot: React.MutableRefObject<{ root: number; fallback: () => void } | null>) {
+function useUrlHistory(tree: Tree | null, active: string, diff: { left: FileRef; right: FileRef } | null, folder: FolderState | null, trash: TrashState | null, panelSel: string[], settings: boolean, help: boolean, sync: SyncState | null, setTree: React.Dispatch<React.SetStateAction<Tree | null>>, setStatus: (m: string) => void, restoreRoute: (state: NonNullable<ReturnType<typeof decodeState>>) => void, replaceOnClose: React.MutableRefObject<boolean>, closeAtRoot: React.MutableRefObject<{ root: number; fallback: () => void } | null>, connectionPanel: ConnectionPanelRoute | null, setConnectionPanel: (route: ConnectionPanelRoute | null) => void) {
   const cur = useRef<HState | null>((history.state as HState | null) && typeof (history.state as HState).idx === "number" ? (history.state as HState) : null);
   const prev = useRef<Record<string, { node: string; path: string }> | null>(null);
   const fromPop = useRef(false);
@@ -123,14 +130,16 @@ function useUrlHistory(tree: Tree | null, active: string, diff: { left: FileRef;
   latest.current.active = active;
 
   useEffect(() => {
-    if (!tree) return;
-    const paths = pathsOf(tree);
+    const paths = tree ? pathsOf(tree) : {};
     const route = { ...(diff ? { diff } : {}), ...(folder ? { folder } : {}), ...(trash ? { trash } : {}), ...(settings ? { settings: true } : {}), ...(help ? { help: true } : {}), ...(sync ? { sync } : {}) };
     // Keep the history identity separate from its serialised contents. Choosing
     // another PR file or trash volume updates this view in place, while moving
     // between Settings, Trash, a diff, and a sync plan creates a real entry.
-    const routeKey = viewIdentity(route);
-    const url = encodeState({ tree, active, ...route, ...(panelSel.length ? { panelSel } : {}) });
+    const panelPath = connectionPanel ? connectionPanelPath(connectionPanel) : "";
+    const routeKey = viewIdentity(route) + panelPath;
+    const device = initialDevice && (!tree || folderLeaves(tree).some((panel) => panel.node === initialDevice)) ? devicePath(initialDevice) : "/";
+    const search = tree ? encodeState({ tree, active, ...route, ...(panelSel.length ? { panelSel } : {}) }) : "";
+    const url = deployment.basePath + (panelPath || device) + search;
     latest.current.url = url;
     latest.current.paths = paths;
     let changed: string | undefined;
@@ -169,7 +178,7 @@ function useUrlHistory(tree: Tree | null, active: string, diff: { left: FileRef;
     } catch {
       /* history unavailable (sandboxed frame) */
     }
-  }, [tree, active, diff, folder, trash, panelSel, settings, help, sync]);
+  }, [tree, active, diff, folder, trash, panelSel, settings, help, sync, connectionPanel]);
 
   useEffect(() => {
     const onPop = (e: PopStateEvent) => {
@@ -177,6 +186,7 @@ function useUrlHistory(tree: Tree | null, active: string, diff: { left: FileRef;
       const departed = cur.current;
       if (!arrival || typeof arrival.idx !== "number" || !departed) return;
       cur.current = arrival;
+      setConnectionPanel(connectionPanelFromPath(window.location.pathname));
       const close = closeAtRoot.current;
       if (close && arrival.idx === close.root) {
         closeAtRoot.current = null;
@@ -191,9 +201,9 @@ function useUrlHistory(tree: Tree | null, active: string, diff: { left: FileRef;
       const back = arrival.idx < departed.idx;
       const owner = back ? departed.panel : arrival.panel;
       const routeTransition = arrival.route !== departed.route;
-      if (routeTransition && restored) {
+      if (routeTransition) {
         fromPop.current = true;
-        restoreRoute(restored);
+        if (restored) restoreRoute(restored);
         setStatus(`${back ? "Back" : "Forward"}: view`);
         return;
       }
@@ -216,7 +226,7 @@ function useUrlHistory(tree: Tree | null, active: string, diff: { left: FileRef;
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
-  }, [setTree, setStatus, restoreRoute, replaceOnClose, closeAtRoot]);
+  }, [setTree, setStatus, restoreRoute, replaceOnClose, closeAtRoot, setConnectionPanel]);
 }
 
 /** The header buttons that open a drawer: a tap on one is handled by the button, not as a tap outside. */
@@ -263,7 +273,7 @@ const BrandMark = () => (
   </svg>
 );
 
-function Sidebar({ nodesState, current, onOpen, onTrash, footer, drawer, onCloseDrawer, views, onView }: { nodesState: NodesState; views: { kind: LeafView["kind"]; open: boolean }[]; onView: (kind: LeafView["kind"]) => void; current?: { node: string; path: string }; onOpen: (node: string, path: string, how: How) => void; onTrash: (node: string) => void; footer: React.ReactNode; drawer: boolean; onCloseDrawer: () => void }) {
+function Sidebar({ nodesState, current, onOpen, onTrash, footer, drawer, onCloseDrawer, views, onView, onConnectionPanel }: { nodesState: NodesState; views: { kind: LeafView["kind"]; open: boolean }[]; onView: (kind: LeafView["kind"]) => void; current?: { node: string; path: string }; onOpen: (node: string, path: string, how: How) => void; onTrash: (node: string) => void; footer: React.ReactNode; drawer: boolean; onCloseDrawer: () => void; onConnectionPanel: (route: ConnectionPanelRoute) => void }) {
   const root = useRef<HTMLElement>(null);
   return (
     <>
@@ -276,8 +286,12 @@ function Sidebar({ nodesState, current, onOpen, onTrash, footer, drawer, onClose
         </span>
       </div>
       <div className="side-scroll">
-        <SideTree nodesState={nodesState} current={current} onOpen={onOpen} onTrash={onTrash} />
+        <SideTree nodesState={nodesState} current={current} onOpen={onOpen} onTrash={onTrash} onShare={(node) => onConnectionPanel({ kind: "share", node })} />
       </div>
+      <nav className="connection-nav" aria-label="Connections">
+        <button type="button" onClick={() => onConnectionPanel({ kind: "share" })}>Share server</button>
+        <button type="button" onClick={() => onConnectionPanel({ kind: "add" })}>Add by QR</button>
+      </nav>
       <nav className="side-views" aria-label="Views">
         {views.map(({ kind, open }) => {
           const { title, Icon } = VIEWS[kind];
@@ -353,6 +367,7 @@ export function App({ account }: { account?: Account } = {}) {
   const nodes = useMemo(() => nodesState.nodes ?? [], [nodesState.nodes]);
   const [tree, setTree] = useState<Tree | null>(initial?.tree ?? null);
   const [activeId, setActiveId] = useState(initial?.active ?? "");
+  const [connectionPanel, setConnectionPanel] = useState(() => connectionPanelFromPath(window.location.pathname));
   const [status, setStatus] = useState("");
   const [trash, setTrash] = useState<TrashState | null>(initial?.trash ?? null);
   const [settingsOpen, setSettingsOpen] = useState(initial?.settings ?? false);
@@ -438,7 +453,9 @@ export function App({ account }: { account?: Account } = {}) {
   useEffect(() => {
     if (tree || !nodes.length) return;
     const cluster = nodes.filter((n) => n.kind !== "source");
-    const first = ((cluster.length ? cluster : nodes).find((n) => n.online) ?? nodes[0])!;
+    const first = initialDevice ? nodes.find((n) => n.name === initialDevice)
+      : (cluster.length ? cluster : nodes).find((n) => n.online) ?? nodes[0];
+    if (!first) return;
     const l = leaf(first.name, openPath(first, "/"));
     setTree(l);
     setActiveId(l.id);
@@ -472,7 +489,7 @@ export function App({ account }: { account?: Account } = {}) {
     suppressSyncCapture.current = !state.sync;
     setSyncRoute(state.sync ?? null);
   }, []);
-  useUrlHistory(tree, activeId, diff, compare, trash, panelSel, settingsOpen, help, syncRoute, setTree, setStatus, restoreRoute, replaceOnClose, closeAtRoot);
+  useUrlHistory(tree, activeId, diff, compare, trash, panelSel, settingsOpen, help, syncRoute, setTree, setStatus, restoreRoute, replaceOnClose, closeAtRoot, connectionPanel, setConnectionPanel);
   const closeView = (fallback: () => void) => {
     const entry = history.state as HState | null;
     if (entry?.view) {
@@ -610,6 +627,11 @@ export function App({ account }: { account?: Account } = {}) {
   /** A new panel split beside the given one (default: the active one) at node:path, optionally with a file selected there. */
   const openPanel = (node: string, path: string, select?: string, beside = activeId) => {
     const fresh: Leaf = { kind: "leaf", id: id(), node, path, ...(select ? { sel: select } : {}) };
+    if (!tree) {
+      setTree(fresh);
+      setActiveId(fresh.id);
+      return;
+    }
     // (a layout of views only, with no active panel left: beside the first one)
     const at = leafOf(beside) ? beside : tree ? leaves(tree)[0]?.id : undefined;
     update((l) => (l.id === at ? { kind: "split", id: id(), dir: "horizontal", children: [l, fresh] } : l));
@@ -782,6 +804,7 @@ export function App({ account }: { account?: Account } = {}) {
             onFocus={() => setActiveId(t.id)}
             onPatch={(next) => patchLeaf(t.id, { view: next })}
             onOpenFolder={openFromStorage(t.id)}
+            onShare={(node) => setConnectionPanel({ kind: "share", node })}
             onClose={() => closePanelView(t.id)}
             jobsSnapshot={jobsSnapshot}
             onSwitch={(d) => switchPanel(t.id, d)}
@@ -865,7 +888,16 @@ export function App({ account }: { account?: Account } = {}) {
   return (
     <div className="app" ref={appRef}>
       <CompareCtx.Provider value={routedCompare}>
-      <Sidebar views={viewButtons} onView={openView} drawer={navOpen} onCloseDrawer={closeDrawer} nodesState={nodesState} current={folderTarget && { node: folderTarget.node, path: folderTarget.path }} onOpen={(n, p, h) => { closeDrawer(); openFromSide(n, p, h); }} onTrash={(node) => { closeDrawer(); setTrash({ node, volume: "" }); }} footer={<>{!phone && notices}<div className="side-foot"><ThemeMenu /><Tip label="Keyboard shortcuts"><button type="button" className="phone-only side-set" aria-label="Keyboard shortcuts" onClick={() => { closeDrawer(); setHelp(true); }}><Keyboard /></button></Tip><Tip label="Settings"><button type="button" className="side-set" aria-label="Settings" aria-pressed={settingsOpen} onClick={() => { closeDrawer(); if (settingsOpen) closeView(() => setSettingsOpen(false)); else setSettingsOpen(true); }}><Ic.Settings /></button></Tip></div></>} />
+      <Sidebar views={viewButtons} onView={openView} drawer={navOpen} onCloseDrawer={closeDrawer} nodesState={nodesState} current={folderTarget && { node: folderTarget.node, path: folderTarget.path }} onConnectionPanel={setConnectionPanel} onOpen={(n, p, h) => { closeDrawer(); openFromSide(n, p, h); }} onTrash={(node) => { closeDrawer(); setTrash({ node, volume: "" }); }} footer={<>{!phone && notices}<div className="side-foot"><ThemeMenu /><Tip label="Keyboard shortcuts"><button type="button" className="phone-only side-set" aria-label="Keyboard shortcuts" onClick={() => { closeDrawer(); setHelp(true); }}><Keyboard /></button></Tip><Tip label="Settings"><button type="button" className="side-set" aria-label="Settings" aria-pressed={settingsOpen} onClick={() => { closeDrawer(); if (settingsOpen) closeView(() => setSettingsOpen(false)); else setSettingsOpen(true); }}><Ic.Settings /></button></Tip></div></>} />
+      {connectionPanel && <Suspense fallback={null}><ConnectionPanel route={connectionPanel} base={window.location.origin + deployment.basePath} serverName={brand.name} onClose={() => {
+        const entry = history.state as HState | null;
+        if (entry?.routeStart !== undefined && entry.routeStart > 0) {
+          history.go(entry.routeStart - entry.idx - 1);
+        } else {
+          replaceOnClose.current = true;
+          setConnectionPanel(null);
+        }
+      }} /></Suspense>}
       {phone && drawer && <div className="drawer-back" onClick={closeDrawer} aria-hidden="true" />}
       <div className="app-col">
       <header className="site-header" ref={headerRef}>
@@ -925,7 +957,9 @@ export function App({ account }: { account?: Account } = {}) {
               </nav>
               <div className="phone-leaf" key={activeLeaf?.id}>{render(activeLeaf ?? leaves(tree)[0]!, count(tree))}</div>
             </>
-          ) : tree ? render(tree, count(tree)) : <div className="pad muted">Loading nodes...</div>}
+          ) : tree ? render(tree, count(tree)) : <div className="pad muted" role="status">{initialDevice && nodesState.nodes
+            ? "This device is unavailable to your account."
+            : nodesState.error ? "The node list is unavailable." : "Loading nodes…"}</div>}
           {phone && <div className="phone-foot">{notices}</div>}
           {trash && (
             <ErrorBoundary what="The trash view" onClose={() => closeView(() => setTrash(null))}>

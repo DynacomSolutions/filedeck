@@ -49,6 +49,14 @@ export interface NodeInfo {
 }
 
 const enc = encodeURIComponent;
+const isDotNode = (name: string) => name === "." || name === "..";
+
+export function encodeNodeSegment(name: string): string {
+  return isDotNode(name) ? "@" + name : enc(name);
+}
+
+// The separate route cannot address a literal @. or @.. node on an older hub.
+export const nodeBase = (node: string) => `/api/${isDotNode(node) ? "dot-nodes" : "nodes"}/${encodeNodeSegment(node)}`;
 export interface MediaInfo {
   duration: number | null;
   video: { codec: string; width: number; height: number } | null;
@@ -56,8 +64,7 @@ export interface MediaInfo {
 }
 /** On-the-fly transcode stream (H.264/AAC MP4 or MP3), starting `t` seconds in. */
 export const transcodeUrl = (node: string, path: string, kind: "video" | "audio", t = 0) =>
-  `/api/nodes/${enc(node)}/api/fs/transcode?path=${enc(path)}&kind=${kind}${t > 0 ? `&t=${Math.floor(t)}` : ""}`;
-export const nodeBase = (node: string) => `/api/nodes/${enc(node)}`;
+  `${nodeBase(node)}/api/fs/transcode?path=${enc(path)}&kind=${kind}${t > 0 ? `&t=${Math.floor(t)}` : ""}`;
 export const fileUrl = (node: string, path: string, kind: "read" | "download" = "read") =>
   `${nodeBase(node)}/api/fs/${kind}?path=${enc(path)}`;
 
@@ -583,6 +590,12 @@ export const api = {
     fetch("/api/nodes")
       .then((r) => j<{ nodes: NodeInfo[]; sources?: NodeInfo[] }>(r))
       .then((r) => ({ nodes: [...r.nodes.map((n) => ({ ...n, kind: "node" as const })), ...(r.sources ?? []).map((s) => ({ ...s, kind: "source" as const }))] }))
+      .then(async ({ nodes }) => {
+        if (!nodes.some((node) => isDotNode(node.name))) return { nodes };
+        const info = await fetch("/api/info", { cache: "no-store" })
+          .then((r) => j<{ dotNodeRoutes?: boolean }>(r)).catch(() => undefined);
+        return { nodes: info?.dotNodeRoutes === true ? nodes : nodes.filter((node) => !isDotNode(node.name)) };
+      })
       .then((r) => (noteSources(r.nodes), r)),
   mounts: (node: string) => fetch(`${nodeBase(node)}/api/mounts`).then((r) => j<{ mounts: Mount[] }>(r)),
   /**
