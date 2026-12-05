@@ -69,12 +69,13 @@ const reconnect = new TextEncoder().encode("\n\nevent: reconnect\nretry: 1000\nd
 export class StreamDrain {
   private readonly open = new Set<() => void>();
   private readonly pending = new Map<ServerResponse, { finished: Promise<void>; done: () => void }>();
+  private readonly handlers = new Set<Promise<void>>();
   private draining = false;
   private ended = false;
 
   constructor(private readonly announce = false) {}
 
-  /** Count network requests until their response finishes or becomes a tracked stream. */
+  /** Track the handler and the response separately. A disconnect can close the response first. */
   readonly admit: MiddlewareHandler = async (c, next) => {
     const res = outgoing(c);
     if (!res || c.req.path === "/readyz" || c.req.path === "/healthz") return next();
@@ -88,7 +89,13 @@ export class StreamDrain {
     };
     this.pending.set(res, { finished, done });
     res.once("close", done);
-    return next();
+    const handling = next();
+    this.handlers.add(handling);
+    try {
+      await handling;
+    } finally {
+      this.handlers.delete(handling);
+    }
   };
 
   begin(): void {
@@ -96,7 +103,8 @@ export class StreamDrain {
   }
 
   async finish(deadline: Promise<void>, finishWork: () => Promise<unknown> = async () => {}): Promise<void> {
-    const work = Promise.all([...this.pending.values()].map(({ finished }) => finished)).then(finishWork);
+    const responses = [...this.pending.values()].map(({ finished }) => finished);
+    const work = Promise.allSettled([...this.handlers, ...responses]).then(finishWork);
     await Promise.race([work, deadline]);
     this.end();
   }

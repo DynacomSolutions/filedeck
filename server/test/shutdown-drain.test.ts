@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
+import { setImmediate } from "node:timers/promises";
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import { HubReadiness, registerReadyz, StreamDrain } from "../src/hub-ready.ts";
@@ -16,6 +17,12 @@ const listen = async (server: http.Server) => {
   return (server.address() as AddressInfo).port;
 };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+function deferred<T = void>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
 const agent = () => new http.Agent({ keepAlive: true, maxSockets: 4 });
 const fetchText = (port: number, a: http.Agent, p = "/") =>
   new Promise<string>((resolve, reject) =>
@@ -143,6 +150,56 @@ test("HA drain fails readiness and keeps SSE open until admitted work finishes",
   assert.match(final, /event: reconnect\nretry: 1000\ndata: \{\}/);
   assert.equal(upstreamClosed, true);
   assert.equal(await exited, 0);
+});
+
+test("HA shutdown keeps the store open for a handler after the client disconnects", { timeout: 10_000 }, async (t) => {
+  const app = new Hono();
+  const streams = new StreamDrain(true);
+  const started = deferred();
+  const release = deferred();
+  const exited = deferred<number>();
+  const log: string[] = [];
+  app.use("*", streams.admit);
+  app.get("/slow", async (c) => {
+    started.resolve();
+    await release.promise;
+    log.push("handler finished");
+    return c.text("done");
+  });
+  const server = await new Promise<http.Server>((resolve) => {
+    const listener = serve({ fetch: app.fetch, hostname: "127.0.0.1", port: 0 }, () => resolve(listener as http.Server));
+  });
+  const responseClosed = deferred();
+  server.once("request", (_req, res) => res.once("close", responseClosed.resolve));
+  const request = http.get({ host: "127.0.0.1", port: (server.address() as AddressInfo).port, path: "/slow" });
+  request.on("error", () => {});
+  t.after(() => {
+    release.resolve();
+    request.destroy();
+    server.close();
+    server.closeAllConnections();
+  });
+  const stop = installShutdown(server, () => void log.push("store closed"), {
+    onSignal: () => streams.begin(),
+    hold: () => streams.finish(new Promise(() => {})),
+    boundHold: true,
+    exit: (code) => {
+      log.push("exit");
+      exited.resolve(code);
+    },
+  });
+  await started.promise;
+  request.destroy();
+  await responseClosed.promise;
+
+  const listenerClosed = once(server, "close");
+  stop();
+  await listenerClosed;
+  await setImmediate();
+  assert.deepEqual(log, [], "store cleanup and exit wait even after the HTTP listener closes");
+  release.resolve();
+  assert.equal(await exited.promise, 0);
+  assert.deepEqual(log, ["handler finished", "store closed", "exit"]);
 });
 
 test("HA shutdown exits with code 1 if the hold exceeds the hard limit", { timeout: 5_000 }, async (t) => {
