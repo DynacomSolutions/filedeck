@@ -16,6 +16,10 @@ const RETRY_MS = 60_000;
 const MAX_RETRIES = 3;
 const YIELD_MS = 25;
 
+const repairKey = (target: string, evidence: RepairEvidence) =>
+  JSON.stringify([target, evidence.path, evidence.scannedAt, evidence.identity]);
+
+
 /** Recheck the same evidence under the scan lock before a repair writes rows. */
 export async function repairTarget(cfg: Config, sizes: SizeStore, policy: FillMountPolicy, evidence: RepairEvidence) {
   const p = evidence.path;
@@ -48,6 +52,7 @@ export function mountFill(cfg: Config, jobs: Jobs, sizes: SizeStore, host: FillH
   type Candidate = { scan: FillScan; retries: number; readyAt: number };
   const pending = new Map<string, Candidate>();
   const repairs = new Map<string, Candidate>();
+  const exhausted = new Map<string, number>();
   let wake: NodeJS.Timeout | undefined;
   const enqueue = (queue: Map<string, Candidate>, p: string, scan: FillScan) => {
     queue.set(p, { scan, retries: 0, readyAt: 0 });
@@ -109,9 +114,14 @@ export function mountFill(cfg: Config, jobs: Jobs, sizes: SizeStore, host: FillH
       active = false;
       queue.delete(p);
       if (outcome === "canceled") queue.set(p, candidate);
-      if ((outcome === "failed" || outcome === "timedOut") && candidate.retries < MAX_RETRIES) {
-        const delay = retryMs * 2 ** candidate.retries;
-        queue.set(p, { ...candidate, retries: candidate.retries + 1, readyAt: performance.now() + delay });
+      if (outcome === "failed" || outcome === "timedOut") {
+        if (candidate.retries < MAX_RETRIES) {
+          const delay = retryMs * 2 ** candidate.retries;
+          queue.set(p, { ...candidate, retries: candidate.retries + 1, readyAt: performance.now() + delay });
+        } else if (candidate.scan.repair) {
+          if (exhausted.size >= MAX_REPAIRS) exhausted.delete(exhausted.keys().next().value!);
+          exhausted.set(repairKey(p, candidate.scan.repair), performance.now() + RETRY_MS);
+        }
       }
       kick();
     }, candidate.scan);
@@ -123,7 +133,11 @@ export function mountFill(cfg: Config, jobs: Jobs, sizes: SizeStore, host: FillH
 
   jobs.onMountFillIdle = kick;
   sizes.onStaleCachedSize = (paths) => {
+    const now = performance.now();
     for (const [p, evidence] of paths) {
+      const key = repairKey(p, evidence);
+      if ((exhausted.get(key) ?? 0) > now) continue;
+      exhausted.delete(key);
       if (repairs.has(p) || isScanDenied(cfg.scanDeny, p)) continue;
       if (repairs.size >= MAX_REPAIRS) break;
       enqueue(repairs, p, { repair: evidence });

@@ -219,6 +219,45 @@ test("failed repair preserves rows and repeated requests respect backoff", async
   assert.equal(app.jobs.list().filter((j) => j.path === "/data").length, 1);
 });
 
+test("cached reads keep exhausted repair evidence on cooldown", { timeout: 5000 }, async (t) => {
+  const { root, app, config } = setup();
+  t.after(() => app.close());
+  for (const p of ["data", "other"]) {
+    fs.mkdirSync(path.join(root, p));
+    fs.writeFileSync(path.join(root, p, "file"), "contents");
+    await app.sizes.scan(`/${p}`);
+    fs.unlinkSync(path.join(root, p, "file"));
+  }
+  const attempts: string[] = [];
+  const fourth = deferred();
+  const next = deferred();
+  mountFill(config, app.jobs, app.sizes, {
+    idle: () => true,
+    onIdle() {},
+    live: () => undefined,
+    start(p, end) {
+      attempts.push(p);
+      queueMicrotask(() => {
+        end(p === "/data" ? "failed" : "done");
+        if (attempts.length === 4) fourth.resolve();
+        if (attempts.length === 5) next.resolve();
+      });
+      return "started";
+    },
+  }, 1);
+  const cached = async (p: string) => {
+    const response = await app.request(`/api/du?path=${p}&cachedOnly=1`);
+    assert.equal(response.status, 200);
+    assert.equal((await response.json() as { stale?: boolean }).stale, true);
+  };
+  await cached("/data");
+  await fourth.promise;
+  await cached("/data");
+  await cached("/other");
+  await next.promise;
+  assert.deepEqual(attempts, ["/data", "/data", "/data", "/data", "/other"]);
+});
+
 test("automatic walks do not enter a real same-device runtime bind", { timeout: 10_000 }, async (t) => {
   if (process.platform !== "linux") return t.skip("scan coverage: Linux bind mounts are required");
   const { spawnSync } = await import("node:child_process");
