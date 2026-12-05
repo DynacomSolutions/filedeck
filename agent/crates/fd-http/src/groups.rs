@@ -40,6 +40,7 @@ const DISKUTIL_LIMIT: Duration = Duration::from_secs(15);
 
 pub(crate) struct Groups {
     rules: Vec<GroupRule>,
+    mount_fill: bool,
     node: String,
     root: String,
     proc_mounts: Option<PathBuf>,
@@ -61,6 +62,7 @@ impl Groups {
     pub(crate) fn new(config: &Config, sizes: Option<Arc<Sizes>>) -> Self {
         Self {
             rules: config.groups.clone(),
+            mount_fill: config.mount_fill,
             node: config.node.clone(),
             root: config.root.clone(),
             proc_mounts: config.proc_mounts.clone(),
@@ -407,7 +409,11 @@ pub(crate) fn start_fill(state: &AppState) {
             let repairs = std::mem::take(&mut *crate::sizes::lock(&watching.cache_repairs));
             let me = Arc::clone(&g);
             let (mounts, wanted) = tokio::task::spawn_blocking(move || {
-                let mut mounts: BTreeSet<_> = me.mount_paths().into_iter().collect();
+                let mut mounts: BTreeSet<_> = if me.mount_fill {
+                    me.mount_paths().into_iter().collect()
+                } else {
+                    BTreeSet::new()
+                };
                 if let Some(sizes) = &me.sizes {
                     for p in repairs {
                         sizes.store.mark_stale(&p, None);

@@ -105,6 +105,7 @@ export function mountFill(cfg: Config, jobs: Jobs, sizes: SizeStore, host: FillH
     kick();
   };
   return () => {
+    if (!cfg.mountFill) return;
     reload = true;
     kick();
   };

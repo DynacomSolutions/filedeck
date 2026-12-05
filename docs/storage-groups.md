@@ -66,6 +66,7 @@ When watcher coverage starts, the fill checks for mount rows from before that co
 It reads those trees again at idle so missed events do not leave old totals in the store.
 Use `filedeck du` for an on-demand refresh and `filedeck du --cached` to read stored results.
 The mount fill uses queue and filesystem events. It has no refresh timer or cron schedule.
+`FILEDECK_MOUNT_FILL=off` disables automatic mount scans. On-demand scans and repairs still run.
 
 ## Read storage totals
 
