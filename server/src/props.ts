@@ -488,14 +488,14 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
     }
     for (const id of fillJobs.keys()) if (!jobs.get(id) || !["queued", "running"].includes(jobs.get(id)!.state)) fillJobs.delete(id);
   };
-  const startScan = <T,>(kind: "size" | "du", virtual: string, fresh: boolean, after?: () => Promise<T>, done?: (x: { res: SizeResult; read: number; untrusted: boolean; extra?: T }) => void, origin: JobOrigin = "ui", owner?: string, onEnd?: (state: JobState) => void) => {
+  const startScan = <T,>(kind: "size" | "du", virtual: string, fresh: boolean, after?: () => Promise<T>, done?: (x: { res: SizeResult; read: number; untrusted: boolean; extra?: T }) => void, origin: JobOrigin = "ui", owner?: string, onEnd?: (state: JobState) => void, requestedPath?: string) => {
     // a person's scan that overlaps a scan of the fill cancels it first: the fill goes back in its list, for later
     if (origin === "ui" || origin === "cli") yieldFill(virtual, fresh);
     // a scan remembers when it began: a restart keeps the folders it already read (a rescan keeps only those)
     const since = Date.now();
     const freshSince = fresh ? since : undefined;
     const p = scanParts(kind, virtual, freshSince ?? false, since, after, done);
-    return jobs.create(kind, `Size of ${path.posix.basename(virtual) || "/"}`, p.run, p.onDrop, p.gate, { params: { path: virtual, fresh, freshSince, since }, origin, owner, onEnd });
+    return jobs.create(kind, `Size of ${path.posix.basename(virtual) || "/"}`, p.run, p.onDrop, p.gate, { params: { path: virtual, requestedPath, fresh, freshSince, since }, origin, owner, onEnd });
   };
   // An adopted scan runs again under its id, confined again and without `after` (a du client repeats its request once the job is done).
   for (const kind of ["size", "du"] as const) {
@@ -579,7 +579,7 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
     if (stopping()) throw leaving();
     // one live size job per path (while another process holds the store's writer lease the job waits for it: see the gate): a second request attaches to it
     const same = joinLive(r.virtual, false, "ui");
-    const v = same ?? startScan("size", r.virtual, b.fresh === true, undefined, undefined, "ui", o.owner?.(c));
+    const v = { ...(same ?? startScan("size", r.virtual, b.fresh === true, undefined, undefined, "ui", o.owner?.(c), undefined, asked)), requestedPath: asked };
     if (o.view) return c.json(o.view(c, v, asked), 202);
     o.follows?.(c, v.id);
     return c.json(v, 202);

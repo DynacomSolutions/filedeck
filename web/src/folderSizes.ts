@@ -24,10 +24,13 @@ export const sizeJobLive = (job?: JobView) => job?.state === "queued" || job?.st
 export function folderJobs(jobs: readonly JobView[]) {
   const byPath = new Map<string, JobView>();
   for (const job of jobs) {
-    if (!isSizeJob(job) || job.path === undefined) continue;
-    const previous = byPath.get(job.path);
-    if (!previous || (sizeJobLive(job) && !sizeJobLive(previous))
-      || (sizeJobLive(job) === sizeJobLive(previous) && job.createdAt > previous.createdAt)) byPath.set(job.path, job);
+    if (!isSizeJob(job)) continue;
+    for (const path of [job.path, job.requestedPath]) {
+      if (path === undefined) continue;
+      const previous = byPath.get(path);
+      if (!previous || (sizeJobLive(job) && !sizeJobLive(previous))
+        || (sizeJobLive(job) === sizeJobLive(previous) && job.createdAt > previous.createdAt)) byPath.set(path, job);
+    }
   }
   return byPath;
 }

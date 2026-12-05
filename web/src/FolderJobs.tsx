@@ -17,7 +17,8 @@ export function FolderJobsProvider({ lists = noLists, children }: { lists?: JobL
     setStarts((previous) => {
       const seen = Array.from(previous).filter(([key, job]) => {
         const node = key.slice(0, key.indexOf("\0"));
-        return job && lists[node]?.some((j) => j.id === job.id && j.path === key.slice(node.length + 1));
+        const path = key.slice(node.length + 1);
+        return job && lists[node]?.some((j) => j.id === job.id && (j.path === path || j.requestedPath === path));
       });
       if (!seen.length) return previous;
       const next = new Map(previous);
@@ -48,13 +49,13 @@ export function FolderJobsProvider({ lists = noLists, children }: { lists?: JobL
   return <FolderJobs.Provider value={value}>{children}</FolderJobs.Provider>;
 }
 
-export function useFolderJob(node: string, path: string) {
+export function useFolderJob(node: string, path: string, resolvedPath?: string) {
   const context = useContext(FolderJobs);
   const key = `${node}\0${path}`;
   const jobs = context?.lists[node] ?? noJobs;
   const byPath = useMemo(() => folderJobs(jobs), [jobs]);
   const started = context?.starts.get(key);
-  const listed = byPath.get(path);
+  const listed = byPath.get(path) ?? (resolvedPath === undefined ? undefined : byPath.get(resolvedPath));
   const returned = started && (jobs.find((j) => j.id === started.id) ?? started);
   const job = returned && (!listed || returned.createdAt > listed.createdAt) ? returned : listed;
   return {

@@ -29,7 +29,7 @@ const workerOf = (claim: UserClaim) => ({ key: workerKey(claim), kind: claim.kin
 const notFound = () => Response.json({ error: "not found" }, { status: 404 });
 /** what a person who follows a job of another account sees of it: not the path the scan is at, not the queue (other people's jobs) */
 const followerView = (v: JobView): JobView => {
-  const { queue: _q, path: _p, ...rest } = v;
+  const { queue: _q, path: _p, requestedPath: _requested, ...rest } = v;
   return { ...rest, progress: { ...v.progress, current: "" } };
 };
 /**
@@ -61,7 +61,7 @@ export class Followers {
     for (const [id, paths] of this.by) {
       const path = paths.get(owner);
       const job = path === undefined ? undefined : this.jobs.get(id);
-      if (job) list.push({ ...followerView(job), path, cancelable: false });
+      if (job) list.push({ ...followerView(job), path: job.path, requestedPath: path, cancelable: false });
     }
     return list;
   }
@@ -250,7 +250,7 @@ export function sizeAccess(
       const me = ownerOf(claim);
       o.followers.add(me, v.id, sizePath);
       if (isAsRoot(claim)) return v;
-      return o.jobs.ownerOf(v.id) === me ? ownView(o.jobs, me, v) : { ...followerView(v), path: sizePath, cancelable: false };
+      return o.jobs.ownerOf(v.id) === me ? ownView(o.jobs, me, v) : { ...followerView(v), path: v.path, requestedPath: sizePath, cancelable: false };
     },
     log,
   };

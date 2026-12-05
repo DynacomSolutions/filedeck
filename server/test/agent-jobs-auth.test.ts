@@ -138,6 +138,27 @@ test("a size job belongs to the account that started it", async () => {
   assert.equal((await del(app, `/api/jobs/${job.id}`, "alice")).status, 200);
 });
 
+test("the job list keeps the owner's requested alias and the resolved path", async () => {
+  fs.symlinkSync("d", path.join(root, "alias"));
+  const { app } = await agentBehindHolder();
+  const response = await post(app, "/api/jobs/size", "alice", { path: "/alias/e" });
+  assert.equal(response.status, 202);
+  const started = await response.json() as View & { path: string; requestedPath: string };
+  assert.equal(started.path, "/d/e");
+  assert.equal(started.requestedPath, "/alias/e");
+  const jobs = await listOf(app, "alice") as (typeof started)[];
+  const restored = jobs.find((j) => j.id === started.id);
+  assert.equal(restored?.path, "/d/e");
+  assert.equal(restored?.requestedPath, "/alias/e");
+
+  const request = await post(app, "/api/jobs/size", "bob", { path: "/d/e" });
+  assert.equal(request.status, 202);
+  assert.equal((await request.json()).id, started.id);
+  const followed = await (await get(app, "/api/jobs?followedSizes=1", "bob")).json() as { jobs: (typeof started)[] };
+  assert.equal(followed.jobs[0]?.path, "/d/e");
+  assert.equal(followed.jobs[0]?.requestedPath, "/d/e");
+});
+
 test("a queued job shows the jobs ahead of it, but another account's only by state", async () => {
   const { app } = await agentBehindHolder();
   const b = await post(app, "/api/jobs/size", "bob", { path: "/d" });

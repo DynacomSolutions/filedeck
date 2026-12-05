@@ -28,6 +28,8 @@ export interface JobView {
   origin: JobOrigin;
   /** The root of a size scan, independent of its current progress path. */
   path?: string;
+  /** The path the person used to request the scan. */
+  requestedPath?: string;
   cancelable?: false;
   progress: Progress;
   error?: string;
@@ -98,9 +100,9 @@ interface Job extends JobView {
 }
 
 const live = (s: string) => s === "queued" || s === "running";
-const scanPath = (kind: string, params: unknown): string | undefined => {
+const scanPath = (kind: string, params: unknown, key: "path" | "requestedPath" = "path"): string | undefined => {
   if (kind !== "size" && kind !== "du") return undefined;
-  const p = (params as { path?: unknown } | null)?.path;
+  const p = (params as Partial<Record<typeof key, unknown>> | null)?.[key];
   return typeof p === "string" ? p : undefined;
 };
 /** The owner kept in a job's stored params (see `Jobs.create`). */
@@ -262,6 +264,7 @@ export class Jobs {
       kind,
       title,
       path: scanPath(kind, params),
+      requestedPath: scanPath(kind, params, "requestedPath"),
       state: "queued",
       origin: meta?.origin ?? "ui",
       progress: { bytes: 0, totalBytes: 0, entries: 0, totalEntries: 0, current: "" },

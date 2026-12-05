@@ -100,7 +100,7 @@ export function PropertiesPanel({ node, path, entry, onChanged, onStatus, gitTic
   const [groupDraft, setGroupDraft] = useState(false);
   const tabBase = useId().replace(/:/g, "");
   const tabRefs = useRef<Partial<Record<PropsTab, HTMLButtonElement | null>>>({});
-  const sizeJob = useFolderJob(node, path);
+  const sizeJob = useFolderJob(node, path, p?.path);
   const permJob = useJob(node);
   const running = useRef({ node, perm: permJob.job });
   running.current = { node, perm: permJob.job };

@@ -200,6 +200,7 @@ export interface JobView {
   state: JobState;
   origin?: JobOrigin;
   path?: string;
+  requestedPath?: string;
   cancelable?: false;
   progress: { bytes: number; totalBytes: number; entries: number; totalEntries: number; current: string };
   error?: string;

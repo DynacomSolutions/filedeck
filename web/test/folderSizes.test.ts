@@ -39,3 +39,14 @@ test("a fresh job list restores the live job by its root path and returns its re
   assert.deepEqual(sizeResult(folderJobs([sibling, old, finished]).get(path)), result);
   assert.deepEqual(sizeResult({ ...finished, result }), result);
 });
+
+test("a fresh job list restores a scan by either the requested alias or the resolved path", () => {
+  const job: JobView = {
+    id: "aliased-job", path: "/work/real/child", requestedPath: "/work/alias/child",
+    kind: "size", state: "running", title: "Size of child", createdAt: 1,
+    progress: { entries: 0, totalEntries: 0, bytes: 0, totalBytes: 0, current: "" },
+  };
+  const restored = folderJobs([job]);
+  assert.equal(restored.get("/work/alias/child"), job);
+  assert.equal(restored.get("/work/real/child"), job);
+});
