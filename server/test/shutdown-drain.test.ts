@@ -277,6 +277,8 @@ test("HA SIGTERM exits with code 1 when MCP reaches the shared deadline after we
       FILEDECK_HOST: "127.0.0.1",
       FILEDECK_HUB_HA_DRAIN: "1",
       FILEDECK_VAULT_FILE: ":memory:",
+      FILEDECK_JOBS_FILE: join(dir, "jobs.sqlite"),
+      FILEDECK_PUSH_FILE: join(dir, "push.sqlite"),
       FILEDECK_MCP_PORT: String(mcpPort),
       FILEDECK_MCP_ALLOW_PLAINTEXT: "1",
       FILEDECK_MCP_GRANTS_FILE: grants,
