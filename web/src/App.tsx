@@ -14,6 +14,7 @@ import { VIEWS, VIEW_ORDER, ViewPanel } from "./ViewPanel";
 const AccountsView = lazy(() => import("./AccountsView").then((m) => ({ default: m.AccountsView })));
 const DiffViewer = lazy(() => import("./EditorViews").then((m) => ({ default: m.DiffViewer })));
 import { JobsTray, type JobsInfo, type JobsSnapshot } from "./Jobs";
+import { FolderJobsProvider } from "./FolderJobs";
 import { useNodes } from "./data";
 import { SideTree, type How, type NodesState } from "./SidebarTree";
 import { ThemeMenu } from "./ThemeMenu";
@@ -864,6 +865,7 @@ export function App({ account }: { account?: Account } = {}) {
   );
   return (
     <div className="app" ref={appRef}>
+      <FolderJobsProvider lists={jobsSnapshot?.jobs}>
       <CompareCtx.Provider value={routedCompare}>
       <Sidebar views={viewButtons} onView={openView} drawer={navOpen} onCloseDrawer={closeDrawer} nodesState={nodesState} current={folderTarget && { node: folderTarget.node, path: folderTarget.path }} onOpen={(n, p, h) => { closeDrawer(); openFromSide(n, p, h); }} onTrash={(node) => { closeDrawer(); setTrash({ node, volume: "" }); }} footer={<>{!phone && notices}<div className="side-foot"><ThemeMenu /><Tip label="Keyboard shortcuts"><button type="button" className="phone-only side-set" aria-label="Keyboard shortcuts" onClick={() => { closeDrawer(); setHelp(true); }}><Keyboard /></button></Tip><Tip label="Settings"><button type="button" className="side-set" aria-label="Settings" aria-pressed={settingsOpen} onClick={() => { closeDrawer(); if (settingsOpen) closeView(() => setSettingsOpen(false)); else setSettingsOpen(true); }}><Ic.Settings /></button></Tip></div></>} />
       {phone && drawer && <div className="drawer-back" onClick={closeDrawer} aria-hidden="true" />}
@@ -957,6 +959,7 @@ export function App({ account }: { account?: Account } = {}) {
       {cmp && <SyncDialog ctl={{ ...cmp, closeExec: () => closeView(() => { suppressSyncCapture.current = true; cmp.closeExec(); setSyncRoute(null); }) }} />}
       </CompareCtx.Provider>
       {help && <ShortcutHelp onClose={() => closeView(() => setHelp(false))} />}
+      </FolderJobsProvider>
     </div>
   );
 }

@@ -1,5 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { api, fmtDate, fmtMode, fmtSize, stat, type Entry, type JobView, type PermsResult, type Props, type SizeResult } from "./api";
+import { api, fmtDate, fmtMode, fmtSize, stat, type Entry, type JobView, type PermsResult, type Props } from "./api";
+import { useFolderJob } from "./FolderJobs";
+import { sizeResult } from "./folderSizes";
 import { backoff, classify, gaveUp, GONE_TEXT, UNREACHABLE_TEXT } from "./jobPoll";
 import { SkeletonLines } from "./Skeleton";
 import { Tip } from "./Tooltip";
@@ -76,7 +78,7 @@ function useJob(node: string) {
 
 /**
  * Details of one entry for the properties pane, with recursive size, chmod and chown. The pane remounts it (key) when the selection
- * changes, so every item starts from its own state; a folder-size job still running for the previous item is cancelled.
+ * changes. Folder size jobs belong to the app's jobs list.
  */
 export function PropertiesPanel({ node, path, entry, onChanged, onStatus, gitTick = 0, onReveal, onDiffHead, onOpenWorktree, worktreeHref, selectedTab = "details", onTabChange }: { node: string; path: string; entry?: Entry; onChanged: () => void; onStatus: (m: string) => void; gitTick?: number; onReveal?: (p: string) => void; onDiffHead?: (p: string) => void; onOpenWorktree?: (path: string) => void; worktreeHref?: (path: string) => string; selectedTab?: PropsTab; onTabChange: (tab: PropsTab) => void }) {
   const [p, setP] = useState<Props | null>(null);
@@ -86,7 +88,7 @@ export function PropertiesPanel({ node, path, entry, onChanged, onStatus, gitTic
   const [owner, setOwner] = useState("");
   const [group, setGroup] = useState("");
   const [scope, setScope] = useState<"all" | "files" | "dirs">("all");
-  const [size, setSize] = useState<SizeResult | null>(null);
+  const [sizeError, setSizeError] = useState("");
   /** which field a change is being applied for (spinner next to it) */
   const [busy, setBusy] = useState<"mode" | "owner" | "group" | "tree" | null>(null);
   /** an error from the last permission change, shown next to the controls */
@@ -98,14 +100,14 @@ export function PropertiesPanel({ node, path, entry, onChanged, onStatus, gitTic
   const [groupDraft, setGroupDraft] = useState(false);
   const tabBase = useId().replace(/:/g, "");
   const tabRefs = useRef<Partial<Record<PropsTab, HTMLButtonElement | null>>>({});
-  const sizeJob = useJob(node);
+  const sizeJob = useFolderJob(node, path);
   const permJob = useJob(node);
-  const running = useRef({ node, size: sizeJob, perm: permJob });
-  running.current = { node, size: sizeJob, perm: permJob };
+  const running = useRef({ node, perm: permJob.job });
+  running.current = { node, perm: permJob.job };
   useEffect(
     () => () => {
       const r = running.current;
-      for (const j of [r.size.job, r.perm.job]) if (j && live(j)) void api.cancelJob(r.node, j.id).catch(() => undefined);
+      if (r.perm && live(r.perm)) void api.cancelJob(r.node, r.perm.id).catch(() => undefined);
     },
     [],
   );
@@ -140,13 +142,11 @@ export function PropertiesPanel({ node, path, entry, onChanged, onStatus, gitTic
   }, [node, path, isDir]);
 
   const calc = async (fresh = false) => {
-    setSize(null);
+    setSizeError("");
     try {
-      const j = await sizeJob.watch(await api.startSize(node, path, fresh));
-      if (j.state === "done") setSize(((j.result as { res?: SizeResult }).res ?? j.result) as unknown as SizeResult); // a joined du job answers {res, read}
-      else if (j.state === "failed") setErr(j.error ?? "size failed");
+      await sizeJob.start(fresh);
     } catch (e) {
-      setErr((e as Error).message);
+      setSizeError((e as Error).message);
     }
   };
   const origOwner = p ? (p.owner ?? String(p.uid)) : "";
@@ -237,6 +237,7 @@ export function PropertiesPanel({ node, path, entry, onChanged, onStatus, gitTic
   } else if (basic) rows.push(["Mode", `${fmtMode(basic.mode, basic.type)}  ${octal(basic.mode)}`]);
 
   const sj = sizeJob.job;
+  const size = sizeJob.starting ? undefined : sizeResult(sj);
   const permissionsAvailable = p ? p.type !== "other" : err ? false : null;
   const activeTab: PropsTab = selectedTab === "git" && gitAvailable === true
     ? "git"
@@ -305,13 +306,17 @@ export function PropertiesPanel({ node, path, entry, onChanged, onStatus, gitTic
                   {size.errors > 0 && ` · ${size.errors} unreadable`}
                   {" "}<button type="button" onClick={() => void calc(true)}><Ic.RotateCw /> Rescan</button>
                 </span>
-              ) : sj && live(sj) ? (
+              ) : sizeJob.starting || (sj && live(sj)) ? (
                 <span>
-                  {sizeJob.waiting ? "Waiting for the agent (restarting?) " : `Calculating... ${sj.progress.entries.toLocaleString()} entries, ${fmtSize(sj.progress.bytes)} `}<button type="button" onClick={sizeJob.cancel}><Ic.X /> Cancel</button>
+                  {sj && live(sj) ? `Calculating… ${sj.progress.entries.toLocaleString()} entries, ${fmtSize(sj.progress.bytes)} ` : "Starting… "}
+                  {sj && live(sj) && sj.cancelable !== false && (
+                    <button type="button" onClick={() => void sizeJob.cancel()?.catch((e: Error) => setSizeError(e.message))}><Ic.X /> Cancel</button>
+                  )}
                 </span>
               ) : (
                 <button type="button" onClick={() => void calc()}><Ic.Calculator /> {sj?.state === "canceled" ? "Calculate again" : "Calculate size"}</button>
               )}
+              {(sizeError || sj?.state === "failed") && <span role="alert"> {sizeError || sj?.error || "Size calculation failed"}</span>}
             </dd>
           </div>
         )}
