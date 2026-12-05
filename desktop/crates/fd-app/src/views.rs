@@ -24,7 +24,10 @@ use crate::ui::{
 pub(crate) fn tab_body(c: &Tcx, kind: Tab, p: &Palette) -> El {
     let inner = match kind {
         Tab::Browse => return browse(c, p),
-        Tab::Devices => devices(c, p),
+        Tab::Devices => match &c.v.share_panel {
+            Some(panel) => share_panel(c, p, panel),
+            None => devices(c, p),
+        },
         Tab::AddServer => add_server(c, p),
         Tab::Sizes => with_storage_banner(c, p, sizes(c, p)),
         Tab::Pressure => pressure(c, p),
@@ -412,6 +415,55 @@ fn browse(c: &Tcx, p: &Palette) -> El {
 
 // ---- Devices -------------------------------------------------------------------
 
+fn share_panel(c: &Tcx, p: &Palette, panel: &Result<crate::share_qr::SharePanel, String>) -> El {
+    let mut content =
+        card(p)
+            .key(c.k("share-panel"))
+            .max_w(520.0)
+            .child(para("Share connection", H2, p.fg));
+    match panel {
+        Ok(panel) => {
+            let details = format!("{}\n{}", panel.link.name(), panel.link.url());
+            content = content
+                .child(para(panel.link.name(), BODY, p.fg))
+                .child(para(panel.link.url(), SMALL, p.muted))
+                .child(
+                    el().key(c.k("share-qr"))
+                        .role("img")
+                        .label("FileDeck connection QR code")
+                        .w_full()
+                        .max_w(panel.size)
+                        .aspect_ratio(1.0)
+                        .pixels(&panel.pixels)
+                        .image_filter(rune::ImageFilter::Nearest),
+                )
+                .child(muted(
+                    "Scan this code from Add by QR on another install.",
+                    p,
+                ))
+                .child(
+                    button(&c.k("btn-copy-share"), "Copy details", Kind::Primary, p).on_press_tx(
+                        move |s: &mut AppState, tx| s.copy_share_details(details.clone(), tx),
+                    ),
+                );
+        }
+        Err(error) => content = content.child(para(error, BODY, p.danger)),
+    }
+    content.child(
+        button(&c.k("btn-close-share"), "Done", Kind::Secondary, p)
+            .on_press(act(c.tid, AppState::close_share_panel)),
+    )
+}
+
+fn share_button(c: &Tcx, p: &Palette, server: &str, node: Option<&str>) -> El {
+    let key = c.k(&format!("share-link-{server}-{}", node.unwrap_or_default()));
+    let server = server.to_owned();
+    let node = node.map(str::to_owned);
+    button(&key, "Share", Kind::Secondary, p).on_press(act(c.tid, move |s| {
+        s.open_share_panel(&server, node.as_deref())
+    }))
+}
+
 fn devices(c: &Tcx, p: &Palette) -> El {
     let s = c.s;
     let mut list = col().w_full().gap(12.0);
@@ -469,51 +521,61 @@ fn this_device(c: &Tcx, p: &Palette) -> El {
         SharingState::Shared => ("Sharing", p.ok),
         SharingState::Private => ("Private", p.muted),
     };
-    card(p)
-        .key(c.k("card-this-device"))
-        .child(
+    let mut local =
+        card(p)
+            .key(c.k("card-this-device"))
+            .child(
+                row()
+                    .w_full()
+                    .gap(10.0)
+                    .items_center()
+                    .child(badge(
+                        device_icon(&s.device.platform),
+                        40.0,
+                        p.accent_tint,
+                        p.accent_text,
+                    ))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .gap(2.0)
+                            .child(para(&s.device.name, H2, p.fg))
+                            .child(muted(&s.device.platform, p))
+                            .child(row().pt(4.0).child(
+                                pill(state_label, state_color, p).key(c.k("pill-local-state")),
+                            )),
+                    ),
+            )
+            .child(muted(
+                "Its files are always browsable here. A server sees this device only when you turn \
+             on sharing for that server.",
+                p,
+            ))
+            .child(
+                icon_button(
+                    &c.k("btn-open-local"),
+                    "Browse this device",
+                    Some(&icons::FOLDER),
+                    Kind::Secondary,
+                    p,
+                )
+                .on_press(act(c.tid, |s: &mut AppState| {
+                    let home = s.local_home.clone();
+                    s.open_local(&home);
+                })),
+            );
+    for server in s.shared_with() {
+        local = local.child(
             row()
                 .w_full()
-                .gap(10.0)
+                .gap(8.0)
                 .items_center()
-                .child(badge(
-                    device_icon(&s.device.platform),
-                    40.0,
-                    p.accent_tint,
-                    p.accent_text,
-                ))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .shrink()
-                        .gap(2.0)
-                        .child(para(&s.device.name, H2, p.fg))
-                        .child(muted(&s.device.platform, p))
-                        .child(
-                            row().pt(4.0).child(
-                                pill(state_label, state_color, p).key(c.k("pill-local-state")),
-                            ),
-                        ),
-                ),
-        )
-        .child(muted(
-            "Its files are always browsable here. A server sees this device only when you turn \
-             on sharing for that server.",
-            p,
-        ))
-        .child(
-            icon_button(
-                &c.k("btn-open-local"),
-                "Browse this device",
-                Some(&icons::FOLDER),
-                Kind::Secondary,
-                p,
-            )
-            .on_press(act(c.tid, |s: &mut AppState| {
-                let home = s.local_home.clone();
-                s.open_local(&home);
-            })),
-        )
+                .child(muted(&server.name, p).grow(1.0).shrink())
+                .child(share_button(c, p, &server.id, Some(&s.device.name))),
+        );
+    }
+    local
 }
 
 const AGENT_TOKEN_HINT: &str =
@@ -670,6 +732,7 @@ fn server_card(c: &Tcx, p: &Palette, server: &crate::config::ServerConfig) -> El
     if s.can_share() {
         card = card.child(share_status(c, p, server));
     }
+    card = card.child(share_button(c, p, &server.id, None));
     card = card.child(
         row()
             .w_full()
@@ -724,33 +787,41 @@ fn server_card(c: &Tcx, p: &Palette, server: &crate::config::ServerConfig) -> El
             );
             card = card.child(
                 row()
-                    .key(c.k(&format!("node-{}", node.name)))
-                    .role("button")
-                    .label(&node.name)
                     .w_full()
-                    .min_h(TOUCH)
-                    .px(12.0)
-                    .py(8.0)
-                    .gap(10.0)
+                    .gap(8.0)
                     .items_center()
-                    .radius(RADIUS_BTN)
-                    .fill(if here { p.accent_tint } else { p.surface2 })
-                    .border(1.0, if here { p.accent_line } else { p.border })
-                    .on_press(act(c.tid, move |s: &mut AppState| s.open_node(&sid, &name)))
-                    .child(glyph(
-                        &icons::SERVER,
-                        20.0,
-                        if node.online { p.accent_text } else { p.muted },
-                    ))
                     .child(
-                        col()
+                        row()
+                            .key(c.k(&format!("node-{}", node.name)))
+                            .role("button")
+                            .label(&node.name)
                             .grow(1.0)
-                            .shrink()
-                            .gap(2.0)
-                            .child(para(&node.name, BODY, p.fg))
-                            .child(muted(meta, p)),
+                            .min_w(0.0)
+                            .min_h(TOUCH)
+                            .px(12.0)
+                            .py(8.0)
+                            .gap(10.0)
+                            .items_center()
+                            .radius(RADIUS_BTN)
+                            .fill(if here { p.accent_tint } else { p.surface2 })
+                            .border(1.0, if here { p.accent_line } else { p.border })
+                            .on_press(act(c.tid, move |s: &mut AppState| s.open_node(&sid, &name)))
+                            .child(glyph(
+                                &icons::SERVER,
+                                20.0,
+                                if node.online { p.accent_text } else { p.muted },
+                            ))
+                            .child(
+                                col()
+                                    .grow(1.0)
+                                    .shrink()
+                                    .gap(2.0)
+                                    .child(para(&node.name, BODY, p.fg))
+                                    .child(muted(meta, p)),
+                            )
+                            .child(dot(if node.online { p.ok } else { p.danger })),
                     )
-                    .child(dot(if node.online { p.ok } else { p.danger })),
+                    .child(share_button(c, p, &server.id, Some(&node.name))),
             );
         }
     }
@@ -764,6 +835,25 @@ fn add_server(c: &Tcx, p: &Palette) -> El {
     let mut form = card(p)
         .key(c.k("form-add-server"))
         .child(para("Connect to a FileDeck server", H2, p.fg))
+        .child(
+            button(
+                &c.k("btn-add-by-qr"),
+                if s.qr_scan_active(c.tid) {
+                    "Reading QR…"
+                } else {
+                    "Add by QR"
+                },
+                Kind::Secondary,
+                p,
+            )
+            .on_press_tx({
+                let tid = c.tid;
+                move |s: &mut AppState, tx| {
+                    s.focus_tab(tid);
+                    s.begin_qr_scan(tx);
+                }
+            }),
+        )
         .child(muted("Server name", p))
         .child(
             field(
@@ -821,6 +911,12 @@ fn add_server(c: &Tcx, p: &Palette) -> El {
         s.server_share_local,
         |s| s.server_share_local = !s.server_share_local,
     ));
+    if s.qr_credentials_cleared {
+        form = form.child(muted(
+            "The QR code changed the server address. The form cleared both tokens and turned off sharing.",
+            p,
+        ).key(c.k("qr-credentials-cleared")));
+    }
     if let Some(e) = &s.form_error {
         form = form.child(para(e, SMALL, p.danger).key(c.k("form-error")));
     }
@@ -1230,6 +1326,23 @@ fn settings(c: &Tcx, p: &Palette) -> El {
             p,
         ));
     }
+    let show_licences = c.v.show_licences;
+    about = about.child(
+        button(
+            &c.k("btn-third-party-licences"),
+            if show_licences {
+                "Hide third-party licences"
+            } else {
+                "Third-party licences"
+            },
+            Kind::Secondary,
+            p,
+        )
+        .on_press(act(c.tid, AppState::toggle_licences)),
+    );
+    if show_licences {
+        about = about.child(muted(include_str!("../../../THIRD_PARTY_NOTICES"), p));
+    }
     col()
         .w_full()
         .gap(12.0)
@@ -1259,6 +1372,16 @@ fn sharing(c: &Tcx, p: &Palette) -> El {
         .key(c.k("card-sharing"))
         .child(para("Sharing", H2, p.fg))
         .child(muted(summary, p).key(c.k("sharing-summary")));
+    for server in shared {
+        card = card.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(muted(&server.name, p).grow(1.0).shrink())
+                .child(share_button(c, p, &server.id, Some(&s.device.name))),
+        );
+    }
     if s.can_share() {
         for (i, (name, e)) in s.share_errors().into_iter().enumerate() {
             card = card.child(

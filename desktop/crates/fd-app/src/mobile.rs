@@ -54,9 +54,8 @@ impl AppState {
         self.control == Control::None
     }
 
-    /// One press of the system Back button. Closes the drawer, then the Add Server form, then
-    /// goes up one folder in Browse, then returns to Browse. False in Browse at the top, so the
-    /// system can leave the app.
+    /// One press of the system Back button. Closes open panels before navigating.
+    /// Returns false at the top of Browse so the system can leave the app.
     pub fn back(&mut self) -> bool {
         if self.drawer_open {
             self.drawer_open = false;
@@ -66,6 +65,10 @@ impl AppState {
             return true;
         }
         if self.confirm_remove.take().is_some() {
+            return true;
+        }
+        if self.cur().share_panel.is_some() {
+            self.close_share_panel();
             return true;
         }
         if self.tab() == Tab::Browse && self.cur().visible_pane() != crate::state::Pane::None {
@@ -344,6 +347,27 @@ mod tests {
         assert_eq!(s.tab(), Tab::Settings, "the menu closed next");
         assert!(s.back());
         assert_eq!(s.tab(), Tab::Browse);
+    }
+
+    #[test]
+    fn back_closes_share_and_preview_panes_before_navigating() {
+        use crate::state::Pane;
+
+        let mut s = phone();
+        s.open_share_panel("server-1", None);
+        assert!(s.cur().share_panel.as_ref().is_some_and(Result::is_ok));
+        assert!(s.back());
+        assert!(s.cur().share_panel.is_none());
+        assert_eq!(s.tab(), Tab::Devices);
+
+        assert!(s.back());
+        assert_eq!(s.tab(), Tab::Browse);
+        s.open_dir("/folder".to_owned());
+        s.toggle_pane(Pane::Preview);
+        assert_eq!(s.cur().visible_pane(), Pane::Preview);
+        assert!(s.back());
+        assert_eq!(s.cur().visible_pane(), Pane::None);
+        assert_eq!(s.cur().current_path, "/folder");
     }
 
     #[test]

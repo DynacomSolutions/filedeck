@@ -279,6 +279,9 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     await next();
     if (c.req.method !== "GET" && c.req.method !== "HEAD" && c.req.method !== "OPTIONS") push?.watch.poke();
   });
+  // A dot-node marker needs a trailing slash even when it points to the agent root.
+  app.all("/api/dot-nodes/@.", (c) => c.json({ error: "not found" }, 404));
+  app.all("/api/dot-nodes/@..", (c) => c.json({ error: "not found" }, 404));
   app.use("*", apiTokenAuth(cfg.apiToken, auth ? () => tokenIdentity(cfg, auth.accounts) : undefined, cfg.apiScopes, k8s));
   // System sign-in asks the agents in the sign-in order (auth/system.ts). Each call carries the agent token and nothing else of the
   // request: no user (nobody is signed in yet), no cookie, no client header; the body is built here.
@@ -522,7 +525,10 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   const metrics = new Hono().get("/metrics", async (c) => c.text([...(await health.lines()), ...groupIO.metricLines(), ...extraMetrics.flatMap((f) => f()), ""].join("\n")));
   if (cfg.hubMetricsPort) app.get("/metrics", (c) => c.notFound());
   else app.route("/", metrics);
-  app.get("/api/info", (c) => c.json({ mode: "hub", version: APP_VERSION }));
+  app.get("/api/info", (c) => {
+    c.header("Cache-Control", "no-store");
+    return c.json({ mode: "hub", version: APP_VERSION, dotNodeRoutes: true });
+  });
   // Readiness is a real warm check, and liveness (/healthz) is not: ready means the page shell renders and the vault answers a read. The first 200 lets this
   // pod ask the old one for the vault writer role; from the start of a drain it is 503 (see `leave`).
   registerReadyz(app, vault, async () => {
@@ -1092,15 +1098,20 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     }
   });
 
-  // Reverse proxy: /api/nodes/<node>/<rest> -> <agent>/<rest>
-  app.all("/api/nodes/:node/*", async (c) => {
-    // a node the caller may not use and one that does not exist look the same, so hidden node names stay hidden
-    if (!mayUse(c.req.param("node"))) return noAccess(c);
-    const base = agents.get(c.req.param("node"));
-    if (!base) return c.json({ error: "unknown node" }, 404);
+  const proxyNode = async (c: import("hono").Context, dotOnly = false) => {
     const url = new URL(c.req.url);
-    // the node segment is matched as sent: its decoded form can have another length
-    const rest = /^\/api\/nodes\/[^/]+(\/.*)$/.exec(url.pathname)?.[1] ?? "/";
+    const [, family, segment, rest = "/"] = /^\/api\/(nodes|dot-nodes)\/([^/]+)(\/.*)$/.exec(url.pathname) ?? [];
+    // Keep the markers on a separate route so older hubs cannot select a literal node.
+    const dotNode = segment === "@." || segment === "@.." ? segment.slice(1) : undefined;
+    if (dotOnly && (family !== "dot-nodes" || dotNode === undefined)) {
+      return c.json({ error: "not found" }, 404);
+    }
+    const node = dotOnly ? dotNode : c.req.param("node");
+    if (node === undefined) return noAccess(c);
+    // a node the caller may not use and one that does not exist look the same, so hidden node names stay hidden
+    if (!mayUse(node)) return noAccess(c);
+    const base = agents.get(node);
+    if (!base) return c.json({ error: "unknown node" }, 404);
     // the agents' sign-in routes answer only the hub (they would be a way past its limiter)
     if (cfg.auth && isAgentAuthPath(rest)) return c.json({ error: "not found" }, 404);
     // Apply the same administrator check to diagnostics and the change stream.
@@ -1146,13 +1157,13 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     // With sign-in on, every proxied request is the account's until its answer body is over, whatever its method: when the account
     // changes it is cut (a body on its way up fails, so the agent or source drops a partial upload; the answer stops).
     const call = startCall(startsAgentJob(c.req.method, rest));
-    const sendTo = viewRest ? viewAgents.get(c.req.param("node"))! : base;
+    const sendTo = viewRest ? viewAgents.get(node)! : base;
     const target = call ? cuttableTarget(sendTo, call.signal) : sendTo;
     const cut = (res: Response) => (call ? cuttableResponse(res, call.signal, call.done) : res);
     try {
       if (isPasswordRoute(c.req.method, rest)) {
         // encrypted archives / PDFs: the vault supplies (and saves) the password
-        const r = await proxyWithVault({ vault, owner: cfg.auth ? vaultOwner() : undefined, ownerHolds: ownerHoldsFor(currentUser()), node: c.req.param("node"), target, method: c.req.method, rest, search: url.search, headers: init.headers as Headers, body: c.req.raw.body, signal: c.req.raw.signal });
+        const r = await proxyWithVault({ vault, owner: cfg.auth ? vaultOwner() : undefined, ownerHolds: ownerHoldsFor(currentUser()), node, target, method: c.req.method, rest, search: url.search, headers: init.headers as Headers, body: c.req.raw.body, signal: c.req.raw.signal });
         return cut(new Response(r.body, { status: r.status, headers: clean(r.headers, true) }));
       }
       const r = await target.fetch((viewRest ?? rest) + url.search, init);
@@ -1172,7 +1183,9 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
       if (isBodyTooLarge(e)) return c.json({ error: "request body too large" }, 413);
       return c.json({ error: "agent unreachable" }, 502);
     }
-  });
+  };
+  app.all("/api/nodes/:node/*", (c) => proxyNode(c));
+  app.all("/api/dot-nodes/*", (c) => proxyNode(c, true));
 
   // SPA
   const index = path.join(cfg.staticDir, "index.html");

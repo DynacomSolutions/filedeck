@@ -16,6 +16,7 @@ import { looksLikeJwt, type Reviewer } from "./k8s-auth.ts";
  * with scope `changes`: `GET /api/v1/changes`, `GET /api/nodes/<node>/api/v1/changes` and the filesystem levels `GET /api/nodes/<node>/api/v1/pressure`;
  * with scope `disk-pressure`: `GET /api/v1/disk-pressure[/stream|/nodes]` and `GET /api/nodes/<node>/api/v1/disk-pressure[/stream]` (workload names; read only);
  * with scope `holders`: `GET /api/nodes/<node>/api/v1/holders` (read only, the processes that hold a path);
+ * Any valid token can read hub information at `GET /api/info`. The dot-node routes use the same scopes as the other node routes.
  * anything else answers 403 (the debug routes always: they need a signed-in administrator, never a token). A Kubernetes ServiceAccount token never gets `changes`, `disk-pressure`, `holders` or `groups`.
  * The header is removed before the request goes to an agent.
  * A Kubernetes projected ServiceAccount token (see k8s-auth.ts) may also come in this header. It is checked with `review`, may read the `du`
@@ -66,7 +67,7 @@ export function apiTokenAuth(token: string | undefined, account?: () => Identity
     const fsRead = granted.includes("fs-read");
     const resources = [du && "folder sizes", changes && "change events and filesystem levels", diskPressure && "disk pressure", groups && "grouped storage sizes", holders && "the holders of a path", fsRead && "file reads"].filter((resource) => typeof resource === "string");
     const permitted = new Intl.ListFormat("en-GB", { type: "conjunction" }).format(resources);
-    const p = c.req.path;
+    const p = c.req.path.replace(/^\/api\/dot-nodes\/(?=@\.{1,2}\/)/, "/api/nodes/");
     // The debug routes (agent.debug.profiling) profile a running agent: a signed-in administrator only. A token never reaches them, whatever its scopes are and whatever
     // account it acts as (that account may be an administrator, which the `changes` scope needs): refused here by name, not only by the lists below.
     if (/^\/api\/(?:nodes\/[^/]+\/api\/)?debug(?:\/|$)/.test(normaliseAgentPath(p) ?? "/api/debug")) {
@@ -74,7 +75,7 @@ export function apiTokenAuth(token: string | undefined, account?: () => Identity
       after?.(403);
       return res;
     }
-    const allowed = c.req.method === "GET" && ((du && (DU.test(p) || JOB.test(p))) || (changes && CHANGES.test(p)) || (diskPressure && DISK_PRESSURE.test(p)) || (groups && p === "/api/groups") || (holders && HOLDERS.test(p)) || (fsRead && FS_READ.test(p)));
+    const allowed = c.req.method === "GET" && (p === "/api/info" || (du && (DU.test(p) || JOB.test(p))) || (changes && CHANGES.test(p)) || (diskPressure && DISK_PRESSURE.test(p)) || (groups && p === "/api/groups") || (holders && HOLDERS.test(p)) || (fsRead && FS_READ.test(p)));
     if (!allowed) {
       const res = c.json({ error: `forbidden: this token may only read ${permitted || "no resources"}` }, 403);
       after?.(403);

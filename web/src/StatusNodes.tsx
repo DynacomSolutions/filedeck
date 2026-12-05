@@ -76,7 +76,7 @@ function NodeFacts({ status }: { status: NodeStatus }) {
   );
 }
 
-export function StatusNodes({ node }: { node: string | null }) {
+export function StatusNodes({ node, onShare }: { node: string | null; onShare: (node: string) => void }) {
   const url = "/api/status" + (node ? "?" + new URLSearchParams({ node }) : "");
   const { data, error, isLoading } = useSWR(url, getStatus, {
     refreshInterval: JOBS_IDLE_POLL_MS, revalidateOnFocus: false, revalidateOnReconnect: false, shouldRetryOnError: false,
@@ -92,6 +92,7 @@ export function StatusNodes({ node }: { node: string | null }) {
           <div className="status-node-head">
             <h3>{entry.node}</h3>
             {entry.state === "available" && <span className="status-subtitle">Updated <StatusTime at={entry.status.sampledAt} /></span>}
+            <button type="button" className="status-share" aria-label={`Share ${entry.node}`} onClick={() => onShare(entry.node)}>Share</button>
           </div>
           {entry.state === "available" ? <NodeFacts status={entry.status} /> : <p className="status-message">{entry.state === "unsupported" ? "This agent does not provide node health yet." : entry.reason ?? "Node health is unavailable."}</p>}
         </section>

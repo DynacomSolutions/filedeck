@@ -164,7 +164,7 @@ export function tailnetBinding(a: TailnetAnswer, s: SessionRecord, links: Pick<T
 }
 
 /** A change feed opened through the hub (`GET /api/nodes/<node>/api/events`): opening one is not counted as use of the session. */
-const isFeedOpen = (m: string, p: string) => m === "GET" && /^\/api\/nodes\/[^/]+\/api\/events$/.test(p);
+const isFeedOpen = (m: string, p: string) => m === "GET" && /^\/api\/(?:nodes\/[^/]+|dot-nodes\/@\.{1,2})\/api\/events$/.test(p);
 
 /** Auth off: only `GET /api/auth/me`, which says so. */
 export function registerAuthOff(app: Hono): void {
