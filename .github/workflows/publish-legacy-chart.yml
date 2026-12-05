@@ -99,9 +99,18 @@ jobs:
           # Helm also reads Docker credentials. Both configs are empty for the anonymous check.
           printf '{"auths":{}}\n' > "$HELM_REGISTRY_CONFIG"
           mkdir "$chart_dir/anonymous" "$chart_dir/token"
+          compare_pulled_chart() (
+            shopt -s nullglob
+            local charts=("$1"/*.tgz)
+            if (( ${#charts[@]} != 1 )) || [[ ! -f "${charts[0]}" ]]; then
+              printf 'Expected exactly one chart archive in %s.\n' "$1" >&2
+              return 1
+            fi
+            cmp "$archive" "${charts[0]}"
+          )
           verified=false
           if helm pull "oci://$chart_repo@$digest" --destination "$chart_dir/anonymous"; then
-            cmp "$archive" "$chart_dir/anonymous/filedeck-$version.tgz"
+            compare_pulled_chart "$chart_dir/anonymous"
             printf 'Anonymous pull verified %s.\n' "$digest"
             verified=true
           else
@@ -109,7 +118,7 @@ jobs:
           fi
 
           if registry_login && helm pull "oci://$chart_repo@$digest" --destination "$chart_dir/token"; then
-            cmp "$archive" "$chart_dir/token/filedeck-$version.tgz"
+            compare_pulled_chart "$chart_dir/token"
             printf 'Job token pull verified %s.\n' "$digest"
             verified=true
           else
