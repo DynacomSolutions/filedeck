@@ -47,8 +47,11 @@ jobs:
           version="${tag#v}"
           chart_version=$(awk '$1 == "version:" {print $2}' k8s/Chart.yaml)
           app_version=$(awk '$1 == "appVersion:" {gsub(/"/, "", $2); print $2}' k8s/Chart.yaml)
-          test "$chart_version" = "$version"
-          test "$app_version" = "$version"
+          if [[ "$chart_version" != "$version" || "$app_version" != "$version" ]]; then
+            printf 'Tag %s requires chart version and appVersion %s. Found version %s and appVersion %s.\n' \
+              "$tag" "$version" "$chart_version" "$app_version" >&2
+            exit 1
+          fi
           image="ghcr.io/${GITHUB_REPOSITORY,,}:$version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           printf 'FILEDECK_RELEASE_TAG=%s\nFILEDECK_RELEASE_VERSION=%s\nFILEDECK_IMAGE=%s\n' "$tag" "$version" "$image" >> "$GITHUB_ENV"
@@ -120,7 +123,7 @@ jobs:
           retention-days: 1
         timeout-minutes: 5
 
-  # Builds, scans and publishes the image and the GitHub release: the only job with write rights.
+  # Publishes the image, chart and GitHub release. This job has write rights.
   publish:
     needs: verify
     runs-on: ubuntu-latest
@@ -206,12 +209,61 @@ jobs:
       - name: Push release image
         run: docker push "$FILEDECK_IMAGE"
         timeout-minutes: 5
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+        with:
+          version: v3.17.3
+        timeout-minutes: 5
+      - name: Push OCI chart
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          chart_dir=$(mktemp -d "$RUNNER_TEMP/filedeck-chart-push.XXXXXX")
+          trap 'rm -rf "${chart_dir:?}"' EXIT
+          export HELM_REGISTRY_CONFIG="$chart_dir/registry.json"
+          printf '%s' "$GITHUB_TOKEN" | helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          helm push "dist/filedeck-$FILEDECK_RELEASE_VERSION.tgz" oci://ghcr.io/dynacomsolutions/charts
+        timeout-minutes: 5
+      - name: Verify OCI chart pull
+        env:
+          CHART_PULL_AUTH: ${{ vars.CHART_PULL_AUTH }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          chart_dir=$(mktemp -d "$RUNNER_TEMP/filedeck-chart-pull.XXXXXX")
+          trap 'rm -rf "${chart_dir:?}"' EXIT
+          export HELM_REGISTRY_CONFIG="$chart_dir/registry.json"
+          # Helm also reads Docker credentials. Give both clients an empty config.
+          export DOCKER_CONFIG="$chart_dir"
+          printf '{"auths":{}}\n' > "$HELM_REGISTRY_CONFIG"
+          printf '{"auths":{}}\n' > "$DOCKER_CONFIG/config.json"
+          pull=(helm pull oci://ghcr.io/dynacomsolutions/charts/filedeck --version "$FILEDECK_RELEASE_VERSION" --destination "$chart_dir")
+          if "${pull[@]}" > "$chart_dir/pull.log" 2>&1; then
+            cat "$chart_dir/pull.log"
+            exit 0
+          fi
+          cat "$chart_dir/pull.log" >&2
+          if ! grep -Eiq '(\b(401|403|404)\b|unauthorized|forbidden|not found)' "$chart_dir/pull.log"; then
+            exit 1
+          fi
+          if [[ "$CHART_PULL_AUTH" == token ]]; then
+            echo "Anonymous chart pull failed. Retry with the job token."
+            printf '%s' "$GITHUB_TOKEN" | helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+            "${pull[@]}"
+          else
+            visibility=$(GH_TOKEN="$GITHUB_TOKEN" gh api "/orgs/$GITHUB_REPOSITORY_OWNER/packages/container/charts%2Ffiledeck" \
+              --jq .visibility 2>/dev/null) || visibility=unknown
+            printf 'Anonymous chart pull failed. GHCR package visibility is %s.\n' "${visibility:-unknown}" >&2
+            echo "Make the chart public or set CHART_PULL_AUTH=token for an authenticated pull." >&2
+            exit 1
+          fi
+        timeout-minutes: 5
       - name: Create GitHub release and upload chart
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release create "$FILEDECK_RELEASE_TAG" "dist/filedeck-${FILEDECK_RELEASE_VERSION}.tgz" --repo "$GITHUB_REPOSITORY" --title "Filedeck $FILEDECK_RELEASE_TAG" --generate-notes
         timeout-minutes: 5
-      # This workflow never moves a `stable` (or any other moving) git tag, and it deploys nothing. A moving tag that an Argo CD
-      # Application follows would roll production on every release: the move of `stable` at 03:44 ICT on 30 Nov 2026 rolled the hub
-      # and the agents with no plan. A deployment rolls only when its own repository changes the chart tag and the image tag
-      # in one pull request. See RELEASING.md.
+      # A stable release pushes the image, then the matching OCI chart. Argo CD follows the stable semver range.
+      # Argo CD checks the vault in PreSync, then rolls the chart and its image in one sync without a deployment PR.
+      # The 30 Nov git tag refresh caused two rolls. OCI chart versions remove that refresh from the release flow.
+      # To roll back, pin the exact chart version in .cluster. See RELEASING.md.
