@@ -18,6 +18,7 @@ On macOS the event log path starts with `/private/var`. The agent also reads `/L
 
 Each entry in `sources` gives the file name in `name`, its `available` status, `oldestTs` from the part read, and a `note`.
 Missing files show `available: false` and `no cleanup record`. The agent refuses symbolic links and special files.
+When two paths refer to the same open file, the agent reads it once and marks the later source with `same file as an earlier cleanup record`.
 The agent reads the last 4 MiB of each file and checks one preceding byte for a line boundary.
 `truncated` indicates a clipped tail, an unreadable file or more events than the limit. `skipped` counts rejected records in the part read.
 The agent scans each file from newest to oldest and counts up to 50,000 non-blank lines across the files.

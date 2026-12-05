@@ -1,7 +1,8 @@
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
 use std::path::Component;
 use std::str;
 
@@ -250,9 +251,22 @@ fn open_cleanup_file(root: &Root, log: &str) -> io::Result<File> {
     ))
 }
 
-fn read_tail(root: &Root, path: &str) -> io::Result<(Vec<u8>, bool)> {
+struct Tail {
+    bytes: Vec<u8>,
+    clipped: bool,
+}
+
+fn read_tail(
+    root: &Root,
+    path: &str,
+    seen_files: &mut HashSet<(u64, u64)>,
+) -> io::Result<Option<Tail>> {
     let mut file = open_cleanup_file(root, path)?;
-    let size = file.metadata()?.len();
+    let metadata = file.metadata()?;
+    if !seen_files.insert((metadata.dev(), metadata.ino())) {
+        return Ok(None);
+    }
+    let size = metadata.len();
     let start = size.saturating_sub(TAIL_BYTES);
     let len = size - start;
     let mut previous = [0];
@@ -272,7 +286,7 @@ fn read_tail(root: &Root, path: &str) -> io::Result<(Vec<u8>, bool)> {
             .map_or(bytes.len(), |i| i + 1);
         bytes.drain(..first);
     }
-    Ok((bytes, clipped))
+    Ok(Some(Tail { bytes, clipped }))
 }
 
 fn read_recent(
@@ -292,6 +306,7 @@ fn read_recent(
         skipped: 0,
     };
     let mut recent = BinaryHeap::with_capacity(limit);
+    let mut seen_files = HashSet::new();
     let mut lines = 0;
     for (file_index, path) in LOGS.into_iter().chain(mac.then_some(MAC_LOG)).enumerate() {
         let is_mac = path == MAC_LOG;
@@ -301,8 +316,17 @@ fn read_recent(
         } else {
             path.into()
         };
-        let (bytes, clipped) = match read_tail(root, &disk_path) {
-            Ok(tail) => tail,
+        let Tail { bytes, clipped } = match read_tail(root, &disk_path, &mut seen_files) {
+            Ok(Some(tail)) => tail,
+            Ok(None) => {
+                report.sources.push(Source {
+                    name,
+                    available: true,
+                    oldest_ts: None,
+                    note: Some("same file as an earlier cleanup record"),
+                });
+                continue;
+            }
             Err(error) => {
                 let missing = error.kind() == io::ErrorKind::NotFound;
                 let note = if missing {
@@ -509,6 +533,33 @@ mod tests {
             limit,
             mac,
         )
+    }
+
+    #[test]
+    fn cleanup_reads_an_inode_once_when_the_active_and_rotated_paths_share_it() {
+        let host = tempfile::tempdir().unwrap();
+        write(host.path(), LOGS[0], ACTIVE.lines().next().unwrap());
+        fs::hard_link(
+            host.path().join(LOGS[0].trim_start_matches('/')),
+            host.path().join(LOGS[1].trim_start_matches('/')),
+        )
+        .unwrap();
+        let now = timestamp("2026-12-06T12:00:00Z").unwrap();
+        let report = read_recent(
+            &Root::new(fs::canonicalize(host.path()).unwrap()),
+            "fixture".into(),
+            0,
+            now,
+            2,
+            false,
+        );
+        assert_eq!(report.events.len(), 1);
+        assert_eq!(report.events[0].what, "/cache/new");
+        assert!(!report.truncated);
+        assert_eq!(
+            report.sources[1].note,
+            Some("same file as an earlier cleanup record")
+        );
     }
 
     #[test]

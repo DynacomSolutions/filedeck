@@ -147,10 +147,14 @@ export async function openCleanupFile(root: string, log: string): Promise<FileHa
   }
 }
 
-async function readTail(root: string, path: string): Promise<{ bytes: Buffer; clipped: boolean }> {
+async function readTail(root: string, path: string, seenFiles: Set<string>): Promise<{ bytes: Buffer; clipped: boolean } | undefined> {
   const fh = await openCleanupFile(root, path);
   try {
-    const { size } = await fh.stat();
+    const stat = await fh.stat({ bigint: true });
+    const identity = `${stat.dev}:${stat.ino}`;
+    if (seenFiles.has(identity)) return;
+    seenFiles.add(identity);
+    const size = Number(stat.size);
     const start = Math.max(0, size - TAIL_BYTES);
     const previous = Buffer.alloc(1);
     const partial = start > 0 && ((await fh.read(previous, 0, 1, start - 1)).bytesRead !== 1 || previous[0] !== 10);
@@ -237,6 +241,7 @@ export async function cleanupRecent(
   }
   const limit = Math.min(askedLimit, MAX_LIMIT);
   const sources: Source[] = [];
+  const seenFiles = new Set<string>();
   const recent = new RecentEvents(limit);
   let skipped = 0;
   let truncated = false;
@@ -248,11 +253,15 @@ export async function cleanupRecent(
     const name = path.slice(path.lastIndexOf("/") + 1);
     let tail: Awaited<ReturnType<typeof readTail>>;
     try {
-      tail = await readTail(root, path);
+      tail = await readTail(root, path, seenFiles);
     } catch (err) {
       const missing = (err as NodeJS.ErrnoException).code === "ENOENT";
       sources.push({ name, available: false, oldestTs: null, note: missing ? "no cleanup record" : "cleanup record unavailable" });
       if (!missing) truncated = true;
+      continue;
+    }
+    if (!tail) {
+      sources.push({ name, available: true, oldestTs: null, note: "same file as an earlier cleanup record" });
       continue;
     }
     truncated ||= tail.clipped;

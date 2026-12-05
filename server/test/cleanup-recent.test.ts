@@ -50,6 +50,19 @@ test("cleanup reads rotations, skips bad lines and defaults to 24 hours", async 
   assert.equal(limited.truncated, true);
 });
 
+test("cleanup reads an inode once when the active and rotated paths share it", async (t) => {
+  const root = await rootDir(t);
+  const log = path.join(root, LOG);
+  await fs.mkdir(path.dirname(log), { recursive: true });
+  await fs.writeFile(log, JSON.stringify({ ts: new Date(NOW).toISOString(), node: "fixture", source: "sweep", what: "one deletion", bytesFreed: 1 }));
+  await fs.link(log, log + ".1");
+  const report = await cleanupRecent(root, "fixture", new URLSearchParams("limit=2"), NOW, false);
+  assert.ok("events" in report);
+  assert.deepEqual(report.events.map((e) => e.what), ["one deletion"]);
+  assert.equal(report.truncated, false);
+  assert.equal(report.sources[1]?.note, "same file as an earlier cleanup record");
+});
+
 test("cleanup reads at most the last 4 MiB and sanitises Unicode paths", async (t) => {
   const root = await rootDir(t);
   await fixture(root, LOG);
