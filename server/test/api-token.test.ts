@@ -257,15 +257,26 @@ test("the share store rejects malformed digests and authentication ignores old m
   const owner = "__Host-filedeck=" + h.auth!.sessions.create("virt", "owner");
   const { id, token } = await (await mintShare(h, owner)).json() as { id: string; token: string };
   const db = h.auth!.db.db;
-  const corrupt = db.prepare("UPDATE share_tokens SET digest = ? WHERE id = ?");
-  assert.throws(() => corrupt.run(Buffer.alloc(31), id), /CHECK constraint failed/);
+  const corrupt = db.prepare("UPDATE share_tokens SET digest = ?, epoch = ? WHERE id = ?");
+  const row = db.prepare("SELECT digest, epoch FROM share_tokens WHERE id = ?").get(id) as { digest: Uint8Array; epoch: number };
+  assert.throws(() => corrupt.run(Buffer.alloc(31), row.epoch, id), /CHECK constraint failed/);
   // Databases created before the CHECK can still contain a malformed digest.
   db.exec("PRAGMA ignore_check_constraints = ON");
-  corrupt.run(Buffer.alloc(31), id);
+  const request = () => h.request("/api/info", { headers: { "x-filedeck-token": token } });
+  const unsafe = 9223372036854775807n;
+  for (const digest of [Buffer.alloc(31), "a".repeat(32), row.digest]) {
+    corrupt.run(digest, unsafe, id);
+    const response = await request();
+    assert.equal(response.status, 401);
+    assert.equal(response.headers.get("x-filedeck-auth"), "share-inactive");
+  }
   db.exec("PRAGMA ignore_check_constraints = OFF");
-  const response = await h.request("/api/info", { headers: { "x-filedeck-token": token } });
-  assert.equal(response.status, 401);
-  assert.equal(response.headers.get("x-filedeck-auth"), "share-inactive");
+  corrupt.run(row.digest, row.epoch, id);
+  db.prepare("UPDATE share_tokens SET expiresAt = ? WHERE id = ?").run(unsafe, id);
+  assert.equal((await request()).status, 401);
+  const list = await h.request(sharePath, { headers: { cookie: owner } });
+  assert.equal(list.status, 200);
+  assert.deepEqual(await list.json(), { tokens: [] });
 });
 
 test("failed token headers and cookies share a bounded limit by trusted client address", async (t) => {

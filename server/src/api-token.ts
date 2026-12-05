@@ -39,6 +39,8 @@ const SHARE_SESSION = "/api/connections/share-session";
 const SHARE_TOKEN = /^fds_(?:([A-Za-z0-9_-]{22})\.)?([A-Za-z0-9_-]{43})$/;
 const SHARE_LIMIT = 20;
 const HOUR_MS = 3_600_000;
+const SAFE_INTEGER_RANGE = `BETWEEN ${Number.MIN_SAFE_INTEGER} AND ${Number.MAX_SAFE_INTEGER}`;
+const VALID_SHARE_EXPIRY = `typeof(expiresAt) = 'integer' AND expiresAt ${SAFE_INTEGER_RANGE}`;
 
 type ShareRecord = {
   id: string;
@@ -117,7 +119,8 @@ export class ShareTokens {
   }
 
   list(owner: Identity) {
-    return this.db.prepare("SELECT id, label, node, expiresAt FROM share_tokens WHERE kind = ? AND name = ? AND epoch = ? ORDER BY expiresAt DESC, id LIMIT ?")
+    return this.db.prepare(`SELECT id, label, node, expiresAt FROM share_tokens
+      WHERE kind = ? AND name = ? AND epoch = ? AND ${VALID_SHARE_EXPIRY} ORDER BY expiresAt DESC, id LIMIT ?`)
       .all(owner.kind, owner.name, owner.epoch, SHARE_LIMIT);
   }
 
@@ -197,11 +200,13 @@ export class ShareTokens {
     const lookup = match[1];
     const candidate = digest(lookup ? match[2]! : raw);
     type StoredShare = ShareRecord & { digest: Uint8Array };
-    const shares = lookup
-      ? this.db.prepare("SELECT * FROM share_tokens WHERE id = ?").all(lookup)
-      // Old tokens have no public field. Use their indexed digest prefix to find candidates.
-      : this.db.prepare("SELECT * FROM share_tokens WHERE length(id) = 36 AND substr(hex(digest), 1, 24) = ?")
-        .all(candidate.subarray(0, 12).toString("hex").toUpperCase());
+    // Old tokens have no public field. Use their indexed digest prefix to find candidates.
+    const filter = lookup ? "id = ?" : "length(id) = 36 AND substr(hex(digest), 1, 24) = ?";
+    const shares = this.db.prepare(`
+      SELECT id, digest, kind, name, epoch, label, node, expiresAt FROM share_tokens
+      WHERE ${filter} AND length(digest) = 32 AND typeof(digest) = 'blob'
+        AND typeof(epoch) = 'integer' AND epoch ${SAFE_INTEGER_RANGE} AND ${VALID_SHARE_EXPIRY}
+    `).all(lookup ?? candidate.subarray(0, 12).toString("hex").toUpperCase());
     const share = (shares as StoredShare[]).find((row) =>
       row.digest instanceof Uint8Array && row.digest.length === candidate.length && timingSafeEqual(row.digest, candidate));
     if (!share || share.expiresAt <= this.now()) return;
