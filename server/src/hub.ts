@@ -1226,6 +1226,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
       if (c.req.method === "GET" && agentPath === "/api/mounts" && nodeNames.has(node) && r.ok && type.startsWith("application/json")) {
         const body = await r.json() as { mounts: Mount[] };
         const mounts = body.mounts.map((m) => {
+          if (m.group) return m;
           const alert = diskHistory.alert(node, m);
           return alert ? { ...m, alert } : m;
         });

@@ -81,6 +81,84 @@ contractTest("mountinfo collapses 40 project binds, keeps remotes and includes r
       ]);
       assert.deepEqual(all.body.mounts.filter((m: { runtime?: boolean }) => !m.runtime).map((m: { mountpoint: string }) => m.mountpoint), expected.filter((m) => m !== "/hand-off"));
       assert.equal(all.body.mounts.find((m: { mountpoint: string }) => m.mountpoint === "/var/lib/rancher/k3s/agent/containerd").device, "/dev/images");
+      assert.ok(all.body.mounts.every((m: object) => !("group" in m)));
+    });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+contractTest("all mounts group 1000 pod mounts by type and parent, with a bounded ordered sample", async (t) => {
+  const pods = "/custom/runtime/pods";
+  const sandbox = "/run/containerd/io.containerd.grpc.v1.cri/sandboxes";
+  const tasks = "/run/k3s/containerd/io.containerd.runtime.v2.task/k8s.io";
+  const snapshots = "/storage/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots";
+  const volumes = "/var/lib/containerd/image-volumes";
+  const podPoints = Array.from({ length: 1000 }, (_, i) =>
+    `${pods}/${String(i).padStart(4, "0")}/volumes/secret`);
+  const fixtures = [
+    ...podPoints.map((point) => [point, "tmpfs", "tmpfs"]),
+    ...[1, 2].flatMap((i) => [
+      [`${pods}/${i}/proc`, "proc", "proc"],
+      [`${sandbox}/${i}/shm`, "tmpfs", "shm"],
+      [`${tasks}/${i}/rootfs`, "overlay", "overlay"],
+      [`${snapshots}/${i}/fs`, "overlay", "overlay"],
+      [`${volumes}/${i}/root`, "virtfs", "none"],
+    ]),
+    [`${sandbox}/3/netns`, "nsfs", "nsfs"],
+    [`${volumes}/disk`, "xfs", "/dev/disk"],
+    [`${pods}/0042/remote`, "nfs4", "nas:/share"],
+    ["/", "ext4", "/dev/root"],
+  ];
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "fd-mountinfo-groups-"));
+  try {
+    const table = path.join(tmp, "mounts");
+    // Reverse the input. Omit the first mount's directory so only 63 sampled probes succeed.
+    fs.writeFileSync(table, fixtures.map(([mount, type, device]) => `${device} ${mount} ${type} rw 0 0\n`).join(""));
+    fs.writeFileSync(path.join(tmp, "mountinfo"), [...fixtures].reverse().map(([mount, type, device], i) =>
+      `${100 + i} 1 0:${i + 1} / ${mount} rw - ${type} ${device} rw\n`).join(""));
+    await withAgent({
+      env: { FILEDECK_PROC_MOUNTS: table, FILEDECK_KUBELET_PODS_DIR: pods },
+      setup: (root) => folders(root, ...fixtures.slice(1).map(([mount]) => mount!)),
+    }, async (app) => {
+      const start = performance.now();
+      const all = await getJson(app, "/api/mounts?all=1");
+      const ms = performance.now() - start;
+      t.diagnostic(`1000 pod mounts took ${ms.toFixed(1)} ms`);
+      assert.ok(ms < 2000, `all=1 took ${ms} ms`);
+      assert.equal(all.status, 200);
+      type Mount = { mountpoint: string; fstype: string; device: string; total: number; used: number; free: number;
+        network: boolean; runtime?: true; group?: true; count?: number; sampled?: true };
+      const rows: Mount[] = all.body.mounts;
+      const groups = rows.filter((m) => m.group);
+      assert.deepEqual(groups.map(({ mountpoint, fstype, count, sampled }) => [mountpoint, fstype, count, sampled]), [
+        [pods, "proc", 2, undefined],
+        [pods, "tmpfs", 1000, true],
+        [sandbox, "tmpfs", 2, undefined],
+        [tasks, "overlay", 2, undefined],
+        [snapshots, "overlay", 2, undefined],
+        [volumes, "virtfs", 2, undefined],
+      ]);
+      const rootMount = rows.find((m) => m.mountpoint === "/")!;
+      for (const group of groups) {
+        assert.equal(group.total, rootMount.total * (group.sampled ? 63 : 2));
+        assert.ok(group.free > 0 && group.free <= group.total);
+        assert.ok(group.used >= 0 && group.used <= group.total);
+        assert.equal(group.device, group.fstype);
+        assert.equal(group.runtime, true);
+        assert.equal(group.network, false);
+        assert.ok(!("walkedBytes" in group));
+      }
+      assert.deepEqual(rows.filter((m) => m.runtime && !m.group).map((m) => [m.mountpoint, m.device, m.network]), [
+        [`${pods}/0042/remote`, "nas:/share", true],
+        [`${sandbox}/3/netns`, "nsfs", false],
+        [`${volumes}/disk`, "/dev/disk", false],
+      ]);
+      const defaultResponse = await getJson(app, "/api/mounts");
+      assert.equal(defaultResponse.status, 200);
+      assert.deepEqual(defaultResponse.body.mounts.map((m: Mount) => m.mountpoint), ["/"]);
+      assert.ok(defaultResponse.body.mounts.every((m: object) =>
+        ["runtime", "group", "count", "sampled"].every((key) => !(key in m))));
     });
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

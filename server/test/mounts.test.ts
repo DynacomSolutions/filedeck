@@ -1,10 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import promises from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { loadConfig } from "../src/config.ts";
-import { parseMounts, rebaseMountTable, readMountTable, readMountRoots, withWalkedMount } from "../src/mounts.ts";
+import { listPublicMounts, parseMounts, rebaseMountTable, readMountTable, readMountRoots, withWalkedMount } from "../src/mounts.ts";
 
 const hostTable = "/dev/nvme0n1p2 / ext4 rw 0 0\n/dev/nvme0n1p3 /home ext4 rw 0 0\nproc /proc proc rw 0 0\n";
 const containerTable = [
@@ -18,6 +19,31 @@ const containerTable = [
 
 test("host-style table parses to host mounts", () => {
   assert.deepEqual(parseMounts(hostTable).map((m) => m.mountpoint), ["/", "/home"]);
+});
+
+test("runtime groups sum successful probes and respect the worker's mount filter", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-group-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const pods = "/var/lib/kubelet/pods";
+  const points = [`${pods}/a/secret`, `${pods}/b/secret`, `${pods}/c/secret`];
+  const table = path.join(dir, "mounts");
+  fs.writeFileSync(table, points.map((point) => `tmpfs ${point} tmpfs rw 0 0\n`).join(""));
+  const probe = t.mock.method(promises, "statfs", async (point: string) => {
+    if (point === points[2]) throw new Error("unreadable");
+    const bsize = point === points[0] ? 100 : 200;
+    return { bsize, blocks: 10, bfree: 4, bavail: 3, type: 0, files: 0, ffree: 0 };
+  });
+  const opts = { all: true, kubeletPodsDir: pods };
+  assert.deepEqual(await listPublicMounts("/", table, opts), [{
+    device: "tmpfs", mountpoint: pods, fstype: "tmpfs", network: false,
+    total: 3000, free: 900, used: 1800, runtime: true, group: true, count: 3,
+  }]);
+  assert.equal(probe.mock.callCount(), 3);
+  assert.deepEqual(await listPublicMounts("/", table, { ...opts, history: true }), []);
+  assert.equal(probe.mock.callCount(), 3);
+  const restricted = await listPublicMounts("/", table, { ...opts, include: (point) => point === points[0] });
+  assert.deepEqual(restricted.map(({ mountpoint, group }) => [mountpoint, group]), [[points[0], undefined]]);
+  assert.equal(probe.mock.callCount(), 4);
 });
 
 test("stored mount usage clamps to zero and omits partial or replaced directories", async () => {

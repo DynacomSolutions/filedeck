@@ -24,6 +24,20 @@ Use `GET /api/nodes/<node>/api/mounts` on the hub or `GET /api/mounts` on the ag
 The hub also reports the sampled high-use alert. See [Disk history](disk-history.md).
 Add `?all=1` to include runtime mounts. The existing usage fields use bytes.
 
+The agents group runtime mounts such as tmpfs and overlay by filesystem type and shared runtime folder.
+Each group uses that folder as its `mountpoint` and the filesystem type as its `device`.
+Regular block and network filesystems and single-member groups appear as individual rows.
+
+| Field | Meaning |
+|---|---|
+| `runtime` | `true` for a runtime mount or group |
+| `group` | `true` for a row that represents multiple runtime mounts |
+| `count` | Number of mount points in the group |
+| `sampled` | `true` when the group has more than 64 members |
+
+Group usage fields sum the successful probes among the first 64 members in mount point order.
+The agents omit stored scan fields for group rows.
+
 When a completed stored scan matches the current filesystem at a mount point, the mount also has these fields.
 
 | Field | Meaning |

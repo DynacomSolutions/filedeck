@@ -274,18 +274,21 @@ test("hub history validates bounds and computes delta before resampling, with gr
   assert.equal((await make("du").request(q(), token)).status, 403);
 });
 
-test("mount proxy adds sampled alerts and strips the internal credential marker", async (t) => {
+test("mount proxy adds sampled alias alerts, omits group alerts and strips the credential marker", async (t) => {
   const dir = tempDir();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const historyFile = path.join(dir, "history.sqlite");
   const store = new DiskHistoryStore(historyFile, cfg);
   const alias = { mountpoint: "/bind", device: "/dev/by-id" };
-  store.record(THEN, [{ node: "online", mounts: [{ ...mount(85), aliases: [alias] }] }]);
+  const groupKey = { mountpoint: "/var/lib/kubelet/pods", device: "tmpfs" };
+  const group = { ...mount(85), ...groupKey, fstype: "tmpfs", runtime: true, group: true, count: 2 };
+  store.record(THEN, [{ node: "online", mounts: [{ ...mount(85), aliases: [alias] }, { ...mount(85), ...groupKey }] }]);
+  assert.equal(store.alert("online", groupKey), "high");
   store.close();
   let forwarded: string | undefined;
   const upstream = new Hono().get("/api/mounts", (c) => {
     forwarded = c.req.header(MOUNT_SAMPLE_HEADER);
-    return c.json({ mounts: [{ ...mount(85), ...alias }] });
+    return c.json({ mounts: [{ ...mount(85), ...alias }, ...(c.req.query("all") === "1" ? [group] : [])] });
   });
   const listening = deferred<AddressInfo>();
   const server = serve({ fetch: upstream.fetch, hostname: "127.0.0.1", port: 0 }, (address) => listening.resolve(address));
@@ -299,6 +302,9 @@ test("mount proxy adds sampled alerts and strips the internal credential marker"
   assert.equal(result.status, 200);
   assert.equal(forwarded, undefined);
   assert.equal((await result.json()).mounts[0].alert, "high");
+  const all = await hub.request("/api/nodes/online/api/mounts?all=1");
+  assert.equal(all.status, 200);
+  assert.deepEqual((await all.json()).mounts, [{ ...mount(85), ...alias, alert: "high" }, group]);
   assert.equal((await (await hub.request(q("online", "/bind"))).json()).points[0].used, 85);
   assert.match(await (await hub.request("/metrics")).text(), /filedeck_fs_alert\{[^\n]+\} 1/);
 });

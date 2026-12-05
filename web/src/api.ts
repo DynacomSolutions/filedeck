@@ -32,6 +32,9 @@ export interface Mount {
   unreachable?: boolean;
   /** Included when the request asks for runtime mounts. */
   runtime?: true;
+  group?: true;
+  count?: number;
+  sampled?: true;
   /** the agent refuses changes here */
   readOnly?: boolean;
   walkedBytes?: number;
