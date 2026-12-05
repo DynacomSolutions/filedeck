@@ -81,8 +81,12 @@ const stop = installShutdown(servers, async () => { await mcp?.stop(); await (ap
     const timer = new AbortController();
     const deadline = deadlineAfter(80_000, undefined, { signal: timer.signal }).catch(() => undefined);
     try {
-      const [result] = await Promise.all([hub.drainStreams(deadline), mcp?.drain(deadline)]);
-      return result;
+      const [web, mcpResult] = await Promise.allSettled([hub.drainStreams(deadline), mcp?.drain(deadline)]);
+      if (web.status === "rejected" || mcpResult.status === "rejected") {
+        console.error("hub: forced drain after a drain step failed");
+        return "forced";
+      }
+      return web.value;
     } finally {
       timer.abort();
     }
