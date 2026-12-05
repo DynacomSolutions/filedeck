@@ -329,7 +329,7 @@ The file list includes proposed new paths.
 | --- | --- | --- |
 | 1. Store interface, Postgres schema and migrator | `server/src/hub-store/`, `server/src/config.ts`, `server/src/hub.ts` (store selection), `server/src/readonly.ts`, `server/package.json`, `package-lock.json` | None. Define backend selection and the read-only guard for cutover. |
 | 2. Vault store | `server/src/vault.ts`, `server/src/vault-proxy.ts`, `server/test/vault.test.ts` | Item 1 store contract and vault schema. |
-| 3. Auth store (accounts, sessions, challenges and rate limits) | `server/src/auth/`, `server/test/auth-*.test.ts` | Item 1 store contract and auth schema. |
+| 3. Auth store (accounts, sessions, challenges and rate limits) | `server/src/auth/`, `server/test/auth-*.test.ts` | Item 1 store contract and auth schema. Implement the account mutation, bootstrap and owner token limits. Test concurrent token insertion. |
 | 4. Disk history store and advisory-lock sampler | `server/src/disk-history.ts`, `server/src/hub.ts` (sampler start and stop), `server/test/disk-history.test.ts` | Item 1 store contract and history schema. |
 | 5. Jobs and push stores | `server/src/job-store.ts`, `server/src/ops-queue.ts`, `server/src/push/`, `server/test/job-store.test.ts`, `server/test/push-*.test.ts` | Item 1 store contract and job and push schemas. |
 | 6. Chart replicas, anti-affinity, PDB, probes and no PVC in Postgres mode | `k8s/values.yaml`, `k8s/templates/hub.yaml`, `k8s/templates/hub-pdb.yaml`, `k8s/templates/vault-pvc.yaml`, `scripts/check-chart-render.sh` | Item 1 configuration contract. Coordinates probe and drain behaviour with item 7. |

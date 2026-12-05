@@ -64,6 +64,7 @@ export interface HubAuthStore {
   links: StoreMethods<Pick<TailnetLinks, "owner" | "forAccount" | "accounts" | "counts">>;
   tokens: {
     /**
+     * Hub HA item 3 implements and tests this contract.
      * Lock by account kind and name through commit. Recheck the owner epoch and count
      * its unexpired tokens at database time before insertion in the same transaction.
      */
