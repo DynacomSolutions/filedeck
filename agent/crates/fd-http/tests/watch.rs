@@ -151,6 +151,15 @@ async fn top_consumers_read_stored_sizes_without_a_job() {
     assert!(report["children"][0]["mtime"].is_number());
     assert_eq!(report["largestChildChildren"][0]["path"], "/t/b/nested");
     assert_eq!(report["children"][0]["stale"], false);
+    f.state.watching().sink().deliver(Delivery {
+        stale: vec![Stale {
+            path: "/t/b/nested".into(),
+            reason: "test".into(),
+        }],
+        ..Delivery::default()
+    });
+    let (_, stale) = get(&f.app, query).await;
+    assert_eq!(stale["children"][0]["stale"], true);
     let uid = report["children"][0]["owner"]["uid"].as_u64().unwrap();
     let account = format!("reader:x:{uid}:0::/:/bin/sh\n");
     let passwd = f.root.join("etc/passwd");
@@ -162,15 +171,6 @@ async fn top_consumers_read_stored_sizes_without_a_job() {
     let (_, oversized) = get(&f.app, query).await;
     assert_eq!(oversized["children"][0]["owner"]["uid"], uid);
     assert!(oversized["children"][0]["owner"]["name"].is_null());
-    f.state.watching().sink().deliver(Delivery {
-        stale: vec![Stale {
-            path: "/t/b/nested".into(),
-            reason: "test".into(),
-        }],
-        ..Delivery::default()
-    });
-    let (_, stale) = get(&f.app, query).await;
-    assert_eq!(stale["children"][0]["stale"], true);
     std::fs::remove_dir_all(f.root.join("t/b")).unwrap();
     let (_, deleted) = get(&f.app, query).await;
     assert_eq!(deleted["children"][0]["path"], "/t/b");
