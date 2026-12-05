@@ -115,7 +115,7 @@ const consumer = (path: string, name = "owner") => ({
   path, bytes: 42, mtime: when, scannedAt: when, stale: false, owner: { uid: 42, name },
 });
 
-test("the hub filters a bearer-only agent and reads the current virtual account grants", async (t) => {
+test("a bearer-only agent supplies mount totals but no virtual account consumers", async (t) => {
   const file = path.join(fixtures(t), "disks.sqlite");
   const history = new DiskHistoryStore(file, config);
   history.record(when - hour, [{ node: "hq", mounts: [mount("/team", 460), mount("/private", 900)] }]);
@@ -145,7 +145,11 @@ test("the hub filters a bearer-only agent and reads the current virtual account 
   assert.doesNotMatch(text, /private/);
   const first = JSON.parse(text);
   assert.deepEqual(first.nodes[0].mounts.map((m: { path: string }) => m.path), ["/team"]);
-  assert.deepEqual(first.nodes[0].mounts[0].consumers.children, [consumer("/team/member")]);
+  assert.doesNotMatch(text, /member|owner/);
+  assert.equal(first.nodes[0].mounts[0].used, 500);
+  assert.equal(first.nodes[0].mounts[0].consumers.state, "unavailable");
+  assert.deepEqual(first.nodes[0].mounts[0].consumers.children, []);
+  assert.equal(first.nodes[0].error, "consumers not available for this account");
   assert.equal(first.nodes[0].mounts[0].week.points[0].used, 460);
   const restricted = await (await get("sys")).json();
   assert.equal(restricted.nodes[0].error, "access check not available");

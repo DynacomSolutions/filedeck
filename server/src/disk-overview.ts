@@ -33,6 +33,7 @@ const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 
 type DiskAccess = "system" | ((node: string) => Grant[]);
 const accessUnavailable = "access check not available";
+const consumersUnavailable = "consumers not available for this account";
 
 export function canonicalDiskPath(value: unknown): value is string {
   if (typeof value !== "string") return false;
@@ -125,17 +126,24 @@ function consumerRows(rows: unknown[], parent: string, allowed: (path: string) =
 }
 
 async function readConsumers(
-  call: AgentCall, node: string, mount: Mount, signal: AbortSignal, checkAgent: boolean, allowed: (path: string) => boolean,
+  call: AgentCall, node: string, mount: Mount, signal: AbortSignal, access: DiskAccess | undefined, allowed: (path: string) => boolean,
 ): Promise<{ consumers: DiskConsumers; error?: string }> {
   try {
     const query = new URLSearchParams({ path: mount.mountpoint, depth: "0", cachedOnly: "1", topConsumers: "1" });
     return await agentRequest(signal, async () => {
       const res = await call(node, "/api/du?" + query, { signal });
+      // The authenticated size route uses the browse worker to check each folder.
+      if (typeof access === "function" && (
+        res.status === 401 || res.status === 403 || (res.ok && res.headers.get(DISK_ACCESS_HEADER) !== "1")
+      )) {
+        cancelBody(res);
+        return { consumers: unavailable, error: consumersUnavailable };
+      }
       if (!res.ok || res.status === 204) {
         cancelBody(res);
         return { consumers: unavailable, ...(res.status >= 500 ? { error: "stored sizes unavailable for one or more mounts" } : {}) };
       }
-      if (checkAgent && res.headers.get(DISK_ACCESS_HEADER) !== "1") {
+      if (access === "system" && res.headers.get(DISK_ACCESS_HEADER) !== "1") {
         cancelBody(res);
         return { consumers: unavailable, error: accessUnavailable };
       }
@@ -227,7 +235,7 @@ async function readNode(
         errors.add("disk history unavailable for one or more mounts");
       }
     }
-    const result = hasCapacity ? await readConsumers(call, node, mount, signal, checkAgent, allowed) : undefined;
+    const result = hasCapacity ? await readConsumers(call, node, mount, signal, access, allowed) : undefined;
     if (result?.error === accessUnavailable) return { ...missing, error: accessUnavailable };
     if (result?.error) errors.add(result.error);
     const { alert, day, week } = history;
