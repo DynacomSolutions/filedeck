@@ -65,7 +65,8 @@ Add `FILEDECK_HUB_STORE=sqlite|postgres` and a matching chart value. Keep SQLite
 In Postgres mode, refuse startup for missing credentials or incompatible schema. Runtime connection loss makes readiness fail until the database returns.
 Use the `filedeck` database on the shared CloudNativePG cluster `pg-shared` in namespace `databases`.
 The tenant template makes the tenant role the database owner (`.cluster`, `infra/databases/templates/databases.yaml:21`).
-The Cloudwarden-backed `db-tenant-add` PR must create an owner and migrator role plus a separate non-owner runtime login.
+Use `db-tenant-add --cloudwarden --split-owner` for FileDeck. The split separates the owner and migrator role from the non-owner runtime login.
+Preserve the existing default for other tenants.
 Only the migrator role can run DDL. Give the runtime login only the required table and sequence privileges, with database connect and schema usage.
 Give the runtime login no superuser, `CREATEROLE`, `CREATEDB` or membership in the owner or migrator role.
 
@@ -78,9 +79,14 @@ The primary normally runs on `hq`. CNPG promotes a standby if the primary fails.
 The pooler reconnects clients after a switchover (`.cluster`, `infra/databases/README.md:26,67-89,415-416`).
 The pooler uses session pooling (`.cluster`, `infra/databases/values.yaml:112`). A notification listener needs a dedicated connection. Poll the durable log within the revocation deadline.
 
-Before cutover and after each promotion, verify the effective synchronous standby and failover quorum settings.
-The platform values specify `ANY 1` across two standbys, `dataDurability: required` and `failoverQuorum: true` (`.cluster`, `infra/databases/values.yaml:67-77`).
-Check `synchronous_standby_names`, standby state, and effective `synchronous_commit` of `on` or `remote_apply` for FileDeck writes.
+The platform configures three CNPG instances (`.cluster`, `infra/databases/values.yaml:16-18`).
+It uses `synchronous.method: any` and `number: 1` with `dataDurability: required` and `failoverQuorum: true` (`infra/databases/values.yaml:67-77`).
+Before cutover and after each promotion, verify the effective standby and failover quorum settings.
+Check that `synchronous_standby_names` shows `ANY 1` across both standbys. Check that they report quorum membership (`infra/databases/README.md:408-409`).
+Through the writable pooler as the FileDeck runtime login, check that `synchronous_commit` is `on` or `remote_apply` for auth transactions.
+The tenant guard resets unsafe database and role overrides. It cannot detect per-transaction overrides (`infra/databases/README.md:360-366`).
+If FileDeck bypasses synchronous commit, correct the database or role default and remove unsafe transaction overrides before cutover.
+If standby membership or quorum is wrong, correct the cluster settings before cutover.
 Acknowledge logout and other auth changes only after the synchronous commit succeeds. Require proof that the promoted primary contains those commits. If the quorum cannot prove this, keep authentication closed.
 
 > The default of 15 s made the switchover of 18 Nov 2026 19:51 UTC pause writes for 30.4 s, although CNPG switched in about 13 s.
@@ -159,7 +165,9 @@ Keep the original files, companions and final snapshots. Use an import ledger wi
 - Reserve capacity on the third home node for the surge. With two eligible nodes, a strict anti-affinity rollout waits without evicting a Ready hub.
 - In Postgres mode omit the vault mount, claim template and required same-node affinity. Protect the former claim and PV from GitOps pruning before the change.
 - Keep the SQLite install at one replica with its current PVC and rollout behaviour. Leave node agents as independent workloads, one per node.
-- Enable `hub.networkPolicy.enabled` on both HA replicas. Set `hub.networkPolicy.from` to authorised gateway peers only.
+- Require the platform web NetworkPolicy before cutover. It enables `hub.networkPolicy.enabled` after the edge moves to the pod network. [Platform PR 4904](https://github.com/DynacomSolutions/.cluster/pull/4904)
+- The draft also admits labelled Agent Runtime clients directly. For HA, route those clients through the authorised gateway and remove the direct web-port exception.
+- Verify that only authorised gateway peers can reach the web port on both HA replicas. Check enforcement on the actual gateway path.
 - The deployment inherits the chart default of `false`. With that default, the MCP policy allows the web and metrics ports from any peer.
 - Remove the metrics-port vault handover rule in Postgres mode. Keep scraper access on the metrics port only.
 - Set `hub.trustedProxies` to the exact verified hop count. Use 1 for a direct Envoy Gateway-to-hub path. Verify the actual path before cutover.
@@ -320,7 +328,7 @@ The file list includes proposed new paths.
 | 8. Import and reverse-export tool with checksums | `server/src/hub-store-transfer.ts`, `server/test/hub-store-transfer.test.ts` | Item 1 schema and the store mappings from items 2 to 5. Start with SQLite fixtures. |
 | 9. CI two-hub contract job | `.github/workflows/ci.yml`, `server/test/contract/hub-ha.test.ts`, `docs/contract-tests.md` | Item 1 configuration contract to start. Verify both hubs with items 2 to 5 and 7. |
 | 10. Cutover and drain-proof runbook | `docs/hub-ha-runbook.md` | This design to draft. Verify commands and the rehearsal with items 6 to 9 and 11. |
-| 11. Cloudwarden-backed `db-tenant-add` variant | `.cluster` files `scripts/db-tenant-add-cloudwarden`, `infra/databases/README.md` | Create an owner and migrator role plus a separate runtime login. Supply a verified pooler connection. Complete the separate `.cluster` PR before cutover. |
+| 11. Cloudwarden-backed `db-tenant-add` variant | `.cluster` files `scripts/db-tenant-add`, `infra/databases/README.md` | Add an opt-in flag for split ownership and runtime roles. Supply a verified pooler connection. Complete the separate `.cluster` PR before cutover. |
 
 ## Risks
 
@@ -332,5 +340,10 @@ The file list includes proposed new paths.
 - Does the installed Envoy Gateway policy support all required affinity cookie attributes?
 - Which supported clients need a change to retry another A record after an edge fails?
 - Which SFTP host keys from the SQLite hub must the Postgres hubs pin?
-- Owner decision before vault migration. Keep the current format or add a versioned authenticated format that binds owner, node, scope and path.
-  If the owner selects the versioned format, require a verified reverse migration to the SQLite format.
+
+## Later: versioned authenticated format
+
+Keep the existing vault format for this release. Use the source manifest to verify owner, node, scope and path against each row ID.
+
+Track the format change in a later board row. The versioned format must authenticate owner, node, scope and path with the row ID.
+Require a verified reverse migration to the current SQLite vault format.
