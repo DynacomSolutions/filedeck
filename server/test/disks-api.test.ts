@@ -342,21 +342,16 @@ test("the overview refuses a du-only token and a sharing credential", async (t) 
   const mint = await h.request("/api/connections/share-tokens", {
     method: "POST", headers: { cookie, "content-type": "application/json" }, body: JSON.stringify({ label: "Overview test" }),
   });
-  if (mint.status === 404) {
-    // Main can lack the sharing routes until PR 454 merges.
-    const token = "fds_" + "A".repeat(22) + "." + "B".repeat(43);
-    assert.equal((await h.request(DISKS_PATH, { headers: { "x-filedeck-token": token } })).status, 401);
-  } else {
-    assert.equal(mint.status, 201);
-    const { token } = await mint.json() as { token: string };
-    const headers = { "x-filedeck-token": token };
-    assert.equal((await h.request("/api/nodes", { headers })).status, 200);
-    assert.equal((await h.request(DISKS_PATH, { headers })).status, 403);
-    const shared = await h.request("/api/connections/share-session", { method: "POST", headers });
-    assert.equal(shared.status, 200);
-    const shareCookie = shared.headers.get("set-cookie")!.split(";", 1)[0]!;
-    assert.equal((await h.request(DISKS_PATH, { headers: { cookie: shareCookie } })).status, 403);
-  }
+  assert.equal(mint.status, 201);
+  const { token } = await mint.json() as { token: string };
+  const headers = { "x-filedeck-token": token };
+  assert.equal((await h.request("/api/nodes", { headers })).status, 200);
+  assert.equal((await h.request(DISKS_PATH, { headers })).status, 403);
+  const shared = await h.request("/api/connections/share-session", { method: "POST", headers });
+  assert.equal(shared.status, 200);
+  const shareCookie = shared.headers.get("set-cookie")!.split(";", 1)[0]!;
+  assert.equal((await h.request("/api/nodes", { headers: { cookie: shareCookie } })).status, 200);
+  assert.equal((await h.request(DISKS_PATH, { headers: { cookie: shareCookie } })).status, 403);
 });
 
 test("the CLI requests the overview once through the hub", async () => {
