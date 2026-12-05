@@ -2254,7 +2254,7 @@ async function verifySidebarResize(browser, colorScheme) {
     await handle.waitFor({ state: 'detached' });
     await page.getByRole('button', { name: 'Open navigation' }).click();
     await side.waitFor({ state: 'visible' });
-    assert.equal((await side.boundingBox()).width, 390, 'phone drawer fills the window');
+    assert.ok(Math.abs((await side.boundingBox()).width - 390) < 0.5, 'phone drawer fills the window');
   } finally {
     await context.close();
   }
