@@ -295,14 +295,17 @@ export function apiTokenAuth(token: string | undefined, account?: () => Identity
         return limitFailure() ?? inactiveShare(c);
       }
       if (!k8s || !looksLikeJwt(got)) return limitFailure() ?? c.json({ error: "unauthorized" }, 401);
-      const block = limiter.checkToken(client);
-      const r = await k8s.review(got, !block.ok);
+      const r = await k8s.review(got, client, () => {
+        const block = limiter.checkToken(client);
+        return block.ok ? undefined : block.retryAfterMs;
+      });
       const line = (extra: object) => k8s.sink(JSON.stringify({ audit: true, who: "hub", auth: "k8s", method: c.req.method, route: c.req.path, ...extra }));
       if (!r.ok) {
-        const limited = !block.ok ? tooMany(block.retryAfterMs) : r.status === 503 ? undefined : limitFailure();
+        const limited = r.retryAfterMs !== undefined ? tooMany(r.retryAfterMs)
+          : r.status === 401 || r.status === 403 ? limitFailure() : undefined;
         line({ status: limited?.status ?? r.status, caller: r.who ?? null, reason: r.reason });
         if (limited) return limited;
-        if (r.status === 503) return c.json({ error: "Kubernetes token review is busy." }, 503);
+        if (r.status === 429 || r.status === 503) return c.json({ error: "Kubernetes token review is busy." }, r.status);
         return c.json({ error: r.status === 403 ? "forbidden: this ServiceAccount may not use FileDeck" : "unauthorized" }, r.status);
       }
       const sa = `${r.namespace}/${r.name}`;

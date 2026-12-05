@@ -1,6 +1,8 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
+import https from "node:https";
 import os from "node:os";
 import path from "node:path";
 import { serve } from "@hono/node-server";
@@ -43,17 +45,18 @@ function fakeReview(calls: object[] = []): PostReview {
   };
 }
 const ALLOW = ["agents/worker"];
-async function hub(calls: object[] = [], audit: string[] = [], now?: () => number) {
+async function hub(calls: object[] = [], audit: string[] = [], now?: () => number, post = fakeReview(calls)) {
   const made = makeAgent(loadConfig({ FILEDECK_ROOT: tmp, FILEDECK_NODE: "t", FILEDECK_AGENT_TOKEN: "agent-secret" } as never));
   agents.push(made as unknown as { close(): Promise<void> });
   const agent = await open(made as never);
   const h = createHub(
-    loadConfig({ FILEDECK_MODE: "hub", FILEDECK_STATIC: tmp, FILEDECK_AGENT_TOKEN: "agent-secret", FILEDECK_K8S_ALLOW: ALLOW.join(","), NODES: `n=http://127.0.0.1:${(agent.address() as AddressInfo).port}` } as never),
+    loadConfig({ FILEDECK_MODE: "hub", FILEDECK_STATIC: tmp, FILEDECK_AGENT_TOKEN: "agent-secret", FILEDECK_K8S_ALLOW: ALLOW.join(","), FILEDECK_TRUSTED_PROXIES: "1", NODES: `n=http://127.0.0.1:${(agent.address() as AddressInfo).port}` } as never),
     undefined,
     (l) => audit.push(l),
-    { k8sReview: fakeReview(calls), now },
+    { k8sReview: post, now },
   );
-  return (p: string, token: string, method = "GET") => h.request(p, { method, headers: { "x-filedeck-token": token } });
+  return (p: string, token: string, method = "GET", address = "192.0.2.1") =>
+    h.request(p, { method, headers: { "x-filedeck-token": token, "x-forwarded-for": address } });
 }
 
 test("allowed ServiceAccount token reads du, and the call is audited with the caller", async () => {
@@ -95,6 +98,47 @@ test("a token block audits an uncached refusal without reviewing it and permits 
   assert.equal(calls.length, 1);
   assert.equal((await req(route, valid)).status, 200);
   assert.equal(calls.length, 1);
+});
+
+test("one address cannot fill the TokenReview slots with distinct tokens", async () => {
+  const calls: object[] = [];
+  const audit: string[] = [];
+  const respond = fakeReview(calls);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const req = await hub([], audit, undefined, async (body) => {
+    const answer = await respond(body);
+    if (!(answer.json as { status: { authenticated: boolean } }).status.authenticated) await gate;
+    return answer;
+  });
+  const route = "/api/info";
+  const flood = Array.from({ length: 10 }, (_, i) => req(route, jwt(farExp, `bad-${i}`)));
+  try {
+    assert.equal((await req(route, jwt(farExp), "GET", "192.0.2.2")).status, 200);
+    assert.equal(calls.length, 3);
+    const excess = await Promise.all(flood.slice(2));
+    assert.ok(excess.every((response) => response.status === 429));
+    assert.equal(audit.filter((line) => {
+      const entry = JSON.parse(line);
+      return entry.status === 429 && entry.reason === "TokenReview address capacity reached.";
+    }).length, 8);
+  } finally {
+    release();
+    await Promise.all(flood);
+  }
+  assert.equal((await req(route, jwt(farExp, "valid-after-flood"))).status, 200);
+});
+
+test("TokenReview errors keep exception text and credentials out of the audit", async () => {
+  const audit: string[] = [];
+  const token = jwt(farExp);
+  const detail = "private upstream address";
+  const req = await hub([], audit, undefined, async () => { throw new Error(`${detail}: ${token}`); });
+  assert.equal((await req("/api/info", token)).status, 401);
+  const refusal = audit.find((line) => JSON.parse(line).auth === "k8s");
+  assert.ok(refusal);
+  assert.equal(JSON.parse(refusal).reason, "TokenReview upstream error.");
+  assert.ok(!refusal.includes(detail) && !refusal.includes(token));
 });
 
 test("a ServiceAccount outside the allowlist answers 403", async () => {
@@ -144,6 +188,43 @@ test("an API server failure is not cached", async () => {
   assert.equal((await review(t)).ok, true);
 });
 
+test("a trickling TokenReview reaches its deadline and frees its slot for all waiters", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const requests: { response: EventEmitter; destroy: ReturnType<typeof t.mock.fn> }[] = [];
+  t.mock.method(https, "request", (_url: URL, _options: object, onResponse: (res: EventEmitter) => void) => {
+    const response = Object.assign(new EventEmitter(), { statusCode: 200 });
+    const request = new EventEmitter();
+    const destroy = t.mock.fn(() => request.emit("close"));
+    requests.push({ response, destroy });
+    return Object.assign(request, { destroy, end: () => onResponse(response) });
+  });
+  const file = path.join(tmp, "d/f");
+  const review = createReviewer({ allow: ALLOW, audience: "filedeck", api: "https://example.test", tokenFile: file, caFile: file });
+  const token = jwt(farExp);
+  const first = review(token);
+  const duplicate = review(token);
+  assert.equal(requests.length, 1);
+  const { response, destroy } = requests[0]!;
+  for (let i = 0; i < 3; i++) {
+    t.mock.timers.tick(3_000);
+    response.emit("data", Buffer.from(" "));
+  }
+  assert.equal(destroy.mock.callCount(), 0);
+  t.mock.timers.tick(1_000);
+  const timeout = { ok: false, status: 401, reason: "TokenReview timed out." };
+  assert.equal(destroy.mock.callCount(), 1);
+  assert.deepEqual(await Promise.all([first, duplicate]), [timeout, timeout]);
+  const retry = review(token);
+  const other = review(jwt(farExp, "other"));
+  assert.equal(requests.length, 3);
+  for (const { response, destroy } of requests.slice(1)) {
+    response.emit("data", Buffer.from('{"status":{"authenticated":false}}'));
+    response.emit("end");
+    destroy();
+  }
+  assert.ok((await Promise.all([retry, other])).every((result) => !result.ok && result.status === 401));
+});
+
 test("the reviewer bounds distinct reviews and coalesces pending reviews for the same token", async () => {
   const calls: object[] = [];
   const respond = fakeReview(calls);
@@ -155,7 +236,7 @@ test("the reviewer bounds distinct reviews and coalesces pending reviews for the
     return answer;
   });
   const tokens = Array.from({ length: 24 }, (_, i) => jwt(farExp, String(i)));
-  const reviews = tokens.map((token) => review(token));
+  const reviews = tokens.map((token, i) => review(token, String(i)));
   const duplicate = review(tokens[0]!);
   try {
     assert.equal(calls.length, 8);
