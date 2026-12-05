@@ -71,7 +71,10 @@ export function useListingSizes(node: string, path: string, hasFolders: boolean,
   const finished = jobs.reduce((latest, j) => j.state === "done" && j.path && parent(j.path) === listedPath
     ? Math.max(latest, j.finishedAt ?? 0) : latest, 0);
   const { data, mutate } = useSWR(hasFolders ? ["folder-sizes", node, path] as const : null,
-    ([, n, p]) => readFolderSizes(n, p), { revalidateOnFocus: false, shouldRetryOnError: false });
+    ([, n, p]) => readFolderSizes(n, p), {
+      // SWR's default comparator does not compare Map entries.
+      compare: Object.is, revalidateOnFocus: false, shouldRetryOnError: false,
+    });
   const last = useRef({ node, path, listing, finished, hasFolders });
   useEffect(() => {
     const before = last.current;
