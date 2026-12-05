@@ -219,8 +219,8 @@ test("failed repair preserves rows and repeated requests respect backoff", async
   assert.equal(app.jobs.list().filter((j) => j.path === "/data").length, 1);
 });
 
-test("automatic walks do not enter a real same-device runtime bind", async (t) => {
-  if (process.platform !== "linux") return t.skip("Linux bind mounts are required");
+test("automatic walks do not enter a real same-device runtime bind", { timeout: 10_000 }, async (t) => {
+  if (process.platform !== "linux") return t.skip("scan coverage: Linux bind mounts are required");
   const { spawnSync } = await import("node:child_process");
   const { dir, root, app } = setup();
   t.after(() => app.close());
@@ -230,7 +230,12 @@ test("automatic walks do not enter a real same-device runtime bind", async (t) =
   fs.mkdirSync(bind, { recursive: true });
   fs.writeFileSync(path.join(source, "child/file"), "contents");
   const mounted = spawnSync("mount", ["--bind", source, bind], { encoding: "utf8" });
-  if (mounted.status !== 0) return t.skip(`bind mount unavailable: ${mounted.error?.message ?? mounted.stderr.trim()}`);
+  if (mounted.status !== 0 && process.env.FILEDECK_REQUIRE_MOUNT !== "1" &&
+      /permission denied|not permitted|must be superuser/i.test(mounted.stderr ?? "")) {
+    return t.skip("scan coverage: bind mounts are not permitted here");
+  }
+  assert.ifError(mounted.error);
+  assert.equal(mounted.status, 0, mounted.stderr);
   t.after(() => {
     const unmount = spawnSync("umount", [bind], { encoding: "utf8" });
     assert.equal(unmount.status, 0, unmount.stderr);
