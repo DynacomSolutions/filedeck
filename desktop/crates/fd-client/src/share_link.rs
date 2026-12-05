@@ -1,6 +1,7 @@
-//! FileDeck add links carry the name and public address of a server or device.
+//! FileDeck add links carry a server or device address and an optional sharing token.
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
 
 const PREFIX: &str = "filedeck://add?";
@@ -17,6 +18,46 @@ pub struct ShareLink {
     url: String,
     base_url: String,
     node: Option<String>,
+    credential: Option<ShareCredential>,
+}
+
+pub const SHARE_INACTIVE: &str = "This sharing token has expired or been revoked.";
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ShareCredential {
+    pub token: String,
+    pub expires_at: u64,
+}
+
+impl std::fmt::Debug for ShareCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShareCredential")
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ShareCredential {
+    pub fn expired(&self) -> bool {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .is_ok_and(|now| now.as_millis() >= u128::from(self.expires_at))
+    }
+}
+
+pub fn is_share_token(value: &str) -> bool {
+    let valid = |part: &str, length| {
+        part.len() == length
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    };
+    value.strip_prefix("fds_").is_some_and(|s| {
+        s.split_once('.').map_or_else(
+            || valid(s, 43),
+            |(id, secret)| valid(id, 22) && valid(secret, 43),
+        )
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -62,6 +103,7 @@ impl ShareLink {
             url,
             base_url,
             node: node.map(str::to_owned),
+            credential: None,
         }
     }
 
@@ -81,42 +123,80 @@ impl ShareLink {
         self.node.as_deref()
     }
 
+    pub fn credential(&self) -> Option<&ShareCredential> {
+        self.credential.as_ref()
+    }
+
     pub fn encode(&self) -> String {
-        format!(
-            "{PREFIX}v=1&name={}&url={}",
+        let version = if self.credential.is_some() { 2 } else { 1 };
+        let mut payload = format!(
+            "{PREFIX}v={version}&name={}&url={}",
             utf8_percent_encode(&self.name, COMPONENT),
             utf8_percent_encode(&self.url, COMPONENT)
-        )
+        );
+        if let Some(credential) = &self.credential {
+            payload.push_str(&format!(
+                "&token={}&expires={}",
+                credential.token, credential.expires_at
+            ));
+        }
+        payload
     }
 
     pub fn decode(payload: &str) -> Result<Self, LinkError> {
-        let (name, address) = if let Some(query) = payload.strip_prefix(PREFIX) {
-            let (mut version, mut name, mut address) = (None, None, None);
+        let (name, address, credential) = if let Some(query) = payload.strip_prefix(PREFIX) {
+            let (mut version, mut name, mut address, mut token, mut expires) =
+                (None, None, None, None, None);
             for item in query.split('&') {
                 let (key, value) = item.split_once('=').ok_or(LinkError::Format)?;
                 let dest = match key {
                     "v" => &mut version,
                     "name" => &mut name,
                     "url" => &mut address,
+                    "token" => &mut token,
+                    "expires" => &mut expires,
                     _ => return Err(LinkError::Format),
                 };
                 if dest.replace(decode_component(value)?).is_some() {
                     return Err(LinkError::Format);
                 }
             }
-            if version.as_deref() != Some("1") {
-                return Err(LinkError::Version);
-            }
+            let credential = match version.as_deref() {
+                Some("1") if token.is_none() && expires.is_none() => None,
+                Some("2") => {
+                    let token = token
+                        .filter(|t| is_share_token(t))
+                        .ok_or(LinkError::Format)?;
+                    let expiry = expires
+                        .filter(|s| !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()))
+                        .ok_or(LinkError::Format)?;
+                    let expires_at = expiry
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|n| (1..=8_640_000_000_000_000).contains(n))
+                        .ok_or(LinkError::Format)?;
+                    Some(ShareCredential { token, expires_at })
+                }
+                Some("1") => return Err(LinkError::Format),
+                _ => return Err(LinkError::Version),
+            };
             (
                 Some(name.ok_or(LinkError::Format)?),
                 address.ok_or(LinkError::Format)?,
+                credential,
             )
         } else {
-            (None, payload.to_owned())
+            (None, payload.to_owned(), None)
         };
         let url = parse_url(&address)?;
         if name.is_none() && url.scheme() != "https" {
             return Err(LinkError::Format);
+        }
+        if credential.is_some()
+            && url.scheme() != "https"
+            && !matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+        {
+            return Err(LinkError::Address);
         }
         let target = url
             .path()
@@ -133,11 +213,13 @@ impl ShareLink {
             .as_deref()
             .or_else(|| url.host_str())
             .ok_or(LinkError::Address)?;
-        Self::new(
+        let mut link = Self::new(
             name.as_deref().unwrap_or(fallback),
             &base_url,
             node.as_deref(),
-        )
+        )?;
+        link.credential = credential;
+        Ok(link)
     }
 }
 
@@ -234,6 +316,22 @@ mod tests {
             ShareLink::decode("https://hub.example/filedeck")?.base_url(),
             "https://hub.example/filedeck"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn round_trips_share_tokens_with_public_identifiers() -> Result<(), LinkError> {
+        let token = format!("fds_{}.{}", "A".repeat(22), "B".repeat(43));
+        let payload = format!(
+            "{PREFIX}v=2&name=Hub&url=https%3A%2F%2Fhub.example%2F&token={token}&expires=1"
+        );
+        let link = ShareLink::decode(&payload)?;
+        assert_eq!(
+            link.credential().map(|grant| grant.token.as_str()),
+            Some(token.as_str())
+        );
+        assert_eq!(link.encode(), payload);
+        assert!(!is_share_token(&format!("{token}.")));
         Ok(())
     }
 

@@ -1,6 +1,8 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { serve } from "@hono/node-server";
@@ -69,10 +71,11 @@ test("a du job is readable through the token", async () => {
 });
 
 test("bad tokens are refused; no token header behaves as before", async () => {
-  const req = await hub({ FILEDECK_API_TOKEN: TOKEN });
-  for (const t of ["wrong", TOKEN + "x", TOKEN.slice(1), "", " ", "\t", TOKEN.slice(0, 5) + " " + TOKEN.slice(5), TOKEN.slice(0, 5) + "\t" + TOKEN.slice(5)]) {
-    assert.equal((await req("/api/nodes/n/api/du?path=/d", { token: t })).status, 401, t);
-    assert.equal((await req("/api/nodes", { token: t })).status, 401);
+  const req = await hub({ FILEDECK_API_TOKEN: TOKEN, FILEDECK_TRUSTED_PROXIES: "1" });
+  for (const [i, t] of ["wrong", TOKEN + "x", TOKEN.slice(1), "", " ", "\t", TOKEN.slice(0, 5) + " " + TOKEN.slice(5), TOKEN.slice(0, 5) + "\t" + TOKEN.slice(5)].entries()) {
+    const headers = { "x-forwarded-for": `192.0.2.${i + 1}` };
+    assert.equal((await req("/api/nodes/n/api/du?path=/d", { token: t, headers })).status, 401, t);
+    assert.equal((await req("/api/nodes", { token: t, headers })).status, 401);
   }
   assert.equal((await req("/api/nodes/n/api/du?path=/d")).status, 200, "session auth is outside the hub");
   assert.equal((await req("/api/nodes")).status, 200);
@@ -138,3 +141,216 @@ test("the holders scope lets a token ask who holds a path, and only that", async
   assert.equal((await req("/api/nodes/n/api/fs/list?path=/", { token: TOKEN })).status, 403);
   assert.equal((await req("/api/nodes/n/api/v1/holders", { token: TOKEN })).status, 400, "a path is required");
 });
+
+test("sharing tokens use the signed-in account and expire or can be revoked", async (t) => {
+  const tokens = "/api/connections/share-tokens";
+  let now = Date.UTC(2026, 0, 1);
+  const audit: string[] = [];
+  const h = createHub(loadConfig({
+    FILEDECK_MODE: "hub", FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: "agent-secret",
+    FILEDECK_STATIC: tmp, FILEDECK_AUTH_FILE: path.join(tmp, "share.sqlite"),
+  }), undefined, (line) => audit.push(line), { now: () => now });
+  t.after(() => h.close());
+  for (const name of ["owner", "guest"]) h.auth!.accounts.create({ name, admin: false, nodes: {} });
+  const owner = "__Host-filedeck=" + h.auth!.sessions.create("virt", "owner");
+  const guest = "__Host-filedeck=" + h.auth!.sessions.create("virt", "guest");
+  const post = (cookie: string, body: object) => h.request(tokens, {
+    method: "POST", headers: { cookie, "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+  assert.equal((await post("", { label: "Share hub" })).status, 401);
+  assert.equal((await post(owner, { label: "Share hub", hours: 0 })).status, 400);
+  assert.equal((await post(owner, { label: "Share bad device", node: "missing" })).status, 403);
+  const minted = await post(owner, { label: "Share hub" });
+  assert.equal(minted.status, 201);
+  assert.equal(minted.headers.get("cache-control"), "no-store");
+  const { id, token, expiresAt } = await minted.json() as { id: string; token: string; expiresAt: number };
+  assert.equal(expiresAt, now + 24 * 3600_000);
+  assert.match(token, new RegExp(`^fds_${id}\\.[A-Za-z0-9_-]{43}$`));
+  const wrongSecret = token.slice(0, -1) + (token.endsWith("A") ? "B" : "A");
+  assert.equal((await h.request("/api/info", { headers: { "x-filedeck-token": wrongSecret } })).status, 401);
+
+  const list = await (await h.request(tokens, { headers: { cookie: owner } })).json();
+  assert.deepEqual(list, { tokens: [{ id, label: "Share hub", node: null, expiresAt }] });
+  assert.deepEqual(await (await h.request(tokens, { headers: { cookie: guest } })).json(), { tokens: [] });
+  assert.equal((await h.request(tokens + "/" + id, { method: "DELETE", headers: { cookie: guest } })).status, 404);
+
+  const headers = { "x-filedeck-token": token };
+  assert.equal((await h.request("/api/nodes", { headers })).status, 200);
+  assert.equal((await h.request(tokens, { headers })).status, 403);
+  assert.equal((await h.request("/api/admin/overview", { headers })).status, 403);
+  assert.equal((await h.request("/api/nodes/a/api/fs/write", { method: "PUT", headers })).status, 403);
+
+  const login = await h.request("/api/connections/share-session", { method: "POST", headers });
+  assert.equal(login.status, 200);
+  const setCookie = login.headers.get("set-cookie")!;
+  assert.match(setCookie, /HttpOnly; Secure; SameSite=Strict/);
+  assert.equal(setCookie.includes(token), false);
+  const cookie = setCookie.split(";", 1)[0]!;
+  assert.deepEqual(await (await h.request("/api/auth/me", { headers: { cookie } })).json(),
+    { auth: true, kind: "virt", name: "owner", admin: false, shared: true });
+  assert.equal((await h.request("/api/connections/share-session", { method: "DELETE", headers: { cookie } })).status, 200);
+
+  const short = await (await post(owner, { label: "Short share", hours: 1 })).json() as { token: string; expiresAt: number };
+  now = short.expiresAt;
+  for (const [credential, code] of [[short.token, 401], [token, 200]] as const) {
+    const response = await h.request("/api/info", { headers: { "x-filedeck-token": credential } });
+    assert.equal(response.status, code);
+    if (code === 401) assert.match(await response.text(), /expired or been revoked/);
+  }
+  assert.equal((await h.request(tokens + "/" + id, { method: "DELETE", headers: { cookie: owner } })).status, 200);
+  assert.equal((await h.request("/api/auth/me", { headers: { cookie } })).headers.get("x-filedeck-auth"), "share-inactive");
+  assert.equal((await h.request("/api/nodes", { headers })).status, 401);
+  assert.equal(audit.join("\n").includes(token), false);
+  for (const file of ["share.sqlite", "share.sqlite-wal"]) {
+    assert.equal(fs.readFileSync(path.join(tmp, file)).includes(token), false);
+  }
+
+  const legacy = "fds_" + "A".repeat(43);
+  h.auth!.db.db.prepare("INSERT INTO share_tokens VALUES (?, ?, 'virt', 'owner', ?, 'Legacy', NULL, ?)")
+    .run(randomUUID(), createHash("sha256").update(legacy).digest(), h.auth!.accounts.epochOf("virt", "owner"), now + 60_000);
+  const legacyLogin = await h.request("/api/connections/share-session", { method: "POST", headers: { "x-filedeck-token": legacy } });
+  assert.equal(legacyLogin.status, 200);
+  const legacyCookie = legacyLogin.headers.get("set-cookie")!.split(";", 1)[0]!;
+  assert.equal((await h.request("/api/info", { headers: { cookie: legacyCookie } })).status, 200);
+});
+
+const sharePath = "/api/connections/share-tokens";
+function shareConfig(file = ":memory:", env: Record<string, string> = {}) {
+  return loadConfig({
+    FILEDECK_MODE: "hub", FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: "agent-secret",
+    FILEDECK_STATIC: tmp, FILEDECK_AUTH_FILE: file, ...env,
+  });
+}
+
+const mintShare = (h: ReturnType<typeof createHub>, cookie: string, hours = 1) => h.request(sharePath, {
+  method: "POST", headers: { cookie, "content-type": "application/json" }, body: JSON.stringify({ label: "Read files", hours }),
+});
+
+test("concurrent share creation across hubs respects the owner limit and the list stays bounded", async (t) => {
+  let now = Date.UTC(2026, 0, 1);
+  const cfg = shareConfig(path.join(tmp, "share-limit.sqlite"));
+  const h = createHub(cfg, undefined, undefined, { now: () => now });
+  const other = createHub(cfg, undefined, undefined, { now: () => now });
+  t.after(async () => { await other.close(); await h.close(); });
+  h.auth!.accounts.create({ name: "owner", admin: false, nodes: {} });
+  const owner = "__Host-filedeck=" + h.auth!.sessions.create("virt", "owner");
+  for (let i = 0; i < 19; i++) assert.equal((await mintShare(h, owner)).status, 201);
+  const statuses = await Promise.all(Array.from({ length: 10 }, async (_, i) =>
+    (await mintShare(i % 2 ? h : other, owner)).status));
+  assert.equal(statuses.filter((status) => status === 201).length, 1);
+  assert.equal(statuses.filter((status) => status === 409).length, 9);
+  now += 3_600_000;
+  assert.equal((await mintShare(h, owner)).status, 201);
+  const list = await (await h.request(sharePath, { headers: { cookie: owner } })).json() as { tokens: unknown[] };
+  assert.equal(list.tokens.length, 20, "even with expired records still present");
+
+  now += 3_600_000;
+  const reopened = createHub(cfg, undefined, undefined, { now: () => now });
+  t.after(() => reopened.close());
+  assert.equal(reopened.auth!.db.db.prepare("SELECT COUNT(*) AS n FROM share_tokens").get()?.n, 1);
+});
+
+test("the share store rejects malformed digests and authentication ignores old malformed rows", async (t) => {
+  const h = createHub(shareConfig(), undefined, undefined);
+  t.after(() => h.close());
+  h.auth!.accounts.create({ name: "owner", admin: false, nodes: {} });
+  const owner = "__Host-filedeck=" + h.auth!.sessions.create("virt", "owner");
+  const { id, token } = await (await mintShare(h, owner)).json() as { id: string; token: string };
+  const db = h.auth!.db.db;
+  const corrupt = db.prepare("UPDATE share_tokens SET digest = ?, epoch = ? WHERE id = ?");
+  const row = db.prepare("SELECT digest, epoch FROM share_tokens WHERE id = ?").get(id) as { digest: Uint8Array; epoch: number };
+  assert.throws(() => corrupt.run(Buffer.alloc(31), row.epoch, id), /CHECK constraint failed/);
+  // Databases created before the CHECK can still contain a malformed digest.
+  db.exec("PRAGMA ignore_check_constraints = ON");
+  const request = () => h.request("/api/info", { headers: { "x-filedeck-token": token } });
+  const unsafe = 9223372036854775807n;
+  for (const digest of [Buffer.alloc(31), "a".repeat(32), row.digest]) {
+    corrupt.run(digest, unsafe, id);
+    const response = await request();
+    assert.equal(response.status, 401);
+    assert.equal(response.headers.get("x-filedeck-auth"), "share-inactive");
+  }
+  db.exec("PRAGMA ignore_check_constraints = OFF");
+  corrupt.run(row.digest, row.epoch, id);
+  db.prepare("UPDATE share_tokens SET expiresAt = ? WHERE id = ?").run(unsafe, id);
+  assert.equal((await request()).status, 401);
+  const list = await h.request(sharePath, { headers: { cookie: owner } });
+  assert.equal(list.status, 200);
+  assert.deepEqual(await list.json(), { tokens: [] });
+});
+
+test("failed token headers and cookies share a bounded limit by trusted client address", async (t) => {
+  let now = 0;
+  const h = createHub(shareConfig(), undefined, undefined, { now: () => now });
+  t.after(() => h.close());
+  h.auth!.accounts.create({ name: "owner", admin: false, nodes: {} });
+  const owner = "__Host-filedeck=" + h.auth!.sessions.create("virt", "owner");
+  const { token } = await (await mintShare(h, owner)).json() as { token: string };
+  const options = (ip: string) => ({ incoming: { socket: { remoteAddress: ip } } }) as never;
+  const request = (credential: Record<string, string>, spoof: number, ip = "192.0.2.10") =>
+    h.request("/api/info", { headers: { ...credential, "x-forwarded-for": `198.51.100.${spoof}` } }, options(ip));
+  const header = { "x-filedeck-token": "invalid" };
+  const cookie = { cookie: "__Host-filedeck-share=invalid" };
+  for (let i = 0; i < 5; i++) assert.equal((await request(i % 2 ? header : cookie, i)).status, 401);
+  assert.equal((await request({ "x-filedeck-token": token }, 10)).status, 200);
+  for (const credential of [header, cookie]) {
+    const denied = await request(credential, 10);
+    assert.equal(denied.status, 429);
+    assert.equal(denied.headers.get("retry-after"), "1");
+  }
+  assert.equal((await request(header, 10, "192.0.2.11")).status, 401);
+  now += 1000;
+  assert.equal((await request(cookie, 10)).status, 401);
+});
+
+for (const end of ["revoke", "expire", "revoke on another hub"] as const) {
+  test(`a sharing token stops an open download on ${end}`, { timeout: 10_000 }, async (t) => {
+    let stopped!: () => void;
+    const upstreamClosed = new Promise<void>((resolve) => { stopped = resolve; });
+    const upstream = http.createServer((req, res) => {
+      if (!req.url?.startsWith("/api/fs/download?")) { res.writeHead(404).end(); return; }
+      res.on("close", stopped);
+      res.writeHead(200, { "content-type": "application/octet-stream", "content-length": "1024" });
+      res.write("first chunk");
+    });
+    await new Promise<void>((ready) => upstream.listen(0, "127.0.0.1", ready));
+    t.after(() => { upstream.close(); upstream.closeAllConnections(); });
+    let now = Date.UTC(2026, 0, 1);
+    const otherHub = end === "revoke on another hub";
+    const cfg = shareConfig(otherHub ? path.join(tmp, "share-rollout.sqlite") : ":memory:", {
+      NODES: `n=http://127.0.0.1:${(upstream.address() as AddressInfo).port}`,
+    });
+    const h = createHub(cfg, undefined, undefined, { now: () => now });
+    const revoker = otherHub ? createHub(cfg, undefined, undefined, { now: () => now }) : h;
+    t.after(async () => {
+      if (otherHub) await revoker.close();
+      await h.close();
+    });
+    h.auth!.accounts.create({ name: "owner", admin: false, nodes: { n: { runAs: "nobody", grants: [{ path: "/", write: false }] } } });
+    const owner = "__Host-filedeck=" + h.auth!.sessions.create("virt", "owner");
+    const { id, token, expiresAt } = await (await mintShare(h, owner)).json() as { id: string; token: string; expiresAt: number };
+    const headers: Record<string, string> = { "x-filedeck-token": token };
+    if (end === "expire") {
+      const login = await h.request("/api/connections/share-session", { method: "POST", headers });
+      assert.equal(login.status, 200);
+      headers.cookie = login.headers.get("set-cookie")!.split(";", 1)[0]!;
+      delete headers["x-filedeck-token"];
+      now = expiresAt - 1000;
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+    }
+    const response = await h.request("/api/nodes/n/api/fs/download?path=/big", { headers });
+    assert.equal(response.status, 200);
+    const reader = response.body!.getReader();
+    assert.equal(Buffer.from((await reader.read()).value!).toString(), "first chunk");
+    const failed = assert.rejects(reader.read(), { name: "AbortError" });
+    if (end === "expire") {
+      now = expiresAt;
+      t.mock.timers.tick(1000);
+    } else {
+      assert.equal((await revoker.request(`${sharePath}/${id}`, { method: "DELETE", headers: { cookie: owner } })).status, 200);
+    }
+    await Promise.all([failed, upstreamClosed]);
+    assert.equal(h.accountCalls.size(), 0);
+    assert.equal((await h.request("/api/info", { headers })).status, 401);
+  });
+}

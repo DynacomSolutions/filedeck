@@ -37,7 +37,7 @@ import { nodeProbe } from "./node-probe.ts";
 import { canUseNode, isAgentAuthPath, isOpenProbe, NoAccessError, normaliseAgentPath, withAgentToken } from "./agent-auth.ts";
 import { agentFetch, type AgentFetchInit } from "./agent-fetch.ts";
 import { ChildListError, listChildren } from "./child-list.ts";
-import { apiTokenAuth } from "./api-token.ts";
+import { apiTokenAuth, inactiveShare, registerShareTokens, ShareTokens } from "./api-token.ts";
 import { createReviewer, type PostReview } from "./k8s-auth.ts";
 import { renderIndex, renderManifest } from "./brand.ts";
 import { shellCsp, staticCacheControl, textCompression, webHeaders } from "./hub-web.ts";
@@ -287,7 +287,12 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   // A dot-node marker needs a trailing slash even when it points to the agent root.
   app.all("/api/dot-nodes/@.", (c) => c.json({ error: "not found" }, 404));
   app.all("/api/dot-nodes/@..", (c) => c.json({ error: "not found" }, 404));
-  app.use("*", apiTokenAuth(cfg.apiToken, auth ? () => tokenIdentity(cfg, auth.accounts) : undefined, cfg.apiScopes, k8s));
+  const shareTokens = auth ? new ShareTokens(auth.db.db, cfg.agentToken!, (kind, name) =>
+    kind === "virt" ? auth.accounts.identity(kind, name) ?? undefined
+      : { kind, name, admin: cfg.admins.includes(name), epoch: auth.accounts.epochOf(kind, name) },
+    opts?.now) : undefined;
+  app.use("*", apiTokenAuth(cfg.apiToken, auth ? () => tokenIdentity(cfg, auth.accounts) : undefined,
+    cfg.apiScopes, k8s, shareTokens, auth?.limiter ?? new LoginLimiter(opts?.now)));
   // System sign-in asks the agents in the sign-in order (auth/system.ts). Each call carries the agent token and nothing else of the
   // request: no user (nobody is signed in yet), no cookie, no client header; the body is built here.
   const signInCall = (node: string, rest: string, body: unknown, signal?: AbortSignal): Promise<Response> => {
@@ -381,6 +386,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   const diskHistory = new DiskHistoryStore(cfg.diskHistoryFile ?? ":memory:", cfg.diskHistory);
   app.close = async () => {
     closed = true;
+    shareTokens?.close();
     health.close();
     await diskSampler.stop();
     diskHistory.close();
@@ -624,7 +630,12 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     return c.json(await groupIO.join(nodes, unavailable, c.get("storageSizesOnly")), 200);
   });
 
+  if (shareTokens) registerShareTokens(app, shareTokens, sessionKeyOf, (node) =>
+    (sources.has(node) || cfg.nodes.some((n) => n.name === node)) && mayUse(node));
+
   app.get("/api/nodes", async (c) => {
+    const shared = c.get("sharedRead");
+    const inShare = (node: string) => shared?.node == null || shared.node === node;
     // a system account sees only the machines where it exists: wait (at most 2 s) for answers that are missing or old
     const id = currentUser();
     if (presence && id?.kind === "sys" && presence.due(id.name)) await presence.refresh(id.name, opts?.nodesWaitMs ?? 2000);
@@ -632,18 +643,19 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     // web app opens the machine at the first one
     const rootsOf = (node: string) => (cfg.auth && id?.kind === "virt" && Object.hasOwn(id.nodes, node) ? { roots: id.nodes[node]!.grants.map((g) => g.path) } : {});
     const nodes = await Promise.all(
-      cfg.nodes.filter((n) => mayUse(n.name)).map(async (n) => {
+      cfg.nodes.filter((n) => inShare(n.name) && mayUse(n.name)).map(async (n) => {
         // open probe: no token needed; one slow answer from a busy agent does not make it offline (node-probe.ts)
-        return { name: n.name, online: await probe(n.name, n.url), ...rootsOf(n.name) };
+        return { name: n.name, online: await probe(n.name, n.url), ...rootsOf(n.name), ...(shared ? { readOnly: true } : {}) };
       }),
     );
     // with sign-in on, only the sources the caller has access to; one it may only read says so
     const srcs = await Promise.all(
       [...sources.values()]
         .flatMap(({ config }) => {
+          if (!inShare(config.name)) return [];
           if (!cfg.auth) return [{ config, readOnly: fixedReadOnly(config.name) }];
           const access = sourceAccessOf(id, config.name);
-          return access ? [{ config, readOnly: !access.write || fixedReadOnly(config.name) }] : [];
+          return access ? [{ config, readOnly: !!shared || !access.write || fixedReadOnly(config.name) }] : [];
         })
         .map(async ({ config, readOnly }) => {
           const s = await sourceOnline(config.name);
@@ -1203,7 +1215,8 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     const node = dotOnly ? dotNode : c.req.param("node");
     if (node === undefined) return noAccess(c);
     // a node the caller may not use and one that does not exist look the same, so hidden node names stay hidden
-    if (!mayUse(node)) return noAccess(c);
+    const shared = c.get("sharedRead");
+    if (!mayUse(node) || (shared?.node != null && shared.node !== node)) return noAccess(c);
     const base = agents.get(node);
     if (!base) return c.json({ error: "unknown node" }, 404);
     // the agents' sign-in routes answer only the hub (they would be a way past its limiter)
@@ -1229,10 +1242,11 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     // The answer's type decides, not the request's Accept header: a client (a script with a stolen cookie) could leave that out.
     const session = app.streams && c.req.method === "GET" ? sessionKeyOf(c) : undefined;
     const upstream = session !== undefined ? new AbortController() : undefined;
+    const requestSignal = c.req.raw.signal;
     const init: AgentFetchInit & { duplex?: string } = {
       method: c.req.method,
       headers: clean(c.req.raw.headers, false),
-      signal: upstream ? AbortSignal.any([c.req.raw.signal, upstream.signal]) : c.req.raw.signal,
+      signal: upstream ? AbortSignal.any([requestSignal, upstream.signal]) : requestSignal,
       redirect: "manual",
       // the zip download that redeems a one-use ticket must not be sent twice
       ...(c.req.method === "GET" && rest === "/api/fs/zip" && url.searchParams.has("ticket") ? { replay: false } : {}),
@@ -1251,14 +1265,24 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     }
     // With sign-in on, every proxied request is the account's until its answer body is over, whatever its method: when the account
     // changes it is cut (a body on its way up fails, so the agent or source drops a partial upload; the answer stops).
+    const shareRead = shared && shareTokens?.startRead(shared);
+    if (shared && !shareRead) return inactiveShare(c);
     const call = startCall(startsAgentJob(c.req.method, rest));
     const sendTo = viewRest ? viewAgents.get(node)! : base;
     const target = call ? cuttableTarget(sendTo, call.signal) : sendTo;
-    const cut = (res: Response) => (call ? cuttableResponse(res, call.signal, call.done) : res);
+    if (shareRead) init.signal = AbortSignal.any([init.signal!, shareRead.signal]);
+    const done = () => {
+      shareRead?.done();
+      call?.done();
+    };
+    const cut = (res: Response) => {
+      const signal = shareRead && call ? AbortSignal.any([init.signal!, call.signal]) : shareRead ? init.signal! : call?.signal;
+      return signal ? cuttableResponse(res, signal, done) : res;
+    };
     try {
       if (isPasswordRoute(c.req.method, rest)) {
         // encrypted archives / PDFs: the vault supplies (and saves) the password
-        const r = await proxyWithVault({ vault, owner: cfg.auth ? vaultOwner() : undefined, ownerHolds: ownerHoldsFor(currentUser()), node, target, method: c.req.method, rest, search: url.search, headers: init.headers as Headers, body: c.req.raw.body, signal: c.req.raw.signal });
+        const r = await proxyWithVault({ vault, owner: cfg.auth ? vaultOwner() : undefined, ownerHolds: ownerHoldsFor(currentUser()), node, target, method: c.req.method, rest, search: url.search, headers: init.headers as Headers, body: c.req.raw.body, signal: init.signal! });
         return cut(new Response(r.body, { status: r.status, headers: clean(r.headers, true) }));
       }
       const r = await target.fetch((viewRest ?? rest) + url.search, init);
@@ -1285,7 +1309,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
       if (app.streams && session !== undefined && upstream && id && endless) return trackLive(c, out, session, upstream, id);
       return out;
     } catch (e) {
-      call?.done();
+      done();
       if ((e as Error).name === "AbortError") return new Response(null, { status: 499 });
       if (e instanceof NoAccessError) return noAccess(c);
       if (isBodyTooLarge(e)) return c.json({ error: "request body too large" }, 413);

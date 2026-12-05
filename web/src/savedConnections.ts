@@ -1,15 +1,23 @@
 import { useSyncExternalStore } from "react";
 import { parseConnection, type Connection } from "./connectionShare";
 
+export type SavedConnection = Pick<Connection, "name" | "url"> & { expiresAt?: number };
+
 const KEY = "filedeck.connections";
 const MAX = 50;
 
-function load(): Connection[] {
+function load(): SavedConnection[] {
   if (typeof window === "undefined") return [];
   try {
     const raw: unknown = JSON.parse(localStorage.getItem(KEY) ?? "[]");
     if (!Array.isArray(raw)) return [];
-    return raw.map(parseConnection).filter((entry) => entry !== null).slice(0, MAX);
+    return raw.flatMap((entry) => {
+      const parsed = parseConnection(entry);
+      if (!parsed) return [];
+      const { name, url } = parsed;
+      const expiresAt = entry.expiresAt;
+      return [{ name, url, ...(Number.isSafeInteger(expiresAt) && expiresAt > 0 && expiresAt <= 8.64e15 ? { expiresAt } : {}) }];
+    }).slice(0, MAX);
   } catch {
     return [];
   }
@@ -19,7 +27,7 @@ let current = load();
 const listeners = new Set<() => void>();
 const notify = () => listeners.forEach((listener) => listener());
 
-function update(next: Connection[]): boolean {
+function update(next: SavedConnection[]): boolean {
   current = next;
   let saved = false;
   try {
@@ -32,7 +40,7 @@ function update(next: Connection[]): boolean {
   return saved;
 }
 
-export function saveConnection(connection: Connection): boolean {
+export function saveConnection(connection: SavedConnection): boolean {
   return update([connection, ...current.filter((entry) => entry.url !== connection.url)].slice(0, MAX));
 }
 
@@ -53,6 +61,6 @@ function subscribe(listener: () => void) {
   return () => listeners.delete(listener);
 }
 
-export function useSavedConnections(): Connection[] {
+export function useSavedConnections(): SavedConnection[] {
   return useSyncExternalStore(subscribe, () => current, () => current);
 }
