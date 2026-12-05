@@ -1051,6 +1051,7 @@ export function CompareInfo() {
   const [optsOpen, setOptsOpen] = useState(false);
   if (!ctl) return null;
   const { st, summary, job, running, err } = ctl;
+  const jobsAhead = job?.queue?.position ?? 0;
   const sum = (c: DiffCounts) => c.identical + c.different + c.leftOnly + c.rightOnly + c.error;
   const s = summary?.stats;
   // duration of the compare itself (the job), not of later live updates
@@ -1070,9 +1071,9 @@ export function CompareInfo() {
       <div className="side-cmp-run">
         {running && job?.state === "queued" && (
           <>
-            <b>{job.queue?.ahead.length ? `Queued behind ${job.queue.ahead.length} ${job.queue.ahead.length === 1 ? "job" : "jobs"}` : "Queued"}</b>
+            <b>{jobsAhead ? `Queued behind ${jobsAhead} ${jobsAhead === 1 ? "job" : "jobs"}` : "Queued"}</b>
             <progress aria-label="Comparison progress" />
-            {job.queue?.ahead.length ? (
+            {job.queue?.ahead?.length ? (
               <ul className="side-cmp-ahead" aria-label="Jobs ahead of this compare">
                 {job.queue.ahead.map((a) => (
                   <li key={a.id}>

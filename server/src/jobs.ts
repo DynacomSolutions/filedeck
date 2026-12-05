@@ -45,8 +45,8 @@ export interface JobView {
    * at the switch's end by this process's own clock (`Jobs.create`'s `until`).
    */
   asRootUntil?: number;
-  /** queued jobs only: what is ahead of this one (with sign-in on, another account's job is only its state: agent-jobs.ts) */
-  queue?: { position: number; ahead: { id?: string; title?: string; state: JobState }[] };
+  /** Queued jobs report their position. A single-job view also gives the jobs ahead. */
+  queue?: { position: number; ahead?: { id?: string; title?: string; state: JobState }[] };
 }
 
 /**
@@ -327,10 +327,11 @@ export class Jobs {
     setTimeout(fire, Math.min(Math.max(0, until - Date.now()), MAX_TIMER_MS)).unref();
   }
 
-  private view(j: Job): JobView {
+  private view(j: Job, queue: "detail" | "none" | number = "detail"): JobView {
     const { run: _r, onDrop: _d, gated: _g, urgent: _u, abort: _a, big: _b, params: _p, dirty: _y, owner: _o, ...v } = j;
     const out: JobView = { ...v, progress: { ...j.progress } };
-    if (j.state === "queued") {
+    if (j.state === "queued" && typeof queue === "number") out.queue = { position: queue };
+    if (j.state === "queued" && queue === "detail") {
       const all = [...this.jobs.values()].sort((a, b) => a.createdAt - b.createdAt);
       const me = all.indexOf(j);
       const ahead = all.filter((x, i) => x.state === "running" || (x.state === "queued" && i < me));
@@ -344,7 +345,13 @@ export class Jobs {
    * With `owner`, only the jobs of that owner (a job without one is nobody's).
    */
   list(owner?: string): JobView[] {
-    const own = [...this.jobs.values()].filter((j) => owner === undefined || j.owner === owner).map((j) => this.view(j));
+    const ordered = [...this.jobs.values()].sort((a, b) => a.createdAt - b.createdAt);
+    const own: JobView[] = [];
+    let position = ordered.filter((j) => j.state === "running").length;
+    for (const j of ordered) {
+      if (owner === undefined || j.owner === owner) own.push(this.view(j, position));
+      if (j.state === "queued") position++;
+    }
     const other = (this.shared?.store.list(this.shared.scope) ?? []).filter((r) => !this.jobs.has(r.id) && (owner === undefined || rowOwner(r) === owner)).map(rowView);
     return [...own, ...other].sort((a, b) => b.createdAt - a.createdAt);
   }
@@ -395,9 +402,9 @@ export class Jobs {
     return r ? rowOwner(r) : undefined;
   }
 
-  get(id: string): JobView | undefined {
+  get(id: string, queue: "detail" | "none" = "detail"): JobView | undefined {
     const j = this.jobs.get(id);
-    if (j) return this.view(j);
+    if (j) return this.view(j, queue);
     const r = this.shared?.store.get(id, this.shared.scope);
     return r && rowView(r);
   }
@@ -463,7 +470,7 @@ export class Jobs {
     this.arm();
     // a skipped write (busy database) is retried by tick
     j.dirty = !this.shared.store.put({
-      id: j.id, scope: this.shared.scope, kind: j.kind, title: j.title, params: j.params ?? null, view: JSON.stringify({ ...this.view(j), queue: undefined }),
+      id: j.id, scope: this.shared.scope, kind: j.kind, title: j.title, params: j.params ?? null, view: JSON.stringify(this.view(j, "none")),
       state: j.state, owner: this.me, beat: Date.now(), created_at: j.createdAt, finished_at: j.finishedAt ?? null,
     });
   }
@@ -478,7 +485,7 @@ export class Jobs {
       for (const j of all) if (j.dirty && !live(j.state)) this.save(j);
       const mine = all.filter((j) => live(j.state));
       for (const j of mine) this.seenOf(j); // (the view written below carries what other processes recorded)
-      const lost = sh.store.beatAll(this.me, mine.map((j) => ({ id: j.id, view: JSON.stringify({ ...this.view(j), queue: undefined }) })), now);
+      const lost = sh.store.beatAll(this.me, mine.map((j) => ({ id: j.id, view: JSON.stringify(this.view(j, "none")) })), now);
       if (!lost) {
         // busy: skip the whole round (noted at most once a minute)
         if (now - this.lastSkipLog > 60_000) {
@@ -613,7 +620,7 @@ export class Jobs {
 
   /** The live jobs of this process that have this origin. */
   liveByOrigin(origin: JobOrigin): JobView[] {
-    return [...this.jobs.values()].filter((j) => live(j.state) && j.origin === origin).map((j) => this.view(j));
+    return [...this.jobs.values()].filter((j) => live(j.state) && j.origin === origin).map((j) => this.view(j, "none"));
   }
 
   /**

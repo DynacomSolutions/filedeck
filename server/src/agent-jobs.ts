@@ -38,7 +38,7 @@ const followerView = (v: JobView): JobView => {
  */
 export function ownView(jobs: Pick<Jobs, "ownerOf">, me: string, v: JobView): JobView {
   const out: JobView = { ...v, progress: { ...v.progress, current: "" } };
-  if (v.queue) out.queue = { position: v.queue.position, ahead: v.queue.ahead.map((x) => (x.id !== undefined && jobs.ownerOf(x.id) === me ? x : { state: x.state })) };
+  if (v.queue?.ahead) out.queue = { position: v.queue.position, ahead: v.queue.ahead.map((x) => (x.id !== undefined && jobs.ownerOf(x.id) === me ? x : { state: x.state })) };
   return out;
 }
 /** jobs that may be followed by others, kept at most */
@@ -69,7 +69,7 @@ export class Followers {
     const list: JobView[] = [];
     for (const [id, paths] of this.by) {
       const path = paths.get(owner);
-      const job = path === undefined ? undefined : this.jobs.get(id);
+      const job = path === undefined ? undefined : this.jobs.get(id, "none");
       if (job) list.push({ ...followerView(job), path: job.path, requestedPath: path, cancelable: false });
     }
     return list;

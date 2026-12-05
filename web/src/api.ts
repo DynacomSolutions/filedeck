@@ -209,7 +209,7 @@ export interface JobView {
   startedAt?: number;
   finishedAt?: number;
   /** queued compare jobs: what runs or waits ahead of this one */
-  queue?: { position: number; ahead: { id: string; title: string; state: JobState }[] };
+  queue?: { position: number; ahead?: { id: string; title: string; state: JobState }[] };
 }
 export interface ArchiveEntry {
   name: string;

@@ -211,7 +211,7 @@ impl Jobs {
             g.jobs.push(job);
             self.prune(&mut g);
             let me = g.jobs.len() - 1;
-            self.view_of(&g, me)
+            self.view_of(&g, me, None)
         };
         self.changed.notify_waiters();
         if let Some(gate) = spec.gate {
@@ -449,10 +449,10 @@ impl Jobs {
         if g.jobs[i].origin == Origin::Cli {
             g.jobs[i].origin = Origin::Ui;
         }
-        Some(self.view_of(&g, i))
+        Some(self.view_of(&g, i, None))
     }
 
-    fn view_of(&self, g: &Inner, i: usize) -> Value {
+    fn view_of(&self, g: &Inner, i: usize, position: Option<usize>) -> Value {
         let j = &g.jobs[i];
         let p: &Progress = &j.ctl.progress;
         let current = p.current.lock().map(|c| c.clone()).unwrap_or_default();
@@ -494,6 +494,10 @@ impl Jobs {
             m.insert("seenAt".into(), json!(t));
         }
         if j.state == State::Queued {
+            if let Some(position) = position {
+                m.insert("queue".into(), json!({"position": position}));
+                return Value::Object(m);
+            }
             let mut order: Vec<usize> = (0..g.jobs.len()).collect();
             order.sort_by_key(|&k| g.jobs[k].created_at);
             let me = order.iter().position(|&k| k == i).unwrap_or(0);
@@ -520,7 +524,7 @@ impl Jobs {
     pub fn get(&self, id: &str) -> Option<Value> {
         let g = lock(&self.inner);
         let i = g.jobs.iter().position(|j| j.id == id)?;
-        Some(self.view_of(&g, i))
+        Some(self.view_of(&g, i, None))
     }
 
     /// The job as the du route reads it.
@@ -541,8 +545,17 @@ impl Jobs {
     pub fn list(&self) -> Vec<Value> {
         let g = lock(&self.inner);
         let mut order: Vec<usize> = (0..g.jobs.len()).collect();
-        order.sort_by_key(|&k| std::cmp::Reverse(g.jobs[k].created_at));
-        order.into_iter().map(|i| self.view_of(&g, i)).collect()
+        order.sort_by_key(|&k| g.jobs[k].created_at);
+        let mut position = g.jobs.iter().filter(|j| j.state == State::Running).count();
+        let mut views = Vec::with_capacity(order.len());
+        for i in order {
+            views.push((g.jobs[i].created_at, self.view_of(&g, i, Some(position))));
+            if g.jobs[i].state == State::Queued {
+                position += 1;
+            }
+        }
+        views.sort_by_key(|(created_at, _)| std::cmp::Reverse(*created_at));
+        views.into_iter().map(|(_, view)| view).collect()
     }
 
     /// A queued or running job of `kind` whose params match.
@@ -702,6 +715,10 @@ mod tests {
         let vb = jobs.get(&idb).unwrap();
         assert_eq!(vb["state"], "queued");
         assert_eq!(vb["queue"]["position"], 1);
+        assert_eq!(vb["queue"]["ahead"].as_array().unwrap().len(), 1);
+        let list = jobs.list();
+        let listed = list.iter().find(|j| j["id"] == idb).unwrap();
+        assert_eq!(listed["queue"], json!({"position": 1}));
         gate.notify_one();
         let end = Instant::now() + Duration::from_secs(5);
         let done = jobs.until_ended(&idb, end).await.unwrap();
