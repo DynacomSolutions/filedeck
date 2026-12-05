@@ -392,6 +392,12 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
    Match the upstream addresses of the first two requests to the same Ready pod in the EndpointSlices.
    Record status codes and pod names. Keep cookie values out of the evidence.
 
+   Open the staging hostname in a fresh browser profile. Enable Preserve log in the Network panel before opening FileDeck.
+   Sign in with the staging fixture account. Before starting a compare, verify that a response sets the affinity cookie.
+   Start a compare on the staging fixtures. Inspect the start request and its follow-up calls in the Network panel.
+   Verify that the browser sends the affinity cookie on each call. Match the upstream addresses to the same Ready pod.
+   Record the cookie name, request status codes and pod name. Keep cookie values out of the evidence.
+
    Set `ZONE` and `AUTH_NS` to the DNS zone and one of its authoritative nameservers.
    Record the exact host records with `cf dns records list --zone "$ZONE" --name "$HOST"`.
    For each Ready home node, set `EDGE_IP` to its Tailscale IPv4. Create a missing record or edit the record by its verified ID.
