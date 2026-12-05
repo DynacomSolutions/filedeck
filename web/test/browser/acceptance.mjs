@@ -4210,6 +4210,10 @@ async function verifySharedNodeFolderRequests(browser) {
           page.on('request', record);
           await page.goto(device.href);
           await page.getByRole('status').getByText(/This server does not support devices named/).waitFor();
+          const workspace = new URL('/filedeck/', device);
+          workspace.search = device.search;
+          await page.goto(workspace.href);
+          await page.getByRole('alert').getByText(/This server does not support devices named/).waitFor();
           page.off('request', record);
           assert.deepEqual(requests, [], `an old hub does not open ${name} or its literal @ name`);
           continue;

@@ -66,6 +66,10 @@ export function supportsDotNodeRoutes(): Promise<boolean> {
       return false;
     });
 }
+
+async function requireDotNodeRoutes(): Promise<void> {
+  if (!(await supportsDotNodeRoutes())) throw new ApiError(DOT_NODE_UNAVAILABLE, 404);
+}
 export interface MediaInfo {
   duration: number | null;
   video: { codec: string; width: number; height: number } | null;
@@ -614,7 +618,7 @@ export const api = {
       r.status === 204 ? null : j<{ entries: { path: string; type?: string; bytes: number; diskBytes: number; files: number; dirs: number; scannedAt?: number }[] }>(r).then((x) => x.entries.filter((e) => e.type !== "mount")),
     ),
   list: async (node: string, path: string, hidden: boolean, signal?: AbortSignal) => {
-    if (isDotNode(node) && !(await supportsDotNodeRoutes())) throw new ApiError(DOT_NODE_UNAVAILABLE, 404);
+    if (isDotNode(node)) await requireDotNodeRoutes();
     return fetch(`${nodeBase(node)}/api/fs/list?path=${enc(path)}${hidden ? "&hidden=1" : ""}`, { signal }).then((r) =>
       j<{ path: string; entries: Entry[]; truncated: boolean }>(r),
     );
@@ -769,6 +773,7 @@ export async function listStream(
   onBatch: (entries: Entry[]) => void,
   o: { background?: boolean } = {},
 ): Promise<{ truncated: boolean }> {
+  if (isDotNode(node)) await requireDotNodeRoutes();
   const r = await fetch(`${nodeBase(node)}/api/fs/list?path=${enc(path)}&stream=1${hidden ? "&hidden=1" : ""}`, { signal, ...(o.background ? { headers: BACKGROUND_HEADER } : {}) });
   if (!r.ok) await j<unknown>(r);
   if (!(r.headers.get("content-type") ?? "").includes("ndjson") || !r.body) {
