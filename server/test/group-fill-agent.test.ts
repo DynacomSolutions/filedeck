@@ -36,7 +36,7 @@ function setup(folders: string[], env: Record<string, string> = {}) {
   write(folders.map((f) => ({ name: f.toUpperCase(), paths: [path.join(data, f)] })));
   const agent = createAgent(loadConfig({
     FILEDECK_ROOT: "/", FILEDECK_NODE: "t", FILEDECK_INDEX_DIR: path.join(dir, "idx"), FILEDECK_FANWATCH: "/nonexistent-helper",
-    FILEDECK_PROC_MOUNTS: path.join(dir, "proc", "mounts"), FILEDECK_GROUPS_FILE: rulesFile, FILEDECK_EVENTS_JOURNAL_BYTES: "0", ...env,
+    FILEDECK_PROC_MOUNTS: path.join(dir, "proc", "mounts"), FILEDECK_GROUPS_FILE: rulesFile, FILEDECK_EVENTS_JOURNAL_BYTES: "0", FILEDECK_MOUNT_FILL: "off", ...env,
   } as never)) as unknown as Agent;
   return { dir, data, rulesFile, write, agent, fills: () => agent.jobs.list().filter((j) => j.origin === "groups") };
 }
