@@ -339,6 +339,8 @@ pub struct AppState {
     shares: Arc<dyn ShareHost>,
     /// What the sharing service of each server does now, by server id.
     pub share_runs: BTreeMap<String, ShareRun>,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    pub(crate) tray: Option<crate::tray::SharingTray>,
     /// The role of this process for the sharing services: owner, or follower of another process.
     sharing_role: SharingRole,
     /// The config folder. It holds the lock file and the state file of the sharing services.
@@ -484,6 +486,8 @@ impl AppState {
             device,
             shares,
             share_runs: BTreeMap::new(),
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            tray: None,
             sharing_role: SharingRole::Standalone,
             share_root: store_dir,
             published: None,
@@ -1557,6 +1561,14 @@ impl AppState {
         )
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    pub(crate) fn sync_tray(&mut self) {
+        let owner = self.owns_sharing();
+        if let Some(tray) = &mut self.tray {
+            tray.sync(owner, &self.config.servers, &self.share_runs);
+        }
+    }
+
     /// Takes part in the election at app start: the process that gets the lock owns the services
     /// and starts one for each server with sharing on and a valid agent token. A process that
     /// does not get it starts nothing and shows the state that the owner publishes.
@@ -1883,6 +1895,10 @@ impl AppState {
     /// Stops every sharing service. The app calls it when it quits, so no process stays behind.
     /// The owner also gives the lock back and removes the state file.
     pub fn shutdown_sharing(&mut self) {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        {
+            self.tray = None;
+        }
         self.shares.stop_all();
         self.share_runs.clear();
         if matches!(self.sharing_role, SharingRole::Owner(_)) {
