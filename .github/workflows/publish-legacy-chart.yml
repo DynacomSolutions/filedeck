@@ -84,7 +84,10 @@ jobs:
               exit 1
             fi
             printf '%s already contains the release archive at %s. Skip the push.\n' "$ref" "$digest"
-          elif grep -Eiq '(manifest unknown|name unknown|404 not found)' <<<"$descriptor"; then
+          # ORAS can report a missing GHCR tag without an HTTP status.
+          elif grep -Eiq '(manifest unknown|name unknown|404 not found)' <<<"$descriptor" ||
+            grep -Fixq -e "$ref: not found" -e "Error: $ref: not found" \
+              -e "Error response from registry: failed to find \"$ref\": $ref: not found" <<<"$descriptor"; then
             helm push "$archive" "oci://$CHART_PARENT"
             digest=$(oras manifest fetch --registry-config "$HELM_REGISTRY_CONFIG" --descriptor "$ref" |
               jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))')
