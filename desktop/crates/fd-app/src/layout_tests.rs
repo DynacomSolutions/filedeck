@@ -282,6 +282,193 @@ fn rect_of(rt: &Runtime<AppState>, key: &str) -> [f32; 4] {
         .rect
 }
 
+#[test]
+fn side_panel_positions_share_the_available_space() {
+    use crate::config::SidePanelPosition::{self, Left, Right, Top};
+    assert_eq!(SidePanelPosition::default(), Right);
+    for position in SidePanelPosition::ALL {
+        let mut s = phone(false);
+        if position != Right {
+            s.set_side_panel_position(s.cur_id(), position, false);
+        }
+        s.toggle_pane(crate::state::Pane::Properties);
+        let rt = runtime_sized(s, (1400.0, 900.0));
+        let pane = rect_of(&rt, "pane");
+        let list = rect_of(&rt, "pane-list");
+        let split = rect_of(&rt, "pane-split");
+        let separator = rect_of(&rt, "pane-separator");
+        let axis = if matches!(position, Left | Right) {
+            0
+        } else {
+            1
+        };
+        let dim = axis + 2;
+        let (first, second) = if matches!(position, Left | Top) {
+            (pane, list)
+        } else {
+            (list, pane)
+        };
+        let center = separator[axis] + separator[dim] / 2.0;
+        assert_eq!(separator[dim], 24.0, "{position:?}");
+        assert!(
+            (pane[dim] - (split[dim] - 3.0) * 0.4).abs() <= 1.0,
+            "{position:?}"
+        );
+        assert!(
+            (first[axis] + first[dim] - (center - 1.5)).abs() <= 1.0,
+            "{position:?}"
+        );
+        assert!((center + 1.5 - second[axis]).abs() <= 1.0, "{position:?}");
+        assert!(rect_of(&rt, "pane-scroll")[3] > 0.0, "{position:?}");
+    }
+}
+
+#[test]
+fn side_panel_stacks_in_a_narrow_split_and_replaces_the_phone_list() {
+    use crate::config::SidePanelPosition::{Left, Right};
+    for position in [Left, Right] {
+        let mut s = phone(false);
+        s.split_panel(s.ws.focus);
+        s.set_side_panel_position(s.cur_id(), position, false);
+        s.toggle_pane(crate::state::Pane::Properties);
+        let rt = runtime_sized(s, (1280.0, 900.0));
+        let suffix = format!("~{}", rt.state.cur_id());
+        let pane = rect_of(&rt, &format!("pane{suffix}"));
+        let list = rect_of(&rt, &format!("pane-list{suffix}"));
+        assert_eq!(pane[0], list[0]);
+        assert_eq!(pane[2], list[2]);
+        assert_eq!(pane[1] < list[1], position == Left);
+        assert!(pane[3] > list[3]);
+        assert_eq!(rt.state.cur().side_panel.position, position);
+        assert_eq!(rt.state.cur().side_panel.size, 400);
+    }
+    let mut s = phone(false);
+    s.toggle_pane(crate::state::Pane::Preview);
+    let rt = runtime_sized(s, (390.0, 844.0));
+    assert!(rt.find("pane").is_some());
+    assert!(rt.find("pane-list").is_none());
+    assert!(rt.find("pane-separator").is_none());
+    assert!(rt.find("actions").is_none());
+}
+
+fn resize_split_to_width(rt: &mut Runtime<AppState>, width: f32, current_width: f32) {
+    let active_panel = format!("panel-{}", rt.state.ws.focus);
+    let panel_width = rect_of(rt, &active_panel)[2];
+    rt.set_viewport((current_width + 2.0 * (width - panel_width), 900.0), 1.0);
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!((rect_of(rt, &active_panel)[2] - width).abs() <= 1.0);
+}
+
+#[test]
+fn side_panel_drag_keeps_its_axis_and_extent_during_live_shrink() {
+    let mut s = phone(false);
+    s.split_panel(s.ws.focus);
+    s.toggle_pane(crate::state::Pane::Properties);
+    let mut rt = runtime_sized(s, (1280.0, 900.0));
+    let panel = format!("panel-{}", rt.state.ws.focus);
+    let initial_width = rect_of(&rt, &panel)[2];
+    let wide_viewport = 1280.0 + 2.0 * (630.0 - initial_width);
+    resize_split_to_width(&mut rt, 630.0, 1280.0);
+
+    let suffix = format!("~{}", rt.state.cur_id());
+    let separator = format!("pane-separator{suffix}");
+    let extent = rect_of(&rt, &format!("pane-split{suffix}"))[2] - 3.0;
+    let (x, y) = rt
+        .find(&separator)
+        .unwrap_or_else(|| panic!("no wide separator"));
+    // Press near the edge of the hit area, outside the visible line.
+    rt.pointer_down(x + 10.0, y);
+    rt.pointer_move(x - 10.0, y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.cur().side_panel.size,
+        (400.0 + 20_000.0 / extent).round() as u16
+    );
+
+    resize_split_to_width(&mut rt, 620.0, wide_viewport);
+    assert_eq!(
+        rect_of(&rt, &separator)[3],
+        24.0,
+        "stacked inside the border"
+    );
+    rt.pointer_move(x - 30.0, y + 100.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(x - 30.0, y + 100.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.cur().side_panel.size,
+        (400.0 + 40_000.0 / extent).round() as u16
+    );
+    assert_eq!(rt.state.config.side_panel, rt.state.cur().side_panel);
+    assert!(!rt.state.cur().side_panel.narrow_resized);
+}
+
+#[test]
+fn changing_dock_while_stacked_carries_fifty_eight_percent_to_wide_layout() {
+    let mut s = phone(false);
+    s.split_panel(s.ws.focus);
+    s.toggle_pane(crate::state::Pane::Properties);
+    let mut rt = runtime_sized(s, (1280.0, 900.0));
+    let picker = format!("pane-position-{}", rt.state.cur_id());
+    let tap = |rt: &mut Runtime<AppState>, key| {
+        let (x, y) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("no position control"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+    };
+    tap(&mut rt, &picker);
+    tap(&mut rt, "pane-position-option-3");
+    assert_eq!(
+        rt.state.cur().side_panel,
+        crate::config::SidePanelLayout::default()
+    );
+    tap(&mut rt, &picker);
+    tap(&mut rt, "pane-position-option-0");
+    assert_eq!(
+        rt.state.cur().side_panel.position,
+        crate::config::SidePanelPosition::Left
+    );
+    assert_eq!(rt.state.config.side_panel.size, 580);
+
+    resize_split_to_width(&mut rt, 630.0, 1280.0);
+    let suffix = format!("~{}", rt.state.cur_id());
+    let pane = rect_of(&rt, &format!("pane{suffix}"));
+    let split = rect_of(&rt, &format!("pane-split{suffix}"));
+    assert!((pane[2] - (split[2] - 3.0) * 0.58).abs() <= 1.0);
+    assert_eq!(pane[0], split[0]);
+}
+
+#[test]
+fn new_tab_inherits_the_visible_stacked_size() {
+    let mut s = phone(false);
+    s.split_panel(s.ws.focus);
+    s.toggle_pane(crate::state::Pane::Properties);
+    let tab = s.cur_id();
+    s.resize_side_panel(tab, 450, true, true);
+    let mut rt = runtime_sized(s, (1280.0, 900.0));
+    let fraction = |rt: &Runtime<AppState>| {
+        let suffix = format!("~{}", rt.state.cur_id());
+        rect_of(rt, &format!("pane{suffix}"))[3]
+            / (rect_of(rt, &format!("pane-split{suffix}"))[3] - 3.0)
+    };
+    assert!((fraction(&rt) - 0.45).abs() <= 0.002);
+    rt.update(|s, _| {
+        s.add_tab(s.ws.focus, crate::state::Tab::Browse);
+        s.toggle_pane(crate::state::Pane::Properties);
+    });
+    assert_ne!(rt.state.cur_id(), tab);
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!((fraction(&rt) - 0.45).abs() <= 0.002);
+}
+
 fn texts(rt: &Runtime<AppState>) -> Vec<String> {
     rt.elements()
         .into_iter()

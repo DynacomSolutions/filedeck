@@ -4,7 +4,7 @@
 use fd_client::FsEntry;
 
 use super::{AppState, Source, Tab, ViewData};
-use crate::config::Bookmark;
+use crate::config::{Bookmark, SidePanelPosition};
 use crate::workspace::{PanelId, TabId};
 
 /// The column that the file table sorts by.
@@ -16,7 +16,7 @@ pub enum SortKey {
     Modified,
 }
 
-/// The small pane under the file table of a panel.
+/// The content of the side panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Pane {
     #[default]
@@ -38,6 +38,8 @@ pub enum PanelMenu {
     More,
     /// The node picker of the address bar.
     Node,
+    /// The position picker in the side panel header.
+    SidePanelPosition,
 }
 
 /// What the user chose for the theme: light, dark or follow the system.
@@ -49,6 +51,23 @@ pub enum ThemeMode {
 }
 
 impl ViewData {
+    pub(crate) fn active_entry(&self) -> Option<&FsEntry> {
+        let path = self.selected_entry.as_deref()?;
+        self.entries.iter().find(|entry| entry.path == path)
+    }
+
+    pub(crate) fn visible_pane(&self) -> Pane {
+        if self.pane == Pane::None
+            && self.active_entry().is_some_and(|entry| {
+                !entry.is_dir && Some(entry.path.as_str()) != self.preview_closed_for.as_deref()
+            })
+        {
+            Pane::Preview
+        } else {
+            self.pane
+        }
+    }
+
     /// The entries of the table in sort order, without the ones that a filter or the
     /// hidden-file switch removes. When sorting by size, unknown sizes come last.
     pub fn shown_entries(&self) -> Vec<&FsEntry> {
@@ -151,12 +170,48 @@ impl AppState {
 
     /// Shows the preview or properties pane of the focused tab, or hides it again.
     pub fn toggle_pane(&mut self, pane: Pane) {
+        if self.cur().visible_pane() == pane {
+            self.close_pane();
+        } else {
+            let v = self.vm();
+            v.pane = pane;
+            v.preview_closed_for = None;
+        }
+    }
+
+    pub(crate) fn close_pane(&mut self) {
         let v = self.vm();
-        v.pane = if v.pane == pane { Pane::None } else { pane };
+        v.pane = Pane::None;
+        v.preview_closed_for = v.selected_entry.clone();
+    }
+
+    pub(crate) fn set_side_panel_position(
+        &mut self,
+        tab: TabId,
+        position: SidePanelPosition,
+        narrow: bool,
+    ) {
+        let v = self.view_mut(tab);
+        v.side_panel.size = v.side_panel.size_for(narrow);
+        v.side_panel.position = position;
+        self.config.side_panel = v.side_panel;
+        self.save_config();
+    }
+
+    pub(crate) fn resize_side_panel(&mut self, tab: TabId, size: u16, narrow: bool, save: bool) {
+        let v = self.view_mut(tab);
+        v.side_panel.size = size;
+        v.side_panel.narrow_resized = narrow;
+        if save {
+            self.config.side_panel = v.side_panel;
+            self.save_config();
+        }
     }
 
     pub fn clear_selection(&mut self) {
-        self.vm().selected_entry = None;
+        let v = self.vm();
+        v.selected_entry = None;
+        v.preview_closed_for = None;
     }
 
     // ---- bookmarks ---------------------------------------------------------

@@ -521,3 +521,22 @@ ETA: 2026-12-12 18:00 ICT
 | ID | Task | Status | Owner | Branch | Depends | ETA | Notes |
 |---|---|---|---|---|---|---|---|
 | 272 | Browse the local device by default and opt in to sharing per server | todo |  |  |  |  | implementation merged. final rendered owner acceptance unverified https://github.com/DynacomSolutions/filedeck/pull/420 |
+
+## 40. Share by QR, preview position and folder sizes
+
+ETA: 2026-12-06 18:00 ICT
+
+| ID | Task | Status | Owner | Branch | Depends | ETA | Notes |
+|---|---|---|---|---|---|---|---|
+| 273 | Share a server or a device from the web app with its name, URL and a QR code, and add one by camera or photo | done |  |  |  |  | Merged in PR https://github.com/DynacomSolutions/filedeck/pull/435 (ba5820f). Not released yet. |
+| 274 | Share a server or a device from the desktop app and iOS with name, URL and QR code, and add one by photo | done |  |  |  |  | Merged in PR https://github.com/DynacomSolutions/filedeck/pull/434 (5b8b0e5). Not released yet. Hub adds dotNodeRoutes in /api/info. Untested on Windows desktop. |
+| 275 | Android: scan a QR code with the live camera to add a server or a device | todo |  |  |  |  | Not built. Android adds by photo only. |
+| 276 | Desktop preview pane position (Left, Right, Top, Bottom) like the web, default Right at 40% | todo |  |  |  |  | In progress. PR https://github.com/DynacomSolutions/filedeck/pull/436 needs a merge of main and CI. |
+| 277 | Desktop preview shows the same content as the web: file content render, file actions, Git and Permissions sections | todo |  |  |  |  | Follow-up after 276. |
+| 278 | Folder sizes show in file tables from stored data, and Calculate size keeps running when you leave the view | todo |  |  |  |  | In progress. PR https://github.com/DynacomSolutions/filedeck/pull/439 is in its second review round. |
+| 279 | Paged or streamed answer for depth 1 and depth 2 size reads of folders with thousands of entries | todo |  |  |  |  | hq0 .worktrees/DynacomSolutions has 2418 entries: depth 1 timed out at 150 s and depth 2 needed about 5 minutes. |
+| 280 | Desktop Properties: Calculate size and Cancel actions | todo |  |  |  |  | Desktop shows stored sizes but has no size job start, restore or cancel. |
+| 281 | iOS App Store export fails in the desktop tag build | todo |  |  |  |  | Fails since the v0.9 desktop tags. Cause not found yet. |
+| 282 | Desktop tray menubar entry while the daemon runs: Windows test | todo |  |  |  |  | Untested on Windows desktop. Add the same words to the desktop release notes. |
+| 283 | Mac VM proof: the menubar entry shows while the daemon runs and quit stops it cleanly | todo |  |  |  |  | Needs the Runwarden apple-builder mac-vm. |
+| 284 | First automatic deploy: Argo follows the OCI chart and rolls the image from appVersion | todo |  |  |  |  | Hub runs 0.11.1 (checked on /api/info at 21:35 ICT, 14:35 GMT). PreSync vault Job and no-downtime proof are not yet checked. |

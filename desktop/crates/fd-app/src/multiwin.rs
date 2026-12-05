@@ -29,6 +29,7 @@ use std::time::Duration;
 use rune::Waker;
 use serde::{Deserialize, Serialize};
 
+use crate::config::SidePanelLayout;
 use crate::state::{Source, Tab};
 
 /// Longest message the channel reads.
@@ -45,6 +46,8 @@ pub struct TabSpec {
     pub node: Option<String>,
     #[serde(default = "root_path")]
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_panel: Option<SidePanelLayout>,
 }
 
 fn root_path() -> String {
@@ -58,6 +61,7 @@ impl TabSpec {
             source: None,
             node: None,
             path: root_path(),
+            side_panel: None,
         }
     }
 
@@ -725,6 +729,11 @@ mod tests {
             source: Some(Source::Server("server-1".to_owned())),
             node: Some("node-a".to_owned()),
             path: "/data/photos".to_owned(),
+            side_panel: Some(SidePanelLayout {
+                position: crate::config::SidePanelPosition::Left,
+                size: 450,
+                narrow_resized: true,
+            }),
         }
     }
 
@@ -767,6 +776,7 @@ mod tests {
         // older or smaller messages fill in the rest
         let small = TabSpec::from_json(r#"{"kind":"Sizes"}"#);
         assert_eq!(small.as_ref().map(|t| t.kind), Ok(Tab::Sizes));
+        assert_eq!(small.as_ref().map(|t| t.side_panel), Ok(None));
         assert_eq!(small.map(|t| t.path), Ok("/".to_owned()));
         assert!(TabSpec::from_json("not json").is_err());
         assert!(TabSpec::from_json(r#"{"kind":"Nope"}"#).is_err());
