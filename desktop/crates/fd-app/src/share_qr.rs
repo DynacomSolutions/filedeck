@@ -13,6 +13,9 @@ const MAX_IMAGE_EDGE: u32 = 4096;
 const MAX_IMAGE_PIXELS: u64 = 12_600_000;
 const MAX_DECODER_ALLOC: u64 = 128 * 1024 * 1024;
 const MAX_WEBP_LOSSLESS_EDGE: u32 = 2048;
+/// Conservative Huffman charge for image-webp 0.2.4, including sparse group IDs.
+/// This limits a 2,048-by-2,048 lossless WebP frame to 1,996 encoded bytes.
+const WEBP_HUFFMAN_BYTES_PER_BIT: u64 = 5 * 1024;
 const SCAN_BUDGET: Duration = Duration::from_secs(5);
 const SCAN_TIMEOUT: &str = "Could not read the code in time.";
 const MAX_SCAN_EDGE: u32 = 1024;
@@ -21,7 +24,7 @@ const QUIET: usize = 4;
 const IMAGE_SIZE_ERROR: &str = "Choose an image up to 4,096 pixels per side and 12.6 megapixels.";
 const LOSSLESS_WEBP_SIZE_ERROR: &str = "Choose a WebP image up to 2,048 pixels per side.";
 const WEBP_MEMORY_ERROR: &str =
-    "This WebP needs too much memory. Choose a PNG or JPEG photo of the code.";
+    "This WebP needs too much memory. Use a PNG or JPEG photo of the code.";
 const INVALID_PHOTO: &str = "Choose a supported image with a readable QR code.";
 pub(crate) const UNSUPPORTED_PHOTO: &str = "Use a PNG or JPEG photo of the code";
 
@@ -109,10 +112,10 @@ fn check_static_webp(bytes: &[u8]) -> Result<(), &'static str> {
     } {
         // Allow 12 bytes per pixel for the output, scratch RGBA, retained VP8
         // planes and lossless transform and entropy images. A complex Huffman
-        // tree uses at least 17 input bits and at most 2 * 2328 * 16 bytes of
-        // nodes plus a 4096-byte lookup table. Charge 5 KiB per bit to cover
-        // those trees and group vector growth, even for sparse group IDs.
-        let huffman = len as u64 * 8 * 5 * 1024;
+        // tree uses at least 17 input bits and can allocate 2 * 2328 * 16 bytes
+        // of nodes plus a 4096-byte lookup table. The charge also covers
+        // group vector growth.
+        let huffman = len as u64 * 8 * WEBP_HUFFMAN_BYTES_PER_BIT;
         if 12 * pixels + huffman + fixed > MAX_DECODER_ALLOC {
             return Err(WEBP_MEMORY_ERROR);
         }
