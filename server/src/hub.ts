@@ -381,8 +381,8 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   const diskHistory = new DiskHistoryStore(cfg.diskHistoryFile ?? ":memory:", cfg.diskHistory);
   app.close = async () => {
     closed = true;
-    if (cfg.hubHaDrain) diffs.closeSessions();
     health.close();
+    if (cfg.hubHaDrain) diffs.closeSessions();
     await diskSampler.stop();
     diskHistory.close();
     await push?.watch.stop();
