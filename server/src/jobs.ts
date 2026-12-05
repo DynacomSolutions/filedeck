@@ -46,7 +46,7 @@ export interface JobView {
    */
   asRootUntil?: number;
   /** Queued jobs report their position. A single-job view also gives the jobs ahead. */
-  queue?: { position: number; aheadCount: number; ahead: { id?: string; title?: string; state: JobState }[] };
+  queue?: { position: number | null; aheadCount: number; ahead: { id?: string; title?: string; state: JobState }[] };
 }
 
 /**
@@ -369,13 +369,13 @@ export class Jobs {
     if (queue === "none" || view.state !== "queued") return view;
     const listed = this.list();
     const position = listed.find((j) => j.id === row.id)?.queue?.position;
-    if (position === undefined) {
+    if (position == null) {
       // The row may have changed since the first read.
       const ahead = view.queue?.ahead ?? [];
       const count = view.queue?.position ?? ahead.length;
       return { ...view, queue: { position: count, aheadCount: count, ahead } };
     }
-    const ahead = listed.filter((j) => j.state === "running" || (j.state === "queued" && j.queue && j.queue.position < position))
+    const ahead = listed.filter((j) => j.state === "running" || (j.state === "queued" && j.queue?.position != null && j.queue.position < position))
       .sort((a, b) => a.createdAt - b.createdAt)
       .map(({ id, title, state }) => ({ id, title, state }));
     return { ...view, queue: { position, aheadCount: position, ahead } };

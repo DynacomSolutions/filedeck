@@ -122,6 +122,10 @@ test("follower capacity preserves live jobs and reclaims finished jobs", () => {
 
 test("a size job belongs to the account that started it", async () => {
   const { app } = await agentBehindHolder();
+  const ahead = await post(app, "/api/jobs/size", "alice", { path: "/arc" });
+  assert.equal(ahead.status, 202);
+  const other = await ahead.json() as { id: string; path: string };
+  assert.equal(other.path, "/arc");
   const s = await post(app, "/api/jobs/size", "alice", { path: "/d" });
   assert.equal(s.status, 202, await s.clone().text());
   const job = (await s.json()) as View;
@@ -143,10 +147,17 @@ test("a size job belongs to the account that started it", async () => {
   assert.equal(bv.status, 200);
   const view = (await bv.json()) as View;
   assert.equal(view.progress.current, "");
-  assert.equal(view.queue, undefined);
+  assert.deepEqual(view.queue, { ahead: [], position: null, aheadCount: 0 });
   assert.ok(!(await listOf(app, "bob")).some((j) => j.id === job.id));
   const followed = "/api/jobs?followedSizes=1";
-  const bobJobs = (await (await get(app, followed, "bob")).json()).jobs;
+  const followedResponse = await get(app, followed, "bob");
+  assert.equal(followedResponse.status, 200);
+  const body = await followedResponse.text();
+  assert.ok(!body.includes(other.id));
+  assert.ok(!body.includes(other.path));
+  const bobJobs = JSON.parse(body).jobs;
+  assert.equal(bobJobs[0].queue.ahead.length, 0);
+  assert.deepEqual(bobJobs[0].queue, { ahead: [], position: null, aheadCount: 0 });
   assert.deepEqual(bobJobs.map((j: { id: string; path: string; cancelable: boolean }) => [j.id, j.path, j.cancelable]), [[job.id, "/d", false]]);
   assert.deepEqual((await (await get(app, followed, "carol")).json()).jobs, []);
   assert.equal((await post(app, `/api/jobs/${job.id}/cancel`, "bob")).status, 404);
@@ -156,6 +167,9 @@ test("a size job belongs to the account that started it", async () => {
   const ac = await post(app, `/api/jobs/${job.id}/cancel`, "alice");
   assert.equal(ac.status, 200);
   assert.equal(((await ac.json()) as View).state, "canceled");
+  const canceled = (await (await get(app, followed, "bob")).json()).jobs[0];
+  assert.equal(canceled.state, "canceled");
+  assert.ok(!("queue" in canceled));
   assert.equal((await del(app, `/api/jobs/${job.id}`, "bob")).status, 404);
   assert.equal((await del(app, `/api/jobs/${job.id}`, "alice")).status, 200);
 });

@@ -27,10 +27,14 @@ function claimOf(c: Context): UserClaim {
 }
 const workerOf = (claim: UserClaim) => ({ key: workerKey(claim), kind: claim.kind, name: claim.name, epoch: claim.epoch });
 const notFound = () => Response.json({ error: "not found" }, { status: 404 });
-/** what a person who follows a job of another account sees of it: not the path the scan is at, not the queue (other people's jobs) */
+/** Followers see progress without the current path or details about jobs ahead of them. */
 const followerView = (v: JobView): JobView => {
   const { queue: _q, path: _p, requestedPath: _requested, ...rest } = v;
-  return { ...rest, progress: { ...v.progress, current: "" } };
+  return {
+    ...rest,
+    progress: { ...v.progress, current: "" },
+    ...(v.state === "queued" ? { queue: { ahead: [], position: null, aheadCount: 0 } } : {}),
+  };
 };
 /**
  * A root job as its owner sees it: never the path the walk is at (the walk runs as root, so it passes folders the owner cannot open), and
