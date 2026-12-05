@@ -39,6 +39,7 @@ fn long_mock() -> MockBackend {
         is_dir: false,
         size: 5 << 30,
         mtime_ms: 0,
+        size_scanned_at: None,
     });
     m.entries.push(FsEntry {
         name: "A folder name with several words that is long enough to wrap".to_owned(),
@@ -46,6 +47,7 @@ fn long_mock() -> MockBackend {
         is_dir: true,
         size: 0,
         mtime_ms: 0,
+        size_scanned_at: None,
     });
     m.du_entries.push(DuEntry {
         path: LONG_PATH.to_owned(),
