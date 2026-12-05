@@ -25,5 +25,6 @@ export function DriveHistory({ node, mount }: { node: string; mount: string }) {
   const { data, error } = useSWR(["disk-history", node, mount] as const, ([, n, m]) => api.diskHistory(n, m), {
     shouldRetryOnError: false,
   });
-  return data ? <DiskHistoryTable history={data} /> : <span>{error ? "Disk history unavailable" : "Loading disk history…"}</span>;
+  if (Array.isArray(data?.points)) return <DiskHistoryTable history={data} />;
+  return <span>{error || data ? "Disk history unavailable" : "Loading disk history…"}</span>;
 }
