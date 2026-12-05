@@ -115,6 +115,7 @@ const regularOnly = (file: { isFile(): boolean }) => {
 
 // Check the metadata again after opening the file for reading.
 export async function openCheckedCleanupFile(absolute: string): Promise<FileHandle> {
+  // Node has no directory-relative lstat or open API on macOS.
   // Darwin O_NOFOLLOW_ANY rejects symlinks in every component of this single open.
   const noFollowAny = process.platform === "darwin" ? 0x20000000 : 0;
   // Check the final entry before opening it for I/O.

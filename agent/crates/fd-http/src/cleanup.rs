@@ -187,6 +187,13 @@ fn open_checked_file(
     name: &std::ffi::OsStr,
     expected: Stat,
 ) -> io::Result<File> {
+    if FileType::from_raw_mode(expected.st_mode) != FileType::RegularFile {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular cleanup file",
+        ));
+    }
+    // A device put in place after statat can still have side effects during openat.
     let fd = openat(
         dir,
         name,
@@ -236,11 +243,11 @@ fn open_cleanup_file(root: &Root, log: &str) -> io::Result<File> {
             dir = openat(&dir, name, directory, Mode::empty())?;
             continue;
         }
-        let not_regular =
-            || io::Error::new(io::ErrorKind::InvalidInput, "not a regular cleanup file");
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
+            let not_regular =
+                || io::Error::new(io::ErrorKind::InvalidInput, "not a regular cleanup file");
             // O_PATH pins the entry without opening a device or FIFO for I/O.
             let entry = openat(
                 &dir,
@@ -264,11 +271,8 @@ fn open_cleanup_file(root: &Root, log: &str) -> io::Result<File> {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            // Check the final entry with lstat semantics before opening it for I/O.
+            // Check the entry relative to the same directory descriptor used for openat.
             let st = statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
-            if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
-                return Err(not_regular());
-            }
             return open_checked_file(&dir, name, st);
         }
     }

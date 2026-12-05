@@ -28,5 +28,8 @@ The agent skips lines over 8 KiB and records more than five minutes ahead of the
 The agent also skips JSON records with more than 64 levels of nested objects or arrays.
 Timestamps use RFC 3339 with `T` or `t`, a UTC offset, and up to nine fractional digits. The agent rejects leap seconds.
 
-On macOS, UID 1000 owns the writer directory. Creating a device node there requires additional privileges.
-Before opening for reading, the agent checks that the final entry is a regular file. After the open, the agent checks the file identity again.
+On macOS, root must own each directory that holds a cleanup log, and only root may write to it.
+The Rust agent checks and opens the entry relative to a held directory descriptor.
+The TypeScript agent checks and opens by path because Node.js does not provide directory-relative file APIs on macOS.
+Both agents check for a regular file before opening it and check its identity again after the open.
+Creating a device entry requires additional privileges. If a device replaces the file between the check and the open, the open can still have side effects.
