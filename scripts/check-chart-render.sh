@@ -3,6 +3,22 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# Optional byte comparison with a baseline chart and the production values file.
+if (( $# )); then
+  python3 - "$@" <<'PY'
+import subprocess
+import sys
+
+baseline, production_values = sys.argv[1:]
+for args in ([], ["--namespace", "dynacom", "-f", production_values]):
+    before = subprocess.check_output(["helm", "template", "t", baseline, *args])
+    after = subprocess.check_output(["helm", "template", "t", "k8s", *args])
+    scenario = "production" if args else "default"
+    assert before == after, f"{scenario} render differs from the baseline"
+    print(f"{scenario} render matches the baseline byte for byte")
+PY
+fi
+
 # index_path reads all input: an early awk exit would make helm die of SIGPIPE under pipefail
 index_path() { awk '/- name: index$/ {f=1; next} f && /mountPath:/ {f=0} f && /path:/ {if (!done) print $2; done=1}'; }
 
