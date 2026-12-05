@@ -401,7 +401,10 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
    Verify a disposable hub-store mutation through the harness **to be built by item 9**.
 
    **Checkpoint.** Confirm the first Postgres write, original signed-in read and two Ready hubs.
-   Record end time and write pause. Start the seven-day rollback window and keep SQLite fenced.
+   Measure the write pause from the start in step 4 to the first verified Postgres write.
+   Record the end time and duration. Fail the checkpoint if the pause exceeds five minutes.
+   If the active writer is uncertain, keep both writers fenced.
+   After the checkpoint passes, start the seven-day rollback window. Keep SQLite fenced.
 
 10. **Abort before the flip if required.** Confirm that SQLite still owns the cutover record and Postgres accepted no production writes.
     Restore the recorded SQLite Service selector and DNS if either changed. Apply the auth transfer or hold in step 6 if needed.
@@ -445,7 +448,8 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
 13. **Fence Postgres before rollback.** Recover Postgres first if it is unavailable.
     If SQLite cannot represent active root switch IDs, revoke those switches and verify cancellation before the final Postgres snapshot.
     Preserve the durable allocator state for a future re-import.
-    Start the rehearsed five-minute reverse window. Stop new auth proofs and drain active write transactions and proofs.
+    Start the rehearsed five-minute reverse window. Record the UTC start before you stop writes.
+    Stop new auth proofs and drain active write transactions and proofs.
     The Postgres fence and final sequence invocations are **to be built by items 1 and 3**.
 
     **Checkpoint.** Confirm the Postgres fence survives restart. Keep both production writers fenced while Postgres serves reads.
@@ -499,7 +503,9 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
     Verify the sequence advanced. Verify its ledger identifies the committed mutation.
 
     **Checkpoint.** Verify a single active writer, zero probe failures and continuity of the original session.
-    Record the reverse write pause after the SQLite mutation and sequence checks pass.
+    Measure the write pause from the start in step 13 to the first verified SQLite write.
+    Record the end time and duration. Fail the checkpoint if the pause exceeds five minutes.
+    If the active writer is uncertain, keep both writers fenced.
 
 ## Node drain proof
 
