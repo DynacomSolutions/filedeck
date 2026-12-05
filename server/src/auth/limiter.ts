@@ -104,13 +104,15 @@ export class LoginLimiter {
     };
   }
 
-  /** Reserve one token attempt without counting it against sign-in. */
-  reserveToken(ip: string): ({ ok: true } & Reservation) | { ok: false; retryAfterMs: number } {
+  /** Count a failed token check separately from sign-in. */
+  failToken(ip: string): { ok: true } | { ok: false; retryAfterMs: number } {
     const key = "token:" + addressKey(ip);
     const t = this.now();
     const retryAfterMs = (this.live(key, t)?.until ?? t) - t;
     if (retryAfterMs > 0) return { ok: false, retryAfterMs };
-    return { ok: true, ...this.reserveAddress(key, t) };
+    this.record(key, t);
+    if (this.keys.size > this.maxKeys) this.prune(t);
+    return { ok: true };
   }
 
   private reserveAddress(ik: string, t: number): Reservation {

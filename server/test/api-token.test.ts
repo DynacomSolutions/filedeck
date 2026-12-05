@@ -250,16 +250,38 @@ test("concurrent share creation across hubs respects the owner limit and the lis
   assert.equal(reopened.auth!.db.db.prepare("SELECT COUNT(*) AS n FROM share_tokens").get()?.n, 1);
 });
 
+test("the share store rejects malformed digests and authentication ignores old malformed rows", async (t) => {
+  const h = createHub(shareConfig(), undefined, undefined);
+  t.after(() => h.close());
+  h.auth!.accounts.create({ name: "owner", admin: false, nodes: {} });
+  const owner = "__Host-filedeck=" + h.auth!.sessions.create("virt", "owner");
+  const { id, token } = await (await mintShare(h, owner)).json() as { id: string; token: string };
+  const db = h.auth!.db.db;
+  const corrupt = db.prepare("UPDATE share_tokens SET digest = ? WHERE id = ?");
+  assert.throws(() => corrupt.run(Buffer.alloc(31), id), /CHECK constraint failed/);
+  // Databases created before the CHECK can still contain a malformed digest.
+  db.exec("PRAGMA ignore_check_constraints = ON");
+  corrupt.run(Buffer.alloc(31), id);
+  db.exec("PRAGMA ignore_check_constraints = OFF");
+  const response = await h.request("/api/info", { headers: { "x-filedeck-token": token } });
+  assert.equal(response.status, 401);
+  assert.equal(response.headers.get("x-filedeck-auth"), "share-inactive");
+});
+
 test("failed token headers and cookies share a bounded limit by trusted client address", async (t) => {
   let now = 0;
   const h = createHub(shareConfig(), undefined, undefined, { now: () => now });
   t.after(() => h.close());
+  h.auth!.accounts.create({ name: "owner", admin: false, nodes: {} });
+  const owner = "__Host-filedeck=" + h.auth!.sessions.create("virt", "owner");
+  const { token } = await (await mintShare(h, owner)).json() as { token: string };
   const options = (ip: string) => ({ incoming: { socket: { remoteAddress: ip } } }) as never;
   const request = (credential: Record<string, string>, spoof: number, ip = "192.0.2.10") =>
     h.request("/api/info", { headers: { ...credential, "x-forwarded-for": `198.51.100.${spoof}` } }, options(ip));
   const header = { "x-filedeck-token": "invalid" };
   const cookie = { cookie: "__Host-filedeck-share=invalid" };
   for (let i = 0; i < 5; i++) assert.equal((await request(i % 2 ? header : cookie, i)).status, 401);
+  assert.equal((await request({ "x-filedeck-token": token }, 10)).status, 200);
   for (const credential of [header, cookie]) {
     const denied = await request(credential, 10);
     assert.equal(denied.status, 429);

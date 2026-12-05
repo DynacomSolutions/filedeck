@@ -67,7 +67,7 @@ export class ShareTokens {
     this.cookieKey = Buffer.from(hkdfSync("sha256", agentToken, "", "filedeck-share-cookie-v1", 32));
     db.exec(`
       CREATE TABLE IF NOT EXISTS share_tokens (
-        id TEXT PRIMARY KEY, digest BLOB NOT NULL UNIQUE,
+        id TEXT PRIMARY KEY, digest BLOB NOT NULL UNIQUE CHECK (length(digest) = 32),
         kind TEXT NOT NULL, name TEXT NOT NULL, epoch INTEGER NOT NULL,
         label TEXT NOT NULL, node TEXT, expiresAt INTEGER NOT NULL
       );
@@ -202,7 +202,8 @@ export class ShareTokens {
       // Old tokens have no public field. Use their indexed digest prefix to find candidates.
       : this.db.prepare("SELECT * FROM share_tokens WHERE length(id) = 36 AND substr(hex(digest), 1, 24) = ?")
         .all(candidate.subarray(0, 12).toString("hex").toUpperCase());
-    const share = (shares as StoredShare[]).find((row) => timingSafeEqual(row.digest, candidate));
+    const share = (shares as StoredShare[]).find((row) =>
+      row.digest instanceof Uint8Array && row.digest.length === candidate.length && timingSafeEqual(row.digest, candidate));
     if (!share || share.expiresAt <= this.now()) return;
     const id = this.identity(share.kind, share.name);
     if (!id || id.epoch !== share.epoch) return;
@@ -269,31 +270,33 @@ export function apiTokenAuth(token: string | undefined, account?: () => Identity
       return c.json({ ok: true }, 200, { "set-cookie": `${SHARE_COOKIE}=; Max-Age=0; ${COOKIE_FLAGS}` });
     }
     if (header === null && cookie === undefined) return next();
-    const attempt = limiter.reserveToken(clientOf(c).ip ?? "");
-    if (!attempt.ok) {
-      return c.json({ error: "Too many failed token attempts." }, 429, { "retry-after": String(Math.ceil(attempt.retryAfterMs / 1000)) });
-    }
     const got = header ?? shares!.unseal(cookie!);
     const shared = shares?.authenticate(got);
     const configured = !!want && timingSafeEqual(digest(got), want);
-    if (shared || configured) attempt.succeed();
-    if (!shared && !configured && ((cookie !== undefined && header === null) || SHARE_TOKEN.test(got))) {
-      return inactiveShare(c);
-    }
+    const limitFailure = () => {
+      const attempt = limiter.failToken(clientOf(c).ip ?? "");
+      if (!attempt.ok) {
+        return c.json({ error: "Too many failed token attempts." }, 429, { "retry-after": String(Math.ceil(attempt.retryAfterMs / 1000)) });
+      }
+    };
     if (shared && shareSession && header !== null && c.req.method === "POST") {
       return c.json({ ok: true }, 200, { "set-cookie": `${SHARE_COOKIE}=${shares!.seal(got)}; ${COOKIE_FLAGS}` });
     }
     let after: ((status: number) => void) | undefined;
     let granted = shared ? ["fs-read"] : scopes;
     if (!shared && !configured) {
-      if (!k8s || !looksLikeJwt(got)) return c.json({ error: "unauthorized" }, 401);
+      if ((cookie !== undefined && header === null) || SHARE_TOKEN.test(got)) {
+        return limitFailure() ?? inactiveShare(c);
+      }
+      if (!k8s || !looksLikeJwt(got)) return limitFailure() ?? c.json({ error: "unauthorized" }, 401);
       const r = await k8s.review(got);
       const line = (extra: object) => k8s.sink(JSON.stringify({ audit: true, who: "hub", auth: "k8s", method: c.req.method, route: c.req.path, ...extra }));
       if (!r.ok) {
+        const limited = limitFailure();
+        if (limited) return limited;
         line({ status: r.status, caller: r.who ?? null, reason: r.reason });
         return c.json({ error: r.status === 403 ? "forbidden: this ServiceAccount may not use FileDeck" : "unauthorized" }, r.status);
       }
-      attempt.succeed();
       const sa = `${r.namespace}/${r.name}`;
       granted = ["du"];
       after = (status) => line({ status, caller: sa });
