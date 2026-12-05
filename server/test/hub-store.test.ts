@@ -239,6 +239,7 @@ test("a hub with persistent auth and an in-memory vault stays ready after a fenc
   let hub = createHub(cfg);
   t.after(() => hub.close());
   assert.equal((await hub.request("/readyz")).status, 200);
+  hub.auth!.db.db.exec("DROP TABLE share_tokens");
   publish("fenced\n");
   await hub.close();
   hub = createHub(cfg);
@@ -288,6 +289,13 @@ test("signed-in reads use all five SQLite stores during the fence and after rest
   assert.equal(keyResponse.status, 200);
   const { publicKey } = await keyResponse.json();
   assert.ok(publicKey);
+  const shareResponse = await hub.request("/api/connections/share-tokens", {
+    method: "POST",
+    headers: { cookie: `${COOKIE}=${raw}`, "content-type": "application/json" },
+    body: JSON.stringify({ label: "Read during cutover" }),
+  });
+  assert.equal(shareResponse.status, 201);
+  const share = await shareResponse.json();
 
   now += 65_000;
   publish("fenced\n");
@@ -314,6 +322,13 @@ test("signed-in reads use all five SQLite stores during the fence and after rest
     const query = new URLSearchParams({ node: "a", mount: "/data", since: String(tick - 1000), until: String(tick + 1000) });
     assert.equal((await (await request("/api/v1/disk-history?" + query)).json()).points[0]?.used, 20);
     assert.equal((await (await request("/api/push/key")).json()).publicKey, publicKey);
+    const shared = await hub.request("/api/auth/me", { headers: { "x-filedeck-token": share.token } });
+    assert.equal(shared.status, 200);
+    assert.equal((await shared.json()).shared, true);
+    const tokens = await request("/api/connections/share-tokens");
+    assert.equal(tokens.status, 200);
+    assert.deepEqual((await tokens.json()).tokens.map((entry: { id: string }) => entry.id), [share.id]);
+    assert.equal((await request(`/api/connections/share-tokens/${share.id}`, "DELETE")).status, 503);
     const denied = await request("/api/auth/logout", "POST");
     assert.equal(denied.status, 503);
     assert.equal(denied.headers.get("Retry-After"), "5");

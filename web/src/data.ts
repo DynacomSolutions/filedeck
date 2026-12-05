@@ -57,7 +57,13 @@ export function cacheFor(who: string): void {
     /* storage unavailable */
   }
 }
-onAccountKnown((m) => cacheFor(cacheOwner(m)));
+onAccountKnown((m) => {
+  if (m.auth && m.shared) {
+    clearTimeout(timer);
+    store.clear();
+    owner = null;
+  } else cacheFor(cacheOwner(m));
+});
 
 export const swrConfig: SWRConfiguration = {
   provider: () => swrCache as Map<string, never>,

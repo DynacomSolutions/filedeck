@@ -119,6 +119,8 @@ External system password changes or account disables do not raise the hub epoch.
 Block new proofs during the external change, then bump the hub epoch and verify session and switch revocation on both hubs.
 [Sign-in](../server/src/auth/routes.ts#L324) · [Sessions](../server/src/auth/sessions.ts#L187) · [Account changes](../server/src/auth/admin-routes.ts#L356) · [System verification](../server/src/auth/system.ts#L52)
 
+The Postgres token store must serialise concurrent sharing token inserts for each owner. Use a row lock or advisory lock on the owner to enforce the per-owner limit.
+
 Allocate each change ID under a Postgres transaction lock that serialises auth changes through commit. A bare sequence can expose IDs out of commit order.
 Poll the writable primary even when notifications are available. Notifications only wake readers.
 Persist each hub's cursor after it applies cancellation. Scope cancellation to the revoked account epoch, session or switch so replay preserves later valid work.

@@ -6,13 +6,18 @@
 
 use std::path::{Path, PathBuf};
 
+use fd_client::share_link::is_share_token;
+use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Deserializer, Serialize};
+use std::io::Write;
 
 pub const CONFIG_FILE: &str = "config.json";
 pub const DEFAULT_PORT: u16 = 8080;
+const SEALED_SHARE: &str = "sealed-share-v1:";
 
 /// One remote FileDeck server the user added.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerConfig {
     pub id: String,
     pub name: String,
@@ -32,6 +37,89 @@ pub struct ServerConfig {
     /// server lists for this device stays valid after a restart.
     #[serde(default)]
     pub share_port: Option<u16>,
+}
+
+impl std::fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("address", &self.address)
+            .field("share_local", &self.share_local)
+            .finish_non_exhaustive()
+    }
+}
+
+fn credential_key(config: &Path, create: bool) -> Result<LessSafeKey, String> {
+    let file = config.with_file_name("sharing-key");
+    let problem = "Cannot open the sharing token key.";
+    let bytes = match std::fs::read(&file) {
+        Ok(bytes) => bytes,
+        Err(e) if create && e.kind() == std::io::ErrorKind::NotFound => {
+            let random = SystemRandom::new();
+            let mut key = [0; 32];
+            let mut suffix = [0; 12];
+            random.fill(&mut key).map_err(|_| problem)?;
+            random.fill(&mut suffix).map_err(|_| problem)?;
+            let pending = file.with_extension(hex::encode(suffix));
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut output = options.open(&pending).map_err(|_| problem)?;
+            let write = output.write_all(&key).and_then(|()| output.sync_all());
+            drop(output);
+            let link = write.and_then(|()| std::fs::hard_link(&pending, &file));
+            let _ = std::fs::remove_file(pending);
+            match link {
+                Ok(()) => key.to_vec(),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    std::fs::read(file).map_err(|_| problem)?
+                }
+                Err(_) => return Err(problem.to_owned()),
+            }
+        }
+        Err(_) => return Err(problem.to_owned()),
+    };
+    UnboundKey::new(&AES_256_GCM, &bytes)
+        .map(LessSafeKey::new)
+        .map_err(|_| problem.to_owned())
+}
+
+fn seal_token(key: &LessSafeKey, address: &str, token: &str) -> Result<String, String> {
+    let problem = "Cannot encrypt the sharing token.";
+    let mut nonce = [0; NONCE_LEN];
+    SystemRandom::new().fill(&mut nonce).map_err(|_| problem)?;
+    let mut encrypted = token.as_bytes().to_vec();
+    key.seal_in_place_append_tag(
+        Nonce::assume_unique_for_key(nonce),
+        Aad::from(address),
+        &mut encrypted,
+    )
+    .map_err(|_| problem)?;
+    Ok(format!(
+        "{SEALED_SHARE}{}{}",
+        hex::encode(nonce),
+        hex::encode(encrypted)
+    ))
+}
+
+fn open_token(key: &LessSafeKey, address: &str, sealed: &str) -> Result<String, String> {
+    let problem = "Cannot decrypt the sharing token.";
+    let mut bytes = hex::decode(sealed).map_err(|_| problem)?;
+    let (nonce, encrypted) = bytes.split_at_mut_checked(NONCE_LEN).ok_or(problem)?;
+    let nonce = Nonce::try_assume_unique_for_key(nonce).map_err(|_| problem)?;
+    let data = key
+        .open_in_place(nonce, Aad::from(address), encrypted)
+        .map_err(|_| problem)?;
+    let token = std::str::from_utf8(data).map_err(|_| problem)?;
+    if !is_share_token(token) {
+        return Err(problem.to_owned());
+    }
+    Ok(token.to_owned())
 }
 
 /// Settings of the daemon that runs on this device.
@@ -330,14 +418,27 @@ impl ConfigStore {
         };
         let text = std::fs::read_to_string(path)
             .map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
-        serde_json::from_str(&text).map_err(|error| {
+        let mut config: AppConfig = serde_json::from_str(&text).map_err(|error| {
             format!(
                 "Invalid settings in {} at line {}, column {}",
                 path.display(),
                 error.line(),
                 error.column()
             )
-        })
+        })?;
+        if config
+            .servers
+            .iter()
+            .any(|s| s.token.starts_with(SEALED_SHARE))
+        {
+            let key = credential_key(path, false)?;
+            for server in &mut config.servers {
+                if let Some(sealed) = server.token.strip_prefix(SEALED_SHARE) {
+                    server.token = open_token(&key, &server.address, sealed)?;
+                }
+            }
+        }
+        Ok(config)
     }
 
     /// Writes the config. The caller keeps working in memory when this fails.
@@ -345,11 +446,20 @@ impl ConfigStore {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        let json = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)
                 .map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
         }
+        let mut stored = config.clone();
+        if stored.servers.iter().any(|s| is_share_token(&s.token)) {
+            let key = credential_key(path, true)?;
+            for server in &mut stored.servers {
+                if is_share_token(&server.token) {
+                    server.token = seal_token(&key, &server.address, &server.token)?;
+                }
+            }
+        }
+        let json = serde_json::to_string_pretty(&stored).map_err(|e| e.to_string())?;
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, json).map_err(|e| format!("Cannot write {}: {e}", tmp.display()))?;
         std::fs::rename(&tmp, path).map_err(|e| format!("Cannot save {}: {e}", path.display()))

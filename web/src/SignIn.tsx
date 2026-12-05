@@ -1,9 +1,12 @@
-import { useEffect, useId, useRef, useState } from "react";
-import { LogIn } from "lucide-react";
+import { lazy, Suspense, useEffect, useId, useRef, useState } from "react";
+import { LogIn, ScanLine } from "lucide-react";
 import { brand } from "./brand";
 import { login, loginKey, loginTailscale, tailnet, type Tailnet } from "./auth";
 import { ProofFields, useProofFields } from "./ProofFields";
 import "./archive.css";
+import { connectionPanelFromPath, splitConnectionPath } from "./connectionShare";
+
+const ConnectionPanel = lazy(() => import("./ConnectionPanel").then((m) => ({ default: m.ConnectionPanel })));
 
 /**
  * The sign-in screen, shown instead of the app when the hub says signed out. The password and key-file fields and
@@ -19,6 +22,7 @@ import "./archive.css";
  * tailnet, so they are shown as text in <bdi>.
  */
 export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
+  const [add, setAdd] = useState(() => connectionPanelFromPath(location.pathname)?.kind === "add");
   const [name, setName] = useState("");
   const f = useProofFields<"name">();
   const nameRef = useRef<HTMLInputElement>(null);
@@ -82,9 +86,12 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
         </label>
         <ProofFields f={f} groupLabel="Sign in with" />
         <div className="modal-actions">
+          <button type="button" disabled={f.busy} onClick={() => setAdd(true)}><ScanLine aria-hidden="true" /> Add by QR</button>
           <button type="submit" disabled={f.busy}><LogIn aria-hidden="true" /> {f.busy ? "Signing in..." : "Sign in"}</button>
         </div>
       </form>
+      {add && <Suspense fallback={null}><ConnectionPanel route={{ kind: "add" }}
+        base={location.origin + splitConnectionPath(location.pathname).basePath} serverName={brand.title} onClose={() => setAdd(false)} /></Suspense>}
     </main>
   );
 }
