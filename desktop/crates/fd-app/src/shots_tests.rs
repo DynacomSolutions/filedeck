@@ -224,3 +224,57 @@ fn render_web_parity_screenshots() {
     }
     let _ = fs::remove_dir_all(dir.join("home-fixture"));
 }
+
+#[test]
+fn render_side_panel_screenshots() {
+    use crate::config::SidePanelPosition;
+    use crate::state::Pane;
+
+    let Some(dir) = std::env::var_os("FD_SIDE_PANEL_SHOTS") else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let home = fixture(&dir);
+    for dark in [true, false] {
+        let theme = if dark { "dark" } else { "light" };
+        let desk = (1440.0, 900.0);
+        for position in SidePanelPosition::ALL {
+            let mut s = state(&home, false, dark);
+            s.press_entry(&home.join("notes.md").display().to_string(), false, false);
+            s.set_side_panel_position(s.cur_id(), position, false);
+            let rt = Runtime::new(s, view, desk, Env::new(true, 1.0));
+            let name = position.label(false).to_lowercase();
+            write(&dir, &format!("desktop-{theme}-{name}"), rt, desk);
+        }
+        let mut s = state(&home, false, dark);
+        s.press_entry(&home.join("notes.md").display().to_string(), false, false);
+        let picker = format!("pane-position-{}", s.cur_id());
+        let mut rt = Runtime::new(s, view, desk, Env::new(true, 1.0));
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (x, y) = rt
+            .find(&picker)
+            .unwrap_or_else(|| panic!("no position button"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.find("pane-position-option-3").is_some());
+        write(&dir, &format!("desktop-{theme}-position-menu"), rt, desk);
+        let desk_split = (1280.0, 800.0);
+        let mut s = state(&home, false, dark);
+        s.split_panel(s.ws.focus);
+        s.toggle_pane(Pane::Properties);
+        let rt = Runtime::new(s, view, desk_split, Env::new(true, 1.0));
+        write(&dir, &format!("desktop-{theme}-stacked"), rt, desk_split);
+
+        let phone = (390.0, 844.0);
+        let mut s = state(&home, true, dark);
+        s.toggle_pane(Pane::Properties);
+        let rt = Runtime::new(s, view, phone, Env::new(true, 1.0));
+        write(&dir, &format!("mobile-{theme}-properties"), rt, phone);
+    }
+    let _ = fs::remove_dir_all(dir.join("home-fixture"));
+}

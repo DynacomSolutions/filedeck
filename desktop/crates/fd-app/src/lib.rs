@@ -22,6 +22,7 @@ pub mod mobile;
 pub mod multiwin;
 pub mod panelbar;
 pub mod sharing;
+mod side_panel;
 pub mod sidebar;
 pub mod state;
 pub mod theme;

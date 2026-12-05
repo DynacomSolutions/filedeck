@@ -4,10 +4,12 @@
 use fd_client::{FsEntry, format_bytes};
 use rune::{Align, El, ScrollSpec, col, edit_access, el, row, text};
 
+use crate::config::SidePanelPosition;
 use crate::format::fmt_date;
 use crate::icons::{self, glyph};
 use crate::local::Control;
 use crate::mobile::StorageAccess;
+use crate::side_panel::{MIN_WIDE_PANEL_WIDTH, narrow_side_panel, pane, pane_separator};
 use crate::state::{AppState, Conn, PHONE_SHARE_NOTE, Pane, SharingState, SortKey, Source, Tab};
 use crate::theme;
 use crate::theme::{
@@ -142,7 +144,7 @@ fn head_cell(c: &Tcx, p: &Palette, label: &str, key: SortKey) -> El {
 }
 
 /// The column header on the `--band` colour: darker than the toolbar above and the rows below.
-fn table_head(c: &Tcx, p: &Palette) -> El {
+fn table_head(c: &Tcx, p: &Palette, compact: bool) -> El {
     let phone = c.phone;
     let mut head = row()
         .w_full()
@@ -153,7 +155,7 @@ fn table_head(c: &Tcx, p: &Palette) -> El {
         .fill(p.band)
         .child(el().w(if phone { 20.0 } else { 16.0 }))
         .child(head_cell(c, p, "NAME", SortKey::Name).grow(1.0));
-    if !phone {
+    if !compact {
         head = head
             .child(head_cell(c, p, "SIZE", SortKey::Size).w(90.0).justify_end())
             .child(head_cell(c, p, "MODIFIED", SortKey::Modified).w(140.0));
@@ -202,7 +204,7 @@ fn only_here(c: &Tcx, name: &str) -> bool {
         && others.all(|t| !c.s.view_of(t.id).entries.iter().any(|e| e.name == name))
 }
 
-fn entry_row(c: &Tcx, p: &Palette, e: &FsEntry) -> El {
+fn entry_row(c: &Tcx, p: &Palette, e: &FsEntry, compact: bool) -> El {
     let selected = c.v.selected_entry.as_deref() == Some(e.path.as_str());
     let (tid, path, is_dir, phone) = (c.tid, e.path.clone(), e.is_dir, c.phone);
     let size = if e.is_dir {
@@ -236,7 +238,7 @@ fn entry_row(c: &Tcx, p: &Palette, e: &FsEntry) -> El {
         .fill(fill)
         .hover_fill(if selected { p.accent_tint } else { p.surface2 })
         .child(mark);
-    if phone {
+    if compact {
         line_row = line_row.child(
             col()
                 .grow(1.0)
@@ -327,6 +329,27 @@ fn list_failure(c: &Tcx, p: &Palette) -> Option<El> {
 
 fn browse(c: &Tcx, p: &Palette) -> El {
     let v = c.v;
+    let panel = c.s.ws.panel_of(c.tid).unwrap_or(c.s.ws.focus);
+    let width = crate::panelbar::panel_width(c.s, panel).unwrap_or(MIN_WIDE_PANEL_WIDTH);
+    let narrow = narrow_side_panel(width);
+    let position = v.side_panel.position.effective(narrow);
+    let horizontal = matches!(position, SidePanelPosition::Left | SidePanelPosition::Right);
+    let size = v.side_panel.size_for(narrow);
+    let open = v.visible_pane() != Pane::None;
+    let compact =
+        c.phone || (open && horizontal && width * (1.0 - f32::from(size) / 1000.0) < 400.0);
+
+    let body = col()
+        .key(c.k("tab-body"))
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .w_full()
+        .instant_changes();
+    if crate::side_panel::replaces_list(c) {
+        return body.child(pane(c, p, panel, position, width, true));
+    }
+
     let shown = v.shown_entries();
     let mut list = col().w_full();
     if !c.s.view_at_top(v) {
@@ -350,19 +373,13 @@ fn browse(c: &Tcx, p: &Palette) -> El {
         list = list.child(row().padding(16.0).child(para(note, BODY, p.muted)));
     }
     for e in shown {
-        list = list.child(entry_row(c, p, e));
+        list = list.child(entry_row(c, p, e, compact));
     }
-    let mut body = col()
-        .key(c.k("tab-body"))
-        .grow(1.0)
-        .min_w(0.0)
-        .min_h(0.0)
-        .w_full()
-        .instant_changes();
+    let mut listing = col().key(c.k("pane-list")).min_w(0.0).min_h(0.0);
     if let Some(b) = storage_banner(c, p) {
-        body = body.child(el().w_full().padding(8.0).child(b));
+        listing = listing.child(el().w_full().padding(8.0).child(b));
     }
-    body = body.child(table_head(c, p)).child(
+    listing = listing.child(table_head(c, p, compact)).child(
         col()
             .key(c.k("table-scroll"))
             .w_full()
@@ -371,61 +388,26 @@ fn browse(c: &Tcx, p: &Palette) -> El {
             .scroll(ScrollSpec::default())
             .child(list),
     );
-    match pane(c, p) {
-        Some(card) => body.child(card),
-        None => body,
-    }
-}
-
-/// The pane under the table: quick info of the selected row, or the properties of it (or of
-/// the folder when nothing is selected).
-fn pane(c: &Tcx, p: &Palette) -> Option<El> {
-    let v = c.v;
-    if v.pane == Pane::None {
-        return None;
-    }
-    let entry = v
-        .selected_entry
-        .as_deref()
-        .and_then(|path| v.entries.iter().find(|e| e.path == path));
-    let mut card = col()
-        .key(c.k("pane"))
+    let split = if open && horizontal { row() } else { col() }
+        .key(c.k("pane-split"))
         .w_full()
-        .gap(4.0)
-        .px(14.0)
-        .py(10.0)
-        .fill(p.surface2);
-    let fact = |label: &str, value: String| {
-        row()
-            .w_full()
-            .gap(10.0)
-            .child(text(label).font(SMALL).color(p.muted).w(80.0))
-            .child(para(value, SMALL, p.fg).grow(1.0).shrink())
-    };
-    match entry {
-        Some(e) => {
-            card = card.child(line(&e.name, H2, p.fg));
-            card = card.child(fact(
-                "Kind",
-                if e.is_dir { "Folder" } else { "File" }.to_owned(),
-            ));
-            if !e.is_dir {
-                card = card.child(fact("Size", format_bytes(e.size)));
-            }
-            card = card.child(fact("Modified", fmt_date(e.mtime_ms)));
-            if v.pane == Pane::Properties {
-                card = card.child(fact("Path", e.path.clone()));
-            }
-        }
-        None => {
-            card = card.child(line("This folder", H2, p.fg));
-            card = card.child(fact("Items", v.entries.len().to_string()));
-            if v.pane == Pane::Properties {
-                card = card.child(fact("Path", v.current_path.clone()));
-            }
-        }
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0);
+    if !open {
+        return body.child(split.child(listing.grow(1.0)));
     }
-    Some(card)
+    let first = matches!(position, SidePanelPosition::Left | SidePanelPosition::Top);
+    let fraction = f32::from(size) / 1000.0;
+    let pane_width = if horizontal { width * fraction } else { width };
+    let card = pane(c, p, panel, position, pane_width, false).grow(fraction);
+    let listing = listing.grow(1.0 - fraction);
+    let handle = pane_separator(c, p, narrow, horizontal, first);
+    body.child(if first {
+        split.child(card).child(handle).child(listing)
+    } else {
+        split.child(listing).child(handle).child(card)
+    })
 }
 
 // ---- Devices -------------------------------------------------------------------
