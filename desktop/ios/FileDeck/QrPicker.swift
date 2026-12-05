@@ -8,15 +8,15 @@ import VisionKit
 final class QrPicker: NSObject, PHPickerViewControllerDelegate, UIDocumentPickerDelegate,
     DataScannerViewControllerDelegate, UIAdaptivePresentationControllerDelegate {
     private weak var presenter: UIViewController?
-    private var completion: ((UInt8, Data?) -> Void)?
+    private var completion: ((UInt8, Data?) -> Bool)?
 
     init(presenter: UIViewController) {
         self.presenter = presenter
     }
 
-    func show(completion: @escaping (UInt8, Data?) -> Void) {
+    func show(completion: @escaping (UInt8, Data?) -> Bool) {
         guard let presenter, presenter.presentedViewController == nil else {
-            completion(0, nil)
+            _ = completion(0, nil)
             return
         }
         self.completion = completion
@@ -41,7 +41,7 @@ final class QrPicker: NSObject, PHPickerViewControllerDelegate, UIDocumentPicker
     private func finish(_ kind: UInt8, _ data: Data? = nil) {
         let callback = completion
         completion = nil
-        callback?(kind, data)
+        _ = callback?(kind, data)
     }
 
     private func choosePhoto() {
@@ -139,10 +139,14 @@ final class QrPicker: NSObject, PHPickerViewControllerDelegate, UIDocumentPicker
         _ dataScanner: DataScannerViewController, didAdd addedItems: [RecognizedItem], allItems: [RecognizedItem]
     ) {
         for item in addedItems {
-            guard case .barcode(let barcode) = item, let payload = barcode.payloadStringValue else { continue }
+            guard case .barcode(let barcode) = item else { continue }
+            guard let payload = barcode.payloadStringValue, completion?(2, Data(payload.utf8)) == true else {
+                dataScanner.navigationItem.title = "Scan a FileDeck QR code"
+                continue
+            }
+            completion = nil
             dataScanner.stopScanning()
             dataScanner.navigationController?.dismiss(animated: true)
-            finish(2, Data(payload.utf8))
             return
         }
     }

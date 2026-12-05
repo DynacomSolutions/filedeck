@@ -929,6 +929,12 @@ fn add_server(c: &Tcx, p: &Palette) -> El {
         s.server_share_local,
         |s| s.server_share_local = !s.server_share_local,
     ));
+    if s.qr_credentials_cleared {
+        form = form.child(muted(
+            "The QR code changed the server address. The form cleared both tokens and turned off sharing.",
+            p,
+        ).key(c.k("qr-credentials-cleared")));
+    }
     if let Some(e) = &s.form_error {
         form = form.child(para(e, SMALL, p.danger).key(c.k("form-error")));
     }

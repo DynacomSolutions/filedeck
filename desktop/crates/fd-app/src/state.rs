@@ -372,6 +372,7 @@ pub struct AppState {
     pub server_share_local: bool,
     pub form_error: Option<String>,
     imported_link: Option<ShareLink>,
+    pub(crate) qr_credentials_cleared: bool,
     qr_serial: u64,
     qr_scan: Option<(TabId, u64)>,
     #[cfg(target_os = "ios")]
@@ -516,6 +517,7 @@ impl AppState {
             server_share_local: false,
             form_error: None,
             imported_link: None,
+            qr_credentials_cleared: false,
             qr_serial: 0,
             qr_scan: None,
             #[cfg(target_os = "ios")]
@@ -1440,6 +1442,7 @@ impl AppState {
         self.form_error = None;
         self.imported_link = None;
         self.qr_scan = None;
+        self.qr_credentials_cleared = false;
         self.set_tab(Tab::AddServer);
     }
 
@@ -1459,7 +1462,7 @@ impl AppState {
             .as_ref()
             .filter(|link| self.server_address.text.trim() == link.url());
         let node = imported.and_then(ShareLink::node).map(str::to_owned);
-        let base = imported.map_or(self.server_address.text.as_str(), ShareLink::origin);
+        let base = imported.map_or(self.server_address.text.as_str(), ShareLink::base_url);
         let address = match normalise_address(base) {
             Ok(a) => a,
             Err(e) => {

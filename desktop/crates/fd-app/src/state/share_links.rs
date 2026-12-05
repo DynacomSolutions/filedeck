@@ -99,6 +99,23 @@ impl AppState {
         }
         match result {
             Ok(link) => {
+                let current = self.server_address.text.trim();
+                let previous = self
+                    .imported_link
+                    .as_ref()
+                    .filter(|previous| previous.url() == current)
+                    .map(|previous| previous.base_url().to_owned())
+                    .or_else(|| super::normalise_address(current).ok());
+                if previous.as_deref() != Some(link.base_url())
+                    && (!self.server_token.text.is_empty()
+                        || !self.server_agent_token.text.is_empty()
+                        || self.server_share_local)
+                {
+                    self.server_token = TextEdit::new("");
+                    self.server_agent_token = TextEdit::new("");
+                    self.server_share_local = false;
+                    self.qr_credentials_cleared = true;
+                }
                 self.server_name = TextEdit::new(link.name());
                 self.server_address = TextEdit::new(link.url());
                 self.imported_link = Some(link);
@@ -128,17 +145,16 @@ impl AppState {
         self.qr_file_selected(serial, result);
     }
 
-    #[cfg(target_os = "ios")]
-    pub fn ios_qr_code(&mut self, serial: u64, value: &str) {
+    #[cfg(any(target_os = "ios", test))]
+    pub fn ios_qr_code(&mut self, serial: u64, value: &str) -> bool {
         if let Some((tab, current)) = self.qr_scan
             && serial == current
+            && let Ok(link) = ShareLink::decode(value)
         {
-            self.apply_qr_scan(
-                tab,
-                serial,
-                ShareLink::decode(value).map_err(|error| error.to_string()),
-            );
+            self.apply_qr_scan(tab, serial, Ok(link));
+            return true;
         }
+        false
     }
 
     #[cfg(target_os = "ios")]

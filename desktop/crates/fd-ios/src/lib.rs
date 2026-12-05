@@ -169,9 +169,9 @@ mod host {
         kind: u8,
         bytes: *const u8,
         length: usize,
-    ) {
+    ) -> bool {
         let Some(host) = (unsafe { handle.cast::<Host>().as_mut() }) else {
-            return;
+            return false;
         };
         let data = if bytes.is_null() || length > 32 * 1024 * 1024 {
             None
@@ -179,16 +179,22 @@ mod host {
             // Swift retains the buffer for the duration of this call.
             Some(unsafe { std::slice::from_raw_parts(bytes, length) })
         };
-        host.runtime_mut().update(|state, _| match kind {
-            0 => state.ios_qr_image(serial, None, false),
-            1 => state.ios_qr_image(serial, data.map(<[u8]>::to_vec), data.is_none()),
-            2 => state.ios_qr_code(
-                serial,
-                data.and_then(|b| std::str::from_utf8(b).ok()).unwrap_or(""),
-            ),
-            4 => state.ios_qr_camera_unavailable(serial),
-            _ => state.ios_qr_image(serial, None, true),
+        let mut accepted = kind != 2;
+        host.runtime_mut().update_if(|state, _| {
+            match kind {
+                0 => state.ios_qr_image(serial, None, false),
+                1 => state.ios_qr_image(serial, data.map(<[u8]>::to_vec), data.is_none()),
+                2 => {
+                    accepted = data
+                        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                        .is_some_and(|text| state.ios_qr_code(serial, text));
+                }
+                4 => state.ios_qr_camera_unavailable(serial),
+                _ => state.ios_qr_image(serial, None, true),
+            }
+            accepted
         });
+        accepted
     }
 
     /// Sends one touch to the UI. `phase`: 0 began, 1 moved, 2 ended, 3 cancelled.

@@ -15,7 +15,7 @@ const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
 pub struct ShareLink {
     name: String,
     url: String,
-    origin: String,
+    base_url: String,
     node: Option<String>,
 }
 
@@ -27,8 +27,6 @@ pub enum LinkError {
         "Use an HTTP or HTTPS address with a host and without credentials, a query or a fragment."
     )]
     Address,
-    #[error("The address must identify a server or a device.")]
-    Path,
     #[error("This FileDeck QR version is unsupported.")]
     Version,
     #[error("This QR code does not contain a valid FileDeck link or HTTPS address.")]
@@ -43,18 +41,25 @@ impl ShareLink {
             validate_name(node)?;
         }
         let url = parse_url(address)?;
-        Ok(Self::at(name, url.origin().ascii_serialization(), node))
+        Ok(Self::at(
+            name,
+            url.as_str().trim_end_matches('/').to_owned(),
+            node,
+        ))
     }
 
-    fn at(name: &str, origin: String, node: Option<&str>) -> Self {
+    fn at(name: &str, base_url: String, node: Option<&str>) -> Self {
         let url = match node {
-            Some(node) => format!("{origin}{DEVICES}{}", utf8_percent_encode(node, COMPONENT)),
-            None => format!("{origin}/"),
+            Some(node) => format!(
+                "{base_url}{DEVICES}{}",
+                utf8_percent_encode(node, COMPONENT)
+            ),
+            None => format!("{base_url}/"),
         };
         Self {
             name: name.to_owned(),
             url,
-            origin,
+            base_url,
             node: node.map(str::to_owned),
         }
     }
@@ -67,8 +72,8 @@ impl ShareLink {
         &self.url
     }
 
-    pub fn origin(&self) -> &str {
-        &self.origin
+    pub fn base_url(&self) -> &str {
+        &self.base_url
     }
 
     pub fn node(&self) -> Option<&str> {
@@ -112,18 +117,16 @@ impl ShareLink {
         if name.is_none() && url.scheme() != "https" {
             return Err(LinkError::Format);
         }
-        let node = match url.path() {
-            "/" => None,
-            path => {
-                let segment = path
-                    .strip_prefix(DEVICES)
-                    .filter(|segment| !segment.contains('/'));
-                match segment {
-                    Some(segment) => Some(decode_component(segment)?),
-                    None if name.is_none() => None,
-                    None => return Err(LinkError::Path),
-                }
-            }
+        let target = url
+            .path()
+            .rsplit_once(DEVICES)
+            .filter(|(_, suffix)| !suffix.contains('/'));
+        let node = target
+            .map(|(_, suffix)| decode_component(suffix))
+            .transpose()?;
+        let base_url = match target {
+            Some((base, _)) => format!("{}{base}", url.origin().ascii_serialization()),
+            None => url.as_str().trim_end_matches('/').to_owned(),
         };
         let fallback = node
             .as_deref()
@@ -131,7 +134,7 @@ impl ShareLink {
             .ok_or(LinkError::Address)?;
         Self::new(
             name.as_deref().unwrap_or(fallback),
-            &address,
+            &base_url,
             node.as_deref(),
         )
     }
@@ -199,9 +202,37 @@ mod tests {
             let share = ShareLink::new(node, hub, Some(node))?;
             assert_eq!(ShareLink::decode(&share.encode())?, share);
             assert_eq!(ShareLink::decode(share.url())?, share);
-            assert_eq!(share.origin(), hub);
+            assert_eq!(share.base_url(), hub);
         }
         assert_eq!(ShareLink::decode(hub)?.name(), "hub.example");
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_base_paths_in_tagged_links_and_https_fallback() -> Result<(), LinkError> {
+        for base in [
+            "https://hub.example/filedeck",
+            "https://hub.example/a%2Fb/file%20deck",
+            "https://hub.example/devices/~bridge",
+        ] {
+            let server = ShareLink::new("Hub", base, None)?;
+            assert_eq!(server.url(), format!("{base}/"));
+            assert_eq!(ShareLink::decode(&server.encode())?, server);
+            let fallback = ShareLink::decode(server.url())?;
+            assert_eq!(fallback.base_url(), base);
+            assert_eq!(fallback.node(), None);
+            let device = ShareLink::new("Studio", base, Some("Studio / α"))?;
+            assert_eq!(
+                device.url(),
+                format!("{base}/devices/~Studio%20%2F%20%CE%B1")
+            );
+            assert_eq!(ShareLink::decode(&device.encode())?, device);
+            assert_eq!(ShareLink::decode(device.url())?.base_url(), base);
+        }
+        assert_eq!(
+            ShareLink::decode("https://hub.example/filedeck")?.base_url(),
+            "https://hub.example/filedeck"
+        );
         Ok(())
     }
 
@@ -227,7 +258,6 @@ mod tests {
             "filedeck://add?v=1&name=%FF&url=https%3A%2F%2Fhub.example%2F",
             "filedeck://add?v=1&name=%GG&url=https%3A%2F%2Fhub.example%2F",
             "filedeck://add?v=1&name=Hub&name=Other&url=https%3A%2F%2Fhub.example%2F",
-            "filedeck://add?v=1&name=Hub&url=https%3A%2F%2Fhub.example%2Fother",
             "filedeck://add?v=1&name=Hub&url=https%3A%2F%2Fhub.example%2Fdevices%2F~",
             "http://hub.example",
         ] {

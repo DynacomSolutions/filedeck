@@ -94,14 +94,14 @@ final class RuneView: UIView {
     // A validated name and its encoded node path fit in this buffer.
     private var copyBuffer = [UInt8](repeating: 0, count: 8192)
 
-    func finishQr(_ request: UInt64, kind: UInt8, data: Data? = nil) {
-        guard let handle else { return }
+    func finishQr(_ request: UInt64, kind: UInt8, data: Data? = nil) -> Bool {
+        guard let handle else { return false }
         if let data {
-            data.withUnsafeBytes { bytes in
+            return data.withUnsafeBytes { bytes in
                 fd_ios_qr_result(handle, request, kind, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
             }
         } else {
-            fd_ios_qr_result(handle, request, kind, nil, 0)
+            return fd_ios_qr_result(handle, request, kind, nil, 0)
         }
     }
 

@@ -10,7 +10,7 @@ final class RuneViewController: UIViewController {
         super.viewDidLoad()
         runeView.pickQr = { [weak self] request in
             self?.qrPicker.show { [weak self] kind, data in
-                self?.runeView.finishQr(request, kind: kind, data: data)
+                self?.runeView.finishQr(request, kind: kind, data: data) ?? false
             }
         }
         view.backgroundColor = UIColor(named: "LaunchBackground")
