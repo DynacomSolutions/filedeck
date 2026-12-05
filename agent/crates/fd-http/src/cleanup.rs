@@ -9,8 +9,8 @@ use axum::extract::{RawQuery, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use fd_fs::Root;
-#[cfg(not(target_os = "linux"))]
-use rustix::fs::{AtFlags, statat};
+#[cfg(any(not(target_os = "linux"), test))]
+use rustix::fs::{AtFlags, Stat, statat};
 use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
 use serde::Serialize;
 use serde_json::Value;
@@ -130,8 +130,9 @@ fn size_bytes(text: &str) -> Option<i64> {
 
 // None means malformed. Some(None) means a valid line without a deletion.
 fn mac_event(line: &str, run: &mut Option<(i64, String)>) -> Option<Option<(i64, Event)>> {
-    if let Some(header) = line.strip_prefix(MAC_HEADER) {
+    if line.starts_with("==") {
         *run = None;
+        let header = line.strip_prefix(MAC_HEADER)?;
         let (mode, rest) = header.strip_prefix(' ')?.split_once(' ')?;
         if !matches!(mode, "apply" | "auto") {
             return None;
@@ -168,6 +169,42 @@ fn mac_event(line: &str, run: &mut Option<(i64, String)>) -> Option<Option<(i64,
     )))
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
+fn open_checked_file(
+    dir: &impl std::os::fd::AsFd,
+    name: &std::ffi::OsStr,
+    expected: Stat,
+) -> io::Result<File> {
+    let fd = openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::NOCTTY,
+        Mode::empty(),
+    )?;
+    let opened = fstat(&fd)?;
+    if FileType::from_raw_mode(opened.st_mode) != FileType::RegularFile
+        || (
+            opened.st_dev,
+            opened.st_ino,
+            opened.st_uid,
+            opened.st_gid,
+            opened.st_mode,
+        ) != (
+            expected.st_dev,
+            expected.st_ino,
+            expected.st_uid,
+            expected.st_gid,
+            expected.st_mode,
+        )
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cleanup file changed during open",
+        ));
+    }
+    Ok(File::from(fd))
+}
+
 fn open_cleanup_file(root: &Root, log: &str) -> io::Result<File> {
     let directory = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mut dir = openat(CWD, "/", directory, Mode::empty())?;
@@ -187,11 +224,10 @@ fn open_cleanup_file(root: &Root, log: &str) -> io::Result<File> {
             dir = openat(&dir, name, directory, Mode::empty())?;
             continue;
         }
-        let read = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK;
         let not_regular =
             || io::Error::new(io::ErrorKind::InvalidInput, "not a regular cleanup file");
         #[cfg(target_os = "linux")]
-        let fd = {
+        {
             use std::os::fd::AsRawFd;
             // O_PATH pins the entry without opening a device or FIFO for I/O.
             let entry = openat(
@@ -203,30 +239,25 @@ fn open_cleanup_file(root: &Root, log: &str) -> io::Result<File> {
             if FileType::from_raw_mode(fstat(&entry)?.st_mode) != FileType::RegularFile {
                 return Err(not_regular());
             }
-            openat(
+            let fd = openat(
                 CWD,
                 format!("/proc/self/fd/{}", entry.as_raw_fd()),
-                read,
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
                 Mode::empty(),
-            )?
-        };
+            )?;
+            if FileType::from_raw_mode(fstat(&fd)?.st_mode) != FileType::RegularFile {
+                return Err(not_regular());
+            }
+            return Ok(File::from(fd));
+        }
         #[cfg(not(target_os = "linux"))]
-        let fd = {
+        {
             let st = statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
             if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
                 return Err(not_regular());
             }
-            openat(
-                &dir,
-                name,
-                read | OFlags::NOFOLLOW | OFlags::NOCTTY,
-                Mode::empty(),
-            )?
-        };
-        if FileType::from_raw_mode(fstat(&fd)?.st_mode) != FileType::RegularFile {
-            return Err(not_regular());
+            return open_checked_file(&dir, name, st);
         }
-        return Ok(File::from(fd));
     }
     Err(io::Error::new(
         io::ErrorKind::InvalidInput,
@@ -321,7 +352,7 @@ fn read_recent(
                     }
                 });
             let Some(parsed) = parsed else {
-                if is_mac && raw.starts_with(MAC_HEADER.as_bytes()) {
+                if is_mac && raw.starts_with(b"==") {
                     run = None;
                 }
                 report.skipped += 1;
@@ -595,7 +626,7 @@ mod tests {
                 ),
             ]
         );
-        assert_eq!(report.skipped, 7);
+        assert_eq!(report.skipped, 13);
         assert_eq!(report.sources[4].note, Some("sizes are estimates"));
         assert_eq!(
             report.sources[4].oldest_ts.as_deref(),
@@ -643,6 +674,48 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_checked_open_refuses_replacements_without_waiting_for_fifo_writer() {
+        use std::ffi::OsStr;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let host = tempfile::tempdir().unwrap();
+        let name = OsStr::new("events.jsonl");
+        let log = host.path().join(name);
+        let original = host.path().join("original");
+        let dir = File::open(host.path()).unwrap();
+        fs::write(&log, ACTIVE).unwrap();
+        fs::set_permissions(&log, fs::Permissions::from_mode(0o644)).unwrap();
+        let expected = statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW).unwrap();
+
+        fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(open_checked_file(&dir, name, expected).is_err());
+        fs::set_permissions(&log, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::rename(&log, &original).unwrap();
+
+        // A symlink to the original would pass the metadata check if followed.
+        symlink(original, &log).unwrap();
+        assert!(open_checked_file(&dir, name, expected).is_err());
+        fs::remove_file(&log).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&log)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (send, recv) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(open_checked_file(&dir, name, expected));
+        });
+        let result = recv
+            .recv_timeout(Duration::from_secs(2))
+            .expect("FIFO open blocked");
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
     fn cleanup_accepts_the_shared_utc_grammar_and_skips_future_events() {
         let host = tempfile::tempdir().unwrap();
         let fixture =
@@ -663,6 +736,18 @@ mod tests {
             ]
         );
         assert_eq!(report.skipped, 5);
+    }
+
+    #[test]
+    fn cleanup_rejects_lone_surrogates_in_the_shared_fixture() {
+        let host = tempfile::tempdir().unwrap();
+        let fixture =
+            include_str!("../../../../server/test/fixtures/cleanup-recent/surrogates.jsonl");
+        write(host.path(), LOGS[0], fixture);
+        let report = from_fixtures(host.path(), false);
+        assert_eq!(report.skipped, 4);
+        assert_eq!(report.events.len(), 1);
+        assert_eq!(report.events[0].what, r"🦊 \ud800");
     }
 
     #[test]

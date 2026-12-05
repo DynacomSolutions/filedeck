@@ -12,8 +12,9 @@ const MAC_LOG = "/Library/Application Support/dynacom-mac-node/logs/cache-gc.log
 const TAIL_BYTES = 4 * 1024 * 1024;
 const MAX_LINE_BYTES = 8192;
 const CLOCK_SKEW_MS = 5 * 60_000;
-const MAC_HEADER = "== image-cache gc";
 const SLICE_MS = 5;
+const PARSE_BUDGET_MS = 500;
+const MAX_PARSED_LINES = 50_000;
 const DAY_MS = 86_400_000;
 const MAX_LIMIT = 500;
 const SOURCES = new Set(["sweep", "podsweep", "exit-cleanup", "gentle-rm", "journal", "image-gc"]);
@@ -38,11 +39,19 @@ function timestamp(ts: string): number {
   return Number.isFinite(at) && new Date(at).toISOString().slice(0, 19) === ts.slice(0, 19).toUpperCase() ? at : NaN;
 }
 
+// Consume escaped backslashes and complete pairs before testing for an unpaired surrogate.
+const jsonEscapes = /\\u[dD][89aAbB][\da-fA-F]{2}\\u[dD][c-fC-F][\da-fA-F]{2}|(\\u[dD][89a-fA-F][\da-fA-F]{2})|\\./g;
+
 function jsonEvent(line: string): Event | undefined {
+  if (line.includes("\\u")) {
+    for (const match of line.matchAll(jsonEscapes)) {
+      if (match[1]) return;
+    }
+  }
   try {
     const value = JSON.parse(line);
     if (!value || typeof value.node !== "string" || typeof value.ts !== "string" ||
-        !SOURCES.has(value.source) || typeof value.what !== "string" || /\p{Cs}/u.test(value.what) ||
+        !SOURCES.has(value.source) || typeof value.what !== "string" ||
         (value.bytesFreed !== null && (!Number.isSafeInteger(value.bytesFreed) || value.bytesFreed < 0))) return;
     const { ts, source, what, bytesFreed } = value as Event;
     return { ts, source, what, bytesFreed };
@@ -68,7 +77,7 @@ function macParser() {
   return {
     clear() { run = undefined; },
     parse(line: string): Omit<TimedEvent, "order"> | undefined | null {
-      if (line.startsWith(MAC_HEADER)) {
+      if (line.startsWith("==")) {
         run = undefined;
         const ts = /^== image-cache gc (?:apply|auto) (\S+) ==$/.exec(line)?.[1];
         const at = ts === undefined ? NaN : timestamp(ts);
@@ -99,22 +108,31 @@ const regularOnly = (file: { isFile(): boolean }) => {
   if (!file.isFile()) throw new Error("not a regular cleanup file");
 };
 
+// Check the metadata again after opening the file for reading.
+export async function openCheckedCleanupFile(absolute: string): Promise<FileHandle> {
+  // Darwin O_NOFOLLOW_ANY rejects symlinks in every component of this single open.
+  const noFollowAny = process.platform === "darwin" ? 0x20000000 : 0;
+  const expected = await fs.lstat(absolute, { bigint: true });
+  regularOnly(expected);
+  const fh = await fs.open(absolute, C.O_RDONLY | C.O_NONBLOCK | C.O_NOFOLLOW | C.O_NOCTTY | noFollowAny);
+  try {
+    const opened = await fh.stat({ bigint: true });
+    regularOnly(opened);
+    if (opened.dev !== expected.dev || opened.ino !== expected.ino || opened.uid !== expected.uid ||
+        opened.gid !== expected.gid || opened.mode !== expected.mode) {
+      throw new Error("cleanup file changed during open");
+    }
+    return fh;
+  } catch (error) {
+    await fh.close();
+    throw error;
+  }
+}
+
 // Only the cleanup reader passes paths to this function. Start at the filesystem root.
 export async function openCleanupFile(root: string, log: string): Promise<FileHandle> {
   const absolute = path.join(path.resolve(root), log);
-  if (process.platform === "darwin") {
-    // Darwin O_NOFOLLOW_ANY rejects symlinks in every component of this single open.
-    const noFollowAny = 0x20000000;
-    regularOnly(await fs.lstat(absolute));
-    const fh = await fs.open(absolute, C.O_RDONLY | C.O_NONBLOCK | C.O_NOCTTY | noFollowAny);
-    try {
-      regularOnly(await fh.stat());
-      return fh;
-    } catch (error) {
-      await fh.close();
-      throw error;
-    }
-  }
+  if (process.platform === "darwin") return openCheckedCleanupFile(absolute);
   if (process.platform !== "linux") throw new Error("cleanup file access is unavailable");
   const parts = absolute.split("/").filter(Boolean);
   const name = parts.pop();
@@ -232,6 +250,8 @@ export async function cleanupRecent(
   const recent = new RecentEvents(limit);
   let skipped = 0;
   let truncated = false;
+  let lines = 0;
+  const deadline = performance.now() + PARSE_BUDGET_MS;
   const logs = mac ? [...EVENT_LOGS.map((log) => "/private" + log), MAC_LOG] : EVENT_LOGS;
   for (const [fileIndex, path] of logs.entries()) {
     const isMac = path === MAC_LOG;
@@ -250,22 +270,29 @@ export async function cleanupRecent(
     let yieldAt = performance.now() + SLICE_MS;
     let oldest: { at: number; ts: string } | undefined;
     for (let start = 0; start < tail.bytes.length;) {
+      const current = performance.now();
+      if (current >= deadline || lines >= MAX_PARSED_LINES) {
+        truncated = true;
+        break;
+      }
+      if (current >= yieldAt) {
+        await setImmediate();
+        yieldAt = performance.now() + SLICE_MS;
+        continue;
+      }
+      lines++;
       const newline = tail.bytes.indexOf(10, start);
       const end = newline < 0 ? tail.bytes.length : newline;
       const line = tail.bytes.subarray(start, end > start && tail.bytes[end - 1] === 13 ? end - 1 : end);
       start = end + 1;
-      if (performance.now() >= yieldAt) {
-        await setImmediate();
-        yieldAt = performance.now() + SLICE_MS;
-      }
       let parsed: Omit<TimedEvent, "order"> | undefined | null;
-      if (line.length <= MAX_LINE_BYTES) {
+      if (line.length > 0 && line.length <= MAX_LINE_BYTES) {
         try {
           const text = utf8.decode(line);
           parsed = parser ? parser.parse(text) : parseJson(text);
         } catch { /* Invalid UTF-8 is a malformed line. */ }
       }
-      if (parsed === undefined && parser && line.subarray(0, MAC_HEADER.length).toString() === MAC_HEADER) {
+      if (parsed === undefined && parser && line[0] === 61 && line[1] === 61) {
         parser.clear();
       }
       if (parsed === null) continue;

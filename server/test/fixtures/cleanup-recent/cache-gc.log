@@ -12,3 +12,12 @@ deleted cache.example/last:old (1 MiB)
 deleted cache.example/after-invalid-header:old (1 MiB)
 == image-cache gc auto 2026-12-06T12:05:01Z ==
 deleted cache.example/in-the-future:old (1 MiB)
+== image-cache gc apply 2026-12-05T17:20:00Z ==
+== image-cache  gc auto 2026-12-05T17:21:00Z ==
+deleted cache.example/after-doubled-space-header:old (1 MiB)
+== image-cache gc apply 2026-12-05T17:20:00Z ==
+== auto 2026-12-05T17:21:00Z ==
+deleted cache.example/after-missing-prefix-header:old (1 MiB)
+== image-cache gc apply 2026-12-05T17:20:00Z ==
+== image-cache
+deleted cache.example/after-truncated-header:old (1 MiB)

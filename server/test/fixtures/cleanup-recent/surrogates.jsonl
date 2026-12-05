@@ -1,0 +1,5 @@
+{"ts":"2026-12-06T00:00:00Z","node":"\ud800","source":"sweep","what":"invalid node","bytesFreed":0}
+{"ts":"2026-12-06T00:00:00Z","node":"fixture","source":"sweep","what":"\udf00","bytesFreed":0}
+{"ts":"2026-12-06T00:00:00Z","node":"fixture","source":"sweep","what":"invalid extra","bytesFreed":0,"extra":{"\ud800":"discarded"}}
+{"ts":"2026-12-06T00:00:00Z","node":"fixture","source":"sweep","what":"\ud800","what":"overwritten","bytesFreed":0}
+{"ts":"2026-12-06T00:00:00Z","node":"fixture","source":"sweep","what":"\ud83e\udd8a \\ud800","bytesFreed":0}

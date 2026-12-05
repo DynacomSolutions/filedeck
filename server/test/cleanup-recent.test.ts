@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
+import { constants as C } from "node:fs";
 import fs from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import { test, type TestContext } from "node:test";
 import { serve } from "@hono/node-server";
 import { createAgent } from "../src/agent.ts";
 import { signClaim, USER_HEADER } from "../src/auth/identity.ts";
-import { CLEANUP_RECENT_PATH, cleanupRecent, openCleanupFile } from "../src/cleanup-recent.ts";
+import { CLEANUP_RECENT_PATH, cleanupRecent, openCheckedCleanupFile, openCleanupFile } from "../src/cleanup-recent.ts";
 import { loadConfig } from "../src/config.ts";
 import { createHub } from "../src/hub.ts";
 import { fakeResolver } from "./worker-env.ts";
@@ -80,7 +82,7 @@ test("cleanup parses Mac run headers and reports estimated bytes", async (t) => 
     ["2026-12-05T17:15:00.000Z", "mac-cache-gc", "cache.example/base:older", 13_107_200],
     ["2026-12-05T15:15:00.000Z", "mac-cache-gc", "cache.example/base:old", 1_610_612_736],
   ]);
-  assert.equal(report.skipped, 7);
+  assert.equal(report.skipped, 13);
   assert.equal(report.sources[3]?.available, true);
   assert.deepEqual(report.sources.at(-1), {
     name: "cache-gc.log", available: true, oldestTs: "2026-12-05T15:15:00.000Z", note: "sizes are estimates",
@@ -115,6 +117,42 @@ test("cleanup refuses symlinked files and folders, FIFOs and devices", async (t)
   await assert.rejects(openCleanupFile("/", "/dev/null"), /not a regular cleanup file/);
 });
 
+test("cleanup checked open refuses replacements without waiting for a FIFO writer", { timeout: 2000 }, async (t) => {
+  const root = await rootDir(t);
+  const log = path.join(root, "events.jsonl");
+  const original = path.join(root, "original");
+  const open = fs.open;
+  const swap = async (replace: () => void | Promise<void>, expected: RegExp) => {
+    const mock = t.mock.method(fs, "open", async (...args: Parameters<typeof open>) => {
+      const flags = Number(args[1]);
+      const required = C.O_NONBLOCK | C.O_NOFOLLOW | C.O_NOCTTY;
+      assert.equal(flags & required, required);
+      await replace();
+      return open(...args);
+    }, { times: 1 });
+    try {
+      await assert.rejects(openCheckedCleanupFile(log), expected);
+      assert.equal(mock.mock.callCount(), 1);
+    } finally {
+      mock.mock.restore();
+    }
+  };
+
+  await fs.writeFile(log, "", { mode: 0o644 });
+  await swap(() => fs.chmod(log, 0o600), /cleanup file changed during open/);
+  await swap(async () => {
+    await fs.rename(log, original);
+    // A symlink to the original would pass the metadata check if followed.
+    await fs.symlink(original, log);
+  }, /ELOOP/);
+  await fs.unlink(log);
+  await fs.rename(original, log);
+  await swap(async () => {
+    await fs.rename(log, original);
+    execFileSync("mkfifo", [log]);
+  }, /not a regular cleanup file/);
+});
+
 test("cleanup accepts the shared UTC grammar and skips future events", async (t) => {
   const root = await rootDir(t);
   const log = path.join(root, LOG);
@@ -124,6 +162,80 @@ test("cleanup accepts the shared UTC grammar and skips future events", async (t)
   assert.ok("events" in report);
   assert.deepEqual(report.events.map((e) => e.what), ["skew limit", "lowercase", "UTC offset", "negative zero offset"]);
   assert.equal(report.skipped, 5);
+});
+
+test("cleanup rejects lone surrogates in the shared fixture", async (t) => {
+  const root = await rootDir(t);
+  const log = path.join(root, LOG);
+  await fs.mkdir(path.dirname(log), { recursive: true });
+  await fs.copyFile(new URL("surrogates.jsonl", FIXTURES), log);
+  const report = await cleanupRecent(root, "fixture", new URLSearchParams(), NOW, false);
+  assert.ok("events" in report);
+  assert.deepEqual(report.events.map((e) => e.what), ["🦊 \\ud800"]);
+  assert.equal(report.skipped, 4);
+});
+
+test("cleanup limits the number of parsed lines across rotations", async (t) => {
+  const root = await rootDir(t);
+  const log = path.join(root, LOG);
+  await fixture(root, LOG + ".1");
+  await fs.writeFile(log, "\n".repeat(25_000));
+  await fs.writeFile(log + ".1", "\n".repeat(25_001));
+  t.mock.method(performance, "now", () => 0);
+  const report = await cleanupRecent(root, "fixture", new URLSearchParams(), NOW, false);
+  assert.ok("events" in report);
+  assert.equal(report.skipped, 50_000);
+  assert.equal(report.truncated, true);
+});
+
+test("cleanup stops parsing when the request budget expires", async (t) => {
+  const root = await rootDir(t);
+  await fixture(root, LOG);
+  await fixture(root, LOG + ".1");
+  let reads = 0;
+  t.mock.method(performance, "now", () => reads++ === 0 ? 0 : 500);
+  const report = await cleanupRecent(root, "fixture", new URLSearchParams(), NOW, false);
+  assert.ok("events" in report);
+  assert.equal(report.skipped, 0);
+  assert.deepEqual(report.events, []);
+  assert.ok(report.sources.slice(0, 2).every((source) => source.available));
+  assert.equal(report.truncated, true);
+});
+
+test("concurrent cleanup reads keep event-loop delay below 150 ms", async (t) => {
+  const root = await rootDir(t);
+  const log = path.join(root, LOG);
+  await fs.mkdir(path.dirname(log), { recursive: true });
+  const line = JSON.stringify({
+    ts: "2026-12-06T00:00:00Z", node: "fixture", source: "sweep", what: "x".repeat(512), bytesFreed: 20,
+  }) + "\n";
+  const contents = line.repeat(Math.floor(4 * 1024 * 1024 / line.length));
+  await Promise.all(["", ".1", ".2", ".3"].map((suffix) => fs.writeFile(log + suffix, contents)));
+
+  let previous = performance.now();
+  let longest = 0;
+  let ticks = 0;
+  const sample = () => {
+    const current = performance.now();
+    longest = Math.max(longest, current - previous);
+    previous = current;
+    ticks++;
+  };
+  const timer = setInterval(sample, 5);
+  try {
+    const reports = await Promise.all(Array.from({ length: 4 }, () =>
+      cleanupRecent(root, "fixture", new URLSearchParams(), NOW, false)));
+    for (const report of reports) {
+      assert.ok("events" in report);
+      assert.equal(report.events.length, 500);
+      assert.equal(report.truncated, true);
+    }
+    sample();
+    assert.ok(ticks > 1, "the timer must run during parsing");
+    assert.ok(longest < 150, `event-loop delay was ${longest.toFixed(1)} ms`);
+  } finally {
+    clearInterval(timer);
+  }
 });
 
 test("cleanup preserves a line at the tail boundary and retains at most 500 events", async (t) => {
