@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
-import type { AddressInfo } from "node:net";
+import { createConnection, type AddressInfo } from "node:net";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
@@ -106,85 +106,137 @@ test("untimed drain with nothing in flight exits at once, and a second signal ex
   keep.destroy();
 });
 
-test("HA SIGTERM finishes an in-flight request, sends the SSE reconnect event and exits cleanly", { timeout: 60_000 }, async (t) => {
-  const requestStarted = deferred();
-  const release = deferred();
-  const upstream = http.createServer((req, res) => {
-    if (req.url === "/api/events") {
-      res.writeHead(200, { "content-type": "text/event-stream" });
-      res.write("data: live\n\n");
-    } else if (req.url === "/api/slow") {
-      requestStarted.resolve();
-      void release.promise.then(() => res.end("done"));
-    } else {
-      res.writeHead(404).end();
+for (const mcpStarting of [false, true]) {
+  test(mcpStarting
+    ? "HA SIGTERM while MCP waits for grants withdraws readiness and finishes an admitted request"
+    : "HA SIGTERM finishes an in-flight request, sends the SSE reconnect event and exits cleanly", { timeout: 60_000 }, async (t) => {
+    const requestStarted = deferred();
+    const release = deferred();
+    const upstream = http.createServer((req, res) => {
+      if (req.url === "/api/events") {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write("data: live\n\n");
+      } else if (req.url === "/api/slow") {
+        requestStarted.resolve();
+        void release.promise.then(() => res.end("done"));
+      } else {
+        res.writeHead(404).end();
+      }
+    });
+    const upstreamPort = await listen(upstream);
+    t.after(() => {
+      release.resolve();
+      upstream.close();
+      upstream.closeAllConnections();
+    });
+    const dir = await mkdtemp(join(tmpdir(), "filedeck-ha-drain-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    await writeFile(join(dir, "index.html"), "<!doctype html><title>FileDeck</title>");
+    const args = ["--import", "tsx"];
+    const mcpEnv: Record<string, string> = {};
+    if (mcpStarting) {
+      const grants = join(dir, "grants.json");
+      await writeFile(grants, "[]");
+      const preload = `
+        import fs from "node:fs";
+        import { once } from "node:events";
+        import { syncBuiltinESMExports } from "node:module";
+        const readFile = fs.promises.readFile;
+        fs.promises.readFile = async (file, options) => {
+          if (file !== process.env.FILEDECK_MCP_GRANTS_FILE) return readFile(file, options);
+          console.log("MCP grants read started");
+          const signal = options?.signal;
+          await (signal ? once(signal, "abort") : new Promise(() => {}));
+          console.log("MCP grants read cancelled");
+          signal.throwIfAborted();
+        };
+        syncBuiltinESMExports();
+      `;
+      args.push("--import", `data:text/javascript,${encodeURIComponent(preload)}`);
+      Object.assign(mcpEnv, {
+        FILEDECK_MCP_PORT: String(upstreamPort),
+        FILEDECK_MCP_ALLOW_PLAINTEXT: "1",
+        FILEDECK_MCP_GRANTS_FILE: grants,
+      });
     }
-  });
-  const upstreamPort = await listen(upstream);
-  t.after(() => {
-    release.resolve();
-    upstream.close();
-    upstream.closeAllConnections();
-  });
-  const dir = await mkdtemp(join(tmpdir(), "filedeck-ha-drain-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  await writeFile(join(dir, "index.html"), "<!doctype html><title>FileDeck</title>");
-  const child = spawn(process.execPath, ["--import", "tsx", "src/main.ts"], {
-    cwd: join(import.meta.dirname, ".."),
-    env: {
-      PATH: process.env.PATH,
-      FILEDECK_MODE: "hub",
-      FILEDECK_HOST: "127.0.0.1",
-      FILEDECK_HUB_HA_DRAIN: "1",
-      FILEDECK_STATIC: dir,
-      FILEDECK_VAULT_FILE: ":memory:",
-      FILEDECK_JOBS_FILE: join(dir, "jobs.sqlite"),
-      FILEDECK_PUSH_FILE: join(dir, "push.sqlite"),
-      NODES: `n=http://127.0.0.1:${upstreamPort}`,
-      PORT: "0",
-    },
-    stdio: ["ignore", "pipe", "inherit"],
-  });
-  const exited = once(child, "exit");
-  t.after(async () => {
-    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-    await exited;
-  });
-  const lines = createInterface({ input: child.stdout });
-  t.after(() => lines.close());
-  const listening = deferred<number>();
-  lines.on("line", (line) => {
-    const port = /^filedeck hub listening on :(\d+)/.exec(line)?.[1];
-    if (port) listening.resolve(Number(port));
-  });
-  const port = await Promise.race([
-    listening.promise,
-    exited.then(([code, signal]) => assert.fail(`hub stopped before listening: ${code ?? signal}`)),
-  ]);
-  const url = `http://127.0.0.1:${port}`;
-  assert.equal((await fetch(url + "/readyz")).status, 200);
-  const response = await fetch(url + "/api/nodes/n/api/events");
-  assert.equal(response.status, 200);
-  const sse = response.body!.getReader();
-  const decoder = new TextDecoder();
-  assert.equal(decoder.decode((await sse.read()).value), "data: live\n\n");
+    const child = spawn(process.execPath, [...args, "src/main.ts"], {
+      cwd: join(import.meta.dirname, ".."),
+      env: {
+        PATH: process.env.PATH,
+        FILEDECK_MODE: "hub",
+        FILEDECK_HOST: "127.0.0.1",
+        FILEDECK_HUB_HA_DRAIN: "1",
+        FILEDECK_STATIC: dir,
+        FILEDECK_VAULT_FILE: ":memory:",
+        FILEDECK_JOBS_FILE: join(dir, "jobs.sqlite"),
+        FILEDECK_PUSH_FILE: join(dir, "push.sqlite"),
+        NODES: `n=http://127.0.0.1:${upstreamPort}`,
+        PORT: "0",
+        ...mcpEnv,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let errors = "";
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => { errors += chunk; });
+    const exited = once(child, "close");
+    t.after(async () => {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      await exited;
+    });
+    const lines = createInterface({ input: child.stdout });
+    t.after(() => lines.close());
+    const listening = deferred<number>();
+    const grantsStarted = deferred();
+    const grantsCancelled = deferred();
+    lines.on("line", (line) => {
+      if (line === "MCP grants read started") grantsStarted.resolve();
+      if (line === "MCP grants read cancelled") grantsCancelled.resolve();
+      const port = /^filedeck hub listening on :(\d+)/.exec(line)?.[1];
+      if (port) listening.resolve(Number(port));
+    });
+    const port = await Promise.race([
+      listening.promise,
+      exited.then(([code, signal]) => assert.fail(`hub stopped before listening: ${code ?? signal}`)),
+    ]);
+    const url = `http://127.0.0.1:${port}`;
+    if (mcpStarting) await grantsStarted.promise;
+    assert.equal((await fetch(url + "/readyz")).status, 200);
+    const response = await fetch(url + "/api/nodes/n/api/events");
+    assert.equal(response.status, 200);
+    const sse = response.body!.getReader();
+    const decoder = new TextDecoder();
+    assert.equal(decoder.decode((await sse.read()).value), "data: live\n\n");
 
-  const slow = fetch(url + "/api/nodes/n/api/slow");
-  await requestStarted.promise;
-  assert.equal(child.kill("SIGTERM"), true);
-  await waitForListenerToClose(url, t.signal);
-  assert.equal(child.exitCode, null, "the admitted request holds the process open");
-  release.resolve();
-  assert.equal(await (await slow).text(), "done");
-  let final = "";
-  for (;;) {
-    const chunk = await sse.read();
-    if (chunk.done) break;
-    final += decoder.decode(chunk.value, { stream: true });
-  }
-  assert.match(final, /event: reconnect\nretry: 1000\ndata: \{\}/);
-  assert.deepEqual(await exited, [0, null]);
-});
+    const socket = createConnection({ port, host: "127.0.0.1" });
+    t.after(() => socket.destroy());
+    let replies = "";
+    socket.setEncoding("utf8").on("data", (chunk: string) => { replies += chunk; });
+    const repliesEnded = once(socket, "end");
+    void repliesEnded.catch(() => undefined);
+    socket.write("GET /api/nodes/n/api/slow HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    await requestStarted.promise;
+    assert.equal(child.kill("SIGTERM"), true);
+    await waitForListenerToClose(url, t.signal);
+    assert.equal(child.exitCode, null, "the admitted request holds the process open");
+    assert.equal(child.signalCode, null);
+    if (mcpStarting) await grantsCancelled.promise;
+    // This connection still accepts a pipelined probe. Its response follows the earlier response.
+    socket.write("GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    release.resolve();
+    await repliesEnded;
+    assert.match(replies, /^HTTP\/1\.1 200 [^\r]+\r\n[\s\S]*\r\n\r\ndoneHTTP\/1\.1 503 /);
+    assert.match(replies, /not ready$/);
+    let final = "";
+    for (;;) {
+      const chunk = await sse.read();
+      if (chunk.done) break;
+      final += decoder.decode(chunk.value, { stream: true });
+    }
+    assert.match(final, /event: reconnect\nretry: 1000\ndata: \{\}/);
+    assert.deepEqual(await exited, [0, null], errors);
+    assert.doesNotMatch(errors, /AbortError|cannot start|not started|EADDRINUSE/);
+  });
+}
 
 for (const mode of ["clean", "cancelled", "forced"] as const) {
   test(`HA shutdown after a client disconnects: ${mode}`, { timeout: 10_000 }, async (t) => {

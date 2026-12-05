@@ -32,6 +32,10 @@ if (cfg.mode === "hub" && cfg.vaultFile !== ":memory:") {
 }
 const hub = cfg.mode === "hub" ? createHub(cfg) : undefined;
 const app = hub ?? createAgent(cfg);
+let mcp: Awaited<ReturnType<typeof startMcp>>;
+const mcpStartup = new AbortController();
+// Listener setup and assignment of stop run in the same turn.
+for (const sig of ["SIGTERM", "SIGINT"] as const) process.on(sig, () => stop());
 const server = serve({ fetch: app.fetch, hostname: cfg.host, port: cfg.port }, (i) => {
   console.log(`filedeck ${cfg.mode} listening on :${i.port}` + (cfg.mode === "agent" ? ` root=${cfg.root} node=${cfg.node}` : ` nodes=${cfg.nodes.map((n) => n.name).join(",")}`));
   (app as { startWatcher?: () => void }).startWatcher?.();
@@ -59,15 +63,6 @@ metrics?.on("error", (e) => {
   console.error(`FILEDECK_HUB_METRICS_PORT: ${e.message}`);
   process.exit(2);
 });
-// With FILEDECK_MCP_PORT set, the hub must run the MCP server or stop: a hub that runs on without it fails its probes (they ask the MCP port), and a
-// rollout that stops here keeps the old pod. The reason is in the log lines above this one.
-let mcp: Awaited<ReturnType<typeof startMcp>>;
-try {
-  mcp = hub ? await startMcp(cfg, hub) : undefined;
-} catch (e) {
-  console.error((e as Error).message);
-  process.exit(2);
-}
 const servers = [server as Server];
 if (identity) servers.push(identity);
 if (metrics) servers.push(metrics);
@@ -75,7 +70,11 @@ if (metrics) servers.push(metrics);
 // The chart gives the pod 120 seconds, including the 5-second preStop hook.
 const haDrain = hub && cfg.hubHaDrain;
 const stop = installShutdown(servers, async () => { await mcp?.stop(); await (app as { close?: () => Promise<void> }).close?.(); }, {
-  onSignal: () => (app as { leave?: () => Promise<void> }).leave?.(),
+  onSignal: () => {
+    const leaving = hub?.leave();
+    if (!mcp) mcpStartup.abort();
+    return leaving;
+  },
   hold: async () => {
     mcp?.server.close();
     if (!haDrain) return mcp?.drain();
@@ -92,6 +91,15 @@ const stop = installShutdown(servers, async () => { await mcp?.stop(); await (ap
     ? { boundHold: true, drainMs: 85_000, hardMs: 95_000 }
     : hub ? { untimed: true, afterClose: () => hub.endStreams() } : {}),
 });
-for (const sig of ["SIGTERM", "SIGINT"] as const) process.on(sig, stop);
+// With FILEDECK_MCP_PORT set, the hub must run the MCP server or stop: a hub that runs on without it fails its probes (they ask the MCP port), and a
+// rollout that stops here keeps the old pod. The reason is in the log lines above this one.
+try {
+  mcp = hub ? await startMcp(cfg, hub, { startupSignal: mcpStartup.signal }) : undefined;
+} catch (e) {
+  if (!mcpStartup.signal.aborted) {
+    console.error((e as Error).message);
+    process.exit(2);
+  }
+}
 // A standalone hub can pass the same warm check even when no external readiness probe is configured.
-void hub?.request("/readyz");
+if (!mcpStartup.signal.aborted) void hub?.request("/readyz");
