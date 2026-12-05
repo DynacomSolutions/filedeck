@@ -16,6 +16,7 @@ export function savedConnectionTarget(url: string, origin: string): "local" | "e
 }
 
 const CONTROL = /\p{Cc}/u;
+const DEVICE_SUFFIX = /\/devices\/~([^/]*)$/;
 
 export function validConnectionName(name: string): boolean {
   if (!name || CONTROL.test(name) || new TextEncoder().encode(name).length > 128) return false;
@@ -33,7 +34,10 @@ export function devicePath(node: string): string {
 
 export function deviceFromPath(path: string): string | null {
   const segment = /^\/devices\/~([^/]+)$/.exec(splitConnectionPath(path).routePath)?.[1];
-  if (!segment) return null;
+  return segment === undefined ? null : decodeDeviceName(segment);
+}
+
+function decodeDeviceName(segment: string): string | null {
   try {
     const name = decodeURIComponent(segment);
     return validConnectionName(name) ? name : null;
@@ -63,13 +67,16 @@ export function splitConnectionPath(pathname: string): { basePath: string; route
   return { basePath: pathname.replace(/\/index\.html$/, "").replace(/\/+$/, ""), routePath: "/" };
 }
 
-function connectionUrl(value: string): URL | null {
+function connectionUrl(value: string): { url: URL; node: string | null } | null {
   if (!/^https?:\/\/[^/@?#]+(?:\/|$)/i.test(value) || /[\s\\?#]/u.test(value) || CONTROL.test(value)) return null;
   try {
     const url = new URL(value);
     if (url.username || url.password || !url.hostname) return null;
-    if (url.pathname.includes("/devices/~") && deviceFromPath(url.pathname) === null) return null;
-    return url;
+    // A server share ends in a slash. A device share ends in its encoded node segment.
+    const target = DEVICE_SUFFIX.exec(url.pathname);
+    const node = target ? decodeDeviceName(target[1]!) : null;
+    if (target && node === null) return null;
+    return { url, node };
   } catch {
     return null;
   }
@@ -80,13 +87,13 @@ export function parseConnection(value: unknown): Connection | null {
   const { name, url } = value as Partial<Connection>;
   if (typeof name !== "string" || !validConnectionName(name) || typeof url !== "string") return null;
   const parsed = connectionUrl(url);
-  return parsed ? { name, url: parsed.href } : null;
+  return parsed ? { name, url: parsed.url.href } : null;
 }
 
 export function shareConnection(base: string, serverName: string, node?: string): Connection | null {
   const name = node ?? serverName;
   if (!validConnectionName(name)) return null;
-  return parseConnection({ name, url: base.replace(/\/$/, "") + (node === undefined ? "/" : devicePath(node)) });
+  return parseConnection({ name, url: base.replace(/\/+$/, "") + (node === undefined ? "/" : devicePath(node)) });
 }
 
 export function encodeConnection(connection: Connection): string {
@@ -98,8 +105,11 @@ export function encodeConnection(connection: Connection): string {
 export function decodeConnection(code: string): Connection | null {
   if (CONTROL.test(code)) return null;
   if (/^https:\/\//i.test(code)) {
-    const url = connectionUrl(code);
-    return url ? parseConnection({ name: deviceFromPath(url.pathname) ?? url.host, url: url.href }) : null;
+    const parsed = connectionUrl(code);
+    if (!parsed) return null;
+    const { url, node } = parsed;
+    const name = node ?? url.hostname;
+    return validConnectionName(name) ? { name, url: url.href } : null;
   }
   const query = /^filedeck:\/\/add\?([^#]+)$/.exec(code)?.[1];
   if (!query) return null;

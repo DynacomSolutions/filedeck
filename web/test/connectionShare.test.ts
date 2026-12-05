@@ -32,7 +32,7 @@ test("device and share panel paths preserve one encoded name segment", () => {
 });
 
 test("a plain HTTPS scan supplies a name from the host or device segment", () => {
-  assert.deepEqual(decodeConnection(origin), { name: "example.test:9443", url: origin + "/" });
+  assert.deepEqual(decodeConnection(origin), { name: "example.test", url: origin + "/" });
   assert.deepEqual(decodeConnection(origin + "/devices/~.."), { name: "..", url: origin + "/devices/~.." });
   assert.equal(decodeConnection("http://example.test"), null);
   const connection = { name: "LAN", url: "http://example.test/" };
@@ -50,6 +50,25 @@ test("shares, plain HTTPS imports and routes keep the deployment path", () => {
   assert.deepEqual(splitConnectionPath("/filedeck/devices/~Lab%201"), { basePath: "/filedeck", routePath: "/devices/~Lab%201" });
   assert.deepEqual(splitConnectionPath("/filedeck"), { basePath: "/filedeck", routePath: "/" });
   assert.deepEqual(connectionPanelFromPath("/filedeck/connections/share/devices/~Lab%201"), { kind: "share", node: device.name });
+});
+
+test("server and device QR codes preserve deployment paths that contain a device marker", () => {
+  const name = "Studio / 台 %&#";
+  const encodedName = "Studio%20%2F%20%E5%8F%B0%20%25%26%23";
+  for (const mount of ["/filedeck/devices/~bridge/", "/filedeck"]) {
+    const base = origin + mount.replace(/\/$/, "");
+    const server = { name, url: base + "/" };
+    const device = { name, url: base + "/devices/~" + encodedName };
+    assert.deepEqual(shareConnection(origin + mount, name), server);
+    assert.deepEqual(shareConnection(origin + mount, "Hub", name), device);
+    for (const connection of [server, device]) {
+      const desktopCode = "filedeck://add?v=1&name=" + encodedName + "&url=" + encodeURIComponent(connection.url);
+      assert.equal(encodeConnection(connection), desktopCode);
+      assert.deepEqual(decodeConnection(desktopCode), connection);
+    }
+    assert.deepEqual(decodeConnection(server.url), { name: "example.test", url: server.url });
+    assert.deepEqual(decodeConnection(device.url), device);
+  }
 });
 
 test("saved links block the cookie hostname on a different port or scheme", () => {
