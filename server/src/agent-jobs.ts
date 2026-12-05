@@ -27,10 +27,14 @@ function claimOf(c: Context): UserClaim {
 }
 const workerOf = (claim: UserClaim) => ({ key: workerKey(claim), kind: claim.kind, name: claim.name, epoch: claim.epoch });
 const notFound = () => Response.json({ error: "not found" }, { status: 404 });
-/** what a person who follows a job of another account sees of it: not the path the scan is at, not the queue (other people's jobs) */
+/** Followers see progress without the current path or details about jobs ahead of them. */
 const followerView = (v: JobView): JobView => {
-  const { queue: _q, ...rest } = v;
-  return { ...rest, progress: { ...v.progress, current: "" } };
+  const { queue: _q, path: _p, requestedPath: _requested, ...rest } = v;
+  return {
+    ...rest,
+    progress: { ...v.progress, current: "" },
+    ...(v.state === "queued" ? { queue: { ahead: [], position: null, aheadCount: 0 } } : {}),
+  };
 };
 /**
  * A root job as its owner sees it: never the path the walk is at (the walk runs as root, so it passes folders the owner cannot open), and
@@ -38,7 +42,7 @@ const followerView = (v: JobView): JobView => {
  */
 export function ownView(jobs: Pick<Jobs, "ownerOf">, me: string, v: JobView): JobView {
   const out: JobView = { ...v, progress: { ...v.progress, current: "" } };
-  if (v.queue) out.queue = { position: v.queue.position, ahead: v.queue.ahead.map((x) => (x.id !== undefined && jobs.ownerOf(x.id) === me ? x : { state: x.state })) };
+  if (v.queue?.ahead) out.queue = { ...v.queue, ahead: v.queue.ahead.map((x) => (x.id !== undefined && jobs.ownerOf(x.id) === me ? x : { state: x.state })) };
   return out;
 }
 /** jobs that may be followed by others, kept at most */
@@ -46,15 +50,33 @@ const MAX_FOLLOWED = 1024;
 
 /** Per root job, the accounts other than its owner who may follow it (their size or du request joined its scan). Shared by the size and job routes. */
 export class Followers {
-  private readonly by = new Map<string, Set<string>>();
-  constructor(private readonly jobs: Pick<Jobs, "ownerOf" | "get">) {}
-  add(owner: string, id: string): void {
+  private readonly by = new Map<string, Map<string, string | undefined>>();
+  constructor(private readonly jobs: Pick<Jobs, "ownerOf" | "get" | "stateOf">) {}
+  add(owner: string, id: string, sizePath?: string): void {
     if (this.jobs.ownerOf(id) === owner) return;
-    if (this.by.size >= MAX_FOLLOWED) for (const k of this.by.keys()) if (!this.jobs.get(k)) this.by.delete(k);
-    if (this.by.size >= MAX_FOLLOWED) this.by.delete(this.by.keys().next().value!);
-    let s = this.by.get(id);
-    if (!s) this.by.set(id, (s = new Set()));
-    s.add(owner);
+    let paths = this.by.get(id);
+    if (!paths) {
+      if (this.by.size >= MAX_FOLLOWED) {
+        for (const k of this.by.keys()) {
+          const state = this.jobs.stateOf(k);
+          if (state === null || state === "queued" || state === "running") continue;
+          this.delete(k);
+          break;
+        }
+        if (this.by.size >= MAX_FOLLOWED) throw new FsError(503, "too many jobs are being followed");
+      }
+      this.by.set(id, (paths = new Map()));
+    }
+    paths.set(owner, sizePath ?? paths.get(owner));
+  }
+  sizesFor(owner: string): JobView[] {
+    const list: JobView[] = [];
+    for (const [id, paths] of this.by) {
+      const path = paths.get(owner);
+      const job = path === undefined ? undefined : this.jobs.get(id, "none");
+      if (job) list.push({ ...followerView(job), path: job.path, requestedPath: path, cancelable: false });
+    }
+    return list;
   }
   has(owner: string, id: string): boolean {
     return this.by.get(id)?.has(owner) === true;
@@ -69,7 +91,8 @@ export class Followers {
  * the jobs of the account's worker when one runs (none is ever started for this). `GET`, `POST .../cancel` and `DELETE` on an id: a job
  * the root process knows (its own, or one in the shared job file) is the owner's only, else 404 `{"error":"not found"}`; an id it does not
  * know goes to the account's worker, 404 when none runs. A person whose size or du request joined another account's scan may follow
- * that job (`GET`, without its current path), but it is not listed to them and they cannot cancel or dismiss it (`follows`). A claim with
+ * that job (`GET`, without its current path) and they cannot cancel or dismiss it. The web job list includes scans joined through
+ * Calculate size (`followedSizes=1`). A claim with
  * `asRoot` sees, cancels and dismisses every job of the root process, shown in full as with sign-in off.
  *
  * (The brief gave `specFor`; no spec is needed, since these routes never start a worker: only the key and the epoch of the claim.)
@@ -100,6 +123,7 @@ export function registerOwnedJobRoutes(
     const me = ownerOf(claim);
     // (act as root: every job of the root process, as with sign-in off)
     const all = isAsRoot(claim) ? jobs.list() : jobs.list(me).map((v) => ownView(jobs, me, v));
+    if (!isAsRoot(claim) && c.req.query("followedSizes") === "1") all.push(...followers.sizesFor(me));
     const res = await toWorker(c, claim, "/api/jobs", "GET");
     if (res && res.status === 401) return res; // (the account changed)
     if (res?.ok) {
@@ -177,31 +201,44 @@ export function sizeAccess(
     if (!p) specs.set(c, (p = o.workers.specFor(claimOf(c))));
     return p;
   };
-  return {
-    async canList(c, paths) {
-      // (act as root: the root process lists everything, and no worker is started for it)
-      if (isAsRoot(claimOf(c))) return paths.map(() => true);
-      const spec = await specOf(c);
-      const signal = c.req.raw.signal;
-      const out: boolean[] = [];
-      for (let i = 0; i < paths.length; i += MAX_CAN_LIST) {
-        const part = paths.slice(i, i + MAX_CAN_LIST);
-        const req = new Request("http://worker/_worker/can-list", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ paths: part }), signal });
-        let res: Response;
-        try {
-          res = await o.pool.fetch(spec, req);
-        } catch (e) {
-          throw new GateAnswer(o.workers.poolError(e, spec.key, signal), "the account's worker did not answer");
-        }
-        if (!res.ok) throw new GateAnswer(clientResponse(res, spec.key, log, signal), "the account's worker refused");
-        const v = (await res.json().catch(() => null)) as { ok?: unknown } | null;
-        if (!Array.isArray(v?.ok) || v.ok.length !== part.length) {
-          log(`worker ${spec.key}: bad answer to can-list`);
-          throw new GateAnswer(Response.json({ error: "bad answer from the worker" }, { status: 502 }), "bad answer from the worker");
-        }
-        out.push(...v.ok.map((x) => x === true));
+  const canList = async (c: Context, paths: string[]): Promise<boolean[]> => {
+    // (act as root: the root process lists everything, and no worker is started for it)
+    if (isAsRoot(claimOf(c))) return paths.map(() => true);
+    const spec = await specOf(c);
+    const signal = c.req.raw.signal;
+    const out: boolean[] = [];
+    for (let i = 0; i < paths.length; i += MAX_CAN_LIST) {
+      const part = paths.slice(i, i + MAX_CAN_LIST);
+      const req = new Request("http://worker/_worker/can-list", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ paths: part }), signal });
+      let res: Response;
+      try {
+        res = await o.pool.fetch(spec, req);
+      } catch (e) {
+        throw new GateAnswer(o.workers.poolError(e, spec.key, signal), "the account's worker did not answer");
       }
-      return out;
+      if (!res.ok) throw new GateAnswer(clientResponse(res, spec.key, log, signal), "the account's worker refused");
+      const v = (await res.json().catch(() => null)) as { ok?: unknown } | null;
+      if (!Array.isArray(v?.ok) || v.ok.length !== part.length) {
+        log(`worker ${spec.key}: bad answer to can-list`);
+        throw new GateAnswer(Response.json({ error: "bad answer from the worker" }, { status: 502 }), "bad answer from the worker");
+      }
+      out.push(...v.ok.map((x) => x === true));
+    }
+    return out;
+  };
+  return {
+    canList,
+    cachedChildren(c) {
+      const claim = claimOf(c);
+      if (isAsRoot(claim)) return;
+      if (claim.kind !== "virt") return (paths) => canList(c, paths);
+      const grants = grantsOf(claim);
+      return async (paths) => {
+        const granted = paths.filter((p) => grants.some((g) => g.path === "/" || p === g.path || p.startsWith(g.path + "/")));
+        const allowed = await canList(c, granted);
+        const visible = new Set(granted.filter((_, i) => allowed[i]));
+        return paths.map((p) => visible.has(p));
+      };
     },
     inside(c, p, exact) {
       const claim = claimOf(c);
@@ -221,12 +258,12 @@ export function sizeAccess(
     },
     owner: (c) => ownerOf(claimOf(c)),
     follows: (c, id) => o.followers.add(ownerOf(claimOf(c)), id),
-    view(c, v) {
+    view(c, v, sizePath) {
       const claim = claimOf(c);
       const me = ownerOf(claim);
-      o.followers.add(me, v.id);
+      o.followers.add(me, v.id, sizePath);
       if (isAsRoot(claim)) return v;
-      return o.jobs.ownerOf(v.id) === me ? ownView(o.jobs, me, v) : followerView(v);
+      return o.jobs.ownerOf(v.id) === me ? ownView(o.jobs, me, v) : { ...followerView(v), path: v.path, requestedPath: sizePath, cancelable: false };
     },
     log,
   };

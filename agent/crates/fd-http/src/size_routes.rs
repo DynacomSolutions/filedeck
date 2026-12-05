@@ -14,7 +14,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxPath, RawQuery, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use fd_store::{DuEntry, Row, StoreError, now_ms, resolve_read};
+use fd_store::{DuEntry, Row, StoreError, clean_virtual, now_ms, resolve_read};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -253,7 +253,7 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
             .ok_or_else(|| ApiError::bad("depth must be an integer between 0 and 64"))?,
     };
     let depth = u32::try_from(depth).unwrap_or(1);
-    for k in ["all", "fresh", "cachedOnly"] {
+    for k in ["all", "fresh", "cachedOnly", "children"] {
         if let Some(v) = q.get(k)
             && v != "0"
             && v != "1"
@@ -280,6 +280,34 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
     }
     let virtual_path = r.virtual_path;
     let persistent = sizes.store.persistent();
+
+    if flag(q.get("children")) {
+        if !flag(q.get("cachedOnly")) || fresh || all {
+            return Err(ApiError::bad(
+                "children requires cachedOnly=1 without fresh or all",
+            ));
+        }
+        let parent = virtual_path.clone();
+        let root = state.inner.fs_root.clone();
+        let cached = tokio::task::spawn_blocking(move || {
+            // The bearer has the agent process's filesystem permissions.
+            sizes.store.cached_children(&parent, |child| {
+                fd_fs::resolve_read(&root, child)
+                    .and_then(|r| r.open_dir())
+                    .is_ok()
+            })
+        })
+        .await
+        .map_err(|_| ApiError(500, "internal error".into()))??;
+        let entries: Vec<_> = cached.entries.into_iter()
+            .map(|(path, bytes, scanned_at)| json!({ "path": path, "bytes": bytes, "scannedAt": scanned_at }))
+            .collect();
+        let mut answer = json!({ "path": virtual_path, "entries": entries });
+        if cached.truncated {
+            answer["truncated"] = json!(true);
+        }
+        return Ok(json_response(StatusCode::OK, &answer));
+    }
 
     // cachedOnly=1: stored rows only. Never scans, never waits; 204 when the folder is not stored.
     if flag(q.get("cachedOnly")) {
@@ -346,7 +374,7 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
                 sizes.note_refresh_ended();
                 if lock(&sizes.refreshing).len() < sizes.refresh_max {
                     let (v, started) =
-                        sizes.join_or_start("du", &virtual_path, false, Origin::Cli, None);
+                        sizes.join_or_start("du", &virtual_path, false, Origin::Cli, None, None);
                     let id = v["id"].as_str().unwrap_or_default().to_owned();
                     if started {
                         lock(&sizes.refreshing).insert(id.clone());
@@ -421,6 +449,7 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
                 fresh,
                 Origin::Cli,
                 Some(Arc::clone(&out)),
+                None,
             );
             let id = v["id"].as_str().unwrap_or_default().to_owned();
             let r = Arc::new(DuRun {
@@ -546,6 +575,7 @@ async fn size_job_inner(state: &AppState, body: Body) -> Result<Response, ApiErr
         .get("path")
         .and_then(Value::as_str)
         .ok_or_else(|| ApiError::bad("path must be a string"))?;
+    let asked = format!("/{}", clean_virtual(path)?.join("/"));
     let fresh = b.get("fresh").and_then(Value::as_bool) == Some(true);
     let r = resolve_read(&sizes.root, path)?;
     fs::metadata(&r.real).map_err(StoreError::from)?;
@@ -553,7 +583,14 @@ async fn size_job_inner(state: &AppState, body: Body) -> Result<Response, ApiErr
         return Err(leaving());
     }
     // one live size job per path: a second request attaches to it
-    let (v, _) = sizes.join_or_start("size", &r.virtual_path, fresh, Origin::Ui, None);
+    let (v, _) = sizes.join_or_start(
+        "size",
+        &r.virtual_path,
+        fresh,
+        Origin::Ui,
+        None,
+        Some(&asked),
+    );
     Ok(json_response(StatusCode::ACCEPTED, &v))
 }
 

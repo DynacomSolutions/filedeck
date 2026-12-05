@@ -26,6 +26,11 @@ export interface JobView {
   state: JobState;
   /** who started it; views stored before origins existed are filled in on read */
   origin: JobOrigin;
+  /** The root of a size scan, independent of its current progress path. */
+  path?: string;
+  /** The path the person used to request the scan. */
+  requestedPath?: string;
+  cancelable?: false;
   progress: Progress;
   error?: string;
   result?: unknown;
@@ -40,8 +45,8 @@ export interface JobView {
    * at the switch's end by this process's own clock (`Jobs.create`'s `until`).
    */
   asRootUntil?: number;
-  /** queued jobs only: what is ahead of this one (with sign-in on, another account's job is only its state: agent-jobs.ts) */
-  queue?: { position: number; ahead: { id?: string; title?: string; state: JobState }[] };
+  /** Queued jobs report their position. A single-job view also gives the jobs ahead. */
+  queue?: { position: number | null; aheadCount: number; ahead: { id?: string; title?: string; state: JobState }[] };
 }
 
 /**
@@ -95,6 +100,11 @@ interface Job extends JobView {
 }
 
 const live = (s: string) => s === "queued" || s === "running";
+const scanPath = (kind: string, params: unknown, key: "path" | "requestedPath" = "path"): string | undefined => {
+  if (kind !== "size" && kind !== "du") return undefined;
+  const p = (params as Partial<Record<typeof key, unknown>> | null)?.[key];
+  return typeof p === "string" ? p : undefined;
+};
 /** The owner kept in a job's stored params (see `Jobs.create`). */
 const ownerIn = (params: unknown): string | undefined => {
   const o = params && typeof params === "object" ? (params as { owner?: unknown }).owner : undefined;
@@ -118,7 +128,11 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
 /** Stored views from before origins existed: a du job came from the CLI, anything else from the UI. */
 const rowView = (r: JobRow): JobView => {
   const v = JSON.parse(r.view) as JobView;
-  return v.origin ? v : { ...v, origin: r.kind === "du" ? "cli" : "ui" };
+  v.origin ??= r.kind === "du" ? "cli" : "ui";
+  if (v.path === undefined && r.params && (r.kind === "du" || r.kind === "size")) {
+    try { v.path = scanPath(r.kind, JSON.parse(r.params)); } catch { /* old or unreadable params */ }
+  }
+  return v;
 };
 
 /** Seam for tests: the clock `Jobs.touch` reads for its once-a-second limit on shared writes (the default is the real clock). */
@@ -199,24 +213,26 @@ export class Jobs {
     return this.abandonMs > 0 && kind === "du" && origin === "cli";
   }
 
-  /** The latest time a client was seen on a job of this process (here, or through another process), 0 = not known. */
-  private seenOf(j: Job): number {
-    if (this.shared && this.abandonable(j.kind, j.origin)) j.seenAt = Math.max(j.seenAt ?? 0, this.shared.store.seenAt(j.id, this.shared.scope)) || undefined;
-    return j.seenAt ?? 0;
-  }
-
-  /** Forget a job at once (nothing is left to find: a returning client gets 404 and asks for the scan again). */
-  private forget(j: Job) {
-    this.cancel(j.id);
-    this.jobs.delete(j.id);
-    this.shared?.store.delete(j.id, this.shared.scope);
-  }
-
   /** Forget queued CLI du jobs nobody has asked about within the grace period. */
   private reap() {
-    const now = Date.now();
-    for (const j of [...this.jobs.values()]) {
-      if (j.state === "queued" && this.abandonable(j.kind, j.origin) && now - (this.seenOf(j) || j.createdAt) > this.abandonMs) this.forget(j);
+    const cutoff = Date.now() - this.abandonMs;
+    for (const j of this.jobs.values()) {
+      if (j.state !== "queued" || !this.abandonable(j.kind, j.origin)) continue;
+      const sh = this.shared;
+      if (sh?.store.available) {
+        const row = sh.store.get(j.id, sh.scope);
+        if (!row || row.owner !== this.me || row.state !== "queued") continue;
+        const stored = rowView(row);
+        j.origin = stored.origin;
+        if (stored.origin !== "cli") continue;
+        if ((Math.max(j.seenAt ?? 0, row.seen_at ?? 0, stored.seenAt ?? 0) || j.createdAt) >= cutoff) continue;
+        if (!sh.store.dropLive(row, "cli")) continue;
+      } else if ((j.seenAt || j.createdAt) >= cutoff) continue;
+      this.jobs.delete(j.id);
+      j.state = "canceled";
+      j.abort.abort();
+      j.onDrop?.();
+      this.ended(j);
     }
   }
 
@@ -249,6 +265,8 @@ export class Jobs {
       params: params === undefined ? null : JSON.stringify(params),
       kind,
       title,
+      path: scanPath(kind, params),
+      requestedPath: scanPath(kind, params, "requestedPath"),
       state: "queued",
       origin: meta?.origin ?? "ui",
       progress: { bytes: 0, totalBytes: 0, entries: 0, totalEntries: 0, current: "" },
@@ -311,14 +329,14 @@ export class Jobs {
     setTimeout(fire, Math.min(Math.max(0, until - Date.now()), MAX_TIMER_MS)).unref();
   }
 
-  private view(j: Job): JobView {
+  private view(j: Job, queue: "detail" | "none" = "detail"): JobView {
     const { run: _r, onDrop: _d, gated: _g, urgent: _u, abort: _a, big: _b, params: _p, dirty: _y, owner: _o, ...v } = j;
     const out: JobView = { ...v, progress: { ...j.progress } };
-    if (j.state === "queued") {
+    if (j.state === "queued" && queue === "detail") {
       const all = [...this.jobs.values()].sort((a, b) => a.createdAt - b.createdAt);
       const me = all.indexOf(j);
       const ahead = all.filter((x, i) => x.state === "running" || (x.state === "queued" && i < me));
-      out.queue = { position: ahead.length, ahead: ahead.map((x) => ({ id: x.id, title: x.title, state: x.state })) };
+      out.queue = { position: ahead.length, aheadCount: ahead.length, ahead: ahead.map((x) => ({ id: x.id, title: x.title, state: x.state })) };
     }
     return out;
   }
@@ -328,9 +346,39 @@ export class Jobs {
    * With `owner`, only the jobs of that owner (a job without one is nobody's).
    */
   list(owner?: string): JobView[] {
-    const own = [...this.jobs.values()].filter((j) => owner === undefined || j.owner === owner).map((j) => this.view(j));
-    const other = (this.shared?.store.list(this.shared.scope) ?? []).filter((r) => !this.jobs.has(r.id) && (owner === undefined || rowOwner(r) === owner)).map(rowView);
-    return [...own, ...other].sort((a, b) => b.createdAt - a.createdAt);
+    const ordered = [
+      ...Array.from(this.jobs.values(), (job) => ({ owner: job.owner, view: this.view(job, "none") })),
+      ...(this.shared?.store.list(this.shared.scope) ?? []).filter((r) => !this.jobs.has(r.id))
+        .map((row) => ({ owner: rowOwner(row), view: rowView(row) })),
+    ].sort((a, b) => a.view.createdAt - b.view.createdAt);
+    let position = ordered.filter(({ view }) => view.state === "running").length;
+    const visible: JobView[] = [];
+    for (const entry of ordered) {
+      const { view } = entry;
+      if (view.state === "queued") {
+        view.queue = { position, aheadCount: position, ahead: [] };
+        position++;
+      }
+      if (owner === undefined || entry.owner === owner) visible.push(view);
+    }
+    return visible.sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  private sharedView(row: JobRow, queue: "detail" | "none" = "detail"): JobView {
+    const view = rowView(row);
+    if (queue === "none" || view.state !== "queued") return view;
+    const listed = this.list();
+    const position = listed.find((j) => j.id === row.id)?.queue?.position;
+    if (position == null) {
+      // The row may have changed since the first read.
+      const ahead = view.queue?.ahead ?? [];
+      const count = view.queue?.position ?? ahead.length;
+      return { ...view, queue: { position: count, aheadCount: count, ahead } };
+    }
+    const ahead = listed.filter((j) => j.state === "running" || (j.state === "queued" && j.queue?.position != null && j.queue.position < position))
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .map(({ id, title, state }) => ({ id, title, state }));
+    return { ...view, queue: { position, aheadCount: position, ahead } };
   }
 
   /** A queued or running job of `kind` whose params match: this process's own, or one only the shared store knows (another pod during a rollout). */
@@ -344,7 +392,7 @@ export class Jobs {
     };
     for (const j of this.jobs.values()) if (j.kind === kind && live(j.state) && ok(j.params)) return this.view(j);
     const r = this.shared?.store.list(this.shared.scope).find((x) => x.kind === kind && live(x.state) && !this.jobs.has(x.id) && ok(x.params));
-    return r && rowView(r);
+    return r && this.sharedView(r);
   }
 
   /**
@@ -366,6 +414,11 @@ export class Jobs {
     });
   }
 
+  /** Null means the shared store could not confirm the job's state. */
+  stateOf(id: string): JobState | undefined | null {
+    return this.jobs.get(id)?.state ?? this.shared?.store.stateOf(id, this.shared.scope);
+  }
+
   /** The account that started a job (`create`'s `owner`), of this process or only in the shared store; undefined for none or an unknown id. */
   ownerOf(id: string): string | undefined {
     const j = this.jobs.get(id);
@@ -374,11 +427,11 @@ export class Jobs {
     return r ? rowOwner(r) : undefined;
   }
 
-  get(id: string): JobView | undefined {
+  get(id: string, queue: "detail" | "none" = "detail"): JobView | undefined {
     const j = this.jobs.get(id);
-    if (j) return this.view(j);
+    if (j) return this.view(j, queue);
     const r = this.shared?.store.get(id, this.shared.scope);
-    return r && rowView(r);
+    return r && this.sharedView(r, queue);
   }
 
   cancel(id: string): JobView | undefined {
@@ -442,7 +495,7 @@ export class Jobs {
     this.arm();
     // a skipped write (busy database) is retried by tick
     j.dirty = !this.shared.store.put({
-      id: j.id, scope: this.shared.scope, kind: j.kind, title: j.title, params: j.params ?? null, view: JSON.stringify({ ...this.view(j), queue: undefined }),
+      id: j.id, scope: this.shared.scope, kind: j.kind, title: j.title, params: j.params ?? null, view: JSON.stringify(this.view(j, "none")),
       state: j.state, owner: this.me, beat: Date.now(), created_at: j.createdAt, finished_at: j.finishedAt ?? null,
     });
   }
@@ -456,8 +509,19 @@ export class Jobs {
       const all = [...this.jobs.values()];
       for (const j of all) if (j.dirty && !live(j.state)) this.save(j);
       const mine = all.filter((j) => live(j.state));
-      for (const j of mine) this.seenOf(j); // (the view written below carries what other processes recorded)
-      const lost = sh.store.beatAll(this.me, mine.map((j) => ({ id: j.id, view: JSON.stringify({ ...this.view(j), queue: undefined }) })), now);
+      let promoted = false;
+      for (const j of mine) {
+        if (j.origin !== "cli" && j.origin !== "groups") continue;
+        const row = sh.store.get(j.id, sh.scope);
+        if (!row || row.owner !== this.me) continue;
+        const origin = rowView(row).origin;
+        if (origin !== j.origin) {
+          j.origin = origin;
+          promoted = true;
+        }
+        if (this.abandonable(j.kind, j.origin)) j.seenAt = Math.max(j.seenAt ?? 0, row.seen_at ?? 0) || undefined;
+      }
+      const lost = sh.store.beatAll(this.me, mine.map((j) => ({ id: j.id, view: JSON.stringify(this.view(j, "none")) })), now);
       if (!lost) {
         // busy: skip the whole round (noted at most once a minute)
         if (now - this.lastSkipLog > 60_000) {
@@ -478,18 +542,19 @@ export class Jobs {
         }
       }
       for (const id of sh.store.canceled(this.me)) this.cancel(id);
+      if (promoted) this.pump();
       for (const r of sh.store.orphans(sh.scope, this.me, now - (sh.leaseMs ?? 30_000))) {
         if (this.jobs.has(r.id) || this.adopting.has(r.id)) continue;
         const v = rowView(r);
         const seen = Math.max(r.seen_at ?? 0, v.seenAt ?? 0);
         if (this.abandonable(r.kind, v.origin) && seen > 0 && now - seen > this.abandonMs) {
           // a CLI du whose client was last seen longer ago than the grace period: it gave up, so forget the job instead of walking for no one (unknown = adopt)
-          if (sh.store.claim(r.id, r.owner, r.beat, this.me, now)) sh.store.delete(r.id, sh.scope);
+          sh.store.dropLive(r, v.origin);
           continue;
         }
         if (v.origin === "groups") {
           // a scan of the fill is never adopted: the fill of the next process lists the folders that still have no size
-          if (sh.store.claim(r.id, r.owner, r.beat, this.me, now)) sh.store.delete(r.id, sh.scope);
+          sh.store.dropLive(r, v.origin);
           continue;
         }
         if (r.params && sh.rebuild?.[r.kind]) {
@@ -535,7 +600,10 @@ export class Jobs {
       if (!live(j.state)) continue;
       j.abort.abort();
       // a scan of the fill is never handed over: its row goes, and the next process lists the folders again (nothing is saved after this: `stopping`)
-      if (j.origin === "groups") this.shared?.store.delete(j.id, this.shared.scope);
+      if (j.origin === "groups" && this.shared) {
+        const row = this.shared.store.get(j.id, this.shared.scope);
+        if (row?.owner === this.me) this.shared.store.dropLive(row, "groups");
+      }
     }
     for (const end = Date.now() + ms; this.running > 0 && Date.now() < end; ) await new Promise((r) => setTimeout(r, 20));
     this.shared?.store.release(this.me);
@@ -592,19 +660,27 @@ export class Jobs {
 
   /** The live jobs of this process that have this origin. */
   liveByOrigin(origin: JobOrigin): JobView[] {
-    return [...this.jobs.values()].filter((j) => live(j.state) && j.origin === origin).map((j) => this.view(j));
+    return [...this.jobs.values()].filter((j) => live(j.state) && j.origin === origin).map((j) => this.view(j, "none"));
   }
 
   /**
    * A person (or the CLI) joined a job of the lowest priority: the job takes their origin, so it no longer waits behind other jobs, and the queue is looked at
    * again. A job that is not live, or has that origin already, is left alone.
    */
-  setOrigin(id: string, origin: JobOrigin): void {
+  setOrigin(id: string, origin: "cli" | "ui"): JobView | undefined {
+    if (this.stopping) return;
     const j = this.jobs.get(id);
-    if (!j || !live(j.state) || j.origin === origin) return;
-    j.origin = origin;
-    this.save(j);
-    this.pump();
+    if (!j) {
+      const row = this.shared?.store.promote(id, this.shared.scope, origin);
+      return row && this.sharedView(row);
+    }
+    if (!live(j.state)) return;
+    if (j.origin === "groups" || (j.origin === "cli" && origin === "ui")) {
+      j.origin = origin;
+      this.save(j);
+      this.pump();
+    }
+    return this.view(j);
   }
 
   /** A job of the lowest priority: it never takes a slot that another job waits for (see `pump`). */

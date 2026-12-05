@@ -505,8 +505,19 @@ fn sorting_hidden_files_and_the_filter_shape_the_table() {
     let _ = std::fs::write(home.join("b.txt"), vec![b'x'; 10]);
     let _ = std::fs::write(home.join("a.txt"), vec![b'x'; 300]);
     let _ = std::fs::write(home.join(".hidden"), "x");
+    let _ = std::fs::create_dir_all(home.join("measured"));
     let _ = std::fs::create_dir_all(home.join("zdir"));
     let mut s = state(&home);
+    let Some(measured) = s
+        .cur_mut_for_test()
+        .entries
+        .iter_mut()
+        .find(|entry| entry.name == "measured")
+    else {
+        panic!("the measured folder is missing from the listing");
+    };
+    measured.size = 50;
+    measured.size_scanned_at = Some(1);
     let names = |s: &AppState| -> Vec<String> {
         s.cur()
             .shown_entries()
@@ -515,22 +526,25 @@ fn sorting_hidden_files_and_the_filter_shape_the_table() {
             .collect()
     };
     // folders first, then by name; hidden files show by default
-    assert_eq!(names(&s), vec!["zdir", ".hidden", "a.txt", "b.txt"]);
+    assert_eq!(
+        names(&s),
+        vec!["measured", "zdir", ".hidden", "a.txt", "b.txt"]
+    );
     s.toggle_hidden();
-    assert_eq!(names(&s), vec!["zdir", "a.txt", "b.txt"]);
+    assert_eq!(names(&s), vec!["measured", "zdir", "a.txt", "b.txt"]);
     s.sort_by(SortKey::Size);
-    assert_eq!(names(&s), vec!["zdir", "b.txt", "a.txt"]);
+    assert_eq!(names(&s), vec!["b.txt", "measured", "a.txt", "zdir"]);
     s.sort_by(SortKey::Size);
     assert_eq!(
         names(&s),
-        vec!["zdir", "a.txt", "b.txt"],
+        vec!["a.txt", "measured", "b.txt", "zdir"],
         "a second press flips the order"
     );
     s.toggle_search();
     s.cur_mut_for_test().filter = rune::TextEdit::new("b.");
     assert_eq!(names(&s), vec!["b.txt"]);
     s.toggle_search();
-    assert_eq!(names(&s).len(), 3, "closing the search clears the filter");
+    assert_eq!(names(&s).len(), 4, "closing the search clears the filter");
     let _ = std::fs::remove_dir_all(&home);
 }
 

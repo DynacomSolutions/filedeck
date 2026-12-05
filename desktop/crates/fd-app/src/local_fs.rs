@@ -284,6 +284,7 @@ impl Backend for LocalBackend {
                 is_dir: meta.is_dir(),
                 size: if meta.is_dir() { 0 } else { meta.len() },
                 mtime_ms: mtime_ms(&meta),
+                size_scanned_at: None,
             });
         }
         out.sort_by(|a, b| {

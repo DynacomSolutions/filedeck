@@ -68,9 +68,12 @@ const Lines = ({ lines, wrap }: { lines: string[]; wrap?: boolean }) => (
 function JobRow({ node, job, stale, onChange }: { node: string; job: JobView; stale: boolean; onChange: () => void }) {
   const p = pct(job);
   const act = (fn: () => Promise<unknown>) => void fn().catch(() => undefined).finally(onChange);
+  const corner = job.cancelable !== false && (
+    <Corner title={job.title} live={live(job)} onCancel={() => act(() => api.cancelJob(node, job.id))} onDismiss={() => act(() => api.dismissJob(node, job.id))} />
+  );
   return (
     <li className={"job " + job.state}>
-      <Top title={job.title} server={node} pill={statusPill(job.state, { stale, who: "agent", pct: p })} corner={<Corner title={job.title} live={live(job)} onCancel={() => act(() => api.cancelJob(node, job.id))} onDismiss={() => act(() => api.dismissJob(node, job.id))} />} />
+      <Top title={job.title} server={node} pill={statusPill(job.state, { stale, who: "agent", pct: p })} corner={corner} />
       {live(job) && (p === null ? <progress aria-label={job.title} /> : <progress aria-label={job.title} max={100} value={p} />)}
       <Lines lines={jobLines(job, Date.now())} wrap={job.state === "failed"} />
     </li>
@@ -250,8 +253,7 @@ export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, s
   renderStatus?: (snapshot: JobsSnapshot) => ReactNode;
   statusOp?: string;
   /**
-   * A Job status panel is open: the one tray of the app polls the full lists (and the open job's detail, `statusOp`) and hands each snapshot to
-   * `onSnapshot`, so the panel needs no second poll. The tray itself is drawn as before.
+   * A Job status panel is open. The tray also polls compare jobs and the open job's detail.
    */
   statusMode?: boolean;
   onSnapshot?: (snapshot: JobsSnapshot) => void;
@@ -450,8 +452,8 @@ export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, s
     cleared.current = new Set(finished.current.keys());
   };
   useEffect(() => {
-    if (statusMode) onSnapshot?.({ jobs, ops, compares, uploads, stale, opDetail: detail, loading: firstLoad.current });
-  }, [statusMode, jobs, ops, compares, uploads, stale, detail, onSnapshot]);
+    onSnapshot?.({ jobs, ops, compares, uploads, stale, opDetail: detail, loading: firstLoad.current });
+  }, [jobs, ops, compares, uploads, stale, detail, onSnapshot]);
   if (renderStatus) return <>{announcer}{renderStatus({ jobs, ops, compares, uploads, stale, opDetail: detail, loading: firstLoad.current })}</>;
   return (
     <>

@@ -24,6 +24,8 @@ import { AddressBar } from "./AddressBar";
 import { CompareBar, CompareBody, ROW_H, compareKey, useCompareCtl } from "./Compare";
 import { Thumb } from "./Thumb";
 import { ColGroup, FillCell, HeaderRow, cellCount, columnMenu, dataCell, tableStyle, useColumns } from "./Columns";
+import { useListingSizes } from "./FolderJobs";
+import { compareEntrySize, sizeAge, sizeJobLive } from "./folderSizes";
 import { gitApi, type GitListing } from "./git";
 import { GitBadge, GitPill } from "./GitUi";
 import { isBookmarked, toggleBookmark, useBookmarks } from "./bookmarks";
@@ -473,10 +475,13 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
   };
   const gitCol = !!git && (Object.keys(git.children).length > 0 || Object.keys(git.entries).length > 0 || !!git.base);
 
+  const { sizes, truncated: sizesTruncated, byPath: sizeJobs } = useListingSizes(node, path,
+    listKey.current === `${node}\0${path}\0${hidden}` && !loading && !streaming && entries.some((e) => e.type === "dir"), tick, entries[0] && parent(entries[0].path));
   const sorted = useMemo(() => {
     const f = [...entries];
     const dirFirst = (e: Entry) => (e.type === "dir" || e.linkDir ? 0 : 1);
     f.sort((a, b) => {
+      if (sort.key === "size") return compareEntrySize(a, b, sizes, sort.asc) || natural.compare(a.name, b.name);
       const d = dirFirst(a) - dirFirst(b);
       if (d) return d;
       if (sort.key === "mtime") {
@@ -488,7 +493,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
       return sort.asc ? c : -c;
     });
     return f;
-  }, [entries, sort]);
+  }, [entries, sort, sizes]);
 
   const visible = useMemo(() => {
     const q = filter.trim().toLowerCase();
@@ -1233,8 +1238,12 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
             </tr>
             {rowsShown.map((en, i) => {
               const isDir = !!(en.type === "dir" || en.linkDir);
+              const stored = en.type === "dir" && !en.locked ? sizes.get(en.name) : undefined;
+              const calculating = isDir && sizeJobLive(sizeJobs.get(en.path));
               return (
-                <tr key={en.path} {...itemProps(en, isDir, "", dataFrom + i, "row")}>
+                <tr key={en.path} {...itemProps(en, isDir, "", dataFrom + i, "row")} aria-description={
+                  calculating ? "Calculating size" : stored ? sizeAge(stored) : isDir ? "Size unknown" : undefined
+                }>
                   <td role="gridcell" className={"name" + (renaming === en.path ? " renaming" : "")}>
                     <FileIcon className="ico" dir={isDir} type={en.type} locked={!!en.locked} />
                     <span className="visually-hidden">{entryKind(en)}, </span>
@@ -1251,7 +1260,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
                     )}
                   </td>
                   {gitCol && <td role="gridcell" className="git-td">{gitMark(en, isDir)}</td>}
-                  {columns.cols.slice(1).map((c) => dataCell(c, en, isDir))}
+                  {columns.cols.slice(1).map((c) => dataCell(c, en, isDir, stored, calculating, sizesTruncated))}
                   <FillCell />
                 </tr>
               );

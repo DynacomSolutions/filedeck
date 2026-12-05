@@ -10,7 +10,7 @@ use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OpenFlags, params, params_from_iter};
 use rustix::fs::{FlockOperation, flock};
@@ -70,6 +70,11 @@ struct Lease {
     owner: String,
     /// the file lock: it goes with the process
     _lock: Option<File>,
+}
+
+pub struct CachedChildren {
+    pub entries: Vec<(String, i64, i64)>,
+    pub truncated: bool,
 }
 
 /// The store of folder sizes of one node.
@@ -389,6 +394,60 @@ impl Store {
             let mut st = c.prepare_cached(SQL_PARTIAL_ONE)?;
             let mut rows = st.query_map([virtual_path], partial_from_sql)?;
             rows.next().transpose()
+        })
+    }
+
+    /// Completed direct children the caller can list, even if the parent has no stored size.
+    pub fn cached_children(
+        &self,
+        parent: &str,
+        can_list: impl Fn(&str) -> bool,
+    ) -> Result<CachedChildren, StoreError> {
+        const LIMIT: usize = 5000;
+        const PAGE: usize = 512;
+        let started = Instant::now();
+        let mut entries = Vec::new();
+        let mut after = String::new();
+        // Read up to 20,000 stored rows in 40 pages. Stop after 2 seconds at the next page boundary.
+        let mut remaining = 20_000;
+        while remaining > 0 && started.elapsed() < Duration::from_secs(2) {
+            let take = PAGE.min(remaining);
+            let page: Vec<(String, i64, i64)> = self.read(|c| {
+                let mut st = c.prepare_cached(
+                    "SELECT path, tot_bytes, coalesce(scanned_at, 0) FROM sizes INDEXED BY sizes_parent
+                     WHERE parent = ?1 AND path > ?2 ORDER BY path LIMIT ?3",
+                )?;
+                st.query_map(params![parent, after, take as i64], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect()
+            })?;
+            let at_end = page.len() < take;
+            remaining -= page.len();
+            if let Some((path, _, _)) = page.last() {
+                after.clone_from(path);
+            }
+            for entry in page {
+                if entry.0 != parent && entry.2 > 0 && can_list(&entry.0) {
+                    if entries.len() == LIMIT {
+                        return Ok(CachedChildren {
+                            entries,
+                            truncated: true,
+                        });
+                    }
+                    entries.push(entry);
+                }
+            }
+            if at_end {
+                return Ok(CachedChildren {
+                    entries,
+                    truncated: false,
+                });
+            }
+        }
+        Ok(CachedChildren {
+            entries,
+            truncated: true,
         })
     }
 
@@ -763,6 +822,33 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn cached_children_stop_after_20_000_stored_rows() {
+        let s = Store::in_memory(Options::new("/"), false).unwrap();
+        let metrics = ", 0".repeat(METRICS.len() * 2);
+        s.writer_conn()
+            .execute_batch(&format!(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 25000)
+                 INSERT INTO sizes SELECT printf('/wide/%05d', i), '/wide', 1, 1, 1, 1, 0, 0{metrics}
+                 FROM n"
+            ))
+            .unwrap();
+
+        let examined = std::cell::Cell::new(0);
+        let restricted = s
+            .cached_children("/wide", |path| {
+                examined.set(examined.get() + 1);
+                path == "/wide/00001"
+            })
+            .unwrap();
+        assert_eq!(examined.get(), 20_000);
+        assert!(restricted.truncated);
+        assert_eq!(restricted.entries, vec![("/wide/00001".into(), 0, 1)]);
+        let unrestricted = s.cached_children("/wide", |_| true).unwrap();
+        assert!(unrestricted.truncated);
+        assert_eq!(unrestricted.entries.len(), 5000);
     }
 
     #[test]

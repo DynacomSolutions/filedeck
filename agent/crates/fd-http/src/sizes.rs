@@ -83,6 +83,7 @@ impl Sizes {
         fresh: bool,
         origin: Origin,
         out: Option<DuOut>,
+        requested_path: Option<&str>,
     ) -> Value {
         let since = now_ms();
         let title = format!(
@@ -92,12 +93,15 @@ impl Sizes {
                 b => b,
             }
         );
-        let params = json!({
+        let mut params = json!({
             "path": virtual_path,
             "fresh": fresh,
             "freshSince": if fresh { Some(since) } else { None },
             "since": since,
         });
+        if let Some(asked) = requested_path {
+            params["requestedPath"] = json!(asked);
+        }
         // the place in line is taken now, so scans start in the order they were asked for
         let mut guard = self.locks.request(virtual_path);
         let gate = Box::pin(async move {
@@ -142,15 +146,21 @@ impl Sizes {
         fresh: bool,
         origin: Origin,
         out: Option<DuOut>,
+        requested_path: Option<&str>,
     ) -> (Value, bool) {
         let _one = lock(&self.start_lock);
         match self
-            .live_scan(virtual_path, fresh)
-            .and_then(|j| self.jobs.get(&j.id))
-        {
+            .live_scan(virtual_path, fresh && kind != "size")
+            .and_then(|j| {
+                if kind == "size" {
+                    self.jobs.keep_for_ui(&j.id, requested_path)
+                } else {
+                    self.jobs.get(&j.id)
+                }
+            }) {
             Some(v) => (v, false),
             None => (
-                self.start_scan(kind, virtual_path, fresh, origin, out),
+                self.start_scan(kind, virtual_path, fresh, origin, out, requested_path),
                 true,
             ),
         }

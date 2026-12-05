@@ -389,6 +389,8 @@ export interface SizeAccess {
    * of a name the person cannot see: whether it is a link must not change the answer).
    */
   canList?: (c: Context, paths: string[]) => Promise<boolean[]>;
+  /** The permission filter for each page of stored children. Undefined means unrestricted. */
+  cachedChildren?: (c: Context) => ((paths: string[]) => Promise<boolean[]>) | undefined;
   /**
    * throws to refuse a path as the request names it (a virtual account outside its grants). `exact` false: by the path as written only
    * (the person cannot open it, so its links are not theirs to see); true: also with its links resolved.
@@ -401,7 +403,7 @@ export interface SizeAccess {
   /** the request is answered with a job to follow (one it joined may be another person's: they may follow it too) */
   follows?: (c: Context, id: string) => void;
   /** the job as the request's answer shows it (also calls `follows`) */
-  view?: (c: Context, v: JobView) => JobView;
+  view?: (c: Context, v: JobView, sizePath: string) => JobView;
   /** where the real text of a failed scan goes (the job says only `size scan failed`) */
   log?: (s: string) => void;
 }
@@ -486,14 +488,14 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
     }
     for (const id of fillJobs.keys()) if (!jobs.get(id) || !["queued", "running"].includes(jobs.get(id)!.state)) fillJobs.delete(id);
   };
-  const startScan = <T,>(kind: "size" | "du", virtual: string, fresh: boolean, after?: () => Promise<T>, done?: (x: { res: SizeResult; read: number; untrusted: boolean; extra?: T }) => void, origin: JobOrigin = "ui", owner?: string, onEnd?: (state: JobState) => void) => {
+  const startScan = <T,>(kind: "size" | "du", virtual: string, fresh: boolean, after?: () => Promise<T>, done?: (x: { res: SizeResult; read: number; untrusted: boolean; extra?: T }) => void, origin: JobOrigin = "ui", owner?: string, onEnd?: (state: JobState) => void, requestedPath?: string) => {
     // a person's scan that overlaps a scan of the fill cancels it first: the fill goes back in its list, for later
     if (origin === "ui" || origin === "cli") yieldFill(virtual, fresh);
     // a scan remembers when it began: a restart keeps the folders it already read (a rescan keeps only those)
     const since = Date.now();
     const freshSince = fresh ? since : undefined;
     const p = scanParts(kind, virtual, freshSince ?? false, since, after, done);
-    return jobs.create(kind, `Size of ${path.posix.basename(virtual) || "/"}`, p.run, p.onDrop, p.gate, { params: { path: virtual, fresh, freshSince, since }, origin, owner, onEnd });
+    return jobs.create(kind, `Size of ${path.posix.basename(virtual) || "/"}`, p.run, p.onDrop, p.gate, { params: { path: virtual, requestedPath, fresh, freshSince, since }, origin, owner, onEnd });
   };
   // An adopted scan runs again under its id, confined again and without `after` (a du client repeats its request once the job is done).
   for (const kind of ["size", "du"] as const) {
@@ -505,16 +507,22 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
 
   // The live size or du job of a path, own, adopted or only in the shared store: a second request joins it instead of queuing another walk.
   // A rescan (`fresh`) only joins a rescan: a cached job would answer it with stale rows.
+  const sameScan = (virtual: string, fresh: boolean) =>
+    (p: { path: string; fresh?: boolean }) => p.path === virtual && (!fresh || p.fresh === true);
   const liveScan = (virtual: string, fresh: boolean) => {
-    const m = (p: { path: string; fresh?: boolean }) => p.path === virtual && (!fresh || p.fresh === true);
+    const m = sameScan(virtual, fresh);
     return jobs.findLive("du", m) ?? jobs.findLive("size", m);
   };
   // A request that joins a scan: a scan of the fill (lowest priority) takes the origin of the person or the CLI that joined it.
-  const joinLive = (virtual: string, fresh: boolean, origin: JobOrigin) => {
-    const v = liveScan(virtual, fresh);
-    if (v?.origin !== "groups") return v;
-    jobs.setOrigin(v.id, origin);
-    return { ...v, origin };
+  const joinLive = (virtual: string, fresh: boolean, origin: "cli" | "ui") => {
+    const join = (v?: JobView) => {
+      if (!v || (v.origin !== "groups" && !(v.origin === "cli" && origin === "ui"))) return v;
+      const promoted = jobs.setOrigin(v.id, origin);
+      if (!promoted) throw new ops.FsError(503, "could not join the size scan; try again");
+      return promoted;
+    };
+    const m = sameScan(virtual, fresh);
+    return join(jobs.findLive("du", m)) ?? join(jobs.findLive("size", m));
   };
 
   // This process is stopping (SIGTERM): a job started now would never be run here nor saved for the next process. The client retries (the du CLI waits through 503).
@@ -576,9 +584,9 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
     if (isScanDenied(cfg.scanDeny, r.virtual)) throw new ops.FsError(403, `size scan of ${r.virtual} is disabled on this node`);
     if (stopping()) throw leaving();
     // one live size job per path (while another process holds the store's writer lease the job waits for it: see the gate): a second request attaches to it
-    const same = joinLive(r.virtual, b.fresh === true, "ui");
-    const v = same ?? startScan("size", r.virtual, b.fresh === true, undefined, undefined, "ui", o.owner?.(c));
-    if (o.view) return c.json(o.view(c, v), 202);
+    const same = joinLive(r.virtual, false, "ui");
+    const v = { ...(same ?? startScan("size", r.virtual, b.fresh === true, undefined, undefined, "ui", o.owner?.(c), undefined, asked)), requestedPath: asked };
+    if (o.view) return c.json(o.view(c, v, asked), 202);
     o.follows?.(c, v.id);
     return c.json(v, 202);
   });
@@ -670,7 +678,7 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
     const q = c.req.query.bind(c.req);
     const depth = q("depth") === undefined ? 1 : Number(q("depth"));
     if (!Number.isInteger(depth) || depth < 0 || depth > 64) throw bad("depth must be an integer between 0 and 64");
-    for (const k of ["all", "fresh", "cachedOnly"]) if (q(k) !== undefined && q(k) !== "0" && q(k) !== "1") throw bad(`${k} must be 0 or 1`);
+    for (const k of ["all", "fresh", "cachedOnly", "children"]) if (q(k) !== undefined && q(k) !== "0" && q(k) !== "1") throw bad(`${k} must be 0 or 1`);
     // (sign-in on: before this process looks at the path, and before anything about the folder is told)
     if (o.canList && !(await o.canList(c, ["/" + cleanVirtual(q("path") ?? "/").join("/")]))[0]) {
       await o.inside?.(c, q("path") ?? "/", false);
@@ -688,6 +696,12 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
     if (q("refresh") !== undefined && q("refresh") !== "auto") throw bad("refresh must be auto");
     const auto = q("refresh") === "auto";
     if (auto && (fresh || flag(q("cachedOnly")))) throw bad("refresh=auto conflicts with fresh and cachedOnly");
+    if (flag(q("children"))) {
+      if (!flag(q("cachedOnly")) || fresh || all) throw bad("children requires cachedOnly=1 without fresh or all");
+      const check = o.cachedChildren ? o.cachedChildren(c) : o.canList?.bind(undefined, c);
+      const { entries, truncated } = await sizes.cachedChildren(r.virtual, check);
+      return c.json({ path: r.virtual, entries, ...(truncated ? { truncated: true } : {}) });
+    }
     /** how old the stored row of the folder is, when it is a finished one */
     const ageOf = (top: { scanned_at?: number; partial?: boolean } | undefined) => (top && !top.partial && top.scanned_at ? Math.max(0, Date.now() - top.scanned_at) : undefined);
     // cachedOnly=1: answer from stored rows only. Never scans, never waits for a lock; 204 when the folder is not stored.

@@ -3,13 +3,16 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { createAgent } from "../src/agent.ts";
 import { loadConfig } from "../src/config.ts";
 import { claimFor, signClaim, USER_HEADER, type Identity, type UserClaim } from "../src/auth/identity.ts";
 import { tokenIdentity } from "../src/auth/routes.ts";
 import { sandboxInfo } from "../src/sandbox.ts";
 import { Hono } from "hono";
-import { agentError } from "../src/agent-routes.ts";
+import { agentError, MAX_CAN_LIST } from "../src/agent-routes.ts";
+import { Followers, sizeAccess } from "../src/agent-jobs.ts";
+import type { WorkerSpec } from "../src/worker-pool.ts";
 import { Jobs } from "../src/jobs.ts";
 import { entryChain, registerSizeRoutes } from "../src/props.ts";
 import { useSandboxOrOff } from "./sandbox-env.ts";
@@ -146,6 +149,70 @@ test("a virtual account gets sizes inside its grants only, without the folders i
   const cached = await get("/api/du?path=/a&depth=2&all=1&cachedOnly=1", claim);
   assert.equal(cached.status, 200);
   assert.ok(!((await cached.json()) as Answer).entries.some((e) => e.path === "/a/z" || e.path.startsWith("/a/z/")));
+  const children = await get("/api/du?path=/a&cachedOnly=1&children=1", claim);
+  assert.equal(children.status, 200);
+  const direct = (await children.json() as Answer).entries.map((e) => e.path);
+  assert.deepEqual(direct.sort(), ["/a/x", "/a/y"]);
+});
+
+test("denied stored siblings do not change the restricted cached children response", async () => {
+  const index = path.join(work, "restricted-children");
+  fs.mkdirSync(index);
+  const cfg = loadConfig({ FILEDECK_ROOT: root, FILEDECK_INDEX_DIR: index, FILEDECK_NODE: "t" } as never);
+  const jobs = new Jobs();
+  const access = sizeAccess(cfg, {
+    jobs, followers: new Followers(jobs),
+    pool: {
+      async fetch(_spec, req) {
+        const { paths } = await req.json() as { paths: string[] };
+        assert.ok(paths.length <= MAX_CAN_LIST);
+        assert.ok(paths.every((p) => p === "/a" || p.startsWith("/a/")), "grants precede worker checks");
+        return Response.json({ ok: paths.map((p) => p === "/a" || p === "/a/x") });
+      },
+    },
+    workers: {
+      specFor: async () => ({ key: "virt:guest1" }) as WorkerSpec,
+      poolError: () => { throw new Error("unexpected worker error"); },
+    },
+  });
+  const a = new Hono();
+  a.use("*", async (c, next) => {
+    c.set("user" as never, virt());
+    await next();
+  });
+  const sizes = registerSizeRoutes(a, cfg, jobs, access);
+  try {
+    await sizes.scanRead("/a/x");
+    const db = new DatabaseSync(path.join(index, "sizes-t.db"));
+    try {
+      const cols = db.prepare("PRAGMA table_info(sizes)").all().map((c) => String(c.name));
+      const copy = db.prepare(`INSERT INTO sizes SELECT ${cols.map((c) => c === "path" ? "?" : c === "parent" ? "'/a'" : c)}
+        FROM sizes WHERE path='/a/x'`);
+      const read = async () => {
+        const r = await a.request("/api/du?path=/a&cachedOnly=1&children=1");
+        assert.equal(r.status, 200);
+        return r.text();
+      };
+      const expected = await read();
+      assert.deepEqual((JSON.parse(expected) as Answer).entries.map((e) => e.path), ["/a/x"]);
+      // Also exercise a stored path outside the prefix, with an inconsistent parent.
+      copy.run("/ab/outside");
+      let inserted = 0;
+      for (const count of [0, 511, 512, 513, 5000]) {
+        db.exec("BEGIN");
+        for (; inserted < count; inserted++) {
+          const prefix = inserted === 0 ? "z" : "denied";
+          copy.run(`/a/${prefix}-${String(inserted).padStart(4, "0")}`);
+        }
+        db.exec("COMMIT");
+        assert.equal(await read(), expected, `${count} denied siblings`);
+      }
+    } finally {
+      db.close();
+    }
+  } finally {
+    await sizes.close();
+  }
 });
 
 test("the API token's account gets the same filter", { skip: NEED }, async () => {

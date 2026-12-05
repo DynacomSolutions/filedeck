@@ -199,6 +199,9 @@ export interface JobView {
   title: string;
   state: JobState;
   origin?: JobOrigin;
+  path?: string;
+  requestedPath?: string;
+  cancelable?: false;
   progress: { bytes: number; totalBytes: number; entries: number; totalEntries: number; current: string };
   error?: string;
   result?: { path?: string; size?: number; files?: number; skipped?: { symlinks: number; hardlinks: number; special: number } };
@@ -206,7 +209,12 @@ export interface JobView {
   startedAt?: number;
   finishedAt?: number;
   /** queued compare jobs: what runs or waits ahead of this one */
-  queue?: { position: number; ahead: { id: string; title: string; state: JobState }[] };
+  queue?: {
+    position: number;
+    aheadCount?: number;
+    /** @deprecated Use aheadCount for the count. List responses return an empty array. */
+    ahead?: { id: string; title: string; state: JobState }[];
+  };
 }
 export interface ArchiveEntry {
   name: string;
@@ -634,7 +642,7 @@ export const api = {
     postJob(node, "compress", { dir, names, format, name, ...o }, password),
   startExtract: (node: string, path: string, destDir: string, subfolder: boolean, o: { overwrite?: OverwritePolicy; entries?: string[] } = {}, password?: Pw) =>
     postJob(node, "extract", { path, destDir, subfolder, ...o }, password),
-  jobs: (node: string, background = false) => fetch(`${nodeBase(node)}/api/jobs`, { headers: background ? BACKGROUND_HEADER : undefined }).then((r) => j<{ jobs: JobView[] }>(r)),
+  jobs: (node: string, background = false) => fetch(`${nodeBase(node)}/api/jobs?followedSizes=1`, { headers: background ? BACKGROUND_HEADER : undefined }).then((r) => j<{ jobs: JobView[] }>(r)),
   cancelJob: (node: string, id: string) => fetch(`${nodeBase(node)}/api/jobs/${id}/cancel`, { method: "POST" }).then((r) => j<JobView>(r)),
   dismissJob: (node: string, id: string) => fetch(`${nodeBase(node)}/api/jobs/${id}`, { method: "DELETE" }).then((r) => j<unknown>(r)),
   archiveList: (node: string, path: string, password?: Pw, limit?: number) =>

@@ -69,7 +69,7 @@ impl ViewData {
     }
 
     /// The entries of the table in sort order, without the ones that a filter or the
-    /// hidden-file switch removes. Folders come first.
+    /// hidden-file switch removes. When sorting by size, unknown sizes come last.
     pub fn shown_entries(&self) -> Vec<&FsEntry> {
         let needle = self.filter.text.trim().to_lowercase();
         let mut out: Vec<&FsEntry> = self
@@ -79,13 +79,23 @@ impl ViewData {
             .filter(|e| needle.is_empty() || e.name.to_lowercase().contains(&needle))
             .collect();
         out.sort_by(|a, b| {
+            if self.sort == SortKey::Size {
+                let by_unknown = a.display_size().is_none().cmp(&b.display_size().is_none());
+                if by_unknown != std::cmp::Ordering::Equal {
+                    return by_unknown;
+                }
+            }
             let by = match self.sort {
                 SortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-                SortKey::Size => a.size.cmp(&b.size),
+                SortKey::Size => a.display_size().cmp(&b.display_size()),
                 SortKey::Modified => a.mtime_ms.cmp(&b.mtime_ms),
             };
             let by = if self.sort_desc { by.reverse() } else { by };
-            b.is_dir.cmp(&a.is_dir).then(by)
+            if self.sort == SortKey::Size {
+                by
+            } else {
+                b.is_dir.cmp(&a.is_dir).then(by)
+            }
         });
         out
     }

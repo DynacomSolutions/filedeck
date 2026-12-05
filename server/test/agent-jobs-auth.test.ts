@@ -7,7 +7,8 @@ import path from "node:path";
 import { createAgent } from "../src/agent.ts";
 import { loadConfig } from "../src/config.ts";
 import { signClaim, USER_HEADER, type UserClaim } from "../src/auth/identity.ts";
-import { Jobs } from "../src/jobs.ts";
+import { Jobs, type JobState } from "../src/jobs.ts";
+import { Followers } from "../src/agent-jobs.ts";
 import { JobStore } from "../src/job-store.ts";
 import { SizeStore } from "../src/size-store.ts";
 import { createWorkerApp, JOBS_HEADER } from "../src/worker.ts";
@@ -98,8 +99,33 @@ async function agentBehindHolder(): Promise<{ app: Agent; h: SizeStore }> {
   return { app: made({}, index, jobsFile).app, h };
 }
 
+test("follower capacity preserves live jobs and reclaims finished jobs", () => {
+  const states = new Map<string, JobState | null>();
+  const followers = new Followers({ ownerOf: () => "sys:alice", get: () => undefined, stateOf: (id) => states.get(id) });
+  for (let i = 0; i < 1024; i++) {
+    const id = String(i);
+    states.set(id, i === 1 ? "queued" : "running");
+    followers.add("sys:bob", id);
+  }
+  followers.add("sys:carol", "0");
+  assert.ok(followers.has("sys:bob", "0"));
+  assert.ok(followers.has("sys:carol", "0"));
+  states.set("0", null); // a temporary shared-store failure cannot confirm the job has finished
+  assert.throws(() => followers.add("sys:bob", "overflow"), { status: 503, message: "too many jobs are being followed" });
+  assert.ok(followers.has("sys:bob", "0"));
+  states.set("1", "done");
+  followers.add("sys:bob", "overflow");
+  assert.equal(followers.has("sys:bob", "1"), false);
+  assert.ok(followers.has("sys:bob", "overflow"));
+  assert.ok(followers.has("sys:bob", "0"));
+});
+
 test("a size job belongs to the account that started it", async () => {
   const { app } = await agentBehindHolder();
+  const ahead = await post(app, "/api/jobs/size", "alice", { path: "/arc" });
+  assert.equal(ahead.status, 202);
+  const other = await ahead.json() as { id: string; path: string };
+  assert.equal(other.path, "/arc");
   const s = await post(app, "/api/jobs/size", "alice", { path: "/d" });
   assert.equal(s.status, 202, await s.clone().text());
   const job = (await s.json()) as View;
@@ -121,8 +147,19 @@ test("a size job belongs to the account that started it", async () => {
   assert.equal(bv.status, 200);
   const view = (await bv.json()) as View;
   assert.equal(view.progress.current, "");
-  assert.equal(view.queue, undefined);
+  assert.deepEqual(view.queue, { ahead: [], position: null, aheadCount: 0 });
   assert.ok(!(await listOf(app, "bob")).some((j) => j.id === job.id));
+  const followed = "/api/jobs?followedSizes=1";
+  const followedResponse = await get(app, followed, "bob");
+  assert.equal(followedResponse.status, 200);
+  const body = await followedResponse.text();
+  assert.ok(!body.includes(other.id));
+  assert.ok(!body.includes(other.path));
+  const bobJobs = JSON.parse(body).jobs;
+  assert.equal(bobJobs[0].queue.ahead.length, 0);
+  assert.deepEqual(bobJobs[0].queue, { ahead: [], position: null, aheadCount: 0 });
+  assert.deepEqual(bobJobs.map((j: { id: string; path: string; cancelable: boolean }) => [j.id, j.path, j.cancelable]), [[job.id, "/d", false]]);
+  assert.deepEqual((await (await get(app, followed, "carol")).json()).jobs, []);
   assert.equal((await post(app, `/api/jobs/${job.id}/cancel`, "bob")).status, 404);
   assert.equal((await get(app, `/api/jobs/${job.id}`, "carol")).status, 404, "a third account still gets 404");
   // alice sees it and cancels it
@@ -130,8 +167,32 @@ test("a size job belongs to the account that started it", async () => {
   const ac = await post(app, `/api/jobs/${job.id}/cancel`, "alice");
   assert.equal(ac.status, 200);
   assert.equal(((await ac.json()) as View).state, "canceled");
+  const canceled = (await (await get(app, followed, "bob")).json()).jobs[0];
+  assert.equal(canceled.state, "canceled");
+  assert.ok(!("queue" in canceled));
   assert.equal((await del(app, `/api/jobs/${job.id}`, "bob")).status, 404);
   assert.equal((await del(app, `/api/jobs/${job.id}`, "alice")).status, 200);
+});
+
+test("the job list keeps the owner's requested alias and the resolved path", async () => {
+  fs.symlinkSync("d", path.join(root, "alias"));
+  const { app } = await agentBehindHolder();
+  const response = await post(app, "/api/jobs/size", "alice", { path: "/alias/e" });
+  assert.equal(response.status, 202);
+  const started = await response.json() as View & { path: string; requestedPath: string };
+  assert.equal(started.path, "/d/e");
+  assert.equal(started.requestedPath, "/alias/e");
+  const jobs = await listOf(app, "alice") as (typeof started)[];
+  const restored = jobs.find((j) => j.id === started.id);
+  assert.equal(restored?.path, "/d/e");
+  assert.equal(restored?.requestedPath, "/alias/e");
+
+  const request = await post(app, "/api/jobs/size", "bob", { path: "/d/e" });
+  assert.equal(request.status, 202);
+  assert.equal((await request.json()).id, started.id);
+  const followed = await (await get(app, "/api/jobs?followedSizes=1", "bob")).json() as { jobs: (typeof started)[] };
+  assert.equal(followed.jobs[0]?.path, "/d/e");
+  assert.equal(followed.jobs[0]?.requestedPath, "/d/e");
 });
 
 test("a queued job shows the jobs ahead of it, but another account's only by state", async () => {

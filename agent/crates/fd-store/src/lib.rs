@@ -15,7 +15,7 @@ mod watch;
 
 pub use error::StoreError;
 pub use rows::Row;
-pub use store::{Options, Store, now_ms, random_uuid};
+pub use store::{CachedChildren, Options, Store, now_ms, random_uuid};
 pub use sums::{METRICS, Sums};
 pub use tree::{DuEntry, EntryType, TreeEnd};
 pub use vpath::{

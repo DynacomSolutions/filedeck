@@ -2,6 +2,7 @@ import { before, after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import type { SizeStore } from "../../src/size-store.ts";
 import { agentUnderTest, contractTest, dropFixtureRoot, fixtureRoot, type AgentUnderTest } from "./agent-under-test.ts";
 
 // The job routes and the refresh=auto answer, at HTTP level: test/size-store-fresh-api.test.ts (refresh=auto, the long poll),
@@ -172,21 +173,46 @@ contractTest("the replay of a finished du still works, and the poll marks the jo
   }
 });
 
-contractTest("a size job and a du of one path share one live job; a rescan joins only a rescan", async () => {
+contractTest("size requests for one path share one live job, including rescans", async () => {
   const app = await agentUnderTest({ root: tmp, env: { FILEDECK_JOB_CONCURRENCY: "1", FILEDECK_DU_WAIT_MS: "60000" } });
+  const sizes = (app.raw as (typeof app.raw & { sizes?: SizeStore }))?.sizes;
+  // In process, hold the scan until all requests have joined. A spawned agent
+  // uses a larger fixture and checks whether a request arrived after completion.
+  let release = await sizes?.lock("/reuse");
   try {
-    // keep the slot busy so the jobs below stay queued while the requests are made
-    const busy = (await (await post(app, "/api/jobs/size", { path: "/t", fresh: true })).json()) as Job;
-    const plain = (await (await post(app, "/api/jobs/size", { path: "/tree" })).json()) as Job;
-    const again = (await (await post(app, "/api/jobs/size", { path: "/tree" })).json()) as Job;
-    if (plain.state !== "queued") return; // (the agent was fast enough to finish them: nothing to join)
-    assert.equal(again.id, plain.id, "the same path joins the live job");
-    const rescan = (await (await post(app, "/api/jobs/size", { path: "/tree", fresh: true })).json()) as Job;
-    assert.notEqual(rescan.id, plain.id, "a rescan does not join a job that may answer from stored rows");
-    const rescan2 = (await (await post(app, "/api/jobs/size", { path: "/tree", fresh: true })).json()) as Job;
-    assert.equal(rescan2.id, rescan.id);
-    for (const j of [busy, plain, rescan]) await settle(app, j.id);
+    fs.mkdirSync(path.join(tmp, "reuse"));
+    if (!release) for (let i = 0; i < 2000; i++) fs.mkdirSync(path.join(tmp, "reuse", String(i)));
+    const calculate = async (fresh: boolean) => {
+      const r = await post(app, "/api/jobs/size", { path: "/reuse", fresh });
+      assert.equal(r.status, 202);
+      const started = await r.json() as Job;
+      assert.ok(started.id, "the size request returned a job ID");
+      return started;
+    };
+    let reused: Job | undefined;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const plain = await calculate(false);
+      const joined = await Promise.all([calculate(false), calculate(true), calculate(true)]);
+      if (joined.every((j) => j.id === plain.id)) {
+        reused = plain;
+        break;
+      }
+      const first = await job(app, plain.id);
+      for (const other of joined.filter((j) => j.id !== plain.id)) {
+        assert.ok(!release && first.state === "done" && first.finishedAt !== undefined
+          && first.finishedAt <= other.createdAt, "a request started a second job while the first job was live");
+      }
+      await Promise.all(joined.map((j) => settle(app, j.id)));
+    }
+    assert.ok(reused, "all requests, including rescans, must reuse the same live job");
+    release?.();
+    release = undefined;
+    await settle(app, reused.id);
+    const later = await calculate(true);
+    assert.notEqual(later.id, reused.id, "a rescan after completion starts a new job");
+    await settle(app, later.id);
   } finally {
+    release?.();
     await app.close();
   }
 });

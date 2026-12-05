@@ -210,11 +210,16 @@ fn only_here(c: &Tcx, name: &str) -> bool {
 fn entry_row(c: &Tcx, p: &Palette, e: &FsEntry, compact: bool) -> El {
     let selected = c.v.selected_entry.as_deref() == Some(e.path.as_str());
     let (tid, path, is_dir, phone) = (c.tid, e.path.clone(), e.is_dir, c.phone);
-    let size = if e.is_dir {
-        String::new()
-    } else {
-        format_bytes(e.size)
-    };
+    let size = e
+        .display_size()
+        .map_or_else(|| "–".to_owned(), format_bytes);
+    let age = e
+        .size_scanned_at
+        .map(|at| format!("As of {}", fmt_date(at)));
+    let label = age.as_ref().map_or_else(
+        || e.name.clone(),
+        |age| format!("{}, {size}, {age}", e.name),
+    );
     let mark = glyph(
         if e.is_dir {
             &icons::FOLDER
@@ -250,7 +255,7 @@ fn entry_row(c: &Tcx, p: &Palette, e: &FsEntry, compact: bool) -> El {
                 .gap(1.0)
                 .child(line(&e.name, CELL_BOLD, p.fg))
                 .child(line(
-                    if e.is_dir {
+                    if e.display_size().is_none() {
                         fmt_date(e.mtime_ms)
                     } else {
                         format!("{size} · {}", fmt_date(e.mtime_ms))
@@ -275,17 +280,22 @@ fn entry_row(c: &Tcx, p: &Palette, e: &FsEntry, compact: bool) -> El {
                     .child(text(fmt_date(e.mtime_ms)).font(CELL).color(p.muted)),
             );
     }
-    col()
+    let row = col()
         .key(c.k(&format!("entry-{}", e.path)))
         .role("button")
-        .label(&e.name)
+        .label(&label)
         .w_full()
         .min_w(0.0)
         .on_press(act(tid, move |s: &mut AppState| {
             s.press_entry(&path, is_dir, phone)
         }))
         .child(line_row)
-        .child(el().w_full().h(1.0).fill(p.border))
+        .child(el().w_full().h(1.0).fill(p.border));
+    if let Some(age) = age {
+        row.help(age)
+    } else {
+        row
+    }
 }
 
 /// Why a folder shows nothing: the system's reason, and on Android how to allow access.

@@ -253,7 +253,7 @@ async function installFixture(page, opts = {}) {
       const path = url.searchParams.get('path') || tracked;
       const isTracked = path.startsWith('/work/');
       return json({
-        name: path.split('/').at(-1), path, type: 'file', size: 128,
+        name: path.split('/').at(-1), path, type: opts.sizeScan?.path === path ? 'dir' : 'file', size: 128,
         diskBytes: 4096, mtime: 1791264000000, atime: 1791264000000, ctime: 1791264000000,
         ino: 42, nlink: 1, mode: isTracked && path === tracked ? fakeMode : originalMode,
         uid: 1000, gid: 1000, owner: 'tester', group: 'users', volume: null,
@@ -303,6 +303,33 @@ async function installFixture(page, opts = {}) {
     if (opts.status && /\/api\/nodes\/[^/]+\/api\/v1\/pressure$/.test(pathname)) return json({ node: nodeName, at: Date.now(), filesystems: [{ path: '/srv/share', level: 'ok', availBytes: 5e9, sizeBytes: 1e10, freePercent: 50, loss1h: 0, loss6h: 0, growthBreach: false, at: Date.now() }] });
     if (opts.status && pathname === '/api/v1/disk-pressure/nodes') return json([{ node: nodeName, state: 'ok', disks: [{ name: 'nvme0n1', util: 0.42, psiFull10: 0.01 }] }, { node: 'fixture-offline', state: 'unavailable', disks: [] }]);
     if (opts.status && pathname === '/api/diff/jobs') return json({ jobs: [] });
+    if (opts.sizeScan && pathname.includes('/' + nodeName + '/')) {
+      const scan = opts.sizeScan;
+      if (pathname.endsWith('/api/du') && url.searchParams.get('children') === '1' && url.searchParams.get('path') === '/work') {
+        assert.equal(url.searchParams.get('cachedOnly'), '1');
+        scan.cachedReads++;
+        const entries = [{ path: '/work/stored', bytes: 2048, scannedAt: 1791264000000 }];
+        if (scan.job?.state === 'done') entries.push({ path: scan.path, bytes: 8192, scannedAt: Date.now() });
+        return json({ path: '/work', entries });
+      }
+      if (pathname.endsWith('/api/jobs/size') && req.method() === 'POST') {
+        assert.equal(req.postDataJSON().path, scan.path);
+        scan.starts++;
+        scan.job = {
+          id: `size-fixture-${scan.starts}`, kind: 'size', path: scan.path, title: 'Size of measure', state: 'running', createdAt: Date.now(),
+          progress: { entries: 2, totalEntries: 0, bytes: 256, totalBytes: 0, current: scan.path + '/file' },
+        };
+        return json(scan.job, 202);
+      }
+      if (pathname.endsWith(`/api/jobs/${scan.job?.id}/cancel`)) {
+        scan.cancels++;
+        scan.job.state = 'canceled';
+        return json(scan.job);
+      }
+      if (pathname.endsWith(`/api/jobs/${scan.job?.id}`)) return json(scan.job);
+      if (pathname.endsWith('/api/jobs')) return json({ jobs: scan.job ? [scan.job] : [] });
+    }
+    if (pathname.endsWith('/api/du')) return route.fulfill({ status: 204 });
     if (pathname.endsWith('/api/jobs')) return json({ jobs: pathname.includes('/' + nodeName + '/') ? opts.status?.jobs ?? [] : [] });
     if (pathname === '/api/ops/jobs' && req.method() === 'POST') {
       opCalls.push(req.postDataJSON());
@@ -4021,6 +4048,66 @@ async function verifyJobsStatus(browser) {
   }
 }
 
+async function verifyFolderSizes(browser, colorScheme) {
+  const scan = { path: '/work/measure', starts: 0, cancels: 0, cachedReads: 0 };
+  const folder = (name) => ({ ...entry('/work/' + name), type: 'dir', size: 4096 });
+  const { context, page } = await openPage(browser, {
+    colorScheme,
+    state: appState({ selected: scan.path }),
+    fixture: { sizeScan: scan, lists: { '/work': ['measure', 'stored', 'away'].map(folder), '/work/away': [entry('/work/away/other.txt')] } },
+  });
+  const sizeCell = (name) => page.getByRole('row').filter({ hasText: name }).locator('.c-size');
+  const details = page.getByRole('tabpanel', { name: 'Details' });
+  const running = details.getByText('Calculating… 2 entries', { exact: false });
+  try {
+    await sizeCell('stored').getByText('2.0 KiB', { exact: true }).waitFor();
+    assert.match(await sizeCell('stored').locator('..').getAttribute('aria-description'), /^As of /);
+    await sizeCell('measure').getByText('–', { exact: true }).waitFor();
+    assert.equal(scan.cachedReads, 1);
+    assert.equal(scan.starts, 0);
+
+    await details.getByRole('button', { name: 'Calculate size' }).click();
+    await running.waitFor();
+    await sizeCell('measure').getByText('Calculating…', { exact: true }).waitFor();
+    await page.locator('.fp-scroll').getByText('away', { exact: true }).dblclick();
+    await page.locator('.fp-scroll').getByText('other.txt', { exact: true }).waitFor();
+    assert.equal(scan.cancels, 0);
+
+    await page.getByRole('button', { name: 'Back', exact: true }).click();
+    await sizeCell('measure').getByText('Calculating…', { exact: true }).waitFor();
+    await page.reload();
+    await sizeCell('measure').getByText('Calculating…', { exact: true }).waitFor();
+    await page.locator('.fp-scroll').getByText('measure', { exact: true }).click();
+    if (!await details.isVisible()) await page.keyboard.press('Alt+Enter');
+    await running.waitFor();
+    await page.getByRole('button', { name: 'Close properties', exact: true }).click();
+    assert.equal(scan.cancels, 0);
+    assert.equal(scan.starts, 1);
+
+    Object.assign(scan.job, { state: 'done', finishedAt: Date.now(), result: {
+      path: scan.path, bytes: 8192, diskBytes: 8192, files: 1, dirs: 0, symlinks: 0, mountsSkipped: 0, errors: 0, truncated: false,
+    } });
+    await sizeCell('measure').getByText('8.0 KiB', { exact: true }).waitFor();
+    const table = page.locator('table.ft');
+    const sortSize = table.getByRole('button', { name: 'Size', exact: true });
+    const order = () => table.locator('tr[data-path]').evaluateAll((rows) => rows.map((row) => row.dataset.path));
+    await sortSize.press('Enter');
+    assert.deepEqual(await order(), ['/work/stored', '/work/measure', '/work/away']);
+    await sortSize.press('Enter');
+    assert.deepEqual(await order(), ['/work/measure', '/work/stored', '/work/away']);
+    await table.screenshot({ path: resolve(evidenceDir, `folder-sizes-table-${colorScheme}.png`), animations: 'disabled' });
+    await page.locator('.fp-scroll').getByText('measure', { exact: true }).click();
+    await page.keyboard.press('Alt+Enter');
+    await details.getByTestId('folder-size').waitFor();
+    await details.getByRole('button', { name: 'Rescan' }).click();
+    await details.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await details.getByRole('button', { name: 'Calculate again' }).waitFor();
+    assert.equal(scan.cancels, 1);
+  } finally {
+    await context.close();
+  }
+}
+
 async function verifyConnectionQrFocus(browser) {
   const { context, page } = await openPage(browser);
   try {
@@ -4285,6 +4372,7 @@ const allChecks = [
   ['panels move between browser windows', verifyWindowTabs],
   ['Trash keyboard selection', verifyTrashKeyboard],
   ['Properties tabs', verifyProperties],
+  ...['light', 'dark'].map((scheme) => [`cached folder sizes and background calculation ${scheme}`, (browser) => verifyFolderSizes(browser, scheme)]),
   ['Properties tab keys', verifyPropsTabKeySequence],
   ['no Git tab outside a repository', verifyOutsideGit],
   ['Git worktrees', verifyGitWorktrees],

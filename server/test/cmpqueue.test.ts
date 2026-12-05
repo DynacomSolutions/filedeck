@@ -38,7 +38,7 @@ test("a small job starts beside long ones once they count as big, and shows what
   const jb = jobs.create("c", "big B", b.run);
   const js = jobs.create("c", "small", s.run);
   assert.equal(js.state, "queued");
-  assert.deepEqual(js.queue?.ahead.map((x) => x.title), ["big A", "big B"]);
+  assert.deepEqual(js.queue?.ahead?.map((x) => x.title), ["big A", "big B"]);
   assert.equal(js.queue?.position, 2);
   await until(() => jobs.get(js.id)?.state === "running");
   assert.equal(jobs.get(ja.id)?.state, "running");
@@ -62,6 +62,21 @@ test("total running jobs stay bounded by maxTotal, and queued ones can be cancel
   assert.equal(jobs.get(js[3]!.id)?.state, "canceled");
   hs.forEach((h) => h.release());
   await until(() => jobs.active === 0);
+});
+
+test("job lists return queue positions without repeating preceding jobs", () => {
+  const jobs = new Jobs(1);
+  const a = hold();
+  const running = jobs.create("c", "running", a.run);
+  const first = jobs.create("c", "first", a.run, undefined, undefined, { owner: "sys:bob", createdAt: 1 });
+  const last = jobs.create("c", "last", a.run, undefined, undefined, { owner: "sys:alice", createdAt: 2 });
+  try {
+    assert.deepEqual(jobs.list().find((j) => j.id === first.id)?.queue, { position: 1, aheadCount: 1, ahead: [] });
+    assert.deepEqual(jobs.list("sys:alice")[0]?.queue, { position: 2, aheadCount: 2, ahead: [] });
+    assert.equal(jobs.get(last.id)?.queue?.ahead?.length, 2);
+  } finally {
+    for (const j of [last, first, running]) jobs.cancel(j.id);
+  }
 });
 
 test("without lanes the queue stays plain FIFO with the given concurrency", async () => {

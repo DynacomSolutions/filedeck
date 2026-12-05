@@ -401,8 +401,11 @@ pub(crate) fn pane(
                 if e.is_dir { "Folder" } else { "File" }.to_owned(),
             ));
             if preview_meta.is_none() {
-                if !e.is_dir {
-                    details = details.child(fact("Size", format_bytes(e.size)));
+                if let Some(bytes) = e.display_size() {
+                    details = details.child(fact("Size", format_bytes(bytes)));
+                    if let Some(at) = e.size_scanned_at {
+                        details = details.child(fact("As of", fmt_date(at)));
+                    }
                 }
                 details = details.child(fact("Modified", fmt_date(e.mtime_ms)));
             }

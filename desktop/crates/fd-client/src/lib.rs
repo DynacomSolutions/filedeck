@@ -4,6 +4,7 @@
 //! Linux and Android (`aarch64-linux-android` / `x86_64-linux-android`) with no
 //! OpenSSL dependency.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -62,6 +63,14 @@ pub struct FsEntry {
     pub size: u64,
     #[serde(default)]
     pub mtime_ms: i64,
+    #[serde(default)]
+    pub size_scanned_at: Option<i64>,
+}
+
+impl FsEntry {
+    pub fn display_size(&self) -> Option<u64> {
+        (!self.is_dir || self.size_scanned_at.is_some()).then_some(self.size)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -327,7 +336,59 @@ struct NodesEnvelope {
 #[derive(Deserialize)]
 struct ListEnvelope {
     #[serde(default)]
-    entries: Vec<FsEntry>,
+    entries: Vec<ListEntry>,
+}
+
+#[derive(Deserialize)]
+struct ListEntry {
+    #[serde(flatten)]
+    entry: FsEntry,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    mtime: Option<f64>,
+}
+
+impl From<ListEntry> for FsEntry {
+    fn from(mut row: ListEntry) -> Self {
+        row.entry.is_dir |= row.kind.as_deref() == Some("dir");
+        if let Some(mtime) = row.mtime {
+            row.entry.mtime_ms = mtime as i64;
+        }
+        row.entry
+    }
+}
+
+#[derive(Deserialize)]
+struct StoredSize {
+    path: String,
+    bytes: u64,
+    #[serde(rename = "scannedAt")]
+    scanned_at: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct StoredSizes {
+    path: String,
+    entries: Vec<StoredSize>,
+}
+
+fn apply_stored_sizes(entries: &mut [FsEntry], stored: StoredSizes) {
+    let prefix = format!("{}/", stored.path.trim_end_matches('/'));
+    let sizes: HashMap<_, _> = stored
+        .entries
+        .iter()
+        .filter_map(|row| {
+            let name = row.path.strip_prefix(&prefix)?;
+            let at = row.scanned_at.filter(|at| *at > 0)?;
+            (!name.is_empty() && !name.contains('/')).then_some((name, (row.bytes, at)))
+        })
+        .collect();
+    for entry in entries.iter_mut().filter(|e| e.is_dir) {
+        if let Some(&(bytes, at)) = sizes.get(entry.name.as_str()) {
+            entry.size = bytes;
+            entry.size_scanned_at = Some(at);
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -346,7 +407,16 @@ impl Backend for ServerClient {
         let encoded_path = percent_encode(path);
         let env: ListEnvelope =
             self.get_node_json(node, &format!("/api/fs/list?path={encoded_path}"))?;
-        Ok(env.entries)
+        let mut entries: Vec<_> = env.entries.into_iter().map(FsEntry::from).collect();
+        if entries.iter().any(|e| e.is_dir)
+            && let Ok(stored) = self.get_node_json(
+                node,
+                &format!("/api/du?path={encoded_path}&cachedOnly=1&children=1"),
+            )
+        {
+            apply_stored_sizes(&mut entries, stored);
+        }
+        Ok(entries)
     }
 
     fn du(&self, node: &str, path: &str) -> Result<Vec<DuEntry>, ClientError> {
@@ -455,6 +525,7 @@ impl MockBackend {
                     is_dir: true,
                     size: 0,
                     mtime_ms: 1_733_000_000_000,
+                    size_scanned_at: None,
                 },
                 FsEntry {
                     name: "notes.md".to_owned(),
@@ -462,6 +533,7 @@ impl MockBackend {
                     is_dir: false,
                     size: 4096,
                     mtime_ms: 1_733_000_000_000,
+                    size_scanned_at: None,
                 },
             ],
             du_entries: vec![
@@ -656,7 +728,10 @@ mod tests {
                 format!("nodes/{segment}")
             };
             for (route, body) in [
-                (format!("/api/{segment}/api/fs/list?path=/"), "{}"),
+                (
+                    format!("/api/{segment}/api/fs/list?path=/"),
+                    r#"{"entries":[{"name":"child","path":"/child","type":"dir","size":4096}]}"#,
+                ),
                 (
                     format!("/api/{segment}/api/du?path=/&depth=1&cachedOnly=1"),
                     "{}",
@@ -671,14 +746,32 @@ mod tests {
                 let client =
                     ServerClient::new(format!("http://{}/filedeck", listener.local_addr()?), None);
                 let checks_capability = route.starts_with("/api/dot-nodes/");
+                let listing = route.contains("/api/fs/list");
                 let mut bodies = Vec::new();
+                let mut expected = Vec::new();
+                let capability = r#"{"mode":"hub","dotNodeRoutes":true}"#;
                 if checks_capability {
-                    bodies.push(r#"{"mode":"hub","dotNodeRoutes":true}"#);
+                    bodies.push(capability);
+                    expected.push("/api/info".to_owned());
                 }
                 bodies.push(body);
+                expected.push(route.clone());
+                if listing {
+                    if checks_capability {
+                        bodies.push(capability);
+                        expected.push("/api/info".to_owned());
+                    }
+                    bodies.push(
+                        r#"{"path":"/","entries":[{"path":"/child","bytes":123,"scannedAt":42}]}"#,
+                    );
+                    expected.push(format!(
+                        "/api/{segment}/api/du?path=/&cachedOnly=1&children=1"
+                    ));
+                }
                 let server = mock_json(listener, bodies);
-                if route.contains("/api/fs/list") {
-                    client.list_dir(node, "/")?;
+                if listing {
+                    let entries = client.list_dir(node, "/")?;
+                    assert_eq!(entries[0].display_size(), Some(123));
                 } else if route.contains("/api/du") {
                     client.du(node, "/")?;
                 } else if route.contains("/cleanup-candidates") {
@@ -688,16 +781,12 @@ mod tests {
                     let _ = client.disk_pressure(node);
                 }
                 let requests = server.join().map_err(|_| "mock server panicked")??;
-                if checks_capability {
-                    assert_eq!(
-                        requests[0].lines().next(),
-                        Some("GET /filedeck/api/info HTTP/1.1")
-                    );
-                }
-                assert_eq!(
-                    requests.last().and_then(|request| request.lines().next()),
-                    Some(format!("GET /filedeck{route} HTTP/1.1").as_str())
-                );
+                let expected: Vec<_> = expected
+                    .iter()
+                    .map(|route| format!("GET /filedeck{route} HTTP/1.1"))
+                    .collect();
+                let requests: Vec<_> = requests.iter().filter_map(|r| r.lines().next()).collect();
+                assert_eq!(requests, expected);
             }
         }
         Ok(())
@@ -803,5 +892,28 @@ mod tests {
         assert_eq!(mock.du("node-a", "/").map(|d| d.len()).unwrap_or(0), 3);
         let resp = mock.approve_trash("node-a", &["/Caches/DerivedData".to_owned()]);
         assert!(resp.is_ok());
+    }
+
+    #[test]
+    fn listing_uses_wire_folder_type_and_stored_zero_bytes() -> serde_json::Result<()> {
+        let listing: ListEnvelope = serde_json::from_str(
+            r#"{
+            "entries": [
+                {"name":"empty","path":"/alias/empty","type":"dir","size":4096,"mtime":2.5},
+                {"name":"unknown","path":"/alias/unknown","type":"dir","size":4096}
+            ]
+        }"#,
+        )?;
+        let mut entries: Vec<_> = listing.entries.into_iter().map(FsEntry::from).collect();
+        let stored = serde_json::from_str(
+            r#"{
+            "path":"/resolved","entries":[{"path":"/resolved/empty","bytes":0,"scannedAt":42}]
+        }"#,
+        )?;
+        apply_stored_sizes(&mut entries, stored);
+        assert_eq!(entries[0].display_size(), Some(0));
+        assert_eq!(entries[0].size_scanned_at, Some(42));
+        assert_eq!(entries[1].display_size(), None);
+        Ok(())
     }
 }

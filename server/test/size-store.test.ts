@@ -2,10 +2,38 @@ import { test, before } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { loadConfig } from "../src/config.ts";
 import { createAgent, SizeStore, tmp, at, sleep, mk, countReaddir, rows, agrees, makeTreeA } from "./size-store-support.ts";
 
 before(() => makeTreeA());
+
+test("cached children stop after 20,000 stored rows", async () => {
+  const file = at("cached-children.db");
+  const s = new SizeStore(file, { root: tmp, ttlMs: 60_000, maxEntries: 100_000 });
+  await s.scan("/a");
+  const db = new DatabaseSync(file);
+  try {
+    const cols = db.prepare("PRAGMA table_info(sizes)").all().map((c) => String(c.name));
+    db.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 25000)
+      INSERT INTO sizes SELECT ${cols.map((c) => c === "path" ? "printf('/wide/%05d', i)" : c === "parent" ? "'/wide'" : c)}
+      FROM sizes, n WHERE path = '/a'`);
+  } finally {
+    db.close();
+  }
+
+  let examined = 0;
+  const restricted = await s.cachedChildren("/wide", async (paths) => {
+    examined += paths.length;
+    return paths.map((p) => p === "/wide/00001");
+  });
+  assert.equal(examined, 20_000);
+  assert.equal(restricted.truncated, true);
+  assert.deepEqual(restricted.entries.map((e) => e.path), ["/wide/00001"]);
+  const unrestricted = await s.cachedChildren("/wide");
+  assert.equal(unrestricted.truncated, true);
+  assert.equal(unrestricted.entries.length, 5000);
+});
 
 test("scan: totals, links, trash store, and an unchanged tree is not read again", async () => {
   const s = mk();

@@ -2826,6 +2826,35 @@ export class SizeStore {
     return p && this.partialRow(p);
   }
 
+  /** Completed direct children, including independently scanned folders and mounts. */
+  async cachedChildren(virtual: string, canList?: (paths: string[]) => Promise<boolean[]>) {
+    const deadline = performance.now() + 2000;
+    await this.reopen();
+    const limit = 5000;
+    const pageSize = 512;
+    const entries: { path: string; bytes: number; scannedAt: number }[] = [];
+    let after = "";
+    // Read up to 20,000 stored rows in 40 pages. Stop after 2 seconds at the next page boundary.
+    for (let remaining = 20_000; remaining > 0 && performance.now() < deadline;) {
+      const take = Math.min(pageSize, remaining);
+      const rows = (await this.read("cachedChildren",
+        "SELECT path, tot_bytes, scanned_at FROM sizes INDEXED BY sizes_parent WHERE parent = ? AND path > ? ORDER BY path LIMIT ?",
+        [virtual, after, take], [])) ?? [];
+      const completed = rows.filter((r) => r.path !== virtual && Number(r.scanned_at) > 0);
+      const paths = completed.map((r) => String(r.path));
+      const allowed = paths.length ? await canList?.(paths) : undefined;
+      for (const [i, r] of completed.entries()) {
+        if (allowed && !allowed[i]) continue;
+        if (entries.length === limit) return { entries, truncated: true };
+        entries.push({ path: paths[i]!, bytes: Number(r.tot_bytes), scannedAt: Number(r.scanned_at) });
+      }
+      if (rows.length < take) return { entries, truncated: false };
+      remaining -= rows.length;
+      after = String(rows.at(-1)!.path);
+    }
+    return { entries, truncated: true };
+  }
+
   /** Group totals use completed directory rows only. */
   async groupSize(virtual: string) {
     const row = await this.treeTop(virtual);
