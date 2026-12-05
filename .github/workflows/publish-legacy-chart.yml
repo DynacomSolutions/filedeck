@@ -1,0 +1,116 @@
+name: Publish legacy chart
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing stable GitHub release tag, for example v0.10.1
+        required: true
+        type: string
+
+permissions: {}
+
+# Share the release workflow's lock so both workflows cannot publish the same tag at once.
+concurrency:
+  group: filedeck-release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+        with:
+          version: v3.17.3
+        timeout-minutes: 5
+      - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+        with:
+          version: 1.4.0
+        timeout-minutes: 5
+      - name: Publish and verify the original release chart
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHART_PARENT: ghcr.io/dynacomsolutions/charts
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo 'Release tag must match vMAJOR.MINOR.PATCH.' >&2
+            exit 1
+          fi
+
+          version="${RELEASE_TAG#v}"
+          chart_dir=$(mktemp -d "$RUNNER_TEMP/filedeck-legacy-chart.XXXXXX")
+          trap 'rm -rf "${chart_dir:?}"' EXIT
+          archive="$chart_dir/filedeck-$version.tgz"
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern "filedeck-$version.tgz" --dir "$chart_dir"
+          helm show chart "$archive" | python3 -c '
+          import sys, yaml
+          chart = yaml.safe_load(sys.stdin)
+          expected = sys.argv[1]
+          actual = (chart.get("name"), chart.get("version"), chart.get("appVersion"))
+          if actual != ("filedeck", expected, expected):
+              sys.exit(f"Unexpected chart name, version or appVersion: {actual!r}")
+          if not (chart.get("annotations") or {}).get("org.opencontainers.image.source"):
+              print("The archive has no org.opencontainers.image.source annotation for GHCR repository linking.")
+          ' "$version"
+          archive_digest="sha256:$(sha256sum "$archive" | cut -d ' ' -f1)"
+
+          export HELM_REGISTRY_CONFIG="$chart_dir/registry.json"
+          export DOCKER_CONFIG="$chart_dir/docker"
+          mkdir "$DOCKER_CONFIG"
+          printf '{"auths":{}}\n' > "$DOCKER_CONFIG/config.json"
+          registry_login() {
+            printf '%s' "$GH_TOKEN" | helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          }
+          registry_login
+
+          chart_repo="$CHART_PARENT/filedeck"
+          ref="$chart_repo:$version"
+          if descriptor=$(oras manifest fetch --registry-config "$HELM_REGISTRY_CONFIG" --descriptor "$ref" 2>&1); then
+            digest=$(jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))' <<<"$descriptor")
+            # The OCI chart layer digest identifies the original release archive bytes.
+            layer_digest=$(oras manifest fetch --registry-config "$HELM_REGISTRY_CONFIG" "$chart_repo@$digest" |
+              jq -er '[.layers[] | select(.mediaType == "application/vnd.cncf.helm.chart.content.v1.tar+gzip") | .digest]
+                | select(length == 1) | .[0]')
+            if [[ "$layer_digest" != "$archive_digest" ]]; then
+              printf '%s already points to %s with different chart bytes. Keep the existing tag.\n' "$ref" "$digest" >&2
+              exit 1
+            fi
+            printf '%s already contains the release archive at %s. Skip the push.\n' "$ref" "$digest"
+          elif grep -Eiq '(manifest unknown|name unknown|404 not found)' <<<"$descriptor"; then
+            helm push "$archive" "oci://$CHART_PARENT"
+            digest=$(oras manifest fetch --registry-config "$HELM_REGISTRY_CONFIG" --descriptor "$ref" |
+              jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))')
+          else
+            printf 'Cannot resolve %s: %s\n' "$ref" "$descriptor" >&2
+            exit 1
+          fi
+
+          # Helm also reads Docker credentials. Both configs are empty for the anonymous check.
+          printf '{"auths":{}}\n' > "$HELM_REGISTRY_CONFIG"
+          mkdir "$chart_dir/anonymous" "$chart_dir/token"
+          verified=false
+          if helm pull "oci://$chart_repo@$digest" --destination "$chart_dir/anonymous"; then
+            cmp "$archive" "$chart_dir/anonymous/filedeck-$version.tgz"
+            printf 'Anonymous pull verified %s.\n' "$digest"
+            verified=true
+          else
+            printf 'Anonymous pull failed for %s.\n' "$digest" >&2
+          fi
+
+          if registry_login && helm pull "oci://$chart_repo@$digest" --destination "$chart_dir/token"; then
+            cmp "$archive" "$chart_dir/token/filedeck-$version.tgz"
+            printf 'Job token pull verified %s.\n' "$digest"
+            verified=true
+          else
+            printf 'Job token pull failed for %s.\n' "$digest" >&2
+          fi
+          test "$verified" = true
+        timeout-minutes: 10
