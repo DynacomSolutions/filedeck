@@ -9,6 +9,23 @@ index_path() { awk '/- name: index$/ {f=1; next} f && /mountPath:/ {f=0} f && /p
 default=$(helm template t k8s | index_path)
 test "$default" = "/var/lib/filedeck" || { echo "default index hostPath is $default"; exit 1; }
 
+# Keep at least 20 seconds of grace after preStop and the HA process limit.
+helm template t k8s --set hub.replicas=2 -s templates/hub.yaml | python3 -c '
+from pathlib import Path
+import re
+import sys, yaml
+
+hub = next(d for d in yaml.safe_load_all(sys.stdin) if d and d["kind"] == "Deployment")
+pod = hub["spec"]["template"]["spec"]
+command = pod["containers"][0]["lifecycle"]["preStop"]["exec"]["command"]
+assert command[0] == "sleep" and len(command) == 2, command
+main = Path("server/src/main.ts").read_text()
+hard_ms = int(re.search(r"hardMs: ([0-9_]+)", main)[1])
+pre_stop_ms = int(command[1]) * 1000
+assert pre_stop_ms + hard_ms <= 100_000, (pre_stop_ms, hard_ms)
+assert pod["terminationGracePeriodSeconds"] * 1000 - pre_stop_ms - hard_ms >= 20_000
+'
+
 # The vault check runs only for an existing claim and follows the hub's node and image.
 vault_render=(helm template t k8s --namespace dynacom)
 vault_existing=(--set vaultCheck.existingClaim=filedeck-vault)

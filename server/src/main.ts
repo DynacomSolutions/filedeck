@@ -72,7 +72,7 @@ const servers = [server as Server];
 if (identity) servers.push(identity);
 if (metrics) servers.push(metrics);
 // Reserve time after the HA drain deadline to send the final stream frames and close resources.
-// The chart gives the process 120 seconds before the kubelet kills it.
+// The chart gives the pod 120 seconds, including the 5-second preStop hook.
 const haDrain = hub && cfg.hubHaDrain;
 const stop = installShutdown(servers, async () => { await mcp?.stop(); await (app as { close?: () => Promise<void> }).close?.(); }, {
   onSignal: () => (app as { leave?: () => Promise<void> }).leave?.(),
@@ -80,7 +80,7 @@ const stop = installShutdown(servers, async () => { await mcp?.stop(); await (ap
     mcp?.server.close();
     if (!haDrain) return mcp?.drain();
     const timer = new AbortController();
-    const deadline = deadlineAfter(100_000, undefined, { signal: timer.signal, ref: false }).catch(() => undefined);
+    const deadline = deadlineAfter(80_000, undefined, { signal: timer.signal, ref: false }).catch(() => undefined);
     try {
       await Promise.all([hub.drainStreams(deadline), mcp?.drain(deadline)]);
     } finally {
@@ -88,7 +88,7 @@ const stop = installShutdown(servers, async () => { await mcp?.stop(); await (ap
     }
   },
   ...(haDrain
-    ? { boundHold: true, drainMs: 105_000, hardMs: 115_000 }
+    ? { boundHold: true, drainMs: 85_000, hardMs: 95_000 }
     : hub ? { untimed: true, afterClose: () => hub.endStreams() } : {}),
 });
 for (const sig of ["SIGTERM", "SIGINT"] as const) process.on(sig, stop);

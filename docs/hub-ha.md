@@ -177,8 +177,9 @@ Keep the original files, companions and final snapshots. Use an import ledger wi
 - Keep liveness on `/healthz` on the client listener. Use `/mcp/healthz` with the MCP listener enabled. Database failure must not trigger a liveness restart.
 - On SIGTERM, fail readiness immediately and stop taking new work. Close reconnectable streams, stop the sampler, drain in-flight requests and release database resources.
 - Use the kubelet grace period as a ceiling. Use no fixed sleep in the drain. Keep the private MCP listener in the same drain sequence.
-- In HA mode, give admitted requests, compares and MCP calls up to 100 s to finish.
-- Send the final SSE reconnect frame when the web drain finishes. Close sockets still open at 105 s and exit by 115 s.
+- In HA mode, give admitted requests, compares and MCP calls up to 80 s to finish.
+- Send the final SSE reconnect frame when the web drain finishes. Close sockets still open at 85 s and exit by 95 s after SIGTERM.
+- The 5 s preStop hook and the 95 s hard limit leave 20 s of the kubelet grace period.
 
 [Web NetworkPolicy](../k8s/templates/hub-networkpolicy.yaml) · [MCP policy fallback](../k8s/templates/hub-mcp-networkpolicy.yaml#L23) · [Current probes](../k8s/templates/hub.yaml#L277) · [Current drain](../server/src/main.ts#L70) · [Readiness and streams](../server/src/hub-ready.ts#L1)
 
