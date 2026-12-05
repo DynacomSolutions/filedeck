@@ -10,7 +10,7 @@ import pg from "pg";
 import { loadConfig, loadPostgresConnection } from "../src/config.ts";
 import { createHubStore } from "../src/hub-store/index.ts";
 import { migrateHubStore } from "../src/hub-store/migrate.ts";
-import { checkPostgresSchema, createPostgresDatabase, openPostgresRuntime, type PostgresDatabase, type PostgresSession } from "../src/hub-store/postgres.ts";
+import { checkPostgresSchema, createPostgresDatabase, type PostgresDatabase, type PostgresSession } from "../src/hub-store/postgres.ts";
 import { migrations, MIGRATION_LOCK } from "../src/hub-store/schema.ts";
 import { createHub } from "../src/hub.ts";
 import { sqliteWriteFence } from "../src/readonly.ts";
@@ -192,28 +192,5 @@ test("a checked-out Postgres client can disconnect without an unhandled error", 
     assert.equal(client.listenerCount("error"), 0);
   } finally {
     await db.close();
-  }
-});
-
-test("Postgres integration: concurrent migration and restricted runtime", {
-  skip: process.env.FILEDECK_TEST_POSTGRES !== "1" && "Set FILEDECK_TEST_POSTGRES=1 and supply dedicated test database credentials",
-}, async () => {
-  const env = process.env;
-  const runtimeRole = env.FILEDECK_POSTGRES_RUNTIME_ROLE;
-  assert.ok(runtimeRole, "Set FILEDECK_POSTGRES_RUNTIME_ROLE");
-  const migrator = createPostgresDatabase(loadPostgresConnection(env, "FILEDECK_POSTGRES_MIGRATOR_URL"));
-  try {
-    await Promise.all([migrateHubStore(migrator, runtimeRole), migrateHubStore(migrator, runtimeRole)]);
-    const runtime = await openPostgresRuntime(loadPostgresConnection(env));
-    try {
-      await assert.rejects(runtime.query("CREATE TABLE filedeck.runtime_ddl_probe (value integer)"), { code: "42501" });
-      await assert.rejects(runtime.query("INSERT INTO filedeck.schema_migrations VALUES (999)"), { code: "42501" });
-      await assert.rejects(runtime.query("ALTER TABLE filedeck.vault_entries ADD COLUMN runtime_ddl_probe integer"), { code: "42501" });
-      await runtime.query("SELECT id FROM filedeck.vault_entries LIMIT 0");
-    } finally {
-      await runtime.close();
-    }
-  } finally {
-    await migrator.close();
   }
 });
