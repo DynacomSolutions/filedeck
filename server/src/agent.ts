@@ -18,6 +18,7 @@ import * as trash from "./trash.ts";
 import { onTrashed } from "./fsops.ts";
 import { Deadline } from "./deadline.ts";
 import { agentAuth, agentUser } from "./agent-auth.ts";
+import { canReadWholeNode } from "./auth/identity.ts";
 import { MOUNT_SAMPLE_HEADER } from "./disk-history-types.ts";
 import { sandboxInfo, sandboxSummary } from "./sandbox.ts";
 import { audit, trustProxies, type AuditSink } from "./audit.ts";
@@ -172,6 +173,10 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   Object.assign(app, { pool, workerBase: specs?.base, workerSpecs: specs });
   const root = cfg.root;
   app.get(CLEANUP_RECENT_PATH, async (c) => {
+    const claim = c.get("user");
+    if (cfg.auth && !canReadWholeNode(claim?.admin, claim?.kind === "virt" ? claim.grants : undefined)) {
+      return c.json({ error: "no access to this machine" }, 403);
+    }
     const report = await cleanupRecent(root, cfg.node, new URL(c.req.url).searchParams);
     if ("error" in report) return c.json(report, 400);
     return c.json(report, 200, { "cache-control": "no-store" });

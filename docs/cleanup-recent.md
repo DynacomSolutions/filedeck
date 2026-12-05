@@ -1,6 +1,7 @@
 # Recent agent cleanup
 
-Use `GET /api/cleanup/recent?node=<name>` on the hub. Use the same sign-in and node access as for mounts and folder sizes.
+Use `GET /api/cleanup/recent?node=<name>` on the hub. With sign-in on, the account needs administrator rights or a grant for `/` on the node.
+The hub and agent return HTTP 403 when the account has only folder grants or has no confirmed permission.
 Sharing tokens and scoped API tokens cannot read this route. If the agent is unreachable, the hub returns HTTP 502 with an error in JSON.
 
 On an agent, use `GET /api/cleanup/recent` with the usual agent credentials.

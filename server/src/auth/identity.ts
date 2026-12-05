@@ -6,6 +6,13 @@ export interface Grant {
   write: boolean;
 }
 
+/** Whether an account may read data for the whole node. */
+export function canReadWholeNode(
+  admin: boolean | undefined, grants: readonly Grant[] | undefined,
+): boolean {
+  return admin === true || grants?.some((grant) => grant.path === "/") === true;
+}
+
 /** What a virtual account may do on one node: the system user the agent acts as, and the paths it may reach. */
 export interface NodeAccess {
   runAs: string;

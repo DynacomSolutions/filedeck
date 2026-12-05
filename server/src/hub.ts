@@ -54,7 +54,7 @@ import { LoginLimiter } from "./auth/limiter.ts";
 import { ProxyList, readTailnet, stripTailnetHeaders, tailnetInputOf, TailnetSource } from "./auth/tailnet.ts";
 import { TailnetLinks } from "./auth/tailnet-links.ts";
 import { currentUser, userContext } from "./auth/context.ts";
-import { USER_HEADER } from "./auth/identity.ts";
+import { canReadWholeNode, USER_HEADER } from "./auth/identity.ts";
 import { LiveStreams } from "./auth/streams.ts";
 import { markArrival, registerAuth, registerAuthOff, sessionKeyOf, sessionMethodOf, tailnetBinding, tokenIdentity, unavailableSystemAuth, type SystemAuth } from "./auth/routes.ts";
 import type { Identity } from "./auth/identity.ts";
@@ -1176,6 +1176,12 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     if (cfg.auth && isAgentAuthPath(rest)) return c.json({ error: "not found" }, 404);
     // Apply the same administrator check to diagnostics and the change stream.
     const agentPath = normaliseAgentPath(rest)?.replace(/\/+$/, "");
+    if (agentPath === CLEANUP_RECENT_PATH) {
+      if (!nodeNames.has(node)) return noNode(c);
+      const id = currentUser();
+      const grants = id?.kind === "virt" && Object.hasOwn(id.nodes, node) ? id.nodes[node]?.grants : undefined;
+      if (cfg.auth && !canReadWholeNode(id?.admin, grants)) return noAccess(c);
+    }
     const isPressure = agentPath === DISK_PRESSURE_PATH || agentPath === DISK_PRESSURE_STREAM_PATH || agentPath === "/api/v1/pressure";
     const isChanges = agentPath === undefined || agentPath === changesPath;
     // the status routes of an account that is not an administrator go to the agent's view routes (only what the account may open); any other

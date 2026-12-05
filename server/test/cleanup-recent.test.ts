@@ -309,7 +309,7 @@ test("the agent requires the normal credentials and reads only fixed paths", asy
   const headers: Record<string, string> = { authorization: `Bearer ${AGENT_TOKEN}` };
   assert.equal((await app.request(url)).status, 401);
   assert.equal((await app.request(url, { headers })).status, 401);
-  headers[USER_HEADER] = signClaim({ kind: "sys", name: "alice", epoch: 1, iat: Date.now() }, AGENT_TOKEN);
+  headers[USER_HEADER] = signClaim({ kind: "sys", name: "alice", admin: true, epoch: 1, iat: Date.now() }, AGENT_TOKEN);
   const res = await app.request(url, { headers });
   assert.equal(res.status, 200);
   assert.equal(res.headers.get("cache-control"), "no-store");
@@ -318,6 +318,23 @@ test("the agent requires the normal credentials and reads only fixed paths", asy
   assert.deepEqual(report.events, []);
   assert.ok(report.sources.every((s: { available: boolean; note: string }) => !s.available && s.note === "no cleanup record"));
   assert.equal((await app.request(CLEANUP_RECENT_PATH + "?limit=0", { headers })).status, 400);
+
+  await fixture(root, LOG);
+  for (const grants of [[{ path: "/team/a", write: true }], [], [{ path: "/", write: false }]]) {
+    headers[USER_HEADER] = signClaim({ kind: "virt", name: "reader", runAs: "alice", grants, epoch: 1, iat: Date.now() }, AGENT_TOKEN);
+    const response = await app.request(url, { headers });
+    if (grants[0]?.path === "/") {
+      assert.equal(response.status, 200);
+      assert.match(await response.text(), /\/cache\/new/);
+    } else {
+      assert.equal(response.status, 403);
+      assert.deepEqual(await response.json(), { error: "no access to this machine" });
+    }
+  }
+  headers[USER_HEADER] = signClaim({ kind: "sys", name: "unknown", epoch: 1, iat: Date.now() }, AGENT_TOKEN);
+  const unknown = await app.request(url, { headers });
+  assert.equal(unknown.status, 403);
+  assert.deepEqual(await unknown.json(), { error: "no access to this machine" });
 });
 
 test("the hub forwards only cleanup options, excludes scoped tokens and isolates an unreachable agent", async (t) => {
@@ -353,6 +370,31 @@ test("the hub forwards only cleanup options, excludes scoped tokens and isolates
   assert.equal((await hub.request(CLEANUP_RECENT_PATH + "?node=missing")).status, 404);
   assert.deepEqual(await (await hub.request(url)).json(), { node: "fixture" });
   assert.deepEqual(seen, ["?sinceMs=10&limit=1"]);
+
+  const signedHub = createHub(loadConfig({
+    FILEDECK_MODE: "hub", FILEDECK_STATIC: root, FILEDECK_AUTH: "on", FILEDECK_AUTH_FILE: ":memory:",
+    FILEDECK_AGENT_TOKEN: AGENT_TOKEN, NODES: `fixture=http://127.0.0.1:${(agent.address() as AddressInfo).port}`,
+  }), undefined, () => {});
+  t.after(() => signedHub.close());
+  for (const [name, grants] of [
+    ["folder", [{ path: "/team/a", write: true }]],
+    ["whole", [{ path: "/", write: false }]],
+  ] as const) {
+    signedHub.auth!.accounts.create({ name, admin: false, nodes: { fixture: { runAs: "alice", grants: [...grants] } } });
+  }
+  for (const route of [url, "/api/nodes/fixture" + CLEANUP_RECENT_PATH]) {
+    for (const name of ["folder", "pending"] as const) {
+      const cookie = "__Host-filedeck=" + signedHub.auth!.sessions.create(name === "folder" ? "virt" : "sys", name);
+      const response = await signedHub.request(route, { headers: { cookie } });
+      assert.equal(response.status, 403);
+      assert.deepEqual(await response.json(), { error: "no access to this machine" });
+    }
+    const cookie = "__Host-filedeck=" + signedHub.auth!.sessions.create("virt", "whole");
+    const response = await signedHub.request(route, { headers: { cookie } });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { node: "fixture" });
+  }
+  assert.deepEqual(seen, ["?sinceMs=10&limit=1", "?sinceMs=10&limit=1", ""]);
   await closeAgent();
   const unavailable = await hub.request(url);
   assert.equal(unavailable.status, 502);
