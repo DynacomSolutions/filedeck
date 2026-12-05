@@ -1,5 +1,5 @@
 import type { DiffMode, DiffStatus, Loc, SearchForm } from "./urlState";
-import type { DiskOverview } from "./disks";
+import type { DiskOverview, RecentCleanup } from "./disks";
 import { noteXhr } from "./auth";
 import { splitConnectionPath } from "./connectionShare";
 export interface Entry {
@@ -632,7 +632,8 @@ export const api = {
       })
       .then((r) => (noteSources(r.nodes), r)),
   mounts: (node: string) => fetch(`${nodeBase(node)}/api/mounts`).then((r) => j<{ mounts: Mount[] }>(r)),
-  disks: (url: string) => fetch(url).then((r) => j<DiskOverview>(r)),
+  disks: (url: string) => fetch(url, { cache: "no-store" }).then((r) => j<DiskOverview>(r)),
+  recentCleanup: (url: string) => fetch(url, { cache: "no-store" }).then((r) => j<RecentCleanup>(r)),
   diskHistory: (node: string, mount: string, until = Date.now()) => {
     const q = new URLSearchParams({ node, mount, since: String(until - 86_400_000), until: String(until), step: "14400" });
     return fetch(`/api/v1/disk-history?${q}`).then((r) => j<DiskHistory>(r));

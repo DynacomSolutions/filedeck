@@ -95,6 +95,10 @@ async function installFixture(page, opts = {}) {
     // opts.nodesBody / opts.lists: a check's own node list and folder listings (by path), answered before the shared fixtures
     if (opts.nodesBody && pathname === '/api/nodes') return json(opts.nodesBody);
     if (opts.disks && pathname === '/api/disks') return json(opts.disks);
+    if (opts.cleanupRecent && pathname === '/api/cleanup/recent') {
+      const report = opts.cleanupRecent(url.searchParams.get('node'));
+      return report ? json(report) : json({ error: 'agent unavailable' }, 502);
+    }
     if (opts.storageGroups && pathname === '/api/groups') return json(opts.storageGroups(url.searchParams.get('node')));
     if (opts.lists?.[url.searchParams.get('path')] && pathname.includes('/api/fs/list')) return json({ path: url.searchParams.get('path'), entries: opts.lists[url.searchParams.get('path')], truncated: false });
     // Sign-in is off unless a check asks for a signed-out or signed-in hub. opts.session ({ out }) lets a check end the
@@ -4520,24 +4524,40 @@ function diskOverviewFixture() {
       points: values.map((value, i) => ({ time: at - period * hour * (1 - i / (values.length - 1)), used: used - value * GiB, total: size, free: size - used + value * GiB })),
       changeBytes: change * GiB,
     });
+    const emptyTrend = { points: [], changeBytes: null };
     return { path, device, percent, state, size, used, free: size - used,
-      day: trend(24, [28, 22, 24, 18, 19, 9, 0], 28), week: trend(168, [94, 30, 42, 16, 25, -5, 0], 94),
+      day: trend(24, [28, 22, 24, 18, 19, 9, 0], 28),
+      week: state === 'no data' ? emptyTrend : trend(168, [94, 30, 42, 16, 25, -5, 0], 94),
       consumers: { state: consumerState, truncated: false, children: consumerState === 'stored' ? [
         { path: '/data/projects', bytes: 420 * GiB, owner: { name: 'alex', uid: 1000 }, scannedAt: at - 3 * hour, stale: false },
         { path: '/data/research-archive-with-a-long-name-that-needs-to-wrap', bytes: 280 * GiB, owner: { name: 'research', uid: 1001 }, scannedAt: at - 48 * hour, stale: true },
       ] : [] },
     };
   };
-  return { at, nodes: [
-    { node: nodeName, state: 'ok', mounts: [mount('/data', '/dev/nvme0n1p2', 86.8, 'red', 'stored'), mount('/archive', '/dev/sdb1', 82, 'amber')], cleanup: [] },
-    { node: 'macbook-m3-max', state: 'ok', mounts: [mount('/Volumes/Data', '/dev/disk1s2', 64, 'green')], cleanup: ['Cleared test cache'], mac: { 'Cache size': '2 GiB' } },
+  return { at, omittedNodes: 1, nodes: [
+    { node: nodeName, state: 'ok', omittedMounts: 2, mounts: [mount('/data', '/dev/nvme0n1p2', 86.8, 'no data', 'stored'), mount('/archive', '/dev/sdb1', 82, 'amber')], cleanup: [] },
+    { node: 'macbook-m3-max', state: 'ok', mounts: [mount('/Volumes/Data', '/dev/disk1s2', 64, 'green')], cleanup: [], mac: { 'Cache size': '2 GiB' } },
     { node: 'fixture-offline', state: 'no data', error: 'Agent unavailable <b>offline</b>', mounts: [], cleanup: [] },
   ] };
 }
 
+function cleanupRecentFixture(node) {
+  if (node === 'fixture-offline') return null;
+  const ts = '2026-12-05T22:00:00Z';
+  const mac = node === 'macbook-m3-max';
+  return {
+    node, windowStartMs: Date.UTC(2026, 11, 5), truncated: mac, skipped: 0,
+    events: mac ? [{ ts, source: 'image-gc', what: 'Cleared <b>test cache</b>', bytesFreed: 1024 ** 3 }] : [],
+    sources: mac ? [
+      { name: 'cache-gc.log', available: true, oldestTs: ts, note: 'sizes are estimates' },
+      { name: 'events.jsonl', available: false, oldestTs: null, note: 'cleanup record unavailable' },
+    ] : [{ name: 'events.jsonl', available: true, oldestTs: null, note: null }],
+  };
+}
+
 async function verifyDisksPanel(browser) {
   const disks = diskOverviewFixture();
-  const fixture = { disks, lists: { '/data/projects': [entry('/data/projects/report.txt')] } };
+  const fixture = { disks, cleanupRecent: cleanupRecentFixture, lists: { '/data/projects': [entry('/data/projects/report.txt')] } };
   const { context, page, diagnostics } = await openPage(browser, { viewport: { width: 360, height: 900 }, fixture });
   const opener = page.getByRole('button', { name: 'Disks', exact: true });
   const panel = page.getByRole('region', { name: 'Disks', exact: true });
@@ -4562,6 +4582,9 @@ async function verifyDisksPanel(browser) {
     await page.keyboard.press('Enter');
     await assertUrl('/disks?state=red');
     await assertMounts(['/data']);
+    await panel.getByText('No history').waitFor();
+    await panel.getByText('Incomplete result. Nodes omitted: 1. Mounts omitted: 2.').waitFor();
+    await panel.getByText('Agent unavailable <b>offline</b>', { exact: true }).waitFor();
     await page.keyboard.press('Tab');
     await focusStaysOn(page, amber, 'the red filter keeps focus on its link');
     await page.keyboard.press('Enter');
@@ -4570,14 +4593,17 @@ async function verifyDisksPanel(browser) {
     assert.equal(await amber.getAttribute('aria-current'), 'true');
     await page.goBack();
     await panel.waitFor({ state: 'hidden' });
+    await focusStaysOn(page, opener, 'browser Back to the files focuses the Disks button');
     await page.goForward();
     await assertUrl('/disks?state=amber');
     await assertMounts(['/archive']);
     await node.selectOption(nodeName);
     await assertUrl('/disks?node=' + nodeName + '&state=amber');
+    await panel.getByText('Agent unavailable <b>offline</b>', { exact: true }).waitFor();
     await panel.getByRole('link', { name: 'Clear filters' }).click();
     await assertUrl('/disks');
     await assertMounts(['/data', '/archive', '/Volumes/Data']);
+    await panel.getByText('Nothing removed in 24 h.').waitFor();
     await panel.getByRole('link', { name: '/data/projects' }).click();
     await page.getByRole('row', { name: /report\.txt/ }).waitFor();
     await page.goBack();
@@ -4589,7 +4615,10 @@ async function verifyDisksPanel(browser) {
     await focusStaysOn(page, opener, 'closing returns focus to the app bar');
     await page.goto(new URL('/disks?node=macbook-m3-max', baseURL).href);
     await assertMounts(['/Volumes/Data']);
-    await panel.getByText('Cleared test cache').waitFor();
+    await panel.getByText('Cleared <b>test cache</b>', { exact: true }).waitFor();
+    await panel.getByText('Cleanup source unavailable.', { exact: true }).waitFor();
+    await panel.getByText('Cleanup records are incomplete.', { exact: true }).waitFor();
+    assert.equal(await panel.locator('.disks-records b').count(), 0, 'cleanup text never creates markup');
     await panel.getByText(/Cache size.*2 GiB/s).waitFor();
     assert.equal(await node.inputValue(), 'macbook-m3-max');
     await page.reload();
@@ -4600,8 +4629,42 @@ async function verifyDisksPanel(browser) {
   }
 }
 
+async function verifyDisksAccessChange(browser) {
+  const disks = diskOverviewFixture();
+  const fixture = {
+    disks, cleanupRecent: cleanupRecentFixture, account: 'fixture-admin', kind: 'sys', admin: true,
+    asRoot: { until: Date.now() + 10 * 60_000 },
+  };
+  const { context, page } = await openPage(browser, { state: '/disks', fixture });
+  const panel = page.getByRole('region', { name: 'Disks', exact: true });
+  const banner = page.locator('.asroot-banner');
+  try {
+    await banner.waitFor();
+    await panel.getByRole('link', { name: '/data/projects' }).waitFor();
+    await panel.getByText('Cleared <b>test cache</b>', { exact: true }).waitFor();
+    let respond;
+    const responseGate = new Promise((resolve) => { respond = resolve; });
+    await page.route('**/api/disks', async (route) => {
+      await responseGate;
+      await route.fulfill({ status: 503, json: { error: 'disk overview unavailable' } });
+    });
+    try {
+      await banner.getByRole('button', { name: 'Stop' }).click();
+      await banner.waitFor({ state: 'hidden' });
+      await panel.getByText('Loading disk overview…').waitFor();
+      assert.equal(await panel.getByRole('article').count(), 0, 'the refresh hides the previous access period');
+    } finally {
+      respond();
+    }
+    await panel.getByText('Disk overview unavailable.').waitFor();
+    assert.equal(await panel.locator('.disks-node').count(), 0, 'a failed refresh cannot show the previous access period');
+  } finally {
+    await context.close();
+  }
+}
+
 async function verifyDisksLayout(browser, width, colorScheme) {
-  const fixture = { disks: diskOverviewFixture(), account: 'fixture-user' };
+  const fixture = { disks: diskOverviewFixture(), cleanupRecent: cleanupRecentFixture, account: 'fixture-user' };
   const viewport = { width, height: width === 360 ? 1120 : 1000 };
   const { context, page } = await openPage(browser, { viewport, colorScheme, state: '/disks', fixture });
   const region = page.getByRole('region', { name: 'Disk overview' });
@@ -4615,8 +4678,10 @@ async function verifyDisksLayout(browser, width, colorScheme) {
     await page.emulateMedia({ reducedMotion: 'reduce' });
     await region.getByRole('link', { name: '/data/projects' }).waitFor();
     await region.getByText('Not stored yet.').first().waitFor();
-    assert.equal(await region.locator('polyline').count(), 6);
-    assert.equal(await region.getByText('Agent unavailable <b>offline</b>').count(), 1);
+    await region.getByText('Cleared <b>test cache</b>', { exact: true }).waitFor();
+    await region.getByText('Nothing removed in 24 h.', { exact: true }).waitFor();
+    assert.equal(await region.locator('polyline').count(), 5);
+    assert.equal(await region.getByText('Agent unavailable <b>offline</b>', { exact: true }).count(), 1);
     assert.equal(await region.locator('.disks-error b').count(), 0, 'API text never creates markup');
     await fits();
     const failures = [];
@@ -4641,6 +4706,7 @@ async function verifyDisksLayout(browser, width, colorScheme) {
 
 const allChecks = [
   ['Disks panel navigation and keyboard', verifyDisksPanel],
+  ['Disks panel clears data when root access ends', verifyDisksAccessChange],
   ...['light', 'dark'].flatMap((scheme) => [360, 768, 1280].map((width) => [
     `Disks panel ${width}px ${scheme}`, (browser) => verifyDisksLayout(browser, width, scheme),
   ])),

@@ -1,8 +1,8 @@
 import { CircleCheck, CircleHelp, CircleX, HardDrive, TriangleAlert, X } from "lucide-react";
 import { useEffect, useId, useRef, type MouseEvent } from "react";
-import useSWR from "swr";
+import useSWR, { SWRConfig } from "swr";
 import { api, fmtDate, fmtSize } from "./api";
-import { diskCounts, diskPercent, disksUrl, filterDisks, type DiskMount, type DiskNode, type DiskState, type DiskTrend, type DisksRoute } from "./disks";
+import { diskCapacity, diskCounts, diskPercent, disksUrl, filterDisks, type DiskMount, type DiskNode, type DiskOverview, type DiskState, type DiskTrend, type DisksRoute } from "./disks";
 import { browserUrl } from "./diskPressure";
 import { Tip } from "./Tooltip";
 import "./disksPanel.css";
@@ -82,7 +82,8 @@ function MountCard({ mount, node, at, base, onOpen }: {
 }) {
   const heading = useId();
   const percent = diskPercent(mount.percent);
-  const { Icon, label } = badges[mount.state];
+  const capacity = diskCapacity(mount.percent);
+  const { Icon, label } = badges[capacity];
   return (
     <article className="disks-card" aria-labelledby={heading}>
       <header className="disks-mount-head">
@@ -90,9 +91,9 @@ function MountCard({ mount, node, at, base, onOpen }: {
           <h4 id={heading}><bdi>{mount.path}</bdi></h4>
           {mount.device && <small className="muted"><bdi>{mount.device}</bdi></small>}
         </div>
-        <span className="disks-badge" data-capacity={mount.state}><Icon aria-hidden="true" size={16} /> {label}</span>
+        <span className="disks-badge" data-capacity={capacity}><Icon aria-hidden="true" size={16} /> {label}</span>
       </header>
-      <div className="disks-capacity" data-capacity={mount.state}>
+      <div className="disks-capacity" data-capacity={capacity}>
         <strong>{percent ? `${percent.label} used` : "Usage unavailable"}</strong>
         {percent && <div className="disks-track" aria-hidden="true"><span style={{ width: `${percent.width}%` }} /></div>}
         <dl className="disks-facts">
@@ -109,29 +110,53 @@ function MountCard({ mount, node, at, base, onOpen }: {
   );
 }
 
-// These API fields have no record schema yet. Display supplied values as text.
-const recordText = (record: unknown) => typeof record === "string" ? record : (JSON.stringify(record, null, 2) ?? "");
+function RecentCleanup({ node, base }: { node: string; base: string }) {
+  const { data, error } = useSWR(`${base}/api/cleanup/recent?${new URLSearchParams({ node })}`, api.recentCleanup, { shouldRetryOnError: false });
+  let content;
+  if (error) {
+    content = <p className="muted">Cleanup source unavailable.</p>;
+  } else if (!data) {
+    content = <p className="muted">Loading cleanup records…</p>;
+  } else {
+    const unavailable = data.sources.some((source) => !source.available && source.note !== "no cleanup record");
+    const readable = data.sources.some((source) => source.available);
+    const incomplete = data.truncated || data.skipped > 0;
+    const repeats = new Map<string, number>();
+    content = <>
+      {unavailable && <p className="muted">Cleanup source unavailable.</p>}
+      {incomplete && <p className="muted">Cleanup records are incomplete.</p>}
+      {data.events.length ? <ul className="disks-records">{data.events.map((event) => {
+        const key = JSON.stringify(event);
+        const occurrence = (repeats.get(key) ?? 0) + 1;
+        repeats.set(key, occurrence);
+        return <li key={`${occurrence}:${key}`}>
+          <bdi>{event.what}</bdi>
+          <span className="disks-folder-meta">
+            <time dateTime={event.ts}>{fmtDate(Date.parse(event.ts))}</time>
+            <bdi>{event.source}</bdi>
+            <span>{event.bytesFreed === null ? "Size unknown" : `${fmtSize(event.bytesFreed)} freed`}</span>
+          </span>
+        </li>;
+      })}</ul> : !unavailable && !incomplete && <p className="muted">{readable ? "Nothing removed in 24 h." : "No cleanup record."}</p>}
+    </>;
+  }
+  return <><h4>Recently cleaned (24 h)</h4>{content}</>;
+}
 
 function NodeDisks({ node, at, base, onOpen }: {
   node: DiskNode; at: number; base: string; onOpen: (node: string, path: string) => void;
 }) {
-  const repeats = new Map<string, number>();
   return (
     <section className="disks-node">
       <h3><bdi>{node.node}</bdi></h3>
       {node.error && <p className="disks-error"><bdi>{node.error}</bdi></p>}
-      {node.state === "no data" && <p className="muted">No disk data.</p>}
+      {node.state === "no data" && !node.mounts.length && <p className="muted">No disk data.</p>}
+      {!!node.omittedMounts && <p className="muted">Mounts omitted on this node: {node.omittedMounts}.</p>}
       {node.mounts.length > 0 && <div className="disks-mounts">
         {node.mounts.map((mount) => <MountCard key={mount.path} mount={mount} node={node.node} at={at} base={base} onOpen={onOpen} />)}
       </div>}
-      <h4>Recently cleaned (24 h)</h4>
-      {node.cleanup.length ? <ul className="disks-records">{node.cleanup.map((record) => {
-        const value = recordText(record);
-        const occurrence = (repeats.get(value) ?? 0) + 1;
-        repeats.set(value, occurrence);
-        return <li key={`${occurrence}:${value}`}><pre>{value}</pre></li>;
-      })}</ul> : <p className="muted">No cleanup record.</p>}
-      {node.mac != null && <><h4>Mac metrics</h4><pre>{recordText(node.mac)}</pre></>}
+      <RecentCleanup node={node.node} base={base} />
+      {node.mac != null && <><h4>Mac metrics</h4><pre>{typeof node.mac === "string" ? node.mac : JSON.stringify(node.mac, null, 2)}</pre></>}
     </section>
   );
 }
@@ -161,13 +186,43 @@ function DiskSummary({ nodes, route, base, onFilter }: {
   );
 }
 
-export function DisksPanel({ route, base, onFilter, onOpen, onClose }: {
+type DisksProps = {
   route: DisksRoute; base: string; onFilter: (route: DisksRoute) => void; onOpen: (node: string, path: string) => void; onClose: () => void;
-}) {
-  const heading = useRef<HTMLHeadingElement>(null);
-  const { data, error } = useSWR(`${base}/api/disks`, api.disks);
-  const nodes = data?.nodes ?? [];
+};
+
+function DiskResults({ data, route, base, onFilter, onOpen, nodeAvailable }: Omit<DisksProps, "onClose"> & { data: DiskOverview; nodeAvailable: boolean }) {
+  const { nodes, omittedNodes = 0 } = data;
   const shown = filterDisks(nodes, route);
+  const hiddenFailures = route.node ? nodes.filter((node) => node.node !== route.node && node.error) : [];
+  const omittedMounts = nodes.reduce((sum, node) => sum + (node.omittedMounts ?? 0), 0);
+  const limits = [
+    omittedNodes > 0 ? `Nodes omitted: ${omittedNodes}.` : "",
+    omittedMounts > 0 ? `Mounts omitted: ${omittedMounts}.` : "",
+  ].filter(Boolean);
+  const incomplete = limits.length > 0 || nodes.some((node) => node.error);
+  const empty = route.node && !nodeAvailable ? "This node is unavailable."
+    : route.state && !shown.some((node) => node.mounts.length) ? "No mounts match these filters."
+    : shown.length ? null : "No disk data.";
+  return <>
+    <DiskSummary nodes={nodes} route={route} base={base} onFilter={onFilter} />
+    {incomplete && <p className="muted">{["Incomplete result.", ...limits].join(" ")}</p>}
+    {hiddenFailures.map((node) => <p className="disks-error" key={node.node}><bdi>{node.node}</bdi>: <bdi>{node.error}</bdi></p>)}
+    {empty && <p className="muted">{empty}</p>}
+    {shown.map((node) => <NodeDisks key={node.node} node={node} at={data.at} base={base} onOpen={onOpen} />)}
+  </>;
+}
+
+const diskCache = { provider: () => new Map() };
+
+export function DisksPanel({ access, ...props }: DisksProps & { access: "root" | "account" | "stopping" }) {
+  // Give each access period its own cache, including requests that are still in flight.
+  return <SWRConfig key={access} value={diskCache}><DiskOverviewPanel {...props} paused={access === "stopping"} /></SWRConfig>;
+}
+
+function DiskOverviewPanel({ route, base, onFilter, onOpen, onClose, paused }: DisksProps & { paused: boolean }) {
+  const heading = useRef<HTMLHeadingElement>(null);
+  const { data, error } = useSWR(paused ? null : `${base}/api/disks`, api.disks);
+  const nodes = data?.nodes ?? [];
   const nodeAvailable = nodes.some((node) => node.node === route.node);
   useEffect(() => { heading.current?.focus({ preventScroll: true }); }, []);
   return (
@@ -194,11 +249,7 @@ export function DisksPanel({ route, base, onFilter, onOpen, onClose }: {
       <div className="view-body" role="region" aria-label="Disk overview" tabIndex={0}>
         {error && <p role="status">{data ? "The disk overview could not refresh." : "Disk overview unavailable."}</p>}
         {!data && !error && <p role="status">Loading disk overview…</p>}
-        {data && <>
-          <DiskSummary nodes={nodes} route={route} base={base} onFilter={onFilter} />
-          {!shown.length && <p className="muted">{route.node && !nodeAvailable ? "This node is unavailable." : route.state ? "No mounts match these filters." : "No disk data."}</p>}
-          {shown.map((node) => <NodeDisks key={node.node} node={node} at={data.at} base={base} onOpen={onOpen} />)}
-        </>}
+        {data && <DiskResults data={data} route={route} base={base} onFilter={onFilter} onOpen={onOpen} nodeAvailable={nodeAvailable} />}
       </div>
     </section>
   );

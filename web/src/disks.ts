@@ -7,6 +7,7 @@ export type DisksRoute = { node: string | null; state: DiskFilter | null };
 export interface DiskOverview {
   at: number;
   nodes: DiskNode[];
+  omittedNodes?: number;
 }
 
 export interface DiskNode {
@@ -14,8 +15,17 @@ export interface DiskNode {
   state: "ok" | "no data";
   error?: string;
   mounts: DiskMount[];
-  cleanup: unknown[];
+  omittedMounts?: number;
   mac?: unknown;
+}
+
+export interface RecentCleanup {
+  node: string;
+  windowStartMs: number;
+  events: { ts: string; source: string; what: string; bytesFreed: number | null }[];
+  sources: { name: string; available: boolean; oldestTs: string | null; note: string | null }[];
+  truncated: boolean;
+  skipped: number;
 }
 
 export interface DiskMount {
@@ -66,7 +76,8 @@ export function diskCounts(nodes: readonly DiskNode[]): Record<DiskFilter, numbe
   const counts = { red: 0, amber: 0 };
   for (const node of nodes) {
     for (const mount of node.mounts) {
-      if (mount.state === "red" || mount.state === "amber") counts[mount.state]++;
+      const state = diskCapacity(mount.percent);
+      if (state === "red" || state === "amber") counts[state]++;
     }
   }
   return counts;
@@ -76,15 +87,22 @@ export function filterDisks(nodes: readonly DiskNode[], { node, state }: DisksRo
   const selected = node ? nodes.filter((item) => item.node === node) : nodes;
   if (!state) return [...selected];
   return selected.flatMap((item) => {
-    const mounts = item.mounts.filter((mount) => mount.state === state);
-    return mounts.length ? [{ ...item, mounts }] : [];
+    const mounts = item.mounts.filter((mount) => diskCapacity(mount.percent) === state);
+    return mounts.length || item.error || item.omittedMounts || !item.mounts.length ? [{ ...item, mounts }] : [];
   });
 }
 
 const percentFormat = new Intl.NumberFormat(undefined, { style: "percent", maximumFractionDigits: 1, roundingMode: "trunc" });
 
+export function diskCapacity(percent: number | null): DiskState {
+  if (percent === null || !Number.isFinite(percent) || percent < 0) return "no data";
+  if (percent >= 85) return "red";
+  if (percent >= 80) return "amber";
+  return "green";
+}
+
 export function diskPercent(percent: number | null): { label: string; width: number } | null {
-  if (percent === null || !Number.isFinite(percent) || percent < 0) return null;
+  if (percent === null || diskCapacity(percent) === "no data") return null;
   // Keep the label below a threshold until the reported value reaches it.
   return { label: percentFormat.format(percent / 100), width: Math.min(percent, 100) };
 }
