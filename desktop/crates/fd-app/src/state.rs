@@ -1838,7 +1838,13 @@ impl AppState {
         if stamp.is_none() {
             return false;
         }
-        let saved = self.store.load();
+        let saved = match self.store.try_load() {
+            Ok(saved) => saved,
+            Err(error) => {
+                eprintln!("filedeck: keeping current settings: {error}");
+                return false;
+            }
+        };
         if saved.servers == self.config.servers && saved.local == self.config.local {
             return false;
         }

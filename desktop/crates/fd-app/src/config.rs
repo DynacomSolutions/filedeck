@@ -221,13 +221,24 @@ impl ConfigStore {
 
     /// The saved config, or the default when the file is missing or damaged.
     pub fn load(&self) -> AppConfig {
+        self.try_load().unwrap_or_default()
+    }
+
+    /// Reads the saved config and reports failures to callers that hold a usable copy.
+    pub(crate) fn try_load(&self) -> Result<AppConfig, String> {
         let Some(path) = &self.path else {
-            return AppConfig::default();
+            return Ok(AppConfig::default());
         };
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
+        serde_json::from_str(&text).map_err(|error| {
+            format!(
+                "Invalid settings in {} at line {}, column {}",
+                path.display(),
+                error.line(),
+                error.column()
+            )
+        })
     }
 
     /// Writes the config. The caller keeps working in memory when this fails.
