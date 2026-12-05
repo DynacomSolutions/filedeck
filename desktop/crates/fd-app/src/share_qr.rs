@@ -20,6 +20,8 @@ const MAX_FINDER_PATTERNS: usize = 32;
 const QUIET: usize = 4;
 const IMAGE_SIZE_ERROR: &str = "Choose an image up to 4,096 pixels per side and 12.6 megapixels.";
 const LOSSLESS_WEBP_SIZE_ERROR: &str = "Choose a WebP image up to 2,048 pixels per side.";
+const WEBP_MEMORY_ERROR: &str =
+    "This WebP needs too much memory. Choose a PNG or JPEG photo of the code.";
 const INVALID_PHOTO: &str = "Choose a supported image with a readable QR code.";
 const UNSUPPORTED_PHOTO: &str = "Use a PNG or JPEG photo of the code";
 
@@ -39,7 +41,7 @@ fn check_static_webp(bytes: &[u8]) -> Result<(), &'static str> {
     }
     let mut canvas = None;
     let mut frame = None;
-    let mut has_compressed_alpha = false;
+    let mut compressed_alpha_len = None;
     let mut first = true;
     while !chunks.is_empty() {
         let (header, rest) = chunks.split_at_checked(8).ok_or(INVALID_PHOTO)?;
@@ -58,13 +60,15 @@ fn check_static_webp(bytes: &[u8]) -> Result<(), &'static str> {
             b"VP8 " if frame.is_none() && data.len() >= 10 => {
                 let width = u16::from_le_bytes([data[6], data[7]]) & 0x3fff;
                 let height = u16::from_le_bytes([data[8], data[9]]) & 0x3fff;
-                frame = Some((u32::from(width), u32::from(height), false));
+                frame = Some((u32::from(width), u32::from(height), false, len));
             }
             b"VP8L" if frame.is_none() && data.len() >= 5 && data[0] == 0x2f => {
                 let bits = u32::from_le_bytes([data[1], data[2], data[3], data[4]]);
-                frame = Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1, true));
+                frame = Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1, true, len));
             }
-            b"ALPH" => has_compressed_alpha |= data.first().is_some_and(|flags| flags & 3 == 1),
+            b"ALPH" if data.first().is_some_and(|flags| flags & 3 == 1) => {
+                compressed_alpha_len = Some(compressed_alpha_len.unwrap_or(0).max(len));
+            }
             b"VP8X" | b"VP8 " | b"VP8L" => return Err(INVALID_PHOTO),
             _ => {}
         }
@@ -73,16 +77,45 @@ fn check_static_webp(bytes: &[u8]) -> Result<(), &'static str> {
             .ok_or(INVALID_PHOTO)?;
         first = false;
     }
-    let (width, height, lossless) = frame.ok_or(INVALID_PHOTO)?;
+    let (width, height, lossless, frame_len) = frame.ok_or(INVALID_PHOTO)?;
     // An ALPH chunk can also use the lossless decoder.
     if !image_size_allowed(width, height) {
         return Err(IMAGE_SIZE_ERROR);
     }
-    if (lossless || has_compressed_alpha) && width.max(height) > MAX_WEBP_LOSSLESS_EDGE {
+    if (lossless || compressed_alpha_len.is_some()) && width.max(height) > MAX_WEBP_LOSSLESS_EDGE {
         return Err(LOSSLESS_WEBP_SIZE_ERROR);
     }
     if canvas.is_some_and(|size| size != (width, height)) {
         return Err(INVALID_PHOTO);
+    }
+    // image 0.25.10 applies only dimension limits to image-webp 0.2.4.
+    // Bound its allocations before constructing the decoder.
+    let pixels = u64::from(width) * u64::from(height);
+    let fixed = 2 * 1024 * 1024;
+    if !lossless {
+        // Output, padded YUV planes and raw alpha use at most seven bytes per
+        // pixel plus padding. Partition buffers use at most three copies of
+        // the VP8 chunk, or its length plus one incomplete 24-bit partition.
+        let frame_len = frame_len as u64;
+        let partitions = (3 * frame_len).max(frame_len + (1 << 24));
+        if 7 * pixels + partitions + fixed > MAX_DECODER_ALLOC {
+            return Err(WEBP_MEMORY_ERROR);
+        }
+    }
+    if let Some(len) = if lossless {
+        Some(frame_len)
+    } else {
+        compressed_alpha_len
+    } {
+        // Allow 12 bytes per pixel for the output, scratch RGBA, retained VP8
+        // planes and lossless transform and entropy images. A complex Huffman
+        // tree uses at least 17 input bits and at most 2 * 2328 * 16 bytes of
+        // nodes plus a 4096-byte lookup table. Charge 5 KiB per bit to cover
+        // those trees and group vector growth, even for sparse group IDs.
+        let huffman = len as u64 * 8 * 5 * 1024;
+        if 12 * pixels + huffman + fixed > MAX_DECODER_ALLOC {
+            return Err(WEBP_MEMORY_ERROR);
+        }
     }
     Ok(())
 }
@@ -368,6 +401,23 @@ mod tests {
             scan_image(&webp(&extended)).err().as_deref(),
             Some(IMAGE_SIZE_ERROR)
         );
+    }
+
+    #[test]
+    fn scan_rejects_webp_over_decoder_budget_before_opening_decoder() {
+        let dimensions = (2047_u32 | (2047 << 14)).to_le_bytes();
+        let mut chunks = b"VP8L\x00\x10\x00\x00\x2f".to_vec();
+        chunks.extend_from_slice(&dimensions);
+        chunks.resize(8 + 4096, 0);
+        let bytes = webp(&chunks);
+        let checks = std::cell::Cell::new(0);
+        let result = scan_image_checked(&bytes, || {
+            let step = checks.get() + 1;
+            checks.set(step);
+            assert!(step <= 2, "the WebP must fail before the decoder opens");
+            Ok(())
+        });
+        assert_eq!(result.err().as_deref(), Some(WEBP_MEMORY_ERROR));
     }
 
     #[test]
