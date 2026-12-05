@@ -699,9 +699,8 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     const asRoot = id?.kind === "sys" && asRootOk(id);
     const call = startCall();
     try {
-      const timeout = AbortSignal.timeout(8000);
       const read = () => diskOverview(nodes, at, cfg.diskHistory, diskHistory, callNode,
-        call ? AbortSignal.any([timeout, call.signal, c.req.raw.signal]) : timeout,
+        call ? AbortSignal.any([call.signal, c.req.raw.signal]) : new AbortController().signal,
         id?.kind === "virt" ? (node) => id.nodes[node]?.grants ?? [] : id?.kind === "sys" && !asRoot ? "system" : undefined,
       );
       let answer;

@@ -28,6 +28,8 @@ type AgentCall = (node: string, rest: string, init: RequestInit) => Promise<Resp
 export const DISK_OVERVIEW_BYTES = 2 * 1024 * 1024;
 const MAX_MOUNTS = 64;
 const MAX_AGENT_CALLS = 8;
+const NODE_TIMEOUT_MS = 8_000;
+const QUEUE_TIMEOUT_MS = 16_000;
 const CONSUMER_BYTES = 128 * 1024;
 const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 
@@ -278,12 +280,26 @@ export async function diskOverview(
   const rowBudget = Math.floor(budget / Math.max(1, selected.length));
   const results: Awaited<ReturnType<typeof readNode>>[] = [];
   let next = 0;
-  await Promise.all(Array.from({ length: Math.min(MAX_AGENT_CALLS, selected.length) }, async () => {
-    while (next < selected.length) {
-      const i = next++;
-      results[i] = await readNode(selected[i]!, at, cfg, store, call, signal, access, rowBudget);
-    }
-  }));
-  const omittedNodes = nodes.length - selected.length;
+  // Stop starting nodes at the queue deadline. Each started node gets its full allowance.
+  let queueExpired = false;
+  const queueTimer = setTimeout(() => { queueExpired = true; }, QUEUE_TIMEOUT_MS);
+  try {
+    await Promise.all(Array.from({ length: Math.min(MAX_AGENT_CALLS, selected.length) }, async () => {
+      while (!queueExpired && !signal.aborted && next < selected.length) {
+        const i = next++;
+        const timeout = new AbortController();
+        const timer = setTimeout(() => timeout.abort(), NODE_TIMEOUT_MS);
+        try {
+          results[i] = await readNode(selected[i]!, at, cfg, store, call,
+            AbortSignal.any([signal, timeout.signal]), access, rowBudget);
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+    }));
+  } finally {
+    clearTimeout(queueTimer);
+  }
+  const omittedNodes = nodes.length - next;
   return { at, nodes: results, ...(omittedNodes ? { omittedNodes } : {}) };
 }

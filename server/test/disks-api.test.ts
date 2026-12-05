@@ -228,6 +228,28 @@ test("at most eight nodes can have pending agent calls", async (t) => {
   assert.equal(report.nodes.length, 12);
 });
 
+test("a ninth node gets its own deadline after the first eight time out", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const store = new DiskHistoryStore(":memory:", config);
+  t.after(() => store.close());
+  const nodes = Array.from({ length: 9 }, (_, i) => "node-" + i);
+  let started = 0;
+  const pending = diskOverview(nodes, when, config, store, async (node, route) => {
+    if (node !== nodes[8]) {
+      started++;
+      return new Response(new ReadableStream());
+    }
+    if (route.startsWith("/api/mounts")) return Response.json({ mounts: [mount("/data", 830)] });
+    return Response.json({ state: "not stored yet", children: [], largestChildChildren: [], truncated: false });
+  }, new AbortController().signal);
+  assert.equal(started, 8);
+  t.mock.timers.tick(8_000);
+  const report = await pending;
+  assert.ok(report.nodes.slice(0, 8).every((node) => node.error === "agent request timed out"));
+  assert.equal(report.nodes[8]?.mounts[0]?.used, 830);
+  assert.equal(report.omittedNodes, undefined);
+});
+
 test("an agent that stalls after sending headers gets a node error at the deadline", async (t) => {
   const store = new DiskHistoryStore(":memory:", config);
   t.after(() => store.close());
