@@ -4021,7 +4021,106 @@ async function verifyJobsStatus(browser) {
   }
 }
 
+async function verifyConnectionQr(browser, colorScheme) {
+  const { context, page } = await openPage(browser, {
+    viewport: colorScheme === 'dark' ? { width: 390, height: 844 } : { width: 1365, height: 900 },
+    colorScheme,
+    fixture: { status: { nodes: [{ node: nodeName, state: 'unsupported' }] }, roots: ['/work'] },
+    initScripts: [() => {
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (text) => { window.copiedUrl = text; } } });
+      Object.defineProperty(navigator.mediaDevices, 'getUserMedia', { value: async () => {
+        if (!window.cameraAllowed) throw new DOMException('Denied by fixture', 'NotAllowedError');
+        if (window.cameraAllowed === 'missing') throw new DOMException('Missing fixture camera', 'NotFoundError');
+        const canvas = document.createElement('canvas');
+        const image = window.cameraImage ? new Image() : null;
+        if (image) {
+          image.src = window.cameraImage;
+          await image.decode();
+          canvas.width = image.naturalWidth;
+          canvas.height = image.naturalHeight;
+        }
+        const stream = canvas.captureStream(1);
+        window.cameraTrack = stream.getVideoTracks()[0];
+        const context = canvas.getContext('2d');
+        if (image) context.drawImage(image, 0, 0);
+        else context.fillRect(0, 0, 20, 20);
+        return stream;
+      } });
+    }],
+  });
+  const openNav = async () => {
+    const button = page.getByRole('button', { name: 'Open navigation' });
+    if (await button.isVisible()) await button.click();
+  };
+  try {
+    await openNav();
+    await page.getByRole('button', { name: 'Share server' }).click();
+    const share = page.getByRole('dialog', { name: 'Share server' });
+    const image = share.getByRole('img', { name: /^QR code for / });
+    await image.evaluate((img) => img.decode());
+    const bounds = await image.boundingBox();
+    assert.ok(bounds && bounds.width >= 220 && Math.abs(bounds.width - bounds.height) < 1,
+      `a large square QR fits the share panel: ${JSON.stringify(bounds)}`);
+    await share.getByRole('button', { name: 'Copy URL' }).click();
+    assert.equal(await page.evaluate(() => window.copiedUrl), new URL('/', baseURL).href);
+    await page.screenshot({ path: resolve(evidenceDir, `connection-share-${colorScheme}.png`), animations: 'disabled' });
+    assert.equal(new URL(page.url()).pathname, '/connections/share/server');
+    await page.goBack();
+    await share.waitFor({ state: 'detached' });
+    await page.goForward();
+    await share.waitFor();
+    await share.getByRole('button', { name: 'Close' }).click();
+    await share.waitFor({ state: 'detached' });
+    if (colorScheme === 'dark') return;
+
+    await page.getByRole('button', { name: 'Node health' }).click();
+    await page.getByRole('button', { name: `Share ${nodeName}` }).click();
+    const deviceShare = page.getByRole('dialog', { name: 'Share device' });
+    const deviceQr = deviceShare.getByRole('img', { name: `QR code for ${nodeName}` });
+    const data = await deviceQr.getAttribute('src');
+    const deviceUrl = new URL('/devices/~' + nodeName, baseURL).href;
+    assert.equal(await deviceShare.getByRole('textbox', { name: 'URL' }).inputValue(), deviceUrl);
+    await page.goto(page.url());
+    await deviceQr.waitFor();
+    await page.keyboard.press('Escape');
+    await deviceShare.waitFor({ state: 'detached' });
+    await page.getByRole('button', { name: 'Add by QR' }).click();
+    const scan = page.getByRole('dialog', { name: 'Add by QR' });
+    const upload = scan.getByLabel('Upload QR image');
+    await upload.setInputFiles({ name: 'device.gif', mimeType: 'image/gif', buffer: Buffer.from(data.split(',')[1], 'base64') });
+    await scan.getByRole('button', { name: 'Save connection' }).click();
+    const saved = scan.getByRole('link', { name: nodeName });
+    assert.equal(await saved.getAttribute('href'), deviceUrl);
+    await scan.getByRole('button', { name: 'Start camera' }).click();
+    await scan.getByRole('alert').getByText(/Camera access was denied/).waitFor();
+    await page.evaluate(() => { window.cameraAllowed = 'missing'; });
+    await scan.getByRole('button', { name: 'Start camera' }).click();
+    await scan.getByRole('alert').getByText(/No camera was found/).waitFor();
+    await page.reload();
+    await saved.waitFor();
+    await page.screenshot({ path: resolve(evidenceDir, 'connection-scan.png'), animations: 'disabled' });
+    await page.evaluate((image) => { window.cameraAllowed = true; window.cameraImage = image; }, data);
+    await scan.getByRole('button', { name: 'Start camera' }).click();
+    await scan.getByRole('button', { name: 'Save connection' }).waitFor();
+    await page.waitForFunction(() => window.cameraTrack?.readyState === 'ended');
+    await scan.getByRole('button', { name: 'Discard' }).click();
+    await page.evaluate(() => { window.cameraImage = null; });
+    await scan.getByRole('button', { name: 'Start camera' }).click();
+    await page.waitForFunction(() => window.cameraTrack?.readyState === 'live');
+    await scan.getByRole('button', { name: 'Close' }).click();
+    await page.waitForFunction(() => window.cameraTrack?.readyState === 'ended');
+    await page.goto(deviceUrl);
+    await page.waitForFunction((name) => {
+      const state = new URL(location.href).searchParams.get('s');
+      return state && JSON.parse(state).t.n === name && JSON.parse(state).t.p === '/work';
+    }, nodeName);
+  } finally {
+    await context.close();
+  }
+}
+
 const allChecks = [
+  ...['light', 'dark'].map((scheme) => [`connection QR panels (${scheme})`, (browser) => verifyConnectionQr(browser, scheme)]),
   ...['light', 'dark'].flatMap((scheme) => [1440, 390].map((width) => [
     `grouped storage ${width}px ${scheme}`, (browser) => verifyGroupedStorage(browser, width, scheme),
   ])),

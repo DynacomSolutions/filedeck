@@ -1,0 +1,53 @@
+.connection-panel {
+  box-sizing: border-box;
+  width: min(30rem, calc(100% - 1rem));
+  max-height: calc(100% - 1rem);
+  margin: auto;
+  padding: clamp(0.75rem, 3vw, 1.5rem);
+  overflow: auto;
+  color: var(--fg);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 0.75rem;
+}
+.connection-panel::backdrop { background: rgb(0 0 0 / 55%); }
+.connection-panel > header,
+.connection-actions,
+.connection-list li {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.625rem;
+}
+.connection-panel > header { justify-content: space-between; }
+.connection-panel h2, .connection-panel h3 { margin: 0; }
+.connection-panel h3 { margin-top: 1.25rem; }
+.connection-panel button, .connection-panel input { min-height: 2.75rem; }
+.connection-panel button { padding-inline: 0.75rem; }
+.connection-actions > input { flex: 1; min-width: 10ch; }
+.connection-panel label, .connection-name dt { display: block; font-weight: 600; }
+.connection-name dd { margin: 0; overflow-wrap: anywhere; }
+.connection-qr {
+  display: block;
+  width: min(100%, 20rem);
+  aspect-ratio: 1;
+  margin: 1rem auto 0;
+  background: white;
+  image-rendering: pixelated;
+}
+.connection-image-inputs { display: grid; gap: 0.5rem; margin-top: 0.75rem; }
+.connection-image-inputs input { display: block; box-sizing: border-box; width: 100%; }
+.connection-camera { display: block; width: 100%; max-height: 40dvh; margin-top: 0.75rem; background: black; }
+.connection-candidate, .connection-list li {
+  margin-top: 0.75rem;
+  padding: 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+}
+.connection-list { list-style: none; padding: 0; }
+.connection-list li > div { flex: 1; min-width: 0; }
+.connection-address { display: block; overflow-wrap: anywhere; }
+.connection-candidate .connection-actions { margin-top: 0.5rem; }
+.connection-nav { display: flex; flex-wrap: wrap; gap: 0.25rem; }
+.connection-nav > button { flex: 1; min-height: 2.75rem; padding-inline: 0.35rem; }
+.status-share { margin-inline-start: auto; min-height: 2.75rem; }
