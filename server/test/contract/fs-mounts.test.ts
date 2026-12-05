@@ -105,6 +105,40 @@ contractTest("a host table lists its real mounts, with sizes, sorted by mount po
   }),
 );
 
+contractTest("mount usage includes completed stored disk bytes and never starts a scan", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fd-mounts-walked-"));
+  const table = path.join(dir, "mounts");
+  fs.writeFileSync(table, "/dev/a /volume ext4 rw 0 0\n/dev/b /cold ext4 rw 0 0\n");
+  try {
+    await withAgent({
+      setup: (root) => {
+        folders(root, "volume", "cold");
+        fs.writeFileSync(path.join(root, "volume/data"), "data");
+      },
+      prefix: "fd-mounts-",
+      env: { FILEDECK_PROC_MOUNTS: table, FILEDECK_INDEX_DIR: dir, FILEDECK_DU_WAIT_MS: "60000" },
+    }, async (app) => {
+      const read = async () => (await getJson(app, "/api/mounts?all=1")).body.mounts;
+      const absent = (mount: object) => {
+        for (const key of ["walkedBytes", "walkedAt", "unaccountedBytes"]) assert.ok(!(key in mount), key);
+      };
+      for (const mount of await read()) absent(mount);
+      assert.deepEqual((await getJson(app, "/api/jobs")).body.jobs, []);
+      const scan = await getJson(app, "/api/du?path=/volume&depth=0&oneFileSystem=1");
+      assert.equal(scan.status, 200);
+      const [entry] = scan.body.entries;
+      const [cold, volume] = await read();
+      assert.equal(cold.mountpoint, "/cold");
+      absent(cold);
+      assert.equal(volume.walkedBytes, entry.diskBytes);
+      assert.equal(volume.walkedAt, entry.scannedAt);
+      assert.equal(volume.unaccountedBytes, Math.max(0, volume.used - volume.walkedBytes));
+    });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 contractTest("stacked mounts: the last one is the visible one, at the place of the first; a pseudo filesystem on top hides a real one", () =>
   withTable(["/dev/a / ext4 rw 0 0", "/dev/b /srv ext4 rw 0 0", "/dev/c /srv xfs rw 0 0", "/dev/a /alias ext4 rw 0 0", "/dev/a /x ext4 rw 0 0", "proc /x proc rw 0 0", ""].join("\n"), ["srv", "alias", "x"], {}, (mounts) => {
     assert.deepEqual(mounts.map((m) => [m.mountpoint, m.device, m.fstype]), [["/", "/dev/a", "ext4"], ["/alias", "/dev/a", "ext4"], ["/srv", "/dev/c", "xfs"]]);

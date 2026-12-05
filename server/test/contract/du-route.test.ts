@@ -2,6 +2,7 @@ import { before, after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { agentUnderTest, contractTest, dropFixtureRoot, fixtureRoot } from "./agent-under-test.ts";
 
 // The du route and the folder size store, at HTTP level: the route cases of test/size-store.test.ts, size-store-depth.test.ts and
@@ -19,7 +20,7 @@ before(() => {
 });
 after(() => dropFixtureRoot(tmp));
 
-type Entry = { path: string; type: string; bytes: number; diskBytes: number; files: number; dirs: number; scannedAt?: number; partial?: boolean };
+type Entry = { path: string; mount: string; type: string; bytes: number; diskBytes: number; files: number; dirs: number; scannedAt?: number; partial?: boolean };
 type Du = { path: string; entries: Entry[]; cached: boolean; truncated: boolean; watched: boolean; stale?: boolean; partial?: boolean; ageMs?: number; refreshJobId?: string; error?: string };
 const idxDir = () => fs.mkdtempSync(path.join(path.dirname(tmp), "filedeck-du-idx-"));
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -59,7 +60,7 @@ contractTest("GET /api/du: shape, depth, files with all=1, cached flag, validati
     assert.equal((await get("path=/a&depth=65")).status, 400);
     assert.equal((await get("path=/a&depth=x")).status, 400);
     assert.equal((await get("path=/a&depth=1.5")).status, 400);
-    for (const k of ["all", "fresh", "cachedOnly"]) assert.equal((await get(`path=/a&${k}=2`)).status, 400, k);
+    for (const k of ["all", "fresh", "cachedOnly", "oneFileSystem"]) assert.equal((await get(`path=/a&${k}=2`)).status, 400, k);
     assert.equal((await get("path=/../x")).status, 400);
     assert.equal((await get("path=/nope")).status, 404);
     assert.equal((await get("path=/a/f.txt")).status, 400, "a file is not a folder");
@@ -83,6 +84,65 @@ contractTest("GET /api/du: shape, depth, files with all=1, cached flag, validati
   }
 });
 
+contractTest("oneFileSystem keeps a same-device bind, omits another mount and rejects legacy totals without a device", async () => {
+  const idx = idxDir();
+  const table = path.join(idx, "mounts");
+  const env = { FILEDECK_INDEX_DIR: idx, FILEDECK_PROC_MOUNTS: table, FILEDECK_DU_WAIT_MS: "60000" };
+  fs.writeFileSync(path.join(idx, "mountinfo"), [
+    "1 0 8:1 / / rw - ext4 /dev/root rw",
+    "2 1 8:1 /subtree /disks/bind rw - ext4 /dev/root rw",
+    "3 1 8:2 / /disks/foreign rw - ext4 /dev/foreign rw",
+  ].join("\n"));
+  fs.mkdirSync(path.join(tmp, "disks/bind"), { recursive: true });
+  fs.writeFileSync(path.join(tmp, "disks/bind/file"), "abc");
+  const first = await agentUnderTest({ root: tmp, env });
+  try {
+    const scanned = await first.request("/api/du?path=/disks&fresh=1");
+    assert.equal(scanned.status, 200);
+    assert.equal((await scanned.json() as Du).entries[0]!.bytes, 3);
+    await first.close();
+    // Record a boundary as the walk would on another device. The fixture
+    // needs no privileged mount operation and both agents read the same store.
+    const db = new DatabaseSync(path.join(idx, "sizes-t.db"));
+    try {
+      db.exec("PRAGMA busy_timeout = 5000");
+      db.exec("INSERT INTO mountpoints (path, parent, dev) VALUES ('/disks/foreign', '/disks', 123456)");
+      db.exec("UPDATE sizes SET own_mounts = 1 WHERE path = '/disks'");
+      db.exec("UPDATE sizes SET dev = NULL WHERE path = '/disks/bind'");
+    } finally {
+      db.close();
+    }
+    const second = await agentUnderTest({ root: tmp, env });
+    try {
+      const get = (query: string) => second.request(`/api/du?cachedOnly=1&depth=2&all=1&${query}`);
+      // Legacy rows can still be read when asked for directly.
+      const stored = await get("path=/disks/bind");
+      assert.equal(stored.status, 200);
+      assert.equal((await stored.json() as Du).entries[0]!.bytes, 3);
+      const legacy = await get("path=/disks/bind&oneFileSystem=1");
+      assert.equal(legacy.status, 409);
+      assert.match((await legacy.json() as { error: string }).error, /device ID.*--fresh/);
+      const rescanned = await second.request("/api/du?path=/disks/bind&fresh=1&oneFileSystem=1");
+      assert.equal(rescanned.status, 200);
+      assert.equal((await rescanned.json() as Du).entries[0]!.mount, "/disks/bind");
+
+      const normal = await (await get("path=/disks")).json() as Du;
+      assert.ok(normal.entries.some((e) => e.type === "mount" && e.mount === "/disks/foreign"));
+      const one = await get("path=/disks&oneFileSystem=1");
+      assert.equal(one.status, 200);
+      const { entries } = await one.json() as Du;
+      assert.deepEqual(entries.map(({ path, mount }) => [path, mount]), [
+        ["/disks", "/"], ["/disks/bind", "/disks/bind"], ["/disks/bind/file", "/disks/bind"],
+      ]);
+      assert.equal(entries[0]!.bytes, 3);
+    } finally {
+      await second.close();
+    }
+  } finally {
+    await first.close();
+    fs.rmSync(idx, { recursive: true, force: true });
+  }
+});
 contractTest("GET /api/du?cachedOnly=1 answers from the store, says stale and never scans", async () => {
   fs.mkdirSync(path.join(tmp, "co/sub"), { recursive: true });
   fs.writeFileSync(path.join(tmp, "co/sub/f"), "abc");

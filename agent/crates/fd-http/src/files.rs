@@ -86,20 +86,54 @@ fn read_only_routes() -> Router<AppState> {
 
 #[derive(Serialize)]
 struct MountsOut {
-    mounts: Vec<fd_fs::Mount>,
+    mounts: Vec<MountWithWalk>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MountWithWalk {
+    #[serde(flatten)]
+    mount: fd_fs::Mount,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    walked_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    walked_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unaccounted_bytes: Option<u64>,
 }
 
 async fn mounts(State(s): State<AppState>, Query(q): Params) -> Response {
     let i = s.inner.clone();
     let all = param(&q, "all") == Some("1");
     let r = blocking(move || {
-        Ok(fd_fs::list_mounts(
-            &i.root,
-            &i.mounts,
-            &i.read_only,
-            all,
-            &i.kubelet_pods_dir,
-        ))
+        let mounts = fd_fs::list_mounts(&i.root, &i.mounts, &i.read_only, all, &i.kubelet_pods_dir);
+        Ok(mounts
+            .into_iter()
+            .map(|mount| {
+                let row = mount.identity.and_then(|(dev, ino)| {
+                    i.sizes
+                        .as_ref()?
+                        .store
+                        .tree_top(&mount.mountpoint)
+                        .ok()
+                        .flatten()
+                        .filter(|r| {
+                            !r.partial
+                                && r.scanned_at > 0
+                                && dev != 0
+                                && r.dev == dev as f64
+                                && r.ino == ino as f64
+                        })
+                });
+                let walked_bytes = row.as_ref().map(|r| u64::try_from(r.tot.disk).unwrap_or(0));
+                MountWithWalk {
+                    unaccounted_bytes: walked_bytes.map(|bytes| mount.used.saturating_sub(bytes)),
+                    walked_at: row.map(|r| r.scanned_at),
+                    walked_bytes,
+                    mount,
+                }
+            })
+            .collect())
     })
     .await;
     match r {

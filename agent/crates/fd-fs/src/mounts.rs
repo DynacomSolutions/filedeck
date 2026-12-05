@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -31,6 +32,8 @@ pub struct Mount {
     /// A mount under a container runtime folder, included on request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime: Option<bool>,
+    #[serde(skip)]
+    pub identity: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -315,7 +318,14 @@ pub fn is_read_only(prefixes: &[String], mountpoint: &str) -> bool {
     prefixes.iter().any(|p| p == "/" || under(mountpoint, p))
 }
 
-fn sizes(path: &Path, network: bool) -> Option<Result<(u64, u64, u64), ()>> {
+struct Space {
+    total: u64,
+    free: u64,
+    used: u64,
+    identity: Option<(u64, u64)>,
+}
+
+fn sizes(path: &Path, network: bool, identity: bool) -> Option<Result<Space, ()>> {
     let probe = move |p: PathBuf| {
         statvfs(&p).ok().map(|s| {
             let unit = if s.f_frsize == 0 {
@@ -324,11 +334,15 @@ fn sizes(path: &Path, network: bool) -> Option<Result<(u64, u64, u64), ()>> {
                 s.f_frsize
             };
             let total = s.f_blocks.saturating_mul(unit);
-            (
+            let identity = identity
+                .then(|| std::fs::metadata(&p).ok().map(|m| (m.dev(), m.ino())))
+                .flatten();
+            Space {
                 total,
-                s.f_bavail.saturating_mul(unit),
-                total.saturating_sub(s.f_bfree.saturating_mul(unit)),
-            )
+                free: s.f_bavail.saturating_mul(unit),
+                used: total.saturating_sub(s.f_bfree.saturating_mul(unit)),
+                identity,
+            }
         })
     };
     if !network {
@@ -348,9 +362,9 @@ fn sizes(path: &Path, network: bool) -> Option<Result<(u64, u64, u64), ()>> {
 
 /// Capacity and used bytes of the file system under `path`, as `statvfs` counts them. `None` when it cannot be read.
 pub fn space_of(path: &Path) -> Option<(u64, u64)> {
-    sizes(path, false)
+    sizes(path, false, false)
         .and_then(Result::ok)
-        .map(|(total, _free, used)| (total, used))
+        .map(|s| (s.total, s.used))
 }
 
 /// Whether a file system type is a network or FUSE one.
@@ -434,6 +448,22 @@ fn system_mount_info(root: &str, source: &MountSource) -> Vec<MountIdentity> {
     Vec::new()
 }
 
+/// Mount paths for `du`, including binds and runtime mounts.
+pub fn du_mount_points(root: &str, source: &MountSource) -> std::collections::HashSet<String> {
+    let info = system_mount_info(root, source);
+    if !info.is_empty() {
+        return info.into_iter().map(|m| m.mountpoint).collect();
+    }
+    let raw = match &source.table {
+        Some(table) => read_table(root, table),
+        #[cfg(target_os = "macos")]
+        None => rebase(system_table(root), root),
+        #[cfg(not(target_os = "macos"))]
+        None => system_table(root),
+    };
+    raw.into_iter().map(|m| m.mountpoint).collect()
+}
+
 /// Include one mount per filesystem. Without mountinfo, use the existing table, including APFS volumes on macOS.
 pub fn list_mounts(
     root: &str,
@@ -499,6 +529,7 @@ pub fn list_mounts(
     let mut out = Vec::new();
     for (m, runtime) in selected {
         let kind = network_kind(&m.fstype);
+        let identifiable = !PSEUDO.contains(&m.fstype.as_str());
         let real = if root == "/" {
             PathBuf::from(&m.mountpoint)
         } else {
@@ -516,12 +547,14 @@ pub fn list_mounts(
             unreachable: None,
             read_only: is_read_only(read_only, &m.mountpoint).then_some(true),
             runtime: runtime.then_some(true),
+            identity: None,
         };
-        match sizes(&real, kind.is_some()) {
-            Some(Ok((total, free, used))) => out.push(Mount {
-                total,
-                free,
-                used,
+        match sizes(&real, kind.is_some(), identifiable) {
+            Some(Ok(s)) => out.push(Mount {
+                total: s.total,
+                free: s.free,
+                used: s.used,
+                identity: s.identity,
                 ..base
             }),
             Some(Err(())) => out.push(Mount {

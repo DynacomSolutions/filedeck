@@ -18,6 +18,22 @@ filedeck cp [-r] [--progress] node:/path local
 
 Paths are `node:/path`, where `node` is a node name from the sidebar.
 
+## Mount usage API
+
+Use `GET /api/nodes/<node>/api/mounts` on the hub or `GET /api/mounts` on the agent.
+Add `?all=1` to include runtime mounts. The existing usage fields use bytes.
+
+When a completed stored scan matches the current filesystem at a mount point, the mount also has these fields.
+
+| Field | Meaning |
+|---|---|
+| `walkedBytes` | Allocated bytes counted by the folder walk on that filesystem |
+| `walkedAt` | Time of the stored result in milliseconds since the Unix epoch |
+| `unaccountedBytes` | Current used bytes minus `walkedBytes`, with a minimum of zero |
+
+The route reads the size store and never starts a scan. All three fields are absent without a matching completed scan.
+The gap can include deleted but open files, space held by other mounts, or data not scanned yet.
+
 ## Resume and checks
 
 `cp` and `cat` use `Range` requests.

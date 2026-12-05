@@ -9,6 +9,7 @@
         "watched": false,
         "entries": [
           {
+            "mount": "/",
             "path": "/deep",
             "type": "dir",
             "bytes": 820,
@@ -27,6 +28,7 @@
         "watched": false,
         "entries": [
           {
+            "mount": "/",
             "path": "/deep",
             "type": "dir",
             "bytes": 820,
@@ -34,6 +36,7 @@
             "dirs": 40
           },
           {
+            "mount": "/",
             "path": "/deep/l",
             "type": "dir",
             "bytes": 820,
@@ -52,6 +55,7 @@
         "watched": false,
         "entries": [
           {
+            "mount": "/",
             "path": "/deep",
             "type": "dir",
             "bytes": 820,
@@ -59,6 +63,7 @@
             "dirs": 40
           },
           {
+            "mount": "/",
             "path": "/deep/l",
             "type": "dir",
             "bytes": 820,
@@ -66,6 +71,7 @@
             "dirs": 39
           },
           {
+            "mount": "/",
             "path": "/deep/l/l",
             "type": "dir",
             "bytes": 819,
@@ -73,6 +79,7 @@
             "dirs": 38
           },
           {
+            "mount": "/",
             "path": "/deep/l/l/l",
             "type": "dir",
             "bytes": 817,
@@ -91,6 +98,7 @@
         "watched": false,
         "entries": [
           {
+            "mount": "/",
             "path": "/deep",
             "type": "dir",
             "bytes": 820,
@@ -98,6 +106,7 @@
             "dirs": 40
           },
           {
+            "mount": "/",
             "path": "/deep/l",
             "type": "dir",
             "bytes": 820,
@@ -105,6 +114,7 @@
             "dirs": 39
           },
           {
+            "mount": "/",
             "path": "/deep/l/f1",
             "type": "file",
             "bytes": 1,
@@ -112,6 +122,7 @@
             "dirs": 0
           },
           {
+            "mount": "/",
             "path": "/deep/l/l",
             "type": "dir",
             "bytes": 819,
@@ -130,6 +141,7 @@
         "watched": false,
         "entries": [
           {
+            "mount": "/",
             "path": "/deep",
             "type": "dir",
             "bytes": 820,
@@ -137,6 +149,7 @@
             "dirs": 40
           },
           {
+            "mount": "/",
             "path": "/deep/l",
             "type": "dir",
             "bytes": 820,

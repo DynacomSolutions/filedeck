@@ -46,6 +46,7 @@ import { sizeExcluder } from "./size-exclude.ts";
 import { journalLimit } from "./events/journal.ts";
 import { ownState } from "./events/own-state.ts";
 import { sizeGaugeLines } from "./size-gauges.ts";
+import { withWalkedMount, type Mount } from "./mounts.ts";
 import { PodWatch, inClusterOpener } from "./pod-watch.ts";
 import { eventMetrics } from "./events/metrics.ts";
 import { leaveBounded } from "./events/leave.ts";
@@ -140,6 +141,20 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   app.use("*", audit(`agent:${cfg.node}`, auditSink));
   app.use("*", (_c, next) => withReadOnly(cfg.root, cfg.readOnly, next)); // the pinned operations re-check where their descriptors really point
   app.use("*", readOnlyGuard(cfg.root, cfg.readOnly));
+  app.use("/api/mounts", async (c, next) => {
+    await next();
+    if (c.req.method !== "GET" || !c.res.ok) return;
+    // The worker still chooses which mounts the account can see. Add stored
+    // totals only for directories it can list, as on the folder size route.
+    const response = c.res;
+    const { mounts } = await response.json() as { mounts: Mount[] };
+    const allowed = await access?.canList?.(c, mounts.map((m) => m.mountpoint)).catch(() => []);
+    const enriched = await Promise.all(mounts.map((m, i) => !allowed || allowed[i]
+      ? withWalkedMount(cfg.root, m, (p) => sizes.treeTop(p)) : m));
+    const headers = new Headers(response.headers);
+    headers.delete("content-length");
+    c.res = Response.json({ mounts: enriched }, { headers });
+  });
   // sign-in on: from here on, only the root process's own routes are served in this process. The checks above still run as root first
   // (so `readOnlyGuard` answers for read-only volumes before the worker is asked; see workerGate).
   if (pool && accounts && specs) app.use("*", workerGate(cfg, { pool, accounts, spec: specs.spec, workers }));
@@ -527,7 +542,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
     await leave();
     files.close();
     dirs.close();
-    sizes.close(); // (the bus was closed by leave(), once: a second close would write the journal's `meta.json` after the next process took the lease)
+    await sizes.close(); // Wait for the SQLite connections to close.
   };
 
   return app;

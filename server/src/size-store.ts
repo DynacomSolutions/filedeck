@@ -2879,7 +2879,7 @@ export class SizeStore {
    * what it counted so far stands in for them (`partial: true` on the entry and in the result). Mount points are entries of type "mount" with the size of their own
    * scan when there is one; they are never part of a folder's totals.
    */
-  async treeEach(virtual: string, depth: number, all: boolean, emit: (e: DuEntry) => void | Promise<void>): Promise<{ found: boolean; truncated: boolean; partial: boolean }> {
+  async treeEach(virtual: string, depth: number, all: boolean, emit: (e: DuEntry) => void | Promise<void>, oneFileSystem = false): Promise<{ found: boolean; truncated: boolean; partial: boolean }> {
     const top = await this.treeTop(virtual);
     if (!top) return { found: false, truncated: false, partial: false };
     let budget = this.o.maxEntries;
@@ -2947,7 +2947,7 @@ export class SizeStore {
       };
       const extras = async (r: Row & { partial?: boolean }) => {
         if (all) await this.filesEach(r.path, out);
-        if (r.partial || r.own.mounts > 0) {
+        if (!oneFileSystem && (r.partial || r.own.mounts > 0)) {
           const ms = (await this.read("mountsOf", SQL.mountsOf, [r.path, MOUNTS_PER_DIR], [])) ?? [];
           for (const m of ms)
             await out({

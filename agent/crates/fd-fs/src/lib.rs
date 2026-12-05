@@ -21,7 +21,7 @@ pub use file::{
 };
 pub use list::{FIRST_BATCH, Listing, MAX_LIST, Scan, list, scan};
 pub use mounts::{
-    Mount, MountEntry, MountSource, is_network_fs, is_read_only, list_mounts, mount_entries,
-    parse_mac_mount, parse_mounts, space_of,
+    Mount, MountEntry, MountSource, du_mount_points, is_network_fs, is_read_only, list_mounts,
+    mount_entries, parse_mac_mount, parse_mounts, space_of,
 };
 pub use resolve::{MAX_LINKS, Resolved, Root, resolve_read, resolve_write};

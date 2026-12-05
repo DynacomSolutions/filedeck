@@ -96,6 +96,7 @@ struct Reader<'a> {
     budget: usize,
     partial: bool,
     all: bool,
+    one_file_system: bool,
     depth: i64,
     base: i64,
     top: Row,
@@ -169,7 +170,7 @@ impl Reader<'_> {
         if self.all {
             self.files_each(&r.path)?;
         }
-        if r.partial || r.own.mounts > 0 {
+        if !self.one_file_system && (r.partial || r.own.mounts > 0) {
             let ms: Vec<(String, Option<i64>, i64, i64, i64, i64)> = self.s.read(|c| {
                 let mut st = c.prepare_cached(SQL_MOUNTS_OF)?;
                 let rows = st.query_map(params![r.path, MOUNTS_PER_DIR], |x| {
@@ -242,6 +243,7 @@ impl Store {
         virtual_path: &str,
         depth: u32,
         all: bool,
+        one_file_system: bool,
         emit: &mut Emit<'_>,
     ) -> Result<TreeEnd, StoreError> {
         let Some(top) = self.tree_top(virtual_path)? else {
@@ -264,6 +266,7 @@ impl Store {
             budget: self.opts.max_entries,
             partial: false,
             all,
+            one_file_system,
             depth: i64::from(depth),
             base,
             top,

@@ -70,10 +70,10 @@ run against the TS agent only until the Rust agent has them.
 | `fs-list-scale.test.ts` | a folder of 50 020 names: the 20 000 cap, batches, the done line (`scale-readdir.test.ts`) |
 | `fs-transfer-paging.test.ts` | what the hub's copy and move jobs need from a node: pages, links, ranges, unreadable items (`transfer-paging.test.ts`) |
 | `fs-read.test.ts` | `read`, `download` and `text`: headers, ranges, HEAD, limits, special files |
-| `fs-mounts.test.ts` | `/api/mounts` from a mount table given by `FILEDECK_PROC_MOUNTS` (`mounts.test.ts`) |
+| `fs-mounts.test.ts` | `/api/mounts` from a fixture mount table, including runtime mounts and completed stored usage (`mounts.test.ts`) |
 | `fs-golden.test.ts` | 48 answers of the file routes on one fixture tree, recorded from the TS agent |
 
-| `du-route.test.ts` | `GET /api/du`: shape, depth, `all`, `cachedOnly`, the cached flag, validation, changes, the entry cap, the depth limit, wide folders, path order (`size-store.test.ts`, `size-store-depth.test.ts`, `size-store-stream.test.ts`) |
+| `du-route.test.ts` | `GET /api/du`: shape, depth, `all`, `cachedOnly`, `oneFileSystem`, legacy device IDs, validation, changes, limits, wide folders and path order |
 | `du-jobs.test.ts` | `refresh=auto`, the job view, the long poll, cancel and dismiss, vanished folders, the replay of a du (`size-store-fresh-api.test.ts`, `jobs-abandon.test.ts`, `size-store-rounds.test.ts`) |
 | `du-queue.test.ts` | a queued du job that nobody asks about is forgotten, a live scan of an overlapping folder gives a `stale` answer, 202 and the repeat (needs a scan that lasts: a big tree) |
 | `du-golden.test.ts` | the du answers of five fixture trees equal the JSON in `server/test/contract/golden/du/`, captured from the TS agent |

@@ -1,5 +1,7 @@
+import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { promisify } from "node:util";
 
 export interface Mount {
   device: string;
@@ -18,6 +20,9 @@ export interface Mount {
   readOnly?: boolean;
   /** A mount under a container runtime folder, included on request. */
   runtime?: true;
+  walkedBytes?: number;
+  walkedAt?: number;
+  unaccountedBytes?: number;
 }
 
 const NET_FS: Record<string, string> = {
@@ -70,6 +75,45 @@ type RawMount = Pick<Mount, "device" | "mountpoint" | "fstype" | "runtime">;
 
 function under(mountpoint: string, prefix: string): boolean {
   return mountpoint === prefix || mountpoint.startsWith(prefix + "/");
+}
+
+/** Unfiltered mount paths, including binds and runtime mounts. Paths use the agent's root. */
+export async function duMountPoints(root: string, procMounts: string): Promise<Set<string>> {
+  const info = parseMountInfo(await readMountInfoText(root, procMounts));
+  if (info.size) return new Set(info.keys());
+  const table = parseMountTable(await readMountTable(root, procMounts));
+  if (table.length || process.platform !== "darwin" || procMounts !== (root === "/" ? "/proc/mounts" : `${root}/proc/1/mounts`))
+    return new Set(table.map((m) => m.mountpoint));
+  const { stdout } = await promisify(execFile)("/sbin/mount").catch(() => ({ stdout: "" }));
+  return new Set(stdout.split("\n").flatMap((line) => {
+    const point = /^.*? on (.*) \([^()]*\)$/.exec(line)?.[1];
+    if (!point) return [];
+    if (root === "/") return [point];
+    return under(point, root) ? [point.slice(root.length) || "/"] : [];
+  }));
+}
+
+export function mountOf(points: ReadonlySet<string>, virtual: string): string {
+  while (virtual !== "/" && !points.has(virtual)) virtual = path.posix.dirname(virtual);
+  return virtual;
+}
+
+async function probeMount<T>(network: boolean, read: Promise<T>): Promise<T> {
+  if (!network) return read;
+  let deadline: NodeJS.Timeout | undefined;
+  return Promise.race([read, new Promise<never>((_, reject) => {
+    deadline = setTimeout(() => reject(new Error("timeout")), 3000).unref();
+  })]).finally(() => clearTimeout(deadline));
+}
+
+/** Read the current mount identity only when there is a completed size to match against it. */
+export async function withWalkedMount(root: string, mount: Mount, read: (p: string) => Promise<{ dev: number; ino: number; scanned_at: number; tot: { disk: number }; partial?: boolean } | undefined>): Promise<Mount> {
+  if (mount.unreachable || PSEUDO.has(mount.fstype)) return mount;
+  const row = await read(mount.mountpoint).catch(() => undefined);
+  if (!row || row.partial || !row.scanned_at || !row.dev) return mount;
+  const stat = await probeMount(mount.network, fs.stat(path.join(root, mount.mountpoint))).catch(() => undefined);
+  if (!stat || stat.dev !== row.dev || stat.ino !== row.ino) return mount;
+  return { ...mount, walkedBytes: row.tot.disk, walkedAt: row.scanned_at, unaccountedBytes: Math.max(0, mount.used - row.tot.disk) };
 }
 
 function normallyVisible(m: RawMount): boolean {
@@ -256,8 +300,7 @@ async function mountSizes(root: string, mounts: RawMount[]): Promise<Mount[]> {
     try {
       const real = path.join(root, m.mountpoint);
       // A dead NFS/SMB server can hang statfs for minutes; show the mount as unreachable instead of blocking the list.
-      let deadline: NodeJS.Timeout | undefined;
-      const s = kind ? await Promise.race([fs.statfs(real), new Promise<never>((_, rej) => (deadline = setTimeout(() => rej(new Error("timeout")), 3000)).unref())]).finally(() => clearTimeout(deadline)) : await fs.statfs(real);
+      const s = await probeMount(!!kind, fs.statfs(real));
       const total = s.blocks * s.bsize;
       res.push({ ...fields, ...label, total, free: s.bavail * s.bsize, used: total - s.bfree * s.bsize, ...marker });
     } catch (e) {

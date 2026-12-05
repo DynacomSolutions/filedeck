@@ -9,6 +9,7 @@ export interface DuOptions {
   human: boolean;
   depth: number | undefined;
   all: boolean;
+  oneFileSystem: boolean;
   apparent: boolean;
   fresh: boolean;
   json: boolean;
@@ -24,17 +25,18 @@ export interface DuOptions {
 /** Default cap in seconds for following a scan; `--timeout 0` removes it. */
 export const DEFAULT_TIMEOUT = 600;
 
-export const USAGE = `usage: filedeck du [-s] [-h] [-d N] [-a] [--apparent-size] [--fresh | --cached] [--json] [--timeout SECONDS] node:/path...
+export const USAGE = `usage: filedeck du [-s] [-h] [-d N] [-a] [-x] [--apparent-size] [--fresh | --cached] [--json] [--timeout SECONDS] node:/path...
   -s, --summarize     only a total for each argument (same as -d 0)
   -h, --human-readable  sizes like 1.5K, 23M
   -d, --max-depth=N   print entries only N or fewer levels below the argument (0 to 64)
   -a, --all           also print files
+  -x, --one-file-system  stay on the argument's filesystem and omit other mounts
       --apparent-size print apparent sizes (bytes) instead of disk usage
       (default)       answer from stored sizes at once; if they are out of date, the hub also starts one background scan (not waited for)
       --fresh         wait for a walk: re-read every folder instead of reusing stored sizes
       --cached        answer from stored sizes only; never starts a scan (reports folders that are not stored)
       --refresh-auto  accepted; the same as the default
-      --json          print the hub's answer as JSON
+      --json          print the hub's answer as JSON, with the mount point for each entry
       --timeout SECONDS  give up after this long in total (default: 600; 0 follows a live job until it ends)
 environment: FILEDECK_URL (hub base URL, default https://files.dynacom.dev), FILEDECK_TOKEN (read-only API token) or FILEDECK_TOKEN_FILE (file that holds it)
             in a pod the token is optional: it is /var/run/secrets/filedeck/token (a projected ServiceAccount token)
@@ -43,7 +45,7 @@ exit status: 0 success, 1 an argument failed, 2 usage or configuration error, 13
 export class UsageError extends Error {}
 
 export function parseArgs(argv: string[]): DuOptions {
-  const o: DuOptions = { summarize: false, human: false, depth: undefined, all: false, apparent: false, fresh: false, cached: false, refreshAuto: false, json: false, timeout: DEFAULT_TIMEOUT, targets: [] };
+  const o: DuOptions = { summarize: false, human: false, depth: undefined, all: false, oneFileSystem: false, apparent: false, fresh: false, cached: false, refreshAuto: false, json: false, timeout: DEFAULT_TIMEOUT, targets: [] };
   const depth = (v: string | undefined) => {
     if (v === undefined || !/^\d+$/.test(v)) throw new UsageError(`invalid maximum depth '${v ?? ""}'`);
     return Number(v);
@@ -61,6 +63,7 @@ export function parseArgs(argv: string[]): DuOptions {
       if (name === "--summarize") o.summarize = true;
       else if (name === "--human-readable") o.human = true;
       else if (name === "--all") o.all = true;
+      else if (name === "--one-file-system" && val === undefined) o.oneFileSystem = true;
       else if (name === "--apparent-size") o.apparent = true;
       else if (name === "--fresh") o.fresh = true;
       else if (name === "--cached") o.cached = true;
@@ -78,6 +81,7 @@ export function parseArgs(argv: string[]): DuOptions {
         if (f === "s") o.summarize = true;
         else if (f === "h") o.human = true;
         else if (f === "a") o.all = true;
+        else if (f === "x") o.oneFileSystem = true;
         else if (f === "d") {
           o.depth = depth(a.slice(j + 1) || argv[++i]);
           break;
@@ -119,6 +123,7 @@ export const blocks = (bytes: number) => Math.ceil(bytes / 1024);
 
 export interface DuEntryJson {
   path: string;
+  mount?: string;
   /** "mount": a mount point below the folder (another filesystem), never counted in it; sizes from its own scan when `scannedAt` is set */
   type: string;
   bytes: number;
@@ -280,6 +285,7 @@ export async function run(argv: string[], env: Record<string, string | undefined
     if (o.depth !== undefined) q.set("depth", String(o.depth));
     else q.set("depth", "64");
     if (o.all) q.set("all", "1");
+    if (o.oneFileSystem) q.set("oneFileSystem", "1");
     if (o.fresh) q.set("fresh", "1");
     if (o.cached) q.set("cachedOnly", "1");
     if (o.refreshAuto) q.set("refresh", "auto");
@@ -332,6 +338,8 @@ export async function run(argv: string[], env: Record<string, string | undefined
         throw new Error(`HTTP ${r.status}: ${msg}`);
       }
       const ans = (await r.json()) as DuAnswer;
+      if (o.oneFileSystem && ans.entries.some((e) => e.mount === undefined || e.type === "mount"))
+        throw new Error("the agent does not support --one-file-system");
       if (o.json) io.out(JSON.stringify({ node: t.node, ...ans }) + "\n");
       else for (const l of formatLines(t.node, ans, o)) io.out(l + "\n");
       for (const l of mountNotes(t.node, ans)) io.err(l + "\n");

@@ -34,6 +34,9 @@ export interface Mount {
   runtime?: true;
   /** the agent refuses changes here */
   readOnly?: boolean;
+  walkedBytes?: number;
+  walkedAt?: number;
+  unaccountedBytes?: number;
 }
 export interface NodeInfo {
   name: string;

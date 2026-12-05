@@ -160,15 +160,24 @@ test("the hub proxy takes the rest of the path as sent, whatever form the node n
   assert.equal((JSON.parse(r.body.toString()) as { entries: unknown[] }).entries.length, 82);
 });
 
-test("the hub forwards all=1 for the node mount list", async () => {
+test("the hub forwards all=1, oneFileSystem and the stored mount usage", async () => {
   const getMounts = async (suffix: string) => {
     const r = await get(hubPort, "/api/nodes/t/api/mounts" + suffix, { "accept-encoding": "identity" });
     assert.equal(r.status, 200);
-    return (JSON.parse(r.body.toString()) as { mounts: { mountpoint: string; runtime?: true }[] }).mounts
-      .map((m) => [m.mountpoint, m.runtime]);
+    return (JSON.parse(r.body.toString()) as { mounts: { mountpoint: string; runtime?: true; walkedBytes?: number; walkedAt?: number; unaccountedBytes?: number; used: number }[] }).mounts;
   };
-  assert.deepEqual(await getMounts(""), [["/", undefined]]);
-  assert.deepEqual(await getMounts("?all=1"), [["/", undefined], ["/var/lib/containerd", true]]);
+  assert.deepEqual((await getMounts("")).map((m) => m.mountpoint), ["/"]);
+  const du = await get(hubPort, "/api/nodes/t/api/du?path=/var/lib/containerd&oneFileSystem=1&depth=0");
+  assert.equal(du.status, 200);
+  const [entry] = JSON.parse(du.body.toString()).entries;
+  assert.equal(entry.mount, "/var/lib/containerd");
+  const all = await getMounts("?all=1");
+  assert.deepEqual(all.map((m) => [m.mountpoint, m.runtime]), [["/", undefined], ["/var/lib/containerd", true]]);
+  assert.deepEqual([all[1]!.walkedBytes, all[1]!.walkedAt, all[1]!.unaccountedBytes], [
+    entry.diskBytes, entry.scannedAt, Math.max(0, all[1]!.used - entry.diskBytes),
+  ]);
+  assert.equal(all[0]!.walkedBytes, undefined);
+  assert.equal((await get(hubPort, "/api/nodes/t/api/du?path=/var/lib/containerd&oneFileSystem=invalid")).status, 400);
 });
 
 test("a listed host is also accepted as the Origin of a state change on that hub", async () => {
