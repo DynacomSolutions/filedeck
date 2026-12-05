@@ -43,17 +43,30 @@ If Tailscale sign-in is enabled later, prove trusted identity on both replicas w
 
 The chart sets the vault file path, which also selects sibling files by default.
 Inventory the actual mounted files and effective feature flags before import. Disabled stores can have data from an older deployment.
-The three requested imports are vault, auth and disk history. Jobs and Web Push also need import when their files exist.
+Import vault, auth, disk history, jobs and Web Push. Record each absent source file in the import manifest.
 [Chart storage path](../k8s/templates/hub.yaml#L223) · [Job storage defaults](../server/src/config.ts#L459) · [Auth, push and history defaults](../server/src/config.ts#L519)
 
 ## Postgres storage and migration
 
 Add `FILEDECK_HUB_STORE=sqlite|postgres` and a matching chart value. Keep SQLite as the default.
 In Postgres mode, refuse startup for missing credentials or incompatible schema. Runtime connection loss makes readiness fail until the database returns.
-Use a separate `filedeck_hub` database and role on the shared CloudNativePG Postgres in namespace `databases` (CNPG object `pg-shared`).
-Use the platform `db-tenant-add` procedure and its writable pooler Service with certificate verification.
-The reviewed `db-tenant-add` writes plaintext to a legacy store. Provision through a Cloudwarden-backed version of that procedure.
-Keep credentials in Cloudwarden and deliver them through approved Kubernetes Secret references. Keep credentials and connection URIs with passwords out of Git.
+Use `filedeck` for both the database and login role on the shared CloudNativePG cluster `pg-shared` in namespace `databases`.
+The platform script uses the tenant name as both `username` and `dbname` (`.cluster`, `scripts/db-tenant-add:116,187`).
+Connect through the writable pooler Service with certificate verification.
+
+Use only the Cloudwarden-backed variant of `scripts/db-tenant-add` to provision the tenant.
+Create and store the generated database password through Cloudwarden (`secret_request`).
+Deliver it to the cluster through an approved Kubernetes Secret reference.
+Never print the password or write it to a plaintext legacy store. Keep credentials and connection URIs with passwords out of Git.
+
+The primary normally runs on `hq`. CNPG promotes a standby if the primary fails. The platform job returns the primary to `hq` automatically when the home replica is ready and caught up.
+The pooler reconnects clients after a switchover (`.cluster`, `infra/databases/README.md:26,67-89,415-416`).
+
+> The default of 15 s made the switchover of 18 Nov 2026 19:51 UTC pause writes for 30.4 s, although CNPG switched in about 13 s.
+
+The database README records this measurement (`.cluster`, `infra/databases/README.md:418`, revision `e1a1ebcf04943`).
+The current pooler sets `server_login_retry` to 1 s (line 419).
+Measure FileDeck recovery through the current pooler in the drain proof.
 
 | Postgres tables | Keys and constraints |
 | --- | --- |
@@ -62,7 +75,7 @@ Keep credentials in Cloudwarden and deliver them through approved Kubernetes Sec
 | `auth_challenges`, `rate_limits`, `auth_changes` | Use unique challenge IDs and an atomic delete that returns the consumed row. Key limits by rule and subject. Use a monotonic change ID for durable revocation delivery. |
 | `disk_cycle`, `disk_fs`, `disk_sample`, `disk_hour` | Keep the singleton cycle row. Keep filesystem IDs and the unique node, mountpoint and device key. Keep sample and hour compound keys, foreign keys and retention indexes. |
 | `hub_jobs`, `push_vapid`, `push_subs`, `push_sent` | Keep job IDs and ownership fields, singleton VAPID keys, subscription endpoint keys and delivery keys. Index job lease expiry, session subscriptions and claim expiry. |
-| `mcp_owners`, `schema_migrations`, `hub_store_epoch` | Store expiring session-to-replica ownership and grant capacity. Record schema versions and the current cutover authority. Keep credentials and transport objects outside these rows. |
+| `mcp_owners`, `schema_migrations` | Store expiring session-to-replica ownership and grant capacity. Record schema versions. Keep credentials and transport objects outside these rows. |
 
 Keep millisecond times and disk byte counters as `bigint`. Preserve SQL nulls, boolean meanings and original text bytes.
 Advance identity sequences beyond the largest imported ID. Use parameterised SQL and validate any conversion of 64-bit values at the API boundary.
@@ -78,11 +91,11 @@ Read the last cycle inside that transaction. The holder makes bounded agent call
 A lock miss skips the run. Connection loss rolls back the cycle and releases the lock. A surviving replica can claim the next due cycle.
 Keep the sampler on a dedicated connection budget. Stop it before the pod completes its drain.
 
-Use SQLite's backup API for a WAL-consistent copy of each store. Use a recorded change sequence to bring a staging import current.
-Record counts and SHA-256 per table in primary key order. Canonicalise types, nulls and binary bytes the same way on both sides.
-Compare checksums at the same change sequence. Verify foreign keys, disk totals and VAPID identity.
-Test vault decryption under the deployed key without logging plaintext. Keep the HKDF settings, row IDs and authenticated context unchanged.
-Keep the original files, companions and final snapshots. Use a separate import ledger with checksums so an interrupted import can resume safely.
+Use SQLite's backup API for a WAL-consistent copy of each store.
+Record row counts and SHA-256 per table in primary key order. Canonicalise types, nulls and binary bytes the same way on both sides.
+Verify foreign keys, disk totals and VAPID identity.
+Test vault decryption under the deployed key without logging plaintext. Keep the HKDF settings, row IDs and authenticated context.
+Keep the original files, companions and final snapshots. Use an import ledger with checksums so an interrupted import can resume safely.
 
 ## Chart, probes and edge
 
@@ -92,7 +105,7 @@ Keep the original files, companions and final snapshots. Use a separate import l
 - Reserve capacity on the third home node for the surge. With two eligible nodes, a strict anti-affinity rollout waits without evicting a Ready hub.
 - In Postgres mode omit the vault mount, claim template and required same-node affinity. Protect the former claim and PV from GitOps pruning before the change.
 - Keep the SQLite install at one replica with its current PVC and rollout behaviour. Leave node agents as independent workloads, one per node.
-- Use startup probes on the client listeners. Warm `/readyz` must render the shell and verify the schema, the writable database connection and vault reads.
+- Use startup probes on the client listeners. Warm `/readyz` must render the shell and check the schema, the connection to the writable pooler and vault reads without writing data.
 - Keep liveness on `/healthz` on the client listener. Use `/mcp/healthz` with the MCP listener enabled. Database failure must not trigger a liveness restart.
 - On SIGTERM, fail readiness immediately and stop taking new work. Close reconnectable streams, stop the sampler, drain in-flight requests and release database resources.
 - Use the kubelet grace period as a ceiling. Use no fixed sleep in the drain. Keep the private MCP listener in the same drain sequence.
@@ -112,52 +125,64 @@ MCP uses a separate internal HTTPS port. The edge HTTPRoute serves only the web 
 A hash of a newly generated session ID cannot guarantee selection of its original owner. Use an internal, TLS-protected session dispatcher.
 Register the owner before returning the ID. Route later requests to that owner and verify the request's grant at the destination. Use an atomic per-grant capacity check when reserving sessions.
 Use the current peer restrictions and certificate trust. Preserve the Service name and keep MCP off the edge route.
-Clean stale owner rows on drain or expiry. Return the existing session-not-found response when the owner disappears so the client can initialise again.
+Clean stale owner rows on drain or expiry. Return the existing session-not-found response when the owner disappears.
+The owner accepts that losing a replica ends its local compare and MCP sessions. Clients restart compare sessions and reinitialise and resubscribe to MCP.
 [Service ports](../k8s/templates/hub.yaml#L544) · [MCP session lookup](../server/src/mcp/server.ts#L582)
 
 ## DNS and ingress
 
-Apply the home-first rule in `.cluster`, `docs/operations/dynacom-dev-dns.md`, under “Hard rules” and “Placement check”.
-Give `files.dynacom.dev` one DNS-only A record per home node with a Ready hub. Publish each node's Tailscale IPv4 and keep the wildcard unchanged.
-Refresh the record set when placement changes. Check the HTTPRoute and EndpointSlices directly if the placement checker relies on the legacy Mapping.
+Apply the home-first rule in the platform DNS guide.
+
+> If the app has ready endpoints on a home node (hq, hq0, hq1), the host has
+> one grey-cloud A record per home node only.
+
+The guide gives no TTL for these records (`.cluster`, `docs/operations/dynacom-dev-dns.md:36-37`, revision `e1a1ebcf04943`).
+Publish each Ready home node's Tailscale IPv4 as a DNS-only A record with a 60 s TTL. Keep the wildcard as it is.
+Verify the 60 s TTL at the authoritative DNS server. Refresh the record set when placement changes.
+Check the HTTPRoute and EndpointSlices directly if the placement checker relies on the legacy Mapping.
 Preserve wildcard TLS, SNI, source admission and private access on each edge. Verify the route and policies report accepted references.
-Multi-A DNS gives several entry addresses. A cached address can still point to a failed edge. Gateway retries only help after the client reaches a live edge.
-Test alternate-address selection with each supported client. Establish a measured recovery limit before production cutover.
+A client can cache a failed edge address. Clients must retry another A record when a connection fails.
+Gateway retries begin only after the client reaches a live edge. Measure client recovery in the drain proof.
 
 ## Cutover and rollback
 
 Start a continuous client-path probe before the first deployment change. Issue requests every two seconds to both `/api/info` and `/readyz`.
 Use a trusted external-to-cluster tailnet client. Record UTC time, selected IP, latency, status, version and readiness body.
-Probe the normal hostname and each advertised edge IP with the normal Host and SNI. Also verify a signed-in read and a disposable write.
-Expect zero failed hostname probes during a planned cutover, rollout and drain. During a hard failure, expect the failed IP probe to report failure.
+Probe the normal hostname and each advertised edge IP with the normal Host and SNI. Include one signed-in read of a stored path per cycle.
+Keep the probe loop active through the whole cutover, including the read-only window and drain.
+Require zero non-200 answers for reads during the planned cutover, rollout and drain. During a hard failure, expect the failed IP probe to report failure.
 A two-second probe is a sampled measure. Keep request and edge logs to detect failures between samples.
 
-1. Verify capacity, database failover, client failover, backups and the reverse export in staging.
-2. Deploy a bridge release in SQLite mode. Verify it can gate every store writer and switch its backend without a restart.
-3. Provision the tenant and schema. Start the protected Postgres deployment on other home nodes for warm checks.
-4. Snapshot the SQLite stores. Import and verify them while the bridge records ordered changes, including deletes and background writes.
-5. During cutover, briefly queue new stateful work at the bridge. Finish current writes and apply the final change sequence.
-6. Compare the final manifests. If a check fails, release queued work to SQLite and leave routing on the bridge.
-7. Commit the Postgres authority epoch. Have the bridge use Postgres for all stateful work, including requests arriving through old routes.
-8. Admit both Ready Postgres hubs to the Service. Shift traffic, publish the home DNS records and drain the bridge.
-9. Verify two Ready pods on distinct home nodes. Retain the SQLite claim, snapshots and key for the rollback window.
-10. Drain the node that hosts one hub. Prove success through the surviving edge, then verify replacement readiness and update DNS.
-11. In a separate drill, remove one home edge address from reachability. Verify normal clients recover through another DNS address.
-12. Repeat for the other hub node. Record probe results, session and job continuity, disk sample gaps and the final DNS set.
+### Cutover
 
-Deploy the bridge with a controlled journal for every SQLite mutation, including session touches, expiry and worker updates.
-Record each change in the same SQLite transaction as the source change. Fence all stores before taking the final sequence for each store.
-Persist the fence on the SQLite volume before the authority commit. After a bridge restart, require a confirmed authority decision before releasing the fence.
-During the fence, serve probes and requests that need no mutable state. Wait only within the write latency budget established in rehearsal.
-Abort before the authority epoch changes if any queue or import exceeds that budget. Never allow production writes in both stores.
-After the epoch changes, a stale bridge must discover the new authority before accepting stateful work. Keep the database decision durable across restarts.
+1. Rehearse the cutover and reverse export in staging. Verify capacity and backups. Time the final import and checks with production-sized data.
+2. Provision the tenant and schema. Start the Postgres hubs on other home nodes in read-only mode for warm checks. Keep production traffic on SQLite.
+3. Start a read-only window of at most 5 minutes. The SQLite hub continues to serve reads. Return HTTP 503 with a `Retry-After` header for writes.
+   Wait for in-flight writes to finish. Pause background writes and write-on-read updates, including session touches, until cutover or abort.
+4. Take final WAL-consistent snapshots with SQLite's backup API. Include `vault.sqlite`, `auth.sqlite`, `disk-history.sqlite`, `jobs.sqlite` and `push.sqlite`.
+5. Import the snapshots. Compare row counts and SHA-256 per table in primary key order. Test vault decryption under the deployed key without logging plaintext.
+6. If checks fail or the window cannot finish in 5 minutes, abort. Reserve time to restore SQLite routing and writes before the limit.
+7. Switch the Service to the Ready Postgres hubs. Publish the home DNS records. Verify that reads reach Postgres, then drain the SQLite hub. Enable Postgres writes before the window ends.
+8. Verify two Ready pods on distinct home nodes. Verify a signed-in read and a disposable write through the Service.
 
-Before Postgres accepts writes, rollback releases the fence and restores the prior routing.
-After it accepts writes, first roll back the binary while keeping Postgres authoritative. Keep a schema-compatible Postgres image available.
-A rollback to SQLite needs a checked reverse export and the same fenced authority switch in reverse.
-Transfer all changes since cutover, including deletes. Compare manifests and decrypt the vault test rows before opening SQLite writes.
-If Postgres is unavailable, restore or promote it to recover the authoritative data before a reverse export.
-Keep the original snapshot as the recovery baseline. Restore the complete change sequence before serving state from the recovered copy.
+Keep read-only mode in effect across pod restarts during the window. Allow only one backend to accept production writes at a time.
+
+### Rollback
+
+Keep the SQLite claim, snapshots and key for 7 days after cutover.
+If Postgres accepted no writes, switch the Service and DNS to the Ready SQLite hub and resume SQLite writes.
+If Postgres accepted writes, stop its writes and let in-flight writes finish. Serve reads from Postgres during the checked reverse export.
+Export all five stores into SQLite. Apply deletions and verify row counts, table checksums and vault decryption before the switch.
+If Postgres is unavailable, recover it before the reverse export. Switch the Service and DNS to SQLite only after verification, then resume SQLite writes.
+
+### Drain proof
+
+1. Drain one hub node. Verify client reads through the surviving edge. Verify replacement readiness and refresh DNS. Repeat for the other hub node.
+2. Remove reachability to one home edge in a separate drill. Test each supported client with warm and cold DNS caches.
+3. Measure from edge loss to the client's first HTTP 200 through another A record. Record the address and any failed requests.
+4. Drill a Postgres primary change through the pooler. Measure FileDeck recovery from switchover start to the first successful read and write.
+5. Record which node becomes primary. Verify automatic failback to `hq`. Record replication lag and compare durable writes and disk cycles on both hubs.
+6. Record probe results, session and job continuity, disk sample gaps and the final DNS set.
 
 ## Test plan
 
@@ -172,16 +197,37 @@ Keep the original snapshot as the recovery baseline. Restore the complete change
 - Exercise SIGTERM during a transfer. Verify readiness withdrawal, a new request on the other hub and completion of the in-flight transfer.
 - Render both chart modes. Test scheduling, service endpoints, probe paths, PDB, retained SQLite objects and the absence of persistent hub mounts in Postgres mode.
 - Verify two edge endpoints and cookie routing in staging. Test no duplicate mutation during retry and no access from a disallowed source.
-- Rehearse the authority switch and reverse export under load. Record the two-second probe results, write latency and checksum evidence.
-- Drill a Postgres primary change separately. Measure reconnect and replication lag, then compare durable writes and disk cycles across both hubs.
+- Rehearse the read-only cutover and reverse export under load. Record the two-second probe results, write pause and checksum evidence.
+- Run the drain proof in staging before production cutover.
 
 [Contract harness](contract-tests.md) · [CI job and aggregate](../.github/workflows/ci.yml#L359)
 
-## Risks and owner decisions
+## Work split
 
-- The shared Postgres primary can fail during a home node loss. Asynchronous replication can lose acknowledged writes. What database recovery time and data loss limits must the platform meet?
-- Cached DNS can retain a dead edge address. What recovery time is acceptable for each supported client after one ingress address fails?
-- A lost replica ends local compare and MCP sessions. Is client restart and resubscription acceptable, or must these sessions survive the loss?
-- The cutover fence delays writes, and rollback needs compatible schema and retained SQLite storage. What write pause and rollback window does the owner accept?
-- A hard failure can interrupt a file operation on its source. Keep reconciliation and retry behaviour in the acceptance test.
-- Add per-replica readiness, route health, database renewals, sampler gaps and job ownership metrics. Update or retire SQLite writer alerts during the same platform rollout.
+Use one PR per item. Agree on the store interfaces and schema before the store PRs integrate.
+The file list includes proposed new paths.
+
+| Item | Files | Dependency |
+| --- | --- | --- |
+| 1. Store interface, Postgres schema and migrator | `server/src/hub-store/`, `server/src/config.ts`, `server/src/hub.ts` (store selection), `server/src/readonly.ts`, `server/package.json`, `package-lock.json` | None. Define backend selection and the read-only guard for cutover. |
+| 2. Vault store | `server/src/vault.ts`, `server/src/vault-proxy.ts`, `server/test/vault.test.ts` | Item 1 store contract and vault schema. |
+| 3. Auth store (accounts, sessions, challenges and rate limits) | `server/src/auth/`, `server/test/auth-*.test.ts` | Item 1 store contract and auth schema. |
+| 4. Disk history store and advisory-lock sampler | `server/src/disk-history.ts`, `server/src/hub.ts` (sampler start and stop), `server/test/disk-history.test.ts` | Item 1 store contract and history schema. |
+| 5. Jobs and push stores | `server/src/job-store.ts`, `server/src/ops-queue.ts`, `server/src/push/`, `server/test/job-store.test.ts`, `server/test/push-*.test.ts` | Item 1 store contract and job and push schemas. |
+| 6. Chart replicas, anti-affinity, PDB, probes and no PVC in Postgres mode | `k8s/values.yaml`, `k8s/templates/hub.yaml`, `k8s/templates/hub-pdb.yaml`, `k8s/templates/vault-pvc.yaml`, `scripts/check-chart-render.sh` | Item 1 configuration contract. Coordinates probe and drain behaviour with item 7. |
+| 7. Gateway cookie policy and drain | `k8s/templates/httproute.yaml`, `k8s/templates/hub-mcp-networkpolicy.yaml`, `server/src/main.ts`, `server/src/hub-ready.ts`, `server/src/mcp/server.ts`, `server/test/shutdown-drain.test.ts`, `server/test/mcp-drain.test.ts` | Existing gateway policy and item 1 schema for MCP ownership. Verify with item 6 chart. |
+| 8. Import and reverse-export tool with checksums | `server/src/hub-store-transfer.ts`, `server/test/hub-store-transfer.test.ts` | Item 1 schema and the store mappings from items 2 to 5. Start with SQLite fixtures. |
+| 9. CI two-hub contract job | `.github/workflows/ci.yml`, `server/test/contract/hub-ha.test.ts`, `docs/contract-tests.md` | Item 1 configuration contract to start. Verify both hubs with items 2 to 5 and 7. |
+| 10. Cutover and drain-proof runbook | `docs/hub-ha-runbook.md` | This design to draft. Verify commands and the rehearsal with items 6 to 9 and 11. |
+| 11. Cloudwarden-backed `db-tenant-add` variant | `.cluster` files `scripts/db-tenant-add-cloudwarden`, `infra/databases/README.md` | No FileDeck PR dependency. Submit a small separate `.cluster` PR for orchestrator review. |
+
+## Risks
+
+- A hard failure can interrupt a file operation on its source. Verify reconciliation and retry in the acceptance test.
+- Add per-replica readiness, route health, database reconnects, sampler gaps and job ownership metrics. Update or retire SQLite writer alerts during the rollout.
+
+## Open questions
+
+- Does the installed Envoy Gateway policy support all required affinity cookie attributes?
+- Which supported clients need a change to retry another A record after an edge fails?
+- Which SFTP host keys from the SQLite hub must the Postgres hubs pin?
