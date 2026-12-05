@@ -71,8 +71,8 @@ test("job lists return queue positions without repeating preceding jobs", () => 
   const first = jobs.create("c", "first", a.run, undefined, undefined, { owner: "sys:bob", createdAt: 1 });
   const last = jobs.create("c", "last", a.run, undefined, undefined, { owner: "sys:alice", createdAt: 2 });
   try {
-    assert.deepEqual(jobs.list().find((j) => j.id === first.id)?.queue, { position: 1 });
-    assert.deepEqual(jobs.list("sys:alice")[0]?.queue, { position: 2 });
+    assert.deepEqual(jobs.list().find((j) => j.id === first.id)?.queue, { position: 1, aheadCount: 1, ahead: [] });
+    assert.deepEqual(jobs.list("sys:alice")[0]?.queue, { position: 2, aheadCount: 2, ahead: [] });
     assert.equal(jobs.get(last.id)?.queue?.ahead?.length, 2);
   } finally {
     for (const j of [last, first, running]) jobs.cancel(j.id);
