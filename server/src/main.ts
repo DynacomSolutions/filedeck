@@ -87,7 +87,8 @@ const stop = installShutdown(servers, async () => { await mcp?.stop(); await (ap
         console.error("hub: forced drain after a drain step failed");
         return "active";
       }
-      return web.value;
+      if (web.value === "active" || mcpResult.value === "active") return "active";
+      return web.value ?? mcpResult.value;
     } finally {
       timer.abort();
     }

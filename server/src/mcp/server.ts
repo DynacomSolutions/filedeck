@@ -1,3 +1,5 @@
+import type { DrainResult } from "../shutdown.ts";
+import { setTimeout as delay } from "node:timers/promises";
 import { randomBytes, randomUUID } from "node:crypto";
 import { readFileSync, statSync, watch, type FSWatcher } from "node:fs";
 import path from "node:path";
@@ -141,7 +143,8 @@ export class McpHttp {
   private pendingTotal = 0;
   private inflight = 0;
   private idleWaiters: (() => void)[] = [];
-  private drainStarted?: Promise<void>;
+  private drainStarted?: Promise<DrainResult>;
+  private readonly handlers = new Set<Promise<unknown>>();
 
   constructor(private readonly o: McpHttpOptions) {
     const count = (f: (s: Session) => number) => () => {
@@ -379,6 +382,13 @@ export class McpHttp {
           "after a gap or a reconnect, subscribe again and read each resource (a baseline read) and compare revisions. A baseline read is not an event.",
       },
     );
+    // A disconnected or cancelled POST can stop waiting for its answer before the SDK handler returns.
+    const register = mcp.server.setRequestHandler.bind(mcp.server);
+    mcp.server.setRequestHandler = (schema, handler) => register(schema, (request, extra) => {
+      const handling = Promise.resolve().then(() => handler(request, extra));
+      this.handlers.add(handling);
+      return handling.finally(() => this.handlers.delete(handling));
+    });
     for (const m of o.modules) m.register(mcp, info);
     const session: Session = { id: "", grantId: g.id, grantFingerprint: g.fingerprint, audience, info, mcp, transport: undefined as never, subs: new Map(), lastSeen: Date.now(), streams: 0, streamRes: new Set(), missed: 0, calls: new Map(), closed: false, reserved: false, pendingSubs: new Set() };
     session.transport = new StreamableHTTPServerTransport({
@@ -746,13 +756,15 @@ export class McpHttp {
    * cuts that connection. In HA mode, the caller supplies the same deadline as the web drain.
    * A second call joins the first. The caller closes the listener.
    */
-  drain(deadline?: Promise<void>): Promise<void> {
+  drain(deadline?: Promise<void>): Promise<DrainResult> {
     this.drainStarted ??= (async () => {
-      if (this.inflight > 0) {
-        const idle = new Promise<void>((r) => this.idleWaiters.push(r));
-        await (deadline ? Promise.race([idle, deadline]) : idle);
-        for (const waiter of this.idleWaiters.splice(0)) waiter();
-      }
+      const idle = this.inflight > 0 ? new Promise<void>((r) => this.idleWaiters.push(r)) : Promise.resolve();
+      const answered = idle.then(async () => {
+        if (deadline) await Promise.allSettled(this.handlers);
+        return "drained" as const;
+      });
+      const expired = await (deadline ? Promise.race([answered, deadline]) : answered) !== "drained";
+      for (const waiter of this.idleWaiters.splice(0)) waiter();
       await Promise.all([...this.sessions.values()].map((session) => {
         if (deadline) {
           for (const res of session.streamRes) {
@@ -762,6 +774,20 @@ export class McpHttp {
         return this.closeSession(session, "drain");
       }));
       this.server.closeIdleConnections();
+      if (!expired) return;
+      this.o.log?.("mcp: forced drain at the deadline");
+      if (this.handlers.size > 0) {
+        const timer = new AbortController();
+        try {
+          await Promise.race([
+            Promise.allSettled(this.handlers),
+            delay(4_000, undefined, { signal: timer.signal }).catch(() => undefined),
+          ]);
+        } finally {
+          timer.abort();
+        }
+      }
+      return this.handlers.size > 0 ? "active" : "forced";
     })();
     return this.drainStarted;
   }

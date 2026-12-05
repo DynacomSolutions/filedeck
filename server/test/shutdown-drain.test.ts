@@ -239,6 +239,106 @@ for (const mcpStarting of [false, true]) {
   });
 }
 
+test("HA SIGTERM exits with code 1 when MCP reaches the shared deadline after web drains", { timeout: 30_000 }, async (t) => {
+  const started = deferred();
+  const upstream = http.createServer((req, res) => {
+    if (req.url?.startsWith("/api/fs/stat?")) started.resolve();
+    else res.writeHead(404).end();
+  });
+  const upstreamPort = await listen(upstream);
+  t.after(() => {
+    upstream.close();
+    upstream.closeAllConnections();
+  });
+  const reservation = http.createServer();
+  const mcpPort = await listen(reservation);
+  await new Promise<void>((done) => reservation.close(() => done()));
+
+  const dir = await mkdtemp(join(tmpdir(), "filedeck-mcp-deadline-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const tokenFile = join(dir, "token");
+  const grants = join(dir, "grants.json");
+  const token = "filedeck-test-token-at-least-32-bytes";
+  await writeFile(tokenFile, token);
+  await writeFile(grants, JSON.stringify([{ id: "test", tokenFile, resources: ["filedeck://"], tools: ["*"] }]));
+  const preload = `
+    import timers from "node:timers/promises";
+    import { once } from "node:events";
+    import { syncBuiltinESMExports } from "node:module";
+    const delay = timers.setTimeout;
+    timers.setTimeout = (ms, ...args) => ms === 80_000 ? once(process, "SIGUSR2").then(() => undefined) : delay(ms, ...args);
+    syncBuiltinESMExports();
+  `;
+  const child = spawn(process.execPath, ["--import", "tsx", "--import", `data:text/javascript,${encodeURIComponent(preload)}`, "src/main.ts"], {
+    cwd: join(import.meta.dirname, ".."),
+    env: {
+      PATH: process.env.PATH,
+      FILEDECK_MODE: "hub",
+      FILEDECK_HOST: "127.0.0.1",
+      FILEDECK_HUB_HA_DRAIN: "1",
+      FILEDECK_VAULT_FILE: ":memory:",
+      FILEDECK_MCP_PORT: String(mcpPort),
+      FILEDECK_MCP_ALLOW_PLAINTEXT: "1",
+      FILEDECK_MCP_GRANTS_FILE: grants,
+      NODES: `n=http://127.0.0.1:${upstreamPort}`,
+      PORT: "0",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let errors = "";
+  child.stderr.setEncoding("utf8").on("data", (chunk: string) => { errors += chunk; });
+  const exited = once(child, "close");
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await exited;
+  });
+  const lines = createInterface({ input: child.stdout });
+  t.after(() => lines.close());
+  const webReady = deferred<number>();
+  const mcpReady = deferred();
+  lines.on("line", (line) => {
+    const port = /^filedeck hub listening on :(\d+)/.exec(line)?.[1];
+    if (port) webReady.resolve(Number(port));
+    if (line.startsWith("filedeck mcp listening")) mcpReady.resolve();
+  });
+  const [webPort] = await Promise.race([
+    Promise.all([webReady.promise, mcpReady.promise]),
+    exited.then(([code, signal]) => assert.fail(`hub stopped early (${code ?? signal}): ${errors}`)),
+  ]);
+  const mcpUrl = `http://127.0.0.1:${mcpPort}/mcp`;
+  const headers = {
+    authorization: `Bearer ${token}`,
+    "content-type": "application/json",
+    accept: "application/json, text/event-stream",
+    "mcp-protocol-version": "2025-06-18",
+  };
+  const init = await fetch(mcpUrl, {
+    method: "POST", headers, body: JSON.stringify({
+      jsonrpc: "2.0", id: 1, method: "initialize",
+      params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } },
+    }),
+  });
+  assert.equal(init.status, 200);
+  const session = init.headers.get("mcp-session-id");
+  assert.ok(session);
+  await init.text();
+  const slow = fetch(mcpUrl, {
+    method: "POST", headers: { ...headers, "mcp-session-id": session }, body: JSON.stringify({
+      jsonrpc: "2.0", id: 2, method: "tools/call",
+      params: { name: "filedeck_stat", arguments: { node: "n", path: "/data/test.txt" } },
+    }),
+    signal: t.signal,
+  }).then((response) => response.text()).catch(() => "");
+  await started.promise;
+  assert.equal(child.kill("SIGTERM"), true);
+  await waitForListenerToClose(`http://127.0.0.1:${webPort}`, t.signal);
+  assert.equal(child.exitCode, null, "MCP still holds the process open");
+  assert.equal(child.kill("SIGUSR2"), true);
+  assert.deepEqual(await exited, [1, null], errors);
+  assert.match(errors, /mcp: forced drain at the deadline/);
+  assert.doesNotMatch(await slow, /"id":2/);
+});
+
 for (const mode of ["clean", "cancelled", "forced"] as const) {
   test(`HA shutdown after a client disconnects: ${mode}`, { timeout: 10_000 }, async (t) => {
     const app = new Hono();

@@ -71,7 +71,7 @@ test("HA drain closes MCP SSE cleanly when the shared deadline expires", async (
   assert.equal((await fetch(b.url + "/mcp/readyz")).status, 503);
   assert.equal(b.mcp.sessionCount, 1);
   expire();
-  await draining;
+  assert.ok(await draining, "the drain reports that its deadline expired");
   assert.equal(await stream.text(), "retry: 1000\n\n");
   assert.equal(b.mcp.sessionCount, 0);
   assert.doesNotMatch(slow.got(), /"id":2/);
