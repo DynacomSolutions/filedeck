@@ -15,6 +15,7 @@ const MAX_SCAN_EDGE: u32 = 1024;
 const MAX_FINDER_PATTERNS: usize = 32;
 const QUIET: usize = 4;
 const IMAGE_SIZE_ERROR: &str = "Choose an image up to 4,096 pixels per side and 12.6 megapixels.";
+const LOSSLESS_WEBP_SIZE_ERROR: &str = "Choose a WebP image up to 2,048 pixels per side.";
 const INVALID_PHOTO: &str = "Choose a supported image with a readable QR code.";
 const UNSUPPORTED_PHOTO: &str = "Use a PNG or JPEG photo of the code";
 
@@ -70,10 +71,11 @@ fn check_static_webp(bytes: &[u8]) -> Result<(), &'static str> {
     }
     let (width, height, lossless) = frame.ok_or(INVALID_PHOTO)?;
     // An ALPH chunk can also use the lossless decoder.
-    if !image_size_allowed(width, height)
-        || ((lossless || has_compressed_alpha) && width.max(height) > MAX_WEBP_LOSSLESS_EDGE)
-    {
+    if !image_size_allowed(width, height) {
         return Err(IMAGE_SIZE_ERROR);
+    }
+    if (lossless || has_compressed_alpha) && width.max(height) > MAX_WEBP_LOSSLESS_EDGE {
+        return Err(LOSSLESS_WEBP_SIZE_ERROR);
     }
     if canvas.is_some_and(|size| size != (width, height)) {
         return Err(INVALID_PHOTO);
@@ -310,9 +312,11 @@ mod tests {
         let mut png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
         png.extend_from_slice(&4096_u32.to_be_bytes());
         png.extend_from_slice(&4096_u32.to_be_bytes());
-        for bytes in [&webp(&extended), &png] {
-            assert_eq!(scan_image(bytes).err().as_deref(), Some(IMAGE_SIZE_ERROR));
-        }
+        assert_eq!(
+            scan_image(&webp(&extended)).err().as_deref(),
+            Some(LOSSLESS_WEBP_SIZE_ERROR)
+        );
+        assert_eq!(scan_image(&png).err().as_deref(), Some(IMAGE_SIZE_ERROR));
         extended[27] = 1; // An allowed 2×1 frame still disagrees with the canvas.
         extended[28] = 0;
         assert_eq!(
@@ -325,6 +329,21 @@ mod tests {
             scan_image(&webp(&extended)).err().as_deref(),
             Some(IMAGE_SIZE_ERROR)
         );
+    }
+
+    #[test]
+    fn scan_checks_both_lossless_webp_edges() {
+        for (width, height, expected) in [
+            (2048_u32, 2048_u32, Ok(())),
+            (2049, 1, Err(LOSSLESS_WEBP_SIZE_ERROR)),
+            (1, 2049, Err(LOSSLESS_WEBP_SIZE_ERROR)),
+        ] {
+            let dimensions = ((width - 1) | ((height - 1) << 14)).to_le_bytes();
+            let mut chunks = b"VP8L\x05\x00\x00\x00\x2f".to_vec();
+            chunks.extend_from_slice(&dimensions);
+            chunks.push(0);
+            assert_eq!(check_static_webp(&webp(&chunks)), expected);
+        }
     }
 
     #[test]
