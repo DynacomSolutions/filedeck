@@ -119,7 +119,6 @@ export class Vault {
 
   constructor(o: VaultOptions = {}) {
     const { access } = o;
-    this.access = access;
     this.ttlMs = o.ttlMs ?? DEFAULT_TTL_MS;
     this.maxMs = o.maxMs ?? DEFAULT_MAX_MS;
     this.now = o.now ?? Date.now;
@@ -129,8 +128,9 @@ export class Vault {
     this.persistent = !!(secret && o.file && o.file !== ":memory:");
     this.key = Buffer.from(hkdfSync("sha256", secret ?? randomBytes(32), "filedeck-vault", "aes-256-gcm key v1", 32));
     const file = this.persistent ? o.file! : ":memory:";
+    this.access = this.persistent ? access : undefined;
     if (!access?.readOnly && file !== ":memory:") fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    this.db = openHubSqlite(file, access);
+    this.db = openHubSqlite(file, this.access);
     if (!access?.readOnly && file !== ":memory:") {
       try {
         fs.chmodSync(file, 0o600);
@@ -139,7 +139,10 @@ export class Vault {
       }
     }
     this.db.exec("PRAGMA busy_timeout = 5000");
-    if (access?.readOnly) this.tableReady();
+    if (!this.persistent) {
+      this.migrate();
+      this.schemaOk = true;
+    } else if (access?.readOnly) this.tableReady();
     else if (this.canWrite()) this.becameWriter();
     else this.becameFollower();
   }

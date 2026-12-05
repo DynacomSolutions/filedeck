@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { chmodSync, chownSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -19,6 +19,8 @@ import { DiskHistoryStore } from "../src/disk-history.ts";
 import { guardSqliteWrites, SqliteWriteUnavailable } from "../src/hub-store/sqlite-fence.ts";
 import { readPostgresFile } from "../src/hub-store/settings.ts";
 import { JobStore } from "../src/job-store.ts";
+import { setTimeout as delay } from "node:timers/promises";
+import { OpQueue } from "../src/ops-queue.ts";
 import { sqliteWriteFence } from "../src/readonly.ts";
 
 const postgresUrl = "postgresql://runtime:example%21@pg.example.test:6432/filedeck?sslmode=verify-full";
@@ -150,6 +152,100 @@ test("the cutover waits for a SQLite transaction paused across the fence", (t) =
   assert.throws(() => db.exec("DELETE FROM data"), SqliteWriteUnavailable);
 });
 
+test("the fence rejects the first write of a deferred SQLite transaction", (t) => {
+  const { file, publish } = fenceFixture(t);
+  const writer = sqliteWriteFence(file("state"));
+  const controller = sqliteWriteFence(file("state"));
+  publish("sqlite-writable\n");
+  const db = guardSqliteWrites(new DatabaseSync(file("store")), writer.admission, false);
+  t.after(() => db.close());
+  db.exec("CREATE TABLE data (value integer)");
+  const insert = db.prepare("INSERT INTO data VALUES (1)");
+  db.exec("BEGIN");
+  assert.deepEqual(db.prepare("SELECT * FROM data").all(), []);
+  publish("fenced\n");
+  assert.equal(controller.drained(), true);
+  assert.throws(() => insert.run(), SqliteWriteUnavailable);
+  db.exec("COMMIT");
+  assert.deepEqual(db.prepare("SELECT * FROM data").all(), []);
+});
+
+test("drain waits for a running delete and its durable checkpoint", { timeout: 5000 }, async (t) => {
+  const { file, publish } = fenceFixture(t);
+  publish("sqlite-writable\n");
+  for (const name of ["first", "second"]) writeFileSync(file(name), "");
+  const access = { readOnly: false, admission: sqliteWriteFence(file("state")).admission };
+  const controller = sqliteWriteFence(file("state"));
+  const store = new JobStore(file("jobs.sqlite"), access);
+  let start!: () => void;
+  let finish!: () => void;
+  const started = new Promise<void>((resolve) => { start = resolve; });
+  const result = new Promise<void>((resolve) => { finish = resolve; });
+  let calls = 0;
+  const queue = new OpQueue({
+    agents: new Map([["a", { async fetch(route, init) {
+      assert.equal(route, "/api/fs/delete");
+      const { paths } = JSON.parse(String(init?.body)) as { paths: string[] };
+      if (++calls === 1) {
+        start();
+        await result;
+      }
+      unlinkSync(paths[0]!);
+      return Response.json({});
+    } }]]),
+    isSource: () => false,
+    access,
+    shared: { store },
+  });
+  t.after(async () => {
+    finish();
+    await queue.interrupt();
+    store.close();
+  });
+  const { id } = queue.create({ op: "delete", items: ["first", "second"].map((name) => ({ node: "a", path: file(name) })) });
+  await started;
+  assert.equal(store.get(id, "ops")?.state, "running");
+  const checkpoint = () => JSON.parse(store.get(id, "ops")!.view);
+  assert.equal(checkpoint()._p.c, "rp");
+  publish("fenced\n");
+  assert.equal(controller.drained(), false);
+  assert.equal(existsSync(file("first")), true);
+  assert.throws(() => store.put(store.get(id, "ops")!), SqliteWriteUnavailable);
+  finish();
+
+  while (!controller.drained()) await delay(5, undefined, { signal: t.signal });
+  assert.equal(queue.get(id)?.state, "paused");
+  assert.equal(checkpoint()._p.c, "dp");
+  assert.equal(checkpoint().progress.entries, 1);
+  assert.equal(calls, 1);
+  assert.equal(existsSync(file("first")), false);
+  assert.equal(existsSync(file("second")), true);
+
+  publish("sqlite-writable\n");
+  while (queue.get(id)?.state !== "done") await delay(5, undefined, { signal: t.signal });
+  assert.equal(calls, 2);
+  assert.equal(existsSync(file("second")), false);
+});
+
+test("a hub with persistent auth and an in-memory vault stays ready after a fenced restart", async (t) => {
+  const { file, publish } = fenceFixture(t);
+  publish("sqlite-writable\n");
+  writeFileSync(file("index.html"), "<!doctype html><title>FileDeck</title>");
+  const cfg = loadConfig({
+    FILEDECK_MODE: "hub", FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: "test-agent-token",
+    FILEDECK_STATIC: file("."), FILEDECK_VAULT_FILE: file("vault.sqlite"),
+    FILEDECK_SQLITE_FENCE_FILE: file("state"),
+  });
+  let hub = createHub(cfg);
+  t.after(() => hub.close());
+  assert.equal((await hub.request("/readyz")).status, 200);
+  publish("fenced\n");
+  await hub.close();
+  hub = createHub(cfg);
+  assert.equal(hub.vault.persistent, false);
+  assert.equal((await hub.request("/readyz")).status, 200);
+});
+
 test("signed-in reads use all five SQLite stores during the fence and after restart", async (t) => {
   const { file, publish } = fenceFixture(t);
   publish("sqlite-writable\n");
@@ -160,6 +256,7 @@ test("signed-in reads use all five SQLite stores during the fence and after rest
     NODES: "a=http://127.0.0.1:9",
   });
   mkdirSync(file("static"));
+  writeFileSync(file("static/index.html"), "<!doctype html><title>FileDeck</title>");
   const tick = Date.now();
   let now = tick;
   const open = () => createHub(cfg, undefined, () => {}, { now: () => now });
@@ -196,6 +293,7 @@ test("signed-in reads use all five SQLite stores during the fence and after rest
   publish("fenced\n");
   assert.equal(sqliteWriteFence(file("state")).drained(), true);
   const read = async () => {
+    assert.equal((await request("/readyz")).status, 200);
     const me = await request("/api/auth/me");
     assert.equal(me.status, 200);
     assert.equal((await me.json()).name, "alice");

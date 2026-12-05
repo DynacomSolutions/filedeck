@@ -2,7 +2,7 @@ import type { JobOrigin, JobState } from "./jobs.ts";
 import fs from "node:fs";
 import path from "node:path";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
-import { openHubSqlite, type SqliteStoreAccess } from "./hub-store/sqlite-fence.ts";
+import { openHubSqlite, SqliteWriteUnavailable, type SqliteStoreAccess } from "./hub-store/sqlite-fence.ts";
 import { openDb } from "./index-cache.ts";
 
 export interface JobRow {
@@ -99,13 +99,14 @@ export class JobStore {
     return this.db !== null;
   }
 
-  private run<T>(sql: string, fn: (s: StatementSync) => T, fallback: T): T {
+  private run<T>(sql: string, fn: (s: StatementSync) => T, fallback: T, reportFence = false): T {
     if (!this.db) return fallback;
     try {
       let s = this.q.get(sql);
       if (!s) this.q.set(sql, (s = this.db.prepare(sql)));
       return fn(s);
-    } catch {
+    } catch (error) {
+      if (reportFence && error instanceof SqliteWriteUnavailable) throw error;
       return fallback;
     }
   }
@@ -120,6 +121,7 @@ export class JobStore {
        ON CONFLICT(id) DO UPDATE SET params=CASE excluded.params WHEN '' THEN NULL ELSE COALESCE(excluded.params, params) END, view=${keepPromotion("excluded.view")}, state=excluded.state, beat=excluded.beat, finished_at=excluded.finished_at WHERE owner=excluded.owner`,
       (s) => s.run(r.id, r.scope, r.kind, r.title, r.params, r.view, r.state, r.owner, r.beat, r.created_at, r.finished_at, r.user ?? null).changes > 0,
       false,
+      true,
     );
   }
 

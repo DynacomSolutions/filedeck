@@ -244,6 +244,8 @@ Missing or unknown state denies writes, including on restart.
 Keep the companion `<fence-file>.lock.sqlite` at the same path and inode while any hub is running.
 The controller must get a successful `sqliteWriteFence(file).drained()` result before it records the final write sequence.
 Every admitted writer holds the companion lock through commit or rollback. The controller checks that it can acquire the same lock.
+Hub file jobs retain the lock until the admitted agent mutation returns and SQLite records its checkpoint.
+Jobs pause before the next agent request when the fence closes. The controller reports a pending drain while that work or its checkpoint remains active.
 Use a volume with working SQLite file locks. Restart any hub started in read-only mode after a confirmed return to SQLite writes.
 Cover startup migrations and bootstrap, vault handover, background jobs, sampling, Web Push and maintenance. Apply the fence at the store boundary as well as request admission.
 Signed-in reads can touch sessions or delete invalid sessions. A system epoch lookup can insert a row, and a vault read can purge expired entries.

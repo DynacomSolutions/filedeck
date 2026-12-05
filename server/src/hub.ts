@@ -696,7 +696,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   // Folder diff jobs run here: the hub reads both agents' listings and asks each agent to hash its own files.
   const diffs = registerHubDiff(app, agents, cfg.mode === "hub" ? cfg.diffDir : "", { mayUse });
   // Bulk copy/move/trash/delete/sync run as hub jobs (survive the browser closing, pausable, conflict policy).
-  opq = registerOps(app, agents, (n) => sources.has(n), jobStore ? { store: jobStore, leaseMs: 30_000, writable } : undefined, mayUse, mayChange);
+  opq = registerOps(app, agents, (n) => sources.has(n), jobStore ? { store: jobStore, leaseMs: 30_000 } : undefined, mayUse, mayChange, access);
   const ops = opq;
   /**
    * An account changed (password, keys, admin flag, machines, grants, sources, deletion, "end all sessions"): its epoch rises, which ends

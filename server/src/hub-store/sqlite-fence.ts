@@ -12,10 +12,16 @@ export function sqliteWriteUnavailable(): Response {
 
 type Release = () => void;
 
+export interface SqliteOperation {
+  checkpoint<T>(save: () => T): T;
+  release(): void;
+}
+
 /** All writers on the SQLite volume use this same rollback-journal lock file. */
 export class SqliteWriteAdmission {
   private lock?: DatabaseSync;
   private holders = 0;
+  private savingCheckpoint = false;
 
   constructor(private readonly file: string, private readonly state: () => string | undefined) {}
 
@@ -40,7 +46,7 @@ export class SqliteWriteAdmission {
   }
 
   acquire(timeout = 1000): Release | undefined {
-    if (!this.allowsWrites()) return undefined;
+    if (!this.savingCheckpoint && !this.allowsWrites()) return undefined;
     if (!this.lock) {
       const lock = this.tryLock(timeout);
       if (!lock) return undefined;
@@ -56,6 +62,30 @@ export class SqliteWriteAdmission {
       if (--this.holders !== 0) return;
       this.lock!.close();
       this.lock = undefined;
+    };
+  }
+
+  /** Hold admission from the agent request through the SQLite checkpoint that records its result. */
+  acquireOperation(): SqliteOperation | undefined {
+    const release = this.acquire(0);
+    if (!release) return undefined;
+    let active = true;
+    return {
+      checkpoint: (save) => {
+        if (!active) throw new SqliteWriteUnavailable();
+        const previous = this.savingCheckpoint;
+        this.savingCheckpoint = true;
+        try {
+          return save();
+        } finally {
+          this.savingCheckpoint = previous;
+        }
+      },
+      release: () => {
+        if (!active) return;
+        active = false;
+        release();
+      },
     };
   }
 
