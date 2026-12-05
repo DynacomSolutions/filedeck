@@ -59,6 +59,49 @@ struct FillWalk<'a> {
     foreground_running: &'a dyn Fn() -> bool,
 }
 
+#[derive(Default)]
+struct MountRefresh {
+    last: Option<(Instant, Option<FillMountPolicy>)>,
+}
+
+impl MountRefresh {
+    fn policy<'a>(&'a self, initial: &'a FillMountPolicy) -> &'a FillMountPolicy {
+        self.last
+            .as_ref()
+            .and_then(|(_, policy)| policy.as_ref())
+            .unwrap_or(initial)
+    }
+
+    /// Check a device change against the latest table before opening the directory.
+    fn cross_device(
+        &mut self,
+        root: &str,
+        initial: &FillMountPolicy,
+        parent: &str,
+        child: &str,
+    ) -> Option<bool> {
+        if self
+            .last
+            .as_ref()
+            .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(1))
+        {
+            self.last = Some((Instant::now(), initial.refresh(root)));
+        }
+        let (_, Some(current)) = self.last.as_ref()? else {
+            return None;
+        };
+        if current.boundary(child) {
+            return Some(false);
+        }
+        if current.mount(parent) == initial.mount(parent)
+            && current.same_subvolume_mount(parent, child)
+        {
+            return Some(true);
+        }
+        None
+    }
+}
+
 impl Mode<'_> {
     pub(crate) fn scan(fresh: bool, since: i64) -> Self {
         Self {
@@ -443,6 +486,7 @@ struct Walker<'a> {
     started: Instant,
     start_marks: Vec<(String, i64)>,
     mode: Mode<'a>,
+    mounts: MountRefresh,
     batch: (usize, Instant),
     /// the time the watcher became ready when the walk began (`i64::MAX` without a watcher)
     ready0: i64,
@@ -494,6 +538,7 @@ impl<'a> Walker<'a> {
             started: Instant::now(),
             start_marks,
             mode,
+            mounts: MountRefresh::default(),
             batch: (0, Instant::now()),
             ready0: s.ready_at(),
             untrusted: false,
@@ -1027,7 +1072,8 @@ impl<'a> Walker<'a> {
                     keep_overlapping_marks(&mut self.start_marks, &v);
                     continue;
                 }
-                if let Some(FillWalk { policy, .. }) = self.mode.automatic
+                if let Some(fill) = self.mode.automatic
+                    && let policy = self.mounts.policy(fill.policy)
                     && policy.boundary(&v)
                 {
                     self.incomplete = true;
@@ -1076,12 +1122,23 @@ impl<'a> Walker<'a> {
                 let ft = md.file_type();
                 if ft.is_dir() {
                     own.dirs += 1;
-                    if self
-                        .mode
-                        .automatic
-                        .is_none_or(|fill| fill.policy.mount(&v).is_none())
-                        && (num(md.dev()) - top.node.row.dev).abs() > f64::EPSILON
-                    {
+                    let cross_device = (num(md.dev()) - top.node.row.dev).abs() > f64::EPSILON;
+                    let enter = !cross_device
+                        || self.mode.automatic.is_some_and(|fill| {
+                            match self.mounts.cross_device(
+                                &self.s.opts.root,
+                                fill.policy,
+                                &top.vpath,
+                                &v,
+                            ) {
+                                Some(enter) => enter,
+                                None => {
+                                    self.dirty = true;
+                                    false
+                                }
+                            }
+                        });
+                    if !enter {
                         self.incomplete = true;
                         keep_overlapping_marks(&mut self.start_marks, &v);
                         // another filesystem: like du -x, neither entered nor counted
@@ -1234,5 +1291,72 @@ impl Store {
                 ]],
             ),
         ])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Options;
+
+    #[test]
+    fn a_mount_discovered_during_the_walk_is_never_opened() -> Result<(), Box<dyn std::error::Error>>
+    {
+        for table_available in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path().join("root");
+            fs::create_dir_all(root.join("ordinary/new/child"))?;
+            let root = root.to_str().ok_or("invalid root")?;
+            let source = fd_fs::MountSource {
+                table: Some(dir.path().join("mounts")),
+            };
+            let table = dir.path().join("mountinfo");
+            let original = "1 0 8:1 / / rw - btrfs /dev/data rw\n";
+            fs::write(&table, original)?;
+            let policy = FillMountPolicy::read(root, &source, "");
+            let store = Store::open(None, Options::new(root))?;
+            let ctl = Ctl::default();
+            let real = Path::new(root).join("ordinary");
+            let md = fs::metadata(&real)?;
+            let mode = Mode {
+                automatic: Some(FillWalk {
+                    policy: &policy,
+                    foreground_running: &|| false,
+                }),
+                ..Mode::scan(false, 0)
+            };
+            let mut walker = Walker::new(&store, &ctl, "/ordinary", &md, mode);
+            walker.open_in(
+                Child {
+                    virtual_path: "/ordinary".into(),
+                    real,
+                    md,
+                    stored: None,
+                },
+                true,
+            )?;
+            // Give the new directory a different device by changing its parent's observed device.
+            walker
+                .frames
+                .last_mut()
+                .ok_or("missing parent frame")?
+                .node
+                .row
+                .dev += 1.0;
+            if table_available {
+                fs::write(
+                    &table,
+                    format!("{original}2 1 0:50 / /ordinary/new rw - tmpfs tmpfs rw\n"),
+                )?;
+            } else {
+                fs::remove_file(&table)?;
+            }
+            assert!(
+                walker.next_child()?.is_none(),
+                "the walker handed out the excluded subtree"
+            );
+            assert_eq!(walker.dirty, !table_available);
+        }
+        Ok(())
     }
 }

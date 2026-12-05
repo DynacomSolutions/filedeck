@@ -296,6 +296,10 @@ export async function fillMountPolicy(root: string, procMounts: string, kubeletP
     mountpoint: (p: string) => mount(p)?.mountpoint,
     excludedMount,
     points,
+    refresh: async (): Promise<FillMountPolicy | undefined> => {
+      const current = await fillMountPolicy(root, procMounts, kubeletPodsDir);
+      return current.points.size ? current : undefined;
+    },
     sameSubvolumeMount: (parent: string, child: string) => {
       const m = mount(child);
       return m?.fstype === "btrfs" && m === mount(parent);

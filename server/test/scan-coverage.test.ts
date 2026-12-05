@@ -331,6 +331,42 @@ test("automatic scans accept a stat device change inside a data mount", async (t
 
 });
 
+for (const tableAvailable of [true, false]) {
+  test(`a new device is skipped when the refreshed mount table is ${tableAvailable ? "excluded" : "unavailable"}`, async (t) => {
+    const { dir, root, app, config } = setup();
+    t.after(() => app.close());
+    const nested = path.join(root, "ordinary/new");
+    fs.mkdirSync(path.join(nested, "child"), { recursive: true });
+    fs.writeFileSync(path.join(nested, "child/file"), "excluded");
+    fs.writeFileSync(path.join(root, "ordinary/file"), "kept");
+    const table = path.join(dir, "mountinfo");
+    const original = "1 0 8:1 / / rw - btrfs /dev/data rw\n";
+    fs.writeFileSync(table, original);
+    const policy = await fillMountPolicy(root, config.procMounts, "");
+    const lstat = fs.promises.lstat.bind(fs.promises);
+    const opendir = fs.promises.opendir.bind(fs.promises);
+    t.mock.method(fs.promises, "lstat", async (...args: Parameters<typeof lstat>) => {
+      assert.ok(!String(args[0]).startsWith(nested + "/"), "the walker probed a child of the mount");
+      const st = await lstat(...args);
+      if (args[0] === nested && typeof st.dev === "number") {
+        if (tableAvailable) fs.writeFileSync(table, original + "2 1 0:50 / /ordinary/new rw - tmpfs tmpfs rw\n");
+        else fs.unlinkSync(table);
+        st.dev += 1;
+      }
+      return st;
+    });
+    t.mock.method(fs.promises, "opendir", async (...args: Parameters<typeof opendir>) => {
+      assert.ok(!String(args[0]).startsWith(nested), "the walker opened the mount");
+      return opendir(...args);
+    });
+    const result = await app.sizes.scanRead("/ordinary", undefined, false, undefined, undefined, undefined, {
+      policy, needed: async () => true, denied: () => false, repair: false, foregroundRunning: () => false,
+    });
+    assert.equal(result.res.bytes, 4);
+    assert.equal(app.sizes.markedSince("/ordinary/new", (await app.sizes.treeTop("/ordinary"))!.scanned_at), !tableAvailable);
+  });
+}
+
 test("a walk deadline returns an error and does not publish a result", async (t) => {
   const { root, app } = setup();
   t.after(() => app.close());

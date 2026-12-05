@@ -581,6 +581,7 @@ impl FillMount {
 pub struct FillMountPolicy {
     mounts: BTreeMap<String, FillMount>,
     pods: String,
+    source: MountSource,
 }
 
 impl FillMountPolicy {
@@ -639,7 +640,17 @@ impl FillMountPolicy {
                 )
             })
             .collect();
-        Self { mounts, pods }
+        Self {
+            mounts,
+            pods,
+            source: source.clone(),
+        }
+    }
+
+    /// Return a fresh snapshot only when the table could be read.
+    pub fn refresh(&self, root: &str) -> Option<Self> {
+        let next = Self::read(root, &self.source, &self.pods);
+        (!next.mounts.is_empty()).then_some(next)
     }
 
     pub fn data_mounts(&self) -> impl Iterator<Item = &FillMount> {

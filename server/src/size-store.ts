@@ -1761,8 +1761,26 @@ export class SizeStore {
       batchWork = 0;
       batchStart = performance.now();
     };
+    const initialMounts = mode.automatic?.policy;
+    let mountPolicy = initialMounts;
+    let mountRefreshAt = -Infinity;
+    let refreshed = false;
     const boundary = (p: string) => mode.automatic &&
-      (mode.automatic.denied(p) || mode.automatic.policy.boundary(p));
+      (mode.automatic.denied(p) || mountPolicy!.boundary(p));
+    const crossDevice = async (parent: string, child: string) => {
+      if (!initialMounts) return false;
+      if (performance.now() - mountRefreshAt >= 1000) {
+        mountRefreshAt = performance.now();
+        const current = await initialMounts.refresh().catch(() => undefined);
+        refreshed = !!current;
+        if (current) mountPolicy = current;
+      }
+      if (refreshed && mountPolicy!.boundary(child)) return false;
+      if (refreshed && mountPolicy!.identity(parent) === initialMounts.identity(parent)
+        && mountPolicy!.sameSubvolumeMount(parent, child)) return true;
+      dirty = true;
+      return false;
+    };
 
     let lastFlush = Date.now();
     const flushMs = this.o.flushMs ?? FLUSH_MS;
@@ -1965,8 +1983,8 @@ export class SizeStore {
                 node.own.dirs++;
                 node.own.mounts++;
                 buf.push({ ...node, path: v, seen_at: stamp, reused: true, touch: true });
-                if (mode.automatic?.policy.points.has(v) && (node.mnts ??= []).length < MOUNTS_PER_DIR) {
-                  node.mnts.push([v, mode.automatic.policy.device(v) ?? 0]);
+                if (mountPolicy?.points.has(v) && (node.mnts ??= []).length < MOUNTS_PER_DIR) {
+                  node.mnts.push([v, mountPolicy.device(v) ?? 0]);
                 }
                 return null;
               }
@@ -2007,14 +2025,14 @@ export class SizeStore {
               const disk = Number(g.s.blocks) * 512;
               if (g.s.isDirectory()) {
                 node.own.dirs++;
-                if (!mode.automatic?.policy.mountpoint(vpath) && Number(g.s.dev) !== node.dev) {
-                  skip(virtualJoin(vpath, g.n));
+                const v = virtualJoin(vpath, g.n);
+                if (boundary(v) || (Number(g.s.dev) !== node.dev && !(await crossDevice(vpath, v)))) {
+                  skip(v);
                   // a mount point: another filesystem, like du -x neither entered nor counted (not even its root folder); remembered to be listed on its own
                   node.own.mounts++;
-                  if ((node.mnts ??= []).length < MOUNTS_PER_DIR) node.mnts.push([virtualJoin(vpath, g.n), Number(g.s.dev)]);
+                  if ((node.mnts ??= []).length < MOUNTS_PER_DIR) node.mnts.push([v, Number(g.s.dev)]);
                 } else {
                   node.own.disk += disk;
-                  const v = virtualJoin(vpath, g.n);
                   const prior = mode.trust && isRoot ? await getRow(v) : undefined;
                   // a folder deleted and recreated under the same name is not the stored one, even with the same inode number (freed inodes are reused at once); its mtime tells
                   if (prior && prior.dirty === undefined && prior.parent === vpath && prior.ino === Number(g.s.ino) && prior.dev === Number(g.s.dev) && prior.mtime_ms === g.s.mtimeMs) {
