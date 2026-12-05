@@ -110,7 +110,19 @@ pub(crate) fn scan_image(bytes: &[u8]) -> Result<ShareLink, String> {
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|_| invalid())?;
-    let webp = reader.format() == Some(image::ImageFormat::WebP);
+    let format = reader.format();
+    if format == Some(image::ImageFormat::Png) {
+        // Check IHDR before the PNG decoder reads compressed metadata.
+        if bytes.get(8..16) != Some(b"\0\0\0\rIHDR") {
+            return Err(invalid());
+        }
+        let dimensions = bytes.get(16..24).ok_or_else(invalid)?;
+        let width = u32::from_be_bytes(dimensions[..4].try_into().map_err(|_| invalid())?);
+        let height = u32::from_be_bytes(dimensions[4..].try_into().map_err(|_| invalid())?);
+        if !image_size_allowed(width, height) {
+            return Err(IMAGE_SIZE_ERROR.to_owned());
+        }
+    }
     let mut limits = Limits::default();
     limits.max_alloc = Some(MAX_DECODER_ALLOC);
     reader.limits(limits.clone());
@@ -121,7 +133,7 @@ pub(crate) fn scan_image(bytes: &[u8]) -> Result<ShareLink, String> {
     if !image_size_allowed(width, height) {
         return Err(IMAGE_SIZE_ERROR.to_owned());
     }
-    if webp {
+    if format == Some(image::ImageFormat::WebP) {
         let riff_len = u32::from_le_bytes(
             bytes
                 .get(4..8)
