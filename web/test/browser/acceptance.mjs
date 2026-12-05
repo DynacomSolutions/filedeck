@@ -4065,6 +4065,7 @@ async function verifyConnectionQr(browser, colorScheme) {
     assert.equal(await page.evaluate(() => window.copiedUrl), new URL('/', baseURL).href);
     await share.getByRole('button', { name: 'Close' }).focus();
     await page.keyboard.press('Alt+s');
+    assert.equal(await page.locator('[data-view-kind="storage"][data-open]').count(), 0);
     await page.keyboard.press('Shift+Tab');
     assert.equal(await share.getByRole('button', { name: 'Copy URL' }).evaluate((button) => button === document.activeElement), true);
     await page.screenshot({ path: resolve(evidenceDir, `connection-share-${colorScheme}.png`), animations: 'disabled' });
@@ -4142,8 +4143,12 @@ async function verifyConnectionQr(browser, colorScheme) {
     await page.getByRole('button', { name: 'Node health' }).click();
     await page.getByRole('button', { name: `Share ${nodeName}` }).click();
     assert.equal(await deviceShare.getByRole('textbox', { name: 'URL' }).inputValue(), mountedDevice.href);
+    const mountedQr = await deviceQr.getAttribute('src');
     await deviceShare.getByRole('button', { name: 'Close' }).click();
     await page.getByRole('button', { name: 'Add by QR' }).click();
+    await upload.setInputFiles({ name: 'mounted-device.gif', mimeType: 'image/gif', buffer: Buffer.from(mountedQr.split(',')[1], 'base64') });
+    await scan.getByRole('button', { name: 'Save connection' }).click();
+    assert.deepEqual(await scan.getByRole('link', { name: nodeName }).evaluateAll((links) => links.map((link) => link.href)), [mountedDevice.href, deviceUrl]);
 
     const oversized = Buffer.from('89504e470d0a1a0a0000000d4948445200001f4000001f40', 'hex');
     await upload.setInputFiles({ name: 'oversized.png', mimeType: 'image/png', buffer: oversized });
