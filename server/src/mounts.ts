@@ -256,8 +256,21 @@ async function mountTableForFill(root: string, procMounts: string): Promise<Fill
   });
 }
 
+export interface FillMountPolicy {
+  mounts: FillMount[];
+  eligible(path: string): boolean;
+  identity(path: string): string | undefined;
+  mountpoint(path: string): string | undefined;
+  excludedMount(path: string): boolean;
+  points: ReadonlySet<string>;
+  refresh(): Promise<FillMountPolicy | undefined>;
+  sameSubvolumeMount(parent: string, child: string): boolean;
+  boundary(path: string): boolean;
+  device(path: string): number | undefined;
+}
+
 /** A mount snapshot for automatic scans. The table includes excluded mounts so a walk can avoid them before I/O. */
-export async function fillMountPolicy(root: string, procMounts: string, kubeletPodsDir: string) {
+export async function fillMountPolicy(root: string, procMounts: string, kubeletPodsDir: string): Promise<FillMountPolicy> {
   const info = parseMountInfo(await readMountInfoText(root, procMounts));
   const mounts = info.size ? [...info.values()] : await mountTableForFill(root, procMounts);
   const table = new Map(mounts.map((m) => [m.mountpoint, m]));
@@ -314,7 +327,6 @@ export async function fillMountPolicy(root: string, procMounts: string, kubeletP
     },
   };
 }
-export type FillMountPolicy = Awaited<ReturnType<typeof fillMountPolicy>>;
 
 /** Probe each component without following a symlink or entering an excluded mount. */
 export async function fillDirectory(root: string, virtual: string, policy: FillMountPolicy): Promise<Stats | undefined> {
