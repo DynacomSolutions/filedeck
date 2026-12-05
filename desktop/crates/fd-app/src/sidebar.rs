@@ -11,7 +11,7 @@ use crate::theme::{
     self, BRAND, CELL, HEADER_H, NAV, Palette, RADIUS_BTN, SECTION, SIDEBAR_WIDTH, SMALL,
     TREE_ROW_H,
 };
-use crate::ui::{dot, line, para};
+use crate::ui::{Kind, button, dot, line, para};
 use crate::workspace::DropTarget;
 
 /// The mark and the name, as the web `.side-brand` draws them: monochrome, upper case.
@@ -380,26 +380,34 @@ fn servers(s: &AppState, p: &Palette, h: f32, focus: bool) -> El {
         let open = s.side_open(&format!("server-{}", server.id));
         let id = server.id.clone();
         t = t.child(
-            tree_row(
-                Leaf {
-                    key: format!("tree-server-{}", server.id),
-                    level: 0,
-                    fold: Some((format!("server-{}", server.id), open)),
-                    lead: Lead::Dot(conn_colour(&conn, p)),
-                    label: &server.name,
-                    here: false,
-                    badge: (server.share_local && s.share_port_of(&server.id).is_some())
-                        .then_some("Sharing"),
-                    bar: None,
-                    dim: false,
-                },
-                h,
-                p,
-            )
-            .on_press(move |s: &mut AppState| {
-                s.fetch_server_nodes(&id);
-                s.set_tab(Tab::Devices);
-            }),
+            row()
+                .w_full()
+                .items_center()
+                .child(
+                    tree_row(
+                        Leaf {
+                            key: format!("tree-server-{}", server.id),
+                            level: 0,
+                            fold: Some((format!("server-{}", server.id), open)),
+                            lead: Lead::Dot(conn_colour(&conn, p)),
+                            label: &server.name,
+                            here: false,
+                            badge: (server.share_local && s.share_port_of(&server.id).is_some())
+                                .then_some("Sharing"),
+                            bar: None,
+                            dim: false,
+                        },
+                        h,
+                        p,
+                    )
+                    .on_press(move |s: &mut AppState| {
+                        s.fetch_server_nodes(&id);
+                        s.set_tab(Tab::Devices);
+                    })
+                    .grow(1.0)
+                    .w_frac(0.0),
+                )
+                .child(side_share(p, h, &server.id, None)),
         );
         if !open {
             continue;
@@ -421,26 +429,44 @@ fn servers(s: &AppState, p: &Palette, h: f32, focus: bool) -> El {
                 && cur.selected_node.as_deref() == Some(node.name.as_str());
             let (sid, name) = (server.id.clone(), node.name.clone());
             t = t.child(
-                tree_row(
-                    Leaf {
-                        key: format!("tree-node-{}-{}", server.id, node.name),
-                        level: 1,
-                        fold: None,
-                        lead: Lead::Dot(if node.online { p.fg } else { p.danger }),
-                        label: &node.name,
-                        here,
-                        badge: None,
-                        bar: None,
-                        dim: !node.online,
-                    },
-                    h,
-                    p,
-                )
-                .on_press(move |s: &mut AppState| s.open_node(&sid, &name)),
+                row()
+                    .w_full()
+                    .items_center()
+                    .child(
+                        tree_row(
+                            Leaf {
+                                key: format!("tree-node-{}-{}", server.id, node.name),
+                                level: 1,
+                                fold: None,
+                                lead: Lead::Dot(if node.online { p.fg } else { p.danger }),
+                                label: &node.name,
+                                here,
+                                badge: None,
+                                bar: None,
+                                dim: !node.online,
+                            },
+                            h,
+                            p,
+                        )
+                        .on_press(move |s: &mut AppState| s.open_node(&sid, &name))
+                        .grow(1.0)
+                        .w_frac(0.0),
+                    )
+                    .child(side_share(p, h, &server.id, Some(&node.name))),
             );
         }
     }
     t
+}
+
+fn side_share(p: &Palette, h: f32, server: &str, node: Option<&str>) -> El {
+    let key = format!("side-share-{server}-{}", node.unwrap_or_default());
+    let server = server.to_owned();
+    let node = node.map(str::to_owned);
+    button(&key, "Share", Kind::Secondary, p)
+        .h(h)
+        .px(10.0)
+        .on_press(move |s: &mut AppState| s.open_share_panel(&server, node.as_deref()))
 }
 
 /// The view buttons under the tree: rounded `--surface-2` pills.

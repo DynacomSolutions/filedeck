@@ -29,6 +29,10 @@ pub struct Ticket {
 }
 
 pub enum Job {
+    ScanQr {
+        serial: u64,
+        file: rune::FileHandle,
+    },
     Nodes {
         backend: Arc<dyn Backend>,
     },
@@ -90,6 +94,7 @@ pub struct Request {
 }
 
 pub enum Payload {
+    ScanQr(u64, Result<fd_client::share_link::ShareLink, String>),
     Nodes(Result<Vec<NodeInfo>, ClientError>),
     ServerNodes(String, Result<Vec<NodeInfo>, ClientError>),
     Mounts(Ticket, Result<Vec<MountInfo>, ClientError>),
@@ -134,6 +139,9 @@ pub fn execute_into(req: Request, sink: &mut dyn FnMut(Response)) {
         });
     };
     match job {
+        Job::ScanQr { serial, file } => {
+            give(Payload::ScanQr(serial, crate::share_qr::scan_file(file)))
+        }
         Job::Nodes { backend } => give(Payload::Nodes(backend.list_nodes())),
         Job::ServerNodes { server, backend } => {
             give(Payload::ServerNodes(server, backend.list_nodes()));
@@ -205,6 +213,7 @@ enum Lane {
 
 fn lane_of(job: &Job) -> Lane {
     match job {
+        Job::ScanQr { .. } => Lane::Local,
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         Job::UpdateCheck { .. } | Job::UpdateInstall { .. } => Lane::Update,
         Job::Du { backend, .. } if backend.is_local() => Lane::Scan,

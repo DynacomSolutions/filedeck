@@ -128,6 +128,30 @@ fn offer_update(_s: &mut AppState) {}
 
 type Setup = fn(&mut AppState);
 
+#[test]
+fn render_share_panel_screenshots() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(dir) = std::env::var_os("FD_SHARE_QR_SHOTS") else {
+        return Ok(());
+    };
+    let dir = PathBuf::from(dir);
+    fs::create_dir_all(&dir)?;
+    for (theme, dark) in [("dark", true), ("light", false)] {
+        for (device, phone, size) in [
+            ("desktop", false, (1440.0, 900.0)),
+            ("mobile", true, (390.0, 844.0)),
+        ] {
+            let mut s = state(Path::new("/"), phone, dark);
+            s.open_share_panel("server-1", Some("node-b"));
+            let rt = Runtime::new(s, view, size, Env::new(dark, 1.0));
+            let name = format!("{device}-{theme}-share");
+            write(&dir, &name, rt, size);
+            let link = crate::share_qr::scan_image(&fs::read(dir.join(format!("{name}.png")))?)?;
+            assert_eq!(link.node(), Some("node-b"));
+        }
+    }
+    Ok(())
+}
+
 fn scenes() -> Vec<(&'static str, Setup)> {
     vec![
         ("browse", |s| {

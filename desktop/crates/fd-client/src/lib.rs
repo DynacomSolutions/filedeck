@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+pub mod share_link;
 
 #[derive(Debug, Error)]
 pub enum ClientError {

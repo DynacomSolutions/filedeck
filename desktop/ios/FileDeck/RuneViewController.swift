@@ -4,9 +4,15 @@ import UIKit
 /// the notch and home indicator areas match the app.
 final class RuneViewController: UIViewController {
     private let runeView = RuneView()
+    private lazy var qrPicker = QrPicker(presenter: self)
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        runeView.pickQr = { [weak self] request in
+            self?.qrPicker.show { [weak self] kind, data in
+                self?.runeView.finishQr(request, kind: kind, data: data)
+            }
+        }
         view.backgroundColor = UIColor(named: "LaunchBackground")
         runeView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(runeView)

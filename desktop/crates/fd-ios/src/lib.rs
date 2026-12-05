@@ -110,6 +110,87 @@ mod host {
         drew
     }
 
+    /// Gets the next pending request for the native QR picker, or zero.
+    ///
+    /// # Safety
+    /// The caller must use a live host handle on the main thread.
+    #[cfg(target_os = "ios")]
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn fd_ios_take_qr_picker(handle: *mut c_void) -> u64 {
+        let Some(host) = (unsafe { handle.cast::<Host>().as_mut() }) else {
+            return 0;
+        };
+        let mut serial = None;
+        host.runtime_mut().update_if(|state, _| {
+            serial = state.take_ios_qr_picker();
+            false
+        });
+        serial.unwrap_or(0)
+    }
+
+    /// Copies pending UTF-8 sharing details to the native host.
+    ///
+    /// # Safety
+    /// The caller must use a live host handle on the main thread and supply a
+    /// buffer with space for at least `capacity` bytes.
+    #[cfg(target_os = "ios")]
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn fd_ios_take_share_copy(
+        handle: *mut c_void,
+        output: *mut u8,
+        capacity: usize,
+    ) -> usize {
+        let Some(host) = (unsafe { handle.cast::<Host>().as_mut() }) else {
+            return 0;
+        };
+        let mut details = None;
+        host.runtime_mut().update_if(|state, _| {
+            details = state.take_ios_share_copy();
+            false
+        });
+        let Some(details) = details.filter(|s| !output.is_null() && s.len() <= capacity) else {
+            return 0;
+        };
+        // Swift supplies a writeable buffer of the stated size.
+        unsafe { std::ptr::copy_nonoverlapping(details.as_ptr(), output, details.len()) };
+        details.len()
+    }
+
+    /// Returns the selected image or the result of a native camera scan.
+    ///
+    /// # Safety
+    /// The caller must use a live host handle on the main thread. A non-null
+    /// `bytes` pointer must remain valid for `length` bytes during the call.
+    #[cfg(target_os = "ios")]
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn fd_ios_qr_result(
+        handle: *mut c_void,
+        serial: u64,
+        kind: u8,
+        bytes: *const u8,
+        length: usize,
+    ) {
+        let Some(host) = (unsafe { handle.cast::<Host>().as_mut() }) else {
+            return;
+        };
+        let data = if bytes.is_null() || length > 32 * 1024 * 1024 {
+            None
+        } else {
+            // Swift retains the buffer for the duration of this call.
+            Some(unsafe { std::slice::from_raw_parts(bytes, length) })
+        };
+        host.runtime_mut().update(|state, _| match kind {
+            0 => state.ios_qr_image(serial, None, false),
+            1 => state.ios_qr_image(serial, data.map(<[u8]>::to_vec), data.is_none()),
+            2 => state.ios_qr_code(
+                serial,
+                data.and_then(|b| std::str::from_utf8(b).ok()).unwrap_or(""),
+            ),
+            4 => state.ios_qr_camera_unavailable(serial),
+            _ => state.ios_qr_image(serial, None, true),
+        });
+    }
+
     /// Sends one touch to the UI. `phase`: 0 began, 1 moved, 2 ended, 3 cancelled.
     /// `x` and `y` are in points, `time_secs` is `UITouch.timestamp`.
     ///
