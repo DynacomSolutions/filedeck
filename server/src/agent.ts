@@ -301,8 +301,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   registerStatusViewRoutes(app, { auth: cfg.auth, node: cfg.node, token: cfg.agentToken, access, procRoot: cfg.pressureProcRoot, cgroupRoot: cfg.pressureCgroupRoot, gone: (p) => fs.stat(path.join(cfg.root, p)).then(() => false, (e: NodeJS.ErrnoException) => e.code === "ENOENT"), status: readNodeStatus, bus, collector: pressure, fsPressure });
   const dirs = new DirWatchers(bus, (v) => fan.covers(v));
   feedRef.feed = dirs;
-  sizes.covers = (v) => fan.covers(v);
-  if (fan instanceof FanWatch) sizes.coversMount = (v) => fan.covers(v, false);
+  sizes.covers = (v, nested) => fan instanceof FanWatch ? fan.covers(v, nested) : fan.covers(v);
   sizes.watchedSince = () => fan.watchedSince();
   sizes.quiet = (v) => fan.settled(v);
   sizes.chainMin = () => fan.chainMin();
