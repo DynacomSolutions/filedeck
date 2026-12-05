@@ -294,6 +294,19 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
    kubectl -n "$NS" get endpointslices -l "kubernetes.io/service-name=$SERVICE" -o yaml
    ```
 
+   Before the fence in step 4, rehearse browser affinity on the staging hostname with two Ready hubs.
+   Open a fresh browser profile. Enable Preserve log in the Network panel, then open the staging hostname.
+   Sign in with the staging fixture account. Before starting a compare, verify that a response sets the affinity cookie.
+   Start a compare on the staging fixtures. Inspect the start request and its follow-up calls in the Network panel.
+   Verify that the browser sends the affinity cookie on each call. Match the upstream addresses to the same Ready pod.
+   Save this browser evidence with the staging cutover record.
+
+   - Cookie name and header attributes, including whether `Domain` is present.
+   - Status codes and upstream pod IDs for the compare start and each follow-up request.
+   - Confirmation that the browser sends the affinity cookie on each compare request.
+
+   Keep cookie values out of the evidence.
+
    **Checkpoint.** Verify two Ready hubs on distinct home nodes. Verify schema, pooler and vault read checks.
    Confirm no production writes or background writers on Postgres, including after a restart.
    Confirm the old SQLite hub remains the only production endpoint.
@@ -392,11 +405,8 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
    Match the upstream addresses of the first two requests to the same Ready pod in the EndpointSlices.
    Record status codes and pod names. Keep cookie values out of the evidence.
 
-   Open a fresh browser profile. Enable Preserve log in the Network panel, then open the staging hostname.
-   Sign in with the staging fixture account. Before starting a compare, verify that a response sets the affinity cookie.
-   Start a compare on the staging fixtures. Inspect the start request and its follow-up calls in the Network panel.
-   Verify that the browser sends the affinity cookie on each call. Match the upstream addresses to the same Ready pod.
-   Record the cookie name, request status codes and pod name. Keep cookie values out of the evidence.
+   Review the browser affinity evidence from step 3.
+   Confirm the cookie attributes and that the compare start and all follow-up requests reached the same Ready pod.
 
    Set `ZONE` and `AUTH_NS` to the DNS zone and one of its authoritative nameservers.
    Record the exact host records with `cf dns records list --zone "$ZONE" --name "$HOST"`.
