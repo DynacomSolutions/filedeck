@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -85,6 +86,69 @@ fn js_whole(s: &str) -> Option<i64> {
 
 fn flag(v: Option<&String>) -> bool {
     v.is_some_and(|s| s == "1")
+}
+
+fn top_consumers(
+    sizes: &Sizes,
+    root: &fd_fs::Root,
+    virtual_path: &str,
+    stat: &fs::Metadata,
+) -> Result<Value, StoreError> {
+    let dev = stat.dev() as f64;
+    let root_stored = sizes
+        .store
+        .get(virtual_path)?
+        .is_some_and(|row| row.scanned_at > 0 && row.dev == dev && row.ino == stat.ino() as f64);
+    let mut passwd = String::new();
+    if let Ok(fd) = fd_fs::resolve_read(root, "/etc/passwd").and_then(|r| r.open_read()) {
+        let file = fs::File::from(fd);
+        if file.metadata().is_ok_and(|m| m.is_file()) {
+            let _ = file.take(1024 * 1024).read_to_string(&mut passwd);
+        }
+    }
+    let mut names = HashMap::new();
+    for (name, uid) in passwd.lines().filter_map(|line| {
+        let mut fields = line.split(':');
+        let name = fields.next()?;
+        let uid = fields.nth(1)?.parse::<u32>().ok()?;
+        (!name.starts_with('#')).then_some((name, uid))
+    }) {
+        names.entry(uid).or_insert(name);
+    }
+    let watch = sizes.store.watch_view();
+    let to_entry = |row: Row| {
+        let fd = fd_fs::resolve_read(root, &row.path)
+            .and_then(|r| r.open_dir())
+            .ok()?;
+        let stat = fs::File::from(fd).metadata().ok();
+        let same = stat
+            .as_ref()
+            .filter(|m| m.dev() as f64 == row.dev && m.ino() as f64 == row.ino);
+        let owner = same.map(|m| json!({"uid": m.uid(), "name": names.get(&m.uid())}));
+        let stale = row.ver == 0
+            || watch
+                .as_ref()
+                .is_none_or(|w| !w.covers(&row.path) || row.scanned_at < w.watched_since())
+            || same.is_none_or(|m| {
+                m.mtime() as f64 * 1000.0 + m.mtime_nsec() as f64 / 1e6 != row.mtime_ms
+            });
+        Some(json!({
+            "path": row.path, "bytes": row.tot.disk, "scannedAt": row.scanned_at,
+            "mtime": row.mtime_ms, "owner": owner, "stale": stale,
+        }))
+    };
+    let (children, truncated) = sizes
+        .store
+        .largest_stored_children(virtual_path, dev, to_entry)?;
+    let (nested, nested_truncated) = match children.first().and_then(|child| child["path"].as_str())
+    {
+        Some(path) => sizes.store.largest_stored_children(path, dev, to_entry)?,
+        None => (Vec::new(), false),
+    };
+    Ok(json!({
+        "state": if root_stored || !children.is_empty() || truncated { "stored" } else { "not stored yet" },
+        "children": children, "largestChildChildren": nested, "truncated": truncated || nested_truncated,
+    }))
 }
 
 fn json_response(status: StatusCode, v: &Value) -> Response {
@@ -289,7 +353,14 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
             .ok_or_else(|| ApiError::bad("depth must be an integer between 0 and 64"))?,
     };
     let depth = u32::try_from(depth).unwrap_or(1);
-    for k in ["all", "fresh", "cachedOnly", "children", "oneFileSystem"] {
+    for k in [
+        "all",
+        "fresh",
+        "cachedOnly",
+        "children",
+        "oneFileSystem",
+        "topConsumers",
+    ] {
         if let Some(v) = q.get(k)
             && v != "0"
             && v != "1"
@@ -324,6 +395,20 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
     }
     let virtual_path = r.virtual_path;
     let persistent = sizes.store.persistent();
+
+    if flag(q.get("topConsumers")) {
+        if !flag(q.get("cachedOnly")) || fresh || all || flag(q.get("children")) {
+            return Err(ApiError::bad(
+                "topConsumers requires cachedOnly=1 without fresh, all or children",
+            ));
+        }
+        let root = state.inner.fs_root.clone();
+        let answer =
+            tokio::task::spawn_blocking(move || top_consumers(&sizes, &root, &virtual_path, &stat))
+                .await
+                .map_err(|_| ApiError(500, "internal error".into()))??;
+        return Ok(json_response(StatusCode::OK, &answer));
+    }
 
     if flag(q.get("children")) {
         if !flag(q.get("cachedOnly")) || fresh || all {

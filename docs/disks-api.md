@@ -31,6 +31,7 @@ The change is the difference between the latest sample and the sample at or befo
 If either measurement is missing, `changeBytes` is `null`.
 
 `consumers.state` is `stored`, `not stored yet` or `unavailable`. The hub reads completed directory rows from the same store as `filedeck du --cached`.
+Both the TypeScript and Rust agents support this read.
 `children` lists up to 15 direct children by allocated bytes. `largestChildChildren` lists up to 15 direct children of the largest folder, if stored.
 Each item has `path`, `bytes`, `scannedAt`, `mtime`, `owner` and `stale`. The two timestamps use Unix milliseconds.
 `owner` contains a numeric `uid` and a name if available, or is `null` when the agent cannot verify ownership.

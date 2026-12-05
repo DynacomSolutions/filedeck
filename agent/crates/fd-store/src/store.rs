@@ -451,6 +451,47 @@ impl Store {
         })
     }
 
+    /// Rank completed children on one device. The caller filters each row before it enters the answer.
+    pub fn largest_stored_children<T>(
+        &self,
+        parent: &str,
+        dev: f64,
+        mut visible: impl FnMut(Row) -> Option<T>,
+    ) -> Result<(Vec<T>, bool), StoreError> {
+        const PAGE: usize = 512;
+        const LIMIT: usize = 20_000;
+        let started = Instant::now();
+        let sql = format!(
+            "SELECT {}, NULL, NULL FROM sizes s
+             WHERE s.parent = ?1 AND s.path <> ?1 AND s.dev = ?2 AND s.scanned_at > 0
+             ORDER BY s.tot_disk DESC, s.path LIMIT ?3 OFFSET ?4",
+            *crate::rows::COLS
+        );
+        let mut entries = Vec::new();
+        for offset in (0..LIMIT).step_by(PAGE) {
+            if started.elapsed() >= Duration::from_secs(2) {
+                break;
+            }
+            let take = PAGE.min(LIMIT - offset);
+            let page: Vec<Row> = self.read(|c| {
+                let mut st = c.prepare_cached(&sql)?;
+                st.query_map(params![parent, dev, take as i64, offset as i64], from_sql)?
+                    .collect()
+            })?;
+            let at_end = page.len() < take;
+            for entry in page.into_iter().filter_map(&mut visible) {
+                entries.push(entry);
+                if entries.len() == 15 {
+                    return Ok((entries, false));
+                }
+            }
+            if at_end {
+                return Ok((entries, false));
+            }
+        }
+        Ok((entries, true))
+    }
+
     // ---- stale marks ----
 
     /// A time later than every mark, validation and stamp so far: rows and marks written after it order correctly.
