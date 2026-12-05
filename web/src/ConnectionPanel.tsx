@@ -13,8 +13,8 @@ type IssuedShare = ShareToken & ConnectionCredential;
 const expiry = (at: number) => new Date(at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 const tokenPath = "/api/connections/share-tokens";
 
-async function shareRequest<T>(path: string, init?: RequestInit): Promise<T> {
-  const r = await fetch(path, { ...init, redirect: "error", cache: "no-store" });
+async function shareResponse<T>(response: Promise<Response>): Promise<T> {
+  const r = await response;
   const body = await r.json();
   if (!r.ok) throw new Error(body.error || "Could not manage sharing tokens.");
   return body as T;
@@ -66,11 +66,13 @@ function ShareDetails({ connection, node, canMint }: { connection: Connection | 
   };
 
   const mint = () => manage(async () => {
-    const token = await shareRequest<IssuedShare>(tokenPath, {
+    const token = await shareResponse<IssuedShare>(fetch(tokenPath, {
       method: "POST",
+      redirect: "error",
+      cache: "no-store",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ label: "Share " + connection.name, node, hours }),
-    });
+    }));
     if (!parseConnectionCredential(token)) throw new Error("The hub returned an invalid sharing token.");
     setIssued(token);
     const { id, label, node: device, expiresAt } = token;
@@ -78,7 +80,7 @@ function ShareDetails({ connection, node, canMint }: { connection: Connection | 
   });
 
   const revoke = (id: string) => manage(async () => {
-    await shareRequest(tokenPath + "/" + encodeURIComponent(id), { method: "DELETE" });
+    await shareResponse(fetch(`${tokenPath}/${encodeURIComponent(id)}`, { method: "DELETE", redirect: "error", cache: "no-store" }));
     if (issued?.id === id) setIssued(undefined);
     setTokens((list) => list?.filter((entry) => entry.id !== id));
     setMessage("Sharing token revoked.");
@@ -119,7 +121,10 @@ function ShareDetails({ connection, node, canMint }: { connection: Connection | 
         <div className="connection-token">
           <button type="button" aria-expanded={!!tokens} disabled={busy} onClick={() => {
             if (tokens) setTokens(undefined);
-            else void manage(async () => setTokens((await shareRequest<{ tokens: ShareToken[] }>(tokenPath)).tokens));
+            else void manage(async () => {
+              const { tokens } = await shareResponse<{ tokens: ShareToken[] }>(fetch(tokenPath, { redirect: "error", cache: "no-store" }));
+              setTokens(tokens);
+            });
           }}>Manage sharing tokens</button>
           {tokens && (!tokens.length ? <p>No sharing tokens.</p> : <ul className="connection-list">
             {tokens.map(({ id, label, expiresAt }) => <li key={id}>
