@@ -243,7 +243,8 @@ jobs:
             exit 0
           fi
           cat "$chart_dir/pull.log" >&2
-          if ! grep -Eiq '(\b(401|403|404)\b|unauthorized|forbidden|not found)' "$chart_dir/pull.log"; then
+          # Helm can report the registry challenge without an HTTP status.
+          if ! grep -Eiq '(\b(401|403|404)\b|unauthorized|forbidden|not found|pull access denied)' "$chart_dir/pull.log"; then
             exit 1
           fi
           if [[ "$CHART_PULL_AUTH" == token ]]; then
