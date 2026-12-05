@@ -105,3 +105,20 @@ test("invalid versions, fields and web addresses cannot be imported", () => {
     "filedeck://add/other?v=1&name=Hub&url=https%3A%2F%2Fexample.test",
   ]) assert.equal(decodeConnection(code), null, code);
 });
+
+test("version 2 shares carry a token and expiry outside the web address", () => {
+  const connection = {
+    name: "Hub",
+    url: origin + "/filedeck/devices/~Lab%201",
+    credential: { token: "fds_" + "A".repeat(43), expiresAt: 1_900_000_000_000 },
+  };
+  const code = encodeConnection(connection);
+  assert.match(code, /^filedeck:\/\/add\?v=2&name=Hub&url=.*&token=fds_A+&expires=1900000000000$/);
+  assert.deepEqual(decodeConnection(code), connection);
+  assert.equal(decodeConnection(code.replace("v=2", "v=1")), null);
+  assert.equal(decodeConnection(code.replace("&expires=1900000000000", "")), null);
+  assert.equal(decodeConnection(code.replace("1900000000000", "01900000000000")), null);
+  assert.equal(decodeConnection(code.replace("https", "http")), null);
+  assert.equal(decodeConnection(code + "&token=fds_repeat"), null);
+  assert.deepEqual(decodeConnection(code.replace("1900000000000", "1"))?.credential?.expiresAt, 1);
+});

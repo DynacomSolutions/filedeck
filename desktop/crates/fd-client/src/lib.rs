@@ -238,11 +238,37 @@ pub trait Backend: Send + Sync {
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Live HTTP client talking to one FileDeck server.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ServerClient {
     base_url: String,
     token: Option<String>,
     agent: ureq::Agent,
+}
+
+impl std::fmt::Debug for ServerClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerClient")
+            .field("base_url", &self.base_url)
+            .finish_non_exhaustive()
+    }
+}
+
+fn status_error(status: u16, body: String) -> ClientError {
+    let inactive = status == 401
+        && serde_json::from_str::<serde_json::Value>(&body).is_ok_and(|json| {
+            json.get("code").and_then(serde_json::Value::as_str) == Some("share_token_inactive")
+        });
+    if inactive {
+        ClientError::Status {
+            status,
+            message: share_link::SHARE_INACTIVE.to_owned(),
+        }
+    } else {
+        ClientError::Status {
+            status,
+            message: body,
+        }
+    }
 }
 
 impl ServerClient {
@@ -297,10 +323,7 @@ impl ServerClient {
             .read_to_string()
             .map_err(|e| ClientError::Http(e.to_string()))?;
         if status >= 400 {
-            return Err(ClientError::Status {
-                status,
-                message: body,
-            });
+            return Err(status_error(status, body));
         }
         Ok(serde_json::from_str(&body)?)
     }
@@ -352,10 +375,7 @@ impl ServerClient {
             .read_to_string()
             .map_err(|e| ClientError::Http(e.to_string()))?;
         if status >= 400 {
-            return Err(ClientError::Status {
-                status,
-                message: body,
-            });
+            return Err(status_error(status, body));
         }
         Ok(serde_json::from_str(&body)?)
     }

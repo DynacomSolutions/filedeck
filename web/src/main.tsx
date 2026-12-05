@@ -13,12 +13,14 @@ import "./pwa.css";
 import { AccessibilityChrome } from "./AccessibilityChrome";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { installViewportTracking } from "./viewport";
-import { installSignedOutWatch, logout, me, TailnetUnavailableError, type Me } from "./auth";
+import { endSharedConnection, installSignedOutWatch, logout, me, ShareInactiveError, TailnetUnavailableError, type Me } from "./auth";
 import { TailnetRetry, type RetryView } from "./tailnetRetry";
 import { TailnetBanner, TailnetWaiting } from "./TailnetWait";
 import { installPwa, resyncPush } from "./pwa";
 import { hubUnreachable } from "./pwaState";
 import { HubUnreachable, UpdateBanner } from "./PwaScreens";
+import { takeShareHandoff } from "./connectionCredentials";
+import { SHARE_EXPIRED } from "./connectionShare";
 
 installViewportTracking();
 installPwa();
@@ -29,7 +31,7 @@ const SignIn = lazy(() => import("./SignIn").then((m) => ({ default: m.SignIn })
  * "waiting": the first `me` answered the hub's tailnet 503 (a Tailscale session while tailscaled does not answer).
  * "offline": no answer from the hub at all (PwaScreens).
  */
-type View = "loading" | "sign-in" | "waiting" | "offline" | Me;
+type View = "loading" | "sign-in" | "waiting" | "offline" | "share-inactive" | Me;
 
 // Installed before the first request, so a session that ends while the app is open shows the sign-in screen.
 // Only the gate's signed-out header counts; an archive's password 401 still reaches its prompt. The gate's tailnet
@@ -43,7 +45,26 @@ installSignedOutWatch(
     show("sign-in");
   },
   () => tailnetDown(),
+  () => show("share-inactive"),
 );
+
+let handoff = takeShareHandoff();
+let redeem: Promise<void> | undefined;
+function redeemShare(): Promise<void> | undefined {
+  if (redeem || handoff === undefined) return redeem;
+  const credential = handoff;
+  handoff = undefined;
+  return redeem = (async () => {
+    if (!credential || credential.expiresAt <= Date.now()) throw new ShareInactiveError(SHARE_EXPIRED);
+    const r = await fetch("/api/connections/share-session", {
+      method: "POST",
+      redirect: "error",
+      headers: { "content-type": "application/json", "x-filedeck-token": credential.token },
+      body: "{}",
+    });
+    if (!r.ok) throw new ShareInactiveError(SHARE_EXPIRED);
+  })();
+}
 
 /**
  * After a sign-in: the first one reloads the page (the URL keeps the layout). When the session ended while the app
@@ -83,10 +104,14 @@ function Root() {
   );
   /** Asks the hub who is signed in; `gone` says the caller no longer wants the answer. */
   const ask = (gone: () => boolean = () => false) =>
-    me()
+    Promise.resolve(redeemShare()).then(me)
       .then((m) => !gone() && setView((v) => (v === "sign-in" ? v : m === "signed-out" ? "sign-in" : m)))
       .catch((e: unknown) => {
         if (gone()) return;
+        if (e instanceof ShareInactiveError) {
+          setView("share-inactive");
+          return;
+        }
         if (e instanceof TailnetUnavailableError) {
           setView((v) => (v === "sign-in" ? v : "waiting"));
           loop.start();
@@ -120,7 +145,7 @@ function Root() {
   useEffect(() => {
     if (typeof view === "object" && view.auth) shownAs.current = `${view.kind}:${view.name}`;
     // the app is shown (sign-in off, or signed in): the hub gets this browser's push subscription for this session
-    if (typeof view === "object") void resyncPush();
+    if (typeof view === "object" && !(view.auth && view.shared)) void resyncPush();
   }, [view]);
   /** The way to the password form while tailscaled stays down: ends the session on the hub, then the sign-in screen. */
   const signOut = async () => {
@@ -132,6 +157,8 @@ function Root() {
   };
   const waitProps = { view: retry ?? { trying: false, failures: 0 }, onRetry: () => loop.tryNow(), onSignOut: () => void signOut() };
   if (view === "loading") return null;
+  if (view === "share-inactive") return <SharedConnectionEnded />;
+
   if (view === "waiting") return <><TailnetWaiting {...waitProps} /><UpdateBanner /></>;
   if (view === "offline") return <><HubUnreachable retry={() => ask().then(() => {})} /><UpdateBanner /></>;
   // the sign-in chunk loads on demand; a page of an older build may no longer find it, so a failure shows the error screen (with reload), never a blank page
@@ -146,6 +173,19 @@ function Root() {
       {retry && <TailnetBanner {...waitProps} />}
     </>
   );
+}
+
+function SharedConnectionEnded() {
+  const [error, setError] = useState("");
+  return <main className="signin">
+    <section className="modal signin-form">
+      <h1>Shared connection</h1>
+      <p role="alert">{SHARE_EXPIRED}</p>
+      <button type="button" onClick={() => void endSharedConnection().then(() => location.reload())
+        .catch(() => setError("Could not close the shared connection."))}>Continue to FileDeck</button>
+      {error && <p role="alert">{error}</p>}
+    </section>
+  </main>;
 }
 
 createRoot(document.getElementById("root") as HTMLElement).render(<SWRConfig value={swrConfig}>

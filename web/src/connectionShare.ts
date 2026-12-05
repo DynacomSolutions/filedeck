@@ -1,6 +1,12 @@
+export interface ConnectionCredential {
+  token: string;
+  expiresAt: number;
+}
+
 export interface Connection {
   name: string;
   url: string;
+  credential?: ConnectionCredential;
 }
 
 export type ConnectionPanelRoute =
@@ -84,11 +90,28 @@ function connectionUrl(value: string): { url: URL; node: string | null } | null 
 
 export function parseConnection(value: unknown): Connection | null {
   if (!value || typeof value !== "object") return null;
-  const { name, url } = value as Partial<Connection>;
+  const { name, url, credential } = value as Partial<Connection>;
   if (typeof name !== "string" || !validConnectionName(name) || typeof url !== "string") return null;
   const parsed = connectionUrl(url);
-  return parsed ? { name, url: parsed.url.href } : null;
+  if (!parsed) return null;
+  if (credential === undefined) return { name, url: parsed.url.href };
+  const secret = parseConnectionCredential(credential);
+  return secret && secureConnection(parsed.url) ? { name, url: parsed.url.href, credential: secret } : null;
 }
+
+export function parseConnectionCredential(value: unknown): ConnectionCredential | null {
+  if (!value || typeof value !== "object") return null;
+  const { token, expiresAt } = value as Partial<ConnectionCredential>;
+  return typeof token === "string" && /^fds_[A-Za-z0-9_-]{43}$/.test(token) &&
+    typeof expiresAt === "number" && Number.isSafeInteger(expiresAt) && expiresAt > 0 && expiresAt <= 8.64e15
+    ? { token, expiresAt } : null;
+}
+
+export function secureConnection(url: URL): boolean {
+  return url.protocol === "https:" || ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+}
+
+export const SHARE_EXPIRED = "This sharing token has expired or been revoked.";
 
 export function shareConnection(base: string, serverName: string, node?: string): Connection | null {
   const name = node ?? serverName;
@@ -99,7 +122,10 @@ export function shareConnection(base: string, serverName: string, node?: string)
 export function encodeConnection(connection: Connection): string {
   const parsed = parseConnection(connection);
   if (!parsed) throw new Error("Invalid Filedeck connection.");
-  return "filedeck://add?v=1&name=" + encodeURIComponent(parsed.name) + "&url=" + encodeURIComponent(parsed.url);
+  const credential = parsed.credential;
+  return "filedeck://add?v=" + (credential ? "2" : "1") +
+    "&name=" + encodeURIComponent(parsed.name) + "&url=" + encodeURIComponent(parsed.url) +
+    (credential ? "&token=" + credential.token + "&expires=" + credential.expiresAt : "");
 }
 
 export function decodeConnection(code: string): Connection | null {
@@ -115,7 +141,7 @@ export function decodeConnection(code: string): Connection | null {
   if (!query) return null;
   const entries = new Map<string, string>();
   for (const entry of query.split("&")) {
-    const pair = /^(v|name|url)=([^=]*)$/.exec(entry);
+    const pair = /^(v|name|url|token|expires)=([^=]*)$/.exec(entry);
     if (!pair || entries.has(pair[1]!)) return null;
     try {
       entries.set(pair[1]!, decodeURIComponent(pair[2]!));
@@ -123,6 +149,10 @@ export function decodeConnection(code: string): Connection | null {
       return null;
     }
   }
-  if (entries.get("v") !== "1") return null;
-  return parseConnection({ name: entries.get("name"), url: entries.get("url") });
+  const name = entries.get("name");
+  const url = entries.get("url");
+  const expires = entries.get("expires") ?? "";
+  if (entries.get("v") === "1" && entries.size === 3) return parseConnection({ name, url });
+  if (entries.get("v") !== "2" || entries.size !== 5 || !/^[1-9]\d{0,15}$/.test(expires)) return null;
+  return parseConnection({ name, url, credential: { token: entries.get("token"), expiresAt: Number(expires) } });
 }

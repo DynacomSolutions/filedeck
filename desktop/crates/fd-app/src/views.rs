@@ -898,6 +898,19 @@ fn add_server(c: &Tcx, p: &Palette) -> El {
             .secure()
             .on_edit(|s: &mut AppState| &mut s.server_token),
         );
+    if let Some(expiry) = s.imported_share_expiry()
+        && let Ok(utc) = time::OffsetDateTime::from_unix_timestamp((expiry / 1000) as i64)
+    {
+        form = form.child(muted(
+            format!(
+                "Includes a sharing token. Expires {} at {:02}:{:02} UTC.",
+                utc.date(),
+                utc.hour(),
+                utc.minute()
+            ),
+            p,
+        ));
+    }
     if s.can_share() {
         form = form
             .child(muted("Agent token (for sharing)", p))

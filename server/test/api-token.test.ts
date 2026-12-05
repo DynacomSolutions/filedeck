@@ -138,3 +138,65 @@ test("the holders scope lets a token ask who holds a path, and only that", async
   assert.equal((await req("/api/nodes/n/api/fs/list?path=/", { token: TOKEN })).status, 403);
   assert.equal((await req("/api/nodes/n/api/v1/holders", { token: TOKEN })).status, 400, "a path is required");
 });
+
+test("sharing tokens use the signed-in account and expire or can be revoked", async (t) => {
+  const tokens = "/api/connections/share-tokens";
+  let now = Date.UTC(2026, 0, 1);
+  const audit: string[] = [];
+  const h = createHub(loadConfig({
+    FILEDECK_MODE: "hub", FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: "agent-secret",
+    FILEDECK_STATIC: tmp, FILEDECK_AUTH_FILE: path.join(tmp, "share.sqlite"),
+  }), undefined, (line) => audit.push(line), { now: () => now });
+  t.after(() => h.close());
+  for (const name of ["owner", "guest"]) h.auth!.accounts.create({ name, admin: false, nodes: {} });
+  const owner = "__Host-filedeck=" + h.auth!.sessions.create("virt", "owner");
+  const guest = "__Host-filedeck=" + h.auth!.sessions.create("virt", "guest");
+  const post = (cookie: string, body: object) => h.request(tokens, {
+    method: "POST", headers: { cookie, "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+  assert.equal((await post("", { label: "Share hub" })).status, 401);
+  assert.equal((await post(owner, { label: "Share hub", hours: 0 })).status, 400);
+  assert.equal((await post(owner, { label: "Share bad device", node: "missing" })).status, 403);
+  const minted = await post(owner, { label: "Share hub" });
+  assert.equal(minted.status, 201);
+  assert.equal(minted.headers.get("cache-control"), "no-store");
+  const { id, token, expiresAt } = await minted.json() as { id: string; token: string; expiresAt: number };
+  assert.equal(expiresAt, now + 24 * 3600_000);
+  assert.match(token, /^fds_[A-Za-z0-9_-]{43}$/);
+
+  const list = await (await h.request(tokens, { headers: { cookie: owner } })).json();
+  assert.deepEqual(list, { tokens: [{ id, label: "Share hub", node: null, expiresAt }] });
+  assert.deepEqual(await (await h.request(tokens, { headers: { cookie: guest } })).json(), { tokens: [] });
+  assert.equal((await h.request(tokens + "/" + id, { method: "DELETE", headers: { cookie: guest } })).status, 404);
+
+  const headers = { "x-filedeck-token": token };
+  assert.equal((await h.request("/api/nodes", { headers })).status, 200);
+  assert.equal((await h.request(tokens, { headers })).status, 403);
+  assert.equal((await h.request("/api/admin/overview", { headers })).status, 403);
+  assert.equal((await h.request("/api/nodes/a/api/fs/write", { method: "PUT", headers })).status, 403);
+
+  const login = await h.request("/api/connections/share-session", { method: "POST", headers });
+  assert.equal(login.status, 200);
+  const setCookie = login.headers.get("set-cookie")!;
+  assert.match(setCookie, /HttpOnly; Secure; SameSite=Strict/);
+  assert.equal(setCookie.includes(token), false);
+  const cookie = setCookie.split(";", 1)[0]!;
+  assert.deepEqual(await (await h.request("/api/auth/me", { headers: { cookie } })).json(),
+    { auth: true, kind: "virt", name: "owner", admin: false, shared: true });
+  assert.equal((await h.request("/api/connections/share-session", { method: "DELETE", headers: { cookie } })).status, 200);
+
+  const short = await (await post(owner, { label: "Short share", hours: 1 })).json() as { token: string; expiresAt: number };
+  now = short.expiresAt;
+  for (const [credential, code] of [[short.token, 401], [token, 200]] as const) {
+    const response = await h.request("/api/info", { headers: { "x-filedeck-token": credential } });
+    assert.equal(response.status, code);
+    if (code === 401) assert.match(await response.text(), /expired or been revoked/);
+  }
+  assert.equal((await h.request(tokens + "/" + id, { method: "DELETE", headers: { cookie: owner } })).status, 200);
+  assert.equal((await h.request("/api/auth/me", { headers: { cookie } })).headers.get("x-filedeck-auth"), "share-inactive");
+  assert.equal((await h.request("/api/nodes", { headers })).status, 401);
+  assert.equal(audit.join("\n").includes(token), false);
+  for (const file of ["share.sqlite", "share.sqlite-wal"]) {
+    assert.equal(fs.readFileSync(path.join(tmp, file)).includes(token), false);
+  }
+});

@@ -216,3 +216,58 @@ fn reports_a_bad_image_and_drops_a_late_picker_response() -> Result<(), Box<dyn 
     assert!(rt.state.server_address.text.is_empty());
     Ok(())
 }
+
+#[test]
+fn scans_a_token_and_saves_it_for_the_confirmed_server() -> Result<(), Box<dyn std::error::Error>> {
+    let token = format!("fds_{}", "A".repeat(43));
+    let payload = format!(
+        "filedeck://add?v=2&name=Office&url=https%3A%2F%2Fnew.example%2F&token={token}&expires=8640000000000000"
+    );
+    let link = ShareLink::decode(&payload)?;
+    assert_eq!(link.encode(), payload);
+    assert!(!format!("{link:?}").contains(&token));
+    assert!(ShareLink::decode(&payload.replace("https", "http")).is_err());
+    let mut rt = runtime();
+    tap(&mut rt, "btn-add-server-side");
+    tap(&mut rt, "btn-add-by-qr");
+    let serial = 1;
+    assert!(rt.state.ios_qr_code(serial, &payload));
+    assert_eq!(
+        rt.state.imported_share_expiry(),
+        Some(8_640_000_000_000_000)
+    );
+    assert_eq!(rt.state.config.servers.len(), 1);
+    rt.state.server_address = TextEdit::new("https://wrong.example/");
+    rt.state.submit_server();
+    assert_eq!(rt.state.config.servers.len(), 1);
+    assert!(rt.state.form_error.is_some());
+    rt.state.server_address = TextEdit::new(link.url());
+    rt.state.submit_server();
+    let saved = rt.state.config.servers.last().ok_or("missing server")?;
+    assert_eq!(saved.address, "https://new.example");
+    assert_eq!(saved.token, token);
+
+    let dir = std::env::temp_dir().join(format!("fd-qr-secret-{}", std::process::id()));
+    let store = ConfigStore::at(&dir);
+    store.save(&rt.state.config)?;
+    let raw = std::fs::read_to_string(store.path().ok_or("missing path")?)?;
+    assert!(!raw.contains(&token));
+    assert!(raw.contains("sealed-share-v1:"));
+    assert_eq!(store.load(), rt.state.config);
+    std::fs::remove_dir_all(dir)?;
+
+    let mut rt = runtime();
+    tap(&mut rt, "btn-add-server-side");
+    tap(&mut rt, "btn-add-by-qr");
+    let serial = 1;
+    assert!(
+        rt.state
+            .ios_qr_code(serial, &payload.replace("8640000000000000", "1"))
+    );
+    rt.state.submit_server();
+    assert_eq!(
+        rt.state.form_error.as_deref(),
+        Some(fd_client::share_link::SHARE_INACTIVE)
+    );
+    Ok(())
+}

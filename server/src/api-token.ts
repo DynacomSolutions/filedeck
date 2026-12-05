@@ -1,7 +1,9 @@
-import { createHash, timingSafeEqual } from "node:crypto";
-import type { MiddlewareHandler } from "hono";
+import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import type { Context, Hono, MiddlewareHandler } from "hono";
+import { getCookie } from "hono/cookie";
+import type { DatabaseSync } from "node:sqlite";
 import type { Identity } from "./auth/identity.ts";
-import { runAs } from "./auth/context.ts";
+import { currentUser, runAs } from "./auth/context.ts";
 import { normaliseAgentPath } from "./agent-auth.ts";
 import { looksLikeJwt, type Reviewer } from "./k8s-auth.ts";
 import { DISK_HISTORY_PATH } from "./disk-history-types.ts";
@@ -28,11 +30,126 @@ import { DISK_HISTORY_PATH } from "./disk-history-types.ts";
  * request runs as that identity. When there is none (the setting is unset, or names root) a matching token answers 403.
  */
 const digest = (s: string) => createHash("sha256").update(s).digest();
+const SHARE_COOKIE = "__Host-filedeck-share";
+const COOKIE_FLAGS = "Path=/; HttpOnly; Secure; SameSite=Strict";
+const SHARE_SESSION = "/api/connections/share-session";
+const SHARE_TOKEN = /^fds_[A-Za-z0-9_-]{43}$/;
+const DAY_MS = 86_400_000;
+
+type ShareRecord = {
+  id: string;
+  label: string;
+  node: string | null;
+  expiresAt: number;
+  kind: Identity["kind"];
+  name: string;
+  epoch: number;
+};
+
+export class ShareTokens {
+  private readonly cookieKey: Buffer;
+
+  constructor(
+    private readonly db: DatabaseSync,
+    agentToken: string,
+    private readonly identity: (kind: Identity["kind"], name: string) => Identity | undefined,
+    private readonly now = Date.now,
+  ) {
+    this.cookieKey = Buffer.from(hkdfSync("sha256", agentToken, "", "filedeck-share-cookie-v1", 32));
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS share_tokens (
+        id TEXT PRIMARY KEY, digest BLOB NOT NULL UNIQUE,
+        kind TEXT NOT NULL, name TEXT NOT NULL, epoch INTEGER NOT NULL,
+        label TEXT NOT NULL, node TEXT, expiresAt INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS share_tokens_owner ON share_tokens(kind, name);
+    `);
+  }
+
+  mint(owner: Identity, label: string, node: string | null, hours: number) {
+    const id = randomUUID();
+    const token = "fds_" + randomBytes(32).toString("base64url");
+    const now = this.now();
+    const expiresAt = now + hours * 3_600_000;
+    this.db.prepare("DELETE FROM share_tokens WHERE expiresAt <= ?").run(now - 7 * DAY_MS);
+    this.db.prepare("INSERT INTO share_tokens VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(id, digest(token), owner.kind, owner.name, owner.epoch, label, node, expiresAt);
+    return { id, label, node, expiresAt, token };
+  }
+
+  list(owner: Identity) {
+    return this.db.prepare("SELECT id, label, node, expiresAt FROM share_tokens WHERE kind = ? AND name = ? AND epoch = ? ORDER BY expiresAt DESC")
+      .all(owner.kind, owner.name, owner.epoch);
+  }
+
+  revoke(owner: Identity, id: string) {
+    return this.db.prepare("DELETE FROM share_tokens WHERE id = ? AND kind = ? AND name = ? AND epoch = ?")
+      .run(id, owner.kind, owner.name, owner.epoch).changes !== 0;
+  }
+
+  seal(raw: string): string {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", this.cookieKey, iv);
+    const ciphertext = Buffer.concat([cipher.update(raw), cipher.final()]);
+    return Buffer.concat([iv, cipher.getAuthTag(), ciphertext]).toString("base64url");
+  }
+
+  unseal(cookie: string): string {
+    if (!/^[A-Za-z0-9_-]{100}$/.test(cookie)) return "";
+    try {
+      const data = Buffer.from(cookie, "base64url");
+      const decipher = createDecipheriv("aes-256-gcm", this.cookieKey, data.subarray(0, 12));
+      decipher.setAuthTag(data.subarray(12, 28));
+      return Buffer.concat([decipher.update(data.subarray(28)), decipher.final()]).toString();
+    } catch {
+      return "";
+    }
+  }
+
+  authenticate(raw: string) {
+    if (!SHARE_TOKEN.test(raw)) return;
+    const share = this.db.prepare("SELECT id, label, node, expiresAt, kind, name, epoch FROM share_tokens WHERE digest = ?")
+      .get(digest(raw)) as ShareRecord | undefined;
+    if (!share || share.expiresAt <= this.now()) return;
+    const id = this.identity(share.kind, share.name);
+    if (!id || id.epoch !== share.epoch) return;
+    return { share, id };
+  }
+}
+
+export function registerShareTokens(app: Hono, tokens: ShareTokens, sessionKey: (c: Context) => string | undefined, mayUse: (node: string) => boolean) {
+  const path = "/api/connections/share-tokens" as const;
+  const owner = (c: Context) => sessionKey(c) ? currentUser() : undefined;
+  const needsSession = (c: Context) => c.json({ error: "Sign in to manage sharing tokens." }, 403);
+  app.get(path, (c) => {
+    const id = owner(c);
+    return id ? c.json({ tokens: tokens.list(id) }) : needsSession(c);
+  });
+  app.post(path, async (c) => {
+    const id = owner(c);
+    if (!id || id.name === "root") return needsSession(c);
+    const body = await c.req.json().catch(() => null);
+    const { label, node = null, hours = 24 } = body ?? {};
+    if (typeof label !== "string" || !label.trim() || /\p{Cc}/u.test(label) || Buffer.byteLength(label) > 160 ||
+        (node !== null && (typeof node !== "string" || !node)) || ![1, 24, 168].includes(hours)) {
+      return c.json({ error: "Invalid share details." }, 400);
+    }
+    if (node !== null && !mayUse(node)) return c.json({ error: "No access to this device." }, 403);
+    return c.json(tokens.mint(id, label.trim(), node, hours), 201);
+  });
+  app.delete(`${path}/:id`, (c) => {
+    const id = owner(c);
+    if (!id) return needsSession(c);
+    return tokens.revoke(id, c.req.param("id")) ? c.json({ ok: true }) : c.json({ error: "Sharing token not found." }, 404);
+  });
+}
+
 const DU = /^\/api\/nodes\/[^/]+\/api\/du$/;
 const JOB = /^\/api\/nodes\/[^/]+\/api\/jobs\/[^/]+$/;
 declare module "hono" {
   interface ContextVariableMap {
     storageSizesOnly?: true;
+    sharedRead?: { node: string | null };
   }
 }
 
@@ -41,15 +158,31 @@ const DISK_PRESSURE = /^\/api\/(?:v1\/disk-pressure(?:\/stream|\/nodes)?|nodes\/
 const HOLDERS = /^\/api\/nodes\/[^/]+\/api\/v1\/holders$/;
 const FS_READ = /^\/api\/(?:nodes|nodes\/[^/]+\/api\/(?:mounts|fs\/(?:list|stat|read|download)))$/;
 
-export function apiTokenAuth(token: string | undefined, account?: () => Identity | { error: string }, scopes: readonly string[] = ["du"], k8s?: { review: Reviewer; sink: (line: string) => void }): MiddlewareHandler {
+export function apiTokenAuth(token: string | undefined, account?: () => Identity | { error: string }, scopes: readonly string[] = ["du"], k8s?: { review: Reviewer; sink: (line: string) => void }, shares?: ShareTokens): MiddlewareHandler {
   const want = token ? digest(token) : undefined;
   return async (c, next) => {
     // Headers.get joins repeated headers with ", ", which can never equal the token.
-    const got = c.req.raw.headers.get("x-filedeck-token");
-    if (got === null) return next();
+    const header = c.req.raw.headers.get("x-filedeck-token");
+    const api = c.req.path.startsWith("/api/");
+    const cookie = shares && api && !["same-site", "cross-site"].includes(c.req.header("sec-fetch-site") ?? "")
+      ? getCookie(c, SHARE_COOKIE) : undefined;
+    const shareSession = c.req.path === SHARE_SESSION;
+    if (shares && shareSession && c.req.method === "DELETE" && header === null) {
+      return c.json({ ok: true }, 200, { "set-cookie": `${SHARE_COOKIE}=; Max-Age=0; ${COOKIE_FLAGS}` });
+    }
+    const got = header ?? (cookie !== undefined ? shares!.unseal(cookie) : undefined);
+    if (got == null) return next();
+    const shared = shares?.authenticate(got);
+    const configured = !!want && timingSafeEqual(digest(got), want);
+    if (!shared && !configured && ((cookie !== undefined && header === null) || SHARE_TOKEN.test(got))) {
+      return c.json({ error: "This sharing token has expired or been revoked.", code: "share_token_inactive" }, 401, { "x-filedeck-auth": "share-inactive" });
+    }
+    if (shared && shareSession && header !== null && c.req.method === "POST") {
+      return c.json({ ok: true }, 200, { "set-cookie": `${SHARE_COOKIE}=${shares!.seal(got)}; ${COOKIE_FLAGS}` });
+    }
     let after: ((status: number) => void) | undefined;
-    let granted = scopes;
-    if (!(want && timingSafeEqual(digest(got), want))) {
+    let granted = shared ? ["fs-read"] : scopes;
+    if (!shared && !configured) {
       if (!k8s || !looksLikeJwt(got)) return c.json({ error: "unauthorized" }, 401);
       const r = await k8s.review(got);
       const line = (extra: object) => k8s.sink(JSON.stringify({ audit: true, who: "hub", auth: "k8s", method: c.req.method, route: c.req.path, ...extra }));
@@ -77,7 +210,8 @@ export function apiTokenAuth(token: string | undefined, account?: () => Identity
       after?.(403);
       return res;
     }
-    const allowed = c.req.method === "GET" && (p === "/api/info" || (du && (DU.test(p) || JOB.test(p))) || (changes && CHANGES.test(p)) || (diskPressure && DISK_PRESSURE.test(p)) || (groups && p === "/api/groups") || (holders && HOLDERS.test(p)) || (fsRead && FS_READ.test(p)) || ((fsRead || diskPressure) && p === DISK_HISTORY_PATH));
+    const allowed = (c.req.method === "GET" || (shared && c.req.method === "HEAD")) &&
+      ((shared && p === "/api/auth/me") || p === "/api/info" || (du && (DU.test(p) || JOB.test(p))) || (changes && CHANGES.test(p)) || (diskPressure && DISK_PRESSURE.test(p)) || (groups && p === "/api/groups") || (holders && HOLDERS.test(p)) || (fsRead && FS_READ.test(p)) || (!shared && (fsRead || diskPressure) && p === DISK_HISTORY_PATH));
     if (!allowed) {
       const res = c.json({ error: `forbidden: this token may only read ${permitted || "no resources"}` }, 403);
       after?.(403);
@@ -85,8 +219,12 @@ export function apiTokenAuth(token: string | undefined, account?: () => Identity
     }
     if (p === "/api/groups") c.set("storageSizesOnly", true);
     c.req.raw.headers.delete("x-filedeck-token");
-    if (account) {
-      const id = account();
+    if (shared && p === "/api/auth/me") {
+      return c.json({ auth: true, kind: shared.id.kind, name: shared.id.name, admin: false, shared: true });
+    }
+    if (shared) c.set("sharedRead", { node: shared.share.node });
+    if (account || shared) {
+      const id = shared?.id ?? account!();
       if ("error" in id) {
         const res = c.json({ error: id.error }, 403);
         after?.(403);
