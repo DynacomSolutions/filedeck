@@ -34,8 +34,8 @@ export const OVERVIEW_HISTORY_SQL = `
   )
   UNION ALL
   SELECT f.idx, d.time, d.total, d.used, d.free, d.high
-  FROM selected AS f JOIN disk_hour AS d ON d.fs = f.fs AND d.hour BETWEEN ? AND ?
-  WHERE d.time BETWEEN ? AND ?
+  FROM selected AS f CROSS JOIN disk_hour AS d INDEXED BY disk_hour_fs_time ON d.fs = f.fs
+  WHERE d.hour BETWEEN ? AND ? AND d.time BETWEEN ? AND ?
   ORDER BY idx, time
 `;
 
@@ -167,6 +167,7 @@ export class DiskHistoryStore {
         PRIMARY KEY (fs, hour)
       ) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS disk_hour_time ON disk_hour(time);
+      CREATE INDEX IF NOT EXISTS disk_hour_fs_time ON disk_hour(fs, time);
     `);
     migrateOverviewLookup(this.db);
   }

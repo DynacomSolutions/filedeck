@@ -74,6 +74,7 @@ test("overview history backfills existing aliases and seeks indexed identities i
     DROP TRIGGER disk_fs_lookup_update;
     DROP TRIGGER disk_fs_lookup_delete;
     DROP TABLE disk_fs_lookup;
+    DROP INDEX disk_hour_fs_time;
   `);
   const store = new DiskHistoryStore(file, config);
   t.after(() => store.close());
@@ -84,7 +85,8 @@ test("overview history backfills existing aliases and seeks indexed identities i
       hours - 168, when - 7 * DAY, hours - 168, hours, when - 7 * DAY, when)
     .map((row) => row.detail).join("\n");
   assert.match(plan, /SEARCH disk_fs_lookup .*node=\? AND mountpoint=\? AND device=\?/);
-  assert.doesNotMatch(plan, /SCAN disk_fs\b|SCAN disk_fs_lookup\b/);
+  assert.match(plan, /SEARCH d USING INDEX disk_hour_fs_time .*fs=\? AND time>\? AND time<\?/);
+  assert.doesNotMatch(plan, /SCAN (?:disk_fs(?:_lookup)?|disk_hour|d)\b/);
   assert.deepEqual(store.overviewHistories("hq", mounts, when).map((h) => h.week.points[0]?.used),
     [700, 300, undefined]);
   store.record(when, [{ node: "hq", mounts: [mount("/data", 750)] }]);
