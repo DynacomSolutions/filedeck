@@ -1,3 +1,4 @@
+import { sqliteWriteUnavailable } from "./hub-store/sqlite-fence.ts";
 import type { Hono } from "hono";
 import { OpQueue, OpError, type OpQueueDeps, type Choice, type ConflictPolicy, type Loc, type OpSpec, type SyncStep } from "./ops-queue.ts";
 import type { Target } from "./hub.ts";
@@ -100,7 +101,9 @@ export function registerOps(app: Hono, agents: Map<string, Target>, isSource: (n
 
   app.post("/api/ops/jobs", async (c) => {
     try {
-      return c.json(queue.create(parse(await c.req.json().catch(() => null)), currentUser()), 202);
+      const spec = parse(await c.req.json().catch(() => null));
+      if (shared?.writable?.() === false) return sqliteWriteUnavailable();
+      return c.json(queue.create(spec, currentUser()), 202);
     } catch (e) {
       return fail(e);
     }
@@ -121,6 +124,7 @@ export function registerOps(app: Hono, agents: Map<string, Target>, isSource: (n
   app.post("/api/ops/jobs/:id/resolve", async (c) => {
     const b = (await c.req.json().catch(() => null)) as { action?: string; all?: boolean } | null;
     if (!b || !["skip", "overwrite", "rename"].includes(b.action ?? "")) return c.json({ error: "action must be skip, overwrite or rename" }, 400);
+    if (shared?.writable?.() === false) return sqliteWriteUnavailable();
     const r = queue.resolve(c.req.param("id"), b.action as Choice, b.all === true);
     if (r === undefined) return c.json({ error: "not found" }, 404);
     if (r === "moving") return c.json({ error: "The job is moving to a new server; answer again in a few seconds." }, 409);

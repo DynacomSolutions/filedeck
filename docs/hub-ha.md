@@ -237,7 +237,14 @@ A two-second probe is a sampled measure. Keep request and edge logs to detect fa
 9. Verify both hubs on distinct home nodes. Verify a signed-in read and a disposable write through the Service.
 
 The five stores are `vault.sqlite`, `auth.sqlite`, `disk-history.sqlite`, `jobs.sqlite` and `push.sqlite`.
-Keep the fence in durable cutover state. Check it before opening any SQLite writer, including after a restart. Missing or unknown fence state denies writes.
+Set `FILEDECK_SQLITE_FENCE_FILE` to the same file on the SQLite volume for every hub that can write to it.
+Complete the rollout with this setting before you start the cutover. Keep the state file and its companion lock in a protected directory.
+The controller publishes `sqlite-writable\n` or `fenced\n` by atomic replacement. Sync the replacement file and its parent directory.
+Missing or unknown state denies writes, including on restart.
+Keep the companion `<fence-file>.lock.sqlite` at the same path and inode while any hub is running.
+The controller must get a successful `sqliteWriteFence(file).drained()` result before it records the final write sequence.
+Every admitted writer holds the companion lock through commit or rollback. The controller checks that it can acquire the same lock.
+Use a volume with working SQLite file locks. Restart any hub started in read-only mode after a confirmed return to SQLite writes.
 Cover startup migrations and bootstrap, vault handover, background jobs, sampling, Web Push and maintenance. Apply the fence at the store boundary as well as request admission.
 Signed-in reads can touch sessions or delete invalid sessions. A system epoch lookup can insert a row, and a vault read can purge expired entries.
 During the window, use read-only validity and expiry checks with no deferred write. Make a missing system epoch read side-effect free.

@@ -1,4 +1,5 @@
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
+import { openHubSqlite, type SqliteStoreAccess } from "./hub-store/sqlite-fence.ts";
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -38,6 +39,7 @@ export interface VaultOptions {
    * the open does not migrate or purge, and reads hide expired entries instead of deleting them.
    */
   canWrite?: () => boolean;
+  access?: SqliteStoreAccess;
 }
 
 /** A write was asked of a process that does not hold the writer role: the caller goes through the switch, which forwards it. */
@@ -111,10 +113,13 @@ export class Vault {
   private key: Buffer;
   private now: () => number;
   private canWrite: () => boolean;
+  private readonly access?: SqliteStoreAccess;
   /** false while the table is missing or too old and this process may not fix it: reads then see an empty vault */
   private schemaOk = false;
 
   constructor(o: VaultOptions = {}) {
+    const { access } = o;
+    this.access = access;
     this.ttlMs = o.ttlMs ?? DEFAULT_TTL_MS;
     this.maxMs = o.maxMs ?? DEFAULT_MAX_MS;
     this.now = o.now ?? Date.now;
@@ -124,9 +129,9 @@ export class Vault {
     this.persistent = !!(secret && o.file && o.file !== ":memory:");
     this.key = Buffer.from(hkdfSync("sha256", secret ?? randomBytes(32), "filedeck-vault", "aes-256-gcm key v1", 32));
     const file = this.persistent ? o.file! : ":memory:";
-    if (file !== ":memory:") fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    this.db = new DatabaseSync(file);
-    if (file !== ":memory:") {
+    if (!access?.readOnly && file !== ":memory:") fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    this.db = openHubSqlite(file, access);
+    if (!access?.readOnly && file !== ":memory:") {
       try {
         fs.chmodSync(file, 0o600);
       } catch {
@@ -134,7 +139,8 @@ export class Vault {
       }
     }
     this.db.exec("PRAGMA busy_timeout = 5000");
-    if (this.canWrite()) this.becameWriter();
+    if (access?.readOnly) this.tableReady();
+    else if (this.canWrite()) this.becameWriter();
     else this.becameFollower();
   }
 
@@ -276,11 +282,10 @@ export class Vault {
   /** Delete every expired entry; returns how many. */
   purge(): number {
     if (!this.canWrite()) return 0; // a follower hides expired entries (alive) and leaves the deleting to the writer
-    const t = this.now();
-    const res = this.db
+    const remove = () => Number(this.db
       .prepare("DELETE FROM entries WHERE remembered = 0 AND MIN(last_used + ?, created + ?) <= ?")
-      .run(this.ttlMs, this.maxMs, t);
-    return Number(res.changes);
+      .run(this.ttlMs, this.maxMs, this.now()).changes);
+    return this.access ? this.access.admission.optional(remove) ?? 0 : remove();
   }
 
   private view(r: Row): VaultEntryView {
@@ -337,10 +342,19 @@ export class Vault {
     if (!row || !this.alive(row)) return undefined;
     const password = this.open(row.id, row.blob);
     if (password === undefined) {
-      if (this.canWrite()) this.forget(row.id);
+      const id = row.id;
+      if (this.canWrite()) {
+        if (this.access) this.access.admission.optional(() => this.forget(id));
+        else this.forget(id);
+      }
       return undefined;
     }
-    if (touch) this.touch(row.id);
+    if (touch) {
+      const id = row.id;
+      if (this.access) {
+        if (this.canWrite()) this.access.admission.optional(() => this.touch(id));
+      } else this.touch(id);
+    }
     return { password, id: row.id, remembered: !!row.remembered, scope: row.scope };
   }
 

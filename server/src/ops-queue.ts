@@ -208,7 +208,7 @@ export interface OpQueueDeps {
   concurrency?: number;
   keep?: number;
   /** a store shared with the other hub pod of a rollout: jobs survive a restart. leaseMs: how long a silent owner keeps its jobs */
-  shared?: { store: JobStore; leaseMs?: number; tickMs?: number };
+  shared?: { store: JobStore; leaseMs?: number; tickMs?: number; writable?: () => boolean };
 }
 
 export class OpQueue {
@@ -542,7 +542,7 @@ export class OpQueue {
   /** One heartbeat round. A busy database only skips it; nothing here waits. */
   tick() {
     const sh = this.d.shared;
-    if (!sh || this.stopping) return;
+    if (!sh || this.stopping || sh.writable?.() === false) return;
     try {
       if (this.pendingCancels.size > 0) this.retryCancels(sh);
       const now = Date.now();
@@ -643,7 +643,7 @@ export class OpQueue {
   }
 
   private pump() {
-    if (this.stopping) return;
+    if (this.stopping || this.d.shared?.writable?.() === false) return;
     for (const j of this.jobs.values()) {
       if (this.running >= (this.d.concurrency ?? 2) || this.slotWaiters.length) return; // a resumed job goes first
       if (j.state !== "queued" || j.paused) continue; // a job paused before it started waits without a slot

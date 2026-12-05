@@ -2,6 +2,7 @@ import type { JobOrigin, JobState } from "./jobs.ts";
 import fs from "node:fs";
 import path from "node:path";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
+import { openHubSqlite, type SqliteStoreAccess } from "./hub-store/sqlite-fence.ts";
 import { openDb } from "./index-cache.ts";
 
 export interface JobRow {
@@ -48,13 +49,18 @@ export class JobStore {
   private db: DatabaseSync | null = null;
   private q = new Map<string, StatementSync>();
 
-  constructor(private readonly file: string) {
+  constructor(private readonly file: string, access?: SqliteStoreAccess) {
+    if (access?.readOnly) {
+      this.db = openHubSqlite(file, access);
+      return;
+    }
     for (let attempt = 0; attempt < 2 && !this.db; attempt++) {
       let db: DatabaseSync | null = null;
       try {
-        db = openDb(file, 1024);
+        db = access ? openHubSqlite(file, access) : openDb(file, 1024);
         if (!db) return;
         db.exec("PRAGMA busy_timeout=100");
+        if (access) db.exec("PRAGMA journal_mode = WAL");
         db.exec(`CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, scope TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL,
           params TEXT, view TEXT NOT NULL, state TEXT NOT NULL, owner TEXT NOT NULL, beat INTEGER NOT NULL,
           cancel INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, finished_at INTEGER)`);
@@ -75,10 +81,17 @@ export class JobStore {
         } catch {
           /* already closed */
         }
+        if (access) throw e;
         if (!contended && attempt === 0) for (const f of [file, file + "-wal", file + "-shm"]) fs.rmSync(f, { force: true });
         else return; // memory-only from here on
       }
     }
+  }
+
+  close(): void {
+    this.db?.close();
+    this.db = null;
+    this.q.clear();
   }
 
   /** Whether this process can persist jobs. A store that failed to open stays in memory. */

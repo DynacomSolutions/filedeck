@@ -11,11 +11,12 @@ import type { SourceConfig } from "./sources/types.ts";
 import { parseSizeGauges } from "./size-gauges.ts";
 import type { DiskHistoryConfig } from "./disk-history-types.ts";
 import { DEFAULT_SIZE_EXCLUDE, parseSizeExclude } from "./size-exclude.ts";
-import { PostgresConnection, type HubStoreConfig } from "./hub-store/settings.ts";
+import { PostgresConnection, readPostgresFile, type HubStoreConfig } from "./hub-store/settings.ts";
 
 export interface Config {
   mode: "agent" | "hub";
   hubStore?: HubStoreConfig;
+  sqliteFenceFile?: string;
   host: string | undefined;
   port: number;
   hubMetricsPort?: number;
@@ -268,7 +269,16 @@ export function loadPostgresConnection(env: NodeJS.ProcessEnv, key = "FILEDECK_P
   if (env[key] !== undefined && env[`${key}_FILE`] !== undefined) {
     throw new Error(`Set only one of ${key} and ${key}_FILE`);
   }
-  return new PostgresConnection(readSecret(env, key), env.FILEDECK_POSTGRES_CA_FILE, key);
+  let url = env[key];
+  const file = env[`${key}_FILE`];
+  if (file !== undefined) {
+    try {
+      url = readPostgresFile(file, true).toString("utf8").trim();
+    } catch {
+      throw new Error(`${key}_FILE must be a private regular file owned by root or the hub user`);
+    }
+  }
+  return new PostgresConnection(url, env.FILEDECK_POSTGRES_CA_FILE, key);
 }
 
 function hubStoreSettings(env: NodeJS.ProcessEnv): HubStoreConfig {
@@ -420,6 +430,10 @@ function debugSwitch(v: string | undefined): boolean {
 export function loadConfig(env = process.env): Config {
   const vaultFile = env.FILEDECK_VAULT_FILE ?? "/var/lib/filedeck-vault/vault.sqlite";
   const mode = env.FILEDECK_MODE === "hub" ? "hub" : "agent";
+  const sqliteFenceFile = mode === "hub" ? env.FILEDECK_SQLITE_FENCE_FILE : undefined;
+  if (sqliteFenceFile !== undefined && !path.isAbsolute(sqliteFenceFile)) {
+    throw new Error("FILEDECK_SQLITE_FENCE_FILE must be an absolute path");
+  }
   const root = (env.FILEDECK_ROOT ?? "/host").replace(/\/+$/, "") || "/";
   const port = Number(env.PORT ?? 8080);
   const hubMetricsPort = mode === "hub" && env.FILEDECK_HUB_METRICS_PORT
@@ -440,6 +454,7 @@ export function loadConfig(env = process.env): Config {
   return {
     mode,
     hubStore: mode === "hub" ? hubStoreSettings(env) : undefined,
+    sqliteFenceFile,
     host: env.FILEDECK_HOST || undefined,
     port,
     hubMetricsPort,

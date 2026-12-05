@@ -26,6 +26,8 @@ import { DISK_PRESSURE_PATH, DISK_PRESSURE_STREAM_PATH, pressureQuery } from "./
 import { registerOps } from "./ops-routes.ts";
 import type { OpQueue } from "./ops-queue.ts";
 import { JobStore } from "./job-store.ts";
+import { sqliteWriteFence } from "./readonly.ts";
+import { SqliteWriteUnavailable, sqliteWriteUnavailable, type SqliteStoreAccess } from "./hub-store/sqlite-fence.ts";
 import { createHubStore } from "./hub-store/index.ts";
 import type { Config } from "./config.ts";
 import { makeThumbnailer } from "./thumbs.ts";
@@ -205,24 +207,47 @@ export async function pushBound(auth: HubAuth, key: string): Promise<"ok" | "wai
   return b === "ok" ? "ok" : b === "unavailable" ? "wait" : "drop";
 }
 
-export function createHub(cfg: Config, injected?: Record<string, SourceBackend>, auditSink?: AuditSink, opts?: { now?: () => number; k8sReview?: PostReview; system?: SystemAuth; nodesWaitMs?: number; streamCheckMs?: number }) {
+type HubOptions = { now?: () => number; k8sReview?: PostReview; system?: SystemAuth; nodesWaitMs?: number; streamCheckMs?: number };
+
+export function createHub(cfg: Config, injected?: Record<string, SourceBackend>, auditSink?: AuditSink, opts?: HubOptions) {
   return createHubStore(cfg.hubStore, {
-    sqlite: () => createSqliteHub(cfg, injected, auditSink, opts),
+    sqlite: () => {
+      if (!cfg.sqliteFenceFile) return createSqliteHub(cfg, injected, auditSink, opts);
+      const { admission } = sqliteWriteFence(cfg.sqliteFenceFile);
+      const readOnly = !admission.allowsWrites();
+      const release = readOnly ? undefined : admission.acquire();
+      if (!readOnly && !release) throw new SqliteWriteUnavailable();
+      try {
+        return createSqliteHub(cfg, injected, auditSink, opts, { admission, readOnly });
+      } finally {
+        release?.();
+      }
+    },
     postgres: () => { throw new Error("Postgres hub stores are not installed"); },
   });
 }
 
-function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, auditSink?: AuditSink, opts?: { now?: () => number; k8sReview?: PostReview; system?: SystemAuth; nodesWaitMs?: number; streamCheckMs?: number }) {
+function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, auditSink?: AuditSink, opts?: HubOptions, access?: SqliteStoreAccess) {
   const app = new Hono() as Hono & { close(): Promise<void>; vault: Vault; vaultSwitch: VaultSwitch; leave(): Promise<void>; endStreams(): void; auth?: HubAuth; streams?: LiveStreams; systemAuth?: AgentSystemAuth; presence?: SysPresence; nodeTargets: ReadonlyMap<string, Target>; accountChanged(before: Identity): Promise<void>; accountCalls: AccountCalls };
+  const writable = () => !access || (!access.readOnly && access.admission.allowsWrites());
+  const storePresent = (file: string | undefined) => !access?.readOnly || !file || file === ":memory:" || fs.existsSync(file);
+  if (access) {
+    app.onError((error, c) => {
+      if (error instanceof SqliteWriteUnavailable) return sqliteWriteUnavailable();
+      if ("getResponse" in error && typeof error.getResponse === "function") return error.getResponse() as Response;
+      console.error(error);
+      return c.text("Internal Server Error", 500);
+    });
+  }
   // Sign-in state, only with auth on (off, nothing is opened or created).
   let auth: HubAuth | undefined;
   // the signed user header is keyed on the agent token, so there is no auth without one (main.ts says so first)
   if (cfg.auth && !cfg.agentToken) throw new Error("FILEDECK_AUTH=on needs FILEDECK_AGENT_TOKEN");
   if (cfg.auth) for (const n of cfg.authNodes) if (!cfg.nodes.some((x) => x.name === n)) throw new Error(`FILEDECK_AUTH_NODES names an unknown node: ${n}`);
   if (cfg.auth) {
-    const db = new AuthDb(cfg.authFile);
+    const db = new AuthDb(cfg.authFile, access);
     const accounts = new Accounts(db);
-    bootstrapAdmin(accounts, cfg.bootstrapAdminFile);
+    if (!access?.readOnly) bootstrapAdmin(accounts, cfg.bootstrapAdminFile);
     auth = {
       db,
       accounts,
@@ -270,6 +295,12 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   // editor saves are limited by the agent that takes them (its own maxEdit), not here
   app.use("*", requestGuard({ forward: true, allowedHosts: cfg.allowedHosts, audit: { who: "hub", sink: auditSink } }));
   app.use("*", audit("hub", auditSink));
+  if (access) {
+    app.use("*", async (c, next) => {
+      if (!writable() && !["GET", "HEAD", "OPTIONS"].includes(c.req.method)) return sqliteWriteUnavailable();
+      return next();
+    });
+  }
   const k8s = cfg.k8sAllow.length
     ? {
         review: createReviewer(
@@ -372,7 +403,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   else registerAuthOff(app);
   // The vault file is shared with the other hub pod of a rollout through the writer switch (vault-switch.ts, docs/vault-switchover.md). The peer calls
   // go to the metrics listener, so the switch is on only where that listener exists.
-  const vault = new VaultSwitch({ file: cfg.vaultFile, secret: cfg.vaultKey, ttlMs: cfg.vaultTtlMs, maxMs: cfg.vaultMaxMs, peerUrl: cfg.hubMetricsPort ? cfg.vaultPeerUrl : undefined });
+  const vault = new VaultSwitch({ access, file: storePresent(cfg.vaultFile) ? cfg.vaultFile : undefined, secret: cfg.vaultKey, ttlMs: cfg.vaultTtlMs, maxMs: cfg.vaultMaxMs, peerUrl: cfg.hubMetricsPort ? cfg.vaultPeerUrl : undefined });
   app.vault = vault.vault;
   app.vaultSwitch = vault;
   const longStreams = new StreamDrain();
@@ -382,10 +413,12 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     if (unowned > 0) console.log(`vault: ${unowned} saved passwords from before sign-in was on are kept but not used; an administrator can forget them in Accounts`);
   }
   let opq: OpQueue | undefined;
+  const jobStore = cfg.jobsFile && storePresent(cfg.jobsFile) ? new JobStore(cfg.jobsFile, access) : undefined;
   let closed = false;
   let push: { store: PushStore; watch: PushWatch; listJobs: (who: Identity | undefined) => Promise<SourcedJob[]> } | undefined;
   const health = new LoopHealth();
-  const diskHistory = new DiskHistoryStore(cfg.diskHistoryFile ?? ":memory:", cfg.diskHistory);
+  const diskFile = storePresent(cfg.diskHistoryFile) ? cfg.diskHistoryFile : undefined;
+  const diskHistory = new DiskHistoryStore(diskFile ?? ":memory:", cfg.diskHistory, !diskFile && access?.readOnly ? undefined : access);
   app.close = async () => {
     closed = true;
     health.close();
@@ -395,6 +428,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     push?.store.close();
     app.streams?.close();
     await opq?.interrupt(); // stop at an item boundary and hand the running jobs over
+    jobStore?.close();
     await vault.close(); // lets go of the writer role and tells the waiting pod to take it
     auth?.db.close();
     await Promise.all([...sources.values()].map((s) => s.backend.close().catch(() => undefined)));
@@ -475,7 +509,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     store: diskHistory,
     intervalMs: cfg.diskHistory.intervalMs,
     nodes: [...nodeNames],
-    writer: () => vault.tryAcquire(),
+    writer: () => writable() && vault.tryAcquire(),
     now: opts?.now,
     read: async (name, signal) => {
       const node = cfg.nodes.find((n) => n.name === name)!;
@@ -662,7 +696,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   // Folder diff jobs run here: the hub reads both agents' listings and asks each agent to hash its own files.
   const diffs = registerHubDiff(app, agents, cfg.mode === "hub" ? cfg.diffDir : "", { mayUse });
   // Bulk copy/move/trash/delete/sync run as hub jobs (survive the browser closing, pausable, conflict policy).
-  opq = registerOps(app, agents, (n) => sources.has(n), cfg.jobsFile ? { store: new JobStore(cfg.jobsFile), leaseMs: 30_000 } : undefined, mayUse, mayChange);
+  opq = registerOps(app, agents, (n) => sources.has(n), jobStore ? { store: jobStore, leaseMs: 30_000, writable } : undefined, mayUse, mayChange);
   const ops = opq;
   /**
    * An account changed (password, keys, admin flag, machines, grants, sources, deletion, "end all sessions"): its epoch rises, which ends
@@ -719,8 +753,8 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   else registerAdminOff(app);
   // Job notifications by Web Push (push/): the hub keeps the browsers' subscriptions per account and session, and its watch lists each
   // subscribed account's jobs as that account (hub operations, compares, each machine's jobs) and sends one push per job that ended.
-  if (cfg.push) {
-    const store = new PushStore(cfg.pushFile);
+  if (cfg.push && storePresent(cfg.pushFile) && (!access?.readOnly || cfg.pushFile !== ":memory:")) {
+    const store = new PushStore(cfg.pushFile, undefined, access);
     const toId = (owner: string): Identity | undefined => {
       if (!auth) return undefined;
       const i = owner.indexOf(":");
@@ -757,6 +791,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     };
     const watch = new PushWatch({
       store,
+      writable,
       subject: cfg.pushSubject,
       signIn: !!auth,
       sessionState: auth
@@ -776,6 +811,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     // with them. A session that only went idle (the app is closed) keeps them until its absolute end: notifications while the app is
     // closed are the point. The end of an act-as-root switch leaves the session, and its subscriptions, as they are.
     auth?.sessions.onEnd((e) => {
+      if (!writable()) return;
       if ("key" in e) {
         if (e.idle && e.until) store.detach(e.key, e.until);
         else if (!e.asRoot) store.removeSession(e.key);
@@ -784,10 +820,10 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     push = { store, watch, listJobs };
     // (tests read the store through this)
     Object.assign(app, { push });
-    if (!closed) watch.start();
+    if (!closed && !access?.readOnly) watch.start();
   }
   registerPush(app, { store: push?.store, signIn: !!auth, hosts: cfg.pushHosts });
-  if (cfg.pushFile && cfg.pushFile !== ":memory:")
+  if (!access?.readOnly && cfg.pushFile && cfg.pushFile !== ":memory:")
     for (const f of [cfg.pushFile, cfg.pushFile + "-wal", cfg.pushFile + "-shm"]) {
       try {
         fs.chmodSync(f, 0o600);
@@ -795,7 +831,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
         /* not created */
       }
     }
-  for (const f of cfg.jobsFile ? [cfg.jobsFile, cfg.jobsFile + "-wal", cfg.jobsFile + "-shm"] : []) {
+  for (const f of !access?.readOnly && cfg.jobsFile ? [cfg.jobsFile, cfg.jobsFile + "-wal", cfg.jobsFile + "-shm"] : []) {
     try {
       fs.chmodSync(f, 0o600);
     } catch {
@@ -1226,7 +1262,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     try {
       if (isPasswordRoute(c.req.method, rest)) {
         // encrypted archives / PDFs: the vault supplies (and saves) the password
-        const r = await proxyWithVault({ vault, owner: cfg.auth ? vaultOwner() : undefined, ownerHolds: ownerHoldsFor(currentUser()), node, target, method: c.req.method, rest, search: url.search, headers: init.headers as Headers, body: c.req.raw.body, signal: c.req.raw.signal });
+        const r = await proxyWithVault({ vault, writable, owner: cfg.auth ? vaultOwner() : undefined, ownerHolds: ownerHoldsFor(currentUser()), node, target, method: c.req.method, rest, search: url.search, headers: init.headers as Headers, body: c.req.raw.body, signal: c.req.raw.signal });
         return cut(new Response(r.body, { status: r.status, headers: clean(r.headers, true) }));
       }
       const r = await target.fetch((viewRest ?? rest) + url.search, init);
@@ -1254,6 +1290,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
       return out;
     } catch (e) {
       call?.done();
+      if (e instanceof SqliteWriteUnavailable) return sqliteWriteUnavailable();
       if ((e as Error).name === "AbortError") return new Response(null, { status: 499 });
       if (e instanceof NoAccessError) return noAccess(c);
       if (isBodyTooLarge(e)) return c.json({ error: "request body too large" }, 413);

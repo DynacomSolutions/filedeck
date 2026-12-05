@@ -58,6 +58,7 @@ export function payloadFor(ends: SourcedJob[]): { title: string; body: string; t
 export type SessionState = { state: "valid" | "idle"; until: number } | { state: "gone" };
 
 export interface PushWatchDeps {
+  writable?: () => boolean;
   store: PushStore;
   /** the VAPID contact */
   subject: string;
@@ -169,6 +170,7 @@ export class PushWatch {
   }
 
   private async pass(): Promise<void> {
+    if (this.d.writable?.() === false) return;
     const { store } = this.d;
     store.prune();
     const owners = store.owners();
@@ -179,6 +181,7 @@ export class PushWatch {
   }
 
   private async forOwner(owner: string): Promise<void> {
+    if (this.d.writable?.() === false) return;
     const { store } = this.d;
     const now = this.d.now ?? Date.now;
     try {
@@ -191,6 +194,7 @@ export class PushWatch {
       }
       const since = Math.min(...subs.map((s) => s.created));
       const jobs = await this.d.listJobs(id, this.stopping.signal);
+      if (this.d.writable?.() === false) return;
       if (jobs.some((j) => j.state !== "done" && j.state !== "failed" && j.state !== "canceled")) this.busy = true;
       const ends = endsToSend(jobs, since, now());
       if (!ends.length || this.stopping.signal.aborted) return;
@@ -200,6 +204,7 @@ export class PushWatch {
       for (const s of subs) {
         if (!still.has(s.endpoint)) continue;
         const b = s.session && this.d.bound ? await this.d.bound(s.session).catch(() => "wait" as const) : "ok";
+        if (this.d.writable?.() === false) return;
         if (b === "drop") store.removeSession(s.session!);
         else if (b === "ok") sends.push(s);
       }
@@ -212,6 +217,7 @@ export class PushWatch {
 
   /** Each subscription claims each end for itself (shared by the hub pods), so a failed send is tried again and a delivered one never. */
   private async sendTo(s: PushSub, ends: SourcedJob[]): Promise<void> {
+    if (this.d.writable?.() === false) return;
     const { store } = this.d;
     const keys = new Map<string, SourcedJob>();
     for (const j of endsToSend(ends, s.created, (this.d.now ?? Date.now)())) {
@@ -233,12 +239,14 @@ export class PushWatch {
         payload: payloadFor([...keys.values()]),
         signal: AbortSignal.any([this.stopping.signal, AbortSignal.timeout(15_000)]),
       });
+      if (this.d.writable?.() === false) return;
       if (status === 404 || status === 410) store.drop(s.endpoint);
       else if (status === 429 || status >= 500) {
         giveBack();
         this.logOnce(`status:${host}:${status}`, `push: the push service ${host} answered ${status}; tried again at the next pass`);
       } else if (status >= 400) this.logOnce(`status:${host}:${status}`, `push: the push service ${host} answered ${status}`);
     } catch (e) {
+      if (this.d.writable?.() === false) return;
       giveBack();
       if (!this.stopping.signal.aborted) this.logOnce(`send:${host}`, `push: could not reach the push service ${host}: ${String((e as Error)?.message ?? e).split("\n")[0]}`);
     }

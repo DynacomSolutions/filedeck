@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { rootCertificates, type PeerCertificate } from "node:tls";
 import { inspect } from "node:util";
@@ -13,6 +14,11 @@ import { migrateHubStore } from "../src/hub-store/migrate.ts";
 import { checkPostgresSchema, createPostgresDatabase, type PostgresDatabase, type PostgresSession } from "../src/hub-store/postgres.ts";
 import { migrations, MIGRATION_LOCK } from "../src/hub-store/schema.ts";
 import { createHub } from "../src/hub.ts";
+import { COOKIE } from "../src/auth/routes.ts";
+import { DiskHistoryStore } from "../src/disk-history.ts";
+import { guardSqliteWrites, SqliteWriteUnavailable } from "../src/hub-store/sqlite-fence.ts";
+import { readPostgresFile } from "../src/hub-store/settings.ts";
+import { JobStore } from "../src/job-store.ts";
 import { sqliteWriteFence } from "../src/readonly.ts";
 
 const postgresUrl = "postgresql://runtime:example%21@pg.example.test:6432/filedeck?sslmode=verify-full";
@@ -31,12 +37,15 @@ test("hub storage defaults to SQLite and skips inactive Postgres settings", () =
   }
   assert.equal(loadConfig({ FILEDECK_MODE: "agent", FILEDECK_HUB_STORE: "postgres" }).hubStore, undefined);
   assert.throws(() => loadConfig({ FILEDECK_MODE: "hub", FILEDECK_HUB_STORE: "unknown" }), /must be sqlite or postgres/);
+  for (const fence of ["", "relative/path"]) {
+    assert.throws(() => loadConfig({ FILEDECK_MODE: "hub", FILEDECK_SQLITE_FENCE_FILE: fence }), /absolute path/);
+  }
 });
 
 test("Postgres accepts verified TLS from a URL file and rejects weaker settings", (t) => {
   const file = fixture(t);
   writeFileSync(file("ca.pem"), rootCertificates[0]!);
-  writeFileSync(file("url"), postgresUrl + "\n");
+  writeFileSync(file("url"), postgresUrl + "\n", { mode: 0o600 });
   const env = {
     FILEDECK_MODE: "hub", FILEDECK_HUB_STORE: "postgres",
     FILEDECK_POSTGRES_URL_FILE: file("url"), FILEDECK_POSTGRES_CA_FILE: file("ca.pem"),
@@ -65,40 +74,156 @@ test("Postgres accepts verified TLS from a URL file and rejects weaker settings"
   assert.throws(() => createHub(config), /Postgres hub stores are not installed/);
 });
 
-test("the SQLite fence protects startup, mutations and writes during reads", async (t) => {
+test("Postgres checks credential and CA descriptors and accepts projected Secret files", (t) => {
   const file = fixture(t);
-  const fence = sqliteWriteFence(file("state"));
-  let writes = 0;
-  const read = () => {
-    if (fence.allowsWrites()) writes++;
-    return Response.json({ item: "present" });
-  };
-  const update = () => {
-    const denied = fence.rejectWrite();
-    if (denied) return denied;
-    writes++;
-    return new Response(null, { status: 204 });
-  };
+  const url = file("url");
+  const ca = file("ca");
+  writeFileSync(url, "test", { mode: 0o400 });
+  writeFileSync(ca, "test", { mode: 0o644 });
+  assert.equal(readPostgresFile(url, true).toString(), "test");
+  assert.equal(readPostgresFile(ca, false).toString(), "test");
+  for (const mode of [0o440, 0o604, 0o660]) {
+    chmodSync(url, mode);
+    assert.throws(() => readPostgresFile(url, true), /permissions/);
+  }
+  for (const mode of [0o664, 0o646]) {
+    chmodSync(ca, mode);
+    assert.throws(() => readPostgresFile(ca, false), /permissions/);
+  }
+
+  mkdirSync(file("..version"));
+  symlinkSync("..version", file("..data"));
+  const leaf = file("..version/projected");
+  writeFileSync(leaf, "test", { mode: 0o440 });
+  symlinkSync("..data/projected", file("projected"));
+  assert.equal(readPostgresFile(file("projected"), true).toString(), "test");
+  chmodSync(leaf, 0o400);
+  assert.equal(readPostgresFile(file("projected"), true).toString(), "test");
+  chmodSync(leaf, 0o444);
+  assert.throws(() => readPostgresFile(file("projected"), true), /permissions/);
+  symlinkSync("..version/projected", file("ordinary-link"));
+  assert.throws(() => readPostgresFile(file("ordinary-link"), true), { code: "ELOOP" });
+  for (const credential of [true, false]) {
+    assert.throws(() => readPostgresFile(file("..version"), credential), /type or permissions/);
+  }
+  if (process.getuid?.() === 0) {
+    chmodSync(leaf, 0o440);
+    chmodSync(ca, 0o644);
+    chownSync(leaf, 12345, 12345);
+    chownSync(ca, 12345, 12345);
+    assert.throws(() => readPostgresFile(file("projected"), true), /ownership/);
+    assert.throws(() => readPostgresFile(ca, false), /ownership/);
+  }
+});
+
+function fenceFixture(t: Parameters<typeof fixture>[0]) {
+  const file = fixture(t);
   const publish = (state: string) => {
     writeFileSync(file("next"), state);
     renameSync(file("next"), file("state"));
   };
+  return { file, publish };
+}
 
-  assert.equal(fence.allowsWrites(), false);
+test("the cutover waits for a SQLite transaction paused across the fence", (t) => {
+  const { file, publish } = fenceFixture(t);
+  const writer = sqliteWriteFence(file("state"));
+  const controller = sqliteWriteFence(file("state"));
+  assert.equal(writer.allowsWrites(), false);
   publish("sqlite-writable\n");
-  assert.equal(fence.allowsWrites(), true);
-  assert.equal(update().status, 204);
-  publish("fenced\n");
-  assert.equal(sqliteWriteFence(file("state")).allowsWrites(), false);
-  const denied = update();
-  assert.equal(denied.status, 503);
-  assert.equal(denied.headers.get("retry-after"), "5");
-  assert.deepEqual(await read().json(), { item: "present" });
-  assert.equal(writes, 1);
+  const db = guardSqliteWrites(new DatabaseSync(file("store")), writer.admission, false);
+  t.after(() => db.close());
+  db.exec("CREATE TABLE data (value integer)");
+  for (const finish of ["COMMIT", "ROLLBACK"]) {
+    db.exec("BEGIN IMMEDIATE");
+    db.prepare("INSERT INTO data VALUES (1)").run();
+    publish("fenced\n");
+    assert.equal(controller.drained(), false);
+    db.exec(finish);
+    assert.equal(controller.drained(), true);
+    assert.throws(() => db.prepare("INSERT INTO data VALUES (2)").run(), SqliteWriteUnavailable);
+    assert.deepEqual(db.prepare("SELECT value FROM data").all().map(({ value }) => value), [1]);
+    publish("sqlite-writable\n");
+  }
   publish("unknown\n");
-  assert.equal(fence.allowsWrites(), false);
+  assert.equal(controller.drained(), false);
+  assert.throws(() => db.exec("DELETE FROM data"), SqliteWriteUnavailable);
+});
+
+test("signed-in reads use all five SQLite stores during the fence and after restart", async (t) => {
+  const { file, publish } = fenceFixture(t);
   publish("sqlite-writable\n");
-  assert.equal(fence.allowsWrites(), true);
+  const cfg = loadConfig({
+    FILEDECK_MODE: "hub", FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: "test-agent-token",
+    FILEDECK_VAULT_KEY: "test-vault-key-at-least-16-bytes", FILEDECK_STATIC: file("static"),
+    FILEDECK_VAULT_FILE: file("vault.sqlite"), FILEDECK_SQLITE_FENCE_FILE: file("state"),
+    NODES: "a=http://127.0.0.1:9",
+  });
+  mkdirSync(file("static"));
+  const tick = Date.now();
+  let now = tick;
+  const open = () => createHub(cfg, undefined, () => {}, { now: () => now });
+  const disk = new DiskHistoryStore(cfg.diskHistoryFile!, cfg.diskHistory);
+  disk.record(tick, [{ node: "a", mounts: [{ mountpoint: "/data", device: "dev", used: 20, free: 80, total: 100 }] }]);
+  disk.close();
+  const jobs = new JobStore(cfg.jobsFile!);
+  assert.equal(jobs.put({
+    id: "fixture", scope: "ops", kind: "copy", title: "Fixture", params: null, view: JSON.stringify({ id: "fixture" }),
+    owner: "fixture", state: "done", beat: 0, created_at: tick, finished_at: tick, user: "virt:alice",
+  }), true);
+  jobs.close();
+  let hub = open();
+  t.after(() => hub.close());
+  hub.auth!.accounts.create({ name: "alice", admin: true, nodes: { a: { runAs: "filedeck", grants: [{ path: "/data", write: false }] } } });
+  const raw = hub.auth!.sessions.create("virt", "alice");
+  const stale = hub.auth!.sessions.create("virt", "alice");
+  const sessionKey = hub.auth!.sessions.keyOf(raw);
+  hub.auth!.db.db.prepare("UPDATE sessions SET last_used = 0 WHERE id = ?").run(hub.auth!.sessions.keyOf(stale));
+  const saved = hub.vault.put("a", "/data/present", "test-password", { owner: "virt:alice" });
+  const expired = hub.vault.put("a", "/data/expired", "test-password", { owner: "virt:alice" });
+  const vault = new DatabaseSync(cfg.vaultFile!);
+  vault.prepare("UPDATE entries SET last_used = 0 WHERE id = ?").run(expired.id);
+  vault.close();
+  const request = (route: string, method = "GET", cookie = raw) => hub.request(route, {
+    method, headers: { cookie: `${COOKIE}=${cookie}` },
+  });
+  const keyResponse = await request("/api/push/key");
+  assert.equal(keyResponse.status, 200);
+  const { publicKey } = await keyResponse.json();
+  assert.ok(publicKey);
+
+  now += 65_000;
+  publish("fenced\n");
+  assert.equal(sqliteWriteFence(file("state")).drained(), true);
+  const read = async () => {
+    const me = await request("/api/auth/me");
+    assert.equal(me.status, 200);
+    assert.equal((await me.json()).name, "alice");
+    assert.equal((await request("/api/auth/me", "GET", stale)).status, 401);
+    assert.equal(hub.auth!.db.db.prepare("SELECT last_used FROM sessions WHERE id = ?").get(sessionKey)?.last_used, tick);
+    assert.equal(hub.auth!.db.db.prepare("SELECT count(*) AS n FROM sessions").get()?.n, 2);
+    assert.deepEqual((await (await request("/api/vault")).json()).entries.map((entry: { path: string }) => entry.path), ["/data/present"]);
+    assert.equal(hub.vault.get("a", "/data/present", undefined, true, "virt:alice")?.password, "test-password");
+    const observer = new DatabaseSync(cfg.vaultFile!, { readOnly: true });
+    try {
+      const entry = observer.prepare("SELECT last_used FROM entries WHERE id = ?");
+      assert.equal(entry.get(expired.id)?.last_used, 0);
+      assert.equal(entry.get(saved.id)?.last_used, saved.lastUsed);
+    } finally {
+      observer.close();
+    }
+    assert.equal((await (await request("/api/ops/jobs")).json()).jobs[0]?.id, "fixture");
+    const query = new URLSearchParams({ node: "a", mount: "/data", since: String(tick - 1000), until: String(tick + 1000) });
+    assert.equal((await (await request("/api/v1/disk-history?" + query)).json()).points[0]?.used, 20);
+    assert.equal((await (await request("/api/push/key")).json()).publicKey, publicKey);
+    const denied = await request("/api/auth/logout", "POST");
+    assert.equal(denied.status, 503);
+    assert.equal(denied.headers.get("Retry-After"), "5");
+  };
+  await read();
+  await hub.close();
+  hub = open();
+  await read();
 });
 
 function migrationStub() {

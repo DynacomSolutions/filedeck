@@ -3,6 +3,7 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpat
 import path from "node:path";
 import { PathError, resolveInRoot } from "./paths.ts";
 import { MAX_JSON_BODY, isRawRoute } from "./request-guard.ts";
+import { SqliteWriteAdmission } from "./hub-store/sqlite-fence.ts";
 
 /**
  * Read-only volumes: virtual path prefixes (FILEDECK_READONLY, comma separated)
@@ -287,28 +288,25 @@ export function isReadOnly(prefixes: string[], mountpoint: string): boolean {
  * old connections read-only before taking the final snapshot.
  */
 export function sqliteWriteFence(file: string) {
-  const allowsWrites = (): boolean => {
+  const admission = new SqliteWriteAdmission(`${file}.lock.sqlite`, () => {
     try {
       const fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK);
       try {
-        const writable = "sqlite-writable\n";
         const stat = fstatSync(fd);
-        if (!stat.isFile() || stat.size !== writable.length) return false;
-        const state = Buffer.alloc(writable.length);
-        return readSync(fd, state) === state.length && state.toString("utf8") === writable;
+        if (!stat.isFile() || stat.size > 16) return undefined;
+        const state = Buffer.alloc(stat.size + 1);
+        const size = readSync(fd, state);
+        return size === stat.size ? state.subarray(0, size).toString("utf8") : undefined;
       } finally {
         closeSync(fd);
       }
     } catch {
-      return false;
+      return undefined;
     }
-  };
+  });
   return {
-    allowsWrites,
-    /** Use on operations that require a write, regardless of the HTTP method. */
-    rejectWrite(): Response | undefined {
-      if (allowsWrites()) return undefined;
-      return Response.json({ error: "Hub storage is read-only" }, { status: 503, headers: { "Retry-After": "5" } });
-    },
+    admission,
+    allowsWrites: () => admission.allowsWrites(),
+    drained: () => admission.drained(),
   };
 }

@@ -1,9 +1,36 @@
-import { readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readFileSync, readlinkSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { inspect } from "node:util";
 import { checkServerIdentity, createSecureContext } from "node:tls";
 import type { PoolConfig } from "pg";
 
 export type HubStoreConfig = { kind: "sqlite" } | { kind: "postgres"; connection: PostgresConnection };
+
+export function readPostgresFile(file: string, credential: boolean): Buffer {
+  // Kubernetes projects a leaf symlink through ..data to a versioned directory.
+  // Hold the opened descriptor across validation and the read.
+  let projectedFile: string | undefined;
+  if (credential) {
+    try {
+      const data = readlinkSync(join(dirname(file), "..data"));
+      if (readlinkSync(file) === `..data/${basename(file)}` && /^\.\.[^./][^/]*$/.test(data)) {
+        projectedFile = join(dirname(file), data, basename(file));
+      }
+    } catch { /* A regular credential file needs no projection. */ }
+  }
+  const fd = openSync(projectedFile ?? file, constants.O_RDONLY | constants.O_NONBLOCK | (credential ? constants.O_NOFOLLOW : 0));
+  try {
+    const stat = fstatSync(fd);
+    const mode = stat.mode & 0o7777;
+    const permitted = credential ? (mode & 0o7077) === 0 || (projectedFile !== undefined && mode === 0o440) : (mode & 0o022) === 0;
+    if (!stat.isFile() || (stat.uid !== 0 && stat.uid !== process.getuid?.()) || !permitted) {
+      throw new Error("Invalid Postgres file ownership, type or permissions");
+    }
+    return readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
 
 // Keep credentials out of configuration dumps. Pass explicit fields to pg so URL or PGSSLMODE
 // settings cannot replace the TLS options.
@@ -32,7 +59,7 @@ export class PostgresConnection {
     let ca: Buffer;
     try {
       if (!caFile) throw new Error();
-      ca = readFileSync(caFile);
+      ca = readPostgresFile(caFile, false);
       if (!ca.includes("-----BEGIN CERTIFICATE-----")) throw new Error();
       createSecureContext({ ca });
     } catch {
@@ -46,6 +73,7 @@ export class PostgresConnection {
         rejectUnauthorized: true,
         checkServerIdentity: (_hostname, cert) => checkServerIdentity(host, cert),
       },
+      options: "-c search_path=pg_catalog",
       connectionTimeoutMillis: 5000,
     };
   }
