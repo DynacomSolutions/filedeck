@@ -45,6 +45,7 @@ function setup(folders: string[], env: Record<string, string> = {}) {
 test("a person who asks for the folder of a fill scan joins it, and the scan takes their origin; FILEDECK_GROUPS_FILL=off makes no scan", async () => {
   const f = setup(["a"]);
   const a = path.join(f.data, "a");
+  for (let i = 0; i < 128; i++) fs.writeFileSync(path.join(a, `entry-${i}`), "x");
   const lock = f.agent.sizes.tryLock(a)!; // the lock of the folder is taken: the fill scan waits for it, queued
   assert.ok(lock);
   f.agent.startWatcher();

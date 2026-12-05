@@ -22,5 +22,5 @@ pub use vpath::{
     Resolved, above, at_or_below, base_name, below, clean_virtual, is_reserved_name, overlaps,
     parent_of, resolve_read, virtual_join,
 };
-pub use walk::{Ctl, Progress, RepairEvidence, ScanOut, SizeResult};
+pub use walk::{Ctl, FillResume, FillScan, Progress, RepairEvidence, ScanOut, SizeResult};
 pub use watch::{PENDING_IDLE, PendingItem, SavedId, WatchView};

@@ -654,9 +654,14 @@ export class Jobs {
     return true;
   }
 
-  get foregroundRunning(): boolean {
-    for (const j of this.jobs.values()) if (j.state === "running" && !Jobs.lowest(j)) return true;
-    return false;
+  foregroundRunning(fill: AbortSignal): boolean {
+    let foreground = false;
+    for (const j of this.jobs.values()) {
+      if (j.state !== "running" || Jobs.lowest(j)) continue;
+      if (j.abort.signal === fill) return false;
+      foreground = true;
+    }
+    return foreground;
   }
 
   private ended(j: Job) {

@@ -434,6 +434,56 @@ test("configured group walks skip denied children and same-device binds", async 
   assert.deepEqual(entries.map(({ path, bytes }) => [path, bytes]), [["/data", 3], ["/data/allowed", 3]]);
 });
 
+test("a timed-out fill resumes completed branches and excludes foreground pauses from its deadline", async (t) => {
+  const { dir, root, app, config } = setup();
+  t.after(() => app.close());
+  for (const p of ["tree/a/child", "tree/b/child"]) {
+    fs.mkdirSync(path.join(root, p), { recursive: true });
+    fs.writeFileSync(path.join(root, p, "file"), "abc");
+  }
+  fs.writeFileSync(path.join(dir, "mountinfo"), "1 0 8:1 / / rw - ext4 /dev/data rw\n");
+  const policy = await fillMountPolicy(root, config.procMounts, "");
+  const run = { resume: { stamps: [] }, budgetMs: 100 };
+  let clock = 0;
+  let retry = false;
+  let paused = false;
+  let completed: string | undefined;
+  t.mock.method(performance, "now", () => clock);
+  const opendir = fs.promises.opendir.bind(fs.promises);
+  t.mock.method(fs.promises, "opendir", async (...args: Parameters<typeof opendir>) => {
+    const p = path.relative(root, String(args[0]));
+    if (p === "tree/a" || p === "tree/b") {
+      if (!retry && completed) clock += 100;
+      else if (!retry) completed = p;
+      else {
+        assert.notEqual(p, completed, "the retry reopened a completed branch");
+        clock += 25;
+      }
+    }
+    return opendir(...args);
+  });
+  const scan = () => app.sizes.scanRead("/tree", undefined, false, undefined, undefined, undefined, {
+    policy, needed: async () => true, denied: () => false, skipCurrent: true, run,
+    foregroundRunning: () => {
+      if (!retry || paused) return false;
+      paused = true;
+      clock += 1000;
+      return true;
+    },
+  });
+  await assert.rejects(scan(), { status: 504 });
+  assert.ok(completed);
+  const saved = await app.sizes.treeTop("/" + completed);
+  assert.equal(saved?.tot.bytes, 3);
+  assert.equal(await app.sizes.treeTop("/tree"), undefined);
+  retry = true;
+  const result = await scan();
+  assert.equal(paused, true);
+  assert.equal(result.read, 3);
+  assert.equal(result.res.bytes, 6);
+  assert.equal((await app.sizes.treeTop("/" + completed))?.scanned_at, saved?.scanned_at);
+});
+
 test("a walk deadline returns an error and does not publish a result", async (t) => {
   const { root, app } = setup();
   t.after(() => app.close());

@@ -205,6 +205,7 @@ fn a_stale_mark_unvouches_only_that_subtree_until_it_is_walked_again() {
 #[test]
 fn an_automatic_walk_keeps_marks_below_same_device_mounts() {
     use fd_fs::{FillMountPolicy, MountSource};
+    use fd_store::{FillResume, FillScan};
     let t = Tmp::new("mount-marks");
     let r = t.root();
     write(&r.join("t/mount/child/file"), 5);
@@ -236,10 +237,13 @@ fn an_automatic_walk_keeps_marks_below_same_device_mounts() {
         .scan_fill(
             "/t",
             &Ctl::default(),
-            &policy,
-            policy.mount("/t"),
-            None,
-            &|| false,
+            FillScan {
+                policy: &policy,
+                expected: policy.mount("/t"),
+                repair: None,
+                foreground_running: &|| false,
+                resume: &mut FillResume::default(),
+            },
         )
         .unwrap()
         .unwrap();

@@ -653,6 +653,14 @@ impl FillMountPolicy {
         (!next.mounts.is_empty()).then_some(next)
     }
 
+    pub fn layout(&self, root: &str) -> Vec<FillMount> {
+        self.mounts
+            .values()
+            .filter(|m| under(&m.mountpoint, root) || under(root, &m.mountpoint))
+            .cloned()
+            .collect()
+    }
+
     pub fn data_mounts(&self) -> impl Iterator<Item = &FillMount> {
         self.mounts.values().filter(|m| m.eligible)
     }

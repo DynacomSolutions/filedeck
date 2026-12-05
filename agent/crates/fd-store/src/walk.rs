@@ -53,15 +53,32 @@ pub(crate) struct Mode<'a> {
     automatic: Option<FillWalk<'a>>,
 }
 
+/// Completed rows from attempts in one automatic fill.
+#[derive(Default)]
+pub struct FillResume {
+    stamps: Vec<i64>,
+    layout: Vec<FillMount>,
+}
+
+pub struct FillScan<'a> {
+    pub policy: &'a FillMountPolicy,
+    pub expected: Option<&'a FillMount>,
+    pub repair: Option<&'a RepairEvidence>,
+    pub foreground_running: &'a dyn Fn() -> bool,
+    pub resume: &'a mut FillResume,
+}
+
 #[derive(Clone, Copy)]
 struct FillWalk<'a> {
     policy: &'a FillMountPolicy,
     foreground_running: &'a dyn Fn() -> bool,
+    resume_stamps: &'a [i64],
 }
 
 #[derive(Default)]
 struct MountRefresh {
     last: Option<(Instant, Option<FillMountPolicy>)>,
+    changed: bool,
 }
 
 impl MountRefresh {
@@ -77,16 +94,31 @@ impl MountRefresh {
         &mut self,
         root: &str,
         initial: &FillMountPolicy,
+        walk_root: &str,
         parent: &str,
         child: &str,
     ) -> Option<bool> {
-        if self
-            .last
-            .as_ref()
-            .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(1))
-        {
-            self.last = Some((Instant::now(), initial.refresh(root)));
+        const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+        if let Some((at, _)) = &self.last {
+            let wait = REFRESH_INTERVAL.saturating_sub(at.elapsed());
+            if !wait.is_zero() {
+                if !self.policy(initial).same_subvolume_mount(parent, child) {
+                    return self
+                        .last
+                        .as_ref()
+                        .and_then(|(_, policy)| policy.as_ref())
+                        .filter(|policy| policy.boundary(child))
+                        .map(|_| false);
+                }
+                // A cached table cannot confirm that this new device is a subvolume.
+                std::thread::sleep(wait);
+            }
         }
+        let next = initial.refresh(root);
+        self.changed |= next
+            .as_ref()
+            .is_none_or(|p| p.layout(walk_root) != initial.layout(walk_root));
+        self.last = Some((Instant::now(), next));
         let (_, Some(current)) = self.last.as_ref()? else {
             return None;
         };
@@ -144,6 +176,8 @@ pub struct Progress {
 pub struct Ctl {
     pub cancel: Arc<AtomicBool>,
     pub progress: Arc<Progress>,
+    #[cfg(test)]
+    timeout_at: Option<String>,
 }
 
 /// The totals of one folder, as the size job reports them.
@@ -354,11 +388,15 @@ impl Store {
         &self,
         p: &str,
         ctl: &Ctl,
-        policy: &FillMountPolicy,
-        expected: Option<&FillMount>,
-        repair: Option<&RepairEvidence>,
-        foreground_running: &dyn Fn() -> bool,
+        scan: FillScan<'_>,
     ) -> Result<Option<ScanOut>, StoreError> {
+        let FillScan {
+            policy,
+            expected,
+            repair,
+            foreground_running,
+            resume,
+        } = scan;
         if !self.is_writer() {
             return Err(StoreError::status(
                 503,
@@ -394,19 +432,46 @@ impl Store {
             return Ok(None);
         }
         let real = Path::new(&self.opts.root).join(p.trim_start_matches('/'));
+        let layout = policy.layout(p);
+        if layout != resume.layout {
+            resume.stamps.clear();
+            resume.layout = layout;
+        }
         let mode = Mode {
             automatic: Some(FillWalk {
                 policy,
                 foreground_running,
+                resume_stamps: &resume.stamps,
             }),
             ..Mode::scan(false, 0)
         };
-        let (root, w) = self.walk_folder_out(p, &real, &st, ctl, mode)?;
-        Ok(Some(ScanOut {
-            res: result(&root),
-            read: w.read,
-            untrusted: w.untrusted && self.covers(p),
-        }))
+        let _active = self.begin_walk(p);
+        let mut walker = Walker::new(self, ctl, p, &st, mode);
+        match walker.run(&real, &st) {
+            Ok(root) => {
+                let read = walker.read;
+                let untrusted = walker.untrusted && self.covers(p);
+                resume.stamps.clear();
+                Ok(Some(ScanOut {
+                    res: result(&root),
+                    read,
+                    untrusted,
+                }))
+            }
+            Err(e) => {
+                let stamp = walker.now;
+                if e.status_code() == 504
+                    && walker.written
+                    && !walker.dirty
+                    && !walker.mounts.changed
+                {
+                    resume.stamps.push(stamp);
+                } else {
+                    resume.stamps.clear();
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Walk one folder under `mode` and give the number of folders read.
@@ -484,6 +549,7 @@ struct Walker<'a> {
     too_deep: bool,
     incomplete: bool,
     started: Instant,
+    paused: Duration,
     start_marks: Vec<(String, i64)>,
     mode: Mode<'a>,
     mounts: MountRefresh,
@@ -536,6 +602,7 @@ impl<'a> Walker<'a> {
             too_deep: false,
             incomplete: false,
             started: Instant::now(),
+            paused: Duration::ZERO,
             start_marks,
             mode,
             mounts: MountRefresh::default(),
@@ -549,7 +616,20 @@ impl<'a> Walker<'a> {
         if self.ctl.cancel.load(Ordering::Relaxed) {
             return Err(StoreError::Canceled);
         }
-        if self.started.elapsed() >= self.s.opts.walk_timeout {
+        let elapsed = self.started.elapsed().saturating_sub(self.paused);
+        #[cfg(test)]
+        let elapsed = if self.ctl.timeout_at.as_ref().is_some_and(|path| {
+            self.ctl
+                .progress
+                .current
+                .lock()
+                .is_ok_and(|current| *current == *path)
+        }) {
+            Duration::MAX
+        } else {
+            elapsed
+        };
+        if elapsed >= self.s.opts.walk_timeout {
             return Err(StoreError::status(
                 504,
                 "size scan exceeded its time limit. Try again.",
@@ -563,10 +643,14 @@ impl<'a> Walker<'a> {
         if let Some(fill) = self.mode.automatic {
             self.batch.0 += 1;
             if self.batch.0 >= 128 || self.batch.1.elapsed() >= Duration::from_millis(20) {
+                let pause = Instant::now();
                 std::thread::sleep(Duration::from_millis(25));
+                self.paused += pause.elapsed();
                 self.canceled()?;
                 while (fill.foreground_running)() {
+                    let pause = Instant::now();
                     std::thread::sleep(Duration::from_millis(100));
+                    self.paused += pause.elapsed();
                     self.canceled()?;
                 }
                 self.batch = (0, Instant::now());
@@ -583,8 +667,23 @@ impl<'a> Walker<'a> {
             }
             Err(e) => {
                 // A rescan keeps the folders it finished (rows stamped since it began are final); everything older is stale.
+                let resumable = self
+                    .mode
+                    .automatic
+                    .filter(|_| e.status_code() == 504 && !self.dirty && !self.mounts.changed);
+                if resumable.is_some()
+                    && self.root.is_none()
+                    && !self.buf.is_empty()
+                    && self.flush(false).is_err()
+                {
+                    self.dirty = true;
+                }
                 if self.written {
-                    let at = self.since.map_or_else(|| now_ms().max(self.now), |s| s - 1);
+                    let at = if let Some(fill) = resumable.filter(|_| !self.dirty) {
+                        fill.resume_stamps.first().copied().unwrap_or(self.now) - 1
+                    } else {
+                        self.since.map_or_else(|| now_ms().max(self.now), |s| s - 1)
+                    };
                     self.s.mark_stale(&self.virtual_path, Some(at));
                 }
                 let _ = self.s.cleanup_walk(&self.virtual_path);
@@ -867,6 +966,46 @@ impl<'a> Walker<'a> {
             .as_ref()
             .is_some_and(|s| s.ver > 0 && s.scanned_at >= self.s.ready_at())
             && self.s.covers(&c.virtual_path);
+        if let Some(fill) = self.mode.automatic
+            && let Some(row) = &stored
+            && !is_root
+            && !self.mounts.changed
+            && fill.resume_stamps.contains(&row.scanned_at)
+            && row.ver == self.epoch
+            && row.dirty.is_none()
+            && row.tot.errors == 0
+            && row.tot.mounts == 0
+            && (row.ino - ino).abs() < f64::EPSILON
+            && (row.dev - dev).abs() < f64::EPSILON
+            && (row.mtime_ms - mtime_ms(&c.md)).abs() < f64::EPSILON
+            && !self.s.marked_since(&c.virtual_path, row.scanned_at)
+        {
+            let (lo, hi) = crate::vpath::below(&c.virtual_path);
+            let dirty = self.s.read(|db| {
+                db.prepare_cached(
+                    "SELECT EXISTS (SELECT 1 FROM dirty WHERE path > ? AND path < ?)",
+                )?
+                .query_row(rusqlite::params![lo, hi], |r| r.get::<_, bool>(0))
+            })?;
+            if !dirty {
+                let mut row = row.clone();
+                row.seen_at = self.stamp;
+                self.untrusted |= !watched_trust;
+                self.seen +=
+                    u64::try_from(row.tot.files + row.tot.dirs + row.tot.symlinks + row.tot.other)
+                        .unwrap_or_default();
+                self.bytes += u64::try_from(row.tot.bytes).unwrap_or_default();
+                self.progress();
+                return self.finish(Node {
+                    row,
+                    reused: true,
+                    purge: false,
+                    touch: true,
+                    own_in: true,
+                    mnts: Vec::new(),
+                });
+            }
+        }
         let mut reusable = self.mode.automatic.is_none()
             && stored.as_ref().is_some_and(|s| {
                 (!self.fresh || s.scanned_at >= since)
@@ -1128,6 +1267,7 @@ impl<'a> Walker<'a> {
                             match self.mounts.cross_device(
                                 &self.s.opts.root,
                                 fill.policy,
+                                &self.virtual_path,
                                 &top.vpath,
                                 &v,
                             ) {
@@ -1322,6 +1462,7 @@ mod tests {
                 automatic: Some(FillWalk {
                     policy: &policy,
                     foreground_running: &|| false,
+                    resume_stamps: &[],
                 }),
                 ..Mode::scan(false, 0)
             };
@@ -1357,6 +1498,95 @@ mod tests {
             );
             assert_eq!(walker.dirty, !table_available);
         }
+        Ok(())
+    }
+    #[test]
+    fn a_timed_out_fill_keeps_completed_branches_for_its_retry()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        for p in ["tree/a/child", "tree/b/child"] {
+            fs::create_dir_all(root.join(p))?;
+            fs::write(root.join(p).join("file"), b"abc")?;
+        }
+        let order: Vec<_> = fs::read_dir(root.join("tree"))?.collect::<Result<_, _>>()?;
+        let first = format!("/tree/{}", order[0].file_name().to_string_lossy());
+        let next = format!("/tree/{}", order[1].file_name().to_string_lossy());
+        let root = root.to_str().ok_or("invalid root")?;
+        let source = fd_fs::MountSource {
+            table: Some(dir.path().join("mounts")),
+        };
+        fs::write(
+            dir.path().join("mountinfo"),
+            "1 0 8:1 / / rw - ext4 /dev/data rw\n",
+        )?;
+        let policy = FillMountPolicy::read(root, &source, "");
+        let store = Store::open(None, Options::new(root))?;
+        let mut resume = FillResume::default();
+        let mut scan = |ctl: &Ctl| {
+            store.scan_fill(
+                "/tree",
+                ctl,
+                FillScan {
+                    policy: &policy,
+                    expected: None,
+                    repair: None,
+                    foreground_running: &|| false,
+                    resume: &mut resume,
+                },
+            )
+        };
+        let ctl = Ctl {
+            timeout_at: Some(next.clone()),
+            ..Ctl::default()
+        };
+        let err = scan(&ctl).err().ok_or("the first scan did not time out")?;
+        assert_eq!(err.status_code(), 504);
+        let done = store
+            .get(&first)?
+            .ok_or("the completed branch was not stored")?;
+        assert!(store.get(&next)?.is_none());
+        assert!(store.tree_top("/tree")?.is_none());
+
+        let result = scan(&Ctl::default())?.ok_or("the second scan did not run")?;
+        assert_eq!(
+            result.read, 3,
+            "only the root and the unfinished branch were read"
+        );
+        assert_eq!(result.res.bytes, 6);
+        assert_eq!(
+            store
+                .get(&first)?
+                .ok_or("missing completed branch")?
+                .scanned_at,
+            done.scanned_at
+        );
+        Ok(())
+    }
+    #[test]
+    fn a_foreground_pause_does_not_spend_the_walk_budget() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().to_str().ok_or("invalid root")?;
+        let store = Store::open(None, Options::new(root))?;
+        let policy = FillMountPolicy::read(root, &fd_fs::MountSource { table: None }, "");
+        let foreground = AtomicBool::new(true);
+        let foreground_running = || foreground.swap(false, Ordering::Relaxed);
+        let mode = Mode {
+            automatic: Some(FillWalk {
+                policy: &policy,
+                foreground_running: &foreground_running,
+                resume_stamps: &[],
+            }),
+            ..Mode::scan(false, 0)
+        };
+        let ctl = Ctl::default();
+        let mut walker = Walker::new(&store, &ctl, "/", &fs::metadata(root)?, mode);
+        walker.batch.0 = 128;
+        walker.checkpoint()?;
+        assert!(!foreground.load(Ordering::Relaxed));
+        walker.started = Instant::now() - (store.opts.walk_timeout + walker.paused / 2);
+        assert!(walker.canceled().is_ok());
         Ok(())
     }
 }

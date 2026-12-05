@@ -2,7 +2,7 @@ import path from "node:path";
 import fs from "node:fs/promises";
 import { setTimeout as pause } from "node:timers/promises";
 import type { Config } from "./config.ts";
-import type { FillHost } from "./group-fill.ts";
+import type { FillHost, FillRun } from "./group-fill.ts";
 import type { Jobs } from "./jobs.ts";
 import { fillDirectory, fillMountPolicy, type FillMountPolicy } from "./mounts.ts";
 import { isScanDenied } from "./readonly.ts";
@@ -49,13 +49,13 @@ export function mountFill(cfg: Config, jobs: Jobs, sizes: SizeStore, host: FillH
   let working = false;
   let active = false;
   let known = new Map<string, string | undefined>();
-  type Candidate = { scan: FillScan; retries: number; readyAt: number };
+  type Candidate = { scan: FillScan; run: FillRun; retries: number; readyAt: number };
   const pending = new Map<string, Candidate>();
   const repairs = new Map<string, Candidate>();
   const exhausted = new Map<string, number>();
   let wake: NodeJS.Timeout | undefined;
   const enqueue = (queue: Map<string, Candidate>, p: string, scan: FillScan) => {
-    queue.set(p, { scan, retries: 0, readyAt: 0 });
+    queue.set(p, { scan, run: { resume: { stamps: [] } }, retries: 0, readyAt: 0 });
   };
 
   function kick() {
@@ -124,7 +124,7 @@ export function mountFill(cfg: Config, jobs: Jobs, sizes: SizeStore, host: FillH
         }
       }
       kick();
-    }, candidate.scan);
+    }, candidate.scan, candidate.run);
     if (result !== "started") {
       active = false;
       queue.delete(p);

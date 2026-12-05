@@ -885,7 +885,7 @@ mod tests {
             .unwrap();
         let mut held = sizes.locks.request("/data");
         held.ready().await;
-        let fill = sizes.start_fill_scan("/data", None, None);
+        let fill = sizes.start_fill_scan("/data", None, None, Arc::default());
         let id = fill["id"].as_str().unwrap();
         assert_eq!(sizes.jobs.snapshot(id).unwrap().state, JobState::Queued);
         let answer = du(

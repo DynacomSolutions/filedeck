@@ -15,7 +15,7 @@ import { SizeStore, WALK_TIMEOUT_MESSAGE, type DuEntry } from "./size-store.ts";
 import { spillPath } from "./index-cache.ts";
 import { requestJobMeta } from "./job-meta.ts";
 import { repairTarget, type FillScan, type RepairEvidence } from "./mount-fill.ts";
-import type { FillHost } from "./group-fill.ts";
+import type { FillHost, FillRun } from "./group-fill.ts";
 
 const bad = (m: string) => new ops.FsError(400, m);
 
@@ -439,7 +439,7 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
   // A scan of a folder below a walk that runs does not wait for that walk (see SizeStore.lock with `nest`): its job then starts at once, outside the job limit,
   // because the walk may hold the free slots while it waits for this scan.
   // `since`: when the job began. Rows written since are the job's own: when the job runs again after a restart (adopted), the walk keeps them instead of starting over.
-  const scanParts = <T,>(kind: "size" | "du", virtual: string, fresh: boolean | number, since: number | undefined, after?: () => Promise<T>, done?: (x: { res: SizeResult; read: number; untrusted: boolean; extra?: T }) => void, origin?: JobOrigin, fill?: FillScan) => {
+  const scanParts = <T,>(kind: "size" | "du", virtual: string, fresh: boolean | number, since: number | undefined, after?: () => Promise<T>, done?: (x: { res: SizeResult; read: number; untrusted: boolean; extra?: T }) => void, origin?: JobOrigin, fill?: FillScan, fillRun?: FillRun) => {
     let release: (() => void) | undefined;
     let policy: FillMountPolicy | undefined;
     return {
@@ -453,7 +453,8 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
               ? (await repairTarget(cfg, sizes, policy!, fill.repair)) === virtual
               : policy!.identity(virtual) === fill.identity),
             skipCurrent: !!fill && !fill.repair,
-            foregroundRunning: () => jobs.foregroundRunning,
+            run: fillRun,
+            foregroundRunning: () => jobs.foregroundRunning(ctl.signal),
           } : undefined);
         } catch (e) {
           // (sign-in on: the text may name what the walk met, which is the machine's, not the person's)
@@ -502,11 +503,11 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
       if (aliases(p).some((a) => paths.some((b) => a === b || a === "/" || b === "/" || a.startsWith(b + "/") || b.startsWith(a + "/")))) jobs.cancel(id);
     }
   };
-  const startScan = <T,>(kind: "size" | "du", virtual: string, fresh: boolean, after?: () => Promise<T>, done?: (x: { res: SizeResult; read: number; untrusted: boolean; extra?: T }) => void, origin: JobOrigin = "ui", owner?: string, onEnd?: (state: JobState) => void, requestedPath?: string, fill?: FillScan) => {
+  const startScan = <T,>(kind: "size" | "du", virtual: string, fresh: boolean, after?: () => Promise<T>, done?: (x: { res: SizeResult; read: number; untrusted: boolean; extra?: T }) => void, origin: JobOrigin = "ui", owner?: string, onEnd?: (state: JobState) => void, requestedPath?: string, fill?: FillScan, fillRun?: FillRun) => {
     // a scan remembers when it began: a restart keeps the folders it already read (a rescan keeps only those)
     const since = Date.now();
     const freshSince = fresh ? since : undefined;
-    const p = scanParts(kind, virtual, freshSince ?? false, since, after, done, origin, fill);
+    const p = scanParts(kind, virtual, freshSince ?? false, since, after, done, origin, fill, fillRun);
     return jobs.create(kind, `Size of ${path.posix.basename(virtual) || "/"}`, p.run, p.onDrop, p.gate, { params: { path: virtual, requestedPath, fresh, freshSince, since, automatic: !!fill }, origin, owner, onEnd });
   };
   // An adopted scan runs again under its id, confined again and without `after` (a du client repeats its request once the job is done).
@@ -541,14 +542,11 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
   // This process is stopping (SIGTERM): a job started now would never be run here nor saved for the next process. The client retries (the du CLI waits through 503).
   const stopping = () => jobs.isStopping || sizes.stopping; // (jobs stop first on SIGTERM; the lease goes after the hand-over)
   const leaving = () => new ops.FsError(503, "this process is shutting down; try again");
-  // The fill of the group sizes (group-fill.ts). It makes one scan at a time, and only when no other job is queued or running (`idle`, `onIdle`), so it never has a job
-  // that waits for a slot while it holds the lock of its folder. The scan has the origin "groups" (the lowest priority), no owner and no client: nobody waits for it,
-  // and with sign-in on it is the machine's own work, as the change watcher's scans are. A person who asks for the same folder joins it (`joinLive`) and it takes
-  // their origin.
+  // Group scans start when the queue is idle. A request for the same folder can promote a configured group scan.
   const groupScan: FillHost = {
     idle: () => jobs.idle,
     onIdle: (cb) => void (jobs.onIdle = cb),
-    start: (p, ended, mountFill) => {
+    start: (p, ended, mountFill, fillRun) => {
       if (stopping()) return "refused";
       let virtual: string;
       try {
@@ -561,12 +559,9 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
         fillJobs.delete(job.id);
         ended(state === "done" ? "done" : state === "canceled" ? "canceled" :
           jobs.get(job.id)?.error === WALK_TIMEOUT_MESSAGE ? "timedOut" : "failed");
-      }, undefined, mountFill);
+      }, undefined, mountFill, fillRun);
       fillJobs.set(job.id, { path: virtual, automatic: !!mountFill });
       return "started";
-    },
-    cancel: (p) => {
-      for (const [id, v] of fillJobs) if (v.path === p) jobs.cancel(id);
     },
     live: (p) => {
       const v = liveScan(p, false);

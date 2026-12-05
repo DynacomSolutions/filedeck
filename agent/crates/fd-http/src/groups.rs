@@ -457,6 +457,7 @@ struct FillCandidate<T> {
     target: T,
     retries: u32,
     ready_at: Instant,
+    resume: Arc<std::sync::Mutex<fd_store::FillResume>>,
 }
 
 struct FillQueue<T>(VecDeque<FillCandidate<T>>);
@@ -475,6 +476,7 @@ impl<T> FillQueue<T> {
             target,
             retries: 0,
             ready_at: Instant::now(),
+            resume: Arc::default(),
         });
     }
 
@@ -547,8 +549,12 @@ pub(crate) fn start_fill(state: &AppState) {
                 continue;
             }
             if let Some(candidate) = pending.ready(Instant::now()) {
-                let job =
-                    sizes.start_fill_scan(&candidate.path, Some(candidate.target.clone()), None);
+                let job = sizes.start_fill_scan(
+                    &candidate.path,
+                    Some(candidate.target.clone()),
+                    None,
+                    Arc::clone(&candidate.resume),
+                );
                 let state = fill_state(&sizes, &job).await;
                 pending.finish(candidate, state, Instant::now());
                 continue;
@@ -569,7 +575,7 @@ pub(crate) fn start_fill(state: &AppState) {
             if let Some(candidate) = rules.ready(Instant::now()) {
                 let p = &candidate.path;
                 if !has_row(&sizes, p) && sizes.fill_policy().eligible(p) {
-                    let job = sizes.start_fill_scan(p, None, None);
+                    let job = sizes.start_fill_scan(p, None, None, Arc::clone(&candidate.resume));
                     let state = fill_state(&sizes, &job).await;
                     rules.finish(candidate, state, Instant::now());
                 }
@@ -577,8 +583,12 @@ pub(crate) fn start_fill(state: &AppState) {
             }
             let repair = crate::sizes::lock(&watching.cache_repairs).ready(Instant::now());
             if let Some(candidate) = repair {
-                let job =
-                    sizes.start_fill_scan(&candidate.path, None, Some(candidate.target.clone()));
+                let job = sizes.start_fill_scan(
+                    &candidate.path,
+                    None,
+                    Some(candidate.target.clone()),
+                    Arc::clone(&candidate.resume),
+                );
                 let state = fill_state(&sizes, &job).await;
                 crate::sizes::lock(&watching.cache_repairs).finish(
                     candidate,

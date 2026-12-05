@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use fd_core::Config;
 use fd_fs::{FillMount, FillMountPolicy, MountSource, scan_aliases};
-use fd_store::{Options, RepairEvidence, SizeResult, Store, StoreError, base_name, now_ms};
+use fd_store::{
+    FillResume, FillScan, Options, RepairEvidence, SizeResult, Store, StoreError, base_name, now_ms,
+};
 use serde_json::{Value, json};
 
 use crate::jobs::{JobError, JobSnapshot, JobSpec, Jobs, Origin, Permit};
@@ -158,6 +160,7 @@ impl Sizes {
         p: &str,
         expected: Option<FillMount>,
         repair: Option<RepairEvidence>,
+        resume: Arc<Mutex<FillResume>>,
     ) -> Value {
         let aliases = scan_aliases(&self.root, &self.mounts)(p);
         let mut guard = self.locks.request_with_aliases(p, aliases);
@@ -175,10 +178,13 @@ impl Sizes {
                     sizes.store.scan_fill(
                         &v,
                         &ctl,
-                        &policy,
-                        expected.as_ref(),
-                        repair.as_ref(),
-                        &|| sizes.jobs.foreground_running(),
+                        FillScan {
+                            policy: &policy,
+                            expected: expected.as_ref(),
+                            repair: repair.as_ref(),
+                            foreground_running: &|| sizes.jobs.foreground_running(),
+                            resume: &mut lock(&resume),
+                        },
                     )
                 })
                 .await

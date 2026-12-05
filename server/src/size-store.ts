@@ -1,4 +1,5 @@
 import { fillDirectory, type FillMountPolicy } from "./mounts.ts";
+import type { FillRun } from "./group-fill.ts";
 import type { RepairEvidence } from "./mount-fill.ts";
 import fs from "node:fs/promises";
 import { closeSync, constants as fsc, fsyncSync, linkSync, mkdirSync, openSync, rmSync, type Dir, type Stats } from "node:fs";
@@ -148,6 +149,7 @@ interface AutomaticScan {
   denied: (path: string) => boolean;
   needed: () => Promise<boolean>;
   skipCurrent: boolean;
+  run?: FillRun;
   foregroundRunning: () => boolean;
 }
 
@@ -1687,7 +1689,14 @@ export class SizeStore {
    */
   private async walk(virtual: string, real: string, st: Stats, ctl: JobCtl, mode: { fresh: boolean; /** when the scan (job) began: rows written since are its own and are kept when it runs again after a restart, whatever their age (a rescan keeps only those) */ since?: number; force?: boolean; trust?: boolean; /** the scan lock this walk runs under: scans of folders below it go beside it (see `lock`) */ held?: Held; automatic?: AutomaticScan }): Promise<Walk> {
     /** the generation it reads and writes, taken before anything it decides: after a move to another one it writes nothing more (its rows were checked against the old file) */
-    const deadline = performance.now() + (this.o.walkTimeoutMs ?? 30 * 60_000);
+    let deadline = performance.now() + Math.min(this.o.walkTimeoutMs ?? 30 * 60_000, mode.automatic?.run?.budgetMs ?? Infinity);
+    const initialMounts = mode.automatic?.policy;
+    const resume = mode.automatic?.run?.resume;
+    const layout = initialMounts?.layout(virtual);
+    if (resume && resume.layout !== layout) {
+      resume.stamps = [];
+      resume.layout = layout;
+    }
     const sw = this.switches;
     await this.reopen();
     if (!(await this.mayScan()) || sw !== this.switches) throw new FsError(503, "another process holds the size store writer lease");
@@ -1741,9 +1750,12 @@ export class SizeStore {
     /** rows kept for `tree` while the database is unusable (bounded) */
     const rows = new Map<string, Row>();
     const timedOut = () => new FsError(504, WALK_TIMEOUT_MESSAGE);
-    const canceled = () => {
+    const interrupted = () => {
       if (ctl.signal.aborted) throw new FsError(400, "canceled");
       if (fenced) throw new FsError(503, "lost the size store writer lease");
+    };
+    const canceled = () => {
+      interrupted();
       if (performance.now() >= deadline) throw timedOut();
     };
 
@@ -1752,32 +1764,43 @@ export class SizeStore {
     const checkpoint = async (work = 1) => {
       batchWork += work;
       if (batchWork < 128 && performance.now() - batchStart < 20) return;
-      await sleepMs(25);
       canceled();
+      const pausedAt = performance.now();
+      await sleepMs(25);
+      interrupted();
       while (mode.automatic?.foregroundRunning()) {
         await sleepMs(100);
-        canceled();
+        interrupted();
       }
-      batchWork = 0;
       batchStart = performance.now();
+      deadline += batchStart - pausedAt;
+      batchWork = 0;
     };
-    const initialMounts = mode.automatic?.policy;
     let mountPolicy = initialMounts;
     let mountRefreshAt = -Infinity;
     let refreshed = false;
+    let mountChanged = false;
     const boundary = (p: string) => mode.automatic &&
       (mode.automatic.denied(p) || mountPolicy!.boundary(p));
     const crossDevice = async (parent: string, child: string) => {
       if (!initialMounts) return false;
-      if (performance.now() - mountRefreshAt >= 1000) {
-        mountRefreshAt = performance.now();
-        const current = await initialMounts.refresh().catch(() => undefined);
-        refreshed = !!current;
-        if (current) mountPolicy = current;
+      const wait = 1000 - (performance.now() - mountRefreshAt);
+      if (wait > 0 && !mountPolicy!.sameSubvolumeMount(parent, child)) {
+        if (refreshed && mountPolicy!.boundary(child)) return false;
+        dirty = true;
+        return false;
       }
-      if (refreshed && mountPolicy!.boundary(child)) return false;
-      if (refreshed && mountPolicy!.identity(parent) === initialMounts.identity(parent)
-        && mountPolicy!.sameSubvolumeMount(parent, child)) return true;
+      // A cached table cannot confirm that this new device is a subvolume.
+      if (wait > 0) await sleepMs(Math.ceil(wait));
+      canceled();
+      const current = await initialMounts.refresh().catch(() => undefined);
+      mountRefreshAt = performance.now();
+      refreshed = !!current;
+      mountChanged ||= current?.layout(virtual) !== layout;
+      if (current) mountPolicy = current;
+      if (current?.boundary(child)) return false;
+      if (current?.sameSubvolumeMount(parent, child)
+        && current.identity(parent) === initialMounts.identity(parent)) return true;
       dirty = true;
       return false;
     };
@@ -1797,9 +1820,10 @@ export class SizeStore {
       });
     };
     const mount = mode.automatic?.policy.mountpoint(virtual);
-    const flush = async (last: Node | null) => {
+    const flush = async (last: Node | null, afterTimeout = false) => {
       if (last) await drain();
-      canceled();
+      if (afterTimeout) interrupted();
+      else canceled();
       const part = buf;
       buf = [];
       lastFlush = Date.now();
@@ -2162,6 +2186,21 @@ export class SizeStore {
       // (a plain du stays cheap), but a walk that reused one cannot vouch for the tree when it ends.
       const watchedTrust = !!stored && stored.ver > 0 && stored.scanned_at >= this.ready() && this.covers(t.virtual);
       if (stored?.dirty !== undefined && seenDirty.length < DIRTY_SEEN_MAX) seenDirty.push([t.virtual, stored.dirty]);
+      if (!t.root && stored && resume?.stamps.includes(stored.scanned_at) && !mountChanged
+        && stored.ver === epoch && stored.dirty === undefined && stored.tot.errors === 0 && stored.tot.mounts === 0
+        && stored.ino === ino && stored.dev === Number(s.dev) && stored.mtime_ms === s.mtimeMs
+        && !this.markedSince(t.virtual, stored.scanned_at)) {
+        const dirtyBelow = await this.read("resumeDirty", "SELECT 1 FROM dirty WHERE path > ? AND path < ? LIMIT 1", [...below(t.virtual)], null);
+        if (dirtyBelow?.length === 0) {
+          untrusted ||= !watchedTrust;
+          seen += stored.tot.files + stored.tot.dirs + stored.tot.symlinks + stored.tot.other;
+          bytes += stored.tot.bytes;
+          ctl.progress.entries = seen;
+          ctl.progress.bytes = bytes;
+          await finish({ ...stored, seen_at: stamp, up: t.up, reused: true, touch: true, ownIn: true });
+          return null;
+        }
+      }
       let reusable = !mode.automatic && (!mode.fresh || (!!stored && stored.scanned_at >= (since ?? Infinity))) && !(t.root && mode.force) && !!stored && stored.ino === ino && stored.dev === dev && stored.mtime_ms === s.mtimeMs && (!whole || (stored.own.mounts === 0 && stored.own.errors === 0)) && stored.scanned_at > 0 && stored.dirty === undefined && stored.scanned_at > marked && (watchedTrust || now - stored.scanned_at < this.o.ttlMs || stored.scanned_at >= (since ?? Infinity)) && storedKids === stored.own.dirs - stored.own.mounts;
       let first: { page: Row[]; ks: (Stats | null)[]; complete: boolean } | undefined;
       if (reusable) {
@@ -2305,9 +2344,21 @@ export class SizeStore {
         }
       }
     } catch (e) {
+      const resumable = resume && e instanceof FsError && e.status === 504 && !mountChanged && !dirty && !fenced;
+      if (resumable && !root && buf.length) await flush(null, true).catch(() => undefined);
       await drain();
-      // A resumable rescan keeps the folders it finished (rows stamped since it began are final); everything older is marked stale.
-      if (written) this.markStale(virtual, since !== undefined ? since - 1 : Math.max(Date.now(), now));
+      // Mark older totals stale while keeping rows from this fill eligible for the next attempt.
+      if (written) {
+        const keep = resumable && !dirty && !fenced ? (resume.stamps[0] ?? now) : since;
+        this.markStale(virtual, keep !== undefined ? keep - 1 : Math.max(Date.now(), now));
+      }
+      if (resume) {
+        if (resumable && written && !dirty && !fenced) {
+          if (resume.stamps.length === 32) resume.stamps.shift();
+          resume.stamps.push(now);
+        }
+        else resume.stamps = [];
+      }
       if (walkStarted && !fenced) void this.write("DELETE FROM walking WHERE path = ?", [virtual]); // marked stale above
       if (written && !fenced) void this.write("DELETE FROM partial WHERE path = ? OR (path > ? AND path < ?)", [virtual, ...below(virtual)]); // counts of a walk that stopped
       throw e;
@@ -2348,6 +2399,7 @@ export class SizeStore {
       }
       if (parts.length) await this.txn(parts);
     }
+    if (resume) resume.stamps = [];
     if (!this.db) this.keep(rows);
     return { root: root!, read, untrusted: untrusted && this.covers(virtual), stored: !!this.db && !fenced && !dirty && sw === this.switches && (this.file === ":memory:" || walkClosed) };
   }

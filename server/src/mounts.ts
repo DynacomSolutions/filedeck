@@ -264,6 +264,7 @@ export interface FillMountPolicy {
   excludedMount(path: string): boolean;
   points: ReadonlySet<string>;
   refresh(): Promise<FillMountPolicy | undefined>;
+  layout(root: string): string;
   sameSubvolumeMount(parent: string, child: string): boolean;
   boundary(path: string): boolean;
   device(path: string): number | undefined;
@@ -313,6 +314,8 @@ export async function fillMountPolicy(root: string, procMounts: string, kubeletP
       const current = await fillMountPolicy(root, procMounts, kubeletPodsDir);
       return current.points.size ? current : undefined;
     },
+    layout: (scanRoot: string) => JSON.stringify([...points]
+      .filter((p) => under(p, scanRoot) || under(scanRoot, p)).sort().map(identity)),
     sameSubvolumeMount: (parent: string, child: string) => {
       const m = mount(child);
       return m?.fstype === "btrfs" && m === mount(parent);
