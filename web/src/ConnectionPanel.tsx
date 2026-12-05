@@ -117,19 +117,15 @@ function SavedConnectionLink({ connection, origin }: { connection: Connection; o
   const target = savedConnectionTarget(connection.url, origin);
   const name = <bdi>{connection.name}</bdi>;
   if (target === "local") return <a href={connection.url} data-nav>{name}</a>;
-  if (target === "shared-cookie-host") return (
-    <>
-      <strong>{name}</strong>
-      <p>This address uses the same hostname as this server. Use a different hostname to keep the sign-in session private.</p>
-    </>
-  );
   return (
     <>
       <button type="button" aria-expanded={confirm} onClick={() => setConfirm(!confirm)}>{name}</button>
       {confirm && (
         <div>
-          <p><bdi>{new URL(connection.url).origin}</bdi> is a different server. This server does not share its sign-in session with it.</p>
-          <a data-nav href={connection.url} target="_blank" rel="noopener noreferrer">Open in new tab</a>
+          <p><bdi>{new URL(connection.url).origin}</bdi> is a different server. {target === "shared-cookie-host"
+            ? "The browser can send this server’s sign-in cookie to the same hostname. Use a different hostname to open the connection."
+            : "This server does not share its sign-in session with it."}</p>
+          {target === "external" && <a data-nav href={connection.url} target="_blank" rel="noopener noreferrer">Open in new tab</a>}
         </div>
       )}
     </>

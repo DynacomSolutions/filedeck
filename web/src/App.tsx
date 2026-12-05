@@ -1,8 +1,9 @@
 import { ErrorBoundary } from "./ErrorBoundary";
 import { brand } from "./brand";
 import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import useSWRImmutable from "swr/immutable";
 import { Group, Panel, Separator } from "react-resizable-panels";
-import { api, onJobStarted, type Entry, type NodeInfo } from "./api";
+import { api, DOT_NODE_UNAVAILABLE, isDotNode, onJobStarted, supportsDotNodeRoutes, type Entry, type NodeInfo } from "./api";
 import { FilePanel } from "./FilePanel";
 import { DEFAULT_UI, decodeState, encodeState, folderLeaves, isSyncPreviewReady, leaves, maxId, withView, viewCloseTarget, viewHistoryAction, viewIdentity, type FolderState, type Leaf, type LeafView, type SyncState, type Tree, type TrashState } from "./urlState";
 import { comparePairs, isMultiPanel, panelsAfterClick, pruneMissing, togglePanelSelection, type ClickKind } from "./panelSelection";
@@ -85,9 +86,10 @@ function DockSlot({ id, dragging, onDock, onDockTab, children }: { id: string; d
 // Restored from the URL before first render so panel ids keep matching.
 const deployment = splitConnectionPath(window.location.pathname);
 const initialDevice = deviceFromPath(deployment.routePath);
+const needsDotRoute = initialDevice !== null && isDotNode(initialDevice);
 const urlState = decodeState(window.location.search);
-const initial = initialDevice && urlState && !folderLeaves(urlState.tree).some((panel) => panel.node === initialDevice) ? null : urlState;
-let seq = initial ? maxId(initial.tree) + 1 : 1;
+const initialState = initialDevice && urlState && !folderLeaves(urlState.tree).some((panel) => panel.node === initialDevice) ? null : urlState;
+let seq = initialState ? maxId(initialState.tree) + 1 : 1;
 const id = () => `p${seq++}`;
 const leaf = (node: string, path = "/"): Leaf => ({ kind: "leaf", id: id(), node, path });
 
@@ -319,6 +321,13 @@ const loadJobsOpen = (): boolean => {
 };
 
 export function App({ account }: { account?: Account } = {}) {
+  const { data: dotRoutes } = useSWRImmutable(needsDotRoute ? "dot-node-routes" : null, supportsDotNodeRoutes);
+  if (needsDotRoute && dotRoutes === undefined) return <div className="pad muted" role="status">Checking server support…</div>;
+  return <Workspace account={account} unsupportedDevice={dotRoutes === false} />;
+}
+
+function Workspace({ account, unsupportedDevice }: { account?: Account; unsupportedDevice: boolean }) {
+  const initial = unsupportedDevice ? null : initialState;
   const nodesState = useNodes();
   const asRoot = useAsRoot(account);
   const phone = usePhone();
@@ -451,7 +460,7 @@ export function App({ account }: { account?: Account } = {}) {
   }, []);
 
   useEffect(() => {
-    if (tree || !nodes.length) return;
+    if (tree || unsupportedDevice || !nodes.length) return;
     const cluster = nodes.filter((n) => n.kind !== "source");
     const first = initialDevice ? nodes.find((n) => n.name === initialDevice)
       : (cluster.length ? cluster : nodes).find((n) => n.online) ?? nodes[0];
@@ -459,7 +468,7 @@ export function App({ account }: { account?: Account } = {}) {
     const l = leaf(first.name, openPath(first, "/"));
     setTree(l);
     setActiveId(l.id);
-  }, [nodes, tree]);
+  }, [nodes, tree, unsupportedDevice]);
 
   // Panels that no longer exist leave the cross-panel selection.
   useEffect(() => {
@@ -957,7 +966,7 @@ export function App({ account }: { account?: Account } = {}) {
               </nav>
               <div className="phone-leaf" key={activeLeaf?.id}>{render(activeLeaf ?? leaves(tree)[0]!, count(tree))}</div>
             </>
-          ) : tree ? render(tree, count(tree)) : <div className="pad muted" role="status">{initialDevice && nodesState.nodes
+          ) : tree ? render(tree, count(tree)) : <div className="pad muted" role="status">{unsupportedDevice ? DOT_NODE_UNAVAILABLE : initialDevice && nodesState.nodes
             ? "This device is unavailable to your account."
             : nodesState.error ? "The node list is unavailable." : "Loading nodes…"}</div>}
           {phone && <div className="phone-foot">{notices}</div>}

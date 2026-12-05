@@ -1,5 +1,6 @@
 import type { DiffMode, DiffStatus, Loc, SearchForm } from "./urlState";
 import { noteXhr } from "./auth";
+import { splitConnectionPath } from "./connectionShare";
 export interface Entry {
   name: string;
   path: string;
@@ -49,14 +50,22 @@ export interface NodeInfo {
 }
 
 const enc = encodeURIComponent;
-const isDotNode = (name: string) => name === "." || name === "..";
+export const isDotNode = (name: string) => name === "." || name === "..";
+export const DOT_NODE_UNAVAILABLE = "This server does not support devices named “.” or “..”. Update the server to open this device.";
 
-export function encodeNodeSegment(name: string): string {
-  return isDotNode(name) ? "@" + name : enc(name);
+export const nodeBase = (node: string) => isDotNode(node) ? `/api/dot-nodes/@${node}` : `/api/nodes/${enc(node)}`;
+
+let dotNodeSupport: Promise<boolean> | undefined;
+export function supportsDotNodeRoutes(): Promise<boolean> {
+  const { basePath } = splitConnectionPath(window.location.pathname);
+  return dotNodeSupport ??= fetch(`${basePath}/api/info`, { cache: "no-store" })
+    .then((r) => j<{ dotNodeRoutes?: boolean }>(r))
+    .then((info) => info.dotNodeRoutes === true)
+    .catch(() => {
+      dotNodeSupport = undefined;
+      return false;
+    });
 }
-
-// The separate route cannot address a literal @. or @.. node on an older hub.
-export const nodeBase = (node: string) => `/api/${isDotNode(node) ? "dot-nodes" : "nodes"}/${encodeNodeSegment(node)}`;
 export interface MediaInfo {
   duration: number | null;
   video: { codec: string; width: number; height: number } | null;
@@ -592,9 +601,7 @@ export const api = {
       .then((r) => ({ nodes: [...r.nodes.map((n) => ({ ...n, kind: "node" as const })), ...(r.sources ?? []).map((s) => ({ ...s, kind: "source" as const }))] }))
       .then(async ({ nodes }) => {
         if (!nodes.some((node) => isDotNode(node.name))) return { nodes };
-        const info = await fetch("/api/info", { cache: "no-store" })
-          .then((r) => j<{ dotNodeRoutes?: boolean }>(r)).catch(() => undefined);
-        return { nodes: info?.dotNodeRoutes === true ? nodes : nodes.filter((node) => !isDotNode(node.name)) };
+        return { nodes: await supportsDotNodeRoutes() ? nodes : nodes.filter((node) => !isDotNode(node.name)) };
       })
       .then((r) => (noteSources(r.nodes), r)),
   mounts: (node: string) => fetch(`${nodeBase(node)}/api/mounts`).then((r) => j<{ mounts: Mount[] }>(r)),
@@ -606,10 +613,12 @@ export const api = {
     fetch(`${nodeBase(node)}/api/du?path=${enc(path)}&depth=1&cachedOnly=1`).then((r) =>
       r.status === 204 ? null : j<{ entries: { path: string; type?: string; bytes: number; diskBytes: number; files: number; dirs: number; scannedAt?: number }[] }>(r).then((x) => x.entries.filter((e) => e.type !== "mount")),
     ),
-  list: (node: string, path: string, hidden: boolean, signal?: AbortSignal) =>
-    fetch(`${nodeBase(node)}/api/fs/list?path=${enc(path)}${hidden ? "&hidden=1" : ""}`, { signal }).then((r) =>
+  list: async (node: string, path: string, hidden: boolean, signal?: AbortSignal) => {
+    if (isDotNode(node) && !(await supportsDotNodeRoutes())) throw new ApiError(DOT_NODE_UNAVAILABLE, 404);
+    return fetch(`${nodeBase(node)}/api/fs/list?path=${enc(path)}${hidden ? "&hidden=1" : ""}`, { signal }).then((r) =>
       j<{ path: string; entries: Entry[]; truncated: boolean }>(r),
-    ),
+    );
+  },
   mkdir: (node: string, path: string) => post(node, "mkdir", { path }),
   symlink: (node: string, path: string, target: string, overwrite = false) => post(node, "symlink", { path, target, overwrite }),
   rename: (node: string, from: string, to: string) => post(node, "rename", { from, to }),

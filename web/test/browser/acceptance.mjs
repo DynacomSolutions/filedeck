@@ -4139,6 +4139,10 @@ async function verifyConnectionQr(browser, colorScheme) {
     assert.equal(await share.getByRole('textbox', { name: 'URL' }).inputValue(), new URL('/filedeck/', baseURL).href);
     assert.equal(new URL(page.url()).pathname, '/filedeck/connections/share/server');
     await share.getByRole('button', { name: 'Close' }).click();
+    await page.getByRole('button', { name: 'Node health' }).click();
+    await page.getByRole('button', { name: `Share ${nodeName}` }).click();
+    assert.equal(await deviceShare.getByRole('textbox', { name: 'URL' }).inputValue(), mountedDevice.href);
+    await deviceShare.getByRole('button', { name: 'Close' }).click();
     await page.getByRole('button', { name: 'Add by QR' }).click();
 
     const oversized = Buffer.from('89504e470d0a1a0a0000000d4948445200001f4000001f40', 'hex');
@@ -4152,12 +4156,12 @@ async function verifyConnectionQr(browser, colorScheme) {
       localStorage.setItem('filedeck.connections', JSON.stringify(connections));
     }, [{ name: 'Other port', url: differentPort.href }, { name: 'Other host', url: 'https://other.invalid/' }]);
     await page.reload();
-    await scan.getByText('Other port', { exact: true }).waitFor();
+    await scan.getByRole('button', { name: 'Other port', exact: true }).click();
     assert.equal(await scan.getByRole('link', { name: 'Other port' }).count(), 0);
-    await scan.getByText(/same hostname as this server/).waitFor();
+    await scan.getByText(/is a different server.*sign-in cookie to the same hostname/).waitFor();
     assert.equal(await scan.getByRole('link', { name: 'Open in new tab' }).count(), 0);
     await scan.getByRole('button', { name: 'Other host', exact: true }).click();
-    await scan.getByText(/is a different server/).waitFor();
+    await scan.getByText(/This server does not share its sign-in session/).waitFor();
     const external = scan.getByRole('link', { name: 'Open in new tab' });
     assert.equal(await external.getAttribute('href'), 'https://other.invalid/');
     assert.equal(await external.getAttribute('target'), '_blank');
@@ -4172,37 +4176,55 @@ async function verifySharedNodeFolderRequests(browser) {
     ['.', 'dot-nodes/@.'], ['..', 'dot-nodes/@..'], ['@.', 'nodes/%40.'], ['@..', 'nodes/%40..'],
     ['/', 'nodes/%2F'], ['%', 'nodes/%25'], ['Lab 1', 'nodes/Lab%201'], ['台', 'nodes/%E5%8F%B0'],
   ];
-  let dotNodeRoutes = true;
+  let dotNodeRoutes;
+  const infoRequests = [];
+  const unsupportedRequests = [];
   const { context, page } = await openPage(browser, {
     fixture: { nodesBody: { nodes: names.map(([name]) => ({ name, online: true, roots: ['/work'] })) } },
   });
   try {
-    await page.route('**/api/info', (route) => route.fulfill({ json: { mode: 'hub', ...(dotNodeRoutes ? { dotNodeRoutes: true } : {}) } }));
+    await page.route('**/filedeck/api/info', (route) => {
+      infoRequests.push(new URL(route.request().url()).pathname);
+      return route.fulfill({ json: { mode: 'hub', ...(dotNodeRoutes ? { dotNodeRoutes: true } : {}) } });
+    });
     await page.route('**/api/fs/list?*', async (route) => {
       const url = new URL(route.request().url());
+      if (!dotNodeRoutes && url.pathname.startsWith('/api/dot-nodes/')) {
+        unsupportedRequests.push(url.pathname);
+        return route.fulfill({ status: 404 });
+      }
       const known = names.some(([, segment]) => url.pathname === `/api/${segment}/api/fs/list`);
       if (!known || url.searchParams.get('path') !== '/work') return route.fulfill({ status: 404 });
       return route.fulfill({ json: { path: '/work', entries: [entry(tracked)], truncated: false } });
     });
-    for (const [name, segment] of names) {
-      const requested = page.waitForResponse((response) => {
-        const url = new URL(response.url());
-        return url.pathname === `/api/${segment}/api/fs/list` && url.searchParams.get('path') === '/work';
-      });
-      await page.goto(new URL('/devices/~' + encodeURIComponent(name), baseURL).href);
-      assert.equal((await requested).status(), 200, `the folder request for ${name} succeeds`);
-      await page.getByRole('row', { name: /tracked\.txt/ }).waitFor();
+    for (dotNodeRoutes of [true, false]) {
+      for (const [name, segment] of names) {
+        const device = new URL('/filedeck/devices/~' + encodeURIComponent(name), baseURL);
+        if (!dotNodeRoutes && segment.startsWith('dot-nodes/')) {
+          const requests = [];
+          const record = (request) => {
+            if (new URL(request.url()).pathname.endsWith('/api/fs/list')) requests.push(request.url());
+          };
+          // A restored layout must also wait for the hub's capability.
+          device.search = stateOf({ i: 'p1', n: name, p: '/work' });
+          page.on('request', record);
+          await page.goto(device.href);
+          await page.getByRole('status').getByText(/This server does not support devices named/).waitFor();
+          page.off('request', record);
+          assert.deepEqual(requests, [], `an old hub does not open ${name} or its literal @ name`);
+          continue;
+        }
+        const requested = page.waitForResponse((response) => {
+          const url = new URL(response.url());
+          return url.pathname === `/api/${segment}/api/fs/list` && url.searchParams.get('path') === '/work';
+        });
+        await page.goto(device.href);
+        assert.equal((await requested).status(), 200, `the folder request for ${name} succeeds (dot routes: ${dotNodeRoutes})`);
+        await page.getByRole('row', { name: /tracked\.txt/ }).waitFor();
+      }
     }
-    dotNodeRoutes = false;
-    await page.evaluate(() => localStorage.clear());
-    await page.goto('about:blank');
-    const unsafe = [];
-    page.on('request', (request) => {
-      if (/\/api\/(?:dot-nodes\/@\.|nodes\/(?:@|%40)\.)\/api\/fs\/list$/.test(new URL(request.url()).pathname)) unsafe.push(request.url());
-    });
-    await page.goto(new URL('/devices/~.', baseURL).href);
-    await page.getByText('This device is unavailable to your account.').waitFor();
-    assert.deepEqual(unsafe, [], 'an old hub opens neither a dot route nor the literal @. node');
+    assert.ok(infoRequests.length >= 4, 'the browser checks hub capabilities below the deployment path');
+    assert.deepEqual(unsupportedRequests, []);
   } finally {
     await context.close();
   }
