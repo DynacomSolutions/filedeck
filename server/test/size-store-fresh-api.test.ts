@@ -43,6 +43,9 @@ test("GET /api/du: a watched tree whose rows are fresh is answered without a job
   assert.equal(ans.watched, true, "watcher ready");
   // rows stored before the watcher was ready are not vouched for: one rescan after it, then the fast path
   assert.equal((await app.request("/api/du?path=/t&depth=1&fresh=1")).status, 200);
+  const sizeStore = (app as Any).sizes;
+  await until(() => !!sizeStore.idxReady, 7_500);
+  assert.ok(sizeStore.idxReady, "the store must build its indexes before it can vouch for rows");
   const before = await jobs();
   for (let i = 0; i < 3; i++) {
     const r = await app.request("/api/du?path=/t&depth=1");
