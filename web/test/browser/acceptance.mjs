@@ -4448,6 +4448,8 @@ async function verifyConnectionQr(browser, colorScheme) {
 
 async function verifyQrImageButtons(browser, colorScheme) {
   const { context, page } = await openPage(browser, { colorScheme });
+  // Playwright enables interception asynchronously. Keep it enabled before navigation and across both key presses.
+  page.on('filechooser', () => {});
   try {
     await page.goto(new URL('/connections/add', baseURL).href);
     const dialog = page.getByRole('dialog', { name: 'Add by QR' });
@@ -4480,14 +4482,16 @@ async function verifyQrImageButtons(browser, colorScheme) {
       assert.equal(await dialog.locator('input[type=file]:visible').count(), 0);
       await page.screenshot({ path: resolve(evidenceDir, `qr-image-inputs-${width}-${colorScheme}.png`), animations: 'disabled' });
     }
-    const chooser = page.waitForEvent('filechooser');
-    await page.keyboard.press('Enter');
-    assert.equal(await (await chooser).element().getAttribute('capture'), null);
+    const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.keyboard.press('Enter')]);
+    assert.equal(await chooser.element().getAttribute('aria-label'), 'Upload QR image file');
+    assert.equal(await chooser.element().getAttribute('capture'), null);
+    await chooser.setFiles([]);
     await page.keyboard.press('Tab');
     assert.ok(await photo.evaluate((el) => el === document.activeElement));
-    const cameraChooser = page.waitForEvent('filechooser');
-    await page.keyboard.press('Space');
-    assert.equal(await (await cameraChooser).element().getAttribute('capture'), 'environment');
+    const [cameraChooser] = await Promise.all([page.waitForEvent('filechooser'), page.keyboard.press('Space')]);
+    assert.equal(await cameraChooser.element().getAttribute('aria-label'), 'Take QR photo file');
+    assert.equal(await cameraChooser.element().getAttribute('capture'), 'environment');
+    await cameraChooser.setFiles([]);
   } finally {
     await context.close();
   }
