@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { loadConfig } from "../src/config.ts";
 import type { Jobs } from "../src/jobs.ts";
 import { mountFill } from "../src/mount-fill.ts";
-import { mountDevice } from "../src/mounts.ts";
+import { fillMountPolicy, mountDevice } from "../src/mounts.ts";
 import { resolveRead } from "../src/paths.ts";
 import type { SizeStore } from "../src/size-store.ts";
 import { createAgent, tmp } from "./size-store-support.ts";
@@ -247,4 +247,18 @@ test("automatic walks do not enter a real same-device runtime bind", async (t) =
   await finished.promise;
   assert.equal((await app.sizes.treeTop("/"))?.tot.bytes, 8);
   assert.equal(await app.sizes.treeTop("/var/lib/docker/bind"), undefined);
+});
+
+test("the fill excludes a whole-filesystem runtime bind and admits a separate data disk", async (t) => {
+  const { dir, root, app } = setup();
+  t.after(() => app.close());
+  fs.writeFileSync(path.join(dir, "mountinfo"), [
+    "1 0 8:1 / / rw - ext4 /dev/a rw",
+    "2 1 8:1 / /var/lib/docker/alias rw - ext4 /dev/a rw",
+    "3 1 8:2 / /var/lib/docker/disk rw - ext4 /dev/b rw",
+  ].join("\n"));
+  const policy = await fillMountPolicy(root, path.join(dir, "mounts"), "");
+  assert.equal(policy.eligible("/var/lib/docker/alias/child"), false);
+  assert.equal(policy.eligible("/var/lib/docker/disk/child"), true);
+  assert.deepEqual(policy.mounts.map((m) => m.mountpoint), ["/", "/var/lib/docker/disk"]);
 });

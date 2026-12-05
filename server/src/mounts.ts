@@ -264,19 +264,25 @@ export async function fillMountPolicy(root: string, procMounts: string, kubeletP
   const points = new Set(table.keys());
   const pods = kubeletPodsDir.replace(/\/+$/, "");
   const runtime = (p: string) => isRuntime(p, pods) || !!runtimeParent(p, pods);
-  const allowed = (m: FillMount) => !PSEUDO.has(m.fstype) && !networkKind(m.fstype) && isStorage(m)
-    && !SYSTEM_VOLUMES.some((p) => under(m.mountpoint, p))
-    && (!runtime(m.mountpoint) || m.fsroot === "/")
-    && (!HIDDEN_PREFIXES.some((p) => under(m.mountpoint, p)) || (runtime(m.mountpoint) && m.fsroot === "/"));
+  const pathsOutsideRuntime = new Set([...info.values()]
+    .filter((m) => !runtime(m.mountpoint)).map((m) => m.dev));
+  const localStorage = (m: FillMount) => !PSEUDO.has(m.fstype) && !networkKind(m.fstype)
+    && m.fstype !== "tmpfs" && m.fstype !== "shm" && isStorage(m);
+  const allowed = (m: FillMount) => {
+    if (!localStorage(m) || SYSTEM_VOLUMES.some((p) => under(m.mountpoint, p))) return false;
+    if (runtime(m.mountpoint)) return m.fsroot === "/" && !!m.dev && !pathsOutsideRuntime.has(m.dev);
+    return !HIDDEN_PREFIXES.some((p) => under(m.mountpoint, p));
+  };
+  const eligibleMounts = new Set(mounts.filter(allowed));
   const mount = (p: string) => table.get(mountOf(points, p));
   const excludedMount = (p: string) => {
     const m = mount(p);
-    return !!m && (m.mountpoint !== "/" ? !allowed(m) : !!networkKind(m.fstype) || (m.fstype !== "overlay" && PSEUDO.has(m.fstype)));
+    return !!m && !eligibleMounts.has(m) && !(m.mountpoint === "/" && m.fstype === "overlay");
   };
   const eligible = (p: string) => {
     const m = mount(p);
     if (excludedMount(p) || SYSTEM_VOLUMES.some((q) => under(p, q))) return false;
-    if (runtime(p)) return !!m && m.fsroot === "/" && runtime(m.mountpoint);
+    if (runtime(p)) return !!m && runtime(m.mountpoint);
     return !HIDDEN_PREFIXES.some((q) => under(p, q));
   };
   const identity = (p: string) => {
@@ -284,7 +290,7 @@ export async function fillMountPolicy(root: string, procMounts: string, kubeletP
     return m && JSON.stringify([m.id, m.dev, m.fsroot, m.mountpoint, m.device, m.fstype]);
   };
   return {
-    mounts: mounts.filter(allowed),
+    mounts: [...eligibleMounts],
     eligible,
     identity,
     mountpoint: (p: string) => mount(p)?.mountpoint,

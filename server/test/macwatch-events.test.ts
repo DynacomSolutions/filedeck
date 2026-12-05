@@ -54,3 +54,26 @@ test("macOS watcher: FSEvents notices become bus events as best effort (a rename
     await bus.close();
   }
 });
+
+test("macOS watcher reports changes to the mount inventory once", async (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "macwatch-mounts-")));
+  dirs.push(root);
+  for (const p of ["first", "second"]) fs.mkdirSync(path.join(root, p));
+  const table = path.join(root, "mounts");
+  const disk = (p: string) => `/dev/${p} ${path.join(root, p)} apfs rw 0 0\n`;
+  fs.writeFileSync(table, disk("first"));
+  let changes = 0;
+  const w = new MacWatch({ applyChanged: async () => {}, markStale: () => {} }, {
+    root: "/", procMounts: table, onMountChange: () => changes++,
+  });
+  t.after(() => w.stop());
+  await w.start();
+  assert.equal(changes, 1);
+  const reconcile = (w as unknown as { reconcile(): Promise<void> }).reconcile.bind(w);
+  await reconcile();
+  assert.equal(changes, 1);
+  fs.appendFileSync(table, disk("second"));
+  await reconcile();
+  await reconcile();
+  assert.equal(changes, 2);
+});

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -605,16 +605,25 @@ impl FillMountPolicy {
                 .collect()
         };
         let identities: HashMap<_, _> = info.iter().map(|m| (m.mountpoint.as_str(), m)).collect();
-        let mounts = visible(raws)
+        let runtime = |p: &str| is_runtime(p, &pods) || runtime_parent(p, &pods).is_some();
+        let outside_runtime: HashSet<_> = info
+            .iter()
+            .filter(|m| !runtime(&m.mountpoint))
+            .map(|m| m.dev.as_str())
+            .collect();
+        let mounts = raws
             .into_iter()
             .map(|m| {
                 let identity = identities.get(m.mountpoint.as_str()).map(|m| (*m).clone());
-                let runtime = is_runtime(&m.mountpoint, &pods)
-                    || runtime_parent(&m.mountpoint, &pods).is_some();
-                let whole_runtime = runtime && identity.as_ref().is_some_and(|m| m.root == "/");
+                let runtime = runtime(&m.mountpoint);
+                let whole_runtime = runtime
+                    && identity.as_ref().is_some_and(|m| {
+                        m.root == "/" && !outside_runtime.contains(m.dev.as_str())
+                    });
                 let eligible = is_storage(&m)
                     && !is_network_fs(&m.fstype)
                     && !PSEUDO.contains(&m.fstype.as_str())
+                    && !matches!(m.fstype.as_str(), "tmpfs" | "shm")
                     && !fill_system_path(&m.mountpoint)
                     && (!runtime || whole_runtime)
                     && (!HIDDEN_PREFIXES.iter().any(|p| under(&m.mountpoint, p)) || whole_runtime);
@@ -645,14 +654,8 @@ impl FillMountPolicy {
     }
 
     fn excluded_mount(&self, p: &str) -> bool {
-        self.mount(p).is_some_and(|m| {
-            if m.mountpoint == "/" {
-                is_network_fs(&m.fstype)
-                    || (m.fstype != "overlay" && PSEUDO.contains(&m.fstype.as_str()))
-            } else {
-                !m.eligible
-            }
-        })
+        self.mount(p)
+            .is_some_and(|m| !(m.eligible || (m.mountpoint == "/" && m.fstype == "overlay")))
     }
 
     fn runtime(&self, p: &str) -> bool {
@@ -664,9 +667,7 @@ impl FillMountPolicy {
             return false;
         }
         if self.runtime(p) {
-            return self.mount(p).is_some_and(|m| {
-                m.identity.as_ref().is_some_and(|i| i.root == "/") && self.runtime(&m.mountpoint)
-            });
+            return self.mount(p).is_some_and(|m| self.runtime(&m.mountpoint));
         }
         !HIDDEN_PREFIXES.iter().any(|q| under(p, q))
     }
@@ -936,6 +937,33 @@ mod tests {
 
     fn points(v: &[(String, String, String)]) -> Vec<&str> {
         v.iter().map(|m| m.1.as_str()).collect()
+    }
+
+    #[test]
+    fn fill_excludes_a_whole_runtime_bind_but_allows_a_separate_data_disk() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join("mountinfo"),
+            concat!(
+                "1 0 8:1 / / rw - ext4 /dev/a rw\n",
+                "2 1 8:1 / /var/lib/docker/alias rw - ext4 /dev/a rw\n",
+                "3 1 8:2 / /var/lib/docker/disk rw - ext4 /dev/b rw\n",
+            ),
+        )?;
+        let source = MountSource {
+            table: Some(dir.path().join("mounts")),
+        };
+        let policy = FillMountPolicy::read("/", &source, "");
+        assert!(!policy.eligible("/var/lib/docker/alias/child"));
+        assert!(policy.eligible("/var/lib/docker/disk/child"));
+        assert_eq!(
+            policy
+                .data_mounts()
+                .map(|m| m.mountpoint.as_str())
+                .collect::<Vec<_>>(),
+            ["/", "/var/lib/docker/disk"]
+        );
+        Ok(())
     }
 
     #[test]
