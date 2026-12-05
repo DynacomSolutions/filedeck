@@ -39,6 +39,8 @@ test("runtime groups sum successful probes and respect the worker's mount filter
     total: 3000, free: 900, used: 1800, runtime: true, group: true, count: 3,
   }]);
   assert.equal(probe.mock.callCount(), 3);
+  assert.deepEqual(await listPublicMounts("/", table, { ...opts, history: true }), []);
+  assert.equal(probe.mock.callCount(), 3);
   const restricted = await listPublicMounts("/", table, { ...opts, include: (point) => point === points[0] });
   assert.deepEqual(restricted.map(({ mountpoint, group }) => [mountpoint, group]), [[points[0], undefined]]);
   assert.equal(probe.mock.callCount(), 4);

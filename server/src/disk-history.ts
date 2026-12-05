@@ -1,0 +1,284 @@
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { inTransaction } from "./auth/tx.ts";
+import { Deadline } from "./deadline.ts";
+import { DAY, MAX_HISTORY_POINTS, type DiskHistoryConfig } from "./disk-history-types.ts";
+import type { Mount } from "./mounts.ts";
+import { prometheusLabel } from "./size-gauges.ts";
+
+const HOUR = 3600_000;
+const MAX_FILESYSTEMS_PER_NODE = 200;
+const RUNTIME_PSEUDO_FILESYSTEMS = new Set([
+  "tmpfs", "overlay", "nsfs", "shm", "ramfs", "proc", "sysfs", "cgroup", "cgroup2", "devtmpfs", "squashfs",
+]);
+
+type Capacity = Pick<Mount, "mountpoint" | "device" | "total" | "used" | "free" | "unreachable" | "aliases">;
+type Reading = Pick<Capacity, "total" | "used" | "free"> & { time: number; high: number };
+type GaugeReading = Pick<Capacity, "mountpoint" | "device" | "total" | "used"> & { node: string; high: number };
+type NodeSample = { node: string; mounts: Capacity[] };
+
+export function readCapacities(input: unknown): Capacity[] {
+  if (!input || typeof input !== "object" || !("mounts" in input) || !Array.isArray(input.mounts)) throw new Error("invalid mounts answer");
+  return input.mounts.filter((m): m is Capacity =>
+    typeof m?.mountpoint === "string" && m.mountpoint.startsWith("/") && typeof m.device === "string" &&
+    m.group !== true && !(m.runtime === true && RUNTIME_PSEUDO_FILESYSTEMS.has(m.fstype)) &&
+    [m.total, m.used, m.free].every((n) => Number.isSafeInteger(n) && n >= 0),
+  ).map((m) => ({
+    ...m,
+    aliases: Array.isArray(m.aliases) ? m.aliases.filter((a) =>
+      typeof a?.mountpoint === "string" && a.mountpoint.startsWith("/") && typeof a.device === "string",
+    ) : [],
+  }));
+}
+
+function highUsage(m: Capacity, previous: boolean, cfg: DiskHistoryConfig): number {
+  const percent = m.used / m.total * 100;
+  return Number(percent >= cfg.highPercent || (previous && percent > cfg.clearPercent));
+}
+
+export function historyTime(value: string | undefined): number {
+  if (!value) return NaN;
+  // Numeric times are Unix milliseconds. Text timestamps must specify their zone.
+  if (/^\d+$/.test(value)) return Number(value);
+  if (!/^\d{4}-\d\d-\d\dT.*(?:Z|[+-]\d\d:\d\d)$/.test(value)) return NaN;
+  return Date.parse(value);
+}
+
+export function historyRange(q: Record<string, string>, defaultStep: number) {
+  const since = historyTime(q.since);
+  const until = historyTime(q.until);
+  const seconds = q.step === undefined ? defaultStep / 1000 : /^\d+$/.test(q.step) ? Number(q.step) : NaN;
+  const step = seconds * 1000;
+  if (![since, until, step].every(Number.isSafeInteger) || since < 0 || since > until || until - since > 365 * DAY || step < 1000) return undefined;
+  if (Math.floor((until - since) / step) >= MAX_HISTORY_POINTS) return undefined;
+  return { since, until, step };
+}
+
+export class DiskHistoryStore {
+  private readonly db: DatabaseSync;
+
+  constructor(file: string, private readonly cfg: DiskHistoryConfig) {
+    if (file !== ":memory:") fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    this.db = new DatabaseSync(file);
+    if (file !== ":memory:") fs.chmodSync(file, 0o600);
+    this.db.exec(`
+      PRAGMA busy_timeout = 1000;
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE IF NOT EXISTS disk_cycle (id INTEGER PRIMARY KEY CHECK (id = 1), time INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS disk_fs (
+        id INTEGER PRIMARY KEY, node TEXT NOT NULL, mountpoint TEXT NOT NULL, device TEXT NOT NULL,
+        seen INTEGER NOT NULL, aliases TEXT NOT NULL DEFAULT '[]', time INTEGER, total INTEGER, used INTEGER, free INTEGER, high INTEGER,
+        UNIQUE(node, mountpoint, device)
+      );
+      CREATE INDEX IF NOT EXISTS disk_fs_seen ON disk_fs(seen);
+      CREATE TABLE IF NOT EXISTS disk_sample (
+        fs INTEGER NOT NULL REFERENCES disk_fs(id) ON DELETE CASCADE, time INTEGER NOT NULL,
+        total INTEGER NOT NULL, used INTEGER NOT NULL, free INTEGER NOT NULL, high INTEGER NOT NULL,
+        PRIMARY KEY (fs, time)
+      ) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS disk_sample_time ON disk_sample(time);
+      CREATE TABLE IF NOT EXISTS disk_hour (
+        fs INTEGER NOT NULL REFERENCES disk_fs(id) ON DELETE CASCADE, hour INTEGER NOT NULL, time INTEGER NOT NULL,
+        total INTEGER NOT NULL, used INTEGER NOT NULL, free INTEGER NOT NULL, high INTEGER NOT NULL,
+        PRIMARY KEY (fs, hour)
+      ) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS disk_hour_time ON disk_hour(time);
+    `);
+  }
+
+  close() { this.db.close(); }
+
+  lastCycle(): number | undefined {
+    const row = this.db.prepare("SELECT time FROM disk_cycle WHERE id = 1").get();
+    return row?.time as number | undefined;
+  }
+
+  private rawCutoff(at: number): number {
+    return Math.floor((at - 7 * DAY) / HOUR) * HOUR;
+  }
+
+  record(at: number, batch: NodeSample[]) {
+    inTransaction(this.db, () => {
+      // A restarted hub or another replica may already have committed this interval.
+      const previous = this.lastCycle();
+      if (previous !== undefined && at - previous < this.cfg.intervalMs) return;
+      const seen = this.db.prepare(`INSERT INTO disk_fs (node, mountpoint, device, seen, aliases) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(node,mountpoint,device) DO UPDATE SET seen = excluded.seen, aliases = excluded.aliases
+        RETURNING id, high`);
+      const unreachable = this.db.prepare("UPDATE disk_fs SET seen = ? WHERE node = ? AND mountpoint = ? AND device = ?");
+      const latest = this.db.prepare("UPDATE disk_fs SET time = ?, total = ?, used = ?, free = ?, high = ? WHERE id = ?");
+      const point = this.db.prepare("INSERT OR REPLACE INTO disk_sample VALUES (?, ?, ?, ?, ?, ?)");
+      const hour = this.db.prepare(`INSERT INTO disk_hour VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(fs,hour) DO UPDATE SET time = excluded.time, total = excluded.total,
+        used = excluded.used, free = excluded.free, high = excluded.high`);
+      const removed = this.db.prepare("UPDATE disk_fs SET time = NULL, high = NULL WHERE node = ? AND seen < ? AND time IS NOT NULL");
+      for (const { node, mounts } of batch) {
+        for (const m of mounts) {
+          const key = [node, m.mountpoint, m.device] as const;
+          if (m.unreachable || m.total <= 0) {
+            unreachable.run(at, ...key);
+            continue;
+          }
+          const { id, high } = seen.get(...key, at, JSON.stringify(m.aliases ?? [])) as { id: number; high: number | null };
+          const values = [at, m.total, m.used, m.free, highUsage(m, high === 1, this.cfg)] as const;
+          latest.run(...values, id);
+          point.run(id, ...values);
+          hour.run(id, Math.floor(at / HOUR), ...values);
+        }
+        // A successful listing can confirm a removal. A failed listing leaves the last gauges intact.
+        removed.run(node, at);
+      }
+      const expires = at - this.cfg.retentionMs;
+      this.db.prepare("DELETE FROM disk_sample WHERE time < ?").run(Math.max(expires, this.rawCutoff(at)));
+      this.db.prepare("DELETE FROM disk_hour WHERE time < ?").run(expires);
+      // Expire old filesystem identities as well as samples to bound growth from mount churn.
+      this.db.prepare("DELETE FROM disk_fs WHERE seen < ? AND NOT EXISTS (SELECT 1 FROM disk_hour WHERE fs = disk_fs.id)").run(expires);
+      this.db.prepare("INSERT OR REPLACE INTO disk_cycle VALUES (1, ?)").run(at);
+    });
+  }
+
+  alert(node: string, m: Pick<Mount, "mountpoint" | "device">): "high" | undefined {
+    const row = this.db.prepare(`
+      SELECT high FROM disk_fs WHERE node = ? AND time IS NOT NULL AND (
+        (mountpoint = ? AND device = ?) OR EXISTS (
+          SELECT 1 FROM json_each(aliases) WHERE value ->> 'mountpoint' = ? AND value ->> 'device' = ?
+        )
+      ) ORDER BY time DESC LIMIT 1
+    `).get(node, m.mountpoint, m.device, m.mountpoint, m.device);
+    return row?.high === 1 ? "high" : undefined;
+  }
+
+  history(node: string, mount: string, range: NonNullable<ReturnType<typeof historyRange>>) {
+    // Keep the bounds and the buckets on the same snapshot during a hub rollout.
+    this.db.exec("BEGIN");
+    try {
+      return this.readHistory(node, mount, range);
+    } finally {
+      this.db.exec("ROLLBACK");
+    }
+  }
+
+  private readHistory(node: string, mount: string, { since, until, step }: NonNullable<ReturnType<typeof historyRange>>) {
+    const cutoff = this.rawCutoff(this.lastCycle() ?? until);
+    const alias = this.db.prepare(`
+      SELECT mountpoint FROM disk_fs
+      WHERE node = ? AND (mountpoint = ? OR EXISTS (SELECT 1 FROM json_each(aliases) WHERE value ->> 'mountpoint' = ?))
+      ORDER BY seen DESC, mountpoint = ? DESC LIMIT 1
+    `).get(node, mount, mount, mount);
+    const canonical = (alias?.mountpoint as string | undefined) ?? mount;
+    // Old rows use the last observed value of each UTC hour, with its original time.
+    const data = `
+      SELECT s.time, s.total, s.used, s.free, s.high, f.device
+      FROM disk_fs AS f JOIN disk_sample AS s ON f.id = s.fs
+      WHERE f.node = ? AND f.mountpoint = ? AND s.time BETWEEN ? AND ?
+      UNION ALL
+      SELECT s.time, s.total, s.used, s.free, s.high, f.device
+      FROM disk_fs AS f JOIN disk_hour AS s ON f.id = s.fs
+      WHERE f.node = ? AND f.mountpoint = ? AND s.time BETWEEN ? AND ?`;
+    const params = (from: number, to: number) => [node, canonical, from, to, node, canonical, from, Math.min(to, cutoff - 1)] as const;
+    const bounds = this.db.prepare(`SELECT used, high, device FROM (${data}) ORDER BY time DESC LIMIT 1`);
+    const end = bounds.get(...params(0, until));
+    const start = bounds.get(...params(0, since));
+    const rows = this.db.prepare(`
+      SELECT time, total, used, free, high FROM (
+        SELECT *, row_number() OVER (PARTITION BY CAST((time - ?) / ? AS INTEGER) ORDER BY time DESC) AS pos
+        FROM (${data})
+      ) WHERE pos = 1 ORDER BY time LIMIT ${MAX_HISTORY_POINTS}
+    `).all(since, step, ...params(since, until)) as unknown as Reading[];
+    return {
+      points: rows.map(({ time, total, used, free, high }) => ({ time, total, used, free, ...(high ? { alert: "high" as const } : {}) })),
+      delta: rows.length && start && end && start.device === end.device ? Number(end.used) - Number(start.used) : null,
+      ...(end?.high === 1 ? { alert: "high" as const } : {}),
+    };
+  }
+
+  metricLines(nodes: ReadonlySet<string>): string[] {
+    const rows = (this.db.prepare("SELECT node, mountpoint, device, total, used, high FROM disk_fs WHERE time IS NOT NULL ORDER BY node, mountpoint").all() as unknown as GaugeReading[])
+      .filter((r) => nodes.has(r.node));
+    const gauges: [string, string, (r: GaugeReading) => number][] = [
+      ["used_bytes", "Used bytes on the filesystem", (r) => r.used],
+      ["total_bytes", "Total bytes on the filesystem", (r) => r.total],
+      ["used_ratio", "Share of the filesystem used", (r) => r.used / r.total],
+      ["alert", "1 while filesystem use is high, else 0", (r) => r.high],
+    ];
+    return gauges.flatMap(([name, help, value]) => {
+      const metric = `filedeck_fs_${name}`;
+      const label = prometheusLabel;
+      return [`# HELP ${metric} ${help}`, `# TYPE ${metric} gauge`, ...rows.map((r) =>
+        `${metric}{node="${label(r.node)}",mount="${label(r.mountpoint)}",device="${label(r.device)}"} ${value(r)}`,
+      )];
+    });
+  }
+}
+
+interface SamplerOptions {
+  store: DiskHistoryStore;
+  intervalMs: number;
+  nodes: string[];
+  read: (node: string, signal: AbortSignal) => Promise<Capacity[] | undefined>;
+  writer: () => boolean;
+  now?: () => number;
+  log?: (reason: unknown) => void;
+}
+
+export class DiskSampler {
+  private readonly timer = new Deadline(() => this.run());
+  private readonly abort = new AbortController();
+  private readonly now: () => number;
+  private pending?: Promise<void>;
+
+  constructor(private readonly o: SamplerOptions) {
+    this.now = o.now ?? Date.now;
+  }
+
+  start() {
+    if (this.pending || this.timer.due !== undefined || this.abort.signal.aborted) return;
+    this.schedule(0);
+  }
+
+  private schedule(minDelay: number) {
+    const last = this.o.store.lastCycle() ?? -Infinity;
+    const delay = Math.max(minDelay, last + this.o.intervalMs - this.now());
+    this.timer.set(Date.now() + delay);
+  }
+
+  private run() {
+    const at = this.now();
+    this.pending = this.sample(at).catch((e) => this.o.log?.(e)).finally(() => {
+      this.pending = undefined;
+      if (!this.abort.signal.aborted) this.schedule(1000);
+    });
+  }
+
+  async sample(at = this.now()) {
+    const { signal } = this.abort;
+    const last = this.o.store.lastCycle();
+    if (signal.aborted || !this.o.writer() || (last !== undefined && at - last < this.o.intervalMs)) return;
+    const replies = await Promise.all(this.o.nodes.map(async (node) => {
+      try {
+        const mounts = await this.o.read(node, signal);
+        return mounts ? { node, mounts } : null;
+      } catch {
+        // Offline, timed out or unusable answer. Continue sampling the other nodes.
+        return null;
+      }
+    }));
+    if (signal.aborted || !this.o.writer()) return;
+    const limited: string[] = [];
+    const batch = replies.filter((r): r is NodeSample => r !== null).map(({ node, mounts }) => {
+      if (mounts.length <= MAX_FILESYSTEMS_PER_NODE) return { node, mounts };
+      limited.push(`${node} (${mounts.length})`);
+      const ordered = [...mounts].sort((a, b) => a.mountpoint.localeCompare(b.mountpoint) || a.device.localeCompare(b.device));
+      return { node, mounts: ordered.slice(0, MAX_FILESYSTEMS_PER_NODE) };
+    });
+    this.o.store.record(at, batch);
+    if (limited.length) this.o.log?.(`capped at ${MAX_FILESYSTEMS_PER_NODE} filesystems per node: ${limited.join(", ")}`);
+  }
+
+  async stop() {
+    this.abort.abort();
+    this.timer.clear();
+    await this.pending;
+  }
+}

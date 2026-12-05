@@ -21,6 +21,7 @@ Paths are `node:/path`, where `node` is a node name from the sidebar.
 ## Mount usage API
 
 Use `GET /api/nodes/<node>/api/mounts` on the hub or `GET /api/mounts` on the agent.
+The hub also reports the sampled high-use alert. See [Disk history](disk-history.md).
 Add `?all=1` to include runtime mounts. The existing usage fields use bytes.
 
 The agents group runtime mounts such as tmpfs and overlay by filesystem type and shared runtime folder.

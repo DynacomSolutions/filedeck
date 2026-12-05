@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import type { StatsFs } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -23,6 +24,7 @@ export interface Mount {
   group?: true;
   count?: number;
   sampled?: true;
+  aliases?: { mountpoint: string; device: string }[];
   walkedBytes?: number;
   walkedAt?: number;
   unaccountedBytes?: number;
@@ -74,7 +76,7 @@ export function parseMounts(text: string, opts: { all?: boolean } = {}) {
     : normallyVisible(m));
 }
 
-type RawMount = Pick<Mount, "device" | "mountpoint" | "fstype" | "runtime">;
+type RawMount = Pick<Mount, "device" | "mountpoint" | "fstype" | "runtime" | "aliases">;
 
 function under(mountpoint: string, prefix: string): boolean {
   return mountpoint === prefix || mountpoint.startsWith(prefix + "/");
@@ -107,6 +109,20 @@ async function probeMount<T>(network: boolean, read: Promise<T>): Promise<T> {
   return Promise.race([read, new Promise<never>((_, reject) => {
     deadline = setTimeout(() => reject(new Error("timeout")), 3000).unref();
   })]).finally(() => clearTimeout(deadline));
+}
+
+const networkSizes = new Map<string, Promise<StatsFs>>();
+
+function readMountSize(real: string, network: boolean): Promise<StatsFs> {
+  if (!network) return fs.statfs(real);
+  // A timeout does not cancel a kernel statfs. Share it until it finishes.
+  let pending = networkSizes.get(real);
+  if (!pending) {
+    const read = fs.statfs(real).finally(() => { networkSizes.delete(real); });
+    pending = probeMount(true, read);
+    networkSizes.set(real, pending);
+  }
+  return pending;
 }
 
 /** Read the current mount identity only when there is a completed size to match against it. */
@@ -282,11 +298,15 @@ function isStorage(m: RawMount): boolean {
 /** Select the mounts for the public route before probing sizes. Without mountinfo, keep each eligible mount. */
 export async function listPublicMounts(root: string, procMounts: string, opts: {
   all: boolean;
+  history?: boolean;
   kubeletPodsDir: string;
   include?: (mountpoint: string) => boolean;
 }): Promise<Mount[]> {
   const info = parseMountInfo(await readMountInfoText(root, procMounts));
-  const mounts = info.size ? info.values() : parseMountTable(await readMountTable(root, procMounts));
+  const mounts: (MountInfo | RawMount)[] = info.size
+    ? [...info.values()]
+    : parseMountTable(await readMountTable(root, procMounts));
+  if (opts.history && !mounts.length) throw new Error("mount table unavailable");
   const pods = opts.kubeletPodsDir.replace(/\/+$/, "");
   const kubeletDir = pods.endsWith("/pods") ? pods.slice(0, -"/pods".length) || pods : pods;
   const selected: RawMount[] = [];
@@ -297,9 +317,12 @@ export async function listPublicMounts(root: string, procMounts: string, opts: {
     if (opts.include && !opts.include(mountpoint)) continue;
     const parent = opts.all ? runtimeParent(mountpoint, pods) : undefined;
     const runtime = parent !== undefined || isRuntime(mountpoint, kubeletDir);
-    if (runtime ? !opts.all : !normallyVisible(m)) continue;
     const row: RawMount = { device, mountpoint, fstype, ...(runtime ? { runtime: true } : {}) };
-    if (runtime && (PSEUDO.has(fstype) || fstype === "tmpfs" || fstype === "shm" || (parent && !isStorage(row)))) {
+    const groupable = runtime && (PSEUDO.has(fstype) || fstype === "tmpfs" || fstype === "shm" || (parent && !isStorage(row)));
+    if (opts.history) {
+      if (groupable || PSEUDO.has(fstype) || (fstype === "tmpfs" && !normallyVisible(m))) continue;
+    } else if (runtime ? !opts.all : !normallyVisible(m)) continue;
+    if (groupable) {
       const folder = parent ?? (kubeletDir && under(mountpoint, kubeletDir) ? kubeletDir
         : PUBLIC_RUNTIME_PREFIXES.find((p) => under(mountpoint, p)) ?? path.posix.dirname(mountpoint));
       if (!opts.include || opts.include(folder)) {
@@ -310,19 +333,31 @@ export async function listPublicMounts(root: string, procMounts: string, opts: {
         continue;
       }
     }
-    if (!("dev" in m)) {
+    if (!("dev" in m) && (!opts.history || fstype === "tmpfs")) {
       selected.push(row);
       continue;
     }
-    const key = networkKind(fstype) ? JSON.stringify([m.dev, fstype, device]) : m.dev;
-    const whole = m.fsroot === "/";
+    const key = "dev" in m
+      ? networkKind(fstype) ? JSON.stringify([m.dev, fstype, device]) : m.dev
+      : JSON.stringify([fstype, device]);
+    const whole = "fsroot" in m && m.fsroot === "/";
     const previous = indices.get(key);
     if (!previous) {
       indices.set(key, { index: selected.length, whole });
       selected.push(row);
-    } else if (!previous.whole && (whole || mountpoint.length < selected[previous.index]!.mountpoint.length)) {
-      selected[previous.index] = row;
-      previous.whole = whole;
+    } else {
+      const old = selected[previous.index]!;
+      const replace = !previous.whole && (whole || mountpoint.length < old.mountpoint.length);
+      if (opts.history) {
+        const alias = replace ? old : row;
+        const aliases = old.aliases ?? [];
+        aliases.push({ mountpoint: alias.mountpoint, device: alias.device });
+        (replace ? row : old).aliases = aliases;
+      }
+      if (replace) {
+        selected[previous.index] = row;
+        previous.whole = whole;
+      }
     }
   }
   const folded: Mount[] = [];
@@ -347,22 +382,28 @@ export async function listPublicMounts(root: string, procMounts: string, opts: {
     }
     folded.push(group);
   }
-  const sized = await mountSizes(root, selected);
+  const sized = await mountSizes(root, selected, opts.history);
   if (!folded.length) return sized;
   return sized.concat(folded).sort((a, b) => a.mountpoint.localeCompare(b.mountpoint)
     || a.fstype.localeCompare(b.fstype) || Number(!!a.group) - Number(!!b.group));
 }
 
-async function mountSizes(root: string, mounts: RawMount[]): Promise<Mount[]> {
-  const res: Mount[] = [];
-  for (const m of mounts) {
-    const size = await mountSize(root, m);
-    if (size) res.push(size);
+async function mountSizes(root: string, mounts: RawMount[], history = false): Promise<Mount[]> {
+  const size = (m: RawMount) => mountSize(root, m, history);
+  const res: (Mount | undefined)[] = [];
+  if (history) {
+    // Read local capacity first. Network timeouts then run together, so they do not add up.
+    const local = mounts.filter((m) => !networkKind(m.fstype));
+    const network = mounts.filter((m) => networkKind(m.fstype));
+    res.push(...await Promise.all(local.map(size)));
+    res.push(...await Promise.all(network.map(size)));
+  } else {
+    for (const m of mounts) res.push(await size(m));
   }
-  return res.sort((a, b) => a.mountpoint.localeCompare(b.mountpoint));
+  return res.filter((m) => m !== undefined).sort((a, b) => a.mountpoint.localeCompare(b.mountpoint));
 }
 
-async function mountSize(root: string, m: RawMount): Promise<Mount | undefined> {
+async function mountSize(root: string, m: RawMount, history = false): Promise<Mount | undefined> {
   const kind = networkKind(m.fstype);
   const label = kind ? { network: true, netKind: kind } : { network: false };
   const { runtime, ...fields } = m;
@@ -370,12 +411,12 @@ async function mountSize(root: string, m: RawMount): Promise<Mount | undefined> 
   try {
     const real = path.join(root, m.mountpoint);
     // A dead NFS/SMB server can hang statfs for minutes; show the mount as unreachable instead of blocking the list.
-    const s = await probeMount(!!kind, fs.statfs(real));
+    const s = await readMountSize(real, !!kind);
     const total = s.blocks * s.bsize;
     return { ...fields, ...label, total, free: s.bavail * s.bsize, used: total - s.bfree * s.bsize, ...marker };
   } catch (e) {
-    // Keep timed-out network mounts. Skip other unreadable mounts.
-    if (kind && (e as Error).message === "timeout") return { ...fields, ...label, total: 0, free: 0, used: 0, unreachable: true, ...marker };
+    // Keep unreadable mounts in history and timed-out network mounts in the public list.
+    if (history || (kind && (e as Error).message === "timeout")) return { ...fields, ...label, total: 0, free: 0, used: 0, unreachable: true, ...marker };
   }
 }
 

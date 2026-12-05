@@ -8,17 +8,18 @@ export function nodeProbe(opts?: { timeoutMs?: number; graceMs?: number; now?: (
   const now = opts?.now ?? Date.now;
   const doFetch = opts?.fetchFn ?? fetch;
   const lastOk = new Map<string, number>();
-  const once = async (url: string): Promise<boolean> => {
+  const once = async (url: string, signal?: AbortSignal): Promise<boolean> => {
     try {
-      const r = await doFetch(`${url}/healthz`, { signal: AbortSignal.timeout(timeoutMs) });
+      const timeout = AbortSignal.timeout(timeoutMs);
+      const r = await doFetch(`${url}/healthz`, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
       void r.body?.cancel().catch(() => {});
       return r.ok;
     } catch {
       return false;
     }
   };
-  return async (name: string, url: string): Promise<boolean> => {
-    if ((await once(url)) || (await once(url))) {
+  return async (name: string, url: string, signal?: AbortSignal): Promise<boolean> => {
+    if ((await once(url, signal)) || (!signal?.aborted && await once(url, signal))) {
       lastOk.set(name, now());
       return true;
     }

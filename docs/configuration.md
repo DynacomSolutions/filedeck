@@ -65,10 +65,12 @@ Agent settings. See [Disk pressure](disk-pressure.md). The feature is off by def
 - `FILEDECK_IOTRACE`: the path of the eBPF helper `filedeck-iotrace`. Empty: look in `/usr/local/bin` and next to the other helpers. `off`: never use it.
 - `FILEDECK_INDEX_WATCHES`: the folders that the compare index keeps under change watch (default 32768). With the fanotify helper on, a watch is a table entry in memory that the event bus feeds, not a kernel watch. For a folder that no kernel watcher covers, it is an `fs.watch` of the folder.
 
-Hub setting:
+See [Disk history](disk-history.md#hub-settings) for the sampling, retention and alert settings on the hub.
+
+Hub settings:
 
 - `FILEDECK_K8S_ALLOW` (hub): the ServiceAccounts whose projected token may read folder sizes, separated by commas: `namespace/name`, or `namespace/*` for a whole namespace. Empty is off. The hub checks the token with the TokenReview API, using its own token and CA from `/var/run/secrets/filedeck-k8s`. `FILEDECK_K8S_AUDIENCE` is the audience the token must have (default `filedeck`). Chart values: `k8sAuth.allow` and `k8sAuth.audience`. See [`filedeck du`](filedeck-du.md).
-- `FILEDECK_API_TOKEN_SCOPES`: what the token of `FILEDECK_API_TOKEN` may read, separated by commas. `du` is folder sizes, `changes` is the change event stream and the filesystem levels, `holders` is the table of who holds a path, `groups` is grouped storage sizes, `disk-pressure` is the disk pressure routes, and `fs-read` is read-only node and mount lists, file lists, metadata and file reads (`GET /api/nodes`, `/api/mounts`, `/api/fs/list`, `/api/fs/stat`, `/api/fs/read`, `/api/fs/download`). The default is `du`. Chart value: `apiToken.scopes`.
+- `FILEDECK_API_TOKEN_SCOPES`: what the token of `FILEDECK_API_TOKEN` may read, separated by commas. `du` is folder sizes, `changes` is the change event stream and the filesystem levels, `holders` is the table of who holds a path, `groups` is grouped storage sizes, `disk-pressure` is the disk pressure and disk history routes, and `fs-read` is read-only node and mount lists, disk history, file lists, metadata and file reads (`GET /api/nodes`, `/api/mounts`, `/api/fs/list`, `/api/fs/stat`, `/api/fs/read`, `/api/fs/download`). The default is `du`. Chart value: `apiToken.scopes`.
 
 [Back to the README](../README.md)
 
