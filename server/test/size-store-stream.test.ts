@@ -210,14 +210,19 @@ test("a scan whose process was killed is resumed from the folders it had finishe
   }
 });
 
-test("mount points below a folder are listed on their own, never counted in it, also when they were never scanned", async () => {
+test("one filesystem skips a different device and counts a bind on the same device", async () => {
   fs.mkdirSync(at("mp/mnt/inner"), { recursive: true });
+  fs.mkdirSync(at("mp/bind"));
   fs.writeFileSync(at("mp/own"), "12");
+  fs.writeFileSync(at("mp/bind/own"), "345");
   fs.writeFileSync(at("mp/mnt/inner/big"), "x".repeat(1000));
   const [l, st] = [fsp.lstat, fsp.stat];
+  const devices = new Map([[at("mp/mnt"), fs.statSync(at("mp")).dev + 1], [at("mp/bind"), fs.statSync(at("mp")).dev]]);
   const fake = (fn: Any) => async (p: string, ...a: Any[]) => {
     const s = await fn(p, ...a);
-    if (String(p).startsWith(at("mp/mnt"))) Object.defineProperty(s, "dev", { value: s.dev + 1 });
+    for (const [point, dev] of devices) {
+      if (p === point || p.startsWith(point + "/")) Object.defineProperty(s, "dev", { value: dev });
+    }
     return s;
   };
   (fsp as Any).lstat = fake(l);
@@ -225,14 +230,17 @@ test("mount points below a folder are listed on their own, never counted in it, 
   try {
     const s = new SizeStore(":memory:", { root: tmp, ttlMs: 60_000, maxEntries: 100_000 });
     const r = await s.scan("/mp");
-    assert.equal(r.bytes, 2);
+    assert.equal(r.bytes, 5);
     assert.equal(r.mountsSkipped, 1);
     const t = (await s.tree("/mp", 1, false)).entries;
-    assert.deepEqual(t.map((e) => [e.path, e.type, e.scannedAt === undefined]), [["/mp", "dir", false], ["/mp/mnt", "mount", true]]);
+    assert.deepEqual(t.map((e) => [e.path, e.type, e.scannedAt === undefined]), [["/mp", "dir", false], ["/mp/mnt", "mount", true], ["/mp/bind", "dir", false]]);
     assert.equal(t[0]!.diskBytes, r.diskBytes, "the mount point's own folder is not in the disk total either");
     await s.scan("/mp/mnt");
     const m = (await s.tree("/mp", 1, false)).entries.find((e) => e.type === "mount")!;
     assert.deepEqual([m.bytes, m.scannedAt !== undefined], [1000, true], "with the size of its own scan once there is one");
+    const restricted: string[] = [];
+    await s.treeEach("/mp", 2, true, (e) => void restricted.push(e.path), true);
+    assert.deepEqual(restricted, ["/mp", "/mp/own", "/mp/bind", "/mp/bind/own"]);
     assert.equal((await s.tree("/mp", 0, false)).entries.length, 1, "depth 0: the folder alone");
     s.close();
   } finally {

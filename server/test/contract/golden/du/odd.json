@@ -9,6 +9,7 @@
         "watched": false,
         "entries": [
           {
+            "mount": "/",
             "path": "/odd",
             "type": "dir",
             "bytes": 1052673,
@@ -27,6 +28,7 @@
         "watched": false,
         "entries": [
           {
+            "mount": "/",
             "path": "/odd",
             "type": "dir",
             "bytes": 1052673,
@@ -34,6 +36,7 @@
             "dirs": 1
           },
           {
+            "mount": "/",
             "path": "/odd/empty",
             "type": "dir",
             "bytes": 0,
@@ -52,6 +55,7 @@
         "watched": false,
         "entries": [
           {
+            "mount": "/",
             "path": "/odd",
             "type": "dir",
             "bytes": 1052673,
@@ -59,6 +63,7 @@
             "dirs": 1
           },
           {
+            "mount": "/",
             "path": "/odd/empty",
             "type": "dir",
             "bytes": 0,
@@ -77,6 +82,7 @@
         "watched": false,
         "entries": [
           {
+            "mount": "/",
             "path": "/odd",
             "type": "dir",
             "bytes": 1052673,
@@ -84,6 +90,7 @@
             "dirs": 1
           },
           {
+            "mount": "/",
             "path": "/odd/empty",
             "type": "dir",
             "bytes": 0,
@@ -91,6 +98,7 @@
             "dirs": 0
           },
           {
+            "mount": "/",
             "path": "/odd/four",
             "type": "file",
             "bytes": 4097,
@@ -98,6 +106,7 @@
             "dirs": 0
           },
           {
+            "mount": "/",
             "path": "/odd/sparse",
             "type": "file",
             "bytes": 1048576,
@@ -105,6 +114,7 @@
             "dirs": 0
           },
           {
+            "mount": "/",
             "path": "/odd/zero",
             "type": "file",
             "bytes": 0,
@@ -123,6 +133,7 @@
         "watched": false,
         "entries": [
           {
+            "mount": "/",
             "path": "/odd",
             "type": "dir",
             "bytes": 1052673,
@@ -130,6 +141,7 @@
             "dirs": 1
           },
           {
+            "mount": "/",
             "path": "/odd/empty",
             "type": "dir",
             "bytes": 0,

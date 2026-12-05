@@ -18,11 +18,12 @@ folders. Query it instead of running your own scans.
 ## Synopsis
 
 ```
-filedeck du [-s] [-h] [-d N] [-a] [--apparent-size] [--fresh | --cached] [--json] [--timeout SECONDS] node:/path...
+filedeck du [-s] [-h] [-d N] [-a] [-x] [--apparent-size] [--fresh | --cached] [--json] [--timeout SECONDS] node:/path...
 ```
 
 - `-s`/`--summarize` total only, `-h`/`--human-readable` sizes like 1.5K,
   `-d N`/`--max-depth=N` depth limit, `-a`/`--all` include files.
+- `-x`/`--one-file-system` list only entries on the filesystem of each argument.
 - `--apparent-size` report file length instead of disk usage.
 - Default (no flag): answer from stored sizes at once, and let the hub start one
   background scan for parts that are out of date (stderr names the job). It
@@ -35,7 +36,7 @@ filedeck du [-s] [-h] [-d N] [-a] [--apparent-size] [--fresh | --cached] [--json
   (a stderr note says the sizes are partial).
 - `--refresh-auto` accepted; the same as the default. Conflicts with `--fresh`
   and `--cached`.
-- `--json` machine-readable output (by default: `stale`, `ageMs`, `refreshJobId`).
+- `--json` machine-readable output with the `mount` path of each entry.
 - `--timeout SECONDS` give up and exit 1 after this long (default: 600; `0` means no cap; the server job keeps running after a timeout, rerun the same command to rejoin).
 - Paths are `node:/path`, for example `node1:/srv/data`.
 - Output is `SIZE<TAB>node:/path`, children before parent. Default unit is 1K
@@ -95,9 +96,9 @@ filedeck cp [-r] [--progress] node:/path local   # resumable: run it again to co
   go to stderr with the age of the oldest folder. Use `--fresh` only when you need
   current numbers, for example right after deleting or writing a lot of data.
 - Hard links are counted once per link, unlike `du`. Totals can exceed `du`.
-- Like `du -x`, a scan stays on the filesystem of its path. A mount point below
-  it is named on stderr and not counted; its own size (when it was scanned on its
-  own) is printed on its line. Run `filedeck du node:/mount/point` for it.
+- Each scan stays on the device of its argument. A bind mount on that device is included.
+- By default, mounts on other devices can appear with their own stored sizes.
+  Use `-x` to omit those entries. If a stored size has no matching device ID, use `-x --fresh` to replace it.
 - A scan that an agent restart stopped goes on from the folders it had finished
   when it runs again: rerun the same command.
 
@@ -106,6 +107,7 @@ filedeck cp [-r] [--progress] node:/path local   # resumable: run it again to co
 ```
 filedeck du -sh --cached node1:/srv/data
 filedeck du -sh node1:/srv/data
+filedeck du -shx node1:/
 filedeck du -h -d 1 node1:/srv/data
 filedeck du -h -d 2 node1:/srv/data node2:/var/lib
 filedeck du --json -d 1 node1:/srv/data

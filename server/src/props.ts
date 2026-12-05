@@ -4,7 +4,7 @@ import path from "node:path";
 import type { Context, Hono } from "hono";
 import * as ops from "./fsops.ts";
 import { direntsOf } from "./dirnames.ts";
-import { parseMounts, networkKind, readMountTable } from "./mounts.ts";
+import { duMountPoints, mountOf, parseMounts, networkKind, readMountTable } from "./mounts.ts";
 import { PathError, assertNotReserved, cleanVirtual, isReservedName, openChecked, resolveRead, resolveWrite } from "./paths.ts";
 import { MAX_DEPTH, assertMayChange, dirAt, openDir, pinParentW, tooDeep, walkGuard, withReadOnly } from "./pinwalk.ts";
 import { hitsReadOnly, isScanDenied, jobMayWrite, reachesReadOnly } from "./readonly.ts";
@@ -620,8 +620,9 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
       let first = true;
       let found = false;
       let tail: Record<string, unknown> = {};
+      let points: ReadonlySet<string>;
       const put = async (e: DuEntry) => {
-        buf += (first ? "" : ",") + JSON.stringify(e);
+        buf += (first ? "" : ",") + JSON.stringify({ ...e, mount: e.type === "mount" ? e.path : mountOf(points, e.path) });
         first = false;
         if (buf.length >= 64 * 1024) {
           const b = buf;
@@ -649,12 +650,13 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
         for (const x of out) if (x.chain.every((f) => listable.get(f) === true)) await put(x.e);
       };
       try {
+        points = await duMountPoints(cfg.root, cfg.procMounts);
         const r = await sizes.treeEach(virtual, depth, all, async (e) => {
           found = true;
           if (!canList) return put(e);
           batch.push(e);
           if (batch.length >= FILTER_BATCH) await flush();
-        });
+        }, flag(c.req.query("oneFileSystem")));
         await flush();
         // the folder's rows went between the check before the answer and its read (a change removed them): never an empty answer that looks complete
         if (!found) throw new ops.FsError(404, "the sizes of this folder were removed while the answer was read; ask again");
@@ -678,7 +680,7 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
     const q = c.req.query.bind(c.req);
     const depth = q("depth") === undefined ? 1 : Number(q("depth"));
     if (!Number.isInteger(depth) || depth < 0 || depth > 64) throw bad("depth must be an integer between 0 and 64");
-    for (const k of ["all", "fresh", "cachedOnly", "children"]) if (q(k) !== undefined && q(k) !== "0" && q(k) !== "1") throw bad(`${k} must be 0 or 1`);
+    for (const k of ["all", "fresh", "cachedOnly", "children", "oneFileSystem"]) if (q(k) !== undefined && q(k) !== "0" && q(k) !== "1") throw bad(`${k} must be 0 or 1`);
     // (sign-in on: before this process looks at the path, and before anything about the folder is told)
     if (o.canList && !(await o.canList(c, ["/" + cleanVirtual(q("path") ?? "/").join("/")]))[0]) {
       await o.inside?.(c, q("path") ?? "/", false);
@@ -689,7 +691,8 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
     // (the answer is for the folder this process resolved: when that is not the path the worker was asked about, it is asked about it too, so
     // the answer's own folder, which `answerTree` takes as checked, always is)
     if (o.canList && r.virtual !== "/" + cleanVirtual(q("path") ?? "/").join("/") && !(await o.canList(c, [r.virtual]))[0]) throw new ops.FsError(403, "permission denied");
-    if (!(await fs.stat(r.real)).isDirectory()) throw bad("not a directory");
+    const stat = await fs.stat(r.real);
+    if (!stat.isDirectory()) throw bad("not a directory");
     const all = flag(q("all"));
     const fresh = flag(q("fresh"));
     // refresh=auto: answer from the stored rows at once; a part that is not vouched for also starts (or joins) one background scan of this folder
@@ -698,9 +701,14 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
     if (auto && (fresh || flag(q("cachedOnly")))) throw bad("refresh=auto conflicts with fresh and cachedOnly");
     if (flag(q("children"))) {
       if (!flag(q("cachedOnly")) || fresh || all) throw bad("children requires cachedOnly=1 without fresh or all");
+      if (flag(q("oneFileSystem"))) throw bad("children conflicts with oneFileSystem");
       const check = o.cachedChildren ? o.cachedChildren(c) : o.canList?.bind(undefined, c);
       const { entries, truncated } = await sizes.cachedChildren(r.virtual, check);
       return c.json({ path: r.virtual, entries, ...(truncated ? { truncated: true } : {}) });
+    }
+    if (flag(q("oneFileSystem")) && !fresh) {
+      const top = await sizes.treeTop(r.virtual);
+      if (top && (!top.dev || top.dev !== stat.dev)) throw new ops.FsError(409, "stored size has no matching device ID; use --fresh to rescan");
     }
     /** how old the stored row of the folder is, when it is a finished one */
     const ageOf = (top: { scanned_at?: number; partial?: boolean } | undefined) => (top && !top.partial && top.scanned_at ? Math.max(0, Date.now() - top.scanned_at) : undefined);
@@ -791,7 +799,8 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
       const res = jr.res ?? jr;
       if (res.truncated) {
         // A capped scan is never stored: answer with the partial totals of the folder alone.
-        return c.json({ path: r.virtual, entries: [{ path: r.virtual, type: "dir", bytes: res.bytes, diskBytes: res.diskBytes, files: res.files, dirs: res.dirs }], cached: false, truncated: true, watched: false });
+        const mount = mountOf(await duMountPoints(cfg.root, cfg.procMounts), r.virtual);
+        return c.json({ path: r.virtual, entries: [{ path: r.virtual, type: "dir", bytes: res.bytes, diskBytes: res.diskBytes, files: res.files, dirs: res.dirs, mount }], cached: false, truncated: true, watched: false });
       }
       // The answer is read from the store under the folder's lock (never a half-written scan), streamed, and the lock released when the last entry is out.
       // The wait for the lock is bounded like the job wait: a later walk queued ahead can hold it.

@@ -4,9 +4,11 @@
 //! that a clean walk has validated is "vouched for": its `du` is answered from the stored rows at once. Without a watcher, a `du` is
 //! answered by a job unless the stored rows are asked for (`cachedOnly`, `refresh=auto`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,7 +16,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxPath, RawQuery, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use fd_store::{DuEntry, Row, StoreError, clean_virtual, now_ms, resolve_read};
+use fd_store::{DuEntry, EntryType, Row, StoreError, clean_virtual, now_ms, resolve_read};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -103,6 +105,28 @@ struct Head {
     refresh_job_id: Option<String>,
 }
 
+struct DuView {
+    depth: u32,
+    all: bool,
+    one_file_system: bool,
+    mount_source: fd_fs::MountSource,
+}
+
+fn mount_of<'a>(points: &HashSet<String>, virtual_path: &'a str) -> &'a str {
+    Path::new(virtual_path)
+        .ancestors()
+        .filter_map(Path::to_str)
+        .find(|p| points.contains(*p))
+        .unwrap_or("/")
+}
+
+#[derive(serde::Serialize)]
+struct MountedEntry<'a> {
+    #[serde(flatten)]
+    entry: &'a DuEntry,
+    mount: &'a str,
+}
+
 fn age_of(top: &Row) -> Option<i64> {
     (!top.partial && top.scanned_at != 0).then(|| (now_ms() - top.scanned_at).max(0))
 }
@@ -115,14 +139,14 @@ type After = Box<dyn FnOnce() -> bool + Send>;
 fn answer_tree(
     sizes: &Arc<Sizes>,
     virtual_path: String,
-    depth: u32,
-    all: bool,
+    view: DuView,
     head: Head,
     recheck: Option<After>,
 ) -> Response {
     let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(4);
     let sizes = Arc::clone(sizes);
     tokio::task::spawn_blocking(move || {
+        let points = fd_fs::du_mount_points(&sizes.root, &view.mount_source);
         let mut buf = String::new();
         buf.push_str(&format!(
             "{{\"path\":{},\"cached\":{},\"watched\":{},",
@@ -144,7 +168,13 @@ fn answer_tree(
                 buf.push(',');
             }
             first = false;
-            buf.push_str(&serde_json::to_string(&e).unwrap_or_default());
+            let mount = if e.kind == EntryType::Mount {
+                &e.path
+            } else {
+                mount_of(&points, &e.path)
+            };
+            let entry = MountedEntry { entry: &e, mount };
+            buf.push_str(&serde_json::to_string(&entry).unwrap_or_default());
             if buf.len() >= 64 * 1024 {
                 let b = std::mem::take(buf);
                 if tx.blocking_send(Ok(Bytes::from(b))).is_err() {
@@ -158,10 +188,16 @@ fn answer_tree(
         let r = {
             let mut sink = buf.clone();
             buf.clear();
-            let out = sizes.store.tree_each(&virtual_path, depth, all, &mut |e| {
-                found = true;
-                put(e, &mut sink)
-            });
+            let out = sizes.store.tree_each(
+                &virtual_path,
+                view.depth,
+                view.all,
+                view.one_file_system,
+                &mut |e| {
+                    found = true;
+                    put(e, &mut sink)
+                },
+            );
             buf = sink;
             out
         };
@@ -253,7 +289,7 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
             .ok_or_else(|| ApiError::bad("depth must be an integer between 0 and 64"))?,
     };
     let depth = u32::try_from(depth).unwrap_or(1);
-    for k in ["all", "fresh", "cachedOnly", "children"] {
+    for k in ["all", "fresh", "cachedOnly", "children", "oneFileSystem"] {
         if let Some(v) = q.get(k)
             && v != "0"
             && v != "1"
@@ -262,11 +298,19 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
         }
     }
     let r = resolve_read(&sizes.root, q.get("path").map_or("/", String::as_str))?;
-    if !fs::metadata(&r.real).map_err(StoreError::from)?.is_dir() {
+    let stat = fs::metadata(&r.real).map_err(StoreError::from)?;
+    if !stat.is_dir() {
         return Err(ApiError::bad("not a directory"));
     }
     let all = flag(q.get("all"));
     let fresh = flag(q.get("fresh"));
+    let one_file_system = flag(q.get("oneFileSystem"));
+    let view = DuView {
+        depth,
+        all,
+        one_file_system,
+        mount_source: state.inner.mounts.clone(),
+    };
     if let Some(v) = q.get("refresh")
         && v != "auto"
     {
@@ -286,6 +330,9 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
             return Err(ApiError::bad(
                 "children requires cachedOnly=1 without fresh or all",
             ));
+        }
+        if one_file_system {
+            return Err(ApiError::bad("children conflicts with oneFileSystem"));
         }
         let parent = virtual_path.clone();
         let root = state.inner.fs_root.clone();
@@ -308,6 +355,16 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
         }
         return Ok(json_response(StatusCode::OK, &answer));
     }
+    if one_file_system
+        && !fresh
+        && let Some(top) = sizes.store.tree_top(&virtual_path)?
+        && (top.dev == 0.0 || top.dev != stat.dev() as f64)
+    {
+        return Err(ApiError(
+            409,
+            "stored size has no matching device ID; use --fresh to rescan".into(),
+        ));
+    }
 
     // cachedOnly=1: stored rows only. Never scans, never waits; 204 when the folder is not stored.
     if flag(q.get("cachedOnly")) {
@@ -325,8 +382,7 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
         return Ok(answer_tree(
             &sizes,
             virtual_path,
-            depth,
-            all,
+            view,
             Head {
                 cached: persistent,
                 watched: covered,
@@ -350,8 +406,7 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
             return Ok(answer_tree(
                 &sizes,
                 virtual_path,
-                depth,
-                all,
+                view,
                 Head {
                     cached: persistent,
                     watched: true,
@@ -389,8 +444,7 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
             return Ok(answer_tree(
                 &sizes,
                 virtual_path,
-                depth,
-                all,
+                view,
                 Head {
                     cached: persistent,
                     watched,
@@ -408,8 +462,7 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
             return Ok(answer_tree(
                 &sizes,
                 virtual_path,
-                depth,
-                all,
+                view,
                 Head {
                     cached: persistent,
                     watched,
@@ -539,8 +592,7 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
     let response = answer_tree(
         &sizes,
         virtual_path,
-        depth,
-        all,
+        view,
         Head {
             cached,
             watched: covered,

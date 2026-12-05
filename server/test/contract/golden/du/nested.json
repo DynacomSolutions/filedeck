@@ -9,6 +9,7 @@
         "watched": false,
         "entries": [
           {
+            "mount": "/",
             "path": "/nested",
             "type": "dir",
             "bytes": 111,
@@ -27,6 +28,7 @@
         "watched": false,
         "entries": [
           {
+            "mount": "/",
             "path": "/nested",
             "type": "dir",
             "bytes": 111,
@@ -34,6 +36,7 @@
             "dirs": 5
           },
           {
+            "mount": "/",
             "path": "/nested/d1",
             "type": "dir",
             "bytes": 110,
@@ -41,6 +44,7 @@
             "dirs": 2
           },
           {
+            "mount": "/",
             "path": "/nested/e",
             "type": "dir",
             "bytes": 0,
@@ -48,6 +52,7 @@
             "dirs": 0
           },
           {
+            "mount": "/",
             "path": "/nested/e2",
             "type": "dir",
             "bytes": 0,
@@ -66,6 +71,7 @@
         "watched": false,
         "entries": [
           {
+            "mount": "/",
             "path": "/nested",
             "type": "dir",
             "bytes": 111,
@@ -73,6 +79,7 @@
             "dirs": 5
           },
           {
+            "mount": "/",
             "path": "/nested/d1",
             "type": "dir",
             "bytes": 110,
@@ -80,6 +87,7 @@
             "dirs": 2
           },
           {
+            "mount": "/",
             "path": "/nested/d1/d2",
             "type": "dir",
             "bytes": 100,
@@ -87,6 +95,7 @@
             "dirs": 1
           },
           {
+            "mount": "/",
             "path": "/nested/d1/d2/d3",
             "type": "dir",
             "bytes": 0,
@@ -94,6 +103,7 @@
             "dirs": 0
           },
           {
+            "mount": "/",
             "path": "/nested/e",
             "type": "dir",
             "bytes": 0,
@@ -101,6 +111,7 @@
             "dirs": 0
           },
           {
+            "mount": "/",
             "path": "/nested/e2",
             "type": "dir",
             "bytes": 0,
@@ -119,6 +130,7 @@
         "watched": false,
         "entries": [
           {
+            "mount": "/",
             "path": "/nested",
             "type": "dir",
             "bytes": 111,
@@ -126,6 +138,7 @@
             "dirs": 5
           },
           {
+            "mount": "/",
             "path": "/nested/d1",
             "type": "dir",
             "bytes": 110,
@@ -133,6 +146,7 @@
             "dirs": 2
           },
           {
+            "mount": "/",
             "path": "/nested/d1/d2",
             "type": "dir",
             "bytes": 100,
@@ -140,6 +154,7 @@
             "dirs": 1
           },
           {
+            "mount": "/",
             "path": "/nested/d1/f",
             "type": "file",
             "bytes": 10,
@@ -147,6 +162,7 @@
             "dirs": 0
           },
           {
+            "mount": "/",
             "path": "/nested/e",
             "type": "dir",
             "bytes": 0,
@@ -154,6 +170,7 @@
             "dirs": 0
           },
           {
+            "mount": "/",
             "path": "/nested/e2",
             "type": "dir",
             "bytes": 0,
@@ -161,6 +178,7 @@
             "dirs": 0
           },
           {
+            "mount": "/",
             "path": "/nested/e2/x",
             "type": "file",
             "bytes": 0,
@@ -168,6 +186,7 @@
             "dirs": 0
           },
           {
+            "mount": "/",
             "path": "/nested/f0",
             "type": "file",
             "bytes": 1,
@@ -186,6 +205,7 @@
         "watched": false,
         "entries": [
           {
+            "mount": "/",
             "path": "/nested",
             "type": "dir",
             "bytes": 111,
@@ -193,6 +213,7 @@
             "dirs": 5
           },
           {
+            "mount": "/",
             "path": "/nested/d1",
             "type": "dir",
             "bytes": 110,
@@ -200,6 +221,7 @@
             "dirs": 2
           },
           {
+            "mount": "/",
             "path": "/nested/e",
             "type": "dir",
             "bytes": 0,
@@ -207,6 +229,7 @@
             "dirs": 0
           },
           {
+            "mount": "/",
             "path": "/nested/e2",
             "type": "dir",
             "bytes": 0,

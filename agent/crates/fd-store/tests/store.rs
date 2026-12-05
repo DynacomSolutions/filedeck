@@ -41,7 +41,7 @@ fn store(t: &Tmp, ttl: i64) -> Store {
 
 fn tree(s: &Store, p: &str, depth: u32, all: bool) -> Vec<DuEntry> {
     let mut v = Vec::new();
-    s.tree_each(p, depth, all, &mut |e| {
+    s.tree_each(p, depth, all, false, &mut |e| {
         v.push(e);
         Ok(())
     })
@@ -164,7 +164,7 @@ fn the_entry_cap_truncates_the_answer() {
     s.scan_read("/c", &Ctl::default(), false, now_ms()).unwrap();
     let mut n = 0;
     let end = s
-        .tree_each("/c", 1, false, &mut |_| {
+        .tree_each("/c", 1, false, false, &mut |_| {
             n += 1;
             Ok(())
         })

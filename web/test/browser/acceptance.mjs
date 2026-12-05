@@ -2122,12 +2122,13 @@ async function verifyTailscaleSignIn(browser, failures, schemes = ['light', 'dar
 }
 
 async function verifyMountRows(browser) {
+  const gib = 1024 ** 3;
   const fixtures = [
-    { mountpoint: '/', device: '/dev/root', fstype: 'ext4' },
-    { mountpoint: '/srv/projects', device: '/dev/projects', fstype: 'xfs' },
+    { mountpoint: '/', device: '/dev/root', fstype: 'ext4', unaccountedBytes: 3 * gib, walkedAt: Date.UTC(2026, 11, 6, 2, 30), walkedBytes: 37 * gib },
+    { mountpoint: '/srv/projects', device: '/dev/projects', fstype: 'xfs', unaccountedBytes: 2 * gib, walkedAt: Date.UTC(2026, 11, 6, 2, 30), walkedBytes: 38 * gib },
     { mountpoint: '/remote/a', device: 'remote', fstype: 'fuse.sshfs', network: true },
     { mountpoint: '/remote/b', device: 'remote', fstype: 'fuse.rclone', network: true },
-  ].map((m) => ({ total: 4096, used: 1024, free: 3072, ...m }));
+  ].map((m) => ({ total: 60 * gib, used: 40 * gib, free: 19 * gib, ...m }));
   const requests = [];
   const { context, page } = await openPage(browser, { fixture: { mounts: fixtures, requests } });
   try {
@@ -2139,6 +2140,12 @@ async function verifyMountRows(browser) {
     assert.ok(requests.some((r) => r.endsWith('/api/mounts')));
     assert.ok(requests.every((r) => !r.includes('/api/mounts?')));
     await tree.screenshot({ path: resolve(evidenceDir, 'mount-sidebar.png'), animations: 'disabled' });
+    await tree.locator('.st-label').getByText('/ (root)', { exact: true }).hover();
+    const tip = page.locator('.tip-bubble').filter({ hasText: 'Not accounted for by folders' });
+    await tip.waitFor({ state: 'visible' });
+    assert.match(await tip.innerText(), /3\.0 GiB \(as of 2026-12-06 02:30 UTC\)/);
+    assert.match(await tip.innerText(), /deleted but open files, space held by other mounts, or data not scanned yet/);
+    await page.screenshot({ path: resolve(evidenceDir, 'mount-unaccounted-space.png'), animations: 'disabled' });
   } finally {
     await context.close();
   }

@@ -35,6 +35,7 @@ export interface TNode extends TreeNodeBase {
   extra?: React.ReactNode;
   /** disk usage: draws the bar under the label and fills the popover */
   usage?: Usage;
+  mount?: Mount;
   /** folder size from the size store: bar and popover like usage; "unknown" = not stored yet (no bar) */
   size?: FolderSize | "unknown";
   children?: TNode[];
@@ -101,6 +102,16 @@ export function UsageBar({ usage }: { usage: Usage }) {
   return <span className="st-bar" role="img" aria-label={`${p}% used`}><i style={{ width: `${p}%` }} /></span>;
 }
 
+function UnaccountedSpace({ mount }: { mount: Mount }) {
+  const { used, unaccountedBytes: bytes, walkedAt } = mount;
+  if (bytes === undefined || walkedAt === undefined || bytes <= 1024 ** 3 || bytes <= used / 20) return null;
+  const time = new Date(walkedAt).toISOString().slice(0, 16).replace("T", " ");
+  return <>
+    <span>Not accounted for by folders: {fmtSize(bytes)} (as of {time} UTC)</span>
+    <span className="st-pop-tip">This can include deleted but open files, space held by other mounts, or data not scanned yet.</span>
+  </>;
+}
+
 /** Popover content: the full label, what the row points at, and the size details when known. */
 export function Popover({ t }: { t: TNode }) {
   return (
@@ -109,8 +120,9 @@ export function Popover({ t }: { t: TNode }) {
       {t.tip && <span className="st-pop-tip"><bdi>{t.tip}</bdi></span>}
       {t.usage && (
         <>
-          <span>{fmtSize(t.usage.used)} of {fmtSize(t.usage.total)} used ({usagePct(t.usage)}%)</span>
+          <span>{fmtSize(t.usage.used)} of {fmtSize(t.usage.total)} used ({usagePct(t.usage)}%){t.mount && ` · ${fmtSize(t.mount.free)} free`}</span>
           <UsageBar usage={t.usage} />
+          {t.mount && <UnaccountedSpace mount={t.mount} />}
         </>
       )}
       {t.size === "unknown" && <span>size not calculated yet</span>}
@@ -217,6 +229,7 @@ export function SideTree({ nodesState, current, onOpen, onTrash, onShare }: { no
       }
       const asMount = (mt: TNode, x: Mount): TNode => {
         mt.kind = "mount";
+        mt.mount = x;
         mt.icon = <HardDrive />;
         mt.tip = `${x.device} (${x.fstype})${x.network ? " - network drive" : ""}${x.unreachable ? " - not responding" : ""}${x.readOnly ? " - read-only" : ""}`;
         mt.extra = (

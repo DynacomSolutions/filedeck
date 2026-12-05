@@ -579,6 +579,10 @@ pub fn parse_df(text: &str, types: &HashMap<String, String>) -> Vec<MountInfo> {
             path: mount,
             total_bytes: total.saturating_mul(1024),
             free_bytes: avail.saturating_mul(1024),
+            used_bytes: None,
+            walked_bytes: None,
+            walked_at: None,
+            unaccounted_bytes: None,
         };
         // one device can show up at many mount points: keep the shortest path
         match by_device.iter_mut().find(|(dev, _)| dev == f[0]) {

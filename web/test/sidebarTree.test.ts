@@ -96,6 +96,20 @@ test("popover shows label, details, size, percentage and bar", () => {
   assert.doesNotMatch(renderToStaticMarkup(createElement(Popover, { t: { ...t, usage: undefined } })), /st-bar/);
 });
 
+test("mount popover shows unaccounted space only above both thresholds", () => {
+  const gib = 1024 ** 3;
+  const mount = { device: "/dev/a", mountpoint: "/", fstype: "ext4", total: 60 * gib, used: 40 * gib, free: 19 * gib, walkedAt: Date.UTC(2026, 11, 6, 2, 30) };
+  const t = { id: "mount", kind: "mount", label: "/", icon: null, expandable: true, defaultOpen: false, usage: mount } as TNode;
+  const render = (unaccountedBytes?: number, used = mount.used) => renderToStaticMarkup(createElement(Popover, {
+    t: { ...t, mount: { ...mount, used, unaccountedBytes } },
+  }));
+  const html = render(3 * gib);
+  assert.match(html, /19 GiB free/);
+  assert.match(html, /Not accounted for by folders: 3\.0 GiB \(as of 2026-12-06 02:30 UTC\)/);
+  assert.match(html, /deleted but open files, space held by other mounts, or data not scanned yet/);
+  for (const value of [render(), render(2 * gib), render(gib, 10 * gib)])
+    assert.doesNotMatch(value, /Not accounted for by folders/);
+});
 test("folderSizes: share of the parent, or of the mount's used bytes for top folders", () => {
   const e = [{ path: "/a", diskBytes: 100 }, { path: "/a/x", diskBytes: 25 }, { path: "/a/y", diskBytes: 75 }];
   const p = folderSizes(e, "/a");

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { loadConfig } from "../src/config.ts";
-import { parseMounts, rebaseMountTable, readMountTable, readMountRoots } from "../src/mounts.ts";
+import { parseMounts, rebaseMountTable, readMountTable, readMountRoots, withWalkedMount } from "../src/mounts.ts";
 
 const hostTable = "/dev/nvme0n1p2 / ext4 rw 0 0\n/dev/nvme0n1p3 /home ext4 rw 0 0\nproc /proc proc rw 0 0\n";
 const containerTable = [
@@ -20,6 +20,16 @@ test("host-style table parses to host mounts", () => {
   assert.deepEqual(parseMounts(hostTable).map((m) => m.mountpoint), ["/", "/home"]);
 });
 
+test("stored mount usage clamps to zero and omits partial or replaced directories", async () => {
+  const { dev, ino } = fs.statSync(os.tmpdir());
+  const mount = { device: "/dev/a", mountpoint: "/", fstype: "ext4", total: 1024, free: 512, used: 512, network: false };
+  const row = { dev, ino, scanned_at: 123, tot: { disk: 1024 } };
+  assert.deepEqual(await withWalkedMount(os.tmpdir(), mount, async () => row), {
+    ...mount, walkedBytes: 1024, walkedAt: 123, unaccountedBytes: 0,
+  });
+  assert.deepEqual(await withWalkedMount(os.tmpdir(), mount, async () => ({ ...row, partial: true })), mount);
+  assert.deepEqual(await withWalkedMount(os.tmpdir(), mount, async () => ({ ...row, ino: ino + 1 })), mount);
+});
 test("container-style table is rebased to host mount points and drops entries outside root", () => {
   const m = parseMounts(rebaseMountTable(containerTable, "/host"));
   assert.deepEqual(m.map((x) => [x.device, x.mountpoint]), [["/dev/nvme0n1p2", "/"], ["/dev/nvme0n1p3", "/home"]]);

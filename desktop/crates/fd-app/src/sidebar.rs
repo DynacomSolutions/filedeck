@@ -457,10 +457,8 @@ fn servers(s: &AppState, p: &Palette, h: f32, focus: bool) -> El {
             if here && node.online {
                 for mount in &cur.mounts {
                     let path = mount.path.clone();
-                    let bar = (mount.total_bytes > 0).then(|| {
-                        mount.total_bytes.saturating_sub(mount.free_bytes) as f32
-                            / mount.total_bytes as f32
-                    });
+                    let bar = (mount.total_bytes > 0)
+                        .then(|| mount.used() as f32 / mount.total_bytes as f32);
                     t = t.child(
                         tree_row(
                             Leaf {

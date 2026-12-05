@@ -1,7 +1,7 @@
 //! The view of each tab kind: the ledger file table, sizes, disks, cleanup, the server list,
 //! the Add Server form and Settings. [`crate::ui`] draws the chrome around them.
 
-use fd_client::{FsEntry, format_bytes};
+use fd_client::{FsEntry, MountInfo, format_bytes};
 use rune::{Align, El, ScrollSpec, col, edit_access, el, row, text};
 
 use crate::config::SidePanelPosition;
@@ -1061,62 +1061,81 @@ fn sizes(c: &Tcx, p: &Palette) -> El {
     list
 }
 
+fn unaccounted_space(m: &MountInfo) -> Option<String> {
+    let bytes = m.unaccounted_bytes?;
+    let time = m.walked_at?;
+    if bytes <= 1 << 30 || bytes <= m.used() / 20 {
+        return None;
+    }
+    Some(format!(
+        "Not accounted for by folders: {} (as of {} UTC)",
+        format_bytes(bytes),
+        fmt_date(time)
+    ))
+}
+
 fn pressure(c: &Tcx, p: &Palette) -> El {
     let v = c.v;
     let mut list = col().w_full().gap(8.0);
-    if v.source == Some(Source::Local) {
-        if v.mounts.is_empty() {
-            let note = if v.loading.pressure {
-                "Loading…"
-            } else if cfg!(windows) {
-                "Disk usage is not available on this platform yet."
-            } else {
-                "No disks found"
-            };
-            return list.child(para(note, BODY, p.muted));
-        }
-        for m in &v.mounts {
-            let used = m.total_bytes.saturating_sub(m.free_bytes);
-            let frac = used as f32 / m.total_bytes.max(1) as f32;
-            list = list.child(
-                col()
-                    .key(c.k(&format!("disk-{}", m.path)))
+    let local = v.source == Some(Source::Local);
+    if local && v.mounts.is_empty() {
+        let note = if v.loading.pressure {
+            "Loading…"
+        } else if cfg!(windows) {
+            "Disk usage is not available on this platform yet."
+        } else {
+            "No disks found"
+        };
+        return list.child(para(note, BODY, p.muted));
+    }
+    for m in &v.mounts {
+        let used = m.used();
+        let frac = used as f32 / m.total_bytes.max(1) as f32;
+        let mut drive = col()
+            .key(c.k(&format!("disk-{}", m.path)))
+            .w_full()
+            .px(12.0)
+            .py(10.0)
+            .radius(RADIUS_BTN)
+            .fill(p.surface)
+            .border(1.0, p.border)
+            .gap(6.0)
+            .child(
+                row()
                     .w_full()
-                    .px(12.0)
-                    .py(10.0)
-                    .radius(RADIUS_BTN)
-                    .fill(p.surface)
-                    .border(1.0, p.border)
-                    .gap(6.0)
+                    .gap(10.0)
+                    .items_center()
+                    .child(glyph(&icons::DISK, 18.0, p.accent_text))
+                    .child(line(&m.path, CELL_BOLD, p.fg).grow(1.0))
                     .child(
-                        row()
-                            .w_full()
-                            .gap(10.0)
-                            .items_center()
-                            .child(glyph(&icons::DISK, 18.0, p.accent_text))
-                            .child(line(&m.path, CELL_BOLD, p.fg).grow(1.0))
-                            .child(
-                                text(format!("{:.0}% used", frac * 100.0))
-                                    .font(CELL)
-                                    .color(p.fg_soft),
-                            ),
-                    )
-                    .child(bar(frac, p, 6.0))
-                    .child(muted(
-                        format!(
-                            "{} used of {} · {} free{}",
-                            format_bytes(used),
-                            format_bytes(m.total_bytes),
-                            format_bytes(m.free_bytes),
-                            m.fs_type
-                                .as_deref()
-                                .map(|t| format!(" · {t}"))
-                                .unwrap_or_default()
-                        ),
-                        p,
-                    )),
-            );
+                        text(format!("{:.0}% used", frac * 100.0))
+                            .font(CELL)
+                            .color(p.fg_soft),
+                    ),
+            )
+            .child(bar(frac, p, 6.0))
+            .child(muted(
+                format!(
+                    "{} used of {} · {} free{}",
+                    format_bytes(used),
+                    format_bytes(m.total_bytes),
+                    format_bytes(m.free_bytes),
+                    m.fs_type
+                        .as_deref()
+                        .map(|t| format!(" · {t}"))
+                        .unwrap_or_default()
+                ),
+                p,
+            ));
+        if let Some(note) = unaccounted_space(m) {
+            drive = drive.child(muted(note, p)).child(muted(
+                "This can include deleted but open files, space held by other mounts, or data not scanned yet.",
+                p,
+            ));
         }
+        list = list.child(drive);
+    }
+    if local {
         return list;
     }
     let Some(snap) = &v.pressure else {

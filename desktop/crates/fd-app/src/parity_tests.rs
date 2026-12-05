@@ -350,6 +350,10 @@ fn the_desktop_sidebar_lists_each_mount_from_the_selected_node_once() {
                 fs_type: None,
                 total_bytes: 4096,
                 free_bytes: 2048,
+                used_bytes: None,
+                walked_bytes: None,
+                walked_at: None,
+                unaccounted_bytes: None,
             })
             .collect(),
         ..MockBackend::sample()

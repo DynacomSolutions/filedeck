@@ -16,10 +16,13 @@ test("flags: combined short flags, attached depth, long forms, operands", () => 
   assert.equal(parseArgs(["-d", "3", "-a", "a:/"]).depth, 3);
   assert.equal(parseArgs(["--max-depth=1", "a:/"]).depth, 1);
   assert.equal(parseArgs(["--max-depth", "4", "--all", "a:/"]).all, true);
+  assert.equal(parseArgs(["-shx", "a:/"]).oneFileSystem, true);
+  assert.equal(parseArgs(["--one-file-system", "a:/"]).oneFileSystem, true);
+  assert.equal(parseArgs(["a:/"]).oneFileSystem, false);
 });
 
 test("flags: errors", () => {
-  for (const bad of [[], ["a"], ["-x", "a:/"], ["-d", "x", "a:/"], ["--nope", "a:/"], ["-s", "-d", "2", "a:/"], ["-d", "65", "a:/"]]) {
+  for (const bad of [[], ["a"], ["--one-file-system=no", "a:/"], ["-d", "x", "a:/"], ["--nope", "a:/"], ["-s", "-d", "2", "a:/"], ["-d", "65", "a:/"]]) {
     assert.throws(() => parseArgs(bad), UsageError, JSON.stringify(bad));
   }
 });
@@ -57,6 +60,18 @@ function harness(responses: (url: string) => Response | Promise<Response>) {
 const env = { FILEDECK_URL: "https://hub.example/", FILEDECK_TOKEN: "tok" };
 const j = (b: unknown, status = 200) => new Response(JSON.stringify(b), { status });
 
+test("-x sends oneFileSystem and JSON includes each entry's mount", async () => {
+  const entry = { ...E("/d", 4096), mount: "/" };
+  const answer = { path: "/d", entries: [entry], cached: false, truncated: false, watched: false };
+  const h = harness(() => j(answer));
+  assert.equal(await run(["-x", "--json", "n:/d"], env, h.io), 0);
+  assert.equal(new URL(h.calls[0]!).searchParams.get("oneFileSystem"), "1");
+  assert.deepEqual(JSON.parse(h.out[0]!).entries, [entry]);
+  assert.match(USAGE, /-x, --one-file-system/);
+  const old = harness(() => j({ ...answer, entries: [E("/d", 4096)] }));
+  assert.equal(await run(["-x", "n:/d"], env, old.io), 1);
+  assert.match(old.err.join(""), /does not support --one-file-system/);
+});
 test("output: children before parent, 1K blocks, apparent size, -h, node prefix", async () => {
   const entries = [E("/d", 4096 + 100, 3000), E("/d/b", 2048, 10), E("/d/a", 1, 1), E("/d/a/x", 1025, 5), E("/d/f", 7, 7, "file")];
   const h = harness(() => j({ path: "/d", entries, cached: false, truncated: false, watched: false }));

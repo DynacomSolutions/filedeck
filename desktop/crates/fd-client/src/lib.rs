@@ -51,6 +51,21 @@ pub struct MountInfo {
     pub total_bytes: u64,
     #[serde(default)]
     pub free_bytes: u64,
+    #[serde(default)]
+    pub used_bytes: Option<u64>,
+    #[serde(default)]
+    pub walked_bytes: Option<u64>,
+    #[serde(default)]
+    pub walked_at: Option<i64>,
+    #[serde(default)]
+    pub unaccounted_bytes: Option<u64>,
+}
+
+impl MountInfo {
+    pub fn used(&self) -> u64 {
+        self.used_bytes
+            .unwrap_or_else(|| self.total_bytes.saturating_sub(self.free_bytes))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -398,11 +413,16 @@ struct DuEnvelope {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct AgentMount {
     mountpoint: String,
     fstype: String,
     total: u64,
     free: u64,
+    used: Option<u64>,
+    walked_bytes: Option<u64>,
+    walked_at: Option<i64>,
+    unaccounted_bytes: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -451,6 +471,10 @@ impl Backend for ServerClient {
                 fs_type: Some(m.fstype),
                 total_bytes: m.total,
                 free_bytes: m.free,
+                used_bytes: m.used,
+                walked_bytes: m.walked_bytes,
+                walked_at: m.walked_at,
+                unaccounted_bytes: m.unaccounted_bytes,
             })
             .collect())
     }
@@ -750,13 +774,19 @@ mod tests {
             listener,
             vec![
                 r#"{"mounts":[
-            {"device":"/dev/disk3s1s1","mountpoint":"/","fstype":"apfs","total":1000,"free":500},
+            {"device":"/dev/disk3s1s1","mountpoint":"/","fstype":"apfs","total":1000,"free":500,"used":400,"walkedBytes":100,"walkedAt":1700000000000,"unaccountedBytes":300},
             {"device":"/dev/disk3s5","mountpoint":"/System/Volumes/Data","fstype":"apfs","total":1000,"free":500},
             {"device":"remote","mountpoint":"/network/share","fstype":"fuse.sshfs","total":200,"free":150}
         ]}"#,
             ],
         );
         let mounts = client.mounts("MacBook / test")?;
+        assert_eq!(mounts[0].used(), 400);
+        assert_eq!(mounts[0].walked_bytes, Some(100));
+        assert_eq!(mounts[0].walked_at, Some(1_700_000_000_000));
+        assert_eq!(mounts[0].unaccounted_bytes, Some(300));
+        assert_eq!(mounts[1].used(), 500);
+        assert_eq!(mounts[1].unaccounted_bytes, None);
         assert_eq!(
             mounts
                 .iter()
