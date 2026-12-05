@@ -1510,6 +1510,77 @@ fn side_panel_picker_resize_and_close_follow_the_web_controls() {
 }
 
 #[test]
+fn side_panel_keyboard_resizes_in_the_direction_of_the_separator() {
+    use crate::config::SidePanelPosition::{Bottom, Left, Right, Top};
+    use rune::Key;
+
+    for (position, grow, shrink, home, end) in [
+        (Left, Key::Right, Key::Left, 150, 800),
+        (Right, Key::Left, Key::Right, 800, 150),
+        (Top, Key::Down, Key::Up, 150, 800),
+        (Bottom, Key::Up, Key::Down, 800, 150),
+    ] {
+        let mut s = AppState::empty_demo();
+        s.set_side_panel_position(s.cur_id(), position, false);
+        s.toggle_pane(crate::state::Pane::Properties);
+        let mut rt = run(s, (1280.0, 800.0));
+        tap(&mut rt, "pane-separator");
+        for (key, size) in [
+            (grow, 450),
+            (shrink, 400),
+            (Key::Home, home),
+            (Key::End, end),
+        ] {
+            rt.key(rune::KeyEvent {
+                key,
+                mods: rune::Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.cur().side_panel.size, size, "{position:?}");
+            assert_eq!(rt.state.config.side_panel, rt.state.cur().side_panel);
+        }
+    }
+}
+
+#[test]
+fn the_file_list_keeps_its_scroll_when_the_pane_opens_moves_and_closes() {
+    let dir = scratch("pane-scroll");
+    for index in 0..80 {
+        assert!(std::fs::write(dir.join(format!("file-{index:02}.txt")), "data").is_ok());
+    }
+    let mut rt = run(state(&dir), (1280.0, 800.0));
+    let scroll = rect(&rt, "table-scroll");
+    let entry = format!("entry-{}", dir.join("file-15.txt").display());
+    let offset = |rt: &Runtime<AppState>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(&entry) && !e.exiting)
+            .unwrap_or_else(|| panic!("file row missing"))
+            .scrolled[1]
+    };
+    assert_eq!(offset(&rt), 0.0);
+    rt.wheel(scroll[0] + 50.0, scroll[1] + 50.0, -300.0);
+    rt.frame(1.0 / 60.0);
+    let scrolled = offset(&rt);
+    assert!(scrolled > 200.0);
+
+    tap(&mut rt, "btn-properties");
+    assert!(rt.find("pane").is_some());
+    assert_eq!(offset(&rt), scrolled);
+    let picker = format!("pane-position-{}", rt.state.cur_id());
+    tap(&mut rt, &picker);
+    tap(&mut rt, "pane-position-option-0");
+    assert_eq!(
+        rt.state.cur().side_panel.position,
+        crate::config::SidePanelPosition::Left
+    );
+    assert_eq!(offset(&rt), scrolled);
+    tap(&mut rt, "close-pane");
+    assert_eq!(offset(&rt), scrolled);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_press_outside_a_phone_menu_closes_it() {
     let (mut rt, _dir) = phone_runtime("phone-menu-outside", PHONE);
     tap(&mut rt, "btn-more");

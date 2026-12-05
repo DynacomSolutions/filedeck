@@ -241,7 +241,7 @@ fn render_side_panel_screenshots() {
         for position in SidePanelPosition::ALL {
             let mut s = state(&home, false, dark);
             s.press_entry(&home.join("notes.md").display().to_string(), false, false);
-            s.set_side_panel_position(s.cur_id(), position);
+            s.set_side_panel_position(s.cur_id(), position, false);
             let rt = Runtime::new(s, view, desk, Env::new(true, 1.0));
             let name = position.label(false).to_lowercase();
             write(&dir, &format!("desktop-{theme}-{name}"), rt, desk);

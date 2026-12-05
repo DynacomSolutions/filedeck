@@ -4,7 +4,7 @@
 use fd_client::FsEntry;
 
 use super::{AppState, Source, Tab, ViewData};
-use crate::config::{Bookmark, SidePanelLayout, SidePanelPosition};
+use crate::config::{Bookmark, SidePanelPosition};
 use crate::workspace::{PanelId, TabId};
 
 /// The column that the file table sorts by.
@@ -51,19 +51,6 @@ pub enum ThemeMode {
 }
 
 impl ViewData {
-    pub(crate) fn side_panel_size(&self, narrow: bool) -> u16 {
-        let size = if narrow && !self.narrow_pane_resized {
-            self.side_panel.size.max(580)
-        } else {
-            self.side_panel.size
-        };
-        SidePanelLayout::visible_size(size, narrow)
-    }
-
-    pub(crate) fn narrow_pane_resized(&self) -> bool {
-        self.narrow_pane_resized
-    }
-
     pub(crate) fn active_entry(&self) -> Option<&FsEntry> {
         let path = self.selected_entry.as_deref()?;
         self.entries.iter().find(|entry| entry.path == path)
@@ -188,10 +175,15 @@ impl AppState {
         v.preview_closed_for = v.selected_entry.clone();
     }
 
-    pub(crate) fn set_side_panel_position(&mut self, tab: TabId, position: SidePanelPosition) {
+    pub(crate) fn set_side_panel_position(
+        &mut self,
+        tab: TabId,
+        position: SidePanelPosition,
+        narrow: bool,
+    ) {
         let v = self.view_mut(tab);
+        v.side_panel.size = v.side_panel.size_for(narrow);
         v.side_panel.position = position;
-        v.narrow_pane_resized = false;
         self.config.side_panel = v.side_panel;
         self.save_config();
     }
@@ -199,7 +191,7 @@ impl AppState {
     pub(crate) fn resize_side_panel(&mut self, tab: TabId, size: u16, narrow: bool, save: bool) {
         let v = self.view_mut(tab);
         v.side_panel.size = size;
-        v.narrow_pane_resized = narrow;
+        v.side_panel.narrow_resized = narrow;
         if save {
             self.config.side_panel = v.side_panel;
             self.save_config();

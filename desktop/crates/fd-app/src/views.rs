@@ -9,7 +9,7 @@ use crate::format::fmt_date;
 use crate::icons::{self, glyph};
 use crate::local::Control;
 use crate::mobile::StorageAccess;
-use crate::side_panel::{narrow_side_panel, pane, pane_separator};
+use crate::side_panel::{MIN_WIDE_PANEL_WIDTH, narrow_side_panel, pane, pane_separator};
 use crate::state::{AppState, Conn, PHONE_SHARE_NOTE, Pane, SharingState, SortKey, Source, Tab};
 use crate::theme;
 use crate::theme::{
@@ -330,11 +330,11 @@ fn list_failure(c: &Tcx, p: &Palette) -> Option<El> {
 fn browse(c: &Tcx, p: &Palette) -> El {
     let v = c.v;
     let panel = c.s.ws.panel_of(c.tid).unwrap_or(c.s.ws.focus);
-    let width = crate::panelbar::panel_width(c.s, panel).unwrap_or(620.0);
+    let width = crate::panelbar::panel_width(c.s, panel).unwrap_or(MIN_WIDE_PANEL_WIDTH);
     let narrow = narrow_side_panel(width);
     let position = v.side_panel.position.effective(narrow);
     let horizontal = matches!(position, SidePanelPosition::Left | SidePanelPosition::Right);
-    let size = v.side_panel_size(narrow);
+    let size = v.side_panel.size_for(narrow);
     let open = v.visible_pane() != Pane::None;
     let compact =
         c.phone || (open && horizontal && width * (1.0 - f32::from(size) / 1000.0) < 400.0);

@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 pub const CONFIG_FILE: &str = "config.json";
 pub const DEFAULT_PORT: u16 = 8080;
@@ -112,11 +112,11 @@ impl SidePanelPosition {
 }
 
 /// One remembered share of the available space, measured in tenths of a percent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct SidePanelLayout {
     pub position: SidePanelPosition,
     pub size: u16,
+    pub(crate) narrow_resized: bool,
 }
 
 impl Default for SidePanelLayout {
@@ -124,7 +124,33 @@ impl Default for SidePanelLayout {
         Self {
             position: SidePanelPosition::Right,
             size: 400,
+            narrow_resized: false,
         }
+    }
+}
+
+impl<'de> Deserialize<'de> for SidePanelLayout {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let mut layout = Self::default();
+        if let Some(position) = value
+            .get("position")
+            .and_then(|position| SidePanelPosition::deserialize(position).ok())
+        {
+            layout.position = position;
+        }
+        if let Some(size) = value
+            .get("size")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|&size| size > 0)
+        {
+            layout.size = Self::visible_size(size.min(u64::from(u16::MAX)) as u16, false);
+            layout.narrow_resized = value
+                .get("narrow_resized")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+        }
+        Ok(layout)
     }
 }
 
@@ -135,6 +161,15 @@ impl SidePanelLayout {
         } else {
             size.clamp(150, 800)
         }
+    }
+
+    pub(crate) fn size_for(self, narrow: bool) -> u16 {
+        let size = if narrow && !self.narrow_resized {
+            self.size.max(580)
+        } else {
+            self.size
+        };
+        Self::visible_size(size, narrow)
     }
 }
 
@@ -408,6 +443,7 @@ mod tests {
             side_panel: SidePanelLayout {
                 position: SidePanelPosition::Left,
                 size: 512,
+                narrow_resized: true,
             },
         };
         assert_eq!(store.save(&config), Ok(()));
@@ -422,9 +458,66 @@ mod tests {
 
     #[test]
     fn older_configs_get_the_right_side_panel_at_forty_percent() {
-        let config: AppConfig = serde_json::from_str("{}").unwrap_or_default();
-        assert_eq!(config.side_panel.position, SidePanelPosition::Right);
-        assert_eq!(config.side_panel.size, 400);
+        let config: AppConfig =
+            serde_json::from_str("{}").unwrap_or_else(|e| panic!("valid older config: {e}"));
+        assert_eq!(config.side_panel, SidePanelLayout::default());
+    }
+
+    #[test]
+    fn malformed_pane_preferences_preserve_other_settings() {
+        let mut json = serde_json::json!({
+            "servers": [{"id":"a","name":"Office","address":"https://office.example.com"}],
+            "active_server": "a",
+            "local": {"shared_path":"/data","port":9090},
+            "dark": true,
+            "bookmarks": [{"source":"Local","path":"/data"}]
+        });
+        let expected: AppConfig = serde_json::from_value(json.clone())
+            .unwrap_or_else(|e| panic!("valid base config: {e}"));
+        for (pane, position, size) in [
+            (
+                serde_json::json!({"position":"centre","size":450}),
+                SidePanelPosition::Right,
+                450,
+            ),
+            (
+                serde_json::json!({"position":"left","size":-1}),
+                SidePanelPosition::Left,
+                400,
+            ),
+            (
+                serde_json::json!({"size":0,"narrow_resized":true}),
+                SidePanelPosition::Right,
+                400,
+            ),
+            (
+                serde_json::json!({"size":"huge"}),
+                SidePanelPosition::Right,
+                400,
+            ),
+            (serde_json::json!({"size":1}), SidePanelPosition::Right, 150),
+            (
+                serde_json::json!({"size":999999}),
+                SidePanelPosition::Right,
+                800,
+            ),
+            (serde_json::json!([]), SidePanelPosition::Right, 400),
+        ] {
+            json["side_panel"] = pane;
+            let config: AppConfig = serde_json::from_value(json.clone())
+                .unwrap_or_else(|e| panic!("pane errors must not reject config: {e}"));
+            assert_eq!(
+                config,
+                AppConfig {
+                    side_panel: SidePanelLayout {
+                        position,
+                        size,
+                        narrow_resized: false
+                    },
+                    ..expected.clone()
+                }
+            );
+        }
     }
 
     #[test]

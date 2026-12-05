@@ -14,8 +14,11 @@ use crate::theme::{CELL_BOLD, Palette, SMALL, TABLE_HEAD_H};
 use crate::ui::{Tcx, act, line, para, tool};
 use crate::workspace::{PanelId, TabId};
 
+// Rune measures the border box. The web observes the content inside its 1-point border.
+pub(crate) const MIN_WIDE_PANEL_WIDTH: f32 = 622.0;
+
 pub(crate) fn narrow_side_panel(width: f32) -> bool {
-    width < 620.0
+    width < MIN_WIDE_PANEL_WIDTH
 }
 
 pub(crate) fn replaces_list(c: &Tcx) -> bool {
@@ -71,8 +74,9 @@ pub(crate) fn position_menu(
             .focusable(true)
             .press_on_return()
             .on_press_tx(move |s: &mut AppState, tx| {
+                // Like the web, the checked option uses the stacked position.
                 if !selected {
-                    s.set_side_panel_position(tid, position);
+                    s.set_side_panel_position(tid, position, narrow);
                 }
                 s.panel_menu = None;
                 tx.focus_when_shown(format!("pane-position-{tid}"), true);
@@ -100,6 +104,16 @@ pub(crate) fn position_menu(
         .absolute(left, top)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct PaneResize {
+    tab: TabId,
+    start: SidePanelLayout,
+    narrow: bool,
+    horizontal: bool,
+    direction: f32,
+    extent: f32,
+}
+
 pub(crate) fn pane_separator(
     c: &Tcx,
     p: &Palette,
@@ -107,24 +121,28 @@ pub(crate) fn pane_separator(
     horizontal: bool,
     first: bool,
 ) -> El {
-    const HANDLE: f32 = 9.0;
+    const HIT_AREA: f32 = 24.0;
+    const LINE: f32 = 3.0;
+    const OVERLAP: f32 = (HIT_AREA - LINE) / 2.0;
     let tid = c.tid;
     let split = c.k("pane-split");
     let direction = if first { 1.0 } else { -1.0 };
     let handle = if horizontal {
         col()
-            .w(HANDLE)
+            .w(HIT_AREA)
             .h_full()
+            .mx(-OVERLAP)
             .items_center()
             .cursor(Cursor::ResizeColumn)
-            .child(el().w(3.0).h_full().fill(p.border))
+            .child(el().w(LINE).h_full().fill(p.border))
     } else {
         row()
-            .h(HANDLE)
+            .h(HIT_AREA)
             .w_full()
+            .my(-OVERLAP)
             .items_center()
             .cursor(Cursor::ResizeRow)
-            .child(el().h(3.0).w_full().fill(p.border))
+            .child(el().h(LINE).w_full().fill(p.border))
     };
     handle
         .key(c.k("pane-separator"))
@@ -136,60 +154,64 @@ pub(crate) fn pane_separator(
             Orientation::Horizontal
         })
         .focusable(true)
+        .paint_order(1)
         .hover_fill(p.accent_tint)
+        .touch_drags_at_once()
         .on_drag(move |s: &mut AppState, drag: &mut Drag, tx: &mut Tx| {
             if drag.phase == Phase::Down {
                 s.focus_tab(tid);
-                let view = s.view_of(tid);
-                let size = f32::from(view.side_panel.size.max(1));
-                // Preserve the narrow-layout state so a cancelled drag can restore it.
-                drag.data = if view.narrow_pane_resized() {
-                    -size
-                } else {
-                    size
-                };
-                return;
-            }
-            let start = drag.data.abs() as u16;
-            let narrow_resized = drag.data.is_sign_negative();
-            let delta = if horizontal { drag.dx } else { drag.dy };
-            if drag.cancelled() || delta == 0.0 {
-                s.resize_side_panel(tid, start, narrow_resized, false);
-                return;
-            }
-            let save = drag.phase == Phase::Up;
-            tx.read_layout(split.clone(), move |s: &mut AppState, rect, _| {
-                if let Some(rect) = rect {
-                    let extent = if horizontal { rect[2] } else { rect[3] } - HANDLE;
-                    if extent > 0.0 {
-                        let initial = if narrow && !narrow_resized {
-                            start.max(580)
-                        } else {
-                            start
-                        };
-                        let initial = f32::from(SidePanelLayout::visible_size(initial, narrow));
-                        let size = (initial + direction * delta * 1000.0 / extent).round() as u16;
-                        s.resize_side_panel(
-                            tid,
-                            SidePanelLayout::visible_size(size, narrow),
+                let start = s.view_of(tid).side_panel;
+                tx.read_layout(split.clone(), move |s: &mut AppState, rect, _| {
+                    // The live handler can change when a panel stacks during this drag.
+                    s.pane_resize = rect
+                        .map(|rect| rect[if horizontal { 2 } else { 3 }] - LINE)
+                        .filter(|&extent| extent > 0.0)
+                        .map(|extent| PaneResize {
+                            tab: tid,
+                            start,
                             narrow,
-                            save,
-                        );
-                    }
-                }
-            });
+                            horizontal,
+                            direction,
+                            extent,
+                        });
+                });
+                return;
+            }
+            let Some(resize) = s.pane_resize.filter(|resize| resize.tab == tid) else {
+                return;
+            };
+            let save = drag.phase == Phase::Up;
+            if save {
+                s.pane_resize = None;
+            }
+            if s.ws.tab(tid).is_none() {
+                return;
+            }
+            let delta = if resize.horizontal { drag.dx } else { drag.dy };
+            if drag.cancelled() || delta == 0.0 {
+                s.resize_side_panel(tid, resize.start.size, resize.start.narrow_resized, false);
+                return;
+            }
+            let initial = f32::from(resize.start.size_for(resize.narrow));
+            let size = (initial + resize.direction * delta * 1000.0 / resize.extent).round() as u16;
+            s.resize_side_panel(
+                tid,
+                SidePanelLayout::visible_size(size, resize.narrow),
+                resize.narrow,
+                save,
+            );
         })
         .on_key(move |s: &mut AppState, key, _| {
             let step = match key.key {
-                Key::Left if horizontal => -10.0,
-                Key::Right if horizontal => 10.0,
-                Key::Up if !horizontal => -10.0,
-                Key::Down if !horizontal => 10.0,
-                Key::Home => -1000.0 * direction,
-                Key::End => 1000.0 * direction,
+                Key::Left if horizontal => -50.0,
+                Key::Right if horizontal => 50.0,
+                Key::Up if !horizontal => -50.0,
+                Key::Down if !horizontal => 50.0,
+                Key::Home => -1000.0,
+                Key::End => 1000.0,
                 _ => return false,
             };
-            let current = s.view_of(tid).side_panel_size(narrow);
+            let current = s.view_of(tid).side_panel.size_for(narrow);
             let size = (f32::from(current) + direction * step) as u16;
             s.resize_side_panel(
                 tid,

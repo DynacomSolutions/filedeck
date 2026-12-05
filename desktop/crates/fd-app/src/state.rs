@@ -189,7 +189,6 @@ pub struct ViewData {
     /// The explicitly opened side panel content.
     pub pane: Pane,
     pub side_panel: SidePanelLayout,
-    narrow_pane_resized: bool,
     preview_closed_for: Option<String>,
     /// Stops the size walk of this tab. Set when the tab moves on or closes.
     walk_cancel: Option<Arc<AtomicBool>>,
@@ -234,7 +233,6 @@ impl Default for ViewData {
             search_open: false,
             pane: Pane::None,
             side_panel: SidePanelLayout::default(),
-            narrow_pane_resized: false,
             preview_closed_for: None,
             walk_cancel: None,
         }
@@ -308,6 +306,8 @@ pub struct AppState {
     blank: ViewData,
     /// The tab that the pointer holds, while a drag runs.
     pub drag: Option<TabDrag>,
+    /// The pane dimensions at the start of a divider drag.
+    pub(crate) pane_resize: Option<crate::side_panel::PaneResize>,
     /// The menu that a panel toolbar button has open.
     pub panel_menu: Option<(PanelId, PanelMenu)>,
     /// The folded parts of the sidebar, by key.
@@ -471,6 +471,7 @@ impl AppState {
             views: BTreeMap::new(),
             blank: ViewData::default(),
             drag: None,
+            pane_resize: None,
             panel_menu: None,
             side_closed: BTreeSet::new(),
             compare: false,
@@ -2095,6 +2096,7 @@ impl AppState {
             source: v.source.clone(),
             node: v.selected_node.clone(),
             path: v.current_path.clone(),
+            side_panel: Some(v.side_panel),
         }
     }
 
@@ -2119,7 +2121,10 @@ impl AppState {
                 .unwrap_or_else(|| self.ws.revive(spec.kind))
         };
         self.want_quit = false;
-        self.view_mut(id);
+        let view = self.view_mut(id);
+        if let Some(layout) = spec.side_panel {
+            view.side_panel = layout;
+        }
         if let Some(source) = spec.source {
             self.select_source_at(source, spec.node, spec.path);
         }
