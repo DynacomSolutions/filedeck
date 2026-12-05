@@ -202,7 +202,8 @@ Remove stale leases on drain or expiry. Return the existing session-not-found re
 The owner accepts that losing a replica ends its local compare and MCP sessions. Clients restart compare sessions and reinitialise and resubscribe to MCP.
 [Service ports](../k8s/templates/hub.yaml#L544) · [MCP TLS](../server/src/mcp/server.ts#L190) · [Session IDs](../server/src/mcp/server.ts#L383) · [MCP session lookup](../server/src/mcp/server.ts#L598)
 
-The [ownership interface](../server/src/mcp/session-owner.ts) uses the following `mcp_owners` table contract.
+HA item 3 defines the `mcp_owners` lease fields once in the store schema. The grant ID, expiry, owner pod UID and grant fingerprint must match this contract.
+The [dispatcher interface](../server/src/mcp/session-owner.ts) takes the owner pod UID and the MCP request.
 
 | Column | Type | Constraint |
 | --- | --- | --- |
@@ -340,7 +341,7 @@ The file list includes proposed new paths.
 | 4. Disk history store and advisory-lock sampler | `server/src/disk-history.ts`, `server/src/hub.ts` (sampler start and stop), `server/test/disk-history.test.ts` | Item 1 store contract and history schema. |
 | 5. Jobs and push stores | `server/src/job-store.ts`, `server/src/ops-queue.ts`, `server/src/push/`, `server/test/job-store.test.ts`, `server/test/push-*.test.ts` | Item 1 store contract and job and push schemas. |
 | 6. Chart replicas, anti-affinity, PDB, probes and no PVC in Postgres mode | `k8s/values.yaml`, `k8s/templates/hub.yaml`, `k8s/templates/hub-pdb.yaml`, `k8s/templates/vault-pvc.yaml`, `scripts/check-chart-render.sh` | Item 1 configuration contract. Coordinates probe and drain behaviour with item 7. |
-| 7. Gateway cookie policy and drain | `k8s/templates/httproute.yaml`, `k8s/templates/hub-mcp-networkpolicy.yaml`, `server/src/main.ts`, `server/src/hub-ready.ts`, `server/src/mcp/server.ts`, `server/test/shutdown-drain.test.ts`, `server/test/mcp-drain.test.ts` | Existing gateway policy and item 1 schema for MCP ownership. Verify with item 6 chart. |
+| 7. Gateway cookie policy and drain | `k8s/templates/httproute.yaml`, `k8s/templates/hub-mcp-networkpolicy.yaml`, `server/src/main.ts`, `server/src/hub-ready.ts`, `server/src/mcp/server.ts`, `server/test/shutdown-drain.test.ts`, `server/test/mcp-drain.test.ts` | Existing gateway policy and item 3 schema for MCP ownership. Verify with item 6 chart. |
 | 8. Import and reverse-export tool with checksums | `server/src/hub-store-transfer.ts`, `server/test/hub-store-transfer.test.ts` | Item 1 schema and the store mappings from items 2 to 5. Start with SQLite fixtures. |
 | 9. CI two-hub contract job | `.github/workflows/ci.yml`, `server/test/contract/hub-ha.test.ts`, `docs/contract-tests.md` | Item 1 configuration contract to start. Verify both hubs with items 2 to 5 and 7. |
 | 10. Cutover and drain-proof runbook | `docs/hub-ha-runbook.md` | This design to draft. Verify commands and the rehearsal with items 6 to 9 and 11. |
