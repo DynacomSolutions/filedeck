@@ -27,7 +27,7 @@ export function backdropClose(onClose: () => void, isDirty: () => boolean = () =
 /** Focus a dialog on open, keep Tab inside its active layer, and return focus on close. */
 export function useDialogFocus<T extends HTMLElement>(root: RefObject<T | null>) {
   // Capture during render, before children with autoFocus move focus during commit.
-  const opener = useRef<HTMLElement | null>(document.activeElement instanceof HTMLElement ? document.activeElement : null);
+  const opener = useRef<HTMLElement | null>(typeof document !== "undefined" && document.activeElement instanceof HTMLElement ? document.activeElement : null);
   useEffect(() => {
     const frame = requestAnimationFrame(() => {
       const el = root.current;

@@ -7,6 +7,14 @@ export type ConnectionPanelRoute =
   | { kind: "add" }
   | { kind: "share"; node?: string };
 
+export function savedConnectionTarget(url: string, origin: string): "local" | "external" | "shared-cookie-host" {
+  const target = new URL(url);
+  const hub = new URL(origin);
+  if (target.origin === hub.origin) return "local";
+  const cookieHost = (address: URL) => address.hostname.replace(/\.$/, "");
+  return cookieHost(target) === cookieHost(hub) ? "shared-cookie-host" : "external";
+}
+
 const CONTROL = /\p{Cc}/u;
 
 export function validConnectionName(name: string): boolean {
@@ -24,7 +32,7 @@ export function devicePath(node: string): string {
 }
 
 export function deviceFromPath(path: string): string | null {
-  const segment = /^\/devices\/~([^/]+)$/.exec(path)?.[1];
+  const segment = /^\/devices\/~([^/]+)$/.exec(splitConnectionPath(path).routePath)?.[1];
   if (!segment) return null;
   try {
     const name = decodeURIComponent(segment);
@@ -40,6 +48,7 @@ export function connectionPanelPath(route: ConnectionPanelRoute): string {
 }
 
 export function connectionPanelFromPath(path: string): ConnectionPanelRoute | null {
+  path = splitConnectionPath(path).routePath;
   if (path === "/connections/add") return { kind: "add" };
   if (path === "/connections/share/server") return { kind: "share" };
   if (!path.startsWith("/connections/share/")) return null;
@@ -47,12 +56,19 @@ export function connectionPanelFromPath(path: string): ConnectionPanelRoute | nu
   return node === null ? null : { kind: "share", node };
 }
 
+/** Split the app route from the deployment path, including on first load of a deep link. */
+export function splitConnectionPath(pathname: string): { basePath: string; routePath: string } {
+  const route = /(?:\/connections\/(?:add|share\/server|share\/devices\/~[^/]+)|\/devices\/~[^/]+)$/.exec(pathname);
+  if (route) return { basePath: pathname.slice(0, route.index), routePath: route[0] };
+  return { basePath: pathname.replace(/\/index\.html$/, "").replace(/\/+$/, ""), routePath: "/" };
+}
+
 function connectionUrl(value: string): URL | null {
   if (!/^https?:\/\/[^/@?#]+(?:\/|$)/i.test(value) || /[\s\\?#]/u.test(value) || CONTROL.test(value)) return null;
   try {
     const url = new URL(value);
     if (url.username || url.password || !url.hostname) return null;
-    if (url.pathname.startsWith("/devices/~") && deviceFromPath(url.pathname) === null) return null;
+    if (url.pathname.includes("/devices/~") && deviceFromPath(url.pathname) === null) return null;
     return url;
   } catch {
     return null;
@@ -67,10 +83,10 @@ export function parseConnection(value: unknown): Connection | null {
   return parsed ? { name, url: parsed.href } : null;
 }
 
-export function shareConnection(origin: string, serverName: string, node?: string): Connection | null {
+export function shareConnection(base: string, serverName: string, node?: string): Connection | null {
   const name = node ?? serverName;
   if (!validConnectionName(name)) return null;
-  return parseConnection({ name, url: origin + (node === undefined ? "/" : devicePath(node)) });
+  return parseConnection({ name, url: base.replace(/\/$/, "") + (node === undefined ? "/" : devicePath(node)) });
 }
 
 export function encodeConnection(connection: Connection): string {

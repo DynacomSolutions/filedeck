@@ -4063,6 +4063,10 @@ async function verifyConnectionQr(browser, colorScheme) {
       `a large square QR fits the share panel: ${JSON.stringify(bounds)}`);
     await share.getByRole('button', { name: 'Copy URL' }).click();
     assert.equal(await page.evaluate(() => window.copiedUrl), new URL('/', baseURL).href);
+    await share.getByRole('button', { name: 'Close' }).focus();
+    await page.keyboard.press('Alt+s');
+    await page.keyboard.press('Shift+Tab');
+    assert.equal(await share.getByRole('button', { name: 'Copy URL' }).evaluate((button) => button === document.activeElement), true);
     await page.screenshot({ path: resolve(evidenceDir, `connection-share-${colorScheme}.png`), animations: 'disabled' });
     assert.equal(new URL(page.url()).pathname, '/connections/share/server');
     await page.goBack();
@@ -4071,6 +4075,7 @@ async function verifyConnectionQr(browser, colorScheme) {
     await share.waitFor();
     await share.getByRole('button', { name: 'Close' }).click();
     await share.waitFor({ state: 'detached' });
+    assert.equal(await page.getByRole('button', { name: 'Storage', exact: true }).getAttribute('data-open'), null);
     if (colorScheme === 'dark') return;
 
     await page.getByRole('button', { name: 'Node health' }).click();
@@ -4109,11 +4114,42 @@ async function verifyConnectionQr(browser, colorScheme) {
     await page.waitForFunction(() => window.cameraTrack?.readyState === 'live');
     await scan.getByRole('button', { name: 'Close' }).click();
     await page.waitForFunction(() => window.cameraTrack?.readyState === 'ended');
-    await page.goto(deviceUrl);
+    const mountedDevice = new URL('/filedeck/devices/~' + nodeName, baseURL);
+    const folderReply = page.waitForResponse((response) =>
+      new URL(response.url()).pathname === `/api/nodes/${nodeName}/api/fs/list` && response.ok());
+    await page.goto(mountedDevice.href);
+    await folderReply;
     await page.waitForFunction((name) => {
       const state = new URL(location.href).searchParams.get('s');
       return state && JSON.parse(state).t.n === name && JSON.parse(state).t.p === '/work';
     }, nodeName);
+    await page.getByRole('button', { name: 'Share server' }).click();
+    assert.equal(await share.getByRole('textbox', { name: 'URL' }).inputValue(), new URL('/filedeck/', baseURL).href);
+    assert.equal(new URL(page.url()).pathname, '/filedeck/connections/share/server');
+    await share.getByRole('button', { name: 'Close' }).click();
+    await page.getByRole('button', { name: 'Add by QR' }).click();
+
+    const oversized = Buffer.from('89504e470d0a1a0a0000000d4948445200001f4000001f40', 'hex');
+    await upload.setInputFiles({ name: 'oversized.png', mimeType: 'image/png', buffer: oversized });
+    await scan.getByRole('alert').getByText(/too many pixels/).waitFor();
+    assert.equal(await upload.isEnabled(), true);
+
+    const differentPort = new URL(baseURL);
+    differentPort.port = differentPort.port === '19443' ? '19444' : '19443';
+    await page.evaluate((connections) => {
+      localStorage.setItem('filedeck.connections', JSON.stringify(connections));
+    }, [{ name: 'Other port', url: differentPort.href }, { name: 'Other host', url: 'https://other.invalid/' }]);
+    await page.reload();
+    await scan.getByText('Other port', { exact: true }).waitFor();
+    assert.equal(await scan.getByRole('link', { name: 'Other port' }).count(), 0);
+    await scan.getByText(/same hostname as this server/).waitFor();
+    assert.equal(await scan.getByRole('link', { name: 'Open in new tab' }).count(), 0);
+    await scan.getByRole('button', { name: 'Other host', exact: true }).click();
+    await scan.getByText(/is a different server/).waitFor();
+    const external = scan.getByRole('link', { name: 'Open in new tab' });
+    assert.equal(await external.getAttribute('href'), 'https://other.invalid/');
+    assert.equal(await external.getAttribute('target'), '_blank');
+    assert.equal(await external.getAttribute('rel'), 'noopener noreferrer');
   } finally {
     await context.close();
   }

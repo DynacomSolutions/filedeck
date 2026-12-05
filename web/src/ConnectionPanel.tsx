@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
-import { decodeConnection, shareConnection, type Connection, type ConnectionPanelRoute } from "./connectionShare";
+import { decodeConnection, savedConnectionTarget, shareConnection, type Connection, type ConnectionPanelRoute } from "./connectionShare";
 import { connectionQr } from "./connectionQr";
-import { createQrReader, readQrImage } from "./qrDecoder";
+import { useDialogFocus } from "./dialogFocus";
+import { createQrReader, QrImageError, readQrImage } from "./qrDecoder";
 import { removeConnection, saveConnection, useSavedConnections } from "./savedConnections";
 
 function ShareDetails({ connection }: { connection: Connection | null }) {
@@ -111,7 +112,31 @@ function CameraScan({ onCode, onError }: { onCode: (code: string) => boolean; on
   return <video ref={video} className="connection-camera" playsInline muted aria-label="Camera preview" />;
 }
 
-export function AddConnection() {
+function SavedConnectionLink({ connection, origin }: { connection: Connection; origin: string }) {
+  const [confirm, setConfirm] = useState(false);
+  const target = savedConnectionTarget(connection.url, origin);
+  const name = <bdi>{connection.name}</bdi>;
+  if (target === "local") return <a href={connection.url} data-nav>{name}</a>;
+  if (target === "shared-cookie-host") return (
+    <>
+      <strong>{name}</strong>
+      <p>This address uses the same hostname as this server. Use a different hostname to keep the sign-in session private.</p>
+    </>
+  );
+  return (
+    <>
+      <button type="button" aria-expanded={confirm} onClick={() => setConfirm(!confirm)}>{name}</button>
+      {confirm && (
+        <div>
+          <p><bdi>{new URL(connection.url).origin}</bdi> is a different server. This server does not share its sign-in session with it.</p>
+          <a data-nav href={connection.url} target="_blank" rel="noopener noreferrer">Open in new tab</a>
+        </div>
+      )}
+    </>
+  );
+}
+
+export function AddConnection({ origin }: { origin: string }) {
   const saved = useSavedConnections();
   const [camera, setCamera] = useState(false);
   const [reading, setReading] = useState(false);
@@ -145,8 +170,8 @@ export function AddConnection() {
       const code = await readQrImage(file);
       if (code) accept(code);
       else setError("No QR code was found. Try a clear photo with the whole code in view.");
-    } catch {
-      setError("This image could not be read. Try a PNG or JPEG.");
+    } catch (error) {
+      setError(error instanceof QrImageError ? error.message : "This image could not be read. Try a PNG or JPEG.");
     } finally {
       setReading(false);
     }
@@ -202,7 +227,7 @@ export function AddConnection() {
         {saved.map((connection) => (
           <li key={connection.url}>
             <div>
-              <a href={connection.url} data-nav><bdi>{connection.name}</bdi></a>
+              <SavedConnectionLink connection={connection} origin={origin} />
               <span className="connection-address" dir="ltr">{connection.url}</span>
             </div>
             <button type="button" aria-label={`Remove ${connection.name}`} onClick={() => {
@@ -216,31 +241,33 @@ export function AddConnection() {
   );
 }
 
-export function ConnectionPanel({ route, origin, serverName, onClose }: { route: ConnectionPanelRoute; origin: string; serverName: string; onClose: () => void }) {
+export function ConnectionPanel({ route, base, serverName, onClose }: { route: ConnectionPanelRoute; base: string; serverName: string; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const element = dialog.current!;
     element.showModal();
     return () => element.close();
   }, []);
+  useDialogFocus(dialog);
 
   const node = route.kind === "share" ? route.node : undefined;
-  const shared = useMemo(() => shareConnection(origin, serverName, node), [origin, serverName, node]);
+  const shared = useMemo(() => shareConnection(base, serverName, node), [base, serverName, node]);
   const title = route.kind === "add" ? "Add by QR" : route.node === undefined ? "Share server" : "Share device";
 
   return (
     <dialog
       ref={dialog}
       className="connection-panel"
+      role="dialog"
       aria-labelledby="connection-title"
-      onKeyDown={(event) => { if (event.key === "Escape") event.stopPropagation(); }}
+      onKeyDown={(event) => event.stopPropagation()}
       onCancel={(event) => { event.preventDefault(); onClose(); }}
     >
       <header>
         <h2 id="connection-title">{title}</h2>
         <button type="button" onClick={onClose}>Close</button>
       </header>
-      {route.kind === "add" ? <AddConnection />
+      {route.kind === "add" ? <AddConnection origin={new URL(base).origin} />
         : <ShareDetails key={route.node ?? ""} connection={shared} />}
     </dialog>
   );

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  connectionPanelFromPath, connectionPanelPath, decodeConnection, deviceFromPath, devicePath, encodeConnection, shareConnection,
+  connectionPanelFromPath, connectionPanelPath, decodeConnection, deviceFromPath, devicePath, encodeConnection, savedConnectionTarget,
+  shareConnection, splitConnectionPath,
 } from "../src/connectionShare.ts";
 
 const origin = "https://example.test:9443";
@@ -36,6 +37,26 @@ test("a plain HTTPS scan supplies a name from the host or device segment", () =>
   assert.equal(decodeConnection("http://example.test"), null);
   const connection = { name: "LAN", url: "http://example.test/" };
   assert.deepEqual(decodeConnection(encodeConnection(connection)), connection);
+});
+
+test("shares, plain HTTPS imports and routes keep the deployment path", () => {
+  const base = origin + "/filedeck";
+  const device = { name: "Lab 1", url: base + "/devices/~Lab%201" };
+  assert.deepEqual(shareConnection(base, "Hub"), { name: "Hub", url: base + "/" });
+  assert.deepEqual(shareConnection(base + "/", "Hub", device.name), device);
+  assert.deepEqual(decodeConnection(encodeConnection(device)), device);
+  assert.deepEqual(decodeConnection(device.url), device);
+  assert.equal(deviceFromPath(new URL(device.url).pathname), device.name);
+  assert.deepEqual(splitConnectionPath("/filedeck/devices/~Lab%201"), { basePath: "/filedeck", routePath: "/devices/~Lab%201" });
+  assert.deepEqual(splitConnectionPath("/filedeck"), { basePath: "/filedeck", routePath: "/" });
+  assert.deepEqual(connectionPanelFromPath("/filedeck/connections/share/devices/~Lab%201"), { kind: "share", node: device.name });
+});
+
+test("saved links block the cookie hostname on a different port or scheme", () => {
+  assert.equal(savedConnectionTarget(origin + "/filedeck/", origin), "local");
+  assert.equal(savedConnectionTarget("https://example.test:9444/", origin), "shared-cookie-host");
+  assert.equal(savedConnectionTarget("http://example.test:9443/", origin), "shared-cookie-host");
+  assert.equal(savedConnectionTarget("https://other.example.test:9443/", origin), "external");
 });
 
 test("the name limit counts UTF-8 bytes and excludes control characters", () => {

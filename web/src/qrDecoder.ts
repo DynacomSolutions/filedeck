@@ -1,3 +1,30 @@
+import { imageDimensions } from "./qrImageHeader";
+
+const IMAGE_BYTES = 24 * 1024 * 1024;
+const HEADER_BYTES = 1024 * 1024;
+const IMAGE_PIXELS = 24_000_000;
+const DECODE_TIMEOUT_MS = 10_000;
+
+export class QrImageError extends Error {}
+
+function withDeadline<T>(result: Promise<T>, timeoutMs: number, message: string, dispose?: (value: T) => void): Promise<T> {
+  return new Promise((resolve, reject) => {
+    let expired = false;
+    const timer = setTimeout(() => {
+      expired = true;
+      reject(new QrImageError(message));
+    }, timeoutMs);
+    void result.then((value) => {
+      clearTimeout(timer);
+      if (expired) dispose?.(value);
+      else resolve(value);
+    }, (error: unknown) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+  });
+}
+
 interface NativeDetector {
   detect(source: HTMLCanvasElement): Promise<{ rawValue: string }[]>;
 }
@@ -34,14 +61,16 @@ export async function decodeQrPixels({ data, width, height }: ImageData): Promis
   return jsQR(stretched, width, height)?.data ?? null;
 }
 
-export async function createQrReader() {
+export async function createQrReader(timeoutMs = DECODE_TIMEOUT_MS) {
   const canvas = document.createElement("canvas");
   const context = canvas.getContext("2d", { willReadFrequently: true });
   if (!context) throw new Error("Image decoding is unavailable in this browser.");
   const Detector = (window as Window & { BarcodeDetector?: DetectorClass }).BarcodeDetector;
   let detector: NativeDetector | undefined;
   try {
-    if (Detector && (!Detector.getSupportedFormats || (await Detector.getSupportedFormats()).includes("qr_code"))) {
+    if (Detector && (!Detector.getSupportedFormats || (await withDeadline(
+      Detector.getSupportedFormats(), timeoutMs, "The browser QR detector did not start in time.",
+    )).includes("qr_code"))) {
       detector = new Detector({ formats: ["qr_code"] });
     }
   } catch {
@@ -59,7 +88,7 @@ export async function createQrReader() {
     context.drawImage(source, 0, 0, w, h);
     if (detector) {
       try {
-        const result = (await detector.detect(canvas))[0]?.rawValue ?? null;
+        const result = (await withDeadline(detector.detect(canvas), timeoutMs, "The browser QR detector did not respond in time."))[0]?.rawValue ?? null;
         if (result || !stillImage) return result;
       } catch {
         detector = undefined;
@@ -69,10 +98,17 @@ export async function createQrReader() {
   };
 }
 
-export async function readQrImage(file: File): Promise<string | null> {
-  const image = await createImageBitmap(file);
+export async function readQrImage(file: File, timeoutMs = DECODE_TIMEOUT_MS): Promise<string | null> {
+  if (file.size > IMAGE_BYTES) throw new QrImageError("This image is too large. Choose a file of 24 MiB or less.");
+  const header = await withDeadline(file.slice(0, HEADER_BYTES).arrayBuffer(), timeoutMs, "The image took too long to read. Try a smaller image.");
+  const dimensions = imageDimensions(new DataView(header));
+  if (!dimensions?.width || !dimensions.height) throw new QrImageError("This image could not be read. Try a PNG, JPEG or GIF.");
+  if (dimensions.width * dimensions.height > IMAGE_PIXELS || Math.max(dimensions.width, dimensions.height) > 16_384) {
+    throw new QrImageError("This image has too many pixels. Try a smaller photo.");
+  }
+  const image = await withDeadline(createImageBitmap(file), timeoutMs, "The image took too long to decode. Try a smaller image.", (late) => late.close());
   try {
-    const read = await createQrReader();
+    const read = await createQrReader(timeoutMs);
     return await read(image, image.width, image.height, true);
   } finally {
     image.close();

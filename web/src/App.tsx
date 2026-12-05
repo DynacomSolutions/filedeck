@@ -33,7 +33,7 @@ import { AccountMenu } from "./AccountMenu";
 import { AsRootBanner, useAsRoot } from "./AsRootBanner";
 import type { Account } from "./auth";
 import { openPath } from "./nodeHome";
-import { connectionPanelFromPath, connectionPanelPath, deviceFromPath, devicePath, type ConnectionPanelRoute } from "./connectionShare";
+import { connectionPanelFromPath, connectionPanelPath, deviceFromPath, devicePath, splitConnectionPath, type ConnectionPanelRoute } from "./connectionShare";
 import "./connectionPanel.css";
 
 const ConnectionPanel = lazy(() => import("./ConnectionPanel").then((m) => ({ default: m.ConnectionPanel })));
@@ -83,7 +83,8 @@ function DockSlot({ id, dragging, onDock, onDockTab, children }: { id: string; d
 }
 
 // Restored from the URL before first render so panel ids keep matching.
-const initialDevice = deviceFromPath(window.location.pathname);
+const deployment = splitConnectionPath(window.location.pathname);
+const initialDevice = deviceFromPath(deployment.routePath);
 const urlState = decodeState(window.location.search);
 const initial = initialDevice && urlState && !folderLeaves(urlState.tree).some((panel) => panel.node === initialDevice) ? null : urlState;
 let seq = initial ? maxId(initial.tree) + 1 : 1;
@@ -138,7 +139,7 @@ function useUrlHistory(tree: Tree | null, active: string, diff: { left: FileRef;
     const routeKey = viewIdentity(route) + panelPath;
     const device = initialDevice && (!tree || folderLeaves(tree).some((panel) => panel.node === initialDevice)) ? devicePath(initialDevice) : "/";
     const search = tree ? encodeState({ tree, active, ...route, ...(panelSel.length ? { panelSel } : {}) }) : "";
-    const url = (panelPath || device) + search;
+    const url = deployment.basePath + (panelPath || device) + search;
     latest.current.url = url;
     latest.current.paths = paths;
     let changed: string | undefined;
@@ -888,7 +889,7 @@ export function App({ account }: { account?: Account } = {}) {
     <div className="app" ref={appRef}>
       <CompareCtx.Provider value={routedCompare}>
       <Sidebar views={viewButtons} onView={openView} drawer={navOpen} onCloseDrawer={closeDrawer} nodesState={nodesState} current={folderTarget && { node: folderTarget.node, path: folderTarget.path }} onConnectionPanel={setConnectionPanel} onOpen={(n, p, h) => { closeDrawer(); openFromSide(n, p, h); }} onTrash={(node) => { closeDrawer(); setTrash({ node, volume: "" }); }} footer={<>{!phone && notices}<div className="side-foot"><ThemeMenu /><Tip label="Keyboard shortcuts"><button type="button" className="phone-only side-set" aria-label="Keyboard shortcuts" onClick={() => { closeDrawer(); setHelp(true); }}><Keyboard /></button></Tip><Tip label="Settings"><button type="button" className="side-set" aria-label="Settings" aria-pressed={settingsOpen} onClick={() => { closeDrawer(); if (settingsOpen) closeView(() => setSettingsOpen(false)); else setSettingsOpen(true); }}><Ic.Settings /></button></Tip></div></>} />
-      {connectionPanel && <Suspense fallback={null}><ConnectionPanel route={connectionPanel} origin={window.location.origin} serverName={brand.name} onClose={() => {
+      {connectionPanel && <Suspense fallback={null}><ConnectionPanel route={connectionPanel} base={window.location.origin + deployment.basePath} serverName={brand.name} onClose={() => {
         const entry = history.state as HState | null;
         if (entry?.routeStart !== undefined && entry.routeStart > 0) {
           history.go(entry.routeStart - entry.idx - 1);

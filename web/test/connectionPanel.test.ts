@@ -6,7 +6,7 @@ import { ConnectionPanel } from "../src/ConnectionPanel.tsx";
 import type { ConnectionPanelRoute } from "../src/connectionShare.ts";
 
 const render = (route: ConnectionPanelRoute) => renderToStaticMarkup(createElement(ConnectionPanel, {
-  route, origin: "https://example.test", serverName: "Fixture hub", onClose: () => {},
+  route, base: "https://example.test", serverName: "Fixture hub", onClose: () => {},
 }));
 
 test("the share panel shows the selected name, URL, copy control and QR image", () => {
