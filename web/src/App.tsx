@@ -251,7 +251,7 @@ function DrawerGuard({ root, onClose }: { root: React.RefObject<HTMLElement | nu
     const key = (e: KeyboardEvent) => e.key === "Escape" && !e.defaultPrevented && onClose();
     const outside = (e: PointerEvent) => {
       const t = e.target as Element | null;
-      if (t && !root.current?.contains(t) && !t.closest(DRAWER_TOGGLE)) onClose();
+      if (t && !root.current?.contains(t) && !t.closest(`${DRAWER_TOGGLE},dialog[open],[aria-modal="true"]`)) onClose();
     };
     document.addEventListener("keydown", key);
     document.addEventListener("pointerdown", outside, true);

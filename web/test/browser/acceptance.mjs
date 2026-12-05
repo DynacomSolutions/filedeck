@@ -4073,8 +4073,10 @@ async function verifyConnectionQr(browser, colorScheme) {
     if (await button.isVisible()) await button.click();
   };
   try {
+    await page.emulateMedia({ reducedMotion: 'reduce' });
     await openNav();
-    await page.getByRole('button', { name: 'Share server' }).click();
+    const opener = page.getByRole('button', { name: 'Share server' });
+    await opener.click();
     const share = page.getByRole('dialog', { name: 'Share server' });
     const image = share.getByRole('img', { name: /^QR code for / });
     await image.evaluate((img) => img.decode());
@@ -4083,6 +4085,9 @@ async function verifyConnectionQr(browser, colorScheme) {
       `a large square QR fits the share panel: ${JSON.stringify(bounds)}`);
     await share.getByRole('button', { name: 'Copy URL' }).click();
     assert.equal(await page.evaluate(() => window.copiedUrl), new URL('/', baseURL).href);
+    if (colorScheme === 'dark') {
+      assert.equal(await page.locator('button[aria-controls="side-drawer"]').getAttribute('aria-expanded'), 'true');
+    }
     await share.getByRole('button', { name: 'Close' }).focus();
     await page.keyboard.press('Alt+s');
     assert.equal(await page.locator('[data-view-kind="storage"][data-open]').count(), 0);
@@ -4097,7 +4102,10 @@ async function verifyConnectionQr(browser, colorScheme) {
     await share.getByRole('button', { name: 'Close' }).click();
     await share.waitFor({ state: 'detached' });
     assert.equal(await page.locator('[data-view-kind="storage"][data-open]').count(), 0);
-    if (colorScheme === 'dark') return;
+    if (colorScheme === 'dark') {
+      assert.equal(await opener.evaluate((button) => button === document.activeElement), true);
+      return;
+    }
 
     await page.getByRole('button', { name: 'Node health' }).click();
     await page.getByRole('button', { name: `Share ${nodeName}` }).click();
