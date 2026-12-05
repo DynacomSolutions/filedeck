@@ -14,7 +14,7 @@ export interface ShutdownOptions {
    * Additional drain work that starts at the signal. Cleanup waits for it.
    * The hard limit starts after the hold unless `boundHold` is set.
    */
-  hold?: () => Promise<void> | void;
+  hold?: () => Promise<"forced" | void> | "forced" | void;
   /**
    * Drain by work, not by time: no socket is cut after `drainMs`, and nothing exits at `hardMs`. The listeners stop accepting, idle connections close (and each
    * connection closes as soon as its request is done), and the process exits when the last request is over and `cleanup` has run. Only the kill of the process by the
@@ -44,7 +44,10 @@ export function installShutdown(servers: Server | Server[], cleanup: () => Promi
     const held = o.hold ? Promise.resolve(o.hold()).catch(() => undefined) : undefined;
     let hard: NodeJS.Timeout | undefined;
     if (!o.untimed) {
-      const startHardLimit = () => { hard = setTimeout(() => exit(1), hardMs).unref(); };
+      const startHardLimit = () => {
+        hard = setTimeout(() => exit(1), hardMs);
+        if (!o.boundHold) hard.unref();
+      };
       if (held && !o.boundHold) void held.then(startHardLimit);
       else startHardLimit();
     }
@@ -56,9 +59,10 @@ export function installShutdown(servers: Server | Server[], cleanup: () => Promi
     if (o.untimed) o.afterClose?.();
     void drained.then(() => clearTimeout(drain));
     // Cleanup (database handles, source backends) runs only after in-flight requests are done or cut.
-    void Promise.all([drained, held]).then(() => cleanup()).catch(() => undefined).then(() => {
+    void Promise.all([drained, held]).then(async ([, result]) => {
+      await Promise.resolve().then(cleanup).catch(() => undefined);
       clearTimeout(hard);
-      exit(0);
+      exit(result === "forced" ? 1 : 0);
     });
   };
 }

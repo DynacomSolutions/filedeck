@@ -80,9 +80,10 @@ const stop = installShutdown(servers, async () => { await mcp?.stop(); await (ap
     mcp?.server.close();
     if (!haDrain) return mcp?.drain();
     const timer = new AbortController();
-    const deadline = deadlineAfter(80_000, undefined, { signal: timer.signal, ref: false }).catch(() => undefined);
+    const deadline = deadlineAfter(80_000, undefined, { signal: timer.signal }).catch(() => undefined);
     try {
-      await Promise.all([hub.drainStreams(deadline), mcp?.drain(deadline)]);
+      const [result] = await Promise.all([hub.drainStreams(deadline), mcp?.drain(deadline)]);
+      return result;
     } finally {
       timer.abort();
     }

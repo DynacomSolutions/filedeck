@@ -1,5 +1,7 @@
 import type { Context, Hono, MiddlewareHandler } from "hono";
+import { routePath } from "hono/route";
 import type { ServerResponse } from "node:http";
+import { setTimeout as delay } from "node:timers/promises";
 
 /**
  * Readiness of the hub (`/readyz`): a real warm check, and not the liveness answer. Ready means that the page shell renders and the vault answers a read. From the start
@@ -58,6 +60,13 @@ export function registerReadyz(app: Hono, sw: Readiness, warm: () => Promise<voi
   });
 }
 
+declare module "hono" {
+  interface ContextVariableMap {
+    /** Aborts at the drain deadline, including after a client disconnects. */
+    hubDrainSignal?: AbortSignal;
+  }
+}
+
 const outgoing = (c: Context) => (c.env as { outgoing?: ServerResponse } | undefined)?.outgoing;
 const reconnect = new TextEncoder().encode("\n\nevent: reconnect\nretry: 1000\ndata: {}\n\n");
 
@@ -69,7 +78,7 @@ const reconnect = new TextEncoder().encode("\n\nevent: reconnect\nretry: 1000\nd
 export class StreamDrain {
   private readonly open = new Set<() => void>();
   private readonly pending = new Map<ServerResponse, { finished: Promise<void>; done: () => void }>();
-  private readonly handlers = new Set<Promise<void>>();
+  private readonly handlers = new Map<Promise<void>, { cancel: AbortController; route: string }>();
   private draining = false;
   private ended = false;
 
@@ -89,8 +98,12 @@ export class StreamDrain {
     };
     this.pending.set(res, { finished, done });
     res.once("close", done);
+    const cancel = new AbortController();
+    c.set("hubDrainSignal", cancel.signal);
+    const raw = c.req.raw;
+    Object.defineProperty(raw, "signal", { value: AbortSignal.any([raw.signal, cancel.signal]) });
     const handling = next();
-    this.handlers.add(handling);
+    this.handlers.set(handling, { cancel, route: `${c.req.method} ${routePath(c, -1)}` });
     try {
       await handling;
     } finally {
@@ -102,11 +115,42 @@ export class StreamDrain {
     this.draining = true;
   }
 
-  async finish(deadline: Promise<void>, finishWork: () => Promise<unknown> = async () => {}): Promise<void> {
+  async finish(
+    deadline: Promise<void>,
+    finishWork: () => Promise<unknown> = async () => {},
+    cancelMs = 4_000,
+  ): Promise<"forced" | void> {
     const responses = [...this.pending.values()].map(({ finished }) => finished);
-    const work = Promise.allSettled([...this.handlers, ...responses]).then(finishWork);
-    await Promise.race([work, deadline]);
-    this.end();
+    let expired = false;
+    const work = Promise.allSettled([...this.handlers.keys(), ...responses]).then(async () => {
+      if (!expired) await finishWork();
+      return "done" as const;
+    });
+    try {
+      expired = await Promise.race([work, deadline]) !== "done";
+    } finally {
+      this.end();
+    }
+    if (!expired) return;
+
+    const active = [...this.handlers];
+    console.error(`hub: forced drain at the deadline; cancelling handlers: ${active.map(([, h]) => h.route).join(", ") || "none"}`);
+    for (const [, { cancel }] of active) cancel.abort(new Error("Hub drain deadline expired"));
+    if (active.length > 0) {
+      const timer = new AbortController();
+      try {
+        await Promise.race([
+          Promise.allSettled(active.map(([handling]) => handling)),
+          delay(cancelMs, undefined, { signal: timer.signal }).catch(() => undefined),
+        ]);
+      } finally {
+        timer.abort();
+      }
+      if (this.handlers.size > 0) {
+        console.error(`hub: forced cleanup after the cancellation grace; handlers still active: ${[...this.handlers.values()].map((h) => h.route).join(", ")}`);
+      }
+    }
+    return "forced";
   }
 
   track(res: Response, c?: Context): Response {

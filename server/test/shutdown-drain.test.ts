@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
-import { setImmediate } from "node:timers/promises";
+import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import { spawn } from "node:child_process";
@@ -181,55 +181,75 @@ test("HA SIGTERM finishes an in-flight request, sends the SSE reconnect event an
   assert.deepEqual(await exited, [0, null]);
 });
 
-test("HA shutdown keeps the store open for a handler after the client disconnects", { timeout: 10_000 }, async (t) => {
-  const app = new Hono();
-  const streams = new StreamDrain(true);
-  const started = deferred();
-  const release = deferred();
-  const exited = deferred<number>();
-  const log: string[] = [];
-  app.use("*", streams.admit);
-  app.get("/slow", async (c) => {
-    started.resolve();
-    await release.promise;
-    log.push("handler finished");
-    return c.text("done");
-  });
-  const server = await new Promise<http.Server>((resolve) => {
-    const listener = serve({ fetch: app.fetch, hostname: "127.0.0.1", port: 0 }, () => resolve(listener as http.Server));
-  });
-  const responseClosed = deferred();
-  server.once("request", (_req, res) => res.once("close", responseClosed.resolve));
-  const request = http.get({ host: "127.0.0.1", port: (server.address() as AddressInfo).port, path: "/slow" });
-  request.on("error", () => {});
-  t.after(() => {
-    release.resolve();
+for (const mode of ["clean", "cancelled", "forced"] as const) {
+  test(`HA shutdown after a client disconnects: ${mode}`, { timeout: 10_000 }, async (t) => {
+    const app = new Hono();
+    const streams = new StreamDrain(true);
+    const started = deferred();
+    const release = deferred();
+    const exited = deferred<number>();
+    const log: string[] = [];
+    const cancelled = deferred();
+    t.mock.method(console, "error", (message: string) => log.push(message));
+    app.use("*", streams.admit);
+    app.get("/slow", async (c) => {
+      c.get("hubDrainSignal")!.addEventListener("abort", () => {
+        log.push("cancel requested");
+        cancelled.resolve();
+      }, { once: true });
+      started.resolve();
+      await release.promise;
+      log.push("handler finished");
+      return c.text("done");
+    });
+    const server = await new Promise<http.Server>((resolve) => {
+      const listener = serve({ fetch: app.fetch, hostname: "127.0.0.1", port: 0 }, () => resolve(listener as http.Server));
+    });
+    const responseClosed = deferred();
+    server.once("request", (_req, res) => res.once("close", responseClosed.resolve));
+    const request = http.get({ host: "127.0.0.1", port: (server.address() as AddressInfo).port, path: "/slow" });
+    request.on("error", () => {});
+    t.after(() => {
+      release.resolve();
+      request.destroy();
+      server.close();
+      server.closeAllConnections();
+    });
+    const deadline = deferred();
+    const stop = installShutdown(server, () => void log.push("store closed"), {
+      onSignal: () => streams.begin(),
+      hold: () => streams.finish(deadline.promise, undefined, mode === "forced" ? 20 : 5_000),
+      boundHold: true,
+      exit: (code) => {
+        log.push("exit");
+        exited.resolve(code);
+      },
+    });
+    await started.promise;
     request.destroy();
-    server.close();
-    server.closeAllConnections();
-  });
-  const stop = installShutdown(server, () => void log.push("store closed"), {
-    onSignal: () => streams.begin(),
-    hold: () => streams.finish(new Promise(() => {})),
-    boundHold: true,
-    exit: (code) => {
-      log.push("exit");
-      exited.resolve(code);
-    },
-  });
-  await started.promise;
-  request.destroy();
-  await responseClosed.promise;
+    await responseClosed.promise;
 
-  const listenerClosed = once(server, "close");
-  stop();
-  await listenerClosed;
-  await setImmediate();
-  assert.deepEqual(log, [], "store cleanup and exit wait even after the HTTP listener closes");
-  release.resolve();
-  assert.equal(await exited.promise, 0);
-  assert.deepEqual(log, ["handler finished", "store closed", "exit"]);
-});
+    const listenerClosed = once(server, "close");
+    stop();
+    await listenerClosed;
+    await setImmediate();
+    assert.deepEqual(log, [], "store cleanup and exit wait even after the HTTP listener closes");
+    if (mode !== "clean") {
+      void delay(5).then(() => deadline.resolve());
+      await cancelled.promise;
+      assert.match(log[0]!, /forced drain .* GET \/slow/);
+      assert.deepEqual(log.slice(1), ["cancel requested"], "stores stay open when cancellation starts");
+    }
+    if (mode !== "forced") release.resolve();
+    assert.equal(await exited.promise, mode === "clean" ? 0 : 1);
+    if (mode === "forced") {
+      assert.match(log[2]!, /forced cleanup .* handlers still active: GET \/slow/);
+      assert.deepEqual(log.slice(3), ["store closed", "exit"], "cleanup ran after the grace while the handler was still active");
+    } else {
+      assert.deepEqual(log.slice(-3), ["handler finished", "store closed", "exit"]);
+    }
+  });
+}
 
 test("HA shutdown exits with code 1 if the hold exceeds the hard limit", { timeout: 5_000 }, async (t) => {
   const server = http.createServer();
