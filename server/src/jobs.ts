@@ -213,24 +213,26 @@ export class Jobs {
     return this.abandonMs > 0 && kind === "du" && origin === "cli";
   }
 
-  /** The latest time a client was seen on a job of this process (here, or through another process), 0 = not known. */
-  private seenOf(j: Job): number {
-    if (this.shared && this.abandonable(j.kind, j.origin)) j.seenAt = Math.max(j.seenAt ?? 0, this.shared.store.seenAt(j.id, this.shared.scope)) || undefined;
-    return j.seenAt ?? 0;
-  }
-
-  /** Forget a job at once (nothing is left to find: a returning client gets 404 and asks for the scan again). */
-  private forget(j: Job) {
-    this.cancel(j.id);
-    this.jobs.delete(j.id);
-    this.shared?.store.delete(j.id, this.shared.scope);
-  }
-
   /** Forget queued CLI du jobs nobody has asked about within the grace period. */
   private reap() {
-    const now = Date.now();
-    for (const j of [...this.jobs.values()]) {
-      if (j.state === "queued" && this.abandonable(j.kind, j.origin) && now - (this.seenOf(j) || j.createdAt) > this.abandonMs) this.forget(j);
+    const cutoff = Date.now() - this.abandonMs;
+    for (const j of this.jobs.values()) {
+      if (j.state !== "queued" || !this.abandonable(j.kind, j.origin)) continue;
+      const sh = this.shared;
+      if (sh?.store.available) {
+        const row = sh.store.get(j.id, sh.scope);
+        if (!row || row.owner !== this.me || row.state !== "queued") continue;
+        const stored = rowView(row);
+        j.origin = stored.origin;
+        if (stored.origin !== "cli") continue;
+        if ((Math.max(j.seenAt ?? 0, row.seen_at ?? 0, stored.seenAt ?? 0) || j.createdAt) >= cutoff) continue;
+        if (!sh.store.dropLive(row, "cli")) continue;
+      } else if ((j.seenAt || j.createdAt) >= cutoff) continue;
+      this.jobs.delete(j.id);
+      j.state = "canceled";
+      j.abort.abort();
+      j.onDrop?.();
+      this.ended(j);
     }
   }
 
@@ -507,7 +509,18 @@ export class Jobs {
       const all = [...this.jobs.values()];
       for (const j of all) if (j.dirty && !live(j.state)) this.save(j);
       const mine = all.filter((j) => live(j.state));
-      for (const j of mine) this.seenOf(j); // (the view written below carries what other processes recorded)
+      let promoted = false;
+      for (const j of mine) {
+        if (j.origin !== "cli" && j.origin !== "groups") continue;
+        const row = sh.store.get(j.id, sh.scope);
+        if (!row || row.owner !== this.me) continue;
+        const origin = rowView(row).origin;
+        if (origin !== j.origin) {
+          j.origin = origin;
+          promoted = true;
+        }
+        if (this.abandonable(j.kind, j.origin)) j.seenAt = Math.max(j.seenAt ?? 0, row.seen_at ?? 0) || undefined;
+      }
       const lost = sh.store.beatAll(this.me, mine.map((j) => ({ id: j.id, view: JSON.stringify(this.view(j, "none")) })), now);
       if (!lost) {
         // busy: skip the whole round (noted at most once a minute)
@@ -529,18 +542,19 @@ export class Jobs {
         }
       }
       for (const id of sh.store.canceled(this.me)) this.cancel(id);
+      if (promoted) this.pump();
       for (const r of sh.store.orphans(sh.scope, this.me, now - (sh.leaseMs ?? 30_000))) {
         if (this.jobs.has(r.id) || this.adopting.has(r.id)) continue;
         const v = rowView(r);
         const seen = Math.max(r.seen_at ?? 0, v.seenAt ?? 0);
         if (this.abandonable(r.kind, v.origin) && seen > 0 && now - seen > this.abandonMs) {
           // a CLI du whose client was last seen longer ago than the grace period: it gave up, so forget the job instead of walking for no one (unknown = adopt)
-          if (sh.store.claim(r.id, r.owner, r.beat, this.me, now)) sh.store.delete(r.id, sh.scope);
+          sh.store.dropLive(r, v.origin);
           continue;
         }
         if (v.origin === "groups") {
           // a scan of the fill is never adopted: the fill of the next process lists the folders that still have no size
-          if (sh.store.claim(r.id, r.owner, r.beat, this.me, now)) sh.store.delete(r.id, sh.scope);
+          sh.store.dropLive(r, v.origin);
           continue;
         }
         if (r.params && sh.rebuild?.[r.kind]) {
@@ -586,7 +600,10 @@ export class Jobs {
       if (!live(j.state)) continue;
       j.abort.abort();
       // a scan of the fill is never handed over: its row goes, and the next process lists the folders again (nothing is saved after this: `stopping`)
-      if (j.origin === "groups") this.shared?.store.delete(j.id, this.shared.scope);
+      if (j.origin === "groups" && this.shared) {
+        const row = this.shared.store.get(j.id, this.shared.scope);
+        if (row?.owner === this.me) this.shared.store.dropLive(row, "groups");
+      }
     }
     for (const end = Date.now() + ms; this.running > 0 && Date.now() < end; ) await new Promise((r) => setTimeout(r, 20));
     this.shared?.store.release(this.me);
@@ -650,10 +667,15 @@ export class Jobs {
    * A person (or the CLI) joined a job of the lowest priority: the job takes their origin, so it no longer waits behind other jobs, and the queue is looked at
    * again. A job that is not live, or has that origin already, is left alone.
    */
-  setOrigin(id: string, origin: JobOrigin): JobView | undefined {
+  setOrigin(id: string, origin: "cli" | "ui"): JobView | undefined {
+    if (this.stopping) return;
     const j = this.jobs.get(id);
-    if (!j || !live(j.state) || this.stopping) return;
-    if (j.origin !== origin) {
+    if (!j) {
+      const row = this.shared?.store.promote(id, this.shared.scope, origin);
+      return row && this.sharedView(row);
+    }
+    if (!live(j.state)) return;
+    if (j.origin === "groups" || (j.origin === "cli" && origin === "ui")) {
       j.origin = origin;
       this.save(j);
       this.pump();

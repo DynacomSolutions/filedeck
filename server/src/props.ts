@@ -514,12 +514,12 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
     return jobs.findLive("du", m) ?? jobs.findLive("size", m);
   };
   // A request that joins a scan: a scan of the fill (lowest priority) takes the origin of the person or the CLI that joined it.
-  const joinLive = (virtual: string, fresh: boolean, origin: JobOrigin) => {
+  const joinLive = (virtual: string, fresh: boolean, origin: "cli" | "ui") => {
     const join = (v?: JobView) => {
       if (!v || (v.origin !== "groups" && !(v.origin === "cli" && origin === "ui"))) return v;
-      // Only the process running the job can change its origin. If it is foreign,
-      // use an existing UI scan or let the caller start one.
-      return jobs.setOrigin(v.id, origin);
+      const promoted = jobs.setOrigin(v.id, origin);
+      if (!promoted) throw new ops.FsError(503, "could not join the size scan; try again");
+      return promoted;
     };
     const m = sameScan(virtual, fresh);
     return join(jobs.findLive("du", m)) ?? join(jobs.findLive("size", m));

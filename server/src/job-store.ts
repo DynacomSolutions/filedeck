@@ -1,4 +1,4 @@
-import type { JobState } from "./jobs.ts";
+import type { JobOrigin, JobState } from "./jobs.ts";
 import fs from "node:fs";
 import path from "node:path";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
@@ -29,6 +29,15 @@ export interface JobRow {
 }
 
 const LIVE = "state IN ('queued','running')";
+const STORED_ORIGIN = "COALESCE(json_extract(view, '$.origin'), CASE WHEN kind='du' THEN 'cli' ELSE 'ui' END)";
+
+/** A heartbeat from before a peer's promotion must preserve the promotion. */
+const keepPromotion = (incoming: string) => `CASE
+  WHEN ${STORED_ORIGIN}='ui' AND json_extract(${incoming}, '$.origin') IN ('groups','cli')
+    OR ${STORED_ORIGIN}='cli' AND json_extract(${incoming}, '$.origin')='groups'
+  THEN json_set(${incoming}, '$.origin', ${STORED_ORIGIN})
+  ELSE ${incoming} END`;
+
 const WEEK = 7 * 24 * 3600_000;
 
 /**
@@ -72,6 +81,11 @@ export class JobStore {
     }
   }
 
+  /** Whether this process can persist jobs. A store that failed to open stays in memory. */
+  get available(): boolean {
+    return this.db !== null;
+  }
+
   private run<T>(sql: string, fn: (s: StatementSync) => T, fallback: T): T {
     if (!this.db) return fallback;
     try {
@@ -90,7 +104,7 @@ export class JobStore {
   put(r: Omit<JobRow, "cancel">): boolean {
     return this.run(
       `INSERT INTO jobs (id,scope,kind,title,params,view,state,owner,beat,created_at,finished_at,user) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
-       ON CONFLICT(id) DO UPDATE SET params=CASE excluded.params WHEN '' THEN NULL ELSE COALESCE(excluded.params, params) END, view=excluded.view, state=excluded.state, beat=excluded.beat, finished_at=excluded.finished_at WHERE owner=excluded.owner`,
+       ON CONFLICT(id) DO UPDATE SET params=CASE excluded.params WHEN '' THEN NULL ELSE COALESCE(excluded.params, params) END, view=${keepPromotion("excluded.view")}, state=excluded.state, beat=excluded.beat, finished_at=excluded.finished_at WHERE owner=excluded.owner`,
       (s) => s.run(r.id, r.scope, r.kind, r.title, r.params, r.view, r.state, r.owner, r.beat, r.created_at, r.finished_at, r.user ?? null).changes > 0,
       false,
     );
@@ -110,7 +124,8 @@ export class JobStore {
       return undefined;
     }
     try {
-      const s = db.prepare(`UPDATE jobs SET view=?, beat=? WHERE id=? AND owner=? AND ${LIVE}`);
+      const s = db.prepare(`WITH update_view(incoming) AS (VALUES (?))
+        UPDATE jobs SET view=${keepPromotion("(SELECT incoming FROM update_view)")}, beat=? WHERE id=? AND owner=? AND ${LIVE}`);
       const lost = items.filter((i) => s.run(i.view, now, i.id, owner).changes === 0).map((i) => i.id);
       db.exec("COMMIT");
       return lost;
@@ -122,6 +137,28 @@ export class JobStore {
       }
       return undefined;
     }
+  }
+
+  /** Change the origin of a live scan if it still has lower priority, or return its current view. */
+  promote(id: string, scope: string, origin: "cli" | "ui"): JobRow | undefined {
+    return this.run(
+      `UPDATE jobs SET view=CASE
+        WHEN ${STORED_ORIGIN}='groups' OR (${STORED_ORIGIN}='cli' AND ?='ui')
+        THEN json_set(view, '$.origin', ?) ELSE view END
+        WHERE id=? AND scope=? AND ${LIVE} RETURNING *`,
+      (s) => s.get(origin, origin, id, scope) as unknown as JobRow | undefined,
+      undefined,
+    );
+  }
+
+  /** Drop a row only if its owner, lease, origin and last client contact still match. */
+  dropLive(r: JobRow, origin: JobOrigin): boolean {
+    return this.run(
+      `DELETE FROM jobs WHERE id=? AND scope=? AND owner=? AND beat=? AND state=? AND ${LIVE}
+        AND ${STORED_ORIGIN}=? AND seen_at=?`,
+      (s) => s.run(r.id, r.scope, r.owner, r.beat, r.state, origin, r.seen_at ?? 0).changes > 0,
+      false,
+    );
   }
 
   /** A client waits on or polls this live job through any process: record it for the owner (best effort, a busy database skips it). */
