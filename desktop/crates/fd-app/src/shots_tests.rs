@@ -246,6 +246,23 @@ fn render_side_panel_screenshots() {
             let name = position.label(false).to_lowercase();
             write(&dir, &format!("desktop-{theme}-{name}"), rt, desk);
         }
+        let mut s = state(&home, false, dark);
+        s.press_entry(&home.join("notes.md").display().to_string(), false, false);
+        let picker = format!("pane-position-{}", s.cur_id());
+        let mut rt = Runtime::new(s, view, desk, Env::new(true, 1.0));
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (x, y) = rt
+            .find(&picker)
+            .unwrap_or_else(|| panic!("no position button"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.find("pane-position-option-3").is_some());
+        write(&dir, &format!("desktop-{theme}-position-menu"), rt, desk);
         let desk_split = (1280.0, 800.0);
         let mut s = state(&home, false, dark);
         s.split_panel(s.ws.focus);
