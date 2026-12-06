@@ -14,7 +14,7 @@ The hub removes any copy from the client request. Agents can supply the header e
 | Act as root on, or sign-in off | Routes return data. History reads the hub store. | Same. Direct routes preserve the agent status. | Same as bearer-only. | Direct routes preserve the agent status. History reads the hub store. |
 | System account, Act as root off | Routes use results checked by the agent. | Direct reads and history return the same retryable 503 for 200, 403, 404 and 5xx. The overview omits that node's mounts. | Same as bearer-only. | Direct routes preserve the status. History returns 403 for refusals and retryable 503 for 5xx. The overview omits data where a check fails. |
 | Administrator, Act as root off | Same as other system accounts. | Same as other system accounts. | Same as other system accounts. | Same as other system accounts. |
-| Folder-only virtual account | Mounts, overview and history use the folder grant. Stat and consumer reads also require the header. | Mounts and history use the grant. Stat and consumer reads return retryable 503. The overview keeps mount totals and omits consumer rows. | Same as bearer-only. | Stat and consumer reads preserve the status. Mount list errors return 502. History uses the grant. |
+| Folder-only virtual account | Mounts, overview and history use the folder grant. Stat, folder sizes and consumer reads also require the header. | Mounts and history use the grant. Stat, folder sizes and consumer reads return retryable 503. The overview keeps mount totals and omits consumer rows. | Same as bearer-only. | Stat, folder sizes and consumer reads preserve the status. Mount list errors return 502. History uses the grant. |
 | Identity pending or unknown | The sign-in gate returns 503 when Tailscale cannot verify the session, or 401 for an unknown session. | Same. | Same. | Same. |
 
 Direct reads and history return `agent upgrade pending` with `Retry-After: 10` when they need the header and the agent does not confirm the check.
@@ -30,12 +30,19 @@ The hub returns 403 before contacting the agent for a path outside a folder gran
 | `GET /api/v1/disk-history` | For system accounts with Act as root off, checks the mount with `/api/fs/stat` before it reads the hub store. |
 | Node proxy `GET /api/mounts`, with or without `all=1` | Checks the response header for system accounts with Act as root off. Filters paths and aliases by grant for folder-only accounts. |
 | Node proxy `GET /api/fs/stat` | Checks folder grants before the request. Requires the header for system accounts with Act as root off and folder-only accounts. |
-| Node proxy `GET /api/du?cachedOnly=1&topConsumers=1` | Checks folder grants before the request. Requires the header for system accounts with Act as root off and all virtual accounts. |
+| Node proxy `GET /api/du` | Covers ordinary reads, `cachedOnly=1`, `children=1`, `fresh=1` and `refresh=auto`. Checks the requested folder and response paths against the folder grant. Requires the header for folder-only accounts and system accounts with Act as root off. |
+| Node proxy `GET /api/du?cachedOnly=1&topConsumers=1` | Uses the same grant checks for the request and both ranks of returned rows. Requires the header for all virtual accounts and system accounts with Act as root off. |
+| MCP `filedeck_du` | Calls the cached `du` proxy as the account behind the MCP grant. An unconfirmed reply appears as an unavailable tool result. |
+| MCP `filedeck_stat` | Calls the stat proxy as the account behind the MCP grant. The same path and header checks apply. |
+| MCP `filedeck_storage_groups` | Calls the aggregate groups route as the account behind the MCP grant. The groups matrix below applies. |
 | Overview cleanup and Mac metrics | The hub returns an empty cleanup list and a null Mac metrics field where applicable. These fields make no agent calls. |
 | Background capacity sampler | Reads the mount list with its internal sampling credential. The hub applies the caller's access rules when serving stored samples or alerts. |
 
-The node proxy also serves the `/api/dot-nodes` forms through the same handler.
-A virtual account with a grant for `/` can read mount lists and stat across that node. Consumer reads still require the header.
+The node proxy uses the same handler for `/api/nodes/:node`, `/api/dot-nodes/@.` and `/api/dot-nodes/@..`.
+For folder-only `du` reads, the hub removes rows and mount references outside the grant.
+A `du` response without stored data (204) or with a pending scan (202) still needs confirmation when the matrix requires it.
+The CLI and API tokens with the `du` scope use the same proxy and account checks.
+A virtual account with a grant for `/` can read mount lists and stat across that node. A grant for `/` also permits ordinary folder size reads. Consumer reads still require the header.
 A mount response with an error gives a folder-only account a generic 502. The overview reports the mount list as unavailable.
 
 | Other disk routes | Access rule |
@@ -43,7 +50,21 @@ A mount response with an error gives a folder-only account a generic 502. The ov
 | `GET /api/v1/disk-pressure`, `GET /api/v1/disk-pressure/stream`, `GET /api/v1/disk-pressure/nodes` and the node proxy forms | Sign-in off and administrators use the full diagnostics routes. Other signed-in accounts use the agent's view routes. |
 | Node proxy `GET /api/v1/pressure` | Uses the same full or limited diagnostics view. |
 
-The diagnostics use their own view routes. See [Disk pressure](disk-pressure.md).
+The diagnostics use their own view routes.
+MCP `filedeck_disk_pressure`, `filedeck_disk_pressure_nodes` and `filedeck_pressure_levels` use those routes under the MCP account. See [Disk pressure](disk-pressure.md).
+
+### Related file and job reads
+
+| Hub route or caller | Access rule |
+|---|---|
+| Node proxy `GET /api/fs/list` and MCP `filedeck_list` | The signed agent uses the account's file worker to list the requested folder. This route has no disk response header check. |
+| Node proxy `GET /api/fs/props` | The signed agent uses the account's file worker to read the properties. This route has no disk response header check. |
+| Node proxy `POST /api/jobs/size`, `GET /api/jobs` and `GET /api/jobs/:id` | The signed agent checks access when it starts a size job. Job reads use the agent's owner and follower rules. These routes have no disk response header check. |
+| MCP `filedeck_jobs_list`, `filedeck_job_get`, `filedeck_disk_verify_list` and `filedeck_disk_verify_get` | Use the job routes with the MCP node grant. Verification tools select drive verification jobs. |
+
+With sign-in off or Act as root on, the file and job routes use the agent's full view.
+A bearer-only agent does not apply the signed account's file worker or job ownership rules.
+The disk response matrix applies to the disk and folder size reads in the preceding table.
 
 ### Routes that return storage group paths
 

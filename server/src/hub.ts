@@ -2,7 +2,7 @@ import { GroupIO } from "./group-io.ts";
 import { LoopHealth } from "./loop-health.ts";
 import { DiskHistoryStore, DiskSampler, historyRange, readCapacities } from "./disk-history.ts";
 import { DISK_ACCESS_HEADER, DISK_HISTORY_PATH, DISKS_PATH, MOUNT_SAMPLE_HEADER } from "./disk-history-types.ts";
-import { canonicalDiskPath, DISK_ACCESS_PENDING, diskAccess, diskOverview } from "./disk-overview.ts";
+import { canonicalDiskPath, DISK_ACCESS_PENDING, diskAccess, restrictDuRows, diskOverview } from "./disk-overview.ts";
 import type { Mount } from "./mounts.ts";
 import { APP_VERSION } from "./version.ts";
 import { loadGroupRulesByNode } from "./group-rules.ts";
@@ -1241,11 +1241,12 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
       : agentPath === "/api/groups" ? "groups"
       : agentPath === "/api/mounts" ? "mounts"
       : agentPath === "/api/fs/stat" ? "stat"
-      : agentPath === "/api/du" && url.searchParams.getAll("topConsumers").includes("1") ? "consumers"
+      : agentPath === "/api/du" ? (url.searchParams.getAll("topConsumers").includes("1") ? "consumers" : "du")
       : undefined;
     if (diskRead && auth && !id) return noAccess(c);
     const disk = diskRead === "groups" ? groupAccessFor(id, node) : diskRead ? diskAccessFor(id, node) : undefined;
-    if (disk?.folderOnly && (diskRead === "stat" || diskRead === "consumers")) {
+    const isDu = diskRead === "du" || diskRead === "consumers";
+    if (disk?.folderOnly && (diskRead === "stat" || isDu)) {
       try {
         const paths = c.req.queries("path") ?? ["/"];
         if (paths.some((value) => !disk.allowsPath("/" + cleanVirtual(value).join("/")))) return noAccess(c);
@@ -1282,7 +1283,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
       // the zip download that redeems a one-use ticket must not be sent twice
       ...(c.req.method === "GET" && rest === "/api/fs/zip" && url.searchParams.has("ticket") ? { replay: false } : {}),
     };
-    if (agentPath === "/api/mounts") (init.headers as Headers).set("accept-encoding", "identity");
+    if (agentPath === "/api/mounts" || (isDu && disk?.folderOnly)) (init.headers as Headers).set("accept-encoding", "identity");
     (init.headers as Headers).delete(DISK_ACCESS_HEADER);
     stripBrowserContext(init.headers as Headers); // judged above; the agent sees a hub call
     if (cfg.auth) (init.headers as Headers).delete("cookie"); // the session stays with the hub (network sources too)
@@ -1324,6 +1325,16 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
         return diskAccessUnavailable(c);
       }
       const type = (r.headers.get("content-type") ?? "").toLowerCase();
+      if (c.req.method === "GET" && isDu && disk?.folderOnly && r.status === 200) {
+        const body = await cut(r).json();
+        const sizes = restrictDuRows(body, diskRead === "consumers", disk);
+        if (!sizes) return c.json({ error: "stored sizes unavailable" }, 502);
+        const headers = clean(r.headers, false);
+        headers.delete("content-encoding");
+        headers.delete("etag");
+        headers.set("cache-control", "no-store");
+        return Response.json(sizes, { headers });
+      }
       if (c.req.method === "GET" && diskRead === "mounts" && disk?.folderOnly && (!r.ok || !type.startsWith("application/json"))) {
         void r.body?.cancel().catch(() => undefined);
         done();

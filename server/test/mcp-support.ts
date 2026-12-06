@@ -32,6 +32,7 @@ export function fakeAgent() {
     scannedAt: 1000 as number | null,
     watcherRunning: true,
     stored: new Set(["/data"]),
+    duAccess: "1" as string | undefined,
     changes: [] as Record<string, unknown>[],
     hits: new Map<string, number>(),
     pressureQueries: [] as string[],
@@ -64,6 +65,7 @@ export function fakeAgent() {
     }),
   );
   app.get("/api/du", (c) => {
+    if (state.duAccess !== undefined && c.req.header(USER_HEADER)) c.header(DISK_ACCESS_HEADER, state.duAccess);
     const path = c.req.query("path") ?? "/";
     if (!state.stored.has(path)) return c.body(null, 204);
     return c.json({ path, entries: [{ path, type: "dir", bytes: 100, diskBytes: 4096, scannedAt: 1000 }, { path: path + "/a", type: "dir", bytes: 60, diskBytes: 4096 }], cached: true, truncated: false, watched: true });

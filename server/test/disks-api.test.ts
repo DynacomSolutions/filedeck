@@ -395,12 +395,21 @@ test("disk routes apply the account and agent response matrix", async (t) => {
   const agent = new Hono();
   for (const route of Object.keys(agentData) as AgentRoute[]) {
     agent.get(route, (c) => {
+      const ranked = c.req.query("topConsumers") === "1";
+      const data = route !== "/api/du" ? agentData[route] : ranked ? {
+        ...agentData[route],
+        children: [consumer("/team/member"), consumer("/team-private")],
+        largestChildChildren: [consumer("/team/member/child"), consumer("/private/child")],
+      } : {
+        path: "/team",
+        entries: [{ ...consumer("/team/member"), mount: "/" }, consumer("/team-private")],
+      };
       calls++;
       assert.equal(c.req.header(DISK_ACCESS_HEADER), undefined);
       const header = replyRoute === route || !replyRoute ? replyHeader : "1";
       if (header !== undefined) c.header(DISK_ACCESS_HEADER, header);
       const status = replyRoute === route || !replyRoute ? replyStatus : 200;
-      return c.json(status === 200 ? agentData[route] : { error: "agent error" }, status);
+      return c.json(status === 200 ? data : { error: "agent error" }, status);
     });
   }
   const server = await new Promise<ReturnType<typeof serve>>((resolve) => {
@@ -410,10 +419,10 @@ test("disk routes apply the account and agent response matrix", async (t) => {
   const hub = createHub(loadConfig({
     FILEDECK_MODE: "hub", FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: "agent-test-token", FILEDECK_PUSH: "off",
     FILEDECK_ADMINS: "admin", FILEDECK_DISK_HISTORY_FILE: file,
-    NODES: "hq=http://127.0.0.1:" + (server.address() as { port: number }).port,
+    NODES: ["hq", ".", ".."].map((node) => node + "=http://127.0.0.1:" + (server.address() as { port: number }).port).join(","),
   }), undefined, () => {}, { now: () => when });
   t.after(() => hub.close());
-  hub.auth!.accounts.create({ name: "virtual", admin: false, nodes: { hq: { runAs: "reader", grants: [{ path: "/team", write: false }] } } });
+  hub.auth!.accounts.create({ name: "virtual", admin: false, nodes: Object.fromEntries(["hq", ".", ".."].map((node) => [node, { runAs: "reader", grants: [{ path: "/team", write: false }] }])) });
   const root = hub.auth!.sessions.create("sys", "admin");
   hub.auth!.sessions.setAsRoot(root, Date.now() + 60_000);
   const accounts = {
@@ -426,7 +435,9 @@ test("disk routes apply the account and agent response matrix", async (t) => {
   const prefix = "/api/nodes/hq";
   const mounts = prefix + "/api/mounts";
   const stat = prefix + "/api/fs/stat?path=/team";
-  const consumers = prefix + "/api/du?path=/team&cachedOnly=1&topConsumers=1";
+  const duRoutes = [prefix, "/api/dot-nodes/@.", "/api/dot-nodes/@.."].flatMap((base) =>
+    ["", "&cachedOnly=1", "&cachedOnly=1&children=1", "&cachedOnly=1&topConsumers=1", "&fresh=1", "&refresh=auto"]
+      .map((flags) => base + "/api/du?path=/team" + flags));
   const history = DISK_HISTORY_PATH + "?" + new URLSearchParams({
     node: "hq", mount: "/team", since: String(when - hour), until: String(when),
   });
@@ -448,10 +459,10 @@ test("disk routes apply the account and agent response matrix", async (t) => {
         replyStatus = status;
         const label = `${account}, agent ${status}, header ${header}`;
         const before = calls;
-        for (const route of [mounts, mounts + "?all=1", stat, consumers, history]) {
+        for (const route of [mounts, mounts + "?all=1", stat, ...duRoutes, history]) {
           const res = await request(route, session);
           const routeLabel = `${label}: ${route}`;
-          const needsHeader = system || (folder && (route === stat || route === consumers));
+          const needsHeader = system || (folder && (route === stat || duRoutes.includes(route)));
           if (account === "unknown") {
             assert.equal(res.status, 401, routeLabel);
           } else if (needsHeader && header !== "1") {
@@ -464,6 +475,16 @@ test("disk routes apply the account and agent response matrix", async (t) => {
             if (status === 200) assert.deepEqual(await res.json(), { mounts: [mount("/team", 500)] }, routeLabel);
           } else {
             assert.equal(res.status, status, routeLabel);
+            if (status === 200 && duRoutes.includes(route)) {
+              const body = await res.json();
+              const rows = body.entries ?? body.children;
+              assert.deepEqual(rows.map((row: { path: string }) => row.path),
+                folder ? ["/team/member"] : ["/team/member", "/team-private"], routeLabel);
+              if (folder && body.entries) assert.equal(rows[0]?.mount, undefined, routeLabel);
+              if (folder && body.children) assert.deepEqual(body.largestChildChildren, [consumer("/team/member/child")], routeLabel);
+            } else {
+              await res.body?.cancel();
+            }
           }
         }
         const res = await request(DISKS_PATH, session);
@@ -489,10 +510,23 @@ test("disk routes apply the account and agent response matrix", async (t) => {
       }
     }
   }
-  for (const route of [stat, consumers, history]) {
+  for (const route of [stat, ...duRoutes, history]) {
     const before = calls;
     assert.equal((await request(route.replace("%2Fteam", "%2Fprivate").replace("/team", "/private"), accounts.folder)).status, 403);
     assert.equal(calls, before);
+  }
+  replyRoute = "/api/du";
+  replyHeader = undefined;
+  const openHub = createHub(loadConfig({
+    FILEDECK_MODE: "hub", FILEDECK_AGENT_TOKEN: "agent-test-token", FILEDECK_PUSH: "off",
+    NODES: "hq=http://127.0.0.1:" + (server.address() as { port: number }).port,
+  }));
+  t.after(() => openHub.close());
+  for (const status of [200, 403, 404, 500] as const) {
+    replyStatus = status;
+    const res = await openHub.request(duRoutes[1]!);
+    assert.equal(res.status, status);
+    if (status === 200) assert.equal((await res.json()).entries.length, 2);
   }
   for (const route of ["/api/fs/stat", "/api/du"] as const) {
     replyRoute = route;

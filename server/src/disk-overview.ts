@@ -34,7 +34,7 @@ const QUEUE_TIMEOUT_MS = 16_000;
 const CONSUMER_BYTES = 128 * 1024;
 const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 
-type DiskRead = "mounts" | "stat" | "consumers" | "groups";
+type DiskRead = "mounts" | "stat" | "du" | "consumers" | "groups";
 
 export function diskAccess(systemNeedsCheck = false, grants?: Grant[], restrictGroups = false) {
   const allowsPath = (path: unknown): path is string => canonicalDiskPath(path) && (!grants || mountInGrants(path, grants));
@@ -46,7 +46,7 @@ export function diskAccess(systemNeedsCheck = false, grants?: Grant[], restrictG
     checkHistoryPath: systemNeedsCheck,
     checkGroupView,
     accepts(read: DiskRead, response: Response): boolean {
-      const needsHeader = systemNeedsCheck || (read === "stat" && folderOnly)
+      const needsHeader = systemNeedsCheck || ((read === "stat" || read === "du") && folderOnly)
         || (read === "consumers" && grants !== undefined) || (read === "groups" && checkGroupView);
       return !needsHeader || response.headers.get(DISK_ACCESS_HEADER) === "1";
     },
@@ -64,6 +64,33 @@ export function canonicalDiskPath(value: unknown): value is string {
   } catch {
     return false;
   }
+}
+
+/** Keep only rows in the folder grant, and omit mount names outside the grant. */
+export function restrictDuRows(body: unknown, ranked: boolean, access: DiskAccess) {
+  const data = body as {
+    path?: unknown;
+    entries?: { path: string; mount?: string }[];
+    children?: DiskConsumer[];
+    largestChildChildren?: DiskConsumer[];
+    error?: unknown;
+  } | null;
+  if (ranked) {
+    if (!Array.isArray(data?.children) || !Array.isArray(data.largestChildChildren)) return;
+    const children = data.children.filter((row) => access.allowsPath(row?.path));
+    return {
+      ...data, children,
+      largestChildChildren: children.length && children[0] === data.children[0]
+        ? data.largestChildChildren.filter((row) => access.allowsPath(row?.path)) : [],
+    };
+  }
+  if (!access.allowsPath(data?.path) || !Array.isArray(data?.entries)) return;
+  const entries = data.entries.filter((row) => access.allowsPath(row?.path)).map((row) => {
+    if (row.mount === undefined || access.allowsPath(row.mount)) return row;
+    const { mount: _mount, ...entry } = row;
+    return entry;
+  });
+  return { ...data, entries, ...(data.error === undefined ? {} : { error: "stored sizes unavailable" }) };
 }
 
 // Fetch can complete at the headers. Keep the deadline active until parsing finishes.
