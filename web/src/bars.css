@@ -52,6 +52,12 @@
   .fp-row{padding-top:6px}
   .fp-tools .fp-menubtn .fp-caret,.fp-tools .fp-menubtn-l{display:none}
 }
+@media (min-height:501px),(min-width:1001px){
+  @container fp (max-width:340px){
+    .fp-tools{height:auto;flex-wrap:wrap}
+    .fp-tools-main,.fp-tools-side{flex-wrap:wrap}
+  }
+}
 
 /* Buttons in the other band bars (pane header, editor and Settings header, compare header, Jobs header): the same inset
    highlight, neutral pressed fill and inset focus ring as the toolbar. */

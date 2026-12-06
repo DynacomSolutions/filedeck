@@ -5182,7 +5182,10 @@ async function verifyTabletFocusTargets(browser) {
       assert.ok(width >= 43.5 && height >= 43.5, `${selector} is ${width} × ${height} at 768px`);
       await separator.click({ trial: true });
     }
-    await page.locator('[data-fp="p1"]').getByRole('button', { name: 'Close panel', exact: true }).click({ trial: true });
+    const files = page.locator('[data-fp="p1"]');
+    for (const name of ['Close panel', 'More actions', 'Preview in the side panel']) {
+      await files.getByRole('button', { name, exact: true }).click({ trial: true });
+    }
     await page.screenshot({ path: resolve(evidenceDir, 'focus-targets-768-tablet.png'), animations: 'disabled' });
   } finally {
     await context.close();
