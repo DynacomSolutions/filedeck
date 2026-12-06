@@ -672,20 +672,9 @@ fn jobs_panel(s: &AppState, p: &Palette) -> El {
                 .gap(10.0)
                 .items_center()
                 .fill(p.surface2)
-                .child(text("Jobs").font(CELL_BOLD).color(p.fg))
-                .child(para(count, CELL, p.muted).grow(1.0).shrink())
-                .child(
-                    tool(
-                        "btn-jobs-close",
-                        "Close",
-                        Some(&icons::CLOSE),
-                        false,
-                        28.0,
-                        false,
-                        p,
-                    )
-                    .on_press(|s: &mut AppState| s.jobs_open = false),
-                ),
+                .child(section_label("Jobs", p))
+                .child(el().grow(1.0))
+                .child(text(count.to_uppercase()).font(CELL_BOLD).color(p.fg)),
         )
         .child(
             col()
@@ -701,7 +690,6 @@ fn jobs_panel(s: &AppState, p: &Palette) -> El {
                         p,
                     )
                     .on_press(|s: &mut AppState| {
-                        s.jobs_open = false;
                         s.open_view(Tab::Jobs);
                     }),
                 )

@@ -1853,7 +1853,7 @@ fn web_views() -> Vec<(String, String)> {
         .split("export const VIEW_ORDER = [")
         .nth(1)
         .and_then(|t| t.split(']').next())
-        .expect("VIEW_ORDER in ViewPanel.tsx");
+        .unwrap_or_else(|| panic!("VIEW_ORDER in ViewPanel.tsx"));
     order
         .split(',')
         .map(|k| k.trim().trim_matches('"').to_owned())
@@ -1902,7 +1902,7 @@ fn the_jobs_panel_is_as_wide_as_the_web_one() {
         .nth(1)
         .and_then(|t| t.split("rem").next())
         .and_then(|n| n.parse().ok())
-        .expect("the .jobs-panel width");
+        .unwrap_or_else(|| panic!("the .jobs-panel width"));
     assert_eq!(crate::theme::JOBS_PANEL_WIDTH, rem * 16.0);
 }
 
@@ -1930,7 +1930,7 @@ fn jobs_open_in_a_right_panel_under_the_header_and_not_at_the_bottom() {
         rect(&rt, "side-views")[0] < r[0],
         "the sidebar stays on the left"
     );
-    tap(&mut rt, "btn-jobs-close");
+    tap(&mut rt, "hdr-jobs");
     rt.frame(1.0 / 60.0);
     assert!(rt.find("jobs-card").is_none());
     let _ = std::fs::remove_dir_all(&home);
