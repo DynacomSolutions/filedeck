@@ -244,12 +244,9 @@
   grid-column: 1 / -1;
 }
 
-@media (max-width: 600px) {
+@container fp (max-width: 360px) {
   .status-job-summary {
-    grid-template-columns: 1fr auto;
-  }
-  .status-job-time {
-    grid-column: 1 / -1;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 

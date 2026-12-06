@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useRef } from "react";
 import { SavedPasswords } from "./SavedPasswords";
 import { PresentationSettings } from "./PresentationSettings";
 import { AppSettings } from "./AppSettings";
@@ -14,15 +14,12 @@ const FOLD_ICON: Record<TreeFold, Ic.LucideIcon> = { 0: Ic.ListTree, 2: Ic.Ellip
 export function SettingsView({ onClose }: { onClose: () => void }) {
   const s = useSettings();
   const root = useRef<HTMLDivElement>(null);
-  useDialogFocus(root);
-  // preventScroll: focusing the overlay must not scroll the page under it
-  useEffect(() => root.current?.focus({ preventScroll: true }), []);
+  useDialogFocus(root, ".drawer-btn", { modal: false });
   return (
     <div
       ref={root}
       className="ed settings over"
       role="dialog"
-      aria-modal="true"
       aria-label="Settings"
       tabIndex={-1}
       onKeyDown={(e) => {

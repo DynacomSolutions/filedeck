@@ -5019,7 +5019,113 @@ async function verifyDisksError(browser, width, colorScheme) {
   }
 }
 
+async function verifyReflow(browser) {
+  const failures = [];
+  const file = { i: 'p1', n: nodeName, p: '/work' };
+  const jobs = { i: 'p2', n: '', p: '/', vw: { k: 'jobs' } };
+  const storage = { i: 'p3', n: '', p: '/', vw: { k: 'storage' } };
+  const split = { i: 'p4', d: 'h', k: [file, jobs, storage, { ...file, i: 'p5' }], z: [45, 10, 10, 35] };
+  const now = Date.now();
+  const fixture = {
+    status: { jobs: [{ id: 'reflow-job', kind: 'du', title: 'Scan and index the archive folder', state: 'running', createdAt: now, startedAt: now,
+      progress: { bytes: 0, totalBytes: 8000, entries: 0, totalEntries: 70, current: '/work' } }] },
+    vault: true,
+  };
+  const desktop = { width: 1280, height: 900 };
+  const phone = { width: 390, height: 844 };
+  const short = [{ width: 320, height: 256 }, { width: 640, height: 400 }];
+  for (const colorScheme of ['light', 'dark']) {
+    const screen = async (view, viewport, state, check) => {
+      const { context, page } = await openPage(browser, { viewport, colorScheme, state, fixture });
+      const name = `${view}-${colorScheme}-${viewport.width}x${viewport.height}`;
+      try {
+        const issues = await check(page);
+        await page.screenshot({ path: resolve(evidenceDir, `reflow-${name}.png`), animations: 'disabled' });
+        failures.push(...issues.map((issue) => `${name}: ${issue}`));
+      } finally {
+        await context.close();
+      }
+    };
+    for (const viewport of [desktop, phone, ...short]) {
+      for (const [view, tree, bar, body] of [
+        ['files', file, '.fp-bar', '.fp-scroll'],
+        ['jobs', jobs, '.view-bar', '.view-body'],
+      ]) {
+        await screen(view, viewport, stateOf(tree, { a: tree.i }), async (page) => {
+          await page.locator(body).waitFor();
+          if (view === 'files') await page.getByRole('button', { name: 'New', exact: true }).waitFor();
+          if (view === 'jobs') await page.locator('.status-job-summary').first().waitFor();
+          return page.locator(bar).evaluate((el, { body, height }) => {
+            const issues = [];
+            const bounds = el.getBoundingClientRect();
+            if ([el, ...el.querySelectorAll('.fp-row,.fp-actions,.fp-tools,.fp-tools-main,.fp-tools-side')].some((row) => row.scrollWidth > row.clientWidth + 1) ||
+              [...el.querySelectorAll('button,select')].some((control) => {
+                const r = control.getBoundingClientRect();
+                return r.width && !control.closest('.crumbs') && r.right > bounds.right + 1;
+              })) issues.push('toolbar controls overflow');
+            if (height <= 400) {
+              const column = document.querySelector('.app-col');
+              column.scrollTop = column.scrollHeight;
+              if (el.getBoundingClientRect().bottom > column.getBoundingClientRect().top + 1 ||
+                document.querySelector(body).clientHeight < 120) issues.push('short workspace cannot scroll the header away and show content');
+              column.scrollTop = 0;
+            }
+            return issues;
+          }, { body, height: viewport.height });
+        });
+      }
+    }
+    await screen('split', desktop, stateOf(split, { a: jobs.i }), async (page) => {
+      const summary = page.locator('.status-job-summary').first();
+      await summary.waitFor();
+      const issues = await summary.evaluate((el) => {
+        const issues = [];
+        const panels = [...document.querySelectorAll('.main .fp')];
+        if (panels.some((panel) => panel.clientWidth < 280)) issues.push('a split panel is too narrow');
+        if (getComputedStyle(el).gridTemplateColumns.split(' ').length !== 1) issues.push('the narrow job row does not stack');
+        const scroller = document.querySelector('.workspace');
+        if (!scroller || scroller.scrollWidth <= scroller.clientWidth) issues.push('the split workspace cannot scroll horizontally');
+        return issues;
+      });
+      return issues;
+    });
+    for (const viewport of [desktop, phone]) {
+      await screen('shortcuts', viewport, directState({ sh: 1 }), async (page) => {
+        const row = page.locator('.kbd-help dl > div').filter({ hasText: 'Context menu: Copy to folder' });
+        await row.scrollIntoViewIfNeeded();
+        const overlaps = await row.evaluate((el) => el.querySelector('dt').scrollWidth > el.querySelector('dd').offsetLeft - el.querySelector('dt').offsetLeft);
+        return overlaps ? ['shortcut key label overlaps its description'] : [];
+      });
+      await screen('settings', viewport, directState({ se: 1 }), async (page) => {
+        const settings = page.getByRole('dialog', { name: 'Settings' });
+        const header = settings.getByRole('columnheader', { name: 'Location' });
+        await settings.getByText('1 saved', { exact: true }).waitFor();
+        if (viewport.width === desktop.width) {
+          await settings.getByRole('button', { name: 'Close' }).focus();
+          await page.keyboard.press('Shift+Tab');
+          assert.ok(!await settings.evaluate((el) => el.contains(document.activeElement)), 'Tab can leave Settings for the app header');
+          await page.getByRole('button', { name: 'Settings', exact: true }).focus();
+          assert.ok(await page.getByRole('button', { name: 'Settings', exact: true }).evaluate((el) => el === document.activeElement), 'Settings leaves the rail usable');
+        }
+        await header.scrollIntoViewIfNeeded();
+        return settings.evaluate((el, desktop) => {
+          const issues = [];
+          const wrap = el.querySelector('.vault-wrap');
+          const location = el.querySelector('.vault-table th');
+          if (el.getAttribute('aria-modal') === 'true') issues.push('Settings claims to be modal');
+          if (location.scrollWidth > location.clientWidth + 1) issues.push('Location header clips');
+          if (desktop && wrap.scrollWidth > wrap.clientWidth + 1) issues.push('Saved passwords overflows at desktop width');
+          if ([...el.querySelectorAll('.set-opt .muted')].some((help) => help.id !== 'set-notify-help' && help.textContent.trim().length > 80)) issues.push('folder option helper exceeds 80 characters');
+          return issues;
+        }, viewport.width === desktop.width);
+      });
+    }
+  }
+  assert.deepEqual(failures, [], 'toolbar, view panel, shortcuts and Settings reflow');
+}
+
 const allChecks = [
+  ['toolbar, view panel, shortcuts and Settings reflow', verifyReflow],
   ['Disks panel navigation and keyboard', verifyDisksPanel],
   ['Disks panel clears data when root access ends', verifyDisksAccessChange],
   ...['light', 'dark'].flatMap((scheme) => [360, 768, 1280].map((width) => [

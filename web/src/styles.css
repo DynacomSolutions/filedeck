@@ -52,6 +52,9 @@ input[type=checkbox]{accent-color:var(--accent)}
 /* ---- layout ---- */
 .body{flex:1;min-height:0;display:flex}
 .main{flex:1;min-width:0;min-height:0;padding:.6rem;display:flex;position:relative}.main>*{flex:1;min-width:0}
+.workspace{display:flex;min-height:0}
+.workspace>:not(.phone-tabs,.phone-foot){flex:1;min-width:0}
+.workspace:has(>[data-group]){overflow-x:auto}
 .side{flex:0 0 15rem;min-width:0;overflow:hidden;display:flex;flex-direction:column;min-height:0;border-right:1px solid var(--border);background:var(--surface)}
 .side-scroll{flex:1;min-height:0;overflow:auto;padding:.9rem .7rem}
 .side h2{font-size:.68rem;font-weight:700;text-transform:uppercase;letter-spacing:.1em;color:var(--muted);margin:.2rem .5rem .6rem}
@@ -84,7 +87,7 @@ input[type=checkbox]{accent-color:var(--accent)}
 /* ---- file panels ---- */
 .fp,.pv{position:relative;height:100%;display:flex;flex-direction:column;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);overflow:hidden;min-width:0}
 .fp.active{border-color:var(--accent-line)}.fp.drop{outline:2px dashed var(--accent);outline-offset:-4px}
-/* a panel header is two fixed rows (path, then actions that scroll sideways when they do not fit): every panel header has the same height, so side-by-side lists line up */
+/* At full width, the two toolbar rows align the file lists across panels. */
 .fp-bar{flex:none;box-sizing:border-box;height:72px;display:flex;flex-direction:column;justify-content:center;gap:.25rem;padding:0 .65rem;border-bottom:1px solid var(--border)}
 .addr{position:relative;display:flex;align-items:center;height:22px;min-width:0;flex:none}
 .addr-edit{flex:1;height:22px;min-height:0;padding:0;border:0;border-radius:6px;background:transparent}
@@ -257,8 +260,9 @@ button.primary{border-color:var(--accent);color:var(--accent)}
 .kbd-help{outline:none;max-height:calc(100dvh - 48px);overflow:auto}
 .kbd-help h3{margin:.2rem 0 .4rem;font-size:.68rem;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:var(--muted)}
 .kbd-help dl{margin:0;display:flex;flex-direction:column;gap:.3rem}
-.kbd-help dl>div{display:grid;grid-template-columns:minmax(9rem,12rem) 1fr;gap:.6rem;font-size:.82rem;align-items:baseline}
-.kbd-help dt{white-space:nowrap}.kbd-help dd{margin:0;color:var(--fg-soft)}
+.kbd-help dl>div{display:grid;grid-template-columns:minmax(0,min(12rem,45%)) minmax(0,1fr);gap:.6rem;font-size:.82rem;align-items:baseline}
+.kbd-help dt,.kbd-help dd{overflow-wrap:anywhere}
+.kbd-help dd{margin:0;color:var(--fg-soft)}
 kbd{font:600 .72rem var(--mono);background:var(--surface-2);border:1px solid var(--border-strong);border-bottom-width:2px;border-radius:var(--radius-sm);padding:.05rem .4rem}
 
 /* trash browser */
@@ -660,6 +664,7 @@ button.danger{color:var(--danger-text)}
 .set-sec{max-width:42rem;display:flex;flex-direction:column;gap:.7rem}
 .set-sec h2{font-size:.72rem;font-weight:700;text-transform:uppercase;letter-spacing:.1em;color:var(--muted);margin:0}
 .set-sec p{margin:0;font-size:.84rem}
+.set-sec p,.set-opt>span .muted{max-inline-size:75ch;overflow-wrap:anywhere}
 .set-opts{display:flex;flex-direction:column;gap:.4rem}
 .set-opt{display:flex;align-items:center;gap:.7rem;padding:.6rem .8rem;border-radius:var(--radius-btn);background:var(--surface-2);box-shadow:var(--shadow-1);cursor:pointer;font-size:.86rem}
 .set-opt:hover{background:var(--surface-3)}
@@ -735,7 +740,6 @@ button.danger{color:var(--danger-text)}
 .fp-row .addr{min-width:40px}
 .fp-row{overflow:visible}
 .fp-row>.tip{flex:none;display:inline-flex}
-@media(max-width:360px){.fp-bar{height:132px}.fp-row{height:88px;flex-wrap:wrap;align-content:flex-start}.fp-row .addr{min-width:88px}}
 
 /* pull request diff */
 .prd:focus{outline:none}
@@ -959,8 +963,9 @@ kbd{background:var(--surface-3);box-shadow:var(--shadow-1)}
 /* narrow panels: the address bar gets a row of its own so the base and the current folder always have room */
 .fp{container-type:inline-size;container-name:fp}
 @container fp (max-width:560px){
-  .fp-bar{height:132px}
-  .fp-row{height:88px;flex-wrap:wrap;align-content:flex-start;row-gap:0}
+  .fp-bar:not(.view-bar){height:auto}
+  .fp-bar:not(.view-bar)>.fp-row,.fp-tools{height:auto;min-height:44px;flex-wrap:wrap;row-gap:0}
+  .fp-tools-main,.fp-tools-side{flex-wrap:wrap;max-width:100%}
   .fp-row .addr{order:5;flex:1 1 100%;min-width:0}
 }
 .addr>.tip:has(.addr-fill){flex:1 1000 24px!important;min-width:24px!important}.addr-fill{flex:1 1000 24px!important;min-width:24px!important}
@@ -1012,9 +1017,9 @@ kbd{background:var(--surface-3);box-shadow:var(--shadow-1)}
   .phone-tabs{display:flex;gap:.3rem;padding:.2rem .1rem .4rem;overflow-x:auto;flex:none}
   .phone-tabs button{flex:0 0 auto;min-height:36px;max-width:11rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .phone-tabs button[aria-current=true]{background:var(--accent-tint);font-weight:700}
-  .main{flex-direction:column}
-  .main>.phone-tabs{flex:none}
-  .main>.phone-leaf{flex:1;min-height:0}
+  .main,.workspace{flex-direction:column}
+  .workspace>.phone-tabs{flex:none}
+  .workspace>.phone-leaf{flex:1;min-height:0}
   .modal,.modal.wide{max-height:calc(var(--vvh,100dvh) - 16px);overflow:auto}
 }
 

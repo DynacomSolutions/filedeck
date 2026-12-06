@@ -54,12 +54,12 @@
 /* the pane header's own toggles: highlight only, no inset bar */
 .pv-dockbtn.on{box-shadow:none}
 
-/* a very narrow panel (a 320px phone): seven toolbar buttons must fit one row, so they are 40px wide (still above the 24px minimum) */
-@container fp (max-width:340px){
-  .fp-tools button,.fp-tools .fp-menubtn,.fp-up,.fp-actions button{width:40px;min-width:40px!important;padding:0}
-  .fp-bar{height:138px}
-  .fp-row{height:94px;padding-top:6px}
+@container fp (max-width:400px){
+  .fp-tools .fp-menubtn{width:44px;padding:0}
   .fp-tools .fp-menubtn .fp-caret,.fp-tools .fp-menubtn-l{display:none}
+}
+@container fp (max-width:340px){
+  .fp-tools{padding-inline:.2rem}
 }
 
 /* Buttons in the other band bars (pane header, editor and Settings header, compare header, Jobs header): the same inset

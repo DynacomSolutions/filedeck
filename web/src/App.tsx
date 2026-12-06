@@ -106,6 +106,17 @@ const mapTree = (t: Tree, fn: (l: Leaf) => Tree | null): Tree | null => {
 /** every panel, views too: a file panel may be closed as long as another panel (a view) stays, so a layout can hold only views */
 const count = (t: Tree): number => leaves(t).length;
 
+const MIN_PANEL_WIDTH = 288;
+const PANEL_GAP = 10;
+
+function minWorkspaceWidth(tree: Tree): number {
+  if (tree.kind === "leaf") return MIN_PANEL_WIDTH;
+  const widths = tree.children.map(minWorkspaceWidth);
+  return tree.dir === "horizontal"
+    ? widths.reduce((sum, width) => sum + width, PANEL_GAP * (widths.length - 1))
+    : Math.max(...widths);
+}
+
 interface HState {
   idx: number;
   /** panel whose navigation created this entry ("init" for the first) */
@@ -973,6 +984,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
         key={t.id + ":" + t.children.map((c) => c.id).join(",")}
         orientation={t.dir}
         id={t.id}
+        style={{ minWidth: minWorkspaceWidth(t) }}
         defaultLayout={t.sizes && t.sizes.length === t.children.length ? Object.fromEntries(t.children.map((c, i) => [c.id, t.sizes![i]!])) : undefined}
         onLayoutChanged={(l) => {
           const sizes = t.children.map((c) => l[c.id] ?? 0);
@@ -981,7 +993,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
       >
         {t.children.flatMap((c, i) => [
           i > 0 ? <Separator key={c.id + "s"} className={"sep " + t.dir} /> : null,
-          <Panel key={c.id} id={c.id} minSize="10%">
+          <Panel key={c.id} id={c.id} minSize={t.dir === "horizontal" ? minWorkspaceWidth(c) : "10%"}>
             {render(c, total)}
           </Panel>,
         ])}
@@ -1069,6 +1081,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
       <div className="body">
         <main className="main" aria-label={disks ? "Disks workspace" : "File panels"}>
           <h1 className="visually-hidden">{disks ? "FileDeck" : "Files"}</h1>
+          <div className="workspace" inert={settingsOpen}>
           {disks ? (
             <DisksPanel route={disks} base={deployment.basePath} access={asRoot.view.stopping ? "stopping" : asRoot.view.endsAt !== undefined ? "root" : "account"} onFilter={setDisks} onClose={closeDisks}
               onOpen={(node, path) => {
@@ -1092,6 +1105,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
             ? "This device is unavailable to your account."
             : nodesState.error ? "The node list is unavailable." : "Loading nodes…"}</div>}
           {phone && <div className="phone-foot">{notices}</div>}
+          </div>
           {trash && (
             <ErrorBoundary what="The trash view" onClose={() => closeView(() => setTrash(null))}>
               <Suspense fallback={null}>
