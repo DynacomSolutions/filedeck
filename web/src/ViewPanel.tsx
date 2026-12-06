@@ -5,8 +5,8 @@ import type { JobsSnapshot } from "./Jobs";
 import { StatusDisk } from "./StatusDisk";
 import { StatusEvents } from "./StatusEvents";
 import { StatusJobsPanel } from "./StatusJobsPanel";
-import { NodeStatusCards } from "./NodeHealth";
-import { routeOfView, viewOfRoute } from "./statusRoute";
+import { NodeHealth, NodeStatusCards } from "./NodeHealth";
+import { routeOfView, viewAfterRoute } from "./statusRoute";
 import { Tip } from "./Tooltip";
 import type { Leaf, LeafView } from "./urlState";
 import type { StorageView } from "./storageSunburst";
@@ -98,7 +98,14 @@ export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFold
             <StorageSunburst view={shown} openFolder={onOpenFolder}
               update={(patch) => onPatch({ ...view, ...(patch.mode ? { mode: patch.mode } : {}), ...("selected" in patch ? { slice: patch.selected ?? null } : {}) })} />
           </Suspense>
-          {view.node && <NodeStatusCards node={view.node} sections={["scans"]} label="Size scans" />}
+          {view.node
+            ? <NodeStatusCards node={view.node} sections={["scans"]} label="Size scans" />
+            : devices?.map((device) => (
+              <section key={device.name} className="storage-node-health" aria-label={`Health of ${device.name}`}>
+                <h3>{device.name}</h3>
+                <NodeHealth node={device.name} />
+              </section>
+            ))}
         </>
       );
     }
@@ -107,7 +114,7 @@ export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFold
     if (missing) return <p className="status-message" role="status">This node is unavailable to your account.</p>;
     if (waitingForNode) return <p className="status-message" role="status">Loading node…</p>;
     const route = routeOfView(view);
-    const navigate = (next: typeof route) => onPatch(viewOfRoute(next));
+    const navigate = (next: typeof route) => onPatch(viewAfterRoute(view, next));
     if (view.kind === "jobs") return <StatusJobsPanel snapshot={jobsSnapshot ?? NO_JOBS_YET} route={route} navigate={navigate} />;
     if (view.kind === "events") return <StatusEvents key={view.node ?? ""} route={route} navigate={navigate} />;
     return <StatusDisk route={route} navigate={navigate} />;

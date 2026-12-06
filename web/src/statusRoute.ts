@@ -88,6 +88,12 @@ export function viewOfRoute(route: StatusRoute): LeafView {
   }
 }
 
+/** The view after a route change inside a panel: a Storage panel keeps the map's mode and slice when the route changes (the Disk pressure tab), so the map is as it was. */
+export function viewAfterRoute(view: LeafView, route: StatusRoute): LeafView {
+  const target = viewOfRoute(route);
+  return view.kind === "storage" && target.kind === "storage" ? { ...target, mode: view.mode, slice: view.slice } : target;
+}
+
 /** The status route that a view panel's section component reads (it asks for a route and gives a route back). Storage without the Disk pressure tab has none. */
 export function routeOfView(view: LeafView): StatusRoute {
   const node = view.node;
