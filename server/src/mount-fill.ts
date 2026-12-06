@@ -14,6 +14,8 @@ export interface FillScan { identity?: string; repair?: RepairEvidence; coverage
 const MAX_REPAIRS = 1024;
 const RETRY_MS = 60_000;
 const MAX_RETRIES = 3;
+/** The first wait before a mount that changed during its walk is tried again; it doubles each time. */
+const MOUNT_RETRY_MS = 1000;
 const YIELD_MS = 25;
 
 const repairKey = (target: string, evidence: RepairEvidence) =>
@@ -52,7 +54,7 @@ export async function repairTarget(cfg: Config, sizes: SizeStore, policy: FillMo
 }
 
 /** Queue up to two disjoint mounts. Each walk discovers and stores its children. */
-export function mountFill(cfg: Config, jobs: Jobs, sizes: SizeStore, host: FillHost, retryMs = RETRY_MS) {
+export function mountFill(cfg: Config, jobs: Jobs, sizes: SizeStore, host: FillHost, retryMs = RETRY_MS, mountRetryMs = MOUNT_RETRY_MS) {
   let reload = false;
   let working = false;
   const active = new Map<string, string[]>();
@@ -152,11 +154,15 @@ export function mountFill(cfg: Config, jobs: Jobs, sizes: SizeStore, host: FillH
       }
       if (outcome === "canceled") queue.set(p, candidate);
       if (outcome === "failed" || outcome === "timedOut") {
+        const mountRetry = candidate.run.resume.mountRetry;
         if (candidate.retries < MAX_RETRIES) {
-          const mountRetry = candidate.run.resume.mountRetry;
           if (mountRetry && !candidate.scan.repair) reload = true;
-          const delay = mountRetry ? 0 : retryMs * 2 ** candidate.retries;
+          const delay = (mountRetry ? mountRetryMs : retryMs) * 2 ** candidate.retries;
           queue.set(p, { ...candidate, retries: candidate.retries + 1, readyAt: performance.now() + delay });
+        } else if (mountRetry && !candidate.scan.repair) {
+          // A busy host keeps changing its mounts: queue the mount again, never leave it unfilled.
+          reload = true;
+          queue.set(p, { ...candidate, retries: 0, readyAt: performance.now() + retryMs });
         } else if (candidate.scan.repair) {
           if (exhausted.size >= MAX_REPAIRS) exhausted.delete(exhausted.keys().next().value!);
           exhausted.set(repairKey(p, candidate.scan.repair), performance.now() + RETRY_MS);

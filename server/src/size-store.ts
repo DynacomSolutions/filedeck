@@ -1699,7 +1699,7 @@ export class SizeStore {
     let deadline = performance.now() + Math.min(this.o.walkTimeoutMs ?? 30 * 60_000, mode.automatic?.run?.budgetMs ?? Infinity);
     const initialMounts = mode.policy ?? mode.automatic?.policy;
     const resume = mode.automatic?.run?.resume;
-    const layout = initialMounts?.layout(virtual);
+    const layout = initialMounts?.layout(virtual, !!mode.automatic);
     if (resume) {
       resume.mountRetry = false;
       if (resume.layout !== layout) {
@@ -1803,7 +1803,7 @@ export class SizeStore {
         }
         return;
       }
-      if (current.layout(virtual) !== layout) {
+      if (current.layout(virtual, !!mode.automatic) !== layout) {
         // The layout can affect completed folders as well as cursors and entries still in the queue.
         // Restart the walk at its root so no aggregate from the previous layout reaches the store.
         const changed = new Set([...initialMounts.points, ...current.points]);
@@ -2408,7 +2408,7 @@ export class SizeStore {
       if (resume) {
         resume.mountRetry = !!mountFailure;
         if (resumable && !dirty && !fenced) {
-          if (mountFailure?.policy) resume.layout = mountFailure.policy.layout(virtual);
+          if (mountFailure?.policy) resume.layout = mountFailure.policy.layout(virtual, true);
           if (written) {
             if (resume.stamps.length === 32) resume.stamps.shift();
             resume.stamps.push(now);

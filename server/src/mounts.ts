@@ -266,7 +266,7 @@ export interface FillMountPolicy {
   excludedMount(path: string): boolean;
   points: ReadonlySet<string>;
   refresh(): Promise<FillMountPolicy | undefined>;
-  layout(root: string): string;
+  layout(root: string, automatic: boolean): string;
   sameSubvolumeMount(parent: string, child: string): boolean;
   boundary(path: string): boolean;
   device(path: string): number | undefined;
@@ -306,6 +306,30 @@ export async function fillMountPolicy(root: string, procMounts: string, kubeletP
     const m = mount(p);
     return m && JSON.stringify([m.id, m.dev, m.fsroot, m.mountpoint, m.device, m.fstype]);
   };
+  const sameSubvolume = (parent: string, child: string) => {
+    const m = mount(child);
+    return m?.fstype === "btrfs" && m === mount(parent);
+  };
+  const boundary = (p: string) => points.has(p) || !eligible(p);
+  const rejectedPath = (p: string) => runtime(p) || SYSTEM_VOLUMES.some((q) => under(p, q))
+    || HIDDEN_PREFIXES.some((q) => under(p, q));
+  /**
+   * A mount below the scan root can change the walk only when the walk can reach it. An automatic walk never enters a
+   * rejected path or a nested mount. A foreground walk never enters a nested mount on another device.
+   */
+  const reachable = (p: string, scanRoot: string, automatic: boolean) => {
+    if (!under(p, scanRoot)) return false;
+    const m = table.get(p)!;
+    if (!automatic && !eligibleMounts.has(m) && rejectedPath(p)) return false;
+    for (let parent = path.posix.dirname(p); parent !== scanRoot && under(parent, scanRoot); parent = path.posix.dirname(parent)) {
+      const nested = table.get(parent);
+      const blocked = automatic ? boundary(parent) : !!nested && !!nested.dev
+        && !!mount(path.posix.dirname(parent))?.dev && nested.dev !== mount(path.posix.dirname(parent))!.dev
+        && !sameSubvolume(path.posix.dirname(parent), parent);
+      if (blocked) return false;
+    }
+    return true;
+  };
   return {
     mounts: [...eligibleMounts],
     sourcePaths: (p) => aliases(p).slice(1),
@@ -318,13 +342,10 @@ export async function fillMountPolicy(root: string, procMounts: string, kubeletP
       const current = await fillMountPolicy(root, procMounts, kubeletPodsDir);
       return current.points.size ? current : undefined;
     },
-    layout: (scanRoot: string) => JSON.stringify([...points]
-      .filter((p) => under(p, scanRoot) || under(scanRoot, p)).sort().map(identity)),
-    sameSubvolumeMount: (parent: string, child: string) => {
-      const m = mount(child);
-      return m?.fstype === "btrfs" && m === mount(parent);
-    },
-    boundary: (p: string) => points.has(p) || !eligible(p),
+    layout: (scanRoot: string, automatic: boolean) => JSON.stringify([...points]
+      .filter((p) => under(scanRoot, p) || reachable(p, scanRoot, automatic)).sort().map(identity)),
+    sameSubvolumeMount: sameSubvolume,
+    boundary,
     device: (p: string) => {
       const expected = mount(p)?.dev;
       if (!expected) return;

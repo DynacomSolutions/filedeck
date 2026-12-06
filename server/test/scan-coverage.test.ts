@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { loadConfig } from "../src/config.ts";
 import type { Jobs } from "../src/jobs.ts";
 import { mountFill } from "../src/mount-fill.ts";
@@ -582,8 +583,123 @@ test("the mount layout for a root walk includes new nested mounts", async (t) =>
   fs.appendFileSync(table, "2 1 8:2 / /data/child rw - ext4 /dev/child rw\n");
   const current = await initial.refresh();
   assert.ok(current);
-  assert.notEqual(current.layout("/"), initial.layout("/"));
-  assert.equal(current.layout("/other"), initial.layout("/other"));
+  assert.notEqual(current.layout("/", true), initial.layout("/", true));
+  assert.equal(current.layout("/other", true), initial.layout("/other", true));
+});
+
+const KUBELET_POD = "2 1 0:30 / /var/lib/kubelet/pods/x rw - tmpfs tmpfs rw\n";
+const NESTED_BASE = "2 1 8:2 / /data rw - ext4 /dev/other rw\n";
+const NESTED_INNER = "3 2 8:3 / /data/inner/x rw - ext4 /dev/inner rw\n";
+
+/**
+ * Scan `/` with a mount line that joins the table during the walk. A fill walk stops with 409 and asks for a mount
+ * retry. A foreground walk restarts once, so it walks twice.
+ */
+async function scanWithMountChange(t: TestContext, automatic: boolean, base: string, added: string) {
+  const { dir, root, app, config } = setup();
+  t.after(() => app.close());
+  fs.mkdirSync(path.join(root, "var/lib/kubelet/pods/x"), { recursive: true });
+  fs.writeFileSync(path.join(root, "var/lib/kubelet/pods/x/file"), "pod");
+  fs.mkdirSync(path.join(root, "data/inner/x"), { recursive: true });
+  fs.writeFileSync(path.join(root, "keep"), "kept");
+  fs.mkdirSync(path.join(root, "bindme"));
+  fs.writeFileSync(path.join(root, "bindme/file"), "bound");
+  const table = path.join(dir, "mountinfo");
+  fs.writeFileSync(table, `1 0 8:1 / / rw - ext4 /dev/data rw\n${base}`);
+  const initial = await fillMountPolicy(root, config.procMounts, "");
+  fs.appendFileSync(table, added);
+  const run = { resume: { stamps: [] as number[], mountRetry: false } };
+  let sizes: SizeStore = app.sizes;
+  if (!automatic) {
+    sizes = new TestSizeStore(":memory:", { root, ttlMs: 60_000, maxEntries: 100, mountPolicy: async () => initial });
+    t.after(() => sizes.close());
+  }
+  const walk = t.mock.method(sizes as unknown as { walk(): Promise<unknown> }, "walk");
+  let result: { mountsSkipped?: number } | undefined;
+  let status: number | undefined;
+  try {
+    result = automatic
+      ? (await sizes.scanRead("/", undefined, false, undefined, undefined, undefined, {
+        policy: initial, needed: async () => true, denied: () => false, skipCurrent: true, foregroundRunning: () => false, run,
+      })).res
+      : await sizes.scan("/", undefined, true);
+  } catch (e) {
+    status = (e as { status?: number }).status;
+  }
+  return { result, status, walks: walk.mock.callCount(), mountRetry: run.resume.mountRetry };
+}
+
+for (const automatic of [true, false]) {
+  const kind = automatic ? "an automatic" : "a foreground";
+  const unchanged = (out: Awaited<ReturnType<typeof scanWithMountChange>>) => {
+    assert.ok(out.result, `finished: ${out.status}`);
+    assert.equal(out.walks, 1, "the walk ran once and never restarted");
+    assert.equal(out.mountRetry, false);
+  };
+  test(`a mount under a hidden prefix does not stop ${kind} walk of the root`, async (t) => {
+    unchanged(await scanWithMountChange(t, automatic, "", KUBELET_POD));
+  });
+
+  test(`a mount inside a nested mount that is not entered does not stop ${kind} walk`, async (t) => {
+    unchanged(await scanWithMountChange(t, automatic, NESTED_BASE, NESTED_INNER));
+  });
+
+  test(`a mount in a reachable path still stops ${kind} walk`, async (t) => {
+    const dev = mountDevice(BigInt(fs.statSync(os.tmpdir()).dev));
+    const out = await scanWithMountChange(t, automatic, "", `2 1 ${dev} /elsewhere /bindme rw - ext4 /dev/data rw\n`);
+    if (automatic) {
+      assert.equal(out.status, 409);
+      assert.equal(out.mountRetry, true);
+      return;
+    }
+    // the walk stops, restarts and skips the new bind
+    assert.equal(out.walks, 2);
+    assert.equal(out.result?.mountsSkipped, 1);
+  });
+}
+
+test("the layout ignores unreachable mounts below the scan root", async (t) => {
+  const { dir, root, app, config } = setup();
+  t.after(() => app.close());
+  const table = path.join(dir, "mountinfo");
+  fs.writeFileSync(table, `1 0 8:1 / / rw - ext4 /dev/data rw\n${NESTED_BASE}`);
+  const before = await fillMountPolicy(root, config.procMounts, "");
+  fs.appendFileSync(table, KUBELET_POD + NESTED_INNER);
+  const after = await before.refresh();
+  assert.ok(after);
+  for (const automatic of [true, false]) assert.equal(after.layout("/", automatic), before.layout("/", automatic));
+  assert.notEqual(after.layout("/data/inner", true), before.layout("/data/inner", true), "a root inside the nested mount sees it");
+});
+
+test("a mount that changes during its walk backs off and is queued again after the last try", { timeout: 5000 }, async (t) => {
+  const { dir, app, config } = setup();
+  t.after(() => app.close());
+  fs.writeFileSync(path.join(dir, "mountinfo"), "1 0 8:1 / /a rw - ext4 /dev/d rw\n");
+  const starts: number[] = [];
+  const done = deferred();
+  const reload = mountFill(config, app.jobs, app.sizes, {
+    idle: () => true,
+    onIdle() {},
+    live: () => undefined,
+    start(_p, end, _scan, run) {
+      starts.push(performance.now());
+      queueMicrotask(() => {
+        if (starts.length === 6) {
+          done.resolve();
+          return end("done");
+        }
+        if (run) run.resume.mountRetry = true;
+        end("failed");
+      });
+      return "started";
+    },
+  }, 300, 20);
+  reload();
+  await done.promise;
+  const gaps = starts.slice(1).map((at, i) => at - starts[i]!);
+  // 20 ms, 40 ms and 80 ms between the tries, then the longer wait before the queued-again try
+  assert.ok(gaps[0]! >= 18 && gaps[1]! >= 38 && gaps[2]! >= 78, `short back-off ${gaps}`);
+  assert.ok(gaps[3]! >= 290, `queued again after the last try ${gaps}`);
 });
 
 test("a timed-out fill resumes completed branches and excludes foreground pauses from its deadline", async (t) => {
