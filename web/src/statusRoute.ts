@@ -1,5 +1,5 @@
 import { storageView } from "./storageSunburst";
-import { CHANGE_KINDS, CONSUMER_KINDS, JOB_FILTERS, encodeState, type Leaf, type LeafView } from "./urlState";
+import { CHANGE_KINDS, CONSUMER_KINDS, JOB_FILTERS, workspaceUrl, type Leaf, type LeafView } from "./urlState";
 
 export { CHANGE_KINDS, CONSUMER_KINDS, JOB_FILTERS };
 
@@ -132,17 +132,17 @@ export function legacyViewUrl(pathname: string, search: string, hash: string): s
     // Node health is no panel: a node's health is in its info panel, so the link opens the node's folder panel on the Health tab
     if (route.section === "nodes" && route.node) {
       const leaf: Leaf = { kind: "leaf", id: "p1", node: route.node, path: "/", pv: { dock: "right", size: 40, tab: "props" }, pt: "health" };
-      return "/" + encodeState({ tree: leaf, active: leaf.id }) + hash;
+      return workspaceUrl({ tree: leaf, active: leaf.id }) + hash;
     }
   }
   const leaf: Leaf = { kind: "leaf", id: "p1", node: "", path: "/", view };
-  return "/" + encodeState({ tree: leaf, active: leaf.id }) + hash;
+  return workspaceUrl({ tree: leaf, active: leaf.id }) + hash;
 }
 
 /** The address of the app with only the panel of this status route open: for a link that is opened in a new tab (a click in the app changes the panel in place). */
 export function viewAddress(route: StatusRoute): string {
   const leaf: Leaf = { kind: "leaf", id: "p1", node: "", path: "/", view: viewOfRoute(route) };
-  return "/" + encodeState({ tree: leaf, active: leaf.id });
+  return workspaceUrl({ tree: leaf, active: leaf.id });
 }
 
 export function changesUrl(node: string, route: StatusRoute, since?: string): string {

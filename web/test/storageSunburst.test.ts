@@ -57,14 +57,16 @@ test("old storage links redirect into the app and keep the node, mode and slice"
   for (const [path, search] of [["/storage", "?" + query], ["/storage/", "?" + query], ["/status", "?section=storage&" + query]] as const) {
     const legacy = legacyViewUrl(path, search, "#details");
     const changed = new URL(legacy!, "https://filemanager.example");
-    assert.equal(changed.pathname, "/", path);
+    assert.equal(changed.pathname, "/views/storage/~Blue%20Room", path);
     assert.equal(changed.hash, "#details");
-    const state = decodeState(changed.search)!;
+    const state = decodeState(changed.search, changed.pathname)!;
     assert.equal(leaves(state.tree).length, 1);
     assert.deepEqual(state.tree.kind === "leaf" && state.tree.view, { kind: "storage", node: "Blue Room", mode: "read", slice: query.get("slice") });
   }
   // the node as a path segment, the old form of the status page
-  const segment = decodeState(new URL(legacyViewUrl("/status/Blue%20Room", "?section=storage", "")!, "https://x.example").search)!;
+  const segmentUrl = new URL(legacyViewUrl("/status/Blue%20Room", "?section=storage", "")!, "https://x.example");
+  assert.equal(segmentUrl.pathname, "/views/storage/~Blue%20Room");
+  const segment = decodeState(segmentUrl.search, segmentUrl.pathname)!;
   assert.deepEqual(segment.tree.kind === "leaf" && segment.tree.view, { kind: "storage", node: "Blue Room", mode: "size", slice: null });
   // addresses that are not old pages stay where they are
   assert.equal(legacyViewUrl("/", "?section=storage", ""), null);
@@ -148,7 +150,7 @@ test("the view panels carry no kiosk chrome: the app tokens only,", () => {
 test("Node health is a tab of a node's info panel; the old links and addresses open it", () => {
   const node = (path: string, search = "") => {
     const url = new URL(legacyViewUrl(path, search, "")!, "https://filemanager.example");
-    const tree = decodeState(url.search)!.tree;
+    const tree = decodeState(url.search, url.pathname)!.tree;
     return tree.kind === "leaf" ? tree : undefined;
   };
   const health = node("/status/studio", "?section=nodes")!;
@@ -208,9 +210,9 @@ test("a part that an account may not open has its own slice id, even beside a ru
 test("every old status page redirects into the app with its view, node and filters kept", () => {
   const to = (path: string, search = "") => {
     const url = new URL(legacyViewUrl(path, search, "#top")!, "https://filemanager.example");
-    assert.equal(url.pathname, "/");
+    assert.match(url.pathname, /^\/views\/(?:storage|events|jobs)(?:\/|$)/);
     assert.equal(url.hash, "#top");
-    const leaf = decodeState(url.search)!.tree;
+    const leaf = decodeState(url.search, url.pathname)!.tree;
     return leaf.kind === "leaf" ? leaf.view : undefined;
   };
   assert.deepEqual(to("/status"), { kind: "jobs", node: null });

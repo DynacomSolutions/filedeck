@@ -51,20 +51,19 @@ export function StatusJobsPanel({ snapshot, route, navigate }: {
     return route.node && route.node !== node ? [] : [node];
   });
   return (
-    <section className="status-section" aria-labelledby="status-jobs-title">
+    <div className="status-section">
       <div className="status-section-head">
         <div>
-          <h2 id="status-jobs-title">Jobs</h2>
           {!snapshot.loading && <p>{active.length - queued} in progress · {queued} queued · {recent} finished</p>}
         </div>
         <label>Show <select value={route.jobs ?? ""} onChange={(e) => navigate({ ...route, job: undefined, jobs: JOB_FILTERS.find((x) => x === e.target.value) })}>
           <option value="">All jobs</option><option value="active">Active</option><option value="recent">Recent</option><option value="failed">Failed</option>
         </select></label>
       </div>
-      {failures.length > 0 && <p className="status-message" role="status">Last update failed for {failures.join(", ")}. Previously received jobs may be out of date.</p>}
+      {failures.length > 0 && <p className="status-message" role="alert">Last update failed for {failures.join(", ")}. Previously received jobs may be out of date.</p>}
       {snapshot.loading && <p role="status">Loading jobs…</p>}
-      {!snapshot.loading && !rows.length && <p className="status-message">No jobs for this view.</p>}
-      {route.job && !snapshot.loading && !rows.some((row) => row.key === route.job) && <p className="status-message">This job is no longer available.</p>}
+      {!snapshot.loading && !rows.length && <p className="status-message" role="status">No jobs for this view.</p>}
+      {route.job && !snapshot.loading && !rows.some((row) => row.key === route.job) && <p className="status-message" role="status">This job is no longer available.</p>}
       <ul className="status-rows" aria-label="Jobs">
         {rows.map((row) => {
           const { job, key, nodes, source } = row;
@@ -92,6 +91,6 @@ export function StatusJobsPanel({ snapshot, route, navigate }: {
           );
         })}
       </ul>
-    </section>
+    </div>
   );
 }
