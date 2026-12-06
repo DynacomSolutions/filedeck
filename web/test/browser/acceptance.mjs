@@ -474,6 +474,15 @@ async function verifyPresentation(browser) {
     const dialog = page.getByRole('dialog', { name: 'Settings' });
     await dialog.waitFor({ state: 'visible' });
     await page.getByRole('heading', { name: 'Reading presentation' }).waitFor({ state: 'visible' });
+    const theme = dialog.getByRole('radiogroup', { name: 'Theme' });
+    const pageColour = dialog.getByLabel('Page colour', { exact: true });
+    const lightPageColour = await pageColour.inputValue();
+    await theme.getByRole('radio', { name: 'Dark' }).click();
+    await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
+    assert.notEqual(await pageColour.inputValue(), lightPageColour, 'theme colour inputs follow the selected theme');
+    await theme.getByRole('radio', { name: 'Light' }).click();
+    await page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
+    assert.equal(await pageColour.inputValue(), lightPageColour);
     const size = dialog.getByRole('slider', { name: 'Text size' });
     await size.fill('32');
     await page.waitForFunction(() => getComputedStyle(document.documentElement).getPropertyValue('--user-reading-size').trim() === '32px');

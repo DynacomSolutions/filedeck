@@ -16,8 +16,8 @@
 .sys-table .sys-c-num{text-align:right}
 .sys-table .sys-c-act{text-align:right;width:9rem}
 .sys-add{display:flex;flex-direction:column;gap:.5rem;max-width:30rem}
-.sys-add label{font-size:.68rem;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:var(--muted)}
-.sys-add input{width:100%;min-width:0;color:var(--fg);border:0;border-radius:var(--radius-btn);background:var(--surface-2);box-shadow:var(--shadow-1);padding:.4rem .6rem;font:inherit;font-size:.88rem}
+.sys-add label{font-size:var(--text-xs);font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:var(--muted)}
+.sys-add input{width:100%;min-width:0;color:var(--fg);border:0;border-radius:var(--radius-small);background:var(--surface-2);box-shadow:var(--shadow-1);padding:.4rem .6rem;font:inherit;font-size:var(--text-sm)}
 .sys-add .sys-row{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center}
 .sys-editor{display:flex;flex-direction:column;gap:1.2rem;max-width:42rem}
 .sys-editor .acc-title{margin:0}
@@ -26,4 +26,4 @@
 .acc-notice .acc-notice-text{flex:1 1 14rem;min-width:0}
 .acc-notice button{margin-left:auto}
 .sess-table td.sess-method{white-space:normal;overflow-wrap:anywhere;min-width:8rem}
-.sess-sub{display:block;font-size:.78rem}
+.sess-sub{display:block;font-size:var(--text-xs)}

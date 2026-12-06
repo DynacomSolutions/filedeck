@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { WHITE } from "./designTokens";
 
 export type ReadingFont = "system" | "serif" | "mono";
 
@@ -23,7 +24,7 @@ export const DEFAULT_PRESENTATION: PresentationSettings = {
 };
 
 /** Convert computed theme colours to the opaque hex format accepted by input[type=color]. */
-export function cssColourToHex(value: string, fallback = "#ffffff"): string {
+export function cssColourToHex(value: string, fallback = WHITE): string {
   const input = value.trim().toLowerCase();
   if (/^#[\da-f]{6}$/.test(input)) return input;
   if (/^#[\da-f]{3}$/.test(input)) return `#${input[1]}${input[1]}${input[2]}${input[2]}${input[3]}${input[3]}`;

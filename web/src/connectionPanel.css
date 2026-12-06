@@ -8,9 +8,9 @@
   color: var(--fg);
   background: var(--panel);
   border: 1px solid var(--border);
-  border-radius: 0.75rem;
+  border-radius: var(--radius-panel);
 }
-.connection-panel::backdrop { background: rgb(0 0 0 / 55%); }
+.connection-panel::backdrop { background: var(--dialog-scrim); }
 .connection-panel > header,
 .connection-actions,
 .connection-list li {
@@ -52,7 +52,7 @@
   margin-top: 0.75rem;
   padding: 0.75rem;
   border: 1px solid var(--border);
-  border-radius: 0.5rem;
+  border-radius: var(--radius-panel);
 }
 .connection-list { list-style: none; padding: 0; }
 .connection-list li > div { flex: 1; min-width: 0; }
