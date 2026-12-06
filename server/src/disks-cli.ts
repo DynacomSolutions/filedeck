@@ -79,7 +79,10 @@ export async function runDisks(args: string[], env: NodeJS.ProcessEnv, io: RunIo
         throw new Error("unknown node");
       }
       io.out(JSON.stringify({ at, nodes: selected, ...(omittedNodes ? { omittedNodes } : {}) }, null, 2) + "\n");
-      return omittedNodes || selected.some((node) => node.error || node.omittedMounts) ? 1 : 0;
+      const incomplete = selected.some(({ error, omittedMounts, mounts }) =>
+        error || omittedMounts || mounts.some(({ consumers }) => consumers.truncated),
+      );
+      return omittedNodes || incomplete ? 1 : 0;
     } catch (e) {
       io.err(`filedeck disks: ${(e as Error).message}\n`);
       return 1;

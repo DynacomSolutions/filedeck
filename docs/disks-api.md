@@ -10,10 +10,12 @@ Retry after the agent upgrade. The overview reports this reason on the affected 
 | Field | Value |
 |---|---|
 | `at` | Time of the overview in Unix milliseconds. |
+| `omittedNodes` | Number of nodes that did not fit in the response. Present only when greater than zero. |
 | `nodes[]` | One entry per visible machine. Network sources do not appear. |
 | `nodes[].node` | Configured machine name. |
 | `nodes[].state` | `ok` if at least one mount has current capacity and recent history. Otherwise `no data`. |
 | `nodes[].error` | Optional reason when the agent or part of its data is unavailable. An offline node has an empty mount list. |
+| `nodes[].omittedMounts` | Number of mounts that exceeded the mount, time or response limits for this node. Present only when greater than zero. |
 | `nodes[].mounts[]` | Local data mounts from the grouped mount list. The hub excludes network mounts, pseudo-filesystems and grouped runtime mounts. |
 | `nodes[].cleanup` | Empty list. The cleanup data source is not wired yet. |
 | `nodes[].mac` | `null` on `macbook-m3-max` only. The Mac metrics source is not wired yet. |
@@ -46,3 +48,7 @@ The agent marks a row stale if it predates watcher coverage, has no coverage or 
 `truncated` indicates that the permission-filtered lookup reached its read limit before it could complete the ranking.
 
 Run `filedeck disks --overview [node]` to print the same report as JSON. The CLI uses the hub for all rows, including stored sizes.
+
+For an overview, exit code 0 means the report is complete. Exit code 1 means the report failed or is partial, truncated or has omissions.
+Exit code 2 means the command arguments are invalid or the token is missing.
+The JSON keeps `consumers.truncated` and both omission counts when present.

@@ -516,17 +516,37 @@ test("the CLI requests the overview once through the hub", async () => {
     fetch: async (url) => {
       assert.equal(String(url), "https://example.test" + DISKS_PATH);
       requests++;
-      return Response.json({ at: when, nodes: [{ node: "hq" }, { node: "eu4" }] });
+      return Response.json({ at: when, nodes: [{ node: "hq", mounts: [] }, { node: "eu4", mounts: [] }] });
     },
     now: () => when, sleep: async () => {}, out: (s) => { output += s; }, err: assert.fail,
   });
   assert.equal(code, 0);
   assert.equal(requests, 1);
-  assert.deepEqual(JSON.parse(output), { at: when, nodes: [{ node: "hq" }] });
+  assert.deepEqual(JSON.parse(output), { at: when, nodes: [{ node: "hq", mounts: [] }] });
+});
+
+test("the CLI keeps a truncated ranking in JSON and exits with code 1", async () => {
+  const report = {
+    at: when,
+    nodes: [{
+      node: "hq",
+      mounts: [{
+        path: "/data",
+        consumers: { state: "stored", children: [consumer("/data/dir")], largestChildChildren: [], truncated: true },
+      }],
+    }],
+  };
+  let output = "";
+  const code = await runDisks(["--overview"], { FILEDECK_URL: "https://example.test", FILEDECK_TOKEN: "token" }, {
+    fetch: async () => Response.json(report),
+    now: () => when, sleep: async () => {}, out: (s) => { output += s; }, err: assert.fail,
+  });
+  assert.equal(code, 1);
+  assert.deepEqual(JSON.parse(output), report);
 });
 
 test("the CLI reports omissions and distinguishes omitted nodes from unknown nodes", async () => {
-  const report = { at: when, nodes: [{ node: "hq" }], omittedNodes: 1 };
+  const report = { at: when, nodes: [{ node: "hq", mounts: [] }], omittedNodes: 1 };
   for (const [node, message] of [[undefined, ""], ["eu4", "node eu4 was omitted from the overview"], ["typo", "unknown node"]] as const) {
     const requests: string[] = [];
     let output = "";
