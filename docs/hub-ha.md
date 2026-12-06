@@ -176,6 +176,8 @@ Keep the original files, companions and final snapshots. Use an import ledger wi
 - Use startup probes on the client listeners. Warm `/readyz` must render the shell and check the schema, the connection to the writable pooler and vault reads without writing data.
 - Keep liveness on `/healthz` on the client listener. Use `/mcp/healthz` with the MCP listener enabled. Database failure must not trigger a liveness restart.
 - On SIGTERM, fail readiness immediately and stop taking new work. Close reconnectable streams, stop the sampler, drain in-flight requests and release database resources.
+- Before startup admits requests, SIGTERM cancels listener setup and exits with code 0 after cleanup.
+- If SQLite is migrating the vault, let its synchronous transaction finish before processing SIGTERM. A migration error rolls back the transaction.
 - Use the kubelet grace period as a ceiling. Use no fixed sleep in the drain. Keep the private MCP listener in the same drain sequence.
 - In HA mode, give admitted requests, compares and MCP calls up to 80 s to finish.
 - Send the final SSE reconnect frame when the web drain finishes. Close sockets still open at 85 s and exit by 95 s after SIGTERM.

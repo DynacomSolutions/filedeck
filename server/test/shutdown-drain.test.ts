@@ -13,6 +13,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { DatabaseSync } from "node:sqlite";
 import { CompareSession } from "../src/cmp-engine.ts";
 import { registerHubDiff } from "../src/diff-hub.ts";
 import { VaultSwitch, VaultWriteFailed } from "../src/vault-switch.ts";
@@ -185,6 +186,86 @@ test("agent SIGTERM withdraws readiness for all pipelined probes on an active co
   assert.deepEqual([...replies.matchAll(/HTTP\/1\.1 (\d+)/g)].map((match) => match[1]), ["200", "503", "503"]);
   assert.deepEqual(await exited, [0, null], errors);
 });
+
+for (const phase of ["vault migration", "listener setup"]) {
+  test(`hub SIGTERM during ${phase} exits cleanly before serving`, { timeout: 30_000 }, async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "filedeck-startup-drain-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const vault = join(dir, "vault.sqlite");
+    const migrating = phase === "vault migration";
+    if (migrating) {
+      const db = new DatabaseSync(vault);
+      db.exec(`
+        CREATE TABLE entries (
+          id TEXT PRIMARY KEY, node TEXT, scope TEXT, path TEXT, fid TEXT,
+          remembered INTEGER, created INTEGER, last_used INTEGER, blob BLOB
+        );
+        INSERT INTO entries VALUES ('old-entry', 'n', 'archive', '/x', NULL, 1, 0, 0, X'01');
+      `);
+      db.close();
+    }
+
+    const preload = `
+      import { Server } from "node:net";
+      import { DatabaseSync } from "node:sqlite";
+      const listen = Server.prototype.listen;
+      Server.prototype.listen = function (...args) {
+        console.log("web listen called");
+        if (!${migrating}) process.kill(process.pid, "SIGTERM");
+        return listen.apply(this, args);
+      };
+      if (${migrating}) {
+        const exec = DatabaseSync.prototype.exec;
+        DatabaseSync.prototype.exec = function (sql) {
+          const result = exec.call(this, sql);
+          if (sql === "BEGIN IMMEDIATE") {
+            console.log("migration transaction started");
+            process.kill(process.pid, "SIGTERM");
+          }
+          return result;
+        };
+      }
+    `;
+    const child = spawn(process.execPath, ["--import", "tsx", "--import", `data:text/javascript,${encodeURIComponent(preload)}`, "src/main.ts"], {
+      cwd: join(import.meta.dirname, ".."),
+      env: {
+        PATH: process.env.PATH,
+        FILEDECK_MODE: "hub",
+        FILEDECK_HOST: "127.0.0.1",
+        FILEDECK_HUB_HA_DRAIN: "1",
+        FILEDECK_VAULT_FILE: vault,
+        FILEDECK_VAULT_KEY: "test-key-long-enough-for-the-startup-vault",
+        FILEDECK_JOBS_FILE: join(dir, "jobs.sqlite"),
+        FILEDECK_PUSH_FILE: join(dir, "push.sqlite"),
+        XDG_STATE_HOME: dir,
+        PORT: "0",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let output = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => { output += chunk; });
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => { output += chunk; });
+    const exited = once(child, "close");
+    t.after(async () => {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      await exited;
+    });
+    const status = await exited;
+    assert.deepEqual(status, [0, null], output);
+    assert.doesNotMatch(output, /filedeck hub listening/);
+    if (migrating) {
+      assert.match(output, /migration transaction started/);
+      assert.doesNotMatch(output, /web listen called/);
+      const db = new DatabaseSync(vault, { readOnly: true });
+      t.after(() => db.close());
+      assert.equal(db.prepare("PRAGMA integrity_check").get()?.integrity_check, "ok");
+      assert.equal(db.prepare("SELECT owner FROM entries WHERE id = 'old-entry'").get()?.owner, null);
+      assert.equal(db.prepare("SELECT name FROM sqlite_schema WHERE name = 'entries_key'").get()?.name, "entries_key");
+    } else {
+      assert.match(output, /web listen called/);
+    }
+  });
+}
 
 for (const mcpStarting of [false, true]) {
   test(mcpStarting
