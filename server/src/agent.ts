@@ -147,11 +147,12 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
     }
   });
   app.use("*", agentUser(cfg, auditSink, debugOpen)); // with auth on: a valid signed user header, or 401
-  // These routes enforce the signed caller's permissions when sign-in is on.
-  for (const route of ["/api/mounts", "/api/fs/stat", "/api/du"]) {
+  // The worker confirms stat itself. These routes confirm successful checks here.
+  for (const route of ["/api/mounts", "/api/du"]) {
     app.use(route, async (c, next) => {
       await next();
-      if (c.req.method === "GET" && c.res.ok && c.get("user")) c.header(DISK_ACCESS_HEADER, "1");
+      const user = c.get("user");
+      if (c.req.method === "GET" && c.res.ok && user && user.asRoot !== true) c.header(DISK_ACCESS_HEADER, "1");
     });
   }
   app.use("*", requestGuard({ maxEdit: cfg.maxEdit, audit: { who: `agent:${cfg.node}`, sink: auditSink } }));

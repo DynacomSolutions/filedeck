@@ -65,6 +65,18 @@ The diagnostics use their own view routes. See [Disk pressure](disk-pressure.md)
 The TypeScript agent sends the group header after it applies the restricted view. A full report or a failure before the filter finishes carries no confirmation.
 The Rust agent cannot confirm the account's permissions. Its restricted group replies carry no confirmation, so the hub gives a retryable 503.
 
+### Agent routes that send confirmation
+
+| TypeScript agent route | When the agent sends `x-filedeck-disk-access: 1` |
+|---|---|
+| `GET /api/mounts` | On a successful signed account read with Act as root off. The internal capacity sampler gets no confirmation. |
+| `GET /api/du` | On a successful signed account read with Act as root off, after the folder size route checks the account's access. |
+| `GET /api/fs/stat` | On 200, 403 or 404 from the account worker after it applies the caller's access rules. |
+| `GET /api/groups` | On a successful restricted view after the agent applies the account's folder checks. |
+
+The stat worker can confirm both a missing path and a refusal. A rejection during sign-in, account lookup, worker start or routing carries no stat confirmation.
+For stat, mounts and folder sizes, an Act as root call needs no confirmation. A bearer-only TypeScript or Rust agent supplies no proof of the caller's access.
+
 ## Response
 
 | Field | Value |

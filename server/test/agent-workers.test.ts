@@ -9,6 +9,8 @@ import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import { createAgent } from "../src/agent.ts";
 import { loadConfig } from "../src/config.ts";
+import { DISK_ACCESS_HEADER } from "../src/disk-history-types.ts";
+import { createWorkerApp } from "../src/worker.ts";
 import { signClaim, USER_HEADER, type UserClaim } from "../src/auth/identity.ts";
 import { accountWorkers, isRootRoute, makeWorkerSpecs, workerGate, workerKey } from "../src/agent-workers.ts";
 import { landlockRoots } from "../src/account-dirs.ts";
@@ -858,6 +860,32 @@ test("the worker's answer head is not trusted", async () => {
   }
   assert.equal(r.headers.get("x-kept"), "yes");
   assert.equal(r.headers.get("content-type"), "text/plain");
+});
+
+test("stat confirms worker decisions but omits confirmation when the gate cannot reach a worker", async (t) => {
+  const worker = createWorkerApp(loadConfig({ FILEDECK_ROOT: tmp }));
+  t.after(() => (worker as unknown as { close(): Promise<void> }).close());
+  const g = gateApp({
+    fetch: async (_spec, req) => {
+      assert.equal(req.headers.get(DISK_ACCESS_HEADER), null);
+      const path = new URL(req.url).searchParams.get("path");
+      if (path === "/worker-gone") throw new WorkerGone();
+      if (path === "/worker-error") throw new Error("worker error");
+      return worker.request(req);
+    },
+  });
+  const stat = (path: string, name = "alice") =>
+    g.call(`/api/fs/stat?path=${path}`, { claim: sys(name), headers: { [DISK_ACCESS_HEADER]: "1" } });
+  for (const [path, status] of [["/.filedeck-trash", 403], ["/missing", 404], ["/a.txt", 200]] as const) {
+    const res = await stat(path);
+    assert.equal(res.status, status);
+    assert.equal(res.headers.get(DISK_ACCESS_HEADER), "1", path);
+  }
+  for (const [path, name, status] of [["/a.txt", "bob", 403], ["/worker-error", "alice", 500], ["/worker-gone", "alice", 503]] as const) {
+    const res = await stat(path, name);
+    assert.equal(res.status, status);
+    assert.equal(res.headers.get(DISK_ACCESS_HEADER), null, path);
+  }
 });
 
 test("the gate's answers: pool full, worker gone, worker error, lookup failed", async () => {
