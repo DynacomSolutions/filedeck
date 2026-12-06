@@ -1,0 +1,2 @@
+{"_time":"2026-12-05T23:55:01.085261921Z","node":"hq0","unit":"k3s-agent","_msg":"I1205 23:55:01.085000 427 image_gc_manager.go:529] \"Removing image to free bytes\" imageID=\"sha256:abc\" size=67108864 runtimeHandler=\"\""}
+{"_time":"2026-12-05T23:30:00Z","node":"hq0","unit":"systemd-journald","_msg":"Vacuuming done, freed 16.5M of archived journals from /var/log/journal/test."}

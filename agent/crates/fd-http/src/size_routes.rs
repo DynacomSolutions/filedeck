@@ -17,7 +17,9 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxPath, RawQuery, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use fd_store::{DuEntry, EntryType, Row, StoreError, clean_virtual, now_ms, resolve_read};
+use fd_store::{
+    DuEntry, EntryType, PartialView, Row, StoreError, clean_virtual, now_ms, resolve_read,
+};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -27,6 +29,7 @@ use crate::jobs::{JobSnapshot, Origin, State as JobState};
 use crate::json_error;
 use crate::sizes::{DuOut, DuRun, Sizes, lock};
 use crate::state::AppState;
+use crate::watching::Watching;
 
 /// A failure with its status.
 pub(crate) struct ApiError(u16, String);
@@ -99,11 +102,19 @@ fn top_consumers(
         .store
         .get(virtual_path)?
         .is_some_and(|row| row.scanned_at > 0 && row.dev == dev && row.ino == stat.ino() as f64);
+    const PASSWD_LIMIT: usize = 1024 * 1024;
     let mut passwd = String::new();
     if let Ok(fd) = fd_fs::resolve_read(root, "/etc/passwd").and_then(|r| r.open_read()) {
         let file = fs::File::from(fd);
-        if file.metadata().is_ok_and(|m| m.is_file()) {
-            let _ = file.take(1024 * 1024).read_to_string(&mut passwd);
+        if file
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() <= PASSWD_LIMIT as u64)
+            && !file
+                .take(PASSWD_LIMIT as u64 + 1)
+                .read_to_string(&mut passwd)
+                .is_ok_and(|bytes| bytes <= PASSWD_LIMIT)
+        {
+            passwd.clear();
         }
     }
     let mut names = HashMap::new();
@@ -115,23 +126,19 @@ fn top_consumers(
     }) {
         names.entry(uid).or_insert(name);
     }
-    let watch = sizes.store.watch_view();
     let to_entry = |row: Row| {
-        let fd = fd_fs::resolve_read(root, &row.path)
-            .and_then(|r| r.open_dir())
-            .ok()?;
-        let stat = fs::File::from(fd).metadata().ok();
+        let stat = fd_fs::resolve_read(root, &row.path)
+            .ok()
+            .filter(|r| r.virtual_path == row.path)
+            .and_then(|r| r.open_dir().ok())
+            .and_then(|fd| fs::File::from(fd).metadata().ok());
         let same = stat
             .as_ref()
             .filter(|m| m.dev() as f64 == row.dev && m.ino() as f64 == row.ino);
         let owner = same.map(|m| json!({"uid": m.uid(), "name": names.get(&m.uid())}));
-        let stale = row.ver == 0
-            || watch
-                .as_ref()
-                .is_none_or(|w| !w.covers(&row.path) || row.scanned_at < w.watched_since())
-            || same.is_none_or(|m| {
-                m.mtime() as f64 * 1000.0 + m.mtime_nsec() as f64 / 1e6 != row.mtime_ms
-            });
+        let stale = same.is_none_or(|m| {
+            m.mtime() as f64 * 1000.0 + m.mtime_nsec() as f64 / 1e6 != row.mtime_ms
+        }) || !sizes.vouches(&row.path);
         Some(json!({
             "path": row.path, "bytes": row.tot.disk, "scannedAt": row.scanned_at,
             "mtime": row.mtime_ms, "owner": owner, "stale": stale,
@@ -167,6 +174,8 @@ struct Head {
     stale: bool,
     age_ms: Option<i64>,
     refresh_job_id: Option<String>,
+    partial: Option<(f64, HashMap<String, String>)>,
+    cache_repair: Option<Arc<Watching>>,
 }
 
 struct DuView {
@@ -196,6 +205,13 @@ fn age_of(top: &Row) -> Option<i64> {
 }
 
 type After = Box<dyn FnOnce() -> bool + Send>;
+
+fn missing(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
+}
 
 /// The answer, streamed from the store as it is read: the agent never holds a whole answer, whatever its size.
 /// `{path, cached, watched, entries: [...], truncated, partial?, stale?, error?}`. `recheck` runs after the last entry
@@ -249,19 +265,54 @@ fn answer_tree(
             Ok(())
         };
         let mut found = false;
+        let mut repairs = HashMap::new();
+        let mut probes = 0;
+        let policy = sizes.fill_policy();
         let r = {
             let mut sink = buf.clone();
             buf.clear();
-            let out = sizes.store.tree_each(
-                &virtual_path,
-                view.depth,
-                view.all,
-                view.one_file_system,
-                &mut |e| {
-                    found = true;
-                    put(e, &mut sink)
-                },
-            );
+            let mut collect = |e: DuEntry| {
+                found = true;
+                if head.cache_repair.is_some()
+                    && probes < 1024
+                    && !e.partial
+                    && matches!(e.kind, EntryType::Dir | EntryType::Mount)
+                    && let Some(scanned_at) = e.scanned_at
+                {
+                    probes += 1;
+                    let evidence = fd_store::RepairEvidence {
+                        path: e.path.clone(),
+                        scanned_at,
+                        mount: policy.mount(&e.path).cloned(),
+                    };
+                    if let Ok(Some(p)) = sizes.store.repair_target(&policy, &evidence) {
+                        repairs.insert(p, evidence);
+                    }
+                }
+                put(e, &mut sink)
+            };
+            let out = if let Some((dev, walks)) = &head.partial {
+                sizes.store.partial_tree_each(
+                    &virtual_path,
+                    PartialView {
+                        depth: view.depth,
+                        all: view.all,
+                        one_file_system: view.one_file_system,
+                        dev: *dev,
+                        walks,
+                    },
+                    &mut collect,
+                )
+            } else {
+                sizes.store.tree_each_with_policy(
+                    &virtual_path,
+                    view.depth,
+                    view.all,
+                    view.one_file_system,
+                    Some(&policy),
+                    &mut collect,
+                )
+            };
             buf = sink;
             out
         };
@@ -270,7 +321,7 @@ fn answer_tree(
         }
         let tail: Value = match r {
             Ok(end) if found => {
-                let stale = head.stale || recheck.is_some_and(|f| !f());
+                let stale = head.stale || !repairs.is_empty() || recheck.is_some_and(|f| !f());
                 let mut m = Map::new();
                 m.insert("truncated".into(), json!(end.truncated));
                 if end.partial {
@@ -278,6 +329,11 @@ fn answer_tree(
                 }
                 if stale {
                     m.insert("stale".into(), json!(true));
+                }
+                if let Some((_, walks)) = &head.partial {
+                    let mut paths: Vec<_> = walks.keys().collect();
+                    paths.sort();
+                    m.insert("blockedBy".into(), json!(paths));
                 }
                 Value::Object(m)
             }
@@ -290,6 +346,11 @@ fn answer_tree(
         buf.push_str("],");
         buf.push_str(&text[1..]);
         let _ = tx.blocking_send(Ok(Bytes::from(buf)));
+        if let Some(w) = head.cache_repair
+            && !repairs.is_empty()
+        {
+            w.repair_cached_sizes(repairs);
+        }
     });
     let mut res = Response::new(Body::from_stream(ReceiverStream::new(rx)));
     res.headers_mut().insert(
@@ -369,8 +430,13 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
         }
     }
     let r = resolve_read(&sizes.root, q.get("path").map_or("/", String::as_str))?;
-    let stat = fs::metadata(&r.real).map_err(StoreError::from)?;
-    if !stat.is_dir() {
+    let cached_only = flag(q.get("cachedOnly"));
+    let stat = match fs::metadata(&r.real) {
+        Ok(stat) => Some(stat),
+        Err(e) if missing(&e) && cached_only && !flag(q.get("children")) => None,
+        Err(e) => return Err(StoreError::from(e).into()),
+    };
+    if stat.as_ref().is_some_and(|s| !s.is_dir()) {
         return Err(ApiError::bad("not a directory"));
     }
     let all = flag(q.get("all"));
@@ -395,6 +461,26 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
     }
     let virtual_path = r.virtual_path;
     let persistent = sizes.store.persistent();
+    let Some(stat) = stat else {
+        let Some(top) = sizes.store.tree_top(&virtual_path)? else {
+            return Err(ApiError(404, "no such file or directory".into()));
+        };
+        return Ok(answer_tree(
+            &sizes,
+            virtual_path,
+            view,
+            Head {
+                cached: persistent,
+                watched: false,
+                stale: true,
+                age_ms: age_of(&top),
+                refresh_job_id: None,
+                partial: None,
+                cache_repair: Some(Arc::clone(&state.inner.watching)),
+            },
+            None,
+        ));
+    };
 
     if flag(q.get("topConsumers")) {
         if !flag(q.get("cachedOnly")) || fresh || all || flag(q.get("children")) {
@@ -403,10 +489,16 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
             ));
         }
         let root = state.inner.fs_root.clone();
-        let answer =
-            tokio::task::spawn_blocking(move || top_consumers(&sizes, &root, &virtual_path, &stat))
-                .await
-                .map_err(|_| ApiError(500, "internal error".into()))??;
+        let answer = tokio::task::spawn_blocking(move || {
+            if !sizes.store.damaged()
+                && let Ok(answer) = top_consumers(&sizes, &root, &virtual_path, &stat)
+            {
+                return answer;
+            }
+            json!({"state": "unavailable", "children": [], "largestChildChildren": [], "truncated": false})
+        })
+        .await
+        .map_err(|_| ApiError(500, "internal error".into()))?;
         return Ok(json_response(StatusCode::OK, &answer));
     }
 
@@ -451,8 +543,46 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
         ));
     }
 
-    // cachedOnly=1: stored rows only. Never scans, never waits; 204 when the folder is not stored.
-    if flag(q.get("cachedOnly")) {
+    let running = sizes.jobs.running_scan_paths(cached_only);
+    if !running.is_empty() {
+        let aliases = fd_fs::scan_aliases(&sizes.root, &view.mount_source);
+        let prefix = if virtual_path == "/" {
+            "/".to_owned()
+        } else {
+            format!("{virtual_path}/")
+        };
+        let walks: HashMap<_, _> = running
+            .into_iter()
+            .filter(|p| p != &virtual_path)
+            .filter_map(|p| {
+                aliases(&p)
+                    .into_iter()
+                    .find(|a| a != &virtual_path && a.starts_with(&prefix))
+                    .map(|a| (a, p))
+            })
+            .collect();
+        if !walks.is_empty() {
+            let watched = sizes.store.covers(&virtual_path);
+            return Ok(answer_tree(
+                &sizes,
+                virtual_path,
+                view,
+                Head {
+                    cached: persistent,
+                    watched,
+                    stale: true,
+                    age_ms: None,
+                    refresh_job_id: None,
+                    partial: Some((stat.dev() as f64, walks)),
+                    cache_repair: None,
+                },
+                None,
+            ));
+        }
+    }
+
+    // cachedOnly=1 reads stored rows without a walk lock. It reports stale rows to the idle fill.
+    if cached_only {
         let Some(top) = sizes.store.tree_top(&virtual_path)? else {
             return Ok(StatusCode::NO_CONTENT.into_response());
         };
@@ -474,6 +604,8 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
                 stale: !vouched,
                 age_ms: age_of(&top),
                 refresh_job_id: None,
+                partial: None,
+                cache_repair: Some(Arc::clone(&state.inner.watching)),
             },
             recheck,
         ));
@@ -498,6 +630,8 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
                     stale: false,
                     age_ms: age_of(top),
                     refresh_job_id: None,
+                    partial: None,
+                    cache_repair: None,
                 },
                 Some(Box::new(move || s2.vouches(&vp))),
             ));
@@ -536,6 +670,8 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
                     stale: true,
                     age_ms: age_of(stored),
                     refresh_job_id,
+                    partial: None,
+                    cache_repair: None,
                 },
                 None,
             ));
@@ -554,6 +690,8 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
                     stale: true,
                     age_ms: None,
                     refresh_job_id: None,
+                    partial: None,
+                    cache_repair: None,
                 },
                 None,
             ));
@@ -684,6 +822,8 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
             stale,
             age_ms: None,
             refresh_job_id: None,
+            partial: None,
+            cache_repair: None,
         },
         Some(Box::new(move || {
             !s2.locks.busy_since(&vp, mark) && !s2.store.marked_since(&vp, t0)
@@ -807,5 +947,49 @@ pub(crate) async fn job_dismiss(
         json_response(StatusCode::OK, &json!({"ok": true}))
     } else {
         json_error(StatusCode::NOT_FOUND, "not found or still active")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fd_core::Config;
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn explicit_du_queues_while_an_automatic_ancestor_waits() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap();
+        fs::create_dir_all(path.join("data/child")).unwrap();
+        let config = Config::load(
+            &|k| match k {
+                "FILEDECK_ROOT" => Some(path.to_string_lossy().into_owned()),
+                "FILEDECK_INDEX_DIR" => Some(path.join("index").to_string_lossy().into_owned()),
+                "FILEDECK_AGENT_TOKEN" => Some("test-agent-token".to_owned()),
+                "FILEDECK_DU_WAIT_MS" => Some("0".to_owned()),
+                _ => None,
+            },
+            None,
+        )
+        .unwrap();
+        let state = AppState::new(&config, crate::state::Ready::default());
+        let sizes = state.inner.sizes.as_ref().unwrap();
+        sizes
+            .store
+            .scan_read("/data/child", &fd_store::Ctl::default(), true, 0)
+            .unwrap();
+        let mut held = sizes.locks.request("/data");
+        held.ready().await;
+        let fill = sizes.start_fill_scan("/data", None, None, None, Arc::default());
+        let id = fill["id"].as_str().unwrap();
+        assert_eq!(sizes.jobs.snapshot(id).unwrap().state, JobState::Queued);
+        let answer = du(
+            State(state.clone()),
+            RawQuery(Some("path=/data/child".to_owned())),
+        )
+        .await;
+        assert_eq!(answer.status(), StatusCode::ACCEPTED);
+        assert_eq!(sizes.jobs.snapshot(id).unwrap().state, JobState::Canceled);
+        assert!(sizes.live_scan("/data/child", false).is_some());
     }
 }

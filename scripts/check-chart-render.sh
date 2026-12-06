@@ -1,13 +1,313 @@
 #!/usr/bin/env bash
-# Render checks for the agent index volume: the default hostPath is unchanged, and a node can set its own.
+# Render checks for the FileDeck chart. Pass a baseline chart path to compare SQLite manifests.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # index_path reads all input: an early awk exit would make helm die of SIGPIPE under pipefail
 index_path() { awk '/- name: index$/ {f=1; next} f && /mountPath:/ {f=0} f && /path:/ {if (!done) print $2; done=1}'; }
 
-default=$(helm template t k8s | index_path)
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+defaults=$(helm template t k8s)
+if [[ $# -gt 0 ]]; then
+  compare_manifests() {
+    helm template t "$1" "${@:2}" > "$work/main.yaml"
+    helm template t k8s "${@:2}" > "$work/chart.yaml"
+    diff -u "$work/main.yaml" "$work/chart.yaml"
+  }
+  compare_manifests "$1"
+  # Exercise the production SQLite placement and MCP listener with public test values.
+  compare_manifests "$1" --namespace dynacom --set-string 'hub.nodeSelector.kubernetes\.io/hostname=hq0' \
+    --set hub.mcp.enabled=true --set hub.mcp.tls.secretName=mcp-tls \
+    --set vaultCheck.existingClaim=filedeck-vault
+  echo "Default and production fixture manifests match the baseline"
+  if [[ $# -eq 2 ]]; then
+    compare_manifests "$1" --namespace dynacom -f "$2"
+    echo "Production values manifest matches the baseline"
+  fi
+fi
+default=$(printf '%s\n' "$defaults" | index_path)
 test "$default" = "/var/lib/filedeck" || { echo "default index hostPath is $default"; exit 1; }
+
+# Check default SQLite storage, single-replica Postgres, and Postgres with two replicas.
+postgres=(--set hub.store.type=postgres
+  --set hub.store.postgres.urlSecret.name=runtime-login --set hub.store.postgres.urlSecret.key=url
+  --set hub.store.postgres.caSecret.name=pooler-ca --set hub.store.postgres.caSecret.key=ca)
+check_hub_store() {
+  python3 -c '
+import sys, yaml
+mode, count = sys.argv[1], int(sys.argv[2])
+docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
+dep = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "filedeck-hub")
+spec = dep["spec"]
+pod = spec["template"]["spec"]
+container = pod["containers"][0]
+env = {e["name"]: e.get("value") for e in container["env"]}
+volumes = {v["name"]: v for v in pod["volumes"]}
+mounts = {m["name"]: m for m in container["volumeMounts"]}
+pvcs = [d for d in docs if d["kind"] == "PersistentVolumeClaim"]
+pdbs = [d["spec"] for d in docs if d["kind"] == "PodDisruptionBudget"]
+policy = next((d for d in docs if d["kind"] == "NetworkPolicy" and d["metadata"]["name"] == "filedeck-hub"), None)
+assert spec["replicas"] == count
+assert pod["terminationGracePeriodSeconds"] == 120
+for probe, path in [("readinessProbe", "/readyz"), ("livenessProbe", "/healthz"), ("startupProbe", "/healthz")]:
+    assert container[probe]["httpGet"] == {"path": path, "port": "http"}
+assert all("hostPath" not in v for v in volumes.values())
+if mode == "sqlite":
+    assert "FILEDECK_HUB_STORE" not in env
+    assert "FILEDECK_VAULT_PEER_URL" in env and "FILEDECK_VAULT_FILE" in env
+    assert len(pvcs) == 1 and volumes["vault"]["persistentVolumeClaim"]["claimName"] == pvcs[0]["metadata"]["name"]
+    assert mounts["vault"]["mountPath"] == "/var/lib/filedeck-vault"
+    assert "preStop" in container["lifecycle"]
+    assert "podAffinity" in pod["affinity"] and not pdbs
+    assert policy is None
+else:
+    assert not pvcs and "vault" not in mounts and "vault" not in volumes
+    assert not any("persistentVolumeClaim" in v for v in volumes.values())
+    assert not any(d["kind"] == "Job" and d["metadata"]["name"] == "filedeck-vault-check" for d in docs)
+    assert "podAffinity" not in pod.get("affinity", {})
+    assert "FILEDECK_VAULT_PEER_URL" not in env and "FILEDECK_VAULT_FILE" not in env
+    assert env["FILEDECK_HUB_STORE"] == "postgres"
+    assert env["FILEDECK_POSTGRES_URL_FILE"] == "/var/run/filedeck/postgres/url"
+    assert env["FILEDECK_POSTGRES_CA_FILE"] == "/var/run/filedeck/postgres/ca.crt"
+    assert mounts["postgres"] == {"name": "postgres", "mountPath": "/var/run/filedeck/postgres", "readOnly": True}
+    assert volumes["postgres"]["projected"]["sources"] == [
+        {"secret": {"name": "runtime-login", "items": [{"key": "url", "path": "url"}]}},
+        {"secret": {"name": "pooler-ca", "items": [{"key": "ca", "path": "ca.crt"}]}},
+    ]
+    if count == 1:
+        assert "lifecycle" not in container
+        assert "FILEDECK_HUB_HA_DRAIN" not in env
+        assert not pdbs and "topologySpreadConstraints" not in pod
+        assert policy is None
+    else:
+        assert env["FILEDECK_HUB_HA_DRAIN"] == "1"
+        selector = spec["selector"]
+        required = "requiredDuringSchedulingIgnoredDuringExecution"
+        hostname = "kubernetes.io/hostname"
+        assert pod["affinity"]["nodeAffinity"][required]["nodeSelectorTerms"] == [
+            {"matchExpressions": [{"key": hostname, "operator": "In", "values": ["hq", "hq0", "hq1"]}]}
+        ]
+        assert pod["affinity"]["podAntiAffinity"][required] == [{"labelSelector": selector, "topologyKey": hostname}]
+        spread, = pod["topologySpreadConstraints"]
+        assert spread["labelSelector"] == selector and spread["topologyKey"] == hostname
+        assert spread["matchLabelKeys"] == ["pod-template-hash"]
+        assert spread["maxSkew"] == 1 and spread["whenUnsatisfiable"] == "DoNotSchedule"
+        assert pdbs == [{"minAvailable": 1, "unhealthyPodEvictionPolicy": "AlwaysAllow", "selector": selector}]
+        assert spec["strategy"] == {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 1, "maxUnavailable": 0}}
+        assert policy["spec"]["podSelector"] == selector
+        metrics, = [rule for rule in policy["spec"]["ingress"] if rule["ports"][0]["port"] == "metrics"]
+        assert all("namespaceSelector" in peer for peer in metrics["from"])
+' "$@"
+}
+printf '%s\n' "$defaults" | check_hub_store sqlite 1
+helm template t k8s --set vault.persistence.protectFromPruning=true -s templates/vault-pvc.yaml |
+  awk '/argocd\.argoproj\.io\/sync-options: Prune=false,Delete=false$/ {found=1} END {exit !found}'
+expect_hub_error() {
+  local expected=$1 chart_path=$2 output
+  shift 2
+  if output=$(helm template t "$chart_path" "$@" 2>&1) || [[ "$output" != *"$expected"* ]]; then
+    printf 'Expected chart error: %s\n%s\n' "$expected" "$output" >&2
+    exit 1
+  fi
+}
+expect_hub_error 'hub.replicas >= 2 requires hub.store.type=postgres' k8s --set hub.replicas=2
+for bad in typo 0 -1 1.5 true 2147483648; do
+  expect_hub_error 'hub.replicas must be a positive integer' k8s --set "hub.replicas=$bad"
+done
+
+gate_error='Postgres mode is disabled until the server supports it.'
+old_override=hub.store.postgres.allowUnsupportedImageForRenderTests
+expect_hub_error "$gate_error" k8s --set hub.store.type=postgres
+expect_hub_error "$gate_error" k8s "${postgres[@]}"
+for tag in 0.13.0 latest "" 0.14.0; do
+  expect_hub_error "$gate_error" k8s "${postgres[@]}" --set hub.replicas=2 \
+    --set "image.tag=$tag" --set "$old_override=true"
+done
+expect_hub_error "$gate_error" k8s "${postgres[@]}" --set-string "$old_override=true"
+
+# Check that a metadata-only release cannot open the gate. Then enable it in this copy for HA tests.
+future_chart="$work/future-chart"
+cp -R k8s "$future_chart"
+sed 's/^version:.*/version: 0.14.0/; s/^appVersion:.*/appVersion: "0.14.0"/' \
+  k8s/Chart.yaml > "$future_chart/Chart.yaml"
+expect_hub_error "$gate_error" "$future_chart" "${postgres[@]}" --set image.tag=
+expect_hub_error "$gate_error" "$future_chart" "${postgres[@]}" --set image.tag= --set "$old_override=true"
+sed 's/\$postgresServerSupported := false/\$postgresServerSupported := true/' \
+  k8s/templates/_helpers.tpl > "$future_chart/templates/_helpers.tpl"
+
+helm template t "$future_chart" "${postgres[@]}" | check_hub_store postgres 1
+helm template t "$future_chart" "${postgres[@]}" --set hub.replicas=2 --set hub.networkPolicy.enabled=true \
+  --set-string metrics.scrapeFrom.namespaceSelector.matchLabels.role=collector \
+  --set vaultCheck.existingClaim=filedeck-vault | check_hub_store postgres 2
+expect_hub_error 'Postgres requires a name and key' "$future_chart" --set hub.store.type=postgres
+expect_hub_error 'Postgres requires a name and key' "$future_chart" "${postgres[@]}" --set hub.store.postgres.caSecret.key=
+for tag in 0.13.0 latest 0.14.0-rc.1; do
+  expect_hub_error 'Postgres mode requires both chart appVersion and image tag' "$future_chart" "${postgres[@]}" \
+    --set "image.tag=$tag" --set "$old_override=true"
+done
+expect_hub_error 'Postgres mode requires a versioned image tag' "$future_chart" "${postgres[@]}" --set image.digest=sha256:deadbeef
+expect_hub_error 'at least 3 distinct hostnames' "$future_chart" "${postgres[@]}" --set hub.replicas=2 --set 'hub.homeNodes={hq,hq,hq}'
+expect_hub_error 'at least 4 distinct hostnames' "$future_chart" "${postgres[@]}" --set hub.replicas=3
+expect_hub_error 'hub.homeNodes must be a list of hostnames' "$future_chart" "${postgres[@]}" --set hub.replicas=2 --set hub.homeNodes=hq
+expect_hub_error 'hub.homeNodes must contain valid' "$future_chart" "${postgres[@]}" --set hub.replicas=2 --set 'hub.homeNodes={hq,hq0,invalid host}'
+expect_hub_error 'Clear hub.nodeSelector and required hub node affinity' "$future_chart" "${postgres[@]}" --set hub.replicas=2 \
+  --set-string 'hub.nodeSelector.kubernetes\.io/hostname=hq0'
+expect_hub_error 'Clear hub.nodeSelector and required hub node affinity' "$future_chart" "${postgres[@]}" --set hub.replicas=2 \
+  --set-json 'hub.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution={"nodeSelectorTerms":[{"matchExpressions":[{"key":"kubernetes.io/hostname","operator":"In","values":["hq0"]}]}]}'
+affinity_key=hub.affinity.podAffinity.requiredDuringSchedulingIgnoredDuringExecution
+hostname_key=kubernetes.io/hostname
+for selector in \
+  '{"matchLabels":{"app.kubernetes.io/name":"filedeck","app.kubernetes.io/component":"hub","app.kubernetes.io/instance":"other"}}' \
+  '{"matchLabels":{"app.kubernetes.io/name":"filedeck","app.kubernetes.io/component":"hub"}}' \
+  '{"matchLabels":{"app.kubernetes.io/instance":"other"}}' \
+  '{"matchExpressions":[{"key":"app.kubernetes.io/component","operator":"In","values":["hub"]}]}' \
+  '{"matchExpressions":[{"key":"app.kubernetes.io/component","operator":"NotIn","values":["agent"]}]}' \
+  '{"matchExpressions":[{"key":"app.kubernetes.io/component","operator":"Exists"}]}' \
+  '{}'; do
+  expect_hub_error 'required hub pod affinity must exclude hub pods' "$future_chart" "${postgres[@]}" --set hub.replicas=2 \
+    --set-json "$affinity_key=[{\"topologyKey\":\"$hostname_key\",\"labelSelector\":$selector}]"
+done
+# Required affinity to other workloads and preferred affinity to hubs still render.
+for selector in \
+  '{"matchLabels":{"app.kubernetes.io/name":"unrelated","app.kubernetes.io/component":"hub"}}' \
+  '{"matchLabels":{"app.kubernetes.io/component":"agent"}}' \
+  '{"matchExpressions":[{"key":"app.kubernetes.io/component","operator":"In","values":["agent"]}]}' \
+  '{"matchExpressions":[{"key":"app.kubernetes.io/component","operator":"NotIn","values":["hub"]}]}' \
+  '{"matchExpressions":[{"key":"app.kubernetes.io/component","operator":"DoesNotExist"}]}'; do
+  helm template t "$future_chart" "${postgres[@]}" --set hub.replicas=2 \
+    --set-json "$affinity_key=[{\"topologyKey\":\"$hostname_key\",\"labelSelector\":$selector}]" \
+    --set-json 'hub.affinity.podAffinity.preferredDuringSchedulingIgnoredDuringExecution=[{"weight":1,"podAffinityTerm":{"topologyKey":"kubernetes.io/hostname","labelSelector":{"matchLabels":{"app.kubernetes.io/component":"hub"}}}}]' \
+    > /dev/null
+done
+hub_term='{"topologyKey":"kubernetes.io/hostname","labelSelector":{"matchLabels":{"app.kubernetes.io/component":"hub"}}'
+for scope in \
+  '"namespaces":["other"]' \
+  '"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"other"}}' \
+  '"namespaceSelector":{"matchExpressions":[{"key":"kubernetes.io/metadata.name","operator":"In","values":["other","another"]}]}'; do
+  helm template t "$future_chart" "${postgres[@]}" --set hub.replicas=2 --namespace default \
+    --set-json "$affinity_key=[$hub_term,$scope}]" > /dev/null
+done
+for scope in \
+  '"namespaces":["default","other"],"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"other"}}' \
+  '"namespaces":["other"],"namespaceSelector":{}' \
+  '"namespaceSelector":{"matchLabels":{"team":"other"}}' \
+  '"namespaceSelector":{"matchExpressions":[{"key":"kubernetes.io/metadata.name","operator":"In","values":["default","other"]}]}'; do
+  expect_hub_error 'required hub pod affinity must exclude hub pods' "$future_chart" "${postgres[@]}" --set hub.replicas=2 \
+    --namespace default --set-json "$affinity_key=[$hub_term,$scope}]"
+done
+expect_hub_error 'vault.persistence.enabled must be false or unset' "$future_chart" "${postgres[@]}" \
+  --set hub.replicas=2 --set vault.persistence.enabled=true
+expect_hub_error 'auth.tailscale.sidecar.enabled must be false' "$future_chart" "${postgres[@]}" \
+  --set hub.replicas=2 --set auth.enabled=true --set agentToken.secretName=agent-tok --set hub.trustedProxies=1 \
+  --set auth.tailscale.sidecar.enabled=true --set auth.tailscale.sidecar.authKey.secretName=ts-key \
+  --set auth.tailscale.sidecar.image.repository=ts --set auth.tailscale.sidecar.image.tag=v1
+
+# Keep at least 20 seconds of grace after preStop and the HA process limit.
+helm template t "$future_chart" "${postgres[@]}" --set hub.replicas=2 -s templates/hub.yaml | python3 -c '
+from pathlib import Path
+import re
+import sys, yaml
+
+hub = next(d for d in yaml.safe_load_all(sys.stdin) if d and d["kind"] == "Deployment")
+pod = hub["spec"]["template"]["spec"]
+command = pod["containers"][0]["lifecycle"]["preStop"]["exec"]["command"]
+assert command[0] == "sleep" and len(command) == 2, command
+main = Path("server/src/main.ts").read_text()
+hard_ms = int(re.search(r"hardMs: ([0-9_]+)", main)[1])
+pre_stop_ms = int(command[1]) * 1000
+assert pre_stop_ms + hard_ms <= 100_000, (pre_stop_ms, hard_ms)
+assert pod["terminationGracePeriodSeconds"] * 1000 - pre_stop_ms - hard_ms >= 20_000
+'
+
+# Translate the Helm resources with the same Envoy Gateway version that runs at the edge.
+# The Gateway fixture supplies the parent of the route for the offline translation.
+gateway_resources() {
+  cat <<'YAML'
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: envoy
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: edge
+  namespace: envoy-gateway-system
+spec:
+  gatewayClassName: envoy
+  listeners:
+  - name: http
+    protocol: HTTP
+    port: 80
+---
+YAML
+  helm template t "$future_chart" "${postgres[@]}" --namespace envoy-gateway-system --set hub.replicas=2 \
+    --set mapping.enabled=true --set mapping.host=files.example.org \
+    -s templates/httproute.yaml -s templates/hub.yaml
+}
+
+check_gateway() {
+  python3 -c '
+import sys, yaml
+
+configs = yaml.safe_load(sys.stdin)["xds"]["envoy-gateway-system/edge"]["configs"]
+routes = next(c["dynamicRouteConfigs"] for c in configs if c["@type"].endswith(".RoutesConfigDump"))
+route, = [
+    route["route"]
+    for entry in routes
+    for host in entry["routeConfig"]["virtualHosts"]
+    if "files.example.org" in host["domains"]
+    for route in host["routes"]
+]
+cookie, = [rule["cookie"] for rule in route["hashPolicy"] if "cookie" in rule]
+assert cookie["name"].startswith("__Host-"), cookie
+assert cookie["ttl"] == "86400s", cookie
+attributes = {attribute["name"].lower(): attribute.get("value", "") for attribute in cookie.get("attributes", [])}
+assert "secure" in attributes and attributes["secure"] == "", "Envoy cookie must carry the bare Secure attribute"
+# Envoy supports a dedicated path field as well as an attribute.
+paths = [path for path in (cookie.get("path"), attributes.get("path")) if path is not None]
+assert paths == ["/"], "Envoy cookie path must be /"
+assert attributes.get("samesite") == "Lax", "Envoy cookie must carry SameSite=Lax"
+assert "domain" not in cookie and "domain" not in attributes, "Envoy cookie must omit Domain"
+clusters = next(c["dynamicActiveClusters"] for c in configs if c["@type"].endswith(".ClustersConfigDump"))
+backend = next(entry["cluster"] for entry in clusters if entry["cluster"]["name"] == route["cluster"])
+assert backend["commonLbConfig"]["healthyPanicThreshold"].get("value", 0) == 0, backend
+health_check, = backend["healthChecks"]
+assert health_check["httpHealthCheck"]["path"] == "/readyz", health_check
+'
+}
+
+resources=$(gateway_resources)
+translate=(egctl x translate --add-missing-resources --to xds -o yaml -f /dev/stdin)
+xds=$("${translate[@]}" <<<"$resources")
+check_gateway <<<"$xds"
+
+# Prove each bad attribute fails after Gateway translates the mutated policy.
+reject_gateway_cookie() {
+  local scenario=$1 expected=$2 mutated=$3 xds failure
+  xds=$("${translate[@]}" <<<"$mutated")
+  if failure=$(check_gateway <<<"$xds" 2>&1); then
+    printf 'Gateway cookie check accepted %s\n' "$scenario" >&2
+    exit 1
+  fi
+  if [[ "$failure" != *"$expected"* ]]; then
+    printf '%s\n' "$failure" >&2
+    exit 1
+  fi
+}
+
+secure_error='Envoy cookie must carry the bare Secure attribute'
+reject_gateway_cookie 'missing Secure' "$secure_error" "$(sed '/^[[:space:]]*Secure: ""$/d' <<<"$resources")"
+reject_gateway_cookie 'valued Secure' "$secure_error" "$(sed 's/Secure: ""$/Secure: "true"/' <<<"$resources")"
+reject_gateway_cookie 'wrong Path' 'Envoy cookie path must be /' "$(sed 's|Path: "/"$|Path: "/files"|' <<<"$resources")"
+reject_gateway_cookie 'wrong SameSite' 'Envoy cookie must carry SameSite=Lax' "$(sed 's/SameSite: Lax$/SameSite: Strict/' <<<"$resources")"
+reject_gateway_cookie 'a Domain attribute' 'Envoy cookie must omit Domain' \
+  "$(sed 's/\([[:space:]]*\)SameSite: Lax$/\1SameSite: Lax\n\1Domain: files.example.org/' <<<"$resources")"
+
+echo "HA affinity cookie, five mutation checks, and drain budget passed"
 
 # The vault check runs only for an existing claim and follows the hub's node and image.
 vault_render=(helm template t k8s --namespace dynacom)
@@ -334,9 +634,10 @@ for a in agents:
 done
 # MCP server: off by default; on, it needs a TLS Secret, has its own port, HTTPS probes, a Service port, grants and a NetworkPolicy
 test -z "$(helm template t k8s | grep -E 'FILEDECK_MCP|name: mcp|hub-mcp|mcp-grants' || true)"
-mcp=(helm template t k8s --set hub.mcp.enabled=true --set hub.mcp.tls.secretName=mcp-tls
+mcp_values=(--set hub.mcp.enabled=true --set hub.mcp.tls.secretName=mcp-tls
   --set 'hub.mcp.grants[0].id=ops' --set 'hub.mcp.grants[0].tokenSecret.name=mcp-ops' --set 'hub.mcp.grants[0].tokenSecret.key=tok'
   --set 'hub.mcp.grants[0].resources[0]=filedeck://nodes/web1/' --set 'hub.mcp.grants[0].tools[0]=filedeck_du')
+mcp=(helm template t k8s "${mcp_values[@]}")
 refuse() { if "$@" >/dev/null 2>&1; then echo "chart accepted: $*"; exit 1; fi; }
 refuse helm template t k8s --set hub.mcp.enabled=true                                                    # no TLS Secret
 refuse "${mcp[@]}" --set hub.mcp.port=8080                                                                # the API port
@@ -349,6 +650,9 @@ refuse "${mcp[@]}" --set 'hub.mcp.grants[1].id=empty' --set 'hub.mcp.grants[1].t
 refuse "${mcp[@]}" --set auth.enabled=true --set agentToken.secretName=agent-tok                                                                # sign-in on, no account
 "${mcp[@]}" --set auth.enabled=true --set agentToken.secretName=agent-tok --set hub.mcp.account=svc >/dev/null
 mcphub=$("${mcp[@]}" -s templates/hub.yaml)
+postgres_mcphub=$(helm template t "$future_chart" "${mcp_values[@]}" "${postgres[@]}" -s templates/hub.yaml)
+printf '%s\n' "$postgres_mcphub" | probe startup 'path: /mcp/healthz, port: mcp, scheme: HTTPS'
+printf '%s\n' "$mcphub" | probe startup 'path: /healthz, port: http'
 printf '%s\n' "$mcphub" | probe readiness 'path: /mcp/readyz'
 printf '%s\n' "$mcphub" | probe liveness 'path: /mcp/healthz'
 test "$(printf '%s\n' "$mcphub" | awk '/name: FILEDECK_MCP_PORT/{getline; gsub(/"/, "", $2); print $2}')" = 9092

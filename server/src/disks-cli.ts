@@ -66,11 +66,23 @@ export async function runDisks(args: string[], env: NodeJS.ProcessEnv, io: RunIo
   };
   if (overview) {
     try {
-      const { at, nodes } = await get<Awaited<ReturnType<typeof diskOverview>>>(DISKS_PATH);
+      const { at, nodes, omittedNodes } = await get<Awaited<ReturnType<typeof diskOverview>>>(DISKS_PATH);
+      if (omittedNodes) io.err(`filedeck disks: the hub omitted ${omittedNodes} ${omittedNodes === 1 ? "node" : "nodes"}\n`);
       const selected = options.node === undefined ? nodes : nodes.filter(({ node }) => node === options.node);
-      if (options.node !== undefined && !selected.length) throw new Error("unknown node");
-      io.out(JSON.stringify({ at, nodes: selected }, null, 2) + "\n");
-      return selected.some((node) => "error" in node) ? 1 : 0;
+      if (options.node !== undefined && !selected.length) {
+        if (omittedNodes) {
+          const available = await get<{ nodes: { name: string }[] }>("/api/nodes");
+          if (available.nodes.some(({ name }) => name === options.node)) {
+            throw new Error(`node ${options.node} was omitted from the overview`);
+          }
+        }
+        throw new Error("unknown node");
+      }
+      io.out(JSON.stringify({ at, nodes: selected, ...(omittedNodes ? { omittedNodes } : {}) }, null, 2) + "\n");
+      const incomplete = selected.some(({ error, omittedMounts, mounts }) =>
+        error || omittedMounts || mounts.some(({ consumers }) => consumers.truncated),
+      );
+      return omittedNodes || incomplete ? 1 : 0;
     } catch (e) {
       io.err(`filedeck disks: ${(e as Error).message}\n`);
       return 1;

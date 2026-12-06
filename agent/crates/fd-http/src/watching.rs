@@ -125,6 +125,10 @@ pub struct Watching {
     cfg: Config,
     handle: Option<Handle>,
     notify: Notify,
+    pub(crate) mount_changed: Notify,
+    pub(crate) mount_reload: AtomicBool,
+    pub(crate) repair_changed: Notify,
+    pub(crate) cache_repairs: Mutex<crate::groups::CacheRepairs>,
     stopping: AtomicBool,
     verify: Mutex<HashSet<String>>,
     core: Mutex<Option<Arc<Core>>>,
@@ -194,6 +198,10 @@ impl Watching {
             cfg: cfg.clone(),
             handle: Handle::try_current().ok(),
             notify: Notify::new(),
+            mount_changed: Notify::new(),
+            mount_reload: AtomicBool::new(false),
+            repair_changed: Notify::new(),
+            cache_repairs: Mutex::new(crate::groups::CacheRepairs::default()),
             stopping: AtomicBool::new(false),
             verify: Mutex::new(HashSet::new()),
             core: Mutex::new(None),
@@ -255,6 +263,7 @@ impl Watching {
             mounts: fd_fs::MountSource {
                 table: self.cfg.proc_mounts.clone(),
             },
+            kubelet_pods_dir: self.cfg.kubelet_pods_dir.clone(),
             exclude: fd_watch::parse_exclude(&self.cfg.size_exclude),
             ignore: Arc::new(move |p: &str| own.is_own(p)),
             saved: store.saved_ids().unwrap_or_default(),
@@ -312,6 +321,7 @@ impl Watching {
             return;
         }
         let ready_flip = d.lifecycle.clone();
+        let notify_fill = d.mount_changed || matches!(ready_flip, Some(Lifecycle::Ready { .. }));
         if !d.events.is_empty() {
             self.bus.publish_batch(d.events);
         }
@@ -383,6 +393,20 @@ impl Watching {
             }
             Some(Lifecycle::NotReady) => self.bus.set_ready(false),
             None => {}
+        }
+        if notify_fill {
+            self.notify_mount_change();
+        }
+    }
+
+    pub(crate) fn notify_mount_change(&self) {
+        self.mount_reload.store(true, Ordering::Release);
+        self.mount_changed.notify_one();
+    }
+
+    pub(crate) fn repair_cached_sizes(&self, paths: HashMap<String, fd_store::RepairEvidence>) {
+        if lock(&self.cache_repairs).enqueue(paths) {
+            self.repair_changed.notify_one();
         }
     }
 
@@ -701,5 +725,110 @@ impl Watching {
         } else {
             WatchKind::Fanotify
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    struct ReadyWatch(i64);
+
+    impl fd_store::WatchView for ReadyWatch {
+        fn covers(&self, _: &str) -> bool {
+            true
+        }
+
+        fn quiet(&self, _: &str) -> bool {
+            true
+        }
+
+        fn watched_since(&self) -> i64 {
+            self.0
+        }
+
+        fn chain_min(&self) -> Option<i64> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn watcher_readiness_rechecks_an_unchanged_mount_with_an_older_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(root.join("data/child")).unwrap();
+        let file = root.join("data/child/file");
+        std::fs::write(&file, b"before").unwrap();
+        std::fs::write(
+            dir.path().join("mountinfo"),
+            "1 0 0:1 / / rw - overlay overlay rw\n2 1 8:1 / /data rw - ext4 /dev/data rw\n",
+        )
+        .unwrap();
+        let mounts = dir.path().join("mounts");
+        let config = Config::load(
+            &|key| match key {
+                "FILEDECK_AGENT_TOKEN" => Some("test-token-xxxxxxxxxxxxxxxxxxxxxxxx".into()),
+                "FILEDECK_NODE" => Some("test".into()),
+                "FILEDECK_ROOT" => Some(root.to_str().unwrap().into()),
+                "FILEDECK_PROC_MOUNTS" => Some(mounts.to_str().unwrap().into()),
+                "FILEDECK_MOUNT_FILL" => Some("on".into()),
+                "FILEDECK_WATCH" => Some("off".into()),
+                _ => None,
+            },
+            None,
+        )
+        .unwrap();
+        let state = crate::AppState::new(&config, crate::Ready::default());
+        let sizes = state.inner.sizes.as_ref().unwrap();
+        sizes
+            .store
+            .scan_read("/data", &fd_store::Ctl::default(), true, 0)
+            .unwrap();
+        let old = sizes.store.get("/data").unwrap().unwrap();
+        assert_eq!(old.tot.bytes, 6);
+        let wait_for_fills = |count| async move {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let changed = sizes.jobs.changed().notified();
+                    tokio::pin!(changed);
+                    changed.as_mut().enable();
+                    let done = sizes
+                        .jobs
+                        .list()
+                        .into_iter()
+                        .filter(|j| j["path"] == "/data" && j["state"] == "done")
+                        .count();
+                    if done == count {
+                        break;
+                    }
+                    changed.await;
+                }
+            })
+            .await
+            .unwrap();
+        };
+        crate::groups::start_fill(&state);
+        wait_for_fills(1).await;
+        assert_eq!(
+            sizes.store.get("/data").unwrap().unwrap().scanned_at,
+            old.scanned_at
+        );
+
+        std::fs::write(file, b"before grew").unwrap();
+        sizes
+            .store
+            .set_watch(Arc::new(ReadyWatch(old.scanned_at + 1)));
+        state.watching().deliver(Delivery {
+            lifecycle: Some(Lifecycle::Ready {
+                unwatched: Vec::new(),
+            }),
+            ..Delivery::default()
+        });
+        wait_for_fills(2).await;
+        assert_eq!(sizes.store.get("/data").unwrap().unwrap().tot.bytes, 11);
+        state.begin_shutdown();
+        state.drain().await;
     }
 }

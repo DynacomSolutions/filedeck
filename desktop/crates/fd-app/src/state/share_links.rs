@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use fd_client::share_link::ShareLink;
+use fd_client::share_link::{SHARE_INACTIVE, ShareLink};
 
 use crate::share_qr::SharePanel;
 use crate::worker::Job;
@@ -33,6 +33,13 @@ impl AppState {
         }
         #[cfg(not(target_os = "ios"))]
         tx.copy(details);
+    }
+
+    pub(crate) fn imported_share_expiry(&self) -> Option<u64> {
+        self.imported_link
+            .as_ref()?
+            .credential()
+            .map(|credential| credential.expires_at)
     }
 
     pub(crate) fn qr_scan_active(&self, tab: TabId) -> bool {
@@ -141,8 +148,16 @@ impl AppState {
                 }
                 self.server_name = TextEdit::new(link.name());
                 self.server_address = TextEdit::new(link.url());
+                if let Some(credential) = link.credential() {
+                    self.server_token = TextEdit::new(&credential.token);
+                    self.server_agent_token = TextEdit::new("");
+                    self.server_share_local = false;
+                }
+                self.form_error = link
+                    .credential()
+                    .filter(|credential| credential.expired())
+                    .map(|_| SHARE_INACTIVE.to_owned());
                 self.imported_link = Some(link);
-                self.form_error = None;
             }
             Err(error) => self.form_error = Some(error),
         }

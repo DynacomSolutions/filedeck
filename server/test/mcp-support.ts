@@ -10,6 +10,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { ResourceListChangedNotificationSchema, ResourceUpdatedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { createHub } from "../src/hub.ts";
 import { loadConfig } from "../src/config.ts";
+import { DISK_ACCESS_HEADER } from "../src/disk-history-types.ts";
 import { createMcp, type McpOptions } from "../src/mcp/index.ts";
 import { USER_HEADER, verifyClaim } from "../src/auth/identity.ts";
 import { restrictGroups, withGroupPaths } from "../src/group-access.ts";
@@ -31,10 +32,12 @@ export function fakeAgent() {
     scannedAt: 1000 as number | null,
     watcherRunning: true,
     stored: new Set(["/data"]),
+    duAccess: "1" as string | undefined,
     changes: [] as Record<string, unknown>[],
     hits: new Map<string, number>(),
     pressureQueries: [] as string[],
     delay: new Map<string, number>(),
+    hold: new Map<string, Promise<void>>(),
     /** paths that answer 500 */
     fail: new Set<string>(),
   };
@@ -44,10 +47,12 @@ export function fakeAgent() {
     state.hits.set(p, (state.hits.get(p) ?? 0) + 1);
     const d = state.delay.get(p);
     if (d) await sleep(d);
+    await state.hold.get(p);
     if (state.fail.has(p)) return c.json({ error: "broken" }, 500);
     await next();
   });
   app.get("/healthz", (c) => c.text("ok"));
+  app.get("/api/info", (c) => c.json({ node: "test" }));
   app.get("/api/jobs", (c) => c.json({ jobs: state.jobs }));
   app.get("/api/jobs/:id", (c) => {
     const j = state.jobs.find((x) => x.id === c.req.param("id"));
@@ -63,6 +68,7 @@ export function fakeAgent() {
     }),
   );
   app.get("/api/du", (c) => {
+    if (state.duAccess !== undefined && c.req.header(USER_HEADER)) c.header(DISK_ACCESS_HEADER, state.duAccess);
     const path = c.req.query("path") ?? "/";
     if (!state.stored.has(path)) return c.body(null, 204);
     return c.json({ path, entries: [{ path, type: "dir", bytes: 100, diskBytes: 4096, scannedAt: 1000 }, { path: path + "/a", type: "dir", bytes: 60, diskBytes: 4096 }], cached: true, truncated: false, watched: true });
@@ -74,14 +80,13 @@ export function fakeAgent() {
     return c.json({ source: "fake", at: 1, psi: { full: { avg10: 2.5 } }, disks: [{ name: "sda", util: 40, consumers: [] }, { name: "sdb", util: 5, consumers: [] }].filter((d) => !c.req.query("disk") || d.name === c.req.query("disk")) });
   });
   app.get("/api/v1/pressure", (c) => c.json({ filesystems: [{ path: "/data", level: "ok", freePercent: 40 }] }));
-  // the answer follows the claim, as the real agent's: the full view for an administrator, else only the folder the account may open
   const rules = parseGroupRules(JSON.stringify({ n: [{ name: "Open", paths: ["/data/open"] }, { name: "Payroll", paths: ["/data/payroll"] }] }), "n");
   app.get("/api/groups", async (c) => {
     const header = c.req.header(USER_HEADER);
     const claim = header ? verifyClaim(header, "agent-secret", Date.now()) : null;
     const group = (name: string, bytes: number) => ({ name, bytes, scannedAt: 1, stale: false, notStored: false, errors: 0, hardLinks: "normal" as const });
     const report = { node: "n", labels: [], drives: [{ id: "d", devices: [{ name: "d", model: null }], mounts: ["/data"], usedBytes: 30, capacityBytes: 100, overageBytes: 0, groups: [group("Open", 10), group("Payroll", 20)] }] };
-    if (claim?.storageView) return c.json(await restrictGroups(report, rules, async (paths) => paths.map((p) => p === "/data/open" || p === "/data")));
+    if (claim?.storageView) return c.json(await restrictGroups(report, rules, async (paths) => paths.map((p) => p === "/data/open" || p === "/data")), 200, { [DISK_ACCESS_HEADER]: "1" });
     return c.json(withGroupPaths(report, rules));
   });
   // the view routes (status-view.ts) for an account that is not an administrator: only what it may open (here: /data/open and what is below it)

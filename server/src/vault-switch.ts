@@ -1,8 +1,10 @@
+import { SqliteWriteUnavailable, sqliteWriteUnavailable } from "./hub-store/sqlite-fence.ts";
 import { DatabaseSync } from "node:sqlite";
 import { createHash, hkdfSync, randomUUID, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { Hono } from "hono";
+import type { StoreMethods } from "./hub-store/index.ts";
 import { Vault, type Owner, type PutOptions, type VaultEntryView, type VaultOptions } from "./vault.ts";
 
 /**
@@ -25,21 +27,12 @@ import { Vault, type Owner, type PutOptions, type VaultEntryView, type VaultOpti
 export type Maybe<T> = T | Promise<T>;
 
 /** What the hub uses of the vault. `Vault` is one (always the writer); `VaultSwitch` is the other (a write may be forwarded and so return a promise). */
-export interface VaultStore {
+export interface VaultStore extends StoreMethods<Pick<Vault,
+  "get" | "hasNode" | "list" | "countUnowned" | "put" | "touch" | "extend" | "forget" | "forgetPath" | "forgetAll" | "forgetUnowned"
+>> {
   readonly persistent: boolean;
   readonly ttlMs: number;
   readonly maxMs: number;
-  get: Vault["get"];
-  hasNode: Vault["hasNode"];
-  list: Vault["list"];
-  countUnowned: Vault["countUnowned"];
-  put(node: string, p: string, password: string, o?: PutOptions): Maybe<VaultEntryView>;
-  touch(id: string): Maybe<void>;
-  extend(id: string, owner?: Owner): Maybe<VaultEntryView | undefined>;
-  forget(id: string, owner?: Owner): Maybe<boolean>;
-  forgetPath(node: string, p: string, owner?: Owner): Maybe<number>;
-  forgetAll(owner?: Owner): Maybe<number>;
-  forgetUnowned(): Maybe<number>;
 }
 
 export class VaultWriteFailed extends Error {
@@ -128,6 +121,7 @@ export class VaultSwitch implements VaultStore {
   readonly id = randomUUID();
   private writer: boolean;
   private draining = false;
+  private writesFenced = false;
   private closed = false;
   private readyAnswered = false;
   private taking: Promise<void> | undefined;
@@ -149,11 +143,14 @@ export class VaultSwitch implements VaultStore {
   private failedWrites = 0;
   private forwardedWrites = 0;
 
+  private readonly access: SwitchOptions["access"];
+
   constructor(o: SwitchOptions = {}) {
+    this.access = o.access;
     this.clock = o.clock ?? (() => performance.now());
     this.log = o.log ?? ((m) => console.log(m));
     const persistent = !!(o.secret !== undefined && o.file && o.file !== ":memory:");
-    this.managed = persistent && !!o.peerUrl;
+    this.managed = persistent && !!o.peerUrl && !o.access?.readOnly;
     this.selfUrl = o.peerUrl?.replace(/\/+$/, "");
     this.roleFile = `${o.file}.writer.json`;
     this.nextFile = `${o.file}.next.json`;
@@ -163,8 +160,8 @@ export class VaultSwitch implements VaultStore {
       // the peer token comes from the vault secret both pods share: no new secret, and nothing without the key can ask a pod to let go
       this.token = Buffer.from(hkdfSync("sha256", Buffer.from(o.secret!), "filedeck-vault", "peer auth v1", 32)).toString("hex");
       this.writer = this.lock.tryTake();
-    } else this.writer = true;
-    this.vault = new Vault({ ...o, canWrite: () => this.writer });
+    } else this.writer = !o.access?.readOnly;
+    this.vault = new Vault({ ...o, canWrite: () => this.writer && this.cutoverWritable() });
     this.persistent = this.vault.persistent;
     this.ttlMs = this.vault.ttlMs;
     this.maxMs = this.vault.maxMs;
@@ -174,16 +171,26 @@ export class VaultSwitch implements VaultStore {
     }
   }
 
+  private cutoverWritable(): boolean {
+    return !this.access || (!this.access.readOnly && this.access.admission.allowsWrites());
+  }
+
   get isWriter(): boolean {
-    return this.writer;
+    return this.writer && this.cutoverWritable();
   }
 
   /* ----------------------------------------------------------------- the role */
 
   /** Takes the role if the lock is free. Safe to call at any time; true when this pod is the writer. */
   tryAcquire(): boolean {
+    if (!this.cutoverWritable()) return false;
     if (this.writer) return true;
-    if (!this.lock || this.closed || Date.now() < this.yieldUntil || !this.lock.tryTake()) return false;
+    if (this.access) return this.access.admission.optional(() => this.takeWriterRole()) ?? false;
+    return this.takeWriterRole();
+  }
+
+  private takeWriterRole(): boolean {
+    if (!this.lock || this.closed || this.writesFenced || Date.now() < this.yieldUntil || !this.lock.tryTake()) return false;
     this.writer = true;
     this.successor = undefined;
     try {
@@ -205,14 +212,18 @@ export class VaultSwitch implements VaultStore {
     if (!this.writer) return;
     this.vault.becameFollower();
     this.writer = false;
-    this.lock?.release();
+    // Remove the role file while the lock is still held. After the release, a successor can publish its own address, and the removal would delete it.
+    try {
+      this.clearRole();
+    } finally {
+      this.lock?.release();
+    }
     this.yieldUntil = Date.now() + YIELD_MS; // the pod that asked takes the free lock, not this one
-    this.clearRole();
   }
 
   /** The holder's answer to a pod that asks for the role (`/internal/vault/handoff`). */
   handoff(url: string): boolean {
-    if (!this.writer || !this.managed) return false;
+    if (!this.cutoverWritable() || !this.writer || !this.managed) return false;
     this.release();
     this.successor = url;
     this.log(`vault: writer role handed to ${url}`);
@@ -221,7 +232,7 @@ export class VaultSwitch implements VaultStore {
 
   /** Asks for the role (after the readiness probe was answered, or when told to). Several calls make one attempt. */
   startTakeover(): Promise<void> {
-    if (this.writer || !this.managed || this.closed) return Promise.resolve();
+    if (!this.cutoverWritable() || this.writer || !this.managed || this.closed) return Promise.resolve();
     return (this.taking ??= this.takeover().finally(() => (this.taking = undefined)));
   }
 
@@ -230,7 +241,7 @@ export class VaultSwitch implements VaultStore {
     const started = Date.now();
     this.writeNext();
     let result: HandoffResult = "lock_free";
-    for (let attempt = 0; !this.closed && Date.now() - started < TAKEOVER_WAIT_MS; attempt++) {
+    for (let attempt = 0; this.cutoverWritable() && !this.closed && Date.now() - started < TAKEOVER_WAIT_MS; attempt++) {
       if (this.tryAcquire()) {
         this.observe(result, (this.clock() - t0) / 1000);
         return;
@@ -265,6 +276,10 @@ export class VaultSwitch implements VaultStore {
   }
 
   /** Readiness: not draining, and the vault answers a real read without writing. */
+  get isDraining(): boolean {
+    return this.draining;
+  }
+
   warm(): boolean {
     if (this.draining || this.closed) return false;
     try {
@@ -295,8 +310,7 @@ export class VaultSwitch implements VaultStore {
     this.release();
     this.closed = true;
     if (wasWriter && this.managed) {
-      const next = this.readNext();
-      this.clearRole();
+      const next = this.readNext(); // the role file is gone already: release() removed it under the lock
       if (next && next.id !== this.id) {
         try {
           const r = await this.peer(next.url, "/internal/vault/take", {}, 1500);
@@ -311,17 +325,30 @@ export class VaultSwitch implements VaultStore {
 
   /* ------------------------------------------------------------------ writes */
 
+  fenceWrites(): void {
+    this.writesFenced = true;
+    this.vault.fenceWrites();
+  }
+
+  private assertWritable(m: WriteMethod): void {
+    if (this.writesFenced) throw new VaultWriteFailed(m, "hub is shutting down; retry");
+  }
+
   private local(m: WriteMethod, args: unknown[]): unknown {
     return (this.vault[m] as (...a: unknown[]) => unknown)(...args);
   }
 
   /** The write of a peer that forwarded it here. 409 when this pod cannot take the role either, so the caller looks again. */
   applyForwarded(m: WriteMethod, args: unknown[]): { ok: true; result: unknown } | { ok: false } {
+    this.assertWritable(m);
+    if (!this.cutoverWritable()) throw new SqliteWriteUnavailable();
     if (!this.writer && !this.tryAcquire()) return { ok: false };
     return { ok: true, result: this.local(m, args.map((a) => (a === null ? undefined : a))) };
   }
 
   private run<T>(m: WriteMethod, args: unknown[]): Maybe<T> {
+    this.assertWritable(m);
+    if (!this.cutoverWritable()) throw new SqliteWriteUnavailable();
     if (this.writer) return this.guarded(() => this.local(m, args) as T);
     return this.forward<T>(m, args);
   }
@@ -330,6 +357,8 @@ export class VaultSwitch implements VaultStore {
     let why = "no writer";
     const until = Date.now() + WRITE_WAIT_MS;
     for (let i = 0; Date.now() < until; i++) {
+      this.assertWritable(m);
+      if (!this.cutoverWritable()) throw new SqliteWriteUnavailable();
       if (this.writer) return this.guarded(() => this.local(m, args) as T);
       if (this.tryAcquire()) continue;
       const role = this.readRole();
@@ -380,8 +409,8 @@ export class VaultSwitch implements VaultStore {
   extend(id: string, owner?: Owner) {
     return this.sync<VaultEntryView | undefined>("extend", [id, owner]);
   }
-  forget(id: string, owner?: Owner) {
-    return this.sync<boolean>("forget", [id, owner]);
+  forget(id: string, owner?: Owner, ifCreated?: number) {
+    return this.sync<boolean>("forget", [id, owner, ifCreated]);
   }
   forgetPath(node: string, p: string, owner?: Owner) {
     return this.sync<number>("forgetPath", [node, p, owner]);
@@ -398,7 +427,7 @@ export class VaultSwitch implements VaultStore {
   get(node: string, p: string, fid?: string, touch = true, owner?: Owner) {
     if (this.writer) return this.vault.get(node, p, fid, touch, owner);
     const r = this.vault.get(node, p, fid, false, owner);
-    if (r && touch) void Promise.resolve(this.touch(r.id)).catch(() => undefined); // counted in the failed writes
+    if (r && touch && this.cutoverWritable()) void Promise.resolve().then(() => this.touch(r.id)).catch(() => undefined); // counted in the failed writes
     return r;
   }
   hasNode(node: string, owner?: Owner) {
@@ -497,23 +526,7 @@ export class VaultSwitch implements VaultStore {
   }
 }
 
-/**
- * Readiness: a real warm check (`warm`: the page shell renders, and the vault answers a read). The first 200 lets this pod ask for the writer role;
- * from the start of a drain it is 503.
- */
-export function registerReadyz(app: Hono, sw: VaultSwitch, warm: () => Promise<void>, onReady?: () => void) {
-  app.get("/readyz", async (c) => {
-    try {
-      if (!sw.warm()) return c.text("not ready", 503);
-      await warm();
-    } catch {
-      return c.text("not ready", 503);
-    }
-    sw.readyServed();
-    onReady?.();
-    return c.text("ready");
-  });
-}
+export { registerReadyz } from "./hub-ready.ts";
 
 /**
  * The three peer calls, on the metrics listener only (it is not in the public route). Each needs the peer token, which comes from the vault key
@@ -539,6 +552,7 @@ export function registerPeerRoutes(app: Hono, sw: VaultSwitch) {
       const r = sw.applyForwarded(b.m, b.args);
       return r.ok ? c.json({ result: r.result ?? null }) : c.json({ error: "not the writer" }, 409);
     } catch (e) {
+      if (e instanceof SqliteWriteUnavailable) return sqliteWriteUnavailable();
       return c.json({ error: (e as Error).message }, 500);
     }
   });

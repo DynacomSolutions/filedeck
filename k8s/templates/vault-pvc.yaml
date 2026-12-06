@@ -1,3 +1,4 @@
+{{- if and (eq .Values.hub.store.type "sqlite") (ne .Values.vault.persistence.enabled false) }}
 # Small volume for the saved-password vault (sqlite, AES-GCM encrypted rows). Kept when the release is removed.
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -8,7 +9,11 @@ metadata:
     app.kubernetes.io/component: hub
   annotations:
     helm.sh/resource-policy: keep
+    {{- if .Values.vault.persistence.protectFromPruning }}
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+    {{- else }}
     argocd.argoproj.io/sync-options: Delete=false
+    {{- end }}
 spec:
   accessModes: ["ReadWriteOnce"]
   {{- with .Values.vault.storageClass }}
@@ -17,3 +22,4 @@ spec:
   resources:
     requests:
       storage: {{ .Values.vault.storage }}
+{{- end }}

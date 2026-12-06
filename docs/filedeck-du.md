@@ -14,8 +14,8 @@ filedeck du [-s] [-h] [-d N] [-a] [-x] [--apparent-size] [--fresh | --cached] [-
 | `-x`, `--one-file-system` | List only entries on the filesystem of each argument |
 | `--apparent-size` | Bytes of content instead of disk usage |
 | (default) | Answer from stored sizes at once. If a part is out of date, the hub also starts (or joins) one background scan of that folder, and stderr names its job. The CLI does not wait for it: run the command again later for newer sizes. A folder that is not stored yet is scanned and waited for |
-| `--fresh` | Wait for a walk: re-read every folder instead of reusing stored sizes |
-| `--cached` | Answer from stored sizes only: never starts a scan, and says so when a folder is not stored (exit 1). Conflicts with `--fresh` |
+| `--fresh` | Wait for a walk that re-reads every folder. If a descendant scan is running, return partial sizes at once |
+| `--cached` | Answer from stored sizes without waiting for a scan. Report an unstored folder with exit 1. Conflicts with `--fresh` |
 | `--refresh-auto` | Accepted, and the same as the default. Conflicts with `--fresh` and `--cached` |
 | `--json` | Print one JSON object per argument, with the mount point of each entry |
 | `--timeout SECONDS` | Give up on an argument after this long in total (default: 600; `0` follows a live job with no cap; Ctrl-C or the timeout leaves the job running, rerun to rejoin) and exit 1 |
@@ -26,6 +26,12 @@ Each scan stays on the device of its argument. A bind mount on that device is in
 By default, a separate filesystem below the argument can appear with the size from its own scan.
 The parent total excludes it. Use `-x` to omit those separate entries.
 Use `filedeck du -shx node:/` for the root filesystem.
+
+If a scan is already running below the requested path, the agent answers at once with the sizes it has.
+It combines completed child rows with the progress that the running walks have saved.
+The answer carries `partial: true`, and `blockedBy` lists the visible paths of the scans that must finish.
+This also applies when a symlink or a bind mount gives the running scan a different path.
+Run the command again when those scans finish to get a complete result.
 
 If a stored size has no matching device ID, `-x` reports an error. Use `-x --fresh` to replace that size with a new scan.
 
@@ -39,8 +45,8 @@ Environment: `FILEDECK_URL` (hub base URL; the default is `https://files.dynacom
 |---|---|
 | (none) | A folder the store vouches for is answered at once. Otherwise the hub starts or joins a scan, waits up to `duWaitMs`, then answers 200, or 202 `{jobId, state}` |
 | `oneFileSystem=1` | Omit entries for other filesystems. If the stored device ID is missing or differs from the current device, return 409 unless `fresh=1` is set |
-| `fresh=1` | Always a scan (a rescan). Unchanged |
-| `cachedOnly=1` | Stored rows only, never a scan. 204 when the folder is not stored. `stale: true` unless the store vouches for the rows. Unchanged |
+| `fresh=1` | Start or join a rescan. A running descendant returns a partial answer with `blockedBy` |
+| `cachedOnly=1` | Read stored rows. A running descendant can supply partial rows. Return 204 when the folder has no stored size and no running descendant |
 | `refresh=auto` | Answer from the stored rows at once. When they are not vouched for, they go out with `stale: true`, and one scan of that folder (no wider tree) is started or joined in the background. When the folder is not stored, it behaves as without the parameter. Conflicts with `fresh` and `cachedOnly` (400) |
 
 Each tree entry has a `mount` path from the agent mount table. If the table cannot identify the mount, the agent uses the root of its view.
@@ -50,6 +56,8 @@ Fields added to the answer: `ageMs` (milliseconds since the stored row of the as
 `GET /api/jobs/<id>?wait=<seconds>` (0 to 30) is a long poll: the hub answers when the job has ended, or after that many seconds with the job as it is. Without `wait` it answers at once. A client follows a job with repeated long polls and needs no timer. The CLI asks for 20 seconds each time.
 
 The file table uses `GET /api/du?path=<p>&cachedOnly=1&children=1`. It returns completed sizes for the direct children, even when the parent has no stored size. Each entry has `path`, apparent `bytes` and `scannedAt` in milliseconds since the Unix epoch. This read never starts a scan. The table shows the time of the stored measurement.
+
+A cached tree read marks rows as stale if they predate watcher coverage or if a folder is missing or now empty. The agent returns the stored numbers and schedules a repair when the queue is idle. For a missing folder, the repair reads the nearest existing parent so it can remove the old row.
 
 Token setup: create a Secret with a long random value (`kubectl create secret generic filedeck-api-token --from-literal=token="$(openssl rand -base64 48)"`) and set `apiToken.secretName: filedeck-api-token` in the chart values; the hub reads it as `FILEDECK_API_TOKEN` (or the file named by `FILEDECK_API_TOKEN_FILE`). The CLI sends the token in the header `X-Filedeck-Token: <token>`; `Authorization` is never read or changed, so an ingress or OIDC login in front of the hub keeps working. A request with a matching `X-Filedeck-Token` may call only `GET /api/nodes/<node>/api/du` and `GET /api/nodes/<node>/api/jobs/<id>` for du jobs; every other route answers 403. If the header is present with any other value (wrong, empty, repeated), or present while the feature is off, the answer is 401. The hub removes the header before it talks to an agent. Requests without the header are handled as before. Unset, the feature is off.
 

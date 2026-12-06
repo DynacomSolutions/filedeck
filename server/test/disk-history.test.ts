@@ -14,6 +14,8 @@ import { DAY, DISK_HISTORY_PATH, MOUNT_SAMPLE_HEADER } from "../src/disk-history
 import { parseDisks, runDisks } from "../src/disks-cli.ts";
 import { createHub } from "../src/hub.ts";
 import { listPublicMounts } from "../src/mounts.ts";
+import { SqliteWriteUnavailable } from "../src/hub-store/sqlite-fence.ts";
+import { sqliteWriteFence } from "../src/readonly.ts";
 
 const THEN = Date.UTC(2026, 11, 5, 1, 0);
 const cfg = { intervalMs: 300_000, retentionMs: 90 * DAY, highPercent: 85, clearPercent: 80 };
@@ -377,4 +379,52 @@ test("disks CLI parses a duration and reads the scoped mounts and history APIs",
   assert.equal(requests[0]?.pathname, "/api/dot-nodes/@../api/mounts");
   assert.equal(requests[1]?.searchParams.get("since"), String(THEN - 3 * 3600_000));
   assert.deepEqual(JSON.parse(output)[0], { node: "..", mount: mountpoint, device: mount(90).device, used: 90, free: 10, percent: 90, delta: 10, alert: "high" });
+});
+
+test("the SQLite store claims a cycle only when it is due and reports the sampler gap", async (t) => {
+  const store = new DiskHistoryStore(":memory:", cfg);
+  t.after(() => store.close());
+  let now = THEN;
+  let collected = 0;
+  const batch = async () => { collected++; return [{ node: "online", mounts: [mount(70)] }]; };
+  assert.equal(await store.sampleCycle(THEN, batch), true);
+  assert.equal(await store.sampleCycle(THEN + cfg.intervalMs - 1, batch), false);
+  assert.equal(collected, 1);
+  const sampler = new DiskSampler({ store, intervalMs: cfg.intervalMs, nodes: ["online"], now: () => now, writer: () => true, read: async () => undefined });
+  await sampler.sample(THEN + cfg.intervalMs);
+  const before = sampler.metricLines();
+  assert.ok(before.includes("filedeck_disk_sampler_gap_seconds 0"), before.join("\n"));
+  assert.ok(!before.some((line) => line.includes("lock_held")), "no lock metric without an advisory lock");
+  now = THEN + cfg.intervalMs + 90_000;
+  const lines = sampler.metricLines();
+  assert.ok(lines.includes("filedeck_disk_sampler_gap_seconds 90"), lines.join("\n"));
+});
+
+test("the SQLite fence refuses history writes and the sampler skips while fenced", async (t) => {
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const state = path.join(dir, "state");
+  const publish = (value: string) => {
+    fs.writeFileSync(path.join(dir, "next"), value);
+    fs.renameSync(path.join(dir, "next"), state);
+  };
+  publish("sqlite-writable\n");
+  const { admission } = sqliteWriteFence(state);
+  const store = new DiskHistoryStore(path.join(dir, "history.sqlite"), cfg, { admission, readOnly: false });
+  t.after(() => store.close());
+  let reads = 0;
+  const sampler = new DiskSampler({
+    store, intervalMs: cfg.intervalMs, nodes: ["online"], writer: () => admission.allowsWrites(),
+    read: async () => { reads++; return readCapacities({ mounts: [mount(70)] }); },
+  });
+  await sampler.sample(THEN);
+  assert.equal(store.lastCycle(), THEN);
+  publish("fenced\n");
+  await sampler.sample(THEN + cfg.intervalMs);
+  assert.equal(reads, 1, "a fenced hub does not even read the agents");
+  assert.throws(() => store.record(THEN + cfg.intervalMs, [{ node: "online", mounts: [mount(71)] }]), SqliteWriteUnavailable);
+  assert.equal(store.lastCycle(), THEN);
+  publish("sqlite-writable\n");
+  await sampler.sample(THEN + cfg.intervalMs);
+  assert.equal(store.lastCycle(), THEN + cfg.intervalMs);
 });

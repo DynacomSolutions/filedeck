@@ -24,6 +24,7 @@ spec:
         - port: http
           protocol: TCP
     {{- end }}
+    {{- if eq .Values.hub.store.type "sqlite" }}
     # The two hub pods of a rollout hand the vault writer role over on the metrics port (docs/vault-switchover.md).
     - from:
         - podSelector:
@@ -33,6 +34,7 @@ spec:
       ports:
         - port: metrics
           protocol: TCP
+    {{- end }}
     {{- with $scraper }}
     - from:
         - namespaceSelector:

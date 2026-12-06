@@ -106,6 +106,15 @@ test("reuse", async () => {
   assert.equal(p.list().length, 1);
 });
 
+test("a virtual worker with a different UID refuses a request", async () => {
+  const p = pool();
+  const s = { ...spec("virt:reuse"), kind: "virt" as const };
+  await ok(await stat(p, s));
+  const denied = await stat(p, { ...s, account: { ...s.account, uid: s.account.uid + 1 } });
+  assert.equal(denied.status, 403);
+  assert.deepEqual(await denied.json(), { error: "no account on this machine" });
+});
+
 test("concurrent requests share one start", async () => {
   let starts = 0;
   const p = pool({ start: (s) => (starts++, startWorkerProcess(s)) });

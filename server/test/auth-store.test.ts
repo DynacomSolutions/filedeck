@@ -9,6 +9,26 @@ import { keyFingerprint } from "../src/auth/sshkey.ts";
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "fd-authstore-"));
 
+test("run-as binding keeps the first commit for each node and account epoch", () => {
+  const db = new AuthDb(":memory:");
+  try {
+    const accounts = new Accounts(db);
+    accounts.create({ name: "guest", admin: false, nodes: {} });
+    assert.equal(accounts.runAsBinding("guest", "node-a", 0), null);
+    assert.equal(accounts.bindRunAs("guest", "node-a", 0, "a".repeat(64)), "a".repeat(64));
+    assert.equal(accounts.bindRunAs("guest", "node-a", 0, "b".repeat(64)), "a".repeat(64));
+    assert.equal(accounts.runAsBinding("guest", "node-b", 0), null);
+    accounts.bumpEpoch("virt", "guest");
+    assert.equal(accounts.bindRunAs("guest", "node-a", 0, "b".repeat(64)), undefined);
+    assert.equal(accounts.runAsBinding("guest", "node-a", 1), null);
+    assert.equal(accounts.bindRunAs("guest", "node-a", 1, "b".repeat(64)), "b".repeat(64));
+    accounts.remove("guest");
+    assert.equal(accounts.runAsBinding("guest", "node-a", 1), undefined);
+  } finally {
+    db.close();
+  }
+});
+
 test("hash and check", () => {
   const h = hashPassword("pw");
   assert.match(h, /^scrypt\$15\$8\$1\$[^$]+\$[^$]+$/);
@@ -82,6 +102,31 @@ test("bootstrap", () => {
   acc.bumpEpoch("virt", "admin");
   bootstrapAdmin(acc, f);
   assert.equal(acc.epochOf("virt", "admin"), 1);
+});
+
+test("bootstrap rolls back the first administrator if the marker write fails", (t) => {
+  const db = new AuthDb(":memory:");
+  const acc = new Accounts(db);
+  const d = tmp();
+  t.after(() => {
+    db.close();
+    fs.rmSync(d, { recursive: true, force: true });
+  });
+  const file = path.join(d, "admin.json");
+  fs.writeFileSync(file, JSON.stringify({ name: "admin", passwordHash: hashPassword("pw") }));
+  const markUsed = acc.markBootstrapUsed.bind(acc);
+  const marker = t.mock.method(acc, "markBootstrapUsed", () => {
+    markUsed();
+    throw new Error("marker write failed");
+  });
+  assert.throws(() => bootstrapAdmin(acc, file), /marker write failed/);
+  assert.equal(acc.get("admin"), undefined);
+  assert.equal(acc.bootstrapUsed(), false);
+
+  marker.mock.restore();
+  bootstrapAdmin(acc, file);
+  assert.equal(acc.get("admin")?.admin, true);
+  assert.equal(acc.bootstrapUsed(), true);
 });
 
 test("bootstrap runs once: a deleted first administrator is not made again, and a removed file does not stop the start", () => {

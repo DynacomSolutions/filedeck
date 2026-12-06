@@ -36,6 +36,7 @@ type GateFut = BoxFut<Result<(Permit, bool), JobError>>;
 pub enum Origin {
     Ui,
     Cli,
+    Groups,
 }
 
 impl Origin {
@@ -43,6 +44,7 @@ impl Origin {
         match self {
             Self::Ui => "ui",
             Self::Cli => "cli",
+            Self::Groups => "groups",
         }
     }
 }
@@ -116,6 +118,7 @@ struct Inner {
 
 /// A running scan stops counting against the concurrency limit after this long, so a small scan queued behind it still starts.
 const BIG_SCAN_MS: u64 = 30_000;
+pub(crate) const MOUNT_FILL_CONCURRENCY: usize = 2;
 
 pub struct Jobs {
     inner: Mutex<Inner>,
@@ -165,6 +168,13 @@ impl Jobs {
             .iter()
             .filter(|j| j.state.live())
             .count()
+    }
+
+    pub(crate) fn foreground_running(&self) -> bool {
+        lock(&self.inner)
+            .jobs
+            .iter()
+            .any(|j| j.state == State::Running && j.origin != Origin::Groups)
     }
 
     /// Wake-ups of every change of a job (a job made, started or ended, and the stop).
@@ -312,12 +322,17 @@ impl Jobs {
     }
 
     fn can_start(&self, g: &Inner) -> bool {
+        let fills = g
+            .jobs
+            .iter()
+            .filter(|j| j.state == State::Running && j.origin == Origin::Groups)
+            .count();
         let big = g
             .jobs
             .iter()
-            .filter(|j| j.state == State::Running && j.big)
+            .filter(|j| j.state == State::Running && j.big && j.origin != Origin::Groups)
             .count();
-        g.running - big < self.concurrency && g.running < self.concurrency + 2
+        g.running - fills - big < self.concurrency && g.running - fills < self.concurrency + 2
     }
 
     /// Start what may start.
@@ -337,8 +352,17 @@ impl Jobs {
                     if !j.urgent && !self.can_start(&g) {
                         continue;
                     }
-                    pick = Some(i);
-                    break;
+                    if j.origin != Origin::Groups {
+                        pick = Some(i);
+                        break;
+                    }
+                    if g.running < MOUNT_FILL_CONCURRENCY
+                        && g.jobs
+                            .iter()
+                            .all(|j| j.state != State::Running || j.origin == Origin::Groups)
+                    {
+                        pick = pick.or(Some(i));
+                    }
                 }
                 let Some(i) = pick else { return };
                 g.running += 1;
@@ -446,7 +470,7 @@ impl Jobs {
     pub fn keep_for_ui(&self, id: &str, requested_path: Option<&str>) -> Option<Value> {
         let mut g = lock(&self.inner);
         let i = g.jobs.iter().position(|j| j.id == id)?;
-        if g.jobs[i].origin == Origin::Cli {
+        if g.jobs[i].origin != Origin::Ui {
             g.jobs[i].origin = Origin::Ui;
         }
         if let Some(asked) = requested_path {
@@ -580,6 +604,43 @@ impl Jobs {
                 .map(|j| j.id.clone())?
         };
         self.snapshot(&id)
+    }
+
+    pub(crate) fn cancel_group_overlaps(
+        &self,
+        paths: &[String],
+        aliases: &impl Fn(&str) -> Vec<String>,
+    ) {
+        let ids: Vec<_> = lock(&self.inner)
+            .jobs
+            .iter()
+            .filter(|j| j.origin == Origin::Groups && j.state.live())
+            .filter(|j| {
+                j.params["path"].as_str().is_some_and(|p| {
+                    aliases(p)
+                        .iter()
+                        .any(|p| paths.iter().any(|q| fd_store::overlaps(p, q)))
+                })
+            })
+            .map(|j| j.id.clone())
+            .collect();
+        for id in ids {
+            self.cancel(&id);
+        }
+    }
+
+    pub fn running_scan_paths(&self, include_background: bool) -> Vec<String> {
+        lock(&self.inner)
+            .jobs
+            .iter()
+            .filter_map(|j| {
+                (j.state == State::Running
+                    && matches!(j.kind, "size" | "du")
+                    && (include_background || j.params["automatic"] != true))
+                    .then(|| j.params["path"].as_str().map(str::to_owned))
+                    .flatten()
+            })
+            .collect()
     }
 
     /// Cancel a job: a queued one ends at once, a running one stops at its next step.

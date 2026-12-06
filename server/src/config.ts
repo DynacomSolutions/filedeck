@@ -11,9 +11,13 @@ import type { SourceConfig } from "./sources/types.ts";
 import { parseSizeGauges } from "./size-gauges.ts";
 import type { DiskHistoryConfig } from "./disk-history-types.ts";
 import { DEFAULT_SIZE_EXCLUDE, parseSizeExclude } from "./size-exclude.ts";
+import { PostgresConnection, readPostgresFile, type HubStoreConfig } from "./hub-store/settings.ts";
 
 export interface Config {
   mode: "agent" | "hub";
+  hubHaDrain?: boolean;
+  hubStore?: HubStoreConfig;
+  sqliteFenceFile?: string;
   host: string | undefined;
   port: number;
   hubMetricsPort?: number;
@@ -41,6 +45,8 @@ export interface Config {
   groupRulesFile?: string;
   /** agent: fill the sizes of the group folders by size scans of the lowest priority (FILEDECK_GROUPS_FILL=on, the default; off = never scan for the groups) */
   groupsFill: boolean;
+  /** agent: discover and fill data mounts at idle (FILEDECK_MOUNT_FILL, default on) */
+  mountFill: boolean;
   /** agent: the debug profile routes (`/api/debug/heap`, `/cpu-profile`, `/heap-sample`) and the automatic heap sample: one switch (FILEDECK_DEBUG_PROFILING=on; default off, then the routes do not exist) */
   debugProfiling: boolean;
   /** agent, with `debugProfiling`: the agent takes one heap sample itself when its heap passes this percentage of its limit (FILEDECK_DEBUG_AUTO_HEAP_PERCENT, default 60; 0 = never) */
@@ -54,6 +60,9 @@ export interface Config {
   /** agent: no fill scan starts while the V8 heap is above this percentage of its limit (FILEDECK_GROUPS_FILL_PAUSE_HEAP_PERCENT, default 50; 0 = off) */
   groupsFillPauseHeapPercent: number;
   victoriaMetricsUrl?: string;
+  vmQueryUrl?: string;
+  vlogsQueryUrl?: string;
+  diskAgentCleanup?: boolean;
   maxUpload: number;
   /** Largest text file the editor will open or save (bytes) */
   maxEdit: number;
@@ -262,6 +271,30 @@ function readSecret(env: NodeJS.ProcessEnv, name: string): string | undefined {
   return undefined;
 }
 
+export function loadPostgresConnection(env: NodeJS.ProcessEnv, key = "FILEDECK_POSTGRES_URL"): PostgresConnection {
+  if (env[key] !== undefined && env[`${key}_FILE`] !== undefined) {
+    throw new Error(`Set only one of ${key} and ${key}_FILE`);
+  }
+  let url = env[key];
+  const file = env[`${key}_FILE`];
+  if (file !== undefined) {
+    try {
+      url = readPostgresFile(file, true).toString("utf8").trim();
+    } catch {
+      throw new Error(`${key}_FILE must be a private regular file owned by root or the hub user`);
+    }
+  }
+  return new PostgresConnection(url, env.FILEDECK_POSTGRES_CA_FILE, key);
+}
+
+function hubStoreSettings(env: NodeJS.ProcessEnv): HubStoreConfig {
+  switch (env.FILEDECK_HUB_STORE ?? "sqlite") {
+    case "sqlite": return { kind: "sqlite" };
+    case "postgres": return { kind: "postgres", connection: loadPostgresConnection(env) };
+    default: throw new Error("FILEDECK_HUB_STORE must be sqlite or postgres");
+  }
+}
+
 /**
  * Mount table of the host. /proc/mounts is /proc/self/mounts, so under a host root mounted in a container it would be the
  * container's own table; PID 1 of the host's mount namespace is what we want.
@@ -403,6 +436,10 @@ function debugSwitch(v: string | undefined): boolean {
 export function loadConfig(env = process.env): Config {
   const vaultFile = env.FILEDECK_VAULT_FILE ?? "/var/lib/filedeck-vault/vault.sqlite";
   const mode = env.FILEDECK_MODE === "hub" ? "hub" : "agent";
+  const sqliteFenceFile = mode === "hub" ? env.FILEDECK_SQLITE_FENCE_FILE : undefined;
+  if (sqliteFenceFile !== undefined && !path.isAbsolute(sqliteFenceFile)) {
+    throw new Error("FILEDECK_SQLITE_FENCE_FILE must be an absolute path");
+  }
   const root = (env.FILEDECK_ROOT ?? "/host").replace(/\/+$/, "") || "/";
   const port = Number(env.PORT ?? 8080);
   const hubMetricsPort = mode === "hub" && env.FILEDECK_HUB_METRICS_PORT
@@ -422,6 +459,9 @@ export function loadConfig(env = process.env): Config {
   if (!Number.isInteger(mcpSessionsPerGrant) || mcpSessionsPerGrant < 1 || mcpSessionsPerGrant > 256) throw new Error("FILEDECK_MCP_SESSIONS_PER_GRANT must be between 1 and 256");
   return {
     mode,
+    hubHaDrain: mode === "hub" && env.FILEDECK_HUB_HA_DRAIN === "1",
+    hubStore: mode === "hub" ? hubStoreSettings(env) : undefined,
+    sqliteFenceFile,
     host: env.FILEDECK_HOST || undefined,
     port,
     hubMetricsPort,
@@ -440,12 +480,16 @@ export function loadConfig(env = process.env): Config {
     groups: mode === "agent" ? loadGroupRules(env.FILEDECK_GROUPS_FILE, env.FILEDECK_NODE ?? "local") : [],
     groupRulesFile: env.FILEDECK_GROUPS_FILE,
     groupsFill: onOff(env.FILEDECK_GROUPS_FILL, "FILEDECK_GROUPS_FILL"),
+    mountFill: onOff(env.FILEDECK_MOUNT_FILL, "FILEDECK_MOUNT_FILL"),
     debugProfiling: debugSwitch(env.FILEDECK_DEBUG_PROFILING),
     debugAutoHeapPercent: Math.min(100, nonNegativeSetting(env, "FILEDECK_DEBUG_AUTO_HEAP_PERCENT", 60)),
     groupsFillExclude: parseSizeExclude(env.FILEDECK_GROUPS_FILL_EXCLUDE ?? ""),
     groupsFillGapMs: nonNegativeSetting(env, "FILEDECK_GROUPS_FILL_GAP_MS", 2000),
     groupsFillBudgetMs: nonNegativeSetting(env, "FILEDECK_GROUPS_FILL_BUDGET_MS", 15 * 60_000),
     groupsFillPauseHeapPercent: nonNegativeSetting(env, "FILEDECK_GROUPS_FILL_PAUSE_HEAP_PERCENT", 50),
+    vmQueryUrl: mode === "hub" ? env.FILEDECK_VM_QUERY_URL?.trim() || undefined : undefined,
+    vlogsQueryUrl: mode === "hub" ? env.FILEDECK_VLOGS_QUERY_URL?.trim() || undefined : undefined,
+    diskAgentCleanup: mode === "hub" && env.FILEDECK_DISK_AGENT_CLEANUP === "on",
     victoriaMetricsUrl: mode === "hub" ? env.FILEDECK_VICTORIA_METRICS_URL?.trim() || undefined : undefined,
     maxUpload: Number(env.FILEDECK_MAX_UPLOAD ?? 1024 ** 4),
     maxEdit: Number(env.FILEDECK_MAX_EDIT ?? 5 * 1024 * 1024),

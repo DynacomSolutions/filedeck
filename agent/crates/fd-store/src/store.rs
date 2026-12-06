@@ -30,6 +30,7 @@ use crate::watch::WatchState;
 pub struct Options {
     /// the folder served as `/`
     pub root: String,
+    pub mounts: fd_fs::MountSource,
     /// a stored folder is reused while its inode and mtime match and it was read less than this long ago
     pub ttl_ms: i64,
     /// cap on the entries of one answer
@@ -38,16 +39,20 @@ pub struct Options {
     pub commit_chunk: usize,
     /// a running walk writes what it has finished at least this often
     pub flush_ms: i64,
+    /// Maximum duration of one walk.
+    pub walk_timeout: std::time::Duration,
 }
 
 impl Options {
     pub fn new(root: impl Into<String>) -> Self {
         Self {
             root: root.into(),
+            mounts: fd_fs::MountSource { table: None },
             ttl_ms: 30 * 60_000,
             max_entries: 500_000,
             commit_chunk: 5000,
             flush_ms: 5000,
+            walk_timeout: std::time::Duration::from_secs(1800),
         }
     }
 }
@@ -172,6 +177,15 @@ fn open_connection(file: &Path, read_only: bool) -> rusqlite::Result<Connection>
         ))?;
     }
     Ok(c)
+}
+
+fn rank_sql(where_clause: &str) -> String {
+    format!(
+        "SELECT {}, NULL, NULL FROM sizes s INDEXED BY sizes_rank
+         WHERE s.parent = ?1 AND s.path <> ?1 AND s.dev = ?2 AND s.scanned_at > 0 {where_clause}
+         ORDER BY s.tot_disk DESC, s.path LIMIT ?3",
+        *crate::rows::COLS
+    )
 }
 
 impl Store {
@@ -390,6 +404,10 @@ impl Store {
         if let Some(r) = self.get(virtual_path)? {
             return Ok(Some(r));
         }
+        self.partial_top(virtual_path)
+    }
+
+    pub(crate) fn partial_top(&self, virtual_path: &str) -> Result<Option<Row>, StoreError> {
         self.read(|c| {
             let mut st = c.prepare_cached(SQL_PARTIAL_ONE)?;
             let mut rows = st.query_map([virtual_path], partial_from_sql)?;
@@ -461,24 +479,41 @@ impl Store {
         const PAGE: usize = 512;
         const LIMIT: usize = 20_000;
         let started = Instant::now();
-        let sql = format!(
-            "SELECT {}, NULL, NULL FROM sizes s
-             WHERE s.parent = ?1 AND s.path <> ?1 AND s.dev = ?2 AND s.scanned_at > 0
-             ORDER BY s.tot_disk DESC, s.path LIMIT ?3 OFFSET ?4",
-            *crate::rows::COLS
-        );
+        let first = rank_sql("");
+        let ties = rank_sql("AND s.tot_disk = ?4 AND s.path > ?5");
+        let smaller = rank_sql("AND s.tot_disk < ?4");
         let mut entries = Vec::new();
-        for offset in (0..LIMIT).step_by(PAGE) {
-            if started.elapsed() >= Duration::from_secs(2) {
-                break;
-            }
-            let take = PAGE.min(LIMIT - offset);
+        let mut cursor: Option<(i64, String)> = None;
+        let mut seen = 0;
+        while seen < LIMIT && started.elapsed() < Duration::from_secs(2) {
+            let take = PAGE.min(LIMIT - seen);
             let page: Vec<Row> = self.read(|c| {
-                let mut st = c.prepare_cached(&sql)?;
-                st.query_map(params![parent, dev, take as i64, offset as i64], from_sql)?
-                    .collect()
+                let Some((bytes, path)) = &cursor else {
+                    let mut st = c.prepare_cached(&first)?;
+                    return st
+                        .query_map(params![parent, dev, take as i64], from_sql)?
+                        .collect();
+                };
+                // Equal sizes use a path seek. The second seek starts below that size.
+                let mut st = c.prepare_cached(&ties)?;
+                let mut page: Vec<Row> = st
+                    .query_map(params![parent, dev, take as i64, bytes, path], from_sql)?
+                    .collect::<rusqlite::Result<_>>()?;
+                if page.len() < take {
+                    let mut st = c.prepare_cached(&smaller)?;
+                    let rest = st.query_map(
+                        params![parent, dev, (take - page.len()) as i64, bytes],
+                        from_sql,
+                    )?;
+                    for row in rest {
+                        page.push(row?);
+                    }
+                }
+                Ok(page)
             })?;
             let at_end = page.len() < take;
+            seen += page.len();
+            cursor = page.last().map(|row| (row.tot.disk, row.path.clone()));
             for entry in page.into_iter().filter_map(&mut visible) {
                 entries.push(entry);
                 if entries.len() == 15 {
@@ -697,23 +732,26 @@ impl Store {
         Ok(())
     }
 
-    /// Add the change the walk made to its start folder to the stored folders above it, up to the first other device.
+    /// Add the change to stored folders above the start folder, up to its mount root.
     fn roll_into_ancestors(
         &self,
         w: &Connection,
-        last: &Last,
+        last: &Last<'_>,
         old: &Row,
     ) -> Result<(), StoreError> {
         let mut anc: Vec<String> = Vec::new();
         let mut a = parent_of(&last.path);
-        while !a.is_empty() {
+        let mount = last.policy.mount(&last.path);
+        while !a.is_empty() && last.policy.mount(&a) == mount {
             let row: Option<f64> = w
                 .prepare_cached("SELECT dev FROM sizes WHERE path = ?")?
                 .query_row([&a], |r| r.get::<_, Option<f64>>(0))
                 .ok()
                 .flatten();
             if let Some(dev) = row {
-                if (dev - last.dev).abs() > f64::EPSILON {
+                if (dev - last.dev).abs() > f64::EPSILON
+                    && !last.policy.same_subvolume_mount(&a, &last.path)
+                {
                     break;
                 }
                 anc.push(a.clone());
@@ -736,6 +774,41 @@ impl Store {
             &format!("UPDATE sizes SET {set} WHERE path IN ({marks})"),
             params_from_iter(anc.iter()),
         )?;
+        Ok(())
+    }
+
+    /// Remove completed rows from an invalid attempt, including totals above the changed mount.
+    pub(crate) fn discard_walk_rows(
+        &self,
+        root: &str,
+        path: &str,
+        stamp: i64,
+        resumed: &[i64],
+    ) -> Result<(), StoreError> {
+        let (lo, hi) = below(path);
+        let mut paths = vec![path.to_owned()];
+        while let Some(p) = paths.last().filter(|p| p.as_str() != root) {
+            paths.push(parent_of(p));
+        }
+        let stamps = std::iter::once(&stamp)
+            .chain(resumed)
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let marks = vec!["?"; paths.len()].join(",");
+        let affected =
+            format!("scanned_at IN ({stamps}) AND (path > ? AND path < ? OR path IN ({marks}))");
+        let args = || params_from_iter([&lo, &hi].into_iter().chain(&paths));
+        let mut writer = lock(&self.writer);
+        let tx = writer.transaction()?;
+        tx.execute(
+            &format!(
+                "DELETE FROM mountpoints WHERE parent IN (SELECT path FROM sizes WHERE {affected})"
+            ),
+            args(),
+        )?;
+        tx.execute(&format!("DELETE FROM sizes WHERE {affected}"), args())?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -803,13 +876,18 @@ fn delete_tree_in(w: &Connection, p: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Drop the stored child folders of `p` (on device `dev`) that the walk with `stamp` did not see.
-fn purge_stale_kids(w: &Connection, p: &str, dev: f64, stamp: i64) -> Result<(), StoreError> {
+/// Drop stored child folders that the walk with `stamp` did not see.
+fn purge_stale_kids(
+    w: &Connection,
+    p: &str,
+    dev: Option<f64>,
+    stamp: i64,
+) -> Result<(), StoreError> {
     let mut after = String::new();
     loop {
         let kids: Vec<String> = {
             let mut st = w.prepare_cached(
-                "SELECT path FROM sizes WHERE parent = ? AND dev = ? AND seen_at <> ? AND path > ? ORDER BY path LIMIT 256",
+                "SELECT path FROM sizes WHERE parent = ? AND (?2 IS NULL OR dev = ?2) AND seen_at <> ? AND path > ? ORDER BY path LIMIT 256",
             )?;
             let rows = st.query_map(params![p, dev, stamp, after], |r| r.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<_>>()?
@@ -828,7 +906,7 @@ fn purge_stale_kids(w: &Connection, p: &str, dev: f64, stamp: i64) -> Result<(),
 #[derive(Debug)]
 pub(crate) struct Item {
     pub path: String,
-    pub dev: f64,
+    pub dev: Option<f64>,
     /// only `seen_at` is refreshed (a stored child taken as it is)
     pub touch: Option<i64>,
     /// drop the stored child folders whose `seen_at` is not this stamp
@@ -840,15 +918,16 @@ pub(crate) struct Item {
 
 /// The start folder of a walk: its change goes to the folders above it.
 #[derive(Debug)]
-pub(crate) struct Last {
+pub(crate) struct Last<'a> {
     pub path: String,
+    pub policy: &'a fd_fs::FillMountPolicy,
     pub dev: f64,
     pub tot: Sums,
 }
 
 pub(crate) struct Commit<'a> {
     pub items: &'a [Item],
-    pub last: Option<&'a Last>,
+    pub last: Option<&'a Last<'a>>,
     pub walk_start: Option<(String, i64)>,
     pub walk_end: Option<String>,
     pub spine: Vec<Vec<rusqlite::types::Value>>,
@@ -863,6 +942,60 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn ranking_seeks_across_ties_and_smaller_sizes_without_sorting() {
+        let s = Store::in_memory(Options::new("/"), false).unwrap();
+        let metrics = ", 0".repeat(METRICS.len() * 2);
+        s.writer_conn()
+            .execute_batch(&format!(
+                "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 24999)
+                 INSERT INTO sizes SELECT printf('/wide/%05d', i), '/wide', 1, 1, 1, 1, 0, 0{metrics}
+                 FROM n;
+                 UPDATE sizes SET tot_disk = CASE WHEN path < '/wide/00520' THEN 1024 ELSE 512 END"
+            ))
+            .unwrap();
+        let (entries, truncated) = s
+            .largest_stored_children("/wide", 1.0, |row| {
+                (row.path.as_str() > "/wide/00514").then_some((row.path, row.tot.disk))
+            })
+            .unwrap();
+        assert!(!truncated);
+        assert_eq!(
+            entries,
+            (515..530)
+                .map(|i| (format!("/wide/{i:05}"), if i < 520 { 1024 } else { 512 }))
+                .collect::<Vec<_>>(),
+        );
+        let (_, capped) = s
+            .largest_stored_children::<()>("/wide", 1.0, |_| None)
+            .unwrap();
+        assert!(capped);
+
+        let c = s.writer_conn();
+        for (clause, params) in [
+            ("", params!["/wide", 1, 15]),
+            (
+                "AND s.tot_disk = ?4 AND s.path > ?5",
+                params!["/wide", 1, 15, 1024, "/wide/00519"],
+            ),
+            ("AND s.tot_disk < ?4", params!["/wide", 1, 15, 1024]),
+        ] {
+            let sql = format!("EXPLAIN QUERY PLAN {}", rank_sql(clause));
+            let mut query = c.prepare(&sql).unwrap();
+            let plan = query
+                .query_map(params, |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+                .join("\n");
+            assert!(
+                plan.contains("SEARCH") && plan.contains("sizes_rank"),
+                "{plan}"
+            );
+            assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+        }
     }
 
     #[test]

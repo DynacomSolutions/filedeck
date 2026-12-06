@@ -263,6 +263,14 @@ test("500 still fails at once; 503 past the deadline times out", async () => {
   assert.match(b.err.join(""), /timed out after 100 s/);
 });
 
+test("413 from the hub prints its message at once and is never retried", async () => {
+  const h = harness(() => j({ error: "folder size answer is too large; reduce --max-depth" }, 413));
+  assert.equal(await run(["n:/"], env, h.io), 1);
+  assert.match(h.err.join(""), /HTTP 413: folder size answer is too large; reduce --max-depth/);
+  assert.equal(h.calls.length, 1);
+  assert.doesNotMatch(h.err.join(""), /retrying/);
+});
+
 test("real CLI process follows a running job with long polls and does not exit 13", async () => {
   let polls = 0;
   const ans = { path: "/u", entries: [E("/u", 4096)], cached: false, truncated: false, watched: false };
@@ -307,6 +315,7 @@ test("mount points: a stored one prints its own size, every one is named on stde
       truncated: false,
       watched: false,
       partial: true,
+      blockedBy: ["/srv/projects/repositories"],
     }),
   );
   assert.equal(await run(["n:/"], env, h.io), 0);
@@ -315,6 +324,7 @@ test("mount points: a stored one prints its own size, every one is named on stde
   assert.match(e, /n:\/srv\/projects: another filesystem \(mount point\), not counted in the folders above it; its line shows its own stored size/);
   assert.match(e, /n:\/mnt\/usb: another filesystem \(mount point\), not counted in the folders above it; run filedeck du n:\/mnt\/usb for its size/);
   assert.match(e, /a scan has not finished some of these folders/);
+  assert.match(e, /a complete scan waits for running descendant scans of \/srv\/projects\/repositories/);
   const x = harness(() => j({ path: "/", entries: [E("/", 1)], cached: false, truncated: true, watched: false, error: "the size store is busy; try again" }));
   assert.equal(await run(["n:/"], env, x.io), 1);
   assert.match(x.err.join(""), /the answer is incomplete: the size store is busy/);

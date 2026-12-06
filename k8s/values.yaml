@@ -142,6 +142,11 @@ vault:
     image: alpine/k8s@sha256:d50424976a0a888d2531f13035dce45c004ec2b6f877f233005ba35c0d61be5d
   storage: 64Mi
   storageClass: ""
+  persistence:
+    # Null creates the claim for SQLite only. Set false if you manage the SQLite claim outside this chart.
+    enabled: null
+    # Enable this in a SQLite sync before cutover to protect the claim from Argo CD pruning.
+    protectFromPruning: false
   # entries expire after this many idle seconds (each use renews it) and always after maxHours; "Remember" never expires
   ttlSeconds: 1800
   maxHours: 24
@@ -152,15 +157,37 @@ vaultCheck:
   existingClaim: ""
 
 hub:
+  replicas: 1
+  # Eligible hostnames for a hub with two or more replicas. Reserve a spare node for rollouts.
+  homeNodes: [hq, hq0, hq1]
+  store:
+    # Use SQLite until the server supports Postgres storage.
+    type: sqlite
+    postgres:
+      # Use the runtime login URL for the writable pooler. Include sslmode=verify-full.
+      urlSecret: {name: "", key: ""}
+      # PEM CA certificate for the writable pooler.
+      caSecret: {name: "", key: ""}
   # Port for the hub metrics listener. Use a different port from the file API.
   metricsPort: 9091
   # Optional VictoriaMetrics base URL for the storage IO view.
   victoriaMetricsUrl: ""
+  # Optional base URLs for the disk overview query sources.
+  vmQueryUrl: ""
+  vlogsQueryUrl: ""
+  # Enable after the node agents support /api/cleanup/recent.
+  diskAgentCleanup: false
   # Number of reverse proxies (an ingress controller, a load balancer) between users and the hub whose X-Forwarded-For
   # header the hub may believe, counted from the hub's side: 1 = the last entry was added by your proxy. 0 (the default)
   # means the hub uses the connection's own address and ignores the header, so a client talking to the hub directly cannot
   # choose the address recorded in the audit log or used for the per-client search limit. Set it to the real number.
   trustedProxies: 0
+  # Envoy Gateway policy for two or more hub replicas.
+  gateway:
+    affinityCookieName: __Host-filedeck-affinity
+    affinityCookieTTL: 86400s
+    healthCheckInterval: 3s
+    healthCheckTimeout: 1s
   # Optional NetworkPolicy for the hub pods. Off by default so a plain install keeps working behind any ingress. Anything
   # that can reach the hub has root-level access to every node's files, so for a shared cluster turn it on and list the
   # peers that may connect (your ingress controller, for example). `from` takes standard NetworkPolicy peers; with
@@ -171,13 +198,14 @@ hub:
     # for example:
     # from:
     #   - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ingress}}
-  # Pin the hub to a node (the vault volume is ReadWriteOnce); empty means any node.
+  # Pin the SQLite hub to a node. Clear this selector and required node affinity for two or more replicas.
   nodeSelector: {}
   # Rollout: the new hub starts beside the old one on the same node (see the pod affinity in templates/hub.yaml).
   # Use {type: Recreate} if the vault volume cannot be shared by two pods.
   strategy:
     type: RollingUpdate
     rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
+  # For two or more replicas, required pod affinity must exclude hub pods.
   affinity: {}
   tolerations: []
   resources:

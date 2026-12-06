@@ -10,18 +10,66 @@ import { isIP } from "node:net";
  * An attempt is counted before the slow check starts (`reserve`), so parallel guesses cannot all pass `check`.
  * A good sign-in gives the reservation back.
  */
-const LIMIT = 5;
-const WINDOW_MS = 60_000;
-const MAX_BLOCK_MS = 15 * 60_000;
+export const LIMIT = 5;
+export const WINDOW_MS = 60_000;
+export const MAX_BLOCK_MS = 15 * 60_000;
 /** Above this many keys, forgotten keys go first, then the oldest key that is not blocked, then the oldest. */
-const MAX_KEYS = 10_000;
+export const MAX_KEYS = 10_000;
 /** Names are cut to this length for the key, so a long name cannot use much memory. */
-const MAX_NAME = 256;
+export const MAX_NAME = 256;
 
 /** `gen` changes each time a streak starts, so a reservation never touches a later streak. */
-type Entry = { times: number[]; streak: number; until: number; gen: number };
+export type Entry = { times: number[]; streak: number; until: number; gen: number };
 
-const blockMs = (streak: number) => Math.min(MAX_BLOCK_MS, 2 ** (streak - LIMIT) * 1000);
+export const blockMs = (streak: number) => Math.min(MAX_BLOCK_MS, 2 ** (streak - LIMIT) * 1000);
+
+/** What `recordFailure` did to the entry, as `refundFailure` needs it to undo exactly that. */
+export type Recorded = { raised: boolean; gen: number; until: number; previousUntil: number };
+
+/** The entry with its old failures dropped, or undefined when nothing about it is left. It changes `e`. */
+export function liveEntry(e: Entry | undefined, t: number): Entry | undefined {
+  if (!e) return undefined;
+  while (e.times.length && t - (e.times[0] as number) >= WINDOW_MS) e.times.shift();
+  if (e.streak > 0 && t >= e.until + WINDOW_MS) e.streak = 0;
+  return e.streak === 0 && e.times.length === 0 ? undefined : e;
+}
+
+/**
+ * Adds one failure at `t` to the live entry `e` (or a new one). `nextGen` gives the generation of a streak that starts now. This is the
+ * one rule of the in-memory limiter and of the shared limiter in Postgres.
+ */
+export function recordFailure(e: Entry | undefined, t: number, nextGen: () => number): { entry: Entry } & Recorded {
+  const entry = e ?? { times: [], streak: 0, until: 0, gen: 0 };
+  const previousUntil = entry.until;
+  entry.times.push(t);
+  let raised = false;
+  if (entry.streak > 0) {
+    entry.streak++;
+    raised = true;
+  } else if (entry.times.length >= LIMIT) {
+    entry.streak = LIMIT;
+    entry.gen = nextGen();
+    raised = true;
+  }
+  if (entry.streak > 0) entry.until = t + blockMs(entry.streak);
+  return { entry, raised, gen: entry.gen, until: entry.until, previousUntil };
+}
+
+/** Undoes only what the failure at `t` did to the entry; failures that came in meanwhile stay. True when nothing is left of the entry. */
+export function refundFailure(e: Entry, t: number, own: Recorded): boolean {
+  const i = e.times.lastIndexOf(t);
+  if (i >= 0) e.times.splice(i, 1);
+  if (own.raised && e.gen === own.gen && e.streak > 0) {
+    e.streak--;
+    if (e.streak < LIMIT) {
+      e.streak = 0;
+      e.until = 0;
+    } else if (e.until === own.until) {
+      e.until = own.previousUntil;
+    }
+  }
+  return e.streak === 0 && e.times.length === 0;
+}
 
 /** The eight 16-bit groups of a valid IPv6 address (a dotted IPv4 tail becomes the last two groups). */
 function groups6(ip: string): number[] {
@@ -67,6 +115,8 @@ export function addressKey(ip: string): string {
 export type NameFamily = "name" | "tailnet";
 const nameKey = (name: string, family: NameFamily = "name") => (family === "tailnet" ? "t:" : "n:") + name.slice(0, MAX_NAME);
 const ipKey = (ip: string) => "i:" + addressKey(ip);
+const tokenKey = (ip: string) => "token:" + addressKey(ip);
+export const limiterKeys = { nameKey, ipKey, tokenKey };
 
 /** An attempt counted in advance. `succeed` gives it back: the name is cleared and the address loses this one failure. */
 export interface Reservation {
@@ -94,26 +144,42 @@ export class LoginLimiter {
   /** Counts a failure now; call `succeed` on the result when the credentials turn out good. */
   reserve(name: string, ip: string, family: NameFamily = "name"): Reservation {
     const t = this.now();
-    const ik = ipKey(ip);
     this.record(nameKey(name, family), t);
+    const address = this.reserveAddress(ipKey(ip), t);
+    return {
+      succeed: () => {
+        this.succeed(name, family);
+        address.succeed();
+      },
+    };
+  }
+
+  checkToken(ip: string): { ok: true } | { ok: false; retryAfterMs: number } {
+    const t = this.now();
+    const retryAfterMs = (this.live(tokenKey(ip), t)?.until ?? t) - t;
+    return retryAfterMs > 0 ? { ok: false, retryAfterMs } : { ok: true };
+  }
+
+  /** Count a failed token check separately from sign-in. */
+  failToken(ip: string): { ok: true } | { ok: false; retryAfterMs: number } {
+    const key = tokenKey(ip);
+    const t = this.now();
+    const retryAfterMs = (this.live(key, t)?.until ?? t) - t;
+    if (retryAfterMs > 0) return { ok: false, retryAfterMs };
+    this.record(key, t);
+    if (this.keys.size > this.maxKeys) this.prune(t);
+    return { ok: true };
+  }
+
+  private reserveAddress(ik: string, t: number): Reservation {
     const own = this.record(ik, t);
     if (this.keys.size > this.maxKeys) this.prune(t);
     return {
       // Undoes only what this attempt did to the address; failures that came in meanwhile stay.
       succeed: () => {
-        this.succeed(name, family);
         const e = this.keys.get(ik);
         if (!e) return;
-        const i = e.times.lastIndexOf(t);
-        if (i >= 0) e.times.splice(i, 1);
-        if (own.raised && e.gen === own.gen && e.streak > 0) {
-          e.streak--;
-          if (e.streak < LIMIT) {
-            e.streak = 0;
-            e.until = 0;
-          }
-        }
-        if (e.streak === 0 && e.times.length === 0) this.keys.delete(ik);
+        if (refundFailure(e, t, own)) this.keys.delete(ik);
       },
     };
   }
@@ -126,34 +192,17 @@ export class LoginLimiter {
   private gen = 0;
 
   /** Adds one failure. Says whether it raised the streak, and in which streak. */
-  private record(k: string, t: number): { raised: boolean; gen: number } {
-    const e = this.live(k, t) ?? { times: [], streak: 0, until: 0, gen: 0 };
-    e.times.push(t);
-    let raised = false;
-    if (e.streak > 0) {
-      e.streak++;
-      raised = true;
-    } else if (e.times.length >= LIMIT) {
-      e.streak = LIMIT;
-      e.gen = ++this.gen;
-      raised = true;
-    }
-    if (e.streak > 0) e.until = t + blockMs(e.streak);
+  private record(k: string, t: number): Recorded {
+    const { entry, ...done } = recordFailure(this.live(k, t), t, () => ++this.gen);
     this.keys.delete(k);
-    this.keys.set(k, e);
-    return { raised, gen: e.gen };
+    this.keys.set(k, entry);
+    return done;
   }
 
   /** The entry with its old failures dropped, or undefined (and removed) when nothing about it is left. */
   private live(k: string, t: number): Entry | undefined {
-    const e = this.keys.get(k);
-    if (!e) return undefined;
-    while (e.times.length && t - (e.times[0] as number) >= WINDOW_MS) e.times.shift();
-    if (e.streak > 0 && t >= e.until + WINDOW_MS) e.streak = 0;
-    if (e.streak === 0 && e.times.length === 0) {
-      this.keys.delete(k);
-      return undefined;
-    }
+    const e = liveEntry(this.keys.get(k), t);
+    if (!e) this.keys.delete(k);
     return e;
   }
 

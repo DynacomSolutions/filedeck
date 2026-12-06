@@ -107,6 +107,7 @@ export function registerOwnedJobRoutes(
 
   /** the account's worker, when one runs: its answer as the client gets it, or undefined (none runs) */
   const toWorker = async (c: Context, claim: UserClaim, p: string, method: string): Promise<Response | undefined> => {
+    if (claim.accountChange) return undefined;
     const w = workerOf(claim);
     const signal = c.req.raw.signal;
     let res: Response | undefined;

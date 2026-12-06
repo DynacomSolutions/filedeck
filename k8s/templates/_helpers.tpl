@@ -161,3 +161,80 @@ helm.sh/chart: {{ printf "%s-%s" .root.Chart.Name .root.Chart.Version | replace 
 {{- end -}}
 {{- toJson $out -}}
 {{- end -}}
+
+{{- /* Reject required pod affinity unless it excludes the generated anti-affinity selector. */ -}}
+{{- define "filedeck.hubPodAffinityCheck" -}}
+{{- $hubLabels := .hubSelector.matchLabels -}}
+{{- $namespace := .root.Release.Namespace -}}
+{{- $namespaceNameKey := "kubernetes.io/metadata.name" -}}
+{{- with get (.root.Values.hub.affinity | default dict) "podAffinity" -}}
+{{- range .requiredDuringSchedulingIgnoredDuringExecution -}}
+{{- /* Kubernetes uses the union of namespaces and namespaceSelector. */ -}}
+{{- if not (has $namespace (.namespaces | default list)) -}}
+{{- if eq .namespaceSelector nil -}}
+{{- if .namespaces -}}
+{{- continue -}}
+{{- end -}}
+{{- else -}}
+{{- $names := .namespaceSelector.matchLabels | default dict -}}
+{{- $excludesNamespace := and (hasKey $names $namespaceNameKey) (ne (get $names $namespaceNameKey) $namespace) -}}
+{{- range .namespaceSelector.matchExpressions -}}
+{{- if and (eq .key $namespaceNameKey) (eq .operator "In") (not (has $namespace (.values | default list))) -}}
+{{- $excludesNamespace = true -}}
+{{- end -}}
+{{- end -}}
+{{- if $excludesNamespace -}}
+{{- continue -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $selector := .labelSelector | default dict -}}
+{{- $excludesHubs := false -}}
+{{- range $key, $value := $selector.matchLabels -}}
+{{- if and (hasKey $hubLabels $key) (ne (get $hubLabels $key) $value) -}}
+{{- $excludesHubs = true -}}
+{{- end -}}
+{{- end -}}
+{{- range $selector.matchExpressions -}}
+{{- if hasKey $hubLabels .key -}}
+{{- $value := get $hubLabels .key -}}
+{{- $values := .values | default list -}}
+{{- if or (and (eq .operator "In") (not (has $value $values))) (and (eq .operator "NotIn") (has $value $values)) (eq .operator "DoesNotExist") -}}
+{{- $excludesHubs = true -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if not $excludesHubs -}}
+{{- fail "With hub.replicas >= 2, required hub pod affinity must exclude hub pods. Remove the term or use preferred pod affinity." -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "filedeck.hubReplicas" -}}
+{{- $replicas := toString .Values.hub.replicas -}}
+{{- if not (regexMatch "^[1-9][0-9]{0,9}$" $replicas) -}}
+{{- fail "hub.replicas must be a positive integer no greater than 2147483647" -}}
+{{- end -}}
+{{- if gt (int64 $replicas) 2147483647 -}}
+{{- fail "hub.replicas must be a positive integer no greater than 2147483647" -}}
+{{- end -}}
+{{- $replicas -}}
+{{- end -}}
+
+{{- define "filedeck.postgresVersionCheck" -}}
+{{- /* Enable this only when the server completes HA items 2 to 5 in docs/hub-ha.md. */ -}}
+{{- $postgresServerSupported := false -}}
+{{- if not $postgresServerSupported -}}
+{{- fail "Postgres mode is disabled until the server supports it." -}}
+{{- end -}}
+{{- $minVersion := "0.14.0" -}}
+{{- if .Values.image.digest -}}
+{{- fail "Postgres mode requires a versioned image tag. Clear image.digest so the chart can verify the image version." -}}
+{{- end -}}
+{{- $tag := toString (default .Chart.AppVersion .Values.image.tag) -}}
+{{- $constraint := printf ">= %s" $minVersion -}}
+{{- if not (and (regexMatch "^v?[0-9]+[.][0-9]+[.][0-9]+$" .Chart.AppVersion) (regexMatch "^v?[0-9]+[.][0-9]+[.][0-9]+$" $tag) (semverCompare $constraint .Chart.AppVersion) (semverCompare $constraint $tag)) -}}
+{{- fail (printf "Postgres mode requires both chart appVersion and image tag to be stable versions >= %s. Got appVersion %q and image tag %q." $minVersion .Chart.AppVersion $tag) -}}
+{{- end -}}
+{{- end -}}

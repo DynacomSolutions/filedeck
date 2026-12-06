@@ -30,7 +30,7 @@ async function start(kind: "ts" | "rust", root: string, idx: string): Promise<Ag
   const argv = kind === "rust" ? [bin!] : [process.execPath, "--import", "tsx", path.join(serverDir, "src/main.ts")];
   const child: ChildProcess = spawn(argv[0]!, argv.slice(1), {
     cwd: serverDir,
-    env: { ...process.env, FILEDECK_MODE: "agent", FILEDECK_NODE: "t", FILEDECK_ROOT: root, FILEDECK_INDEX_DIR: idx, FILEDECK_HOST: "127.0.0.1", PORT: String(port), FILEDECK_AGENT_TOKEN: TOKEN, FILEDECK_DU_WAIT_MS: "60000" },
+    env: { ...process.env, FILEDECK_MODE: "agent", FILEDECK_NODE: "t", FILEDECK_ROOT: root, FILEDECK_INDEX_DIR: idx, FILEDECK_HOST: "127.0.0.1", PORT: String(port), FILEDECK_AGENT_TOKEN: TOKEN, FILEDECK_DU_WAIT_MS: "60000", FILEDECK_MOUNT_FILL: "off" },
     stdio: ["ignore", "ignore", "pipe"],
   });
   let err = "";

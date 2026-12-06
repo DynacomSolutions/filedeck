@@ -6,6 +6,7 @@ import { dirname, resolve } from 'node:path';
 import { mkdir, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
+import qrcode from 'qrcode-generator';
 
 const require = createRequire(import.meta.url);
 const axePath = require.resolve('axe-core/axe.min.js');
@@ -4366,7 +4367,7 @@ async function verifyConnectionQr(browser, colorScheme) {
     await deviceShare.waitFor({ state: 'detached' });
     await page.getByRole('button', { name: 'Add by QR' }).click();
     const scan = page.getByRole('dialog', { name: 'Add by QR' });
-    const upload = scan.getByLabel('Upload QR image');
+    const upload = scan.locator('input[type=file]').first();
     await upload.setInputFiles({ name: 'device.gif', mimeType: 'image/gif', buffer: Buffer.from(data.split(',')[1], 'base64') });
     await scan.getByRole('button', { name: 'Discard' }).click();
     const jpeg = await page.evaluate(async (src) => {
@@ -4447,6 +4448,251 @@ async function verifyConnectionQr(browser, colorScheme) {
     assert.equal(await external.getAttribute('rel'), 'noopener noreferrer');
   } finally {
     await context.close();
+  }
+}
+
+async function verifyQrImageButtons(browser, colorScheme) {
+  const { context, page } = await openPage(browser, { colorScheme });
+  // Playwright enables interception asynchronously. Keep it enabled before navigation and across both key presses.
+  page.on('filechooser', () => {});
+  try {
+    await page.goto(new URL('/connections/add', baseURL).href);
+    const dialog = page.getByRole('dialog', { name: 'Add by QR' });
+    const upload = dialog.getByRole('button', { name: 'Upload QR image' });
+    const photo = dialog.getByRole('button', { name: 'Take QR photo' });
+    for (const width of [320, 390, 768, 1280]) {
+      await page.setViewportSize({ width, height: 800 });
+      await dialog.getByRole('button', { name: 'Start camera' }).focus();
+      await page.keyboard.press('Tab');
+      assert.ok(await upload.evaluate((el) => el === document.activeElement && el.matches(':focus-visible')));
+      assert.ok(await upload.evaluate((el) => getComputedStyle(el).outlineWidth === '2px'));
+      const a = await upload.boundingBox();
+      const b = await photo.boundingBox();
+      const group = await dialog.locator('.connection-image-inputs').boundingBox();
+      assert.ok(a && b && group && a.height >= 44 && b.height >= 44);
+      if (width < 480) {
+        assert.equal(a.width, group.width);
+        assert.equal(b.width, group.width);
+        assert.ok(b.y >= a.y + a.height);
+      } else {
+        assert.equal(a.y, b.y);
+        assert.ok(b.x >= a.x + a.width);
+      }
+      for (const button of [upload, photo]) {
+        assert.ok(await button.evaluate((el) => {
+          const label = el.querySelector('span');
+          return el.scrollWidth <= el.clientWidth && label.scrollWidth <= label.clientWidth;
+        }));
+      }
+      assert.equal(await dialog.locator('input[type=file]:visible').count(), 0);
+      await page.screenshot({ path: resolve(evidenceDir, `qr-image-inputs-${width}-${colorScheme}.png`), animations: 'disabled' });
+    }
+    const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.keyboard.press('Enter')]);
+    assert.equal(await chooser.element().getAttribute('aria-label'), 'Upload QR image file');
+    assert.equal(await chooser.element().getAttribute('capture'), null);
+    await chooser.setFiles([]);
+    await page.keyboard.press('Tab');
+    assert.ok(await photo.evaluate((el) => el === document.activeElement));
+    const [cameraChooser] = await Promise.all([page.waitForEvent('filechooser'), page.keyboard.press('Space')]);
+    assert.equal(await cameraChooser.element().getAttribute('aria-label'), 'Take QR photo file');
+    assert.equal(await cameraChooser.element().getAttribute('capture'), 'environment');
+    await cameraChooser.setFiles([]);
+  } finally {
+    await context.close();
+  }
+}
+
+async function verifySharingToken(browser) {
+  const owner = await openPage(browser, { fixture: { account: 'fixture-owner' } });
+  const reader = await browser.newContext({ serviceWorkers: 'block' });
+  let active;
+  const token = `fds_${'I'.repeat(22)}.${'A'.repeat(43)}`;
+  const grant = { id: 'share-1', node: null, expiresAt: Date.now() + 3_600_000, label: '' };
+  let redeemCount = 0;
+  const login = http.createServer((request, response) => {
+    response.writeHead(200, { 'content-type': 'text/html' });
+    response.end(`<!doctype html><title>External sign-in</title><script>
+      window.openerOnArrival = window.opener === null;
+      window.addEventListener('message', (event) => {
+        document.body.textContent += JSON.stringify(event.data);
+      });
+      const params = new URLSearchParams(location.hash.slice(1));
+      opener?.postMessage({ type: 'filedeck-share-ready', nonce: params.get('filedeck-share') }, ${JSON.stringify(new URL(baseURL).origin)});
+    </script><body>External sign-in</body>`);
+  });
+  await new Promise((ready) => login.listen(0, '127.0.0.1', ready));
+  try {
+    await owner.page.route('**/api/connections/share-tokens**', (route) => {
+      const request = route.request();
+      switch (request.method()) {
+        case 'POST': {
+          const { hours, label } = request.postDataJSON();
+          assert.equal(hours, 1);
+          grant.label = label;
+          active = true;
+          return route.fulfill({ status: 201, json: { ...grant, token } });
+        }
+        case 'DELETE':
+          active = false;
+          return route.fulfill({ json: { ok: true } });
+        default:
+          return route.fulfill({ json: { tokens: active ? [grant] : [] } });
+      }
+    });
+    await owner.page.getByRole('button', { name: 'Share server' }).click();
+    const share = owner.page.getByRole('dialog', { name: 'Share server' });
+    assert.equal(await share.getByLabel('Token lifetime').inputValue(), '24');
+    await share.getByLabel('Token lifetime').selectOption('1');
+    await share.getByRole('button', { name: 'Create sharing token' }).click();
+    const tokenField = share.getByRole('textbox', { name: 'Sharing token' });
+    await tokenField.waitFor();
+    assert.equal(await tokenField.inputValue(), token);
+    assert.equal(await tokenField.getAttribute('readonly'), '');
+    const image = share.getByRole('img', { name: /^QR code for / });
+    const qr = await image.getAttribute('src');
+    await owner.page.screenshot({ path: resolve(evidenceDir, 'connection-sharing-token-fixture.png'), animations: 'disabled' });
+
+    const page = await reader.newPage();
+    let authenticated = false;
+    await installFixture(page);
+    await page.route('**/api/auth/me', (route) => authenticated
+      ? route.fulfill({ json: { auth: true, kind: 'virt', name: 'fixture-owner', admin: false, shared: true } })
+      : route.fulfill({ status: 401, headers: { 'x-filedeck-auth': 'signed-out' }, json: { error: 'signed out' } }));
+    await page.route('**/api/connections/share-session', async (route) => {
+      const request = route.request();
+      if (request.method() === 'DELETE') {
+        authenticated = false;
+        return route.fulfill({ json: { ok: true } });
+      }
+      assert.equal(await request.headerValue('x-filedeck-token'), token);
+      assert.equal(new URL(request.url()).search, '');
+      redeemCount++;
+      authenticated = active;
+      return route.fulfill(active ? { json: { ok: true } }
+        : { status: 401, headers: { 'x-filedeck-auth': 'share-inactive' }, json: { code: 'share_token_inactive' } });
+    });
+    await page.goto(new URL('/', baseURL).href);
+    await page.getByRole('button', { name: 'Add by QR' }).click();
+    const scan = page.getByRole('dialog', { name: 'Add by QR' });
+    const upload = scan.locator('input[type=file]').first();
+    const label = grant.label.slice('Share '.length);
+    const expired = qrcode(0, 'M');
+    expired.addData(`filedeck://add?v=2&name=Expired&url=${encodeURIComponent(new URL('/', baseURL).href)}&token=${token}&expires=1`);
+    expired.make();
+    const uploadQr = (src) => upload.setInputFiles({ name: 'share.gif', mimeType: 'image/gif', buffer: Buffer.from(src.split(',')[1], 'base64') });
+    await uploadQr(expired.createDataURL(8, 32));
+    await scan.getByRole('alert').getByText(/expired or been revoked/).waitFor();
+    assert.equal(await scan.getByRole('button', { name: 'Save connection' }).isEnabled(), false);
+    await uploadQr(qr);
+    const candidate = scan.getByRole('region', { name: 'Scanned connection' });
+    await candidate.getByText('Includes a sharing token.', { exact: false }).waitFor();
+    assert.ok((await candidate.innerText()).includes(label));
+    await candidate.getByRole('button', { name: 'Save connection' }).click();
+    await scan.getByRole('status').getByText('Connection saved.').waitFor();
+    await page.reload();
+    await page.getByRole('button', { name: 'Add by QR' }).click();
+    assert.equal(await page.evaluate(() => localStorage.getItem('filedeck.connections').includes('fds_')), false);
+    await scan.getByRole('button', { name: label, exact: true }).click();
+    await page.getByRole('button', { name: 'Account: fixture-owner' }).waitFor();
+    assert.equal(new URL(page.url()).hash, '');
+    assert.equal(redeemCount, 1);
+
+    await page.goto(new URL('/connections/add', baseURL).href);
+    const remote = 'https://share-hub.invalid';
+    const signIn = `http://127.0.0.1:${login.address().port}`;
+    let remoteRedemptions = 0;
+    await reader.route(`${remote}/**`, async (route) => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname === '/sign-in-required') return route.fulfill({ status: 302, headers: { location: signIn + '/' } });
+      if (pathname === '/api/connections/share-session') {
+        assert.equal(await route.request().headerValue('x-filedeck-token'), token);
+        remoteRedemptions++;
+        return route.fulfill({ json: { ok: true } });
+      }
+      if (pathname === '/api/auth/me') {
+        return remoteRedemptions
+          ? route.fulfill({ json: { auth: true, kind: 'virt', name: 'remote-reader', admin: false, shared: true } })
+          : route.fulfill({ status: 401, headers: { 'x-filedeck-auth': 'signed-out' }, json: { error: 'signed out' } });
+      }
+      if (pathname.startsWith('/api/')) return route.fulfill({ json: { nodes: [] } });
+      return route.fulfill({ response: await reader.request.get(new URL(pathname, baseURL).href) });
+    });
+    const openRemote = async (name) => {
+      const connection = scan.getByRole('button', { name, exact: true });
+      if (await connection.getAttribute('aria-expanded') === 'false') await connection.click();
+      const [opened] = await Promise.all([
+        reader.waitForEvent('page'),
+        scan.getByRole('button', { name: 'Open shared connection' }).click(),
+      ]);
+      return opened;
+    };
+    const saveRemote = async (name, url) => {
+      const qr = qrcode(0, 'M');
+      qr.addData(`filedeck://add?v=2&name=${encodeURIComponent(name)}&url=${encodeURIComponent(url)}&token=${token}&expires=${grant.expiresAt}`);
+      qr.make();
+      await uploadQr(qr.createDataURL(8, 32));
+      await candidate.getByText(name, { exact: true }).waitFor();
+      await candidate.getByRole('button', { name: 'Save connection' }).click();
+      return openRemote(name);
+    };
+    const confirmation = (tab) => tab.getByRole('dialog', { name: `Open this shared view from ${new URL(baseURL).origin}?` });
+    const declined = await saveRemote('Remote hub', remote + '/');
+    const no = confirmation(declined).getByRole('button', { name: 'No', exact: true });
+    await declined.waitForFunction(() => document.activeElement?.textContent === 'No');
+    assert.equal(await no.evaluate((button) => button.tagName), 'BUTTON');
+    await declined.screenshot({ path: resolve(evidenceDir, 'connection-sharing-confirmation.png'), animations: 'disabled' });
+    await declined.keyboard.press('Enter');
+    await confirmation(declined).waitFor({ state: 'hidden' });
+    assert.equal(remoteRedemptions, 0);
+    await declined.close();
+
+    const closed = await openRemote('Remote hub');
+    await confirmation(closed).waitFor();
+    await closed.close();
+    assert.equal(remoteRedemptions, 0);
+
+    const remotePage = await openRemote('Remote hub');
+    const yes = confirmation(remotePage).getByRole('button', { name: 'Yes', exact: true });
+    await remotePage.waitForFunction(() => document.activeElement?.textContent === 'No');
+    assert.equal(remoteRedemptions, 0);
+    await remotePage.keyboard.press('Shift+Tab');
+    assert.ok(await yes.evaluate((button) => button === document.activeElement));
+    await remotePage.keyboard.press('Enter');
+    await remotePage.getByRole('button', { name: 'Account: remote-reader' }).waitFor();
+    assert.equal(remoteRedemptions, 1);
+    assert.equal(new URL(remotePage.url()).hash, '');
+    assert.equal(await remotePage.evaluate(() => window.opener), null);
+    await remotePage.close();
+
+    await page.reload();
+    const loginPage = await saveRemote('Protected hub', remote + '/sign-in-required');
+    await loginPage.waitForURL(`${signIn}/**`);
+    assert.equal(await loginPage.evaluate(() => window.openerOnArrival), true);
+    await scan.getByRole('alert').getByText('Could not open the shared connection.').waitFor();
+    assert.ok(!loginPage.url().includes(token));
+    assert.equal(await loginPage.locator('body').innerText(), 'External sign-in');
+    await loginPage.close();
+
+    await share.getByRole('button', { name: 'Manage sharing tokens' }).click();
+    await share.getByRole('button', { name: `Revoke ${grant.label}` }).click();
+    await share.getByRole('status').getByText('Sharing token revoked.').waitFor();
+    assert.equal(await tokenField.count(), 0);
+    await page.goto(new URL('/connections/add', baseURL).href);
+    await scan.getByRole('button', { name: label, exact: true }).click();
+    await page.getByRole('alert').getByText(/expired or been revoked/).waitFor();
+    assert.equal(redeemCount, 2);
+    assert.equal(new URL(page.url()).hash, '');
+    await owner.page.goto(new URL('/' + 'x'.repeat(2600) + '/connections/share/server', baseURL).href);
+    await share.getByLabel('Token lifetime').selectOption('1');
+    await share.getByRole('button', { name: 'Create sharing token' }).click();
+    await share.getByRole('status').getByText(/too large for a QR code/).waitFor();
+    assert.equal(await tokenField.inputValue(), token);
+    assert.equal(await image.count(), 0);
+  } finally {
+    await owner.context.close();
+    await reader.close();
+    login.close();
+    login.closeAllConnections();
   }
 }
 
@@ -4711,6 +4957,8 @@ const allChecks = [
     `Disks panel ${width}px ${scheme}`, (browser) => verifyDisksLayout(browser, width, scheme),
   ])),
   ['connection QR focus with a hidden opener', verifyConnectionQrFocus],
+  ...['light', 'dark'].map((scheme) => [`QR image buttons (${scheme})`, (browser) => verifyQrImageButtons(browser, scheme)]),
+  ['sharing token QR lifecycle', verifySharingToken],
   ...['light', 'dark'].map((scheme) => [`connection QR panels (${scheme})`, (browser) => verifyConnectionQr(browser, scheme)]),
   ['shared device links request and render folders for encoded node names', verifySharedNodeFolderRequests],
   ...['light', 'dark'].flatMap((scheme) => [1440, 390].map((width) => [

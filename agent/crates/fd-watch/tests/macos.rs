@@ -79,6 +79,7 @@ fn config(root: &Path, saved: Vec<SavedId>, since: Option<i64>) -> WatchConfig {
     WatchConfig {
         root: root.to_str().unwrap().to_owned(),
         mounts: MountSource { table: None },
+        kubelet_pods_dir: String::new(),
         exclude: vec![],
         ignore: Arc::new(|_| false),
         saved,
@@ -324,9 +325,15 @@ fn a_mount_is_watched_when_it_appears_and_uncovered_when_it_goes() {
             .iter()
             .any(|c| c.path == "/mnt" && c.watched)
     });
-    assert!(sink.any(|d| d.events.iter().any(|e| e.kind == Kind::Reset
-        && e.scope == Some(Scope::Filesystem)
-        && e.path.as_deref() == Some("/mnt"))));
+    wait("the unmount reset is delivered", 30, || {
+        sink.any(|d| {
+            d.events.iter().any(|e| {
+                e.kind == Kind::Reset
+                    && e.scope == Some(Scope::Filesystem)
+                    && e.path.as_deref() == Some("/mnt")
+            })
+        })
+    });
     assert!(
         core.status().ready
             || core

@@ -551,6 +551,7 @@ async function fixture(t: { after(fn: () => void): void }, o: { oldAgents?: bool
       const u = new URL(req.url);
       const p = u.pathname.replace(`/${node}`, "");
       if (p === "/api/auth/lookup") return Response.json({ exists: true });
+      if (p === "/api/info") return Response.json({ node });
       const header = req.headers.get(USER_HEADER);
       const claim = header ? verifyClaim(header, T, Date.now()) : null;
       called.push({ node, path: p, claim });

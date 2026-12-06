@@ -1,14 +1,16 @@
+import type { DrainResult } from "./shutdown.ts";
 import { GroupIO } from "./group-io.ts";
 import { LoopHealth } from "./loop-health.ts";
 import { DiskHistoryStore, DiskSampler, historyRange, readCapacities } from "./disk-history.ts";
-import { DISK_HISTORY_PATH, DISKS_PATH, MOUNT_SAMPLE_HEADER } from "./disk-history-types.ts";
-import { diskOverview } from "./disk-overview.ts";
-import { mountInGrants } from "./grant-guard.ts";
+import { DISK_ACCESS_HEADER, DISK_HISTORY_PATH, DISKS_PATH, MOUNT_SAMPLE_HEADER } from "./disk-history-types.ts";
+import { DiskOverviewSources } from "./disk-overview-sources.ts";
+import { AgentReplyTooLarge, canonicalDiskPath, DISK_ACCESS_PENDING, diskAccess, readLimitedJson, restrictDuRows, diskOverview } from "./disk-overview.ts";
 import type { Mount } from "./mounts.ts";
 import { APP_VERSION } from "./version.ts";
 import { loadGroupRulesByNode } from "./group-rules.ts";
 import type { AgentGroups } from "./group-agent.ts";
 import { FsError } from "./fsops.ts";
+import { cleanVirtual, PathError } from "./paths.ts";
 import { fanIn } from "./events/fanin.ts";
 import { VIEW_OF, VIEW_PATHS } from "./status-view.ts";
 import { filterFromParams } from "./events/filter.ts";
@@ -17,6 +19,7 @@ import { Hono } from "hono";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { createAdaptorServer } from "@hono/node-server";
 import type { Server } from "node:http";
+import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import fs from "node:fs";
 import path from "node:path";
@@ -27,6 +30,9 @@ import { DISK_PRESSURE_PATH, DISK_PRESSURE_STREAM_PATH, pressureQuery } from "./
 import { registerOps } from "./ops-routes.ts";
 import type { OpQueue } from "./ops-queue.ts";
 import { JobStore } from "./job-store.ts";
+import { sqliteWriteFence } from "./readonly.ts";
+import { SqliteWriteUnavailable, sqliteWriteUnavailable, type SqliteStoreAccess } from "./hub-store/sqlite-fence.ts";
+import { createHubStore } from "./hub-store/index.ts";
 import type { Config } from "./config.ts";
 import { makeThumbnailer } from "./thumbs.ts";
 import { createSourceApp } from "./sources/source-app.ts";
@@ -37,9 +43,11 @@ import { nodeProbe } from "./node-probe.ts";
 import { canUseNode, isAgentAuthPath, isOpenProbe, NoAccessError, normaliseAgentPath, withAgentToken } from "./agent-auth.ts";
 import { agentFetch, type AgentFetchInit } from "./agent-fetch.ts";
 import { ChildListError, listChildren } from "./child-list.ts";
-import { apiTokenAuth } from "./api-token.ts";
+import { sqliteShareTokens } from "./hub-store/sharing.ts";
+import { apiTokenAuth, inactiveShare, registerShareTokens, ShareTokens } from "./api-token.ts";
 import { createReviewer, type PostReview } from "./k8s-auth.ts";
 import { renderIndex, renderManifest } from "./brand.ts";
+import { CLEANUP_RECENT_PATH } from "./cleanup-recent.ts";
 import { shellCsp, staticCacheControl, textCompression, webHeaders } from "./hub-web.ts";
 import { isBodyTooLarge, matchesHostList, requestGuard, stripBrowserContext } from "./request-guard.ts";
 import { audit, auditRefusal, clientOf, isAdminPath, trustProxies, type AuditSink } from "./audit.ts";
@@ -48,13 +56,14 @@ import { VaultSwitch, registerPeerRoutes, registerReadyz } from "./vault-switch.
 import { StreamDrain } from "./hub-ready.ts";
 import { isPasswordRoute, proxyWithVault, registerVaultRoutes } from "./vault-proxy.ts";
 import { Accounts, AuthDb, bootstrapAdmin } from "./auth/store.ts";
+import { RUN_AS_ATTESTATION, RUN_AS_HEADER, RUN_AS_PROBE, verifyCleanupRunAsProof } from "./auth/run-as.ts";
 import { Sessions } from "./auth/sessions.ts";
 import { Challenges } from "./auth/sshkey.ts";
 import { LoginLimiter } from "./auth/limiter.ts";
 import { ProxyList, readTailnet, stripTailnetHeaders, tailnetInputOf, TailnetSource } from "./auth/tailnet.ts";
 import { TailnetLinks } from "./auth/tailnet-links.ts";
 import { currentUser, userContext } from "./auth/context.ts";
-import { USER_HEADER } from "./auth/identity.ts";
+import { canReadWholeNode, signClaim, USER_HEADER } from "./auth/identity.ts";
 import { LiveStreams } from "./auth/streams.ts";
 import { markArrival, registerAuth, registerAuthOff, sessionKeyOf, sessionMethodOf, tailnetBinding, tokenIdentity, unavailableSystemAuth, type SystemAuth } from "./auth/routes.ts";
 import type { Identity } from "./auth/identity.ts";
@@ -89,7 +98,7 @@ export interface Target {
 /** The header the hub sets for the agent with the client address it saw itself; any copy a client sends is dropped. */
 export const CLIENT_HEADER = "x-filedeck-client";
 /** The client's copies of these are dropped: the hub sets its own (the user header is signed per node, see withAgentToken). */
-const HOP = new Set([CLIENT_HEADER, USER_HEADER, MOUNT_SAMPLE_HEADER, "connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "proxy-authorization", "proxy-authenticate", "host", "content-length"]);
+const HOP = new Set([CLIENT_HEADER, USER_HEADER, RUN_AS_HEADER, MOUNT_SAMPLE_HEADER, "connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "proxy-authorization", "proxy-authenticate", "host", "content-length"]);
 
 /** A copy of `init` without a Cookie header. */
 function withoutCookie(init: RequestInit | undefined): RequestInit {
@@ -205,17 +214,49 @@ export async function pushBound(auth: HubAuth, key: string): Promise<"ok" | "wai
   return b === "ok" ? "ok" : b === "unavailable" ? "wait" : "drop";
 }
 
-export function createHub(cfg: Config, injected?: Record<string, SourceBackend>, auditSink?: AuditSink, opts?: { now?: () => number; k8sReview?: PostReview; system?: SystemAuth; nodesWaitMs?: number; streamCheckMs?: number }) {
-  const app = new Hono() as Hono & { close(): Promise<void>; vault: Vault; vaultSwitch: VaultSwitch; leave(): Promise<void>; endStreams(): void; auth?: HubAuth; streams?: LiveStreams; systemAuth?: AgentSystemAuth; presence?: SysPresence; nodeTargets: ReadonlyMap<string, Target>; accountChanged(before: Identity): Promise<void>; accountCalls: AccountCalls };
+type HubOptions = { now?: () => number; k8sReview?: PostReview; system?: SystemAuth; nodesWaitMs?: number; streamCheckMs?: number };
+
+export function createHub(cfg: Config, injected?: Record<string, SourceBackend>, auditSink?: AuditSink, opts?: HubOptions) {
+  return createHubStore(cfg.hubStore, {
+    sqlite: () => {
+      if (!cfg.sqliteFenceFile) return createSqliteHub(cfg, injected, auditSink, opts);
+      const { admission } = sqliteWriteFence(cfg.sqliteFenceFile);
+      const readOnly = !admission.allowsWrites();
+      const release = readOnly ? undefined : admission.acquire();
+      if (!readOnly && !release) throw new SqliteWriteUnavailable();
+      try {
+        return createSqliteHub(cfg, injected, auditSink, opts, { admission, readOnly });
+      } finally {
+        release?.();
+      }
+    },
+    postgres: () => { throw new Error("Postgres hub stores are not installed"); },
+  });
+}
+
+function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, auditSink?: AuditSink, opts?: HubOptions, access?: SqliteStoreAccess) {
+  const app = new Hono() as Hono & { close(): Promise<void>; fenceWrites(): void; vault: Vault; vaultSwitch: VaultSwitch; leave(): Promise<void>; endStreams(): void; drainStreams(deadline: Promise<void>): Promise<DrainResult>; auth?: HubAuth; streams?: LiveStreams; systemAuth?: AgentSystemAuth; presence?: SysPresence; nodeTargets: ReadonlyMap<string, Target>; accountChanged(before: Identity): Promise<void>; accountCalls: AccountCalls };
+  const longStreams = new StreamDrain(cfg.hubHaDrain);
+  if (cfg.hubHaDrain) app.use("*", longStreams.admit);
+  const writable = () => !access || (!access.readOnly && access.admission.allowsWrites());
+  const storePresent = (file: string | undefined) => !access?.readOnly || !file || file === ":memory:" || fs.existsSync(file);
+  if (access) {
+    app.onError((error, c) => {
+      if (error instanceof SqliteWriteUnavailable) return sqliteWriteUnavailable();
+      if ("getResponse" in error && typeof error.getResponse === "function") return error.getResponse() as Response;
+      console.error(error);
+      return c.text("Internal Server Error", 500);
+    });
+  }
   // Sign-in state, only with auth on (off, nothing is opened or created).
   let auth: HubAuth | undefined;
   // the signed user header is keyed on the agent token, so there is no auth without one (main.ts says so first)
   if (cfg.auth && !cfg.agentToken) throw new Error("FILEDECK_AUTH=on needs FILEDECK_AGENT_TOKEN");
   if (cfg.auth) for (const n of cfg.authNodes) if (!cfg.nodes.some((x) => x.name === n)) throw new Error(`FILEDECK_AUTH_NODES names an unknown node: ${n}`);
   if (cfg.auth) {
-    const db = new AuthDb(cfg.authFile);
+    const db = new AuthDb(cfg.authFile, access);
     const accounts = new Accounts(db);
-    bootstrapAdmin(accounts, cfg.bootstrapAdminFile);
+    if (!access?.readOnly) bootstrapAdmin(accounts, cfg.bootstrapAdminFile);
     auth = {
       db,
       accounts,
@@ -263,6 +304,12 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   // editor saves are limited by the agent that takes them (its own maxEdit), not here
   app.use("*", requestGuard({ forward: true, allowedHosts: cfg.allowedHosts, audit: { who: "hub", sink: auditSink } }));
   app.use("*", audit("hub", auditSink));
+  if (access) {
+    app.use("*", async (c, next) => {
+      if (!writable() && !["GET", "HEAD", "OPTIONS"].includes(c.req.method)) return sqliteWriteUnavailable();
+      return next();
+    });
+  }
   const k8s = cfg.k8sAllow.length
     ? {
         review: createReviewer(
@@ -287,7 +334,14 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   // A dot-node marker needs a trailing slash even when it points to the agent root.
   app.all("/api/dot-nodes/@.", (c) => c.json({ error: "not found" }, 404));
   app.all("/api/dot-nodes/@..", (c) => c.json({ error: "not found" }, 404));
-  app.use("*", apiTokenAuth(cfg.apiToken, auth ? () => tokenIdentity(cfg, auth.accounts) : undefined, cfg.apiScopes, k8s));
+  const shareTokens = auth && (!access?.readOnly || auth.db.db.prepare(
+    "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'share_tokens'",
+  ).get()) ? new ShareTokens(sqliteShareTokens(auth.db.db, access), cfg.agentToken!, (kind, name) =>
+    kind === "virt" ? auth.accounts.identity(kind, name) ?? undefined
+      : { kind, name, admin: cfg.admins.includes(name), epoch: auth.accounts.epochOf(kind, name) },
+    opts?.now) : undefined;
+  app.use("*", apiTokenAuth(cfg.apiToken, auth ? () => tokenIdentity(cfg, auth.accounts) : undefined,
+    cfg.apiScopes, k8s, shareTokens, auth?.limiter ?? new LoginLimiter(opts?.now)));
   // System sign-in asks the agents in the sign-in order (auth/system.ts). Each call carries the agent token and nothing else of the
   // request: no user (nobody is signed in yet), no cookie, no client header; the body is built here.
   const signInCall = (node: string, rest: string, body: unknown, signal?: AbortSignal): Promise<Response> => {
@@ -353,9 +407,9 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     );
   };
   /** An agent call by node name, as whoever the caller runs as (the agent-work helpers in auth/account-work.ts). */
-  const callNode = (node: string, rest: string, init?: RequestInit): Promise<Response> => {
+  const callNode = (node: string, rest: string, init?: RequestInit, accountChange = false): Promise<Response> => {
     const n = cfg.nodes.find((x) => x.name === node);
-    return n ? agentCall(n, rest, init) : Promise.reject(new Error(`unknown node ${node}`));
+    return n ? agentCall(n, rest, init, false, accountChange) : Promise.reject(new Error(`unknown node ${node}`));
   };
   const callNodeView = (node: string, rest: string, init?: RequestInit): Promise<Response> => {
     const n = cfg.nodes.find((x) => x.name === node);
@@ -365,29 +419,44 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   else registerAuthOff(app);
   // The vault file is shared with the other hub pod of a rollout through the writer switch (vault-switch.ts, docs/vault-switchover.md). The peer calls
   // go to the metrics listener, so the switch is on only where that listener exists.
-  const vault = new VaultSwitch({ file: cfg.vaultFile, secret: cfg.vaultKey, ttlMs: cfg.vaultTtlMs, maxMs: cfg.vaultMaxMs, peerUrl: cfg.hubMetricsPort ? cfg.vaultPeerUrl : undefined });
+  const vault = new VaultSwitch({ access, file: storePresent(cfg.vaultFile) ? cfg.vaultFile : undefined, secret: cfg.vaultKey, ttlMs: cfg.vaultTtlMs, maxMs: cfg.vaultMaxMs, peerUrl: cfg.hubMetricsPort ? cfg.vaultPeerUrl : undefined });
   app.vault = vault.vault;
   app.vaultSwitch = vault;
-  const longStreams = new StreamDrain();
   // with sign-in on, passwords saved while it was off (no owner) serve nobody: said once at start, while there are any
   if (auth) {
     const unowned = vault.countUnowned();
     if (unowned > 0) console.log(`vault: ${unowned} saved passwords from before sign-in was on are kept but not used; an administrator can forget them in Accounts`);
   }
   let opq: OpQueue | undefined;
+  const jobStore = cfg.jobsFile && storePresent(cfg.jobsFile) ? new JobStore(cfg.jobsFile, access) : undefined;
   let closed = false;
   let push: { store: PushStore; watch: PushWatch; listJobs: (who: Identity | undefined) => Promise<SourcedJob[]> } | undefined;
   const health = new LoopHealth();
-  const diskHistory = new DiskHistoryStore(cfg.diskHistoryFile ?? ":memory:", cfg.diskHistory);
+  const diskFile = storePresent(cfg.diskHistoryFile) ? cfg.diskHistoryFile : undefined;
+  const diskHistory = new DiskHistoryStore(diskFile ?? ":memory:", cfg.diskHistory, !diskFile && access?.readOnly ? undefined : access);
+  app.fenceWrites = () => {
+    // SQLite applies query_only to every write, including cached statements and reads that touch a row.
+    for (const store of [vault, auth?.db, diskHistory, jobStore, push?.store]) {
+      try {
+        store?.fenceWrites();
+      } catch (error) {
+        console.error("hub: could not fence a store", error);
+      }
+    }
+  };
+  let backgroundStopped: Promise<unknown> | undefined;
   app.close = async () => {
     closed = true;
+    shareTokens?.close();
     health.close();
+    if (cfg.hubHaDrain) diffs.closeSessions();
     await diskSampler.stop();
     diskHistory.close();
     await push?.watch.stop();
     push?.store.close();
     app.streams?.close();
-    await opq?.interrupt(); // stop at an item boundary and hand the running jobs over
+    await (backgroundStopped ?? opq?.interrupt()); // stop at an item boundary and hand the running jobs over
+    jobStore?.close();
     await vault.close(); // lets go of the writer role and tells the waiting pod to take it
     auth?.db.close();
     await Promise.all([...sources.values()].map((s) => s.backend.close().catch(() => undefined)));
@@ -404,17 +473,96 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
       auth.sessions.asRootOf(id.asRootSession) === id.asRootUntil && cfg.admins.includes(id.name) && auth.accounts.epochOf("sys", id.name) === id.epoch && now < id.asRootUntil
     );
   };
+  const bindingUnavailable = () => Response.json({ error: "local account binding unavailable" }, { status: 503, headers: { "Retry-After": "10" } });
+  const accountChanged = () => Response.json({ error: "account changed" }, { status: 401 });
   // Every call to an agent names the person behind it (with auth on, a call with nobody behind it throws). Only the open
   // probes go out without a user header: they carry no data and are made for nobody in particular.
   // With auth on the client's cookie (its session) never goes to an agent, whatever path built the headers.
   // The agents' sign-in routes are the hub's alone (signInCall above): no person's request ever reaches them through here.
-  const agentCall = (n: { name: string; url: string }, rest: string, init?: RequestInit, storageGroups: boolean | "view" = false) => {
+  const agentCall = (n: { name: string; url: string }, rest: string, init?: RequestInit, storageGroups: boolean | "view" = false, accountChange = false) => {
     if (cfg.auth && isAgentAuthPath(rest)) return Promise.reject(new Error("the agents' sign-in routes are not forwarded"));
     if (cfg.auth) init = withoutCookie(init);
     if (isOpenProbe(rest)) return userContext.exit(() => agentFetch(n.url + rest, withAgentToken(init, cfg.agentToken, n.name)));
-    const p = agentFetch(n.url + rest, withAgentToken(init, cfg.agentToken, n.name, cfg.auth, asRootOk, storageGroups));
-    // (a call under act as root is counted until it settles, so switching off can wait for a job that is still being started)
+    const cleanup = normaliseAgentPath(rest)?.replace(/\/+$/, "") === CLEANUP_RECENT_PATH;
     const id = currentUser();
+    const send = async (binding?: string | null) => {
+      const nonce = auth && cleanup ? randomUUID() : undefined;
+      let request = withAgentToken(init, cfg.agentToken, n.name, cfg.auth, asRootOk, storageGroups, binding, nonce, accountChange);
+      if (cleanup && !cfg.auth && cfg.agentToken && request) {
+        // With sign-in off every caller of the hub is an administrator. The agent still needs a signed claim for cleanup data.
+        const headers = new Headers(request.headers);
+        headers.set(USER_HEADER, signClaim({ kind: "sys", name: "filedeck-hub", admin: true, epoch: 0, iat: Date.now() }, cfg.agentToken));
+        request = { ...request, headers };
+      }
+      const response = await agentFetch(n.url + rest, request);
+      if (!auth || !cleanup) return response;
+      if (response.status === 403) {
+        void response.body?.cancel();
+        return Response.json({ error: "no access to this machine" }, { status: 403 });
+      }
+      if (!response.ok) {
+        void response.body?.cancel();
+        if (response.status === 401) return accountChanged();
+        if (response.status === 400) {
+          return Response.json({ error: "sinceMs must be a non-negative integer and limit must be a positive integer" }, { status: 400 });
+        }
+        return bindingUnavailable();
+      }
+      const claim = new Headers(request?.headers).get(USER_HEADER);
+      const proof = response.headers.get(RUN_AS_HEADER);
+      const verified = cfg.agentToken && claim && proof
+        ? verifyCleanupRunAsProof(cfg.agentToken, n.name, claim, proof, binding === undefined ? "" : binding)
+        : undefined;
+      if (verified === undefined || response.status !== (binding === null ? 204 : 200)) {
+        void response.body?.cancel();
+        return bindingUnavailable();
+      }
+      if (id && auth.accounts.epochOf(id.kind, id.name) !== id.epoch) {
+        void response.body?.cancel();
+        return accountChanged();
+      }
+      return binding === null ? new Response(null, { status: 204, headers: { [RUN_AS_HEADER]: verified } }) : response;
+    };
+    // Track root calls so switching off can wait for a job that is still starting.
+    if (auth && id?.kind === "virt" && !accountChange) {
+      const accounts = auth.accounts;
+      const bound = async () => {
+        let binding: string | null | undefined;
+        try {
+          binding = accounts.runAsBinding(id.name, n.name, id.epoch);
+        } catch {
+          return bindingUnavailable();
+        }
+        if (binding === undefined) return accountChanged();
+        if (binding !== null) return send(binding);
+        // Older agents can answer a GET directly. Resolve the binding before sending a request with a body.
+        const inline = (init?.method ?? "GET") === "GET";
+        if (cleanup && !inline) return new Response(null, { status: 405 });
+        const response = await (inline
+          ? send(null)
+          : agentFetch(n.url + RUN_AS_PROBE, withAgentToken({ signal: init?.signal }, cfg.agentToken, n.name, true, asRootOk, false, null)));
+        if (!response.ok) return response;
+        const offered = response.headers.get(RUN_AS_HEADER);
+        if (!cleanup && inline && offered === null) return response;
+        void response.body?.cancel();
+        if (!cleanup && response.status === 200 && offered === null) return send(); // older agents answer with their usual node info
+        if (response.status !== 204 || offered === null || !RUN_AS_ATTESTATION.test(offered)) return bindingUnavailable();
+        try {
+          binding = accounts.bindRunAs(id.name, n.name, id.epoch, offered);
+        } catch {
+          // A concurrent first request can have saved the binding before this hub lost write access.
+          try {
+            binding = accounts.runAsBinding(id.name, n.name, id.epoch);
+          } catch {
+            return bindingUnavailable();
+          }
+        }
+        if (binding === null) return bindingUnavailable();
+        return binding === undefined ? accountChanged() : send(binding);
+      };
+      return bound();
+    }
+    const p = send();
     if (id?.kind === "sys" && id.asRootUntil !== undefined && asRootOk(id)) rootCalls.track(RootCalls.key(id.name, id.asRootUntil), p);
     return p;
   };
@@ -468,7 +616,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     store: diskHistory,
     intervalMs: cfg.diskHistory.intervalMs,
     nodes: [...nodeNames],
-    writer: () => vault.tryAcquire(),
+    writer: () => writable() && vault.tryAcquire(),
     now: opts?.now,
     read: async (name, signal) => {
       const node = cfg.nodes.find((n) => n.name === name)!;
@@ -551,8 +699,12 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     cfg.victoriaMetricsUrl ? loadGroupRulesByNode(cfg.groupRulesFile, groupNodes) : undefined);
   app.get("/healthz", (c) => c.text("ok"));
   app.endStreams = () => longStreams.end();
+  app.drainStreams = (deadline) => longStreams.finish(deadline, (signal) => {
+    backgroundStopped ??= Promise.all([diskSampler.stop(), push?.watch.stop(), opq?.interrupt(undefined, true)]);
+    return Promise.all([diffs.finishWork(signal), backgroundStopped]);
+  });
   // more metric lines, added by parts of the hub that start later (the MCP server)
-  const extraMetrics: (() => string[])[] = [() => diskHistory.metricLines(nodeNames)];
+  const extraMetrics: (() => string[])[] = [() => diskHistory.metricLines(nodeNames), () => diskSampler.metricLines()];
   const metrics = new Hono().get("/metrics", async (c) => c.text([...(await health.lines()), ...groupIO.metricLines(), ...extraMetrics.flatMap((f) => f()), ""].join("\n")));
   if (cfg.hubMetricsPort) app.get("/metrics", (c) => c.notFound());
   else app.route("/", metrics);
@@ -568,24 +720,35 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   if (cfg.hubMetricsPort) registerPeerRoutes(metrics, vault);
   extraMetrics.push(() => vault.metricLines());
   app.leave = async () => {
-    const stopped = diskSampler.stop();
     vault.drain();
-    await stopped;
+    longStreams.begin();
+    await diskSampler.stop();
   };
+
+  const diskAccessUnavailable = (c: import("hono").Context, error = DISK_ACCESS_PENDING) =>
+    c.json({ error }, 503, { "Retry-After": "10", "Cache-Control": "no-store" });
+  const diskAccessFor = (id: Identity | undefined, node: string, restrictGroups = false) =>
+    diskAccess(id?.kind === "sys" && !asRootOk(id), id?.kind === "virt" ? id.nodes[node]?.grants ?? [] : undefined, restrictGroups);
+  const groupAccessFor = (id: Identity | undefined, node: string) =>
+    diskAccessFor(id, node, !!auth && !isAdmin(cfg, auth.accounts, id));
 
   app.get(DISK_HISTORY_PATH, async (c) => {
     const { node, mount } = c.req.query();
     const range = historyRange(c.req.query(), cfg.diskHistory.intervalMs);
-    if (!node || !mount?.startsWith("/") || !range) return c.json({ error: "node, mount and a bounded range of up to 2000 points are required" }, 400);
+    if (!node || !canonicalDiskPath(mount) || !range) return c.json({ error: "node, mount and a bounded range of up to 2000 points are required" }, 400);
     if (!nodeNames.has(node) || !mayUse(node)) return noNode(c);
     const id = currentUser();
-    if (id?.kind === "virt" && !mountInGrants(mount, id.nodes[node]!.grants)) return noAccess(c);
-    if (id?.kind === "sys") {
+    if (auth && !id) return noAccess(c);
+    const access = diskAccessFor(id, node);
+    if (!access.allowsPath(mount)) return noAccess(c);
+    if (access.checkHistoryPath) {
       // Check the mount path as the caller, without a capacity probe or a scan.
       try {
         const signal = AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(8000)]);
         const res = await callNode(node, "/api/fs/stat?" + new URLSearchParams({ path: mount }), { signal });
-        await res.body?.cancel();
+        void res.body?.cancel().catch(() => undefined);
+        if (!access.accepts("stat", res)) return diskAccessUnavailable(c);
+        if (res.status >= 500) return diskAccessUnavailable(c, "agent unavailable");
         if (!res.ok) return noAccess(c);
       } catch {
         return c.json({ error: "agent unreachable" }, 502);
@@ -595,18 +758,21 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   });
 
   app.get("/api/groups", async (c) => {
-    // An administrator, the read-only token and sign-in off get every group. Any other account gets what it may open on the nodes it may
-    // use: each agent filters by the account's own folders (group-access.ts), so no name or path of another folder leaves a machine.
-    if (auth && !currentUser()) return c.json({ error: "administrators only" }, 403); // (a call with no account behind it: as before)
-    const full = !auth || isAdmin(cfg, auth.accounts, currentUser());
+    const id = currentUser();
+    if (auth && !id) return c.json({ error: "administrators only" }, 403);
     const name = c.req.query("node");
     const visible = cfg.nodes.filter((n) => mayUse(n.name));
     const targets = name === undefined ? visible : visible.filter((n) => n.name === name);
     if (name !== undefined && !targets.length) return c.json({ error: "unknown node" }, 404);
     const signal = AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(8000)]);
-    const replies = await Promise.all(targets.map(async (n): Promise<AgentGroups | null> => {
+    const replies = await Promise.all(targets.map(async (n): Promise<AgentGroups | null | false> => {
+      const access = groupAccessFor(id, n.name);
       try {
-        const res = await agentCall(n, "/api/groups", { signal }, full ? true : "view");
+        const res = await agentCall(n, "/api/groups", { signal }, access.checkGroupView ? "view" : true);
+        if (!access.accepts("groups", res)) {
+          void res.body?.cancel().catch(() => undefined);
+          return false;
+        }
         if (!res.ok) {
           await res.body?.cancel();
           return null;
@@ -618,12 +784,18 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
         return null;
       }
     }));
-    const nodes = replies.filter((n): n is AgentGroups => n !== null);
+    if (replies.includes(false)) return diskAccessUnavailable(c);
+    const nodes = replies.filter((n): n is AgentGroups => !!n);
     const unavailable = targets.filter((_, i) => replies[i] === null).map((n) => n.name);
-    return c.json(await groupIO.join(nodes, unavailable, c.get("storageSizesOnly")), 200);
+    return c.json(await groupIO.join(nodes, unavailable, c.get("storageSizesOnly")), 200, { "Cache-Control": "no-store" });
   });
 
+  if (shareTokens) registerShareTokens(app, shareTokens, sessionKeyOf, (node) =>
+    (sources.has(node) || cfg.nodes.some((n) => n.name === node)) && mayUse(node));
+
   app.get("/api/nodes", async (c) => {
+    const shared = c.get("sharedRead");
+    const inShare = (node: string) => shared?.node == null || shared.node === node;
     // a system account sees only the machines where it exists: wait (at most 2 s) for answers that are missing or old
     const id = currentUser();
     if (presence && id?.kind === "sys" && presence.due(id.name)) await presence.refresh(id.name, opts?.nodesWaitMs ?? 2000);
@@ -631,18 +803,19 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     // web app opens the machine at the first one
     const rootsOf = (node: string) => (cfg.auth && id?.kind === "virt" && Object.hasOwn(id.nodes, node) ? { roots: id.nodes[node]!.grants.map((g) => g.path) } : {});
     const nodes = await Promise.all(
-      cfg.nodes.filter((n) => mayUse(n.name)).map(async (n) => {
+      cfg.nodes.filter((n) => inShare(n.name) && mayUse(n.name)).map(async (n) => {
         // open probe: no token needed; one slow answer from a busy agent does not make it offline (node-probe.ts)
-        return { name: n.name, online: await probe(n.name, n.url), ...rootsOf(n.name) };
+        return { name: n.name, online: await probe(n.name, n.url), ...rootsOf(n.name), ...(shared ? { readOnly: true } : {}) };
       }),
     );
     // with sign-in on, only the sources the caller has access to; one it may only read says so
     const srcs = await Promise.all(
       [...sources.values()]
         .flatMap(({ config }) => {
+          if (!inShare(config.name)) return [];
           if (!cfg.auth) return [{ config, readOnly: fixedReadOnly(config.name) }];
           const access = sourceAccessOf(id, config.name);
-          return access ? [{ config, readOnly: !access.write || fixedReadOnly(config.name) }] : [];
+          return access ? [{ config, readOnly: !!shared || !access.write || fixedReadOnly(config.name) }] : [];
         })
         .map(async ({ config, readOnly }) => {
           const s = await sourceOnline(config.name);
@@ -655,7 +828,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   // Folder diff jobs run here: the hub reads both agents' listings and asks each agent to hash its own files.
   const diffs = registerHubDiff(app, agents, cfg.mode === "hub" ? cfg.diffDir : "", { mayUse });
   // Bulk copy/move/trash/delete/sync run as hub jobs (survive the browser closing, pausable, conflict policy).
-  opq = registerOps(app, agents, (n) => sources.has(n), cfg.jobsFile ? { store: new JobStore(cfg.jobsFile), leaseMs: 30_000 } : undefined, mayUse, mayChange);
+  opq = registerOps(app, agents, (n) => sources.has(n), jobStore ? { store: jobStore, leaseMs: 30_000 } : undefined, mayUse, mayChange, access);
   const ops = opq;
   /**
    * An account changed (password, keys, admin flag, machines, grants, sources, deletion, "end all sessions"): its epoch rises, which ends
@@ -675,7 +848,10 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     const root = !jobRoute && id.kind === "sys" && id.asRootUntil !== undefined && asRootOk(id) ? { key: RootCalls.key(id.name, id.asRootUntil), until: id.asRootUntil } : undefined;
     return calls.start(id.kind, id.name, root, { jobStart: jobRoute });
   };
-  const diskCache = new Map<string, { expires: number; answer: ReturnType<typeof diskOverview> }>();
+  // Only sign-in off can share an answer. Signed-in requests check current access on every read.
+  let diskCache: { expires: number; json: Promise<string> } | undefined;
+  let tokenDiskCache: typeof diskCache;
+  const diskSources = new DiskOverviewSources(cfg, nodeNames);
   app.get(DISKS_PATH, async (c) => {
     const id = currentUser();
     if (auth && !id) return noAccess(c);
@@ -683,30 +859,38 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     const now = opts?.now ?? Date.now;
     const at = now();
     const asRoot = id?.kind === "sys" && asRootOk(id);
-    const key = JSON.stringify([id, asRoot, nodes]);
     const call = startCall();
     try {
-      let hit = diskCache.get(key);
-      if (!hit || hit.expires <= at) {
-        for (const [oldKey, old] of diskCache) {
-          if (old.expires <= at) diskCache.delete(oldKey);
+      const read = () => diskOverview(nodes, at, cfg.diskHistory, diskHistory, callNode,
+        call ? AbortSignal.any([call.signal, c.req.raw.signal]) : new AbortController().signal,
+        (node) => diskAccessFor(id, node),
+        // A scoped API token never gets cleanup events or Mac metrics.
+        c.get("disksToken") ? undefined : diskSources,
+      );
+      let answer;
+      if (auth) {
+        answer = JSON.stringify(await read());
+      } else {
+        // A scoped token and a plain read never share an answer, as only the plain read holds events.
+        const token = c.get("disksToken") === true;
+        let cached = token ? tokenDiskCache : diskCache;
+        if (!cached || cached.expires <= at) {
+          const entry = { expires: Infinity, json: read().then((data) => JSON.stringify(data)) };
+          cached = entry;
+          if (token) tokenDiskCache = entry; else diskCache = entry;
+          void entry.json.then(() => {
+            entry.expires = now() + 10_000;
+          }, () => {
+            if (token ? tokenDiskCache === entry : diskCache === entry) {
+              if (token) tokenDiskCache = undefined; else diskCache = undefined;
+            }
+          });
         }
-        if (diskCache.size >= 128) diskCache.delete(diskCache.keys().next().value!);
-        const timeout = AbortSignal.timeout(8000);
-        const signal = call ? AbortSignal.any([timeout, call.signal]) : timeout;
-        const entry = { expires: Infinity, answer: diskOverview(nodes, at, cfg.diskHistory, diskHistory, callNode, signal, id?.kind === "sys") };
-        diskCache.set(key, entry);
-        void entry.answer.then(() => {
-          entry.expires = now() + 10_000;
-          if (call?.signal.aborted && diskCache.get(key) === entry) diskCache.delete(key);
-        }, () => {
-          if (diskCache.get(key) === entry) diskCache.delete(key);
-        });
-        hit = entry;
+        answer = await cached.json;
       }
-      const answer = await hit.answer;
-      if (call?.signal.aborted || (asRoot && id?.kind === "sys" && !asRootOk(id))) return noAccess(c);
-      return c.json(answer, 200, { "Cache-Control": "no-store" });
+      if (call?.signal.aborted || (id && auth && auth.accounts.epochOf(id.kind, id.name) !== id.epoch) ||
+          (asRoot && id?.kind === "sys" && !asRootOk(id))) return noAccess(c);
+      return c.body(answer, 200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
     } finally {
       call?.done();
     }
@@ -721,7 +905,9 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     calls.endAccount(before.kind, before.name);
     const id: Identity = { ...before, epoch: auth.accounts.epochOf(before.kind, before.name) };
     const nodes = before.kind === "sys" ? cfg.nodes.map((n) => n.name) : Object.keys(before.nodes).filter((x) => nodeNames.has(x));
-    await endAccountWork({ id, nodes, ops, diffs, call: callNode });
+    // Job revocation delivers the new epoch with the previous grants, even after account deletion.
+    // It must stop old work without binding the previous run-as account to the new epoch.
+    await endAccountWork({ id, nodes, ops, diffs, call: (node, rest, init) => callNode(node, rest, init, true) });
     // a root job runs in the agent's root process, so the raised epoch does not stop it, and one still being started was not in the
     // listing above: each switch ends as Stop ends it (its calls settle, at most 2 s; its jobs are listed and cancelled; a late relist).
     // The switches end together, so they add at most 3 s to the change however many there are.
@@ -748,8 +934,8 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   else registerAdminOff(app);
   // Job notifications by Web Push (push/): the hub keeps the browsers' subscriptions per account and session, and its watch lists each
   // subscribed account's jobs as that account (hub operations, compares, each machine's jobs) and sends one push per job that ended.
-  if (cfg.push) {
-    const store = new PushStore(cfg.pushFile);
+  if (cfg.push && storePresent(cfg.pushFile) && (!access?.readOnly || cfg.pushFile !== ":memory:")) {
+    const store = new PushStore(cfg.pushFile, undefined, access);
     const toId = (owner: string): Identity | undefined => {
       if (!auth) return undefined;
       const i = owner.indexOf(":");
@@ -786,6 +972,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     };
     const watch = new PushWatch({
       store,
+      writable,
       subject: cfg.pushSubject,
       signIn: !!auth,
       sessionState: auth
@@ -805,6 +992,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     // with them. A session that only went idle (the app is closed) keeps them until its absolute end: notifications while the app is
     // closed are the point. The end of an act-as-root switch leaves the session, and its subscriptions, as they are.
     auth?.sessions.onEnd((e) => {
+      if (!writable()) return;
       if ("key" in e) {
         if (e.idle && e.until) store.detach(e.key, e.until);
         else if (!e.asRoot) store.removeSession(e.key);
@@ -813,10 +1001,10 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     push = { store, watch, listJobs };
     // (tests read the store through this)
     Object.assign(app, { push });
-    if (!closed) watch.start();
+    if (!closed && !access?.readOnly) watch.start();
   }
   registerPush(app, { store: push?.store, signIn: !!auth, hosts: cfg.pushHosts });
-  if (cfg.pushFile && cfg.pushFile !== ":memory:")
+  if (!access?.readOnly && cfg.pushFile && cfg.pushFile !== ":memory:")
     for (const f of [cfg.pushFile, cfg.pushFile + "-wal", cfg.pushFile + "-shm"]) {
       try {
         fs.chmodSync(f, 0o600);
@@ -824,7 +1012,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
         /* not created */
       }
     }
-  for (const f of cfg.jobsFile ? [cfg.jobsFile, cfg.jobsFile + "-wal", cfg.jobsFile + "-shm"] : []) {
+  for (const f of !access?.readOnly && cfg.jobsFile ? [cfg.jobsFile, cfg.jobsFile + "-wal", cfg.jobsFile + "-shm"] : []) {
     try {
       fs.chmodSync(f, 0o600);
     } catch {
@@ -1110,7 +1298,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
         since,
         signal: AbortSignal.any([c.req.raw.signal, upstream.signal]),
       });
-      const out = longStreams.track(new Response(body, { headers: NDJSON })); // (never ends by itself: the merged change feed)
+      const out = longStreams.track(new Response(body, { headers: NDJSON }), c); // (never ends by itself: the merged change feed)
       return app.streams && session !== undefined && id ? trackLive(c, out, session, upstream, id) : out;
     } catch (e) {
       if (e instanceof FsError) return c.json({ error: e.message }, e.status as 400);
@@ -1181,7 +1369,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     try {
       const r = await statusAgents().get(t.node)!.fetch(`${statusPath(DISK_PRESSURE_STREAM_PATH)}?${t.rest}`, { signal: AbortSignal.any([c.req.raw.signal, upstream.signal]) });
       if (!r.ok) return new Response(r.body, { status: r.status, headers: { "content-type": r.headers.get("content-type") ?? "application/json", "cache-control": "no-store" } });
-      const out = longStreams.track(new Response(r.body, { headers: NDJSON })); // (never ends by itself: the disk pressure feed)
+      const out = longStreams.track(new Response(r.body, { headers: NDJSON }), c); // (never ends by itself: the disk pressure feed)
       return app.streams && session !== undefined && id ? trackLive(c, out, session, upstream, id) : out;
     } catch (e) {
       if ((e as Error).name === "AbortError") return new Response(null, { status: 499 });
@@ -1189,24 +1377,57 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     }
   });
 
-  const proxyNode = async (c: import("hono").Context, dotOnly = false) => {
+  // folder-only size replies are buffered to filter them: cap the requests that do so at once (memory <= max * AGENT_REPLY_LIMIT_BYTES)
+  const FOLDER_DU_READS_MAX = 8;
+  let folderDuReads = 0;
+  const proxyNode = async (c: import("hono").Context, route: "node" | "dot" | "cleanup" = "node") => {
     const url = new URL(c.req.url);
-    const [, family, segment, rest = "/"] = /^\/api\/(nodes|dot-nodes)\/([^/]+)(\/.*)$/.exec(url.pathname) ?? [];
+    const cleanup = route === "cleanup";
+    const dotOnly = route === "dot";
+    const [, family, segment, nodePath = "/"] = /^\/api\/(nodes|dot-nodes)\/([^/]+)(\/.*)$/.exec(url.pathname) ?? [];
+    const rest = cleanup ? CLEANUP_RECENT_PATH : nodePath;
     // Keep the markers on a separate route so older hubs cannot select a literal node.
     const dotNode = segment === "@." || segment === "@.." ? segment.slice(1) : undefined;
     if (dotOnly && (family !== "dot-nodes" || dotNode === undefined)) {
       return c.json({ error: "not found" }, 404);
     }
-    const node = dotOnly ? dotNode : c.req.param("node");
-    if (node === undefined) return noAccess(c);
+    const node = cleanup ? url.searchParams.get("node") : dotOnly ? dotNode : c.req.param("node");
+    if (cleanup && !node) return c.json({ error: "node is required" }, 400);
+    if (node === undefined || node === null) return noAccess(c);
+    if (cleanup && !nodeNames.has(node)) return noNode(c);
     // a node the caller may not use and one that does not exist look the same, so hidden node names stay hidden
-    if (!mayUse(node)) return noAccess(c);
+    const id = currentUser();
+    const shared = c.get("sharedRead");
+    if (!mayUse(node) || (shared?.node != null && shared.node !== node)) return noAccess(c);
     const base = agents.get(node);
     if (!base) return c.json({ error: "unknown node" }, 404);
     // the agents' sign-in routes answer only the hub (they would be a way past its limiter)
     if (cfg.auth && isAgentAuthPath(rest)) return c.json({ error: "not found" }, 404);
     // Apply the same administrator check to diagnostics and the change stream.
     const agentPath = normaliseAgentPath(rest)?.replace(/\/+$/, "");
+    if (agentPath === CLEANUP_RECENT_PATH) {
+      if (!nodeNames.has(node)) return noNode(c);
+      const grants = id?.kind === "virt" && Object.hasOwn(id.nodes, node) ? id.nodes[node]?.grants : undefined;
+      if (cfg.auth && !canReadWholeNode(id?.admin, grants)) return noAccess(c);
+    }
+    const diskRead = !nodeNames.has(node) ? undefined
+      : agentPath === "/api/groups" ? "groups"
+      : agentPath === "/api/mounts" ? "mounts"
+      : agentPath === "/api/fs/stat" ? "stat"
+      : agentPath === "/api/du" ? (url.searchParams.getAll("topConsumers").includes("1") ? "consumers" : "du")
+      : undefined;
+    if (diskRead && auth && !id) return noAccess(c);
+    const disk = diskRead === "groups" ? groupAccessFor(id, node) : diskRead ? diskAccessFor(id, node) : undefined;
+    const isDu = diskRead === "du" || diskRead === "consumers";
+    if (disk?.folderOnly && (diskRead === "stat" || isDu)) {
+      try {
+        const paths = c.req.queries("path") ?? ["/"];
+        if (paths.some((value) => !disk.allowsPath("/" + cleanVirtual(value).join("/")))) return noAccess(c);
+      } catch (e) {
+        if (e instanceof PathError) return noAccess(c);
+        throw e;
+      }
+    }
     const isPressure = agentPath === DISK_PRESSURE_PATH || agentPath === DISK_PRESSURE_STREAM_PATH || agentPath === "/api/v1/pressure";
     const isChanges = agentPath === undefined || agentPath === changesPath;
     // the status routes of an account that is not an administrator go to the agent's view routes (only what the account may open); any other
@@ -1226,15 +1447,18 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     // The answer's type decides, not the request's Accept header: a client (a script with a stolen cookie) could leave that out.
     const session = app.streams && c.req.method === "GET" ? sessionKeyOf(c) : undefined;
     const upstream = session !== undefined ? new AbortController() : undefined;
+    const requestSignal = c.req.raw.signal;
     const init: AgentFetchInit & { duplex?: string } = {
       method: c.req.method,
       headers: clean(c.req.raw.headers, false),
-      signal: upstream ? AbortSignal.any([c.req.raw.signal, upstream.signal]) : c.req.raw.signal,
+      signal: upstream ? AbortSignal.any([requestSignal, upstream.signal]) : requestSignal,
       redirect: "manual",
       // the zip download that redeems a one-use ticket must not be sent twice
       ...(c.req.method === "GET" && rest === "/api/fs/zip" && url.searchParams.has("ticket") ? { replay: false } : {}),
     };
-    if (agentPath === "/api/mounts") (init.headers as Headers).set("accept-encoding", "identity");
+    if (cleanup) init.signal = AbortSignal.any([init.signal!, AbortSignal.timeout(8000)]);
+    if (agentPath === "/api/mounts" || (isDu && disk?.folderOnly)) (init.headers as Headers).set("accept-encoding", "identity");
+    (init.headers as Headers).delete(DISK_ACCESS_HEADER);
     stripBrowserContext(init.headers as Headers); // judged above; the agent sees a hub call
     if (cfg.auth) (init.headers as Headers).delete("cookie"); // the session stays with the hub (network sources too)
     // who is asking, as this hub saw it (the last hop of the forwarded chain behind a proxy, else the socket's peer: what the audit log records)
@@ -1248,21 +1472,80 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     }
     // With sign-in on, every proxied request is the account's until its answer body is over, whatever its method: when the account
     // changes it is cut (a body on its way up fails, so the agent or source drops a partial upload; the answer stops).
+    const shareRead = shared && await shareTokens?.startRead(shared);
+    if (shared && (!shareRead || shareRead.signal.aborted)) return inactiveShare(c);
     const call = startCall(startsAgentJob(c.req.method, rest));
-    const sendTo = viewRest ? viewAgents.get(node)! : base;
+    const sendTo = viewRest || (diskRead === "groups" && disk?.checkGroupView) ? viewAgents.get(node)! : base;
     const target = call ? cuttableTarget(sendTo, call.signal) : sendTo;
-    const cut = (res: Response) => (call ? cuttableResponse(res, call.signal, call.done) : res);
+    if (shareRead) init.signal = AbortSignal.any([init.signal!, shareRead.signal]);
+    const done = () => {
+      shareRead?.done();
+      call?.done();
+    };
+    const cut = (res: Response) => {
+      const signal = shareRead && call ? AbortSignal.any([init.signal!, call.signal]) : shareRead ? init.signal! : call?.signal;
+      return signal ? cuttableResponse(res, signal, done) : res;
+    };
     try {
       if (isPasswordRoute(c.req.method, rest)) {
         // encrypted archives / PDFs: the vault supplies (and saves) the password
-        const r = await proxyWithVault({ vault, owner: cfg.auth ? vaultOwner() : undefined, ownerHolds: ownerHoldsFor(currentUser()), node, target, method: c.req.method, rest, search: url.search, headers: init.headers as Headers, body: c.req.raw.body, signal: c.req.raw.signal });
+        const r = await proxyWithVault({ vault, writable, owner: cfg.auth ? vaultOwner() : undefined, ownerHolds: ownerHoldsFor(currentUser()), node, target, method: c.req.method, rest, search: url.search, headers: init.headers as Headers, body: c.req.raw.body, signal: init.signal! });
         return cut(new Response(r.body, { status: r.status, headers: clean(r.headers, true) }));
       }
+      if (cleanup) {
+        const query = new URLSearchParams();
+        for (const key of ["sinceMs", "limit"]) {
+          const value = url.searchParams.get(key);
+          if (value !== null) query.set(key, value);
+        }
+        url.search = query.toString();
+      }
       const r = await target.fetch((viewRest ?? rest) + url.search, init);
+      if (diskRead && disk && !disk.accepts(diskRead, r)) {
+        void r.body?.cancel().catch(() => undefined);
+        done();
+        return diskAccessUnavailable(c);
+      }
       const type = (r.headers.get("content-type") ?? "").toLowerCase();
-      if (c.req.method === "GET" && agentPath === "/api/mounts" && nodeNames.has(node) && r.ok && type.startsWith("application/json")) {
-        const body = await r.json() as { mounts: Mount[] };
-        const mounts = body.mounts.map((m) => {
+      if (c.req.method === "GET" && isDu && disk?.folderOnly && r.status === 200) {
+        // the hub holds at most one limited reply per request, and only a few requests at a time
+        if (folderDuReads >= FOLDER_DU_READS_MAX) {
+          void r.body?.cancel().catch(() => undefined);
+          done();
+          return c.json({ error: "too many folder size reads" }, 503, { "Retry-After": "5" });
+        }
+        folderDuReads++;
+        let body: unknown;
+        try {
+          body = await readLimitedJson(cut(r));
+        } catch (e) {
+          // A retry cannot shrink the agent reply: answer 413 with a fixed text and no Retry-After.
+          if (e instanceof AgentReplyTooLarge) {
+            done();
+            return c.json({ error: "folder size answer is too large; reduce --max-depth" }, 413);
+          }
+          throw e;
+        } finally {
+          folderDuReads--;
+        }
+        const sizes = restrictDuRows(body, diskRead === "consumers", disk);
+        if (!sizes) return c.json({ error: "stored sizes unavailable" }, 502);
+        const headers = clean(r.headers, false);
+        headers.delete("content-encoding");
+        headers.delete("etag");
+        headers.set("cache-control", "no-store");
+        return Response.json(sizes, { headers });
+      }
+      if (c.req.method === "GET" && diskRead === "mounts" && disk?.folderOnly && (!r.ok || !type.startsWith("application/json"))) {
+        void r.body?.cancel().catch(() => undefined);
+        done();
+        return c.json({ error: "mounts unavailable" }, 502);
+      }
+      if (c.req.method === "GET" && diskRead === "mounts" && r.ok && type.startsWith("application/json")) {
+        const body = await readLimitedJson(r) as { mounts: Mount[] };
+        const rows = disk?.folderOnly ? body.mounts.filter((m) => disk.allowsPath(m.mountpoint)) : body.mounts;
+        const mounts = rows.map((m) => {
+          if (disk?.folderOnly && m.aliases) m = { ...m, aliases: m.aliases.filter((alias) => disk.allowsPath(alias.mountpoint)) };
           if (m.group) return m;
           const alert = diskHistory.alert(node, m);
           return alert ? { ...m, alert } : m;
@@ -1271,26 +1554,29 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
         headers.delete("content-encoding");
         headers.delete("etag");
         headers.set("cache-control", "no-store");
-        return cut(Response.json({ ...body, mounts }, { status: r.status, headers }));
+        return cut(Response.json(disk?.folderOnly ? { mounts } : { ...body, mounts }, { status: r.status, headers }));
       }
       // an answer that never ends by itself (an event stream, the change feed, the disk pressure feed): the drain ends it. Any other answer, a finite NDJSON listing
       // or search included, is left to finish.
       const endless = type.startsWith("text/event-stream") || (type.startsWith("application/x-ndjson") && (isChanges || agentPath === DISK_PRESSURE_STREAM_PATH));
       const cutOut = cut(new Response(r.body, { status: r.status, headers: clean(r.headers, true) }));
-      const out = endless ? longStreams.track(cutOut) : cutOut;
+      const out = endless ? longStreams.track(cutOut, c) : cutOut;
       const id = currentUser();
       if (app.streams && session !== undefined && upstream && id && endless) return trackLive(c, out, session, upstream, id);
       return out;
     } catch (e) {
-      call?.done();
+      done();
+      if (e instanceof SqliteWriteUnavailable) return sqliteWriteUnavailable();
       if ((e as Error).name === "AbortError") return new Response(null, { status: 499 });
       if (e instanceof NoAccessError) return noAccess(c);
+      if (e instanceof AgentReplyTooLarge) return c.json({ error: `agent reply is larger than ${e.limit} bytes` }, 503, { "Retry-After": "10" });
       if (isBodyTooLarge(e)) return c.json({ error: "request body too large" }, 413);
       return c.json({ error: "agent unreachable" }, 502);
     }
   };
+  app.get(CLEANUP_RECENT_PATH, (c) => proxyNode(c, "cleanup"));
   app.all("/api/nodes/:node/*", (c) => proxyNode(c));
-  app.all("/api/dot-nodes/*", (c) => proxyNode(c, true));
+  app.all("/api/dot-nodes/*", (c) => proxyNode(c, "dot"));
 
   // SPA
   const index = path.join(cfg.staticDir, "index.html");

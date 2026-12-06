@@ -6,6 +6,7 @@ import { Hono } from "hono";
 import { makeAgentJobs, registerJobRoutes } from "./archive-routes.ts";
 import { AgentGroupReader } from "./group-agent.ts";
 import { GroupFill } from "./group-fill.ts";
+import { mountFill } from "./mount-fill.ts";
 import { cgroupMemoryMax, walkRelief as relief } from "./memcg.ts";
 import { GroupRulesFile } from "./group-rules.ts";
 import { registerSizeRoutes } from "./props.ts";
@@ -18,11 +19,12 @@ import * as trash from "./trash.ts";
 import { onTrashed } from "./fsops.ts";
 import { Deadline } from "./deadline.ts";
 import { agentAuth, agentUser } from "./agent-auth.ts";
-import { MOUNT_SAMPLE_HEADER } from "./disk-history-types.ts";
+import { USER_HEADER, canReadWholeNode, type UserClaim } from "./auth/identity.ts";
+import { DISK_ACCESS_HEADER, MOUNT_SAMPLE_HEADER } from "./disk-history-types.ts";
 import { sandboxInfo, sandboxSummary } from "./sandbox.ts";
 import { audit, trustProxies, type AuditSink } from "./audit.ts";
 import { requestGuard } from "./request-guard.ts";
-import { readOnlyGuard, hitsReadOnly } from "./readonly.ts";
+import { readOnlyGuard, hitsReadOnly, isScanExcluded } from "./readonly.ts";
 import { withReadOnly } from "./pinwalk.ts";
 import type { Config } from "./config.ts";
 import { makeResolver, signInAccount, SignInLookups, type AccountResolver } from "./local-accounts.ts";
@@ -47,7 +49,8 @@ import { sizeExcluder } from "./size-exclude.ts";
 import { journalLimit } from "./events/journal.ts";
 import { ownState } from "./events/own-state.ts";
 import { sizeGaugeLines } from "./size-gauges.ts";
-import { listPublicMounts, withWalkedMount, type Mount } from "./mounts.ts";
+import { fillDirectory, fillMountPolicy, listPublicMounts, withWalkedMount, type Mount } from "./mounts.ts";
+import { CLEANUP_RECENT_PATH, cleanupRecent } from "./cleanup-recent.ts";
 import { PodWatch, inClusterOpener } from "./pod-watch.ts";
 import { eventMetrics } from "./events/metrics.ts";
 import { leaveBounded } from "./events/leave.ts";
@@ -60,6 +63,7 @@ import { iotracePath } from "./pressure/helper.ts";
 import { pressureMetricLines, registerPressureRoutes } from "./pressure/routes.ts";
 import { LoopHealth } from "./loop-health.ts";
 import { APP_VERSION } from "./version.ts";
+import { cleanupRunAsProof, RUN_AS_HEADER, runAsStore } from "./auth/run-as.ts";
 
 export interface AgentOptions {
   /** the account lookup (sign-in on); default: `makeResolver` */
@@ -80,7 +84,7 @@ export interface AgentOptions {
  * Sign-in off: no lookup, no pool, no gate; every route runs here as before.
  */
 export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptions = {}) {
-  const app = new Hono();
+  const app = new Hono() as Hono & { leave(): Promise<void>; close(): Promise<void> };
   let pool: WorkerPool | undefined;
   let accounts: AccountResolver | undefined;
   let specs: WorkerSpecs | undefined;
@@ -119,7 +123,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
     // stopped, its account's thumbnail cache is emptied)
     pool = new WorkerPool({ max: cfg.maxWorkers, idleMs: cfg.workerIdleMs, start: opts.startWorker, rootHandler: rootRequests(cfg), onStopped: (s) => ws.stopped(s), beforeStart: (s) => ws.emptied(s.account.uid) });
     // (one set of account rules, epochs included, for the gate and for the root routes that reach a worker)
-    workers = accountWorkers({ pool, accounts, spec: specs.spec });
+    workers = accountWorkers({ pool, accounts, spec: specs.spec, bindingStore: runAsStore(cfg.indexDir || (cfg.jobsFile && path.dirname(cfg.jobsFile)), cfg.node) });
     void sandboxInfo().then((i) =>
       console.error(
         landlockForVirtual(i)
@@ -147,13 +151,21 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
     }
   });
   app.use("*", agentUser(cfg, auditSink, debugOpen)); // with auth on: a valid signed user header, or 401
+  // The worker confirms stat itself. These routes confirm successful checks here.
+  for (const route of ["/api/mounts", "/api/du"]) {
+    app.use(route, async (c, next) => {
+      await next();
+      const user = c.get("user");
+      if (c.req.method === "GET" && c.res.ok && user && user.asRoot !== true) c.header(DISK_ACCESS_HEADER, "1");
+    });
+  }
   app.use("*", requestGuard({ maxEdit: cfg.maxEdit, audit: { who: `agent:${cfg.node}`, sink: auditSink } }));
   app.use("*", audit(`agent:${cfg.node}`, auditSink));
   app.use("*", (_c, next) => withReadOnly(cfg.root, cfg.readOnly, next)); // the pinned operations re-check where their descriptors really point
   app.use("*", readOnlyGuard(cfg.root, cfg.readOnly));
   app.use("/api/mounts", async (c, next) => {
     await next();
-    if (c.req.method !== "GET" || !c.res.ok) return;
+    if (c.req.method !== "GET" || c.res.status !== 200) return;
     // The worker still chooses which mounts the account can see. Add stored
     // totals only for directories it can list, as on the folder size route.
     const response = c.res;
@@ -170,6 +182,43 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   if (pool && accounts && specs) app.use("*", workerGate(cfg, { pool, accounts, spec: specs.spec, workers }));
   Object.assign(app, { pool, workerBase: specs?.base, workerSpecs: specs });
   const root = cfg.root;
+  app.get(CLEANUP_RECENT_PATH, async (c) => {
+    const claim = c.get("user") as UserClaim | undefined;
+    const denied = () => c.json({ error: "no access to this machine" }, 403);
+    const signedClaim = c.req.header(USER_HEADER);
+    const token = cfg.agentToken;
+    if (!claim || !signedClaim || !token || !canReadWholeNode(claim.admin, claim.kind === "virt" ? claim.grants : undefined)) return denied();
+    if (claim.kind === "virt" && claim.runAsAttestation === undefined) return denied();
+    // A virtual account needs the local account rules. An administrator claim needs none.
+    if (claim.kind === "virt" && !workers) return c.json({ error: "local account binding unavailable" }, 503);
+    const current = () => !workers || workers.isCurrent(claim);
+    if (!current()) return denied();
+    const read = workers?.startRootRead(claim) ?? { signal: new AbortController().signal, done() {} };
+    try {
+      const headers: Record<string, string> = { "cache-control": "no-store" };
+      if (claim.kind === "virt") {
+        if (claim.runAsAttestation === null) {
+          const binding = await workers!.bindRunAs(claim);
+          if (read.signal.aborted || !current()) return denied();
+          headers[RUN_AS_HEADER] = cleanupRunAsProof(token, cfg.node, signedClaim, binding);
+          return c.body(null, 204, headers);
+        }
+        await workers!.checkRunAs(claim);
+        headers[RUN_AS_HEADER] = cleanupRunAsProof(token, cfg.node, signedClaim, claim.runAsAttestation!);
+      } else {
+        headers[RUN_AS_HEADER] = cleanupRunAsProof(token, cfg.node, signedClaim, "");
+      }
+      const report = await cleanupRecent(root, cfg.node, new URL(c.req.url).searchParams, undefined, undefined, read.signal);
+      if (read.signal.aborted || !current()) return denied();
+      if ("error" in report) return c.json(report, 400);
+      return c.json(report, 200, headers);
+    } catch (error) {
+      if (read.signal.aborted || !current() || (error instanceof GateAnswer && error.res.status === 403)) return denied();
+      throw error;
+    } finally {
+      read.done();
+    }
+  });
 
   app.onError((e, c) => (e instanceof GateAnswer ? e.res : agentError(e, c))); // (a GateAnswer: the account rules refused, sign-in on)
 
@@ -177,7 +226,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
     const a = signInLookups;
     registerAgentAuthRoutes(app, { pam, keys, accounts: async () => a });
   }
-  app.get("/api/info", async (c) => c.json({ node: cfg.node, root: cfg.root, version: APP_VERSION, watches: files.watches.size, readOnly: cfg.readOnly, sandbox: await sandboxSummary() }));
+  app.get("/api/info", async (c) => c.json({ node: cfg.node, root: cfg.root, version: APP_VERSION, accessHeader: cfg.auth, watches: files.watches.size, readOnly: cfg.readOnly, sandbox: await sandboxSummary() }));
   // The jobs of this process (kept in the shared job file when there is one), the file routes, the folder sizes and the job list, all over the same jobs
   const jobs = makeAgentJobs(cfg);
   Object.assign(app, { jobs }); // (tests read a job's owner through it)
@@ -189,6 +238,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   const followers = pool && workers ? new Followers(jobs) : undefined;
   const access = pool && workers && followers ? sizeAccess(cfg, { pool, workers, jobs, followers }) : undefined;
   const sizes = registerSizeRoutes(app, cfg, jobs, access);
+  const fillMounts = mountFill(cfg, jobs, sizes, sizes.groupScan);
   // The group rules (the rules file may change while the agent runs), and the fill of the group sizes: when the rules are loaded, at start or when the file changes,
   // a size scan of the lowest priority is queued for each folder that has no stored size (group-fill.ts).
   const rulesFile = cfg.groupRulesFile ? new GroupRulesFile(cfg.groupRulesFile, cfg.node, { initial: cfg.groups, log: (s) => console.error(s), onChange: (rules) => {
@@ -205,6 +255,8 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
     log: (s) => console.error(s),
     revalidateMs: cfg.indexRevalidateMs,
     exclude: fillExcluded,
+    eligible: async (p) => !isScanExcluded(cfg.scanDeny, p) &&
+      !!(await fillDirectory(cfg.root, p, await fillMountPolicy(cfg.root, cfg.procMounts, cfg.kubeletPodsDir))),
     gapMs: cfg.groupsFillGapMs,
     budgetMs: cfg.groupsFillBudgetMs,
     // no new scan while the heap is high or the memory cgroup is tight (the memory relief of the walks is in its back-off)
@@ -282,8 +334,8 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   }
   Object.assign(app, { fsPressure });
   const fan = process.platform === "darwin"
-    ? new MacWatch(sizes, { root, procMounts: cfg.procMounts, bus })
-    : new FanWatch(sizes, { onReady: () => void fillStale(), helper: cfg.fanwatch, root, procMounts: cfg.procMounts, handoverMs: cfg.handoverMs, commitMs: cfg.sizeCommitMs, exclude: cfg.sizeExclude, dirtyMax: cfg.sizeDirtyMax, bus, ignorePath: ownState({ node: cfg.node, root, journalDir, stateDir: cfg.indexDir, tmpDir: os.tmpdir() }) });
+    ? new MacWatch(sizes, { root, procMounts: cfg.procMounts, bus, onMountChange: cfg.mountFill ? fillMounts : undefined, onReady: fillMounts, kubeletPodsDir: cfg.kubeletPodsDir })
+    : new FanWatch(sizes, { onReady: () => { fillMounts(); void fillStale(); }, onMountChange: fillMounts, helper: cfg.fanwatch, root, procMounts: cfg.procMounts, handoverMs: cfg.handoverMs, commitMs: cfg.sizeCommitMs, exclude: cfg.sizeExclude, dirtyMax: cfg.sizeDirtyMax, bus, ignorePath: ownState({ node: cfg.node, root, journalDir, stateDir: cfg.indexDir, tmpDir: os.tmpdir() }) });
   const readNodeStatus = registerNodeStatus(app, cfg, sizes, fan, bus);
   // Who holds what, live (eBPF, docs/holders.md). Off unless the chart sets FILEDECK_HOLDERS; where the kernel or the permissions refuse it, it says so in its answers.
   const holders = new Holders({ helper: cfg.holders, root, ringMb: cfg.holdersRingMb });
@@ -299,7 +351,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   registerStatusViewRoutes(app, { auth: cfg.auth, node: cfg.node, token: cfg.agentToken, access, procRoot: cfg.pressureProcRoot, cgroupRoot: cfg.pressureCgroupRoot, gone: (p) => fs.stat(path.join(cfg.root, p)).then(() => false, (e: NodeJS.ErrnoException) => e.code === "ENOENT"), status: readNodeStatus, bus, collector: pressure, fsPressure });
   const dirs = new DirWatchers(bus, (v) => fan.covers(v));
   feedRef.feed = dirs;
-  sizes.covers = (v) => fan.covers(v);
+  sizes.covers = (v, nested) => fan instanceof FanWatch ? fan.covers(v, nested) : fan.covers(v);
   sizes.watchedSince = () => fan.watchedSince();
   sizes.quiet = (v) => fan.settled(v);
   sizes.chainMin = () => fan.chainMin();
@@ -445,6 +497,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   let socket: EventSocket | undefined;
   (app as unknown as { startWatcher: () => void }).startWatcher = () => {
     void fan.start();
+    fillMounts();
     holders.start();
     // the group sizes: scans for what has no stored size, then the watcher keeps them current; the rules file is followed from here on
     // At start only the folders with no stored size: before the watcher is ready every stored size looks stale. The stale ones are loaded when it is ready (onReady).
@@ -480,7 +533,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
       );
       await sizes.releaseLease();
     })());
-  (app as unknown as { leave: () => Promise<void> }).leave = leave;
+  app.leave = leave;
 
   // Trash retention: every volume's trash loses what is older than the age limit, then its oldest items while it is over its cap. No timer runs while the
   // trash is empty. One one-shot timer waits for the next deadline: the oldest item's age limit, a short delay after an item went in (for the cap), or a retry
@@ -540,7 +593,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   if (retentionOn) sweepAt.set(Date.now() + settle);
   (app as unknown as { sweepTrash: () => Promise<void> }).sweepTrash = sweepTrash;
 
-  (app as unknown as { close: () => Promise<void> }).close = async () => {
+  app.close = async () => {
     stopTrashWatch?.();
     rulesFile?.close();
     fill.close();

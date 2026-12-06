@@ -14,12 +14,19 @@ fd-fs.workspace = true
 fd-groups.workspace = true
 fd-store.workspace = true
 fd-watch.workspace = true
+base64 = "0.22"
 bytes.workspace = true
 form_urlencoded.workspace = true
+getrandom = "0.4"
+hkdf = "0.12"
+hmac = "0.12"
+rustix.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
 subtle.workspace = true
+tempfile.workspace = true
+time = { version = "0.3", default-features = false, features = ["parsing"] }
 tokio.workspace = true
 tokio-stream.workspace = true
 tokio-util.workspace = true
@@ -27,8 +34,12 @@ tokio-util.workspace = true
 [dev-dependencies]
 fd-fs.workspace = true
 http-body-util.workspace = true
+rusqlite.workspace = true
 tempfile.workspace = true
 tower.workspace = true
 
 [lints]
 workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nix = { version = "0.32.0", default-features = false, features = ["user"] }

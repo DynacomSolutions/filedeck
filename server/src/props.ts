@@ -4,25 +4,48 @@ import path from "node:path";
 import type { Context, Hono } from "hono";
 import * as ops from "./fsops.ts";
 import { direntsOf } from "./dirnames.ts";
-import { duMountPoints, mountOf, parseMounts, networkKind, readMountTable } from "./mounts.ts";
+import { duMountPoints, mountOf, parseMounts, networkKind, readMountTable, scanAliases, fillDirectory, fillMountPolicy, type FillMountPolicy } from "./mounts.ts";
 import { PathError, assertNotReserved, cleanVirtual, isReservedName, openChecked, resolveRead, resolveWrite } from "./paths.ts";
 import { MAX_DEPTH, assertMayChange, dirAt, openDir, pinParentW, tooDeep, walkGuard, withReadOnly } from "./pinwalk.ts";
-import { hitsReadOnly, isScanDenied, jobMayWrite, reachesReadOnly } from "./readonly.ts";
+import { hitsReadOnly, isScanDenied, isScanExcluded, jobMayWrite, reachesReadOnly } from "./readonly.ts";
 import type { JobCtl, JobOrigin, JobState, JobView, Jobs } from "./jobs.ts";
 import type { Config } from "./config.ts";
 import { stream } from "hono/streaming";
-import { SizeStore, type DuEntry } from "./size-store.ts";
+import { SizeStore, WALK_TIMEOUT_MESSAGE, type DuEntry } from "./size-store.ts";
 import { spillPath } from "./index-cache.ts";
 import { requestJobMeta } from "./job-meta.ts";
-import type { FillHost } from "./group-fill.ts";
+import { deniedMountSource, repairTarget, type FillScan, type RepairEvidence } from "./mount-fill.ts";
+import type { FillHost, FillRun } from "./group-fill.ts";
 
 const bad = (m: string) => new ops.FsError(400, m);
 
+async function readNameTable(root: string, real: string, forConsumer: boolean): Promise<string> {
+  const limit = 1024 * 1024;
+  const handle = await openChecked(root, real, C.O_RDONLY | C.O_NONBLOCK);
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile()) return "";
+    if (!forConsumer) return await handle.readFile("utf8");
+    if (stat.size > limit) return "";
+    const buffer = Buffer.allocUnsafe(stat.size);
+    let used = 0;
+    while (used < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, used, buffer.length - used, used);
+      if (!bytesRead) break;
+      used += bytesRead;
+    }
+    return buffer.toString("utf8", 0, used);
+  } finally {
+    await handle.close();
+  }
+}
+
 /** id -> name from the host's own passwd/group (read through the confined resolver, never the container's). */
-async function nameTable(root: string, file: "passwd" | "group"): Promise<Map<number, string>> {
+async function nameTable(root: string, file: "passwd" | "group", forConsumer = false): Promise<Map<number, string>> {
   const m = new Map<number, string>();
   try {
-    const text = await fs.readFile(resolveRead(root, `/etc/${file}`).real, "utf8");
+    const { real } = resolveRead(root, `/etc/${file}`);
+    const text = await readNameTable(root, real, forConsumer);
     for (const line of text.split("\n")) {
       const f = line.split(":");
       if (f.length < 3 || line.startsWith("#")) continue;
@@ -432,22 +455,33 @@ const FILTER_BATCH = 256;
  */
 export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAccess = {}): SizeStore & { groupScan: FillHost } {
   jobs.abandonMs = cfg.duAbandonMs;
-  const sizes = new SizeStore(cfg.indexDir ? path.join(cfg.indexDir, `sizes-${cfg.node}.db`) : spillPath("sizes"), { root: cfg.root, ttlMs: cfg.indexRevalidateMs, maxEntries: cfg.walkMaxEntries, cpuShare: cfg.walkCpuShare });
+  const sizes = new SizeStore(cfg.indexDir ? path.join(cfg.indexDir, `sizes-${cfg.node}.db`) : spillPath("sizes"), { root: cfg.root, ttlMs: cfg.indexRevalidateMs, maxEntries: cfg.walkMaxEntries, cpuShare: cfg.walkCpuShare, mountPolicy: () => fillMountPolicy(cfg.root, cfg.procMounts, cfg.kubeletPodsDir) });
 
   // The job exists at once; it waits for the lock of its subtree (overlapping scans run one after the other) without a job slot.
   // A scan of a folder below a walk that runs does not wait for that walk (see SizeStore.lock with `nest`): its job then starts at once, outside the job limit,
   // because the walk may hold the free slots while it waits for this scan.
   // `since`: when the job began. Rows written since are the job's own: when the job runs again after a restart (adopted), the walk keeps them instead of starting over.
-  const scanParts = <T,>(kind: "size" | "du", virtual: string, fresh: boolean | number, since: number | undefined, after?: () => Promise<T>, done?: (x: { res: SizeResult; read: number; untrusted: boolean; extra?: T }) => void) => {
+  const scanParts = <T,>(kind: "size" | "du", virtual: string, fresh: boolean | number, since: number | undefined, after?: () => Promise<T>, done?: (x: { res: SizeResult; read: number; untrusted: boolean; extra?: T }) => void, origin?: JobOrigin, fill?: FillScan, fillRun?: FillRun) => {
     let release: (() => void) | undefined;
+    let policy: FillMountPolicy | undefined;
     return {
       run: async (ctl: JobCtl) => {
         let x: Awaited<ReturnType<typeof sizes.scanRead<T>>>;
         try {
-          x = await sizes.scanRead(virtual, ctl, fresh, release, after, since);
+          x = await sizes.scanRead(virtual, ctl, fresh, release, after, since, policy ? {
+            policy,
+            denied: (p) => isScanExcluded(cfg.scanDeny, p),
+            needed: async () => !fill || (!deniedMountSource(cfg, policy!, virtual) && (fill.repair
+              ? (await repairTarget(cfg, sizes, policy!, fill.repair)) === virtual
+              : policy!.identity(virtual) === fill.identity)),
+            coverageStart: fill?.coverageStart,
+            skipCurrent: !!fill && !fill.repair,
+            run: fillRun,
+            foregroundRunning: () => jobs.foregroundRunning(ctl.signal),
+          } : undefined);
         } catch (e) {
           // (sign-in on: the text may name what the walk met, which is the machine's, not the person's)
-          if (!o.canList || ctl.signal.aborted) throw e;
+          if (!o.canList || ctl.signal.aborted || e instanceof ops.FsError && (e.status === 409 || e.status === 504)) throw e;
           (o.log ?? ((t) => console.error(t)))(JSON.stringify({ sizeScan: virtual, failed: e instanceof Error ? e.message : String(e) }));
           throw new ops.FsError(500, "size scan failed");
         }
@@ -459,11 +493,17 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
       gate: async (signal: AbortSignal, self: { id: string; createdAt: number }): Promise<{ urgent?: boolean }> => {
         // an adopted job waits here while another process holds the store's writer lease (a rolling deploy): only the writer walks
         await sizes.whenWriter(signal);
-        release = await sizes.lock(virtual, signal, false, { nest: true });
+        const aliases = await scanAliases(cfg.root, cfg.procMounts);
+        if (origin === "ui" || origin === "cli") yieldFill(virtual, !!fresh, aliases);
+        release = await sizes.lock(virtual, signal, false, { nest: true, aliases: aliases(virtual) });
         // Compatibility with 0.3.31 (removable once no such process can share the store file, together with Jobs.foreignAhead): its lock is per process, and it walks without the
         // writer lease, so during a rollout wait for its overlapping walks too.
         const overlaps = (p: { path: string }) => p.path === virtual || p.path === "/" || virtual === "/" || p.path.startsWith(virtual + "/") || virtual.startsWith(p.path + "/");
         try {
+          if (fill || origin === "groups") policy = await fillMountPolicy(cfg.root, cfg.procMounts, cfg.kubeletPodsDir);
+          if (!fill && policy && (isScanExcluded(cfg.scanDeny, virtual) || deniedMountSource(cfg, policy, virtual) || !(await fillDirectory(cfg.root, virtual, policy)))) {
+            throw new ops.FsError(403, "group size scan is disabled for this path");
+          }
           while (jobs.foreignAhead(["size", "du"], self, overlaps)) {
             await new Promise((res) => setTimeout(res, 250));
             if (signal.aborted) throw new ops.FsError(400, "canceled");
@@ -477,25 +517,21 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
     };
   };
   // The scans of the fill that live now, by job id, with their folder. A person's scan that overlaps one cancels it (`yieldFill`): the fill goes back in its list.
-  const fillJobs = new Map<string, string>();
-  const yieldFill = (virtual: string, fresh: boolean) => {
-    for (const v of jobs.liveByOrigin("groups")) {
-      const p = fillJobs.get(v.id);
-      if (p === undefined) continue;
-      // the same folder only for a fresh rescan (a request that is not fresh joins the scan: `joinLive`); a folder above or below it always
-      const overlaps = p === virtual ? fresh : virtual === "/" || p === "/" || p.startsWith(virtual + "/") || virtual.startsWith(p + "/");
-      if (overlaps) jobs.cancel(v.id);
+  const fillJobs = new Map<string, { path: string; automatic: boolean }>();
+  const yieldFill = (virtual: string, fresh: boolean, aliases: (p: string) => string[]) => {
+    const paths = aliases(virtual);
+    for (const [id, { path: p, automatic }] of fillJobs) {
+      if (p === virtual && !fresh && !automatic) continue;
+      if (jobs.get(id)?.origin !== "groups") continue;
+      if (aliases(p).some((a) => paths.some((b) => a === b || a === "/" || b === "/" || a.startsWith(b + "/") || b.startsWith(a + "/")))) jobs.cancel(id);
     }
-    for (const id of fillJobs.keys()) if (!jobs.get(id) || !["queued", "running"].includes(jobs.get(id)!.state)) fillJobs.delete(id);
   };
-  const startScan = <T,>(kind: "size" | "du", virtual: string, fresh: boolean, after?: () => Promise<T>, done?: (x: { res: SizeResult; read: number; untrusted: boolean; extra?: T }) => void, origin: JobOrigin = "ui", owner?: string, onEnd?: (state: JobState) => void, requestedPath?: string) => {
-    // a person's scan that overlaps a scan of the fill cancels it first: the fill goes back in its list, for later
-    if (origin === "ui" || origin === "cli") yieldFill(virtual, fresh);
+  const startScan = <T,>(kind: "size" | "du", virtual: string, fresh: boolean, after?: () => Promise<T>, done?: (x: { res: SizeResult; read: number; untrusted: boolean; extra?: T }) => void, origin: JobOrigin = "ui", owner?: string, onEnd?: (state: JobState) => void, requestedPath?: string, fill?: FillScan, fillRun?: FillRun) => {
     // a scan remembers when it began: a restart keeps the folders it already read (a rescan keeps only those)
     const since = Date.now();
     const freshSince = fresh ? since : undefined;
-    const p = scanParts(kind, virtual, freshSince ?? false, since, after, done);
-    return jobs.create(kind, `Size of ${path.posix.basename(virtual) || "/"}`, p.run, p.onDrop, p.gate, { params: { path: virtual, requestedPath, fresh, freshSince, since }, origin, owner, onEnd });
+    const p = scanParts(kind, virtual, freshSince ?? false, since, after, done, origin, fill, fillRun);
+    return jobs.create(kind, `Size of ${path.posix.basename(virtual) || "/"}`, p.run, p.onDrop, p.gate, { params: { path: virtual, requestedPath, fresh, freshSince, since, automatic: !!fill }, origin, owner, onEnd, automaticMountFill: !!fill });
   };
   // An adopted scan runs again under its id, confined again and without `after` (a du client repeats its request once the job is done).
   for (const kind of ["size", "du"] as const) {
@@ -517,39 +553,38 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
   const joinLive = (virtual: string, fresh: boolean, origin: "cli" | "ui") => {
     const join = (v?: JobView) => {
       if (!v || (v.origin !== "groups" && !(v.origin === "cli" && origin === "ui"))) return v;
+      if (fillJobs.get(v.id)?.automatic) return undefined;
       const promoted = jobs.setOrigin(v.id, origin);
       if (!promoted) throw new ops.FsError(503, "could not join the size scan; try again");
       return promoted;
     };
-    const m = sameScan(virtual, fresh);
+    const m = (p: { path: string; fresh?: boolean; automatic?: boolean }) => !p.automatic && sameScan(virtual, fresh)(p);
     return join(jobs.findLive("du", m)) ?? join(jobs.findLive("size", m));
   };
 
   // This process is stopping (SIGTERM): a job started now would never be run here nor saved for the next process. The client retries (the du CLI waits through 503).
   const stopping = () => jobs.isStopping || sizes.stopping; // (jobs stop first on SIGTERM; the lease goes after the hand-over)
   const leaving = () => new ops.FsError(503, "this process is shutting down; try again");
-  // The fill of the group sizes (group-fill.ts). It makes one scan at a time, and only when no other job is queued or running (`idle`, `onIdle`), so it never has a job
-  // that waits for a slot while it holds the lock of its folder. The scan has the origin "groups" (the lowest priority), no owner and no client: nobody waits for it,
-  // and with sign-in on it is the machine's own work, as the change watcher's scans are. A person who asks for the same folder joins it (`joinLive`) and it takes
-  // their origin.
+  // Group scans start when the queue is idle. A request for the same folder can promote a configured group scan.
   const groupScan: FillHost = {
     idle: () => jobs.idle,
     onIdle: (cb) => void (jobs.onIdle = cb),
-    start: (p, ended) => {
+    start: (p, ended, mountFill, fillRun) => {
       if (stopping()) return "refused";
       let virtual: string;
       try {
-        virtual = resolveRead(cfg.root, p).virtual;
+        virtual = mountFill ? p : resolveRead(cfg.root, p).virtual;
       } catch {
         return "skipped";
       }
       if (liveScan(virtual, false)) return "live";
-      const job = startScan("size", virtual, false, undefined, undefined, "groups", undefined, (state) => ended(state === "done" ? "done" : state === "canceled" ? "canceled" : "failed"));
-      fillJobs.set(job.id, virtual);
+      const job = startScan("size", virtual, false, undefined, undefined, "groups", undefined, (state) => {
+        fillJobs.delete(job.id);
+        ended(state === "done" ? "done" : state === "canceled" ? "canceled" :
+          jobs.get(job.id)?.error === WALK_TIMEOUT_MESSAGE ? "timedOut" : "failed");
+      }, undefined, mountFill, fillRun);
+      fillJobs.set(job.id, { path: virtual, automatic: !!mountFill });
       return "started";
-    },
-    cancel: (p) => {
-      for (const [id, v] of fillJobs) if (v === p) jobs.cancel(id);
     },
     live: (p) => {
       const v = liveScan(p, false);
@@ -607,7 +642,9 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
    * between `virtual` and the entry, the entry itself when it is a folder): a folder they may pass through but not list hides what is below it.
    * Each folder is asked once for the whole answer.
    */
-  const answerTree = (c: Context, virtual: string, depth: number, all: boolean, head: { cached: boolean; watched: boolean; stale?: boolean; ageMs?: number; refreshJobId?: string }, t: { recheck?: () => Promise<boolean>; done?: () => void } = {}) => {
+  const answerTree = (c: Context, virtual: string, depth: number, all: boolean, head: { cached: boolean; watched: boolean; stale?: boolean; ageMs?: number; refreshJobId?: string }, t: {
+    recheck?: () => Promise<boolean>; done?: () => void; checkCached?: boolean; partial?: { dev: number; walks: ReadonlyMap<string, string>; blockedBy: string[] };
+  } = {}) => {
     c.header("Content-Type", "application/json; charset=UTF-8");
     let ended = false;
     const end = () => {
@@ -621,7 +658,17 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
       let found = false;
       let tail: Record<string, unknown> = {};
       let points: ReadonlySet<string>;
+      const repairs = new Map<string, RepairEvidence>();
+      let probes = 0;
+      const policy = fillMountPolicy(cfg.root, cfg.procMounts, cfg.kubeletPodsDir);
       const put = async (e: DuEntry) => {
+        if (t.checkCached && probes < 1024 && e.scannedAt && !e.partial && (e.type === "dir" || e.type === "mount")) {
+          probes++;
+          const snapshot = await policy;
+          const evidence = { path: e.path, scannedAt: e.scannedAt, identity: snapshot.identity(e.path) };
+          const target = await repairTarget(cfg, sizes, snapshot, evidence).catch(() => undefined);
+          if (target) repairs.set(target, evidence);
+        }
         buf += (first ? "" : ",") + JSON.stringify({ ...e, mount: e.type === "mount" ? e.path : mountOf(points, e.path) });
         first = false;
         if (buf.length >= 64 * 1024) {
@@ -651,20 +698,25 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
       };
       try {
         points = await duMountPoints(cfg.root, cfg.procMounts);
-        const r = await sizes.treeEach(virtual, depth, all, async (e) => {
+        const collect = async (e: DuEntry) => {
           found = true;
           if (!canList) return put(e);
           batch.push(e);
           if (batch.length >= FILTER_BATCH) await flush();
-        }, flag(c.req.query("oneFileSystem")));
+        };
+        const oneFileSystem = flag(c.req.query("oneFileSystem"));
+        const r = t.partial
+          ? await sizes.partialTreeEach(virtual, t.partial.dev, depth, all, oneFileSystem, t.partial.walks, collect)
+          : await sizes.treeEach(virtual, depth, all, collect, oneFileSystem, await policy);
         await flush();
         // the folder's rows went between the check before the answer and its read (a change removed them): never an empty answer that looks complete
         if (!found) throw new ops.FsError(404, "the sizes of this folder were removed while the answer was read; ask again");
-        const stale = head.stale || (t.recheck ? !(await t.recheck()) : false);
-        tail = { truncated: r.truncated, ...(r.partial ? { partial: true } : {}), ...(stale ? { stale: true } : {}) };
+        const stale = head.stale || repairs.size > 0 || (t.recheck ? !(await t.recheck()) : false);
+        tail = { truncated: r.truncated, ...(r.partial ? { partial: true } : {}), ...(stale ? { stale: true } : {}), ...(t.partial ? { blockedBy: t.partial.blockedBy } : {}) };
       } catch (e) {
         tail = { truncated: true, error: e instanceof Error ? e.message : String(e) };
       } finally {
+        if (repairs.size) sizes.onStaleCachedSize?.(repairs);
         end();
       }
       if (!s.aborted) await s.write(buf + "]," + JSON.stringify(tail).slice(1));
@@ -691,40 +743,51 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
     // (the answer is for the folder this process resolved: when that is not the path the worker was asked about, it is asked about it too, so
     // the answer's own folder, which `answerTree` takes as checked, always is)
     if (o.canList && r.virtual !== "/" + cleanVirtual(q("path") ?? "/").join("/") && !(await o.canList(c, [r.virtual]))[0]) throw new ops.FsError(403, "permission denied");
-    const stat = await fs.stat(r.real);
-    if (!stat.isDirectory()) throw bad("not a directory");
+    const cachedOnly = flag(q("cachedOnly"));
+    const stat = await fs.stat(r.real).catch((e: NodeJS.ErrnoException) => {
+      if (cachedOnly && !flag(q("children")) && (e.code === "ENOENT" || e.code === "ENOTDIR")) return undefined;
+      throw e;
+    });
+    if (stat && !stat.isDirectory()) throw bad("not a directory");
     const all = flag(q("all"));
     const fresh = flag(q("fresh"));
     // refresh=auto: answer from the stored rows at once; a part that is not vouched for also starts (or joins) one background scan of this folder
     if (q("refresh") !== undefined && q("refresh") !== "auto") throw bad("refresh must be auto");
     const auto = q("refresh") === "auto";
     if (auto && (fresh || flag(q("cachedOnly")))) throw bad("refresh=auto conflicts with fresh and cachedOnly");
+    if (!stat) {
+      if (!(await sizes.treeTop(r.virtual))) throw new ops.FsError(404, "no such file or directory");
+      return answerTree(c, r.virtual, depth, all, { cached: sizes.persistent, watched: false, stale: true }, { checkCached: true });
+    }
     if (flag(q("topConsumers"))) {
       if (!flag(q("cachedOnly")) || fresh || all || flag(q("children"))) throw bad("topConsumers requires cachedOnly=1 without fresh, all or children");
       const check = o.cachedChildren ? o.cachedChildren(c) : o.canList?.bind(undefined, c);
-      const top = await sizes.treeTop(r.virtual);
-      const rootStored = top && !top.partial && top.scanned_at > 0 && top.dev === stat.dev && top.ino === stat.ino;
+      const empty = { children: [], largestChildChildren: [], truncated: false };
+      const top = await sizes.consumerRoot(r.virtual);
+      if (top === null) return c.json({ state: "unavailable", ...empty });
+      const rootStored = top && top.scanned_at > 0 && top.dev === stat.dev && top.ino === stat.ino;
       const direct = await sizes.largestStoredChildren(r.virtual, stat.dev, check);
-      if (!rootStored && !direct.entries.length && !direct.truncated) {
-        return c.json({ state: "not stored yet", children: [], largestChildChildren: [], truncated: false });
-      }
+      if (!direct) return c.json({ state: "unavailable", ...empty });
+      if (!rootStored && !direct.entries.length && !direct.truncated) return c.json({ state: "not stored yet", ...empty });
       const largest = direct.entries[0];
       const nested = largest
         ? await sizes.largestStoredChildren(largest.path, stat.dev, check)
         : { entries: [], truncated: false };
-      const users = await nameTable(cfg.root, "passwd");
+      if (!nested) return c.json({ state: "unavailable", ...empty });
+      const users = await nameTable(cfg.root, "passwd", true);
       const withOwner = (entries: typeof direct.entries) => Promise.all(entries.map(async ({ ino, ...entry }) => {
         let s;
         try {
-          s = await fs.lstat(resolveWrite(cfg.root, entry.path).real);
+          const resolved = resolveWrite(cfg.root, entry.path);
+          if (resolved.virtual === entry.path) s = await fs.lstat(resolved.real);
         } catch {
           return { ...entry, owner: null, stale: true };
         }
-        const same = s?.isDirectory() && s.dev === stat.dev && s.ino === ino;
+        if (!s?.isDirectory() || s.dev !== stat.dev || s.ino !== ino) return { ...entry, owner: null, stale: true };
         return {
           ...entry,
-          owner: same ? { uid: s.uid, name: users.get(s.uid) ?? null } : null,
-          stale: entry.stale || !same || s.mtimeMs !== entry.mtime,
+          owner: { uid: s.uid, name: users.get(s.uid) ?? null },
+          stale: s.mtimeMs !== entry.mtime || !(await sizes.vouches(entry.path)),
         };
       }));
       const [children, largestChildChildren] = await Promise.all([withOwner(direct.entries), withOwner(nested.entries)]);
@@ -741,18 +804,39 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
       const top = await sizes.treeTop(r.virtual);
       if (top && (!top.dev || top.dev !== stat.dev)) throw new ops.FsError(409, "stored size has no matching device ID; use --fresh to rescan");
     }
+    if (!cachedOnly && isScanDenied(cfg.scanDeny, r.virtual)) throw new ops.FsError(403, `size scan of ${r.virtual} is disabled on this node (use cachedOnly=1 for stored sizes)`);
+    const running = jobs.runningScans().filter((job) => job.path && job.path !== r.virtual && (cachedOnly || !fillJobs.get(job.id)?.automatic));
+    if (running.length) {
+      const aliases = await scanAliases(cfg.root, cfg.procMounts);
+      const below = (p: string) => p.startsWith((r.virtual === "/" ? "" : r.virtual) + "/");
+      const walks = new Map<string, string>();
+      for (const { path: source } of running) {
+        const matches = aliases(source!).filter(below);
+        // Count a live walk once if this view has more than one name for its path.
+        if (matches.length) walks.set(matches[0]!, source!);
+      }
+      if (walks.size) {
+        const paths = [...walks.keys()];
+        const chains = paths.map((p) => entryChain(r.virtual, { path: p, type: "dir" }) ?? []);
+        const checks = [...new Set(chains.flat())];
+        const allowed = await o.canList?.(c, checks);
+        const visible = new Set(checks.filter((_, i) => !allowed || allowed[i]));
+        return answerTree(c, r.virtual, depth, all, { cached: sizes.persistent, watched: sizes.covers(r.virtual), stale: true }, {
+          partial: { dev: stat.dev, walks, blockedBy: paths.filter((_, i) => chains[i]!.every((p) => visible.has(p))) },
+        });
+      }
+    }
     /** how old the stored row of the folder is, when it is a finished one */
     const ageOf = (top: { scanned_at?: number; partial?: boolean } | undefined) => (top && !top.partial && top.scanned_at ? Math.max(0, Date.now() - top.scanned_at) : undefined);
-    // cachedOnly=1: answer from stored rows only. Never scans, never waits for a lock; 204 when the folder is not stored.
+    // cachedOnly=1: answer from the store without a walk lock. Repair stale rows after reading the answer.
     if (flag(q("cachedOnly"))) {
       // `stale: true` unless the store can vouch for the rows (the same test as the fast path below). A folder a running scan has not finished is
       // answered with what it has counted so far (`partial`), not "not stored".
       const top = await sizes.treeTop(r.virtual);
       if (!top) return c.body(null, 204);
       const vouched = !all && (await sizes.vouches(r.virtual));
-      return answerTree(c, r.virtual, depth, all, { cached: sizes.persistent, watched: sizes.covers(r.virtual), stale: !vouched, ageMs: ageOf(top) }, vouched ? { recheck: () => sizes.vouches(r.virtual) } : {});
+      return answerTree(c, r.virtual, depth, all, { cached: sizes.persistent, watched: sizes.covers(r.virtual), stale: !vouched, ageMs: ageOf(top) }, { checkCached: true, recheck: vouched ? () => sizes.vouches(r.virtual) : undefined });
     }
-    if (isScanDenied(cfg.scanDeny, r.virtual)) throw new ops.FsError(403, `size scan of ${r.virtual} is disabled on this node (use cachedOnly=1 for stored sizes)`);
     if (!fresh) {
       // Watched, validated by a clean walk since the watcher became ready, and nothing pending or dirty on the folder, below it or above it: answer
       // from the store at once, no job (see SizeStore.freshTree). Only the writer vouches.
@@ -762,8 +846,8 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
       // refresh=auto and the folder is stored but not vouched for: the stored rows go out now, flagged `stale`. One low-priority scan of this folder (no
       // other) is joined or started, and its id is in the answer. No job starts while another process writes the store, while a scan of an overlapping
       // folder is live (it would queue behind it) or while REFRESH_MAX refresh scans run, but a live scan of this very folder is always joined.
+      const overlap = (p: { path: string; automatic?: boolean }) => !p.automatic && p.path !== r.virtual && (p.path === "/" || r.virtual === "/" || p.path.startsWith(r.virtual + "/") || r.virtual.startsWith(p.path + "/"));
       if (auto && stored) {
-        const overlap = (p: { path: string }) => p.path !== r.virtual && (p.path === "/" || r.virtual === "/" || p.path.startsWith(r.virtual + "/") || r.virtual.startsWith(p.path + "/"));
         let refreshJobId = joinLive(r.virtual, false, "cli")?.id;
         if (!refreshJobId && !stopping() && (await sizes.mayScan()) && !jobs.findLive("du", overlap) && !jobs.findLive("size", overlap)) {
           for (const id of refreshing) if (!["queued", "running"].includes(jobs.get(id)?.state ?? "")) refreshing.delete(id);
@@ -777,7 +861,6 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
       }
       // Not vouched for, and either another process holds the writer lease (a rolling deploy) or a scan of another overlapping folder is live (a job here would
       // queue behind it, possibly for hours): answer from the stored rows, flagged `stale: true`, and start nothing; the next request starts a job if it is still needed.
-      const overlap = (p: { path: string }) => p.path !== r.virtual && (p.path === "/" || r.virtual === "/" || p.path.startsWith(r.virtual + "/") || r.virtual.startsWith(p.path + "/"));
       if ((!(await sizes.mayScan()) || jobs.findLive("du", overlap) || jobs.findLive("size", overlap)) && (await sizes.treeTop(r.virtual)))
         return answerTree(c, r.virtual, depth, all, { cached: sizes.persistent, watched: sizes.covers(r.virtual), stale: true });
     }
@@ -825,7 +908,7 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
       }
       // (a job the shutdown interrupted is not cancelled: the client retries against the next process)
       if (v!.state === "canceled") throw jobs.isStopping ? leaving() : new ops.FsError(409, "canceled");
-      if (v!.state === "failed") throw new ops.FsError(500, v!.error ?? "failed");
+      if (v!.state === "failed") throw new ops.FsError(v!.error === WALK_TIMEOUT_MESSAGE ? 504 : 500, v!.error ?? "failed");
       const jr = v!.result as SizeResult & { res?: SizeResult; read?: number; untrusted?: boolean }; // a du job answers {res, read}, a joined size job the result itself
       const res = jr.res ?? jr;
       if (res.truncated) {

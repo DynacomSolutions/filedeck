@@ -2,6 +2,7 @@
 import { test as nodeTest, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { createServer } from "node:http";
 import { PassThrough } from "node:stream";
 import fs from "node:fs";
 import os from "node:os";
@@ -244,10 +245,25 @@ test("H-taken a folder taken from memory and not applied when the run ends is no
 test("the shutdown signal starts the hand-over at once, not after the connections drain", async () => {
   const { installShutdown } = await import("../src/shutdown.ts");
   const events: string[] = [];
-  const server = { close: (cb: () => void) => setTimeout(() => (events.push("drained"), cb()), 100), closeIdleConnections() {}, closeAllConnections() {} };
-  const stop = installShutdown(server as Any, () => void events.push("cleanup"), { onSignal: () => void events.push("signal"), exit: () => {} });
-  stop();
-  await sleep(250);
+  const server = createServer();
+  let finishDrain!: () => void;
+  server.close = (callback) => {
+    finishDrain = () => {
+      events.push("drained");
+      callback?.();
+    };
+    return server;
+  };
+  const exited = new Promise<number>((exit) => {
+    const stop = installShutdown(server, () => void events.push("cleanup"), {
+      onSignal: () => void events.push("signal"),
+      exit,
+    });
+    stop();
+  });
+  assert.deepEqual(events, ["signal"]);
+  finishDrain();
+  assert.equal(await exited, 0);
   assert.deepEqual(events, ["signal", "drained", "cleanup"]);
 });
 

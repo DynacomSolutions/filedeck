@@ -16,6 +16,7 @@ type Kind = "sys" | "virt";
 
 export class SourceGrants {
   constructor(private store: AuthDb) {
+    if (this.store.access?.readOnly) return;
     this.store.db.exec(`
       CREATE TABLE IF NOT EXISTS source_grants (
         source TEXT NOT NULL,

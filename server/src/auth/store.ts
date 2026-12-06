@@ -1,4 +1,5 @@
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
+import { openHubSqlite, type SqliteStoreAccess } from "../hub-store/sqlite-fence.ts";
 import { randomBytes, scrypt, scryptSync, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -17,24 +18,24 @@ import { inTransaction } from "./tx.ts";
 
 export class AccountError extends Error {}
 
-const HASH_RE = /^scrypt\$\d+\$\d+\$\d+\$[A-Za-z0-9+/]+=*\$[A-Za-z0-9+/]+=*$/;
-const NAME_RE = /^[a-z_][a-z0-9_.-]{0,31}$/;
+export const HASH_RE = /^scrypt\$\d+\$\d+\$\d+\$[A-Za-z0-9+/]+=*\$[A-Za-z0-9+/]+=*$/;
+export const NAME_RE = /^[a-z_][a-z0-9_.-]{0,31}$/;
 
 export class AuthDb {
   readonly db: DatabaseSync;
   readonly hubId: string;
 
-  constructor(file: string) {
-    if (file !== ":memory:") fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    this.db = new DatabaseSync(file);
-    if (file !== ":memory:") {
+  constructor(file: string, readonly access?: SqliteStoreAccess) {
+    if (!access?.readOnly && file !== ":memory:") fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    this.db = openHubSqlite(file, access);
+    if (!access?.readOnly && file !== ":memory:") {
       try {
         fs.chmodSync(file, 0o600);
       } catch {
         /* a volume that does not support modes */
       }
     }
-    this.db.exec(`
+    if (!access?.readOnly) this.db.exec(`
       PRAGMA busy_timeout = 5000;
       PRAGMA journal_mode = WAL;
       CREATE TABLE IF NOT EXISTS meta (hub_id TEXT NOT NULL);
@@ -49,6 +50,13 @@ export class AuthDb {
         name TEXT NOT NULL,
         public_key TEXT NOT NULL,
         PRIMARY KEY (name, public_key)
+      );
+      CREATE TABLE IF NOT EXISTS account_run_as (
+        name TEXT NOT NULL,
+        node TEXT NOT NULL,
+        epoch INTEGER NOT NULL,
+        attestation TEXT NOT NULL,
+        PRIMARY KEY (name, node)
       );
       CREATE TABLE IF NOT EXISTS sys_users (
         name TEXT PRIMARY KEY,
@@ -66,9 +74,18 @@ export class AuthDb {
     const row = this.db.prepare("SELECT hub_id FROM meta LIMIT 1").get() as { hub_id: string } | undefined;
     if (row) this.hubId = row.hub_id;
     else {
+      if (access?.readOnly) throw new Error("Missing hub ID in fenced auth store");
       this.hubId = randomBytes(16).toString("hex");
       this.db.prepare("INSERT INTO meta (hub_id) VALUES (?)").run(this.hubId);
     }
+  }
+
+  fenceWrites(): void { this.db.exec("PRAGMA query_only = ON"); }
+
+  optionalWrite(run: () => void): void {
+    if (this.access) {
+      if (!this.access.readOnly) this.access.admission.optional(run);
+    } else run();
   }
 
   close() {
@@ -206,6 +223,27 @@ export class Accounts {
     return r ? record(r) : undefined;
   }
 
+  /** Undefined means the account or epoch is stale. Null means first use on this node. */
+  runAsBinding(name: string, node: string, epoch: number): string | null | undefined {
+    const row = this.db.prepare(`
+      SELECT binding.attestation FROM accounts a
+      LEFT JOIN account_run_as binding ON binding.name = a.name AND binding.node = ? AND binding.epoch = a.epoch
+      WHERE a.name = ? AND a.epoch = ?
+    `).get(node, name, epoch) as { attestation: string | null } | undefined;
+    return row?.attestation;
+  }
+
+  /** Keep the first attestation committed for this node and epoch. A concurrent caller uses the winner. */
+  bindRunAs(name: string, node: string, epoch: number, attestation: string): string | undefined {
+    this.db.prepare(`
+      INSERT INTO account_run_as (name, node, epoch, attestation)
+      SELECT name, ?, epoch, ? FROM accounts WHERE name = ? AND epoch = ?
+      ON CONFLICT (name, node) DO UPDATE SET epoch = excluded.epoch, attestation = excluded.attestation
+      WHERE account_run_as.epoch < excluded.epoch
+    `).run(node, attestation, name, epoch);
+    return this.runAsBinding(name, node, epoch) ?? undefined;
+  }
+
   /** Every virtual account, ordered by name. */
   list(): AccountRecord[] {
     const rows = this.db.prepare("SELECT name, password_hash, admin, epoch, nodes FROM accounts ORDER BY name").all() as unknown as AccountRow[];
@@ -276,13 +314,14 @@ export class Accounts {
         .prepare("INSERT INTO retired_accounts (name, epoch) VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET epoch = max(epoch, excluded.epoch)")
         .run(name, r.epoch + 1);
       this.db.prepare("DELETE FROM account_keys WHERE name = ?").run(name);
+      this.db.prepare("DELETE FROM account_run_as WHERE name = ?").run(name);
       this.db.prepare("DELETE FROM accounts WHERE name = ?").run(name);
     });
   }
 
   bumpEpoch(kind: "sys" | "virt", name: string): number {
     if (kind === "sys") {
-      this.epochOf("sys", name);
+      this.db.prepare("INSERT OR IGNORE INTO sys_users (name, epoch) VALUES (?, 0)").run(name);
       this.db.prepare("UPDATE sys_users SET epoch = epoch + 1 WHERE name = ?").run(name);
     } else {
       const r = this.db.prepare("UPDATE accounts SET epoch = epoch + 1 WHERE name = ?").run(name);
@@ -293,8 +332,8 @@ export class Accounts {
 
   epochOf(kind: "sys" | "virt", name: string): number {
     if (kind === "sys") {
-      this.db.prepare("INSERT OR IGNORE INTO sys_users (name, epoch) VALUES (?, 0)").run(name);
-      return (this.db.prepare("SELECT epoch FROM sys_users WHERE name = ?").get(name) as { epoch: number }).epoch;
+      if (!this.store.access) this.db.prepare("INSERT OR IGNORE INTO sys_users (name, epoch) VALUES (?, 0)").run(name);
+      return (this.db.prepare("SELECT epoch FROM sys_users WHERE name = ?").get(name) as { epoch: number } | undefined)?.epoch ?? 0;
     }
     const r = this.db.prepare("SELECT epoch FROM accounts WHERE name = ?").get(name) as { epoch: number } | undefined;
     if (r) return r.epoch;

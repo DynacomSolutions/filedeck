@@ -388,6 +388,10 @@ export class WorkerPool {
       w = got;
       w.reserved--; // from here on the open request keeps it busy
     }
+    // A worker left by a legacy hub can predate the durable binding for this epoch.
+    if (spec.kind === "virt" && w.spec.account.uid !== spec.account.uid) {
+      return Response.json({ error: "no account on this machine" }, { status: 403 });
+    }
     w.lastUsed = this.now();
     const res = await w.mux.fetch(req);
     w.lastUsed = this.now();
