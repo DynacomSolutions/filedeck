@@ -50,6 +50,7 @@ printf '%s\n' '<currently-advertised-IPv4>' > "$EVIDENCE/edges"
 Use one IPv4 address per line in `edges`. Use a fresh evidence directory for each proof.
 Start the loop in a dedicated terminal. Keep it active until the last checkpoint for that proof.
 Each cycle starts four checks against each target.
+The version, session and stored-file checks use the fixture cookie. The readiness check is unauthenticated.
 Start the next cycle after `PROBE_PERIOD` seconds or when all checks finish, whichever is later.
 Use `PROBE_TIMEOUT` seconds for each request and disable retries.
 The period plus `PROBE_ALLOWANCE_MS` gives a maximum request-start gap of 2 s.
@@ -68,7 +69,7 @@ probe() (
     target=(--resolve "$HOST:443:$edge")
   fi
   cookie=()
-  if [[ $endpoint == session || $endpoint == stored ]]; then
+  if [[ $endpoint != ready ]]; then
     cookie=(--cookie "$PROBE_COOKIE")
   fi
   case $endpoint in
