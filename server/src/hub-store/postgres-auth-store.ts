@@ -252,9 +252,11 @@ export function createPostgresAuthStore(db: PostgresDatabase, options: PostgresA
         return { status: "committed" };
       }
       case "update": {
+        const patch = change.patch;
+        // Check the input before any read, so a bad hash fails the same way for every account.
+        if (patch.passwordHash !== undefined && !HASH_RE.test(patch.passwordHash)) throw new AccountError("not a scrypt hash");
         const { rows } = await tx.query<{ epoch: string }>("SELECT epoch FROM filedeck.accounts WHERE name = $1 FOR UPDATE", [change.name]);
         if (!rows[0]) throw new Refusal("not-found");
-        const patch = change.patch;
         if (
           (patch.admin === false || patch.password === null || patch.links !== undefined) &&
           await lockedOut(tx, {
@@ -412,7 +414,7 @@ export function createPostgresAuthStore(db: PostgresDatabase, options: PostgresA
       return Object.fromEntries(rows.map((r) => [r.source, { write: r.write }]));
     }),
     accounts: (kind) => read(async (tx) =>
-      (await tx.query<{ name: string }>('SELECT DISTINCT name FROM filedeck.source_grants WHERE kind = $1 ORDER BY name COLLATE "C"', [kind])).rows.map((r) => r.name)),
+      (await tx.query<{ name: string }>('SELECT name FROM filedeck.source_grants WHERE kind = $1 GROUP BY name ORDER BY name COLLATE "C"', [kind])).rows.map((r) => r.name)),
   };
   const links: HubAuthStore["links"] = {
     owner: (subject) => read(async (tx) => {
@@ -422,7 +424,7 @@ export function createPostgresAuthStore(db: PostgresDatabase, options: PostgresA
     forAccount: (kind, name) => read(async (tx) =>
       (await tx.query<Link>('SELECT subject, kind FROM filedeck.tailnet_links WHERE account_kind = $1 AND name = $2 ORDER BY subject COLLATE "C"', [kind, name])).rows),
     accounts: (kind) => read(async (tx) =>
-      (await tx.query<{ name: string }>('SELECT DISTINCT name FROM filedeck.tailnet_links WHERE account_kind = $1 ORDER BY name COLLATE "C"', [kind])).rows.map((r) => r.name)),
+      (await tx.query<{ name: string }>('SELECT name FROM filedeck.tailnet_links WHERE account_kind = $1 GROUP BY name ORDER BY name COLLATE "C"', [kind])).rows.map((r) => r.name)),
     counts: (kind, name, mode) => read(async (tx) => {
       if (mode === null) return false;
       const { rowCount } = await tx.query(

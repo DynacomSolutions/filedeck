@@ -91,11 +91,16 @@ export function postgresRootSwitches(db: PostgresDatabase, options: {
     },
     expire() {
       return authChangeTransaction(db, async (tx) => {
+        // RETURNING shows the new row, so read the ended switch IDs first.
         const { rows } = await tx.query<{ id: string; root_switch_id: string; now: string }>(`
-          UPDATE filedeck.sessions SET root_switch_id = NULL, as_root_until = NULL
-          FROM (SELECT floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint AS now) t
-          WHERE kind = 'sys' AND root_switch_id IS NOT NULL AND as_root_until <= t.now
-          RETURNING id, root_switch_id, t.now
+          WITH t AS (SELECT floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint AS now),
+          due AS (
+            SELECT s.id, s.root_switch_id, t.now FROM filedeck.sessions s CROSS JOIN t
+            WHERE s.kind = 'sys' AND s.root_switch_id IS NOT NULL AND s.as_root_until <= t.now FOR UPDATE OF s
+          ), cleared AS (
+            UPDATE filedeck.sessions SET root_switch_id = NULL, as_root_until = NULL FROM due WHERE sessions.id = due.id RETURNING sessions.id
+          )
+          SELECT id, root_switch_id, now FROM due
         `);
         for (const row of rows) await endSwitch(tx, row.id, row.root_switch_id, row.now);
         return rows.length;
