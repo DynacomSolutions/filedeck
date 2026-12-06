@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { StoreMethods } from "./index.ts";
 import type { PostgresDatabase } from "./postgres.ts";
 import {
-  DEFAULT_MAX_MS, DEFAULT_TTL_MS, NotWriter, VaultKeyMismatch, normPath, openVault, sealVault, vaultExpiry, vaultKey,
+  DEFAULT_MAX_MS, DEFAULT_TTL_MS, NotWriter, UNREADABLE_WARN_AFTER, UnreadableRows, VaultKeyMismatch, normPath, openVault, sealVault, vaultExpiry, vaultKey,
   type Owner, type PutOptions, type Scope, type Vault, type VaultEntryView, type VaultRawRow,
 } from "../vault.ts";
 
@@ -34,8 +34,7 @@ export interface PostgresVaultOptions {
   warn?: (line: string) => void;
 }
 
-/** How many different rows may fail to decrypt before the hub says so: a wrong key fails every row, a damaged row only one. */
-export const UNREADABLE_WARN_AFTER = 3;
+export { UNREADABLE_WARN_AFTER };
 
 interface Row {
   id: string;
@@ -70,8 +69,7 @@ export class PostgresVault implements HubVaultStore {
   private readonly key: Buffer;
   private readonly now: () => number;
   private readonly canWrite: () => boolean;
-  private readonly warn: (line: string) => void;
-  private readonly unreadable = new Set<string>();
+  private readonly unreadable: UnreadableRows;
 
   constructor(private readonly db: PostgresDatabase, o: PostgresVaultOptions) {
     const secret = Buffer.from(o.secret);
@@ -81,19 +79,15 @@ export class PostgresVault implements HubVaultStore {
     this.maxMs = o.maxMs ?? DEFAULT_MAX_MS;
     this.now = o.now ?? Date.now;
     this.canWrite = o.canWrite ?? (() => true);
-    this.warn = o.warn ?? ((line) => console.warn(line));
+    this.unreadable = new UnreadableRows(o.warn ?? ((line) => console.warn(line)));
   }
 
   /**
-   * A row this hub cannot decrypt is hidden, never removed: another hub with the right key (a rolling update, a bad Secret on one
+   * A row this hub cannot decrypt is hidden from a lookup, never removed: another hub with the right key (a rolling update, a bad Secret on one
    * pod) still reads it. Many such rows mean a wrong key, so the hub says so once. Expiry or a forget removes the row.
    */
   private noteUnreadable(id: string): void {
-    if (this.unreadable.size > UNREADABLE_WARN_AFTER) return;
-    this.unreadable.add(id);
-    if (this.unreadable.size > UNREADABLE_WARN_AFTER) {
-      this.warn(`vault: more than ${UNREADABLE_WARN_AFTER} saved passwords cannot be decrypted with this hub's vault key. Check that every hub of the database uses the same FILEDECK_VAULT_KEY. The rows are kept.`);
-    }
+    this.unreadable.note(id);
   }
 
   private writing(what: string) {
@@ -158,7 +152,10 @@ export class PostgresVault implements HubVaultStore {
             [node, scope, pth, owner],
           );
           // A row this hub cannot decrypt may be a good row under another hub's key: never replace it. Forget it first to start again.
-          if (prev && openVault(this.key, prev.id, prev.blob) === undefined) throw new VaultKeyMismatch();
+          if (prev && openVault(this.key, prev.id, prev.blob) === undefined) {
+            this.noteUnreadable(prev.id);
+            throw new VaultKeyMismatch(prev.id);
+          }
           const id = prev?.id ?? randomUUID();
           const blob = sealVault(this.key, id, password);
           // The update applies only to the ciphertext read above. When another hub saved a row for this key in between, nothing is
@@ -246,12 +243,17 @@ export class PostgresVault implements HubVaultStore {
     return rowCount === 1;
   }
 
-  /** Rows this hub cannot decrypt are left out of the list, as in `get`: it shows only entries the hub can use. They stay in the table until expiry or a forget. */
+  /** Rows this hub cannot decrypt are listed with `undecryptable`, so they can be seen and forgotten. They stay in the table until expiry or a forget. */
   async list(owner?: Owner): Promise<VaultEntryView[]> {
     await this.purge();
     const [w, a] = this.mine(owner, 1);
     const { rows } = await this.db.query<Row>(`SELECT ${COLUMNS} FROM filedeck.vault_entries WHERE true${w} ORDER BY last_used DESC`, a);
-    return rows.filter((r) => this.alive(r) && openVault(this.key, r.id, r.blob) !== undefined).map((r) => this.view(r));
+    return rows.filter((r) => this.alive(r)).map((r) => {
+      const v = this.view(r);
+      if (openVault(this.key, r.id, r.blob) !== undefined) return v;
+      this.noteUnreadable(r.id);
+      return { ...v, undecryptable: true as const };
+    });
   }
 
   /** `ifCreated` limits the removal to the row saved at that time: a password saved again since (same id) stays. */

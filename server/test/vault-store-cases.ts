@@ -14,6 +14,7 @@ export interface OpenOptions {
   maxMs?: number;
   now?: () => number;
   canWrite?: () => boolean;
+  warn?: (line: string) => void;
 }
 
 /** One empty place where vault rows are kept. Every `open` is another hub on the same place. */
@@ -191,6 +192,19 @@ export function vaultStoreCases(backend: Backend) {
     await v.close();
   });
 
+  t("a hidden row at the same file ID does not block the file-ID match", async (s, { c, now }) => {
+    const good = await open(s, { c, now });
+    await good.put("n", "/a/real.zip", "fid-pw", { fid: "5:5:5" });
+    await good.close();
+    c.t += MIN; // the hidden row is newer, so it is read first
+    const other = await open(s, { c, now }, { secret: OTHER });
+    await other.put("n", "/a/hidden.zip", "other-pw", { fid: "5:5:5" });
+    await other.close();
+    const v = await open(s, { c, now });
+    assert.equal((await v.get("n", "/a/moved.zip", "5:5:5", false))?.password, "fid-pw");
+    await v.close();
+  });
+
   t("a save never replaces a row the hub cannot decrypt, and a forget makes room for it", async (s, { c, now }) => {
     const good = await open(s, { c, now });
     const first = await good.put("n", "/f.zip", "good-pw");
@@ -211,17 +225,36 @@ export function vaultStoreCases(backend: Backend) {
     await again.close();
   });
 
-  t("the list leaves out rows the hub cannot decrypt", async (s, { c, now }) => {
+  t("the list shows rows the hub cannot decrypt, marked, and never their text", async (s, { c, now }) => {
     const good = await open(s, { c, now });
     await good.put("n", "/a.zip", "pw-a");
     await good.close();
+    c.t += MIN;
     const other = await open(s, { c, now }, { secret: OTHER });
     await other.put("n", "/b.zip", "pw-b");
-    assert.deepEqual((await other.list()).map((e) => e.path), ["/b.zip"]);
+    assert.deepEqual((await other.list()).map((e) => [e.path, e.undecryptable]), [["/b.zip", undefined], ["/a.zip", true]]);
     await other.close();
     const v = await open(s, { c, now });
-    assert.deepEqual((await v.list()).map((e) => e.path), ["/a.zip"]);
+    const listed = await v.list();
+    assert.deepEqual(listed.map((e) => [e.path, e.undecryptable]), [["/b.zip", true], ["/a.zip", undefined]]);
+    assert.doesNotMatch(JSON.stringify(listed), /pw-a|pw-b/);
     assert.equal((await v.rows()).length, 2, "both rows are kept");
+    assert.equal(await v.forget(listed[0]!.id), true, "a marked row can be forgotten");
+    assert.deepEqual((await v.list()).map((e) => e.path), ["/a.zip"]);
+    await v.close();
+  });
+
+  t("rows the hub cannot decrypt are counted by id and the hub warns once, with no path, key or password", async (s, { c, now }) => {
+    const other = await open(s, { c, now }, { secret: OTHER });
+    for (let i = 0; i < 5; i++) await other.put("n", `/secret-dir/f${i}.zip`, `other-pw-${i}`);
+    await other.close();
+    const lines: string[] = [];
+    const v = await open(s, { c, now }, { warn: (l) => lines.push(l) });
+    for (let i = 0; i < 3; i++) await v.list();
+    assert.equal(lines.length, 1, "one line for the process, however many lookups");
+    assert.match(lines[0]!, /cannot be decrypted/);
+    assert.doesNotMatch(lines[0]!, /secret-dir|other-pw|f\d\.zip/);
+    assert.equal((await v.rows()).length, 5, "the rows are kept");
     await v.close();
   });
 
