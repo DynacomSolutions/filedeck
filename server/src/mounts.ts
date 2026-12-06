@@ -80,7 +80,7 @@ export function parseMounts(text: string, opts: { all?: boolean } = {}) {
 type RawMount = Pick<Mount, "device" | "mountpoint" | "fstype" | "runtime" | "aliases">;
 
 function under(mountpoint: string, prefix: string): boolean {
-  return mountpoint === prefix || mountpoint.startsWith(prefix + "/");
+  return mountpoint === prefix || mountpoint.startsWith(prefix === "/" ? "/" : prefix + "/");
 }
 
 /** Unfiltered mount paths, including binds and runtime mounts. Paths use the agent's root. */

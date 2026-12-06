@@ -444,6 +444,19 @@ test("configured group walks skip denied children and same-device binds", async 
   assert.deepEqual(entries.map(({ path, bytes }) => [path, bytes]), [["/data", 3], ["/data/allowed", 3]]);
 });
 
+test("the mount layout for a root walk includes new nested mounts", async (t) => {
+  const { dir, root, app, config } = setup();
+  t.after(() => app.close());
+  const table = path.join(dir, "mountinfo");
+  fs.writeFileSync(table, "1 0 8:1 / / rw - ext4 /dev/data rw\n");
+  const initial = await fillMountPolicy(root, config.procMounts, "");
+  fs.appendFileSync(table, "2 1 8:2 / /data/child rw - ext4 /dev/child rw\n");
+  const current = await initial.refresh();
+  assert.ok(current);
+  assert.notEqual(current.layout("/"), initial.layout("/"));
+  assert.equal(current.layout("/other"), initial.layout("/other"));
+});
+
 test("a timed-out fill resumes completed branches and excludes foreground pauses from its deadline", async (t) => {
   const { dir, root, app, config } = setup();
   t.after(() => app.close());
