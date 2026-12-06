@@ -1993,7 +1993,9 @@ fn opening_a_view_keeps_the_active_tab_of_the_source_panel() {
     }
     s.open_view(Tab::Nodes);
     assert_eq!(
-        s.ws.panel(panel).and_then(|p| p.active_tab()).map(|t| t.kind),
+        s.ws.panel(panel)
+            .and_then(|p| p.active_tab())
+            .map(|t| t.kind),
         Some(Tab::Browse),
         "the source panel switched its tab"
     );
@@ -2032,7 +2034,10 @@ fn compare_shows_only_for_two_folder_panels() {
     let first = s.ws.panel_order()[0];
     s.split_panel(first);
     let rt = run(s, (1280.0, 800.0));
-    assert!(rt.find("hdr-compare").is_some(), "two folder panels compare");
+    assert!(
+        rt.find("hdr-compare").is_some(),
+        "two folder panels compare"
+    );
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -2046,7 +2051,10 @@ fn the_phone_jobs_panel_sits_under_the_page_and_the_files_keep_their_height() {
     let rt = run(s, (390.0, 844.0));
     let jobs = rect(&rt, "jobs-card");
     assert!(jobs[1] > 60.0, "below the top bar: {jobs:?}");
-    assert!(jobs[1] + jobs[3] <= 844.0 + 0.5, "inside the window: {jobs:?}");
+    assert!(
+        jobs[1] + jobs[3] <= 844.0 + 0.5,
+        "inside the window: {jobs:?}"
+    );
     let files = rect(&rt, "panel-1");
     assert!(files[3] > 200.0, "the files do not shrink to 0: {files:?}");
     let _ = std::fs::remove_dir_all(&home);
@@ -2075,7 +2083,13 @@ fn the_new_menu_does_not_offer_a_view_that_is_open() {
     let first = s.ws.panel_order()[0];
     s.panel_menu = Some((first, crate::state::PanelMenu::New));
     let rt = run(s, (1280.0, 800.0));
-    assert!(rt.find(&format!("add-{first}-tab-jobs")).is_none(), "Job status is open");
-    assert!(rt.find(&format!("add-{first}-tab-nodes")).is_some(), "Node health is not");
+    assert!(
+        rt.find(&format!("add-{first}-tab-jobs")).is_none(),
+        "Job status is open"
+    );
+    assert!(
+        rt.find(&format!("add-{first}-tab-nodes")).is_some(),
+        "Node health is not"
+    );
     let _ = std::fs::remove_dir_all(&home);
 }

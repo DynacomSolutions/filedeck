@@ -419,7 +419,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         if let Some(note) = phone_note(s, &p) {
             page = page.child(note);
         }
-        page = page.child(jobs_panel(s, &p, false)).pb(bottom.max(keyboard));
+        page = page
+            .child(jobs_panel(s, &p, false))
+            .pb(bottom.max(keyboard));
         let mut root = row()
             .key("app-root")
             .w_full()
