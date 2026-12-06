@@ -102,6 +102,14 @@ test("a SIGTERM right after the fence, with an idle auth writer still registered
   const stop = installShutdown(server, () => hub.close(), { fenceWrites: hub.fenceWrites, exit: (c) => exited(c), untimed: true });
   // No wait for the drain: the 100 ms retire timer of the auth store has not run, so its idle writer still holds the shared writers lock.
   publish("fenced\n");
+  // Make the set-up certain: the idle auth writer must still hold the shared writers lock here. If the timer has run, this test would prove nothing.
+  const writersLock = new DatabaseSync(join(dir, "state.lock.sqlite.writers"));
+  try {
+    writersLock.exec("PRAGMA busy_timeout = 0");
+    assert.throws(() => { writersLock.exec("BEGIN EXCLUSIVE"); }, /locked|busy/i, "set-up: the idle auth writer still holds the writers lock before the SIGTERM");
+  } finally {
+    writersLock.close();
+  }
   stop();
   assert.equal(await exit, 0, "a clean drain exits with 0");
   assert.equal(existsSync(roleFile), false, "the role file is cleared");

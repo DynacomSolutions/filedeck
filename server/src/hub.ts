@@ -450,19 +450,19 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     // Every step runs, even when an earlier one fails (a store that is still draining must not keep the vault, the auth store and the backends open).
     // A failed step is logged once, and the call rejects at the end so the drain exits with code 1.
     await runCleanupSteps([
-      () => shareTokens?.close(),
-      () => health.close(),
-      () => { if (cfg.hubHaDrain) diffs.closeSessions(); },
-      () => diskSampler.stop(),
-      () => diskHistory.close(),
-      () => push?.watch.stop(),
-      () => push?.store.close(),
-      () => app.streams?.close(),
-      () => backgroundStopped ?? opq?.interrupt(), // stop at an item boundary and hand the running jobs over
-      () => jobStore?.close(),
-      () => vault.close(), // lets go of the writer role and tells the waiting pod to take it
-      () => auth?.db.close(),
-      () => Promise.all([...sources.values()].map((s) => s.backend.close().catch(() => undefined))),
+      { name: "share tokens", run: () => shareTokens?.close() },
+      { name: "health", run: () => health.close() },
+      { name: "diff sessions", run: () => { if (cfg.hubHaDrain) diffs.closeSessions(); } },
+      { name: "disk sampler", run: () => diskSampler.stop() },
+      { name: "disk history", run: () => diskHistory.close() },
+      { name: "push watch", run: () => push?.watch.stop() },
+      { name: "push store", run: () => push?.store.close() },
+      { name: "streams", run: () => app.streams?.close() },
+      { name: "background jobs", run: () => backgroundStopped ?? opq?.interrupt() }, // stop at an item boundary and hand the running jobs over
+      { name: "job store", run: () => jobStore?.close() },
+      { name: "vault", run: () => vault.close() }, // lets go of the writer role and tells the waiting pod to take it
+      { name: "auth store", run: () => auth?.db.close() },
+      { name: "source backends", run: () => Promise.all([...sources.values()].map((s) => s.backend.close().catch(() => undefined))) },
     ]);
   };
   /**

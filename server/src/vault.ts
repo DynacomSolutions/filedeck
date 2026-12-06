@@ -197,6 +197,7 @@ export class Vault {
   private canWrite: () => boolean;
   private readonly access?: SqliteStoreAccess;
   private readonly unreadable: UnreadableRows;
+  private readonly warn: (line: string) => void;
   /** false while the table is missing or too old and this process may not fix it: reads then see an empty vault */
   private schemaOk = false;
 
@@ -206,7 +207,8 @@ export class Vault {
     this.maxMs = o.maxMs ?? DEFAULT_MAX_MS;
     this.now = o.now ?? Date.now;
     this.canWrite = o.canWrite ?? (() => true);
-    this.unreadable = new UnreadableRows(o.warn ?? ((line) => console.warn(line)));
+    this.warn = o.warn ?? ((line) => console.warn(line));
+    this.unreadable = new UnreadableRows(this.warn);
     const secret = o.secret === undefined ? undefined : Buffer.from(o.secret);
     if (secret && secret.length < 16) throw new Error("vault key must be at least 16 bytes");
     this.persistent = !!(secret && o.file && o.file !== ":memory:");
@@ -260,6 +262,8 @@ export class Vault {
       // Under the SQLite fence the store is read only already, and a reader may have to wait for an idle writer of another store to let go.
       // The role and the lock must still go, so this is not an error here.
       if (!(error instanceof SqliteWriteUnavailable)) throw error;
+      // "Writers are still draining" is the normal case. A checkpoint or recovery wait must leave a trace: the message holds no file content.
+      if (error.message !== "SQLite writers are still draining") this.warn(`vault: the hand-over to read-only left the table unchecked (${error.message})`);
     }
   }
 
