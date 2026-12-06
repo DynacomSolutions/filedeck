@@ -958,6 +958,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::unwrap_used)]
     fn root_layout_includes_nested_mount_changes() {
         let dir = tempfile::tempdir().unwrap();
         let source = MountSource {

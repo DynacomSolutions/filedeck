@@ -26,7 +26,7 @@ The Rust agent `filedeckd` answers `GET /api/groups` with the same JSON as the T
 
 - The Mac maps drives from `mount` and `diskutil info -plist` (read only). The volumes of one APFS container (`/` and `/System/Volumes/Data`) share one pool of space, so they count as one file system on the container's physical store. Their used bytes are the container's used bytes, so "Unattributed" is the rest of the container.
 - Use real paths. The system volume holds `/System`, `/usr`, `/bin`, `/sbin`. The data volume holds `/Users`, `/Library`, `/Applications`, `/private` and `/opt`, through firmlinks. A rule for `/System` needs `exclude: [/System/Volumes]`.
-- When the agent starts, it queues a size scan for each rule path, exclusion and mount point that has no completed row. The scans run one at a time, and only when no other job of the agent is queued or running. No timer starts them.
+- At startup, the agent queues size scans for rule paths, exclusions and eligible mounts. It starts them when the foreground is idle.
 - The agent has no sign-in. A call without a `x-filedeck-user` header gets the full view. A call with `storageGroups` gets the full view. A call with `storageView` gets one "Other (no access)" part per drive, because the agent cannot check what an account may open (the view fails closed).
 
 A group's oldest contributing scan sets its date. A missing cached boundary can leave a known parent total unattributed until the next completed scan. A stale flag means the size store cannot confirm the total, or the scan reported errors. The chart includes unattributed filesystem usage and reports measured overage separately. Hard links count once per directory entry. The view flags heavily linked groups and keeps older link counts unknown until the scanner measures them.
@@ -56,7 +56,9 @@ This fill also runs on nodes without group rules.
 The queue's idle event starts scans of missing trees at the lowest priority.
 The agent scans child trees before their mount roots and can scan two disjoint trees in parallel.
 The walks measure the full child trees, so cached reads have totals through depth three and below.
-Each walk stays on its own filesystem. A nested data mount gets its own walk.
+Each walk includes Btrfs subvolumes on the same mount. A nested data mount gets its own walk.
+The agent checks the mount table during a walk and before it stores the final total.
+If the mount layout changes within the tree, the agent discards the affected results and retries the walk.
 The fill excludes temporary filesystems, network filesystems and container runtime bind mounts.
 On the TypeScript agent, the fill honours `FILEDECK_SCAN_DENY`.
 On macOS, the fill includes the APFS Data volume and excludes the system cryptex images.

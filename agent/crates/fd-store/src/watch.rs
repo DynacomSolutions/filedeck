@@ -143,7 +143,7 @@ impl Store {
     }
 
     /// Rows older than this were not watched all their life.
-    pub(crate) fn ready_at(&self) -> i64 {
+    pub fn ready_at(&self) -> i64 {
         self.watch_view().map_or(i64::MAX, |v| v.watched_since())
     }
 

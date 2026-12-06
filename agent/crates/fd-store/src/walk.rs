@@ -402,6 +402,7 @@ impl Store {
         let Some(st) = policy.directory(&self.opts.root, p)? else {
             return Ok(None);
         };
+        let coverage_start = expected.map_or(i64::MAX, |_| self.ready_at());
         if repair.is_none()
             && self.get(p)?.is_some_and(|r| {
                 !r.partial
@@ -410,6 +411,7 @@ impl Store {
                     && r.dev == num(st.dev())
                     && r.ino == num(st.ino())
                     && r.mtime_ms == mtime_ms(&st)
+                    && (coverage_start == i64::MAX || r.scanned_at >= coverage_start)
                     && !self.missed_coverage(p, r.scanned_at)
                     && !self.marked_since(p, r.scanned_at)
             })

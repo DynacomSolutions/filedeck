@@ -537,6 +537,7 @@ pub(crate) fn start_fill(state: &AppState) {
         let mut rules_pending = !g.rules.is_empty();
         let mut reload = g.mount_fill;
         let mut known = BTreeMap::new();
+        let mut coverage_start = i64::MAX;
         let mut pending = FillQueue::default();
         let mut rules = FillQueue::default();
         let mut active: Vec<(FillCandidate<FillMount>, String)> = Vec::new();
@@ -554,21 +555,43 @@ pub(crate) fn start_fill(state: &AppState) {
             if reload {
                 reload = false;
                 let me = Arc::clone(&sizes);
-                if let Ok(next) = tokio::task::spawn_blocking(move || {
-                    me.fill_policy()
+                if let Ok((since, next)) = tokio::task::spawn_blocking(move || {
+                    let since = me.store.ready_at();
+                    let reassess = since != coverage_start && since != i64::MAX;
+                    let policy = me.fill_policy();
+                    let next = policy
                         .data_mounts()
-                        .map(|m| (m.mountpoint.clone(), m.clone()))
-                        .collect::<BTreeMap<_, _>>()
+                        .map(|mount| {
+                            let predates_coverage = reassess
+                                && me
+                                    .store
+                                    .get(&mount.mountpoint)
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|row| row.scanned_at < since);
+                            (mount.clone(), predates_coverage)
+                        })
+                        .collect::<Vec<_>>();
+                    (since, next)
                 })
                 .await
                 {
-                    pending.0.retain(|c| next.contains_key(&c.path));
-                    for (p, mount) in &next {
-                        if known.get(p) != Some(mount) {
+                    let reassess = since != coverage_start && since != i64::MAX;
+                    coverage_start = since;
+                    let mut mounts = BTreeMap::new();
+                    for (mount, predates_coverage) in next {
+                        let p = &mount.mountpoint;
+                        if known.get(p) != Some(&mount)
+                            || predates_coverage
+                            || (reassess
+                                && active.iter().any(|(candidate, _)| &candidate.path == p))
+                        {
                             pending.replace(p.clone(), mount.clone());
                         }
+                        mounts.insert(p.clone(), mount);
                     }
-                    known = next;
+                    pending.0.retain(|c| mounts.contains_key(&c.path));
+                    known = mounts;
                 }
             }
             let changed = sizes.jobs.changed().notified();
