@@ -372,8 +372,10 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
    A hub can be fenced late, or the fence can open again, after the tool starts. The tool checks the fence before it records each table in the ledger,
    and again after the last table. If the fence is not closed or a database file, `-wal` or `-journal` file changed, it exits with code 2 and prints
    "The SQLite fence or a source file changed during the import". It ignores `-shm`.
-   Rows already inserted stay in Postgres, and the ledger lists the finished tables. Do not flip. Publish the fence again, run the drain check,
-   take a new manifest if any source file changed, and run `import` again. A repeat run skips the finished tables and checks every row.
+   Rows already inserted stay in Postgres, and the ledger lists the finished tables. Do not flip. Publish the fence again and run the drain check.
+   If no source file changed, run `import` again with the same manifest and ledger. A repeat run skips the finished tables and checks every row.
+   If a source file changed, the same manifest stops the run with "source differs from the manifest" (exit code 1). A new manifest alone also fails,
+   because the rows of the old snapshot show as conflicts. Reset the target schema first, then take a new manifest, use a new ledger, and run `import` again.
    For `export`, the tool reads each store file again after it moves it into place, and the manifest after it writes it. A mismatch deletes the new files and exits with code 1.
    If the file system has no hard links, the tool copies the file, syncs it, and renames it. It never replaces a file that exists.
 
