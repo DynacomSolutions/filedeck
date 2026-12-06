@@ -498,15 +498,16 @@ export function createPostgresAuthStore(db: PostgresDatabase, options: PostgresA
   };
 
   /**
-   * Remove the rest of a backlog in separate short transactions, after the sign-in. It stops after PRUNE_DRAIN_MS of wall time.
+   * Remove the rest of a backlog in separate short transactions, after the sign-in. It starts no new batch after PRUNE_DRAIN_MS of wall time.
    * A failure leaves the rest for the next sign-in. It logs one line without row data, as the text of a database error can carry settings.
    */
   const drainSessions = async () => {
-    const began = clock();
     try {
+      const began = clock();
       for (let i = 0; i < PRUNE_DRAIN_MAX; i++) {
+        if (clock() - began >= PRUNE_DRAIN_MS) return;
         const n = await write(async (tx) => pruneSessions(tx, await nowOf(tx)));
-        if (n < pruneBatch || clock() - began >= PRUNE_DRAIN_MS) return;
+        if (n < pruneBatch) return;
       }
     } catch (error) {
       const code = (error as { code?: unknown } | null)?.code;
@@ -869,7 +870,7 @@ export function createPostgresAuthStore(db: PostgresDatabase, options: PostgresA
         }>("DELETE FROM filedeck.rate_reservations WHERE id = $1 RETURNING name_rule, name_subject, address_subject, address_generation, attempt_at, address_raised, address_until, address_previous_until", [reservationId]);
         // A repeated or expired reservation changes nothing.
         if (!r) return;
-        const { rows } = await lockLimitsAt(tx, begun, [[r.name_rule, r.name_subject], ["address", r.address_subject]]);
+        const rows = await lockLimits(tx, begun, [[r.name_rule, r.name_subject], ["address", r.address_subject]]);
         // A good sign-in clears its name. The address keeps its count, except this attempt's own failure.
         await saveLimit(tx, r.name_rule, r.name_subject, undefined);
         const row = rows.get(limitKey("address", r.address_subject))!;
@@ -909,9 +910,9 @@ export function createPostgresAuthStore(db: PostgresDatabase, options: PostgresA
         // and that would hold every live key until the commit, which waits for the synchronous standbys.
         await tx.query(`
           WITH victims AS MATERIALIZED (
-            SELECT rule, subject FROM filedeck.rate_limits WHERE rule = $1 ORDER BY window_start DESC, subject OFFSET ${MAX_KEYS - 1}),
+            SELECT rule, subject, window_start FROM filedeck.rate_limits WHERE rule = $1 ORDER BY window_start DESC, subject OFFSET ${MAX_KEYS - 1}),
           picked AS MATERIALIZED (
-            SELECT r.rule, r.subject FROM filedeck.rate_limits r JOIN victims v ON r.rule = v.rule AND r.subject = v.subject
+            SELECT r.rule, r.subject FROM filedeck.rate_limits r JOIN victims v ON r.rule = v.rule AND r.subject = v.subject AND r.window_start = v.window_start
             FOR UPDATE OF r SKIP LOCKED)
           DELETE FROM filedeck.rate_limits d USING picked p WHERE d.rule = p.rule AND d.subject = p.subject
         `, [rule]);

@@ -502,7 +502,7 @@ export class Vault {
     this.purge();
     if (!this.tableReady()) return [];
     const [w, a] = this.mine(owner);
-    // A row this hub cannot decrypt is listed with `undecryptable`, so it can be seen and forgotten. It is never decrypted for the list.
+    // A row this hub cannot decrypt is listed with `undecryptable`, so it can be seen and forgotten. The list never returns the plaintext.
     return (this.db.prepare(`SELECT * FROM entries WHERE 1${w} ORDER BY last_used DESC`).all(...a) as unknown as Row[]).filter((r) => this.alive(r)).map((r) => {
       const v = this.view(r);
       if (this.open(r.id, r.blob) !== undefined) return v;

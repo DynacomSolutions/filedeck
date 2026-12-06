@@ -142,4 +142,5 @@ test("PostgresVault.put refuses, after a lost race, a row the other hub saved un
   const v = new PostgresVault(scripted(s, "r1"), { secret: KEY, warn: (l) => lines.push(l) });
   await assert.rejects(v.put("n", "/f.zip", "new-pw"), VaultKeyMismatch);
   assert.equal(s.inserts, 1, "nothing was written after the refusal");
+  assert.equal(lines.length, 0, "one bad row stays under the warning threshold");
 });
