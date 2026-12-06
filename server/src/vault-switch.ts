@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Hono } from "hono";
 import type { StoreMethods } from "./hub-store/index.ts";
-import { Vault, type Owner, type PutOptions, type VaultEntryView, type VaultOptions } from "./vault.ts";
+import { Vault, VaultKeyMismatch, type Owner, type PutOptions, type VaultEntryView, type VaultOptions } from "./vault.ts";
 
 /**
  * Writer switch for the saved-password vault (docs/vault-switchover.md).
@@ -41,6 +41,9 @@ export class VaultWriteFailed extends Error {
     this.name = "VaultWriteFailed";
   }
 }
+
+/** The writer answers a forwarded write with this status when it will not replace a row it cannot decrypt. 409 already means "not the writer". */
+const KEY_MISMATCH_STATUS = 422;
 
 const WRITES = ["put", "touch", "extend", "forget", "forgetPath", "forgetAll", "forgetUnowned"] as const;
 type WriteMethod = (typeof WRITES)[number];
@@ -355,6 +358,7 @@ export class VaultSwitch implements VaultStore {
 
   private async forward<T>(m: WriteMethod, args: unknown[]): Promise<T> {
     let why = "no writer";
+    let refused: VaultKeyMismatch | undefined;
     const until = Date.now() + WRITE_WAIT_MS;
     for (let i = 0; Date.now() < until; i++) {
       this.assertWritable(m);
@@ -370,6 +374,17 @@ export class VaultSwitch implements VaultStore {
             this.forwardedWrites++;
             return ((await r.json()) as { result: T }).result;
           }
+          if (r.status === KEY_MISMATCH_STATUS) {
+            // The writer refused to replace a row it cannot decrypt. That is its answer, as it is on this pod: the same error, counted the same way.
+            const b = (await r.json().catch(() => null)) as { code?: unknown; rowId?: unknown } | null;
+            await r.body?.cancel().catch(() => undefined);
+            if (b?.code === "VaultKeyMismatch") {
+              refused = new VaultKeyMismatch(typeof b.rowId === "string" ? b.rowId : undefined);
+              break;
+            }
+            why = `status ${r.status}`;
+            break;
+          }
           await r.body?.cancel().catch(() => undefined);
           if (r.status !== 409) {
             why = `status ${r.status}`;
@@ -383,6 +398,7 @@ export class VaultSwitch implements VaultStore {
       await sleep(Math.min(5 * (i + 1), 100));
     }
     this.failedWrites++;
+    if (refused) throw refused;
     throw new VaultWriteFailed(m, why);
   }
 
@@ -553,6 +569,7 @@ export function registerPeerRoutes(app: Hono, sw: VaultSwitch) {
       return r.ok ? c.json({ result: r.result ?? null }) : c.json({ error: "not the writer" }, 409);
     } catch (e) {
       if (e instanceof SqliteWriteUnavailable) return sqliteWriteUnavailable();
+      if (e instanceof VaultKeyMismatch) return c.json({ code: "VaultKeyMismatch", rowId: e.rowId ?? null, error: e.message }, KEY_MISMATCH_STATUS);
       return c.json({ error: (e as Error).message }, 500);
     }
   });

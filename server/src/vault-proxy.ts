@@ -123,6 +123,18 @@ export function registerVaultRoutes(app: Hono, vault: VaultStore, nodeExists: (n
   app.delete("/api/vault", async (c) => c.json({ removed: await vault.forgetAll(owner()) }));
 }
 
+/** Rows whose refused save was logged already: one line per row per process, so a user who types the password again does not fill the log. */
+const refusedRows = new Set<string>();
+const REFUSED_ROWS_MAX = 1000;
+
+/** A save was refused because the saved row cannot be decrypted. It says so once per row, without the path, the key or the password. */
+function noteRefusedSave(e: VaultKeyMismatch, warn: (line: string) => void): void {
+  const key = e.rowId ?? "unknown";
+  if (refusedRows.has(key) || refusedRows.size >= REFUSED_ROWS_MAX) return;
+  refusedRows.add(key);
+  warn(`vault: a typed password was not saved because saved row ${key} cannot be decrypted with this hub's vault key. Check FILEDECK_VAULT_KEY, or forget the saved password in Settings. The row is kept.`);
+}
+
 export async function proxyWithVault(o: {
   vault: VaultStore;
   writable?: () => boolean;
@@ -141,6 +153,8 @@ export async function proxyWithVault(o: {
   headers: Headers;
   body: ReadableStream<Uint8Array> | null;
   signal?: AbortSignal;
+  /** Receives the one-line notice about a refused save. Default: the console. */
+  warn?: (line: string) => void;
 }): Promise<Response> {
   const route = ROUTES.find((r) => r.method === o.method && r.rest === o.rest)!;
   const headers = new Headers(o.headers);
@@ -234,7 +248,10 @@ export async function proxyWithVault(o: {
     const fid = scope === "file" ? await fidOf() : undefined;
     // checked after the last wait, with nothing between it and the save
     if (o.writable?.() !== false && o.ownerHolds?.() !== false) await Promise.resolve().then(() => o.vault.put(o.node, where, typed, { remember: save === "forever", scope, fid, owner: o.owner }))
-      .catch((e) => { if (!(e instanceof VaultKeyMismatch)) throw e; }); // a row under another key is kept; the response is still served
+      .catch((e) => {
+        if (!(e instanceof VaultKeyMismatch)) throw e;
+        noteRefusedSave(e, o.warn ?? ((line) => console.warn(line))); // a row under another key is kept; the response is still served
+      });
   }
   return new Response(r.body, { status: r.status, headers: out });
 }
