@@ -206,9 +206,13 @@ export class VaultSwitch implements VaultStore {
     if (!this.writer) return;
     this.vault.becameFollower();
     this.writer = false;
-    this.lock?.release();
+    // Remove the role file while the lock is still held. After the release, a successor can publish its own address, and the removal would delete it.
+    try {
+      this.clearRole();
+    } finally {
+      this.lock?.release();
+    }
     this.yieldUntil = Date.now() + YIELD_MS; // the pod that asked takes the free lock, not this one
-    this.clearRole();
   }
 
   /** The holder's answer to a pod that asks for the role (`/internal/vault/handoff`). */
@@ -300,8 +304,7 @@ export class VaultSwitch implements VaultStore {
     this.release();
     this.closed = true;
     if (wasWriter && this.managed) {
-      const next = this.readNext();
-      this.clearRole();
+      const next = this.readNext(); // the role file is gone already: release() removed it under the lock
       if (next && next.id !== this.id) {
         try {
           const r = await this.peer(next.url, "/internal/vault/take", {}, 1500);
