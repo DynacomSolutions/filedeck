@@ -134,13 +134,17 @@ test("state is not carried by opacity or an undefined token", () => {
   assert.match(styles, /\.pv-md a\{[^}]*text-decoration:underline/);
 });
 
-test("small controls have 24px targets", () => {
-  assert.match(styles, /\.crumbs \.crumb-sep\{min-width:24px!important;width:24px/);
-  assert.match(styles, /\.fp-grip\{[^}]*width:24px/);
-  assert.match(columns, /\.colh-handle\{[^}]*width:24px/);
+test("Breadcrumbs, grips and splitters have 44 px resize or click targets", () => {
+  assert.match(styles, /\.crumbs button\{min-height:44px!important;height:44px!important;min-width:44px/);
+  assert.match(styles, /\.fp-grip\{[^}]*width:44px/);
+  assert.match(columns, /\.colh-handle\{[^}]*width:44px/);
+  assert.match(styles, /--panel-gap:44px/);
+  assert.match(styles, /\.fp \.sep\.horizontal\{width:var\(--panel-gap\)/);
+  assert.match(styles, /\.fp \.sep\.vertical\{height:var\(--panel-gap\)/);
+});
+
+test("The sidebar disclosure target is 24 px square", () => {
   assert.match(sidebar, /\.st-chev\{[^}]*width:24px;height:24px/);
-  assert.match(styles, /\.fp \.sep\.horizontal\{width:24px/);
-  assert.match(styles, /\.fp \.sep\.vertical\{height:24px/);
 });
 
 test("focus rings use the ring token, and forced colours get real outlines", () => {
@@ -167,10 +171,11 @@ for (const mode of ["dark", "light"] as Mode[]) {
   });
 }
 
-test("bar buttons draw the highlight inset and keep a thin keyboard-only focus ring", () => {
+test("bar buttons draw the highlight inset and inset the shared keyboard focus ring", () => {
   assert.match(bars, /--gap-hl:4px/);
   assert.match(bars, /::before\{content:"";position:absolute;inset:var\(--gap-hl\)/);
-  assert.match(bars, /outline:1px solid var\(--focus-ring,var\(--accent\)\)!important/);
+  assert.match(bars, /--control-focus-offset:calc\(-1 \* var\(--gap-hl\)\)/);
+  assert.doesNotMatch(bars, /:focus-visible[^}]*outline:1px/);
   assert.match(bars, /\.fp-tools-side button\.tab-on::before\{inset:var\(--gap-hl\) 0 0 0;border-radius:var\(--radius-small\) var\(--radius-small\) 0 0;background:var\(--band\)/);
 });
 
