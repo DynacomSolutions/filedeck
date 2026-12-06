@@ -56,8 +56,8 @@ test("cleanup uses fixed query bounds, merges both sources and removes duplicate
     assert.equal(url.searchParams.get("end"), "2026-12-06T00:00:00.000Z");
     assert.equal(url.searchParams.get("limit"), "200");
     assert.equal(url.searchParams.get("query"),
-      'node:="hq0" ((unit:=systemd-journald _msg:"Vacuuming done, freed") OR ' +
-      '(unit:in(kubelet,k3s,k3s-agent) (_msg:"Disk usage on image filesystem is over the high threshold" OR ' +
+      'node:="hq0" ((unit:="systemd-journald" _msg:"Vacuuming done, freed") OR ' +
+      '(unit:in("kubelet","k3s","k3s-agent") (_msg:"Disk usage on image filesystem is over the high threshold" OR ' +
       '_msg:"Removing image to free bytes" OR _msg:"Image garbage collection failed multiple times in a row"))) ' +
       '| sort by (_time desc) | limit 200 | fields _time,node,unit,_msg');
     // Ignore a foreign node, an unrelated message and an event outside the time window.

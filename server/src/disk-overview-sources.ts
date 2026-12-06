@@ -207,8 +207,8 @@ export class DiskOverviewSources {
     // The node must come from the hub inventory and satisfy the LogsQL literal grammar.
     if (!base || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,252}$/.test(node)) return [];
     const images = kubeletMessages.map((message) => `_msg:"${message}"`).join(" OR ");
-    const query = `node:="${node}" ((unit:=systemd-journald _msg:"${journalMessage}") OR ` +
-      `(unit:in(kubelet,k3s,k3s-agent) (${images}))) | sort by (_time desc) | limit ${eventLimit} | fields _time,node,unit,_msg`;
+    const query = `node:="${node}" ((unit:="systemd-journald" _msg:"${journalMessage}") OR ` +
+      `(unit:in("kubelet","k3s","k3s-agent") (${images}))) | sort by (_time desc) | limit ${eventLimit} | fields _time,node,unit,_msg`;
     try {
       const text = await this.query(endpoint(base, "/select/logsql/query", {
         query, start: new Date(since).toISOString(), end: new Date(at).toISOString(), limit: String(eventLimit),
