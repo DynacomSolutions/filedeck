@@ -229,14 +229,17 @@ A two-second probe is a sampled measure. Keep request and edge logs to detect fa
 ### Cutover
 
 1. Rehearse both directions in staging. Measure backup, import and verification with production-sized data.
-2. Provision the tenant and schema. Warm the Postgres hubs for read-only checks. Keep production traffic on SQLite.
-3. Record the durable SQLite write fence. Continue serving reads. Return HTTP 503 with `Retry-After` for writes during the read-only window.
-4. Drain all SQLite write transactions. Make every old connection read-only. Verify that every writer observes the fence.
-5. Record the final write sequence. Use the SQLite backup API to take WAL-consistent snapshots of all five stores.
-6. Import the snapshots and active auth limits. Verify counts, checksums and vault decryption before the flip.
-7. Switch the Service to the Ready Postgres hubs. Publish the home DNS records. Verify that reads reach Postgres.
-8. Drain the SQLite hub. Confirm the flip before you enable Postgres production writes.
-9. Verify both hubs on distinct home nodes. Verify a signed-in read and a disposable write through the Service.
+2. Verify that the SQLite PV has reclaim policy `Retain`.
+3. Sync the SQLite deployment with `vault.persistence.protectFromPruning=true` before cutover.
+4. Verify that the live claim has `argocd.argoproj.io/sync-options: Prune=false,Delete=false`.
+5. Provision the tenant and schema. Warm the Postgres hubs for read-only checks. Keep production traffic on SQLite.
+6. Record the durable SQLite write fence. Continue serving reads. Return HTTP 503 with `Retry-After` for writes during the read-only window.
+7. Drain all SQLite write transactions. Make every old connection read-only. Verify that every writer observes the fence.
+8. Record the final write sequence. Use the SQLite backup API to take WAL-consistent snapshots of all five stores.
+9. Import the snapshots and active auth limits. Verify counts, checksums and vault decryption before the flip.
+10. Switch the Service to the Ready Postgres hubs. Publish the home DNS records. Verify that reads reach Postgres.
+11. Drain the SQLite hub. Confirm the flip before you enable Postgres production writes.
+12. Verify both hubs on distinct home nodes. Verify a signed-in read and a disposable write through the Service.
 
 The five stores are `vault.sqlite`, `auth.sqlite`, `disk-history.sqlite`, `jobs.sqlite` and `push.sqlite`.
 Keep the fence in durable cutover state. Check it before opening any SQLite writer, including after a restart. Missing or unknown fence state denies writes.
@@ -317,6 +320,11 @@ Switch the Service and DNS to the Ready SQLite hub. Confirm the reverse flip bef
 
 Use one PR per item. Agree on the store interfaces and schema before the store PRs integrate.
 The file list includes proposed new paths.
+
+The chart blocks Postgres mode until the server supports it.
+After items 2 to 5 pass the warm readiness checks, set `$postgresServerSupported` in the chart helper to `true`.
+Set the minimum chart app version and hub image tag to the first supported server version.
+The warm readiness check must verify the writable pooler and the required schema.
 
 | Item | Files | Dependency |
 | --- | --- | --- |

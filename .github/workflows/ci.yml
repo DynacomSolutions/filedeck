@@ -310,7 +310,23 @@ jobs:
         timeout-minutes: 5
       - run: helm lint k8s
         timeout-minutes: 5
-      - run: scripts/check-chart-render.sh
+      - name: Check chart renders
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          baseline=()
+          if [[ -n "$BASE_SHA" ]]; then
+            git fetch --no-tags --depth=1 origin "$BASE_SHA"
+            # Verify SQLite compatibility when the chart first introduces HA.
+            if ! git cat-file -e "$BASE_SHA:k8s/templates/hub-pdb.yaml"; then
+              chart_dir=$(mktemp -d)
+              trap 'rm -rf -- "$chart_dir"' EXIT
+              git archive "$BASE_SHA" k8s | tar -x -C "$chart_dir"
+              baseline=("$chart_dir/k8s")
+            fi
+          fi
+          scripts/check-chart-render.sh "${baseline[@]}"
         timeout-minutes: 2
       - run: python3 scripts/check-release-retry.py
         timeout-minutes: 2
