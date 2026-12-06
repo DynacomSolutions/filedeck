@@ -765,6 +765,21 @@ test("Postgres auth store: accounts, sessions, challenges and rate limits", {
       await clean();
     });
 
+    await t.test("L7: two hubs reserve with more than 10,000 keys and the pruning never deadlocks", async () => {
+      await migrator.query(`
+        INSERT INTO filedeck.rate_limits (rule, subject, window_start, count)
+        SELECT 'name', 'ha3-bulk-' || g, 1, 0 FROM generate_series(1, 10200) g ON CONFLICT DO NOTHING
+      `);
+      for (let round = 0; round < 5; round++) {
+        const results = await Promise.allSettled(Array.from({ length: 10 }, (_, i) =>
+          (i % 2 ? a : b).limits.reserve(`ha3-prune-${round}-${i}`, `203.0.113.${120 + i}`, "name")));
+        assert.deepEqual(results.filter((r) => r.status === "rejected"), []);
+      }
+      const { rows } = await migrator.query("SELECT count(*) AS n FROM filedeck.rate_limits WHERE rule = ANY($1::text[])", [["name", "tailnet", "address", "token"]]);
+      assert.ok(Number(rows[0]!.n) <= 10_000, "the pruning kept the key count under the cap");
+      await clean();
+    });
+
     await t.test("API token failures are limited per address on both hubs", async () => {
       for (let i = 0; i < 5; i++) assert.deepEqual(await (i % 2 ? a : b).limits.failToken("203.0.113.80"), { ok: true });
       const blocked = await a.limits.failToken("203.0.113.80");
