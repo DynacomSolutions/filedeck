@@ -142,7 +142,7 @@ test("the hub combines grouped local mounts, handles an offline node and shares 
   const [first, second] = await Promise.all(results.map((r) => r.json() as Promise<Awaited<ReturnType<typeof diskOverview>>>));
   assert.deepEqual(first, second);
   assert.equal(upstreamCalls, 3);
-  assert.deepEqual(first!.nodes[1], { node: "macbook-m3-max", state: "no data", error: "agent unavailable", mounts: [], mac: null, cleanup: [] });
+  assert.deepEqual(first!.nodes[1], { node: "macbook-m3-max", state: "no data", error: "agent unavailable", mounts: [], cleanup: [] });
   assert.deepEqual(first!.nodes[0]!.mounts.map((m) => [m.path, m.state, m.alert, m.consumers.state]), [
     ["/data", "amber", "high", "not stored yet"],
     ["/new", "no data", null, "not stored yet"],
@@ -963,4 +963,74 @@ test("cleanup events and Mac metrics reach only callers who may read the whole n
     assert.equal(node.cleanup[0]?.source, "image-gc", name);
     assert.deepEqual(node.mac, { current: [], day: [], week: [] }, name);
   }
+});
+
+test("the plain and the token answers use separate caches with sign-in off", async (t) => {
+  let logQueries = 0;
+  const upstream = new Hono()
+    .get("/api/mounts", (c) => c.text("offline", 503))
+    .get("/api/v1/query", (c) => c.json({ status: "success", data: { resultType: "vector", result: [] } }))
+    .get("/api/v1/query_range", (c) => c.json({ status: "success", data: { resultType: "matrix", result: [] } }))
+    .get("/select/logsql/query", (c) => {
+      logQueries++;
+      return c.text(JSON.stringify({
+        node: "macbook-m3-max", unit: "kubelet", _time: new Date(when - hour).toISOString(), _msg: "Removing image to free bytes",
+      }) + "\n");
+    });
+  const server = await new Promise<ReturnType<typeof serve>>((resolve) => {
+    const server = serve({ fetch: upstream.fetch, hostname: "127.0.0.1", port: 0 }, () => resolve(server));
+    t.after(() => server.close());
+  });
+  const url = "http://127.0.0.1:" + (server.address() as { port: number }).port;
+  let now = when;
+  const hub = createHub(loadConfig({
+    FILEDECK_MODE: "hub", FILEDECK_PUSH: "off", NODES: `macbook-m3-max=${url}`,
+    FILEDECK_VM_QUERY_URL: url, FILEDECK_VLOGS_QUERY_URL: url,
+    FILEDECK_API_TOKEN: "test-read-token", FILEDECK_API_TOKEN_SCOPES: "fs-read",
+  }), undefined, () => {}, { now: () => now });
+  t.after(() => hub.close());
+  const read = async (token: boolean) => {
+    const res = await hub.request(DISKS_PATH, token ? { headers: { "x-filedeck-token": "test-read-token" } } : undefined);
+    assert.equal(res.status, 200);
+    return (await res.json() as Awaited<ReturnType<typeof diskOverview>>).nodes[0]!;
+  };
+  // The token answer comes first, so it cannot fill the plain cache.
+  const token = await read(true);
+  assert.deepEqual(token.cleanup, []);
+  assert.equal("mac" in token, false);
+  const plain = await read(false);
+  assert.equal(plain.cleanup[0]?.source, "image-gc");
+  assert.deepEqual(plain.mac, { current: [], day: [], week: [] });
+  // Both answers stay cached for 10 seconds, each in its own cache.
+  now += 9999;
+  assert.deepEqual(await read(true), token);
+  assert.deepEqual(await read(false), plain);
+  assert.equal(logQueries, 1);
+  now++;
+  assert.deepEqual((await read(true)).cleanup, []);
+  assert.equal((await read(false)).cleanup[0]?.source, "image-gc");
+  assert.equal(logQueries, 2);
+});
+
+test("cleanup events and Mac metrics count against the response budget", async (t) => {
+  const store = new DiskHistoryStore(path.join(fixtures(t), "budget.sqlite"), config);
+  t.after(() => store.close());
+  const nodes = ["macbook-m3-max", ...Array.from({ length: 100 }, (_, i) => `node-${i}`)];
+  const events = Array.from({ length: 200 }, (_, i) => ({
+    ts: new Date(when - i * 1000).toISOString(), source: "sweep", what: "x".repeat(512), bytesFreed: 1,
+  }));
+  const sources = {
+    macMetrics: async () => ({ current: [], day: [{ metric: "mac_node_image_cache_total_bytes", points: Array.from({ length: 20_000 }, (_, i) => ({ time: i, value: i })) }], week: [] }),
+    cleanupEvents: async () => ({ events, error: "cleanup events unavailable" }),
+  };
+  const result = await diskOverview(nodes, when, config, store, async () => new Response("offline", { status: 503 }),
+    new AbortController().signal, () => diskAccess(), sources as never);
+  const size = Buffer.byteLength(JSON.stringify(result));
+  assert.ok(size <= DISK_OVERVIEW_BYTES, `response is ${size} bytes`);
+  assert.ok(result.nodes.length > 1);
+  assert.ok((result.omittedNodes ?? 0) > 0);
+  const mac = result.nodes[0]!;
+  assert.deepEqual("mac" in mac ? mac.mac : undefined, { error: "metrics too large" });
+  assert.ok(mac.cleanup.length > 0 && mac.cleanup.length < 200);
+  assert.equal(mac.cleanupError, "cleanup events unavailable");
 });

@@ -22,6 +22,7 @@ export interface DiskConsumers {
   truncated: boolean;
 }
 
+type CleanupEvent = NonNullable<Awaited<ReturnType<DiskOverviewSources["cleanupEvents"]>>["events"]>[number];
 type Mount = ReturnType<typeof readCapacities>[number];
 type History = ReturnType<DiskHistoryStore["overviewHistory"]>;
 type AgentCall = (node: string, rest: string, init: RequestInit) => Promise<Response>;
@@ -33,6 +34,10 @@ const MAX_AGENT_CALLS = 8;
 const NODE_TIMEOUT_MS = 8_000;
 const QUEUE_TIMEOUT_MS = 16_000;
 const CONSUMER_BYTES = 128 * 1024;
+// Each node reserves room for its cleanup events and Mac metrics inside DISK_OVERVIEW_BYTES.
+const CLEANUP_BYTES = 32 * 1024;
+const MAC_BYTES = 128 * 1024;
+const MAC_NODE = "macbook-m3-max";
 const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 
 type DiskRead = "mounts" | "stat" | "du" | "consumers" | "groups";
@@ -184,8 +189,6 @@ const emptyHistory: History = {
 };
 const unavailable: DiskConsumers = { state: "unavailable", children: [], largestChildChildren: [], truncated: false };
 
-// Later sources can supply these fields without changing the overview route.
-
 export function diskState(percent: number | null, hasHistory: boolean, cfg: DiskHistoryConfig) {
   if (percent === null || !hasHistory) return "no data";
   if (percent >= cfg.highPercent) return "red";
@@ -252,16 +255,29 @@ async function readNode(
   access: DiskAccess, rowBudget: number, historyBudget: { remaining: number }, sources?: DiskOverviewSources,
 ) {
   // Only a whole-node caller gets sources. Others get no events and no mac field, with no error.
+  // The mac field is null only when the metrics source is off. It is absent when the caller has no sources.
   // The source reads start now and run beside the agent reads.
   const whole = access.canReadWholeNode;
-  const isMac = node === "macbook-m3-max";
+  const isMac = node === MAC_NODE;
   const extras = Promise.all([
     whole && isMac ? sources?.macMetrics(at, signal) : undefined,
     whole ? sources?.cleanupEvents(node, at, signal, call) : undefined,
   ]);
   const storage = await readStorage(node, at, cfg, store, call, signal, access, rowBudget, historyBudget);
   const [mac, cleanup] = await extras;
-  return { node, cleanup: cleanup ?? [], ...(whole && isMac ? { mac: mac ?? null } : {}), ...storage };
+  // Keep the newest events that fit the node's allowance, so the response stays inside DISK_OVERVIEW_BYTES.
+  const events: CleanupEvent[] = [];
+  let used = 2;
+  for (const entry of cleanup?.events ?? []) {
+    used += jsonBytes(entry) + 1;
+    if (used > CLEANUP_BYTES) break;
+    events.push(entry);
+  }
+  const macField = mac && jsonBytes(mac) > MAC_BYTES ? { error: "metrics too large" } : mac ?? null;
+  return {
+    node, cleanup: events, ...(cleanup?.error ? { cleanupError: cleanup.error } : {}),
+    ...(whole && isMac && sources ? { mac: macField } : {}), ...storage,
+  };
 }
 
 async function readStorage(
@@ -362,10 +378,12 @@ export async function diskOverview(
   nodes: readonly string[], at: number, cfg: DiskHistoryConfig, store: DiskHistoryStore, call: AgentCall, signal: AbortSignal, accessOf: (node: string) => DiskAccess = () => diskAccess(), sources?: DiskOverviewSources,
 ) {
   // Reserve space for the envelope and each node's status, errors and omission count.
+  // Add the allowance for cleanup events and Mac metrics for a node that may get them.
   const selected: string[] = [];
   let budget = DISK_OVERVIEW_BYTES - 128;
   for (const node of nodes) {
-    const bytes = jsonBytes(node) + 512;
+    const extras = sources && accessOf(node).canReadWholeNode ? CLEANUP_BYTES + (node === MAC_NODE ? MAC_BYTES : 0) : 0;
+    const bytes = jsonBytes(node) + 512 + extras;
     if (bytes > budget) break;
     selected.push(node);
     budget -= bytes;
