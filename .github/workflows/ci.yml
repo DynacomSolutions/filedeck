@@ -23,6 +23,7 @@ jobs:
       image: ${{ steps.detect.outputs.image }}
       agent: ${{ steps.detect.outputs.agent }}
       contract_rust: ${{ steps.detect.outputs.contract_rust }}
+      hub_ha: ${{ steps.detect.outputs.hub_ha }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -41,6 +42,7 @@ jobs:
             echo 'image=true' >> "$GITHUB_OUTPUT"
             echo 'agent=true' >> "$GITHUB_OUTPUT"
             echo 'contract_rust=true' >> "$GITHUB_OUTPUT"
+            echo 'hub_ha=true' >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -54,19 +56,23 @@ jobs:
           image=false
           agent=false
           contract_rust=false
+          hub_ha=false
           while IFS= read -r file; do
             case "$file" in
+              # the two-hub contract job (contract-ha): the stores and tests that two hubs share, and the job itself
+              server/test/contract/hub-ha.test.ts|server/test/hub-store*|server/test/vault-store-cases.ts|server/src/hub-store/*|server/src/auth/*|server/src/vault*|server/src/disk-history*|server/src/config.ts|server/package.json)
+                server=true; image=true; hub_ha=true ;;
               server/test/contract/du-*|server/test/contract/size-*|server/test/rust/*) server=true; image=true; agent=true; contract_rust=true ;;
               server/test/contract/*) server=true; image=true; contract_rust=true ;;
               server/src/group-types.ts) server=true; web=true; image=true ;;
               server/*) server=true; image=true ;;
               web/*) web=true; server=true; image=true ;;
-              scripts/check-test-skips.mjs) server=true; web=true; chart=true; image=true ;;
+              scripts/check-test-skips.mjs) server=true; web=true; chart=true; image=true; hub_ha=true ;;
               agent/*) agent=true; contract_rust=true ;;
               scripts/ci-image-smoke.sh) image=true ;;
               k8s/*|scripts/*) chart=true ;;
-              package.json|package-lock.json|tsconfig.base.json|Dockerfile|.dockerignore|.github/workflows/*)
-                server=true; web=true; chart=true; image=true; agent=true; contract_rust=true ;;
+              package.json|package-lock.json|tsconfig.base.json|Dockerfile|.dockerignore|.github/workflows/*|.github/actions/*)
+                server=true; web=true; chart=true; image=true; agent=true; contract_rust=true; hub_ha=true ;;
             esac
           done < <(git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}")
           echo "server=$server" >> "$GITHUB_OUTPUT"
@@ -75,6 +81,7 @@ jobs:
           echo "image=$image" >> "$GITHUB_OUTPUT"
           echo "agent=$agent" >> "$GITHUB_OUTPUT"
           echo "contract_rust=$contract_rust" >> "$GITHUB_OUTPUT"
+          echo "hub_ha=$hub_ha" >> "$GITHUB_OUTPUT"
 
   server:
     needs: changes
@@ -148,64 +155,10 @@ jobs:
       - run: npm ci --no-audit --no-fund
         timeout-minutes: 5
       - name: Configure the Postgres test database
-        shell: bash
-        env:
-          POSTGRES_SERVICE: ${{ job.services.postgres.id }}
-          POSTGRES_PORT: ${{ job.services.postgres.ports['5432'] }}
-          POSTGRES_MIGRATOR_PASSWORD: filedeck_migrator_test
-          POSTGRES_RUNTIME_PASSWORD: filedeck_runtime_test
-        run: |
-          set -euo pipefail
-          tls_dir=$(mktemp -d "$RUNNER_TEMP/filedeck-postgres.XXXXXX")
-          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=FileDeck CI' \
-            -addext 'subjectAltName=IP:127.0.0.1' -keyout "$tls_dir/server.key" -out "$tls_dir/server.crt"
-          tar -C "$tls_dir" -cf - server.key server.crt | \
-            docker exec -i -u postgres "$POSTGRES_SERVICE" sh -c 'cd "$PGDATA" && tar -xf -'
-          rm "$tls_dir/server.key"
-          sudo chown root:root "$tls_dir/server.crt"
-
-          docker exec -i -u postgres "$POSTGRES_SERVICE" psql -X -v ON_ERROR_STOP=1 -d filedeck_test \
-            -v migrator_password="$POSTGRES_MIGRATOR_PASSWORD" -v runtime_password="$POSTGRES_RUNTIME_PASSWORD" \
-            -v runtime_role="$FILEDECK_POSTGRES_RUNTIME_ROLE" <<'SQL'
-          CREATE ROLE filedeck_migrator LOGIN PASSWORD :'migrator_password';
-          CREATE ROLE :"runtime_role" LOGIN PASSWORD :'runtime_password';
-          ALTER DATABASE filedeck_test OWNER TO filedeck_migrator;
-          ALTER SYSTEM SET ssl = on;
-          SELECT pg_reload_conf();
-          SQL
-
-          docker exec -i -u postgres "$POSTGRES_SERVICE" bash -se <<'SH'
-          export PGPASSWORD="$POSTGRES_PASSWORD"
-          for replica in 1 2; do
-            standby="/var/lib/postgresql/filedeck-standby-$replica"
-            pg_basebackup -d "host=127.0.0.1 user=postgres application_name=filedeck-standby-$replica" -D "$standby" -R -w -c fast
-            pg_ctl -D "$standby" -l "$standby/startup.log" -o "-p $((5432 + replica))" -w start
-          done
-          psql -X -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET synchronous_standby_names = 'ANY 1 (\"filedeck-standby-1\", \"filedeck-standby-2\")'"
-          psql -X -v ON_ERROR_STOP=1 -c 'SELECT pg_reload_conf()'
-          for attempt in {1..10}; do
-            if [[ $(psql -XAtc "SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming' AND sync_state = 'quorum'") == 2 ]]; then
-              exit 0
-            fi
-            sleep 1
-          done
-          exit 1
-          SH
-
-          for attempt in {1..10}; do
-            if docker exec -u postgres -e "PGPASSWORD=$POSTGRES_MIGRATOR_PASSWORD" "$POSTGRES_SERVICE" sh -c \
-              'psql -Xw "host=127.0.0.1 dbname=filedeck_test user=filedeck_migrator sslmode=verify-full sslrootcert=$PGDATA/server.crt connect_timeout=2" -tAc "SELECT 1"'; then
-              break
-            fi
-            if [[ "$attempt" == 10 ]]; then exit 1; fi
-            sleep 1
-          done
-          {
-            echo "FILEDECK_POSTGRES_CA_FILE=$tls_dir/server.crt"
-            echo "FILEDECK_POSTGRES_TEST_ADMIN_URL=postgresql://postgres:filedeck_bootstrap_test@127.0.0.1:$POSTGRES_PORT/filedeck_test?sslmode=verify-full"
-            echo "FILEDECK_POSTGRES_MIGRATOR_URL=postgresql://filedeck_migrator:$POSTGRES_MIGRATOR_PASSWORD@127.0.0.1:$POSTGRES_PORT/filedeck_test?sslmode=verify-full"
-            echo "FILEDECK_POSTGRES_URL=postgresql://$FILEDECK_POSTGRES_RUNTIME_ROLE:$POSTGRES_RUNTIME_PASSWORD@127.0.0.1:$POSTGRES_PORT/filedeck_test?sslmode=verify-full"
-          } >> "$GITHUB_ENV"
+        uses: ./.github/actions/postgres-test-db
+        with:
+          service: ${{ job.services.postgres.id }}
+          port: ${{ job.services.postgres.ports['5432'] }}
         timeout-minutes: 2
       # typecheck and build give the same result in both legs, so only the user leg runs them (no server test reads server/dist)
       - run: npm run typecheck -w server
@@ -511,6 +464,56 @@ jobs:
         run: node --import tsx --test --test-timeout=600000 --test-concurrency=1 test/contract/*.test.ts
         timeout-minutes: 10
 
+  contract-ha:
+    # two hubs (two sets of pools, as two pods) on one Postgres 17 service: server/test/contract/hub-ha.test.ts; docs/contract-tests.md.
+    # Runs when the stores, their tests or this workflow change. A skipped job passes the aggregate gate.
+    name: contract-ha (two hubs, Postgres 17)
+    needs: changes
+    if: needs.changes.outputs.hub_ha == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    services:
+      postgres:
+        image: docker.io/library/postgres:17-bookworm@sha256:1eff563f6c868b9b433566e9f3cf6e5c79fbd3b95bf70ec7277d376cdbfc50d7
+        env:
+          POSTGRES_PASSWORD: filedeck_bootstrap_test
+          POSTGRES_DB: filedeck_test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d filedeck_test"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    env:
+      FILEDECK_HA_CONTRACT: '1'
+      FILEDECK_TEST_POSTGRES: '1'
+      FILEDECK_POSTGRES_RUNTIME_ROLE: filedeck_runtime
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+        timeout-minutes: 5
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+        timeout-minutes: 5
+      - run: npm ci --no-audit --no-fund
+        timeout-minutes: 5
+      - name: Configure the Postgres test database
+        uses: ./.github/actions/postgres-test-db
+        with:
+          service: ${{ job.services.postgres.id }}
+          port: ${{ job.services.postgres.ports['5432'] }}
+        timeout-minutes: 2
+      - name: Run the two-hub contract file with the TAP skip gate
+        shell: bash
+        run: |
+          set -o pipefail
+          (cd server && node --import tsx --test --test-timeout=300000 --test-reporter=tap test/contract/hub-ha.test.ts) | node scripts/check-test-skips.mjs
+        timeout-minutes: 5
+
   contract-rust:
     # the file route and change watcher contract files (server/test/contract) against the Rust agent (agent/, filedeckd) started as a
     # child process on loopback; docs/contract-tests.md. GitHub-hosted runners only: the repository is public.
@@ -647,7 +650,7 @@ jobs:
 
   aggregate:
     if: always()
-    needs: [changes, server, contract, contract-rust, web, browser, chart, image, rust]
+    needs: [changes, server, contract, contract-ha, contract-rust, web, browser, chart, image, rust]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -658,13 +661,14 @@ jobs:
           echo "changes=${{ needs.changes.result }}"
           echo "server=${{ needs.server.result }}"
           echo "contract=${{ needs.contract.result }}"
+          echo "contract-ha=${{ needs.contract-ha.result }}"
           echo "web=${{ needs.web.result }}"
           echo "browser=${{ needs.browser.result }}"
           echo "chart=${{ needs.chart.result }}"
           echo "image=${{ needs.image.result }}"
           echo "contract-rust=${{ needs.contract-rust.result }}"
           echo "rust=${{ needs.rust.result }}"
-          for result in "${{ needs.changes.result }}" "${{ needs.server.result }}" "${{ needs.contract.result }}" "${{ needs.contract-rust.result }}" "${{ needs.web.result }}" "${{ needs.browser.result }}" "${{ needs.chart.result }}" "${{ needs.image.result }}" "${{ needs.rust.result }}"; do
+          for result in "${{ needs.changes.result }}" "${{ needs.server.result }}" "${{ needs.contract.result }}" "${{ needs.contract-ha.result }}" "${{ needs.contract-rust.result }}" "${{ needs.web.result }}" "${{ needs.browser.result }}" "${{ needs.chart.result }}" "${{ needs.image.result }}" "${{ needs.rust.result }}"; do
             if [[ "$result" == failure || "$result" == cancelled ]]; then
               exit 1
             fi
