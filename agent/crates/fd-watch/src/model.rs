@@ -31,6 +31,8 @@ pub enum Lifecycle {
 /// What one batch of kernel events means for the agent. Delivered in one call, so the pending folders and the saved event ids are written together.
 #[derive(Debug, Clone, Default)]
 pub struct Delivery {
+    /// The native mount watcher received a mount or unmount event.
+    pub mount_changed: bool,
     pub events: Vec<NewEvent>,
     pub folders: Vec<Folder>,
     pub stale: Vec<Stale>,
@@ -49,6 +51,7 @@ pub struct WatchConfig {
     /// the agent's root (`/` on a Mac)
     pub root: String,
     pub mounts: MountSource,
+    pub kubelet_pods_dir: String,
     /// folder names or globs (`node_modules`, `.git/objects`) whose changes never reach the size store (events still go to the bus)
     pub exclude: Vec<String>,
     /// the agent's own state (journal, store files): never reported

@@ -5,6 +5,8 @@
 mod auth;
 mod cleanup;
 mod cleanup_auth;
+#[cfg(test)]
+mod coverage_tests;
 mod files;
 mod groups;
 mod info;

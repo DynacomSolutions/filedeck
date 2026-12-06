@@ -69,7 +69,7 @@ impl AppState {
     }
 
     /// Start the change watcher, the applier and the event socket. Call it once the listener is up.
-    /// Then queue the size scans that the group rules need (one at a time, only when no other job runs).
+    /// Then queue size scans for mounts and group rules when the foreground is idle.
     pub async fn start_watching(&self) {
         self.inner.watching.start().await;
         crate::groups::start_fill(self);

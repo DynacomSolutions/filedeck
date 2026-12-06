@@ -64,6 +64,8 @@ pub struct Config {
     pub groups_file: Option<PathBuf>,
     /// the rules of this node in `groups_file` (checked at start; none without a file)
     pub groups: Vec<GroupRule>,
+    /// `FILEDECK_MOUNT_FILL`: discover and fill data mounts at idle (default on)
+    pub mount_fill: bool,
 }
 
 /// The keys of the TOML file. Environment settings win over the file.
@@ -204,6 +206,16 @@ impl Config {
         Ok(Self {
             groups_file,
             groups,
+            mount_fill: match get("FILEDECK_MOUNT_FILL").as_deref() {
+                None | Some("on") => true,
+                Some("off") => false,
+                _ => {
+                    return Err(ConfigError::invalid(
+                        "FILEDECK_MOUNT_FILL",
+                        "it must be on or off",
+                    ));
+                }
+            },
             node,
             root,
             host: get("FILEDECK_HOST").or(f.host),

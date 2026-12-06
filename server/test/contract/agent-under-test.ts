@@ -89,7 +89,7 @@ export async function agentUnderTest(opts: AgentOptions = {}): Promise<AgentUnde
   const env = opts.env ?? {};
   if (mode === "inprocess") {
     const root = opts.root ?? fixtureRoot();
-    const raw = createAgent(loadConfig({ FILEDECK_ROOT: root, FILEDECK_NODE: "t", ...env } as never)) as ReturnType<typeof createAgent> & { close(): Promise<void> };
+    const raw = createAgent(loadConfig({ FILEDECK_ROOT: root, FILEDECK_NODE: "t", FILEDECK_MOUNT_FILL: "off", ...env } as never)) as ReturnType<typeof createAgent> & { close(): Promise<void> };
     const token = env.FILEDECK_AGENT_TOKEN;
     let server: ReturnType<typeof serve> | undefined;
     let listening: Promise<string> | undefined;
@@ -147,7 +147,7 @@ async function startSpawned(opts: AgentOptions): Promise<AgentUnderTest> {
   const argv = cmd ? cmd.split(/\s+/) : [process.execPath, "--import", "tsx", path.join(serverDir, "src/main.ts")];
   const child: ChildProcess = spawn(argv[0]!, argv.slice(1), {
     cwd: serverDir,
-    env: { ...process.env, FILEDECK_MODE: "agent", FILEDECK_NODE: "t", ...env, FILEDECK_ROOT: root, PORT: String(port), FILEDECK_HOST: "127.0.0.1" },
+    env: { ...process.env, FILEDECK_MODE: "agent", FILEDECK_NODE: "t", FILEDECK_MOUNT_FILL: "off", ...env, FILEDECK_ROOT: root, PORT: String(port), FILEDECK_HOST: "127.0.0.1" },
     stdio: ["ignore", "ignore", "pipe"],
   });
   let err = "";

@@ -45,6 +45,8 @@ export interface Config {
   groupRulesFile?: string;
   /** agent: fill the sizes of the group folders by size scans of the lowest priority (FILEDECK_GROUPS_FILL=on, the default; off = never scan for the groups) */
   groupsFill: boolean;
+  /** agent: discover and fill data mounts at idle (FILEDECK_MOUNT_FILL, default on) */
+  mountFill: boolean;
   /** agent: the debug profile routes (`/api/debug/heap`, `/cpu-profile`, `/heap-sample`) and the automatic heap sample: one switch (FILEDECK_DEBUG_PROFILING=on; default off, then the routes do not exist) */
   debugProfiling: boolean;
   /** agent, with `debugProfiling`: the agent takes one heap sample itself when its heap passes this percentage of its limit (FILEDECK_DEBUG_AUTO_HEAP_PERCENT, default 60; 0 = never) */
@@ -478,6 +480,7 @@ export function loadConfig(env = process.env): Config {
     groups: mode === "agent" ? loadGroupRules(env.FILEDECK_GROUPS_FILE, env.FILEDECK_NODE ?? "local") : [],
     groupRulesFile: env.FILEDECK_GROUPS_FILE,
     groupsFill: onOff(env.FILEDECK_GROUPS_FILL, "FILEDECK_GROUPS_FILL"),
+    mountFill: onOff(env.FILEDECK_MOUNT_FILL, "FILEDECK_MOUNT_FILL"),
     debugProfiling: debugSwitch(env.FILEDECK_DEBUG_PROFILING),
     debugAutoHeapPercent: Math.min(100, nonNegativeSetting(env, "FILEDECK_DEBUG_AUTO_HEAP_PERCENT", 60)),
     groupsFillExclude: parseSizeExclude(env.FILEDECK_GROUPS_FILL_EXCLUDE ?? ""),

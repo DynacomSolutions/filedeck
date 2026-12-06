@@ -595,7 +595,15 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
         timeout-minutes: 10
       - run: cargo test --locked
+        env:
+          FILEDECK_SKIP_BIND_TEST: "1"
         timeout-minutes: 10
+      - name: Run the Rust bind mount test with mount privileges
+        if: runner.os == 'Linux'
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo env FILEDECK_REQUIRE_MOUNT=1
+        run: cargo test --locked -p fd-http --test groups automatic_scan_skips_a_real_same_device_runtime_bind -- --exact
+        timeout-minutes: 2
       - run: cargo deny --locked check
         timeout-minutes: 5
       # The contract files that cover the folder sizes, run against the binary (docs/contract-tests.md).

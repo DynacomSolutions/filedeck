@@ -1,7 +1,8 @@
 //! `GET /api/groups`: the storage groups of this node, as the TypeScript agent answers them (`server/src/group-agent.ts`,
 //! `group-access.ts`). The rules come from `FILEDECK_GROUPS_FILE`. The totals come from completed rows of the size store:
-//! the route starts no scan. A scan of each rule path that has no row is queued once, at start, when nothing else runs.
+//! the route starts no scan. The idle fill scans data mounts and any remaining rule paths without a row.
 
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -14,6 +15,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use fd_core::Config;
+use fd_fs::FillMount;
 use fd_groups::{
     AgentGroups, DeviceAt, DriveMap, GroupMount, GroupRule, Label, Source, Space, StoredSize,
     describe_apfs, group_mount, group_storage, mount_info_for_root, parse_mount_info,
@@ -22,7 +24,7 @@ use fd_groups::{
 use serde_json::Value;
 use tokio::sync::Mutex;
 
-use crate::jobs::Origin;
+use crate::jobs::{MOUNT_FILL_CONCURRENCY, State as JobState};
 use crate::json_error;
 use crate::sizes::Sizes;
 use crate::state::AppState;
@@ -38,6 +40,7 @@ const DISKUTIL_LIMIT: Duration = Duration::from_secs(15);
 
 pub(crate) struct Groups {
     rules: Vec<GroupRule>,
+    mount_fill: bool,
     node: String,
     root: String,
     proc_mounts: Option<PathBuf>,
@@ -59,6 +62,7 @@ impl Groups {
     pub(crate) fn new(config: &Config, sizes: Option<Arc<Sizes>>) -> Self {
         Self {
             rules: config.groups.clone(),
+            mount_fill: config.mount_fill,
             node: config.node.clone(),
             root: config.root.clone(),
             proc_mounts: config.proc_mounts.clone(),
@@ -386,24 +390,362 @@ pub(crate) async fn groups(State(state): State<AppState>, headers: HeaderMap) ->
 
 // ---- the groups fill ----
 
-/// Queue a size scan for each path of a rule that has no completed row. They run one after the other, and a scan starts only when
-/// no other job of this agent is queued or running, so the fill never delays a scan that a person asked for. No timer: each step waits
-/// for the next change of the job list.
+const MAX_REPAIRS: usize = 1024;
+const RETRY_DELAY: Duration = Duration::from_secs(60);
+const FILL_PAUSE: Duration = Duration::from_millis(25);
+
+#[derive(Default)]
+pub(crate) struct CacheRepairs {
+    pending: FillQueue<fd_store::RepairEvidence>,
+    active: Option<String>,
+    failed: HashMap<String, Instant>,
+}
+
+impl CacheRepairs {
+    pub(crate) fn enqueue(&mut self, paths: HashMap<String, fd_store::RepairEvidence>) -> bool {
+        let now = Instant::now();
+        self.failed.retain(|_, until| *until > now);
+        let mut added = false;
+        for (p, evidence) in paths {
+            if self.pending.0.len() >= MAX_REPAIRS {
+                break;
+            }
+            if self.active.as_ref() != Some(&p)
+                && !self.failed.contains_key(&p)
+                && !self.pending.0.iter().any(|c| c.path == p)
+            {
+                self.pending.replace(p, evidence);
+                added = true;
+            }
+        }
+        added
+    }
+
+    fn ready(&mut self, now: Instant) -> Option<FillCandidate<fd_store::RepairEvidence>> {
+        let candidate = self.pending.ready(now)?;
+        self.active = Some(candidate.path.clone());
+        Some(candidate)
+    }
+
+    fn finish(
+        &mut self,
+        candidate: FillCandidate<fd_store::RepairEvidence>,
+        state: Option<JobState>,
+        now: Instant,
+    ) {
+        self.active = None;
+        if state == Some(JobState::Failed) && candidate.retries == MAX_FILL_RETRIES {
+            if self.failed.len() >= MAX_REPAIRS
+                && let Some(oldest) = self
+                    .failed
+                    .iter()
+                    .min_by_key(|(_, until)| *until)
+                    .map(|(p, _)| p.clone())
+            {
+                self.failed.remove(&oldest);
+            }
+            self.failed
+                .insert(candidate.path.clone(), now + RETRY_DELAY);
+        }
+        self.pending.finish(candidate, state, now);
+    }
+}
+
+const MAX_FILL_RETRIES: u32 = 3;
+/// First wait before a mount that changed during its walk is tried again. It doubles each time.
+const MOUNT_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+struct FillCandidate<T> {
+    path: String,
+    target: T,
+    retries: u32,
+    ready_at: Instant,
+    resume: Arc<std::sync::Mutex<fd_store::FillResume>>,
+}
+
+struct FillQueue<T>(VecDeque<FillCandidate<T>>);
+
+impl<T> Default for FillQueue<T> {
+    fn default() -> Self {
+        Self(VecDeque::new())
+    }
+}
+
+impl<T> FillQueue<T> {
+    fn replace(&mut self, path: String, target: T) {
+        self.0.retain(|c| c.path != path);
+        self.0.push_back(FillCandidate {
+            path,
+            target,
+            retries: 0,
+            ready_at: Instant::now(),
+            resume: Arc::default(),
+        });
+    }
+
+    fn ready(&mut self, now: Instant) -> Option<FillCandidate<T>> {
+        self.ready_where(now, |_| true)
+    }
+
+    fn ready_where(
+        &mut self,
+        now: Instant,
+        ready: impl Fn(&str) -> bool,
+    ) -> Option<FillCandidate<T>> {
+        let i = self
+            .0
+            .iter()
+            .position(|c| c.ready_at <= now && ready(&c.path))?;
+        self.0.remove(i)
+    }
+
+    fn finish(&mut self, mut candidate: FillCandidate<T>, state: Option<JobState>, now: Instant) {
+        match state {
+            Some(JobState::Canceled) => self.0.push_back(candidate),
+            Some(JobState::Failed) => {
+                let mount_retry = crate::sizes::lock(&candidate.resume).take_mount_retry();
+                if candidate.retries < MAX_FILL_RETRIES {
+                    candidate.ready_at = now
+                        + if mount_retry {
+                            MOUNT_RETRY_DELAY * 2_u32.pow(candidate.retries)
+                        } else {
+                            RETRY_DELAY * 2_u32.pow(candidate.retries)
+                        };
+                    candidate.retries += 1;
+                    self.0.push_back(candidate);
+                } else if mount_retry {
+                    // A busy host keeps changing its mounts: queue the mount again, never leave it unfilled.
+                    candidate.retries = 0;
+                    candidate.ready_at = now + RETRY_DELAY;
+                    self.0.push_back(candidate);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn next_at(&self) -> Option<Instant> {
+        self.0.iter().map(|c| c.ready_at).min()
+    }
+}
+
+struct MountTarget {
+    mount: FillMount,
+    coverage_start: Option<i64>,
+}
+
+fn disjoint_from_active(path: &str, active: &[(FillCandidate<MountTarget>, String)]) -> bool {
+    active
+        .iter()
+        .all(|(item, _)| !fd_store::overlaps(path, &item.path))
+}
+
+/// Fill two disjoint mounts at a time. The walker discovers children as it reads them.
 pub(crate) fn start_fill(state: &AppState) {
     let g = Arc::clone(&state.inner.groups);
+    let watching = Arc::clone(&state.inner.watching);
     let Some(sizes) = g.sizes.clone() else { return };
-    if g.rules.is_empty() || !sizes.may_scan() {
+    if !sizes.may_scan() {
         return;
     }
     tokio::spawn(async move {
-        let me = Arc::clone(&g);
-        let wanted = tokio::task::spawn_blocking(move || {
-            let mounts = me.group_mounts().unwrap_or_default();
-            wanted_paths(&mounts, &me.rules)
-        })
-        .await
-        .unwrap_or_default();
-        fill(&sizes, &g.root, wanted).await;
+        let mut rules_pending = !g.rules.is_empty();
+        let mut reload = g.mount_fill;
+        let mut known = BTreeMap::new();
+        let mut coverage_start = i64::MAX;
+        let mut pending = FillQueue::default();
+        let mut rules = FillQueue::default();
+        let mut active: Vec<(FillCandidate<MountTarget>, String)> = Vec::new();
+        loop {
+            if active.is_empty() {
+                if !wait_for_idle(&sizes).await {
+                    return;
+                }
+                tokio::time::sleep(FILL_PAUSE).await;
+                if sizes.jobs.live_count() != 0 {
+                    continue;
+                }
+            }
+            reload |= g.mount_fill && watching.mount_reload.swap(false, Ordering::AcqRel);
+            if reload {
+                reload = false;
+                let me = Arc::clone(&sizes);
+                if let Ok((since, next)) = tokio::task::spawn_blocking(move || {
+                    let since = me.store.ready_at();
+                    let reassess = since != coverage_start && since != i64::MAX;
+                    let policy = me.fill_policy();
+                    let next = policy
+                        .data_mounts()
+                        .map(|mount| {
+                            let predates_coverage = reassess
+                                && me
+                                    .store
+                                    .get(&mount.mountpoint)
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|row| row.scanned_at < since);
+                            (mount.clone(), predates_coverage)
+                        })
+                        .collect::<Vec<_>>();
+                    (since, next)
+                })
+                .await
+                {
+                    let reassess = since != coverage_start && since != i64::MAX;
+                    coverage_start = since;
+                    let mut mounts = BTreeMap::new();
+                    for (mount, predates_coverage) in next {
+                        let p = &mount.mountpoint;
+                        if known.get(p) != Some(&mount)
+                            || predates_coverage
+                            || (reassess
+                                && active.iter().any(|(candidate, _)| &candidate.path == p))
+                        {
+                            pending.replace(
+                                p.clone(),
+                                MountTarget {
+                                    mount: mount.clone(),
+                                    coverage_start: (since != i64::MAX).then_some(since),
+                                },
+                            );
+                        }
+                        mounts.insert(p.clone(), mount);
+                    }
+                    pending.0.retain(|c| mounts.contains_key(&c.path));
+                    known = mounts;
+                }
+            }
+            let changed = sizes.jobs.changed().notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if sizes.stopping() {
+                return;
+            }
+            let mut i = 0;
+            while i < active.len() {
+                let job = sizes.jobs.snapshot(&active[i].1);
+                let state = job.as_ref().map(|job| job.state);
+                if state.is_some_and(JobState::live) {
+                    i += 1;
+                    continue;
+                }
+                let (candidate, _) = active.swap_remove(i);
+                reload |= job.is_some_and(|job| job.error.is_some_and(|(status, _)| status == 409));
+                if known.get(&candidate.path) == Some(&candidate.target.mount)
+                    && !pending.0.iter().any(|c| c.path == candidate.path)
+                {
+                    pending.finish(candidate, state, Instant::now());
+                }
+            }
+            if reload {
+                continue;
+            }
+            while active.len() < MOUNT_FILL_CONCURRENCY
+                && sizes.jobs.live_count() <= active.len()
+                && let Some(candidate) =
+                    pending.ready_where(Instant::now(), |path| disjoint_from_active(path, &active))
+            {
+                let job = sizes.start_fill_scan(
+                    &candidate.path,
+                    Some(candidate.target.mount.clone()),
+                    None,
+                    candidate.target.coverage_start,
+                    Arc::clone(&candidate.resume),
+                );
+                if let Some(id) = job["id"].as_str() {
+                    active.push((candidate, id.to_owned()));
+                }
+            }
+            if !active.is_empty() {
+                let next_mount = (active.len() < MOUNT_FILL_CONCURRENCY
+                    && sizes.jobs.live_count() <= active.len())
+                .then(|| {
+                    pending
+                        .0
+                        .iter()
+                        .filter(|c| disjoint_from_active(&c.path, &active))
+                        .map(|c| c.ready_at)
+                        .min()
+                })
+                .flatten();
+                tokio::select! {
+                    () = watching.mount_changed.notified() => {},
+                    () = &mut changed => {},
+                    () = async {
+                        if let Some(at) = next_mount {
+                            tokio::time::sleep_until(at.into()).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {},
+                }
+                continue;
+            }
+            if sizes.jobs.live_count() != 0 {
+                continue;
+            }
+            if rules_pending {
+                rules_pending = false;
+                let me = Arc::clone(&g);
+                if let Ok(wanted) = tokio::task::spawn_blocking(move || {
+                    wanted_paths(&me.group_mounts().unwrap_or_default(), &me.rules)
+                })
+                .await
+                {
+                    for path in wanted {
+                        rules.replace(path, ());
+                    }
+                }
+            }
+            if let Some(candidate) = rules.ready(Instant::now()) {
+                let p = &candidate.path;
+                if !has_row(&sizes, p) && sizes.fill_policy().eligible(p) {
+                    let job =
+                        sizes.start_fill_scan(p, None, None, None, Arc::clone(&candidate.resume));
+                    let state = fill_state(&sizes, &job).await;
+                    rules.finish(candidate, state, Instant::now());
+                }
+                continue;
+            }
+            let repair = crate::sizes::lock(&watching.cache_repairs).ready(Instant::now());
+            if let Some(candidate) = repair {
+                let job = sizes.start_fill_scan(
+                    &candidate.path,
+                    None,
+                    Some(candidate.target.clone()),
+                    None,
+                    Arc::clone(&candidate.resume),
+                );
+                let state = fill_state(&sizes, &job).await;
+                crate::sizes::lock(&watching.cache_repairs).finish(
+                    candidate,
+                    state,
+                    Instant::now(),
+                );
+                continue;
+            }
+            let repair_at = crate::sizes::lock(&watching.cache_repairs)
+                .pending
+                .next_at();
+            let retry = pending
+                .next_at()
+                .into_iter()
+                .chain(rules.next_at())
+                .chain(repair_at)
+                .min();
+            tokio::select! {
+                () = watching.mount_changed.notified() => {},
+                () = watching.repair_changed.notified() => {},
+                () = changed => {},
+                () = async {
+                    if let Some(at) = retry {
+                        tokio::time::sleep_until(at.into()).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {},
+            }
+        }
     });
 }
 
@@ -443,27 +785,109 @@ fn has_row(sizes: &Sizes, path: &str) -> bool {
         .is_some_and(|r| r.scanned_at != 0)
 }
 
-async fn fill(sizes: &Arc<Sizes>, root: &str, wanted: Vec<String>) {
-    let source = StoreSource { sizes: None, root };
-    for path in wanted {
-        if !wait_for_idle(sizes).await {
-            return;
-        }
-        if has_row(sizes, &path) || !matches!(source.device_at(&path), DeviceAt::Dev(_)) {
-            continue;
-        }
-        let (job, _) = sizes.join_or_start("size", &path, false, Origin::Cli, None, None);
-        let Some(id) = job.get("id").and_then(Value::as_str).map(str::to_owned) else {
-            continue;
-        };
-        wait_for_end(sizes, &id).await;
-    }
+async fn fill_state(sizes: &Sizes, job: &Value) -> Option<JobState> {
+    let id = job["id"].as_str()?;
+    wait_for_end(sizes, id).await;
+    sizes.jobs.snapshot(id).map(|j| j.state)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+
+    #[test]
+    fn cancelled_mounts_move_behind_other_mounts() {
+        let mut queue = FillQueue::default();
+        for p in ["/a", "/b", "/cold"] {
+            queue.replace(p.into(), ());
+        }
+        let now = Instant::now();
+        for p in ["/a", "/b", "/cold", "/a", "/b"] {
+            let item = queue.ready(now).unwrap();
+            assert_eq!(item.path, p);
+            let state = if p == "/cold" {
+                JobState::Done
+            } else {
+                JobState::Canceled
+            };
+            queue.finish(item, Some(state), now);
+        }
+        assert_eq!(queue.ready(now).unwrap().path, "/a");
+    }
+
+    #[test]
+    fn failed_mounts_retry_and_replacements_have_no_delay() {
+        let mut queue = FillQueue::default();
+        queue.replace("/a".into(), 1);
+        let mut now = Instant::now();
+        for retry in 0..MAX_FILL_RETRIES {
+            let item = queue.ready(now).unwrap();
+            assert_eq!((item.target, item.retries), (1, retry));
+            queue.finish(item, Some(JobState::Failed), now);
+            assert!(queue.ready(now).is_none());
+            now += RETRY_DELAY * 2_u32.pow(retry);
+            assert_eq!(queue.next_at(), Some(now));
+        }
+        let item = queue.ready(now).unwrap();
+        queue.finish(item, Some(JobState::Failed), now);
+        assert!(queue.next_at().is_none());
+
+        queue.replace("/a".into(), 1);
+        let item = queue.ready(Instant::now()).unwrap();
+        queue.finish(item, Some(JobState::Failed), Instant::now());
+        queue.replace("/a".into(), 2);
+        let replacement = queue.ready(Instant::now()).unwrap();
+        assert_eq!((replacement.target, replacement.retries), (2, 0));
+    }
+
+    #[test]
+    fn mount_retries_back_off_and_the_mount_is_queued_again_after_the_last_try() {
+        let mut queue = FillQueue::default();
+        queue.replace("/a".into(), 1);
+        let mut now = Instant::now();
+        let mount_failure = |queue: &mut FillQueue<i32>, now: Instant| {
+            let item = queue.ready(now).unwrap();
+            crate::sizes::lock(&item.resume).set_mount_retry(true);
+            queue.finish(item, Some(JobState::Failed), now);
+        };
+        for retry in 0..MAX_FILL_RETRIES {
+            mount_failure(&mut queue, now);
+            assert!(queue.ready(now).is_none(), "retry {retry} has a delay");
+            now += MOUNT_RETRY_DELAY * 2_u32.pow(retry);
+            assert_eq!(queue.next_at(), Some(now));
+        }
+        mount_failure(&mut queue, now);
+        assert!(queue.ready(now).is_none());
+        now += RETRY_DELAY;
+        let again = queue.ready(now).unwrap();
+        assert_eq!(again.retries, 0);
+    }
+
+    #[test]
+    fn cache_repairs_keep_active_keys_and_back_off_after_failure() {
+        use crate::jobs::State;
+        let mut queue = CacheRepairs::default();
+        let evidence = fd_store::RepairEvidence {
+            path: "/disk".into(),
+            scanned_at: 1,
+            mount: None,
+        };
+        let request = || HashMap::from([("/disk".into(), evidence.clone())]);
+        assert!(queue.enqueue(request()));
+        let now = Instant::now();
+        let repair = queue.ready(now).unwrap();
+        assert!(!queue.enqueue(request()));
+        queue.finish(repair, Some(State::Canceled), now);
+        assert!(!queue.enqueue(request()));
+        let repair = queue.ready(now).unwrap();
+        queue.finish(repair, Some(State::Failed), now);
+        assert!(!queue.enqueue(request()));
+        assert!(queue.ready(now).is_none());
+        let repair = queue.ready(now + RETRY_DELAY).unwrap();
+        queue.finish(repair, Some(State::Done), now + RETRY_DELAY);
+        assert!(queue.pending.0.is_empty());
+    }
 
     fn claim(json: &str) -> HeaderMap {
         // base64url without padding, as the hub writes it
