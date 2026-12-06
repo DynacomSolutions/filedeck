@@ -105,6 +105,56 @@ export function normPath(p: string): string {
 }
 const parentOf = (p: string) => normPath(p.slice(0, Math.max(0, p.lastIndexOf("/"))));
 
+/** The AES key of the vault, derived (HKDF-SHA256) from the out of band secret. Both backends use it. */
+export function vaultKey(secret: Buffer | undefined): Buffer {
+  return Buffer.from(hkdfSync("sha256", secret ?? randomBytes(32), "filedeck-vault", "aes-256-gcm key v1", 32));
+}
+
+/** Seals a password: IV, tag and ciphertext. The row id is the only associated data, so a copied row stays valid under its id. */
+export function sealVault(key: Buffer, id: string, password: string): Buffer {
+  const iv = randomBytes(12);
+  const c = createCipheriv("aes-256-gcm", key, iv);
+  c.setAAD(Buffer.from(id));
+  const ct = Buffer.concat([c.update(password, "utf8"), c.final()]);
+  return Buffer.concat([iv, c.getAuthTag(), ct]);
+}
+
+/** The shortest sealed row: a 12 byte IV, a 16 byte tag and no text. */
+export const VAULT_MIN_BLOB = 28;
+
+/** The password of a sealed row, or undefined for a wrong key (rotated secret), a short row or a tampered row. */
+export function openVault(key: Buffer, id: string, blob: Uint8Array): string | undefined {
+  try {
+    const b = Buffer.from(blob);
+    if (b.length < VAULT_MIN_BLOB) return undefined;
+    const d = createDecipheriv("aes-256-gcm", key, b.subarray(0, 12), { authTagLength: 16 });
+    d.setAAD(Buffer.from(id));
+    d.setAuthTag(b.subarray(12, 28));
+    return Buffer.concat([d.update(b.subarray(28)), d.final()]).toString("utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+/** One stored row as the transfer tool and the tests see it, the ciphertext included. */
+export interface VaultRawRow {
+  id: string;
+  node: string;
+  scope: Scope;
+  path: string;
+  fid: string | null;
+  owner: string | null;
+  remembered: boolean;
+  created: number;
+  lastUsed: number;
+  blob: Buffer;
+}
+
+/** The expiry of a row (null when remembered): the sliding window, never past the absolute cap. */
+export function vaultExpiry(r: { remembered: boolean | number; created: number; last_used: number }, ttlMs: number, maxMs: number): number | null {
+  return r.remembered ? null : Math.min(r.last_used + ttlMs, r.created + maxMs);
+}
+
 export class Vault {
   readonly persistent: boolean;
   readonly ttlMs: number;
@@ -126,7 +176,7 @@ export class Vault {
     const secret = o.secret === undefined ? undefined : Buffer.from(o.secret);
     if (secret && secret.length < 16) throw new Error("vault key must be at least 16 bytes");
     this.persistent = !!(secret && o.file && o.file !== ":memory:");
-    this.key = Buffer.from(hkdfSync("sha256", secret ?? randomBytes(32), "filedeck-vault", "aes-256-gcm key v1", 32));
+    this.key = vaultKey(secret);
     const file = this.persistent ? o.file! : ":memory:";
     this.access = this.persistent ? access : undefined;
     if (!access?.readOnly && file !== ":memory:") fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -256,29 +306,16 @@ export class Vault {
   /* ---------------------------------------------------------------- crypto */
 
   private seal(id: string, password: string): Buffer {
-    const iv = randomBytes(12);
-    const c = createCipheriv("aes-256-gcm", this.key, iv);
-    c.setAAD(Buffer.from(id));
-    const ct = Buffer.concat([c.update(password, "utf8"), c.final()]);
-    return Buffer.concat([iv, c.getAuthTag(), ct]);
+    return sealVault(this.key, id, password);
   }
   private open(id: string, blob: Uint8Array): string | undefined {
-    try {
-      const b = Buffer.from(blob);
-      const d = createDecipheriv("aes-256-gcm", this.key, b.subarray(0, 12));
-      d.setAAD(Buffer.from(id));
-      d.setAuthTag(b.subarray(12, 28));
-      return Buffer.concat([d.update(b.subarray(28)), d.final()]).toString("utf8");
-    } catch {
-      return undefined; // wrong key (rotated secret) or tampered row: treated as absent
-    }
+    return openVault(this.key, id, blob); // wrong key (rotated secret) or tampered row: treated as absent
   }
 
   /* ---------------------------------------------------------------- expiry */
 
   private expiresAt(r: Pick<Row, "remembered" | "created" | "last_used">): number | null {
-    if (r.remembered) return null;
-    return Math.min(r.last_used + this.ttlMs, r.created + this.maxMs);
+    return vaultExpiry(r, this.ttlMs, this.maxMs);
   }
   private alive(r: Row): boolean {
     const e = this.expiresAt(r);
@@ -333,7 +370,7 @@ export class Vault {
    * A use refreshes the sliding TTL (never past the absolute cap); `touch: false` peeks without counting as a use.
    * Only `owner`'s entries are looked at.
    */
-  get(node: string, p: string, fid?: string, touch = true, owner?: Owner): { password: string; id: string; remembered: boolean; scope: Scope } | undefined {
+  get(node: string, p: string, fid?: string, touch = true, owner?: Owner): { password: string; id: string; remembered: boolean; scope: Scope; created: number } | undefined {
     this.purge();
     if (!this.tableReady()) return undefined;
     const pth = normPath(p);
@@ -360,13 +397,19 @@ export class Vault {
         if (this.canWrite()) this.access.admission.optional(() => this.touch(id));
       } else this.touch(id);
     }
-    return { password, id: row.id, remembered: !!row.remembered, scope: row.scope };
+    return { password, id: row.id, remembered: !!row.remembered, scope: row.scope, created: row.created };
   }
 
-  /** Record a use: pushes the sliding expiry out (never past the absolute cap). */
+  /**
+   * Record a use: pushes the sliding expiry out (never past the absolute cap). An entry that has expired meanwhile
+   * (a long proxied request) is not revived: the update then changes nothing.
+   */
   touch(id: string) {
     this.writing("touch");
-    this.db.prepare("UPDATE entries SET last_used = ? WHERE id = ?").run(this.now(), id);
+    const t = this.now();
+    this.db
+      .prepare("UPDATE entries SET last_used = ? WHERE id = ? AND (remembered = 1 OR (last_used + ? > ? AND created + ? > ?))")
+      .run(t, id, this.ttlMs, t, this.maxMs, t);
   }
 
   /** Extend an entry from the settings page, while preserving its absolute lifetime cap. */
@@ -379,6 +422,15 @@ export class Vault {
     this.touch(id);
     const updated = this.db.prepare("SELECT * FROM entries WHERE id = ?").get(id) as Row | undefined;
     return updated ? this.view(updated) : undefined;
+  }
+
+  /** Every stored row with its ciphertext, in id order. For the transfer tool and the tests; it neither purges nor writes. */
+  rows(): VaultRawRow[] {
+    if (!this.tableReady()) return [];
+    return (this.db.prepare("SELECT * FROM entries ORDER BY id").all() as unknown as Row[]).map((r) => ({
+      id: r.id, node: r.node, scope: r.scope, path: r.path, fid: r.fid, owner: r.owner, remembered: !!r.remembered,
+      created: r.created, lastUsed: r.last_used, blob: Buffer.from(r.blob),
+    }));
   }
 
   /** True if any entry exists for the node (lets the hub skip an inode lookup when there is nothing to find). */
@@ -403,10 +455,12 @@ export class Vault {
     return (this.db.prepare(`SELECT * FROM entries WHERE 1${w} ORDER BY last_used DESC`).all(...a) as unknown as Row[]).filter((r) => this.alive(r)).map((r) => this.view(r));
   }
 
-  forget(id: string, owner?: Owner): boolean {
+  /** `ifCreated` limits the delete to the row saved at that time: a password saved again since (same id) stays. */
+  forget(id: string, owner?: Owner, ifCreated?: number): boolean {
     this.writing("forget");
     const [w, a] = this.mine(owner);
-    return Number(this.db.prepare(`DELETE FROM entries WHERE id = ?${w}`).run(id, ...a).changes) > 0;
+    const c = ifCreated === undefined ? "" : " AND created = ?";
+    return Number(this.db.prepare(`DELETE FROM entries WHERE id = ?${w}${c}`).run(id, ...a, ...(ifCreated === undefined ? [] : [ifCreated])).changes) > 0;
   }
 
   /**

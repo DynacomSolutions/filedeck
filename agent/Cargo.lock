@@ -261,6 +261,7 @@ dependencies = [
  "fd-watch",
  "form_urlencoded",
  "http-body-util",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",
@@ -276,10 +277,12 @@ dependencies = [
 name = "fd-store"
 version = "0.1.0"
 dependencies = [
+ "fd-fs",
  "rusqlite",
  "rustix",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
 ]
 

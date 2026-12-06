@@ -15,6 +15,7 @@ export type AuthChangeReaderOptions = {
   /** A database call that runs longer than this counts as a failed poll. */
   queryTimeoutMs?: number;
   batch?: number;
+  /** A monotonic clock in ms. The default is `performance.now`. A wall clock that steps back would lengthen the stale limit. */
   now?: () => number;
 };
 
@@ -44,7 +45,7 @@ export class AuthChangeReader {
     this.staleMs = o.staleMs ?? 3000;
     this.queryTimeoutMs = o.queryTimeoutMs ?? 2000;
     this.batch = o.batch ?? 100;
-    this.now = o.now ?? Date.now;
+    this.now = o.now ?? (() => performance.now());
   }
 
   /** True while a poll of the last `staleMs` confirmed that no unapplied change exists. Protected work needs it. */

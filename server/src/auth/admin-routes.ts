@@ -177,8 +177,8 @@ export function registerAdmin(app: Hono, deps: AdminDeps): void {
     }
   };
 
-  app.get("/api/admin/overview", (c) =>
-    c.json({ nodes: [...deps.nodes], sources: deps.sources.map((s) => ({ name: s.name, type: s.type })), systemAdmins: [...cfg.admins], unownedPasswords: vault.countUnowned(), tailscale: deps.tailscale }),
+  app.get("/api/admin/overview", async (c) =>
+    c.json({ nodes: [...deps.nodes], sources: deps.sources.map((s) => ({ name: s.name, type: s.type })), systemAdmins: [...cfg.admins], unownedPasswords: await vault.countUnowned(), tailscale: deps.tailscale }),
   );
 
   app.get("/api/admin/sessions", (c) => {

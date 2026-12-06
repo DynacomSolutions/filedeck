@@ -6,6 +6,8 @@ export const AUTH_CHANGE_LOCK = 1480874002;
 export const DISK_CYCLE_LOCK = 1480874003;
 // Serialises challenge bounds. Held only through the issue transaction.
 export const CHALLENGE_LOCK = 1480874004;
+// Serialises the pruning of rate limit keys. Taken with a try, so a second pruner skips the work and never waits or deadlocks.
+export const LIMIT_PRUNE_LOCK = 1480874005;
 
 export const migrations = [{
   version: 1,

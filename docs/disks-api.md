@@ -37,12 +37,12 @@ This audit lists the routes that this change covers. It is not a full audit of e
 | MCP `filedeck_du` | Calls the cached `du` proxy as the account behind the MCP grant. An unconfirmed reply appears as an unavailable tool result. |
 | MCP `filedeck_stat` | Calls the stat proxy as the account behind the MCP grant. The same path and header checks apply. |
 | MCP `filedeck_storage_groups` | Calls the aggregate groups route as the account behind the MCP grant. The groups matrix below applies. |
-| Overview cleanup and Mac metrics | The hub returns an empty cleanup list and a null Mac metrics field where applicable. These fields make no agent calls. |
+| Overview cleanup and Mac metrics | The hub returns an empty cleanup list and no Mac metrics field where applicable. These fields make no agent calls. |
 | Background capacity sampler | Reads the mount list with its internal sampling credential. The hub applies the caller's access rules when serving stored samples or alerts. |
 
 The node proxy uses the same handler for `/api/nodes/:node`, `/api/dot-nodes/@.` and `/api/dot-nodes/@..`.
 For folder-only `du` reads, the hub removes rows and mount references outside the grant.
-The hub reads such a reply with a limit of 8 MiB (8,388,608 bytes). It uses the same limit for mount lists. If the agent sends more, the hub cancels the agent reply and returns 503 with `Retry-After: 10`. The error names the limit and holds no path data.
+The hub reads such a reply with a limit of 8 MiB (8,388,608 bytes). It uses the same limit for mount lists. If the agent sends more, the hub cancels the agent reply. A folder-only `du` read returns 413 with the fixed text `folder size answer is too large; reduce --max-depth`, no path data and no `Retry-After`, because a retry cannot help. Reduce `--max-depth` or ask for a smaller folder. A larger mount list returns 503 with `Retry-After: 10`.
 The hub allows 8 folder-only `du` reads at the same time. A ninth request gets 503 with `Retry-After: 5`.
 A `du` response without stored data (204) or with a pending scan (202) still needs confirmation when the matrix requires it.
 The CLI and API tokens with the `du` scope use the same proxy and account checks.
@@ -128,8 +128,9 @@ For stat, mounts and folder sizes, an Act as root call needs no confirmation. A 
 | `nodes[].error` | Optional reason when the agent or part of its data is unavailable. An offline node has an empty mount list. |
 | `nodes[].omittedMounts` | Number of mounts that exceeded the mount, time or response limits for this node. Present only when greater than zero. |
 | `nodes[].mounts[]` | Local data mounts from the grouped mount list. The hub excludes network mounts, pseudo-filesystems and grouped runtime mounts. |
-| `nodes[].cleanup` | Up to 200 recent cleanup events, newest first. Empty unless the caller may read the whole node (see below). |
-| `nodes[].mac` | Current metrics and history for `macbook-m3-max` only. If disabled, the value is `null`. Absent unless the caller may read the whole node (see below). |
+| `nodes[].cleanup` | Up to 200 recent cleanup events, newest first, and at most 32 KiB of JSON for each node. Empty unless the caller may read the whole node (see below). |
+| `nodes[].cleanupError` | The fixed text `cleanup events unavailable`. Present only when a cleanup source failed to answer. The events of the other source still appear. The text holds no path data. |
+| `nodes[].mac` | Current metrics and history for `macbook-m3-max` only. If the metrics source is off, the value is `null`. Absent unless the caller may read the whole node and the hub uses its sources for that caller (see below). A scoped API token never gets this field. |
 
 Each mount has these fields.
 
@@ -202,6 +203,12 @@ The timestamp uses UTC and `what` is plain text. An unknown amount is `null`.
 VictoriaLogs supplies journal vacuum summaries and kubelet image GC messages.
 The kubelet can log an image size before removal, so the hub reports `null` for these messages.
 The hub merges the agent and VictoriaLogs results, removes exact duplicates and keeps events from a source if the other fails.
+If a source fails, the node has the field `cleanupError`. A log line that the hub cannot read is skipped. The other lines still count.
+The response has a limit of 2 MiB (`DISK_OVERVIEW_BYTES`). Cleanup events and Mac metrics count against it.
+For each node that may get them, the hub reserves 32 KiB for cleanup events, and 128 KiB more for the Mac node.
+The hub drops the oldest events that do not fit. If the Mac metrics are larger than their allowance, `mac` is `{ "error": "metrics too large" }`.
+The reserve can raise `omittedNodes` when many nodes are configured.
+The text of `what` has at most 512 characters.
 The Mac and cleanup queries each have a five-second deadline. Each upstream response has a 1 MiB limit.
 
 The journal shipper must collect vacuum completion messages with the matching `node`, `unit=systemd-journald` and the message in `_msg`.

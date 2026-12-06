@@ -103,9 +103,9 @@ export interface VaultAccess {
 
 export function registerVaultRoutes(app: Hono, vault: VaultStore, nodeExists: (n: string) => boolean, access?: VaultAccess) {
   const owner = () => access?.owner();
-  app.get("/api/vault", (c) => {
+  app.get("/api/vault", async (c) => {
     // an entry for a node the account can no longer use is not listed, so the node's name stays hidden
-    const entries = vault.list(owner()).filter((e) => !access || access.mayUse(e.node));
+    const entries = (await vault.list(owner())).filter((e) => !access || access.mayUse(e.node));
     return c.json({ entries, persistent: vault.persistent, ttlSeconds: Math.round(vault.ttlMs / 1000), maxHours: Math.round(vault.maxMs / 3600_000) });
   });
   app.post("/api/vault/forget", async (c) => {
@@ -185,11 +185,11 @@ export async function proxyWithVault(o: {
     }
   };
 
-  let hit: { password: string; id: string; scope: Scope } | undefined;
+  let hit: { password: string; id: string; scope: Scope; created: number } | undefined;
   if (typed) headers.set("x-filedeck-password", b64(typed));
   else if (file && file.startsWith("/")) {
-    hit = o.vault.get(o.node, file, undefined, false, o.owner);
-    if (!hit && o.vault.hasNode(o.node, o.owner)) hit = o.vault.get(o.node, file, await fidOf(), false, o.owner);
+    hit = await o.vault.get(o.node, file, undefined, false, o.owner);
+    if (!hit && await o.vault.hasNode(o.node, o.owner)) hit = await o.vault.get(o.node, file, await fidOf(), false, o.owner);
     if (hit) headers.set("x-filedeck-password", b64(hit.password));
   }
 
@@ -209,8 +209,9 @@ export async function proxyWithVault(o: {
     // The saved password does not open this file. A file's own entry is stale (changed or re-encrypted), so it is
     // forgotten; a folder entry is only a guess for this file and keeps serving the others in the folder. Either way
     // the request is repeated without it, so whatever needs no password (an archive's file names) still works.
-    const id = hit.id;
-    if (hit.scope === "file" && o.writable?.() !== false) await Promise.resolve().then(() => o.vault.forget(id)).catch(() => undefined); // best effort: a failure is counted by the vault
+    const { id, created } = hit;
+    // Only the row that was read: a password saved again on another hub since (same id) stays.
+    if (hit.scope === "file" && o.writable?.() !== false) await Promise.resolve().then(() => o.vault.forget(id, o.owner, created)).catch(() => undefined); // best effort: a failure is counted by the vault
     await r.body?.cancel().catch(() => undefined);
     const bare = new Headers(headers);
     bare.delete("x-filedeck-password");

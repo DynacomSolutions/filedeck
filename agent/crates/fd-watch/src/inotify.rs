@@ -10,8 +10,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
-use fd_fs::MountEntry;
+use fd_fs::{FillMount, FillMountPolicy, MountEntry, MountSource};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
 use rustix::io::Errno;
@@ -100,7 +101,12 @@ fn child(dir: &str, name: &str) -> String {
     }
 }
 
-pub(crate) fn start(core: &Arc<Core>, root_real: &str) -> Result<Inotify, String> {
+pub(crate) fn start(
+    core: &Arc<Core>,
+    root_real: &str,
+    root: &str,
+    source: MountSource,
+) -> Result<Inotify, String> {
     let ino = inotify::init(CreateFlags::CLOEXEC).map_err(|e| format!("inotify_init: {e}"))?;
     let dev = fs::metadata(root_real)
         .map_err(|e| format!("{root_real}: {e}"))?
@@ -139,9 +145,14 @@ pub(crate) fn start(core: &Arc<Core>, root_real: &str) -> Result<Inotify, String
     let (stop_r, stop_w) = rustix::pipe::pipe().map_err(|e| format!("pipe: {e}"))?;
     let core = Arc::clone(core);
     let key = spec.path;
+    let mounts = MountMonitor::new(
+        root.to_owned(),
+        source,
+        core.config().kubelet_pods_dir.clone(),
+    );
     let join = std::thread::Builder::new()
         .name("fd-watch-inotify".into())
-        .spawn(move || run(&core, &key, dirs, &stop_r))
+        .spawn(move || run(&core, &key, dirs, &stop_r, mounts))
         .map_err(|e| e.to_string())?;
     Ok(Inotify {
         stop: stop_w,
@@ -149,20 +160,73 @@ pub(crate) fn start(core: &Arc<Core>, root_real: &str) -> Result<Inotify, String
     })
 }
 
-fn run(core: &Arc<Core>, key: &str, mut dirs: Dirs, stop: &OwnedFd) {
+const MOUNT_CHECK: Duration = Duration::from_secs(5);
+
+struct MountMonitor {
+    root: String,
+    source: MountSource,
+    pods: String,
+    current: Vec<FillMount>,
+    next: Instant,
+}
+
+impl MountMonitor {
+    fn new(root: String, source: MountSource, pods: String) -> Self {
+        let current = Self::snapshot(&root, &source, &pods);
+        Self {
+            root,
+            source,
+            pods,
+            current,
+            next: Instant::now() + MOUNT_CHECK,
+        }
+    }
+
+    fn snapshot(root: &str, source: &MountSource, pods: &str) -> Vec<FillMount> {
+        FillMountPolicy::read(root, source, pods)
+            .data_mounts()
+            .cloned()
+            .collect()
+    }
+
+    fn refresh(&mut self, now: Instant) -> bool {
+        if now < self.next {
+            return false;
+        }
+        self.next = now + MOUNT_CHECK;
+        let next = Self::snapshot(&self.root, &self.source, &self.pods);
+        if next == self.current {
+            return false;
+        }
+        self.current = next;
+        true
+    }
+}
+
+fn run(core: &Arc<Core>, key: &str, mut dirs: Dirs, stop: &OwnedFd, mut mounts: MountMonitor) {
     let mut ids = Ids(0);
     loop {
         let mut fds = [
             PollFd::new(&dirs.ino, PollFlags::IN),
             PollFd::new(stop, PollFlags::IN),
         ];
-        match poll(&mut fds, None) {
+        let until_mount_check = rustix::event::Timespec {
+            tv_sec: 1,
+            tv_nsec: 0,
+        };
+        match poll(&mut fds, Some(&until_mount_check)) {
             Ok(_) => {}
             Err(Errno::INTR) => continue,
             Err(_) => break,
         }
         if !fds[1].revents().is_empty() {
             break;
+        }
+        if mounts.refresh(Instant::now()) {
+            core.mount_changed();
+        }
+        if fds[0].revents().is_empty() {
+            continue;
         }
         let mut evs: Vec<RawEvent> = Vec::new();
         drain(&mut dirs, &mut ids, &mut evs);
@@ -325,5 +389,45 @@ fn announce(dir: &str, ids: &mut Ids, out: &mut Vec<RawEvent>) {
         if t.is_dir() {
             announce(&p, ids, out);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn mount_monitor_applies_the_configured_kubelet_path() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("mountinfo"),
+            "1 0 8:1 /data /custom/pods/alias rw - ext4 /dev/data rw\n",
+        )
+        .unwrap();
+        let source = MountSource {
+            table: Some(dir.path().join("mounts")),
+        };
+        assert_eq!(MountMonitor::snapshot("/", &source, "").len(), 1);
+        assert!(MountMonitor::snapshot("/", &source, "/custom/pods").is_empty());
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn mount_monitor_reports_only_changed_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = dir.path().join("mounts");
+        fs::write(&table, "/dev/a /a ext4 rw 0 0\n").unwrap();
+        let mut monitor = MountMonitor::new(
+            "/".to_owned(),
+            MountSource {
+                table: Some(table.clone()),
+            },
+            String::new(),
+        );
+        assert!(!monitor.refresh(monitor.next));
+        fs::write(table, "/dev/a /a ext4 rw 0 0\n/dev/b /b ext4 rw 0 0\n").unwrap();
+        assert!(monitor.refresh(monitor.next));
+        assert!(!monitor.refresh(monitor.next));
     }
 }
