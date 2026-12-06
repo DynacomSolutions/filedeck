@@ -85,7 +85,10 @@ export function Preview({ node, entry, onEdit, extra }: { node: string; entry: E
   return (
     <div className="pv" role="region" aria-labelledby={heading}>
       <div className="pv-head">
-        <Tip label={entry.path}><h2 id={heading} className="pv-title"><span className="sr-only">Preview of </span>{entry.name}</h2></Tip>
+        <h2 id={heading} className="pv-title">
+          <span className="sr-only">Preview of </span>
+          <Tip label={entry.path} fill><span>{entry.name}</span></Tip>
+        </h2>
         <span className="muted pv-meta">{fmtSize(entry.size)} · {fmtDate(entry.mtime)}</span>
         <span className="pv-acts">
           {onEdit && canEdit(entry) && (

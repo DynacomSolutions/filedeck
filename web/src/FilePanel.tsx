@@ -864,7 +864,10 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
     propsKey !== null ? (
       <div className="pv" role="region" aria-labelledby={paneHeading}>
         <div className="pv-head">
-          <Tip label={propsKey}><h2 id={paneHeading} className="pv-title"><span className="sr-only">Properties of </span>{propsKey === "/" ? `${node}:/` : base(propsKey)}</h2></Tip>
+          <h2 id={paneHeading} className="pv-title">
+            <span className="sr-only">Properties of </span>
+            <Tip label={propsKey} fill><span>{propsKey === "/" ? `${node}:/` : base(propsKey)}</span></Tip>
+          </h2>
           <span className="muted">{propsFor || folderProps ? "Folder" : "Active"}</span>
           {paneExtra}
         </div>
