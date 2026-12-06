@@ -259,46 +259,65 @@ test("Postgres integration: concurrent migration and restricted runtime", {
         });
       });
 
-      await t.test("a no-op auth retry still waits for synchronous replication", async () => {
+      await t.test("a cancelled no-op auth commit retries and reaches a quorum standby", async () => {
         const admin = createPostgresDatabase(loadPostgresConnection(env, "FILEDECK_POSTGRES_TEST_ADMIN_URL"));
-        const { rows: [settings] } = await admin.query<{ synchronous_standby_names: string }>("SHOW synchronous_standby_names");
-        const standbyNames = escapeLiteral(settings!.synchronous_standby_names);
-        const offline = "ANY 1 (filedeck_missing_one, filedeck_missing_two)";
-        const wait = { signal: AbortSignal.timeout(10_000) };
-        let attempt: Promise<void> | undefined;
         try {
-          await admin.query(`ALTER SYSTEM SET synchronous_standby_names = ${escapeLiteral(offline)}`);
-          await admin.query("SELECT pg_reload_conf()");
-          while ((await admin.query("SHOW synchronous_standby_names")).rows[0]?.synchronous_standby_names !== offline) {
-            await delay(25, undefined, wait);
-          }
-          let pid: number | undefined;
-          attempt = assert.rejects(authChangeTransaction(runtime, async (tx) => {
-            const { rows } = await tx.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
-            pid = rows[0]!.pid;
-            return false;
-          }), { message: /revocation not confirmed/, retryable: true });
-          void attempt.catch(() => {});
-
-          while (true) {
-            const { rows: [backend] } = await admin.query(
-              "SELECT wait_event FROM pg_stat_activity WHERE pid = $1", [pid ?? null],
-            );
-            if (backend?.wait_event === "SyncRep") break;
-            await delay(25, undefined, wait);
-          }
-          assert.equal((await admin.query("SELECT pg_cancel_backend($1) AS cancelled", [pid])).rows[0]?.cancelled, true);
-          await attempt;
-        } finally {
+          const { rows: [settings] } = await admin.query<{ synchronous_standby_names: string }>("SHOW synchronous_standby_names");
+          const standbyNames = escapeLiteral(settings!.synchronous_standby_names);
+          const offline = "ANY 1 (filedeck_missing_one, filedeck_missing_two)";
+          const wait = { signal: AbortSignal.timeout(10_000) };
+          let attempt: Promise<void> | undefined;
           try {
+            await admin.query(`ALTER SYSTEM SET synchronous_standby_names = ${escapeLiteral(offline)}`);
+            await admin.query("SELECT pg_reload_conf()");
+            while ((await admin.query("SHOW synchronous_standby_names")).rows[0]?.synchronous_standby_names !== offline) {
+              await delay(25, undefined, wait);
+            }
+            let pid: number | undefined;
+            attempt = assert.rejects(authChangeTransaction(runtime, async (tx) => {
+              const { rows } = await tx.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+              pid = rows[0]!.pid;
+              return false;
+            }), { message: /revocation not confirmed/, retryable: true });
+            void attempt.catch(() => {});
+
+            while (true) {
+              const { rows: [backend] } = await admin.query(
+                "SELECT wait_event FROM pg_stat_activity WHERE pid = $1", [pid ?? null],
+              );
+              if (backend?.wait_event === "SyncRep") break;
+              await delay(25, undefined, wait);
+            }
+            assert.equal((await admin.query("SELECT pg_cancel_backend($1) AS cancelled", [pid])).rows[0]?.cancelled, true);
+            await attempt;
+          } finally {
             await admin.query(`ALTER SYSTEM SET synchronous_standby_names = ${standbyNames}`);
             await admin.query("SELECT pg_reload_conf()");
             await attempt;
-          } finally {
-            await admin.close();
           }
+
+          let retryLsn: string | undefined;
+          const observed: PostgresDatabase = {
+            ...runtime,
+            transaction: (run) => runtime.transaction((tx) => run({
+              async query<Row extends QueryResultRow>(sql: string, values?: unknown[]) {
+                const result = await tx.query<Row>(sql, values);
+                if (sql.includes("pg_logical_emit_message")) retryLsn = result.rows[0]?.pg_logical_emit_message;
+                return result;
+              },
+            })),
+          };
+          assert.equal(await authChangeTransaction(observed, async () => false), false);
+          assert.ok(retryLsn, "The retry must write a WAL record");
+          const { rows: [replica] } = await admin.query<{ flush_lsn: string }>(`
+            SELECT flush_lsn FROM pg_stat_replication
+            WHERE state = 'streaming' AND sync_state = 'quorum' AND flush_lsn >= $1::pg_lsn
+            LIMIT 1
+          `, [retryLsn]);
+          assert.ok(replica, `A quorum standby must flush retry WAL through ${retryLsn}`);
+        } finally {
+          await admin.close();
         }
-        assert.equal(await authChangeTransaction(runtime, async () => false), false);
       });
 
       await t.test("two hubs recover the root switch and delayed revocation preserves its replacement", async () => {
