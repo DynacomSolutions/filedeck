@@ -578,7 +578,7 @@ test("Landlock roots: a grant whose path is changed between its check and its op
 test("bounded maps: epochs for a bounded number of accounts; an account's folders are checked again once its worker has stopped", async () => {
   const fakePool = { stopAccount: async () => {}, list: () => [] } as unknown as WorkerPool;
   let t = 1_000_000;
-  const aw = accountWorkers({ pool: fakePool, accounts: accounts(), spec: async () => assert.fail("not used"), now: () => t });
+  const aw = accountWorkers({ pool: fakePool, accounts: accounts(), spec: async () => assert.fail("not used"), bindingKey: () => Buffer.alloc(32), now: () => t });
   assert.equal(await aw.epoch(sys("first", 5)), null);
   // more accounts than the bound, all within 65 s (a claim lives 60 s, plus 5 s of clock skew): nothing is dropped
   for (let i = 0; i < MAX_ACCOUNTS; i++) assert.equal(await aw.epoch(sys(`n${i}`, 1)), null);
@@ -600,6 +600,20 @@ test("bounded maps: epochs for a bounded number of accounts; an account's folder
     fs.chmodSync(dir, 0o700);
   } finally {
     await specs.close();
+  }
+});
+
+test("ten thousand virtual accounts can bind and prepare a worker", async () => {
+  const pool = { stopAccount: async () => {}, list: () => [] } as unknown as WorkerPool;
+  const aw = accountWorkers({
+    pool, accounts: accounts(), bindingKey: () => Buffer.alloc(32),
+    spec: async (claim, account) => ({ account, key: workerKey(claim) } as WorkerSpec),
+  });
+  for (let i = 0; i < 10_000; i++) {
+    const first = { ...virt(`guest-${i}`, []), runAsAttestation: null };
+    assert.equal(await aw.epoch(first), null);
+    const runAsAttestation = await aw.bindRunAs(first);
+    assert.equal((await aw.specFor({ ...first, runAsAttestation })).key, workerKey(first));
   }
 });
 

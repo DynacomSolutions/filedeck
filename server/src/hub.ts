@@ -48,6 +48,7 @@ import { VaultSwitch, registerPeerRoutes, registerReadyz } from "./vault-switch.
 import { StreamDrain } from "./hub-ready.ts";
 import { isPasswordRoute, proxyWithVault, registerVaultRoutes } from "./vault-proxy.ts";
 import { Accounts, AuthDb, bootstrapAdmin } from "./auth/store.ts";
+import { RUN_AS_ATTESTATION, RUN_AS_HEADER, RUN_AS_PROBE } from "./auth/run-as.ts";
 import { Sessions } from "./auth/sessions.ts";
 import { Challenges } from "./auth/sshkey.ts";
 import { LoginLimiter } from "./auth/limiter.ts";
@@ -89,7 +90,7 @@ export interface Target {
 /** The header the hub sets for the agent with the client address it saw itself; any copy a client sends is dropped. */
 export const CLIENT_HEADER = "x-filedeck-client";
 /** The client's copies of these are dropped: the hub sets its own (the user header is signed per node, see withAgentToken). */
-const HOP = new Set([CLIENT_HEADER, USER_HEADER, MOUNT_SAMPLE_HEADER, "connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "proxy-authorization", "proxy-authenticate", "host", "content-length"]);
+const HOP = new Set([CLIENT_HEADER, USER_HEADER, RUN_AS_HEADER, MOUNT_SAMPLE_HEADER, "connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "proxy-authorization", "proxy-authenticate", "host", "content-length"]);
 
 /** A copy of `init` without a Cookie header. */
 function withoutCookie(init: RequestInit | undefined): RequestInit {
@@ -404,6 +405,8 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
       auth.sessions.asRootOf(id.asRootSession) === id.asRootUntil && cfg.admins.includes(id.name) && auth.accounts.epochOf("sys", id.name) === id.epoch && now < id.asRootUntil
     );
   };
+  const bindingUnavailable = () => Response.json({ error: "local account binding unavailable" }, { status: 503 });
+  const accountChanged = () => Response.json({ error: "account changed" }, { status: 401 });
   // Every call to an agent names the person behind it (with auth on, a call with nobody behind it throws). Only the open
   // probes go out without a user header: they carry no data and are made for nobody in particular.
   // With auth on the client's cookie (its session) never goes to an agent, whatever path built the headers.
@@ -412,9 +415,49 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     if (cfg.auth && isAgentAuthPath(rest)) return Promise.reject(new Error("the agents' sign-in routes are not forwarded"));
     if (cfg.auth) init = withoutCookie(init);
     if (isOpenProbe(rest)) return userContext.exit(() => agentFetch(n.url + rest, withAgentToken(init, cfg.agentToken, n.name)));
-    const p = agentFetch(n.url + rest, withAgentToken(init, cfg.agentToken, n.name, cfg.auth, asRootOk, storageGroups));
+    const send = (binding?: string) => agentFetch(n.url + rest, withAgentToken(init, cfg.agentToken, n.name, cfg.auth, asRootOk, storageGroups, binding));
     // (a call under act as root is counted until it settles, so switching off can wait for a job that is still being started)
     const id = currentUser();
+    if (auth && id?.kind === "virt") {
+      const accounts = auth.accounts;
+      const bound = async () => {
+        let binding: string | null | undefined;
+        try {
+          binding = accounts.runAsBinding(id.name, n.name, id.epoch);
+        } catch {
+          return bindingUnavailable();
+        }
+        if (binding === undefined) return accountChanged();
+        if (binding !== null) return send(binding);
+        // A first request can have a streamed body. Resolve and save its binding before sending any of it.
+        const probe = await agentFetch(n.url + RUN_AS_PROBE, withAgentToken({ signal: init?.signal }, cfg.agentToken, n.name, true, asRootOk, false, null));
+        if (!probe.ok) {
+          if (probe.status === 403 && normaliseAgentPath(rest) === CLEANUP_RECENT_PATH) {
+            void probe.body?.cancel();
+            return Response.json({ error: "no access to this machine" }, { status: 403 });
+          }
+          return probe;
+        }
+        const offered = probe.headers.get(RUN_AS_HEADER);
+        void probe.body?.cancel();
+        if (probe.status === 200 && offered === null) return send(); // older agents answer with their usual node info
+        if (probe.status !== 204 || offered === null || !RUN_AS_ATTESTATION.test(offered)) return bindingUnavailable();
+        try {
+          binding = accounts.bindRunAs(id.name, n.name, id.epoch, offered);
+        } catch {
+          // A concurrent first request can have saved the binding before this hub lost write access.
+          try {
+            binding = accounts.runAsBinding(id.name, n.name, id.epoch);
+          } catch {
+            return bindingUnavailable();
+          }
+        }
+        if (binding === null) return bindingUnavailable();
+        return binding === undefined ? accountChanged() : send(binding);
+      };
+      return bound();
+    }
+    const p = send();
     if (id?.kind === "sys" && id.asRootUntil !== undefined && asRootOk(id)) rootCalls.track(RootCalls.key(id.name, id.asRootUntil), p);
     return p;
   };

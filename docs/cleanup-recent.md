@@ -2,9 +2,20 @@
 
 Use `GET /api/cleanup/recent?node=<name>` on the hub. With sign-in on, the account needs administrator rights or a grant for `/` on the node.
 HTTP 403 means access denied. The hub or agent returns a JSON object with an `error` string.
-For example, the body can be `{"error":"no access to this machine"}` or `{"error":"no account on this machine"}`.
+When the hub or agent refuses access to the node, the body is `{"error":"no access to this machine"}`.
 Use the HTTP status to show the access denied state.
 Sharing tokens and scoped API tokens cannot read this route. If the agent is unreachable, the hub returns HTTP 502 with an error in JSON.
+
+With an updated hub and TypeScript agent, the first request for a virtual account binds its local UID for that node and account epoch.
+The agent signs the binding with HMAC-SHA256. The hub saves it in the account store before it forwards the request.
+The agent compares the binding with the current UID in constant time. A different UID gives HTTP 403.
+A hub with read-only access to the store returns HTTP 503 for first use. Requests with saved bindings continue.
+
+The agent keeps its node key in `run-as/` under `FILEDECK_INDEX_DIR`, with mode `0600`.
+Without an index directory, it uses the job store directory or `~/.local/state/filedeck`.
+Keep that directory on persistent storage. The key must stay private.
+If the key is lost or rotated, saved bindings fail with HTTP 403. Advance the account epoch to allow a new binding.
+Older agents ignore the added claim field. For older hubs, the TypeScript agent keeps a limited set of recent bindings in memory.
 
 On an agent, use `GET /api/cleanup/recent` with the usual agent credentials.
 Both routes accept `sinceMs` (inclusive Unix time in milliseconds) and `limit` (a positive integer).

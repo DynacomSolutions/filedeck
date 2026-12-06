@@ -10,6 +10,7 @@ import { test, type TestContext } from "node:test";
 import { serve } from "@hono/node-server";
 import { createAgent } from "../src/agent.ts";
 import { signClaim, USER_HEADER } from "../src/auth/identity.ts";
+import { RUN_AS_HEADER, RUN_AS_PROBE } from "../src/auth/run-as.ts";
 import { CLEANUP_RECENT_PATH, cleanupRecent, openCheckedCleanupFile, openCleanupFile } from "../src/cleanup-recent.ts";
 import { loadConfig } from "../src/config.ts";
 import { createHub } from "../src/hub.ts";
@@ -396,32 +397,60 @@ test("agent cleanup requires a current local account for a whole-node virtual gr
   assert.equal((await request()).status, 403);
 });
 
-test("agent cleanup keeps the first local UID after epoch cache eviction", async (t) => {
+test("agent cleanup keeps the bound UID across cache eviction and agent restart", async (t) => {
   let now = Date.now();
   t.mock.method(Date, "now", () => now);
   const root = await rootDir(t);
   const local = { alice: { uid: 1001 } };
-  const app = createAgent(loadConfig({ FILEDECK_ROOT: root, FILEDECK_NODE: "fixture", FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: AGENT_TOKEN }),
-    () => {}, { accounts: fakeResolver(local) });
-  t.after(() => (app as unknown as { close(): Promise<void> }).close());
-  const request = (claim: Parameters<typeof signClaim>[0]) => app.request(CLEANUP_RECENT_PATH, {
+  const state = path.join(root, "state");
+  const cfg = loadConfig({ FILEDECK_ROOT: root, FILEDECK_INDEX_DIR: state, FILEDECK_NODE: "fixture", FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: AGENT_TOKEN });
+  const start = () => createAgent(cfg, () => {}, { accounts: fakeResolver(local) });
+  let app = start();
+  const close = () => (app as unknown as { close(): Promise<void> }).close();
+  t.after(close);
+  const request = (claim: Parameters<typeof signClaim>[0], route = CLEANUP_RECENT_PATH) => app.request(route, {
     headers: {
       authorization: `Bearer ${AGENT_TOKEN}`,
       [USER_HEADER]: signClaim(claim, AGENT_TOKEN),
     },
   });
-  const reader = (epoch: number) => request({
-    kind: "virt", name: "reader", runAs: "alice", grants: [{ path: "/", write: false }], epoch, iat: now,
-  });
-
-  assert.equal((await reader(1)).status, 200);
+  const reader = (epoch: number, runAsAttestation: string | null, route?: string) => request({
+    kind: "virt", name: "reader", runAs: "alice", grants: [{ path: "/", write: false }], epoch, iat: now, runAsAttestation,
+  }, route);
+  const bind = async (epoch: number) => {
+    const response = await reader(epoch, null, RUN_AS_PROBE);
+    assert.equal(response.status, 204);
+    const binding = response.headers.get(RUN_AS_HEADER);
+    assert.ok(binding);
+    return binding;
+  };
+  assert.equal((await reader(1, null)).status, 401, "a probe claim cannot read cleanup");
+  const binding = await bind(1);
+  const keyDir = path.join(state, "run-as");
+  const files = await fs.readdir(keyDir);
+  assert.equal(files.length, 1);
+  const keyFile = path.join(keyDir, files[0]!);
+  assert.equal((await fs.stat(keyFile)).mode & 0o777, 0o600);
+  assert.equal((await reader(1, binding)).status, 200);
   now += 66_000;
   for (let i = 0; i < MAX_ACCOUNTS; i++) {
     assert.equal((await request({ kind: "sys", name: `other-${i}`, epoch: 1, iat: now })).status, 403);
   }
   local.alice.uid = 1002;
-  assert.equal((await reader(1)).status, 403);
-  assert.equal((await reader(2)).status, 200);
+  assert.equal((await reader(1, binding)).status, 403);
+  await close();
+  app = start();
+  const denied = await reader(1, binding);
+  assert.equal(denied.status, 403);
+  assert.deepEqual(await denied.json(), { error: "no access to this machine" });
+  local.alice.uid = 1001;
+  assert.equal((await reader(1, binding)).status, 200, "restart keeps the same key");
+  await close();
+  await fs.unlink(keyFile);
+  app = start();
+  assert.equal((await reader(1, binding)).status, 403, "losing the key cannot rebind the same epoch");
+  local.alice.uid = 1002;
+  assert.equal((await reader(2, await bind(2))).status, 200, "the next epoch can bind the new UID and key");
 });
 
 test("agent cleanup stops a read when a newer claim epoch arrives", { timeout: 5000 }, async (t) => {
@@ -468,6 +497,68 @@ test("agent cleanup stops a read when a newer claim epoch arrives", { timeout: 5
   assert.equal(rotationOpens, 0);
 });
 
+test("the hub keeps the first run-as binding across restarts and only needs writes for first use", async (t) => {
+  const root = await rootDir(t);
+  const local = { alice: { uid: 1001 } };
+  const app = createAgent(loadConfig({
+    FILEDECK_ROOT: root, FILEDECK_INDEX_DIR: path.join(root, "agent-state"), FILEDECK_NODE: "fixture",
+    FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: AGENT_TOKEN,
+  }), () => {}, { accounts: fakeResolver(local) });
+  let probes = 0;
+  let reads = 0;
+  const server = await new Promise<ReturnType<typeof serve>>((resolve) => {
+    const listening = serve({ hostname: "127.0.0.1", port: 0, fetch: (req) => {
+      const { pathname } = new URL(req.url);
+      if (pathname === RUN_AS_PROBE) probes++;
+      if (pathname === CLEANUP_RECENT_PATH) reads++;
+      return app.fetch(req);
+    } }, () => resolve(listening));
+  });
+  t.after(async () => {
+    server.close();
+    if ("closeAllConnections" in server) server.closeAllConnections();
+    await (app as unknown as { close(): Promise<void> }).close();
+  });
+  const start = () => createHub(loadConfig({
+    FILEDECK_MODE: "hub", FILEDECK_STATIC: root, FILEDECK_AUTH: "on", FILEDECK_AUTH_FILE: path.join(root, "auth.sqlite"),
+    FILEDECK_AGENT_TOKEN: AGENT_TOKEN, NODES: `fixture=http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+  }), undefined, () => {});
+  let hub = start();
+  t.after(() => hub.close());
+  const cookies = new Map<string, string>();
+  for (const name of ["bound", "unbound"]) {
+    hub.auth!.accounts.create({ name, admin: false, nodes: { fixture: { runAs: "alice", grants: [{ path: "/", write: false }] } } });
+    cookies.set(name, "__Host-filedeck=" + hub.auth!.sessions.create("virt", name));
+  }
+  // The HA store makes session touches optional. Skip them on this SQLite-only branch to isolate the binding write.
+  const read = (name: string) => hub.request(CLEANUP_RECENT_PATH + "?node=fixture", {
+    headers: { cookie: cookies.get(name)!, "x-filedeck-background": "1" },
+  });
+  const first = await read("bound");
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.has(RUN_AS_HEADER), false);
+  const binding = hub.auth!.accounts.runAsBinding("bound", "fixture", 0);
+  assert.equal(typeof binding, "string");
+  assert.deepEqual([probes, reads], [1, 1]);
+  await hub.close();
+  hub = start();
+  assert.equal(hub.auth!.accounts.runAsBinding("bound", "fixture", 0), binding);
+  hub.auth!.db.db.exec("PRAGMA query_only = ON");
+  try {
+    assert.equal((await read("bound")).status, 200);
+    assert.equal((await read("unbound")).status, 503);
+    assert.deepEqual([probes, reads], [2, 2], "the fenced hub can only dispatch the bound request");
+    local.alice.uid = 1002;
+    const denied = await read("bound");
+    assert.equal(denied.status, 403);
+    assert.deepEqual(await denied.json(), { error: "no access to this machine" });
+    assert.equal(probes, 2, "a mismatch never asks for a replacement binding");
+  } finally {
+    hub.auth!.db.db.exec("PRAGMA query_only = OFF");
+  }
+  assert.equal((await read("unbound")).status, 200);
+});
+
 test("the hub forwards only cleanup options, excludes scoped tokens and isolates an unreachable agent", async (t) => {
   const root = await rootDir(t);
   const seen: string[] = [];
@@ -475,6 +566,7 @@ test("the hub forwards only cleanup options, excludes scoped tokens and isolates
     const server = serve({
       hostname: "127.0.0.1", port: 0,
       fetch: (req) => {
+        if (new URL(req.url).pathname === RUN_AS_PROBE) return Response.json({ node: "fixture" });
         if (new URL(req.url).pathname !== CLEANUP_RECENT_PATH) return new Response(null, { status: 404 });
         seen.push(new URL(req.url).search);
         assert.equal(req.headers.get("authorization"), `Bearer ${AGENT_TOKEN}`);

@@ -1,4 +1,5 @@
 import { createHmac, hkdfSync, timingSafeEqual } from "node:crypto";
+import { RUN_AS_ATTESTATION } from "./run-as.ts";
 
 /** A path a virtual account may use on one node, and whether it may change it. */
 export interface Grant {
@@ -38,6 +39,8 @@ export interface UserClaim {
   /** The hub grants access to node diagnostics. */
   admin?: true;
   runAs?: string;
+  /** Null requests a first-use attestation. Omitted by older hubs. */
+  runAsAttestation?: string | null;
   grants?: Grant[];
   /** The hub authorised this call to read machine-wide storage totals. */
   storageGroups?: true;
@@ -105,6 +108,8 @@ export function verifyClaim(value: string, agentToken: string, now: number): Use
     if (c.storageGroups !== undefined && c.storageGroups !== true) return null;
     if (c.storageView !== undefined && (c.storageView !== true || c.storageGroups !== undefined)) return null;
     if (c.admin !== undefined && c.admin !== true) return null;
+    if (c.runAsAttestation !== undefined && (c.kind !== "virt" || (c.runAsAttestation !== null &&
+      (typeof c.runAsAttestation !== "string" || !RUN_AS_ATTESTATION.test(c.runAsAttestation))))) return null;
     // Only system accounts can set `asRoot`, and only to `true`.
     if (c.asRoot !== undefined && (c.asRoot !== true || c.kind !== "sys")) return null;
     // and its end, a number after the issue time, goes with it: neither without the other

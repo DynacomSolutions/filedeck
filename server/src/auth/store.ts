@@ -50,6 +50,13 @@ export class AuthDb {
         public_key TEXT NOT NULL,
         PRIMARY KEY (name, public_key)
       );
+      CREATE TABLE IF NOT EXISTS account_run_as (
+        name TEXT NOT NULL,
+        node TEXT NOT NULL,
+        epoch INTEGER NOT NULL,
+        attestation TEXT NOT NULL,
+        PRIMARY KEY (name, node)
+      );
       CREATE TABLE IF NOT EXISTS sys_users (
         name TEXT PRIMARY KEY,
         epoch INTEGER NOT NULL DEFAULT 0
@@ -206,6 +213,27 @@ export class Accounts {
     return r ? record(r) : undefined;
   }
 
+  /** Undefined means the account or epoch is stale. Null means first use on this node. */
+  runAsBinding(name: string, node: string, epoch: number): string | null | undefined {
+    const row = this.db.prepare(`
+      SELECT binding.attestation FROM accounts a
+      LEFT JOIN account_run_as binding ON binding.name = a.name AND binding.node = ? AND binding.epoch = a.epoch
+      WHERE a.name = ? AND a.epoch = ?
+    `).get(node, name, epoch) as { attestation: string | null } | undefined;
+    return row?.attestation;
+  }
+
+  /** Keep the first attestation committed for this node and epoch. A concurrent caller uses the winner. */
+  bindRunAs(name: string, node: string, epoch: number, attestation: string): string | undefined {
+    this.db.prepare(`
+      INSERT INTO account_run_as (name, node, epoch, attestation)
+      SELECT name, ?, epoch, ? FROM accounts WHERE name = ? AND epoch = ?
+      ON CONFLICT (name, node) DO UPDATE SET epoch = excluded.epoch, attestation = excluded.attestation
+      WHERE account_run_as.epoch < excluded.epoch
+    `).run(node, attestation, name, epoch);
+    return this.runAsBinding(name, node, epoch) ?? undefined;
+  }
+
   /** Every virtual account, ordered by name. */
   list(): AccountRecord[] {
     const rows = this.db.prepare("SELECT name, password_hash, admin, epoch, nodes FROM accounts ORDER BY name").all() as unknown as AccountRow[];
@@ -276,6 +304,7 @@ export class Accounts {
         .prepare("INSERT INTO retired_accounts (name, epoch) VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET epoch = max(epoch, excluded.epoch)")
         .run(name, r.epoch + 1);
       this.db.prepare("DELETE FROM account_keys WHERE name = ?").run(name);
+      this.db.prepare("DELETE FROM account_run_as WHERE name = ?").run(name);
       this.db.prepare("DELETE FROM accounts WHERE name = ?").run(name);
     });
   }

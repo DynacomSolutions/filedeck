@@ -62,6 +62,7 @@ import { iotracePath } from "./pressure/helper.ts";
 import { pressureMetricLines, registerPressureRoutes } from "./pressure/routes.ts";
 import { LoopHealth } from "./loop-health.ts";
 import { APP_VERSION } from "./version.ts";
+import { runAsKey } from "./auth/run-as.ts";
 
 export interface AgentOptions {
   /** the account lookup (sign-in on); default: `makeResolver` */
@@ -121,7 +122,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
     // stopped, its account's thumbnail cache is emptied)
     pool = new WorkerPool({ max: cfg.maxWorkers, idleMs: cfg.workerIdleMs, start: opts.startWorker, rootHandler: rootRequests(cfg), onStopped: (s) => ws.stopped(s), beforeStart: (s) => ws.emptied(s.account.uid) });
     // (one set of account rules, epochs included, for the gate and for the root routes that reach a worker)
-    workers = accountWorkers({ pool, accounts, spec: specs.spec });
+    workers = accountWorkers({ pool, accounts, spec: specs.spec, bindingKey: runAsKey(cfg.indexDir || (cfg.jobsFile && path.dirname(cfg.jobsFile)), cfg.node) });
     void sandboxInfo().then((i) =>
       console.error(
         landlockForVirtual(i)
@@ -188,7 +189,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
       if ("error" in report) return c.json(report, 400);
       return c.json(report, 200, { "cache-control": "no-store" });
     } catch (error) {
-      if (read?.signal.aborted || !current()) return denied();
+      if (read?.signal.aborted || !current() || (error instanceof GateAnswer && error.res.status === 403)) return denied();
       throw error;
     } finally {
       read?.done();
