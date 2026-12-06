@@ -83,6 +83,8 @@ const postgres: Backend = {
   },
   async reset() {
     for (const s of stores.splice(0)) await s.close();
+    // each test opens its own pools: close them, so the server does not run out of connections
+    for (const old of dbs.splice(0)) await old.close().catch(() => undefined);
     const db = admin();
     for (const table of ["hub_jobs", "push_subs", "push_sent"]) await db.query(`DELETE FROM filedeck.${table}`);
   },
@@ -393,9 +395,10 @@ test("postgres: the running mark of an item is in the database before its file w
   await nap(600);
   assert.deepEqual(node.calls, [], "no file work while the mark is unconfirmed");
   cut.state.down = false;
-  await until(() => node.calls.includes("copy /f1"), "item 1 starts");
+  await until(() => marks.length > 0, "item 1 starts");
   assert.ok(marks[0]?.startsWith("r"), `item 1 was marked running when its file work started: ${marks[0]}`);
   await finish(a, id);
+  assert.equal(marks.length, 2);
   assert.equal(marks[1]?.startsWith("dr"), true, `item 2: ${marks[1]}`);
 });
 
