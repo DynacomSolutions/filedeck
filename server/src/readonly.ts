@@ -307,6 +307,6 @@ export function sqliteWriteFence(file: string) {
   return {
     admission,
     allowsWrites: () => admission.allowsWrites(),
-    drained: () => admission.drained(),
+    drained: (files: readonly string[]) => admission.drained(files),
   };
 }

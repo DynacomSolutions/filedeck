@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { chmodSync, chownSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
@@ -142,15 +143,15 @@ test("the cutover waits for a SQLite transaction paused across the fence", async
     db.exec("BEGIN IMMEDIATE");
     db.prepare("INSERT INTO data VALUES (1)").run();
     publish("fenced\n");
-    assert.equal(controller.drained(), false);
+    assert.equal(controller.drained([file("store")]), false);
     db.exec(finish);
-    while (!controller.drained()) await delay(5, undefined, { signal: t.signal });
+    while (!controller.drained([file("store")])) await delay(5, undefined, { signal: t.signal });
     assert.throws(() => db.prepare("INSERT INTO data VALUES (2)").run(), SqliteWriteUnavailable);
     assert.deepEqual(db.prepare("SELECT value FROM data").all().map(({ value }) => value), [1]);
     publish("sqlite-writable\n");
   }
   publish("unknown\n");
-  assert.equal(controller.drained(), false);
+  assert.equal(controller.drained([file("store")]), false);
   assert.throws(() => db.exec("DELETE FROM data"), SqliteWriteUnavailable);
 });
 
@@ -166,10 +167,10 @@ test("the fence rejects the first write of a deferred SQLite transaction", async
   db.exec("BEGIN");
   assert.deepEqual(db.prepare("SELECT * FROM data").all(), []);
   publish("fenced\n");
-  assert.equal(controller.drained(), false);
+  assert.equal(controller.drained([file("store")]), false);
   assert.throws(() => insert.run(), SqliteWriteUnavailable);
   db.exec("COMMIT");
-  while (!controller.drained()) await delay(5, undefined, { signal: t.signal });
+  while (!controller.drained([file("store")])) await delay(5, undefined, { signal: t.signal });
   assert.deepEqual(db.prepare("SELECT * FROM data").all(), []);
 });
 
@@ -183,8 +184,8 @@ test("SQLite data and WAL bytes stay unchanged after the final snapshot", { time
   const read = db.prepare("SELECT value FROM data");
   assert.equal(existsSync(file("store-wal")), true);
   publish("fenced\n");
-  assert.equal(controller.drained(), false);
-  while (!controller.drained()) await delay(5, undefined, { signal: t.signal });
+  assert.equal(controller.drained([file("store")]), false);
+  while (!controller.drained([file("store")])) await delay(5, undefined, { signal: t.signal });
   const hash = () => ["store", "store-wal", "store-shm"].map((name) => existsSync(file(name))
     ? createHash("sha256").update(readFileSync(file(name))).digest("hex") : undefined);
   const snapshot = hash();
@@ -209,7 +210,7 @@ test("fenced readers see commits in a retained WAL without changing its bytes", 
   assert.deepEqual(reader.prepare("SELECT value FROM data").all(), []);
   db.exec("INSERT INTO data VALUES (1)");
   publish("fenced\n");
-  while (!controller.drained()) await delay(5, undefined, { signal: t.signal });
+  while (!controller.drained([file("store")])) await delay(5, undefined, { signal: t.signal });
   const wal = readFileSync(file("store-wal"));
   const database = readFileSync(file("store"));
   const restarted = openHubSqlite(file("store"), { ...access, readOnly: true });
@@ -218,6 +219,59 @@ test("fenced readers see commits in a retained WAL without changing its bytes", 
   db.close();
   assert.deepEqual(readFileSync(file("store-wal")), wal);
   assert.deepEqual(readFileSync(file("store")), database);
+});
+
+
+test("a hot rollback journal blocks SQLite drain and fenced reads", (t) => {
+  const { file, publish } = fenceFixture(t);
+  const store = file("store");
+  const controller = sqliteWriteFence(file("state"));
+  const access = { admission: controller.admission, readOnly: true };
+  const clean = new DatabaseSync(store);
+  clean.exec("CREATE TABLE data (value BLOB); INSERT INTO data VALUES (zeroblob(32768))");
+  clean.close();
+
+  publish("fenced\n");
+  assert.equal(controller.drained([store]), true);
+  openHubSqlite(store, access).close();
+
+  publish("sqlite-writable\n");
+  const crashed = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    import { DatabaseSync } from "node:sqlite";
+    const db = new DatabaseSync(process.argv[1]);
+    db.exec("PRAGMA cache_size = 1; BEGIN; UPDATE data SET value = randomblob(32768)");
+    process.exit(0);
+  `, store], { encoding: "utf8", timeout: 5000 });
+  assert.ifError(crashed.error);
+  assert.equal(crashed.status, 0, crashed.stderr);
+
+  const journal = readFileSync(`${store}-journal`);
+  assert.equal(journal.subarray(0, 8).toString("hex"), "d9d505f920a163d7");
+  assert.equal(existsSync(`${store}-wal`), false);
+  const database = readFileSync(store);
+  publish("fenced\n");
+  assert.equal(controller.drained([store]), false);
+  assert.throws(() => openHubSqlite(store, access), /rollback journal requires recovery/);
+  assert.deepEqual(readFileSync(store), database);
+  assert.deepEqual(readFileSync(`${store}-journal`), journal);
+});
+
+test("WAL frames without an index block SQLite drain and fenced reads", (t) => {
+  const { file, publish } = fenceFixture(t);
+  const store = file("store");
+  const controller = sqliteWriteFence(file("state"));
+  const access = { admission: controller.admission, readOnly: true };
+  const writer = new DatabaseSync(store);
+  writer.exec("PRAGMA journal_mode = WAL; CREATE TABLE data (value integer)");
+  const wal = readFileSync(`${store}-wal`);
+  writer.close();
+
+  writeFileSync(`${store}-wal`, wal);
+  assert.equal(existsSync(`${store}-shm`), false);
+  publish("fenced\n");
+  assert.equal(controller.drained([store]), false);
+  assert.throws(() => openHubSqlite(store, access), /WAL has frames but no index/);
+  assert.deepEqual(readFileSync(`${store}-wal`), wal);
 });
 
 test("drain waits for a running delete and its durable checkpoint", { timeout: 5000 }, async (t) => {
@@ -258,12 +312,12 @@ test("drain waits for a running delete and its durable checkpoint", { timeout: 5
   const checkpoint = () => JSON.parse(store.get(id, "ops")!.view);
   assert.equal(checkpoint()._p.c, "rp");
   publish("fenced\n");
-  assert.equal(controller.drained(), false);
+  assert.equal(controller.drained([file("jobs.sqlite")]), false);
   assert.equal(existsSync(file("first")), true);
   assert.throws(() => store.put(store.get(id, "ops")!), SqliteWriteUnavailable);
   finish();
 
-  while (!controller.drained()) await delay(5, undefined, { signal: t.signal });
+  while (!controller.drained([file("jobs.sqlite")])) await delay(5, undefined, { signal: t.signal });
   assert.equal(queue.get(id)?.state, "paused");
   assert.equal(checkpoint()._p.c, "dp");
   assert.equal(checkpoint().progress.entries, 1);
@@ -319,8 +373,8 @@ test("the fence aborts a paused cross-node upload before drain", { timeout: 5000
   assert.equal(queue.pause(id)?.state, "paused");
   assert.equal(signal.aborted, false);
   publish("fenced\n");
-  assert.equal(controller.drained(), false);
-  while (!controller.drained()) await delay(5, undefined, { signal: t.signal });
+  assert.equal(controller.drained([file("jobs.sqlite")]), false);
+  while (!controller.drained([file("jobs.sqlite")])) await delay(5, undefined, { signal: t.signal });
   assert.equal(signal.aborted, true);
   assert.equal(store.get(id, "ops")?.state, "failed");
   assert.match(queue.get(id)?.error ?? "", /Retry after cutover/);
@@ -399,7 +453,7 @@ test("signed-in reads use all five SQLite stores during the fence and after rest
   now += 65_000;
   publish("fenced\n");
   const controller = sqliteWriteFence(file("state"));
-  while (!controller.drained()) await delay(5, undefined, { signal: t.signal });
+  while (!controller.drained([cfg.vaultFile!, cfg.authFile, cfg.diskHistoryFile!, cfg.jobsFile!, cfg.pushFile])) await delay(5, undefined, { signal: t.signal });
   const read = async () => {
     assert.equal((await request("/readyz")).status, 200);
     const me = await request("/api/auth/me");

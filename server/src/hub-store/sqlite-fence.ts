@@ -1,15 +1,43 @@
-import { existsSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readSync, statSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 
 export class SqliteWriteUnavailable extends Error {
-  constructor() {
-    super("Hub storage is read-only");
+  constructor(message = "Hub storage is read-only") {
+    super(message);
   }
 }
 
 export function sqliteWriteUnavailable(): Response {
   return Response.json({ error: "Hub storage is read-only" }, { status: 503, headers: { "Retry-After": "5" } });
+}
+
+const JOURNAL_MAGIC = Buffer.from("d9d505f920a163d7", "hex");
+const WAL_HEADER_BYTES = 32;
+
+function hasHotJournal(file: string): boolean {
+  let fd: number;
+  try {
+    fd = openSync(`${file}-journal`, constants.O_RDONLY | constants.O_NONBLOCK);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+  try {
+    if (!fstatSync(fd).isFile()) throw new SqliteWriteUnavailable("SQLite rollback journal is not a regular file");
+    const header = Buffer.alloc(JOURNAL_MAGIC.length);
+    return readSync(fd, header) === header.length && header.equals(JOURNAL_MAGIC);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function hasWalFrames(file: string): boolean {
+  return (statSync(`${file}-wal`, { throwIfNoEntry: false })?.size ?? 0) > WAL_HEADER_BYTES;
+}
+
+function hasWalIndex(file: string): boolean {
+  return statSync(`${file}-shm`, { throwIfNoEntry: false })?.isFile() === true;
 }
 
 type Release = () => void;
@@ -112,9 +140,10 @@ export class SqliteWriteAdmission {
     const exclusive = this.tryLock(registry);
     if (exclusive) {
       try {
+        if (hasHotJournal(file)) throw new SqliteWriteUnavailable("SQLite rollback journal requires recovery");
         // A reader can keep a committed WAL in place after the last writer closes.
-        if (existsSync(`${file}-wal`)) {
-          if (!existsSync(`${file}-shm`)) throw new SqliteWriteUnavailable();
+        if (hasWalFrames(file)) {
+          if (!hasWalIndex(file)) throw new SqliteWriteUnavailable("SQLite WAL has frames but no index");
           return new DatabaseSync(file, { readOnly: true });
         }
         // SQLite can create WAL sidecars on a read-only open of a WAL-mode file.
@@ -130,6 +159,7 @@ export class SqliteWriteAdmission {
     if (!shared) throw new SqliteWriteUnavailable();
     let reader: DatabaseSync | undefined;
     try {
+      if (hasHotJournal(file)) throw new SqliteWriteUnavailable("SQLite rollback journal requires recovery");
       reader = new DatabaseSync(file, { readOnly: true });
       reader.exec("PRAGMA busy_timeout = 1000; SELECT count(*) FROM sqlite_schema");
       return reader;
@@ -142,15 +172,16 @@ export class SqliteWriteAdmission {
   }
 
   /** Call only after publishing the fence. An unknown state cannot attest to a drain. */
-  drained(): boolean {
-    if (this.state() !== "fenced\n") return false;
+  drained(files: readonly string[]): boolean {
+    if (this.state() !== "fenced\n" || files.length === 0) return false;
     const lock = this.tryLock(this.file);
     if (!lock) return false;
     try {
       const writers = this.tryLock(`${this.file}.writers`);
       if (!writers) return false;
       try {
-        return this.state() === "fenced\n";
+        return this.state() === "fenced\n" && files.every((file) =>
+          file === ":memory:" || (!hasHotJournal(file) && (!hasWalFrames(file) || hasWalIndex(file))));
       } finally {
         writers.close();
       }

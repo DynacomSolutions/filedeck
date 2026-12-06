@@ -247,9 +247,13 @@ The controller publishes `sqlite-writable\n` or `fenced\n` by atomic replacement
 Missing or unknown state denies writes, including on restart.
 Keep both companion files at the same paths and inodes while any hub runs.
 The files are `<fence-file>.lock.sqlite` and `<fence-file>.lock.sqlite.writers`.
-The controller must get a successful `sqliteWriteFence(file).drained()` result before it records the final write sequence.
+The controller must pass the configured paths for all five stores to `sqliteWriteFence(file).drained(storeFiles)`.
+Require a successful result before you record the final write sequence.
 Every admitted writer holds the companion lock through commit or rollback. Each writable connection holds a shared lock on the writer registry until it closes.
 The controller must acquire both locks in exclusive mode before it confirms the drain.
+A hot rollback journal or a WAL with frames and no index blocks the drain and fenced reads.
+Keep the database and sidecars together. Abort the cutover through the confirmed pre-flip abort procedure.
+Run SQLite recovery only after you confirm that SQLite can write again. Repeat the drain before you take a new snapshot.
 Hub file jobs retain the lock until the admitted agent mutation returns and SQLite records its checkpoint.
 Jobs pause before the next agent request when the fence closes. The controller reports a pending drain while that work or its checkpoint remains active.
 Use a volume with working SQLite file locks. Restart any hub started in read-only mode after a confirmed return to SQLite writes.
