@@ -90,7 +90,9 @@ Through the writable pooler as the FileDeck runtime login, check that `synchrono
 The tenant guard resets unsafe database and role overrides. It cannot detect per-transaction overrides (`infra/databases/README.md:360-366`).
 If FileDeck bypasses synchronous commit, correct the database or role default and remove unsafe transaction overrides before cutover.
 If standby membership or quorum is wrong, correct the cluster settings before cutover.
-Acknowledge logout and other auth changes only after the synchronous commit succeeds. Require proof that the promoted primary contains those commits. If the quorum cannot prove this, keep authentication closed.
+Acknowledge logout and other auth changes only after the synchronous commit succeeds.
+A cancelled replication wait returns a retryable error. Retry the requested change until PostgreSQL confirms a synchronous commit.
+A retry writes a WAL record even if the primary already applied the change. Require proof that the promoted primary contains those commits. If the quorum cannot prove this, keep authentication closed.
 
 > The default of 15 s made the switchover of 18 Nov 2026 19:51 UTC pause writes for 30.4 s, although CNPG switched in about 13 s.
 

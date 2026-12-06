@@ -12,6 +12,9 @@ export async function authChangeTransaction<T>(db: PostgresDatabase, run: (tx: P
     const value = await run(tx);
     await checkPostgresAuthDurability(tx);
     await tx.query("SET LOCAL client_min_messages = warning");
+    // A retry can find the revocation already applied on the primary.
+    // Write a WAL record so even a no-op must wait for synchronous replication.
+    await tx.query("SELECT pg_logical_emit_message(true, 'filedeck.auth_commit', ''::text)");
     return value;
   });
   await checkPostgresAuthDurability(db);

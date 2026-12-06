@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { escapeIdentifier, type QueryResultRow } from "pg";
+import { setTimeout as delay } from "node:timers/promises";
+import { escapeIdentifier, escapeLiteral, type QueryResultRow } from "pg";
 import { ShareTokens } from "../../src/api-token.ts";
 import { loadPostgresConnection } from "../../src/config.ts";
 import { authChangeTransaction, postgresRootSwitches } from "../../src/hub-store/postgres-auth.ts";
@@ -256,6 +257,48 @@ test("Postgres integration: concurrent migration and restricted runtime", {
           const { rows } = await tx.query("SHOW synchronous_commit");
           assert.deepEqual(rows, [{ synchronous_commit: "on" }]);
         });
+      });
+
+      await t.test("a no-op auth retry still waits for synchronous replication", async () => {
+        const admin = createPostgresDatabase(loadPostgresConnection(env, "FILEDECK_POSTGRES_TEST_ADMIN_URL"));
+        const { rows: [settings] } = await admin.query<{ synchronous_standby_names: string }>("SHOW synchronous_standby_names");
+        const standbyNames = escapeLiteral(settings!.synchronous_standby_names);
+        const offline = "ANY 1 (filedeck_missing_one, filedeck_missing_two)";
+        const wait = { signal: AbortSignal.timeout(10_000) };
+        let attempt: Promise<void> | undefined;
+        try {
+          await admin.query(`ALTER SYSTEM SET synchronous_standby_names = ${escapeLiteral(offline)}`);
+          await admin.query("SELECT pg_reload_conf()");
+          while ((await admin.query("SHOW synchronous_standby_names")).rows[0]?.synchronous_standby_names !== offline) {
+            await delay(25, undefined, wait);
+          }
+          let pid: number | undefined;
+          attempt = assert.rejects(authChangeTransaction(runtime, async (tx) => {
+            const { rows } = await tx.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+            pid = rows[0]!.pid;
+            return false;
+          }), { message: /revocation not confirmed/, retryable: true });
+          void attempt.catch(() => {});
+
+          while (true) {
+            const { rows: [backend] } = await admin.query(
+              "SELECT wait_event FROM pg_stat_activity WHERE pid = $1", [pid ?? null],
+            );
+            if (backend?.wait_event === "SyncRep") break;
+            await delay(25, undefined, wait);
+          }
+          assert.equal((await admin.query("SELECT pg_cancel_backend($1) AS cancelled", [pid])).rows[0]?.cancelled, true);
+          await attempt;
+        } finally {
+          try {
+            await admin.query(`ALTER SYSTEM SET synchronous_standby_names = ${standbyNames}`);
+            await admin.query("SELECT pg_reload_conf()");
+            await attempt;
+          } finally {
+            await admin.close();
+          }
+        }
+        assert.equal(await authChangeTransaction(runtime, async () => false), false);
       });
 
       await t.test("two hubs recover the root switch and delayed revocation preserves its replacement", async () => {

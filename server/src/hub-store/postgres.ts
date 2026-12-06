@@ -57,11 +57,10 @@ export function createPostgresDatabase(connection: PostgresConnection): Postgres
       }
       const tx = session(client);
       let discard = false;
-      let committed = false;
       let commitWarning = false;
       // PostgreSQL can report a cancelled replication wait as a warning after local commit.
       const onNotice = (notice: { code?: string }) => {
-        if (notice.code === "01000") commitWarning = true;
+        if (notice.code === "01000" || notice.code === "57P01") commitWarning = true;
       };
       // A checked-out client can disconnect while the transaction awaits external work.
       const onError = () => { discard = true; };
@@ -80,12 +79,16 @@ export function createPostgresDatabase(connection: PostgresConnection): Postgres
         signal?.throwIfAborted();
         client.on("notice", onNotice);
         await tx.query("COMMIT");
-        committed = true;
         if (commitWarning) throw new PostgresCommitUnconfirmed();
         return result;
       } catch (error) {
+        if (commitWarning) {
+          if (error instanceof PostgresCommitUnconfirmed) throw error;
+          discard = true;
+          throw new PostgresCommitUnconfirmed();
+        }
         try {
-          if (!committed && !signal?.aborted) await tx.query("ROLLBACK");
+          if (!signal?.aborted) await tx.query("ROLLBACK");
         } catch {
           discard = true;
         }

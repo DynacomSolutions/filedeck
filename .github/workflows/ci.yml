@@ -151,7 +151,7 @@ jobs:
         shell: bash
         env:
           POSTGRES_SERVICE: ${{ job.services.postgres.id }}
-          POSTGRES_PORT: ${{ job.services.postgres.ports[5432] }}
+          POSTGRES_PORT: ${{ job.services.postgres.ports['5432'] }}
           POSTGRES_MIGRATOR_PASSWORD: filedeck_migrator_test
           POSTGRES_RUNTIME_PASSWORD: filedeck_runtime_test
         run: |
