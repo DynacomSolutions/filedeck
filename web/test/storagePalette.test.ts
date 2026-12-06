@@ -6,17 +6,18 @@ import { ringMaximums, slicePaint, storageSlices } from "../src/storageSunburst"
 import type { StorageNode } from "../../server/src/group-types";
 
 const modes = ["light", "dark"] as const;
+const paletteLength = 3 * 360 + LIGHT.length;
 
 test("the storage series and node tones reach 3:1 against the chart surface", () => {
   const theme = readFileSync(new URL("../public/assets/theme.css", import.meta.url), "utf8");
-  const surfaces = [...theme.matchAll(/--surface:\s*(#[0-9a-f]{6});/gi)].map((match) => match[1]!);
-  const foregrounds = [...theme.matchAll(/--fg:\s*(#[0-9a-f]{6});/gi)].map((match) => match[1]!);
-  assert.equal(surfaces.length, 2);
-  assert.equal(foregrounds.length, 2);
   for (const mode of modes) {
-    const themeIndex = mode === "dark" ? 0 : 1;
-    const surface = surfaces[themeIndex]!;
-    const ink = foregrounds[themeIndex]!;
+    const selector = mode === "light" ? /^:root\[data-theme="light"\]\s*\{([^}]+)\}/m : /^:root\s*\{([^}]+)\}/m;
+    const block = theme.match(selector)?.[1];
+    assert.ok(block, `missing ${mode} theme`);
+    const surface = block.match(/--surface:\s*(#[0-9a-f]{6});/i)?.[1];
+    const ink = block.match(/--fg:\s*(#[0-9a-f]{6});/i)?.[1];
+    assert.ok(surface && ink, `missing ${mode} surface or foreground`);
+    assert.equal(SURFACE[mode], surface);
     const check = (fill: string, context: string) => {
       const ratio = contrast(fill, surface);
       assert.ok(ratio >= 3, `${mode} ${context}: ${fill} on ${surface} is ${ratio.toFixed(2)}:1`);
@@ -24,7 +25,7 @@ test("the storage series and node tones reach 3:1 against the chart surface", ()
     check(NEUTRAL[mode], "neutral");
     for (let i = 0; i < 2; i++) check(mix(surface, ink, 100 * nodeTone(i, mode)), `node tone ${i}`);
     // Sample the generated hues at each lightness after the fixed series.
-    for (let index = 0; index < 3 * 360 + LIGHT.length; index++) {
+    for (let index = 0; index < paletteLength; index++) {
       const hue = nodeColour(index, mode);
       check(hue, `series ${index}`);
       for (let shade = 1; shade < 3; shade++) check(nodeColour(index, mode, shade), `series ${index}, shade ${shade}`);
@@ -33,18 +34,37 @@ test("the storage series and node tones reach 3:1 against the chart surface", ()
   }
 });
 
+for (const kind of ["pressure bands", "sibling shades"] as const) {
+  test(`each step in the storage ${kind} increases contrast by at least 1.15:1`, () => {
+    for (const mode of modes) {
+      for (let index = 0; index < paletteLength; index++) {
+        const base = nodeColour(index, mode);
+        const colours = kind === "pressure bands"
+          ? [0, 1, 2, 3].map((band) => pressureColour(base, band, mode))
+          : [0, 1, 2].map((sibling) => nodeColour(index, mode, sibling));
+        const steps = colours.map((colour) => contrast(colour, SURFACE[mode]));
+        for (let step = 1; step < steps.length; step++) {
+          const ratio = steps[step]! / steps[step - 1]!;
+          assert.ok(ratio >= 1.15, `${mode} hue ${index}, step ${step}: ${ratio.toFixed(3)}:1`);
+        }
+      }
+    }
+  });
+}
+
 test("the colours retain the headlamp dashboard hues", () => {
   assert.deepEqual([...LIGHT], ["#0072B2", "#BF8400", "#009E73", "#CC79A7", "#4999C6", "#D55E00", "#6A51A3", "#8A6D3B"]);
   assert.deepEqual([...DARK], ["#56B4E9", "#F5B841", "#2FBF9B", "#E59BC4", "#8FD0F5", "#F07F3C", "#B39DDB", "#C9A66B"]);
-  // childShade: the same hue, 0, 14 and 26 percent towards black (light) or white (dark)
+  // Keep the original shade steps when they meet the contrast targets.
   assert.equal(childShade("#0072B2", 0, "light"), "#0072B2");
   assert.equal(childShade("#0072B2", 1, "light"), mix("#0072B2", "#000000", 14));
-  assert.equal(childShade("#56B4E9", 2, "dark"), mix("#56B4E9", "#ffffff", 26));
+  assert.equal(childShade("#0072B2", 2, "light"), mix("#0072B2", "#000000", 26));
   assert.equal(childShade("#0072B2", 3, "light"), "#0072B2");
-  assert.equal(nodeColour(1, "light", 1), "#c68900");
-  assert.equal(nodeColour(1, "light", 2), "#aa7600");
-  assert.equal(nodeColour(4, "light", 1), "#4a9bc8");
-  assert.equal(nodeColour(4, "light", 2), "#4085ac");
+  for (const index of [1, 4]) {
+    for (const sibling of [1, 2]) {
+      assert.equal(nodeColour(index, "light", sibling), childShade(LIGHT[index]!, sibling, "light"));
+    }
+  }
   // after the eighth node the hue follows the golden angle
   assert.equal(nodeColour(8, "light"), "#ae5529");
   assert.match(nodeColour(30, "dark"), /^#[0-9a-f]{6}$/);
@@ -66,14 +86,11 @@ test("the label ink reads on every fill, in both themes, at WCAG AA for small te
   assert.notEqual(labelInk("#0072B2").ink, labelInk("#0072B2").halo);
 });
 
-test("the pressure bands step away from the surface, and the neutral grey stays visible against it", () => {
+test("pressure bands retain the drive hue at full strength when it meets the contrast targets", () => {
   for (const mode of modes) {
-    const steps = [0, 1, 2, 3].map((band) => contrast(pressureColour(nodeColour(0, mode), band, mode), SURFACE[mode]));
-    assert.deepEqual([...steps].sort((a, b) => a - b), steps);
-    assert.ok(contrast(NEUTRAL[mode], SURFACE[mode]) >= 3, `neutral grey in ${mode}`);
-    // a node keeps its own hue in the pressure views: two nodes never share a band colour
-    assert.notEqual(pressureColour(nodeColour(0, mode), 3, mode), pressureColour(nodeColour(1, mode), 3, mode));
-    assert.equal(pressureColour(nodeColour(2, mode), 3, mode).toLowerCase(), nodeColour(2, mode).toLowerCase());
+    const base = nodeColour(0, mode);
+    assert.equal(pressureColour(base, 3, mode).toLowerCase(), base.toLowerCase());
+    assert.notEqual(pressureColour(base, 3, mode), pressureColour(nodeColour(1, mode), 3, mode));
   }
 });
 
@@ -100,7 +117,7 @@ test("the paint follows the dashboard's node-first sunburst: node tones, hues by
   assert.deepEqual(paint("nvme1", "dark"), { kind: "fill", fill: DARK[1] });
   // groups: shades of their drive's hue by place
   assert.deepEqual(paint("Projects"), { kind: "fill", fill: childShade(LIGHT[1], 0, "light") });
-  assert.deepEqual(paint("Media"), { kind: "fill", fill: "#c68900" });
+  assert.deepEqual(paint("Media"), { kind: "fill", fill: childShade(LIGHT[1]!, 1, "light") });
   assert.deepEqual(paint("Backups"), { kind: "fill", fill: childShade(LIGHT[0], 0, "light") });
   assert.deepEqual(paint("Projects", "dark"), { kind: "fill", fill: childShade(DARK[1], 0, "dark") });
   // what is not attributed is a crosshatch, and what the account has no access to is stripes

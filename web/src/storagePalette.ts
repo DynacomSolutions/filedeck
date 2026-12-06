@@ -3,7 +3,7 @@
  * Colours of the storage sunburst. They are copied from the fullscreen dashboards of DynacomSolutions/headlamp-plugins, so the two
  * charts look alike (this repository does not import from that one):
  *   - plugins/dashboards/src/widgets/sunburst/palette.ts: the categorical hues (Okabe-Ito, lighter variants for dark mode), the golden
- *     angle hues after the eighth, and `childShade` (the same hue, 0, 14 and 26 percent towards black or white, in turn).
+ *     angle hues after the eighth, and the original shade steps of 0, 14 and 26 percent towards black or white.
  *   - plugins/dashboards/src/widgets/panels/tokens.ts: the surface mixes (tracks, lines) that follow the mode; the pressure bands mix a node's
  *     hue into the surface the same way.
  * The chart follows the node-first sunburst of that dashboard (widgets/sunburst/NodeRing.tsx, NodeSunburstChart.tsx): the node ring is
@@ -19,6 +19,8 @@ export const DARK = ["#56B4E9", "#F5B841", "#2FBF9B", "#E59BC4", "#8FD0F5", "#F0
 
 const GOLDEN_ANGLE = 137.508;
 const SHADES = [0, 14, 26] as const;
+const MIN_FILL_CONTRAST = 3;
+const MIN_STEP_CONTRAST = 1.15;
 /** the slice and track surface of each mode (the app's own --surface) */
 export const SURFACE = { light: "#ffffff", dark: "#1c1c1c" } as const;
 /** a slice with no sample, no size or no attribution: a flat grey that reads in both modes */
@@ -51,56 +53,67 @@ function hslToHex(h: number, s: number, l: number): string {
 export const nodeTone = (index: number, mode: Mode): number =>
   index % 2 === 0 ? 0.42 : mode === "dark" ? 0.34 : 0.54;
 
-/** Find the first integer mix with 3:1 contrast. The upper bound must pass. */
-function visibleMix(from: string, to: string, surface: string, low: number, high: number): number {
+/** Move a fill away from the surface by the smallest whole percentage that meets the contrast target. */
+function ensureContrast(fill: string, mode: Mode, minimum: number): string {
+  const surface = SURFACE[mode];
+  if (contrast(fill, surface) >= minimum) return fill;
+  const endpoint = mode === "light" ? "#000000" : "#ffffff";
+  let low = 0;
+  let high = 100;
   while (high - low > 1) {
     const middle = Math.floor((low + high) / 2);
-    if (contrast(mix(from, to, middle), surface) >= 3) high = middle;
+    if (contrast(mix(fill, endpoint, middle), surface) >= minimum) high = middle;
     else low = middle;
   }
-  return high;
+  return mix(fill, endpoint, high);
 }
 
 function visibleColour(colour: string, mode: Mode): string {
   const surface = SURFACE[mode];
-  if (contrast(colour, surface) >= 3) return colour;
   const adjusted = mode === "light" ? LIGHT_ADJUSTMENTS[colour] : undefined;
-  if (adjusted) return adjusted;
-  const ink = mode === "light" ? "#000000" : "#ffffff";
-  return mix(colour, ink, visibleMix(colour, ink, surface, 0, 100));
+  let fill = ensureContrast(adjusted ?? colour, mode, MIN_FILL_CONTRAST);
+  // Reserve room for two sibling steps and for rounding to whole sRGB values.
+  const endpoint = mode === "light" ? "#000000" : "#ffffff";
+  const ceiling = contrast(endpoint, surface) / (MIN_STEP_CONTRAST + 0.03) ** (SHADES.length - 1);
+  for (let amount = 1; contrast(fill, surface) > ceiling; amount++) {
+    fill = mix(colour, surface, amount);
+  }
+  return fill;
 }
 
-/** Shade the original hue for each key before adjusting any colour that fails. */
+/** Keep the original steps where they meet the surface and adjacent contrast targets. */
+function rampColour(candidates: readonly number[], index: number, mode: Mode, from: string, to: string): string {
+  let minimum = MIN_FILL_CONTRAST;
+  let fill = from;
+  for (let step = 0; step <= index; step++) {
+    fill = ensureContrast(mix(from, to, candidates[step]!), mode, minimum);
+    minimum = contrast(fill, SURFACE[mode]) * MIN_STEP_CONTRAST;
+  }
+  return fill;
+}
+
 export function nodeColour(index: number, mode: Mode, sibling = 0): string {
   const base = mode === "dark" ? DARK : LIGHT_HUES;
-  if (index < base.length) return visibleColour(childShade(base[index]!, sibling, mode), mode);
+  if (index < base.length) return childShade(base[index]!, sibling, mode);
   const n = index - base.length;
   const hue = (n * GOLDEN_ANGLE + 20) % 360;
   const lightness = mode === "dark" ? [66, 78, 56][n % 3]! : [42, 56, 34][n % 3]!;
-  return visibleColour(childShade(hslToHex(hue, 0.62, lightness / 100), sibling, mode), mode);
+  return childShade(hslToHex(hue, 0.62, lightness / 100), sibling, mode);
 }
 
-/** A shade of a node's hue for the n-th child: it moves away from the surface (darker in light mode, lighter in dark mode). */
+/** Shade all siblings from the same contrast-adjusted hue. */
 export function childShade(base: string, index: number, mode: Mode): string {
-  const amount = SHADES[index % SHADES.length]!;
-  return amount === 0 ? base : mix(base, mode === "dark" ? "#ffffff" : "#000000", amount);
+  const fill = visibleColour(base, mode);
+  const step = index % SHADES.length;
+  if (step === 0) return fill;
+  const endpoint = mode === "light" ? "#000000" : "#ffffff";
+  return rampColour(SHADES, step, mode, fill, endpoint);
 }
 
-/**
- * Keep the original pressure bands where they reach 3:1. Space weaker bands between the contrast floor and the first passing band.
- */
 const PRESSURE_STRENGTHS = [35, 55, 78, 100] as const;
 export function pressureColour(hue: string, band: number, mode: Mode): string {
-  const surface = SURFACE[mode];
   const index = Math.max(0, Math.min(PRESSURE_STRENGTHS.length - 1, band));
-  const strength = PRESSURE_STRENGTHS[index]!;
-  const fill = mix(surface, hue, strength);
-  if (contrast(fill, surface) >= 3) return fill;
-  const firstVisible = PRESSURE_STRENGTHS.findIndex((step) => contrast(mix(surface, hue, step), surface) >= 3);
-  if (firstVisible < 0) return fill;
-  const limit = PRESSURE_STRENGTHS[firstVisible]!;
-  const floor = visibleMix(surface, hue, surface, strength, limit);
-  return mix(surface, hue, floor + (limit - floor) * index / firstVisible);
+  return rampColour(PRESSURE_STRENGTHS, index, mode, SURFACE[mode], hue);
 }
 
 const channel = (v: number) => {
