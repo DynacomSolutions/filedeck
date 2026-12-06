@@ -16,7 +16,7 @@ export interface DiskNode {
   error?: string;
   mounts: DiskMount[];
   omittedMounts?: number;
-  /** Absent when the caller may not read the whole node. */
+  /** Always an array from the server: empty when the caller may not read the whole node or the sources are off. Optional for older servers. */
   cleanup?: CleanupEvent[];
   /** A fixed server string, shown as plain text. */
   cleanupError?: string;
@@ -142,7 +142,7 @@ function macKind(metric: string): MacValue {
 }
 
 function macLabel(metric: string, pod?: string): string {
-  const words = metric.replace(/^mac_node_/, "").replace(/_(bytes|total)$/, "").replaceAll("_", " ");
+  const words = metric.replace(/^mac_node_/, "").replace(/_(bytes|total)$/, "").replaceAll("_", " ").replace(/\bvm\b/g, "VM");
   return (words.charAt(0).toUpperCase() + words.slice(1)) + (pod ? ` (${pod})` : "");
 }
 

@@ -66,11 +66,11 @@ test("summarise Mac metrics from the documented shape", () => {
   });
   assert.deepEqual(summary, {
     current: [
-      { label: "Vm admission free", kind: "bytes", value: 2048 },
-      { label: "Vm admission enabled", kind: "flag", value: 1 },
-      { label: "Vm admission waiting (vm-1)", kind: "count", value: 3 },
+      { label: "VM admission free", kind: "bytes", value: 2048 },
+      { label: "VM admission enabled", kind: "flag", value: 1 },
+      { label: "VM admission waiting (vm-1)", kind: "count", value: 3 },
     ],
-    ranges: [{ label: "Vm admission free", window: "24 h", kind: "bytes", min: 1, max: 9, latest: 4 }],
+    ranges: [{ label: "VM admission free", window: "24 h", kind: "bytes", min: 1, max: 9, latest: 4 }],
   });
   assert.deepEqual(summariseMac({ error: "metrics unavailable" }), { error: "metrics unavailable" });
   assert.equal(summariseMac({ current: [], day: [], week: [] }), null);

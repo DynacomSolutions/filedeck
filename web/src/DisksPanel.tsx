@@ -111,8 +111,8 @@ function MountCard({ mount, node, at, base, onOpen }: {
 }
 
 function RecentCleanup({ events, error }: { events: CleanupEvent[] | undefined; error: string | undefined }) {
-  // The hub leaves cleanup out when the caller may not read the whole node.
-  if (!events && !error) return null;
+  // The hub sends an empty list when the caller may not read the whole node or the sources are off.
+  // An empty list is not proof that nothing was cleaned, so the text stays neutral.
   const repeats = new Map<string, number>();
   return <>
     <h4>Recently cleaned (24 h)</h4>
@@ -129,7 +129,7 @@ function RecentCleanup({ events, error }: { events: CleanupEvent[] | undefined; 
           <span>{event.bytesFreed === null ? "Size unknown" : `${fmtSize(event.bytesFreed)} freed`}</span>
         </span>
       </li>;
-    })}</ul> : !error && <p className="muted">No cleanup events in 24 h.</p>}
+    })}</ul> : !error && <p className="muted">No cleanup events to show.</p>}
   </>;
 }
 
@@ -147,10 +147,10 @@ function MacMetrics({ mac }: { mac: NonNullable<DiskNode["mac"]> }) {
       : "error" in summary ? <p className="muted"><bdi>{summary.error}</bdi></p>
       : <>
         {summary.current.length > 0 && <dl className="disks-facts disks-mac">
-          {summary.current.map((row) => <div key={row.label}><dt>{row.label}</dt><dd>{macValue(row.kind, row.value)}</dd></div>)}
+          {summary.current.map((row, i) => <div key={`${i}:${row.label}`}><dt>{row.label}</dt><dd>{macValue(row.kind, row.value)}</dd></div>)}
         </dl>}
         {summary.ranges.length > 0 && <ul className="disks-records disks-mac-ranges">
-          {summary.ranges.map((range) => <li key={`${range.window}:${range.label}`}>
+          {summary.ranges.map((range, i) => <li key={`${range.window}:${range.label}:${i}`}>
             <bdi>{range.label}</bdi>
             <span className="disks-folder-meta">
               <span>{range.window}</span>
