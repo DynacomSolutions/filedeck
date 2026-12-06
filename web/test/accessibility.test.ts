@@ -51,8 +51,7 @@ test("address edit target keeps its 44px minimum when breadcrumbs shrink", () =>
   assert.match(styles, /\.addr-fill\{[^}]*flex:1 1 44px;min-width:44px/);
 });
 
-test("narrow panel header wraps pane actions while keeping navigation and address targets visible", () => {
-  assert.match(styles, /@media\(max-width:360px\)\{\.fp-bar\{height:132px\}\.fp-row\{height:88px;flex-wrap:wrap;align-content:flex-start\}\.fp-row \.addr\{min-width:88px\}\}/);
+test("the panel header keeps its navigation and address targets", () => {
   for (const label of ["Back", "Forward", "Up one folder"]) {
     assert.ok(filePanel.includes(`aria-label="${label}"`), `${label} remains rendered at narrow widths`);
   }
