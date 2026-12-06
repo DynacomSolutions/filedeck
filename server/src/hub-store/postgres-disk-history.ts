@@ -188,13 +188,17 @@ export class PostgresSessionLock {
 
   #schedule(delay: number) {
     if (!this.#running) return;
+    // One timer chain only: a second one would run for the life of the process.
+    clearTimeout(this.#timer);
     this.#timer = setTimeout(() => void this.#tick(), delay);
     this.#timer.unref();
   }
 
   async #tick() {
     try {
-      await this.#serial(() => this.#step());
+      // A write fault while this tick waits behind it moves the lock away and sets the backoff. This tick then skips its step, or it would retake the lock at once.
+      const faultsBefore = this.#faults;
+      await this.#serial(() => (this.#faults > faultsBefore ? Promise.resolve() : this.#step()));
       this.#failing = false;
     } catch (error) {
       this.#held = false;

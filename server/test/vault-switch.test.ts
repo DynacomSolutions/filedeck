@@ -110,6 +110,9 @@ test("hand-over under a stream of writes on both pods: no failed write, never tw
   assert.ok(b.sw.metricLines().some((l) => l === "filedeck_vault_handoff_seconds_count 1"));
   // The check of the number of clock reads proved nothing about time, so it is gone. The hand-over has no fixed duration to assert.
   // The test checks the real behaviour above (no failed write, never two writers, every write kept) and that the time is a valid number.
+  // No retry: one hand-over is one attempt, so no ask was refused and none failed to reach the old pod.
+  assert.ok(b.sw.metricLines().some((l) => l === 'filedeck_vault_handoff_total{result="refused"} 0'), "no refused ask");
+  assert.ok(b.sw.metricLines().some((l) => l === 'filedeck_vault_handoff_total{result="unreachable"} 0'), "no unreachable ask");
   const took = Number(b.sw.metricLines().find((l) => l.startsWith("filedeck_vault_handoff_seconds_sum "))!.split(" ")[1]);
   assert.ok(Number.isFinite(took) && took >= 0, `the hand-over time is a valid number (${took})`);
   assert.ok(a.sw.metricLines().some((l) => l === "filedeck_vault_write_failed_total 0"));

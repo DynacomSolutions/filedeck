@@ -161,3 +161,60 @@ test("the fault log line names only a five-character code", async (t) => {
   assert.deepEqual(logs, [], "a code with other text is not logged and does not count as a fault");
   assert.equal(lock.held, true, "and it is no fault of class 25 or 42: the lock stays");
 });
+
+test("a ping that fires during a failing write does not retake the lock or start a second timer chain", async (t) => {
+  const timers: Array<{ ms: number; fn: () => void; cleared: boolean }> = [];
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const isTick = (ms?: number) => ms === 0 || (ms !== undefined && ms % 7 === 0);
+  t.mock.method(globalThis, "setTimeout", ((fn: () => void, ms?: number, ...rest: unknown[]) => {
+    if (!isTick(ms)) return realSetTimeout(fn, ms, ...rest);
+    const entry = { ms: ms ?? 0, fn, cleared: false };
+    timers.push(entry);
+    return Object.assign(entry, { unref() { return entry; } }) as unknown as ReturnType<typeof setTimeout>;
+  }) as typeof setTimeout);
+  t.mock.method(globalThis, "clearTimeout", ((handle?: { cleared?: boolean }) => {
+    if (handle && "fn" in handle) handle.cleared = true;
+    else realClearTimeout(handle as never);
+  }) as typeof clearTimeout);
+  let lockQueries = 0;
+  class FakeClient {
+    on() { return this; }
+    async connect() {}
+    async end() {}
+    async query(sql: string) {
+      if (/pg_try_advisory_lock/.test(sql)) { lockQueries++; return { rows: [{ ok: true, pid: 7 }] }; }
+      if (/pg_locks/.test(sql)) return { rows: [{ held: true }] };
+      return { rows: [] };
+    }
+  }
+  t.mock.method(pg, "Client", function () { return new FakeClient(); });
+  const lock = new PostgresSessionLock({ poolOptions: () => ({}) } as unknown as PostgresConnection, 1, {
+    retryMs: 7, idleTimeoutMs: 21, writeTimeoutMs: 123_457, log: () => undefined,
+  });
+  t.after(() => lock.stop());
+  const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve)); };
+  const pending = () => timers.filter((x) => !x.cleared);
+  lock.start();
+  timers.at(-1)!.fn();
+  await settle();
+  assert.equal(lock.held, true);
+  assert.equal(pending().length, 1);
+  const ping = pending()[0]!;
+  assert.equal(ping.ms, 7);
+  // A write is in progress and gated. The ping fires now: its tick waits behind the write.
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const write = lock.run(async () => { await gate; throw Object.assign(new Error("read-only"), { code: "25006" }); });
+  const failed = assert.rejects(write);
+  ping.fn();
+  await settle();
+  const lockQueriesBefore = lockQueries;
+  release();
+  await failed;
+  await settle();
+  assert.equal(lock.held, false, "the tick that waited did not retake the lock");
+  assert.equal(lockQueries, lockQueriesBefore, "and it did not ask for the lock again");
+  assert.equal(pending().length, 1, "exactly one tick timer is pending");
+  assert.equal(pending()[0]!.ms, lockBackoffMs(7, 1), "and it waits for the backoff");
+});
