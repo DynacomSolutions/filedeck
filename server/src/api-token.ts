@@ -40,14 +40,16 @@ const SHARE_SESSION = "/api/connections/share-session";
 const SHARE_TOKEN = /^fds_(?:([A-Za-z0-9_-]{22})\.)?([A-Za-z0-9_-]{43})$/;
 const HOUR_MS = 3_600_000;
 type ReadGrant = Pick<ShareSummary, "id" | "node" | "expiresAt">;
-type ActiveRead = { abort: AbortController; timer: NodeJS.Timeout; count: number };
+const SHARE_CHECK_MS = 1000;
+const SHARE_CHECK_TIMEOUT_MS = 2000;
+const SHARE_CHECK_DEADLINE_MS = 5000;
+type ActiveRead = { abort: AbortController; expiresAt: number; deadline?: NodeJS.Timeout; count: number };
 
 export class ShareTokens {
   private readonly cookieKey: Buffer;
   private readonly reads = new Map<string, ActiveRead>();
   private readonly pruneTimer?: NodeJS.Timeout;
   private readonly checkTimer: NodeJS.Timeout;
-  private checking = false;
 
   constructor(
     private readonly store: ShareTokenStore,
@@ -67,24 +69,43 @@ export class ShareTokens {
       void prune();
       this.pruneTimer = setInterval(prune, 5 * 60_000).unref();
     }
-    this.checkTimer = setInterval(() => void this.checkReads(), 1000).unref();
+    this.checkTimer = setInterval(() => {
+      for (const [id, read] of this.reads) void this.checkRead(id, read);
+    }, SHARE_CHECK_MS).unref();
   }
 
-  private async checkReads() {
-    if (this.checking) return;
-    this.checking = true;
+  private async live(id: string, readSignal?: AbortSignal): Promise<boolean> {
+    const timeout = new AbortController();
+    const timer = setTimeout(() => timeout.abort(), SHARE_CHECK_TIMEOUT_MS).unref();
+    const signal = readSignal ? AbortSignal.any([readSignal, timeout.signal]) : timeout.signal;
+    let onAbort!: () => void;
     try {
-      await Promise.all([...this.reads].map(async ([id, read]) => {
-        try {
-          if (await this.store.live(id, this.now())) return;
-        } catch {
-          console.warn("Could not verify an active sharing token.");
-        }
-        if (this.reads.get(id) === read) this.endReads(id);
-      }));
+      const cancelled = new Promise<false>((resolve) => {
+        onAbort = () => resolve(false);
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
+      if (signal.aborted) return false;
+      return await Promise.race([this.store.live(id, this.now(), signal), cancelled]);
+    } catch {
+      console.warn("Could not verify an active sharing token.");
+      return false;
     } finally {
-      this.checking = false;
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
     }
+  }
+
+  private resetReadDeadline(id: string, read: ActiveRead) {
+    clearTimeout(read.deadline);
+    const remaining = Math.min(read.expiresAt - this.now(), SHARE_CHECK_DEADLINE_MS);
+    read.deadline = setTimeout(() => this.endReads(id), remaining).unref();
+  }
+
+  private async checkRead(id: string, read: ActiveRead) {
+    const live = await this.live(id, read.abort.signal);
+    if (this.reads.get(id) !== read) return;
+    if (live) this.resetReadDeadline(id, read);
+    else this.endReads(id);
   }
 
   async mint(owner: Identity, label: string, node: string | null, hours: number) {
@@ -110,19 +131,18 @@ export class ShareTokens {
   async startRead(share: ReadGrant): Promise<AccountCall | undefined> {
     const { id, expiresAt } = share;
     // Authentication can precede async middleware. Check again before starting the upstream call.
-    if (!await this.store.live(id, this.now())) return;
-    const remaining = expiresAt - this.now();
-    if (remaining <= 0) return;
+    if (!await this.live(id) || expiresAt <= this.now()) return;
     let active = this.reads.get(id);
     if (!active) {
       active = {
         abort: new AbortController(),
-        timer: setTimeout(() => this.endReads(id), remaining).unref(),
+        expiresAt,
         count: 0,
       };
       this.reads.set(id, active);
     }
     const read = active;
+    this.resetReadDeadline(id, read);
     read.count++;
     let done = false;
     return {
@@ -131,8 +151,7 @@ export class ShareTokens {
         if (done) return;
         done = true;
         if (--read.count === 0 && this.reads.get(id) === read) {
-          clearTimeout(read.timer);
-          this.reads.delete(id);
+          this.endReads(id);
         }
       },
     };
@@ -142,7 +161,7 @@ export class ShareTokens {
     const read = this.reads.get(id);
     if (!read) return;
     this.reads.delete(id);
-    clearTimeout(read.timer);
+    clearTimeout(read.deadline);
     read.abort.abort(new DOMException("Sharing token is inactive", "AbortError"));
   }
 

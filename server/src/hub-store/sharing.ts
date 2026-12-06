@@ -14,7 +14,7 @@ export interface ShareTokenStore {
   list(owner: ShareOwner): Awaitable<ShareSummary[]>;
   revoke(owner: ShareOwner, id: string): Awaitable<boolean>;
   find(id: string | undefined, digest: Buffer, now: number): Awaitable<StoredShare | undefined>;
-  live(id: string, now: number): Awaitable<boolean>;
+  live(id: string, now: number, signal?: AbortSignal): Awaitable<boolean>;
   prune?: (before: number) => Awaitable<unknown>;
 }
 
@@ -77,10 +77,11 @@ type PostgresShare = Omit<StoredShare, "epoch" | "expiresAt"> & { epoch: string;
 type PostgresSummary = Pick<PostgresShare, "id" | "label" | "node" | "expiresAt">;
 
 export function postgresShareTokens(db: PostgresDatabase): ShareTokenStore {
-  const read = <T>(run: (tx: PostgresSession) => Promise<T>) => db.transaction(async (tx) => {
+  const read = <T>(run: (tx: PostgresSession) => Promise<T>, signal?: AbortSignal) => db.transaction(async (tx) => {
+    if (signal) await tx.query("SET LOCAL statement_timeout = '2s'");
     await checkPostgresAuthDurability(tx);
     return run(tx);
-  });
+  }, signal);
   return {
     insert({ id, digest, kind, name, epoch, label, node, expiresAt }, now) {
       // The auth transaction lock serialises the count and insertion across hubs.
@@ -114,10 +115,10 @@ export function postgresShareTokens(db: PostgresDatabase): ShareTokenStore {
       `, [digest, now, id ?? null]);
       return row && { ...row, epoch: Number(row.epoch), expiresAt: Number(row.expiresAt) };
     }),
-    live: (id, now) => read(async (tx) => {
+    live: (id, now, signal) => read(async (tx) => {
       const { rowCount } = await tx.query("SELECT 1 FROM filedeck.sharing_tokens WHERE id = $1 AND expires_at > $2", [id, now]);
       return rowCount === 1;
-    }),
+    }, signal),
     prune: (before) => authChangeTransaction(db, (tx) => tx.query("DELETE FROM filedeck.sharing_tokens WHERE expires_at <= $1", [before])),
   };
 }

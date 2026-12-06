@@ -8,7 +8,7 @@ export interface PostgresSession {
 }
 
 export interface PostgresDatabase extends PostgresSession {
-  transaction<T>(run: (session: PostgresSession) => Promise<T>): Promise<T>;
+  transaction<T>(run: (session: PostgresSession) => Promise<T>, signal?: AbortSignal): Promise<T>;
   close(): Promise<void>;
 }
 
@@ -47,7 +47,8 @@ export function createPostgresDatabase(connection: PostgresConnection): Postgres
   });
   return {
     ...session(pool),
-    async transaction(run) {
+    async transaction(run, signal) {
+      signal?.throwIfAborted();
       let client: PoolClient;
       try {
         client = await pool.connect();
@@ -65,9 +66,18 @@ export function createPostgresDatabase(connection: PostgresConnection): Postgres
       // A checked-out client can disconnect while the transaction awaits external work.
       const onError = () => { discard = true; };
       client.on("error", onError);
+      // Remove the connection from the pool to interrupt an outstanding read.
+      let released = false;
+      const onAbort = () => {
+        released = true;
+        client.release(true);
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
       try {
+        signal?.throwIfAborted();
         await tx.query("BEGIN");
         const result = await run(tx);
+        signal?.throwIfAborted();
         client.on("notice", onNotice);
         await tx.query("COMMIT");
         committed = true;
@@ -75,7 +85,7 @@ export function createPostgresDatabase(connection: PostgresConnection): Postgres
         return result;
       } catch (error) {
         try {
-          if (!committed) await tx.query("ROLLBACK");
+          if (!committed && !signal?.aborted) await tx.query("ROLLBACK");
         } catch {
           discard = true;
         }
@@ -83,7 +93,8 @@ export function createPostgresDatabase(connection: PostgresConnection): Postgres
       } finally {
         client.removeListener("notice", onNotice);
         client.removeListener("error", onError);
-        client.release(discard);
+        signal?.removeEventListener("abort", onAbort);
+        if (!released) client.release(discard || signal?.aborted === true);
       }
     },
     async close() {

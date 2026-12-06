@@ -7,6 +7,9 @@ import os from "node:os";
 import path from "node:path";
 import { serve } from "@hono/node-server";
 import type { AddressInfo } from "node:net";
+import { DatabaseSync } from "node:sqlite";
+import { ShareTokens } from "../src/api-token.ts";
+import { sqliteShareTokens } from "../src/hub-store/sharing.ts";
 import { createAgent as makeAgent } from "../src/agent.ts";
 // a file-backed size store starts a writer thread: close every agent so the test process can exit
 const agents: { close(): Promise<void> }[] = [];
@@ -349,8 +352,42 @@ for (const end of ["revoke", "expire", "revoke on another hub"] as const) {
     } else {
       assert.equal((await revoker.request(`${sharePath}/${id}`, { method: "DELETE", headers: { cookie: owner } })).status, 200);
     }
-    await Promise.all([failed, upstreamClosed]);
+    const closed = Promise.all([failed, upstreamClosed]);
+    if (otherHub) {
+      const deadline = AbortSignal.timeout(5000);
+      await Promise.race([closed, new Promise<never>((_, reject) => {
+        deadline.addEventListener("abort", () => reject(new Error("Revoked download remained open after 5 s")), { once: true });
+      })]);
+    } else await closed;
     assert.equal(h.accountCalls.size(), 0);
     assert.equal((await h.request("/api/info", { headers })).status, 401);
   });
 }
+
+test("stalled sharing-token checks time out and stop active reads", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const db = new DatabaseSync(":memory:");
+  const store = sqliteShareTokens(db);
+  const checks: AbortSignal[] = [];
+  let started = false;
+  t.mock.method(store, "live", (_id: string, _now: number, signal: AbortSignal) => {
+    if (!started) return true;
+    checks.push(signal);
+    return new Promise<boolean>(() => {});
+  });
+  const shares = new ShareTokens(store, TOKEN, () => undefined);
+  t.after(() => { shares.close(); db.close(); });
+
+  const read = await shares.startRead({ id: "stalled", node: null, expiresAt: Date.now() + 3_600_000 });
+  assert.ok(read);
+  started = true;
+  t.mock.timers.tick(1000);
+  t.mock.timers.tick(1000);
+  assert.equal(checks.length, 2);
+  assert.equal(read.signal.aborted, false);
+
+  const stopped = new Promise<void>((resolve) => read.signal.addEventListener("abort", () => resolve(), { once: true }));
+  t.mock.timers.tick(1000);
+  await stopped;
+  assert.ok(checks.every((signal) => signal.aborted));
+});
