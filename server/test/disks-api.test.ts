@@ -865,10 +865,10 @@ test("a folder-only size reply over the limit is refused and the agent body is c
   hub.auth!.accounts.create({ name: "virtual", admin: false, nodes: { hq: { runAs: "reader", grants: [{ path: "/team", write: false }] } } });
   const session = hub.auth!.sessions.create("virt", "virtual");
   const res = await hub.request("/api/nodes/hq/api/du?path=/team&cachedOnly=1", { headers: { cookie: "__Host-filedeck=" + session } });
-  assert.equal(res.status, 503);
-  assert.equal(res.headers.get("retry-after"), "10");
+  assert.equal(res.status, 413);
+  assert.equal(res.headers.get("retry-after"), null);
   const text = await res.text();
-  assert.match(text, /8388608 bytes/);
+  assert.equal(text, '{"error":"folder size answer is too large; reduce --max-depth"}');
   assert.ok(!text.includes("/team"), "no path data in the error");
   await new Promise((resolve) => setTimeout(resolve, 100));
   assert.ok(cancelled, "the upstream body is cancelled");
@@ -1033,4 +1033,59 @@ test("cleanup events and Mac metrics count against the response budget", async (
   assert.deepEqual("mac" in mac ? mac.mac : undefined, { error: "metrics too large" });
   assert.ok(mac.cleanup.length > 0 && mac.cleanup.length < 200);
   assert.equal(mac.cleanupError, "cleanup events unavailable");
+});
+
+test("the ninth parallel folder-only size read is refused, and the counter is released after an error and an abort", async (t) => {
+  const hangs: ReadableStreamDefaultController<Uint8Array>[] = [];
+  const agent = new Hono().get("/api/du", (c) => {
+    c.header(DISK_ACCESS_HEADER, "1");
+    c.header("content-type", "application/json");
+    return new Response(new ReadableStream<Uint8Array>({ start(controller) { hangs.push(controller); } }), { status: 200, headers: c.res.headers });
+  });
+  const server = await new Promise<ReturnType<typeof serve>>((resolve) => {
+    const server = serve({ fetch: agent.fetch, hostname: "127.0.0.1", port: 0 }, () => resolve(server));
+  });
+  t.after(() => server.close());
+  const hub = createHub(loadConfig({
+    FILEDECK_MODE: "hub", FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: "agent-test-token", FILEDECK_PUSH: "off",
+    FILEDECK_ADMINS: "admin", FILEDECK_DISK_HISTORY_FILE: path.join(fixtures(t), "disks.sqlite"),
+    NODES: "hq=http://127.0.0.1:" + (server.address() as { port: number }).port,
+  }), undefined, () => {}, { now: () => when });
+  t.after(() => hub.close());
+  hub.auth!.accounts.create({ name: "virtual", admin: false, nodes: { hq: { runAs: "reader", grants: [{ path: "/team", write: false }] } } });
+  const headers = { cookie: "__Host-filedeck=" + hub.auth!.sessions.create("virt", "virtual") };
+  const route = "/api/nodes/hq/api/du?path=/team&cachedOnly=1";
+  const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const fill = async () => {
+    hangs.length = 0;
+    const settled: unknown[] = [];
+    const aborts = Array.from({ length: 8 }, () => new AbortController());
+    const reads = aborts.map((abort) => Promise.resolve(hub.request(route, { headers, signal: abort.signal }))
+      .then((res) => res.status, () => "aborted").then((result) => { settled.push(result); return result; }));
+    for (let i = 0; i < 100 && hangs.length < 8; i++) await pause(20);
+    assert.equal(hangs.length, 8);
+    await pause(100);
+    const ninth = await hub.request(route, { headers });
+    assert.equal(ninth.status, 503);
+    assert.equal(ninth.headers.get("retry-after"), "5");
+    assert.equal(settled.length, 0, "the first eight reads still hold their place");
+    return { aborts, reads };
+  };
+  // An agent body error releases every place.
+  const first = await fill();
+  for (const controller of hangs) { try { controller.error(new Error("agent failed")); } catch { /* the ninth read was cancelled */ } }
+  assert.deepEqual(await Promise.all(first.reads), Array(8).fill(502));
+  // An abort releases every place.
+  const second = await fill();
+  for (const abort of second.aborts) abort.abort();
+  await Promise.all(second.reads);
+  // The eight new reads would get 503 if a place stayed taken.
+  const third = await fill();
+  for (const controller of hangs) {
+    try {
+      controller.enqueue(new TextEncoder().encode('{"path":"/team","entries":[]}'));
+      controller.close();
+    } catch { /* the ninth read was cancelled */ }
+  }
+  assert.deepEqual(await Promise.all(third.reads), Array(8).fill(200));
 });
