@@ -321,7 +321,13 @@ export class Sessions {
   /** Writes the session's last use now (at most once a minute, as `lookup` does). An unknown session is left as it is. */
   touch(raw: string): void {
     const t = this.now();
-    this.db.prepare("UPDATE sessions SET last_used = ? WHERE id = ? AND ? - last_used >= ?").run(t, sha(raw), t, TOUCH_MS);
+    try {
+      this.db.prepare("UPDATE sessions SET last_used = ? WHERE id = ? AND ? - last_used >= ?").run(t, sha(raw), t, TOUCH_MS);
+    } catch (error) {
+      const code = (error as { errcode?: number }).errcode;
+      // A read-only hub can admit a valid session without extending its idle period.
+      if (code === undefined || (code & 0xff) !== 8) throw error;
+    }
   }
 
   /**

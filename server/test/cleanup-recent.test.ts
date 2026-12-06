@@ -533,9 +533,8 @@ test("the hub keeps the first run-as binding across restarts and only needs writ
     hub.auth!.accounts.create({ name, admin: false, nodes: { fixture: { runAs: "alice", grants: [{ path: "/", write: false }] } } });
     cookies.set(name, "__Host-filedeck=" + hub.auth!.sessions.create("virt", name));
   }
-  // The HA store makes session touches optional. Skip them on this SQLite-only branch to isolate the binding write.
   const read = (name: string) => hub.request(CLEANUP_RECENT_PATH + "?node=fixture", {
-    headers: { cookie: cookies.get(name)!, "x-filedeck-background": "1" },
+    headers: { cookie: cookies.get(name)! },
   });
   const first = await read("bound");
   assert.equal(first.status, 200);
