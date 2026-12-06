@@ -18,6 +18,7 @@ SQLite stays the default. The SQLite hub still uses `server/src/auth/*.ts` as be
 - Every read of auth state runs on the writable primary and first proves the synchronous commit setting. If the proof fails, the call fails. Authentication stays closed.
 - Time comes from the database clock (`statement_timestamp`). No hub clock decides a session, a challenge, a limit or a switch.
 - Every change that publishes an event takes `AUTH_CHANGE_LOCK` and holds it to commit. So event IDs follow the commit order.
+- The change lock waits at most 3 s (`lock_timeout`). One statement, the commit included, runs at most 8 s (`statement_timeout`). A commit that waits too long for a standby is cancelled, and the call fails closed: it is denied and no session is issued. So one stuck commit cannot hold every auth write of every hub for long.
 - A session insert, an account change and a token insert run under that lock. They recheck the account kind, the credential and the epoch in their own transaction.
 - A challenge is deleted and committed before the caller checks the signature.
 - A reservation counts the name and the address together in one transaction. `succeed` clears the name and gives back only the address count of that attempt.

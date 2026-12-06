@@ -8,6 +8,8 @@ import { keyFingerprint } from "../../src/auth/sshkey.ts";
 import { loadPostgresConnection } from "../../src/config.ts";
 import type { AccountMutation, AuthChange, HubAuthStore, SignInProof } from "../../src/hub-store/auth.ts";
 import { AuthChangeReader } from "../../src/hub-store/auth-changes.ts";
+import { AUTH_LOCK_TIMEOUT_MS } from "../../src/hub-store/postgres-auth.ts";
+import { AUTH_CHANGE_LOCK } from "../../src/hub-store/schema.ts";
 import { migrateHubStore } from "../../src/hub-store/migrate.ts";
 import { createPostgresAuthStore, type PostgresAuthOptions } from "../../src/hub-store/postgres-auth-store.ts";
 import { createPostgresDatabase, openPostgresRuntime, type PostgresDatabase } from "../../src/hub-store/postgres.ts";
@@ -570,6 +572,26 @@ test("Postgres auth store: accounts, sessions, challenges and rate limits", {
       } finally {
         await monitor.close();
       }
+      await clean();
+    });
+
+    await t.test("L6: a held change lock makes an auth write fail closed after the lock timeout and does not issue a session", async () => {
+      const caller = await admin();
+      await create(a, caller, "ha3-lock");
+      let issue!: Promise<unknown>;
+      let waited = 0;
+      await migrator.transaction(async (tx) => {
+        await tx.query("SELECT pg_advisory_xact_lock($1::bigint)", [AUTH_CHANGE_LOCK]);
+        const started = Date.now();
+        issue = assert.rejects(async () => b.sessions.issue({ kind: "virt", name: "ha3-lock", epoch: 0, method: "password", passwordHash: hash("one") }, "203.0.113.90"))
+          .then(() => { waited = Date.now() - started; });
+        await delay(AUTH_LOCK_TIMEOUT_MS + 1500);
+      });
+      await issue;
+      assert.ok(waited >= AUTH_LOCK_TIMEOUT_MS - 200 && waited < AUTH_LOCK_TIMEOUT_MS + 1400, `waited ${waited} ms`);
+      assert.equal(Number((await migrator.query("SELECT count(*) AS n FROM filedeck.sessions WHERE name = 'ha3-lock'")).rows[0]!.n), 0);
+      // The lock is free again, so the write works.
+      assert.ok(await b.sessions.issue({ kind: "virt", name: "ha3-lock", epoch: 0, method: "password", passwordHash: hash("one") }, "203.0.113.90"));
       await clean();
     });
 
