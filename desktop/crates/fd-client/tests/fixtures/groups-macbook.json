@@ -1,0 +1,224 @@
+{
+ "nodes": [
+  {
+   "node": "macbook-m3-max",
+   "drives": [
+    {
+     "id": "disk0",
+     "devices": [
+      {
+       "name": "disk0",
+       "model": "Apple SSD"
+      }
+     ],
+     "mounts": [
+      "/"
+     ],
+     "usedBytes": 372116357120,
+     "capacityBytes": 494384795648,
+     "overageBytes": 0,
+     "groups": [
+      {
+       "name": "Mac CI node",
+       "bytes": 75600000000,
+       "scannedAt": 1795788000000,
+       "stale": false,
+       "notStored": false,
+       "errors": 0,
+       "hardLinks": "normal",
+       "io": null,
+       "paths": [
+        "/mac-ci-node"
+       ]
+      },
+      {
+       "name": "Unreal Engine share",
+       "bytes": 63700000000,
+       "scannedAt": 1795788000000,
+       "stale": false,
+       "notStored": false,
+       "errors": 0,
+       "hardLinks": "normal",
+       "io": null,
+       "paths": [
+        "/unreal-engine-share"
+       ]
+      },
+      {
+       "name": "macOS system",
+       "bytes": 63700000000,
+       "scannedAt": 1795788000000,
+       "stale": false,
+       "notStored": false,
+       "errors": 0,
+       "hardLinks": "normal",
+       "io": null,
+       "paths": [
+        "/macos-system"
+       ]
+      },
+      {
+       "name": "Applications",
+       "bytes": 32925308465,
+       "scannedAt": 1795788000000,
+       "stale": false,
+       "notStored": false,
+       "errors": 0,
+       "hardLinks": "normal",
+       "io": null,
+       "paths": [
+        "/applications"
+       ]
+      },
+      {
+       "name": "Xcode",
+       "bytes": 28435493675,
+       "scannedAt": 1795788000000,
+       "stale": false,
+       "notStored": false,
+       "errors": 0,
+       "hardLinks": "normal",
+       "io": null,
+       "paths": [
+        "/xcode"
+       ]
+      },
+      {
+       "name": "Homebrew",
+       "bytes": 22449073953,
+       "scannedAt": 1795788000000,
+       "stale": false,
+       "notStored": false,
+       "errors": 0,
+       "hardLinks": "normal",
+       "io": null,
+       "paths": [
+        "/homebrew"
+       ]
+      },
+      {
+       "name": "Documents",
+       "bytes": 17959259163,
+       "scannedAt": 1795788000000,
+       "stale": false,
+       "notStored": false,
+       "errors": 0,
+       "hardLinks": "normal",
+       "io": null,
+       "paths": [
+        "/documents"
+       ]
+      },
+      {
+       "name": "Pictures",
+       "bytes": 14966049302,
+       "scannedAt": 1795788000000,
+       "stale": false,
+       "notStored": false,
+       "errors": 0,
+       "hardLinks": "normal",
+       "io": null,
+       "paths": [
+        "/pictures"
+       ]
+      },
+      {
+       "name": "Music",
+       "bytes": 11972839442,
+       "scannedAt": 1795788000000,
+       "stale": false,
+       "notStored": false,
+       "errors": 0,
+       "hardLinks": "normal",
+       "io": null,
+       "paths": [
+        "/music"
+       ]
+      },
+      {
+       "name": "Downloads",
+       "bytes": 10476234511,
+       "scannedAt": 1795788000000,
+       "stale": false,
+       "notStored": false,
+       "errors": 0,
+       "hardLinks": "normal",
+       "io": null,
+       "paths": [
+        "/downloads"
+       ]
+      },
+      {
+       "name": "Caches",
+       "bytes": 8979629581,
+       "scannedAt": 1795788000000,
+       "stale": false,
+       "notStored": false,
+       "errors": 0,
+       "hardLinks": "normal",
+       "io": null,
+       "paths": [
+        "/caches"
+       ]
+      },
+      {
+       "name": "Docker",
+       "bytes": 7483024651,
+       "scannedAt": 1795788000000,
+       "stale": false,
+       "notStored": false,
+       "errors": 0,
+       "hardLinks": "normal",
+       "io": null,
+       "paths": [
+        "/docker"
+       ]
+      },
+      {
+       "name": "Simulators",
+       "bytes": 5986419721,
+       "scannedAt": 1795788000000,
+       "stale": false,
+       "notStored": false,
+       "errors": 0,
+       "hardLinks": "normal",
+       "io": null,
+       "paths": [
+        "/simulators"
+       ]
+      },
+      {
+       "name": "Backups",
+       "bytes": 4489814790,
+       "scannedAt": 1795788000000,
+       "stale": false,
+       "notStored": false,
+       "errors": 0,
+       "hardLinks": "normal",
+       "io": null,
+       "paths": [
+        "/backups"
+       ]
+      },
+      {
+       "name": "Unattributed",
+       "bytes": 2993209866,
+       "scannedAt": 1795788000000,
+       "stale": false,
+       "notStored": false,
+       "errors": 0,
+       "hardLinks": "normal",
+       "io": null,
+       "unattributed": true
+      }
+     ],
+     "io": null
+    }
+   ]
+  }
+ ],
+ "unavailable": [],
+ "io": {
+  "status": "available"
+ }
+}

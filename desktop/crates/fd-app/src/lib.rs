@@ -26,6 +26,8 @@ pub mod sharing;
 mod side_panel;
 pub mod sidebar;
 pub mod state;
+pub mod storage;
+mod storage_view;
 pub mod theme;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod tray;
@@ -48,7 +50,7 @@ fn setup(s: &mut AppState, waker: Waker) {
 }
 
 fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
-    let changed = s.pump() | mobile::sync_storage_access(s, now);
+    let changed = s.pump() | mobile::sync_storage_access(s, now) | s.poll_storage();
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     s.sync_tray();
     s.pace(now, changed, tx);
@@ -120,6 +122,8 @@ mod share_qr_tests;
 mod sharing_tests;
 #[cfg(test)]
 mod shots_tests;
+#[cfg(test)]
+mod storage_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]

@@ -47,7 +47,10 @@ pub use update::{Banner, UpdateModel, UpdateStatus};
 pub enum Tab {
     Devices,
     Browse,
+    /// The folder size list of a node (the file panel's size view). Not the web Storage view.
     Sizes,
+    /// The Storage view of the web app: the groups of the server in a sunburst.
+    Storage,
     Pressure,
     Cleanup,
     /// The Job status view (web `jobs`).
@@ -63,8 +66,9 @@ pub enum Tab {
 
 impl Tab {
     /// The tabs in the navigation, in order.
-    pub const ALL: [Tab; 9] = [
+    pub const ALL: [Tab; 10] = [
         Tab::Browse,
+        Tab::Storage,
         Tab::Sizes,
         Tab::Jobs,
         Tab::Pressure,
@@ -78,7 +82,7 @@ impl Tab {
     /// The view buttons of the sidebar, in the order of the web `VIEW_ORDER`
     /// (web/src/ViewPanel.tsx). A test reads that constant and compares.
     pub const VIEW_ORDER: [Tab; 5] = [
-        Tab::Sizes,
+        Tab::Storage,
         Tab::Jobs,
         Tab::Pressure,
         Tab::Nodes,
@@ -89,7 +93,8 @@ impl Tab {
         match self {
             Tab::Devices | Tab::AddServer => "Devices",
             Tab::Browse => "Browse",
-            Tab::Sizes => "Storage",
+            Tab::Sizes => "Folder sizes",
+            Tab::Storage => "Storage",
             Tab::Pressure => "Disk pressure",
             Tab::Cleanup => "Cleanup",
             Tab::Jobs => "Job status",
@@ -104,6 +109,7 @@ impl Tab {
             Tab::Devices | Tab::AddServer => "tab-devices",
             Tab::Browse => "tab-browse",
             Tab::Sizes => "tab-sizes",
+            Tab::Storage => "tab-storage",
             Tab::Pressure => "tab-pressure",
             Tab::Cleanup => "tab-cleanup",
             Tab::Jobs => "tab-jobs",
@@ -234,6 +240,26 @@ pub struct ViewData {
     required_node: Option<String>,
     /// Stops the size walk of this tab. Set when the tab moves on or closes.
     walk_cancel: Option<Arc<AtomicBool>>,
+}
+
+/// The Storage view of the web app: the mode, the node and the slice that are picked, and the
+/// answer of the server (web `StorageView` and `useSWR` of `/api/groups`).
+#[derive(Debug, Clone, Default)]
+pub struct StorageState {
+    pub mode: crate::storage::Mode,
+    /// The node of the selector. `None` is "All nodes".
+    pub node: Option<String>,
+    /// The id of the picked slice.
+    pub selected: Option<String>,
+    /// The server that answered, and what it said.
+    pub server: Option<String>,
+    pub result: Option<fd_client::groups::GroupsResult>,
+    pub error: Option<String>,
+    pub loading: bool,
+    /// The node that the loaded answer is for.
+    pub loaded_for: Option<Option<String>>,
+    /// When the last request went out.
+    pub fetched_at: Option<Instant>,
 }
 
 /// What the sidebar knows of one saved server: its connection and its nodes.
@@ -367,6 +393,8 @@ pub struct AppState {
     pub compare: bool,
     /// The Jobs card at the bottom of the page is open.
     pub jobs_open: bool,
+    /// The Storage view: what it shows and what the server last answered.
+    pub storage: StorageState,
     geometry: Mutex<Geometry>,
     /// The theme the last view drew with: 0 unknown, 1 light, 2 dark.
     drawn_dark: AtomicU8,
@@ -488,6 +516,8 @@ enum SharingRole {
 }
 
 /// How often a process looks at the files of the other processes.
+/// How often the Storage view asks the server again, as the web `storageRefreshMs`.
+pub(crate) const STORAGE_EVERY: Duration = Duration::from_secs(60);
 pub(crate) const OTHERS_EVERY: Duration = Duration::from_millis(500);
 
 /// The state of the sharing pill of this device.
@@ -536,6 +566,7 @@ impl AppState {
             side_closed: BTreeSet::new(),
             compare: false,
             jobs_open: false,
+            storage: StorageState::default(),
             geometry: Mutex::new(Geometry::default()),
             drawn_dark: AtomicU8::new(0),
             appearance_sent: None,
@@ -885,6 +916,22 @@ impl AppState {
                 self.apply_server_nodes(&id, r);
                 return;
             }
+            Payload::Groups(server, node, r) => {
+                let st = &mut self.storage;
+                if st.server.as_deref() != Some(server.as_str()) || st.node != node {
+                    return;
+                }
+                st.loading = false;
+                match r {
+                    Ok(g) => {
+                        st.result = Some(g);
+                        st.error = None;
+                        st.loaded_for = Some(node);
+                    }
+                    Err(e) => st.error = Some(crate::storage_view::groups_failure_text(&e)),
+                }
+                return;
+            }
             Payload::DeviceMounts(r) => {
                 if let Ok(m) = r {
                     self.device_mounts = m;
@@ -906,7 +953,10 @@ impl AppState {
             return;
         }
         match payload {
-            Payload::ServerNodes(..) | Payload::DeviceMounts(_) | Payload::ScanQr(..) => {}
+            Payload::ServerNodes(..)
+            | Payload::Groups(..)
+            | Payload::DeviceMounts(_)
+            | Payload::ScanQr(..) => {}
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             Payload::UpdateChecked(_) | Payload::UpdateStage(_) | Payload::UpdateDone(_) => {}
             Payload::DuPart(t, rows) => {
@@ -1094,6 +1144,10 @@ impl AppState {
         let Some(kind) = self.ws.tab(tab).map(|t| t.kind) else {
             return;
         };
+        if kind == Tab::Storage {
+            self.ensure_storage();
+            return;
+        }
         let Some(ticket) = self.ticket(tab) else {
             return;
         };
@@ -1230,6 +1284,10 @@ impl AppState {
     pub fn refresh(&mut self) {
         // read the access file again at the next poll
         self.storage_polled = None;
+        if self.tab() == Tab::Storage {
+            self.refresh_storage();
+            return;
+        }
         match self.tab() {
             Tab::Devices | Tab::AddServer | Tab::Settings => {
                 self.refresh_sharing();
@@ -1296,6 +1354,82 @@ impl AppState {
     }
 
     /// Asks a saved server for its nodes, for the sidebar. No tab is involved.
+    /// The server that the Storage view reads: the first saved server.
+    pub fn storage_server(&self) -> Option<String> {
+        self.config.servers.first().map(|s| s.id.clone())
+    }
+
+    /// Asks the server for the groups of the picked node, when the Storage view has not got them.
+    pub fn ensure_storage(&mut self) {
+        let Some(id) = self.storage_server() else {
+            return;
+        };
+        let want = self.storage.node.clone();
+        let st = &self.storage;
+        if st.loading
+            || (st.server.as_deref() == Some(id.as_str())
+                && st.loaded_for.as_ref() == Some(&want)
+                && st.error.is_none())
+        {
+            return;
+        }
+        let Some(endpoint) = self.endpoint_of(&Source::Server(id.clone())) else {
+            return;
+        };
+        let backend = (self.connector)(&endpoint);
+        self.storage.server = Some(id.clone());
+        self.storage.loading = true;
+        self.storage.fetched_at = Some(Instant::now());
+        let tab = self.cur_id();
+        self.send(
+            tab,
+            Job::Groups {
+                backend,
+                server: id,
+                node: want,
+            },
+        );
+    }
+
+    /// Asks the server again. The old answer stays on screen until the new one comes.
+    pub fn refresh_storage(&mut self) {
+        self.storage.loaded_for = None;
+        self.ensure_storage();
+    }
+
+    /// The web asks again every 60 s. The 10 s step while a group is first sized waits for the third PR.
+    pub fn poll_storage(&mut self) -> bool {
+        let shown = self
+            .ws
+            .panels
+            .iter()
+            .any(|p| p.active_tab().is_some_and(|t| t.kind == Tab::Storage));
+        let Some(at) = self.storage.fetched_at else {
+            return false;
+        };
+        if !shown || self.storage.loading || at.elapsed() < STORAGE_EVERY {
+            return false;
+        }
+        self.refresh_storage();
+        true
+    }
+
+    /// Picks the node of the Storage selector, and asks the server again.
+    pub fn set_storage_node(&mut self, node: Option<String>) {
+        self.storage.node = node;
+        self.storage.selected = None;
+        self.storage.loading = false;
+        self.storage.error = None;
+        // the data of the old node must not show under the new node
+        self.storage.result = None;
+        self.storage.loaded_for = None;
+        self.ensure_storage();
+    }
+
+    pub fn set_storage_mode(&mut self, mode: crate::storage::Mode) {
+        self.storage.mode = mode;
+    }
+
     pub fn fetch_server_nodes(&mut self, id: &str) {
         let Some(endpoint) = self.endpoint_of(&Source::Server(id.to_owned())) else {
             return;
