@@ -122,6 +122,12 @@ export class PostgresJobStore implements HubJobStore {
     if (!this.canWrite()) throw new SqliteWriteUnavailable();
     const old = this.rows.get(r.id);
     if (old && old.owner !== r.owner) return false;
+    if (old && live(old.state) && !this.leaseHeld(1)) {
+      // This hub has not reached the database for most of a lease period, so another hub may own the job by now. Say that the job is
+      // not ours (the queue stops it at this checkpoint). The next refresh shows the truth, and a hub that adopts the job reconciles it.
+      old.owner = "";
+      return false;
+    }
     const params = r.params === "" ? null : (r.params ?? old?.params ?? null);
     const row: Row = {
       ...r, params, cancel: old?.cancel ?? 0, seen_at: old?.seen_at ?? 0, user: old ? old.user : (r.user ?? null),
@@ -133,6 +139,9 @@ export class PostgresJobStore implements HubJobStore {
   }
 
   private queuePut(row: Put) {
+    // A write that keeps the stored params (null) must not hide params that an earlier write of the same job has not stored yet.
+    const earlier = this.puts.get(row.id)?.row.params ?? null;
+    if (row.params === null && earlier !== null) row = { ...row, params: earlier };
     this.puts.set(row.id, { row, version: ++this.version });
     this.schedule();
   }
