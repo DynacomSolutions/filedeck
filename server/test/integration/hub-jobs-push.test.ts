@@ -21,20 +21,20 @@ const env = process.env;
 
 /**
  * A database that can be cut off, as a network failure or a failover does. `writesDown`: reads work and writes fail. `commitMs`: a commit
- * that returns late (a synchronous replica that is slow). `hang`: a half-open connection, where a call never answers.
+ * that returns late (a synchronous replica that is slow). `readsDown`: writes work and reads fail. `hang`: a half-open connection, where a call never answers.
  */
 function flaky(db: PostgresDatabase) {
-  const state = { down: false, writesDown: false, commitMs: 0, hang: false };
+  const state = { down: false, writesDown: false, readsDown: false, commitMs: 0, hang: false };
   const hung: ((error: Error) => void)[] = [];
   const guard = <T>(run: () => Promise<T>, write: boolean) => {
     if (state.hang) return new Promise<T>((_, reject) => hung.push(reject));
-    if (state.down || (write && state.writesDown)) return Promise.reject(new Error("FileDeck Postgres operation failed"));
+    if (state.down || (write && state.writesDown) || (!write && state.readsDown)) return Promise.reject(new Error("FileDeck Postgres operation failed"));
     return run();
   };
   const wrapped: PostgresDatabase = {
-    query: (sql, values) => guard(() => db.query(sql, values), !/^\s*SELECT/i.test(sql)),
-    transaction: (run, signal) => guard(async () => {
-      const result = await db.transaction(run, signal);
+    query: (sql, values, limits) => guard(() => db.query(sql, values, limits), !/^\s*SELECT/i.test(sql)),
+    transaction: (run, signal, limits) => guard(async () => {
+      const result = await db.transaction(run, signal, limits);
       if (state.commitMs) await nap(state.commitMs);
       return result;
     }, true),
@@ -256,7 +256,7 @@ test("postgres: a hub that cannot reach the database stops its jobs, and the oth
   cut.state.down = true; // the network to hub A fails, hub B still sees the database
   await nap(leaseMs * 0.8 + 60);
   await a.tick(); // the lease cannot be renewed: hub A gives its jobs up before the lease ends
-  assert.equal(a.get(id)?.state === "running" && hubA.jobs.leaseHeld?.(1), false);
+  assert.equal(a.get(id)?.state === "running" && hubA.jobs.leaseHeld?.(id), false);
   await nap(leaseMs * 0.2 + 120); // now the lease is over for every hub
   const v = await finish(b, id);
   assert.equal(v.state, "done");
@@ -344,15 +344,15 @@ test("postgres: a hub whose writes fail but whose reads work stops its jobs at 8
   await until(() => node.calls.includes("delete /f2"), "item 2 in flight");
   await a.tick();
   assert.equal(await hubA.jobs.settle?.(), true); // a committed write renewed the lease
-  assert.equal(hubA.jobs.leaseHeld?.(1), true);
+  assert.equal(hubA.jobs.leaseHeld?.(id), true);
   cut.state.writesDown = true;
   const t0 = Date.now();
   // every tick reads the table with success, which must not count as a renewal
-  while (hubA.jobs.leaseHeld?.(1) !== false && Date.now() - t0 < leaseMs * 3) {
+  while (hubA.jobs.leaseHeld?.(id) !== false && Date.now() - t0 < leaseMs * 3) {
     await a.tick();
     await nap(20);
   }
-  assert.equal(hubA.jobs.leaseHeld?.(1), false);
+  assert.equal(hubA.jobs.leaseHeld?.(id), false);
   assert.ok(Date.now() - t0 < leaseMs, "stopped before the lease ended");
   await a.tick();
   hold(); // the request that hub A had in flight ends
@@ -373,10 +373,10 @@ test("postgres: a commit that returns late does not extend the lease", { skip },
   hubA.jobs.put(row("j1", "hub-a"));
   assert.equal(await hubA.jobs.settle?.(), true);
   assert.ok(Date.now() - started >= 400);
-  assert.equal(hubA.jobs.leaseHeld?.(1), true, "80 ms of the 480 ms are left");
+  assert.equal(hubA.jobs.leaseHeld?.("j1"), true, "80 ms of the 480 ms are left");
   await nap(100);
   // 500 ms passed since the statement ran: the lease of the database has 100 ms left, and 80% of it is over
-  assert.equal(hubA.jobs.leaseHeld?.(1), false);
+  assert.equal(hubA.jobs.leaseHeld?.("j1"), false);
 });
 
 test("postgres: the running mark of an item is in the database before its file work starts", { skip }, async () => {
@@ -514,7 +514,7 @@ test("postgres: a database that does not answer does not hold the routes or the 
   void queue.tick();
   hold();
   await nap(150);
-  assert.equal(hubA.jobs.leaseHeld?.(1), false);
+  assert.equal(hubA.jobs.leaseHeld?.(id), false);
   assert.equal(node.calls.filter((c) => c === "delete /f3").length, 0, "no new item after the lease stopped");
   await first; // the tick ends at its own limit
   cut.release();
@@ -549,4 +549,127 @@ test("postgres: an account never reads a job of another account through the othe
   assert.equal((await (await get(alice, "/api/ops/jobs")).json() as { jobs: OpView[] }).jobs.length, 1);
   hold();
   await finish(a.queue, id);
+});
+
+test("postgres: a job made after the hub was idle for more than 80% of the lease runs and reaches the agent", { skip }, async () => {
+  await postgres.reset();
+  const leaseMs = 1000;
+  const node = fakeNode();
+  const hub = await hubWith({ leaseMs });
+  const queue = queueOf(hub, node.target, leaseMs);
+  await nap(leaseMs * 0.9); // no live row: no lease to renew
+  const id = queue.create(rm(2)).id;
+  await until(() => node.calls.includes("delete /f1"), "the first agent call", 5000);
+  assert.equal((await finish(queue, id)).state, "done");
+  assert.deepEqual(node.calls.filter((c) => c.startsWith("delete")), ["delete /f1", "delete /f2"]);
+  assert.equal(hub.jobs.leaseHeld?.(id), true);
+});
+
+test("postgres: a rejected write of one job stops that job while another job of the hub renews", { skip }, async () => {
+  await postgres.reset();
+  const probe = open();
+  const hub = await hubWith({ leaseMs: 5000 });
+  hub.jobs.put(row("j1", "hub-a"));
+  hub.jobs.put(row("j2", "hub-a"));
+  assert.equal(await hub.jobs.settle?.(), true);
+  await probe.query("UPDATE filedeck.hub_jobs SET owner = 'hub-b', fence = fence + 1 WHERE id = 'j1'"); // a peer took j1
+  assert.equal(hub.jobs.leaseHeld?.("j1"), true, "the hub has not written yet");
+  hub.jobs.beatAll("hub-a", [{ id: "j1", view: "{}" }, { id: "j2", view: "{}" }], Date.now());
+  assert.equal(await hub.jobs.settle?.(), true, "the settle succeeds: nothing is left to write");
+  assert.equal(hub.jobs.leaseHeld?.("j1"), false, "the write that changed no row shows that j1 is not ours");
+  assert.equal(hub.jobs.leaseHeld?.("j2"), true, "the committed write of j2 renewed j2 only");
+  assert.equal(hub.jobs.get("j1", "ops")?.owner !== "hub-a", true);
+});
+
+test("postgres: the queue refuses the item of a job whose write was rejected, and runs the other job", { skip }, async () => {
+  await postgres.reset();
+  const probe = open();
+  const leaseMs = 5000;
+  let hold!: () => void;
+  const held = new Promise<void>((r) => (hold = r));
+  const node = fakeNode((_o, p, n) => (p.endsWith("1") && n === 1 ? held : undefined));
+  const cut = flaky(open());
+  const hub = await hubWith({ leaseMs, db: cut.db });
+  const queue = queueOf(hub, node.target, leaseMs);
+  // a copy marks each item as running in the database first, and that write is where the rejection shows
+  const two = (c: string): OpSpec => ({ op: "copy", items: [1, 2].map((i) => ({ node: "N", path: `/${c}${i}` })), dst: { node: "N", dir: "/dst" }, conflict: "overwrite" });
+  const one = queue.create(two("a")).id;
+  const other = queue.create(two("b")).id;
+  await until(() => node.calls.includes("copy /a1") && node.calls.includes("copy /b1"), "both jobs in flight");
+  await hub.jobs.settle?.();
+  cut.state.readsDown = true; // the copy still shows the job as ours
+  await probe.query("UPDATE filedeck.hub_jobs SET owner = 'hub-b', fence = fence + 1 WHERE id = $1", [one]); // a peer took it
+  hold();
+  await until(() => node.calls.includes("copy /b2"), "the other job goes on", 5000);
+  assert.equal(node.calls.includes("copy /a2"), false, "the job of the peer does not run on this hub");
+  cut.state.readsDown = false;
+  assert.equal(hub.jobs.leaseHeld?.(one), false);
+  assert.equal(hub.jobs.leaseHeld?.(other), true);
+});
+
+test("postgres: a closed fence does not skip the check of the lease on the tick", { skip }, async () => {
+  await postgres.reset();
+  const leaseMs = 400;
+  const gate = { open: true, allowsWrites() { return this.open; } };
+  const signals: AbortSignal[] = [];
+  let hold!: () => void;
+  const held = new Promise<void>((r) => (hold = r));
+  const node = fakeNode();
+  const target = {
+    async fetch(rest: string, init?: RequestInit) {
+      if (init?.signal) signals.push(init.signal);
+      const response = await node.target.fetch(rest, init);
+      if (rest.includes("delete") && node.calls.length === 1) await held;
+      return response;
+    },
+  };
+  const hub = await hubWith({ leaseMs, gate });
+  const queue = queueOf(hub, target, leaseMs);
+  queue.create(rm(3));
+  await until(() => node.calls.length === 1, "item 1 in flight");
+  await hub.jobs.settle?.();
+  gate.open = false; // the fence closes: no write renews the lease
+  await nap(leaseMs * 0.8 + 80);
+  await queue.tick();
+  assert.ok(signals.length > 0 && signals.every((s) => s.aborted), "the tick stopped the job although the gate was closed");
+  hold();
+});
+
+test("postgres: a finished job that a peer pruned is not brought back by a late write", { skip }, async () => {
+  await postgres.reset();
+  const probe = open();
+  const a = await hubWith({ leaseMs: 5000 });
+  a.jobs.put(row("j1", "hub-a"));
+  await a.jobs.settle?.();
+  await probe.query("DELETE FROM filedeck.hub_jobs WHERE id = 'j1'"); // a peer pruned it
+  await a.jobs.refresh?.();
+  assert.equal(a.jobs.get("j1", "ops"), undefined);
+  assert.equal(a.jobs.put({ ...row("j1", "hub-a"), state: "done", finished_at: Date.now(), params: "" }), true);
+  assert.equal(await a.jobs.settle?.(), true);
+  assert.equal((await probe.query("SELECT id FROM filedeck.hub_jobs")).rows.length, 0);
+  assert.equal(a.jobs.get("j1", "ops"), undefined);
+  // a job that this hub makes is still inserted, also when it is already finished by the first write
+  assert.equal(a.jobs.put({ ...row("j2", "hub-a"), state: "done", finished_at: Date.now(), params: "" }), true);
+  await a.jobs.settle?.();
+  assert.deepEqual((await probe.query("SELECT id FROM filedeck.hub_jobs")).rows, [{ id: "j2" }]);
+});
+
+test("postgres: a stale owner clears no request and releases no row", { skip }, async () => {
+  await postgres.reset();
+  const probe = open();
+  const a = await hubWith({ leaseMs: 5000 });
+  const b = await hubWith({ leaseMs: 5000 });
+  a.jobs.put(row("j1", "hub-a"));
+  await a.jobs.settle?.();
+  await b.jobs.refresh?.();
+  assert.equal(b.jobs.setFlag("j1", "ops", 2), true);
+  await b.jobs.settle?.();
+  await a.jobs.refresh?.();
+  assert.deepEqual(a.jobs.flagged("hub-a").map((f) => ({ ...f })), [{ id: "j1", cancel: 2 }]);
+  await probe.query("UPDATE filedeck.hub_jobs SET owner = 'hub-c', fence = fence + 1, lease_until = lease_until + 100000 WHERE id = 'j1'");
+  const before = (await probe.query("SELECT cancel, beat, lease_until, owner FROM filedeck.hub_jobs")).rows;
+  a.jobs.clearFlag("j1", 2); // hub A has not learned yet that hub C owns the row
+  a.jobs.release("hub-a");
+  assert.equal(await a.jobs.settle?.(), true);
+  assert.deepEqual((await probe.query("SELECT cancel, beat, lease_until, owner FROM filedeck.hub_jobs")).rows, before);
 });

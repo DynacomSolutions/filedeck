@@ -27,10 +27,10 @@ export interface HubJobStore extends Pick<JobStore,
   /** False when the fence closed the store for writes. */
   allowsWrites?(): boolean;
   /**
-   * False when this hub could not renew its lease for a lease period. Another hub may own its jobs now, so the hub must stop them.
-   * `held` lists the ids that the caller still runs.
+   * False when this hub could not renew the lease of the job `id` for most of a lease period, or when a write of the owner showed that
+   * another hub owns the row now. Another hub may run the job, so this hub must stop it. A job that the hub holds no live row of is true.
    */
-  leaseHeld?(held: number): boolean;
+  leaseHeld?(id: string): boolean;
 }
 
 export type HubJobRow = JobRow;

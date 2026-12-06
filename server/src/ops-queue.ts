@@ -599,16 +599,15 @@ export class OpQueue {
     return !sh || sh.store.liveCount(SCOPE) >= 0;
   }
 
-  /** False when this hub cannot renew its lease any longer: another hub may own its jobs, so it starts nothing and sends no request. */
-  private leaseOk(): boolean {
-    return this.d.shared?.store.leaseHeld?.(1) !== false;
+  /** False when this hub cannot renew the lease of the job any longer: another hub may own it, so it sends no request for it. */
+  private leaseOk(j: Job): boolean {
+    return this.d.shared?.store.leaseHeld?.(j.id) !== false;
   }
 
-  /** Stop every live job of this hub at once. The lease is over, so another hub may adopt them. */
+  /** Stop each live job whose lease is over, at once. Another hub may adopt it. The other jobs of this hub go on. */
   private stopStale(store: HubJobStore) {
-    const held = [...this.jobs.values()].filter((j) => live(j.state) && !j.lost);
-    if (!held.length || store.leaseHeld?.(held.length) !== false) return;
-    for (const j of held) {
+    for (const j of [...this.jobs.values()]) {
+      if (!live(j.state) || j.lost || store.leaseHeld?.(j.id) !== false) continue;
       this.drop(j);
       j.abort.abort();
       j.gate?.open();
@@ -623,10 +622,12 @@ export class OpQueue {
     const store = this.d.shared?.store;
     if (!store?.settle) return;
     while (!(await store.settle())) {
-      if (!this.leaseOk()) this.stopStale(store);
+      this.stopStale(store);
       if (j.abort.signal.aborted || j.lost || this.stopping) throw new Aborted();
       await sleep(this.d.shared?.tickMs ? Math.min(250, this.d.shared.tickMs) : 250);
     }
+    // a settle that wrote nothing for this job (the store refused its write) must not pass: the job may be another hub's now
+    this.stopStale(store);
     if (j.abort.signal.aborted || j.lost || this.stopping) throw new Aborted();
   }
 
@@ -644,6 +645,8 @@ export class OpQueue {
   tick(): void | Promise<void> {
     if (this.stopping) return;
     if (!this.writable()) {
+      // a closed gate stops the renewals, so the lease check must still run
+      if (this.d.shared) this.stopStale(this.d.shared.store);
       for (const j of this.jobs.values()) {
         if (!j.paused || !j.uploading || !j.operation || j.abort.signal.aborted) continue;
         j.abort.abort(new FencedUpload());
@@ -711,8 +714,10 @@ export class OpQueue {
    * Carry on a job whose owner is gone. Finished items are skipped by the loops. The item that was in flight: a copy/move is
    * marked failed (a half-written destination, never retried), anything else is retried (a 404 then counts as done).
    */
-  private adopt(r: JobRow) {
+  private adopt(listed: JobRow) {
     const sh = this.d.shared!;
+    // the claim set the copy to the row that it took; `listed` is older (read before the claim)
+    const r = sh.store.get(listed.id, SCOPE) ?? listed;
     try {
       if (!r.params) throw new Error("not resumable");
       const spec = (JSON.parse(r.params) as { spec: OpSpec }).spec;
@@ -959,7 +964,7 @@ export class OpQueue {
         let release: (() => void) | undefined;
         for (;;) {
           if (j.abort.signal.aborted || j.lost) throw new Aborted();
-          if (!this.leaseOk()) {
+          if (!this.leaseOk(j)) {
             this.stopStale(this.d.shared!.store);
             throw new Aborted();
           }

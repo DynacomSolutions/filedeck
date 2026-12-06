@@ -1,5 +1,5 @@
 import type { HubJobStore, WriteGate } from "./jobs.ts";
-import type { PostgresDatabase, PostgresSession } from "./postgres.ts";
+import type { PostgresCallLimits, PostgresDatabase, PostgresSession } from "./postgres.ts";
 import { SqliteWriteUnavailable } from "./sqlite-fence.ts";
 import type { JobRow } from "../job-store.ts";
 
@@ -58,10 +58,16 @@ export class PostgresJobStore implements HubJobStore {
   private loaded = false;
   private loadedAt = 0;
   /**
-   * When the last committed write that renewed a lease began (monotonic clock). The lease of the database clock began at or after that
-   * moment, so a lease measured from here never outlives the real one. A read does not renew a lease, and nor does a claim that took nothing.
+   * For each live job of this hub: when the last committed write that renewed its lease began (monotonic clock). The lease of the database
+   * clock began at or after that moment, so a lease measured from here never outlives the real one. A read does not renew a lease, and nor
+   * does a claim that took nothing. A new job starts here when it is made, before its insert. A hub with no live job has no entry, so an
+   * idle hub does not hold an old time that would stop the next job.
    */
-  private renewedAt = performance.now();
+  private renewedAt = new Map<string, number>();
+  /** Jobs that a write of this hub showed to be another hub's (the write changed no row). The hub must stop them. */
+  private lostIds = new Set<string>();
+  /** Rows that were in the copy and are gone from the table (pruned, deleted by a peer): a late write of a finished job must not bring one back. */
+  private gone = new Set<string>();
   private puts = new Map<string, { row: Put; version: number }>();
   private ops: Op[] = [];
   private version = 0;
@@ -85,8 +91,36 @@ export class PostgresJobStore implements HubJobStore {
     return !this.closed && this.allowsWrites();
   }
 
-  leaseHeld(held: number): boolean {
-    return held === 0 || performance.now() - this.renewedAt < this.leaseMs * 0.8;
+  /** The lease of one job. True for a job that this hub holds no live row of: a lease only matters while the hub holds a row. */
+  leaseHeld(id: string): boolean {
+    if (this.lostIds.has(id)) return false;
+    const at = this.renewedAt.get(id);
+    return at === undefined || performance.now() - at < this.leaseMs * 0.8;
+  }
+
+  /** Server-side limits for each call, a little under the client limit, so the server cancels first and the pool keeps its connection. */
+  private limits(): PostgresCallLimits {
+    const ms = this.o.queryMs ?? HUB_QUERY_MS;
+    return { statementMs: Math.max(1, Math.floor(ms * 0.9)), lockMs: Math.max(1, Math.min(Math.floor(ms * 0.9), 2000)) };
+  }
+
+  private remember(set: Set<string>, id: string) {
+    set.add(id);
+    if (set.size > 10_000) set.delete(set.values().next().value!);
+  }
+
+  /** The write of a live job of this hub changed no row: the row is another hub's (or gone). Stop trusting it at once. */
+  private lose(id: string, owner: string) {
+    this.renewedAt.delete(id);
+    this.remember(this.lostIds, id);
+    const r = this.rows.get(id);
+    if (r && r.owner === owner) r.owner = "";
+  }
+
+  /** A committed write of a live job changed its row: the lease began at `started` or later. */
+  private renew(id: string, started: number) {
+    const at = this.renewedAt.get(id);
+    if (at !== undefined) this.renewedAt.set(id, Math.max(at, started));
   }
 
   // ------------------------------------------------------------------ reads (from the copy)
@@ -133,12 +167,14 @@ export class PostgresJobStore implements HubJobStore {
     if (!this.canWrite()) throw new SqliteWriteUnavailable();
     const old = this.rows.get(r.id);
     if (old && old.owner !== r.owner) return false;
-    if (old && live(old.state) && !this.leaseHeld(1)) {
+    if (old && live(old.state) && !this.leaseHeld(r.id)) {
       // This hub has not reached the database for most of a lease period, so another hub may own the job by now. Say that the job is
       // not ours (the queue stops it at this checkpoint). The next refresh shows the truth, and a hub that adopts the job reconciles it.
       old.owner = "";
       return false;
     }
+    // a finished job that a peer pruned or dismissed stays gone: only the hub that makes a job inserts it, and it does that with a live state
+    if (!old && !live(r.state) && this.gone.has(r.id)) return true;
     const params = r.params === "" ? null : (r.params ?? old?.params ?? null);
     const row: Row = {
       ...r, params, cancel: old?.cancel ?? 0, seen_at: old?.seen_at ?? 0, user: old ? old.user : (r.user ?? null),
@@ -146,6 +182,13 @@ export class PostgresJobStore implements HubJobStore {
     };
     this.rows.set(r.id, row);
     this.queuePut({ ...r, user: old ? old.user : (r.user ?? null), fence: row.fence, create: !old });
+    if (!live(r.state)) this.renewedAt.delete(r.id);
+    else if (!old) {
+      // the lease of a new job runs from its own insert, which comes after this moment
+      this.lostIds.delete(r.id);
+      this.gone.delete(r.id);
+      this.renewedAt.set(r.id, performance.now());
+    } else if (!this.renewedAt.has(r.id)) this.renewedAt.set(r.id, performance.now());
     return true;
   }
 
@@ -207,19 +250,22 @@ export class PostgresJobStore implements HubJobStore {
   clearFlag(id: string, flag: number) {
     if (!this.canWrite()) return;
     const r = this.rows.get(id);
-    if (r?.cancel === flag) r.cancel = 0;
-    this.op("UPDATE filedeck.hub_jobs SET cancel = 0 WHERE id = $1 AND cancel = $2", [id, flag], id);
+    if (!r) return;
+    if (r.cancel === flag) r.cancel = 0;
+    // only the owner clears a request, and only under the fence that it holds
+    this.op("UPDATE filedeck.hub_jobs SET cancel = 0 WHERE id = $1 AND cancel = $2 AND owner = $3 AND fence = $4", [id, flag, r.owner, r.fence.toString()], id);
   }
 
   /** The owner is stopping: let another hub adopt its live jobs at once. */
   release(owner: string) {
     if (!this.canWrite()) return;
+    // one statement for each row, under the fence of the owner, so a row that another hub took is left alone.
+    // The queued writes of the owner go first (the flush runs the puts before the other statements, and locks the rows in id order).
     for (const r of this.rows.values()) if (r.owner === owner && live(r.state)) {
       r.beat = 0;
       r.expired = true;
+      this.op(`UPDATE filedeck.hub_jobs SET beat = 0, lease_until = 0 WHERE id = $1 AND owner = $2 AND fence = $3 AND ${LIVE}`, [r.id, owner, r.fence.toString()], r.id);
     }
-    // the queued writes of the owner go first (the flush runs the puts before the other statements)
-    this.op(`UPDATE filedeck.hub_jobs SET beat = 0, lease_until = 0 WHERE owner = $1 AND ${LIVE}`, [owner]);
   }
 
   delete(id: string, scope: string) {
@@ -228,6 +274,8 @@ export class PostgresJobStore implements HubJobStore {
     if (r && r.scope === scope) {
       this.rows.delete(id);
       this.puts.delete(id);
+      this.remember(this.gone, id);
+      this.renewedAt.delete(id);
     }
     this.op("DELETE FROM filedeck.hub_jobs WHERE id = $1 AND scope = $2", [id, scope], id);
   }
@@ -241,6 +289,7 @@ export class PostgresJobStore implements HubJobStore {
       if (i >= keep || r.finished_at! < now - WEEK) {
         this.rows.delete(r.id);
         this.puts.delete(r.id);
+        this.remember(this.gone, r.id);
       }
     });
     this.op(`DELETE FROM filedeck.hub_jobs WHERE scope = $1 AND finished_at IS NOT NULL AND (finished_at < $2 OR id NOT IN
@@ -252,16 +301,20 @@ export class PostgresJobStore implements HubJobStore {
   async claim(id: string, from: string, beat: number, me: string, now: number): Promise<boolean> {
     if (!this.canWrite()) return false;
     const started = performance.now();
-    const { rows: [r] } = await this.bounded(() => this.db.query<{ cancel: number; fence: string; view: string; state: string; params: string | null }>(`
+    const { rows: [r] } = await this.bounded(() => this.db.query<DbRow>(`
       UPDATE filedeck.hub_jobs SET owner = $4, beat = $5, fence = fence + 1, lease_until = ${DB_NOW} + $6
       WHERE id = (SELECT id FROM filedeck.hub_jobs
         WHERE id = $1 AND owner = $2 AND beat = $3 AND ${LIVE} AND coalesce(lease_until, 0) < ${DB_NOW} FOR UPDATE SKIP LOCKED)
-      RETURNING cancel, fence, view, state, params
-    `, [id, from, beat, me, now, this.leaseMs]));
+      RETURNING ${COLUMNS}
+    `, [id, from, beat, me, now, this.leaseMs], this.limits()));
     // the statement ran in one transaction of its own: a row that it took holds a lease of the database clock from a moment after `started`
-    if (r) this.renewedAt = Math.max(this.renewedAt, started);
-    const row = this.rows.get(id);
-    if (r && row) Object.assign(row, { owner: me, beat: now, cancel: r.cancel, fence: BigInt(r.fence), view: r.view, state: r.state, params: r.params, expired: false });
+    if (r) {
+      // the copy is the row that the claim took, whole: the caller adopts it, and a read taken before the claim must not replace it
+      this.rows.set(id, { ...convert(r), expired: false });
+      this.lostIds.delete(id);
+      this.gone.delete(id);
+      this.renewedAt.set(id, Math.max(this.renewedAt.get(id) ?? 0, started));
+    }
     return r !== undefined;
   }
 
@@ -340,30 +393,40 @@ export class PostgresJobStore implements HubJobStore {
     // before the statements run: the lease that they write began after this moment
     const started = performance.now();
     try {
-      let renewed = false;
+      let renewed: string[] = [];
+      let lost: [string, string][] = [];
       await this.bounded((signal) => this.db.transaction(async (tx) => {
-        renewed = false;
+        renewed = [];
+        lost = [];
         // Two hubs write rows of each other (a cancel, a resume) while they write their own. Every transaction takes its row locks in the
         // order of the ids, so two of them never wait for each other: a wait of that kind would last until the deadlock check, 1 s.
         const ids = [...new Set([...puts.map(([id]) => id), ...ops.flatMap((o) => (o.id ? [o.id] : []))])].sort();
         if (ids.length > 1) await tx.query("SELECT id FROM filedeck.hub_jobs WHERE id = ANY($1::text[]) ORDER BY id FOR UPDATE", [ids]);
-        // A put that changes no row means the owner changed under us. The next refresh shows it and the queue stops the job at its next tick.
         for (const [, { row }] of puts) {
           const result = await this.upsert(tx, row);
-          if ((result.rowCount ?? 0) > 0 && live(row.state)) renewed = true;
+          if (!live(row.state)) continue;
+          if ((result.rowCount ?? 0) > 0) renewed.push(row.id);
+          else if (!row.create) lost.push([row.id, row.owner]); // the owner or the fence changed under us
         }
         for (const op of ops) await tx.query(op.sql, op.values);
-      }, signal));
+      }, signal, this.limits()));
       done(versions, ops.length);
-      // only a committed write that took or renewed a live row renews the lease
-      if (renewed) this.renewedAt = Math.max(this.renewedAt, started);
+      // only a committed write that took or renewed a live row renews the lease of that job
+      for (const id of renewed) this.renew(id, started);
+      // a live write that changed no row: the job is not ours. The queue stops it at once, and `leaseHeld` refuses it from now on.
+      for (const [id, owner] of lost) this.lose(id, owner);
       return true;
     } catch (error) {
       if (!permanent(error)) return this.failed(error);
       // one bad statement must not hold the rest: write them one at a time and drop the ones that fail for good
       for (const [id, { row, version }] of puts) {
+        const began = performance.now();
         try {
-          await this.bounded((signal) => this.db.transaction((tx) => this.upsert(tx, row), signal));
+          const result = await this.bounded((signal) => this.db.transaction((tx) => this.upsert(tx, row), signal, this.limits()));
+          if (live(row.state)) {
+            if ((result.rowCount ?? 0) > 0) this.renew(id, began);
+            else if (!row.create) this.lose(id, row.owner);
+          }
         } catch (e) {
           if (!permanent(e)) return this.failed(e);
           this.log("dropped-put", "jobs: dropped a job write that the shared store refuses");
@@ -372,7 +435,7 @@ export class PostgresJobStore implements HubJobStore {
       }
       for (const op of ops) {
         try {
-          await this.bounded(() => this.db.query(op.sql, op.values));
+          await this.bounded(() => this.db.query(op.sql, op.values, this.limits()));
         } catch (e) {
           if (!permanent(e)) return this.failed(e);
           this.log("dropped-op", "jobs: dropped a statement that the shared store refuses");
@@ -419,14 +482,20 @@ export class PostgresJobStore implements HubJobStore {
     if (this.loaded && Date.now() - this.loadedAt < maxAgeMs) return Promise.resolve();
     return (this.refreshing ??= (async () => {
       await this.flush();
-      const { rows } = await this.bounded(() => this.db.query<DbRow>(`SELECT ${COLUMNS} FROM filedeck.hub_jobs`));
+      const { rows } = await this.bounded(() => this.db.query<DbRow>(`SELECT ${COLUMNS} FROM filedeck.hub_jobs`, undefined, this.limits()));
       const next = new Map<string, Row>();
-      for (const r of rows) next.set(r.id, convert(r));
+      for (const r of rows) {
+        const read = convert(r);
+        // a claim of this hub that committed after the read began has a higher fence: the copy is newer than the read
+        const cur = this.rows.get(r.id);
+        next.set(r.id, cur && cur.fence > read.fence ? cur : read);
+      }
       // a row we still have to write, and the rows we deleted, are what we know best
       for (const [id, { row }] of this.puts) {
         const db = next.get(id);
         if (!db || db.owner === row.owner) next.set(id, { ...(db ?? { cancel: 0, seen_at: 0, expired: false }), ...row, params: row.params ?? db?.params ?? null });
       }
+      for (const id of this.rows.keys()) if (!next.has(id)) this.remember(this.gone, id);
       this.rows = next;
       this.loaded = true;
       // a read shows the table; it does not renew a lease
