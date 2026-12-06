@@ -723,7 +723,17 @@ pub(crate) fn menu_overlay(
     match kind {
         PanelMenu::SidePanelPosition => unreachable!(),
         PanelMenu::New => {
-            for k in Tab::ALL.into_iter().filter(|k| *k != Tab::Settings) {
+            // a view that is open already is not offered again (web `dedupeViews`)
+            let open: Vec<Tab> =
+                s.ws.panels
+                    .iter()
+                    .flat_map(|q| q.tabs.iter().map(|t| t.kind))
+                    .collect();
+            for k in Tab::ALL
+                .into_iter()
+                .filter(|k| *k != Tab::Settings)
+                .filter(|k| !(Tab::VIEW_ORDER.contains(k) && open.contains(k)))
+            {
                 menu = menu.child(
                     item(
                         format!("add-{panel}-{}", k.key()),
