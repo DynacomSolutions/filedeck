@@ -11,6 +11,8 @@ const MAX_TRIES: usize = 8;
 /// The group ids of `name`, `gid` (its primary group) included, as `getgrouplist` gives them.
 /// Errors for a name with a NUL byte, a failed call, a count over `MAX_GROUPS` or a count that kept growing.
 #[cfg(unix)]
+// (the casts are no-ops on Linux, where `gid_t` is `u32`, and needed on macOS, where the ids are `int`)
+#[allow(clippy::unnecessary_cast)]
 pub fn group_ids(name: &str, gid: u32) -> Result<Vec<u32>, String> {
     use std::ffi::CString;
     // macOS takes `int` for the ids; other systems take `gid_t`
