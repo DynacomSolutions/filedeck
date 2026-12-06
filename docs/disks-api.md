@@ -24,6 +24,8 @@ The hub returns 403 before contacting the agent for a path outside a folder gran
 
 ## Route audit
 
+This audit lists the routes that this change covers. It is not a full audit of every hub route. The section "Not covered by this change" names the routes that it leaves out.
+
 | Hub route or caller | Agent answer and access rule |
 |---|---|
 | `GET /api/disks` | Reads `/api/mounts?all=1`, checks each mount with `/api/fs/stat` for system accounts with Act as root off, and reads cached consumers from `/api/du`. |
@@ -40,6 +42,8 @@ The hub returns 403 before contacting the agent for a path outside a folder gran
 
 The node proxy uses the same handler for `/api/nodes/:node`, `/api/dot-nodes/@.` and `/api/dot-nodes/@..`.
 For folder-only `du` reads, the hub removes rows and mount references outside the grant.
+The hub reads such a reply with a limit of 8 MiB (8,388,608 bytes). It uses the same limit for mount lists. If the agent sends more, the hub cancels the agent reply and returns 503 with `Retry-After: 10`. The error names the limit and holds no path data.
+The hub allows 8 folder-only `du` reads at the same time. A ninth request gets 503 with `Retry-After: 5`.
 A `du` response without stored data (204) or with a pending scan (202) still needs confirmation when the matrix requires it.
 The CLI and API tokens with the `du` scope use the same proxy and account checks.
 A virtual account with a grant for `/` can read mount lists and stat across that node. A grant for `/` also permits ordinary folder size reads. Consumer reads still require the header.
@@ -65,6 +69,20 @@ MCP `filedeck_disk_pressure`, `filedeck_disk_pressure_nodes` and `filedeck_press
 With sign-in off or Act as root on, the file and job routes use the agent's full view.
 A bearer-only agent does not apply the signed account's file worker or job ownership rules.
 The disk response matrix applies to the disk and folder size reads in the preceding table.
+
+### Not covered by this change
+
+This change does not alter these routes. Their gap is older than this change. A separate full route audit tracks them.
+
+- File search.
+- Git reads.
+- PDF reads.
+- Archive listing.
+- The change feed.
+- Events and event streams.
+- Other file routes and other job routes that the tables above do not name.
+
+Do not read this document as a statement that these routes apply the disk response check.
 
 ### Routes that return storage group paths
 
