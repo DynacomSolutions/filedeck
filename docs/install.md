@@ -67,7 +67,7 @@ Before you turn it on, let the running hub jobs (copies, moves, syncs in the Job
 
 1. Sign in as the first administrator: the virtual account that `auth.bootstrapAdmin` creates, or a system user named in `auth.admins` (it needs the machine's PAM service, see above). Sign-in needs HTTPS.
 2. Open the account menu (your name in the header) and choose "Accounts…".
-3. Make the other accounts. A virtual account gets a password or keys, and for each machine it may use, the system user it runs as and its folders. It sees no machine and no folder you do not give it. A system user needs nothing on the hub: it signs in with the account it has on the machines, and sees only what that account may open.
+3. Make the other accounts. A virtual account gets a password or keys, and for each machine it may use, the system user it runs as and its folders. It sees no machine and no folder you do not give it. A system user needs nothing on the hub: it signs in with the account it has on the machines, and sees only what that account may open. An administrator who does not act as root still sees the machine-wide views and the whole-node cleanup log (see [Node access check](node-access.md)).
 4. Give network sources. A network source is open only to administrators until you give an account a grant for it (read only, or read and write). Give a system user a grant in the "System users" tab.
 5. Passwords saved while sign-in was off serve nobody now. The Accounts view shows how many there are, and you may forget them.
 

@@ -6,7 +6,7 @@ A signed-in account or a configured API token with the `fs-read` scope can use t
 
 ## Rollout
 
-Upgrade the agents first, then the hub. Only the agent's response header `x-filedeck-disk-access: 1` confirms that the agent applied the caller's access rules.
+Upgrade the agents first, then the hub. Every other agent route has the same rule: see [Node access check](node-access.md). A bearer-only agent also gets `agent upgrade pending` for files and jobs, not only for the disk routes. Only the agent's response header `x-filedeck-disk-access: 1` confirms that the agent applied the caller's access rules.
 The hub removes any copy from the client request. Agents can supply the header even if their `/api/info` response lacks the `accessHeader` flag.
 
 | Account | Success with header `1` | Bearer-only reply, any status | Reply with another header value | Error with header `1` |
