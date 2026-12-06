@@ -44,17 +44,18 @@ const SHARE_CHECK_MS = 1000;
 const SHARE_CHECK_TIMEOUT_MS = 2000;
 const SHARE_CHECK_DEADLINE_MS = 5000;
 type ActiveRead = {
-  abort: AbortController;
   expiresAt: number;
-  expiryDeadline: number;
-  expiryTimer: NodeJS.Timeout;
+  stop: () => void;
+};
+type TokenReads = {
+  abort: AbortController;
+  downloads: Set<ActiveRead>;
   checkDeadline?: NodeJS.Timeout;
-  count: number;
 };
 
 export class ShareTokens {
   private readonly cookieKey: Buffer;
-  private readonly reads = new Map<string, ActiveRead>();
+  private readonly reads = new Map<string, TokenReads>();
   private readonly pruneTimer?: NodeJS.Timeout;
   private readonly checkTimer: NodeJS.Timeout;
 
@@ -102,19 +103,20 @@ export class ShareTokens {
     }
   }
 
-  private resetCheckDeadline(id: string, read: ActiveRead) {
-    clearTimeout(read.checkDeadline);
-    read.checkDeadline = setTimeout(() => this.endReads(id), SHARE_CHECK_DEADLINE_MS).unref();
+  private resetCheckDeadline(id: string, reads: TokenReads) {
+    clearTimeout(reads.checkDeadline);
+    reads.checkDeadline = setTimeout(() => this.endReads(id), SHARE_CHECK_DEADLINE_MS).unref();
   }
 
-  private async checkRead(id: string, read: ActiveRead) {
-    if (this.now() >= read.expiresAt) {
-      this.endReads(id);
-      return;
+  private async checkRead(id: string, reads: TokenReads) {
+    const now = this.now();
+    for (const read of reads.downloads) {
+      if (now >= read.expiresAt) read.stop();
     }
-    const live = await this.live(id, read.abort.signal);
-    if (this.reads.get(id) !== read) return;
-    if (live && this.now() < read.expiresAt) this.resetCheckDeadline(id, read);
+    if (this.reads.get(id) !== reads) return;
+    const live = await this.live(id, reads.abort.signal);
+    if (this.reads.get(id) !== reads) return;
+    if (live) this.resetCheckDeadline(id, reads);
     else this.endReads(id);
   }
 
@@ -147,42 +149,34 @@ export class ShareTokens {
     if (remaining <= 0) return;
     let active = this.reads.get(id);
     if (!active) {
-      active = {
-        abort: new AbortController(),
-        expiresAt,
-        expiryDeadline,
-        expiryTimer: setTimeout(() => this.endReads(id), Math.ceil(remaining)).unref(),
-        count: 0,
-      };
+      active = { abort: new AbortController(), downloads: new Set() };
       this.reads.set(id, active);
-    } else if (expiryDeadline < active.expiryDeadline) {
-      clearTimeout(active.expiryTimer);
-      active.expiryDeadline = expiryDeadline;
-      active.expiryTimer = setTimeout(() => this.endReads(id), Math.ceil(remaining)).unref();
     }
-    const read = active;
-    this.resetCheckDeadline(id, read);
-    read.count++;
-    let done = false;
-    return {
-      signal: read.abort.signal,
-      done: () => {
-        if (done) return;
-        done = true;
-        if (--read.count === 0 && this.reads.get(id) === read) {
-          this.endReads(id);
-        }
-      },
+    const reads = active;
+    const abort = new AbortController();
+    const done = () => {
+      if (!reads.downloads.delete(read)) return;
+      clearTimeout(expiryTimer);
+      if (reads.downloads.size === 0 && this.reads.get(id) === reads) this.endReads(id);
     };
+    const stop = () => {
+      done();
+      abort.abort(new DOMException("Sharing token is inactive", "AbortError"));
+    };
+    const read: ActiveRead = { expiresAt, stop };
+    const expiryTimer = setTimeout(stop, Math.ceil(remaining)).unref();
+    reads.downloads.add(read);
+    this.resetCheckDeadline(id, reads);
+    return { signal: abort.signal, done };
   }
 
   private endReads(id: string) {
-    const read = this.reads.get(id);
-    if (!read) return;
+    const reads = this.reads.get(id);
+    if (!reads) return;
     this.reads.delete(id);
-    clearTimeout(read.expiryTimer);
-    clearTimeout(read.checkDeadline);
-    read.abort.abort(new DOMException("Sharing token is inactive", "AbortError"));
+    clearTimeout(reads.checkDeadline);
+    reads.abort.abort();
+    for (const read of reads.downloads) read.stop();
   }
 
   close() {

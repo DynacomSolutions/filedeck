@@ -392,42 +392,61 @@ for (const direction of ["backward", "forward"] as const) {
   });
 }
 
-test("concurrent sharing reads keep the earliest expiry when checks finish in reverse order", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
-  let monotonicNow = 0;
-  t.mock.method(performance, "now", () => monotonicNow);
-  const db = new DatabaseSync(":memory:");
-  const store = sqliteShareTokens(db);
-  const resolveChecks: Array<(live: boolean) => void> = [];
-  t.mock.method(store, "live", () => new Promise<boolean>((resolve) => {
-    resolveChecks.push(resolve);
-  }));
-  let now = Date.UTC(2026, 0, 1);
-  const shares = new ShareTokens(store, TOKEN, () => undefined, () => now);
-  t.after(() => { shares.close(); db.close(); });
+test("concurrent sharing reads keep their own expiry", async (t) => {
+  for (const order of [[0, 1], [1, 0]] as const) {
+    for (const earlyCompletion of ["neither", "first", "second"] as const) {
+      await t.test(`checks finish in order ${order.join(", ")} with early completion of ${earlyCompletion}`, async (t) => {
+        t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+        let monotonicNow = 0;
+        t.mock.method(performance, "now", () => monotonicNow);
+        const db = new DatabaseSync(":memory:");
+        const store = sqliteShareTokens(db);
+        const resolveChecks: Array<(live: boolean) => void> = [];
+        t.mock.method(store, "live", () => resolveChecks.length === 2 ? true :
+          new Promise<boolean>((resolve) => resolveChecks.push(resolve)));
+        let now = Date.UTC(2026, 0, 1);
+        const shares = new ShareTokens(store, TOKEN, () => undefined, () => now);
+        t.after(() => { shares.close(); db.close(); });
 
-  const grant = { id: "concurrent", node: null, expiresAt: now + 900 };
-  const firstRead = shares.startRead(grant);
-  now -= 5000;
-  monotonicNow = 100;
-  t.mock.timers.tick(100);
-  const secondRead = shares.startRead(grant);
+        const grant = { id: "concurrent", node: null, expiresAt: now + 900 };
+        const firstRead = shares.startRead(grant);
+        now -= 5000;
+        monotonicNow = 100;
+        t.mock.timers.tick(100);
+        const secondRead = shares.startRead(grant);
 
-  resolveChecks[1]!(true);
-  const second = await secondRead;
-  assert.ok(second);
-  resolveChecks[0]!(true);
-  const first = await firstRead;
-  assert.ok(first);
+        const pending = [firstRead, secondRead] as const;
+        for (const index of order) {
+          resolveChecks[index]!(true);
+          await pending[index];
+        }
+        const [first, second] = await Promise.all(pending);
+        assert.ok(first);
+        assert.ok(second);
+        if (earlyCompletion === "first") first.done();
+        if (earlyCompletion === "second") second.done();
 
-  monotonicNow = 899;
-  t.mock.timers.tick(799);
-  assert.equal(first.signal.aborted, false);
-  assert.equal(second.signal.aborted, false);
-  monotonicNow = 900;
-  t.mock.timers.tick(1);
-  assert.equal(first.signal.aborted, true);
-  assert.equal(second.signal.aborted, true);
+        monotonicNow = 899;
+        t.mock.timers.tick(799);
+        assert.equal(first.signal.aborted, false);
+        assert.equal(second.signal.aborted, false);
+        monotonicNow = 900;
+        t.mock.timers.tick(1);
+        assert.equal(first.signal.aborted, earlyCompletion !== "first");
+        assert.equal(second.signal.aborted, false);
+
+        for (const deadline of [1000, 2000, 3000, 4000, 5000, 5999]) {
+          t.mock.timers.tick(deadline - monotonicNow);
+          monotonicNow = deadline;
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          assert.equal(second.signal.aborted, false);
+        }
+        monotonicNow = 6000;
+        t.mock.timers.tick(1);
+        assert.equal(second.signal.aborted, earlyCompletion !== "second");
+      });
+    }
+  }
 });
 
 test("stalled sharing-token checks time out and stop active reads", async (t) => {
