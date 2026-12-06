@@ -152,9 +152,10 @@ async fn top_consumers_read_stored_sizes_without_a_job() {
     assert!(report["children"][0]["mtime"].is_number());
     assert_eq!(report["largestChildChildren"][0]["path"], "/t/b/nested");
     assert_eq!(report["children"][0]["stale"], false);
+    // A path that was never stored: a stored one starts a repair read at once, which clears the mark and races with the read below
     f.state.watching().sink().deliver(Delivery {
         stale: vec![Stale {
-            path: "/t/b/nested".into(),
+            path: "/t/b/never-stored".into(),
             reason: "test".into(),
         }],
         ..Delivery::default()
