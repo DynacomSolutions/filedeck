@@ -364,6 +364,34 @@ for (const end of ["revoke", "expire", "revoke on another hub"] as const) {
   });
 }
 
+for (const direction of ["backward", "forward"] as const) {
+  test(`a ${direction} wall clock jump preserves the sharing read expiry bound`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    const db = new DatabaseSync(":memory:");
+    const store = sqliteShareTokens(db);
+    const live = t.mock.method(store, "live", () => true);
+    let now = Date.UTC(2026, 0, 1);
+    const shares = new ShareTokens(store, TOKEN, () => undefined, () => now);
+    t.after(() => { shares.close(); db.close(); });
+
+    const read = await shares.startRead({ id: direction, node: null, expiresAt: now + 1400 });
+    assert.ok(read);
+    now += direction === "backward" ? -3_600_000 : 3_600_000;
+    assert.equal(read.signal.aborted, false);
+    t.mock.timers.tick(1000);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    if (direction === "backward") {
+      assert.equal(live.mock.callCount(), 2);
+      assert.equal(read.signal.aborted, false);
+      t.mock.timers.tick(400);
+    } else {
+      assert.equal(live.mock.callCount(), 1);
+    }
+    assert.equal(read.signal.aborted, true);
+  });
+}
+
 test("stalled sharing-token checks time out and stop active reads", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
   const db = new DatabaseSync(":memory:");

@@ -43,7 +43,13 @@ type ReadGrant = Pick<ShareSummary, "id" | "node" | "expiresAt">;
 const SHARE_CHECK_MS = 1000;
 const SHARE_CHECK_TIMEOUT_MS = 2000;
 const SHARE_CHECK_DEADLINE_MS = 5000;
-type ActiveRead = { abort: AbortController; expiresAt: number; deadline?: NodeJS.Timeout; count: number };
+type ActiveRead = {
+  abort: AbortController;
+  expiresAt: number;
+  expiryTimer: NodeJS.Timeout;
+  checkDeadline?: NodeJS.Timeout;
+  count: number;
+};
 
 export class ShareTokens {
   private readonly cookieKey: Buffer;
@@ -95,16 +101,19 @@ export class ShareTokens {
     }
   }
 
-  private resetReadDeadline(id: string, read: ActiveRead) {
-    clearTimeout(read.deadline);
-    const remaining = Math.min(read.expiresAt - this.now(), SHARE_CHECK_DEADLINE_MS);
-    read.deadline = setTimeout(() => this.endReads(id), remaining).unref();
+  private resetCheckDeadline(id: string, read: ActiveRead) {
+    clearTimeout(read.checkDeadline);
+    read.checkDeadline = setTimeout(() => this.endReads(id), SHARE_CHECK_DEADLINE_MS).unref();
   }
 
   private async checkRead(id: string, read: ActiveRead) {
+    if (this.now() >= read.expiresAt) {
+      this.endReads(id);
+      return;
+    }
     const live = await this.live(id, read.abort.signal);
     if (this.reads.get(id) !== read) return;
-    if (live) this.resetReadDeadline(id, read);
+    if (live && this.now() < read.expiresAt) this.resetCheckDeadline(id, read);
     else this.endReads(id);
   }
 
@@ -130,19 +139,23 @@ export class ShareTokens {
 
   async startRead(share: ReadGrant): Promise<AccountCall | undefined> {
     const { id, expiresAt } = share;
+    const expiryDeadline = performance.now() + (expiresAt - this.now());
     // Authentication can precede async middleware. Check again before starting the upstream call.
     if (!await this.live(id) || expiresAt <= this.now()) return;
+    const remaining = expiryDeadline - performance.now();
+    if (remaining <= 0) return;
     let active = this.reads.get(id);
     if (!active) {
       active = {
         abort: new AbortController(),
         expiresAt,
+        expiryTimer: setTimeout(() => this.endReads(id), Math.ceil(remaining)).unref(),
         count: 0,
       };
       this.reads.set(id, active);
     }
     const read = active;
-    this.resetReadDeadline(id, read);
+    this.resetCheckDeadline(id, read);
     read.count++;
     let done = false;
     return {
@@ -161,7 +174,8 @@ export class ShareTokens {
     const read = this.reads.get(id);
     if (!read) return;
     this.reads.delete(id);
-    clearTimeout(read.deadline);
+    clearTimeout(read.expiryTimer);
+    clearTimeout(read.checkDeadline);
     read.abort.abort(new DOMException("Sharing token is inactive", "AbortError"));
   }
 
