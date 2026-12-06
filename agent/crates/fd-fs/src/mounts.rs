@@ -150,6 +150,7 @@ const HIDDEN_PREFIXES: &[&str] = &[
 
 fn under(path: &str, prefix: &str) -> bool {
     path == prefix
+        || (prefix == "/" && path.starts_with('/'))
         || path
             .strip_prefix(prefix)
             .is_some_and(|r| r.starts_with('/'))
@@ -949,6 +950,26 @@ pub fn list_mounts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_layout_includes_nested_mount_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = MountSource {
+            table: Some(dir.path().join("mounts")),
+        };
+        let table = dir.path().join("mountinfo");
+        let root = "1 0 8:1 / / rw - ext4 /dev/data rw\n";
+        std::fs::write(&table, root).unwrap();
+        let before = FillMountPolicy::read("/", &source, "");
+        std::fs::write(
+            &table,
+            format!("{root}2 1 8:2 / /data/child rw - ext4 /dev/child rw\n"),
+        )
+        .unwrap();
+        let after = before.refresh("/").unwrap();
+        assert_ne!(before.layout("/"), after.layout("/"));
+        assert_eq!(before.layout("/other"), after.layout("/other"));
+    }
 
     const HOST: &str =
         "/dev/nvme0n1p2 / ext4 rw 0 0\n/dev/nvme0n1p3 /home ext4 rw 0 0\nproc /proc proc rw 0 0\n";
