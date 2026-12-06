@@ -5165,6 +5165,8 @@ async function verifyTabletFocusTargets(browser) {
     await header.locator('.selbar-actions').waitFor();
     assert.ok(await header.locator('button[aria-label="Keyboard shortcuts"]').isHidden());
     await header.getByRole('button', { name: 'Jobs', exact: true }).click({ trial: true });
+    await header.getByRole('button', { name: 'Clear', exact: true }).click({ trial: true });
+    await header.getByRole('button', { name: 'More selection actions' }).click({ trial: true });
     const overlaps = await header.locator('button:visible').evaluateAll((buttons) => {
       const bounds = buttons.map((button) => button.getBoundingClientRect()).sort((a, b) => a.left - b.left);
       return bounds.some((box, index) => index > 0 && box.left < bounds[index - 1].right - 0.5);
