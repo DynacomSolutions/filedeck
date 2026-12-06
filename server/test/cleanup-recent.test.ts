@@ -207,15 +207,15 @@ test("cleanup rejects lone surrogates in the shared fixture", async (t) => {
   assert.equal(report.skipped, 4);
 });
 
-test("cleanup rejects overflowing JSON numbers in the shared fixture", async (t) => {
+test("cleanup accepts exact integer byte counts and rejects overflowing numbers in the shared fixture", async (t) => {
   const root = await rootDir(t);
   const log = path.join(root, LOG);
   await fs.mkdir(path.dirname(log), { recursive: true });
   await fs.copyFile(new URL("numbers.jsonl", FIXTURES), log);
   const report = await cleanupRecent(root, "fixture", new URLSearchParams(), NOW, false);
   assert.ok("events" in report);
-  assert.deepEqual(report.events.map((e) => e.what), ["underflow with text 1e400", "large finite"]);
-  assert.equal(report.skipped, 2);
+  const expected = JSON.parse(await fs.readFile(new URL("numbers.expected.json", FIXTURES), "utf8"));
+  assert.deepEqual({ events: report.events, skipped: report.skipped }, expected);
 });
 
 test("cleanup ignores 50,000 blank lines before the newest record", async (t) => {

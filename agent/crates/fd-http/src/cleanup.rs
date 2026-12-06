@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
@@ -15,6 +15,7 @@ use rustix::fs::{AtFlags, Stat, statat};
 use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
 use serde::Serialize;
 use serde_json::Value;
+use serde_json::value::RawValue;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{AppState, json_error};
@@ -88,6 +89,37 @@ fn safe_bytes(bytes: f64) -> Option<i64> {
     (bytes >= 0.0 && bytes <= MAX_SAFE_INT as f64 && bytes.fract() == 0.0).then_some(bytes as i64)
 }
 
+fn json_integer(token: &str) -> Option<i64> {
+    let unsigned = token.strip_prefix('-').unwrap_or(token);
+    let (significand, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
+    let (integer, fraction) = significand.split_once('.').unwrap_or((significand, ""));
+    let digits = [integer, fraction].concat();
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        return Some(0);
+    }
+    if unsigned != token {
+        return None;
+    }
+
+    let shift = exponent
+        .parse::<i32>()
+        .ok()?
+        .checked_sub(i32::try_from(fraction.len()).ok()?)?;
+    if shift < 0 {
+        let end = digits.len().checked_sub(shift.unsigned_abs() as usize)?;
+        let (integer, remainder) = digits.split_at(end);
+        if remainder.bytes().any(|digit| digit != b'0') {
+            return None;
+        }
+        return whole(integer);
+    }
+    let scale = 10_i64.checked_pow(shift as u32)?;
+    whole(digits)?
+        .checked_mul(scale)
+        .filter(|&n| n <= MAX_SAFE_INT)
+}
+
 fn json_event(line: &str) -> Option<Event> {
     let mut depth = 0;
     let mut in_string = false;
@@ -126,7 +158,14 @@ fn json_event(line: &str) -> Option<Event> {
     }
     let bytes_freed = match value.get("bytesFreed")? {
         Value::Null => None,
-        n => Some(safe_bytes(n.as_f64()?)?),
+        Value::Number(number) => Some(if let Some(integer) = number.as_i64() {
+            (0..=MAX_SAFE_INT).contains(&integer).then_some(integer)?
+        } else {
+            // Read the original token when the parser could not store it as an integer.
+            let fields: HashMap<String, &RawValue> = serde_json::from_str(line).ok()?;
+            json_integer(fields.get("bytesFreed")?.get())?
+        }),
+        _ => return None,
     };
     Some(Event {
         ts: value.get("ts")?.as_str()?.into(),
@@ -899,20 +938,17 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_rejects_overflowing_json_numbers_in_the_shared_fixture() {
+    fn cleanup_checks_exact_integer_byte_counts_and_overflow_in_the_shared_fixture() {
         let host = tempfile::tempdir().unwrap();
         let fixture = include_str!("../../../../server/test/fixtures/cleanup-recent/numbers.jsonl");
         write(host.path(), LOGS[0], fixture);
         let report = from_fixtures(host.path(), false);
-        assert_eq!(
-            report
-                .events
-                .iter()
-                .map(|e| e.what.as_str())
-                .collect::<Vec<_>>(),
-            ["underflow with text 1e400", "large finite"]
-        );
-        assert_eq!(report.skipped, 2);
+        let expected: Value = serde_json::from_str(include_str!(
+            "../../../../server/test/fixtures/cleanup-recent/numbers.expected.json"
+        ))
+        .unwrap();
+        let actual = serde_json::json!({ "events": report.events, "skipped": report.skipped });
+        assert_eq!(actual, expected);
     }
 
     #[test]

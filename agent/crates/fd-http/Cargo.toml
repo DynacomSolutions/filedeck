@@ -18,7 +18,7 @@ bytes.workspace = true
 form_urlencoded.workspace = true
 rustix.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
 subtle.workspace = true
 time = { version = "0.3", default-features = false, features = ["parsing"] }

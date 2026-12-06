@@ -44,11 +44,26 @@ function timestamp(ts: string): number {
 // Consume escaped backslashes and complete pairs before testing for an unpaired surrogate.
 const jsonEscapes = /\\u[dD][89aAbB][\da-fA-F]{2}\\u[dD][c-fC-F][\da-fA-F]{2}|(\\u[dD][89a-fA-F][\da-fA-F]{2})|\\./g;
 
-const jsonNumber = /-?(?:0|[1-9]\d*)(?:\.\d+)?([eE][+-]?\d+)?/y;
+const jsonNumber = /-?(?:0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?/y;
+
+function exactJsonInteger(token: string): boolean {
+  const [significand = "", exponent = "0"] = token.split(/[eE]/);
+  const [integer = "", fraction = ""] = significand.replace(/^-/, "").split(".");
+  const digits = (integer + fraction).replace(/^0+/, "");
+  if (digits === "") return true;
+  const shift = Number(exponent) - fraction.length;
+  return shift >= 0 || (-shift < digits.length && !/[^0]/.test(digits.slice(shift)));
+}
+
+function validateByteCount(key: string, value: unknown, context?: { source: string }): unknown {
+  if (key === "bytesFreed" && typeof value === "number" && context && !exactJsonInteger(context.source)) return NaN;
+  return value;
+}
 
 function jsonEvent(line: string): Event | undefined {
   let depth = 0;
   let inString = false;
+  let hasDecimal = false;
   for (let i = 0; i < line.length; i++) {
     const char = line[i]!;
     if (inString) {
@@ -65,7 +80,8 @@ function jsonEvent(line: string): Event | undefined {
       jsonNumber.lastIndex = i;
       const token = jsonNumber.exec(line);
       if (!token) return;
-      if ((token[1] || token[0].length >= 309) && !Number.isFinite(Number(token[0]))) return;
+      if ((token[2] || token[0].length >= 309) && !Number.isFinite(Number(token[0]))) return;
+      hasDecimal ||= token[1] !== undefined || token[2] !== undefined;
       i = jsonNumber.lastIndex - 1;
     }
   }
@@ -75,7 +91,7 @@ function jsonEvent(line: string): Event | undefined {
     }
   }
   try {
-    const value = JSON.parse(line);
+    const value = JSON.parse(line, hasDecimal ? validateByteCount : undefined);
     if (!value || typeof value.node !== "string" || typeof value.ts !== "string" ||
         !SOURCES.has(value.source) || typeof value.what !== "string" ||
         (value.bytesFreed !== null && (!Number.isSafeInteger(value.bytesFreed) || value.bytesFreed < 0))) return;
