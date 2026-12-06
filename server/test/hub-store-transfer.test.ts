@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
+import { spawnSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -13,7 +14,7 @@ import { TailnetLinks } from "../src/auth/tailnet-links.ts";
 import { loadPostgresConnection } from "../src/config.ts";
 import { DiskHistoryStore } from "../src/disk-history.ts";
 import { DAY } from "../src/disk-history-types.ts";
-import { placeFile, runTransfer, safeError, TransferError, type TransferIo } from "../src/hub-store-transfer.ts";
+import { confirmDrained, placeFile, runTransfer, safeError, TransferError, type TransferIo } from "../src/hub-store-transfer.ts";
 import { transferMappings } from "../src/hub-store-transfer-mappings.ts";
 import { sqliteShareTokens } from "../src/hub-store/sharing.ts";
 import { migrateHubStore } from "../src/hub-store/migrate.ts";
@@ -840,4 +841,56 @@ test("placeFile: another link error is not hidden by the copy fallback", () => {
   } finally {
     fs.rmSync(p.dir, { recursive: true, force: true });
   }
+});
+
+test("placeFile: a temporary copy of a crashed run is removed, and a final file is never removed", () => {
+  const p = placement();
+  try {
+    const dead = spawnSync(process.execPath, ["-e", "0"]).pid; // a process that has ended: its pid is free
+    const stale = `${p.final}.copy-${dead}-0123456789abcdef`;
+    const live = `${p.final}.copy-${process.pid}-fedcba9876543210`;
+    const other = `${p.final}.copy-note`;
+    for (const file of [stale, live, other]) fs.writeFileSync(file, "x");
+    const link = () => { throw eperm(); };
+    assert.equal(placeFile(p.partial, p.final, "vault", link), "copied");
+    assert.equal(fs.readFileSync(p.final, "utf8"), "exported bytes");
+    const kept = ["vault.sqlite", "vault.sqlite.copy-note", path.basename(live), "vault.sqlite.partial"].sort();
+    assert.deepEqual(p.left(), kept, "only the stale copy of an ended process is removed");
+    // A 0-byte or other final file (for example from an older run) is refused and kept, never removed.
+    fs.writeFileSync(p.final, "");
+    assert.throws(() => placeFile(p.partial, p.final, "vault", link), /Refusing to replace the different file for store vault/);
+    assert.equal(fs.statSync(p.final).size, 0);
+    assert.deepEqual(p.left(), kept, "the refusal leaves no temporary copy");
+  } finally {
+    fs.rmSync(p.dir, { recursive: true, force: true });
+  }
+});
+
+test("manifest: a manifest that fails the read-back is removed, so the next run is not blocked", async () => {
+  const f = fixture();
+  try {
+    const manifest = path.join(f.dir, "out", "source.json");
+    const args = ["manifest", "--source-dir", f.dir, "--fence-file", f.fence, "--manifest", manifest];
+    const env = { FILEDECK_VAULT_KEY: VAULT_KEY };
+    const bad = await transfer(args, { env, hooks: { afterManifestWrite: (file) => fs.writeFileSync(file, "{ not a manifest") } });
+    assert.notEqual(bad.code, 0, bad.text);
+    assert.equal(fs.existsSync(manifest), false, "the bad file is gone");
+    const again = await transfer(args, { env });
+    assert.equal(again.code, 0, again.text);
+    assert.match(again.text, /manifest written/);
+  } finally {
+    fs.rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("confirmDrained: a lock that is busy for a moment gives no false failure, and the wait is bounded", async () => {
+  let calls = 0;
+  assert.equal(await confirmDrained(() => ++calls >= 3, [1, 1]), true, "true on the third try");
+  assert.equal(calls, 3);
+  calls = 0;
+  assert.equal(await confirmDrained(() => { calls++; return false; }, [1, 1]), false, "a fence that really changed still fails");
+  assert.equal(calls, 3, "three tries and no more");
+  calls = 0;
+  assert.equal(await confirmDrained(() => { calls++; return true; }), true);
+  assert.equal(calls, 1, "no wait when the first check holds");
 });
