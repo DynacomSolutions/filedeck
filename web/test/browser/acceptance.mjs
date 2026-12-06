@@ -4798,7 +4798,7 @@ function diskOverviewFixture() {
       cleanupError: 'cleanup events unavailable', cleanup: [{ ts: '2026-12-05T22:00:00Z', source: 'image-gc', what: 'Cleared <b>test cache</b>', bytesFreed: 1024 ** 3 }] },
     // A caller who may not read the whole node gets no cleanup field.
     { node: 'fixture-scoped', state: 'ok', mounts: [mount('/srv', '/dev/sdd1', 40, 'green')] },
-    { node: 'fixture-offline', state: 'no data', error: 'Agent unavailable <b>offline</b>', mounts: [], cleanup: [] },
+    { node: 'fixture-offline', state: 'no data', error: 'Agent unavailable <b>offline</b>', mounts: [] },
   ] };
 }
 
@@ -4957,7 +4957,7 @@ async function verifyDisksLayout(browser, width, colorScheme) {
       // The real Mac shape, a node without cleanup data and active node and state filters.
       await region.getByRole('heading', { name: 'Mac metrics' }).scrollIntoViewIfNeeded();
       await shot('-mac');
-      await region.getByRole('heading', { name: 'fixture-scoped' }).scrollIntoViewIfNeeded();
+      await region.getByRole('heading', { name: 'fixture-scoped' }).evaluate((el) => el.scrollIntoView({ block: 'start' }));
       await shot('-no-cleanup');
       await page.goto(new URL(`/disks?node=${nodeName}&state=red`, baseURL).href);
       await region.getByRole('article').first().waitFor();
