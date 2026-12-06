@@ -13,6 +13,8 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { CompareSession } from "../src/cmp-engine.ts";
+import { registerHubDiff } from "../src/diff-hub.ts";
 import { VaultSwitch, VaultWriteFailed } from "../src/vault-switch.ts";
 import { StreamDrain } from "../src/hub-ready.ts";
 import { installShutdown } from "../src/shutdown.ts";
@@ -550,4 +552,68 @@ test("HA drain closes streams when the deadline expires with work still pending"
   expire();
   await drained;
   assert.match(await stream.text(), /event: reconnect/);
+});
+
+test("HA shutdown cancels a compare behind a finite download and leaves its active database open", { timeout: 10_000 }, async (t) => {
+  const started = deferred<CompareSession>();
+  const cancelled = deferred();
+  const release = deferred();
+  t.mock.method(CompareSession.prototype, "run", async function (this: CompareSession, signal: AbortSignal) {
+    signal.addEventListener("abort", () => cancelled.resolve(), { once: true });
+    started.resolve(this);
+    await release.promise;
+  });
+  t.mock.method(CompareSession.prototype, "startLive", () => {});
+  const app = new Hono();
+  const streams = new StreamDrain(true);
+  app.use("*", streams.admit);
+  app.get("/download", () => new Response(new ReadableStream({
+    start: (controller) => controller.enqueue(new Uint8Array([0])),
+  }), { headers: { "content-length": "2" } }));
+  const diffs = registerHubDiff(app, new Map([["n", { fetch: async () => assert.fail("unexpected agent call") }]]));
+  const server = await new Promise<http.Server>((resolve) => {
+    const listener = serve({ fetch: app.fetch, hostname: "127.0.0.1", port: 0 }, () => resolve(listener as http.Server));
+  });
+  t.after(async () => {
+    release.resolve();
+    await diffs.finishWork(new AbortController().signal);
+    diffs.closeSessions();
+    server.close();
+    server.closeAllConnections();
+  });
+  const reply = await app.request("/api/diff/jobs", {
+    method: "POST",
+    body: JSON.stringify({ left: { node: "n", path: "/left" }, right: { node: "n", path: "/right" } }),
+  });
+  assert.equal(reply.status, 202);
+  const compare = await started.promise;
+
+  const request = http.get({ host: "127.0.0.1", port: (server.address() as AddressInfo).port, path: "/download" });
+  request.on("error", () => {});
+  t.after(() => request.destroy());
+  const [response] = await once(request, "response");
+  assert.equal(response.statusCode, 200);
+  response.on("error", () => {});
+  response.resume();
+  const socketClosed = once(response, "close").catch(() => undefined);
+
+  const deadline = deferred();
+  const exited = deferred<number>();
+  const fence = t.mock.fn();
+  const cleanup = t.mock.fn(diffs.closeSessions);
+  const stop = installShutdown(server, cleanup, {
+    onSignal: () => streams.begin(),
+    hold: () => streams.finish(deadline.promise, diffs.finishWork, 20),
+    fenceWrites: fence,
+    boundHold: true,
+    exit: exited.resolve,
+  });
+  stop();
+  deadline.resolve();
+  assert.equal(await exited.promise, 1);
+  await cancelled.promise;
+  await socketClosed;
+  assert.equal(fence.mock.callCount(), 1);
+  assert.equal(cleanup.mock.callCount(), 0);
+  assert.doesNotThrow(() => compare.folder(""));
 });

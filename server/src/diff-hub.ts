@@ -203,6 +203,7 @@ export function registerHubDiff(app: Hono, agents: Map<string, Target>, diffDir 
   app.post("/api/diff/jobs", async (c) => {
     try {
       const b = (await c.req.json().catch(() => null)) as { left?: unknown; right?: unknown; options?: unknown } | null;
+      c.get("hubDrainSignal")?.throwIfAborted();
       if (!b) throw new FsError(400, "invalid JSON body");
       const left = loc(b.left, "left");
       const right = loc(b.right, "right");
@@ -330,7 +331,18 @@ export function registerHubDiff(app: Hono, agents: Map<string, Target>, diffDir 
   };
   // the compares the current account may see (the hub's push watch asks as each account)
   const visible = () => jobs.list().filter((j) => sees(j.id));
-  const finishWork = () => Promise.all(active);
+  const finishWork = async (signal: AbortSignal) => {
+    const cancel = () => {
+      for (const job of jobs.list()) jobs.cancel(job.id);
+    };
+    signal.addEventListener("abort", cancel, { once: true });
+    if (signal.aborted) cancel();
+    try {
+      await Promise.all(active);
+    } finally {
+      signal.removeEventListener("abort", cancel);
+    }
+  };
   const closeSessions = () => {
     sweepAt.set(Infinity);
     clearTimeout(dropTimer);

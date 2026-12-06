@@ -118,17 +118,19 @@ export class StreamDrain {
 
   async finish(
     deadline: Promise<void>,
-    finishWork: () => Promise<unknown> = async () => {},
+    finishWork: (signal: AbortSignal) => Promise<unknown> = async () => {},
     cancelMs = 4_000,
   ): Promise<DrainResult> {
     const responses = [...this.pending.values()].map(({ finished }) => finished);
+    const cancelWork = new AbortController();
     let expired = false;
     let background: Promise<unknown> | undefined;
+    let backgroundDone = false;
+    const waitForWork = () => background ??= Promise.resolve().then(() => finishWork(cancelWork.signal)).then(() => {
+      backgroundDone = true;
+    });
     const work = Promise.allSettled([...this.handlers.keys(), ...responses]).then(async () => {
-      if (!expired) {
-        background = finishWork().finally(() => { background = undefined; });
-        await background;
-      }
+      if (!expired) await waitForWork();
       return "done" as const;
     });
     try {
@@ -140,23 +142,27 @@ export class StreamDrain {
 
     const active = [...this.handlers];
     console.error(`hub: forced drain at the deadline; cancelling handlers: ${active.map(([, h]) => h.route).join(", ") || "none"}`);
-    for (const [, { cancel }] of active) cancel.abort(new Error("Hub drain deadline expired"));
-    if (active.length > 0 || background) {
-      const timer = new AbortController();
-      try {
-        await Promise.race([
-          Promise.allSettled([...active.map(([handling]) => handling), background]),
-          delay(cancelMs, undefined, { signal: timer.signal }).catch(() => undefined),
-        ]);
-      } finally {
-        timer.abort();
-      }
-      if (this.handlers.size > 0) {
-        console.error(`hub: handlers still active after the cancellation grace: ${[...this.handlers.values()].map((h) => h.route).join(", ")}`);
-        return "active";
-      }
+    const reason = new Error("Hub drain deadline expired");
+    for (const [, { cancel }] of active) cancel.abort(reason);
+    cancelWork.abort(reason);
+    const timer = new AbortController();
+    try {
+      await Promise.race([
+        Promise.allSettled([...active.map(([handling]) => handling), waitForWork()]),
+        delay(cancelMs, undefined, { signal: timer.signal }).catch(() => undefined),
+      ]);
+    } finally {
+      timer.abort();
     }
-    return background ? "active" : "forced";
+    if (this.handlers.size > 0) {
+      console.error(`hub: handlers still active after the cancellation grace: ${[...this.handlers.values()].map((h) => h.route).join(", ")}`);
+      return "active";
+    }
+    if (!backgroundDone) {
+      console.error("hub: background work did not finish during the cancellation grace");
+      return "active";
+    }
+    return "forced";
   }
 
   track(res: Response, c?: Context): Response {

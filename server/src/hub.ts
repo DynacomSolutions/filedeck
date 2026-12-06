@@ -390,6 +390,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
       }
     }
   };
+  let backgroundStopped: Promise<unknown> | undefined;
   app.close = async () => {
     closed = true;
     health.close();
@@ -399,7 +400,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     await push?.watch.stop();
     push?.store.close();
     app.streams?.close();
-    await opq?.interrupt(); // stop at an item boundary and hand the running jobs over
+    await (backgroundStopped ?? opq?.interrupt()); // stop at an item boundary and hand the running jobs over
     await vault.close(); // lets go of the writer role and tells the waiting pod to take it
     auth?.db.close();
     await Promise.all([...sources.values()].map((s) => s.backend.close().catch(() => undefined)));
@@ -563,7 +564,10 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     cfg.victoriaMetricsUrl ? loadGroupRulesByNode(cfg.groupRulesFile, groupNodes) : undefined);
   app.get("/healthz", (c) => c.text("ok"));
   app.endStreams = () => longStreams.end();
-  app.drainStreams = (deadline) => longStreams.finish(deadline, diffs.finishWork);
+  app.drainStreams = (deadline) => longStreams.finish(deadline, (signal) => {
+    backgroundStopped ??= Promise.all([diskSampler.stop(), push?.watch.stop(), opq?.interrupt(undefined, true)]);
+    return Promise.all([diffs.finishWork(signal), backgroundStopped]);
+  });
   // more metric lines, added by parts of the hub that start later (the MCP server)
   const extraMetrics: (() => string[])[] = [() => diskHistory.metricLines(nodeNames)];
   const metrics = new Hono().get("/metrics", async (c) => c.text([...(await health.lines()), ...groupIO.metricLines(), ...extraMetrics.flatMap((f) => f()), ""].join("\n")));
