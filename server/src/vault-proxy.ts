@@ -103,9 +103,9 @@ export interface VaultAccess {
 
 export function registerVaultRoutes(app: Hono, vault: VaultStore, nodeExists: (n: string) => boolean, access?: VaultAccess) {
   const owner = () => access?.owner();
-  app.get("/api/vault", (c) => {
+  app.get("/api/vault", async (c) => {
     // an entry for a node the account can no longer use is not listed, so the node's name stays hidden
-    const entries = vault.list(owner()).filter((e) => !access || access.mayUse(e.node));
+    const entries = (await vault.list(owner())).filter((e) => !access || access.mayUse(e.node));
     return c.json({ entries, persistent: vault.persistent, ttlSeconds: Math.round(vault.ttlMs / 1000), maxHours: Math.round(vault.maxMs / 3600_000) });
   });
   app.post("/api/vault/forget", async (c) => {
@@ -188,8 +188,8 @@ export async function proxyWithVault(o: {
   let hit: { password: string; id: string; scope: Scope } | undefined;
   if (typed) headers.set("x-filedeck-password", b64(typed));
   else if (file && file.startsWith("/")) {
-    hit = o.vault.get(o.node, file, undefined, false, o.owner);
-    if (!hit && o.vault.hasNode(o.node, o.owner)) hit = o.vault.get(o.node, file, await fidOf(), false, o.owner);
+    hit = await o.vault.get(o.node, file, undefined, false, o.owner);
+    if (!hit && await o.vault.hasNode(o.node, o.owner)) hit = await o.vault.get(o.node, file, await fidOf(), false, o.owner);
     if (hit) headers.set("x-filedeck-password", b64(hit.password));
   }
 
