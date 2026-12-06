@@ -1,4 +1,4 @@
-import { GlossaryLink } from "./TechnicalGlossary";
+import { GlossaryButton } from "./TechnicalGlossary";
 import { useEffect, useRef } from "react";
 import { SavedPasswords } from "./SavedPasswords";
 import { PresentationSettings } from "./PresentationSettings";
@@ -36,7 +36,7 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
         <Tip label="Close" shortcut="Esc"><button onClick={onClose}><Ic.X /> Close</button></Tip>
       </div>
       <div className="ed-body set-body">
-        <div><GlossaryLink /></div>
+        <div><GlossaryButton /></div>
         <section className="set-sec" aria-labelledby="set-up">
           <h2 id="set-up">Parent folder row</h2>
           <p className="muted">The row at the top of a folder listing that goes up one level. It stays visible while a folder loads, in the grid and in compare mode.</p>

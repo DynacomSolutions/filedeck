@@ -7,7 +7,7 @@ import { DEFAULT_BRAND } from "../../server/src/brand";
 import { brand } from "../src/brand";
 import { statusPill } from "../src/jobRow";
 import { Message } from "../src/Message";
-import { Abbreviation, GlossaryLink, TECHNICAL_TERMS } from "../src/TechnicalGlossary";
+import { Abbreviation, GlossaryButton, TECHNICAL_TERMS } from "../src/TechnicalGlossary";
 
 const source = new URL("../src/", import.meta.url);
 
@@ -53,5 +53,6 @@ test("the glossary gives expansions and has a named dialog", () => {
     assert.ok(terms.has(term), term);
   }
   assert.equal(renderToStaticMarkup(createElement(Abbreviation, { term: "QR" })), '<abbr title="quick response">QR</abbr>');
-  assert.match(renderToStaticMarkup(createElement(GlossaryLink)), /<a [^>]+aria-haspopup="dialog"[^>]*>Glossary<\/a><dialog[^>]+aria-labelledby=/);
+  const glossary = renderToStaticMarkup(createElement(GlossaryButton));
+  assert.match(glossary, /<button [^>]+aria-haspopup="dialog"[^>]*>.*Glossary<\/button><dialog[^>]+aria-labelledby=/);
 });

@@ -1,3 +1,4 @@
+import { BookOpen } from "lucide-react";
 import { useId, useRef } from "react";
 import type { ReactNode } from "react";
 
@@ -145,16 +146,15 @@ function GlossaryTerms() {
   );
 }
 
-export function GlossaryLink() {
+export function GlossaryButton() {
   const id = useId();
   const dialog = useRef<HTMLDialogElement>(null);
   return (
     <>
-      <a className="glossary-link" href={`#${id}`} aria-haspopup="dialog" onClick={(event) => {
-        event.preventDefault();
+      <button type="button" className="glossary-trigger" aria-haspopup="dialog" aria-controls={id} onClick={(event) => {
         event.currentTarget.focus();
         dialog.current?.showModal();
-      }}>Glossary</a>
+      }}><BookOpen aria-hidden="true" size={16} />Glossary</button>
       <dialog ref={dialog} id={id} className="glossary-dialog" aria-labelledby={`${id}-heading`}
         onMouseDown={(event) => event.stopPropagation()}
         onKeyDown={(event) => { if (event.key === "Escape") event.stopPropagation(); }}>
@@ -169,5 +169,5 @@ export function GlossaryLink() {
 }
 
 export function ViewLede({ children }: { children: ReactNode }) {
-  return <div className="view-lede">{children} <GlossaryLink /></div>;
+  return <div className="view-lede">{children} <GlossaryButton /></div>;
 }

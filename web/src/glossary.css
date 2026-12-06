@@ -1,9 +1,5 @@
-.glossary-link {
-  display: inline-block;
-  color: var(--accent-text);
-  text-decoration: underline;
-  line-height: 1.5;
-  padding-block: .35rem;
+.glossary-trigger {
+  min-height: 44px;
 }
 
 .glossary-dialog {
