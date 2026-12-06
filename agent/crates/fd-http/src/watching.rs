@@ -758,9 +758,9 @@ mod tests {
     async fn watcher_readiness_rechecks_an_unchanged_mount_with_an_older_row() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
-        std::fs::create_dir_all(root.join("data")).unwrap();
-        let file = root.join("data/file");
-        std::fs::write(&file, b"abc").unwrap();
+        std::fs::create_dir_all(root.join("data/child")).unwrap();
+        let file = root.join("data/child/file");
+        std::fs::write(&file, b"before").unwrap();
         std::fs::write(
             dir.path().join("mountinfo"),
             "1 0 0:1 / / rw - overlay overlay rw\n2 1 8:1 / /data rw - ext4 /dev/data rw\n",
@@ -787,6 +787,7 @@ mod tests {
             .scan_read("/data", &fd_store::Ctl::default(), true, 0)
             .unwrap();
         let old = sizes.store.get("/data").unwrap().unwrap();
+        assert_eq!(old.tot.bytes, 6);
         let wait_for_fills = |count| async move {
             tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 loop {
@@ -815,7 +816,7 @@ mod tests {
             old.scanned_at
         );
 
-        std::fs::write(file, b"abcdef").unwrap();
+        std::fs::write(file, b"before grew").unwrap();
         sizes
             .store
             .set_watch(Arc::new(ReadyWatch(old.scanned_at + 1)));
@@ -826,7 +827,7 @@ mod tests {
             ..Delivery::default()
         });
         wait_for_fills(2).await;
-        assert_eq!(sizes.store.get("/data").unwrap().unwrap().tot.bytes, 6);
+        assert_eq!(sizes.store.get("/data").unwrap().unwrap().tot.bytes, 11);
         state.begin_shutdown();
         state.drain().await;
     }

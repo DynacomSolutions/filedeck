@@ -519,7 +519,12 @@ impl<T> FillQueue<T> {
     }
 }
 
-fn disjoint_from_active(path: &str, active: &[(FillCandidate<FillMount>, String)]) -> bool {
+struct MountTarget {
+    mount: FillMount,
+    coverage_start: Option<i64>,
+}
+
+fn disjoint_from_active(path: &str, active: &[(FillCandidate<MountTarget>, String)]) -> bool {
     active
         .iter()
         .all(|(item, _)| !fd_store::overlaps(path, &item.path))
@@ -540,7 +545,7 @@ pub(crate) fn start_fill(state: &AppState) {
         let mut coverage_start = i64::MAX;
         let mut pending = FillQueue::default();
         let mut rules = FillQueue::default();
-        let mut active: Vec<(FillCandidate<FillMount>, String)> = Vec::new();
+        let mut active: Vec<(FillCandidate<MountTarget>, String)> = Vec::new();
         loop {
             if active.is_empty() {
                 if !wait_for_idle(&sizes).await {
@@ -586,7 +591,13 @@ pub(crate) fn start_fill(state: &AppState) {
                             || (reassess
                                 && active.iter().any(|(candidate, _)| &candidate.path == p))
                         {
-                            pending.replace(p.clone(), mount.clone());
+                            pending.replace(
+                                p.clone(),
+                                MountTarget {
+                                    mount: mount.clone(),
+                                    coverage_start: (since != i64::MAX).then_some(since),
+                                },
+                            );
                         }
                         mounts.insert(p.clone(), mount);
                     }
@@ -602,17 +613,22 @@ pub(crate) fn start_fill(state: &AppState) {
             }
             let mut i = 0;
             while i < active.len() {
-                let state = sizes.jobs.snapshot(&active[i].1).map(|job| job.state);
+                let job = sizes.jobs.snapshot(&active[i].1);
+                let state = job.as_ref().map(|job| job.state);
                 if state.is_some_and(JobState::live) {
                     i += 1;
                     continue;
                 }
                 let (candidate, _) = active.swap_remove(i);
-                if known.get(&candidate.path) == Some(&candidate.target)
+                reload |= job.is_some_and(|job| job.error.is_some_and(|(status, _)| status == 409));
+                if known.get(&candidate.path) == Some(&candidate.target.mount)
                     && !pending.0.iter().any(|c| c.path == candidate.path)
                 {
                     pending.finish(candidate, state, Instant::now());
                 }
+            }
+            if reload {
+                continue;
             }
             while active.len() < MOUNT_FILL_CONCURRENCY
                 && sizes.jobs.live_count() <= active.len()
@@ -621,8 +637,9 @@ pub(crate) fn start_fill(state: &AppState) {
             {
                 let job = sizes.start_fill_scan(
                     &candidate.path,
-                    Some(candidate.target.clone()),
+                    Some(candidate.target.mount.clone()),
                     None,
+                    candidate.target.coverage_start,
                     Arc::clone(&candidate.resume),
                 );
                 if let Some(id) = job["id"].as_str() {
@@ -673,7 +690,8 @@ pub(crate) fn start_fill(state: &AppState) {
             if let Some(candidate) = rules.ready(Instant::now()) {
                 let p = &candidate.path;
                 if !has_row(&sizes, p) && sizes.fill_policy().eligible(p) {
-                    let job = sizes.start_fill_scan(p, None, None, Arc::clone(&candidate.resume));
+                    let job =
+                        sizes.start_fill_scan(p, None, None, None, Arc::clone(&candidate.resume));
                     let state = fill_state(&sizes, &job).await;
                     rules.finish(candidate, state, Instant::now());
                 }
@@ -685,6 +703,7 @@ pub(crate) fn start_fill(state: &AppState) {
                     &candidate.path,
                     None,
                     Some(candidate.target.clone()),
+                    None,
                     Arc::clone(&candidate.resume),
                 );
                 let state = fill_state(&sizes, &job).await;

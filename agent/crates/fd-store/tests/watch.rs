@@ -240,6 +240,7 @@ fn an_automatic_walk_keeps_marks_below_same_device_mounts() {
             FillScan {
                 policy: &policy,
                 expected: policy.mount("/t"),
+                coverage_start: None,
                 repair: None,
                 foreground_running: &|| false,
                 resume: &mut FillResume::default(),

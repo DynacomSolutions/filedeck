@@ -457,9 +457,10 @@ async fn two_disjoint_idle_mount_fills_run_at_the_same_time() {
             std::fs::write(dir.join(item.to_string()), b"x").unwrap();
         }
     }
+    std::fs::create_dir(root.join("a/child")).unwrap();
     std::fs::write(
         f._tmp.path().join("mountinfo"),
-        "1 0 0:1 / / rw - overlay overlay rw\n2 1 8:1 / /a rw - ext4 /dev/a rw\n3 1 8:2 / /b rw - ext4 /dev/b rw\n",
+        "1 0 0:1 / / rw - overlay overlay rw\n2 1 8:1 / /a rw - ext4 /dev/a rw\n3 2 8:2 / /a/child rw - ext4 /dev/child rw\n4 1 8:3 / /b rw - ext4 /dev/b rw\n",
     )
     .unwrap();
     f.state.start_watching().await;
@@ -471,9 +472,10 @@ async fn two_disjoint_idle_mount_fills_run_at_the_same_time() {
                 jobs.iter()
                     .find(|j| j["path"] == path && j["state"] == "done")
             };
-            if let (Some(a), Some(b)) = (done("/a"), done("/b")) {
+            if let (Some(a), Some(b), Some(child)) = (done("/a"), done("/b"), done("/a/child")) {
                 assert!(a["startedAt"].as_i64().unwrap() < b["finishedAt"].as_i64().unwrap());
                 assert!(b["startedAt"].as_i64().unwrap() < a["finishedAt"].as_i64().unwrap());
+                assert!(a["finishedAt"].as_i64().unwrap() <= child["startedAt"].as_i64().unwrap());
                 break;
             }
             tokio::task::yield_now().await;

@@ -162,6 +162,7 @@ impl Sizes {
         p: &str,
         expected: Option<FillMount>,
         repair: Option<RepairEvidence>,
+        coverage_start: Option<i64>,
         resume: Arc<Mutex<FillResume>>,
     ) -> Value {
         let aliases = scan_aliases(&self.root, &self.mounts)(p);
@@ -183,6 +184,7 @@ impl Sizes {
                         FillScan {
                             policy: &policy,
                             expected: expected.as_ref(),
+                            coverage_start,
                             repair: repair.as_ref(),
                             foreground_running: &|| sizes.jobs.foreground_running(),
                             resume: &mut lock(&resume),

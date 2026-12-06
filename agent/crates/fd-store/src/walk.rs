@@ -2,9 +2,8 @@
 //!
 //! One row per folder, never per file. A stored folder is reused while its inode, device and mtime match a fresh
 //! `lstat`, it was read less than `ttl_ms` ago, and nothing marks it stale. A re-read folder replaces its row and drops the
-//! stored child folders that this walk did not see. Symbolic links are counted, never followed. Another device is a mount
-//! point: counted in `mounts`, not entered. The walk keeps one frame per level, so its memory follows the depth of the
-//! tree, not its size. Hard links count once per link, as in the TypeScript store.
+//! stored child folders that this walk did not see. Symbolic links are counted, never followed. Mount points count in
+//! `mounts`. Btrfs subvolumes on the same mount count in the tree. Hard links count once per link.
 
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fs::{self, Metadata, ReadDir};
@@ -70,6 +69,7 @@ impl FillResume {
 pub struct FillScan<'a> {
     pub policy: &'a FillMountPolicy,
     pub expected: Option<&'a FillMount>,
+    pub coverage_start: Option<i64>,
     pub repair: Option<&'a RepairEvidence>,
     pub foreground_running: &'a dyn Fn() -> bool,
     pub resume: &'a mut FillResume,
@@ -82,10 +82,12 @@ struct FillWalk<'a> {
 }
 
 struct MountRefresh {
-    last: Instant,
+    started: Instant,
+    last: Option<Instant>,
     current: Option<FillMountPolicy>,
     changed: bool,
     devices: HashSet<u64>,
+    retry_boundaries: BTreeSet<String>,
 }
 
 impl MountRefresh {
@@ -95,12 +97,40 @@ impl MountRefresh {
 
     fn new() -> Self {
         Self {
-            last: Instant::now(),
+            started: Instant::now(),
+            last: None,
             current: None,
             changed: false,
             devices: HashSet::new(),
+            retry_boundaries: BTreeSet::new(),
         }
     }
+}
+
+fn mount_boundary(
+    policy: &FillMountPolicy,
+    retry_boundaries: &BTreeSet<String>,
+    automatic: bool,
+    path: &str,
+) -> bool {
+    if automatic {
+        return policy.boundary(path);
+    }
+    // Foreground scans keep established same-device binds outside Btrfs.
+    if !policy.is_mountpoint(path) {
+        return false;
+    }
+    let parent = parent_of(path);
+    retry_boundaries.contains(path)
+        || policy.same_subvolume_mount(path, path)
+        || policy.same_subvolume_mount(&parent, &parent)
+}
+
+#[derive(Clone, Copy)]
+enum MountCheck {
+    Periodic,
+    NewDevice,
+    Finish,
 }
 
 impl Mode<'_> {
@@ -377,6 +407,7 @@ impl Store {
         let FillScan {
             policy,
             expected,
+            coverage_start,
             repair,
             foreground_running,
             resume,
@@ -402,7 +433,6 @@ impl Store {
         let Some(st) = policy.directory(&self.opts.root, p)? else {
             return Ok(None);
         };
-        let coverage_start = expected.map_or(i64::MAX, |_| self.ready_at());
         if repair.is_none()
             && self.get(p)?.is_some_and(|r| {
                 !r.partial
@@ -411,7 +441,7 @@ impl Store {
                     && r.dev == num(st.dev())
                     && r.ino == num(st.ino())
                     && r.mtime_ms == mtime_ms(&st)
-                    && (coverage_start == i64::MAX || r.scanned_at >= coverage_start)
+                    && coverage_start.is_none_or(|since| r.scanned_at >= since)
                     && !self.missed_coverage(p, r.scanned_at)
                     && !self.marked_since(p, r.scanned_at)
             })
@@ -497,11 +527,11 @@ impl Store {
         let mut policy = FillMountPolicy::read(&self.opts.root, &self.opts.mounts, "");
         let mut w = Walker::new(self, ctl, virtual_path, mode, &policy);
         let root = match w.run(real, st) {
-            Err(StoreError::MountChanged) => {
-                policy = w.mounts.current.take().unwrap_or_else(|| {
-                    FillMountPolicy::read(&self.opts.root, &self.opts.mounts, "")
-                });
+            Err(StoreError::MountChanged) if w.mounts.current.is_some() => {
+                let retry_boundaries = std::mem::take(&mut w.mounts.retry_boundaries);
+                policy = w.mounts.current.take().ok_or(StoreError::MountChanged)?;
                 w = Walker::new(self, ctl, virtual_path, mode, &policy);
+                w.mounts.retry_boundaries = retry_boundaries;
                 w.run(real, &fs::symlink_metadata(real)?)?
             }
             result => result?,
@@ -667,22 +697,28 @@ impl<'a> Walker<'a> {
                 self.batch = (0, Instant::now());
             }
         }
-        self.check_mounts(false)
+        self.check_mounts(MountCheck::Periodic)
     }
 
-    /// Refresh the table independently of device changes. An unopened child uses the new policy.
-    fn check_mounts(&mut self, final_check: bool) -> Result<(), StoreError> {
+    /// Use one refresh limit for this whole walk. Check again before publishing the root.
+    fn check_mounts(&mut self, reason: MountCheck) -> Result<(), StoreError> {
         const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
         let resume_stamps = self
             .mode
             .automatic
             .map_or(&[][..], |fill| fill.resume_stamps);
-        if !final_check && self.mounts.last.elapsed() < REFRESH_INTERVAL {
+        let last = match reason {
+            MountCheck::Periodic => Some(self.mounts.last.unwrap_or(self.mounts.started)),
+            MountCheck::NewDevice => self.mounts.last,
+            MountCheck::Finish => None,
+        };
+        if last.is_some_and(|at| at.elapsed() < REFRESH_INTERVAL) {
             return Ok(());
         }
-        self.mounts.last = Instant::now();
         let before = self.mounts.current.as_ref().unwrap_or(self.policy);
-        let Some(after) = before.refresh(&self.s.opts.root) else {
+        let after = before.refresh(&self.s.opts.root);
+        self.mounts.last = Some(Instant::now());
+        let Some(after) = after else {
             if before.layout(&self.virtual_path).is_empty() {
                 return Ok(());
             }
@@ -703,6 +739,9 @@ impl<'a> Walker<'a> {
             {
                 if before.mount(path) == after.mount(path) {
                     continue;
+                }
+                if after.is_mountpoint(path) {
+                    self.mounts.retry_boundaries.insert(path.clone());
                 }
                 let affected = if crate::vpath::at_or_below(path, &self.virtual_path) {
                     path.as_str()
@@ -728,7 +767,7 @@ impl<'a> Walker<'a> {
             Err(mut e) => {
                 // A rescan keeps the folders it finished (rows stamped since it began are final); everything older is stale.
                 if e.status_code() == 504
-                    && let Err(mount_error) = self.check_mounts(true)
+                    && let Err(mount_error) = self.check_mounts(MountCheck::Finish)
                 {
                     e = mount_error;
                 }
@@ -806,7 +845,7 @@ impl<'a> Walker<'a> {
         let tot = n.row.tot;
         let is_root = self.frames.is_empty();
         if is_root {
-            self.check_mounts(true)?;
+            self.check_mounts(MountCheck::Finish)?;
         }
         if let Some(up) = self.frames.last_mut() {
             up.node.row.tot.add(&tot, 1);
@@ -1077,17 +1116,6 @@ impl<'a> Walker<'a> {
                 });
             }
         }
-        // A completed branch can be reused before any probe for a new device.
-        if self.mounts.devices.insert(device)
-            && self
-                .mounts
-                .policy(self.policy)
-                .mount(&c.virtual_path)
-                .and_then(FillMount::dev)
-                != Some(device)
-        {
-            self.check_mounts(false)?;
-        }
         let mut reusable = self.mode.automatic.is_none()
             && stored.as_ref().is_some_and(|s| {
                 (!self.fresh || s.scanned_at >= since)
@@ -1121,9 +1149,14 @@ impl<'a> Walker<'a> {
                 let stats: Vec<Option<Metadata>> = page
                     .iter()
                     .map(|k| {
-                        (!self.policy.is_mountpoint(&k.path))
-                            .then(|| fs::symlink_metadata(c.real.join(base_name(&k.path))).ok())
-                            .flatten()
+                        (!mount_boundary(
+                            self.mounts.policy(self.policy),
+                            &self.mounts.retry_boundaries,
+                            false,
+                            &k.path,
+                        ))
+                        .then(|| fs::symlink_metadata(c.real.join(base_name(&k.path))).ok())
+                        .flatten()
                     })
                     .collect();
                 reusable = page.iter().zip(&stats).all(|(k, m)| {
@@ -1181,7 +1214,18 @@ impl<'a> Walker<'a> {
             }));
             return Ok(());
         }
-        // a folder that is read again
+        // Reuse stored branches before checking a device for the first time.
+        if self.mounts.devices.insert(device)
+            && !is_root
+            && self
+                .mounts
+                .policy(self.policy)
+                .mount(&c.virtual_path)
+                .and_then(FillMount::dev)
+                != Some(device)
+        {
+            self.check_mounts(MountCheck::NewDevice)?;
+        }
         self.read += 1;
         let mut row = Row {
             path: c.virtual_path.clone(),
@@ -1301,9 +1345,12 @@ impl<'a> Walker<'a> {
                     continue;
                 }
                 let policy = self.mounts.policy(self.policy);
-                if policy.is_mountpoint(&v)
-                    || (self.mode.automatic.is_some() && !policy.eligible(&v))
-                {
+                if mount_boundary(
+                    policy,
+                    &self.mounts.retry_boundaries,
+                    self.mode.automatic.is_some(),
+                    &v,
+                ) {
                     self.incomplete = true;
                     keep_overlapping_marks(&mut self.start_marks, &v);
                     let dev = policy.mount(&v).and_then(FillMount::dev).map_or(0.0, num);
@@ -1437,9 +1484,14 @@ impl<'a> Walker<'a> {
                     };
                     sc.after.clone_from(&l.path);
                     for k in page {
-                        let m = (!self.policy.is_mountpoint(&k.path))
-                            .then(|| fs::symlink_metadata(sc.rpath.join(base_name(&k.path))).ok())
-                            .flatten();
+                        let m = (!mount_boundary(
+                            self.mounts.policy(self.policy),
+                            &self.mounts.retry_boundaries,
+                            false,
+                            &k.path,
+                        ))
+                        .then(|| fs::symlink_metadata(sc.rpath.join(base_name(&k.path))).ok())
+                        .flatten();
                         sc.buf.push_back((k, m));
                     }
                 }
@@ -1546,6 +1598,7 @@ mod tests {
                 FillScan {
                     policy: &policy,
                     expected: policy.mount("/data"),
+                    coverage_start: None,
                     repair: None,
                     foreground_running: &|| false,
                     resume: &mut FillResume::default(),
@@ -1555,6 +1608,29 @@ mod tests {
         let fresh = store.scan_read("/data", &ctl, true, 0)?;
         assert_eq!(fill.res.bytes, 3);
         assert_eq!(fill.res, fresh.res);
+        Ok(())
+    }
+
+    #[test]
+    fn a_foreground_scan_keeps_an_established_same_device_bind_outside_btrfs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("root");
+        fs::create_dir_all(root.join("disks/bind"))?;
+        fs::write(root.join("disks/bind/file"), b"abc")?;
+        fs::write(
+            dir.path().join("mountinfo"),
+            "1 0 8:1 / / rw - ext4 /dev/root rw\n2 1 8:1 /subtree /disks/bind rw - ext4 /dev/root rw\n3 1 8:2 / /disks/foreign rw - ext4 /dev/foreign rw\n",
+        )?;
+        let mut opts = Options::new(root.to_str().ok_or("invalid root")?);
+        opts.mounts.table = Some(dir.path().join("mounts"));
+        let store = Store::open(None, opts)?;
+        let scan = store.scan_read("/disks", &Ctl::default(), true, 0)?;
+        assert_eq!(scan.res.bytes, 3);
+        assert_eq!(
+            store.get("/disks/bind")?.ok_or("missing bind")?.tot.bytes,
+            3
+        );
         Ok(())
     }
 
@@ -1609,6 +1685,7 @@ mod tests {
                 FillScan {
                     policy: &policy,
                     expected: policy.mount("/data"),
+                    coverage_start: None,
                     repair: None,
                     foreground_running: &|| false,
                     resume: &mut FillResume::default(),
@@ -1656,7 +1733,7 @@ mod tests {
                 },
                 true,
             )?;
-            walker.mounts.last -= Duration::from_secs(1);
+            walker.mounts.started -= Duration::from_secs(1);
             if table_available {
                 fs::write(
                     &table,
@@ -1675,8 +1752,9 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let root = dir.path().join("root");
-        fs::create_dir_all(root.join("tree/bind/nested"))?;
-        fs::write(root.join("tree/bind/nested/file"), b"abc")?;
+        fs::create_dir_all(root.join("tree/bind/child"))?;
+        fs::write(root.join("tree/file"), b"kept")?;
+        fs::write(root.join("tree/bind/child/file"), b"excluded")?;
         let root = root.to_str().ok_or("invalid root")?;
         let source = fd_fs::MountSource {
             table: Some(dir.path().join("mounts")),
@@ -1718,7 +1796,7 @@ mod tests {
         }
         fs::write(
             &table,
-            format!("{original}2 1 8:1 /source /tree/bind rw - ext4 /dev/data rw\n"),
+            format!("{original}2 1 8:1 /elsewhere /tree/bind rw - ext4 /dev/data rw\n"),
         )?;
         assert!(walker.next_child()?.is_none());
         let frame = walker.frames.pop().ok_or("missing root frame")?;
@@ -1728,7 +1806,7 @@ mod tests {
         ));
         assert!(store.get("/tree")?.is_none());
         assert!(store.get("/tree/bind")?.is_none());
-        assert!(store.get("/tree/bind/nested")?.is_none());
+        assert!(store.get("/tree/bind/child")?.is_none());
 
         let policy = policy.refresh(root).ok_or("missing updated mount table")?;
         let result = store
@@ -1738,13 +1816,14 @@ mod tests {
                 FillScan {
                     policy: &policy,
                     expected: None,
+                    coverage_start: None,
                     repair: None,
                     foreground_running: &|| false,
                     resume: &mut FillResume::default(),
                 },
             )?
             .ok_or("missing retried scan")?;
-        assert_eq!(result.res.bytes, 0);
+        assert_eq!(result.res.bytes, 4);
         assert_eq!(result.res.mounts_skipped, 1);
         Ok(())
     }
@@ -1779,6 +1858,7 @@ mod tests {
                 FillScan {
                     policy: &policy,
                     expected: None,
+                    coverage_start: None,
                     repair: None,
                     foreground_running: &|| false,
                     resume: &mut resume,
