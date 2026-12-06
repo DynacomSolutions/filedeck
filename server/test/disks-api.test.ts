@@ -11,6 +11,7 @@ import { DiskHistoryStore, overviewHistoryQuery } from "../src/disk-history.ts";
 import { DAY, DISK_ACCESS_HEADER, DISK_HISTORY_PATH, DISKS_PATH } from "../src/disk-history-types.ts";
 import { DISK_OVERVIEW_BYTES, diskAccess, diskState, diskOverview, type DiskConsumers } from "../src/disk-overview.ts";
 import { runDisks } from "../src/disks-cli.ts";
+import { stat } from "../src/fsops.ts";
 import { createHub } from "../src/hub.ts";
 import { Jobs } from "../src/jobs.ts";
 import { registerSizeRoutes } from "../src/props.ts";
@@ -27,6 +28,13 @@ const fixtures = (t: TestContext) => {
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 };
+
+test("stat reports the disk root when FILEDECK_ROOT is /", async () => {
+  const root = fs.lstatSync("/");
+  assert.deepEqual(await stat("/", "/"), {
+    name: "/", path: "/", type: "dir", size: root.size, mtime: root.mtimeMs, mode: root.mode & 0o7777,
+  });
+});
 
 test("disk colours use the configured thresholds, and no data takes precedence", () => {
   for (const [percent, expected] of [[79.99, "green"], [80, "amber"], [84.99, "amber"], [85, "red"], [null, "no data"]] as const) {
