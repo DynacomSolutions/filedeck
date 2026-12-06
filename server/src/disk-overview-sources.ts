@@ -23,11 +23,13 @@ type MacMetrics = {
   week: (LabelledMetric & { points: Point[] })[];
 };
 type CleanupEvent = { ts: string; source: string; what: string; bytesFreed: number | null };
+type CleanupRead = { events: CleanupEvent[]; failed: boolean };
 type AgentCall = (node: string, rest: string, init: RequestInit) => Promise<Response>;
 
 const timeoutMs = 5_000;
 const maxBytes = 1024 * 1024;
 const eventLimit = 200;
+export const cleanupError = "cleanup events unavailable";
 const agentSources = new Set(["sweep", "podsweep", "exit-cleanup", "gentle-rm", "journal", "image-gc", "mac-cache-gc"]);
 const journalMessage = "Vacuuming done, freed";
 const kubeletMessages = [
@@ -56,16 +58,25 @@ async function readText(response: Response): Promise<string> {
   const decoder = new TextDecoder("utf-8", { fatal: true });
   let bytes = 0;
   let text = "";
+  // A decoder failure ends the read now: the upstream body is cancelled at once.
+  const decode = (chunk?: Uint8Array): string => {
+    try {
+      return chunk ? decoder.decode(chunk, { stream: true }) : decoder.decode();
+    } catch {
+      void reader.cancel().catch(() => {});
+      return invalid();
+    }
+  };
   try {
     for (;;) {
       const { done, value } = await reader.read();
-      if (done) return text + decoder.decode();
+      if (done) return text + decode();
       bytes += value.byteLength;
       if (bytes > maxBytes) {
         void reader.cancel().catch(() => {});
         throw new SourceError("response too large");
       }
-      text += decoder.decode(value, { stream: true });
+      text += decode(value);
     }
   } finally {
     reader.releaseLock();
@@ -122,7 +133,10 @@ function journalBytes(message: string): number | null {
 }
 
 function event(at: number, source: string, what: string, bytesFreed: number | null): CleanupEvent {
-  return { ts: new Date(at).toISOString(), source, what: what.replace(/[\p{Cc}\p{Cf}]/gu, "").slice(0, 512), bytesFreed };
+  let text = what.replace(/[\p{Cc}\p{Cf}]/gu, "").slice(0, 512);
+  // Never end on half of a surrogate pair.
+  if (/[\ud800-\udbff]$/.test(text)) text = text.slice(0, -1);
+  return { ts: new Date(at).toISOString(), source, what: text, bytesFreed };
 }
 
 function logEvent(row: unknown, node: string, since: number, at: number): CleanupEvent | undefined {
@@ -141,12 +155,14 @@ function logEvent(row: unknown, node: string, since: number, at: number): Cleanu
   }
 }
 
-async function agentEvents(call: AgentCall, node: string, since: number, at: number, signal: AbortSignal): Promise<CleanupEvent[]> {
+async function agentEvents(call: AgentCall, node: string, since: number, at: number, signal: AbortSignal): Promise<CleanupRead> {
   try {
     const params = new URLSearchParams({ sinceMs: String(since), limit: String(eventLimit) });
     const answer = json(await readText(await call(node, "/api/cleanup/recent?" + params, { signal })));
-    if (!record(answer) || answer.node !== node || !Array.isArray(answer.events) || answer.events.length > eventLimit) return [];
-    return (answer.events as unknown[]).flatMap((row) => {
+    if (!record(answer) || answer.node !== node || !Array.isArray(answer.events) || answer.events.length > eventLimit) {
+      return { events: [], failed: true };
+    }
+    const events = (answer.events as unknown[]).flatMap((row) => {
       if (!record(row) || typeof row.ts !== "string" || typeof row.source !== "string" ||
           !agentSources.has(row.source) || typeof row.what !== "string" ||
           (row.bytesFreed !== null && (typeof row.bytesFreed !== "number" ||
@@ -154,8 +170,9 @@ async function agentEvents(call: AgentCall, node: string, since: number, at: num
       const time = Date.parse(row.ts);
       return time >= since && time <= at ? [event(time, row.source, row.what, row.bytesFreed)] : [];
     });
+    return { events, failed: false };
   } catch {
-    return [];
+    return { events: [], failed: true };
   }
 }
 
@@ -202,43 +219,51 @@ export class DiskOverviewSources {
     }
   }
 
-  private async logEvents(node: string, since: number, at: number, signal: AbortSignal): Promise<CleanupEvent[]> {
+  private async logEvents(node: string, since: number, at: number, signal: AbortSignal): Promise<CleanupRead> {
     const base = this.cfg.vlogsQueryUrl;
     // The node must come from the hub inventory and satisfy the LogsQL literal grammar.
-    if (!base || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,252}$/.test(node)) return [];
+    if (!base || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,252}$/.test(node)) return { events: [], failed: false };
     const images = kubeletMessages.map((message) => `_msg:"${message}"`).join(" OR ");
-    const query = `node:="${node}" ((unit:=systemd-journald _msg:"${journalMessage}") OR ` +
-      `(unit:in(kubelet,k3s,k3s-agent) (${images}))) | sort by (_time desc) | limit ${eventLimit} | fields _time,node,unit,_msg`;
+    const query = `node:="${node}" ((unit:="systemd-journald" _msg:"${journalMessage}") OR ` +
+      `(unit:in("kubelet","k3s","k3s-agent") (${images}))) | sort by (_time desc) | limit ${eventLimit} | fields _time,node,unit,_msg`;
     try {
       const text = await this.query(endpoint(base, "/select/logsql/query", {
         query, start: new Date(since).toISOString(), end: new Date(at).toISOString(), limit: String(eventLimit),
       }), signal);
       const lines = text.trim().split("\n");
-      if (lines.length > eventLimit) return [];
-      return lines.flatMap((line) => {
+      if (lines.length > eventLimit) return { events: [], failed: true };
+      // One bad line is skipped. The other lines still count.
+      return { events: lines.flatMap((line) => {
         if (!line.trim()) return [];
-        const entry = logEvent(json(line), node, since, at);
-        return entry ? [entry] : [];
-      });
+        try {
+          const entry = logEvent(json(line), node, since, at);
+          return entry ? [entry] : [];
+        } catch {
+          return [];
+        }
+      }), failed: false };
     } catch {
-      return [];
+      return { events: [], failed: true };
     }
   }
 
-  async cleanupEvents(node: string, at: number, parent: AbortSignal, call?: AgentCall): Promise<CleanupEvent[]> {
-    if (!this.knownNodes.has(node) || (!this.cfg.vlogsQueryUrl && !(call && this.cfg.diskAgentCleanup))) return [];
+  /** `error` is a fixed text. It never holds path data from a source. */
+  async cleanupEvents(node: string, at: number, parent: AbortSignal, call?: AgentCall): Promise<{ events: CleanupEvent[]; error?: string }> {
+    if (!this.knownNodes.has(node) || (!this.cfg.vlogsQueryUrl && !(call && this.cfg.diskAgentCleanup))) return { events: [] };
     const since = at - DAY;
     const signal = AbortSignal.any([parent, AbortSignal.timeout(timeoutMs)]);
+    const none: CleanupRead = { events: [], failed: false };
     const [logs, agent] = await Promise.all([
       this.logEvents(node, since, at, signal),
-      call && this.cfg.diskAgentCleanup ? agentEvents(call, node, since, at, signal) : [],
+      call && this.cfg.diskAgentCleanup ? agentEvents(call, node, since, at, signal) : none,
     ]);
     const seen = new Set<string>();
-    return [...logs, ...agent].sort((a, b) => b.ts.localeCompare(a.ts)).filter((entry) => {
+    const events = [...logs.events, ...agent.events].sort((a, b) => b.ts.localeCompare(a.ts)).filter((entry) => {
       const key = JSON.stringify([entry.ts, entry.source, entry.what, entry.bytesFreed]);
       if (seen.has(key)) return false;
       seen.add(key);
       return true;
     }).slice(0, eventLimit);
+    return { events, ...(logs.failed || agent.failed ? { error: cleanupError } : {}) };
   }
 }

@@ -263,6 +263,14 @@ test("500 still fails at once; 503 past the deadline times out", async () => {
   assert.match(b.err.join(""), /timed out after 100 s/);
 });
 
+test("413 from the hub prints its message at once and is never retried", async () => {
+  const h = harness(() => j({ error: "folder size answer is too large; reduce --max-depth" }, 413));
+  assert.equal(await run(["n:/"], env, h.io), 1);
+  assert.match(h.err.join(""), /HTTP 413: folder size answer is too large; reduce --max-depth/);
+  assert.equal(h.calls.length, 1);
+  assert.doesNotMatch(h.err.join(""), /retrying/);
+});
+
 test("real CLI process follows a running job with long polls and does not exit 13", async () => {
   let polls = 0;
   const ans = { path: "/u", entries: [E("/u", 4096)], cached: false, truncated: false, watched: false };
