@@ -28,9 +28,11 @@ test("a hub that holds the lock pings every retry interval, whatever the count o
   const callbacks: Array<() => void> = [];
   let scheduled: (() => void) | undefined;
   const realSetTimeout = globalThis.setTimeout;
-  // Record the tick timers and run them by hand. The bounded-query timers (10 s and 60 s here) stay real.
+  // Record the tick timers and run them by hand. A tick timer is 0, the retry interval, or a backoff of it. Any other delay is a bounded-query
+  // timer and stays real: the write timeout is set to a value that no tick delay can have, so the test does not depend on the defaults.
+  const tickDelays = new Set([0, ...Array.from({ length: 12 }, (_, faults) => lockBackoffMs(1000, faults))]);
   t.mock.method(globalThis, "setTimeout", ((fn: () => void, ms?: number, ...rest: unknown[]) => {
-    if (ms === 10_000 || ms === 60_000) return realSetTimeout(fn, ms, ...rest);
+    if (!tickDelays.has(ms ?? 0)) return realSetTimeout(fn, ms, ...rest);
     delays.push(ms ?? 0);
     callbacks.push(fn);
     scheduled?.();
@@ -48,7 +50,7 @@ test("a hub that holds the lock pings every retry interval, whatever the count o
     }
   }
   t.mock.method(pg, "Client", function () { return new FakeClient(); }); // a plain function: a mocked class keeps the prototype of the real one
-  const lock = new PostgresSessionLock({ poolOptions: () => ({}) } as unknown as PostgresConnection, 1, { retryMs: 1000, idleTimeoutMs: 3000, log: () => undefined });
+  const lock = new PostgresSessionLock({ poolOptions: () => ({}) } as unknown as PostgresConnection, 1, { retryMs: 1000, idleTimeoutMs: 3000, writeTimeoutMs: 123_457, log: () => undefined });
   t.after(() => lock.stop());
   const runNextTick = async () => {
     const before = callbacks.length;
@@ -75,4 +77,87 @@ test("a hub that holds the lock pings every retry interval, whatever the count o
   await runNextTick();
   assert.equal(lock.held, false);
   assert.equal(delays.at(-1), lockBackoffMs(1000, 4), "a hub without the lock backs off");
+});
+
+test("after a class 25 or 42 write failure the hub replaces its pending ping with a backoff, so it does not retake the lock at full speed", async (t) => {
+  const timers: Array<{ ms: number; fn: () => void; cleared: boolean }> = [];
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  // Tick delays here are 0 and multiples of 7 ms. Anything else is a bounded-query timer and stays real.
+  const isTick = (ms?: number) => ms === 0 || (ms !== undefined && ms % 7 === 0);
+  t.mock.method(globalThis, "setTimeout", ((fn: () => void, ms?: number, ...rest: unknown[]) => {
+    if (!isTick(ms)) return realSetTimeout(fn, ms, ...rest);
+    const entry = { ms: ms ?? 0, fn, cleared: false };
+    timers.push(entry);
+    return Object.assign(entry, { unref() { return entry; } }) as unknown as ReturnType<typeof setTimeout>;
+  }) as typeof setTimeout);
+  t.mock.method(globalThis, "clearTimeout", ((handle?: { cleared?: boolean }) => {
+    if (handle && "fn" in handle) handle.cleared = true;
+    else realClearTimeout(handle as never);
+  }) as typeof clearTimeout);
+  class FakeClient {
+    on() { return this; }
+    async connect() {}
+    async end() {}
+    async query(sql: string) {
+      if (/pg_try_advisory_lock/.test(sql)) return { rows: [{ ok: true, pid: 7 }] };
+      if (/pg_locks/.test(sql)) return { rows: [{ held: true }] };
+      return { rows: [] };
+    }
+  }
+  t.mock.method(pg, "Client", function () { return new FakeClient(); });
+  const logs: string[] = [];
+  const lock = new PostgresSessionLock({ poolOptions: () => ({}) } as unknown as PostgresConnection, 1, {
+    retryMs: 7, idleTimeoutMs: 21, writeTimeoutMs: 123_457, log: (error) => logs.push(error.message),
+  });
+  t.after(() => lock.stop());
+  lock.start();
+  const first = timers.at(-1)!;
+  assert.equal(first.ms, 0);
+  const next = new Promise<void>((resolve) => { const n = timers.length; const check = setInterval(() => { if (timers.length > n) { clearInterval(check); resolve(); } }, 1); });
+  first.fn();
+  await next;
+  assert.equal(lock.held, true);
+  const ping = timers.at(-1)!;
+  assert.equal(ping.ms, 7, "the holder has a ping at the retry interval pending");
+  await assert.rejects(lock.run(async () => { throw Object.assign(new Error("read-only"), { code: "25006" }); }));
+  assert.equal(lock.held, false, "the failing hub dropped the lock");
+  assert.equal(ping.cleared, true, "the short ping set while the hub held the lock is cleared");
+  const pending = timers.filter((x) => !x.cleared).at(-1)!;
+  assert.equal(pending.ms, lockBackoffMs(7, 1), "the next try waits for the backoff, not the retry interval");
+  assert.equal(timers.filter((x) => !x.cleared && x !== first).length, 1, "exactly one timer is pending");
+  assert.equal(logs.length, 1);
+  assert.match(logs[0]!, /\(25006\)/);
+});
+
+test("the session lock rejects a retry or idle timeout that is not a finite number above 0", () => {
+  for (const retryMs of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.throws(() => new PostgresSessionLock(connection, 1, { retryMs, idleTimeoutMs: 100, skipTimeoutCheck: true }), /retryMs \(.*\) must be a finite number above 0/, `retryMs ${retryMs}`);
+  }
+  for (const idleTimeoutMs of [0, -5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.throws(() => new PostgresSessionLock(connection, 1, { retryMs: 1000, idleTimeoutMs, skipTimeoutCheck: true }), /idleTimeoutMs \(.*\) must be a finite number above 0/, `idleTimeoutMs ${idleTimeoutMs}`);
+  }
+  assert.doesNotThrow(() => new PostgresSessionLock(connection, 1, { retryMs: 1, idleTimeoutMs: 2 }));
+});
+
+test("the fault log line names only a five-character code", async (t) => {
+  const logs: string[] = [];
+  class FakeClient {
+    on() { return this; }
+    async connect() {}
+    async end() {}
+    async query(sql: string) {
+      if (/pg_try_advisory_lock/.test(sql)) return { rows: [{ ok: true, pid: 7 }] };
+      if (/pg_locks/.test(sql)) return { rows: [{ held: true }] };
+      return { rows: [] };
+    }
+  }
+  t.mock.method(pg, "Client", function () { return new FakeClient(); });
+  const lock = new PostgresSessionLock({ poolOptions: () => ({}) } as unknown as PostgresConnection, 1, { retryMs: 5000, log: (error) => logs.push(error.message) });
+  t.after(() => lock.stop());
+  lock.start();
+  while (!lock.held) await new Promise((resolve) => setImmediate(resolve));
+  await assert.rejects(lock.run(async () => { throw Object.assign(new Error("x"), { code: "25 host=db.internal password=secret" }); }));
+  assert.deepEqual(logs, [], "a code with other text is not logged and does not count as a fault");
+  assert.equal(lock.held, true, "and it is no fault of class 25 or 42: the lock stays");
 });

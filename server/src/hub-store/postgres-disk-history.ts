@@ -85,8 +85,12 @@ export class PostgresSessionLock {
     this.#connection = connection;
     this.#key = key;
     this.#retryMs = options.retryMs ?? 5000;
+    if (!Number.isFinite(this.#retryMs) || this.#retryMs <= 0) throw new Error(`The disk sampler retryMs (${this.#retryMs}) must be a finite number above 0`);
     this.#log = options.log ?? ((error) => console.error(error.message));
     this.#idleTimeoutMs = options.idleTimeoutMs ?? Math.max(this.#retryMs * 3, 15_000);
+    if (!Number.isFinite(this.#idleTimeoutMs) || this.#idleTimeoutMs <= 0) {
+      throw new Error(`The disk sampler idleTimeoutMs (${this.#idleTimeoutMs}) must be a finite number above 0`);
+    }
     this.#writeTimeoutMs = options.writeTimeoutMs ?? 60_000;
     this.#allowed = options.allowed ?? (() => true);
     // A live holder pings every retryMs. With less than two intervals of slack, one late ping ends its session and moves the lock.
@@ -157,11 +161,15 @@ export class PostgresSessionLock {
         }
         if (error instanceof NotHeld) this.#held = false;
         // A read-only or privilege failure (classes 25 and 42) will repeat: leave the lock for the other hub.
+        // Only a five-character code is logged: any other text could carry host names or settings.
         const code = String((error as { code?: unknown } | null)?.code ?? "");
-        if (/^(25|42)/.test(code)) {
+        if (/^(25|42)[A-Z0-9]{3}$/.test(code)) {
           this.#drop();
           // Back off, so the same fault does not move the lock between the hubs every retry. Say it once per change of code.
           this.#faults++;
+          // The next tick was set while this hub held the lock, at the short ping interval. Replace it, or this hub would take the lock again at once.
+          clearTimeout(this.#timer);
+          this.#schedule(lockBackoffMs(this.#retryMs, this.#faults));
           if (code !== this.#lastFault) {
             this.#lastFault = code;
             this.#log(new Error(`FileDeck Postgres disk sampler write failed (${code}); the sampler backs off up to ${MAX_BACKOFF_MS / 1000} s`));
