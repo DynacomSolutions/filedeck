@@ -1,0 +1,74 @@
+name: Configure the Postgres test database
+description: >-
+  Prepare the Postgres 17 service container of a CI job for the Hub HA tests: TLS, the migrator and runtime roles and two synchronous
+  standbys. It reads the runtime login name from FILEDECK_POSTGRES_RUNTIME_ROLE in the env of the job (the one source) and exports the FILEDECK_POSTGRES_* settings to the later steps of the job.
+inputs:
+  service:
+    description: The container ID of the service (job.services.postgres.id).
+    required: true
+  port:
+    description: The host port of the service (job.services.postgres.ports['5432']).
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Configure the Postgres test database
+      shell: bash
+      env:
+        INPUT_SERVICE: ${{ inputs.service }}
+        INPUT_PORT: ${{ inputs.port }}
+        POSTGRES_MIGRATOR_PASSWORD: filedeck_migrator_test
+        POSTGRES_RUNTIME_PASSWORD: filedeck_runtime_test
+      run: |
+            set -euo pipefail
+            : "${FILEDECK_POSTGRES_RUNTIME_ROLE:?Set FILEDECK_POSTGRES_RUNTIME_ROLE in the env of the job}"
+            tls_dir=$(mktemp -d "$RUNNER_TEMP/filedeck-postgres.XXXXXX")
+            openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=FileDeck CI' \
+              -addext 'subjectAltName=IP:127.0.0.1' -keyout "$tls_dir/server.key" -out "$tls_dir/server.crt"
+            tar -C "$tls_dir" -cf - server.key server.crt | \
+              docker exec -i -u postgres "$INPUT_SERVICE" sh -c 'cd "$PGDATA" && tar -xf -'
+            rm "$tls_dir/server.key"
+            sudo chown root:root "$tls_dir/server.crt"
+
+            docker exec -i -u postgres "$INPUT_SERVICE" psql -X -v ON_ERROR_STOP=1 -d filedeck_test \
+              -v migrator_password="$POSTGRES_MIGRATOR_PASSWORD" -v runtime_password="$POSTGRES_RUNTIME_PASSWORD" \
+              -v runtime_role="$FILEDECK_POSTGRES_RUNTIME_ROLE" <<'SQL'
+            CREATE ROLE filedeck_migrator LOGIN PASSWORD :'migrator_password';
+            CREATE ROLE :"runtime_role" LOGIN PASSWORD :'runtime_password';
+            ALTER DATABASE filedeck_test OWNER TO filedeck_migrator;
+            ALTER SYSTEM SET ssl = on;
+            SELECT pg_reload_conf();
+            SQL
+
+            docker exec -i -u postgres "$INPUT_SERVICE" bash -se <<'SH'
+            export PGPASSWORD="$POSTGRES_PASSWORD"
+            for replica in 1 2; do
+              standby="/var/lib/postgresql/filedeck-standby-$replica"
+              pg_basebackup -d "host=127.0.0.1 user=postgres application_name=filedeck-standby-$replica" -D "$standby" -R -w -c fast
+              pg_ctl -D "$standby" -l "$standby/startup.log" -o "-p $((5432 + replica))" -w start
+            done
+            psql -X -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET synchronous_standby_names = 'ANY 1 (\"filedeck-standby-1\", \"filedeck-standby-2\")'"
+            psql -X -v ON_ERROR_STOP=1 -c 'SELECT pg_reload_conf()'
+            for attempt in {1..10}; do
+              if [[ $(psql -XAtc "SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming' AND sync_state = 'quorum'") == 2 ]]; then
+                exit 0
+              fi
+              sleep 1
+            done
+            exit 1
+            SH
+
+            for attempt in {1..10}; do
+              if docker exec -u postgres -e "PGPASSWORD=$POSTGRES_MIGRATOR_PASSWORD" "$INPUT_SERVICE" sh -c \
+                'psql -Xw "host=127.0.0.1 dbname=filedeck_test user=filedeck_migrator sslmode=verify-full sslrootcert=$PGDATA/server.crt connect_timeout=2" -tAc "SELECT 1"'; then
+                break
+              fi
+              if [[ "$attempt" == 10 ]]; then exit 1; fi
+              sleep 1
+            done
+            {
+              echo "FILEDECK_POSTGRES_CA_FILE=$tls_dir/server.crt"
+              echo "FILEDECK_POSTGRES_TEST_ADMIN_URL=postgresql://postgres:filedeck_bootstrap_test@127.0.0.1:$INPUT_PORT/filedeck_test?sslmode=verify-full"
+              echo "FILEDECK_POSTGRES_MIGRATOR_URL=postgresql://filedeck_migrator:$POSTGRES_MIGRATOR_PASSWORD@127.0.0.1:$INPUT_PORT/filedeck_test?sslmode=verify-full"
+              echo "FILEDECK_POSTGRES_URL=postgresql://$FILEDECK_POSTGRES_RUNTIME_ROLE:$POSTGRES_RUNTIME_PASSWORD@127.0.0.1:$INPUT_PORT/filedeck_test?sslmode=verify-full"
+            } >> "$GITHUB_ENV"
