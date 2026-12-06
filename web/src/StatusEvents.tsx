@@ -184,7 +184,7 @@ export function StatusEvents({ route, navigate }: { route: StatusRoute; navigate
   const url = route.node ? changesUrl(route.node, route) : null;
   return (
     <div className="status-section">
-      <p>File and folder changes from one node.</p>
+      <div className="status-section-head"><p>File and folder changes from one node.</p></div>
       {!url ? <p className="status-message" role="status">Select a node to open its event stream.</p> : <>
         <form className="status-filters" onSubmit={(e) => {
           e.preventDefault();

@@ -313,7 +313,7 @@ function Live({ node, route, navigate }: { node: string; route: StatusRoute; nav
 export function StatusDisk({ route, navigate }: { route: StatusRoute; navigate: (route: StatusRoute) => void }) {
   return (
     <div className="status-section">
-      <p>Load of each disk, the filesystem level and the workloads and folders that cause it. The stream is open only while this page is visible.</p>
+      <div className="status-section-head"><p>Load of each disk, the filesystem level and the workloads and folders that cause it. The stream is open only while this page is visible.</p></div>
       {route.node ? <Live key={route.node} node={route.node} route={route} navigate={navigate} /> : <Summary route={route} navigate={navigate} />}
     </div>
   );
