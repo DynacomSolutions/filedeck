@@ -61,15 +61,15 @@ export function decideNodeAccess(i: { caller: Caller; agentConfirms: boolean; ro
   return caller.grants !== undefined && !whole ? { kind: "allow-folder-only" } : { kind: "allow" };
 }
 
-let assumeConfirm = false;
+let assumeConfirm: boolean | undefined;
 /**
- * A seam for the unit tests only (test/setup-node-access.ts): the test agents are bearer-only fakes. It works only inside node's test runner
+ * A seam for the unit tests only (on by default there): the test agents are bearer-only fakes. It works only inside node's test runner
  * (`NODE_TEST_CONTEXT` is set there), so a running hub cannot reach it.
  */
 export function testAssumeAgentsConfirm(on: boolean): void {
   if (process.env.NODE_TEST_CONTEXT) assumeConfirm = on;
 }
-export const agentsAssumedToConfirm = (): boolean => assumeConfirm;
+export const agentsAssumedToConfirm = (): boolean => assumeConfirm ?? !!process.env.NODE_TEST_CONTEXT;
 
 /** Whether a call needs the agent's confirmation before it is sent (so a change never runs on an agent that cannot confirm). */
 export function needsConfirmation(i: { caller: Caller; route: RouteClass | undefined }): boolean {

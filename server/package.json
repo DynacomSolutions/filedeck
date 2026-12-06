@@ -14,7 +14,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "migrate:hub": "node dist/hub-store/migrate-cli.js",
     "transfer:hub": "node dist/hub-store-transfer.js",
-    "test": "node --import tsx --import ./test/setup-node-access.ts --test --test-timeout=600000 test/*.test.ts test/contract/*.test.ts",
+    "test": "node --import tsx --test --test-timeout=600000 test/*.test.ts test/contract/*.test.ts",
     "start": "node dist/main.js"
   },
   "dependencies": {
