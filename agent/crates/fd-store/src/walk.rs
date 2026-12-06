@@ -6,7 +6,7 @@
 //! point: counted in `mounts`, not entered. The walk keeps one frame per level, so its memory follows the depth of the
 //! tree, not its size. Hard links count once per link, as in the TypeScript store.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fs::{self, Metadata, ReadDir};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -85,6 +85,7 @@ struct MountRefresh {
     last: Instant,
     current: Option<FillMountPolicy>,
     changed: bool,
+    devices: HashSet<u64>,
 }
 
 impl MountRefresh {
@@ -97,6 +98,7 @@ impl MountRefresh {
             last: Instant::now(),
             current: None,
             changed: false,
+            devices: HashSet::new(),
         }
     }
 }
@@ -150,11 +152,15 @@ pub struct Ctl {
 }
 
 impl Ctl {
-    fn device(&self, _path: &str, md: &Metadata) -> f64 {
+    fn device_id(&self, _path: &str, md: &Metadata) -> u64 {
         let dev = md.dev();
         #[cfg(test)]
         let dev = self.device_at.map_or(dev, |device| device(_path, dev));
-        num(dev)
+        dev
+    }
+
+    fn device(&self, path: &str, md: &Metadata) -> f64 {
+        num(self.device_id(path, md))
     }
 }
 
@@ -686,7 +692,7 @@ impl<'a> Walker<'a> {
         let new = after.layout(&self.virtual_path);
         if old != new {
             self.mounts.changed = true;
-            let mut retry = final_check || !resume_stamps.is_empty();
+            // A changed layout can affect completed rows, the current prefix and queued children.
             for path in old
                 .iter()
                 .chain(&new)
@@ -701,28 +707,11 @@ impl<'a> Walker<'a> {
                 } else {
                     self.virtual_path.as_str()
                 };
-                retry |= before.is_mountpoint(path)
-                    || crate::vpath::at_or_below(&self.virtual_path, path)
-                    || self.frames.iter().zip(&self.cursors).any(|(f, cursor)| {
-                        crate::vpath::at_or_below(&f.vpath, path)
-                            || (matches!(cursor, Cursor::Stored(_))
-                                && crate::vpath::at_or_below(path, &f.vpath))
-                    })
-                    || self
-                        .buf
-                        .iter()
-                        .any(|n| crate::vpath::overlaps(&n.row.path, path));
-                retry |= self.s.discard_walk_rows(
-                    &self.virtual_path,
-                    affected,
-                    self.now,
-                    resume_stamps,
-                )?;
+                self.s
+                    .discard_walk_rows(&self.virtual_path, affected, self.now, resume_stamps)?;
             }
-            if retry {
-                self.mounts.current = Some(after);
-                return Err(StoreError::MountChanged);
-            }
+            self.mounts.current = Some(after);
+            return Err(StoreError::MountChanged);
         }
         self.mounts.current = Some(after);
         Ok(())
@@ -1026,7 +1015,8 @@ impl<'a> Walker<'a> {
             cur.clone_from(&c.virtual_path);
         }
         let ino = num(c.md.ino());
-        let dev = self.ctl.device(&c.virtual_path, &c.md);
+        let device = self.ctl.device_id(&c.virtual_path, &c.md);
+        let dev = num(device);
         let stored = match c.stored {
             Some(s) => Some(s),
             None => self.s.get_with_kids(&c.virtual_path)?,
@@ -1084,6 +1074,17 @@ impl<'a> Walker<'a> {
                     mnts: Vec::new(),
                 });
             }
+        }
+        // A completed branch can be reused before any probe for a new device.
+        if self.mounts.devices.insert(device)
+            && self
+                .mounts
+                .policy(self.policy)
+                .mount(&c.virtual_path)
+                .and_then(FillMount::dev)
+                != Some(device)
+        {
+            self.check_mounts(false)?;
         }
         let mut reusable = self.mode.automatic.is_none()
             && stored.as_ref().is_some_and(|s| {
@@ -1574,6 +1575,50 @@ mod tests {
     }
 
     #[test]
+    fn two_thousand_subvolumes_fit_in_one_walk_budget() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("root");
+        fs::create_dir_all(root.join("data"))?;
+        for n in 0..2000 {
+            fs::create_dir(root.join("data").join(n.to_string()))?;
+        }
+        fs::write(
+            dir.path().join("mountinfo"),
+            "1 0 8:1 / / rw - ext4 /dev/root rw\n2 1 0:42 / /data rw - btrfs /dev/data rw\n",
+        )?;
+        let root = root.to_str().ok_or("invalid root")?;
+        let mut opts = Options::new(root);
+        opts.mounts.table = Some(dir.path().join("mounts"));
+        opts.walk_timeout = Duration::from_secs(10);
+        let policy = FillMountPolicy::read(root, &opts.mounts, "");
+        let store = Store::open(None, opts)?;
+        let ctl = Ctl {
+            device_at: Some(|path, dev| {
+                path.strip_prefix("/data/")
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .map_or(dev, |n| dev + n + 1)
+            }),
+            ..Ctl::default()
+        };
+        let fill = store
+            .scan_fill(
+                "/data",
+                &ctl,
+                FillScan {
+                    policy: &policy,
+                    expected: policy.mount("/data"),
+                    repair: None,
+                    foreground_running: &|| false,
+                    resume: &mut FillResume::default(),
+                },
+            )?
+            .ok_or("missing fill")?;
+        assert_eq!(fill.read, 2001);
+        assert_eq!(fill.res.mounts_skipped, 0);
+        Ok(())
+    }
+
+    #[test]
     fn a_same_device_bind_discovered_during_the_walk_is_never_opened()
     -> Result<(), Box<dyn std::error::Error>> {
         for table_available in [true, false] {
@@ -1618,11 +1663,8 @@ mod tests {
             } else {
                 fs::remove_file(&table)?;
             }
-            match walker.next_child() {
-                Ok(None) if table_available => {}
-                Err(StoreError::MountChanged) if !table_available => {}
-                _ => return Err("the walker handed out the excluded subtree".into()),
-            }
+            assert!(matches!(walker.next_child(), Err(StoreError::MountChanged)));
+            assert_eq!(walker.mounts.current.is_some(), table_available);
         }
         Ok(())
     }

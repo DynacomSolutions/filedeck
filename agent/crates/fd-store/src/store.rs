@@ -717,7 +717,7 @@ impl Store {
         path: &str,
         stamp: i64,
         resumed: &[i64],
-    ) -> Result<bool, StoreError> {
+    ) -> Result<(), StoreError> {
         let (lo, hi) = below(path);
         let mut paths = vec![path.to_owned()];
         while let Some(p) = paths.last().filter(|p| p.as_str() != root) {
@@ -740,9 +740,9 @@ impl Store {
             ),
             args(),
         )?;
-        let removed = tx.execute(&format!("DELETE FROM sizes WHERE {affected}"), args())?;
+        tx.execute(&format!("DELETE FROM sizes WHERE {affected}"), args())?;
         tx.commit()?;
-        Ok(removed > 0)
+        Ok(())
     }
 
     /// Remove the stored rows of a folder that is gone, with its subtree.
