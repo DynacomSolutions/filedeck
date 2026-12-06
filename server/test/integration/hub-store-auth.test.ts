@@ -792,6 +792,72 @@ test("Postgres auth store: accounts, sessions, challenges and rate limits", {
       await clean();
     });
 
+    await t.test("M1: the oldest-key prune of `take` locks only the rows that it deletes", async () => {
+      // 10,100 live keys, all newer than the taker's own row would be if it were old. The cap is 10,000, so the prune deletes the oldest keys.
+      await migrator.query(`
+        INSERT INTO filedeck.rate_limits (rule, subject, window_start, count)
+        SELECT 'challenge', 'ha3-live-' || g, floor(extract(epoch FROM now()) * 1000)::bigint - 1000 - g, 1 FROM generate_series(1, 10100) g
+      `);
+      assert.deepEqual(await a.limits.take("challenge", "203.0.113.150"), { ok: true });
+      const gone = await migrator.query("SELECT 1 FROM filedeck.rate_limits WHERE subject = 'ha3-live-10100'");
+      assert.equal(gone.rowCount, 0, "the oldest key was pruned");
+      const kept = await migrator.query("SELECT subject, xmax::text AS xmax FROM filedeck.rate_limits WHERE subject = ANY($1::text[])", [["ha3-live-1", "ha3-live-5000", "ha3-live-9990"]]);
+      assert.equal(kept.rowCount, 3);
+      // A row lock writes the locker's transaction ID to xmax. A kept key must show none: the prune never locked it.
+      assert.deepEqual(kept.rows.map((r) => r.xmax), ["0", "0", "0"], "no kept key was locked by the prune");
+      await clean();
+    });
+
+    await t.test("L4: a reserve that waited for a row lock never moves the window start back", async () => {
+      const future = Date.now() + 600_000;
+      let pending: Promise<unknown> | undefined;
+      await migrator.transaction(async (tx) => {
+        await tx.query("INSERT INTO filedeck.rate_limits (rule, subject, window_start, count) VALUES ('name', 'ha3-l4', $1, 0)", [future]);
+        pending = a.limits.reserve("ha3-l4", "203.0.113.151", "name");
+        await delay(300);
+      });
+      await pending;
+      const { rows } = await migrator.query("SELECT window_start FROM filedeck.rate_limits WHERE rule = 'name' AND subject = 'ha3-l4'");
+      assert.equal(Number(rows[0]!.window_start), future, "the later time of the previous holder stays");
+      await clean();
+    });
+
+    await t.test("L2: the session backlog drain logs one sanitised line on failure and stops after its time limit", async () => {
+      const lines: string[] = [];
+      let calls = 0;
+      const failing = new Proxy(dbA, {
+        get(target, key) {
+          if (key !== "transaction") return Reflect.get(target, key, target);
+          return (...args: Parameters<typeof dbA.transaction>) => {
+            calls++;
+            if (calls < 2) return target.transaction(...args);
+            return Promise.reject(Object.assign(new Error("password=SECRETCANARY host=db.internal"), { code: "40001" }));
+          };
+        },
+      });
+      const store = createPostgresAuthStore(failing, { ...baseOptions, pruneBatch: 5, log: (line) => lines.push(line) });
+      await migrator.query(`
+        INSERT INTO filedeck.sessions (id, kind, name, created, last_used, epoch)
+        SELECT 'ha3-old-' || g, 'sys', 'ha3-old', 1, 1, 0 FROM generate_series(1, 23) g
+      `);
+      await migrator.query("INSERT INTO filedeck.sys_users(name) VALUES ('ha3-new') ON CONFLICT DO NOTHING");
+      assert.ok(await store.sessions.issue({ kind: "sys", name: "ha3-new", epoch: 0, method: "password" } as SignInProof), "the sign-in still succeeds");
+      assert.deepEqual(lines, ["FileDeck Postgres session drain failed (40001)"]);
+      await clean();
+
+      // A clock that jumps 300 ms for each read ends the drain after one batch.
+      let tick = 0;
+      const slow = createPostgresAuthStore(dbA, { ...baseOptions, pruneBatch: 5, clock: () => (tick += 300) });
+      await migrator.query(`
+        INSERT INTO filedeck.sessions (id, kind, name, created, last_used, epoch)
+        SELECT 'ha3-old-' || g, 'sys', 'ha3-old', 1, 1, 0 FROM generate_series(1, 23) g
+      `);
+      assert.ok(await slow.sessions.issue({ kind: "sys", name: "ha3-new", epoch: 0, method: "password" } as SignInProof));
+      const left = Number((await migrator.query("SELECT count(*) AS n FROM filedeck.sessions WHERE name = 'ha3-old'")).rows[0]!.n);
+      assert.equal(left, 13, "the sign-in pruned one batch and the drain one more, then the time limit stopped it");
+      await clean();
+    });
+
     await t.test("L9: the sign-in prune skips rows that a reserve holds and does not wait for them", async () => {
       await migrator.query(`
         INSERT INTO filedeck.rate_limits (rule, subject, window_start, count)
