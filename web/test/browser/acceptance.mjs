@@ -5233,9 +5233,12 @@ async function verifyReflow(browser) {
         await settings.getByText('1 saved', { exact: true }).waitFor();
         if (viewport.width !== phone.width) {
           const control = page.getByRole('button', { name: viewport.width === desktop.width ? 'Settings' : 'Utilities', exact: true });
+          const glossary = settings.getByRole('button', { name: 'Glossary', exact: true });
           await settings.getByRole('button', { name: 'Close Settings', exact: true }).focus();
           await page.keyboard.press('Shift+Tab');
-          assert.ok(!await settings.evaluate((el) => el.contains(document.activeElement)), 'Tab can leave Settings for the app header');
+          assert.ok(await glossary.evaluate((el) => el === document.activeElement), 'Shift+Tab from Close Settings reaches the glossary');
+          await page.keyboard.press('Shift+Tab');
+          assert.ok(await page.locator('.site-header').evaluate((el) => el.contains(document.activeElement)), 'Shift+Tab from the glossary reaches the app header');
           await control.focus();
           assert.ok(await control.evaluate((el) => el === document.activeElement), 'Settings leaves the header control usable');
           if (viewport.width === tablet.width) {
