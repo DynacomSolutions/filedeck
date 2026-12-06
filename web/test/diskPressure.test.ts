@@ -63,7 +63,8 @@ test("filesystem levels: worst level and the filesystems of a disk", () => {
 
 test("a folder consumer opens in the file browser", () => {
   const url = new URL(browserUrl("a", "/var/log"), "https://files.test");
-  assert.deepEqual(JSON.parse(url.searchParams.get("s")!), { t: { i: "p1", n: "a", p: "/var/log" }, a: "p1" });
+  assert.equal(url.pathname, "/files/~a/var/log");
+  assert.deepEqual(JSON.parse(url.searchParams.get("s")!), { t: { i: "p1" }, a: "p1" });
 });
 
 test("readNdjson reads lines split across chunks", async () => {

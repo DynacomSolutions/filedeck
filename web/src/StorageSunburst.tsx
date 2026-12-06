@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
+import { SegmentedControl } from "./SegmentedControl";
 import useSWR from "swr";
 import { ArrowLeft, FolderOpen, HardDrive } from "lucide-react";
 import { BACKGROUND_HEADER, fmtDate, fmtSize } from "./api";
@@ -213,12 +214,16 @@ export function StorageSunburst({ view, update, openFolder }: {
 
   return <div className="storage-sunburst">
     <div className="storage-controls">
-      <div className="storage-toggle" role="group" aria-label="Colour by">
-        {storageModes.map((choice) => <button key={choice} type="button" aria-label={labels[choice]} aria-pressed={mode === choice} onClick={() => update({ mode: choice })}>
-          <span className="storage-toggle-long" aria-hidden="true">{labels[choice]}</span>
-          <span className="storage-toggle-short" aria-hidden="true">{shortLabels[choice]}</span>
-        </button>)}
-      </div>
+      <SegmentedControl kind="radio" className="storage-toggle" label="Colour by" value={mode}
+        onChange={(choice) => update({ mode: choice })}
+        options={storageModes.map((choice) => ({
+          id: choice,
+          label: labels[choice],
+          content: <>
+            <span className="storage-toggle-long" aria-hidden="true">{labels[choice]}</span>
+            <span className="storage-toggle-short" aria-hidden="true">{shortLabels[choice]}</span>
+          </>,
+        }))} />
       {mode !== "size" && current && <p className="storage-warning" role="status">{current}</p>}
     </div>
     {isLoading && <p className="storage-message" role="status">Loading storage data…</p>}

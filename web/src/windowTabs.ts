@@ -1,6 +1,6 @@
 // Moving panels between browser windows. Pure helpers plus a small message channel; no React, so the node tests can exercise it.
 // A FileDeck "tab" is a panel (a leaf of the layout tree): the drag handle of a panel carries it, a window drops it into its own layout.
-import { decodeState, encodeState, type Leaf } from "./urlState.ts";
+import { decodeState, encodeState, workspaceUrl, type Leaf } from "./urlState.ts";
 
 /** Custom drag type for a panel that may cross to another FileDeck window. */
 export const TAB_MIME = "application/x-filedeck-tab";
@@ -71,9 +71,9 @@ export function readTab(dt: Pick<DT, "getData">): TabPayload | null {
   return raw ? parsePayload(raw) : null;
 }
 
-/** The address of a window that shows only this panel: the same `?s=` state the app writes, so the URL alone reproduces the view. */
-export function tearOffUrl(leaf: Leaf, path = "/"): string {
-  return path + encodeState({ tree: leaf, active: leaf.id });
+/** The address of a window that shows only this panel. */
+export function tearOffUrl(leaf: Leaf, base = ""): string {
+  return workspaceUrl({ tree: leaf, active: leaf.id }, base.replace(/\/$/, ""));
 }
 
 export interface Bounds {

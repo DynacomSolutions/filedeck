@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { DEFAULT_UI, MAX_URL_LENGTH, decodeState, encodeState, type AppState } from "../src/urlState.ts";
+import { DEFAULT_UI, MAX_URL_LENGTH, decodeState, encodeState, workspaceUrl, type AppState } from "../src/urlState.ts";
 
 test("Git HEAD diff is restored with the panel URL state", () => {
   const state: AppState = {
@@ -135,4 +135,26 @@ test("an object store panel is written like a node panel: the store, the bucket 
   const long = `/${"t".repeat(60)}.${"b".repeat(66)}/k`;
   const back = decodeState(encodeState({ tree: { kind: "leaf", id: "p1", node: "hoarddb", path: long }, active: "p1" }))?.tree;
   assert.equal(back?.kind === "leaf" ? back.path : "", long);
+});
+
+test("a canonical folder link keeps the active location out of the layout and escapes each segment", () => {
+  const active = { kind: "leaf", id: "p1", node: "Lab / %", path: "/.cache/A #1/台/~notes", sel: "/.cache/A #1/台/~notes/file" } as const;
+  const other = { kind: "leaf", id: "p2", node: "other", path: "/data" } as const;
+  const state: AppState = {
+    tree: { kind: "split", id: "p3", dir: "horizontal", children: [active, other], sizes: [45, 55] },
+    active: active.id,
+  };
+  const url = new URL(workspaceUrl(state, "/mount/devices/~Lab%20%2F%20%25"), "https://files.test");
+  assert.equal(url.pathname, "/mount/devices/~Lab%20%2F%20%25/files/~Lab%20%2F%20%25/.cache/A%20%231/%E5%8F%B0/~~notes");
+  const layout = JSON.parse(url.searchParams.get("s")!);
+  assert.deepEqual(layout.t.k, [{ i: "p1", s: active.sel }, { i: "p2", n: "other", p: "/data" }]);
+  assert.deepEqual(decodeState(url.search, url.pathname), state);
+  assert.deepEqual(decodeState(encodeState(state)), state);
+});
+
+test("a folder link works by itself, including dot device names and escaped path segments", () => {
+  assert.deepEqual(decodeState("", "/files/~../~./~../~~"), {
+    tree: { kind: "leaf", id: "p1", node: "..", path: "/./../~" }, active: "p1",
+  });
+  assert.equal(decodeState("", "/files/~node/%C0"), null);
 });

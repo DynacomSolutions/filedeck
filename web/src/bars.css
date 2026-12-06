@@ -11,7 +11,7 @@
 /* Bar buttons: the button keeps its 44px hit area; the highlight is drawn 4px inside it (a pseudo-element), so it never
    touches the bar edge or a neighbour. Pressed, open and active states use the highlight only: no inset bar, no border. */
 .fp-up,.fp-actions button,.fp-tools button,.crumbs button,.addr-recent,.side-scroll .st-row button.st-sec{position:relative;isolation:isolate;background:transparent!important;box-shadow:none!important;border:0}
-.fp-up::before,.fp-actions button::before,.fp-tools button::before,.crumbs button::before,.addr-recent::before,.side-scroll .st-row button.st-sec::before{content:"";position:absolute;inset:var(--gap-hl);z-index:-1;border-radius:4px;background:transparent;pointer-events:none;transition:background var(--fast) var(--ease)}
+.fp-up::before,.fp-actions button::before,.fp-tools button::before,.crumbs button::before,.addr-recent::before,.side-scroll .st-row button.st-sec::before{content:"";position:absolute;inset:var(--gap-hl);z-index:-1;border-radius:var(--radius-small);background:transparent;pointer-events:none;transition:background var(--fast) var(--ease)}
 .fp-up:hover:not(:disabled)::before,.fp-actions button:hover:not(:disabled)::before,.fp-tools button:hover:not(:disabled)::before,.crumbs button:hover:not(:disabled)::before,.addr-recent:hover:not(:disabled)::before,.side-scroll .st-row button.st-sec:hover:not(:disabled)::before{background:var(--hl)}
 .fp-up:active:not(:disabled)::before,.fp-actions button:active:not(:disabled)::before,.fp-tools button:active:not(:disabled)::before,.crumbs button:active:not(:disabled)::before,.addr-recent:active:not(:disabled)::before,
 .fp-actions button.marked::before,.fp-tools button.marked::before,.fp-tools button[aria-pressed=true]::before,.fp-tools button[aria-expanded=true]::before,.fp-actions button[aria-expanded=true]::before,.addr-recent.open::before,.crumbs .crumb-sep.open::before{background:var(--hl-on)}
@@ -26,7 +26,7 @@
 @container fp (max-width:560px){.fp-row{column-gap:0}}
 
 /* thin keyboard focus ring (1px, just outside the highlight), shown for keyboard focus only */
-.fp-up:focus-visible,.fp-actions button:focus-visible,.fp-tools button:focus-visible,.crumbs button:focus-visible,.addr-recent:focus-visible,.side-scroll .st-row button.st-main:focus-visible,.ft th.colh button.colh-btn:focus-visible{outline:1px solid var(--focus-ring,var(--accent))!important;outline-offset:calc(-1 * var(--gap-hl))!important;box-shadow:none!important;border-radius:4px}
+.fp-up:focus-visible,.fp-actions button:focus-visible,.fp-tools button:focus-visible,.crumbs button:focus-visible,.addr-recent:focus-visible,.side-scroll .st-row button.st-main:focus-visible,.ft th.colh button.colh-btn:focus-visible{outline:1px solid var(--focus-ring,var(--accent))!important;outline-offset:calc(-1 * var(--gap-hl))!important;box-shadow:none!important;border-radius:var(--radius-small)}
 .fp-up:active,.fp-actions button:active,.fp-tools button:active,.crumbs button:active,.addr-recent:active,.fp-up:focus:not(:focus-visible),.fp-actions button:focus:not(:focus-visible),.fp-tools button:focus:not(:focus-visible),.crumbs button:focus:not(:focus-visible){outline:0!important;box-shadow:none!important}
 .site-header button:focus-visible,.site-header .jobs-btn:focus-visible,.site-header .drawer-btn:focus-visible{outline:1px solid var(--focus-ring,var(--accent))!important;outline-offset:-3px!important}
 .site-header button:active,.site-header button:focus:not(:focus-visible){outline:0!important}
@@ -43,7 +43,7 @@
    header row under it (rounded top corners only, no border), so it reads as joined to it. */
 .fp-tools-side{padding-left:0}
 .fp-tools-side button.tab-on{color:var(--fg)}
-.fp-tools-side button.tab-on::before{inset:var(--gap-hl) 0 0 0;border-radius:6px 6px 0 0;background:var(--band)}
+.fp-tools-side button.tab-on::before{inset:var(--gap-hl) 0 0 0;border-radius:var(--radius-small) var(--radius-small) 0 0;background:var(--band)}
 .fp-tools-side button.tab-on:hover:not(:disabled)::before{background:var(--band)}
 .fp-tools-side button.tab-on:focus-visible{outline-offset:-4px!important}
 
@@ -65,13 +65,13 @@
 /* Buttons in the other band bars (pane header, editor and Settings header, compare header, Jobs header): the same inset
    highlight, neutral pressed fill and thin focus ring as the toolbar. The button box (hit area) is unchanged. */
 :is(.pv-head,.ed-head,.cmp-head,.jobs-title) :is(button,a.btn-a){position:relative;isolation:isolate;background:transparent!important;box-shadow:none!important;border:0}
-:is(.pv-head,.ed-head,.cmp-head,.jobs-title) :is(button,a.btn-a)::before{content:"";position:absolute;inset:var(--gap-hl);z-index:-1;border-radius:4px;background:transparent;pointer-events:none;transition:background var(--fast) var(--ease)}
+:is(.pv-head,.ed-head,.cmp-head,.jobs-title) :is(button,a.btn-a)::before{content:"";position:absolute;inset:var(--gap-hl);z-index:-1;border-radius:var(--radius-small);background:transparent;pointer-events:none;transition:background var(--fast) var(--ease)}
 :is(.pv-head,.ed-head,.cmp-head,.jobs-title) :is(button,a.btn-a):hover:not(:disabled)::before{background:var(--hl)}
 :is(.pv-head,.ed-head,.cmp-head,.jobs-title) :is(button,a.btn-a):active:not(:disabled)::before,
 :is(.pv-head,.ed-head,.cmp-head,.jobs-title) :is(button,a.btn-a)[aria-pressed=true]::before,
 :is(.pv-head,.ed-head,.cmp-head,.jobs-title) :is(button,a.btn-a)[aria-expanded=true]::before,
 :is(.pv-head,.ed-head,.cmp-head,.jobs-title) :is(button,a.btn-a).on::before{background:var(--hl-on)}
-:is(.pv-head,.ed-head,.cmp-head,.jobs-title) :is(button,a.btn-a):focus-visible{outline:1px solid var(--focus-ring,var(--accent))!important;outline-offset:calc(-1 * var(--gap-hl))!important;border-radius:4px}
+:is(.pv-head,.ed-head,.cmp-head,.jobs-title) :is(button,a.btn-a):focus-visible{outline:1px solid var(--focus-ring,var(--accent))!important;outline-offset:calc(-1 * var(--gap-hl))!important;border-radius:var(--radius-small)}
 :is(.pv-head,.ed-head,.cmp-head,.jobs-title) :is(button,a.btn-a):active,
 :is(.pv-head,.ed-head,.cmp-head,.jobs-title) :is(button,a.btn-a):focus:not(:focus-visible){outline:0!important}
 .pv-head .pv-acts,.pv-head .pv-extra,.pv-head .pv-extra .pv-dock,.ed-head .pv-extra{gap:0}
