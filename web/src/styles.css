@@ -723,7 +723,6 @@ button.danger{color:var(--danger-text)}
 .fp-row .addr{min-width:40px}
 .fp-row{overflow:visible}
 .fp-row>.tip{flex:none;display:inline-flex}
-@media(max-width:360px){.fp-bar{height:132px}.fp-row{height:88px;flex-wrap:wrap;align-content:flex-start}.fp-row .addr{min-width:88px}}
 
 /* pull request diff */
 .prd:focus{outline:none}
@@ -945,8 +944,9 @@ kbd{background:var(--surface-3);box-shadow:var(--shadow-1)}
 /* narrow panels: the address bar gets a row of its own so the base and the current folder always have room */
 .fp{container-type:inline-size;container-name:fp}
 @container fp (max-width:560px){
-  .fp-bar{height:132px}
-  .fp-row{height:88px;flex-wrap:wrap;align-content:flex-start;row-gap:0}
+  .fp-bar:not(.view-bar){height:auto}
+  .fp-bar:not(.view-bar)>.fp-row,.fp-tools{height:auto;min-height:44px;flex-wrap:wrap;row-gap:0}
+  .fp-tools-main,.fp-tools-side{flex-wrap:wrap;max-width:100%}
   .fp-row .addr{order:5;flex:1 1 100%;min-width:0}
 }
 .addr>.tip:has(.addr-fill){flex:1 1000 24px!important;min-width:24px!important}.addr-fill{flex:1 1000 24px!important;min-width:24px!important}

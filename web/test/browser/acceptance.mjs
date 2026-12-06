@@ -1827,6 +1827,17 @@ async function verifyNoHorizontalOverflow(browser) {
         await page.waitForTimeout(150);
         const o = await page.evaluate(() => ({ scroll: document.documentElement.scrollWidth, client: document.documentElement.clientWidth, body: document.body.scrollWidth }));
         if (o.scroll > o.client + 1 || o.body > o.client + 1) failures.push({ width, height, name, ...o });
+        if (name === 'folder list' && width <= 430) {
+          const toolbar = page.getByRole('toolbar', { name: /^File and folder actions for/ });
+          const clipped = await toolbar.evaluate((element) => {
+            const bar = element.getBoundingClientRect();
+            return Array.from(element.querySelectorAll('button')).filter((button) => {
+              const target = button.getBoundingClientRect();
+              return target.width > 0 && (target.right > bar.right + 1 || target.bottom > bar.bottom + 1);
+            }).map((button) => button.getAttribute('aria-label'));
+          });
+          assert.deepEqual(clipped, [], `file toolbar buttons fit at ${width}x${height}`);
+        }
         if (width === 768 && name === 'folder list') {
           const rows = page.locator('.fp.active .fp-scroll [data-path]');
           await rows.nth(0).click({ modifiers: ['Control'] });
