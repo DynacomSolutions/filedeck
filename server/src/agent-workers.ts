@@ -251,9 +251,13 @@ export function accountWorkers(o: {
    * per `kind:name`, the highest epoch seen; past `maxAccounts`, entries raised more than 65 s ago are dropped (`Epochs`: a claim signed before
    * then has expired), never a younger one
    */
-  const epochs = new Epochs(o.maxAccounts ?? MAX_ACCOUNTS, o.now ?? Date.now);
+  const maxAccounts = o.maxAccounts ?? MAX_ACCOUNTS;
+  const epochs = new Epochs(maxAccounts, o.now ?? Date.now);
+  // The hub can issue a fresh claim for the same grant after the epoch cache evicts it.
+  const runAsBindings = new Map<string, { epoch: number; uid: number }>();
+  const latestEpoch = (who: string) => epochs.get(who) ?? runAsBindings.get(who)?.epoch;
   const rootReads = new AccountCalls();
-  const isCurrent = (claim: UserClaim) => claim.epoch >= (epochs.get(`${claim.kind}:${claim.name}`) ?? -Infinity);
+  const isCurrent = (claim: UserClaim) => claim.epoch >= (latestEpoch(`${claim.kind}:${claim.name}`) ?? -Infinity);
   /** per key, the fresh lookup in progress (one at a time per key; the requests that come meanwhile share it) */
   const fresh = new Map<string, Promise<LocalAccount | null>>();
   /** fresh when no worker runs for the key (a start then uses the account as it is now), else from the resolver's cache */
@@ -273,6 +277,14 @@ export function accountWorkers(o: {
   const refuse = (error: string, status: number): never => {
     throw new GateAnswer(json(error, status), error);
   };
+  const matchesRunAs = (who: string, epoch: number, uid: number): boolean => {
+    if (latestEpoch(who) !== epoch) return refuse("account changed", 401);
+    const binding = runAsBindings.get(who);
+    if (binding) return binding.uid === uid;
+    if (runAsBindings.size >= maxAccounts) return refuse("too many local account bindings", 503);
+    runAsBindings.set(who, { epoch, uid });
+    return true;
+  };
   const localAccount = async (claim: UserClaim, key: string, forceFresh: boolean): Promise<LocalAccount> => {
     const name = claim.kind === "sys" ? claim.name : claim.runAs;
     let account: LocalAccount | null;
@@ -288,9 +300,10 @@ export function accountWorkers(o: {
   return {
     async epoch(claim) {
       const who = `${claim.kind}:${claim.name}`;
-      const seen = epochs.get(who);
+      const seen = latestEpoch(who);
       if (seen !== undefined && claim.epoch < seen) return json("account changed", 401);
       if (seen === undefined || claim.epoch > seen) {
+        runAsBindings.delete(who);
         epochs.raise(who, claim.epoch); // (before the wait, so a second request at the new epoch does not stop the account again)
         // the pool takes the old workers out of its map at once, so this request cannot reach one; a new start waits for their exit
         // (with the epoch, so a request at the old one that already waits inside the pool for a start is refused there too)
@@ -307,7 +320,7 @@ export function accountWorkers(o: {
     isCurrent,
     async checkRunAs(claim) {
       const account = await localAccount(claim, workerKey(claim), true);
-      if (!epochs.matchesUid(`${claim.kind}:${claim.name}`, claim.epoch, account.uid)) {
+      if (!matchesRunAs(`${claim.kind}:${claim.name}`, claim.epoch, account.uid)) {
         return refuse("no account on this machine", 403);
       }
     },
@@ -315,7 +328,8 @@ export function accountWorkers(o: {
       const who = `${claim.kind}:${claim.name}`;
       const key = workerKey(claim);
       const account = await localAccount(claim, key, false);
-      if (claim.kind === "virt") epochs.matchesUid(who, claim.epoch, account.uid);
+      // Record the worker's UID for root reads. The worker runs with the resolved account's own permissions.
+      if (claim.kind === "virt") matchesRunAs(who, claim.epoch, account.uid);
       let spec: WorkerSpec;
       try {
         spec = await o.spec(claim, account);
@@ -325,7 +339,7 @@ export function accountWorkers(o: {
       }
       // the epoch may have risen while this request waited above: it must not start (or reach) a worker for the old one
       // (an entry dropped meanwhile was raised more than 65 s ago: it changes nothing for this claim)
-      const now = epochs.get(who);
+      const now = latestEpoch(who);
       if (now !== undefined && now !== claim.epoch) return refuse("account changed", 401);
       return spec;
     },

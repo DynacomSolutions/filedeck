@@ -13,6 +13,7 @@ import { signClaim, USER_HEADER } from "../src/auth/identity.ts";
 import { CLEANUP_RECENT_PATH, cleanupRecent, openCheckedCleanupFile, openCleanupFile } from "../src/cleanup-recent.ts";
 import { loadConfig } from "../src/config.ts";
 import { createHub } from "../src/hub.ts";
+import { MAX_ACCOUNTS } from "../src/worker-pool.ts";
 import { fakeResolver } from "./worker-env.ts";
 
 const FIXTURES = new URL("./fixtures/cleanup-recent/", import.meta.url);
@@ -393,6 +394,34 @@ test("agent cleanup requires a current local account for a whole-node virtual gr
   assert.equal((await request()).status, 403);
   delete local.alice;
   assert.equal((await request()).status, 403);
+});
+
+test("agent cleanup keeps the first local UID after epoch cache eviction", async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const root = await rootDir(t);
+  const local = { alice: { uid: 1001 } };
+  const app = createAgent(loadConfig({ FILEDECK_ROOT: root, FILEDECK_NODE: "fixture", FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: AGENT_TOKEN }),
+    () => {}, { accounts: fakeResolver(local) });
+  t.after(() => (app as unknown as { close(): Promise<void> }).close());
+  const request = (claim: Parameters<typeof signClaim>[0]) => app.request(CLEANUP_RECENT_PATH, {
+    headers: {
+      authorization: `Bearer ${AGENT_TOKEN}`,
+      [USER_HEADER]: signClaim(claim, AGENT_TOKEN),
+    },
+  });
+  const reader = (epoch: number) => request({
+    kind: "virt", name: "reader", runAs: "alice", grants: [{ path: "/", write: false }], epoch, iat: now,
+  });
+
+  assert.equal((await reader(1)).status, 200);
+  now += 66_000;
+  for (let i = 0; i < MAX_ACCOUNTS; i++) {
+    assert.equal((await request({ kind: "sys", name: `other-${i}`, epoch: 1, iat: now })).status, 403);
+  }
+  local.alice.uid = 1002;
+  assert.equal((await reader(1)).status, 403);
+  assert.equal((await reader(2)).status, 200);
 });
 
 test("agent cleanup stops a read when a newer claim epoch arrives", { timeout: 5000 }, async (t) => {
