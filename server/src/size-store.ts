@@ -2231,7 +2231,6 @@ export class SizeStore {
           return null;
         }
       }
-      if (t.up && Number(s.dev) !== t.up.dev) await confirmDevice(t.virtual, Number(s.dev));
       let reusable = !mode.automatic && (!mode.fresh || (!!stored && stored.scanned_at >= (since ?? Infinity))) && !(t.root && mode.force) && !!stored && stored.ino === ino && stored.dev === Number(s.dev) && stored.mtime_ms === s.mtimeMs && (!whole || (stored.own.mounts === 0 && stored.own.errors === 0)) && stored.scanned_at > 0 && stored.dirty === undefined && stored.scanned_at > marked && (watchedTrust || now - stored.scanned_at < this.o.ttlMs || stored.scanned_at >= (since ?? Infinity)) && storedKids === stored.own.dirs - stored.own.mounts;
       let first: { page: Row[]; ks: (Stats | null)[]; complete: boolean } | undefined;
       if (reusable) {
@@ -2270,6 +2269,7 @@ export class SizeStore {
         ctl.progress.bytes = bytes;
         return storedFrame(node, t.real, first);
       }
+      if (t.up && Number(s.dev) !== t.up.dev) await confirmDevice(t.virtual, Number(s.dev));
       // (a folder that is read again, not one that is reused with the same rows: only that can change what an answer for it has read)
       if (nest) this.noteOpen(t.virtual);
       const node: Node = { path: t.virtual, parent: parentOf(t.virtual), ino, dev: Number(s.dev), mtime_ms: s.mtimeMs, scanned_at: now, seen_at: stamp, ver: epoch, own: zero(), tot: zero(), reused: false, up: t.up };
