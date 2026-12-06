@@ -381,7 +381,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                     .padding(theme::GUTTER)
                     .child(workspace(s, &p, &s.ws.root, &suffix, false)),
                 )
-                .child(jobs_panel(s, &p)),
+                .child(jobs_panel(s, &p, true)),
         );
         let mut root = row()
             .key("app-root")
@@ -419,7 +419,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         if let Some(note) = phone_note(s, &p) {
             page = page.child(note);
         }
-        page = page.child(jobs_panel(s, &p)).pb(bottom.max(keyboard));
+        page = page.child(jobs_panel(s, &p, false)).pb(bottom.max(keyboard));
         let mut root = row()
             .key("app-root")
             .w_full()
@@ -598,7 +598,7 @@ fn header(s: &AppState, p: &Palette, top: f32) -> El {
         .gap(8.0)
         .items_center()
         .child(selection(s, p));
-    if s.ws.panels.len() > 1 {
+    if s.folder_panels() > 1 {
         bar = bar.child(
             pill_btn(
                 "hdr-compare",
@@ -644,7 +644,7 @@ fn jobs_btn(s: &AppState, p: &Palette) -> El {
 
 /// The panel that the Jobs button opens: the web `aside.jobs-panel`, 20 rem wide on the right
 /// beside the file panels, under the header. On a phone it fills the width under the top bar.
-fn jobs_panel(s: &AppState, p: &Palette) -> El {
+fn jobs_panel(s: &AppState, p: &Palette, wide: bool) -> El {
     if !s.jobs_open {
         return el();
     }
@@ -659,11 +659,11 @@ fn jobs_panel(s: &AppState, p: &Palette) -> El {
     } else {
         "No jobs running."
     };
-    let panel = col()
-        .key("jobs-card")
-        .h_full()
-        .min_h(0.0)
-        .fill(p.surface)
+    let mut panel = col().key("jobs-card").fill(p.surface);
+    if wide {
+        panel = panel.h_full().min_h(0.0);
+    }
+    let panel = panel
         .child(
             row()
                 .w_full()
@@ -689,13 +689,17 @@ fn jobs_panel(s: &AppState, p: &Palette) -> El {
                         Kind::Secondary,
                         p,
                     )
-                    .on_press(|s: &mut AppState| {
+                    .on_press(move |s: &mut AppState| {
+                        // a drawer on a phone: it closes first, as the web does
+                        if !wide {
+                            s.jobs_open = false;
+                        }
                         s.open_view(Tab::Jobs);
                     }),
                 )
                 .child(para(body, CELL, p.muted)),
         );
-    if s.is_mobile() || cfg!(any(target_os = "android", target_os = "ios")) {
+    if !wide {
         panel.w_full()
     } else {
         row()
@@ -711,7 +715,7 @@ fn jobs_panel(s: &AppState, p: &Palette) -> El {
 fn top_bar(s: &AppState, p: &Palette, top: f32) -> El {
     let kind = s.tab();
     let mut right = row().gap(2.0).items_center();
-    if s.ws.panels.len() > 1 {
+    if s.folder_panels() > 1 {
         right = right.child(
             tool(
                 "hdr-compare",

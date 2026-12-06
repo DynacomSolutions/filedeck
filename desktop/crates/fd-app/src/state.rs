@@ -1191,6 +1191,8 @@ impl AppState {
             return;
         }
         let at = self.ws.focus;
+        // the panel that you start from keeps the tab that it shows
+        let kept = self.ws.panel(at).and_then(|p| p.active_tab()).map(|t| t.id);
         let before: Vec<TabId> = self
             .ws
             .panels
@@ -1206,10 +1208,22 @@ impl AppState {
             .find(|id| !before.contains(id));
         if let Some(id) = new {
             self.ws.split_tab(id, at, Side::Right);
+            if let Some(k) = kept {
+                self.ws.activate(k);
+            }
             self.ws.activate(id);
             self.ensure_visible();
             self.ensure_loaded();
         }
+    }
+
+    /// How many panels show a folder. A view panel does not count (web `folderLeaves`).
+    pub fn folder_panels(&self) -> usize {
+        self.ws
+            .panels
+            .iter()
+            .filter(|p| p.active_tab().is_some_and(|t| t.kind == Tab::Browse))
+            .count()
     }
 
     /// Reloads the open view: the server list on Devices, the open tab's data elsewhere.
