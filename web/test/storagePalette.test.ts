@@ -10,10 +10,13 @@ const modes = ["light", "dark"] as const;
 test("the storage series and node tones reach 3:1 against the chart surface", () => {
   const theme = readFileSync(new URL("../public/assets/theme.css", import.meta.url), "utf8");
   const surfaces = [...theme.matchAll(/--surface:\s*(#[0-9a-f]{6});/gi)].map((match) => match[1]!);
+  const foregrounds = [...theme.matchAll(/--fg:\s*(#[0-9a-f]{6});/gi)].map((match) => match[1]!);
   assert.equal(surfaces.length, 2);
+  assert.equal(foregrounds.length, 2);
   for (const mode of modes) {
-    const surface = surfaces[mode === "dark" ? 0 : 1]!;
-    const ink = mode === "dark" ? "#ffffff" : "#000000";
+    const themeIndex = mode === "dark" ? 0 : 1;
+    const surface = surfaces[themeIndex]!;
+    const ink = foregrounds[themeIndex]!;
     const check = (fill: string, context: string) => {
       const ratio = contrast(fill, surface);
       assert.ok(ratio >= 3, `${mode} ${context}: ${fill} on ${surface} is ${ratio.toFixed(2)}:1`);
