@@ -182,6 +182,12 @@ hub:
   # means the hub uses the connection's own address and ignores the header, so a client talking to the hub directly cannot
   # choose the address recorded in the audit log or used for the per-client search limit. Set it to the real number.
   trustedProxies: 0
+  # Envoy Gateway policy for two or more hub replicas.
+  gateway:
+    affinityCookieName: __Host-filedeck-affinity
+    affinityCookieTTL: 86400s
+    healthCheckInterval: 3s
+    healthCheckTimeout: 1s
   # Optional NetworkPolicy for the hub pods. Off by default so a plain install keeps working behind any ingress. Anything
   # that can reach the hub has root-level access to every node's files, so for a shared cluster turn it on and list the
   # peers that may connect (your ingress controller, for example). `from` takes standard NetworkPolicy peers; with

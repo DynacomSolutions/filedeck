@@ -15,6 +15,7 @@ import { PostgresConnection, readPostgresFile, type HubStoreConfig } from "./hub
 
 export interface Config {
   mode: "agent" | "hub";
+  hubHaDrain?: boolean;
   hubStore?: HubStoreConfig;
   sqliteFenceFile?: string;
   host: string | undefined;
@@ -456,6 +457,7 @@ export function loadConfig(env = process.env): Config {
   if (!Number.isInteger(mcpSessionsPerGrant) || mcpSessionsPerGrant < 1 || mcpSessionsPerGrant > 256) throw new Error("FILEDECK_MCP_SESSIONS_PER_GRANT must be between 1 and 256");
   return {
     mode,
+    hubHaDrain: mode === "hub" && env.FILEDECK_HUB_HA_DRAIN === "1",
     hubStore: mode === "hub" ? hubStoreSettings(env) : undefined,
     sqliteFenceFile,
     host: env.FILEDECK_HOST || undefined,

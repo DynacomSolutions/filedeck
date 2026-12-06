@@ -166,6 +166,10 @@ spec:
           env:
             - name: FILEDECK_MODE
               value: hub
+            {{- if $ha }}
+            - name: FILEDECK_HUB_HA_DRAIN
+              value: "1"
+            {{- end }}
             - name: PORT
               value: {{ .Values.port | quote }}
             - name: FILEDECK_HUB_METRICS_PORT
@@ -362,6 +366,11 @@ spec:
             # Let the endpoints controller drop this pod before the process stops listening. On SIGTERM the hub drains by work (shutdown.ts, untimed):
             # readiness fails first, the vault writer role goes to the new pod (docs/vault-switchover.md), the listeners stop accepting, the event streams
             # end, the requests in flight finish, and the process exits when it is drained. The grace period above is only the ceiling at which it is killed.
+            preStop:
+              exec: {command: ["sleep", "5"]}
+          {{- else if $ha }}
+          lifecycle:
+            # Give the endpoints controller time to remove this pod before SIGTERM.
             preStop:
               exec: {command: ["sleep", "5"]}
           {{- else }}
