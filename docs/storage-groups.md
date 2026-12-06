@@ -101,5 +101,5 @@ The hub requests one hour of samples, with one sample per minute. It limits each
 Scrape `/metrics` on the named `http` port of agent pods and the named `metrics` port of hub pods.
 Set `hub.metricsPort` to change the hub port from 9091.
 When the hub NetworkPolicy is on, `metrics.scrapeFrom` grants access to the metrics port only.
-Without Helm, set `FILEDECK_HUB_METRICS_PORT` to use a separate port. Leave it unset to serve metrics on the hub HTTP port.
+The hub HTTP port never serves `/metrics`: it answers 404, with sign-in on or off. The hub serves metrics only on the metrics port. Without Helm, set `FILEDECK_HUB_METRICS_PORT` to get metrics. Leave it unset and the hub has no metrics.
 Agent metrics cover grouped storage reads. Hub metrics cover IO queries. Both include errors and the time of the last successful collection.
