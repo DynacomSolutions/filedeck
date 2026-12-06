@@ -238,7 +238,7 @@ A two-second probe is a sampled measure. Keep request and edge logs to detect fa
 2. Provision the tenant and schema. Warm the Postgres hubs for read-only checks. Keep production traffic on SQLite.
 3. Record the durable SQLite write fence. Continue serving reads. Return HTTP 503 with `Retry-After` for writes during the read-only window.
 4. Drain all SQLite write transactions. Make every old connection read-only. Verify that every writer observes the fence.
-5. Record the final write sequence. Use the SQLite backup API with immutable source connections to take snapshots of all five stores.
+5. Record the final write sequence. Use the SQLite backup API to take WAL-consistent snapshots of all five stores.
 6. Import the snapshots and active auth limits. Verify counts, checksums and vault decryption before the flip.
 7. Switch the Service to the Ready Postgres hubs. Publish the home DNS records. Verify that reads reach Postgres.
 8. Drain the SQLite hub. Confirm the flip before you enable Postgres production writes.
@@ -260,7 +260,8 @@ A fenced reader opens the store in immutable mode after it acquires the writer r
 Retry the read if a writer still holds the registry lock.
 Keep the database and sidecars together. Abort the cutover through the confirmed pre-flip abort procedure.
 After you confirm that SQLite can write again, recover any hot journal and run `PRAGMA wal_checkpoint(TRUNCATE)` on each store with retained WAL frames.
-Require a successful checkpoint with no busy readers. Then close the recovery connections and repeat the cutover from step 3.
+Require a successful checkpoint with no busy readers. Then close the recovery connections, publish the fence again and repeat the drain.
+Use immutable source connections for the SQLite backup API.
 Record a SHA-256 digest for each database and each present `-wal`, `-shm` and `-journal` file at the final snapshot.
 Record absent files and verify that the digests and file presence stay the same during the fence.
 Hub file jobs retain the lock until the admitted agent mutation returns and SQLite records its checkpoint.
