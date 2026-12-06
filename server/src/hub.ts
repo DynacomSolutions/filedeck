@@ -1,7 +1,9 @@
+import type { DrainResult } from "./shutdown.ts";
 import { GroupIO } from "./group-io.ts";
 import { LoopHealth } from "./loop-health.ts";
 import { DiskHistoryStore, DiskSampler, historyRange, readCapacities } from "./disk-history.ts";
 import { DISK_ACCESS_HEADER, DISK_HISTORY_PATH, DISKS_PATH, MOUNT_SAMPLE_HEADER } from "./disk-history-types.ts";
+import { DiskOverviewSources } from "./disk-overview-sources.ts";
 import { AgentReplyTooLarge, canonicalDiskPath, DISK_ACCESS_PENDING, diskAccess, readLimitedJson, restrictDuRows, diskOverview } from "./disk-overview.ts";
 import type { Mount } from "./mounts.ts";
 import { APP_VERSION } from "./version.ts";
@@ -233,7 +235,9 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
 }
 
 function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, auditSink?: AuditSink, opts?: HubOptions, access?: SqliteStoreAccess) {
-  const app = new Hono() as Hono & { close(): Promise<void>; vault: Vault; vaultSwitch: VaultSwitch; leave(): Promise<void>; endStreams(): void; auth?: HubAuth; streams?: LiveStreams; systemAuth?: AgentSystemAuth; presence?: SysPresence; nodeTargets: ReadonlyMap<string, Target>; accountChanged(before: Identity): Promise<void>; accountCalls: AccountCalls };
+  const app = new Hono() as Hono & { close(): Promise<void>; fenceWrites(): void; vault: Vault; vaultSwitch: VaultSwitch; leave(): Promise<void>; endStreams(): void; drainStreams(deadline: Promise<void>): Promise<DrainResult>; auth?: HubAuth; streams?: LiveStreams; systemAuth?: AgentSystemAuth; presence?: SysPresence; nodeTargets: ReadonlyMap<string, Target>; accountChanged(before: Identity): Promise<void>; accountCalls: AccountCalls };
+  const longStreams = new StreamDrain(cfg.hubHaDrain);
+  if (cfg.hubHaDrain) app.use("*", longStreams.admit);
   const writable = () => !access || (!access.readOnly && access.admission.allowsWrites());
   const storePresent = (file: string | undefined) => !access?.readOnly || !file || file === ":memory:" || fs.existsSync(file);
   if (access) {
@@ -418,7 +422,6 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   const vault = new VaultSwitch({ access, file: storePresent(cfg.vaultFile) ? cfg.vaultFile : undefined, secret: cfg.vaultKey, ttlMs: cfg.vaultTtlMs, maxMs: cfg.vaultMaxMs, peerUrl: cfg.hubMetricsPort ? cfg.vaultPeerUrl : undefined });
   app.vault = vault.vault;
   app.vaultSwitch = vault;
-  const longStreams = new StreamDrain();
   // with sign-in on, passwords saved while it was off (no owner) serve nobody: said once at start, while there are any
   if (auth) {
     const unowned = vault.countUnowned();
@@ -431,16 +434,28 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   const health = new LoopHealth();
   const diskFile = storePresent(cfg.diskHistoryFile) ? cfg.diskHistoryFile : undefined;
   const diskHistory = new DiskHistoryStore(diskFile ?? ":memory:", cfg.diskHistory, !diskFile && access?.readOnly ? undefined : access);
+  app.fenceWrites = () => {
+    // SQLite applies query_only to every write, including cached statements and reads that touch a row.
+    for (const store of [vault, auth?.db, diskHistory, jobStore, push?.store]) {
+      try {
+        store?.fenceWrites();
+      } catch (error) {
+        console.error("hub: could not fence a store", error);
+      }
+    }
+  };
+  let backgroundStopped: Promise<unknown> | undefined;
   app.close = async () => {
     closed = true;
     shareTokens?.close();
     health.close();
+    if (cfg.hubHaDrain) diffs.closeSessions();
     await diskSampler.stop();
     diskHistory.close();
     await push?.watch.stop();
     push?.store.close();
     app.streams?.close();
-    await opq?.interrupt(); // stop at an item boundary and hand the running jobs over
+    await (backgroundStopped ?? opq?.interrupt()); // stop at an item boundary and hand the running jobs over
     jobStore?.close();
     await vault.close(); // lets go of the writer role and tells the waiting pod to take it
     auth?.db.close();
@@ -684,6 +699,10 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     cfg.victoriaMetricsUrl ? loadGroupRulesByNode(cfg.groupRulesFile, groupNodes) : undefined);
   app.get("/healthz", (c) => c.text("ok"));
   app.endStreams = () => longStreams.end();
+  app.drainStreams = (deadline) => longStreams.finish(deadline, (signal) => {
+    backgroundStopped ??= Promise.all([diskSampler.stop(), push?.watch.stop(), opq?.interrupt(undefined, true)]);
+    return Promise.all([diffs.finishWork(signal), backgroundStopped]);
+  });
   // more metric lines, added by parts of the hub that start later (the MCP server)
   const extraMetrics: (() => string[])[] = [() => diskHistory.metricLines(nodeNames)];
   const metrics = new Hono().get("/metrics", async (c) => c.text([...(await health.lines()), ...groupIO.metricLines(), ...extraMetrics.flatMap((f) => f()), ""].join("\n")));
@@ -701,9 +720,9 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   if (cfg.hubMetricsPort) registerPeerRoutes(metrics, vault);
   extraMetrics.push(() => vault.metricLines());
   app.leave = async () => {
-    const stopped = diskSampler.stop();
     vault.drain();
-    await stopped;
+    longStreams.begin();
+    await diskSampler.stop();
   };
 
   const diskAccessUnavailable = (c: import("hono").Context, error = DISK_ACCESS_PENDING) =>
@@ -831,6 +850,8 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   };
   // Only sign-in off can share an answer. Signed-in requests check current access on every read.
   let diskCache: { expires: number; json: Promise<string> } | undefined;
+  let tokenDiskCache: typeof diskCache;
+  const diskSources = new DiskOverviewSources(cfg, nodeNames);
   app.get(DISKS_PATH, async (c) => {
     const id = currentUser();
     if (auth && !id) return noAccess(c);
@@ -843,21 +864,29 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
       const read = () => diskOverview(nodes, at, cfg.diskHistory, diskHistory, callNode,
         call ? AbortSignal.any([call.signal, c.req.raw.signal]) : new AbortController().signal,
         (node) => diskAccessFor(id, node),
+        // A scoped API token never gets cleanup events or Mac metrics.
+        c.get("disksToken") ? undefined : diskSources,
       );
       let answer;
       if (auth) {
         answer = JSON.stringify(await read());
       } else {
-        if (!diskCache || diskCache.expires <= at) {
+        // A scoped token and a plain read never share an answer, as only the plain read holds events.
+        const token = c.get("disksToken") === true;
+        let cached = token ? tokenDiskCache : diskCache;
+        if (!cached || cached.expires <= at) {
           const entry = { expires: Infinity, json: read().then((data) => JSON.stringify(data)) };
-          diskCache = entry;
+          cached = entry;
+          if (token) tokenDiskCache = entry; else diskCache = entry;
           void entry.json.then(() => {
             entry.expires = now() + 10_000;
           }, () => {
-            if (diskCache === entry) diskCache = undefined;
+            if (token ? tokenDiskCache === entry : diskCache === entry) {
+              if (token) tokenDiskCache = undefined; else diskCache = undefined;
+            }
           });
         }
-        answer = await diskCache.json;
+        answer = await cached.json;
       }
       if (call?.signal.aborted || (id && auth && auth.accounts.epochOf(id.kind, id.name) !== id.epoch) ||
           (asRoot && id?.kind === "sys" && !asRootOk(id))) return noAccess(c);
@@ -1269,7 +1298,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
         since,
         signal: AbortSignal.any([c.req.raw.signal, upstream.signal]),
       });
-      const out = longStreams.track(new Response(body, { headers: NDJSON })); // (never ends by itself: the merged change feed)
+      const out = longStreams.track(new Response(body, { headers: NDJSON }), c); // (never ends by itself: the merged change feed)
       return app.streams && session !== undefined && id ? trackLive(c, out, session, upstream, id) : out;
     } catch (e) {
       if (e instanceof FsError) return c.json({ error: e.message }, e.status as 400);
@@ -1340,7 +1369,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     try {
       const r = await statusAgents().get(t.node)!.fetch(`${statusPath(DISK_PRESSURE_STREAM_PATH)}?${t.rest}`, { signal: AbortSignal.any([c.req.raw.signal, upstream.signal]) });
       if (!r.ok) return new Response(r.body, { status: r.status, headers: { "content-type": r.headers.get("content-type") ?? "application/json", "cache-control": "no-store" } });
-      const out = longStreams.track(new Response(r.body, { headers: NDJSON })); // (never ends by itself: the disk pressure feed)
+      const out = longStreams.track(new Response(r.body, { headers: NDJSON }), c); // (never ends by itself: the disk pressure feed)
       return app.streams && session !== undefined && id ? trackLive(c, out, session, upstream, id) : out;
     } catch (e) {
       if ((e as Error).name === "AbortError") return new Response(null, { status: 499 });
@@ -1524,7 +1553,8 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
       // or search included, is left to finish.
       const endless = type.startsWith("text/event-stream") || (type.startsWith("application/x-ndjson") && (isChanges || agentPath === DISK_PRESSURE_STREAM_PATH));
       const cutOut = cut(new Response(r.body, { status: r.status, headers: clean(r.headers, true) }));
-      const out = endless ? longStreams.track(cutOut) : cutOut;
+      const out = endless ? longStreams.track(cutOut, c) : cutOut;
+      const id = currentUser();
       if (app.streams && session !== undefined && upstream && id && endless) return trackLive(c, out, session, upstream, id);
       return out;
     } catch (e) {

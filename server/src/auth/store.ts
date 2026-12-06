@@ -18,8 +18,8 @@ import { inTransaction } from "./tx.ts";
 
 export class AccountError extends Error {}
 
-const HASH_RE = /^scrypt\$\d+\$\d+\$\d+\$[A-Za-z0-9+/]+=*\$[A-Za-z0-9+/]+=*$/;
-const NAME_RE = /^[a-z_][a-z0-9_.-]{0,31}$/;
+export const HASH_RE = /^scrypt\$\d+\$\d+\$\d+\$[A-Za-z0-9+/]+=*\$[A-Za-z0-9+/]+=*$/;
+export const NAME_RE = /^[a-z_][a-z0-9_.-]{0,31}$/;
 
 export class AuthDb {
   readonly db: DatabaseSync;
@@ -79,6 +79,8 @@ export class AuthDb {
       this.db.prepare("INSERT INTO meta (hub_id) VALUES (?)").run(this.hubId);
     }
   }
+
+  fenceWrites(): void { this.db.exec("PRAGMA query_only = ON"); }
 
   optionalWrite(run: () => void): void {
     if (this.access) {

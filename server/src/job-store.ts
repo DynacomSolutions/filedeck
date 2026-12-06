@@ -47,6 +47,7 @@ const WEEK = 7 * 24 * 3600_000;
  */
 export class JobStore {
   private db: DatabaseSync | null = null;
+  private writesFenced = false;
   private q = new Map<string, StatementSync>();
 
   constructor(private readonly file: string, access?: SqliteStoreAccess) {
@@ -99,6 +100,11 @@ export class JobStore {
     return this.db !== null;
   }
 
+  fenceWrites(): void {
+    this.writesFenced = true;
+    this.db?.exec("PRAGMA query_only = ON");
+  }
+
   private run<T>(sql: string, fn: (s: StatementSync) => T, fallback: T, reportFence = false): T {
     if (!this.db) return fallback;
     try {
@@ -107,6 +113,8 @@ export class JobStore {
       return fn(s);
     } catch (error) {
       if (reportFence && error instanceof SqliteWriteUnavailable) throw error;
+      // SQLite also checks cached statements when they execute.
+      if (this.writesFenced) throw new Error("Job store is shutting down; retry", { cause: error });
       return fallback;
     }
   }
@@ -131,6 +139,7 @@ export class JobStore {
    */
   beatAll(owner: string, items: { id: string; view: string }[], now: number): string[] | undefined {
     if (!items.length) return [];
+    if (this.writesFenced) throw new Error("Job store is shutting down; retry");
     const db = this.db;
     if (!db) return undefined;
     try {

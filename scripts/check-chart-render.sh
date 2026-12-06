@@ -21,6 +21,10 @@ if [[ $# -gt 0 ]]; then
     --set hub.mcp.enabled=true --set hub.mcp.tls.secretName=mcp-tls \
     --set vaultCheck.existingClaim=filedeck-vault
   echo "Default and production fixture manifests match the baseline"
+  if [[ $# -eq 2 ]]; then
+    compare_manifests "$1" --namespace dynacom -f "$2"
+    echo "Production values manifest matches the baseline"
+  fi
 fi
 default=$(printf '%s\n' "$defaults" | index_path)
 test "$default" = "/var/lib/filedeck" || { echo "default index hostPath is $default"; exit 1; }
@@ -63,7 +67,6 @@ else:
     assert not any(d["kind"] == "Job" and d["metadata"]["name"] == "filedeck-vault-check" for d in docs)
     assert "podAffinity" not in pod.get("affinity", {})
     assert "FILEDECK_VAULT_PEER_URL" not in env and "FILEDECK_VAULT_FILE" not in env
-    assert "lifecycle" not in container
     assert env["FILEDECK_HUB_STORE"] == "postgres"
     assert env["FILEDECK_POSTGRES_URL_FILE"] == "/var/run/filedeck/postgres/url"
     assert env["FILEDECK_POSTGRES_CA_FILE"] == "/var/run/filedeck/postgres/ca.crt"
@@ -73,9 +76,12 @@ else:
         {"secret": {"name": "pooler-ca", "items": [{"key": "ca", "path": "ca.crt"}]}},
     ]
     if count == 1:
+        assert "lifecycle" not in container
+        assert "FILEDECK_HUB_HA_DRAIN" not in env
         assert not pdbs and "topologySpreadConstraints" not in pod
         assert policy is None
     else:
+        assert env["FILEDECK_HUB_HA_DRAIN"] == "1"
         selector = spec["selector"]
         required = "requiredDuringSchedulingIgnoredDuringExecution"
         hostname = "kubernetes.io/hostname"
@@ -196,6 +202,112 @@ expect_hub_error 'auth.tailscale.sidecar.enabled must be false' "$future_chart" 
   --set hub.replicas=2 --set auth.enabled=true --set agentToken.secretName=agent-tok --set hub.trustedProxies=1 \
   --set auth.tailscale.sidecar.enabled=true --set auth.tailscale.sidecar.authKey.secretName=ts-key \
   --set auth.tailscale.sidecar.image.repository=ts --set auth.tailscale.sidecar.image.tag=v1
+
+# Keep at least 20 seconds of grace after preStop and the HA process limit.
+helm template t "$future_chart" "${postgres[@]}" --set hub.replicas=2 -s templates/hub.yaml | python3 -c '
+from pathlib import Path
+import re
+import sys, yaml
+
+hub = next(d for d in yaml.safe_load_all(sys.stdin) if d and d["kind"] == "Deployment")
+pod = hub["spec"]["template"]["spec"]
+command = pod["containers"][0]["lifecycle"]["preStop"]["exec"]["command"]
+assert command[0] == "sleep" and len(command) == 2, command
+main = Path("server/src/main.ts").read_text()
+hard_ms = int(re.search(r"hardMs: ([0-9_]+)", main)[1])
+pre_stop_ms = int(command[1]) * 1000
+assert pre_stop_ms + hard_ms <= 100_000, (pre_stop_ms, hard_ms)
+assert pod["terminationGracePeriodSeconds"] * 1000 - pre_stop_ms - hard_ms >= 20_000
+'
+
+# Translate the Helm resources with the same Envoy Gateway version that runs at the edge.
+# The Gateway fixture supplies the parent of the route for the offline translation.
+gateway_resources() {
+  cat <<'YAML'
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: envoy
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: edge
+  namespace: envoy-gateway-system
+spec:
+  gatewayClassName: envoy
+  listeners:
+  - name: http
+    protocol: HTTP
+    port: 80
+---
+YAML
+  helm template t "$future_chart" "${postgres[@]}" --namespace envoy-gateway-system --set hub.replicas=2 \
+    --set mapping.enabled=true --set mapping.host=files.example.org \
+    -s templates/httproute.yaml -s templates/hub.yaml
+}
+
+check_gateway() {
+  python3 -c '
+import sys, yaml
+
+configs = yaml.safe_load(sys.stdin)["xds"]["envoy-gateway-system/edge"]["configs"]
+routes = next(c["dynamicRouteConfigs"] for c in configs if c["@type"].endswith(".RoutesConfigDump"))
+route, = [
+    route["route"]
+    for entry in routes
+    for host in entry["routeConfig"]["virtualHosts"]
+    if "files.example.org" in host["domains"]
+    for route in host["routes"]
+]
+cookie, = [rule["cookie"] for rule in route["hashPolicy"] if "cookie" in rule]
+assert cookie["name"].startswith("__Host-"), cookie
+assert cookie["ttl"] == "86400s", cookie
+attributes = {attribute["name"].lower(): attribute.get("value", "") for attribute in cookie.get("attributes", [])}
+assert "secure" in attributes and attributes["secure"] == "", "Envoy cookie must carry the bare Secure attribute"
+# Envoy supports a dedicated path field as well as an attribute.
+paths = [path for path in (cookie.get("path"), attributes.get("path")) if path is not None]
+assert paths == ["/"], "Envoy cookie path must be /"
+assert attributes.get("samesite") == "Lax", "Envoy cookie must carry SameSite=Lax"
+assert "domain" not in cookie and "domain" not in attributes, "Envoy cookie must omit Domain"
+clusters = next(c["dynamicActiveClusters"] for c in configs if c["@type"].endswith(".ClustersConfigDump"))
+backend = next(entry["cluster"] for entry in clusters if entry["cluster"]["name"] == route["cluster"])
+assert backend["commonLbConfig"]["healthyPanicThreshold"].get("value", 0) == 0, backend
+health_check, = backend["healthChecks"]
+assert health_check["httpHealthCheck"]["path"] == "/readyz", health_check
+'
+}
+
+resources=$(gateway_resources)
+translate=(egctl x translate --add-missing-resources --to xds -o yaml -f /dev/stdin)
+xds=$("${translate[@]}" <<<"$resources")
+check_gateway <<<"$xds"
+
+# Prove each bad attribute fails after Gateway translates the mutated policy.
+reject_gateway_cookie() {
+  local scenario=$1 expected=$2 mutated=$3 xds failure
+  xds=$("${translate[@]}" <<<"$mutated")
+  if failure=$(check_gateway <<<"$xds" 2>&1); then
+    printf 'Gateway cookie check accepted %s\n' "$scenario" >&2
+    exit 1
+  fi
+  if [[ "$failure" != *"$expected"* ]]; then
+    printf '%s\n' "$failure" >&2
+    exit 1
+  fi
+}
+
+secure_error='Envoy cookie must carry the bare Secure attribute'
+reject_gateway_cookie 'missing Secure' "$secure_error" "$(sed '/^[[:space:]]*Secure: ""$/d' <<<"$resources")"
+reject_gateway_cookie 'valued Secure' "$secure_error" "$(sed 's/Secure: ""$/Secure: "true"/' <<<"$resources")"
+reject_gateway_cookie 'wrong Path' 'Envoy cookie path must be /' "$(sed 's|Path: "/"$|Path: "/files"|' <<<"$resources")"
+reject_gateway_cookie 'wrong SameSite' 'Envoy cookie must carry SameSite=Lax' "$(sed 's/SameSite: Lax$/SameSite: Strict/' <<<"$resources")"
+reject_gateway_cookie 'a Domain attribute' 'Envoy cookie must omit Domain' \
+  "$(sed 's/\([[:space:]]*\)SameSite: Lax$/\1SameSite: Lax\n\1Domain: files.example.org/' <<<"$resources")"
+
+echo "HA affinity cookie, five mutation checks, and drain budget passed"
 
 # The vault check runs only for an existing claim and follows the hub's node and image.
 vault_render=(helm template t k8s --namespace dynacom)

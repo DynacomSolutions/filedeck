@@ -1,0 +1,132 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import { DiskOverviewSources } from "../src/disk-overview-sources.ts";
+import { DAY } from "../src/disk-history-types.ts";
+
+const at = Date.parse("2026-12-06T00:00:00Z");
+const base = "http://queries.test:8427";
+const cfg = { vmQueryUrl: base, vlogsQueryUrl: base, diskAgentCleanup: true };
+const nodes = new Set(["hq0", "macbook-m3-max", 'bad" OR *']);
+const fixture = (name: string) => readFileSync(new URL(`./fixtures/disks-overview/${name}`, import.meta.url), "utf8");
+const signal = new AbortController().signal;
+const failFetch: typeof fetch = async () => assert.fail("unexpected query");
+
+test("Mac reads exactly the fixed metric names and retains both bounded history windows", async () => {
+  const seen = new Map<string, URLSearchParams>();
+  const source = new DiskOverviewSources(cfg, nodes, async (url, init) => {
+    const { pathname, searchParams } = new URL(String(url));
+    assert.equal(init?.redirect, "error");
+    const instant = pathname === "/api/v1/query";
+    assert.ok(instant || pathname === "/api/v1/query_range");
+    seen.set(instant ? "instant" : searchParams.get("step")!, searchParams);
+    return new Response(fixture(instant ? "mac-vector.json" : "mac-matrix.json"));
+  });
+  const result = await source.macMetrics(at, signal);
+  assert.ok(result && "current" in result);
+  assert.deepEqual(result.current.map(({ pod, value }) => [pod, value]), [
+    [undefined, 1073741824], ["runner-one", 16777216], ["runner-two", 8388608],
+  ]);
+  assert.equal(result.day[0]?.points[1]?.time, at);
+  assert.equal(result.week[1]?.points[0]?.value, 67108864);
+  const names = [
+    "mac_node_image_cache_total_bytes", "mac_node_vm_disk_grown_bytes", "mac_node_vm_admission_admitted_total",
+    "mac_node_vm_admission_enabled", "mac_node_vm_admission_free_bytes", "mac_node_vm_admission_min_free_bytes",
+    "mac_node_vm_admission_refused_total", "mac_node_vm_admission_reserve_per_vm_bytes",
+    "mac_node_vm_admission_reserved_bytes", "mac_node_vm_admission_waiting",
+  ];
+  const instant = seen.get("instant")!;
+  const query = /^\{__name__=~"([^"]+)",node="macbook-m3-max"\}$/.exec(instant.get("query")!);
+  assert.deepEqual(query?.[1]?.split("|").sort(), names.sort());
+  assert.equal(instant.get("time"), String(at / 1000));
+  assert.equal(seen.size, 3);
+  for (const [step, days] of [["300", 1], ["1800", 7]] as const) {
+    const params = seen.get(step)!;
+    assert.equal(params.get("start"), String((at - days * DAY) / 1000));
+    assert.equal(params.get("end"), String(at / 1000));
+    assert.equal(params.get("query"), '{__name__=~"mac_node_vm_admission_free_bytes|mac_node_image_cache_total_bytes",node="macbook-m3-max"}');
+  }
+});
+
+test("cleanup uses fixed query bounds, merges both sources and removes duplicate events", async () => {
+  const source = new DiskOverviewSources(cfg, nodes, async (raw) => {
+    const url = new URL(String(raw));
+    assert.equal(url.pathname, "/select/logsql/query");
+    assert.equal(url.searchParams.get("start"), "2026-12-05T00:00:00.000Z");
+    assert.equal(url.searchParams.get("end"), "2026-12-06T00:00:00.000Z");
+    assert.equal(url.searchParams.get("limit"), "200");
+    assert.equal(url.searchParams.get("query"),
+      'node:="hq0" ((unit:=systemd-journald _msg:"Vacuuming done, freed") OR ' +
+      '(unit:in(kubelet,k3s,k3s-agent) (_msg:"Disk usage on image filesystem is over the high threshold" OR ' +
+      '_msg:"Removing image to free bytes" OR _msg:"Image garbage collection failed multiple times in a row"))) ' +
+      '| sort by (_time desc) | limit 200 | fields _time,node,unit,_msg');
+    // Ignore a foreign node, an unrelated message and an event outside the time window.
+    const logs = fixture("vlogs.jsonl");
+    const foreign = logs.replaceAll("hq0", "other");
+    const unrelated = logs.replaceAll("Removing image to free bytes", "Started a container").split("\n")[0];
+    const old = logs.replaceAll("2026-12-05", "2026-12-04");
+    return new Response(logs + foreign + unrelated + "\n" + old);
+  });
+  const events = await source.cleanupEvents("hq0", at, signal, async (node, rest) => {
+    assert.equal(node, "hq0");
+    assert.equal(rest, `/api/cleanup/recent?sinceMs=${at - DAY}&limit=200`);
+    return new Response(fixture("agent-cleanup.json"));
+  });
+  assert.deepEqual(events.map(({ ts, source, bytesFreed }) => [ts, source, bytesFreed]), [
+    ["2026-12-05T23:55:01.085Z", "image-gc", null],
+    ["2026-12-05T23:50:00.000Z", "sweep", 4096],
+    ["2026-12-05T23:30:00.000Z", "journal", 17301504],
+  ]);
+});
+
+test("sources are off by default and LogsQL accepts only safe configured names", async () => {
+  const off = new DiskOverviewSources({}, nodes, failFetch);
+  assert.equal(await off.macMetrics(at, signal), null);
+  assert.deepEqual(await off.cleanupEvents("hq0", at, signal, assert.fail), []);
+  const enabled = new DiskOverviewSources(cfg, nodes, failFetch);
+  assert.deepEqual(await enabled.cleanupEvents("unlisted", at, signal, assert.fail), []);
+  let queries = 0;
+  const logs = new DiskOverviewSources({ vlogsQueryUrl: base }, nodes, async () => {
+    queries++;
+    return new Response("");
+  });
+  assert.deepEqual(await logs.cleanupEvents('bad" OR *', at, signal), []);
+  assert.equal(queries, 0);
+});
+
+test("invalid JSON, unexpected metrics and responses over 1 MiB fail closed", async () => {
+  const start = fixture("mac-vector.json");
+  for (const [response, error] of [
+    ["{bad", "invalid response"],
+    ["{}", "invalid response"],
+    [start.replace("mac_node_vm_admission_free_bytes", "unrelated_metric"), "invalid response"],
+    [start.replaceAll("macbook-m3-max", "other-node"), "invalid response"],
+    [" ".repeat(1024 * 1024 + 1), "response too large"],
+  ]) {
+    const source = new DiskOverviewSources(cfg, nodes, async (url) =>
+      new Response(new URL(String(url)).pathname.endsWith("_range") ? fixture("mac-matrix.json") : response));
+    assert.deepEqual(await source.macMetrics(at, signal), { error });
+  }
+  for (const response of ["{bad", "{}", " ".repeat(1024 * 1024 + 1)]) {
+    const source = new DiskOverviewSources(cfg, nodes, async () => new Response(response));
+    assert.deepEqual(await source.cleanupEvents("hq0", at, signal), []);
+    const merged = await source.cleanupEvents("hq0", at, signal, async () => new Response(fixture("agent-cleanup.json")));
+    assert.equal(merged.length, 2);
+  }
+});
+
+test("the five-second deadline covers the response body of both sources", async (t) => {
+  const keepAlive = setTimeout(() => {}, 10_000);
+  t.after(() => clearTimeout(keepAlive));
+  const mock: typeof fetch = async (_url, init) => new Response(new ReadableStream({
+    start(controller) {
+      const abort = init?.signal;
+      assert.ok(abort);
+      abort.addEventListener("abort", () => controller.error(abort.reason), { once: true });
+    },
+  }));
+  const sources = new DiskOverviewSources(cfg, nodes, mock);
+  const [mac, logs] = await Promise.all([sources.macMetrics(at, signal), sources.cleanupEvents("hq0", at, signal)]);
+  assert.deepEqual(mac, { error: "metrics query timed out" });
+  assert.deepEqual(logs, []);
+});

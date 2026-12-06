@@ -1,3 +1,5 @@
+import type { DrainResult } from "../shutdown.ts";
+import { setTimeout as delay } from "node:timers/promises";
 import { randomBytes, randomUUID } from "node:crypto";
 import { readFileSync, statSync, watch, type FSWatcher } from "node:fs";
 import path from "node:path";
@@ -141,7 +143,8 @@ export class McpHttp {
   private pendingTotal = 0;
   private inflight = 0;
   private idleWaiters: (() => void)[] = [];
-  private drainStarted?: Promise<void>;
+  private drainStarted?: Promise<DrainResult>;
+  private readonly handlers = new Set<Promise<unknown>>();
 
   constructor(private readonly o: McpHttpOptions) {
     const count = (f: (s: Session) => number) => () => {
@@ -379,6 +382,13 @@ export class McpHttp {
           "after a gap or a reconnect, subscribe again and read each resource (a baseline read) and compare revisions. A baseline read is not an event.",
       },
     );
+    // A disconnected or cancelled POST can stop waiting for its answer before the SDK handler returns.
+    const register = mcp.server.setRequestHandler.bind(mcp.server);
+    mcp.server.setRequestHandler = (schema, handler) => register(schema, (request, extra) => {
+      const handling = Promise.resolve().then(() => handler(request, extra));
+      this.handlers.add(handling);
+      return handling.finally(() => this.handlers.delete(handling));
+    });
     for (const m of o.modules) m.register(mcp, info);
     const session: Session = { id: "", grantId: g.id, grantFingerprint: g.fingerprint, audience, info, mcp, transport: undefined as never, subs: new Map(), lastSeen: Date.now(), streams: 0, streamRes: new Set(), missed: 0, calls: new Map(), closed: false, reserved: false, pendingSubs: new Set() };
     session.transport = new StreamableHTTPServerTransport({
@@ -530,7 +540,9 @@ export class McpHttp {
       if (path === `${MCP_PATH}/healthz`) return (await this.hubUp()) ? this.reply(res, 200, "ok") : this.reply(res, 503, "hub listener does not answer");
       if (path === `${MCP_PATH}/readyz`) {
         if (this.draining) return this.reply(res, 503, "draining");
-        return (await this.hubReady()) ? this.reply(res, 200, "ready") : this.reply(res, 503, "hub listener does not answer");
+        const ready = await this.hubReady();
+        if (this.draining) return this.reply(res, 503, "draining");
+        return ready ? this.reply(res, 200, "ready") : this.reply(res, 503, "hub listener does not answer");
       }
       if (path !== MCP_PATH && path !== `${MCP_PATH}/`) {
         metrics.request(gid(), "not_found");
@@ -635,6 +647,11 @@ export class McpHttp {
         this.release(session);
         throw e;
       }
+      if (this.draining) {
+        await this.closeSession(session, "drain");
+        metrics.request(gid, "draining");
+        return this.rpcError(res, 503, ErrorCode.InternalError, "the server is shutting down", { "retry-after": "1" });
+      }
     } else {
       metrics.request(gid, "no_session");
       metrics.error(gid, "protocol");
@@ -644,7 +661,7 @@ export class McpHttp {
       // a drain finishes the calls in flight and takes no new request; a notification or a response to the server may still pass
       const batch = Array.isArray(body) ? body : [body];
       const isNew = method === "GET" || batch.some((m) => m && typeof m === "object" && "method" in m && "id" in m);
-      if (isNew && !(batch.length === 1 && isInitializeRequest(batch[0]))) {
+      if (isNew) {
         metrics.request(gid, "draining");
         return this.rpcError(res, 503, ErrorCode.InternalError, "the server is shutting down", { "retry-after": "1" });
       }
@@ -736,15 +753,41 @@ export class McpHttp {
    * Starts a drain and returns when it is done. Readiness fails from the start, and every new session and every new request gets 503 with
    * `Retry-After`. The drain waits until the server has answered every call in flight (the work), then closes every session and its streams. It does
    * not wait for a client to read an answer: a client that stopped reading must not keep the hub from its clean-up, so the drain ends and `stop()`
-   * cuts that connection. It has no timer and no time limit: the grace period of the pod is the only limit, and it ends the process. A second call
-   * joins the first. It does not close the listener: the caller does (`server.close()`, see main.ts), so a new connection is refused and a request on
-   * a connection that is still open gets the 503.
+   * cuts that connection. In HA mode, the caller supplies the same deadline as the web drain.
+   * A second call joins the first. The caller closes the listener.
    */
-  drain(): Promise<void> {
+  drain(deadline?: Promise<void>): Promise<DrainResult> {
     this.drainStarted ??= (async () => {
-      if (this.inflight > 0) await new Promise<void>((r) => this.idleWaiters.push(r));
-      await Promise.all([...this.sessions.values()].map((s) => this.closeSession(s, "drain")));
+      const idle = this.inflight > 0 ? new Promise<void>((r) => this.idleWaiters.push(r)) : Promise.resolve();
+      const answered = idle.then(async () => {
+        if (deadline) await Promise.allSettled(this.handlers);
+        return "drained" as const;
+      });
+      const expired = await (deadline ? Promise.race([answered, deadline]) : answered) !== "drained";
+      for (const waiter of this.idleWaiters.splice(0)) waiter();
+      await Promise.all([...this.sessions.values()].map((session) => {
+        if (deadline) {
+          for (const res of session.streamRes) {
+            if (res.headersSent && !res.destroyed && !res.writableEnded) res.end("retry: 1000\n\n");
+          }
+        }
+        return this.closeSession(session, "drain");
+      }));
       this.server.closeIdleConnections();
+      if (!expired) return;
+      this.o.log?.("mcp: forced drain at the deadline");
+      if (this.handlers.size > 0) {
+        const timer = new AbortController();
+        try {
+          await Promise.race([
+            Promise.allSettled(this.handlers),
+            delay(4_000, undefined, { signal: timer.signal }).catch(() => undefined),
+          ]);
+        } finally {
+          timer.abort();
+        }
+      }
+      return this.handlers.size > 0 ? "active" : "forced";
     })();
     return this.drainStarted;
   }
