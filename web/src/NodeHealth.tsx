@@ -109,10 +109,10 @@ type NodeSection = "scans" | "watcher" | "journal";
 export function NodeStatusCards({ node, sections, label }: { node: string; sections: readonly NodeSection[]; label: string }) {
   const { entry, error, isLoading, hasData } = useNodeStatus(node);
   return (
-    <section className="status-node" aria-label={label}>
+    <section className="status-node" aria-label={`${label} on ${node}`}>
       {isLoading && <p role="status">Loading {label.toLowerCase()}…</p>}
-      {error && <p role="status" className="status-message">{error.message}{hasData && " Showing the last available data."}</p>}
-      {hasData && !entry && <p className="status-message">No accessible nodes.</p>}
+      {error && <p role="alert" className="status-message">{error.message}{hasData && " Showing the last available data."}</p>}
+      {hasData && !entry && <p className="status-message" role="status">No accessible nodes.</p>}
       {entry?.state === "available" && <>
         <p className="status-subtitle">Updated <StatusTime at={entry.status.sampledAt} /></p>
         <div className="status-node-grid">
@@ -121,7 +121,7 @@ export function NodeStatusCards({ node, sections, label }: { node: string; secti
           {sections.includes("journal") && <NodeJournal status={entry.status} />}
         </div>
       </>}
-      {entry && entry.state !== "available" && <p className="status-message">{entry.state === "unsupported" ? "This agent does not provide node health yet." : entry.reason ?? "Node health is unavailable."}</p>}
+      {entry && entry.state !== "available" && <p className="status-message" role="status">{entry.state === "unsupported" ? "This agent does not provide node health yet." : entry.reason ?? "Node health is unavailable."}</p>}
     </section>
   );
 }

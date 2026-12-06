@@ -31,6 +31,12 @@ function pageTitle() {
   const dialog = focused && dialogs.includes(focused) ? focused : topmost;
   if (dialog) return `${dialogName(dialog)} · ${APP_TITLE}`;
 
+  const activePanel = document.querySelector<HTMLElement>(".fp.active");
+  const viewTitle = activePanel?.getAttribute("data-document-title");
+  if (viewTitle) return `${viewTitle} · ${APP_TITLE}`;
+  if (activePanel?.querySelector('[role="tab"][aria-selected="true"][id$="-health-tab"]')) return `Node health · ${APP_TITLE}`;
+  if (document.querySelector('main[aria-label="Disks workspace"]')) return `Disks · ${APP_TITLE}`;
+
   const focusedList = document.activeElement?.closest<HTMLElement>(".fp-scroll[aria-label]");
   const activeList = document.querySelector<HTMLElement>(".fp.active .fp-scroll[aria-label]");
   const label = (focusedList ?? activeList)?.getAttribute("aria-label");
@@ -57,7 +63,7 @@ export function AccessibilityChrome() {
       document.title = pageTitle();
     };
     const observer = new MutationObserver(updateTitle);
-    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-label", "aria-labelledby", "aria-modal", "aria-hidden", "class", "hidden", "style"] });
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-label", "aria-labelledby", "aria-modal", "aria-hidden", "aria-selected", "data-document-title", "class", "hidden", "style"] });
     document.addEventListener("focusin", updateTitle);
     updateTitle();
 

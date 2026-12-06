@@ -252,7 +252,7 @@ export function PropertiesPanel({ node, path, entry, onChanged, onStatus, gitTic
         : "details";
   const tabs = PROP_TABS.filter(({ id }) => id === "details" || (id === "git" && gitAvailable === true) || (id === "permissions" && permissionsAvailable === true) || (id === "health" && nodeRoot));
   return (
-    <div className="pp" role="region" aria-label={`Properties of ${path.slice(path.lastIndexOf("/") + 1) || "/"}`} aria-busy={!p && !basic && !err}>
+    <div className="pp" aria-busy={!p && !basic && !err}>
       {err && <div className="fp-err" role="alert">{err}</div>}
       {!p && !basic && !err && <SkeletonLines lines={7} />}
       <SegmentedControl kind="tabs" idPrefix={tabBase} label="Properties sections"
@@ -442,7 +442,7 @@ export function PropertiesMulti({ entries }: { entries: Entry[] }) {
   const files = entries.filter((e) => e.type === "file").length;
   const bytes = entries.reduce((n, e) => (e.type === "file" ? n + e.size : n), 0);
   return (
-    <div className="pp" role="region" aria-label={`Properties of ${entries.length.toLocaleString()} items`}>
+    <div className="pp">
       <dl className="props">
         <div><dt>Selected</dt><dd>{entries.length.toLocaleString()} items</dd></div>
         <div><dt>Files</dt><dd>{files.toLocaleString()} · {fmtSize(bytes)} ({bytes.toLocaleString()} bytes)</dd></div>

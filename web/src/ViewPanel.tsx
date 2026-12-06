@@ -68,7 +68,9 @@ export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFold
   const missing = !!devices && !!view.node && !selected;
   const waitingForNode = !!view.node && devices === undefined;
   useEffect(() => {
-    if (focusKey > 0) heading.current?.focus({ preventScroll: true });
+    if (focusKey > 0 && section.current?.classList.contains("active")) {
+      heading.current?.focus({ preventScroll: true });
+    }
   }, [focusKey]);
   const tab = view.kind === "storage" && view.tab === "disk" ? "disk" : "map";
   const tabIds = (id: string) => ({ tab: `${leaf.id}-tab-${id}`, panel: `${leaf.id}-tabpanel` });
@@ -108,7 +110,7 @@ export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFold
         </>
       );
     }
-    if (error) return <p className="status-message" role="status">The node list is unavailable.</p>;
+    if (error) return <p className="status-message" role="alert">The node list is unavailable.</p>;
     if (devices && devices.length === 0 && view.kind !== "jobs") return <p className="status-message" role="status">Your account may not open any node, so there is nothing to show.</p>;
     if (missing) return <p className="status-message" role="status">This node is unavailable to your account.</p>;
     if (waitingForNode) return <p className="status-message" role="status">Loading node…</p>;
@@ -123,9 +125,11 @@ export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFold
       ref={section}
       data-fp={leaf.id}
       data-view={view.kind}
+      data-document-title={tab === "disk" ? "Disk pressure" : title}
       tabIndex={-1}
       aria-labelledby={`${leaf.id}-title`}
       className={"fp view-panel" + (active ? " active" : "")}
+      onFocus={onFocus}
       onMouseDown={(e) => {
         onFocus();
         if (!(e.target as Element).closest("input,button,select,textarea,a,[role=button]")) section.current?.focus({ preventScroll: true });
@@ -175,8 +179,7 @@ export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFold
           ))}
         </div>
       )}
-      <div className="view-body status-page" id={view.kind === "storage" ? tabIds(tab).panel : undefined} role={view.kind === "storage" ? "tabpanel" : "region"}
-        aria-label={view.kind === "storage" ? undefined : `${title} content`} aria-labelledby={view.kind === "storage" ? tabIds(tab).tab : undefined} tabIndex={0}>
+      <div className="view-body status-page" id={view.kind === "storage" ? tabIds(tab).panel : undefined} role={view.kind === "storage" ? "tabpanel" : undefined} aria-labelledby={view.kind === "storage" ? tabIds(tab).tab : undefined} tabIndex={0}>
         <div className="status-wrap">{body()}</div>
       </div>
     </section>

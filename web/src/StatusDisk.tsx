@@ -19,8 +19,9 @@ const kindLabel: Record<Consumer["kind"], string> = { cgroup: "Workload", proces
  * Follows an NDJSON stream while the page is visible. The stream closes when the page is hidden or the view unmounts and opens again
  * on return. There is no polling timer: the only timer waits before a reconnect after a failure.
  */
-function useStream<T>(url: string | null, onValue: (value: T) => void): string {
+function useStream<T>(url: string | null, onValue: (value: T) => void) {
   const [message, setMessage] = useState("Connecting…");
+  const [errorMessage, setErrorMessage] = useState("");
   const handler = useRef(onValue);
   handler.current = onValue;
   useEffect(() => {
@@ -40,9 +41,14 @@ function useStream<T>(url: string | null, onValue: (value: T) => void): string {
         if (!r.ok || !r.body) {
           reconnect = r.status >= 500 || r.status === 429;
           const error = await r.json().catch(() => null) as { error?: string } | null;
-          if (current === controller) setMessage(r.status === 404 ? "Disk pressure is off on this node." : error?.error ?? `The stream is unavailable (HTTP ${r.status}).`);
+          if (current === controller) {
+            setMessage(r.status === 404 ? "Disk pressure is off on this node." : "");
+            setErrorMessage(r.status === 404 ? "" : error?.error ?? `The stream is unavailable (HTTP ${r.status}).`);
+          }
           return;
         }
+        if (current !== controller) return;
+        setErrorMessage("");
         await readNdjson<T & { type?: string }>(r.body, (value) => {
           if (current !== controller) return;
           if (value.type === "ready") {
@@ -90,7 +96,7 @@ function useStream<T>(url: string | null, onValue: (value: T) => void): string {
       document.removeEventListener("visibilitychange", visible);
     };
   }, [url]);
-  return message;
+  return { message, errorMessage };
 }
 
 function Graph({ points, label, pick, max = 1, format }: { points: Point[]; label: string; pick: (p: Point) => number; max?: number; format: (n: number) => string }) {
@@ -130,7 +136,7 @@ function Filesystems({ list }: { list: Filesystem[] }) {
 }
 
 function ConsumerTable({ node, consumers }: { node: string; consumers: Consumer[] }) {
-  if (consumers.length === 0) return <p className="status-message">No consumers in this sample.</p>;
+  if (consumers.length === 0) return <p className="status-message" role="status">No consumers in this sample.</p>;
   return (
     <div className="disk-table-wrap">
       <table className="disk-table">
@@ -216,11 +222,11 @@ function Summary({ navigate, route }: { route: StatusRoute; navigate: (route: St
     if (!r.ok) throw new Error(`The summary is unavailable (HTTP ${r.status}).`);
     return r.json();
   }, { revalidateOnFocus: false, revalidateOnReconnect: false, shouldRetryOnError: false });
-  if (error) return <p className="status-message" role="status">{error.message}</p>;
+  if (error) return <p className="status-message" role="alert">{error.message}</p>;
   if (!data) return <p role="status">Loading nodes…</p>;
   return (
     <>
-      <p className="status-message">Select a node to open its live disk view.</p>
+      <p className="status-message" role="status">Select a node to open its live disk view.</p>
       <ul className="status-rows" aria-label="Nodes">
         {data.map((n) => (
           <li className="status-row" key={n.node}>
@@ -241,20 +247,22 @@ function Live({ node, route, navigate }: { node: string; route: StatusRoute; nav
   const top = route.top ?? DEFAULT_TOP;
   const [state, setState] = useState<{ snapshot: Snapshot | null; history: Record<string, Point[]> }>({ snapshot: null, history: {} });
   const [filesystems, setFilesystems] = useState<Filesystem[]>([]);
-  const [fsMessage, setFsMessage] = useState("");
+  const [fsMessage, setFsMessage] = useState<{ text: string; error: boolean } | null>(null);
   const onSnapshot = useCallback((snapshot: Snapshot) => {
     if (snapshot.type === "snapshot") setState((s) => ({ snapshot, history: pushPoint(s.history, snapshot) }));
   }, []);
-  const message = useStream<Snapshot>(URL_DISK_STREAM(node, undefined, top), onSnapshot);
+  const { message, errorMessage } = useStream<Snapshot>(URL_DISK_STREAM(node, undefined, top), onSnapshot);
 
   const loadFilesystems = useCallback(async (signal: AbortSignal) => {
     try {
       const r = await fetch(URL_FILESYSTEMS(node), { headers: BACKGROUND_HEADER, signal });
       if (!r.ok) {
-        setFsMessage(r.status === 404 ? "Filesystem levels are off on this node." : `Filesystem levels are unavailable (HTTP ${r.status}).`);
+        setFsMessage(r.status === 404
+          ? { text: "Filesystem levels are off on this node.", error: false }
+          : { text: `Filesystem levels are unavailable (HTTP ${r.status}).`, error: true });
         return;
       }
-      setFsMessage("");
+      setFsMessage(null);
       setFilesystems(((await r.json()) as Filesystems).filesystems);
     } catch {
       /* aborted or offline: the stream line shows it */
@@ -291,8 +299,9 @@ function Live({ node, route, navigate }: { node: string; route: StatusRoute; nav
           {[5, 10, 20, 50, 100].map((n) => <option key={n} value={n}>Top {n}</option>)}
         </select></label>
       </div>
-      {fsMessage && <p className="status-message" role="status">{fsMessage}</p>}
-      {!snapshot && <p className="status-message">Waiting for the first sample…</p>}
+      {errorMessage && <p className="status-message" role="alert">{errorMessage}</p>}
+      {fsMessage && <p className="status-message" role={fsMessage.error ? "alert" : "status"}>{fsMessage.text}</p>}
+      {!snapshot && <p className="status-message" role="status">Waiting for the first sample…</p>}
       {missing && <p className="status-message" role="status">The disk {route.disk} is not on this node.</p>}
       {snapshot && disks.map((d) => (
         <Disk key={d.name} node={node} disk={d} snapshot={snapshot} points={history[d.name] ?? []} filesystems={filesystems} route={route} navigate={navigate} />
@@ -303,9 +312,9 @@ function Live({ node, route, navigate }: { node: string; route: StatusRoute; nav
 
 export function StatusDisk({ route, navigate }: { route: StatusRoute; navigate: (route: StatusRoute) => void }) {
   return (
-    <section className="status-section" aria-labelledby="status-disk-title">
-      <div className="status-section-head"><div><h2 id="status-disk-title">Disk pressure</h2><p>Load of each disk, the filesystem level and the workloads and folders that cause it. The stream is open only while this page is visible.</p></div></div>
+    <div className="status-section">
+      <div className="status-section-head"><p>Load of each disk, the filesystem level and the workloads and folders that cause it. The stream is open only while this page is visible.</p></div>
       {route.node ? <Live key={route.node} node={route.node} route={route} navigate={navigate} /> : <Summary route={route} navigate={navigate} />}
-    </section>
+    </div>
   );
 }
