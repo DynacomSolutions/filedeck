@@ -5032,7 +5032,7 @@ async function verifyReflow(browser) {
   const split = { i: 'p4', d: 'h', k: [file, jobs, storage, { ...file, i: 'p5' }], z: [45, 10, 10, 35] };
   const now = Date.now();
   const fixture = {
-    status: { jobs: [{ id: 'reflow-job', kind: 'du', title: 'Scan and index the archive folder', state: 'running', createdAt: now, startedAt: now,
+    status: { nodes: [], jobs: [{ id: 'reflow-job', kind: 'du', title: 'Scan and index the archive folder', state: 'running', createdAt: now, startedAt: now,
       progress: { bytes: 0, totalBytes: 8000, entries: 0, totalEntries: 70, current: '/work' } }] },
     vault: true,
   };
