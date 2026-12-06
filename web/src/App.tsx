@@ -764,7 +764,8 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
     update((l) => (l.id === lid ? null : l));
     if (activeId === lid) setActiveId(rest ?? "");
     // keyboard focus goes back to what opened the view (its sidebar button; on a phone the sidebar is shut, so its menu button), so it is never lost
-    setTimeout(() => document.querySelector<HTMLElement>(phoneRef.current ? ".drawer-btn" : `.side-view-btn[data-view-kind="${kind}"]`)?.focus(), 0);
+    // Job status and Live events open from the buttons at the top right, so focus goes to those
+    setTimeout(() => document.querySelector<HTMLElement>(phoneRef.current && kind !== "jobs" ? ".drawer-btn" : kind === "jobs" ? 'button[aria-controls="jobs-panel"]' : kind === "events" ? ".site-header .events-btn" : `.side-view-btn[data-view-kind="${kind}"]`)?.focus(), 0);
   };
   // the sidebar gives the folder to open: a machine's own row already opens the machine's home (rowOpens in nodeHome.ts)
   const openFromSide = (node: string, path: string, how: How) => {
