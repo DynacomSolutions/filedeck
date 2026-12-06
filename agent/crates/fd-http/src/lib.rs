@@ -4,6 +4,7 @@
 
 mod auth;
 mod cleanup;
+mod cleanup_auth;
 mod files;
 mod groups;
 mod info;

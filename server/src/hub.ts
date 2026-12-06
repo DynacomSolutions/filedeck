@@ -16,6 +16,7 @@ import { Hono } from "hono";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { createAdaptorServer } from "@hono/node-server";
 import type { Server } from "node:http";
+import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import fs from "node:fs";
 import path from "node:path";
@@ -418,14 +419,22 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     const cleanup = normaliseAgentPath(rest)?.replace(/\/+$/, "") === CLEANUP_RECENT_PATH;
     const id = currentUser();
     const send = async (binding?: string | null) => {
-      const request = withAgentToken(init, cfg.agentToken, n.name, cfg.auth, asRootOk, storageGroups, binding);
+      const nonce = auth && cleanup ? randomUUID() : undefined;
+      const request = withAgentToken(init, cfg.agentToken, n.name, cfg.auth, asRootOk, storageGroups, binding, nonce);
       const response = await agentFetch(n.url + rest, request);
       if (!auth || !cleanup) return response;
       if (response.status === 403) {
         void response.body?.cancel();
         return Response.json({ error: "no access to this machine" }, { status: 403 });
       }
-      if (!response.ok && response.status !== 404 && response.status !== 405 && response.status >= 400) return response;
+      if (!response.ok) {
+        void response.body?.cancel();
+        if (response.status === 401) return accountChanged();
+        if (response.status === 400) {
+          return Response.json({ error: "sinceMs must be a non-negative integer and limit must be a positive integer" }, { status: 400 });
+        }
+        return bindingUnavailable();
+      }
       const claim = new Headers(request?.headers).get(USER_HEADER);
       const proof = response.headers.get(RUN_AS_HEADER);
       const verified = cfg.agentToken && claim && proof

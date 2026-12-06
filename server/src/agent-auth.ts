@@ -121,6 +121,7 @@ export function withAgentToken(
   asRootOk?: (id: Identity & { kind: "sys" }) => boolean,
   storageGroups: boolean | "view" = false,
   runAsAttestation?: string | null,
+  cleanupNonce?: string,
 ): RequestInit | undefined {
   let id = currentUser();
   if (requireUser && !id) throw new Error("agent call without an identity");
@@ -133,6 +134,7 @@ export function withAgentToken(
     const claim = claimFor(id, node, Date.now());
     if (!claim) throw new NoAccessError();
     if (claim.kind === "virt" && runAsAttestation !== undefined) claim.runAsAttestation = runAsAttestation;
+    if (cleanupNonce !== undefined) claim.cleanupNonce = cleanupNonce;
     if (storageGroups === "view") claim.storageView = true;
     else if (storageGroups) claim.storageGroups = true;
     headers.set(USER_HEADER, signClaim(claim, token));

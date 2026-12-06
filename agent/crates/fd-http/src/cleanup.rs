@@ -7,7 +7,7 @@ use std::path::Component;
 use std::str;
 
 use axum::extract::{RawQuery, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use fd_fs::Root;
 #[cfg(any(not(target_os = "linux"), test))]
@@ -18,6 +18,7 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
+use crate::cleanup_auth::RUN_AS_HEADER;
 use crate::{AppState, json_error};
 
 const LOGS: [&str; 4] = [
@@ -539,31 +540,68 @@ fn options(raw: Option<&str>, now: i64) -> Option<(i64, usize)> {
     (limit > 0).then_some((since, limit.min(MAX_LIMIT as i64) as usize))
 }
 
-pub(crate) async fn recent(State(state): State<AppState>, RawQuery(raw): RawQuery) -> Response {
+pub(crate) async fn recent(
+    State(state): State<AppState>,
+    RawQuery(raw): RawQuery,
+    headers: HeaderMap,
+) -> Response {
     let now = fd_store::now_ms();
-    let Some((since, limit)) = options(raw.as_deref(), now) else {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "sinceMs must be a non-negative integer and limit must be a positive integer",
-        );
-    };
-    let read = tokio::task::spawn_blocking(move || {
-        read_recent(
+    let result = tokio::task::spawn_blocking(move || {
+        let auth = &state.inner.cleanup_auth;
+        let signed = match auth.authorise(&state, &headers, now) {
+            Ok(signed) => signed,
+            Err(e) => return e.response(),
+        };
+        if let Some(signed) = &signed
+            && signed.probe
+        {
+            return match auth.ensure_current(signed) {
+                Ok(()) => (
+                    StatusCode::NO_CONTENT,
+                    [
+                        (header::CACHE_CONTROL.as_str(), "no-store"),
+                        (RUN_AS_HEADER, &signed.proof),
+                    ],
+                )
+                    .into_response(),
+                Err(e) => e.response(),
+            };
+        }
+        let Some((since, limit)) = options(raw.as_deref(), now) else {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "sinceMs must be a non-negative integer and limit must be a positive integer",
+            );
+        };
+        let report = read_recent(
             &state.inner.fs_root,
             state.inner.node.clone(),
             since,
             now,
             limit,
             cfg!(target_os = "macos"),
-        )
+        );
+        if let Some(signed) = &signed {
+            if let Err(e) = auth.ensure_current(signed) {
+                return e.response();
+            }
+            return (
+                [
+                    (header::CACHE_CONTROL.as_str(), "no-store"),
+                    (RUN_AS_HEADER, &signed.proof),
+                ],
+                axum::Json(report),
+            )
+                .into_response();
+        }
+        ([(header::CACHE_CONTROL, "no-store")], axum::Json(report)).into_response()
     });
-    match read.await {
-        Ok(report) => ([(header::CACHE_CONTROL, "no-store")], axum::Json(report)).into_response(),
-        Err(_) => json_error(
+    result.await.unwrap_or_else(|_| {
+        json_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "cleanup records unavailable",
-        ),
-    }
+        )
+    })
 }
 
 #[cfg(test)]

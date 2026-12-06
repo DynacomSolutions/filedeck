@@ -41,6 +41,8 @@ export interface UserClaim {
   runAs?: string;
   /** Null requests a first-use attestation. Omitted by older hubs. */
   runAsAttestation?: string | null;
+  /** A fresh value for each signed cleanup request. */
+  cleanupNonce?: string;
   grants?: Grant[];
   /** The hub authorised this call to read machine-wide storage totals. */
   storageGroups?: true;

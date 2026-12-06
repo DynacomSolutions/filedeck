@@ -211,3 +211,107 @@ async fn cleanup_route_requires_the_token_and_ignores_client_paths() {
         StatusCode::BAD_REQUEST
     );
 }
+
+#[tokio::test]
+async fn cleanup_attests_only_after_resolving_the_current_virtual_uid() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use hmac::{Hmac, Mac};
+    use serde_json::json;
+    use sha2::Sha256;
+
+    let host = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(host.path()).unwrap();
+    std::fs::create_dir(root.join("etc")).unwrap();
+    let passwd = root.join("etc/passwd");
+    std::fs::write(&passwd, "").unwrap();
+    let dir = root.join("state");
+    let (app, _) = app(&[
+        ("FILEDECK_ROOT", root.to_str().unwrap()),
+        ("FILEDECK_INDEX_DIR", dir.to_str().unwrap()),
+    ]);
+    let mut key = [0; 32];
+    hkdf::Hkdf::<Sha256>::new(None, TOKEN.as_bytes())
+        .expand(b"filedeck-user-header-v1", &mut key)
+        .unwrap();
+    let claim = json!({
+        "kind": "virt", "name": "reader", "epoch": 2, "iat": fd_store::now_ms(),
+        "runAs": "alice", "grants": [{"path": "/", "write": false}]
+    });
+    let send = |claim: serde_json::Value, signed: bool| {
+        let app = app.clone();
+        async move {
+            let payload = URL_SAFE_NO_PAD.encode(claim.to_string());
+            let mut mac = Hmac::<Sha256>::new_from_slice(&key).unwrap();
+            mac.update(payload.as_bytes());
+            let signature = if signed {
+                URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+            } else {
+                URL_SAFE_NO_PAD.encode([0; 32])
+            };
+            app.oneshot(
+                Request::builder()
+                    .uri("/api/cleanup/recent")
+                    .header(header::AUTHORIZATION, bearer())
+                    .header("x-filedeck-user", format!("{payload}.{signature}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(
+        send(claim.clone(), false).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send(claim.clone(), true).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    let mut probe = claim.clone();
+    probe["runAsAttestation"] = json!(null);
+    assert_eq!(
+        send(probe.clone(), true).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    std::fs::write(&passwd, "alice:x:1001:1001::/:/bin/sh\n").unwrap();
+    let offered = send(probe, true).await;
+    assert_eq!(offered.status(), StatusCode::NO_CONTENT);
+    let proof = offered.headers()["x-filedeck-run-as"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let (binding, mac) = proof.split_once('.').unwrap();
+    assert_eq!((binding.len(), mac.len()), (64, 64));
+    assert!(
+        offered
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty()
+    );
+
+    let mut bound = claim;
+    bound["runAsAttestation"] = json!(binding.to_owned());
+    let response = send(bound.clone(), true).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let data_proof = response.headers()["x-filedeck-run-as"].to_str().unwrap();
+    assert!(data_proof.starts_with(&format!("{binding}.")));
+    assert_ne!(data_proof, proof);
+
+    std::fs::write(&passwd, "alice:x:1002:1001::/:/bin/sh\n").unwrap();
+    assert_eq!(
+        send(bound.clone(), true).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    std::fs::write(&passwd, "alice:x:1001:1001::/:/bin/sh\n").unwrap();
+
+    for (field, value) in [("name", json!("another")), ("epoch", json!(3))] {
+        let mut changed = bound.clone();
+        changed[field] = value;
+        assert_eq!(send(changed, true).await.status(), StatusCode::FORBIDDEN);
+    }
+    assert_eq!(send(bound, true).await.status(), StatusCode::UNAUTHORIZED);
+}
