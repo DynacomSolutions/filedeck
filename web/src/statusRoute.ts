@@ -74,24 +74,26 @@ export function statusHistoryAction(from: StatusRoute, to: StatusRoute): "push" 
   return from.node === to.node && from.disk === to.disk ? "replace" : "push";
 }
 
-/** The view panel that shows what a status page route showed (the other way round: `routeOfView`). */
+/**
+ * The view panel that shows what a status page route showed (the other way round: `routeOfView`). Disk pressure is the Disk pressure tab of
+ * Storage. The old Node health section has no panel: the old links go to the node's info panel (see `legacyViewUrl`), and this gives Storage.
+ */
 export function viewOfRoute(route: StatusRoute): LeafView {
   const node = route.node;
   switch (route.section) {
-    case "nodes": return { kind: "nodes", node };
+    case "nodes": return { kind: "storage", node, mode: "size", slice: null };
     case "events": return { kind: "events", node, ...(route.prefix ? { prefix: route.prefix } : {}), ...(route.glob ? { glob: route.glob } : {}), ...(route.kind ? { change: route.kind } : {}), ...(route.type ? { entry: route.type } : {}) };
-    case "disk": return { kind: "disk", node, ...(route.disk ? { disk: route.disk } : {}), ...(route.top ? { top: route.top } : {}), ...(route.consumer ? { consumer: route.consumer } : {}) };
+    case "disk": return { kind: "storage", node, mode: "size", slice: null, tab: "disk", ...(route.disk ? { disk: route.disk } : {}), ...(route.top ? { top: route.top } : {}), ...(route.consumer ? { consumer: route.consumer } : {}) };
     default: return { kind: "jobs", node, ...(route.jobs ? { filter: route.jobs } : {}), ...(route.job ? { job: route.job } : {}) };
   }
 }
 
-/** The status route that a view panel's section component reads (it asks for a route and gives a route back). */
-export function routeOfView(view: Exclude<LeafView, { kind: "storage" }>): StatusRoute {
+/** The status route that a view panel's section component reads (it asks for a route and gives a route back). Storage without the Disk pressure tab has none. */
+export function routeOfView(view: LeafView): StatusRoute {
   const node = view.node;
   switch (view.kind) {
-    case "nodes": return { node, section: "nodes" };
     case "events": return { node, section: "events", prefix: view.prefix, glob: view.glob, kind: view.change, type: view.entry };
-    case "disk": return { node, section: "disk", disk: view.disk, top: view.top, consumer: view.consumer };
+    case "storage": return { node, section: "disk", disk: view.disk, top: view.top, consumer: view.consumer };
     default: return { node, section: "jobs", jobs: view.filter, job: view.job };
   }
 }
@@ -121,6 +123,11 @@ export function legacyViewUrl(pathname: string, search: string, hash: string): s
     const route = statusRoute(pathname, search);
     if (!route) return null;
     view = viewOfRoute(route);
+    // Node health is no panel: a node's health is in its info panel, so the link opens the node's folder panel on the Health tab
+    if (route.section === "nodes" && route.node) {
+      const leaf: Leaf = { kind: "leaf", id: "p1", node: route.node, path: "/", pv: { dock: "right", size: 40, tab: "props" }, pt: "health" };
+      return "/" + encodeState({ tree: leaf, active: leaf.id }) + hash;
+    }
   }
   const leaf: Leaf = { kind: "leaf", id: "p1", node: "", path: "/", view };
   return "/" + encodeState({ tree: leaf, active: leaf.id }) + hash;

@@ -1,11 +1,11 @@
 import { lazy, Suspense, useEffect, useRef } from "react";
-import { Activity, ExternalLink, Gauge, GripVertical, HardDrive, HeartPulse, Radio, X } from "lucide-react";
+import { Activity, ExternalLink, Gauge, GripVertical, HardDrive, Map as MapIcon, Radio, X } from "lucide-react";
 import { useNodes } from "./data";
 import type { JobsSnapshot } from "./Jobs";
 import { StatusDisk } from "./StatusDisk";
 import { StatusEvents } from "./StatusEvents";
 import { StatusJobsPanel } from "./StatusJobsPanel";
-import { StatusNodes } from "./StatusNodes";
+import { NodeStatusCards } from "./NodeHealth";
 import { routeOfView, viewOfRoute } from "./statusRoute";
 import { Tip } from "./Tooltip";
 import type { Leaf, LeafView } from "./urlState";
@@ -19,15 +19,19 @@ const StorageSunburst = lazy(() => import("./StorageSunburst").then((module) => 
 export const VIEWS = {
   storage: { title: "Storage", Icon: HardDrive },
   jobs: { title: "Job status", Icon: Activity },
-  nodes: { title: "Node health", Icon: HeartPulse },
   events: { title: "Live events", Icon: Radio },
-  disk: { title: "Disk pressure", Icon: Gauge },
 } as const satisfies Record<LeafView["kind"], { title: string; Icon: typeof HardDrive }>;
 
 const NO_JOBS_YET: JobsSnapshot = { jobs: {}, ops: [], compares: [], uploads: [], stale: new Set(), loading: true };
 
-/** the order of the sidebar buttons */
-export const VIEW_ORDER = ["storage", "jobs", "disk", "nodes", "events"] as const satisfies readonly LeafView["kind"][];
+/** the sidebar button: Storage only (Disk pressure is a tab of it). Job status and Live events open from the buttons at the top right. */
+export const VIEW_ORDER = ["storage"] as const satisfies readonly LeafView["kind"][];
+
+/** the tabs of the Storage view */
+const STORAGE_TABS = [
+  { id: "map", label: "Storage map", Icon: MapIcon },
+  { id: "disk", label: "Disk pressure", Icon: Gauge },
+] as const;
 
 type Props = {
   leaf: Leaf & { view: LeafView };
@@ -38,7 +42,6 @@ type Props = {
   onPatch: (view: LeafView) => void;
   /** a folder of a storage group: opened in a file panel next to this one */
   onOpenFolder: (node: string, path: string) => void;
-  onShare: (node: string) => void;
   onClose: () => void;
   /** the app's one jobs tray polls for this panel (no second poll): its latest snapshot */
   jobsSnapshot?: JobsSnapshot;
@@ -53,7 +56,7 @@ type Props = {
  * A status view as a panel of the app: it splits, docks and closes like a file panel, takes the keyboard focus, and its node and options
  * are part of the address. The sections are the ones the old status page showed; each reads and gives back a status route.
  */
-export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFolder, onShare, onClose, jobsSnapshot, onSwitch, onDock, dragProps, onPopOut }: Props) {
+export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFolder, onClose, jobsSnapshot, onSwitch, onDock, dragProps, onPopOut }: Props) {
   const section = useRef<HTMLElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const { nodes, error } = useNodes();
@@ -66,8 +69,25 @@ export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFold
   useEffect(() => {
     if (focusKey > 0) heading.current?.focus({ preventScroll: true });
   }, [focusKey]);
+  const tab = view.kind === "storage" && view.tab === "disk" ? "disk" : "map";
+  const tabIds = (id: string) => ({ tab: `${leaf.id}-tab-${id}`, panel: `${leaf.id}-tabpanel` });
+  const tabKey = (e: React.KeyboardEvent<HTMLButtonElement>) => {
+    const at = STORAGE_TABS.findIndex((t) => t.id === tab);
+    const next = e.key === "ArrowRight" ? (at + 1) % STORAGE_TABS.length : e.key === "ArrowLeft" ? (at + STORAGE_TABS.length - 1) % STORAGE_TABS.length : e.key === "Home" ? 0 : e.key === "End" ? STORAGE_TABS.length - 1 : -1;
+    if (next < 0 || view.kind !== "storage") return;
+    e.preventDefault();
+    e.stopPropagation();
+    pickTab(STORAGE_TABS[next]!.id);
+    document.getElementById(tabIds(STORAGE_TABS[next]!.id).tab)?.focus();
+  };
+  /** the tab is a filter of the panel: it replaces the history entry like every other panel option */
+  const pickTab = (id: "map" | "disk") => {
+    if (view.kind !== "storage") return;
+    const { tab: _tab, disk: _disk, top: _top, consumer: _consumer, ...rest } = view;
+    onPatch(id === "disk" ? { ...rest, tab: "disk" } : rest);
+  };
   const body = () => {
-    if (view.kind === "storage") {
+    if (view.kind === "storage" && view.tab !== "disk") {
       const shown: StorageView = { mode: view.mode, node: view.node, selected: view.slice };
       return (
         <>
@@ -76,6 +96,7 @@ export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFold
             <StorageSunburst view={shown} openFolder={onOpenFolder}
               update={(patch) => onPatch({ ...view, ...(patch.mode ? { mode: patch.mode } : {}), ...("selected" in patch ? { slice: patch.selected ?? null } : {}) })} />
           </Suspense>
+          {view.node && <NodeStatusCards node={view.node} sections={["scans"]} label="Size scans" />}
         </>
       );
     }
@@ -86,7 +107,6 @@ export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFold
     const route = routeOfView(view);
     const navigate = (next: typeof route) => onPatch(viewOfRoute(next));
     if (view.kind === "jobs") return <StatusJobsPanel snapshot={jobsSnapshot ?? NO_JOBS_YET} route={route} navigate={navigate} />;
-    if (view.kind === "nodes") return <StatusNodes node={view.node} onShare={onShare} />;
     if (view.kind === "events") return <StatusEvents key={view.node ?? ""} route={route} navigate={navigate} />;
     return <StatusDisk route={route} navigate={navigate} />;
   };
@@ -125,7 +145,7 @@ export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFold
           <Icon className="view-icon" size={18} aria-hidden="true" />
           <h2 id={`${leaf.id}-title`} className="view-title" tabIndex={-1} ref={heading}>{title}</h2>
           <label className="view-node"><span className="view-node-text">Node</span>
-            <select aria-label="Node" value={view.node ?? ""} onChange={(e) => onPatch(view.kind === "storage" ? { ...view, node: e.target.value || null, slice: null } : { kind: view.kind, node: e.target.value || null } as LeafView)}>
+            <select aria-label="Node" value={view.node ?? ""} onChange={(e) => onPatch(view.kind === "storage" ? { ...view, node: e.target.value || null, slice: null, disk: undefined } : { kind: view.kind, node: e.target.value || null } as LeafView)}>
               <option value="">All nodes</option>
               {view.node && !selected && <option value={view.node}>{view.node}{devices ? " (unavailable)" : ""}</option>}
               {devices?.map((node) => <option value={node.name} key={node.name}>{node.name}{node.online ? "" : " (offline)"}</option>)}
@@ -137,7 +157,18 @@ export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFold
           </div>
         </div>
       </header>
-      <div className="view-body status-page" role="region" aria-label={`${title} content`} tabIndex={0}>
+      {view.kind === "storage" && (
+        <div className="props-tabs view-tabs" role="tablist" aria-label="Storage sections">
+          {STORAGE_TABS.map(({ id, label, Icon: TabIcon }) => (
+            <button key={id} type="button" id={tabIds(id).tab} role="tab" aria-selected={tab === id} aria-controls={tabIds(id).panel}
+              tabIndex={tab === id ? 0 : -1} className={tab === id ? "on" : ""} onClick={() => pickTab(id)} onKeyDown={tabKey}>
+              <TabIcon size={15} aria-hidden="true" /> {label}
+            </button>
+          ))}
+        </div>
+      )}
+      <div className="view-body status-page" id={view.kind === "storage" ? tabIds(tab).panel : undefined} role={view.kind === "storage" ? "tabpanel" : "region"}
+        aria-label={view.kind === "storage" ? undefined : `${title} content`} aria-labelledby={view.kind === "storage" ? tabIds(tab).tab : undefined} tabIndex={0}>
         <div className="status-wrap">{body()}</div>
       </div>
     </section>

@@ -627,6 +627,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
   const jobsView = tree ? leaves(tree).find((l) => l.view?.kind === "jobs")?.view : undefined;
   const [jobsSnapshot, setJobsSnapshot] = useState<JobsSnapshot | undefined>(undefined);
   const jobsOp = jobsView?.kind === "jobs" && jobsView.job?.startsWith("op:") ? jobsView.job.slice(3) : undefined;
+  const eventsLeaf = tree ? leaves(tree).find((l) => l.view?.kind === "events") : undefined;
   const openKinds = new Set(tree ? leaves(tree).flatMap((l) => (l.view ? [l.view.kind] : [])) : []);
   // every account has every view: each shows only the nodes, drives and folders that account may open
   const viewButtons = VIEW_ORDER.map((kind) => ({ kind, open: openKinds.has(kind) }));
@@ -915,7 +916,6 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
             onFocus={() => setActiveId(t.id)}
             onPatch={(next) => patchLeaf(t.id, { view: next })}
             onOpenFolder={openFromStorage(t.id)}
-            onShare={(node) => setConnectionPanel({ kind: "share", node })}
             onClose={() => closePanelView(t.id)}
             jobsSnapshot={jobsSnapshot}
             onSwitch={(d) => switchPanel(t.id, d)}
@@ -1051,6 +1051,11 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
               <Ic.HardDrive aria-hidden="true" /> Disks
             </button>
             {account && <AccountMenu account={account} onAsRoot={asRoot.start} onAccounts={account.admin ? openAccounts : undefined} />}
+            <Tip label="Live events">
+              <button type="button" className="jobs-btn events-btn" data-view-kind="events" aria-pressed={!!eventsLeaf} onClick={() => { if (eventsLeaf) closePanelView(eventsLeaf.id); else openView("events"); }}>
+                <Ic.Radio aria-hidden="true" /> <span className="bl">Live events</span>
+              </button>
+            </Tip>
             <Tip label="Jobs">
               <button type="button" className={"jobs-btn" + (jobsInfo.asking ? " attn" : "")} data-drawer-toggle aria-controls="jobs-panel" aria-expanded={jobsShown} onClick={toggleJobs}>
                 <Ic.Activity /> <span className="bl">Jobs</span>

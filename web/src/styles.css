@@ -1099,3 +1099,4 @@ kbd{background:var(--surface-3);box-shadow:var(--shadow-1)}
 .side-views{flex:none;display:flex;flex-direction:column;gap:.25rem;margin:.35rem .7rem 0}
 .side-view-btn{display:flex;align-items:center;justify-content:flex-start;gap:.55rem;width:100%;min-height:36px;padding:0 .7rem;text-align:left}
 .side-view-btn[data-open]{background:var(--accent-tint);border-color:var(--accent-line)}
+.jobs-btn[aria-pressed=true]{background:var(--accent-tint);color:var(--accent-text)}
