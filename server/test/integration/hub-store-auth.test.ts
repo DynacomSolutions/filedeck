@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { LoginLimiter } from "../../src/auth/limiter.ts";
+import { blockMs, LoginLimiter } from "../../src/auth/limiter.ts";
 import { sessionKey } from "../../src/auth/sessions.ts";
 import { keyFingerprint } from "../../src/auth/sshkey.ts";
 import { loadPostgresConnection } from "../../src/config.ts";
@@ -783,6 +783,9 @@ test("Postgres auth store: accounts, sessions, challenges and rate limits", {
       assert.equal(kept.rowCount, 3);
       // A row lock writes the locker's transaction ID to xmax. A kept key must show none: the prune never locked it.
       assert.deepEqual(kept.rows.map((r) => r.xmax), ["0", "0", "0"], "no kept key was locked by the prune");
+      const total = await migrator.query("SELECT count(*) AS n FROM filedeck.rate_limits WHERE rule = 'challenge'");
+      assert.equal(Number(total.rows[0]!.n), 9_999, "exactly 9,999 keys stay: the taker's own key and 9,998 of the others");
+      assert.equal((await migrator.query("SELECT 1 FROM filedeck.rate_limits WHERE rule = 'challenge' AND subject = '203.0.113.150'")).rowCount, 1, "the taker's own key stays");
       await clean();
     });
 
@@ -797,6 +800,23 @@ test("Postgres auth store: accounts, sessions, challenges and rate limits", {
       await pending;
       const { rows } = await migrator.query("SELECT window_start FROM filedeck.rate_limits WHERE rule = 'name' AND subject = 'ha3-l4'");
       assert.equal(Number(rows[0]!.window_start), future, "the later time of the previous holder stays");
+      await clean();
+    });
+
+    await t.test("L4: a token failure that waited for a row lock reads the clock again, so the retry time is not longer than the block", async () => {
+      const subject = "203.0.113.82";
+      const streak = 5;
+      let pending: ReturnType<typeof a.limits.failToken> | undefined;
+      await migrator.transaction(async (tx) => {
+        await tx.query("INSERT INTO filedeck.rate_limits (rule, subject, window_start, count, times, streak, blocked_until, generation) VALUES ('token', $1, 1, 0, '{}', $2, 1, 1)", [subject, streak]);
+        pending = a.limits.failToken(subject);
+        await delay(300);
+        // The previous holder writes the block at the end of its hold. A time that was read before the wait is about 300 ms too early.
+        await tx.query("UPDATE filedeck.rate_limits SET window_start = 1, times = ARRAY[floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint], blocked_until = floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint + $2 WHERE rule = 'token' AND subject = $1", [subject, blockMs(streak)]);
+      });
+      const result = await pending!;
+      assert.equal(result.ok, false);
+      if (!result.ok) assert.ok(result.retryAfterMs <= blockMs(streak), `the retry time ${result.retryAfterMs} ms is at most the block of ${blockMs(streak)} ms`);
       await clean();
     });
 
@@ -823,9 +843,9 @@ test("Postgres auth store: accounts, sessions, challenges and rate limits", {
       assert.deepEqual(lines, ["FileDeck Postgres session drain failed (40001)"]);
       await clean();
 
-      // A clock that jumps 300 ms for each read ends the drain after one batch.
+      // A clock that jumps 200 ms for each read ends the drain after one batch.
       let tick = 0;
-      const slow = createPostgresAuthStore(dbA, { ...baseOptions, pruneBatch: 5, clock: () => (tick += 300) });
+      const slow = createPostgresAuthStore(dbA, { ...baseOptions, pruneBatch: 5, clock: () => (tick += 200) });
       await migrator.query(`
         INSERT INTO filedeck.sessions (id, kind, name, created, last_used, epoch)
         SELECT 'ha3-old-' || g, 'sys', 'ha3-old', 1, 1, 0 FROM generate_series(1, 23) g
@@ -833,6 +853,18 @@ test("Postgres auth store: accounts, sessions, challenges and rate limits", {
       assert.ok(await slow.sessions.issue({ kind: "sys", name: "ha3-new", epoch: 0, method: "password" } as SignInProof));
       const left = Number((await migrator.query("SELECT count(*) AS n FROM filedeck.sessions WHERE name = 'ha3-old'")).rows[0]!.n);
       assert.equal(left, 13, "the sign-in pruned one batch and the drain one more, then the time limit stopped it");
+      await clean();
+
+      // A clock that jumps 300 ms for each read is past the limit before the first batch, so the drain starts none.
+      tick = 0;
+      const late = createPostgresAuthStore(dbA, { ...baseOptions, pruneBatch: 5, clock: () => (tick += 300) });
+      await migrator.query(`
+        INSERT INTO filedeck.sessions (id, kind, name, created, last_used, epoch)
+        SELECT 'ha3-old-' || g, 'sys', 'ha3-old', 1, 1, 0 FROM generate_series(1, 23) g
+      `);
+      assert.ok(await late.sessions.issue({ kind: "sys", name: "ha3-new", epoch: 0, method: "password" } as SignInProof));
+      const leftLate = Number((await migrator.query("SELECT count(*) AS n FROM filedeck.sessions WHERE name = 'ha3-old'")).rows[0]!.n);
+      assert.equal(leftLate, 18, "the sign-in pruned one batch and the drain started none");
       await clean();
     });
 
