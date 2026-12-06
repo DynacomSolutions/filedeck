@@ -1694,7 +1694,7 @@ export class SizeStore {
    * A walk that fails after rows were written marks the subtree stale so the next scan re-reads it (parents above would
    * otherwise keep totals from before).
    */
-  private async walk(virtual: string, real: string, st: Stats, ctl: JobCtl, mode: { fresh: boolean; /** when the scan (job) began: rows written since are its own and are kept when it runs again after a restart, whatever their age (a rescan keeps only those) */ since?: number; force?: boolean; trust?: boolean; /** the scan lock this walk runs under: scans of folders below it go beside it (see `lock`) */ held?: Held; automatic?: AutomaticScan; policy?: FillMountPolicy }): Promise<Walk> {
+  private async walk(virtual: string, real: string, st: Stats, ctl: JobCtl, mode: { fresh: boolean; /** when the scan (job) began: rows written since are its own and are kept when it runs again after a restart, whatever their age (a rescan keeps only those) */ since?: number; force?: boolean; trust?: boolean; /** the scan lock this walk runs under: scans of folders below it go beside it (see `lock`) */ held?: Held; automatic?: AutomaticScan; policy?: FillMountPolicy; changedMounts?: ReadonlySet<string> }): Promise<Walk> {
     /** the generation it reads and writes, taken before anything it decides: after a move to another one it writes nothing more (its rows were checked against the old file) */
     let deadline = performance.now() + Math.min(this.o.walkTimeoutMs ?? 30 * 60_000, mode.automatic?.run?.budgetMs ?? Infinity);
     const initialMounts = mode.policy ?? mode.automatic?.policy;
@@ -1814,8 +1814,11 @@ export class SizeStore {
       }
       mountPolicy = current;
     };
-    const boundary = (p: string) => mountPolicy?.points.has(p) || (mode.automatic &&
-      (mode.automatic.denied(p) || mountPolicy!.boundary(p)));
+    const boundary = (p: string) => {
+      if (mode.automatic) return mode.automatic.denied(p) || mountPolicy!.boundary(p);
+      return mountPolicy?.points.has(p) && (mode.changedMounts?.has(p) || mountPolicy.sameSubvolumeMount(p, p)
+        || mountPolicy.sameSubvolumeMount(parentOf(p), parentOf(p)));
+    };
     const sameSubvolumeMount = (parent: string, child: string) =>
       !!mountPolicy?.sameSubvolumeMount(parent, child);
     const confirmDevice = async (child: string, device: number) => {
@@ -2599,13 +2602,15 @@ export class SizeStore {
         ctl.progress.totalEntries = prev.tot.files + prev.tot.dirs + prev.tot.symlinks + prev.tot.other;
         ctl.progress.totalBytes = prev.tot.bytes;
       }
+      let changedMounts: ReadonlySet<string> | undefined;
       for (let attempt = 0; ; attempt++) {
         let w: Walk;
         try {
-          w = await this.walk(r.virtual, r.real, st, ctl, { fresh: !!fresh || attempt > 0, since: attempt ? undefined : typeof fresh === "number" ? fresh : since, held, automatic, policy });
+          w = await this.walk(r.virtual, r.real, st, ctl, { fresh: !!fresh || attempt > 0, since: attempt ? undefined : typeof fresh === "number" ? fresh : since, held, automatic, policy, changedMounts });
         } catch (e) {
           if (!(e instanceof MountLayoutChanged) || !e.policy || automatic?.run || attempt > 0) throw e;
           policy = e.policy;
+          changedMounts = new Set(e.affected);
           if (automatic && (!policy.eligible(r.virtual) || policy.identity(r.virtual) !== automatic.policy.identity(r.virtual))) throw e;
           const current = automatic ? await fillDirectory(this.o.root, r.virtual, policy) : await fs.stat(r.real);
           if (!current?.isDirectory()) throw e;

@@ -494,6 +494,26 @@ for (const when of ["during", "at the end of"] as const) {
   });
 }
 
+test("a foreground retry skips a same-device bind discovered during the walk", async (t) => {
+  const { dir, root, app, config } = setup();
+  t.after(() => app.close());
+  fs.mkdirSync(path.join(root, "tree/bind"), { recursive: true });
+  fs.writeFileSync(path.join(root, "tree/file"), "kept");
+  fs.writeFileSync(path.join(root, "tree/bind/file"), "excluded");
+  const table = path.join(dir, "mountinfo");
+  const dev = mountDevice(BigInt(fs.statSync(root).dev));
+  fs.writeFileSync(table, `1 0 ${dev} / / rw - ext4 /dev/data rw\n`);
+  const initial = await fillMountPolicy(root, config.procMounts, "");
+  fs.appendFileSync(table, `2 1 ${dev} /elsewhere /tree/bind rw - ext4 /dev/data rw\n`);
+  const sizes = new TestSizeStore(":memory:", {
+    root, ttlMs: 60_000, maxEntries: 100, mountPolicy: async () => initial,
+  });
+  t.after(() => sizes.close());
+  const result = await sizes.scan("/tree", undefined, true);
+  assert.equal(result.bytes, 4);
+  assert.equal(result.mountsSkipped, 1);
+});
+
 test("a walk finishes 2,000 sibling Btrfs subvolumes within one refresh window", async (t) => {
   const { dir, root, app, config } = setup();
   t.after(() => app.close());
