@@ -467,9 +467,9 @@ async function verifyPropsTabKeySequence(browser) {
 async function verifyPresentation(browser) {
   const { context, page } = await openPage(browser);
   try {
-    const opener = page.getByRole('button', { name: 'Settings' });
+    const opener = page.getByRole('button', { name: 'Settings', exact: true });
     assert.equal(await opener.evaluate((button) => !!button.closest('.site-header__actions')), true);
-    assert.equal(await page.locator('.side').getByRole('button', { name: 'Settings' }).count(), 0);
+    assert.equal(await page.locator('.side').getByRole('button', { name: 'Settings', exact: true }).count(), 0);
     await opener.click();
     const dialog = page.getByRole('dialog', { name: 'Settings' });
     await dialog.waitFor({ state: 'visible' });
@@ -487,6 +487,7 @@ async function verifyPresentation(browser) {
       clippedAtMaxSize.push(...await control.evaluate((e) => {
         // A native radio or checkbox may be visually hidden behind its card: the label is what the user sees and presses.
         if (e instanceof HTMLInputElement && ['radio', 'checkbox'].includes(e.type) && e.labels?.[0]) { e = e.labels[0]; e.scrollIntoView({ block: 'nearest' }); }
+        e.scrollIntoView({ block: 'nearest', behavior: 'instant' });
         const r = e.getBoundingClientRect();
         const failures = [];
         for (let p = e.parentElement; p && p !== document.body; p = p.parentElement) {
@@ -718,7 +719,7 @@ async function verifyGitWorktrees(browser) {
     const url = page.url();
     await page.reload();
     await page.locator('.wt-name', { hasText: 'feature-checkout' }).waitFor({ state: 'visible' });
-    await page.getByRole('button', { name: 'Settings' }).click();
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
     await page.getByRole('dialog', { name: 'Settings' }).waitFor({ state: 'visible' });
     await page.goBack();
     await page.getByRole('dialog', { name: 'Settings' }).waitFor({ state: 'detached' });
@@ -765,7 +766,7 @@ async function verifyHistoryAndDirectLinks(browser) {
   assert.notEqual(gitPanelState, beforePanelState, 'panel selection should replace shareable URL state');
   assert.equal(await gitTab.getAttribute('aria-selected'), 'true', 'selected tab should become active');
   const initial = page.url();
-  await page.getByRole('button', { name: 'Settings' }).click();
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
   await page.getByRole('dialog', { name: 'Settings' }).waitFor({ state: 'visible' });
   const settingsURL = page.url();
   assert.notEqual(settingsURL, initial, 'Settings should push a URL state');
@@ -774,7 +775,7 @@ async function verifyHistoryAndDirectLinks(browser) {
   await settingsDialog.waitFor({ state: 'detached' });
   assert.equal(page.url(), initial, 'closing Settings should return to its route boundary');
   assert.equal(await page.getByRole('tab', { name: 'Git', exact: true }).getAttribute('aria-selected'), 'true', 'closing Settings should restore the previously selected tab');
-  await page.getByRole('button', { name: 'Settings' }).click();
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
   await page.getByRole('dialog', { name: 'Settings' }).waitFor({ state: 'visible' });
   await page.goBack();
   await page.getByRole('dialog', { name: 'Settings' }).waitFor({ state: 'detached' });
@@ -844,7 +845,7 @@ async function verifyNestedViews(browser) {
     // while its contents are browsed, and Back/Forward restores route selection.
     await expectText(page, 'inside.txt');
     assert.match(page.url(), /package\.zip/, 'selected archive remains represented in the route');
-    await page.getByRole('button', { name: 'Settings' }).click();
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
     await page.getByRole('dialog', { name: 'Settings' }).waitFor({ state: 'visible' });
     await page.goBack();
     await page.getByRole('dialog', { name: 'Settings' }).waitFor({ state: 'detached' });
@@ -1780,6 +1781,14 @@ async function verifyPhoneSelectionHeader(browser) {
         const items = await page.getByRole('menu').first().getByRole('menuitem').allInnerTexts();
         for (const a of ['Copy', 'Cut', 'Download', 'Trash']) if (!shownActions.includes(a) && !items.some((t) => t.trim().startsWith(a))) failures.push(`${tag}: "${a}" is neither shown nor in More (${items.join(' | ')})`);
         await page.keyboard.press('Escape');
+        const utilities = page.getByRole('button', { name: 'Utilities', exact: true });
+        await utilities.click();
+        await page.getByRole('menuitem', { name: 'Keyboard shortcuts', exact: true }).waitFor();
+        await page.getByRole('menuitem', { name: 'Settings', exact: true }).click();
+        const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
+        await settings.getByRole('button', { name: 'Close Settings' }).click();
+        await settings.waitFor({ state: 'detached' });
+
         await page.addScriptTag({ path: axePath });
         const ax = await page.evaluate(async (tags) => window.axe.run(document.querySelector('.site-header'), { runOnly: { type: 'tag', values: tags } }), AXE_TAGS);
         for (const v of ax.violations) failures.push(`${tag}: axe ${v.id} on ${v.nodes.slice(0, 4).map((n) => n.target.join(' ')).join(', ')}`);
@@ -3560,7 +3569,7 @@ async function verifyInstallableApp(browser) {
 
     // Notifications: never asked on load; the Settings switch asks; a job that ends while hidden notifies once.
     assert.equal(await page.evaluate(() => window.__notify.asked), 0, 'permission is not asked on load');
-    await page.getByRole('button', { name: 'Settings' }).click();
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
     const dialog = page.getByRole('dialog', { name: 'Settings' });
     const sw = dialog.getByRole('switch', { name: /Notify me when a job ends/ });
     await sw.waitFor({ state: 'attached' });
@@ -3587,7 +3596,7 @@ async function verifyInstallableApp(browser) {
     page.on('request', onPush);
     try {
       await page.evaluate(() => { window.__pushMode = 'ok'; });
-      await page.getByRole('button', { name: 'Settings' }).click();
+      await page.getByRole('button', { name: 'Settings', exact: true }).click();
       const label = dialog.locator('label.set-opt', { hasText: 'Notify me when a job ends' });
       await label.click();
       await page.waitForFunction(() => !document.querySelector('[role=dialog] input[role=switch]')?.checked);

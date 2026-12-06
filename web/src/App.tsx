@@ -691,6 +691,13 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
   };
   // "Compare panels" lives in the global toolbar and appears once more than one panel is selected: two selected panels compare
   // directly, more offer a menu of pairs.
+  const [utilitiesMenu, setUtilitiesMenu] = useState<DOMRect | null>(null);
+  const openHelp = () => { closeDrawer(); setHelp(true); };
+  const toggleSettings = () => {
+    closeDrawer();
+    if (settingsOpen) closeView(() => setSettingsOpen(false));
+    else setSettingsOpen(true);
+  };
   const [cmpMenu, setCmpMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
   const leafIds = tree ? folderLeaves(tree).map((l) => l.id) : [];
   // also offered whenever exactly two panels exist: there is only one possible pair
@@ -1043,18 +1050,18 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
                 <button aria-label="Compare panels" aria-haspopup={panelSel.length > 2 ? "menu" : undefined} onClick={compareClick}><GitCompareArrows /> <span className="bl">Compare panels</span></button>
               </Tip>
             )}
-            <Tip label="Keyboard shortcuts" shortcut="?"><button type="button" onClick={() => { closeDrawer(); setHelp(true); }} aria-label="Keyboard shortcuts"><Keyboard /></button></Tip>
-            <Tip label="Settings"><button type="button" aria-label="Settings" aria-pressed={settingsOpen} onClick={() => {
-              closeDrawer();
-              if (settingsOpen) closeView(() => setSettingsOpen(false));
-              else setSettingsOpen(true);
-            }}><Ic.Settings /></button></Tip>
+            <Tip label="Keyboard shortcuts" shortcut="?"><button type="button" className="hide-phone" onClick={openHelp} aria-label="Keyboard shortcuts"><Keyboard /></button></Tip>
+            <Tip label="Settings"><button type="button" className="hide-phone" aria-label="Settings" aria-pressed={settingsOpen} onClick={toggleSettings}><Ic.Settings /></button></Tip>
+            <Tip label="Utilities">
+              <button type="button" className="phone-only utility-btn" aria-label="Utilities" aria-haspopup="menu" aria-expanded={!!utilitiesMenu}
+                onClick={(event) => setUtilitiesMenu(event.currentTarget.getBoundingClientRect())}><Ic.Ellipsis aria-hidden="true" /></button>
+            </Tip>
             <button type="button" ref={disksButton} className="disks-btn" aria-pressed={!!disks}
               aria-controls={disks ? "disks-panel" : undefined} onClick={() => {
                 if (disks) closeDisks();
                 else { closeDrawer(); setDisks({ node: null, state: null }); }
               }}>
-              <Ic.HardDrive aria-hidden="true" /> Disks
+              <Ic.HardDrive aria-hidden="true" /> <span className="bl">Disks</span>
             </button>
             {account && <AccountMenu account={account} onAsRoot={asRoot.start} onAccounts={account.admin ? openAccounts : undefined} />}
             <Tip label="Live events">
@@ -1071,6 +1078,10 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
           </div>
         </div>
       </header>
+      {utilitiesMenu && <ContextMenu x={utilitiesMenu.left} y={utilitiesMenu.bottom + 2} onClose={() => setUtilitiesMenu(null)} items={[
+        { label: "Settings", icon: Ic.Settings, onSelect: toggleSettings },
+        { label: "Keyboard shortcuts", icon: Keyboard, onSelect: openHelp },
+      ]} />}
       {cmpMenu && <ContextMenu x={cmpMenu.x} y={cmpMenu.y} items={cmpMenu.items} onClose={() => setCmpMenu(null)} />}
       <div className="body">
         <main className="main" aria-label={disks ? "Disks workspace" : "File panels"}>
