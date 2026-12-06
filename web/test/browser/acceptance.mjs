@@ -1189,6 +1189,10 @@ async function verifyAccessibility(browser, viewport, colorScheme) {
   if (focus && !focus.disabled && Number(focus.opacity) < 0.5) failures.push({ kind: 'focus-opacity', focus });
   await page.addStyleTag({ content: '* { line-height: 1.5 !important; letter-spacing: .12em !important; word-spacing: .16em !important; } p { margin-bottom: 2em !important; }' });
   assert.ok(await page.locator('.fp-scroll:visible').count(), 'file content should remain available with WCAG text-spacing overrides');
+  if (viewport.width === 1365) {
+    const count = page.locator('.selbar [role="status"]');
+    assert.ok(await count.evaluate((element) => element.scrollWidth <= element.clientWidth + 1), 'the selection count fits with increased text spacing');
+  }
   const spacingControls = page.locator('button:visible, a[href]:visible, [role="button"]:visible, [role="tab"]:visible');
   const spacingClips = [];
   for (let i = 0; i < await spacingControls.count(); i++) {

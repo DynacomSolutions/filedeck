@@ -541,7 +541,7 @@ button.danger{color:var(--danger-text)}
 .selbar-actions button{padding:0 .6rem}
 .site-header__actions{margin-left:auto}
 /* Keep selection controls visible as the header utilities take more space. */
-@container selection (max-width:540px){.selbar-actions .bl{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}}
+@container selection (max-width:600px){.selbar-actions .bl{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}}
 .site-header__actions .diffmark-label{display:inline-block;max-width:10rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:middle}
 @container hdr (max-width:860px){.bl{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}}
 @media(max-width:700px),(max-height:500px) and (max-width:1000px){.app{flex-direction:column}.side{flex:0 0 auto;height:auto;max-height:26vh;width:100%;box-shadow:var(--shadow-1)}.side-brand{display:none}}
