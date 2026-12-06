@@ -51,6 +51,8 @@ Use `--test-concurrency=1` for `url` mode, because the test files share the one 
   It runs when `agent/` or `server/test/contract/` changes, and it is part of the `aggregate` gate.
   Locally: `FILEDECK_CONTRACT_MODE=spawn FILEDECK_CONTRACT_SPAWN=$PWD/../agent/target/debug/filedeckd node --import tsx --test --test-concurrency=1 test/contract/fs-*.test.ts`.
 
+- The `contract-ha` job runs `hub-ha.test.ts` against two hubs on one Postgres 17 service (see below).
+
 An agent with no open mode (the Rust agent) needs a token for every test. Set `FILEDECK_CONTRACT_AGENT_NEEDS_TOKEN=1` and the harness gives the agent one
 when the test asks for none. `agent-auth.test.ts` skips its "no token" case then. Files that need the file routes, or that pass their own short token,
 run against the TS agent only until the Rust agent has them.
@@ -126,3 +128,51 @@ The capture starts the TS agent as a child process. It normalises what differs b
 The tests of the other release 1 files in the Rust agent plan (`readonly`, `request-guard`, `job-rebuild`, `jobs-abandon`, `node-status`, `change-events*`, `size-store*`, `du-cli`, `du-auth`) read TS internals (the job store, the event bus, the size store) or need sign-in on.
 They stay in `server/test/` for now.
 Move a test into `contract/` when it needs HTTP only.
+
+## Two hubs on one Postgres (`contract-ha`)
+
+`server/test/contract/hub-ha.test.ts` is the CI check of hub HA item 9 (`docs/hub-ha.md`). It starts no agent. It opens two hubs, "A" and "B", on one Postgres 17 database.
+Each hub has its own connection pools and its own advisory-lock connection, as two pods have.
+`createHub` cannot use the Postgres store yet, so the file drives the stores through their public interfaces: auth, vault and disk history.
+It asserts only what two hubs can show. The per-store cases stay in `server/test/integration/`. Shared helpers are in `server/test/hub-store-helpers.ts`.
+
+The file skips unless `FILEDECK_HA_CONTRACT=1`. The skip text is on the allow list of `scripts/check-test-skips.mjs`, so the `server` and `contract` jobs, which have no such database, still pass.
+
+### The job
+
+The `contract-ha` job in `.github/workflows/ci.yml` uses the same service image (pinned by digest) and the same setup as the `server` job.
+The setup is the composite action `.github/actions/postgres-test-db`: TLS, the migrator and runtime logins, and two synchronous standbys.
+The job runs the file with the TAP skip gate. It is diff-selected: the `changes` job sets `hub_ha` when the stores, their tests, `server/package.json`, the workflows or the actions change.
+When the job is skipped, the always-running `aggregate` job still passes. A failed or cancelled run fails it.
+
+### Run it locally
+
+Use a Postgres 17 database set up like CI (a migrator login that owns the database, a restricted runtime login, TLS with `verify-full`, and two standbys named `filedeck-standby-1` and `filedeck-standby-2` with `synchronous_standby_names = 'ANY 1 (...)'`).
+
+```sh
+cd server
+FILEDECK_HA_CONTRACT=1 FILEDECK_TEST_POSTGRES=1 FILEDECK_POSTGRES_RUNTIME_ROLE=filedeck_runtime \
+FILEDECK_POSTGRES_CA_FILE=/path/server.crt \
+FILEDECK_POSTGRES_MIGRATOR_URL='postgresql://filedeck_migrator:...@127.0.0.1:5432/filedeck_test?sslmode=verify-full' \
+FILEDECK_POSTGRES_URL='postgresql://filedeck_runtime:...@127.0.0.1:5432/filedeck_test?sslmode=verify-full' \
+node --import tsx --test --test-concurrency=1 test/contract/hub-ha.test.ts
+```
+
+Use a database that holds nothing you keep. Each case removes the rows it makes (names that start with `ha9-`) and clears the disk history tables.
+
+### Cases
+
+| Case | Requirement |
+|---|---|
+| A session made on A is valid on B. After a revocation on A, B refuses it at once, and the change reader of B sees the change within 5 s. A stale proof gets no session on either hub. | 2 |
+| A challenge is used once across hubs. The limit of 20 challenge requests per address counts over both hubs. Five failed sign-ins from alternating hubs block the name and the address on both. | 9 |
+| An entry written on A is read on B. A hub with the wrong vault key reads nothing, deletes nothing and logs one line. | 5 |
+| Exactly one hub holds the disk sampler lock, only the holder collects and writes a cycle, and the other hub takes the lock when the holder stops. | 10 |
+| The lock passes to the other hub when the holder loses its database session (`pg_terminate_backend`). No cycle repeats. | 10 |
+| A fenced hub does not collect, does not hold the lock and writes nothing. A fenced vault refuses puts and purges. The other hub keeps writing. | 8 |
+| `todo`: a hub with the wrong vault key cannot replace an entry it cannot read. Today the put replaces the row. | 5 |
+| `todo` (item 5, PR 470): a lease held by A is not claimed by B until it expires. | jobs |
+| `todo` (item 5, PR 470): create a job after idle longer than 0.8 x lease. | jobs |
+| `todo` (item 5, PR 470): a rejected heartbeat while another job renews. | jobs |
+
+The `todo` cases do not fail the job. Replace the jobs cases with real ones when item 5 is on `main`.
