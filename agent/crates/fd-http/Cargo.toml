@@ -40,5 +40,5 @@ tower.workspace = true
 [lints]
 workspace = true
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 nix = { version = "0.32.0", default-features = false, features = ["user"] }

@@ -2,6 +2,7 @@
 //!
 //! The wire protocol is the one of the TypeScript agent, byte for byte where a client can see it.
 
+mod account_lookup;
 mod auth;
 mod cleanup;
 mod cleanup_auth;
@@ -57,6 +58,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/node-status", get(status::node_status))
         .route("/api/v1/changes", get(status::changes))
         .route("/api/events", get(status::live_events))
+        .route("/api/auth/lookup", post(account_lookup::lookup))
         .route("/api/jobs/size", post(size_routes::size_job))
         .route("/api/jobs", get(size_routes::jobs_list))
         .route(

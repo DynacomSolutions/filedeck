@@ -396,3 +396,71 @@ async fn cleanup_refuses_every_claim_without_whole_node_access_and_a_verified_ac
     assert_eq!(send(bound).await.status(), StatusCode::FORBIDDEN);
     assert!(!keys[0].exists(), "a bound claim cannot recreate the key");
 }
+
+async fn lookup(app: &axum::Router, auth: Option<&str>, body: &str) -> (StatusCode, String) {
+    let mut req = Request::builder()
+        .method("POST")
+        .uri("/api/auth/lookup")
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(a) = auth {
+        req = req.header(header::AUTHORIZATION, a);
+    }
+    let res = app
+        .clone()
+        .oneshot(req.body(Body::from(body.to_owned())).unwrap())
+        .await
+        .unwrap();
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+fn id(flag: &str) -> String {
+    let out = std::process::Command::new("id").arg(flag).output().unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+#[tokio::test]
+async fn the_account_lookup_answers_like_the_typescript_agent() {
+    let (app, _) = app(&[]);
+    let auth = bearer();
+    // the token is needed, like on every route but the probes
+    let (s, _) = lookup(&app, None, r#"{"name":"nobody"}"#).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    // a known user: this one, or `nobody` when the tests run as root
+    let known = if id("-u") == "0" {
+        "nobody".into()
+    } else {
+        id("-un")
+    };
+    let (s, b) = lookup(&app, Some(&auth), &format!(r#"{{"name":"{known}"}}"#)).await;
+    assert_eq!((s, b.as_str()), (StatusCode::OK, r#"{"exists":true}"#));
+    // an unknown user
+    let (s, b) = lookup(&app, Some(&auth), r#"{"name":"no-such-user-zq7"}"#).await;
+    assert_eq!((s, b.as_str()), (StatusCode::OK, r#"{"exists":false}"#));
+    // uid 0 is refused, not "unknown"
+    let (s, b) = lookup(&app, Some(&auth), r#"{"name":"root"}"#).await;
+    assert_eq!(
+        (s, b.as_str()),
+        (StatusCode::OK, r#"{"exists":false,"refused":true}"#)
+    );
+    // a missing name, an extra key, a bad name and a body that is not JSON
+    for bad in [
+        "",
+        "{}",
+        r#"{"name":"a","x":1}"#,
+        r#"{"name":"a b"}"#,
+        "[",
+        r#"{"name":5}"#,
+    ] {
+        let (s, b) = lookup(&app, Some(&auth), bad).await;
+        assert_eq!(
+            (s, b.as_str()),
+            (StatusCode::BAD_REQUEST, r#"{"error":"a name is needed"}"#),
+            "{bad}"
+        );
+    }
+    // the agent applies no account rule on its other routes, so it does not claim to
+    let (_, _, info) = call(&app, "/api/info", Some(&auth)).await;
+    assert!(!info.contains("accessHeader"));
+}
