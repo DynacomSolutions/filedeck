@@ -286,7 +286,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   }
   Object.assign(app, { fsPressure });
   const fan = process.platform === "darwin"
-    ? new MacWatch(sizes, { root, procMounts: cfg.procMounts, bus, onMountChange: cfg.mountFill ? fillMounts : undefined, kubeletPodsDir: cfg.kubeletPodsDir })
+    ? new MacWatch(sizes, { root, procMounts: cfg.procMounts, bus, onMountChange: cfg.mountFill ? fillMounts : undefined, onReady: fillMounts, kubeletPodsDir: cfg.kubeletPodsDir })
     : new FanWatch(sizes, { onReady: () => { fillMounts(); void fillStale(); }, onMountChange: fillMounts, helper: cfg.fanwatch, root, procMounts: cfg.procMounts, handoverMs: cfg.handoverMs, commitMs: cfg.sizeCommitMs, exclude: cfg.sizeExclude, dirtyMax: cfg.sizeDirtyMax, bus, ignorePath: ownState({ node: cfg.node, root, journalDir, stateDir: cfg.indexDir, tmpDir: os.tmpdir() }) });
   const readNodeStatus = registerNodeStatus(app, cfg, sizes, fan, bus);
   // Who holds what, live (eBPF, docs/holders.md). Off unless the chart sets FILEDECK_HOLDERS; where the kernel or the permissions refuse it, it says so in its answers.

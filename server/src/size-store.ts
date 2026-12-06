@@ -155,6 +155,7 @@ interface AutomaticScan {
   denied: (path: string) => boolean;
   needed: () => Promise<boolean>;
   skipCurrent: boolean;
+  coverageStart?: number;
   run?: FillRun;
   foregroundRunning: () => boolean;
 }
@@ -1787,7 +1788,7 @@ export class SizeStore {
     const mountCheckStarted = performance.now();
     let mountChanged = false;
     let mountSnapshotCurrent = true;
-    const knownDevices = new Set([dev]);
+    const knownDevices = new Map<string | undefined, Set<number>>([[initialMounts?.identity(virtual), new Set([dev])]]);
     const refreshMounts = async (reason: "periodic" | "device" | "finish") => {
       if (!initialMounts) return false;
       const at = performance.now();
@@ -1802,7 +1803,9 @@ export class SizeStore {
         // Restart the walk at its root so no aggregate from the previous layout reaches the store.
         mountChanged = true;
         const changed = new Set([...initialMounts.points, ...current.points]);
-        const affected = [...changed].filter((p) => atOrBelow(p, virtual) && initialMounts.identity(p) !== current.identity(p));
+        const affected = current.identity(virtual) !== initialMounts.identity(virtual)
+          ? [virtual]
+          : [...changed].filter((p) => atOrBelow(p, virtual) && initialMounts.identity(p) !== current.identity(p));
         throw new MountLayoutChanged(current, affected);
       }
       mountPolicy = current;
@@ -1813,12 +1816,15 @@ export class SizeStore {
     const sameSubvolumeMount = (parent: string, child: string) =>
       !!mountPolicy?.sameSubvolumeMount(parent, child);
     const confirmDevice = async (child: string, device: number) => {
-      if (!knownDevices.has(device) && mountPolicy!.device(child) !== device) {
+      const id = mountPolicy!.identity(child);
+      const devices = knownDevices.get(id);
+      if (!devices?.has(device) && mountPolicy!.device(child) !== device) {
         if (!(await refreshMounts("device"))) {
           dirty = true;
           return false;
         }
-        knownDevices.add(device);
+        if (devices) devices.add(device);
+        else knownDevices.set(id, new Set([device]));
       }
       return true;
     };
@@ -2552,7 +2558,7 @@ export class SizeStore {
         if (!(await automatic.needed()) || automatic.denied(virtual)) return unchanged();
         autoStat = await fillDirectory(this.o.root, virtual, automatic.policy);
         if (!autoStat) return unchanged();
-        if (automatic.skipCurrent && prev && prev.scanned_at && prev.dirty === undefined
+        if (automatic.skipCurrent && prev && prev.scanned_at && prev.scanned_at >= (automatic.coverageStart ?? 0) && prev.dirty === undefined
           && prev.dev === autoStat.dev && prev.ino === autoStat.ino && prev.mtime_ms === autoStat.mtimeMs
           && !this.missedCoverage(virtual, prev.scanned_at) && !this.markedSince(virtual, prev.scanned_at)) return unchanged();
       }

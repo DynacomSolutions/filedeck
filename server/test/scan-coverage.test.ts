@@ -9,7 +9,7 @@ import { mountFill } from "../src/mount-fill.ts";
 import { fillMountPolicy, mountDevice } from "../src/mounts.ts";
 import { resolveRead } from "../src/paths.ts";
 import type { SizeStore } from "../src/size-store.ts";
-import { createAgent, tmp } from "./size-store-support.ts";
+import { createAgent, SizeStore as TestSizeStore, tmp } from "./size-store-support.ts";
 
 type Agent = ReturnType<typeof createAgent> & { sizes: SizeStore; jobs: Jobs; startWatcher(): void; close(): Promise<void> };
 
@@ -433,6 +433,10 @@ for (const when of ["during", "at the end of"] as const) {
   test(`an automatic scan detects a same-device bind added ${when} the walk`, async (t) => {
     const { dir, root, app, config } = setup();
     t.after(() => app.close());
+    const sizes = new TestSizeStore(path.join(dir, "late-bind.db"), {
+      root, ttlMs: 60_000, maxEntries: 100, commitChunk: 1, cpuShare: 0,
+    });
+    t.after(() => sizes.close());
     const tree = path.join(root, "tree");
     fs.mkdirSync(path.join(tree, "bind/child"), { recursive: true });
     fs.writeFileSync(path.join(tree, "file"), "kept");
@@ -446,12 +450,13 @@ for (const when of ["during", "at the end of"] as const) {
     let clock = 0;
     let opened = 0;
     let refreshes = 0;
+    let beforeRetry: Awaited<ReturnType<SizeStore["treeTop"]>> = undefined;
     t.mock.method(performance, "now", () => clock);
     const policy = {
       ...initial,
       refresh: async () => {
         refreshes++;
-        assert.equal(await app.sizes.treeTop("/tree"), undefined);
+        beforeRetry = await sizes.treeTop("/tree");
         return current;
       },
     };
@@ -464,14 +469,16 @@ for (const when of ["during", "at the end of"] as const) {
       if (when === "during") assert.ok(!String(args[0]).startsWith(path.join(tree, "bind")));
       return opendir(...args);
     });
-    const result = await app.sizes.scanRead("/tree", undefined, false, undefined, undefined, undefined, {
+    const result = await sizes.scanRead("/tree", undefined, false, undefined, undefined, undefined, {
       policy, needed: async () => true, denied: () => false, skipCurrent: true, foregroundRunning: () => false,
     });
     assert.equal(result.res.bytes, 4);
     assert.equal(result.res.mountsSkipped, 1);
     assert.equal(opened, 2);
+    assert.equal(beforeRetry?.partial ?? true, true, "the attempted aggregate must not be final");
+    assert.equal(await sizes.treeTop("/tree/bind"), undefined);
     assert.equal(refreshes, 1);
-    assert.equal((await app.sizes.treeTop("/tree"))?.tot.bytes, 4);
+    assert.equal((await sizes.treeTop("/tree"))?.tot.bytes, 4);
   });
 }
 
@@ -606,6 +613,107 @@ test("a walk deadline returns an error and does not publish a result", async (t)
   t.after(() => sizes.close());
   await assert.rejects(sizes.scan("/tree"), { status: 504, message: "size scan exceeded its time limit. Try again." });
   assert.equal(await sizes.treeTop("/tree"), undefined);
+});
+
+test("mount fill skips a bind whose source is denied", { timeout: 5000 }, async (t) => {
+  const { dir, app, config } = setup({ FILEDECK_SCAN_DENY: "/data/private" });
+  t.after(() => app.close());
+  fs.writeFileSync(path.join(dir, "mountinfo"), [
+    "1 0 8:1 / /data rw - ext4 /dev/data rw",
+    "2 1 8:1 /private /archive rw - ext4 /dev/data rw",
+    "3 0 8:2 / /backup rw - ext4 /dev/backup rw",
+    "4 0 8:3 / /var/lib/docker rw - ext4 /dev/runtime rw",
+    "5 4 8:3 /layer /layers rw - ext4 /dev/runtime rw",
+  ].join("\n"));
+  const started: string[] = [];
+  const backup = deferred();
+  const reload = mountFill(config, app.jobs, app.sizes, {
+    ...((app.sizes as SizeStore & { groupScan: Parameters<typeof mountFill>[3] }).groupScan),
+    start(p, end) {
+      started.push(p);
+      queueMicrotask(() => { end("done"); backup.resolve(); });
+      return "started";
+    },
+  });
+  reload();
+  await backup.promise;
+  assert.deepEqual(started, ["/backup"]);
+});
+
+test("two disjoint mount fill jobs run together while an overlapping mount waits", { timeout: 10000 }, async (t) => {
+  const { dir, root, app, config } = setup();
+  t.after(() => app.close());
+  fs.mkdirSync(path.join(root, "a/child"), { recursive: true });
+  fs.mkdirSync(path.join(root, "b"));
+  fs.writeFileSync(path.join(dir, "mountinfo"), [
+    "1 0 8:1 / /a rw - ext4 /dev/a rw",
+    "2 1 8:2 / /a/child rw - ext4 /dev/child rw",
+    "3 0 8:3 / /b rw - ext4 /dev/b rw",
+  ].join("\n"));
+  const gate = deferred();
+  const concurrent = deferred();
+  const childDone = deferred();
+  const opened = new Set<string>();
+  const opendir = fs.promises.opendir.bind(fs.promises);
+  t.mock.method(fs.promises, "opendir", async (...args: Parameters<typeof opendir>) => {
+    const p = path.relative(root, String(args[0]));
+    opened.add(p);
+    if (p === "a" || p === "b") {
+      if (opened.size === 2) concurrent.resolve();
+      await gate.promise;
+    }
+    return opendir(...args);
+  });
+  const host = (app.sizes as SizeStore & { groupScan: Parameters<typeof mountFill>[3] }).groupScan;
+  const reload = mountFill(config, app.jobs, app.sizes, {
+    ...host,
+    start(p, end, scan, run) {
+      return host.start(p, (outcome) => {
+        end(outcome);
+        if (p === "/a/child") childDone.resolve();
+      }, scan, run);
+    },
+  });
+  reload();
+  try {
+    await concurrent.promise;
+    assert.deepEqual([...opened].sort(), ["a", "b"]);
+  } finally {
+    gate.resolve();
+  }
+  await childDone.promise;
+  assert.ok(opened.has("a/child"));
+});
+
+test("watcher readiness reassesses a known mount filled before coverage began", { timeout: 10000 }, async (t) => {
+  const { dir, root, app, config } = setup();
+  t.after(() => app.close());
+  fs.mkdirSync(path.join(root, "data/child"), { recursive: true });
+  const file = path.join(root, "data/child/file");
+  fs.writeFileSync(file, "before");
+  fs.writeFileSync(path.join(dir, "mountinfo"), "1 0 8:1 / /data rw - ext4 /dev/data rw\n");
+  const first = deferred();
+  const covered = deferred();
+  let completed = 0;
+  const host = (app.sizes as SizeStore & { groupScan: Parameters<typeof mountFill>[3] }).groupScan;
+  const reload = mountFill(config, app.jobs, app.sizes, {
+    ...host,
+    start(p, end, scan, run) {
+      return host.start(p, (outcome) => {
+        end(outcome);
+        (++completed === 1 ? first : covered).resolve();
+      }, scan, run);
+    },
+  });
+  reload();
+  await first.promise;
+  const old = await app.sizes.treeTop("/data");
+  assert.equal(old?.tot.bytes, 6);
+  fs.appendFileSync(file, " grew");
+  app.sizes.watchedSince = () => old!.scanned_at + 1;
+  reload();
+  await covered.promise;
+  assert.equal((await app.sizes.treeTop("/data"))?.tot.bytes, 11);
 });
 
 test("mount fill rotates cancellations, retries a failure and admits a replacement during backoff", { timeout: 5000 }, async (t) => {

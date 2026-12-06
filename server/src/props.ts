@@ -14,7 +14,7 @@ import { stream } from "hono/streaming";
 import { SizeStore, WALK_TIMEOUT_MESSAGE, type DuEntry } from "./size-store.ts";
 import { spillPath } from "./index-cache.ts";
 import { requestJobMeta } from "./job-meta.ts";
-import { repairTarget, type FillScan, type RepairEvidence } from "./mount-fill.ts";
+import { deniedMountSource, repairTarget, type FillScan, type RepairEvidence } from "./mount-fill.ts";
 import type { FillHost, FillRun } from "./group-fill.ts";
 
 const bad = (m: string) => new ops.FsError(400, m);
@@ -449,9 +449,10 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
           x = await sizes.scanRead(virtual, ctl, fresh, release, after, since, policy ? {
             policy,
             denied: (p) => isScanExcluded(cfg.scanDeny, p),
-            needed: async () => !fill || (fill.repair
+            needed: async () => !fill || (!deniedMountSource(cfg, policy!, virtual) && (fill.repair
               ? (await repairTarget(cfg, sizes, policy!, fill.repair)) === virtual
-              : policy!.identity(virtual) === fill.identity),
+              : policy!.identity(virtual) === fill.identity)),
+            coverageStart: fill?.coverageStart,
             skipCurrent: !!fill && !fill.repair,
             run: fillRun,
             foregroundRunning: () => jobs.foregroundRunning(ctl.signal),
@@ -478,7 +479,7 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
         const overlaps = (p: { path: string }) => p.path === virtual || p.path === "/" || virtual === "/" || p.path.startsWith(virtual + "/") || virtual.startsWith(p.path + "/");
         try {
           if (fill || origin === "groups") policy = await fillMountPolicy(cfg.root, cfg.procMounts, cfg.kubeletPodsDir);
-          if (!fill && policy && (isScanExcluded(cfg.scanDeny, virtual) || !(await fillDirectory(cfg.root, virtual, policy)))) {
+          if (!fill && policy && (isScanExcluded(cfg.scanDeny, virtual) || deniedMountSource(cfg, policy, virtual) || !(await fillDirectory(cfg.root, virtual, policy)))) {
             throw new ops.FsError(403, "group size scan is disabled for this path");
           }
           while (jobs.foreignAhead(["size", "du"], self, overlaps)) {
@@ -508,7 +509,7 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
     const since = Date.now();
     const freshSince = fresh ? since : undefined;
     const p = scanParts(kind, virtual, freshSince ?? false, since, after, done, origin, fill, fillRun);
-    return jobs.create(kind, `Size of ${path.posix.basename(virtual) || "/"}`, p.run, p.onDrop, p.gate, { params: { path: virtual, requestedPath, fresh, freshSince, since, automatic: !!fill }, origin, owner, onEnd });
+    return jobs.create(kind, `Size of ${path.posix.basename(virtual) || "/"}`, p.run, p.onDrop, p.gate, { params: { path: virtual, requestedPath, fresh, freshSince, since, automatic: !!fill }, origin, owner, onEnd, automaticMountFill: !!fill });
   };
   // An adopted scan runs again under its id, confined again and without `after` (a du client repeats its request once the job is done).
   for (const kind of ["size", "du"] as const) {

@@ -213,26 +213,27 @@ export async function scanAliases(root: string, procMounts: string): Promise<(vi
   return aliasesFor(parseMountInfo(await readMountInfoText(root, procMounts)));
 }
 
-function aliasesFor(table: Map<string, MountInfo>) {
+function aliasesFor(table: Map<string, MountInfo>, backing = false) {
   const points = new Set(table.keys());
   const underRoot = (p: string, base: string) => base === "/" || under(p, base);
   const coordinate = (p: string, m: MountInfo) => path.posix.join(m.fsroot, path.posix.relative(m.mountpoint, p));
+  const key = (m: MountInfo) => backing ? JSON.stringify([m.fstype, m.device, m.fstype === "btrfs" ? "" : m.dev]) : m.dev;
   const devices = new Map<string, MountInfo[]>();
   for (const m of table.values()) {
-    const mounts = devices.get(m.dev) ?? [];
+    const mounts = devices.get(key(m)) ?? [];
     mounts.push(m);
-    devices.set(m.dev, mounts);
+    devices.set(key(m), mounts);
   }
   return (virtual: string) => {
     const source = table.get(mountOf(points, virtual));
     if (!source) return [virtual];
     const at = coordinate(virtual, source);
     const aliases = [virtual];
-    for (const m of devices.get(source.dev) ?? []) {
+    for (const m of devices.get(key(source)) ?? []) {
       if (m === source || !underRoot(at, m.fsroot)) continue;
       const alias = path.posix.join(m.mountpoint, path.posix.relative(m.fsroot, at));
       const visible = table.get(mountOf(points, alias));
-      if (visible?.dev === source.dev && coordinate(alias, visible) === at && !aliases.includes(alias)) aliases.push(alias);
+      if ((backing || (visible && key(visible) === key(source) && coordinate(alias, visible) === at)) && !aliases.includes(alias)) aliases.push(alias);
     }
     return aliases;
   };
@@ -258,6 +259,7 @@ async function mountTableForFill(root: string, procMounts: string): Promise<Fill
 
 export interface FillMountPolicy {
   mounts: FillMount[];
+  sourcePaths(path: string): string[];
   eligible(path: string): boolean;
   identity(path: string): string | undefined;
   mountpoint(path: string): string | undefined;
@@ -276,6 +278,7 @@ export async function fillMountPolicy(root: string, procMounts: string, kubeletP
   const mounts = info.size ? [...info.values()] : await mountTableForFill(root, procMounts);
   const table = new Map(mounts.map((m) => [m.mountpoint, m]));
   const points = new Set(table.keys());
+  const aliases = aliasesFor(info, true);
   const pods = kubeletPodsDir.replace(/\/+$/, "");
   const runtime = (p: string) => isRuntime(p, pods) || !!runtimeParent(p, pods);
   const pathsOutsideRuntime = new Set([...info.values()]
@@ -305,6 +308,7 @@ export async function fillMountPolicy(root: string, procMounts: string, kubeletP
   };
   return {
     mounts: [...eligibleMounts],
+    sourcePaths: (p) => aliases(p).slice(1),
     eligible,
     identity,
     mountpoint: (p: string) => mount(p)?.mountpoint,

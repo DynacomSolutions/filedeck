@@ -14,7 +14,7 @@ export interface MacWatchStore {
   notePending?(items: { path: string; dueAt: number; modify: boolean }[], modifyMs: number): Promise<boolean>;
 }
 
-export interface MacWatchOptions { root: string; procMounts: string; settleMs?: number; reconcileMs?: number; onMountChange?: () => void; kubeletPodsDir?: string; /** every change is published here as well, as well as FSEvents tells it (no entry names for a rename: a lookup tells created from removed) */ bus?: EventBus }
+export interface MacWatchOptions { root: string; procMounts: string; settleMs?: number; reconcileMs?: number; onMountChange?: () => void; onReady?: () => void; kubeletPodsDir?: string; /** every change is published here as well, as well as FSEvents tells it (no entry names for a rename: a lookup tells created from removed) */ bus?: EventBus }
 
 export interface MacWatchStatus {
   running: boolean; ready: boolean; mounts: number; watched: number; covered: number; unsupported: number; aliases: number; unwatched: number; excluded: number;
@@ -120,7 +120,10 @@ export class MacWatch {
       this.mounts = mounts;
       const first = !this.ready;
       this.ready = true;
-      if (first) this.readyAt = Date.now();
+      if (first) {
+        this.readyAt = Date.now();
+        this.o.onReady?.();
+      }
       if (this.o.bus) {
         this.o.bus.ready = this.unwatched.size === 0;
         if (first) this.o.bus.publish({ kind: "ready", scope: "node", ...(this.unwatched.size ? { unwatched: [...this.unwatched].map((p) => this.virtual(p) ?? p) } : {}) });
