@@ -128,5 +128,5 @@ export function NodeStatusCards({ node, sections, label }: { node: string; secti
 
 /** The health of a node (every item of the old Node health view): the content of the Health tab of a node's info panel. */
 export function NodeHealth({ node }: { node: string }) {
-  return <NodeStatusCards node={node} sections={["scans", "watcher", "journal"]} label="Node health" />;
+  return <NodeStatusCards node={node} sections={["scans", "watcher", "journal"]} label={`Health of ${node}`} />;
 }
