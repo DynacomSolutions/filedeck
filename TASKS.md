@@ -563,3 +563,14 @@ ETA: 2026-12-08 12:00 ICT
 |---|---|---|---|---|---|---|---|
 | 297 | Keep /metrics off the public hub port and serve it only on the private metrics port | todo | | | | | Today /metrics is on the hub port when FILEDECK_HUB_METRICS_PORT is unset (server/src/hub.ts about lines 757-759).<br>Fix: 404 on the hub port. Update docs, chart and the VictoriaMetrics scrape path in one change.<br>Test: GET /metrics on the hub port gives 404 with sign-in on and off.<br>Depends on: PR 483 merged. Owner default O3, 17:10 ICT. |
 | 298 | Mac node: add the account lookup route (/api/auth/lookup) to the Rust agent | todo | | | | | The hub can then confirm account access on the Mac node and lift "agent upgrade pending" there for non-root users.<br>Until then presence for agents without the route stays unknown and is allowed only for root-acting callers.<br>Test: the contract test of all agent routes lists the route for Rust and TypeScript.<br>Depends on: PR 483 merged. Owner default O4, later row. |
+
+## 42. Hub HA follow-up checks and test flakes
+Small fixes from the reviews of the hub HA PRs, the Postgres wiring that HA still needs, and the CI tests that fail on main without a product change.
+ETA: 2026-12-09 12:00 ICT
+| ID | Task | Status | Owner | Branch | Depends | ETA | Notes |
+|---|---|---|---|---|---|---|---|
+| 299 | Fix the holders helper test flake in the server (root) CI job | in_progress | claude-20261206-holders-flake | thomas/fix/holders-helper-flake | | 2026-12-06 21:30 ICT | Three holders-helper tests failed on main on 2026-12-06 and passed on rerun.<br>The worker finds the root cause. No retries, skips or longer sleeps. |
+| 300 | Fix the Rust top_consumers_read_stored_sizes_without_a_job test flake on macOS | todo | | | | | Fails at crates/fd-http/tests/watch.rs:163 on rust (macos-latest) on main. Passes on rerun.<br>Find the cause. No retries or skips. |
+| 301 | Auth store: recheck rows in pruneLimits and fix the succeed and reserve deadlock | todo | | | | | From the PR 484 review. The second delete picks rows by ORDER BY and LIMIT, then locks them without a full recheck. A new block can reset a lockout.<br>succeed and a reserve that deletes expired rows can deadlock (40P01). |
+| 302 | Disk history sampler: keep a fault counter that never resets and fix the lock test timers | todo | | | | | From the PR 485 re-check. The skip check in the tick can compare with a stale count after a commit resets it.<br>The test timers never mark a fired timer as done.<br>Remove the extra clearTimeout in the fault path. |
+| 303 | Hub HA wiring: createHub selects the Postgres stores with drain, fence and chart flags | todo | | | 40.294 | | hub.ts still builds the SQLite JobStore. Port overviewHistory to the Postgres disk history, make metricLines async, wire drain and fence.<br>Also: stop() and onStale (PR 482), the PR 470 Lows L2, L5 and L7, and the vault save header (PR 475). |
