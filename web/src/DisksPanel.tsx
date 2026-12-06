@@ -2,7 +2,7 @@ import { CircleCheck, CircleHelp, CircleX, HardDrive, TriangleAlert, X } from "l
 import { useEffect, useId, useRef, type MouseEvent } from "react";
 import useSWR, { SWRConfig } from "swr";
 import { api, fmtDate, fmtSize } from "./api";
-import { diskCapacity, diskCounts, diskPercent, disksUrl, filterDisks, type DiskMount, type DiskNode, type DiskOverview, type DiskState, type DiskTrend, type DisksRoute } from "./disks";
+import { diskCounts, diskErrorMessage, diskPercent, disksUrl, filterDisks, mountState, retryDiskRequest, summariseMac, type CleanupEvent, type DiskMount, type DiskNode, type DiskOverview, type DiskState, type DiskTrend, type DisksRoute, type MacValue } from "./disks";
 import { browserUrl } from "./diskPressure";
 import { Tip } from "./Tooltip";
 import "./disksPanel.css";
@@ -11,7 +11,7 @@ const badges = {
   green: { label: "Green", Icon: CircleCheck },
   amber: { label: "Amber", Icon: TriangleAlert },
   red: { label: "Red", Icon: CircleX },
-  "no data": { label: "No data", Icon: CircleHelp },
+  "no data": { label: "No history", Icon: CircleHelp },
 } satisfies Record<DiskState, { label: string; Icon: typeof CircleCheck }>;
 
 function follow(event: MouseEvent<HTMLAnchorElement>, action: () => void) {
@@ -82,7 +82,7 @@ function MountCard({ mount, node, at, base, onOpen }: {
 }) {
   const heading = useId();
   const percent = diskPercent(mount.percent);
-  const capacity = diskCapacity(mount.percent);
+  const capacity = mountState(mount);
   const { Icon, label } = badges[capacity];
   return (
     <article className="disks-card" aria-labelledby={heading}>
@@ -110,37 +110,58 @@ function MountCard({ mount, node, at, base, onOpen }: {
   );
 }
 
-function RecentCleanup({ node, base }: { node: string; base: string }) {
-  const { data, error } = useSWR(`${base}/api/cleanup/recent?${new URLSearchParams({ node })}`, api.recentCleanup, { shouldRetryOnError: false });
-  let content;
-  if (error) {
-    content = <p className="muted">Cleanup source unavailable.</p>;
-  } else if (!data) {
-    content = <p className="muted">Loading cleanup records…</p>;
-  } else {
-    const unavailable = data.sources.some((source) => !source.available && source.note !== "no cleanup record");
-    const readable = data.sources.some((source) => source.available);
-    const incomplete = data.truncated || data.skipped > 0;
-    const repeats = new Map<string, number>();
-    content = <>
-      {unavailable && <p className="muted">Cleanup source unavailable.</p>}
-      {incomplete && <p className="muted">Cleanup records are incomplete.</p>}
-      {data.events.length ? <ul className="disks-records">{data.events.map((event) => {
-        const key = JSON.stringify(event);
-        const occurrence = (repeats.get(key) ?? 0) + 1;
-        repeats.set(key, occurrence);
-        return <li key={`${occurrence}:${key}`}>
-          <bdi>{event.what}</bdi>
-          <span className="disks-folder-meta">
-            <time dateTime={event.ts}>{fmtDate(Date.parse(event.ts))}</time>
-            <bdi>{event.source}</bdi>
-            <span>{event.bytesFreed === null ? "Size unknown" : `${fmtSize(event.bytesFreed)} freed`}</span>
-          </span>
-        </li>;
-      })}</ul> : !unavailable && !incomplete && <p className="muted">{readable ? "Nothing removed in 24 h." : "No cleanup record."}</p>}
-    </>;
-  }
-  return <><h4>Recently cleaned (24 h)</h4>{content}</>;
+function RecentCleanup({ events, error }: { events: CleanupEvent[] | undefined; error: string | undefined }) {
+  // The hub leaves cleanup out when the caller may not read the whole node.
+  if (!events && !error) return null;
+  const repeats = new Map<string, number>();
+  return <>
+    <h4>Recently cleaned (24 h)</h4>
+    {error && <p className="muted"><bdi>{error}</bdi></p>}
+    {events?.length ? <ul className="disks-records">{events.map((event) => {
+      const key = JSON.stringify(event);
+      const occurrence = (repeats.get(key) ?? 0) + 1;
+      repeats.set(key, occurrence);
+      return <li key={`${occurrence}:${key}`}>
+        <bdi>{event.what}</bdi>
+        <span className="disks-folder-meta">
+          <time dateTime={event.ts}>{fmtDate(Date.parse(event.ts))}</time>
+          <bdi>{event.source}</bdi>
+          <span>{event.bytesFreed === null ? "Size unknown" : `${fmtSize(event.bytesFreed)} freed`}</span>
+        </span>
+      </li>;
+    })}</ul> : !error && <p className="muted">No cleanup events in 24 h.</p>}
+  </>;
+}
+
+function macValue(kind: MacValue, value: number): string {
+  if (kind === "bytes") return fmtSize(Math.max(0, value));
+  if (kind === "flag") return value ? "On" : "Off";
+  return Number.isInteger(value) ? value.toLocaleString() : value.toLocaleString(undefined, { maximumFractionDigits: 2 });
+}
+
+function MacMetrics({ mac }: { mac: NonNullable<DiskNode["mac"]> }) {
+  const summary = summariseMac(mac);
+  return <>
+    <h4>Mac metrics</h4>
+    {!summary ? <p className="muted">No metrics.</p>
+      : "error" in summary ? <p className="muted"><bdi>{summary.error}</bdi></p>
+      : <>
+        {summary.current.length > 0 && <dl className="disks-facts disks-mac">
+          {summary.current.map((row) => <div key={row.label}><dt>{row.label}</dt><dd>{macValue(row.kind, row.value)}</dd></div>)}
+        </dl>}
+        {summary.ranges.length > 0 && <ul className="disks-records disks-mac-ranges">
+          {summary.ranges.map((range) => <li key={`${range.window}:${range.label}`}>
+            <bdi>{range.label}</bdi>
+            <span className="disks-folder-meta">
+              <span>{range.window}</span>
+              <span>Min {macValue(range.kind, range.min)}</span>
+              <span>Max {macValue(range.kind, range.max)}</span>
+              <span>Latest {macValue(range.kind, range.latest)}</span>
+            </span>
+          </li>)}
+        </ul>}
+      </>}
+  </>;
 }
 
 function NodeDisks({ node, at, base, onOpen }: {
@@ -155,8 +176,8 @@ function NodeDisks({ node, at, base, onOpen }: {
       {node.mounts.length > 0 && <div className="disks-mounts">
         {node.mounts.map((mount) => <MountCard key={mount.path} mount={mount} node={node.node} at={at} base={base} onOpen={onOpen} />)}
       </div>}
-      <RecentCleanup node={node.node} base={base} />
-      {node.mac != null && <><h4>Mac metrics</h4><pre>{typeof node.mac === "string" ? node.mac : JSON.stringify(node.mac, null, 2)}</pre></>}
+      <RecentCleanup events={node.cleanup} error={node.cleanupError} />
+      {node.mac != null && <MacMetrics mac={node.mac} />}
     </section>
   );
 }
@@ -205,7 +226,7 @@ function DiskResults({ data, route, base, onFilter, onOpen, nodeAvailable }: Omi
     : shown.length ? null : "No disk data.";
   return <>
     <DiskSummary nodes={nodes} route={route} base={base} onFilter={onFilter} />
-    {incomplete && <p className="muted">{["Incomplete result.", ...limits].join(" ")}</p>}
+    {incomplete && <p className="muted disks-note">{["Incomplete result.", ...limits].join(" ")}</p>}
     {hiddenFailures.map((node) => <p className="disks-error" key={node.node}><bdi>{node.node}</bdi>: <bdi>{node.error}</bdi></p>)}
     {empty && <p className="muted">{empty}</p>}
     {shown.map((node) => <NodeDisks key={node.node} node={node} at={data.at} base={base} onOpen={onOpen} />)}
@@ -221,7 +242,7 @@ export function DisksPanel({ access, ...props }: DisksProps & { access: "root" |
 
 function DiskOverviewPanel({ route, base, onFilter, onOpen, onClose, paused }: DisksProps & { paused: boolean }) {
   const heading = useRef<HTMLHeadingElement>(null);
-  const { data, error } = useSWR(paused ? null : `${base}/api/disks`, api.disks);
+  const { data, error } = useSWR(paused ? null : `${base}/api/disks`, api.disks, { shouldRetryOnError: retryDiskRequest });
   const nodes = data?.nodes ?? [];
   const nodeAvailable = nodes.some((node) => node.node === route.node);
   useEffect(() => { heading.current?.focus({ preventScroll: true }); }, []);
@@ -247,7 +268,7 @@ function DiskOverviewPanel({ route, base, onFilter, onOpen, onClose, paused }: D
         </div>
       </header>
       <div className="view-body" role="region" aria-label="Disk overview" tabIndex={0}>
-        {error && <p role="status">{data ? "The disk overview could not refresh." : "Disk overview unavailable."}</p>}
+        {error && <p role="status">{data ? "The disk overview could not refresh." : diskErrorMessage(error)}</p>}
         {!data && !error && <p role="status">Loading disk overview…</p>}
         {data && <DiskResults data={data} route={route} base={base} onFilter={onFilter} onOpen={onOpen} nodeAvailable={nodeAvailable} />}
       </div>

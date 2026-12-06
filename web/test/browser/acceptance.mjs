@@ -95,11 +95,8 @@ async function installFixture(page, opts = {}) {
     if (opts.tailnetDown) return json({ error: 'tailnet identity unavailable' }, 503, TAILNET_DOWN);
     // opts.nodesBody / opts.lists: a check's own node list and folder listings (by path), answered before the shared fixtures
     if (opts.nodesBody && pathname === '/api/nodes') return json(opts.nodesBody);
-    if (opts.disks && pathname === '/api/disks') return json(opts.disks);
-    if (opts.cleanupRecent && pathname === '/api/cleanup/recent') {
-      const report = opts.cleanupRecent(url.searchParams.get('node'));
-      return report ? json(report) : json({ error: 'agent unavailable' }, 502);
-    }
+    // opts.disksStatus: an error status for /api/disks, with server text that the page must never show
+    if (opts.disks && pathname === '/api/disks') return opts.disksStatus ? json({ error: 'refused for /srv/secret/path' }, opts.disksStatus) : json(opts.disks);
     if (opts.storageGroups && pathname === '/api/groups') return json(opts.storageGroups(url.searchParams.get('node')));
     if (opts.lists?.[url.searchParams.get('path')] && pathname.includes('/api/fs/list')) return json({ path: url.searchParams.get('path'), entries: opts.lists[url.searchParams.get('path')], truncated: false });
     // Sign-in is off unless a check asks for a signed-out or signed-in hub. opts.session ({ out }) lets a check end the
@@ -4780,30 +4777,34 @@ function diskOverviewFixture() {
       ] : [] },
     };
   };
+  // The documented Mac shape: `current` has one value per series, `day` has up to 288 points and `week` up to 336.
+  const macSeries = (metric, count, step, base, swing) => ({ metric, points: Array.from({ length: count }, (_, i) => ({
+    time: at - (count - 1 - i) * step, value: Math.round(base + swing * Math.sin(i / 9)) })) });
+  const mac = {
+    current: [
+      { metric: 'mac_node_vm_admission_free_bytes', time: at, value: 214 * GiB },
+      { metric: 'mac_node_image_cache_total_bytes', time: at, value: 12.5 * GiB },
+      { metric: 'mac_node_vm_admission_enabled', time: at, value: 1 },
+      { metric: 'mac_node_vm_admission_waiting', pod: 'builder-<b>7</b>', time: at, value: 2 },
+    ],
+    day: [macSeries('mac_node_vm_admission_free_bytes', 288, 300_000, 200 * GiB, 30 * GiB), macSeries('mac_node_image_cache_total_bytes', 288, 300_000, 12 * GiB, 2 * GiB)],
+    week: [macSeries('mac_node_vm_admission_free_bytes', 336, 1_800_000, 210 * GiB, 40 * GiB), macSeries('mac_node_image_cache_total_bytes', 336, 1_800_000, 11 * GiB, 3 * GiB)],
+  };
   return { at, omittedNodes: 1, nodes: [
-    { node: nodeName, state: 'ok', omittedMounts: 2, mounts: [mount('/data', '/dev/nvme0n1p2', 86.8, 'no data', 'stored'), mount('/archive', '/dev/sdb1', 82, 'amber')], cleanup: [] },
-    { node: 'macbook-m3-max', state: 'ok', mounts: [mount('/Volumes/Data', '/dev/disk1s2', 64, 'green')], cleanup: [], mac: { 'Cache size': '2 GiB' } },
+    // /data is red by the server's state, /scratch is 86.8% with no history and must not count as red.
+    { node: nodeName, state: 'ok', omittedMounts: 2, cleanup: [], mounts: [
+      mount('/data', '/dev/nvme0n1p2', 86.8, 'red', 'stored'), mount('/archive', '/dev/sdb1', 82, 'amber'), mount('/scratch', '/dev/sdc1', 86.8, 'no data')] },
+    { node: 'macbook-m3-max', state: 'ok', mounts: [mount('/Volumes/Data', '/dev/disk1s2', 64, 'green')], mac,
+      cleanupError: 'cleanup events unavailable', cleanup: [{ ts: '2026-12-05T22:00:00Z', source: 'image-gc', what: 'Cleared <b>test cache</b>', bytesFreed: 1024 ** 3 }] },
+    // A caller who may not read the whole node gets no cleanup field.
+    { node: 'fixture-scoped', state: 'ok', mounts: [mount('/srv', '/dev/sdd1', 40, 'green')] },
     { node: 'fixture-offline', state: 'no data', error: 'Agent unavailable <b>offline</b>', mounts: [], cleanup: [] },
   ] };
 }
 
-function cleanupRecentFixture(node) {
-  if (node === 'fixture-offline') return null;
-  const ts = '2026-12-05T22:00:00Z';
-  const mac = node === 'macbook-m3-max';
-  return {
-    node, windowStartMs: Date.UTC(2026, 11, 5), truncated: mac, skipped: 0,
-    events: mac ? [{ ts, source: 'image-gc', what: 'Cleared <b>test cache</b>', bytesFreed: 1024 ** 3 }] : [],
-    sources: mac ? [
-      { name: 'cache-gc.log', available: true, oldestTs: ts, note: 'sizes are estimates' },
-      { name: 'events.jsonl', available: false, oldestTs: null, note: 'cleanup record unavailable' },
-    ] : [{ name: 'events.jsonl', available: true, oldestTs: null, note: null }],
-  };
-}
-
 async function verifyDisksPanel(browser) {
   const disks = diskOverviewFixture();
-  const fixture = { disks, cleanupRecent: cleanupRecentFixture, lists: { '/data/projects': [entry('/data/projects/report.txt')] } };
+  const fixture = { disks, lists: { '/data/projects': [entry('/data/projects/report.txt')] } };
   const { context, page, diagnostics } = await openPage(browser, { viewport: { width: 360, height: 900 }, fixture });
   const opener = page.getByRole('button', { name: 'Disks', exact: true });
   const panel = page.getByRole('region', { name: 'Disks', exact: true });
@@ -4828,7 +4829,6 @@ async function verifyDisksPanel(browser) {
     await page.keyboard.press('Enter');
     await assertUrl('/disks?state=red');
     await assertMounts(['/data']);
-    await panel.getByText('No history').waitFor();
     await panel.getByText('Incomplete result. Nodes omitted: 1. Mounts omitted: 2.').waitFor();
     await panel.getByText('Agent unavailable <b>offline</b>', { exact: true }).waitFor();
     await page.keyboard.press('Tab');
@@ -4848,8 +4848,12 @@ async function verifyDisksPanel(browser) {
     await panel.getByText('Agent unavailable <b>offline</b>', { exact: true }).waitFor();
     await panel.getByRole('link', { name: 'Clear filters' }).click();
     await assertUrl('/disks');
-    await assertMounts(['/data', '/archive', '/Volumes/Data']);
-    await panel.getByText('Nothing removed in 24 h.').waitFor();
+    await assertMounts(['/data', '/archive', '/scratch', '/Volumes/Data', '/srv']);
+    await panel.getByText('No cleanup events in 24 h.').waitFor();
+    assert.equal(await panel.getByText('No history', { exact: true }).count() >= 1, true, 'a mount at 86.8% with no history shows No history');
+    assert.equal(await panel.locator('.disks-badge[data-capacity="no data"]').count(), 1, 'the no-history mount is neither red nor amber');
+    const scoped = panel.locator('.disks-node').filter({ has: page.getByRole('heading', { name: 'fixture-scoped' }) });
+    assert.equal(await scoped.getByRole('heading', { name: /Recently cleaned/ }).count(), 0, 'a node without cleanup data shows no cleanup section');
     await panel.getByRole('link', { name: '/data/projects' }).click();
     await page.getByRole('row', { name: /report\.txt/ }).waitFor();
     await page.goBack();
@@ -4862,10 +4866,14 @@ async function verifyDisksPanel(browser) {
     await page.goto(new URL('/disks?node=macbook-m3-max', baseURL).href);
     await assertMounts(['/Volumes/Data']);
     await panel.getByText('Cleared <b>test cache</b>', { exact: true }).waitFor();
-    await panel.getByText('Cleanup source unavailable.', { exact: true }).waitFor();
-    await panel.getByText('Cleanup records are incomplete.', { exact: true }).waitFor();
-    assert.equal(await panel.locator('.disks-records b').count(), 0, 'cleanup text never creates markup');
-    await panel.getByText(/Cache size.*2 GiB/s).waitFor();
+    await panel.getByText('cleanup events unavailable', { exact: true }).waitFor();
+    assert.equal(await panel.locator('.disks-records b').count(), 0, 'cleanup and Mac text never create markup');
+    assert.equal(await panel.locator('pre').count(), 0, 'Mac metrics are a summary, not raw JSON');
+    await panel.getByText('Mac metrics', { exact: true }).waitFor();
+    await panel.locator('.disks-mac').getByText('214 GiB').waitFor();
+    await panel.locator('.disks-mac').getByText('On', { exact: true }).waitFor();
+    await panel.locator('.disks-mac-ranges li').first().getByText(/^Min /).waitFor();
+    assert.equal(await panel.locator('.disks-mac-ranges li').count(), 4, 'day and week each give min, max and latest for both series');
     assert.equal(await node.inputValue(), 'macbook-m3-max');
     await page.reload();
     await assertMounts(['/Volumes/Data']);
@@ -4878,7 +4886,7 @@ async function verifyDisksPanel(browser) {
 async function verifyDisksAccessChange(browser) {
   const disks = diskOverviewFixture();
   const fixture = {
-    disks, cleanupRecent: cleanupRecentFixture, account: 'fixture-admin', kind: 'sys', admin: true,
+    disks, account: 'fixture-admin', kind: 'sys', admin: true,
     asRoot: { until: Date.now() + 10 * 60_000 },
   };
   const { context, page } = await openPage(browser, { state: '/disks', fixture });
@@ -4902,7 +4910,7 @@ async function verifyDisksAccessChange(browser) {
     } finally {
       respond();
     }
-    await panel.getByText('Disk overview unavailable.').waitFor();
+    await panel.getByText('Disk overview is not ready. Try again in a moment.').waitFor();
     assert.equal(await panel.locator('.disks-node').count(), 0, 'a failed refresh cannot show the previous access period');
   } finally {
     await context.close();
@@ -4910,7 +4918,7 @@ async function verifyDisksAccessChange(browser) {
 }
 
 async function verifyDisksLayout(browser, width, colorScheme) {
-  const fixture = { disks: diskOverviewFixture(), cleanupRecent: cleanupRecentFixture, account: 'fixture-user' };
+  const fixture = { disks: diskOverviewFixture(), account: 'fixture-user' };
   const viewport = { width, height: width === 360 ? 1120 : 1000 };
   const { context, page } = await openPage(browser, { viewport, colorScheme, state: '/disks', fixture });
   const region = page.getByRole('region', { name: 'Disk overview' });
@@ -4925,8 +4933,8 @@ async function verifyDisksLayout(browser, width, colorScheme) {
     await region.getByRole('link', { name: '/data/projects' }).waitFor();
     await region.getByText('Not stored yet.').first().waitFor();
     await region.getByText('Cleared <b>test cache</b>', { exact: true }).waitFor();
-    await region.getByText('Nothing removed in 24 h.', { exact: true }).waitFor();
-    assert.equal(await region.locator('polyline').count(), 5);
+    await region.getByText('No cleanup events in 24 h.', { exact: true }).waitFor();
+    assert.equal(await region.locator('polyline').count(), 9);
     assert.equal(await region.getByText('Agent unavailable <b>offline</b>', { exact: true }).count(), 1);
     assert.equal(await region.locator('.disks-error b').count(), 0, 'API text never creates markup');
     await fits();
@@ -4938,15 +4946,55 @@ async function verifyDisksLayout(browser, width, colorScheme) {
       await region.getByRole('heading', { name: 'macbook-m3-max' }).scrollIntoViewIfNeeded();
       await region.evaluate((el) => { el.scrollTop = el.scrollHeight; });
       await shot('-details');
-    } else {
+    } else if (width === 1280) {
       const resize = page.getByRole('separator', { name: 'Resize left panel' });
       await resize.focus();
       await page.keyboard.press('End');
       assert.equal(await resize.getAttribute('aria-valuenow'), await resize.getAttribute('aria-valuemax'));
       await fits();
     }
+    if (width !== 768) {
+      // The real Mac shape, a node without cleanup data and active node and state filters.
+      await region.getByRole('heading', { name: 'Mac metrics' }).scrollIntoViewIfNeeded();
+      await shot('-mac');
+      await region.getByRole('heading', { name: 'fixture-scoped' }).scrollIntoViewIfNeeded();
+      await shot('-no-cleanup');
+      await page.goto(new URL(`/disks?node=${nodeName}&state=red`, baseURL).href);
+      await region.getByRole('article').first().waitFor();
+      assert.deepEqual(await region.locator('article h4').allTextContents(), ['/data']);
+      await fits();
+      await shot('-filters');
+    }
   } finally {
     await context.close();
+  }
+}
+
+async function verifyDisksError(browser, width, colorScheme) {
+  const requests = [];
+  const fixture = { disks: diskOverviewFixture(), disksStatus: 403, account: 'fixture-user', requests };
+  const { context, page } = await openPage(browser, { viewport: { width, height: width === 360 ? 800 : 700 }, colorScheme, state: '/disks', fixture });
+  const region = page.getByRole('region', { name: 'Disk overview' });
+  const engine = browser.browserType().name();
+  try {
+    await region.getByText('You do not have access to the disk overview.', { exact: true }).waitFor();
+    assert.equal(await page.getByText('secret').count(), 0, 'server text never reaches the page');
+    const failures = [];
+    await runAxe(page, `Disks 403 at ${width}px in ${colorScheme}`, failures);
+    assert.deepEqual(failures, []);
+    await page.screenshot({ path: resolve(evidenceDir, `disks-${engine}-${width}-${colorScheme}-403.png`), animations: 'disabled' });
+    if (width === 360 && colorScheme === 'light') {
+      await page.waitForTimeout(6500);
+      assert.equal(requests.filter((r) => r.startsWith('/api/disks')).length, 1, 'a refusal is not retried');
+    }
+  } finally {
+    await context.close();
+  }
+  const temporary = await openPage(browser, { viewport: { width, height: 700 }, colorScheme, state: '/disks', fixture: { disks: diskOverviewFixture(), disksStatus: 503, account: 'fixture-user' } });
+  try {
+    await temporary.page.getByText('Disk overview is not ready. Try again in a moment.', { exact: true }).waitFor();
+  } finally {
+    await temporary.context.close();
   }
 }
 
@@ -4955,6 +5003,9 @@ const allChecks = [
   ['Disks panel clears data when root access ends', verifyDisksAccessChange],
   ...['light', 'dark'].flatMap((scheme) => [360, 768, 1280].map((width) => [
     `Disks panel ${width}px ${scheme}`, (browser) => verifyDisksLayout(browser, width, scheme),
+  ])),
+  ...['light', 'dark'].flatMap((scheme) => [360, 1280].map((width) => [
+    `Disks panel error ${width}px ${scheme}`, (browser) => verifyDisksError(browser, width, scheme),
   ])),
   ['connection QR focus with a hidden opener', verifyConnectionQrFocus],
   ...['light', 'dark'].map((scheme) => [`QR image buttons (${scheme})`, (browser) => verifyQrImageButtons(browser, scheme)]),
