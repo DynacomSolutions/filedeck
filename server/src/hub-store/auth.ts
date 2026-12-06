@@ -44,6 +44,7 @@ export type OwnerToken = {
   node: string | null;
   expiresAt: number;
 };
+export type RateRule = "challenge";
 export type RateReservation = { ok: true; id: string } | { ok: false; retryAfterMs: number };
 
 export interface HubAuthStore {
@@ -85,9 +86,14 @@ export interface HubAuthStore {
     consume(name: string, challenge: Buffer): Promise<boolean>;
   };
   limits: {
+    /** Check and count the name and the address together in one transaction, before any verification. */
     reserve(name: string, address: string, family: NameFamily): Promise<RateReservation>;
+    /** Clear the name and give back only the address count of this reservation. Repeating a call changes nothing. */
     succeed(reservationId: string): Promise<void>;
-    take(rule: string, subject: string): Promise<{ ok: true } | { ok: false; retryAfterMs: number }>;
+    /** Count one request in the fixed window of `rule` (only `challenge`). */
+    take(rule: RateRule, subject: string): Promise<{ ok: true } | { ok: false; retryAfterMs: number }>;
+    checkToken(address: string): Promise<{ ok: true } | { ok: false; retryAfterMs: number }>;
+    failToken(address: string): Promise<{ ok: true } | { ok: false; retryAfterMs: number }>;
   };
   /** Mutations commit their events in order. Each reader advances only its own cursor. */
   changes: {
@@ -101,6 +107,8 @@ export interface HubAuthStore {
     /** Check the session, epoch, current admin membership, switch ID and deadline on the writable primary. */
     valid(sessionKey: string, switchId: bigint): Promise<boolean>;
     active(sessionKey: string): Promise<ActiveRootSwitch | undefined>;
+    /** End each switch whose deadline has passed. Publish the ended switch ID. Return how many ended. */
+    expire(): Promise<number>;
   };
   close(): Awaitable<void>;
 }

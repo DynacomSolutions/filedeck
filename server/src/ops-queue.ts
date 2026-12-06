@@ -226,6 +226,7 @@ export class OpQueue {
   private jobs = new Map<string, Job>();
   /** jobs that hold a slot: running and moving, not paused and not waiting for an answer */
   private running = 0;
+  private readonly executions = new Set<Promise<void>>();
   private slotWaiters: { job: Job; wake: () => void }[] = [];
   private readonly me = randomUUID();
   private stopping = false;
@@ -663,7 +664,7 @@ export class OpQueue {
    * Shutdown: stop at the current item boundary (the running item may finish for up to `ms`, then it is aborted), write the live
    * jobs as they stand and hand them over at once (beat 0). Nothing is persisted as canceled: the next hub resumes them.
    */
-  async interrupt(ms = 3000) {
+  async interrupt(ms = 3000, waitForExecutions = false) {
     this.stopping = true;
     this.unwatch?.();
     const liveJobs = () => [...this.jobs.values()].filter((j) => live(j.state));
@@ -677,6 +678,7 @@ export class OpQueue {
     for (const end = Date.now() + ms; this.running > 0 && Date.now() < end; ) await sleep(20);
     for (const j of liveJobs()) j.abort.abort();
     for (const end = Date.now() + 300; this.running > 0 && Date.now() < end; ) await sleep(10);
+    if (waitForExecutions) await Promise.all(this.executions);
     for (const j of liveJobs()) this.save(j);
     this.d.shared?.store.release(this.me);
   }
@@ -692,7 +694,7 @@ export class OpQueue {
       j.startedAt ??= Date.now();
       this.save(j);
       // pump runs from whatever moved the queue (a request, another job ending, the tick): the job runs as its own owner
-      void asOwner(j.user, () => this.exec(j))
+      const execution = asOwner(j.user, () => this.exec(j))
         .catch((e) => {
           if (this.stopping || j.lost) return; // interrupted or taken over: the job is not finished, so it is not recorded as canceled
           const reason: unknown = j.abort.signal.reason;
@@ -717,11 +719,14 @@ export class OpQueue {
             else this.save(j);
             this.prune();
           } finally {
+            this.executions.delete(execution);
             j.closed = true;
             this.release(j);
             this.pump();
           }
         });
+      this.executions.add(execution);
+      void execution.catch((error) => console.error("hub: could not finish operation", error));
     }
   }
 

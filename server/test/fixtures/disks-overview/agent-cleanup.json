@@ -1,0 +1,11 @@
+{
+  "node": "hq0",
+  "windowStartMs": 1796428800000,
+  "events": [
+    {"ts":"2026-12-05T23:50:00Z","source":"sweep","what":"Removed unused scratch data","bytesFreed":4096},
+    {"ts":"2026-12-05T23:30:00Z","source":"journal","what":"Vacuuming done, freed 16.5M of archived journals from /var/log/journal/test.","bytesFreed":17301504}
+  ],
+  "sources": [{"name":"/var/lib/agent-cleanup/events.jsonl","available":true,"oldestTs":"2026-12-05T23:30:00Z","note":null}],
+  "truncated": false,
+  "skipped": 0
+}

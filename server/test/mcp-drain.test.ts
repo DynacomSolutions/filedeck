@@ -47,6 +47,36 @@ test("drain with nothing in flight closes at once, and a second call joins the f
   await sleep(10);
 });
 
+test("HA drain closes MCP SSE cleanly when the shared deadline expires", async (t) => {
+  const b = await boot();
+  t.after(() => b.close());
+  const sid = await rawSession(b);
+  const stream = await fetch(b.url + "/mcp", { headers: hdr(b, sid) });
+  assert.equal(stream.status, 200);
+  assert.match(stream.headers.get("content-type")!, /text\/event-stream/);
+  assert.equal((await fetch(b.url + "/mcp/readyz")).status, 200);
+  let release!: () => void;
+  b.agent.state.hold.set("/api/fs/stat", new Promise<void>((resolve) => { release = resolve; }));
+  const slow = rawPost(b, sid, {
+    jsonrpc: "2.0", id: 2, method: "tools/call",
+    params: { name: "filedeck_stat", arguments: { node: "n", path: "/data/b.txt" } },
+  });
+  t.after(() => {
+    release();
+    slow.sock.destroy();
+  });
+  await until(() => b.agent.state.hits.get("/api/fs/stat") === 1);
+  let expire!: () => void;
+  const draining = b.mcp.drain(new Promise<void>((resolve) => { expire = resolve; }));
+  assert.equal((await fetch(b.url + "/mcp/readyz")).status, 503);
+  assert.equal(b.mcp.sessionCount, 1);
+  expire();
+  assert.ok(await draining, "the drain reports that its deadline expired");
+  assert.equal(await stream.text(), "retry: 1000\n\n");
+  assert.equal(b.mcp.sessionCount, 0);
+  assert.doesNotMatch(slow.got(), /"id":2/);
+});
+
 test("an idle session is closed by the sweep and its watch stops", async (t) => {
   const b = await boot({ mcp: { idleMs: 1200 } });
   t.after(() => b.close());

@@ -6,7 +6,7 @@ import path from "node:path";
 import http from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import type { AddressInfo } from "node:net";
-import { installShutdown } from "../src/shutdown.ts";
+import { installShutdown, runCleanupSteps } from "../src/shutdown.ts";
 import { IndexCache } from "../src/index-cache.ts";
 
 const listen = async (server: http.Server) => {
@@ -119,4 +119,48 @@ test("shutdown with a hold that never ends still exits at the hard limit once th
   } finally {
     clearInterval(keepAlive);
   }
+});
+
+const drainCode = async (cleanup: () => Promise<void> | void, opts: { hold?: () => "forced" | "active" } = {}) => {
+  const server = http.createServer();
+  await listen(server);
+  const keepAlive = setInterval(() => undefined, 1_000);
+  const code = await new Promise<number>((resolve) => installShutdown(server, cleanup, { drainMs: 50, hardMs: 5_000, exit: resolve, ...opts })());
+  clearInterval(keepAlive);
+  return code;
+};
+const quiet = async <T>(fn: () => Promise<T>) => {
+  const original = console.error;
+  console.error = () => undefined;
+  try {
+    return await fn();
+  } finally {
+    console.error = original;
+  }
+};
+
+test("cleanup: mcp.stop rejects, app.close still runs, exit code is 1", async () => {
+  let appClosed = false;
+  const code = await quiet(() => drainCode(() => runCleanupSteps([() => Promise.reject(new Error("mcp stop failed")), () => void (appClosed = true)])));
+  assert.equal(appClosed, true);
+  assert.equal(code, 1);
+});
+
+test("cleanup: app.close rejects, exit code is 1", async () => {
+  let mcpStopped = false;
+  const code = await quiet(() => drainCode(() => runCleanupSteps([() => void (mcpStopped = true), () => Promise.reject(new Error("close failed"))])));
+  assert.equal(mcpStopped, true);
+  assert.equal(code, 1);
+});
+
+test("cleanup: both steps succeed, exit code is 0", async () => {
+  const ran: string[] = [];
+  const code = await drainCode(() => runCleanupSteps([() => void ran.push("mcp"), () => void ran.push("app")]));
+  assert.deepEqual(ran, ["mcp", "app"]);
+  assert.equal(code, 0);
+});
+
+test("cleanup: a forced drain exits 1 even when cleanup succeeds", async () => {
+  const code = await quiet(() => drainCode(() => runCleanupSteps([() => undefined]), { hold: () => "forced" }));
+  assert.equal(code, 1);
 });

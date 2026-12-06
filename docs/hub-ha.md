@@ -173,7 +173,7 @@ Keep the original files, companions and final snapshots. Use an import ledger wi
 - Reserve capacity on the third home node for the surge. With two eligible nodes, a strict anti-affinity rollout waits without evicting a Ready hub.
 - In Postgres mode omit the vault mount, claim template and required same-node affinity. Protect the former claim and PV from GitOps pruning before the change.
 - Keep the SQLite install at one replica with its current PVC and rollout behaviour. Leave node agents as independent workloads, one per node.
-- Require the platform web NetworkPolicy before cutover. It enables `hub.networkPolicy.enabled` after the edge moves to the pod network. [Platform PR 4904](https://github.com/DynacomSolutions/.cluster/pull/4904)
+- Require the platform web NetworkPolicy before cutover. It enables `hub.networkPolicy.enabled` after the edge moves to the pod network. The DynacomSolutions/.cluster repository holds the platform gateway configuration.
 - The draft also admits labelled Agent Runtime clients directly. For HA, route those clients through the authorised gateway and remove the direct web-port exception.
 - Verify that only authorised gateway peers can reach the web port on both HA replicas. Check enforcement on the actual gateway path.
 - The deployment inherits the chart default of `false`. With that default, the MCP policy allows the web and metrics ports from any peer.
@@ -184,12 +184,19 @@ Keep the original files, companions and final snapshots. Use an import ledger wi
 - Use startup probes on the client listeners. Warm `/readyz` must render the shell and check the schema, the connection to the writable pooler and vault reads without writing data.
 - Keep liveness on `/healthz` on the client listener. Use `/mcp/healthz` with the MCP listener enabled. Database failure must not trigger a liveness restart.
 - On SIGTERM, fail readiness immediately and stop taking new work. Close reconnectable streams, stop the sampler, drain in-flight requests and release database resources.
+- Before startup admits requests, SIGTERM cancels listener setup and exits with code 0 after cleanup.
+- If SQLite is migrating the vault, let its synchronous transaction finish before processing SIGTERM. A migration error rolls back the transaction.
 - Use the kubelet grace period as a ceiling. Use no fixed sleep in the drain. Keep the private MCP listener in the same drain sequence.
+- In HA mode, give admitted requests, compares and MCP calls up to 80 s to finish.
+- Send the final SSE reconnect frame when the web drain finishes. Close sockets still open at 85 s and exit by 95 s after SIGTERM.
+- The 5 s preStop hook and the 95 s hard limit leave 20 s of the kubelet grace period.
 
 [Web NetworkPolicy](../k8s/templates/hub-networkpolicy.yaml) · [MCP policy fallback](../k8s/templates/hub-mcp-networkpolicy.yaml#L23) · [Current probes](../k8s/templates/hub.yaml#L277) · [Current drain](../server/src/main.ts#L70) · [Readiness and streams](../server/src/hub-ready.ts#L1)
 
 Extend the route's Envoy Gateway `BackendTrafficPolicy` with cookie consistent hash and active HTTP health checks on `/readyz`.
-Use a host-only, Secure, HttpOnly affinity cookie if the installed policy supports those attributes. Verify the emitted cookie and health check in rendered Envoy config.
+Set `Secure`, `SameSite=Lax` and `Path=/` on the host-only affinity cookie.
+Envoy generates the value and adds `HttpOnly` when it builds the affinity cookie. Verify the response header and the rendered Envoy health check in staging.
+Run `scripts/check-chart-render.sh` with `egctl` v1.10.0 on the path to verify the translated route and health check offline.
 Use a distinct cookie from the sign-in cookie. Verify the browser obtains it before starting a compare and sends it on follow-up calls.
 Check both endpoints from each edge. Exclude a failed endpoint and keep the panic threshold at zero.
 Preserve the platform retries for connection failure and refused streams. Test that a retry can select the other Ready endpoint.
@@ -207,6 +214,21 @@ Preserve existing MCP client peer restrictions, certificate trust and the Servic
 Remove stale leases on drain or expiry. Return the existing session-not-found response when the owner disappears.
 The owner accepts that losing a replica ends its local compare and MCP sessions. Clients restart compare sessions and reinitialise and resubscribe to MCP.
 [Service ports](../k8s/templates/hub.yaml#L544) · [MCP TLS](../server/src/mcp/server.ts#L190) · [Session IDs](../server/src/mcp/server.ts#L383) · [MCP session lookup](../server/src/mcp/server.ts#L598)
+
+HA item 3 defines the `mcp_owners` lease fields once in the store schema. The grant ID, expiry, owner pod UID and grant fingerprint must match this contract.
+The [dispatcher interface](../server/src/mcp/session-owner.ts) takes the owner pod UID and the MCP request.
+
+| Column | Type | Constraint |
+| --- | --- | --- |
+| `session_id` | `text` | Primary key. Generate each ID on the server. |
+| `grant_id` | `text` | Required. Count live sessions by this ID for the grant limit. |
+| `grant_fingerprint` | `text` | Required. Match the grant revision at the owner. |
+| `owner_pod_uid` | `text` | Required. Match the authenticated owner pod. |
+| `expires_at_ms` | `bigint` | Required. Unix time in milliseconds from the writable primary. |
+
+Index expiry, grant ID with expiry, and owner pod UID. Serialise the global and grant capacity checks with each reservation.
+Only rows with expiry greater than database time use capacity. Renewal must match the live row and its previous expiry.
+The table holds lease and capacity state. Keep bearer tokens, endpoints and transports in their respective request or pod state.
 
 ## DNS and ingress
 
@@ -267,6 +289,9 @@ Require a successful checkpoint with no busy readers. Then close the recovery co
 Use immutable source connections for the SQLite backup API.
 Record a SHA-256 digest for each database and each present `-wal`, `-shm` and `-journal` file at the final snapshot.
 Record absent files and verify that the digests and file presence stay the same during the fence.
+The transfer tool records these digests in the manifest. After the import it calls the drain check again and compares the digests. If the fence, a database file or a sidecar changed, it exits with code 2.
+The import compares Postgres with the manifest before it writes. It stops with code 1 and writes nothing if a row conflicts or is unexpected.
+The tool creates its export files, manifest and ledger with mode 0600. It creates a new export directory with mode 0700.
 Hub file jobs retain the lock until the admitted agent mutation returns and SQLite records its checkpoint.
 Jobs pause before the next agent request when the fence closes. The controller reports a pending drain while that work or its checkpoint remains active.
 Use a volume with working SQLite file locks. Restart any hub started in read-only mode after a confirmed return to SQLite writes.
@@ -361,7 +386,7 @@ The warm readiness check must verify the writable pooler and the required schema
 | 4. Disk history store and advisory-lock sampler | `server/src/disk-history.ts`, `server/src/hub.ts` (sampler start and stop), `server/test/disk-history.test.ts` | Item 1 store contract and history schema. |
 | 5. Jobs and push stores | `server/src/job-store.ts`, `server/src/ops-queue.ts`, `server/src/push/`, `server/test/job-store.test.ts`, `server/test/push-*.test.ts` | Item 1 store contract and job and push schemas. |
 | 6. Chart replicas, anti-affinity, PDB, probes and no PVC in Postgres mode | `k8s/values.yaml`, `k8s/templates/hub.yaml`, `k8s/templates/hub-pdb.yaml`, `k8s/templates/vault-pvc.yaml`, `scripts/check-chart-render.sh` | Item 1 configuration contract. Coordinates probe and drain behaviour with item 7. |
-| 7. Gateway cookie policy and drain | `k8s/templates/httproute.yaml`, `k8s/templates/hub-mcp-networkpolicy.yaml`, `server/src/main.ts`, `server/src/hub-ready.ts`, `server/src/mcp/server.ts`, `server/test/shutdown-drain.test.ts`, `server/test/mcp-drain.test.ts` | Existing gateway policy and item 1 schema for MCP ownership. Verify with item 6 chart. |
+| 7. Gateway cookie policy and drain | `k8s/templates/httproute.yaml`, `k8s/templates/hub-mcp-networkpolicy.yaml`, `server/src/main.ts`, `server/src/hub-ready.ts`, `server/src/mcp/server.ts`, `server/test/shutdown-drain.test.ts`, `server/test/mcp-drain.test.ts` | Existing gateway policy and item 3 schema for MCP ownership. Verify with item 6 chart. |
 | 8. Import and reverse-export tool with checksums | `server/src/hub-store-transfer.ts`, `server/test/hub-store-transfer.test.ts` | Item 1 schema and the store mappings from items 2 to 5. Start with SQLite fixtures. |
 | 9. CI two-hub contract job | `.github/workflows/ci.yml`, `server/test/contract/hub-ha.test.ts`, `docs/contract-tests.md` | Item 1 configuration contract to start. Verify both hubs with items 2 to 5 and 7. |
 | 10. Cutover and drain-proof runbook | `docs/hub-ha-runbook.md` | This design to draft. Verify commands and the rehearsal with items 6 to 9 and 11. |
@@ -374,7 +399,6 @@ The warm readiness check must verify the writable pooler and the required schema
 
 ## Open questions
 
-- Does the installed Envoy Gateway policy support all required affinity cookie attributes?
 - Which supported clients need a change to retry another A record after an edge fails?
 - Which SFTP host keys from the SQLite hub must the Postgres hubs pin?
 

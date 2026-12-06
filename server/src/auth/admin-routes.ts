@@ -76,31 +76,49 @@ const listCounts = (list: readonly Link[], mode: TailnetMode): boolean =>
 
 const NO_ADMIN_LEFT = "this would leave no administrator who can sign in";
 
+/** What `wouldLockOut` needs to know of one virtual account. `signIn`: it has a password, a key or a tailnet link that counts. */
+export type LockoutAccount = { name: string; admin: boolean; hasPassword: boolean; keys: number; linked: boolean };
+export type LockoutChange = { name: string; admin?: boolean; password?: null; keysLeft?: number; links?: readonly Link[]; deleted?: true };
+
+/**
+ * The rule of `lockOut` on plain data, so the SQLite and the Postgres stores share it. Only when FILEDECK_ADMINS is empty: system
+ * administrators come from there, and no screen can take them away.
+ */
+export function wouldLockOut(systemAdmins: number, all: readonly LockoutAccount[], mode: TailnetMode, change: LockoutChange): boolean {
+  if (systemAdmins > 0) return false;
+  return !all.some((a) => {
+    if (a.name !== change.name) return a.admin && (a.hasPassword || a.keys > 0 || a.linked);
+    if (change.deleted) return false;
+    const admin = change.admin ?? a.admin;
+    const password = change.password === null ? false : a.hasPassword;
+    const keys = change.keysLeft ?? a.keys;
+    const linked = change.links ? listCounts(change.links, mode) : a.linked;
+    return admin && (password || keys > 0 || linked);
+  });
+}
+
 /**
  * Whether `change` to the virtual account `change.name` would leave no administrator who can sign in (a virtual account with the admin
  * flag and a password, a key, or a tailnet link that counts for `mode`: docs/superpowers/specs/2026-11-18-tailscale-sign-in-design.md,
- * decision 7; no link counts with no source, and only a login link with the headers source). Only when FILEDECK_ADMINS is empty: system
- * administrators come from there, and no screen can take them away. `password: null` removes the password, `keysLeft` is how many keys it
- * keeps, `links` the tailnet links it keeps, `deleted` removes the account. Read from the store as it is now, so the caller runs it in the
- * same store transaction as the write, with no `await` between them.
+ * decision 7; no link counts with no source, and only a login link with the headers source). `password: null` removes the password,
+ * `keysLeft` is how many keys it keeps, `links` the tailnet links it keeps, `deleted` removes the account. Read from the store as it is
+ * now, so the caller runs it in the same store transaction as the write, with no `await` between them.
  */
 export function lockOut(
   cfg: Config,
   accounts: Accounts,
   links: Pick<TailnetLinks, "counts">,
   mode: TailnetMode,
-  change: { name: string; admin?: boolean; password?: null; keysLeft?: number; links?: readonly Link[]; deleted?: true },
+  change: LockoutChange,
 ): boolean {
   if (cfg.admins.length > 0) return false;
-  return !accounts.list().some((a) => {
-    if (a.name !== change.name) return a.admin && (a.passwordHash !== null || accounts.keys(a.name).length > 0 || links.counts("virt", a.name, mode));
-    if (change.deleted) return false;
-    const admin = change.admin ?? a.admin;
-    const password = change.password === null ? false : a.passwordHash !== null;
-    const keys = change.keysLeft ?? accounts.keys(a.name).length;
-    const linked = change.links ? listCounts(change.links, mode) : links.counts("virt", a.name, mode);
-    return admin && (password || keys > 0 || linked);
-  });
+  return wouldLockOut(cfg.admins.length, accounts.list().map((a) => ({
+    name: a.name,
+    admin: a.admin,
+    hasPassword: a.passwordHash !== null,
+    keys: accounts.keys(a.name).length,
+    linked: links.counts("virt", a.name, mode),
+  })), mode, change);
 }
 
 /** A refusal decided inside a store transaction: thrown there (so it rolls back) and answered with this status and text. */

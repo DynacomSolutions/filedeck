@@ -15,6 +15,7 @@ import { PostgresConnection, readPostgresFile, type HubStoreConfig } from "./hub
 
 export interface Config {
   mode: "agent" | "hub";
+  hubHaDrain?: boolean;
   hubStore?: HubStoreConfig;
   sqliteFenceFile?: string;
   host: string | undefined;
@@ -59,6 +60,9 @@ export interface Config {
   /** agent: no fill scan starts while the V8 heap is above this percentage of its limit (FILEDECK_GROUPS_FILL_PAUSE_HEAP_PERCENT, default 50; 0 = off) */
   groupsFillPauseHeapPercent: number;
   victoriaMetricsUrl?: string;
+  vmQueryUrl?: string;
+  vlogsQueryUrl?: string;
+  diskAgentCleanup?: boolean;
   maxUpload: number;
   /** Largest text file the editor will open or save (bytes) */
   maxEdit: number;
@@ -455,6 +459,7 @@ export function loadConfig(env = process.env): Config {
   if (!Number.isInteger(mcpSessionsPerGrant) || mcpSessionsPerGrant < 1 || mcpSessionsPerGrant > 256) throw new Error("FILEDECK_MCP_SESSIONS_PER_GRANT must be between 1 and 256");
   return {
     mode,
+    hubHaDrain: mode === "hub" && env.FILEDECK_HUB_HA_DRAIN === "1",
     hubStore: mode === "hub" ? hubStoreSettings(env) : undefined,
     sqliteFenceFile,
     host: env.FILEDECK_HOST || undefined,
@@ -482,6 +487,9 @@ export function loadConfig(env = process.env): Config {
     groupsFillGapMs: nonNegativeSetting(env, "FILEDECK_GROUPS_FILL_GAP_MS", 2000),
     groupsFillBudgetMs: nonNegativeSetting(env, "FILEDECK_GROUPS_FILL_BUDGET_MS", 15 * 60_000),
     groupsFillPauseHeapPercent: nonNegativeSetting(env, "FILEDECK_GROUPS_FILL_PAUSE_HEAP_PERCENT", 50),
+    vmQueryUrl: mode === "hub" ? env.FILEDECK_VM_QUERY_URL?.trim() || undefined : undefined,
+    vlogsQueryUrl: mode === "hub" ? env.FILEDECK_VLOGS_QUERY_URL?.trim() || undefined : undefined,
+    diskAgentCleanup: mode === "hub" && env.FILEDECK_DISK_AGENT_CLEANUP === "on",
     victoriaMetricsUrl: mode === "hub" ? env.FILEDECK_VICTORIA_METRICS_URL?.trim() || undefined : undefined,
     maxUpload: Number(env.FILEDECK_MAX_UPLOAD ?? 1024 ** 4),
     maxEdit: Number(env.FILEDECK_MAX_EDIT ?? 5 * 1024 * 1024),
