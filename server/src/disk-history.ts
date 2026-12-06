@@ -8,16 +8,15 @@ import { DAY, MAX_HISTORY_POINTS, type DiskHistoryConfig } from "./disk-history-
 import type { Mount } from "./mounts.ts";
 import { prometheusLabel } from "./size-gauges.ts";
 
-const HOUR = 3600_000;
+export const HOUR = 3600_000;
 const MAX_FILESYSTEMS_PER_NODE = 200;
 const RUNTIME_PSEUDO_FILESYSTEMS = new Set([
   "tmpfs", "overlay", "nsfs", "shm", "ramfs", "proc", "sysfs", "cgroup", "cgroup2", "devtmpfs", "squashfs",
 ]);
 
-type Capacity = Pick<Mount, "mountpoint" | "device" | "total" | "used" | "free" | "unreachable" | "aliases">;
+export type Capacity = Pick<Mount, "mountpoint" | "device" | "total" | "used" | "free" | "unreachable" | "aliases">;
 type Reading = Pick<Capacity, "total" | "used" | "free"> & { time: number; high: number };
-type GaugeReading = Pick<Capacity, "mountpoint" | "device" | "total" | "used"> & { node: string; high: number };
-type NodeSample = { node: string; mounts: Capacity[] };
+export type NodeSample = { node: string; mounts: Capacity[] };
 
 export function readCapacities(input: unknown): Capacity[] {
   if (!input || typeof input !== "object" || !("mounts" in input) || !Array.isArray(input.mounts)) throw new Error("invalid mounts answer");
@@ -33,9 +32,13 @@ export function readCapacities(input: unknown): Capacity[] {
   }));
 }
 
-function highUsage(m: Capacity, previous: boolean, cfg: DiskHistoryConfig): number {
+export function highUsage(m: Capacity, previous: boolean, cfg: DiskHistoryConfig): number {
   const percent = m.used / m.total * 100;
   return Number(percent >= cfg.highPercent || (previous && percent > cfg.clearPercent));
+}
+
+export function rawCutoff(at: number): number {
+  return Math.floor((at - 7 * DAY) / HOUR) * HOUR;
 }
 
 export function historyTime(value: string | undefined): number {
@@ -96,7 +99,15 @@ export class DiskHistoryStore {
   }
 
   private rawCutoff(at: number): number {
-    return Math.floor((at - 7 * DAY) / HOUR) * HOUR;
+    return rawCutoff(at);
+  }
+
+  /** Collect and record one cycle if it is due. This store has one local writer, so no claim is needed. */
+  async sampleCycle(at: number, collect: () => Promise<NodeSample[]>): Promise<boolean> {
+    const last = this.lastCycle();
+    if (last !== undefined && at - last < this.cfg.intervalMs) return false;
+    this.record(at, await collect());
+    return this.lastCycle() === at;
   }
 
   record(at: number, batch: NodeSample[]) {
@@ -195,26 +206,44 @@ export class DiskHistoryStore {
   }
 
   metricLines(nodes: ReadonlySet<string>): string[] {
-    const rows = (this.db.prepare("SELECT node, mountpoint, device, total, used, high FROM disk_fs WHERE time IS NOT NULL ORDER BY node, mountpoint").all() as unknown as GaugeReading[])
-      .filter((r) => nodes.has(r.node));
-    const gauges: [string, string, (r: GaugeReading) => number][] = [
-      ["used_bytes", "Used bytes on the filesystem", (r) => r.used],
-      ["total_bytes", "Total bytes on the filesystem", (r) => r.total],
-      ["used_ratio", "Share of the filesystem used", (r) => r.used / r.total],
-      ["alert", "1 while filesystem use is high, else 0", (r) => r.high],
-    ];
-    return gauges.flatMap(([name, help, value]) => {
-      const metric = `filedeck_fs_${name}`;
-      const label = prometheusLabel;
-      return [`# HELP ${metric} ${help}`, `# TYPE ${metric} gauge`, ...rows.map((r) =>
-        `${metric}{node="${label(r.node)}",mount="${label(r.mountpoint)}",device="${label(r.device)}"} ${value(r)}`,
-      )];
-    });
+    const rows = (this.db.prepare("SELECT node, mountpoint, device, total, used, high FROM disk_fs WHERE time IS NOT NULL ORDER BY node, mountpoint").all() as unknown as GaugeReading[]);
+    return gaugeLines(rows.filter((r) => nodes.has(r.node)));
   }
 }
 
+export type GaugeReading = Pick<Capacity, "mountpoint" | "device" | "total" | "used"> & { node: string; high: number };
+
+/** Render the filesystem gauges. Both store backends share this, so their metrics stay identical. */
+export function gaugeLines(rows: GaugeReading[]): string[] {
+  const gauges: [string, string, (r: GaugeReading) => number][] = [
+    ["used_bytes", "Used bytes on the filesystem", (r) => r.used],
+    ["total_bytes", "Total bytes on the filesystem", (r) => r.total],
+    ["used_ratio", "Share of the filesystem used", (r) => r.used / r.total],
+    ["alert", "1 while filesystem use is high, else 0", (r) => r.high],
+  ];
+  return gauges.flatMap(([name, help, value]) => {
+    const metric = `filedeck_fs_${name}`;
+    const label = prometheusLabel;
+    return [`# HELP ${metric} ${help}`, `# TYPE ${metric} gauge`, ...rows.map((r) =>
+      `${metric}{node="${label(r.node)}",mount="${label(r.mountpoint)}",device="${label(r.device)}"} ${value(r)}`,
+    )];
+  });
+}
+
+/** What the sampler needs from a store. The SQLite and Postgres stores both fit. */
+export interface SamplerStore {
+  lastCycle(): number | undefined | Promise<number | undefined>;
+  sampleCycle(at: number, collect: () => Promise<NodeSample[]>): boolean | Promise<boolean>;
+  /** Start any background work the store needs to sample (the Postgres lock loop). */
+  activate?(): void;
+  /** Stop that work and release what it holds. Call this before the store closes. */
+  deactivate?(): Promise<void>;
+  /** The state of the advisory lock, for stores that elect one sampler. */
+  leadership?(): { held: boolean; takeovers: number };
+}
+
 interface SamplerOptions {
-  store: DiskHistoryStore;
+  store: SamplerStore;
   intervalMs: number;
   nodes: string[];
   read: (node: string, signal: AbortSignal) => Promise<Capacity[] | undefined>;
@@ -223,25 +252,53 @@ interface SamplerOptions {
   log?: (reason: unknown) => void;
 }
 
+class SkipCycle extends Error {}
+
+/** Wait this long after a failed store read, before the next try. */
+const STORE_RETRY_MS = 5000;
+
 export class DiskSampler {
   private readonly timer = new Deadline(() => this.run());
   private readonly abort = new AbortController();
   private readonly now: () => number;
+  private readonly started: number;
   private pending?: Promise<void>;
+  private arming = false;
+  private seen?: number;
 
   constructor(private readonly o: SamplerOptions) {
     this.now = o.now ?? Date.now;
+    this.started = this.now();
   }
 
   start() {
-    if (this.pending || this.timer.due !== undefined || this.abort.signal.aborted) return;
+    if (this.pending || this.arming || this.timer.due !== undefined || this.abort.signal.aborted) return;
+    this.o.store.activate?.();
     this.schedule(0);
   }
 
   private schedule(minDelay: number) {
-    const last = this.o.store.lastCycle() ?? -Infinity;
-    const delay = Math.max(minDelay, last + this.o.intervalMs - this.now());
-    this.timer.set(Date.now() + delay);
+    const arm = (last: number | undefined) => {
+      this.arming = false;
+      if (this.abort.signal.aborted) return;
+      if (last !== undefined) this.seen = last;
+      const delay = Math.max(minDelay, (last ?? -Infinity) + this.o.intervalMs - this.now());
+      this.timer.set(Date.now() + delay);
+    };
+    this.arming = true;
+    let last: ReturnType<SamplerStore["lastCycle"]>;
+    try {
+      last = this.o.store.lastCycle();
+    } catch (e) {
+      last = Promise.reject(e);
+    }
+    // Keep a synchronous store synchronous: a caller can rely on the timer being set when start returns.
+    if (!(last instanceof Promise)) return arm(last);
+    last.then(arm, (e) => {
+      this.o.log?.(e);
+      this.arming = false;
+      if (!this.abort.signal.aborted) this.timer.set(Date.now() + STORE_RETRY_MS);
+    });
   }
 
   private run() {
@@ -254,32 +311,63 @@ export class DiskSampler {
 
   async sample(at = this.now()) {
     const { signal } = this.abort;
-    const last = this.o.store.lastCycle();
-    if (signal.aborted || !this.o.writer() || (last !== undefined && at - last < this.o.intervalMs)) return;
-    const replies = await Promise.all(this.o.nodes.map(async (node) => {
-      try {
-        const mounts = await this.o.read(node, signal);
-        return mounts ? { node, mounts } : null;
-      } catch {
-        // Offline, timed out or unusable answer. Continue sampling the other nodes.
-        return null;
-      }
-    }));
     if (signal.aborted || !this.o.writer()) return;
     const limited: string[] = [];
-    const batch = replies.filter((r): r is NodeSample => r !== null).map(({ node, mounts }) => {
-      if (mounts.length <= MAX_FILESYSTEMS_PER_NODE) return { node, mounts };
-      limited.push(`${node} (${mounts.length})`);
-      const ordered = [...mounts].sort((a, b) => a.mountpoint.localeCompare(b.mountpoint) || a.device.localeCompare(b.device));
-      return { node, mounts: ordered.slice(0, MAX_FILESYSTEMS_PER_NODE) };
-    });
-    this.o.store.record(at, batch);
+    try {
+      const done = await this.o.store.sampleCycle(at, async () => {
+        const replies = await Promise.all(this.o.nodes.map(async (node) => {
+          try {
+            const mounts = await this.o.read(node, signal);
+            return mounts ? { node, mounts } : null;
+          } catch {
+            // Offline, timed out or unusable answer. Continue sampling the other nodes.
+            return null;
+          }
+        }));
+        if (signal.aborted || !this.o.writer()) throw new SkipCycle();
+        return replies.filter((r): r is NodeSample => r !== null).map(({ node, mounts }) => {
+          if (mounts.length <= MAX_FILESYSTEMS_PER_NODE) return { node, mounts };
+          limited.push(`${node} (${mounts.length})`);
+          const ordered = [...mounts].sort((a, b) => a.mountpoint.localeCompare(b.mountpoint) || a.device.localeCompare(b.device));
+          return { node, mounts: ordered.slice(0, MAX_FILESYSTEMS_PER_NODE) };
+        });
+      });
+      if (done) this.seen = at;
+    } catch (e) {
+      if (!(e instanceof SkipCycle)) throw e;
+      return;
+    }
     if (limited.length) this.o.log?.(`capped at ${MAX_FILESYSTEMS_PER_NODE} filesystems per node: ${limited.join(", ")}`);
+  }
+
+  /** Sampler metrics: the lock state (Postgres only) and the seconds since the last committed cycle on any hub. */
+  metricLines(): string[] {
+    const lines: string[] = [];
+    const lock = this.o.store.leadership?.();
+    if (lock) {
+      lines.push(
+        "# HELP filedeck_disk_sampler_lock_held 1 while this hub holds the disk sampler lock, else 0", "# TYPE filedeck_disk_sampler_lock_held gauge",
+        `filedeck_disk_sampler_lock_held ${lock.held ? 1 : 0}`,
+        "# HELP filedeck_disk_sampler_takeovers_total Times this hub took the disk sampler lock", "# TYPE filedeck_disk_sampler_takeovers_total counter",
+        `filedeck_disk_sampler_takeovers_total ${lock.takeovers}`,
+      );
+    }
+    const gap = Math.max(0, this.now() - (this.seen ?? this.started)) / 1000;
+    lines.push(
+      "# HELP filedeck_disk_sampler_gap_seconds Seconds since the last committed disk sample cycle (on any hub)", "# TYPE filedeck_disk_sampler_gap_seconds gauge",
+      `filedeck_disk_sampler_gap_seconds ${gap}`,
+    );
+    return lines;
   }
 
   async stop() {
     this.abort.abort();
     this.timer.clear();
     await this.pending;
+    try {
+      await this.o.store.deactivate?.();
+    } catch (e) {
+      this.o.log?.(e);
+    }
   }
 }
