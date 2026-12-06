@@ -4796,9 +4796,9 @@ function diskOverviewFixture() {
       mount('/data', '/dev/nvme0n1p2', 86.8, 'red', 'stored'), mount('/archive', '/dev/sdb1', 82, 'amber'), mount('/scratch', '/dev/sdc1', 86.8, 'no data')] },
     { node: 'macbook-m3-max', state: 'ok', mounts: [mount('/Volumes/Data', '/dev/disk1s2', 64, 'green')], mac,
       cleanupError: 'cleanup events unavailable', cleanup: [{ ts: '2026-12-05T22:00:00Z', source: 'image-gc', what: 'Cleared <b>test cache</b>', bytesFreed: 1024 ** 3 }] },
-    // A caller who may not read the whole node gets no cleanup field.
-    { node: 'fixture-scoped', state: 'ok', mounts: [mount('/srv', '/dev/sdd1', 40, 'green')] },
-    { node: 'fixture-offline', state: 'no data', error: 'Agent unavailable <b>offline</b>', mounts: [] },
+    // A caller who may not read the whole node gets an empty cleanup list.
+    { node: 'fixture-scoped', state: 'ok', cleanup: [], mounts: [mount('/srv', '/dev/sdd1', 40, 'green')] },
+    { node: 'fixture-offline', state: 'no data', cleanup: [], error: 'Agent unavailable <b>offline</b>', mounts: [] },
   ] };
 }
 
@@ -4849,11 +4849,12 @@ async function verifyDisksPanel(browser) {
     await panel.getByRole('link', { name: 'Clear filters' }).click();
     await assertUrl('/disks');
     await assertMounts(['/data', '/archive', '/scratch', '/Volumes/Data', '/srv']);
-    await panel.getByText('No cleanup events in 24 h.').waitFor();
+    await panel.getByText('No cleanup events to show.').first().waitFor();
     assert.equal(await panel.getByText('No history', { exact: true }).count() >= 1, true, 'a mount at 86.8% with no history shows No history');
     assert.equal(await panel.locator('.disks-badge[data-capacity="no data"]').count(), 1, 'the no-history mount is neither red nor amber');
     const scoped = panel.locator('.disks-node').filter({ has: page.getByRole('heading', { name: 'fixture-scoped' }) });
-    assert.equal(await scoped.getByRole('heading', { name: /Recently cleaned/ }).count(), 0, 'a node without cleanup data shows no cleanup section');
+    await scoped.getByText('No cleanup events to show.', { exact: true }).waitFor();
+    assert.equal(await panel.getByText('No cleanup events in 24 h.').count(), 0, 'an empty cleanup list never claims that nothing was cleaned');
     await panel.getByRole('link', { name: '/data/projects' }).click();
     await page.getByRole('row', { name: /report\.txt/ }).waitFor();
     await page.goBack();
@@ -4933,7 +4934,7 @@ async function verifyDisksLayout(browser, width, colorScheme) {
     await region.getByRole('link', { name: '/data/projects' }).waitFor();
     await region.getByText('Not stored yet.').first().waitFor();
     await region.getByText('Cleared <b>test cache</b>', { exact: true }).waitFor();
-    await region.getByText('No cleanup events in 24 h.', { exact: true }).waitFor();
+    assert.equal(await region.getByText('No cleanup events to show.', { exact: true }).count(), 3, 'every node without cleanup events shows the neutral text');
     assert.equal(await region.locator('polyline').count(), 9);
     assert.equal(await region.getByText('Agent unavailable <b>offline</b>', { exact: true }).count(), 1);
     assert.equal(await region.locator('.disks-error b').count(), 0, 'API text never creates markup');
@@ -4954,11 +4955,13 @@ async function verifyDisksLayout(browser, width, colorScheme) {
       await fits();
     }
     if (width !== 768) {
-      // The real Mac shape, a node without cleanup data and active node and state filters.
+      // The real Mac shape, a node with an empty cleanup list and active node and state filters.
       await region.getByRole('heading', { name: 'Mac metrics' }).scrollIntoViewIfNeeded();
-      await shot('-mac');
-      await region.getByRole('heading', { name: 'fixture-scoped' }).evaluate((el) => el.scrollIntoView({ block: 'start' }));
-      await shot('-no-cleanup');
+      // Each shot is one node card, so the shots differ even when the panel is scrolled to its end.
+      const nodeShot = (name, suffix) => region.locator('.disks-node').filter({ has: page.getByRole('heading', { name, exact: true }) })
+        .screenshot({ path: resolve(evidenceDir, `disks-${engine}-${width}-${colorScheme}${suffix}.png`), animations: 'disabled' });
+      await nodeShot('macbook-m3-max', '-mac');
+      await nodeShot('fixture-scoped', '-no-cleanup');
       await page.goto(new URL(`/disks?node=${nodeName}&state=red`, baseURL).href);
       await region.getByRole('article').first().waitFor();
       assert.deepEqual(await region.locator('article h4').allTextContents(), ['/data']);
