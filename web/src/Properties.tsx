@@ -11,6 +11,7 @@ import { GitSection } from "./GitUi";
 import { Dropdown } from "./Dropdown";
 import { PrDiffSection } from "./PrDiff";
 import { NodeHealth } from "./NodeHealth";
+import { ViewLede } from "./TechnicalGlossary";
 
 type PropsTab = "details" | "git" | "permissions" | "health";
 const PROP_TABS: { id: PropsTab; label: string }[] = [
@@ -337,7 +338,10 @@ export function PropertiesPanel({ node, path, entry, onChanged, onStatus, gitTic
       )}
       {nodeRoot && (
         <section id={`${tabBase}-health-panel`} className="props-tabpanel" role="tabpanel" aria-labelledby={`${tabBase}-health-tab`} tabIndex={0} hidden={activeTab !== "health"}>
-          {activeTab === "health" && <NodeHealth node={node} />}
+          {activeTab === "health" && <>
+            <ViewLede>Check size scans, the watcher and the event journal on this node.</ViewLede>
+            <NodeHealth node={node} />
+          </>}
         </section>
       )}
       {p && p.type !== "other" && (
