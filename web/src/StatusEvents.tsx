@@ -9,6 +9,7 @@ import { CHANGE_KINDS, changesUrl, type StatusRoute } from "./statusRoute";
 const RECONNECT_MS = 3000;
 const STREAM_LEASE_MS = 5 * 60_000;
 const SAMPLE_MS = 150;
+const ANNOUNCE_MS = 4000;
 
 const kindLabels: Record<string, string> = {
   noaccess: "No access",
@@ -22,6 +23,10 @@ function ChangeFeed({ url }: { url: string }) {
   const [paused, setPaused] = useState(false);
   const [rows, setRows] = useState<ChangeRow[]>([]);
   const [message, setMessage] = useState("Connecting…");
+  const [streamError, setStreamError] = useState("");
+  const [announcement, setAnnouncement] = useState({ count: 0, batch: 0 });
+  const displayed = useRef<ChangeRow[]>([]);
+  const newEvents = useRef(0);
   const cursor = useRef<string | undefined>(undefined);
   const pending = useRef<ChangeRow[]>([]);
   const nextId = useRef(0);
@@ -35,7 +40,17 @@ function ChangeFeed({ url }: { url: string }) {
     const flush = () => {
       const batch = pending.current;
       pending.current = [];
-      if (batch.length) setRows((previous) => appendChanges(previous, batch));
+      if (!batch.length) return;
+      const lastId = displayed.current.at(-1)?.id ?? 0;
+      const next = appendChanges(displayed.current, batch);
+      newEvents.current += next.filter((event) => event.id > lastId && CHANGE_KINDS.some((kind) => kind === event.kind)).length;
+      displayed.current = next;
+      setRows(next);
+    };
+    const announce = () => {
+      const count = newEvents.current;
+      newEvents.current = 0;
+      if (count) setAnnouncement((last) => ({ count, batch: last.batch + 1 }));
     };
     const connect = async () => {
       if (stopped || current || retry !== undefined || document.hidden) return;
@@ -55,22 +70,28 @@ function ChangeFeed({ url }: { url: string }) {
           reconnect = !r.ok && r.status >= 500;
           if (current === controller) {
             const error = await r.json().catch(() => null) as { error?: string } | null;
-            if (current === controller) setMessage(error?.error ?? `Change stream unavailable (HTTP ${r.status}).`);
+            if (current === controller) {
+              setMessage("");
+              setStreamError(error?.error ?? `Change stream unavailable (HTTP ${r.status}).`);
+            }
           }
           return;
         }
         if (current !== controller) return;
         setMessage("Live");
+        setStreamError("");
         live = true;
         await readChanges(r.body, (event) => {
           if (current !== controller) return;
           if (event.cursor && event.kind !== "lagged") cursor.current = event.cursor;
           if (event.kind === "offline" || event.kind === "error") {
             live = false;
-            setMessage(event.kind === "offline" ? "Node offline. Waiting for its stream…" : event.error ?? "The node refused the stream.");
+            setMessage(event.kind === "offline" ? "Node offline. Waiting for its stream…" : "");
+            setStreamError(event.kind === "error" ? event.error ?? "The node refused the stream." : "");
           } else if (!live && event.cursor && event.kind !== "lagged") {
             live = true;
             setMessage("Live");
+            setStreamError("");
           }
           if (event.kind === "ping") return;
           if (live && event.kind !== "lagged") received = true;
@@ -111,24 +132,38 @@ function ChangeFeed({ url }: { url: string }) {
     };
     document.addEventListener("visibilitychange", visible);
     const sample = setInterval(flush, SAMPLE_MS);
+    const announcements = setInterval(announce, ANNOUNCE_MS);
     void connect();
     return () => {
       stopped = true;
       disconnect();
       clearInterval(sample);
+      clearInterval(announcements);
       document.removeEventListener("visibilitychange", visible);
     };
   }, [url, paused]);
 
+  const clear = () => {
+    pending.current = [];
+    displayed.current = [];
+    newEvents.current = 0;
+    setRows([]);
+    setAnnouncement((last) => ({ ...last, count: 0 }));
+  };
+
   return (
     <>
+      <div className="sr-only" role="log" aria-label="New file and folder events" aria-relevant="additions">
+        {announcement.count > 0 && <span key={announcement.batch}>{announcement.count} new {announcement.count === 1 ? "event" : "events"}</span>}
+      </div>
       <div className="status-event-toolbar">
         <p role="status">{paused ? "Paused" : message}</p>
         <button type="button" onClick={() => setPaused(!paused)}>{paused ? "Resume" : "Pause"}</button>
-        <button type="button" onClick={() => { pending.current = []; setRows([]); }}>Clear</button>
+        <button type="button" onClick={clear}>Clear</button>
       </div>
+      {streamError && !paused && <p className="status-message" role="alert">{streamError}</p>}
       <p className="status-subtitle">Showing {rows.length} of up to {CHANGE_ROW_LIMIT} recent events</p>
-      {rows.length === 0 && <p className="status-message">No events received.</p>}
+      {rows.length === 0 && <p className="status-message" role="status">No events received.</p>}
       <ul className="status-rows status-event-list" aria-label="Recent change events">
         {rows.filter((event, i, all) => !(event.kind === "noaccess" && all[i + 1]?.kind === "noaccess")).reverse().map((event) => (
           <li className="status-row status-event" key={event.id} title={event.kind === "noaccess" ? "You do not have access to this" : undefined}>
@@ -148,9 +183,9 @@ export function StatusEvents({ route, navigate }: { route: StatusRoute; navigate
   const [draft, setDraft] = useState({ prefix: route.prefix ?? "", glob: route.glob ?? "" });
   const url = route.node ? changesUrl(route.node, route) : null;
   return (
-    <section className="status-section" aria-labelledby="status-events-title">
-      <div className="status-section-head"><div><h2 id="status-events-title">Live events</h2><p>File and folder changes from one node.</p></div></div>
-      {!url ? <p className="status-message">Select a node to open its event stream.</p> : <>
+    <div className="status-section">
+      <p>File and folder changes from one node.</p>
+      {!url ? <p className="status-message" role="status">Select a node to open its event stream.</p> : <>
         <form className="status-filters" onSubmit={(e) => {
           e.preventDefault();
           navigate({ ...route, prefix: draft.prefix.trim() || undefined, glob: draft.glob.trim() || undefined });
@@ -170,6 +205,6 @@ export function StatusEvents({ route, navigate }: { route: StatusRoute; navigate
         {/* the watcher and the journal feed this stream: their health is shown here */}
         <NodeStatusCards node={route.node!} sections={["watcher", "journal"]} label="Watcher and journal health" />
       </>}
-    </section>
+    </div>
   );
 }

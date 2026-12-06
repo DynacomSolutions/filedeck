@@ -29,7 +29,7 @@ export function NodeScans({ status }: Card) {
   const full = own.filter((root) => root.fullScan).length;
   const lastScan = Math.max(0, ...scanned.map((root) => root.scannedAt ?? 0));
   return (
-    <section className="status-card" aria-label="Size scans">
+    <section className="status-card">
       <h3>Size scans</h3>
       <dl className="status-facts">
         <div><dt>First full scan</dt><dd>{full === own.length ? "Complete for all listed roots" : `${full} of ${own.length} roots fully scanned`}</dd></div>
@@ -54,7 +54,7 @@ export function NodeWatcher({ status }: Card) {
   const unwatched = [...new Set([...watcher.unwatchedPaths, ...watcher.coverage.filter((mount) => mount.state === "unwatched").map((mount) => mount.path)])];
   const uncertain = watcher.coverage.filter((mount) => mount.state === "unknown" && !mount.restricted);
   return (
-    <section className="status-card" aria-label="Watcher">
+    <section className="status-card">
       <h3>Watcher</h3>
       <dl className="status-facts">
         <div><dt>{watcher.kind === "fanotify" ? "Fanotify" : "Native watcher"}</dt><dd>{watcher.running ? watcher.ready ? "On" : "Starting or degraded" : "Off"}</dd></div>
@@ -78,7 +78,7 @@ export function NodeWatcher({ status }: Card) {
 export function NodeJournal({ status }: Card) {
   const { journal } = status;
   return (
-    <section className="status-card" aria-label="Event journal">
+    <section className="status-card">
       <h3>Event journal</h3>
       <dl className="status-facts">
         <div><dt>Stream</dt><dd>{journal.serving ? "Available" : "Unavailable"}</dd></div>
@@ -109,10 +109,10 @@ type NodeSection = "scans" | "watcher" | "journal";
 export function NodeStatusCards({ node, sections, label }: { node: string; sections: readonly NodeSection[]; label: string }) {
   const { entry, error, isLoading, hasData } = useNodeStatus(node);
   return (
-    <section className="status-node" aria-label={label}>
+    <section className="status-node" aria-label={`${label} on ${node}`}>
       {isLoading && <p role="status">Loading {label.toLowerCase()}…</p>}
-      {error && <p role="status" className="status-message">{error.message}{hasData && " Showing the last available data."}</p>}
-      {hasData && !entry && <p className="status-message">No accessible nodes.</p>}
+      {error && <p role="alert" className="status-message">{error.message}{hasData && " Showing the last available data."}</p>}
+      {hasData && !entry && <p className="status-message" role="status">No accessible nodes.</p>}
       {entry?.state === "available" && <>
         <p className="status-subtitle">Updated <StatusTime at={entry.status.sampledAt} /></p>
         <div className="status-node-grid">
@@ -121,7 +121,7 @@ export function NodeStatusCards({ node, sections, label }: { node: string; secti
           {sections.includes("journal") && <NodeJournal status={entry.status} />}
         </div>
       </>}
-      {entry && entry.state !== "available" && <p className="status-message">{entry.state === "unsupported" ? "This agent does not provide node health yet." : entry.reason ?? "Node health is unavailable."}</p>}
+      {entry && entry.state !== "available" && <p className="status-message" role="status">{entry.state === "unsupported" ? "This agent does not provide node health yet." : entry.reason ?? "Node health is unavailable."}</p>}
     </section>
   );
 }

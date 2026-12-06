@@ -803,7 +803,15 @@ async function verifyFolderHistory(browser) {
   const { context, page } = await openPage(browser, { state });
   try {
     const decode = () => page.evaluate(() => JSON.parse(new URL(location.href).searchParams.get('s') || 'null'));
+    const path = (folder) => `/files/~${nodeName}${folder}`;
+    await page.waitForURL((url) => url.pathname === path('/work'));
+    const entries = await page.evaluate(() => history.length);
     const start = await decode();
+    assert.equal(start.t.k[0].p, undefined, 'the active location is represented only in the path');
+    assert.equal(start.t.k[0].n, undefined);
+    assert.equal(start.t.k[1].p, '/', 'the layout keeps the other location');
+    await page.getByRole('separator', { name: 'Resize workspace panels 1 and 2' }).waitFor();
+    await page.getByRole('region', { name: 'Properties of tracked.txt' }).getByRole('heading', { name: 'Properties of tracked.txt' }).waitFor();
     const selectedPath = (wire) => wire?.t?.k?.find((leaf) => leaf.i === 'p1')?.s;
     const secondaryPath = (wire) => wire?.t?.k?.find((leaf) => leaf.i === 'p2')?.s;
     assert.equal(selectedPath(start), tracked, 'initial primary selection should be encoded');
@@ -816,17 +824,31 @@ async function verifyFolderHistory(browser) {
     await page.keyboard.press('Home');
     const selectedFolder = await decode();
     assert.equal(selectedPath(selectedFolder), '/work/subdir', 'Home should select the first row, the folder');
+    assert.equal(await page.evaluate(() => history.length), entries, 'selection replaces the redirected entry');
     await page.keyboard.press('Enter');
-    await page.waitForFunction(() => JSON.parse(new URL(location.href).searchParams.get('s') || 'null')?.t?.k?.[0]?.p === '/work/subdir');
+    await page.waitForURL((url) => url.pathname === path('/work/subdir'));
+    await page.waitForFunction(() => document.title.startsWith('/work/subdir · '));
+    assert.equal(await page.evaluate(() => history.length), entries + 1, 'opening a folder pushes one entry');
     await page.goBack();
-    await page.waitForFunction((path) => JSON.parse(new URL(location.href).searchParams.get('s') || 'null')?.t?.k?.[0]?.p === path, '/work');
+    await page.waitForURL((url) => url.pathname === path('/work'));
+    await page.waitForFunction(() => document.title.startsWith('/work · '));
     const restored = await decode();
     assert.equal(selectedPath(restored), '/work/subdir', 'Back should restore prior primary selection/cursor');
     assert.equal(secondaryPath(restored), plain, 'Back should preserve secondary panel selection');
     await page.goForward();
-    await page.waitForFunction(() => JSON.parse(new URL(location.href).searchParams.get('s') || 'null')?.t?.k?.[0]?.p === '/work/subdir');
+    await page.waitForURL((url) => url.pathname === path('/work/subdir'));
+    await page.waitForFunction(() => document.title.startsWith('/work/subdir · '));
     const forwarded = await decode();
     assert.equal(secondaryPath(forwarded), plain, 'Forward should preserve secondary panel state');
+    const copied = await openPage(browser, { state: page.url() });
+    try {
+      await copied.page.getByRole('grid', { name: /^Files in \/work\/subdir on / }).waitFor();
+      await copied.page.reload();
+      await copied.page.getByRole('grid', { name: /^Files in \/work\/subdir on / }).waitFor();
+      assert.equal(copied.page.url(), page.url());
+    } finally {
+      await copied.context.close();
+    }
   } finally {
     await context.close();
   }
@@ -1399,7 +1421,8 @@ async function verifyWindowTabs(browser) {
     await popup.locator('.fp').first().waitFor({ state: 'visible', timeout: 15000 });
     assert.equal(await popup.locator('.fp').count(), 1, 'the new window shows only the popped-out panel');
     const state = JSON.parse(new URL(popup.url()).searchParams.get('s'));
-    assert.equal(state.t.p, '/work/docs', 'the address of the new window names the panel folder');
+    assert.equal(new URL(popup.url()).pathname, `/files/~${nodeName}/work/docs`);
+    assert.equal(state.t.p, undefined);
     assert.equal(await page.locator('.fp').count(), 2, 'the source window gave the panel up');
     assert.equal(await page.locator('.fp[data-fp="p2"]').count(), 0, 'the popped-out panel left the source window');
     assert.equal(await popup.locator('.fp-row').getByRole('button', { name: 'Pop out to new window' }).count(), 0, 'the only panel of a window cannot be popped out');
@@ -2287,7 +2310,7 @@ async function verifyVirtualAccount(browser) {
     const fixture = { account: 'fixture-guest', kind: 'virt', roots: [share], requests: [] };
     const { context, page } = await openPage(browser, { colorScheme: scheme, state: '/', fixture });
     try {
-      await page.waitForFunction((p) => JSON.parse(new URL(location.href).searchParams.get('s') || 'null')?.t?.p === p, share, { timeout: 10000 });
+      await page.waitForFunction((p) => location.pathname.endsWith(p), share, { timeout: 10000 });
       // the address bar's last folder menu is the one of the granted folder
       await page.locator('.fp').first().getByRole('button', { name: `Folders in ${share}`, exact: true }).waitFor({ state: 'visible', timeout: 8000 });
       // above the granted folder the account has no access: up is disabled, as at /
@@ -2318,15 +2341,15 @@ async function verifyVirtualAccount(browser) {
       };
       await go('/');
       await page.waitForTimeout(300);
-      assert.equal(await page.evaluate(() => JSON.parse(new URL(location.href).searchParams.get('s') || 'null')?.t?.p), share, `"/" stays in the granted folder (${scheme})`);
+      assert.equal(new URL(page.url()).pathname, `/files/~${nodeName}${share}`, `"/" stays in the granted folder (${scheme})`);
       await go(`${nodeName}:/`);
       const offer = panel.getByRole('button', { name: `Open ${share}`, exact: true });
       await offer.waitFor({ state: 'visible', timeout: 8000 });
       await panel.getByRole('alert').filter({ hasText: 'You have no access to this folder.' }).waitFor({ state: 'visible' });
-      assert.equal(await page.evaluate(() => JSON.parse(new URL(location.href).searchParams.get('s') || 'null')?.t?.p), '/', 'no silent redirect');
+      assert.equal(new URL(page.url()).pathname, `/files/~${nodeName}/`, 'no silent redirect');
       await runAxe(page, `virtual account, no access (${scheme})`, failures);
       await offer.click();
-      await page.waitForFunction((p) => JSON.parse(new URL(location.href).searchParams.get('s') || 'null')?.t?.p === p, share, { timeout: 8000 });
+      await page.waitForFunction((p) => location.pathname.endsWith(p), share, { timeout: 8000 });
       await offer.waitFor({ state: 'detached', timeout: 8000 }); // the offer goes once the home folder is listed
     } finally {
       await context.close();
@@ -2360,7 +2383,7 @@ async function verifyVirtualAccount(browser) {
         await page.evaluate((v) => sessionStorage.setItem('fixture-seed-swr', v), seed);
         fixture.requests.length = 0;
         await page.goto(new URL('/', baseURL).toString(), { waitUntil: 'domcontentloaded' });
-        await page.waitForFunction((p) => JSON.parse(new URL(location.href).searchParams.get('s') || 'null')?.t?.p === p, share, { timeout: 10000 });
+        await page.waitForFunction((p) => location.pathname.endsWith(p), share, { timeout: 10000 });
         await page.getByRole('tree', { name: 'Navigation' }).getByRole('treeitem', { name: share }).waitFor({ state: 'visible' });
         await page.waitForTimeout(500);
         const bad = fixture.requests.filter((r) => r.includes('/api/mounts') || (r.includes('/api/fs/list?') && new URLSearchParams(r.slice(r.indexOf('?'))).get('path') === '/'));
@@ -3737,7 +3760,7 @@ async function verifyGroupedStorage(browser, width, scheme) {
     await button.click();
     await chart.waitFor();
     // it is a panel of the app: next to the file panel, at the app address, never another page
-    assert.equal(new URL(page.url()).pathname, '/');
+    assert.equal(new URL(page.url()).pathname, '/views/storage');
     assert.equal(await panelCount(), 2);
     assert.equal(views().length, 1);
     assert.equal(state().t.k.length, 2, 'the view sits in a split with the file panel');
@@ -3793,7 +3816,8 @@ async function verifyGroupedStorage(browser, width, scheme) {
     await details.getByRole('heading', { name: 'Projects' }).waitFor();
     // the view's node, colour mode and slice are options of the panel: they replace the history entry, never add one
     assert.equal(await page.evaluate(() => history.length), entries);
-    assert.deepEqual(views()[0].vw, { k: 'storage', n: 'Studio', m: 'write', s: JSON.stringify(['Studio', 'disk0', 'Projects', false]) });
+    assert.equal(new URL(page.url()).pathname, '/views/storage/~Studio');
+    assert.deepEqual(views()[0].vw, { k: 'storage', m: 'write', s: JSON.stringify(['Studio', 'disk0', 'Projects', false]) });
     assert.ok(requests.includes('/api/groups?node=Studio'));
     // a group with a folder opens it in a file panel next to the view
     await details.getByRole('button', { name: /Open \/data\/projects in a file panel/ }).click();
@@ -3801,7 +3825,8 @@ async function verifyGroupedStorage(browser, width, scheme) {
     const leaves = [];
     const collect = (t) => (t.k ? t.k.forEach(collect) : leaves.push(t));
     collect(state().t);
-    assert.ok(leaves.some((leaf) => leaf.n === 'Studio' && leaf.p === '/data/projects' && !leaf.vw), 'the folder is open in a file panel');
+    assert.equal(new URL(page.url()).pathname, '/files/~Studio/data/projects');
+    assert.ok(leaves.some((leaf) => leaf.i === state().a && !leaf.vw), 'the folder is open in the active file panel');
     if (width !== 390) {
       // three panels: the storage panel is narrow. Its header stays on one line, the mode buttons on one row, the chart fills the panel
       // and no ring label is cut in the middle of a word
@@ -3874,7 +3899,7 @@ async function verifyGroupedStorage(browser, width, scheme) {
       await page.goto(href);
       await details.getByRole('heading', { name: 'Projects' }).waitFor();
       const redirected = new URL(page.url());
-      assert.equal(redirected.pathname, '/');
+      assert.equal(redirected.pathname, '/views/storage/~Studio');
       assert.equal(await panelCount(), 1, 'the view opens alone: no file panel is added');
       assert.equal(await selector.inputValue(), 'Studio');
       assert.equal(await mode('Write pressure').getAttribute('aria-pressed'), 'true');
@@ -4036,7 +4061,16 @@ async function verifyJobsStatus(browser) {
       await page.getByRole('button', { name: 'Open jobs and status' }).click();
       const title = panel('jobs').getByRole('heading', { name: 'Job status' });
       await title.waitFor();
-      assert.equal(new URL(page.url()).pathname, '/', 'a panel of the app, never another page');
+      assert.equal(new URL(page.url()).pathname, '/views/jobs');
+      await page.waitForFunction(() => document.title.startsWith('Job status · '));
+      const scan = status.jobs[0];
+      status.jobs[0] = { ...scan, state: 'done', finishedAt: Date.now() };
+      try {
+        await page.locator('.sr-only[role="status"]').filter({ hasText: 'Scan /work finished.' }).waitFor({ state: 'attached' });
+      } finally {
+        status.jobs[0] = scan;
+      }
+      assert.equal(await panel('jobs').getByRole('heading', { level: 2 }).count(), 1);
       const job = page.getByRole('button', { name: 'Scan /work' });
       await job.focus();
       await job.press('Enter');
@@ -4060,6 +4094,8 @@ async function verifyJobsStatus(browser) {
       assert.equal(await healthTab.getAttribute('aria-selected'), 'true');
       assert.equal(await page.locator('[data-view]').count(), 0, 'no Node health panel');
       await expectText(page, 'Not stored yet');
+      await page.waitForFunction(() => document.title.startsWith('Node health · '));
+      assert.equal(await page.getByRole('region', { name: /^Properties of / }).getByRole('heading', { level: 2 }).count(), 1);
       await page.getByText('Dropped readers').scrollIntoViewIfNeeded();
       await runAxe(page, 'node health tab ' + size, failures);
       if (stamp) await page.screenshot({ path: resolve(evidenceDir, `status-node-info-health-${size}-${stamp}.png`), animations: 'disabled' });
@@ -4077,12 +4113,16 @@ async function verifyJobsStatus(browser) {
       await page.getByLabel('Entry type').selectOption('file');
       await expectText(page, '/work/report.log');
       assert.deepEqual((await streamState()).query, { node: nodeName, prefix: '/work', glob: '*.log', kind: 'modify', type: 'file' });
-      assert.deepEqual(viewLeaf('events'), { k: 'events', n: nodeName, p: '/work', g: '*.log', c: 'modify', e: 'file' });
+      assert.equal(new URL(page.url()).pathname, `/views/events/~${nodeName}`);
+      assert.deepEqual(viewLeaf('events'), { k: 'events', p: '/work', g: '*.log', c: 'modify', e: 'file' });
       await page.reload();
       await expectText(page, '/work/report.log');
       assert.equal(await page.getByLabel('Glob').inputValue(), '*.log');
       assert.equal(await page.getByLabel('Kind').inputValue(), 'modify');
       await audit('events', 'events');
+      await page.waitForFunction(() => document.title.startsWith('Live events · '));
+      assert.equal(await panel('events').getByRole('heading', { level: 2 }).count(), 1);
+      await panel('events').getByRole('log', { name: 'New file and folder events' }).getByText('3 new events').waitFor({ state: 'attached' });
       const streamsBeforeSkip = await page.evaluate(() => window.statusStreams.length);
       const skip = page.getByRole('link', { name: 'Skip to file panels' });
       await skip.focus();
@@ -4097,7 +4137,7 @@ async function verifyJobsStatus(browser) {
       await panel('events').getByRole('button', { name: 'Pause' }).click();
       assert.equal((await streamState()).aborted, true);
       await panel('events').getByRole('button', { name: 'Clear' }).click();
-      await expectText(page, 'No events received.');
+      await panel('events').getByRole('status').filter({ hasText: 'No events received.' }).waitFor();
       await panel('events').getByRole('button', { name: 'Resume' }).click();
       await expectText(page, '/work/report.log');
       assert.equal((await streamState()).query.since, 'fixture:3');
@@ -4124,7 +4164,10 @@ async function verifyJobsStatus(browser) {
       await panel('storage').getByRole('tab', { name: 'Disk pressure' }).click();
       assert.equal(await panel('storage').getByRole('tab', { name: 'Disk pressure' }).getAttribute('aria-selected'), 'true');
       assert.equal(viewLeaf('storage').b, 'disk', 'the tab is in the address');
-      await panel('storage').getByRole('heading', { name: 'Disk pressure' }).first().waitFor();
+      await page.waitForFunction(() => document.title.startsWith('Disk pressure · '));
+      await panel('storage').getByRole('status').filter({ hasText: 'Select a node to open its live disk view.' }).waitFor();
+      await panel('storage').getByRole('heading', { name: 'Storage', exact: true }).waitFor();
+      assert.equal(await panel('storage').getByRole('heading', { level: 2 }).count(), 1);
       await audit('storage', 'disk');
       await page.reload();
       await panel('storage').getByRole('tab', { name: 'Disk pressure', selected: true }).waitFor();
@@ -4138,10 +4181,10 @@ async function verifyJobsStatus(browser) {
         ['/status/' + nodeName + '/disk/nvme0n1?top=5&consumer=process', 'storage', { n: nodeName, b: 'disk', d: 'nvme0n1', t: 5, x: 'process' }],
         ['/status?section=disk', 'storage', { b: 'disk' }],
       ];
-      for (const [href, kind, options] of landings) {
+      for (const [href, kind, { n: node, ...options }] of landings) {
         await page.goto(new URL(href, baseURL).href);
         await panel(kind).waitFor();
-        assert.equal(new URL(page.url()).pathname, '/', href);
+        assert.equal(new URL(page.url()).pathname, `/views/${kind}${node ? '/~' + node : ''}`, href);
         assert.deepEqual(viewLeaf(kind), { k: kind, ...options }, href);
         assert.equal(await page.locator('[data-view]').count(), 1, href + ': the view opens');
         if (stamp) await page.screenshot({ path: resolve(evidenceDir, `status-old-link-${kind}-${size}-${stamp}.png`), animations: 'disabled' });
@@ -4426,10 +4469,7 @@ async function verifyConnectionQr(browser, colorScheme) {
       new URL(response.url()).pathname === `/api/nodes/${nodeName}/api/fs/list` && response.ok());
     await page.goto(mountedDevice.href);
     await folderReply;
-    await page.waitForFunction((name) => {
-      const state = new URL(location.href).searchParams.get('s');
-      return state && JSON.parse(state).t.n === name && JSON.parse(state).t.p === '/work';
-    }, nodeName);
+    await page.waitForURL((url) => url.pathname === `/filedeck/devices/~${nodeName}/files/~${nodeName}/work`);
     await page.getByRole('button', { name: 'Share server' }).click();
     assert.equal(await share.getByRole('textbox', { name: 'URL' }).inputValue(), new URL('/filedeck/', baseURL).href);
     assert.equal(new URL(page.url()).pathname, '/filedeck/connections/share/server');
