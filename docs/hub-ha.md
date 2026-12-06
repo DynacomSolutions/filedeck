@@ -61,7 +61,13 @@ Import vault, auth, disk history, jobs and Web Push. Record each absent source f
 
    The Postgres vault store has no drain of its own. The wiring item must add a drain for this requirement: it must stop vault writes at the fence and let in-flight writes finish.
 
-   A hub never deletes a vault row it cannot decrypt (a wrong or new `FILEDECK_VAULT_KEY`). It hides the row and logs one line when more than three rows fail. No table holds a key check value, so a wrong key is found by that log line until a later migration adds one.
+   A hub never deletes a vault row it cannot decrypt (a wrong or new `FILEDECK_VAULT_KEY`). Both vault stores (SQLite and Postgres) behave the same way. A lookup skips the row. Each store logs one line, once per process, when more than three rows fail. No table holds a key check value, so a wrong key is found by that log line until a later migration adds one.
+
+   A hidden row is skipped in a lookup. A hidden file row does not block the file-ID match or the folder entry above it. The list still shows the row, marked `undecryptable`, and Settings says "Cannot decrypt, forget it". The list never decrypts it and never shows plaintext. A forget by ID, path or "forget all" removes it. The file menu action "Forget saved password" removes it too.
+
+   A save refuses to replace a row the hub cannot decrypt. It fails with a clear error (`VaultKeyMismatch`) and keeps the old row. The proxy still serves the response, but it does not save the typed password. It logs one line per row, once per process (the row ID only, no path, key or password). On a follower pod the writer returns status 422 with the code `VaultKeyMismatch`. The follower maps it back to the same error, so the proxy behaves the same on every pod. Forget the entry first to save a new one. The Postgres upsert also changes a row only when the ciphertext is still the one it read, so a save from another hub is never lost.
+
+   Rolling-update caveat: a hub from before this change deletes a row it cannot decrypt in SQLite mode. It also ignores `ifCreated` on a forget, so a late 401 can remove a password that another hub saved again. During a rolling update, keep the same `FILEDECK_VAULT_KEY` on all pods. Mixed-version pods then do not meet an undecryptable row.
 
 ## Postgres storage and migration
 
@@ -121,6 +127,15 @@ Apply migrations with one controlled migrator. Use additive changes while adjace
 Use transactions for vault updates, auth changes, root expiry and job claims. Assign each job claim an increasing fencing value.
 Match the fencing value on every update. Wait for a confirmed checkpoint before resuming operations with external file side effects.
 An ambiguous file operation needs reconciliation against the source and destination before any retry.
+
+The Postgres job store (`server/src/hub-store/postgres-jobs.ts`) applies these rules as follows:
+
+- **Lease time.** A hub measures the lease of each live job with a monotonic clock, from the moment before the last committed write that took or renewed that row (a heartbeat or a claim). A new job starts its clock when the hub makes it, before its insert. A read, a claim that took nothing and a late commit do not renew it. A hub that holds no live job has no lease to keep, so it can start a job after any idle time. The hub starts no new item for a job, and aborts its agent requests, at 80% of the lease of that job. A live write of the owner that changes no row (another hub took the job, or the row is gone) ends the lease of that job at once, and the queue refuses the job even when other jobs of the hub still renew.
+- **Running mark.** The queue waits until the database holds the "running" mark of an item before it starts the file work of that item. It starts no item while queued writes wait. A store in a file has written the mark already. One kind of item does not wait: a delete or a trash (`runRemove` in `server/src/ops-queue.ts`) never waits for the mark, so it can start before the insert of its job commits. This is safe because a repeated delete or trash changes nothing more: a retry that finds nothing (a 404) counts as done.
+- **Closed fence.** A closed fence stops every write to Postgres, also the writes that were queued before it closed. The queue keeps them and writes them when the fence opens.
+- **Time limits.** Each database call has a client limit of 8 s and a server limit (`SET LOCAL statement_timeout` and `lock_timeout`, set for each transaction, so a pooler accepts them), and the connection uses TCP keepalive. The job routes wait 3 s for a load, then answer from the copy that the hub holds. A hub with no copy answers 503 with `Retry-After`. The tick checks the lease before it waits for the database.
+- **Inserts.** Only the hub that made a job may insert its row. A stale owner can only update a row that it still owns. A finished job that a peer pruned or dismissed is not inserted again. A new job whose insert committed after a read began is not counted as pruned, so its finish still reaches the table. A cancel clear and a release name the owner and the fence.
+- **Open items.** (1) The push store has no per-call limit. (2) The flush has no drain of in-flight writes and no gate check between the fallback transactions, which requirement 10 needs. (3) Every tick reads the whole table, with the job params, once each 1 s (queue) or 5 s (idle watch). Item 9 measures this.
 Read session and epoch validity from the writable primary. Capture the account kind, credential or binding, and epoch before verification.
 Recheck that snapshot in the session insert transaction. Reject issuance if the account changed during verification.
 A slower verifier can use an epoch compare-and-set if all relevant hub credential and account-kind changes invalidate its snapshot.
@@ -160,8 +175,9 @@ The cluster Postgres and PgBouncer set no `tcp_keepalives_*`, `tcp_user_timeout`
 To bound this, the lock connection sets `idle_session_timeout` and `idle_in_transaction_session_timeout` on its own session after it connects. The value is the larger of 3 x the retry interval and 15 s. These settings are user-settable, so the runtime role needs no extra grant.
 A live holder runs a bounded `SELECT pg_backend_pid()` every 5 s, so its session is never idle for that long. Postgres ends a silent session itself, also behind a session-mode PgBouncer. The takeover time after a power loss is then at most 15 s plus one retry interval, not 2 h 11 min.
 The hub treats a session that the server ended as lost: it clears the held flag, writes nothing and connects again. If the settings cannot be applied, the hub does not take the lock.
-Session pooling is required. In transaction pooling the lock would belong to a random server connection. The ping checks that the backend pid does not change and drops the lock if it does.
-A hub that a write fence holds read-only releases the lock and does not take it again until the fence ends. A write that runs longer than 60 s drops the connection, which rolls back the cycle and releases the lock. An error of SQLSTATE class 25 or 42 during a write also drops the connection, so the other hub takes over.
+Session pooling is required (`pool_mode = session`). A transaction pooler can leak the lock: the lock stays on a server connection that goes back to the pool, so the next hub cannot take it until that server connection ends. The ping checks that the backend pid does not change and drops the lock if it does.
+The constructor rejects an `idleTimeoutMs` below 2 x `retryMs`, because one late ping would then end a live holder's session and move the lock.
+A hub that a write fence holds read-only releases the lock and does not take it again until the fence ends. A write that runs longer than 60 s drops the connection, which rolls back the cycle and releases the lock. An error of SQLSTATE class 25 or 42 during a write also drops the connection, so the other hub takes over. The hub then waits 2^n x the retry interval before its next try (n counts the failures in a row), up to 60 s, so a persistent error does not move the lock every 5 s. A committed write resets the wait. The lock logs one line for each change of SQLSTATE.
 A hub that holds the lock checks it on each try. A hub that is not the holder keeps trying and takes over within one try after the lock is free.
 The holder reads the last cycle, makes bounded agent calls, and then writes raw points, rollups, retention and the cycle marker in one transaction on the lock connection.
 The transaction checks `pg_locks` for the lock and re-reads the last cycle before it writes. Connection loss rolls back the cycle. A lost lock skips the cycle, so no write can follow a loss.
@@ -301,10 +317,10 @@ Keep the database and sidecars together. Abort the cutover through the confirmed
 After you confirm that SQLite can write again, recover any hot journal and run `PRAGMA wal_checkpoint(TRUNCATE)` on each store with retained WAL frames.
 Require a successful checkpoint with no busy readers. Then close the recovery connections, publish the fence again and repeat the drain.
 Use immutable source connections for the SQLite backup API.
-Record a SHA-256 digest for each database and each present `-wal`, `-shm` and `-journal` file at the final snapshot.
+Record a SHA-256 digest for each database and each present `-wal`, `-shm` and `-journal` file at the final snapshot. The tool compares the digests of the database, `-wal` and `-journal`. It does not compare `-shm`, because SQLite makes and changes that index file for any reader and it holds no durable data.
 Record absent files and verify that the digests and file presence stay the same during the fence.
-The transfer tool records these digests in the manifest. After the import it calls the drain check again and compares the digests. If the fence, a database file or a sidecar changed, it exits with code 2.
-The import compares Postgres with the manifest before it writes. It stops with code 1 and writes nothing if a row conflicts or is unexpected.
+The transfer tool records these digests in the manifest. After the import it calls the drain check again and compares the digests. If the fence, a database file or a sidecar changed, it exits with code 2. It also checks the fence before each ledger entry, so a fence that opens during the import stops the import at the next table and not only at the end. Data already inserted stays in Postgres. The ledger shows how far the import went, and the next run starts from the new fence state.
+The import compares Postgres with the manifest before it writes. It stops with code 1 and writes nothing if a row conflicts or is unexpected. A `--dry-run` that finds a conflicting or unexpected row exits with code 1 too, and writes nothing.
 The tool creates its export files, manifest and ledger with mode 0600. It creates a new export directory with mode 0700.
 Hub file jobs retain the lock until the admitted agent mutation returns and SQLite records its checkpoint.
 Jobs pause before the next agent request when the fence closes. The controller reports a pending drain while that work or its checkpoint remains active.

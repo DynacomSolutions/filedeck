@@ -8,6 +8,7 @@ import { DISK_CYCLE_LOCK } from "./schema.ts";
 import type { PostgresConnection } from "./settings.ts";
 
 const HOUR = 3600_000;
+const MAX_BACKOFF_MS = 60_000;
 
 type Range = NonNullable<ReturnType<typeof historyRange>>;
 
@@ -15,6 +16,12 @@ type Range = NonNullable<ReturnType<typeof historyRange>>;
 function sanitized(error: unknown): Error {
   const code = (error as { code?: unknown } | null)?.code;
   return new Error(`FileDeck Postgres disk sampler failed${typeof code === "string" && /^[A-Z0-9]{5}$/.test(code) ? ` (${code})` : ""}`);
+}
+
+/** The wait before the next try: the retry interval, doubled for each write failure of class 25 or 42 in a row, up to 60 s. */
+export function lockBackoffMs(retryMs: number, faults: number): number {
+  if (faults <= 0) return retryMs;
+  return Math.min(Math.max(MAX_BACKOFF_MS, retryMs), retryMs * 2 ** Math.min(faults, 30));
 }
 
 class NotHeld extends Error {
@@ -34,6 +41,8 @@ export interface SessionLockOptions {
    * Default: the larger of 3 x retryMs and 15 s.
    */
   idleTimeoutMs?: number;
+  /** Test seam: skip the check that idleTimeoutMs is at least 2 x retryMs, to simulate a frozen holder. */
+  skipTimeoutCheck?: boolean;
   /** The longest time one write transaction may run before the lock connection is dropped. Default 60 s. */
   writeTimeoutMs?: number;
   /** False while a durable write fence holds this hub read-only. A fenced hub never holds the lock. */
@@ -68,6 +77,9 @@ export class PostgresSessionLock {
   #timer?: ReturnType<typeof setTimeout>;
   #chain: Promise<unknown> = Promise.resolve();
   #failing = false;
+  /** Count of write failures of class 25 or 42 in a row, reset by a committed write. It sets the backoff. */
+  #faults = 0;
+  #lastFault?: string;
 
   constructor(connection: PostgresConnection, key: number, options: SessionLockOptions = {}) {
     this.#connection = connection;
@@ -77,6 +89,10 @@ export class PostgresSessionLock {
     this.#idleTimeoutMs = options.idleTimeoutMs ?? Math.max(this.#retryMs * 3, 15_000);
     this.#writeTimeoutMs = options.writeTimeoutMs ?? 60_000;
     this.#allowed = options.allowed ?? (() => true);
+    // A live holder pings every retryMs. With less than two intervals of slack, one late ping ends its session and moves the lock.
+    if (!options.skipTimeoutCheck && !(this.#idleTimeoutMs >= 2 * this.#retryMs)) {
+      throw new Error(`The disk sampler idleTimeoutMs (${this.#idleTimeoutMs}) must be at least 2 x retryMs (${this.#retryMs})`);
+    }
   }
 
   get held(): boolean { return this.#held; }
@@ -128,7 +144,10 @@ export class PostgresSessionLock {
       };
       try {
         // A write on a dead path must not hang: on a timeout the connection is dropped, which rolls back and releases the lock.
-        return await this.#bounded(attempt(), this.#writeTimeoutMs, () => this.#drop());
+        const result = await this.#bounded(attempt(), this.#writeTimeoutMs, () => this.#drop());
+        this.#faults = 0;
+        this.#lastFault = undefined;
+        return result;
       } catch (error) {
         try {
           await this.#bounded(client.query("ROLLBACK"));
@@ -138,7 +157,16 @@ export class PostgresSessionLock {
         }
         if (error instanceof NotHeld) this.#held = false;
         // A read-only or privilege failure (classes 25 and 42) will repeat: leave the lock for the other hub.
-        if (/^(25|42)/.test(String((error as { code?: unknown } | null)?.code ?? ""))) this.#drop();
+        const code = String((error as { code?: unknown } | null)?.code ?? "");
+        if (/^(25|42)/.test(code)) {
+          this.#drop();
+          // Back off, so the same fault does not move the lock between the hubs every retry. Say it once per change of code.
+          this.#faults++;
+          if (code !== this.#lastFault) {
+            this.#lastFault = code;
+            this.#log(new Error(`FileDeck Postgres disk sampler write failed (${code}); the sampler backs off up to ${MAX_BACKOFF_MS / 1000} s`));
+          }
+        }
         throw error instanceof NotHeld || error instanceof Fenced ? error : sanitized(error);
       }
     });
@@ -166,7 +194,11 @@ export class PostgresSessionLock {
       if (!this.#failing) this.#log(sanitized(error));
       this.#failing = true;
     }
-    this.#schedule(this.#retryMs);
+    this.#schedule(this.#delay());
+  }
+
+  #delay(): number {
+    return lockBackoffMs(this.#retryMs, this.#faults);
   }
 
   async #step() {

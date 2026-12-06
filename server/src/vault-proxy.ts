@@ -2,7 +2,7 @@ import type { Hono } from "hono";
 import path from "node:path";
 import { FsError } from "./fsops.ts";
 import { passwordFromHeader } from "./sevenzip.ts";
-import type { Owner, Scope } from "./vault.ts";
+import { VaultKeyMismatch, type Owner, type Scope } from "./vault.ts";
 import type { VaultStore } from "./vault-switch.ts";
 import type { Target } from "./hub.ts";
 import { MAX_JSON_BODY } from "./request-guard.ts";
@@ -123,6 +123,18 @@ export function registerVaultRoutes(app: Hono, vault: VaultStore, nodeExists: (n
   app.delete("/api/vault", async (c) => c.json({ removed: await vault.forgetAll(owner()) }));
 }
 
+/** Rows whose refused save was logged already: one line per row per process, so a user who types the password again does not fill the log. */
+const refusedRows = new Set<string>();
+const REFUSED_ROWS_MAX = 1000;
+
+/** A save was refused because the saved row cannot be decrypted. It says so once per row, without the path, the key or the password. */
+function noteRefusedSave(e: VaultKeyMismatch, warn: (line: string) => void): void {
+  const key = e.rowId ?? "unknown";
+  if (refusedRows.has(key) || refusedRows.size >= REFUSED_ROWS_MAX) return;
+  refusedRows.add(key);
+  warn(`vault: a typed password was not saved because saved row ${key} cannot be decrypted with this hub's vault key. Check FILEDECK_VAULT_KEY, or forget the saved password in Settings. The row is kept.`);
+}
+
 export async function proxyWithVault(o: {
   vault: VaultStore;
   writable?: () => boolean;
@@ -141,6 +153,8 @@ export async function proxyWithVault(o: {
   headers: Headers;
   body: ReadableStream<Uint8Array> | null;
   signal?: AbortSignal;
+  /** Receives the one-line notice about a refused save. Default: the console. */
+  warn?: (line: string) => void;
 }): Promise<Response> {
   const route = ROUTES.find((r) => r.method === o.method && r.rest === o.rest)!;
   const headers = new Headers(o.headers);
@@ -175,6 +189,8 @@ export async function proxyWithVault(o: {
   }
   headers.delete("x-filedeck-password");
   const q = encodeURIComponent;
+  // The file ID (device, inode, size) is fetched at most once per request: on a lookup that found no entry by path, or on a save of a
+  // file entry. It lets a renamed or moved file find its entry. A folder entry stores none.
   const fidOf = async (): Promise<string | undefined> => {
     if (!file) return undefined;
     try {
@@ -231,7 +247,11 @@ export async function proxyWithVault(o: {
     const where = scope === "folder" ? path.posix.dirname(file) : file;
     const fid = scope === "file" ? await fidOf() : undefined;
     // checked after the last wait, with nothing between it and the save
-    if (o.writable?.() !== false && o.ownerHolds?.() !== false) await o.vault.put(o.node, where, typed, { remember: save === "forever", scope, fid, owner: o.owner });
+    if (o.writable?.() !== false && o.ownerHolds?.() !== false) await Promise.resolve().then(() => o.vault.put(o.node, where, typed, { remember: save === "forever", scope, fid, owner: o.owner }))
+      .catch((e) => {
+        if (!(e instanceof VaultKeyMismatch)) throw e;
+        noteRefusedSave(e, o.warn ?? ((line) => console.warn(line))); // a row under another key is kept; the response is still served
+      });
   }
   return new Response(r.body, { status: r.status, headers: out });
 }

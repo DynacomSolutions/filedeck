@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import {
-  chmodSync, closeSync, createReadStream, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync,
-  realpathSync, rmSync, statSync, writeFileSync,
+  chmodSync, closeSync, copyFileSync, constants, createReadStream, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync,
+  realpathSync, renameSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -20,7 +20,7 @@ import {
  * Import a fenced SQLite hub database set into Postgres, export Postgres back to SQLite files, and prove both
  * directions with a manifest of row counts and per-row and per-table SHA-256 checksums.
  *
- * Exit codes: 0 verified, 1 mismatch (data, checksum or decryption), 2 usage, fence or connection error.
+ * Exit codes: 0 verified, 1 mismatch (data, checksum or decryption, or a conflict found by `import --dry-run`), 2 usage, fence or connection error.
  * The tool prints counts, truncated checksums and fixed error texts only. It never prints a row value.
  */
 
@@ -38,6 +38,8 @@ export class TransferError extends Error {
 export interface TransferHooks {
   /** Test hook, called after each committed import batch. Throw to simulate an interruption. */
   afterBatch?: (table: string, batches: number) => void;
+  /** Test seam: replaces the hard link that puts an exported file in place. */
+  link?: (from: string, to: string) => void;
 }
 
 export interface TransferIo {
@@ -341,6 +343,19 @@ async function fileStates(files: Map<string, string>): Promise<Record<string, Fi
   for (const [store, file] of files) out[store] = await fileState(file);
   return out;
 }
+
+/**
+ * The `-shm` file is the shared-memory index of a WAL. SQLite makes and rewrites it for any reader, and it holds no durable data.
+ * It is recorded in the manifest as evidence, but it never counts as a change of the source.
+ */
+function withoutShm(states: Record<string, FileState> | undefined): string {
+  return JSON.stringify(Object.fromEntries(Object.entries(states ?? {}).map(([store, state]) => {
+    const { "-shm": _shm, ...sidecars } = state.sidecars;
+    return [store, { ...state, sidecars }];
+  })));
+}
+
+const sameFiles = (a: Record<string, FileState> | undefined, b: Record<string, FileState> | undefined) => withoutShm(a) === withoutShm(b);
 
 interface Selection {
   mappings: StoreMapping[];
@@ -676,8 +691,8 @@ async function commandImport(o: Options, io: TransferIo): Promise<number> {
       io.out(`table ${table.name} would import rows=${diff.missing} existing=${source.tables[table.name]!.count - diff.missing - diff.changed} conflicts=${diff.changed} unexpected=${diff.extra}`);
     }
     if (dry) {
-      io.out("dry run: nothing was written");
-      return EXIT_VERIFIED;
+      io.out(blocked > 0 ? "dry run: the target holds conflicting or unexpected rows. Nothing was written" : "dry run: nothing was written");
+      return blocked > 0 ? EXIT_MISMATCH : EXIT_VERIFIED;
     }
     if (blocked > 0) {
       io.out("import refused: the target holds conflicting or unexpected rows. Nothing was written");
@@ -704,13 +719,15 @@ async function commandImport(o: Options, io: TransferIo): Promise<number> {
           io.hooks?.afterBatch?.(table.name, ++batches);
         }
         await db.transaction((tx) => advanceSequences(tx, table));
+        // The ledger entry is the commit point of this table. A fence that opened after the start of the import must not be recorded as done.
+        if (!drained()) throw new TransferError("The SQLite fence or a source file changed during the import");
         appendLedger(ledger, { manifest: id, table: table.name, count: source.tables[table.name]!.count, checksum: source.tables[table.name]!.checksum });
         io.out(`table ${table.name} imported inserted=${inserted}`);
       }
       for (const handle of dbs.values()) handle.close();
       dbs.clear();
       // The fence must still hold, and the source files and sidecars must still be the bytes the manifest describes.
-      if (!drained() || JSON.stringify(await fileStates(files)) !== JSON.stringify(source.files)) {
+      if (!drained() || !sameFiles(await fileStates(files), source.files)) {
         throw new TransferError("The SQLite fence or a source file changed during the import");
       }
     } finally {
@@ -824,6 +841,62 @@ function writeSqliteFiles(dir: string, selection: Selection): { tee: (table: Tra
   };
 }
 
+/** Errors of `link` that mean the file system has no hard links, not that the target exists. */
+const NO_HARD_LINKS = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EXDEV", "EMLINK", "EACCES"]);
+
+function syncDirectory(dir: string): void {
+  let fd: number | undefined;
+  try {
+    fd = openSync(dir, "r");
+    fsyncSync(fd);
+  } catch {
+    // Some file systems cannot sync a directory. The file itself is already synced.
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/**
+ * Put a finished file in place without ever replacing a file. A hard link fails with EEXIST when the target exists.
+ * Without hard links, copy to a private temporary name, sync it, claim the final name with an exclusive create,
+ * and rename the copy over that empty claim. A file that appears at any point is refused, never replaced.
+ */
+export function placeFile(partial: string, final: string, store: string, link: (from: string, to: string) => void = linkSync): "linked" | "copied" {
+  const refuse = () => new TransferError(`Refusing to replace the different file for store ${store}`);
+  try {
+    link(partial, final);
+    syncDirectory(path.dirname(final));
+    return "linked";
+  } catch (error) {
+    const code = (error as { code?: string }).code;
+    if (code === "EEXIST") throw refuse();
+    if (!code || !NO_HARD_LINKS.has(code)) throw error;
+  }
+  const copy = `${final}.copy`;
+  rmSync(copy, { force: true });
+  let claimed = false;
+  try {
+    copyFileSync(partial, copy, constants.COPYFILE_EXCL);
+    chmodSync(copy, 0o600);
+    const fd = openSync(copy, "r");
+    try { fsyncSync(fd); } finally { closeSync(fd); }
+    try {
+      closeSync(openSync(final, "wx", 0o600));
+      claimed = true;
+    } catch (error) {
+      if ((error as { code?: string }).code === "EEXIST") throw refuse();
+      throw error;
+    }
+    renameSync(copy, final);
+    claimed = false;
+    syncDirectory(path.dirname(final));
+    return "copied";
+  } finally {
+    rmSync(copy, { force: true });
+    if (claimed) rmSync(final, { force: true });
+  }
+}
+
 async function commandExport(o: Options, io: TransferIo): Promise<number> {
   const selection = select(undefined, csv(o, "skip-store"));
   const outDir = path.resolve(need(o, "out-dir"));
@@ -894,15 +967,23 @@ async function commandExport(o: Options, io: TransferIo): Promise<number> {
           io.out(`file ${store} unchanged`);
           continue;
         }
-        // A hard link fails with EEXIST when a file appeared since the check. It never replaces one.
-        try {
-          linkSync(`${final}.partial`, final);
-        } catch (error) {
-          if ((error as { code?: string }).code === "EEXIST") throw new TransferError(`Refusing to replace the different file for store ${store}`);
-          throw error;
-        }
+        placeFile(`${final}.partial`, final, store, io.hooks?.link);
         linked.push(final);
         io.out(`file ${store} written`);
+      }
+      // Read each file again where it now lies. Only that file is the result of the export.
+      for (const [store, final] of targets) {
+        if (!linked.includes(final)) continue;
+        const storeTables = selection.tables.filter((t) => selection.storeOf.get(t.name) === store);
+        const open = new Map([[store, openImmutable(final)]]);
+        try {
+          const placed = await digestTables(storeTables, new SqliteReader(open, selection.storeOf), context);
+          if (!storeTables.every((t) => diffDigests(digests[t.name], placed[t.name]).match)) {
+            throw new TransferError(`The exported file for store ${store} differs from the Postgres rows after it was placed`, EXIT_MISMATCH);
+          }
+        } finally {
+          open.get(store)!.close();
+        }
       }
     } catch (error) {
       for (const final of linked) rmSync(final, { force: true });
@@ -911,7 +992,11 @@ async function commandExport(o: Options, io: TransferIo): Promise<number> {
   } finally {
     for (const final of targets.values()) rmSync(`${final}.partial`, { force: true });
   }
-  io.out(`manifest ${writeManifest(path.resolve(manifestOut), manifest)}`);
+  const manifestResult = writeManifest(path.resolve(manifestOut), manifest);
+  if (manifestResult === "written" && manifestId(readManifest(path.resolve(manifestOut))) !== manifestId(manifest)) {
+    throw new TransferError("The manifest file differs from the export after it was written", EXIT_MISMATCH);
+  }
+  io.out(`manifest ${manifestResult}`);
   if (compare) {
     const same2 = compareAll(io, selection.tables, compare.tables, digests);
     io.out(`forward comparison: ${same2 ? "identical" : "differs (expected if Postgres accepted writes)"}`);
@@ -929,7 +1014,7 @@ export const USAGE = `Usage: hub-store-transfer <command> [options]
   verify-files --dir D --manifest M
 Common: --file store=path (override a store file), FILEDECK_VAULT_KEY[_FILE] (vault decryption check).
 Postgres: import uses FILEDECK_POSTGRES_MIGRATOR_URL, the others FILEDECK_POSTGRES_URL (override with --postgres-url-env).
-Exit codes: 0 verified, 1 mismatch, 2 usage, fence or connection error.`;
+Exit codes: 0 verified, 1 mismatch (import --dry-run: a conflicting or unexpected target row), 2 usage, fence or connection error.`;
 
 /** Sanitise an error. Print fixed text and an error code only, never a driver message. */
 export function safeError(error: unknown): string {
