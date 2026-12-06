@@ -2,7 +2,7 @@ import type { Hono } from "hono";
 import path from "node:path";
 import { FsError } from "./fsops.ts";
 import { passwordFromHeader } from "./sevenzip.ts";
-import type { Owner, Scope } from "./vault.ts";
+import { VaultKeyMismatch, type Owner, type Scope } from "./vault.ts";
 import type { VaultStore } from "./vault-switch.ts";
 import type { Target } from "./hub.ts";
 import { MAX_JSON_BODY } from "./request-guard.ts";
@@ -175,6 +175,8 @@ export async function proxyWithVault(o: {
   }
   headers.delete("x-filedeck-password");
   const q = encodeURIComponent;
+  // The file ID (device, inode, size) is fetched at most once per request: on a lookup that found no entry by path, or on a save of a
+  // file entry. It lets a renamed or moved file find its entry. A folder entry stores none.
   const fidOf = async (): Promise<string | undefined> => {
     if (!file) return undefined;
     try {
@@ -231,7 +233,8 @@ export async function proxyWithVault(o: {
     const where = scope === "folder" ? path.posix.dirname(file) : file;
     const fid = scope === "file" ? await fidOf() : undefined;
     // checked after the last wait, with nothing between it and the save
-    if (o.writable?.() !== false && o.ownerHolds?.() !== false) await o.vault.put(o.node, where, typed, { remember: save === "forever", scope, fid, owner: o.owner });
+    if (o.writable?.() !== false && o.ownerHolds?.() !== false) await Promise.resolve().then(() => o.vault.put(o.node, where, typed, { remember: save === "forever", scope, fid, owner: o.owner }))
+      .catch((e) => { if (!(e instanceof VaultKeyMismatch)) throw e; }); // a row under another key is kept; the response is still served
   }
   return new Response(r.body, { status: r.status, headers: out });
 }

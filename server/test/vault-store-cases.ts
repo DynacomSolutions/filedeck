@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { HubVaultStore } from "../src/hub-store/vault.ts";
-import { NotWriter, openVault, sealVault, vaultKey } from "../src/vault.ts";
+import { NotWriter, VaultKeyMismatch, openVault, sealVault, vaultKey } from "../src/vault.ts";
 
 export const MIN = 60_000;
 export const HOUR = 60 * MIN;
@@ -156,14 +156,73 @@ export function vaultStoreCases(backend: Backend) {
     await v.close();
   });
 
-  t("a wrong key or a damaged row reads as absent; SQLite (one writer) removes the row, Postgres (many hubs) keeps it", async (s, { c, now }) => {
+  const OTHER = "another-secret-of-enough-length";
+
+  t("a wrong key reads as absent and no row is removed, in SQLite and Postgres alike", async (s, { c, now }) => {
     const v = await open(s, { c, now });
     await v.put("n", "/f.zip", SECRET);
     await v.close();
-    const other = await open(s, { c, now }, { secret: "another-secret-of-enough-length" });
+    const other = await open(s, { c, now }, { secret: OTHER });
     assert.equal(await other.get("n", "/f.zip"), undefined);
-    assert.equal((await other.rows()).length, backend.name === "postgres" ? 1 : 0);
+    assert.equal((await other.rows()).length, 1, "the row is hidden, never deleted");
     await other.close();
+    const again = await open(s, { c, now });
+    assert.equal((await again.get("n", "/f.zip", undefined, false))?.password, SECRET, "the right key still reads it");
+    await again.close();
+  });
+
+  t("a hidden row does not block the fid match or the folder entry", async (s, { c, now }) => {
+    const good = await open(s, { c, now });
+    await good.put("n", "/a", "folder-pw", { scope: "folder" });
+    await good.put("n", "/a/old.zip", "fid-pw", { fid: "1:2:3" });
+    await good.close();
+    // a hub with another key writes a row at the exact path: the good hub cannot read it, so it must not stop the folder entry
+    const other = await open(s, { c, now }, { secret: OTHER });
+    await other.put("n", "/a/new.zip", "other-pw");
+    await other.close();
+    const v = await open(s, { c, now });
+    assert.equal((await v.get("n", "/a/new.zip", undefined, false))?.password, "folder-pw", "the folder entry is found past the hidden file row");
+    assert.equal((await v.get("n", "/a/gone.zip", "1:2:3", false))?.password, "fid-pw", "the fid match still works");
+    // a hidden row at the path while a fid row exists
+    const other2 = await open(s, { c, now }, { secret: OTHER });
+    await other2.put("n", "/a/moved.zip", "other-pw-2", { fid: "9:9:9" });
+    await other2.close();
+    assert.equal((await v.get("n", "/a/moved.zip", "1:2:3", false))?.password, "fid-pw", "a hidden path row does not block the fid match");
+    await v.close();
+  });
+
+  t("a save never replaces a row the hub cannot decrypt, and a forget makes room for it", async (s, { c, now }) => {
+    const good = await open(s, { c, now });
+    const first = await good.put("n", "/f.zip", "good-pw");
+    await good.close();
+    const wrong = await open(s, { c, now }, { secret: OTHER });
+    await assert.rejects(async () => wrong.put("n", "/f.zip", "other-pw"), VaultKeyMismatch);
+    assert.equal((await wrong.rows()).length, 1);
+    await wrong.close();
+    const back = await open(s, { c, now });
+    assert.equal((await back.get("n", "/f.zip", undefined, false))?.password, "good-pw", "the good row is unchanged");
+    assert.equal((await back.rows())[0]!.id, first.id);
+    await back.close();
+    // after a forget (by id) the wrong-key hub saves a new row
+    const again = await open(s, { c, now }, { secret: OTHER });
+    assert.equal(await again.forget(first.id), true);
+    await again.put("n", "/f.zip", "other-pw");
+    assert.equal((await again.get("n", "/f.zip", undefined, false))?.password, "other-pw");
+    await again.close();
+  });
+
+  t("the list leaves out rows the hub cannot decrypt", async (s, { c, now }) => {
+    const good = await open(s, { c, now });
+    await good.put("n", "/a.zip", "pw-a");
+    await good.close();
+    const other = await open(s, { c, now }, { secret: OTHER });
+    await other.put("n", "/b.zip", "pw-b");
+    assert.deepEqual((await other.list()).map((e) => e.path), ["/b.zip"]);
+    await other.close();
+    const v = await open(s, { c, now });
+    assert.deepEqual((await v.list()).map((e) => e.path), ["/a.zip"]);
+    assert.equal((await v.rows()).length, 2, "both rows are kept");
+    await v.close();
   });
 
   t("a use after the entry expired does not revive it, and a remembered entry is always touched", async (s, { c, now }) => {

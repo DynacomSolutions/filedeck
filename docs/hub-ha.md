@@ -63,6 +63,14 @@ Import vault, auth, disk history, jobs and Web Push. Record each absent source f
 
    A hub never deletes a vault row it cannot decrypt (a wrong or new `FILEDECK_VAULT_KEY`). It hides the row and logs one line when more than three rows fail. No table holds a key check value, so a wrong key is found by that log line until a later migration adds one.
 
+   The SQLite vault now behaves the same way: it hides a row it cannot decrypt and never deletes it.
+
+   A hidden row is skipped in a lookup. A hidden file row does not block the file-ID match or the folder entry above it. The list leaves hidden rows out, so a hub shows only entries it can use. A forget by ID, path or "forget all" still removes them.
+
+   A save refuses to replace a row the hub cannot decrypt. It fails with a clear error (`VaultKeyMismatch`) and keeps the old row. Forget the entry first to save a new one. The Postgres upsert also changes a row only when the ciphertext is still the one it read, so a save from another hub is never lost.
+
+   Rolling-update caveat: a hub from before this change deletes a row it cannot decrypt in SQLite mode. It also ignores `ifCreated` on a forget, so a late 401 can remove a password that another hub saved again. During a rolling update, keep the same `FILEDECK_VAULT_KEY` on all pods. Mixed-version pods then do not meet an undecryptable row.
+
 ## Postgres storage and migration
 
 Add `FILEDECK_HUB_STORE=sqlite|postgres` and a matching chart value. Keep SQLite as the default.

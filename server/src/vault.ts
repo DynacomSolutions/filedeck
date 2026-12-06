@@ -43,6 +43,17 @@ export interface VaultOptions {
 }
 
 /** A write was asked of a process that does not hold the writer role: the caller goes through the switch, which forwards it. */
+/**
+ * A save found a row for the same file or folder that this hub cannot decrypt (a wrong or new `FILEDECK_VAULT_KEY`). The save
+ * is refused so that the good row is not overwritten. Fix the key, or forget the entry, then save again.
+ */
+export class VaultKeyMismatch extends Error {
+  constructor() {
+    super("vault: a saved password for this path exists that this hub cannot decrypt (check FILEDECK_VAULT_KEY); it was not replaced");
+    this.name = "VaultKeyMismatch";
+  }
+}
+
 export class NotWriter extends Error {
   constructor(what: string) {
     super(`vault: ${what} needs the writer role`);
@@ -347,7 +358,9 @@ export class Vault {
     const pth = normPath(p);
     const t = this.now();
     const owner = o.owner ?? null;
-    const prev = this.db.prepare("SELECT id FROM entries WHERE node = ? AND scope = ? AND path = ? AND owner IS ?").get(node, scope, pth, owner) as Pick<Row, "id"> | undefined;
+    const prev = this.db.prepare("SELECT id, blob FROM entries WHERE node = ? AND scope = ? AND path = ? AND owner IS ?").get(node, scope, pth, owner) as Pick<Row, "id" | "blob"> | undefined;
+    // A row this hub cannot decrypt may be a good row under another key: never replace it. Forget it first to start again.
+    if (prev && this.open(prev.id, prev.blob) === undefined) throw new VaultKeyMismatch();
     const id = prev?.id ?? randomUUID();
     const remembered = o.remember ? 1 : 0;
     const created = t; // typing a password again starts a fresh lifetime (and replaces a remembered one when Remember is off)
@@ -375,22 +388,24 @@ export class Vault {
     if (!this.tableReady()) return undefined;
     const pth = normPath(p);
     const [w, a] = this.mine(owner);
-    let row = this.db.prepare(`SELECT * FROM entries WHERE node = ? AND scope = 'file' AND path = ?${w} ORDER BY last_used DESC LIMIT 1`).get(node, pth, ...a) as Row | undefined;
-    if (!row && fid) row = this.db.prepare(`SELECT * FROM entries WHERE node = ? AND scope = 'file' AND fid = ?${w} ORDER BY last_used DESC LIMIT 1`).get(node, fid, ...a) as Row | undefined;
-    for (let dir = parentOf(pth); !row; dir = parentOf(dir)) {
-      row = this.db.prepare(`SELECT * FROM entries WHERE node = ? AND scope = 'folder' AND path = ?${w} ORDER BY last_used DESC LIMIT 1`).get(node, dir, ...a) as Row | undefined;
-      if (dir === "/") break;
-    }
-    if (!row || !this.alive(row)) return undefined;
-    const password = this.open(row.id, row.blob);
-    if (password === undefined) {
-      const id = row.id;
-      if (this.canWrite()) {
-        if (this.access) this.access.admission.optional(() => this.forget(id));
-        else this.forget(id);
+    // Rows that expired or do not decrypt are skipped, so a hidden row never blocks the next candidate (the fid match or a folder entry).
+    let found: { row: Row; password: string } | undefined;
+    const usable = (row: Row | undefined) => {
+      if (!row || !this.alive(row)) return false;
+      const password = this.open(row.id, row.blob);
+      if (password === undefined) return false; // hidden, never deleted: the key may be the wrong one, and a row that fails here may be good
+      found = { row, password };
+      return true;
+    };
+    const one = (where: string, arg: string) => this.db.prepare(`SELECT * FROM entries WHERE node = ? AND ${where}${w} ORDER BY last_used DESC`).all(node, arg, ...a) as unknown as Row[];
+    const first = (rows: Row[]) => rows.some((r) => usable(r));
+    if (!first(one("scope = 'file' AND path = ?", pth)) && !(fid && first(one("scope = 'file' AND fid = ?", fid)))) {
+      for (let dir = parentOf(pth); ; dir = parentOf(dir)) {
+        if (first(one("scope = 'folder' AND path = ?", dir)) || dir === "/") break;
       }
-      return undefined;
     }
+    if (!found) return undefined;
+    const { row, password } = found as { row: Row; password: string };
     if (touch) {
       const id = row.id;
       if (this.access) {
@@ -452,7 +467,7 @@ export class Vault {
     this.purge();
     if (!this.tableReady()) return [];
     const [w, a] = this.mine(owner);
-    return (this.db.prepare(`SELECT * FROM entries WHERE 1${w} ORDER BY last_used DESC`).all(...a) as unknown as Row[]).filter((r) => this.alive(r)).map((r) => this.view(r));
+    return (this.db.prepare(`SELECT * FROM entries WHERE 1${w} ORDER BY last_used DESC`).all(...a) as unknown as Row[]).filter((r) => this.alive(r) && this.open(r.id, r.blob) !== undefined).map((r) => this.view(r));
   }
 
   /** `ifCreated` limits the delete to the row saved at that time: a password saved again since (same id) stays. */

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { StoreMethods } from "./index.ts";
 import type { PostgresDatabase } from "./postgres.ts";
 import {
-  DEFAULT_MAX_MS, DEFAULT_TTL_MS, NotWriter, normPath, openVault, sealVault, vaultExpiry, vaultKey,
+  DEFAULT_MAX_MS, DEFAULT_TTL_MS, NotWriter, VaultKeyMismatch, normPath, openVault, sealVault, vaultExpiry, vaultKey,
   type Owner, type PutOptions, type Scope, type Vault, type VaultEntryView, type VaultRawRow,
 } from "../vault.ts";
 
@@ -52,6 +52,9 @@ interface Row {
 
 const COLUMNS = "id, node, scope, path, fid, owner, remembered, created, last_used, blob";
 const UNIQUE_VIOLATION = "23505";
+
+/** Another hub saved a row for the same key between the read and the upsert. */
+class RaceRetry extends Error {}
 
 /**
  * The vault on the shared Postgres schema (`filedeck.vault_entries`). The row ids, the unique key and the ciphertext are those
@@ -142,6 +145,7 @@ export class PostgresVault implements HubVaultStore {
     const t = this.now();
     const owner = o.owner ?? null;
     const remembered = !!o.remember;
+    // Only a file entry keeps the file id (device, inode and size). It lets a renamed or moved file find its entry; a folder entry has none.
     const fid = scope === "file" ? o.fid ?? null : null;
     // A row another hub adds between the read of the old id and the insert is replaced by the upsert, not a unique error. The id
     // goes with the blob (it is the blob's associated data) and changes only when such a row came in between. Another hub
@@ -149,21 +153,28 @@ export class PostgresVault implements HubVaultStore {
     for (let attempt = 0; ; attempt++) {
       try {
         return await this.db.transaction(async (tx) => {
-          const { rows: [prev] } = await tx.query<{ id: string }>(
-            "SELECT id FROM filedeck.vault_entries WHERE node = $1 AND scope = $2 AND path = $3 AND owner IS NOT DISTINCT FROM $4",
+          const { rows: [prev] } = await tx.query<{ id: string; blob: Buffer }>(
+            "SELECT id, blob FROM filedeck.vault_entries WHERE node = $1 AND scope = $2 AND path = $3 AND owner IS NOT DISTINCT FROM $4 FOR UPDATE",
             [node, scope, pth, owner],
           );
+          // A row this hub cannot decrypt may be a good row under another hub's key: never replace it. Forget it first to start again.
+          if (prev && openVault(this.key, prev.id, prev.blob) === undefined) throw new VaultKeyMismatch();
           const id = prev?.id ?? randomUUID();
           const blob = sealVault(this.key, id, password);
-          await tx.query(`
+          // The update applies only to the ciphertext read above. When another hub saved a row for this key in between, nothing is
+          // written and the next attempt reads that row (and refuses to replace it if this hub cannot decrypt it).
+          const { rowCount } = await tx.query(`
             INSERT INTO filedeck.vault_entries (${COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
             ON CONFLICT ((coalesce(owner, '')), node, scope, path) DO UPDATE SET id = excluded.id, fid = excluded.fid,
               remembered = excluded.remembered, created = excluded.created, last_used = excluded.last_used, blob = excluded.blob
-          `, [id, node, scope, pth, fid, owner, remembered, t, t, blob]);
+              WHERE filedeck.vault_entries.blob = $11::bytea
+          `, [id, node, scope, pth, fid, owner, remembered, t, t, blob, prev?.blob ?? null]);
+          if (!rowCount) throw new RaceRetry();
           return { id, node, scope, path: pth, remembered, createdAt: t, lastUsed: t, expiresAt: vaultExpiry({ remembered, created: t, last_used: t }, this.ttlMs, this.maxMs) };
         });
       } catch (e) {
-        if (attempt < 2 && (e as { code?: unknown }).code === UNIQUE_VIOLATION) continue;
+        if (attempt < 2 && (e instanceof RaceRetry || (e as { code?: unknown }).code === UNIQUE_VIOLATION)) continue;
+        if (e instanceof RaceRetry) throw new Error("vault: the saved password changed on another hub while saving; try again");
         throw e;
       }
     }
@@ -174,24 +185,31 @@ export class PostgresVault implements HubVaultStore {
     const pth = normPath(p);
     const [w, a] = this.mine(owner, 3);
     const one = async (where: string, arg: string) => {
-      const { rows: [row] } = await this.db.query<Row>(
-        `SELECT ${COLUMNS} FROM filedeck.vault_entries WHERE node = $1 AND ${where}${w} ORDER BY last_used DESC LIMIT 1`,
+      const { rows } = await this.db.query<Row>(
+        `SELECT ${COLUMNS} FROM filedeck.vault_entries WHERE node = $1 AND ${where}${w} ORDER BY last_used DESC`,
         [node, arg, ...a],
       );
-      return row;
+      return rows;
     };
-    let row = await one("scope = 'file' AND path = $2", pth);
-    if (!row && fid) row = await one("scope = 'file' AND fid = $2", fid);
-    for (let dir = parentOf(pth); !row; dir = parentOf(dir)) {
-      row = await one("scope = 'folder' AND path = $2", dir);
-      if (dir === "/") break;
+    // Rows that expired or do not decrypt are skipped, so a hidden row never blocks the next candidate (the fid match or a folder entry).
+    let found: { row: Row; password: string } | undefined;
+    const first = (rows: Row[]) => rows.some((r) => {
+      if (!this.alive(r)) return false;
+      const pw = openVault(this.key, r.id, r.blob);
+      if (pw === undefined) {
+        this.noteUnreadable(r.id);
+        return false;
+      }
+      found = { row: r, password: pw };
+      return true;
+    });
+    if (!first(await one("scope = 'file' AND path = $2", pth)) && !(fid && first(await one("scope = 'file' AND fid = $2", fid)))) {
+      for (let dir = parentOf(pth); ; dir = parentOf(dir)) {
+        if (first(await one("scope = 'folder' AND path = $2", dir)) || dir === "/") break;
+      }
     }
-    if (!row || !this.alive(row)) return undefined;
-    const password = openVault(this.key, row.id, row.blob);
-    if (password === undefined) {
-      this.noteUnreadable(row.id);
-      return undefined;
-    }
+    if (!found) return undefined;
+    const { row, password } = found as { row: Row; password: string };
     if (touch && this.canWrite()) await this.touch(row.id).catch(() => undefined);
     return { password, id: row.id, remembered: row.remembered, scope: row.scope, created: Number(row.created) };
   }
@@ -228,11 +246,12 @@ export class PostgresVault implements HubVaultStore {
     return rowCount === 1;
   }
 
+  /** Rows this hub cannot decrypt are left out of the list, as in `get`: it shows only entries the hub can use. They stay in the table until expiry or a forget. */
   async list(owner?: Owner): Promise<VaultEntryView[]> {
     await this.purge();
     const [w, a] = this.mine(owner, 1);
     const { rows } = await this.db.query<Row>(`SELECT ${COLUMNS} FROM filedeck.vault_entries WHERE true${w} ORDER BY last_used DESC`, a);
-    return rows.filter((r) => this.alive(r)).map((r) => this.view(r));
+    return rows.filter((r) => this.alive(r) && openVault(this.key, r.id, r.blob) !== undefined).map((r) => this.view(r));
   }
 
   /** `ifCreated` limits the removal to the row saved at that time: a password saved again since (same id) stays. */
