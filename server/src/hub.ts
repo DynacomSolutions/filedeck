@@ -1273,7 +1273,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     // With sign-in on, every proxied request is the account's until its answer body is over, whatever its method: when the account
     // changes it is cut (a body on its way up fails, so the agent or source drops a partial upload; the answer stops).
     const shareRead = shared && await shareTokens?.startRead(shared);
-    if (shared && !shareRead) return inactiveShare(c);
+    if (shared && (!shareRead || shareRead.signal.aborted)) return inactiveShare(c);
     const call = startCall(startsAgentJob(c.req.method, rest));
     const sendTo = viewRest ? viewAgents.get(node)! : base;
     const target = call ? cuttableTarget(sendTo, call.signal) : sendTo;

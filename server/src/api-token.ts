@@ -43,13 +43,13 @@ type ReadGrant = Pick<ShareSummary, "id" | "node" | "expiresAt">;
 const SHARE_CHECK_MS = 1000;
 const SHARE_CHECK_TIMEOUT_MS = 2000;
 const SHARE_CHECK_DEADLINE_MS = 5000;
-type ActiveRead = {
+type TrackedRead = {
   expiresAt: number;
   stop: () => void;
 };
 type TokenReads = {
   abort: AbortController;
-  downloads: Set<ActiveRead>;
+  downloads: Set<TrackedRead>;
   checkDeadline?: NodeJS.Timeout;
 };
 
@@ -145,10 +145,6 @@ export class ShareTokens {
     if (this.closed) return;
     const { id, expiresAt } = share;
     const expiryDeadline = performance.now() + (expiresAt - this.now());
-    // Authentication can precede async middleware. Check again before starting the upstream call.
-    if (!await this.live(id) || this.closed || expiresAt <= this.now()) return;
-    const remaining = expiryDeadline - performance.now();
-    if (remaining <= 0) return;
     let active = this.reads.get(id);
     if (!active) {
       active = { abort: new AbortController(), downloads: new Set() };
@@ -156,6 +152,7 @@ export class ShareTokens {
     }
     const reads = active;
     const abort = new AbortController();
+    let expiryTimer: NodeJS.Timeout | undefined;
     const done = () => {
       if (!reads.downloads.delete(read)) return;
       clearTimeout(expiryTimer);
@@ -165,9 +162,16 @@ export class ShareTokens {
       done();
       abort.abort(new DOMException("Sharing token is inactive", "AbortError"));
     };
-    const read: ActiveRead = { expiresAt, stop };
-    const expiryTimer = setTimeout(stop, Math.ceil(remaining)).unref();
+    const read: TrackedRead = { expiresAt, stop };
+    // Register before the liveness check so revocation can stop pending reads.
     reads.downloads.add(read);
+    const live = await this.live(id, abort.signal);
+    const remaining = expiryDeadline - performance.now();
+    if (!live || this.closed || abort.signal.aborted || expiresAt <= this.now() || remaining <= 0) {
+      done();
+      return;
+    }
+    expiryTimer = setTimeout(stop, Math.ceil(remaining)).unref();
     this.resetCheckDeadline(id, reads);
     return { signal: abort.signal, done };
   }

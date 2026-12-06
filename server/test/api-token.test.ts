@@ -449,6 +449,47 @@ test("concurrent sharing reads keep their own expiry", async (t) => {
   }
 });
 
+test("SQLite revocation stops reads with pending liveness checks", async (t) => {
+  for (const [label, activeCount, pendingCount] of [
+    ["one pending read", 0, 1],
+    ["a registered read and a pending read", 1, 1],
+    ["two pending reads of one token", 0, 2],
+  ] as const) {
+    await t.test(label, async (t) => {
+      const owner = { kind: "virt", name: "owner", epoch: 1, admin: false, nodes: {} } as const;
+      const db = new DatabaseSync(":memory:");
+      const store = sqliteShareTokens(db);
+      const shares = new ShareTokens(store, TOKEN, () => owner);
+      t.after(() => { shares.close(); db.close(); });
+
+      const share = await shares.mint(owner, label, null, 1);
+      assert.ok(share);
+      const active = await Promise.all(Array.from({ length: activeCount }, () => shares.startRead(share)));
+      const live = store.live;
+      let release!: () => void;
+      const blocked = new Promise<void>((resolve) => { release = resolve; });
+      const check = t.mock.method(store, "live", async (id: string, now: number) => {
+        const snapshot = live(id, now);
+        assert.equal(snapshot, true);
+        await blocked;
+        return snapshot;
+      });
+      const pending = Array.from({ length: pendingCount }, () => shares.startRead(share));
+      try {
+        assert.equal(check.mock.callCount(), pendingCount);
+        assert.equal(await shares.revoke(owner, share.id), true);
+        for (const read of active) {
+          assert.ok(read);
+          assert.equal(read.signal.aborted, true);
+        }
+      } finally {
+        release();
+      }
+      assert.deepEqual(await Promise.all(pending), Array(pendingCount).fill(undefined));
+    });
+  }
+});
+
 test("closing sharing tokens prevents a pending check from starting a read", async (t) => {
   const db = new DatabaseSync(":memory:");
   const store = sqliteShareTokens(db);

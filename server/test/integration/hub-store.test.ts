@@ -234,6 +234,59 @@ test("Postgres integration: concurrent migration and restricted runtime", {
         }
       });
 
+      await t.test("Postgres revocation stops pending sharing reads", async (t) => {
+        const owner = { kind: "sys", name: "sharing-race-probe", epoch: 1, admin: false } as const;
+        const peer = await openPostgresRuntime(loadPostgresConnection(env));
+        const revoker = new ShareTokens(postgresShareTokens(peer), "test-agent-key", () => owner);
+        try {
+          for (const remote of [false, true]) {
+            await t.test(remote ? "revocation on a peer hub" : "revocation on the reader hub", { timeout: 10_000 }, async (t) => {
+              t.mock.timers.enable({ apis: ["setInterval"] });
+              const store = postgresShareTokens(runtime);
+              const reader = new ShareTokens(store, "test-agent-key", () => owner);
+              let release!: () => void;
+              const blocked = new Promise<void>((resolve) => { release = resolve; });
+              try {
+                const share = await reader.mint(owner, "Pending", null, 1);
+                assert.ok(share);
+                const active = remote ? undefined : await reader.startRead(share);
+                if (!remote) assert.ok(active);
+                const live = store.live;
+                const checks: Promise<boolean>[] = [];
+                t.mock.method(store, "live", async (...args: Parameters<typeof live>) => {
+                  const check = Promise.resolve(live(...args));
+                  checks.push(check);
+                  if (checks.length > 2) return check;
+                  const snapshot = await check;
+                  await blocked;
+                  return snapshot;
+                });
+                const pending = [reader.startRead(share), reader.startRead(share)];
+                assert.deepEqual(await Promise.all(checks), [true, true]);
+                assert.equal(await (remote ? revoker : reader).revoke(owner, share.id), true);
+                if (remote) {
+                  t.mock.timers.tick(1000);
+                  assert.equal(checks.length, 3);
+                  assert.equal(await checks[2], false);
+                  await new Promise<void>((resolve) => setImmediate(resolve));
+                } else {
+                  assert.equal(active?.signal.aborted, true);
+                }
+                release();
+                assert.deepEqual(await Promise.all(pending), [undefined, undefined]);
+              } finally {
+                release();
+                reader.close();
+              }
+            });
+          }
+        } finally {
+          revoker.close();
+          await peer.close();
+          await runtime.query("DELETE FROM filedeck.sharing_tokens WHERE kind = $1 AND name = $2", [owner.kind, owner.name]);
+        }
+      });
+
       await t.test("unsafe synchronous commit closes startup and root revocation", async () => {
         const runtimeConnection = loadPostgresConnection(env);
         const { rows: [db] } = await migrator.query<{ name: string }>("SELECT current_database() AS name");
