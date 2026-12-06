@@ -58,7 +58,7 @@ test("narrow panel header wraps pane actions while keeping navigation and addres
   }
   assert.ok(filePanel.includes('label: "Split right"'), "Split right remains rendered at narrow widths");
   assert.ok(addressBar.includes('aria-label="Recent locations"'), "Recent locations remains rendered at narrow widths");
-  assert.match(styles, /\.fp-up, \.fp-actions button,[\s\S]*?min-width: 44px !important/);
+  assert.match(styles, /\.fp-up,\s*\.fp-actions button,[\s\S]*?min-width: 44px !important/);
   assert.match(styles, /\.addr-recent,[\s\S]*?min-width: 44px !important/);
 });
 

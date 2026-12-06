@@ -51,16 +51,19 @@ export function ColGroup({ state: s, cols, git }: { state: ColumnState; cols: Co
   return (
     <colgroup>
       {cols.flatMap((c, i) => [
-        <col key={c.id} className={"c-" + c.id} style={{ width: widthOf(s, c.id) }} />,
-        ...(i === 0 && git ? [<col key="git" className="c-git" style={{ width: GIT_COL_W }} />] : []),
+        <col key={c.id} className={"c-" + c.id} style={{ "--column-preferred": widthOf(s, c.id) } as React.CSSProperties} />,
+        ...(i === 0 && git ? [<col key="git" className="c-git" style={{ "--column-preferred": GIT_COL_W } as React.CSSProperties} />] : []),
       ])}
       <col className="c-fill" />
     </colgroup>
   );
 }
 
-/** Inline style for the table: fixed layout driven by the column widths. */
-export const tableStyle = (s: ColumnState, git: boolean): React.CSSProperties => ({ minWidth: totalWidth(s) + (git ? GIT_COL_W : 0) });
+/** Preserve room for the Up button and the resize targets when the preferred widths need to shrink. */
+export const tableStyle = (s: ColumnState, git: boolean): React.CSSProperties => ({
+  "--column-total": totalWidth(s) + (git ? GIT_COL_W : 0),
+  "--column-floor-total": 112 + (visibleColumns(s).length - 1) * 64 + (git ? 44 : 0),
+} as React.CSSProperties);
 
 /** Number of cells in a full row (visible columns, Git, and the filler). */
 export const cellCount = (cols: ColDef[], git: boolean) => cols.length + (git ? 1 : 0) + 1;
@@ -116,16 +119,16 @@ function autoFit(th: HTMLElement, id: ColId): number {
 }
 
 function Handle({ col, s, label }: { col: ColDef; s: ColumnState; label: string }) {
-  const drag = useRef<{ x: number; w: number; cur: number; raf: number; colEl: HTMLElement | null; table: HTMLElement | null; min0: string; w0: string } | null>(null);
+  const drag = useRef<{ x: number; w: number; cur: number; raf: number; colEl: HTMLElement | null; table: HTMLElement | null; total0: string; w0: string } | null>(null);
   const w = widthOf(s, col.id);
   const set = (n: number, persist = true) => commit(setWidth(load(), col.id, n), persist);
-  /** live drag: touch only this table's <col> and min-width in an animation frame (no React render per pointer move) */
+  /** live drag: update only this table's width inputs in an animation frame (no React render per pointer move) */
   const paint = () => {
     const d = drag.current;
     if (!d) return;
     d.raf = 0;
-    if (d.colEl) d.colEl.style.width = d.cur + "px";
-    if (d.table) d.table.style.minWidth = parseFloat(d.min0) - d.w + d.cur + "px";
+    if (d.colEl) d.colEl.style.setProperty("--column-preferred", String(d.cur));
+    if (d.table) d.table.style.setProperty("--column-total", String(Number(d.total0) - d.w + d.cur));
   };
   const end = (apply: boolean) => {
     const d = drag.current;
@@ -136,8 +139,8 @@ function Handle({ col, s, label }: { col: ColDef; s: ColumnState; label: string 
     if (apply && d.cur !== d.w) {
       commit(setWidth(load(), col.id, d.cur));
     } else {
-      if (d.colEl) d.colEl.style.width = d.w0;
-      if (d.table) d.table.style.minWidth = d.min0;
+      if (d.colEl) d.colEl.style.setProperty("--column-preferred", d.w0);
+      if (d.table) d.table.style.setProperty("--column-total", d.total0);
     }
   };
   return (
@@ -158,7 +161,7 @@ function Handle({ col, s, label }: { col: ColDef; s: ColumnState; label: string 
         const table = e.currentTarget.closest("table");
         const colEl = table?.querySelector<HTMLElement>(`:scope > colgroup > col.c-${col.id}`) ?? null;
         const w0 = widthOf(load(), col.id);
-        drag.current = { x: e.clientX, w: w0, cur: w0, raf: 0, colEl, table, min0: table?.style.minWidth || "0", w0: colEl?.style.width ?? "" };
+        drag.current = { x: e.clientX, w: w0, cur: w0, raf: 0, colEl, table, total0: table?.style.getPropertyValue("--column-total") ?? "", w0: colEl?.style.getPropertyValue("--column-preferred") ?? "" };
         document.body.classList.add("col-resizing");
       }}
       onPointerMove={(e) => {

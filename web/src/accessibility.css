@@ -148,7 +148,7 @@ button.primary:hover:not(:disabled) {
   :where(.fp-tools button, .fp-up, .fp-actions button, .crumbs button, .addr-fill, .addr-in, .addr-base, .addr-recent, .git-change-head button, .git-branch-file-head button, .git-file-diff-head button):focus-visible,
   .set-opt:focus-within {
     outline: 2px solid Highlight !important;
-    outline-offset: 1px !important;
+    outline-offset: var(--control-focus-offset,1px) !important;
   }
   .ft tr.sel,
   .cmp-row.sel,

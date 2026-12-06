@@ -10,7 +10,6 @@
 .side-scroll .st-row>.tip:has(>.st-main){flex:1 1 auto}
 .side-scroll .st-row button.st-main{flex:1 1 auto;min-width:0;display:flex;align-items:center;gap:.35rem;width:100%;padding:.28rem .35rem .28rem .2rem;font-weight:500;font-size:.82rem;background:transparent;box-shadow:none;color:var(--fg-soft)}
 .side-scroll .st-row button.st-main:hover:not(:disabled){background:transparent}
-.side-scroll .st-row button.st-main:focus-visible{outline:2px solid var(--accent-text);outline-offset:-2px}
 .side-scroll .st-row button.st-sec{font-size:.68rem;font-weight:700;text-transform:uppercase;letter-spacing:.1em;color:var(--muted)}
 .st-ell .st-label{color:var(--muted)}
 .st-row:hover .st-main,.st-row:focus-within .st-main{color:var(--fg)}

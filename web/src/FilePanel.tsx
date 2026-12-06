@@ -1144,6 +1144,8 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
         {...(view !== "grid" ? { "aria-rowcount": visible.length + 1 } : {})}
         onFocus={(e) => {
           listHadFocus.current = true;
+          const row = (e.target as HTMLElement).closest<HTMLElement>("tr.up");
+          if (row) revealRow(e.currentTarget, row);
           // Tabbing into the list selects the first entry so the arrow keys have somewhere to start. A mouse click
           // also focuses the list but must not: selecting (and scrolling to) the first row between mousedown and
           // mouseup made clicks on rows further down land elsewhere. :focus-visible is true for keyboard focus only.
@@ -1296,7 +1298,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
     // A table row at the top edge would sit under the sticky header: the geometry below accounts for the header too.
     if (row && block === "nearest" && at > 0) {
       if (row.tagName === "TR") revealRow(sc, row);
-      else row.scrollIntoView({ block: "nearest" });
+      else row.scrollIntoView({ block: "nearest", inline: "nearest" });
       return;
     }
     // the first entry: show everything above it too (the "up" row)
@@ -1707,9 +1709,9 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
         <Group key={dock + (narrow ? "-n" : "")} orientation={horizontal ? "horizontal" : "vertical"} id={`${leaf.id}-pv`} {...(pane ? { defaultLayout: { list: 100 - pvSize, pv: pvSize } } : {})}
           onLayoutChanged={(l) => { const v = l.pv; if (typeof v === "number" && v >= 10 && v <= 90 && Math.abs(v - pvSize) > 0.5) onPatch({ pv: { dock: savedDock, size: v, ...(pvTab ? { tab: pvTab } : {}) } }); }}>
           {first && pane && <Panel id="pv" minSize={narrow ? "40%" : "15%"}>{pane}</Panel>}
-          {first && pane && <Separator className={"sep " + (horizontal ? "horizontal" : "vertical")} />}
+          {first && pane && <Separator className={"sep " + (horizontal ? "horizontal" : "vertical")} aria-label="Resize file list and side panel" />}
           <Panel id="list" minSize={narrow ? "30%" : "20%"}>{listing}</Panel>
-          {!first && pane && <Separator className={"sep " + (horizontal ? "horizontal" : "vertical")} />}
+          {!first && pane && <Separator className={"sep " + (horizontal ? "horizontal" : "vertical")} aria-label="Resize file list and side panel" />}
           {!first && pane && <Panel id="pv" minSize={narrow ? "40%" : "15%"}>{pane}</Panel>}
         </Group>
       )}

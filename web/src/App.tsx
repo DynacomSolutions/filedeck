@@ -348,7 +348,7 @@ function Sidebar({ nodesState, current, onOpen, onTrash, footer, phone, drawer, 
         {views.map(({ kind, open }) => {
           const { title, Icon } = VIEWS[kind];
           return (
-            <button key={kind} type="button" className="side-view-btn" data-view-kind={kind} data-open={open || undefined} aria-keyshortcuts={kind === "storage" ? "Alt+S" : undefined} onClick={() => onView(kind)}>
+            <button key={kind} type="button" className="side-view-btn" data-view-kind={kind} aria-pressed={open} aria-keyshortcuts={kind === "storage" ? "Alt+S" : undefined} onClick={() => onView(kind)}>
               <Icon size={16} aria-hidden="true" /> <span>{title}</span>
             </button>
           );
@@ -980,7 +980,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
         }}
       >
         {t.children.flatMap((c, i) => [
-          i > 0 ? <Separator key={c.id + "s"} className={"sep " + t.dir} /> : null,
+          i > 0 ? <Separator key={c.id + "s"} className={"sep " + t.dir} aria-label={`Resize panels ${i} and ${i + 1}`} /> : null,
           <Panel key={c.id} id={c.id} minSize="10%">
             {render(c, total)}
           </Panel>,
