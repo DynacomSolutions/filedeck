@@ -66,6 +66,43 @@ export function canonicalDiskPath(value: unknown): value is string {
   }
 }
 
+/** The most bytes the hub buffers from one agent reply that it must filter (folder size rows, mounts). */
+export const AGENT_REPLY_LIMIT_BYTES = 8 * 1024 * 1024;
+
+export class AgentReplyTooLarge extends Error {
+  constructor(readonly limit: number) {
+    super(`agent reply is larger than ${limit} bytes`);
+  }
+}
+
+/** Read a JSON reply, never holding more than `limit` bytes. Past the limit the upstream body is cancelled. */
+export async function readLimitedJson(res: Response, limit = AGENT_REPLY_LIMIT_BYTES): Promise<unknown> {
+  const declared = Number(res.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > limit) {
+    void res.body?.cancel().catch(() => undefined);
+    throw new AgentReplyTooLarge(limit);
+  }
+  const reader = res.body?.getReader();
+  if (!reader) return JSON.parse("");
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > limit) {
+        void reader.cancel().catch(() => undefined);
+        throw new AgentReplyTooLarge(limit);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+}
+
 /** Keep only rows in the folder grant, and omit mount names outside the grant. */
 export function restrictDuRows(body: unknown, ranked: boolean, access: DiskAccess) {
   const data = body as {

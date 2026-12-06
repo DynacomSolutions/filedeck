@@ -830,3 +830,48 @@ test("the CLI reports omissions and distinguishes omitted nodes from unknown nod
     else assert.deepEqual(JSON.parse(output), report);
   }
 });
+
+test("a folder-only size reply over the limit is refused and the agent body is cancelled", async (t) => {
+  const file = path.join(fixtures(t), "disks.sqlite");
+  let cancelled = false;
+  let sent = 0;
+  const chunk = new TextEncoder().encode(" ".repeat(1024 * 1024));
+  const agent = new Hono();
+  agent.get("/api/du", (c) => {
+    c.header(DISK_ACCESS_HEADER, "1");
+    c.header("content-type", "application/json");
+    const body = new ReadableStream<Uint8Array>({
+      // an endless reply: only a reader that stops can end it
+      pull(controller) {
+        sent++;
+        controller.enqueue(chunk);
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    return new Response(body, { status: 200, headers: c.res.headers });
+  });
+  const server = await new Promise<ReturnType<typeof serve>>((resolve) => {
+    const server = serve({ fetch: agent.fetch, hostname: "127.0.0.1", port: 0 }, () => resolve(server));
+  });
+  t.after(() => server.close());
+  const hub = createHub(loadConfig({
+    FILEDECK_MODE: "hub", FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: "agent-test-token", FILEDECK_PUSH: "off",
+    FILEDECK_ADMINS: "admin", FILEDECK_DISK_HISTORY_FILE: file,
+    NODES: "hq=http://127.0.0.1:" + (server.address() as { port: number }).port,
+  }), undefined, () => {}, { now: () => when });
+  t.after(() => hub.close());
+  hub.auth!.accounts.create({ name: "virtual", admin: false, nodes: { hq: { runAs: "reader", grants: [{ path: "/team", write: false }] } } });
+  const session = hub.auth!.sessions.create("virt", "virtual");
+  const res = await hub.request("/api/nodes/hq/api/du?path=/team&cachedOnly=1", { headers: { cookie: "__Host-filedeck=" + session } });
+  assert.equal(res.status, 503);
+  assert.equal(res.headers.get("retry-after"), "10");
+  const text = await res.text();
+  assert.match(text, /8388608 bytes/);
+  assert.ok(!text.includes("/team"), "no path data in the error");
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.ok(cancelled, "the upstream body is cancelled");
+  // bounded: the limit is 8 chunks of 1 MiB, plus what the stream queued ahead of the reader
+  assert.ok(sent <= 16, `agent produced ${sent} chunks`);
+});

@@ -2,7 +2,7 @@ import { GroupIO } from "./group-io.ts";
 import { LoopHealth } from "./loop-health.ts";
 import { DiskHistoryStore, DiskSampler, historyRange, readCapacities } from "./disk-history.ts";
 import { DISK_ACCESS_HEADER, DISK_HISTORY_PATH, DISKS_PATH, MOUNT_SAMPLE_HEADER } from "./disk-history-types.ts";
-import { canonicalDiskPath, DISK_ACCESS_PENDING, diskAccess, restrictDuRows, diskOverview } from "./disk-overview.ts";
+import { AgentReplyTooLarge, canonicalDiskPath, DISK_ACCESS_PENDING, diskAccess, readLimitedJson, restrictDuRows, diskOverview } from "./disk-overview.ts";
 import type { Mount } from "./mounts.ts";
 import { APP_VERSION } from "./version.ts";
 import { loadGroupRulesByNode } from "./group-rules.ts";
@@ -1217,6 +1217,9 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     }
   });
 
+  // folder-only size replies are buffered to filter them: cap the requests that do so at once (memory <= max * AGENT_REPLY_LIMIT_BYTES)
+  const FOLDER_DU_READS_MAX = 8;
+  let folderDuReads = 0;
   const proxyNode = async (c: import("hono").Context, dotOnly = false) => {
     const url = new URL(c.req.url);
     const [, family, segment, rest = "/"] = /^\/api\/(nodes|dot-nodes)\/([^/]+)(\/.*)$/.exec(url.pathname) ?? [];
@@ -1326,7 +1329,19 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
       }
       const type = (r.headers.get("content-type") ?? "").toLowerCase();
       if (c.req.method === "GET" && isDu && disk?.folderOnly && r.status === 200) {
-        const body = await cut(r).json();
+        // the hub holds at most one limited reply per request, and only a few requests at a time
+        if (folderDuReads >= FOLDER_DU_READS_MAX) {
+          void r.body?.cancel().catch(() => undefined);
+          done();
+          return c.json({ error: "too many folder size reads" }, 503, { "Retry-After": "5" });
+        }
+        folderDuReads++;
+        let body: unknown;
+        try {
+          body = await readLimitedJson(cut(r));
+        } finally {
+          folderDuReads--;
+        }
         const sizes = restrictDuRows(body, diskRead === "consumers", disk);
         if (!sizes) return c.json({ error: "stored sizes unavailable" }, 502);
         const headers = clean(r.headers, false);
@@ -1341,7 +1356,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
         return c.json({ error: "mounts unavailable" }, 502);
       }
       if (c.req.method === "GET" && diskRead === "mounts" && r.ok && type.startsWith("application/json")) {
-        const body = await r.json() as { mounts: Mount[] };
+        const body = await readLimitedJson(r) as { mounts: Mount[] };
         const rows = disk?.folderOnly ? body.mounts.filter((m) => disk.allowsPath(m.mountpoint)) : body.mounts;
         const mounts = rows.map((m) => {
           if (disk?.folderOnly && m.aliases) m = { ...m, aliases: m.aliases.filter((alias) => disk.allowsPath(alias.mountpoint)) };
@@ -1366,6 +1381,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
       done();
       if ((e as Error).name === "AbortError") return new Response(null, { status: 499 });
       if (e instanceof NoAccessError) return noAccess(c);
+      if (e instanceof AgentReplyTooLarge) return c.json({ error: `agent reply is larger than ${e.limit} bytes` }, 503, { "Retry-After": "10" });
       if (isBodyTooLarge(e)) return c.json({ error: "request body too large" }, 413);
       return c.json({ error: "agent unreachable" }, 502);
     }
