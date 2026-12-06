@@ -1,7 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Context, Hono, MiddlewareHandler } from "hono";
 import { getCookie } from "hono/cookie";
-import type { DatabaseSync } from "node:sqlite";
 import type { Identity } from "./auth/identity.ts";
 import { currentUser, runAs } from "./auth/context.ts";
 import { normaliseAgentPath } from "./agent-auth.ts";
@@ -10,6 +9,8 @@ import { DISK_HISTORY_PATH } from "./disk-history-types.ts";
 import { clientOf } from "./audit.ts";
 import { LoginLimiter } from "./auth/limiter.ts";
 import type { AccountCall } from "./auth/account-calls.ts";
+import type { Awaitable } from "./hub-store/index.ts";
+import type { ShareSummary, ShareTokenStore } from "./hub-store/sharing.ts";
 
 /**
  * Optional read-only token (FILEDECK_API_TOKEN on the hub), sent as `X-Filedeck-Token: <token>`. What it may read is set by its scopes
@@ -37,139 +38,155 @@ const SHARE_COOKIE = "__Host-filedeck-share";
 const COOKIE_FLAGS = "Path=/; HttpOnly; Secure; SameSite=Strict";
 const SHARE_SESSION = "/api/connections/share-session";
 const SHARE_TOKEN = /^fds_(?:([A-Za-z0-9_-]{22})\.)?([A-Za-z0-9_-]{43})$/;
-const SHARE_LIMIT = 20;
 const HOUR_MS = 3_600_000;
-const SAFE_INTEGER_RANGE = `BETWEEN ${Number.MIN_SAFE_INTEGER} AND ${Number.MAX_SAFE_INTEGER}`;
-const VALID_SHARE_EXPIRY = `typeof(expiresAt) = 'integer' AND expiresAt ${SAFE_INTEGER_RANGE}`;
-
-type ShareRecord = {
-  id: string;
-  label: string;
-  node: string | null;
+type ReadGrant = Pick<ShareSummary, "id" | "node" | "expiresAt">;
+const SHARE_CHECK_MS = 1000;
+const SHARE_CHECK_TIMEOUT_MS = 2000;
+const SHARE_CHECK_DEADLINE_MS = 5000;
+type TrackedRead = {
   expiresAt: number;
-  kind: Identity["kind"];
-  name: string;
-  epoch: number;
+  stop: () => void;
 };
-type ReadGrant = Pick<ShareRecord, "id" | "node" | "expiresAt">;
-type ActiveRead = { abort: AbortController; timer: NodeJS.Timeout; count: number };
+type TokenReads = {
+  abort: AbortController;
+  downloads: Set<TrackedRead>;
+  checkDeadline?: NodeJS.Timeout;
+};
 
 export class ShareTokens {
   private readonly cookieKey: Buffer;
-  private readonly reads = new Map<string, ActiveRead>();
-  private readonly pruneTimer: NodeJS.Timeout;
+  private readonly reads = new Map<string, TokenReads>();
+  private readonly pruneTimer?: NodeJS.Timeout;
   private readonly checkTimer: NodeJS.Timeout;
+  private closed = false;
 
   constructor(
-    private readonly db: DatabaseSync,
+    private readonly store: ShareTokenStore,
     agentToken: string,
-    private readonly identity: (kind: Identity["kind"], name: string) => Identity | undefined,
+    private readonly identity: (kind: Identity["kind"], name: string) => Awaitable<Identity | undefined>,
     private readonly now = Date.now,
   ) {
     this.cookieKey = Buffer.from(hkdfSync("sha256", agentToken, "", "filedeck-share-cookie-v1", 32));
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS share_tokens (
-        id TEXT PRIMARY KEY, digest BLOB NOT NULL UNIQUE CHECK (length(digest) = 32),
-        kind TEXT NOT NULL, name TEXT NOT NULL, epoch INTEGER NOT NULL,
-        label TEXT NOT NULL, node TEXT, expiresAt INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS share_tokens_owner ON share_tokens(kind, name);
-      CREATE INDEX IF NOT EXISTS share_tokens_expiry ON share_tokens(expiresAt);
-      CREATE INDEX IF NOT EXISTS share_tokens_legacy_lookup
-        ON share_tokens(substr(hex(digest), 1, 24)) WHERE length(id) = 36;
-    `);
-    const prune = () => db.prepare("DELETE FROM share_tokens WHERE expiresAt <= ?").run(this.now() - HOUR_MS);
-    prune();
-    this.pruneTimer = setInterval(() => {
-      try {
-        prune();
-      } catch {
-        console.warn("Could not prune expired sharing tokens.");
-      }
-    }, 5 * 60_000).unref();
-    // Two hubs can share the database while one drains during a rollout.
-    const live = db.prepare("SELECT 1 FROM share_tokens WHERE id = ? AND expiresAt > ?");
-    this.checkTimer = setInterval(() => {
-      const now = this.now();
-      for (const id of this.reads.keys()) {
+    if (store.prune) {
+      const prune = async () => {
         try {
-          if (live.get(id, now)) continue;
+          await store.prune!(this.now() - HOUR_MS);
         } catch {
-          console.warn("Could not verify an active sharing token.");
+          console.warn("Could not prune expired sharing tokens.");
         }
-        this.endReads(id);
-      }
-    }, 1000).unref();
+      };
+      void prune();
+      this.pruneTimer = setInterval(prune, 5 * 60_000).unref();
+    }
+    this.checkTimer = setInterval(() => {
+      for (const [id, read] of this.reads) void this.checkRead(id, read);
+    }, SHARE_CHECK_MS).unref();
   }
 
-  mint(owner: Identity, label: string, node: string | null, hours: number) {
+  private async live(id: string, readSignal?: AbortSignal): Promise<boolean> {
+    const timeout = new AbortController();
+    const timer = setTimeout(() => timeout.abort(), SHARE_CHECK_TIMEOUT_MS).unref();
+    const signal = readSignal ? AbortSignal.any([readSignal, timeout.signal]) : timeout.signal;
+    let onAbort!: () => void;
+    try {
+      const cancelled = new Promise<false>((resolve) => {
+        onAbort = () => resolve(false);
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
+      if (signal.aborted) return false;
+      return await Promise.race([this.store.live(id, this.now(), signal), cancelled]);
+    } catch {
+      console.warn("Could not verify an active sharing token.");
+      return false;
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  private resetCheckDeadline(id: string, reads: TokenReads) {
+    clearTimeout(reads.checkDeadline);
+    reads.checkDeadline = setTimeout(() => this.endReads(id), SHARE_CHECK_DEADLINE_MS).unref();
+  }
+
+  private async checkRead(id: string, reads: TokenReads) {
+    const now = this.now();
+    for (const read of reads.downloads) {
+      if (now >= read.expiresAt) read.stop();
+    }
+    if (this.reads.get(id) !== reads) return;
+    const live = await this.live(id, reads.abort.signal);
+    if (this.reads.get(id) !== reads) return;
+    if (live) this.resetCheckDeadline(id, reads);
+    else this.endReads(id);
+  }
+
+  async mint(owner: Identity, label: string, node: string | null, hours: number) {
     const id = randomBytes(16).toString("base64url");
     const secret = randomBytes(32).toString("base64url");
     const now = this.now();
     const expiresAt = now + hours * HOUR_MS;
-    // SQLite serialises the count and insertion in this single write statement.
-    const inserted = this.db.prepare(`
-      INSERT INTO share_tokens
-      SELECT ?, ?, ?, ?, ?, ?, ?, ?
-      WHERE (SELECT COUNT(*) FROM share_tokens WHERE kind = ? AND name = ? AND epoch = ? AND expiresAt > ?) < ?
-    `).run(id, digest(secret), owner.kind, owner.name, owner.epoch, label, node, expiresAt,
-      owner.kind, owner.name, owner.epoch, now, SHARE_LIMIT);
-    if (inserted.changes === 0) return;
+    const { kind, name, epoch } = owner;
+    if (!await this.store.insert({ id, digest: digest(secret), kind, name, epoch, label, node, expiresAt }, now)) return;
     return { id, label, node, expiresAt, token: `fds_${id}.${secret}` };
   }
 
   list(owner: Identity) {
-    return this.db.prepare(`SELECT id, label, node, expiresAt FROM share_tokens
-      WHERE kind = ? AND name = ? AND epoch = ? AND ${VALID_SHARE_EXPIRY} ORDER BY expiresAt DESC, id LIMIT ?`)
-      .all(owner.kind, owner.name, owner.epoch, SHARE_LIMIT);
+    return this.store.list(owner);
   }
 
-  revoke(owner: Identity, id: string) {
-    const revoked = this.db.prepare("DELETE FROM share_tokens WHERE id = ? AND kind = ? AND name = ? AND epoch = ?")
-      .run(id, owner.kind, owner.name, owner.epoch).changes !== 0;
+  async revoke(owner: Identity, id: string) {
+    const revoked = await this.store.revoke(owner, id);
     if (revoked) this.endReads(id);
     return revoked;
   }
 
-  startRead(share: ReadGrant): AccountCall | undefined {
+  async startRead(share: ReadGrant): Promise<AccountCall | undefined> {
+    if (this.closed) return;
     const { id, expiresAt } = share;
-    const remaining = expiresAt - this.now();
-    // Authentication can precede async middleware. Check again before starting the upstream call.
-    if (remaining <= 0 || !this.db.prepare("SELECT 1 FROM share_tokens WHERE id = ?").get(id)) return;
+    const expiryDeadline = performance.now() + (expiresAt - this.now());
     let active = this.reads.get(id);
     if (!active) {
-      active = {
-        abort: new AbortController(),
-        timer: setTimeout(() => this.endReads(id), remaining).unref(),
-        count: 0,
-      };
+      active = { abort: new AbortController(), downloads: new Set() };
       this.reads.set(id, active);
     }
-    const read = active;
-    read.count++;
-    let done = false;
-    return {
-      signal: read.abort.signal,
-      done: () => {
-        if (done) return;
-        done = true;
-        if (--read.count === 0 && this.reads.get(id) === read) {
-          clearTimeout(read.timer);
-          this.reads.delete(id);
-        }
-      },
+    const reads = active;
+    const abort = new AbortController();
+    let expiryTimer: NodeJS.Timeout | undefined;
+    const done = () => {
+      if (!reads.downloads.delete(read)) return;
+      clearTimeout(expiryTimer);
+      if (reads.downloads.size === 0 && this.reads.get(id) === reads) this.endReads(id);
     };
+    const stop = () => {
+      done();
+      abort.abort(new DOMException("Sharing token is inactive", "AbortError"));
+    };
+    const read: TrackedRead = { expiresAt, stop };
+    // Register before the liveness check so revocation can stop pending reads.
+    reads.downloads.add(read);
+    const live = await this.live(id, abort.signal);
+    const remaining = expiryDeadline - performance.now();
+    if (!live || this.closed || abort.signal.aborted || expiresAt <= this.now() || remaining <= 0) {
+      done();
+      return;
+    }
+    expiryTimer = setTimeout(stop, Math.ceil(remaining)).unref();
+    this.resetCheckDeadline(id, reads);
+    return { signal: abort.signal, done };
   }
 
   private endReads(id: string) {
-    const read = this.reads.get(id);
-    if (!read) return;
+    const reads = this.reads.get(id);
+    if (!reads) return;
     this.reads.delete(id);
-    clearTimeout(read.timer);
-    read.abort.abort(new DOMException("Sharing token is inactive", "AbortError"));
+    clearTimeout(reads.checkDeadline);
+    reads.abort.abort();
+    for (const read of reads.downloads) read.stop();
   }
 
   close() {
+    this.closed = true;
     clearInterval(this.pruneTimer);
     clearInterval(this.checkTimer);
     for (const id of this.reads.keys()) this.endReads(id);
@@ -194,24 +211,15 @@ export class ShareTokens {
     }
   }
 
-  authenticate(raw: string) {
+  async authenticate(raw: string) {
     const match = SHARE_TOKEN.exec(raw);
     if (!match) return;
     const lookup = match[1];
     const candidate = digest(lookup ? match[2]! : raw);
-    type StoredShare = ShareRecord & { digest: Uint8Array };
-    // Old tokens have no public field. Use their indexed digest prefix to find candidates.
-    const filter = lookup ? "id = ?" : "length(id) = 36 AND substr(hex(digest), 1, 24) = ?";
-    const shares = this.db.prepare(`
-      SELECT id, digest, kind, name, epoch, label, node, expiresAt FROM share_tokens
-      WHERE ${filter} AND length(digest) = 32 AND typeof(digest) = 'blob'
-        AND typeof(epoch) = 'integer' AND epoch ${SAFE_INTEGER_RANGE} AND ${VALID_SHARE_EXPIRY}
-    `).all(lookup ?? candidate.subarray(0, 12).toString("hex").toUpperCase());
-    const share = (shares as StoredShare[]).find((row) =>
-      row.digest instanceof Uint8Array && row.digest.length === candidate.length && timingSafeEqual(row.digest, candidate));
-    if (!share || share.expiresAt <= this.now()) return;
-    const id = this.identity(share.kind, share.name);
-    if (!id || id.epoch !== share.epoch) return;
+    const share = await this.store.find(lookup, candidate, this.now());
+    if (!share || share.digest.length !== candidate.length || !timingSafeEqual(share.digest, candidate)) return;
+    const id = await this.identity(share.kind, share.name);
+    if (!id || id.epoch !== share.epoch || share.expiresAt <= this.now()) return;
     return { share, id };
   }
 }
@@ -220,9 +228,9 @@ export function registerShareTokens(app: Hono, tokens: ShareTokens, sessionKey: 
   const path = "/api/connections/share-tokens" as const;
   const owner = (c: Context) => sessionKey(c) ? currentUser() : undefined;
   const needsSession = (c: Context) => c.json({ error: "Sign in to manage sharing tokens." }, 403);
-  app.get(path, (c) => {
+  app.get(path, async (c) => {
     const id = owner(c);
-    return id ? c.json({ tokens: tokens.list(id) }) : needsSession(c);
+    return id ? c.json({ tokens: await tokens.list(id) }) : needsSession(c);
   });
   app.post(path, async (c) => {
     const id = owner(c);
@@ -234,13 +242,13 @@ export function registerShareTokens(app: Hono, tokens: ShareTokens, sessionKey: 
       return c.json({ error: "Invalid share details." }, 400);
     }
     if (node !== null && !mayUse(node)) return c.json({ error: "No access to this device." }, 403);
-    const minted = tokens.mint(id, label.trim(), node, hours);
+    const minted = await tokens.mint(id, label.trim(), node, hours);
     return minted ? c.json(minted, 201) : c.json({ error: "Revoke a sharing token before you create another." }, 409);
   });
-  app.delete(`${path}/:id`, (c) => {
+  app.delete(`${path}/:id`, async (c) => {
     const id = owner(c);
     if (!id) return needsSession(c);
-    return tokens.revoke(id, c.req.param("id")) ? c.json({ ok: true }) : c.json({ error: "Sharing token not found." }, 404);
+    return await tokens.revoke(id, c.req.param("id")) ? c.json({ ok: true }) : c.json({ error: "Sharing token not found." }, 404);
   });
 }
 
@@ -276,7 +284,7 @@ export function apiTokenAuth(token: string | undefined, account?: () => Identity
     }
     if (header === null && cookie === undefined) return next();
     const got = header ?? shares!.unseal(cookie!);
-    const shared = shares?.authenticate(got);
+    const shared = await shares?.authenticate(got);
     const configured = !!want && timingSafeEqual(digest(got), want);
     const client = clientOf(c).ip ?? "";
     const tooMany = (retryAfterMs: number) =>
