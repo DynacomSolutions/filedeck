@@ -344,7 +344,7 @@ test("the agent requires the normal credentials and reads only fixed paths", asy
   const root = await rootDir(t);
   const decoy = await fs.readFile(new URL("events.jsonl", FIXTURES));
   await fs.writeFile(path.join(root, "decoy"), decoy);
-  const app = createAgent(loadConfig({ FILEDECK_ROOT: root, FILEDECK_NODE: "fixture", FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: AGENT_TOKEN }),
+  const app = createAgent(loadConfig({ FILEDECK_ROOT: root, FILEDECK_INDEX_DIR: path.join(root, "agent-state"), FILEDECK_NODE: "fixture", FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: AGENT_TOKEN }),
     () => {}, { accounts: fakeResolver({ alice: {} }) });
   t.after(() => (app as unknown as { close(): Promise<void> }).close());
   const url = CLEANUP_RECENT_PATH + "?path=/decoy&sinceMs=0";
@@ -388,7 +388,7 @@ test("the agent requires the normal credentials and reads only fixed paths", asy
 test("agent cleanup requires a current local account for a whole-node virtual grant", async (t) => {
   const root = await rootDir(t);
   const local: Record<string, { uid: number }> = {};
-  const app = createAgent(loadConfig({ FILEDECK_ROOT: root, FILEDECK_NODE: "fixture", FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: AGENT_TOKEN }),
+  const app = createAgent(loadConfig({ FILEDECK_ROOT: root, FILEDECK_INDEX_DIR: path.join(root, "agent-state"), FILEDECK_NODE: "fixture", FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: AGENT_TOKEN }),
     () => {}, { accounts: fakeResolver(local) });
   t.after(() => (app as unknown as { close(): Promise<void> }).close());
   const request = (runAsAttestation: string | null) => app.request(CLEANUP_RECENT_PATH, {
@@ -472,7 +472,7 @@ test("agent cleanup stops a read when a newer claim epoch arrives", { timeout: 5
   const log = (process.platform === "darwin" ? "private/" : "") + LOG;
   await fixture(root, log);
   await fixture(root, log + ".1");
-  const app = createAgent(loadConfig({ FILEDECK_ROOT: root, FILEDECK_NODE: "fixture", FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: AGENT_TOKEN }),
+  const app = createAgent(loadConfig({ FILEDECK_ROOT: root, FILEDECK_INDEX_DIR: path.join(root, "agent-state"), FILEDECK_NODE: "fixture", FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: AGENT_TOKEN }),
     () => {}, { accounts: fakeResolver({ alice: {} }) });
   t.after(() => (app as unknown as { close(): Promise<void> }).close());
   const request = (url: string, epoch: number, runAsAttestation?: string | null) => app.request(url, {
