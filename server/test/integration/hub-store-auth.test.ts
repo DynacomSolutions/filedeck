@@ -12,7 +12,8 @@ import { AUTH_LOCK_TIMEOUT_MS } from "../../src/hub-store/postgres-auth.ts";
 import { AUTH_CHANGE_LOCK } from "../../src/hub-store/schema.ts";
 import { migrateHubStore } from "../../src/hub-store/migrate.ts";
 import { createPostgresAuthStore, type PostgresAuthOptions } from "../../src/hub-store/postgres-auth-store.ts";
-import { createPostgresDatabase, openPostgresRuntime, type PostgresDatabase } from "../../src/hub-store/postgres.ts";
+import { createPostgresDatabase, type PostgresDatabase } from "../../src/hub-store/postgres.ts";
+import { openRuntime, until } from "../hub-store-helpers.ts";
 
 // Hub HA item 3. These tests run against the PostgreSQL 17 service of the CI job (and its two synchronous standbys).
 // Each test uses names that start with "ha3-" and removes them, so it can share the database with the other Postgres tests.
@@ -56,29 +57,6 @@ class Streams {
     for (const key of this.open.keys()) this.closed.set(key, Date.now());
     this.open.clear();
   };
-}
-
-/**
- * The other Postgres test file adds and removes excess grants for a moment, and it can run at the same time. Opening a runtime pool
- * fails while a probe grant exists, so try again. A real grant fault stays and fails the test after 30 s.
- */
-async function openRuntime(): Promise<PostgresDatabase> {
-  for (let attempt = 0;; attempt++) {
-    try {
-      return await openPostgresRuntime(loadPostgresConnection(process.env));
-    } catch (error) {
-      if (attempt >= 60 || !/grants do not match|synchronous|restricted runtime/.test((error as Error).message)) throw error;
-      await delay(500);
-    }
-  }
-}
-
-async function until(check: () => boolean | Promise<boolean>, ms: number, what: string) {
-  const end = Date.now() + ms;
-  while (!await check()) {
-    assert.ok(Date.now() < end, `Timed out: ${what}`);
-    await delay(25);
-  }
 }
 
 test("Postgres auth store: accounts, sessions, challenges and rate limits", {
