@@ -1,5 +1,5 @@
 import type { GroupsResult, IOPressure, StorageDrive, StorageGroup, StorageNode } from "../../server/src/group-types";
-import { childShade, nodeColour, nodeTone, pressureColour, type Mode } from "./storagePalette";
+import { nodeColour, nodeTone, pressureColour, type Mode } from "./storagePalette";
 
 export const storageModes = ["size", "read", "write"] as const;
 export type StorageMode = typeof storageModes[number];
@@ -164,10 +164,9 @@ export function slicePaint(slice: Slice, mode: StorageMode, maximums: RingMaximu
   if (slice.level === "node") return { kind: "tone", opacity: nodeTone(slice.nodeIndex, theme) };
   if (slice.group?.restricted || slice.drive?.restricted) return { kind: "stripes" };
   if (slice.group?.unattributed) return { kind: "hatch" };
-  const base = nodeColour(slice.colourIndex, theme);
-  if (mode === "size") return { kind: "fill", fill: slice.level === "drive" ? base : childShade(base, slice.sibling, theme) };
+  if (mode === "size") return { kind: "fill", fill: nodeColour(slice.colourIndex, theme, slice.level === "group" ? slice.sibling : 0) };
   const band = colourBand(slice, mode, maximums);
-  return band === null ? { kind: "hatch" } : { kind: "fill", fill: pressureColour(base, band, theme) };
+  return band === null ? { kind: "hatch" } : { kind: "fill", fill: pressureColour(nodeColour(slice.colourIndex, theme), band, theme) };
 }
 
 export function sliceHasPartialIO(slice: Slice, mode: StorageMode): boolean {

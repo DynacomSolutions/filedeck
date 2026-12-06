@@ -24,7 +24,7 @@ test("the storage series and node tones reach 3:1 against the chart surface", ()
     for (let index = 0; index < 3 * 360 + LIGHT.length; index++) {
       const hue = nodeColour(index, mode);
       check(hue, `series ${index}`);
-      for (let shade = 0; shade < 3; shade++) check(childShade(hue, shade, mode), `series ${index}, shade ${shade}`);
+      for (let shade = 1; shade < 3; shade++) check(nodeColour(index, mode, shade), `series ${index}, shade ${shade}`);
       for (let band = 0; band < 4; band++) check(pressureColour(hue, band, mode), `series ${index}, band ${band}`);
     }
   }
@@ -38,6 +38,10 @@ test("the colours retain the headlamp dashboard hues", () => {
   assert.equal(childShade("#0072B2", 1, "light"), mix("#0072B2", "#000000", 14));
   assert.equal(childShade("#56B4E9", 2, "dark"), mix("#56B4E9", "#ffffff", 26));
   assert.equal(childShade("#0072B2", 3, "light"), "#0072B2");
+  assert.equal(nodeColour(1, "light", 1), "#c68900");
+  assert.equal(nodeColour(1, "light", 2), "#aa7600");
+  assert.equal(nodeColour(4, "light", 1), "#4a9bc8");
+  assert.equal(nodeColour(4, "light", 2), "#4085ac");
   // after the eighth node the hue follows the golden angle
   assert.equal(nodeColour(8, "light"), "#ae5529");
   assert.match(nodeColour(30, "dark"), /^#[0-9a-f]{6}$/);
@@ -48,7 +52,7 @@ test("the label ink reads on every fill, in both themes, at WCAG AA for small te
   for (const mode of modes) {
     for (let n = 0; n < 14; n++) {
       const base = nodeColour(n, mode);
-      fills.push(base, ...[0, 1, 2].map((i) => childShade(base, i, mode)));
+      fills.push(base, ...[1, 2].map((i) => nodeColour(n, mode, i)));
     }
     for (let n = 0; n < 14; n++) for (let band = 0; band < 4; band++) fills.push(pressureColour(nodeColour(n, mode), band, mode));
     fills.push(NEUTRAL[mode]);
@@ -93,7 +97,7 @@ test("the paint follows the dashboard's node-first sunburst: node tones, hues by
   assert.deepEqual(paint("nvme1", "dark"), { kind: "fill", fill: DARK[1] });
   // groups: shades of their drive's hue by place
   assert.deepEqual(paint("Projects"), { kind: "fill", fill: childShade(LIGHT[1], 0, "light") });
-  assert.deepEqual(paint("Media"), { kind: "fill", fill: childShade(LIGHT[1], 1, "light") });
+  assert.deepEqual(paint("Media"), { kind: "fill", fill: "#c68900" });
   assert.deepEqual(paint("Backups"), { kind: "fill", fill: childShade(LIGHT[0], 0, "light") });
   assert.deepEqual(paint("Projects", "dark"), { kind: "fill", fill: childShade(DARK[1], 0, "dark") });
   // what is not attributed is a crosshatch, and what the account has no access to is stripes

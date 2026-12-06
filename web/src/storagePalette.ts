@@ -13,7 +13,8 @@
  */
 export type Mode = "light" | "dark";
 
-export const LIGHT = ["#0072B2", "#BF8400", "#009E73", "#CC79A7", "#4999C6", "#D55E00", "#6A51A3", "#8A6D3B"] as const;
+const LIGHT_HUES = ["#0072B2", "#E69F00", "#009E73", "#CC79A7", "#56B4E9", "#D55E00", "#6A51A3", "#8A6D3B"] as const;
+const LIGHT_ADJUSTMENTS: Readonly<Record<string, string>> = { "#E69F00": "#BF8400", "#56B4E9": "#4999C6" };
 export const DARK = ["#56B4E9", "#F5B841", "#2FBF9B", "#E59BC4", "#8FD0F5", "#F07F3C", "#B39DDB", "#C9A66B"] as const;
 
 const GOLDEN_ANGLE = 137.508;
@@ -71,18 +72,23 @@ function visibleMix(from: string, to: string, surface: string, low: number, high
   return high;
 }
 
-/** The hue of the n-th key (sorted keys, as the dashboard numbers its categories). */
-export function nodeColour(index: number, mode: Mode): string {
-  const base = mode === "dark" ? DARK : LIGHT;
-  if (index < base.length) return base[index]!;
+function visibleColour(colour: string, mode: Mode): string {
+  const surface = SURFACE[mode];
+  if (contrast(colour, surface) >= 3) return colour;
+  const adjusted = mode === "light" ? LIGHT_ADJUSTMENTS[colour] : undefined;
+  if (adjusted) return adjusted;
+  const ink = mode === "light" ? "#000000" : "#ffffff";
+  return mix(colour, ink, visibleMix(colour, ink, surface, 0, 100));
+}
+
+/** Shade the original hue for each key before adjusting any colour that fails. */
+export function nodeColour(index: number, mode: Mode, sibling = 0): string {
+  const base = mode === "dark" ? DARK : LIGHT_HUES;
+  if (index < base.length) return visibleColour(childShade(base[index]!, sibling, mode), mode);
   const n = index - base.length;
   const hue = (n * GOLDEN_ANGLE + 20) % 360;
   const lightness = mode === "dark" ? [66, 78, 56][n % 3]! : [42, 56, 34][n % 3]!;
-  const colour = hslToHex(hue, 0.62, lightness / 100);
-  const surface = SURFACE[mode];
-  if (contrast(colour, surface) >= 3) return colour;
-  const ink = mode === "light" ? "#000000" : "#ffffff";
-  return mix(colour, ink, visibleMix(colour, ink, surface, 0, 100));
+  return visibleColour(childShade(hslToHex(hue, 0.62, lightness / 100), sibling, mode), mode);
 }
 
 /** A shade of a node's hue for the n-th child: it moves away from the surface (darker in light mode, lighter in dark mode). */
@@ -121,6 +127,8 @@ export function contrast(a: string, b: string): number {
   const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x) as [number, number];
   return (hi + 0.05) / (lo + 0.05);
 }
+
+export const LIGHT = LIGHT_HUES.map((hue) => visibleColour(hue, "light"));
 
 const INK = { dark: "#000000", light: "#ffffff" } as const;
 /** The label ink on a fill (the one with the higher contrast), and the halo around it: the other ink. */
