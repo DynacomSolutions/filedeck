@@ -22,8 +22,10 @@ impl Watcher {
     ) -> Result<(Self, Arc<Core>), String> {
         #[cfg(target_os = "linux")]
         if cfg.inotify {
+            let mount_source = cfg.mounts.clone();
+            let root = cfg.root.clone();
             let core = Core::new(cfg, root_real, epoch, sink);
-            let inner = crate::inotify::start(&core, root_real)?;
+            let inner = crate::inotify::start(&core, root_real, &root, mount_source)?;
             return Ok((Self { inner }, core));
         }
         Err("the change watcher of this agent runs on macOS only so far (FILEDECK_WATCH=inotify is the interim one on Linux); sizes are answered by jobs".into())

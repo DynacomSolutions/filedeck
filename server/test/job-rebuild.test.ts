@@ -8,12 +8,18 @@ import { loadConfig } from "../src/config.ts";
 import { haveSevenZip } from "../src/sevenzip.ts";
 import { JobStore, type JobRow } from "../src/job-store.ts";
 import type { Jobs } from "../src/jobs.ts";
+import type { SizeStore } from "../src/size-store.ts";
 
 let tmp: string;
 let n = 0;
 before(() => void (tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-rebuild-")))));
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+function gate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => { resolve = done; });
+  return { promise, resolve };
+}
 const SECRET = "Tr0ub4dor&3-correct horse";
 
 type Job = { id: string; origin?: string; state: string; createdAt: number; result?: any; error?: string };
@@ -130,14 +136,56 @@ test("a size request attaches to a live job only the shared store shows", async 
   await a.close();
 });
 
-test("adopted overlapping size jobs never walk together", async () => {
+test("an adopted ancestor size walk waits for its adopted descendant", { timeout: 10000 }, async (t) => {
   const a = agent();
+  t.after(() => a.close());
+  const sizes = (a.app as unknown as { sizes: SizeStore }).sizes;
+  const childWalking = gate();
+  const ancestorWaiting = gate();
+  const finishChild = gate();
+  const walked: string[] = [];
+  let ancestorAcquired = false;
+  const lock = sizes.lock.bind(sizes);
+  t.mock.method(sizes, "lock", async (...args: Parameters<typeof lock>) => {
+    if (args[0] !== "/tree") return lock(...args);
+    await childWalking.promise;
+    const pending = lock(...args).then((release) => {
+      ancestorAcquired = true;
+      return release;
+    });
+    ancestorWaiting.resolve();
+    return pending;
+  });
+  const scanRead = sizes.scanRead.bind(sizes);
+  t.mock.method(sizes, "scanRead", async (...args: Parameters<typeof scanRead>) => {
+    walked.push(args[0]);
+    if (args[0] === "/tree/sub") {
+      childWalking.resolve();
+      await finishChild.promise;
+    }
+    return scanRead(...args);
+  });
   orphan(a.jobsFile, "size", { path: "/tree/sub", fresh: true }, "adopt-desc");
   orphan(a.jobsFile, "size", { path: "/tree", fresh: true }, "adopt-anc");
-  const [d, n] = [await done(a, "adopt-desc"), await done(a, "adopt-anc")] as (Job & { startedAt: number; finishedAt: number })[];
-  assert.ok(d!.state === "done" && n!.state === "done");
-  assert.ok(n!.startedAt >= d!.finishedAt || d!.startedAt >= n!.finishedAt, "walks overlapped");
-  await a.close();
+  let adoptionTimer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    // The adoption timer is unreferenced. Keep the process alive until the gate opens.
+    const adoptionTimeout = new Promise<never>((_, reject) => {
+      adoptionTimer = setTimeout(() => reject(new Error("adopted walks did not reach the lock gate")), 5000);
+    });
+    await Promise.race([ancestorWaiting.promise, adoptionTimeout]);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(ancestorAcquired, false);
+    assert.deepEqual(walked, ["/tree/sub"]);
+    assert.equal((a.app as unknown as { jobs: Jobs }).jobs.get("adopt-anc")?.state, "queued");
+  } finally {
+    clearTimeout(adoptionTimer);
+    finishChild.resolve();
+  }
+  const [child, ancestor] = await Promise.all([done(a, "adopt-desc"), done(a, "adopt-anc")]);
+  assert.equal(child.state, "done", child.error);
+  assert.equal(ancestor.state, "done", ancestor.error);
+  assert.deepEqual(walked, ["/tree/sub", "/tree"]);
 });
 
 test("an adopted du job without a rescan reads nothing the first run already stored", async () => {

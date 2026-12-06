@@ -73,6 +73,8 @@ export class AuthDb {
     }
   }
 
+  fenceWrites(): void { this.db.exec("PRAGMA query_only = ON"); }
+
   optionalWrite(run: () => void): void {
     if (this.access) {
       if (!this.access.readOnly) this.access.admission.optional(run);

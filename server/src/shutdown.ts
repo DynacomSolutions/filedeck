@@ -1,18 +1,24 @@
-import type { Server } from "node:http";
+import type { Server, ServerResponse } from "node:http";
+
+export type DrainResult = "forced" | "active" | void;
 
 export interface ShutdownOptions {
   /** how long open requests may finish before their sockets are cut */
   drainMs?: number;
   /** absolute limit for the whole shutdown, whatever is still running */
   hardMs?: number;
+  /** Count the hold against the hard limit. */
+  boundHold?: boolean;
   exit?: (code: number) => void;
   /** runs at the very start of the shutdown, beside the drain: work the next process waits for (releasing a lease) must not queue behind open connections */
   onSignal?: () => Promise<void> | void;
   /**
-   * Work that has no time limit of its own, for example the drain of the MCP server (it waits for its calls in flight). It starts at the signal.
-   * `hardMs` starts when it ends, and cleanup waits for it. Until then only the kill of the process by the orchestrator (the grace period of the pod) ends it.
+   * Additional drain work that starts at the signal. Cleanup waits for it.
+   * The hard limit starts after the hold unless `boundHold` is set.
    */
-  hold?: () => Promise<void> | void;
+  hold?: () => Promise<DrainResult> | DrainResult;
+  /** Fence writes before a forced exit that cannot safely close the stores. */
+  fenceWrites?: () => void;
   /**
    * Drain by work, not by time: no socket is cut after `drainMs`, and nothing exits at `hardMs`. The listeners stop accepting, idle connections close (and each
    * connection closes as soon as its request is done), and the process exits when the last request is over and `cleanup` has run. Only the kill of the process by the
@@ -21,6 +27,22 @@ export interface ShutdownOptions {
   untimed?: boolean;
   /** runs once, right after the listeners stop accepting: ends the work that would never be over (the event streams), so the drain can finish */
   afterClose?: () => void;
+}
+
+/**
+ * Run every cleanup step in order, even when an earlier one fails. Each failure is logged, and the call rejects at the end so the drain exits with code 1.
+ */
+export async function runCleanupSteps(steps: Array<() => Promise<unknown> | unknown>): Promise<void> {
+  const errors: unknown[] = [];
+  for (const step of steps) {
+    try {
+      await step();
+    } catch (error) {
+      errors.push(error);
+      console.error(`shutdown: cleanup step failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  if (errors.length) throw new AggregateError(errors, "cleanup failed");
 }
 
 /**
@@ -33,25 +55,72 @@ export function installShutdown(servers: Server | Server[], cleanup: () => Promi
   const { drainMs = 5_000, hardMs = 15_000, exit = (c: number) => process.exit(c) } = o;
   const all = Array.isArray(servers) ? servers : [servers];
   let started = false;
-  // untimed: a connection that finishes its request after the drain began is idle, and closes at once, so the drain ends with the last request
-  if (o.untimed) for (const s of all) s.on("request", (_req, res) => void res.on("close", () => started && s.closeIdleConnections()));
-  return (): void => {
-    if (started) return exit(1);
-    started = true;
-    const held = o.hold ? Promise.resolve(o.hold()).catch(() => undefined) : undefined;
-    if (!o.untimed) {
-      if (held) void held.then(() => setTimeout(() => exit(1), hardMs).unref());
-      else setTimeout(() => exit(1), hardMs).unref();
+  let forcedExit = false;
+  let cutRequests = false;
+  const responses = new Set<ServerResponse>();
+  const exitForced = (afterFence?: () => void) => {
+    forcedExit = true;
+    try {
+      o.fenceWrites?.();
+    } finally {
+      afterFence?.();
+      console.error("shutdown: forced exit");
+      exit(1);
     }
+  };
+  for (const s of all) s.on("request", (_req, res) => {
+    if (!o.untimed) responses.add(res);
+    res.once("close", () => {
+      responses.delete(res);
+      // Close idle connections when their last response ends.
+      if (started && (o.untimed || o.boundHold)) s.closeIdleConnections();
+    });
+  });
+  return (): void => {
+    if (started) return exitForced();
+    started = true;
     void Promise.resolve(o.onSignal?.()).catch(() => undefined);
-    const drain = o.untimed ? undefined : setTimeout(() => all.forEach((s) => s.closeAllConnections()), drainMs);
+    const held = o.hold ? Promise.resolve(o.hold()).catch(() => "active" as const) : undefined;
+    let hard: NodeJS.Timeout | undefined;
+    if (!o.untimed) {
+      const startHardLimit = () => {
+        hard = setTimeout(() => exitForced(), hardMs);
+        if (!o.boundHold) hard.unref();
+      };
+      if (held && !o.boundHold) void held.then(startHardLimit);
+      else startHardLimit();
+    }
+    const drain = o.untimed ? undefined : setTimeout(() => {
+      const unfinished = [...responses].filter((res) => !res.writableFinished && !res.destroyed);
+      cutRequests = unfinished.length > 0;
+      if (cutRequests) console.error(`shutdown: forced socket closure cut ${unfinished.length} unfinished request(s)`);
+      all.forEach((s) => s.closeAllConnections());
+    }, drainMs);
     drain?.unref();
     // Registered before close(): the callback fires only when the last socket is gone, not when listening stops.
     const drained = Promise.all(all.map((s) => new Promise<void>((r) => s.close(() => r())))).then(() => undefined);
     all.forEach((s) => s.closeIdleConnections());
     if (o.untimed) o.afterClose?.();
     void drained.then(() => clearTimeout(drain));
-    // Cleanup (database handles, source backends) runs only after in-flight requests are done or cut.
-    void Promise.all([drained, held]).then(() => cleanup()).catch(() => undefined).then(() => exit(0));
+    // A closed socket does not prove that its handler has stopped.
+    void (async () => {
+      const result = await held;
+      if (forcedExit) return;
+      if (result === "active") {
+        clearTimeout(hard);
+        clearTimeout(drain);
+        return exitForced(() => all.forEach((s) => s.closeAllConnections()));
+      }
+      await drained;
+      if (forcedExit) return;
+      let cleanupFailed = false;
+      await Promise.resolve().then(cleanup).catch((error) => {
+        cleanupFailed = true;
+        console.error(`shutdown: cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
+      });
+      clearTimeout(hard);
+      if (forcedExit) return;
+      exit(result === "forced" || cutRequests || cleanupFailed ? 1 : 0);
+    })();
   };
 }

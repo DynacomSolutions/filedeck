@@ -6,6 +6,7 @@ import { Hono } from "hono";
 import { makeAgentJobs, registerJobRoutes } from "./archive-routes.ts";
 import { AgentGroupReader } from "./group-agent.ts";
 import { GroupFill } from "./group-fill.ts";
+import { mountFill } from "./mount-fill.ts";
 import { cgroupMemoryMax, walkRelief as relief } from "./memcg.ts";
 import { GroupRulesFile } from "./group-rules.ts";
 import { registerSizeRoutes } from "./props.ts";
@@ -22,7 +23,7 @@ import { DISK_ACCESS_HEADER, MOUNT_SAMPLE_HEADER } from "./disk-history-types.ts
 import { sandboxInfo, sandboxSummary } from "./sandbox.ts";
 import { audit, trustProxies, type AuditSink } from "./audit.ts";
 import { requestGuard } from "./request-guard.ts";
-import { readOnlyGuard, hitsReadOnly } from "./readonly.ts";
+import { readOnlyGuard, hitsReadOnly, isScanExcluded } from "./readonly.ts";
 import { withReadOnly } from "./pinwalk.ts";
 import type { Config } from "./config.ts";
 import { makeResolver, signInAccount, SignInLookups, type AccountResolver } from "./local-accounts.ts";
@@ -47,7 +48,7 @@ import { sizeExcluder } from "./size-exclude.ts";
 import { journalLimit } from "./events/journal.ts";
 import { ownState } from "./events/own-state.ts";
 import { sizeGaugeLines } from "./size-gauges.ts";
-import { listPublicMounts, withWalkedMount, type Mount } from "./mounts.ts";
+import { fillDirectory, fillMountPolicy, listPublicMounts, withWalkedMount, type Mount } from "./mounts.ts";
 import { PodWatch, inClusterOpener } from "./pod-watch.ts";
 import { eventMetrics } from "./events/metrics.ts";
 import { leaveBounded } from "./events/leave.ts";
@@ -80,7 +81,7 @@ export interface AgentOptions {
  * Sign-in off: no lookup, no pool, no gate; every route runs here as before.
  */
 export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptions = {}) {
-  const app = new Hono();
+  const app = new Hono() as Hono & { leave(): Promise<void>; close(): Promise<void> };
   let pool: WorkerPool | undefined;
   let accounts: AccountResolver | undefined;
   let specs: WorkerSpecs | undefined;
@@ -197,6 +198,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   const followers = pool && workers ? new Followers(jobs) : undefined;
   const access = pool && workers && followers ? sizeAccess(cfg, { pool, workers, jobs, followers }) : undefined;
   const sizes = registerSizeRoutes(app, cfg, jobs, access);
+  const fillMounts = mountFill(cfg, jobs, sizes, sizes.groupScan);
   // The group rules (the rules file may change while the agent runs), and the fill of the group sizes: when the rules are loaded, at start or when the file changes,
   // a size scan of the lowest priority is queued for each folder that has no stored size (group-fill.ts).
   const rulesFile = cfg.groupRulesFile ? new GroupRulesFile(cfg.groupRulesFile, cfg.node, { initial: cfg.groups, log: (s) => console.error(s), onChange: (rules) => {
@@ -213,6 +215,8 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
     log: (s) => console.error(s),
     revalidateMs: cfg.indexRevalidateMs,
     exclude: fillExcluded,
+    eligible: async (p) => !isScanExcluded(cfg.scanDeny, p) &&
+      !!(await fillDirectory(cfg.root, p, await fillMountPolicy(cfg.root, cfg.procMounts, cfg.kubeletPodsDir))),
     gapMs: cfg.groupsFillGapMs,
     budgetMs: cfg.groupsFillBudgetMs,
     // no new scan while the heap is high or the memory cgroup is tight (the memory relief of the walks is in its back-off)
@@ -290,8 +294,8 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   }
   Object.assign(app, { fsPressure });
   const fan = process.platform === "darwin"
-    ? new MacWatch(sizes, { root, procMounts: cfg.procMounts, bus })
-    : new FanWatch(sizes, { onReady: () => void fillStale(), helper: cfg.fanwatch, root, procMounts: cfg.procMounts, handoverMs: cfg.handoverMs, commitMs: cfg.sizeCommitMs, exclude: cfg.sizeExclude, dirtyMax: cfg.sizeDirtyMax, bus, ignorePath: ownState({ node: cfg.node, root, journalDir, stateDir: cfg.indexDir, tmpDir: os.tmpdir() }) });
+    ? new MacWatch(sizes, { root, procMounts: cfg.procMounts, bus, onMountChange: cfg.mountFill ? fillMounts : undefined, onReady: fillMounts, kubeletPodsDir: cfg.kubeletPodsDir })
+    : new FanWatch(sizes, { onReady: () => { fillMounts(); void fillStale(); }, onMountChange: fillMounts, helper: cfg.fanwatch, root, procMounts: cfg.procMounts, handoverMs: cfg.handoverMs, commitMs: cfg.sizeCommitMs, exclude: cfg.sizeExclude, dirtyMax: cfg.sizeDirtyMax, bus, ignorePath: ownState({ node: cfg.node, root, journalDir, stateDir: cfg.indexDir, tmpDir: os.tmpdir() }) });
   const readNodeStatus = registerNodeStatus(app, cfg, sizes, fan, bus);
   // Who holds what, live (eBPF, docs/holders.md). Off unless the chart sets FILEDECK_HOLDERS; where the kernel or the permissions refuse it, it says so in its answers.
   const holders = new Holders({ helper: cfg.holders, root, ringMb: cfg.holdersRingMb });
@@ -307,7 +311,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   registerStatusViewRoutes(app, { auth: cfg.auth, node: cfg.node, token: cfg.agentToken, access, procRoot: cfg.pressureProcRoot, cgroupRoot: cfg.pressureCgroupRoot, gone: (p) => fs.stat(path.join(cfg.root, p)).then(() => false, (e: NodeJS.ErrnoException) => e.code === "ENOENT"), status: readNodeStatus, bus, collector: pressure, fsPressure });
   const dirs = new DirWatchers(bus, (v) => fan.covers(v));
   feedRef.feed = dirs;
-  sizes.covers = (v) => fan.covers(v);
+  sizes.covers = (v, nested) => fan instanceof FanWatch ? fan.covers(v, nested) : fan.covers(v);
   sizes.watchedSince = () => fan.watchedSince();
   sizes.quiet = (v) => fan.settled(v);
   sizes.chainMin = () => fan.chainMin();
@@ -453,6 +457,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   let socket: EventSocket | undefined;
   (app as unknown as { startWatcher: () => void }).startWatcher = () => {
     void fan.start();
+    fillMounts();
     holders.start();
     // the group sizes: scans for what has no stored size, then the watcher keeps them current; the rules file is followed from here on
     // At start only the folders with no stored size: before the watcher is ready every stored size looks stale. The stale ones are loaded when it is ready (onReady).
@@ -488,7 +493,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
       );
       await sizes.releaseLease();
     })());
-  (app as unknown as { leave: () => Promise<void> }).leave = leave;
+  app.leave = leave;
 
   // Trash retention: every volume's trash loses what is older than the age limit, then its oldest items while it is over its cap. No timer runs while the
   // trash is empty. One one-shot timer waits for the next deadline: the oldest item's age limit, a short delay after an item went in (for the cap), or a retry
@@ -548,7 +553,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   if (retentionOn) sweepAt.set(Date.now() + settle);
   (app as unknown as { sweepTrash: () => Promise<void> }).sweepTrash = sweepTrash;
 
-  (app as unknown as { close: () => Promise<void> }).close = async () => {
+  app.close = async () => {
     stopTrashWatch?.();
     rulesFile?.close();
     fill.close();

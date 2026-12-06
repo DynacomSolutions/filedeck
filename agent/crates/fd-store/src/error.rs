@@ -9,6 +9,9 @@ pub enum StoreError {
     /// The scan was cancelled.
     #[error("canceled")]
     Canceled,
+    /// The mount table changed after the walk started.
+    #[error("mount layout changed during the size scan")]
+    MountChanged,
     /// The database failed.
     #[error("{0}")]
     Db(#[from] rusqlite::Error),
@@ -31,6 +34,7 @@ impl StoreError {
         match self {
             Self::Status { status, .. } => *status,
             Self::Canceled => 400,
+            Self::MountChanged => 409,
             Self::Db(_) => 500,
         }
     }
@@ -40,6 +44,7 @@ impl StoreError {
         match self {
             Self::Status { message, .. } => message.clone(),
             Self::Canceled => "canceled".to_owned(),
+            Self::MountChanged => self.to_string(),
             Self::Db(_) => "internal error".to_owned(),
         }
     }

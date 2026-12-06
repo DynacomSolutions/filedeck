@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -150,6 +150,7 @@ const HIDDEN_PREFIXES: &[&str] = &[
 
 fn under(path: &str, prefix: &str) -> bool {
     path == prefix
+        || (prefix == "/" && path.starts_with('/'))
         || path
             .strip_prefix(prefix)
             .is_some_and(|r| r.starts_with('/'))
@@ -507,6 +508,312 @@ fn system_mount_info(root: &str, source: &MountSource) -> Vec<MountIdentity> {
     Vec::new()
 }
 
+/// Resolve bind aliases in the same mount namespace. A symlink is resolved by the caller.
+pub fn scan_aliases(root: &str, source: &MountSource) -> impl Fn(&str) -> Vec<String> + use<> {
+    let table = system_mount_info(root, source);
+    move |p| aliases_for(&table, p)
+}
+
+fn aliases_for(table: &[MountIdentity], p: &str) -> Vec<String> {
+    fn mounted<'a>(table: &'a [MountIdentity], p: &Path) -> Option<&'a MountIdentity> {
+        table
+            .iter()
+            .filter(|m| p.starts_with(&m.mountpoint))
+            .max_by_key(|m| m.mountpoint.len())
+    }
+    fn coordinate(m: &MountIdentity, p: &Path) -> PathBuf {
+        Path::new(&m.root).join(p.strip_prefix(&m.mountpoint).unwrap_or(p))
+    }
+    {
+        let path = Path::new(p);
+        let mut aliases = vec![p.to_owned()];
+        let Some(from) = mounted(table, path) else {
+            return aliases;
+        };
+        let at = coordinate(from, path);
+        for m in table
+            .iter()
+            .filter(|m| m.dev == from.dev && m.id != from.id)
+        {
+            let Ok(suffix) = at.strip_prefix(&m.root) else {
+                continue;
+            };
+            let alias = Path::new(&m.mountpoint).join(suffix);
+            if mounted(table, &alias)
+                .is_some_and(|v| v.dev == from.dev && coordinate(v, &alias) == at)
+                && let Some(p) = alias.to_str()
+            {
+                let p = p.trim_end_matches('/');
+                let p = if p.is_empty() { "/" } else { p };
+                if !aliases.iter().any(|a| a == p) {
+                    aliases.push(p.to_owned());
+                }
+            }
+        }
+        aliases
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FillMount {
+    pub mountpoint: String,
+    device: String,
+    fstype: String,
+    identity: Option<MountIdentity>,
+    eligible: bool,
+}
+
+impl FillMount {
+    pub fn dev(&self) -> Option<u64> {
+        let (major, minor) = self.identity.as_ref()?.dev.split_once(':')?;
+        let major: u64 = major.parse().ok()?;
+        let minor: u64 = minor.parse().ok()?;
+        Some(
+            ((major & 0xfff) << 8)
+                | ((major & !0xfff) << 32)
+                | (minor & 0xff)
+                | ((minor & !0xff) << 12),
+        )
+    }
+}
+
+/// A mount snapshot for automatic scans. Keep excluded mounts so the walker can avoid probing them.
+#[derive(Debug)]
+pub struct FillMountPolicy {
+    mounts: BTreeMap<String, FillMount>,
+    pods: String,
+    source: MountSource,
+}
+
+impl FillMountPolicy {
+    pub fn read(root: &str, source: &MountSource, pods: &str) -> Self {
+        let info = system_mount_info(root, source);
+        let pods = pods.trim_end_matches('/').to_owned();
+        let raws = if info.is_empty() {
+            match &source.table {
+                Some(t) => read_table(root, t),
+                #[cfg(target_os = "macos")]
+                None => rebase(system_table(root), root),
+                #[cfg(not(target_os = "macos"))]
+                None => system_table(root),
+            }
+        } else {
+            info.iter()
+                .map(|m| Raw {
+                    device: m.device.clone(),
+                    mountpoint: m.mountpoint.clone(),
+                    fstype: m.fstype.clone(),
+                })
+                .collect()
+        };
+        let identities: HashMap<_, _> = info.iter().map(|m| (m.mountpoint.as_str(), m)).collect();
+        let runtime = |p: &str| is_runtime(p, &pods) || runtime_parent(p, &pods).is_some();
+        let outside_runtime: HashSet<_> = info
+            .iter()
+            .filter(|m| !runtime(&m.mountpoint))
+            .map(|m| m.dev.as_str())
+            .collect();
+        let mounts = raws
+            .into_iter()
+            .map(|m| {
+                let identity = identities.get(m.mountpoint.as_str()).map(|m| (*m).clone());
+                let runtime = runtime(&m.mountpoint);
+                let whole_runtime = runtime
+                    && identity.as_ref().is_some_and(|m| {
+                        m.root == "/" && !outside_runtime.contains(m.dev.as_str())
+                    });
+                let eligible = is_storage(&m)
+                    && !is_network_fs(&m.fstype)
+                    && !PSEUDO.contains(&m.fstype.as_str())
+                    && !matches!(m.fstype.as_str(), "tmpfs" | "shm")
+                    && !fill_system_path(&m.mountpoint)
+                    && (!runtime || whole_runtime)
+                    && (!HIDDEN_PREFIXES.iter().any(|p| under(&m.mountpoint, p)) || whole_runtime);
+                (
+                    m.mountpoint.clone(),
+                    FillMount {
+                        mountpoint: m.mountpoint,
+                        device: m.device,
+                        fstype: m.fstype,
+                        identity,
+                        eligible,
+                    },
+                )
+            })
+            .collect();
+        Self {
+            mounts,
+            pods,
+            source: source.clone(),
+        }
+    }
+
+    /// Return a fresh snapshot only when the table could be read.
+    pub fn refresh(&self, root: &str) -> Option<Self> {
+        let next = Self::read(root, &self.source, &self.pods);
+        (!next.mounts.is_empty()).then_some(next)
+    }
+
+    /// The mounts that can change what a walk of `root` reads: the mounts at or above it, and those it can reach.
+    /// An automatic walk never enters a rejected path or a nested mount. A foreground walk never enters a nested
+    /// mount on another device. A mount below such a path cannot change the walk, so it is not in the layout.
+    pub fn layout(&self, root: &str, automatic: bool) -> Vec<FillMount> {
+        self.mounts
+            .values()
+            .filter(|m| under(root, &m.mountpoint) || self.reachable(root, m, automatic))
+            .cloned()
+            .collect()
+    }
+
+    fn reachable(&self, root: &str, m: &FillMount, automatic: bool) -> bool {
+        if !under(&m.mountpoint, root) {
+            return false;
+        }
+        if !automatic && !m.eligible && self.rejected_path(&m.mountpoint) {
+            return false;
+        }
+        let mut dir = Path::new(&m.mountpoint).parent();
+        while let Some(parent) = dir.and_then(Path::to_str) {
+            if parent == root || !under(parent, root) {
+                break;
+            }
+            let blocked = if automatic {
+                self.boundary(parent)
+            } else {
+                self.mounts.get(parent).is_some_and(|nested| {
+                    self.mount(&parent_path(parent))
+                        .and_then(FillMount::dev)
+                        .zip(nested.dev())
+                        .is_some_and(|(outer, inner)| outer != inner)
+                        && !self.same_subvolume_mount(&parent_path(parent), parent)
+                })
+            };
+            if blocked {
+                return false;
+            }
+            dir = Path::new(parent).parent();
+        }
+        true
+    }
+
+    /// A path that automatic walks never enter, whatever its mount.
+    fn rejected_path(&self, p: &str) -> bool {
+        self.runtime(p) || fill_system_path(p) || HIDDEN_PREFIXES.iter().any(|q| under(p, q))
+    }
+
+    pub fn data_mounts(&self) -> impl Iterator<Item = &FillMount> {
+        self.mounts.values().filter(|m| m.eligible)
+    }
+
+    pub fn mount(&self, p: &str) -> Option<&FillMount> {
+        Path::new(p)
+            .ancestors()
+            .filter_map(Path::to_str)
+            .find_map(|p| self.mounts.get(p))
+    }
+
+    /// Btrfs subvolumes can report a different device from their parent directory.
+    pub fn same_subvolume_mount(&self, parent: &str, child: &str) -> bool {
+        self.mount(child).is_some_and(|m| {
+            m.fstype == "btrfs"
+                && m.identity.as_ref().is_some_and(|identity| {
+                    self.mount(parent)
+                        .and_then(|p| p.identity.as_ref())
+                        .is_some_and(|p| p.id == identity.id)
+                })
+        })
+    }
+
+    fn excluded_mount(&self, p: &str) -> bool {
+        self.mount(p)
+            .is_some_and(|m| !(m.eligible || (m.mountpoint == "/" && m.fstype == "overlay")))
+    }
+
+    fn runtime(&self, p: &str) -> bool {
+        is_runtime(p, &self.pods) || runtime_parent(p, &self.pods).is_some()
+    }
+
+    pub fn eligible(&self, p: &str) -> bool {
+        if self.excluded_mount(p) || fill_system_path(p) {
+            return false;
+        }
+        if self.runtime(p) {
+            return self.mount(p).is_some_and(|m| self.runtime(&m.mountpoint));
+        }
+        !HIDDEN_PREFIXES.iter().any(|q| under(p, q))
+    }
+
+    pub fn is_mountpoint(&self, p: &str) -> bool {
+        self.mounts.contains_key(p)
+    }
+
+    pub fn boundary(&self, p: &str) -> bool {
+        self.is_mountpoint(p) || !self.eligible(p)
+    }
+
+    /// Probe each component without following a symlink or entering an excluded mount.
+    pub fn directory(&self, root: &str, p: &str) -> std::io::Result<Option<std::fs::Metadata>> {
+        if !self.eligible(p) {
+            return Ok(None);
+        }
+        let mut stat = None;
+        let mut point = PathBuf::from("/");
+        let mut read = |point: &Path| -> std::io::Result<bool> {
+            let Some(point) = point.to_str() else {
+                return Ok(false);
+            };
+            if self.excluded_mount(point) {
+                return Ok(false);
+            }
+            match std::fs::symlink_metadata(mount_path(root, point)) {
+                Ok(m) if m.is_dir() => {
+                    stat = Some(m);
+                    Ok(true)
+                }
+                Ok(_) => Ok(false),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    Ok(false)
+                }
+                Err(e) => Err(e),
+            }
+        };
+        for part in Path::new(p).components() {
+            if let std::path::Component::Normal(part) = part {
+                point.push(part);
+                if !read(&point)? {
+                    return Ok(None);
+                }
+            } else if part != std::path::Component::RootDir {
+                return Ok(None);
+            }
+        }
+        if p == "/" && !read(&point)? {
+            return Ok(None);
+        }
+        Ok(stat)
+    }
+}
+
+fn parent_path(p: &str) -> String {
+    Path::new(p)
+        .parent()
+        .and_then(Path::to_str)
+        .map_or_else(|| "/".to_owned(), str::to_owned)
+}
+
+fn fill_system_path(p: &str) -> bool {
+    under(p, "/private/var/run/com.apple.security.cryptexd")
+        || under(p, "/private/var/vm")
+        || HIDDEN_PREFIXES
+            .iter()
+            .any(|q| q.starts_with("/System/Volumes/") && under(p, q))
+}
+
 /// Mount paths for `du`, including binds and runtime mounts.
 pub fn du_mount_points(root: &str, source: &MountSource) -> std::collections::HashSet<String> {
     let info = system_mount_info(root, source);
@@ -696,12 +1003,60 @@ pub fn list_mounts(
 mod tests {
     use super::*;
 
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn root_layout_includes_nested_mount_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = MountSource {
+            table: Some(dir.path().join("mounts")),
+        };
+        let table = dir.path().join("mountinfo");
+        let root = "1 0 8:1 / / rw - ext4 /dev/data rw\n";
+        std::fs::write(&table, root).unwrap();
+        let before = FillMountPolicy::read("/", &source, "");
+        std::fs::write(
+            &table,
+            format!("{root}2 1 8:2 / /data/child rw - ext4 /dev/child rw\n"),
+        )
+        .unwrap();
+        let after = before.refresh("/").unwrap();
+        assert_ne!(before.layout("/", true), after.layout("/", true));
+        assert_eq!(before.layout("/other", true), after.layout("/other", true));
+    }
+
     const HOST: &str =
         "/dev/nvme0n1p2 / ext4 rw 0 0\n/dev/nvme0n1p3 /home ext4 rw 0 0\nproc /proc proc rw 0 0\n";
     const CONTAINER: &str = "overlay / overlay rw 0 0\n/dev/nvme0n1p2 /host ext4 rw 0 0\n/dev/nvme0n1p3 /host/home ext4 rw 0 0\n/dev/nvme0n1p2 /tmp ext4 rw 0 0\n/dev/nvme0n1p2 /var/lib/filedeck ext4 rw 0 0\n";
 
     fn points(v: &[(String, String, String)]) -> Vec<&str> {
         v.iter().map(|m| m.1.as_str()).collect()
+    }
+
+    #[test]
+    fn fill_excludes_a_whole_runtime_bind_but_allows_a_separate_data_disk() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join("mountinfo"),
+            concat!(
+                "1 0 8:1 / / rw - ext4 /dev/a rw\n",
+                "2 1 8:1 / /var/lib/docker/alias rw - ext4 /dev/a rw\n",
+                "3 1 8:2 / /var/lib/docker/disk rw - ext4 /dev/b rw\n",
+            ),
+        )?;
+        let source = MountSource {
+            table: Some(dir.path().join("mounts")),
+        };
+        let policy = FillMountPolicy::read("/", &source, "");
+        assert!(!policy.eligible("/var/lib/docker/alias/child"));
+        assert!(policy.eligible("/var/lib/docker/disk/child"));
+        assert_eq!(
+            policy
+                .data_mounts()
+                .map(|m| m.mountpoint.as_str())
+                .collect::<Vec<_>>(),
+            ["/", "/var/lib/docker/disk"]
+        );
+        Ok(())
     }
 
     #[test]

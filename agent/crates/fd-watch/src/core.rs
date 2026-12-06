@@ -174,6 +174,14 @@ impl Core {
 
     // ---- mounts and streams ----
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn mount_changed(&self) {
+        self.sink.deliver(Delivery {
+            mount_changed: true,
+            ..Delivery::default()
+        });
+    }
+
     /// The streams the mount table asks for, and the ones to stop. Local mounts under the root get one stream at their mount point; the
     /// volume that holds the root gets one at the root. Network mounts and the volumes that hold no user files are not watched.
     pub fn plan(&self, mounts: &[MountEntry]) -> Plan {
@@ -723,6 +731,7 @@ mod tests {
         WatchConfig {
             root: "/".into(),
             mounts: MountSource { table: None },
+            kubelet_pods_dir: String::new(),
             exclude: vec!["node_modules".into()],
             ignore: Arc::new(|p: &str| p.starts_with("/state")),
             saved,

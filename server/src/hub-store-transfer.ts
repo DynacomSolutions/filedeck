@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import {
-  chmodSync, closeSync, createReadStream, existsSync, fsyncSync, mkdirSync, openSync, readFileSync,
-  realpathSync, renameSync, rmSync, statSync, writeFileSync,
+  chmodSync, closeSync, createReadStream, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync,
+  realpathSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -122,12 +122,22 @@ export interface TableDigest {
   failures?: number;
 }
 
+export interface FileDigest {
+  bytes: number;
+  sha256: string;
+}
+
+/** A database file and its `-wal`, `-shm` and `-journal` sidecars. A sidecar that is absent is null. */
+export interface FileState extends FileDigest {
+  sidecars: Record<string, FileDigest | null>;
+}
+
 export interface Manifest {
   format: 1;
   kind: "filedeck-hub-transfer-manifest";
   origin: "sqlite" | "postgres";
   stores: string[];
-  files?: Record<string, { bytes: number; sha256: string }>;
+  files?: Record<string, FileState>;
   tables: Record<string, TableDigest>;
 }
 
@@ -305,7 +315,9 @@ function openImmutable(file: string): DatabaseSync {
   return new DatabaseSync(url, { readOnly: true });
 }
 
-async function fileDigest(file: string): Promise<{ bytes: number; sha256: string }> {
+const SIDECARS = ["-wal", "-shm", "-journal"] as const;
+
+async function fileDigest(file: string): Promise<FileDigest> {
   const hash = createHash("sha256");
   let bytes = 0;
   for await (const chunk of createReadStream(file) as AsyncIterable<Buffer>) {
@@ -313,6 +325,21 @@ async function fileDigest(file: string): Promise<{ bytes: number; sha256: string
     bytes += chunk.length;
   }
   return { bytes, sha256: hash.digest("hex") };
+}
+
+/** Digest the database file, and record the digest or the absence of each sidecar. */
+async function fileState(file: string): Promise<FileState> {
+  const sidecars: Record<string, FileDigest | null> = {};
+  for (const suffix of SIDECARS) {
+    sidecars[suffix] = statSync(`${file}${suffix}`, { throwIfNoEntry: false }) ? await fileDigest(`${file}${suffix}`) : null;
+  }
+  return { ...(await fileDigest(file)), sidecars };
+}
+
+async function fileStates(files: Map<string, string>): Promise<Record<string, FileState>> {
+  const out: Record<string, FileState> = {};
+  for (const [store, file] of files) out[store] = await fileState(file);
+  return out;
 }
 
 interface Selection {
@@ -410,7 +437,7 @@ function writeManifest(file: string, manifest: Manifest): "written" | "unchanged
 }
 
 /** Open each source read-only and immutable, behind the durable fence. Refuse on any live writer. */
-function openFenced(fenceFile: string, files: Map<string, string>): Map<string, DatabaseSync> {
+function openFenced(fenceFile: string, files: Map<string, string>): { dbs: Map<string, DatabaseSync>; drained: () => boolean } {
   for (const file of files.values()) {
     if (!statSync(file, { throwIfNoEntry: false })?.isFile()) throw new TransferError("A source SQLite file is missing");
   }
@@ -426,7 +453,7 @@ function openFenced(fenceFile: string, files: Map<string, string>): Map<string, 
     if (error instanceof SqliteWriteUnavailable) throw new TransferError(error.message);
     throw error;
   }
-  return dbs;
+  return { dbs, drained: () => drained([...files.values()]) };
 }
 
 function vaultContext(env: NodeJS.ProcessEnv): TransferContext {
@@ -586,9 +613,9 @@ async function sourceManifest(o: Options, io: TransferIo, selection: Selection):
   const files = storeFiles(o, dir, selection.mappings);
   const context = vaultContext(io.env);
   const fence = need(o, "fence-file", "FILEDECK_SQLITE_FENCE_FILE");
-  const dbs = openFenced(fence, files);
+  const { dbs } = openFenced(fence, files);
   try {
-    const before = Object.fromEntries(await Promise.all([...files].map(async ([store, file]) => [store, await fileDigest(file)] as const)));
+    const before = await fileStates(files);
     const tables = await digestTables(selection.tables, new SqliteReader(dbs, selection.storeOf), context);
     return {
       manifest: { format: 1, kind: "filedeck-hub-transfer-manifest", origin: "sqlite", stores: selection.mappings.map((m) => m.store), files: before, tables },
@@ -639,14 +666,22 @@ async function commandImport(o: Options, io: TransferIo): Promise<number> {
   }
   const db = connect(o, io, urlEnv);
   try {
+    // Compare the target first. A conflicting or unexpected row stops the import before any write.
+    // A resume of the same manifest finds neither, because the earlier run inserted only matching rows.
+    const target = await readPostgres(db, (tx) => digestTables(selection.tables, new PostgresReader(tx), context));
+    let blocked = 0;
+    for (const table of selection.tables) {
+      const diff = diffDigests(source.tables[table.name], target[table.name]);
+      blocked += diff.changed + diff.extra;
+      io.out(`table ${table.name} would import rows=${diff.missing} existing=${source.tables[table.name]!.count - diff.missing - diff.changed} conflicts=${diff.changed} unexpected=${diff.extra}`);
+    }
     if (dry) {
-      const target = await readPostgres(db, (tx) => digestTables(selection.tables, new PostgresReader(tx), context));
-      for (const table of selection.tables) {
-        const diff = diffDigests(source.tables[table.name], target[table.name]);
-        io.out(`table ${table.name} would import rows=${diff.missing} existing=${source.tables[table.name]!.count - diff.missing - diff.changed} conflicts=${diff.changed} unexpected=${diff.extra}`);
-      }
       io.out("dry run: nothing was written");
       return EXIT_VERIFIED;
+    }
+    if (blocked > 0) {
+      io.out("import refused: the target holds conflicting or unexpected rows. Nothing was written");
+      return EXIT_MISMATCH;
     }
 
     const id = manifestId(source);
@@ -654,7 +689,7 @@ async function commandImport(o: Options, io: TransferIo): Promise<number> {
     const done = readLedger(ledger, id);
     writeManifest(manifestFile, source);
 
-    const dbs = openFenced(need(o, "fence-file", "FILEDECK_SQLITE_FENCE_FILE"), files);
+    const { dbs, drained } = openFenced(need(o, "fence-file", "FILEDECK_SQLITE_FENCE_FILE"), files);
     try {
       const reader = new SqliteReader(dbs, selection.storeOf);
       await checkSchemaTx(db);
@@ -672,16 +707,14 @@ async function commandImport(o: Options, io: TransferIo): Promise<number> {
         appendLedger(ledger, { manifest: id, table: table.name, count: source.tables[table.name]!.count, checksum: source.tables[table.name]!.checksum });
         io.out(`table ${table.name} imported inserted=${inserted}`);
       }
+      for (const handle of dbs.values()) handle.close();
+      dbs.clear();
+      // The fence must still hold, and the source files and sidecars must still be the bytes the manifest describes.
+      if (!drained() || JSON.stringify(await fileStates(files)) !== JSON.stringify(source.files)) {
+        throw new TransferError("The SQLite fence or a source file changed during the import");
+      }
     } finally {
       for (const handle of dbs.values()) handle.close();
-    }
-    // The source must still be the bytes the manifest describes.
-    for (const [store, file] of files) {
-      const after = await fileDigest(file);
-      if (after.sha256 !== source.files![store]!.sha256) {
-        io.out("source files changed during the import");
-        return EXIT_MISMATCH;
-      }
     }
     return await verifyPostgres(db, io, selection, source, context);
   } finally {
@@ -742,13 +775,16 @@ async function commandVerifyFiles(o: Options, io: TransferIo): Promise<number> {
 }
 
 function writeSqliteFiles(dir: string, selection: Selection): { tee: (table: TransferTable, rows: Row[]) => void; finish: () => Map<string, string>; abort: () => void } {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  // A directory this tool creates is private. An existing directory keeps its mode.
+  if (mkdirSync(dir, { recursive: true, mode: 0o700 }) !== undefined) chmodSync(dir, 0o700);
   const partials = new Map<string, { file: string; final: string; db: DatabaseSync }>();
   const targets = new Map<string, string>();
   for (const mapping of selection.mappings) {
     const final = path.join(dir, mapping.file);
     const file = `${final}.partial`;
     for (const suffix of ["", "-journal", "-wal", "-shm"]) rmSync(`${file}${suffix}`, { force: true });
+    // Create the file private before SQLite writes any secret into it. SQLite gives its journal the same mode.
+    closeSync(openSync(file, "wx", 0o600));
     const db = new DatabaseSync(file);
     db.exec("PRAGMA journal_mode = DELETE");
     db.exec(mapping.ddl);
@@ -834,22 +870,46 @@ async function commandExport(o: Options, io: TransferIo): Promise<number> {
     return EXIT_MISMATCH;
   }
   // Never replace an existing file. An identical one is a repeat run.
-  for (const [store, final] of targets) {
-    if (existsSync(final)) {
-      const existing = new Map([[store, openImmutable(final)]]);
+  // Check every target first, so a refusal leaves no store of this run in place.
+  const existing = new Set<string>();
+  try {
+    for (const [store, final] of targets) {
+      if (!existsSync(final)) continue;
+      const storeTables = selection.tables.filter((t) => selection.storeOf.get(t.name) === store);
+      const open = new Map([[store, openImmutable(final)]]);
       try {
-        const current = await digestTables(selection.tables.filter((t) => selection.storeOf.get(t.name) === store), new SqliteReader(existing, selection.storeOf), context);
-        const equal = selection.tables.filter((t) => selection.storeOf.get(t.name) === store).every((t) => diffDigests(digests[t.name], current[t.name]).match);
-        rmSync(`${final}.partial`, { force: true });
-        if (!equal) throw new TransferError(`Refusing to replace the different file for store ${store}`);
-        io.out(`file ${store} unchanged`);
+        const current = await digestTables(storeTables, new SqliteReader(open, selection.storeOf), context);
+        if (!storeTables.every((t) => diffDigests(digests[t.name], current[t.name]).match)) {
+          throw new TransferError(`Refusing to replace the different file for store ${store}`);
+        }
       } finally {
-        existing.get(store)!.close();
+        open.get(store)!.close();
       }
-    } else {
-      renameSync(`${final}.partial`, final);
-      io.out(`file ${store} written`);
+      existing.add(store);
     }
+    const linked: string[] = [];
+    try {
+      for (const [store, final] of targets) {
+        if (existing.has(store)) {
+          io.out(`file ${store} unchanged`);
+          continue;
+        }
+        // A hard link fails with EEXIST when a file appeared since the check. It never replaces one.
+        try {
+          linkSync(`${final}.partial`, final);
+        } catch (error) {
+          if ((error as { code?: string }).code === "EEXIST") throw new TransferError(`Refusing to replace the different file for store ${store}`);
+          throw error;
+        }
+        linked.push(final);
+        io.out(`file ${store} written`);
+      }
+    } catch (error) {
+      for (const final of linked) rmSync(final, { force: true });
+      throw error;
+    }
+  } finally {
+    for (const final of targets.values()) rmSync(`${final}.partial`, { force: true });
   }
   io.out(`manifest ${writeManifest(path.resolve(manifestOut), manifest)}`);
   if (compare) {

@@ -148,8 +148,8 @@ export class GrantStore {
 
   constructor(private readonly o: GrantStoreOptions) {}
 
-  private read(file: string): Promise<string> {
-    return this.o.read ? this.o.read(file) : readFile(file, "utf8");
+  private read(file: string, signal?: AbortSignal): Promise<string> {
+    return this.o.read ? this.o.read(file) : readFile(file, { encoding: "utf8", signal });
   }
 
   get ready(): boolean {
@@ -174,18 +174,21 @@ export class GrantStore {
   }
 
   /** Reads the files. Returns false when the list file is unreadable or invalid (the old list stays: a half-written file must not revoke everyone). */
-  async reload(): Promise<boolean> {
+  async reload(signal?: AbortSignal): Promise<boolean> {
+    signal?.throwIfAborted();
     const log = this.o.log ?? ((m: string) => console.error(m));
     let list: unknown;
     try {
-      list = JSON.parse(await this.read(this.o.file));
+      list = JSON.parse(await this.read(this.o.file, signal));
     } catch (e) {
+      signal?.throwIfAborted();
       if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
         log(`MCP grants file is not readable JSON, the grants stay as they were: ${(e as Error).message}`);
         return false;
       }
       list = [];
     }
+    signal?.throwIfAborted();
     if (!Array.isArray(list)) {
       log("MCP grants file must hold a JSON array, the grants stay as they were");
       return false;
@@ -207,8 +210,9 @@ export class GrantStore {
       files.push(raw.tokenFile);
       let token: string;
       try {
-        token = (await this.read(raw.tokenFile)).trim();
+        token = (await this.read(raw.tokenFile, signal)).trim();
       } catch (e) {
+        signal?.throwIfAborted();
         // A missing file, or any error that is not transient, turns the grant off (fail closed). A transient error (a busy mount, a half-swapped link)
         // keeps the old token of the grant; the grant itself is built from the new list entry, so a changed scope still applies.
         const code = (e as NodeJS.ErrnoException).code ?? "";
@@ -241,6 +245,7 @@ export class GrantStore {
         fingerprint: createHash("sha256").update(JSON.stringify([id, resources, tools, account ?? null, token])).digest("hex"),
       });
     }
+    signal?.throwIfAborted();
     const revoked = [...this.current.values()].filter((g) => next.get(g.id)?.fingerprint !== g.fingerprint).map((g) => g.id);
     this.current = next;
     this.tokens = nextTokens;
