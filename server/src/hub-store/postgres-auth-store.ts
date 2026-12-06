@@ -814,11 +814,19 @@ export function createPostgresAuthStore(db: PostgresDatabase, options: PostgresA
     const { rows: [left] } = await tx.query<{ n: string }>("SELECT count(*) AS n FROM filedeck.rate_limits WHERE rule = ANY($1::text[])", [SIGN_IN_RULES]);
     const excess = Number(left!.n) - Math.floor(MAX_KEYS * 0.9);
     if (excess <= 0) return;
+    // Choose the victims without a lock, and then lock only those. The join checks all the values that the choice read again.
+    // A reserve that blocked a victim after the choice changed its generation, so the join drops the row and the block stays.
     await tx.query(`
-      WITH picked AS MATERIALIZED (
-        SELECT rule, subject FROM filedeck.rate_limits WHERE rule = ANY($1::text[])
-        ORDER BY (streak > 0 AND blocked_until > $2), cardinality(times), window_start LIMIT $3 FOR UPDATE SKIP LOCKED)
-      DELETE FROM filedeck.rate_limits WHERE (rule, subject) IN (SELECT rule, subject FROM picked)
+      WITH victims AS MATERIALIZED (
+        SELECT rule, subject, window_start, generation, streak, blocked_until, cardinality(times) AS failures FROM filedeck.rate_limits
+        WHERE rule = ANY($1::text[])
+        ORDER BY (streak > 0 AND blocked_until > $2), cardinality(times), window_start LIMIT $3),
+      picked AS MATERIALIZED (
+        SELECT r.rule, r.subject FROM filedeck.rate_limits r
+        JOIN victims v ON r.rule = v.rule AND r.subject = v.subject AND r.window_start = v.window_start AND r.generation = v.generation
+          AND r.streak = v.streak AND r.blocked_until IS NOT DISTINCT FROM v.blocked_until AND cardinality(r.times) = v.failures
+        FOR UPDATE OF r SKIP LOCKED)
+      DELETE FROM filedeck.rate_limits d USING picked p WHERE d.rule = p.rule AND d.subject = p.subject
     `, [SIGN_IN_RULES, now, excess]);
   };
 
@@ -856,7 +864,12 @@ export function createPostgresAuthStore(db: PostgresDatabase, options: PostgresA
             attempt_at, address_raised, address_until, address_previous_until)
           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
         `, [id, nameRule, nameSubject, addressSubject, named.gen, addressed.gen, now + RESERVATION_MS, now, addressed.raised, addressed.until, addressed.previousUntil]);
-        await tx.query("DELETE FROM filedeck.rate_reservations WHERE expires_at <= $1", [now]);
+        // A `succeed` holds its reservation row while it waits for the limit rows that this reserve holds. Skip the rows that it holds,
+        // so this reserve never waits for a reservation row after it took limit rows. Waiting for one could deadlock (40P01).
+        await tx.query(`
+          WITH picked AS MATERIALIZED (SELECT id FROM filedeck.rate_reservations WHERE expires_at <= $1 FOR UPDATE SKIP LOCKED)
+          DELETE FROM filedeck.rate_reservations WHERE id IN (SELECT id FROM picked)
+        `, [now]);
         await pruneLimits(tx, now);
         return { ok: true, id };
       });
