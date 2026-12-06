@@ -151,7 +151,7 @@ function OpRow({ job, stale, detail, expanded, onToggle, onChange }: { job: OpJo
             <li key={i} className={"it " + it.state}>
               <span className="it-s">{it.state === "done" ? <Check role="img" aria-label="done" /> : it.state === "failed" ? <X role="img" aria-label="failed" /> : it.state === "skipped" ? <Minus role="img" aria-label="skipped" /> : it.state === "running" ? <Loader role="img" aria-label="running" /> : <Circle role="img" aria-label="pending" />}</span>
               <span className="it-l">{it.label}</span>
-              {it.error ? <Message kind="error">{it.error}</Message> : it.note && <span className="muted">{it.note}</span>}
+              {it.error ? <span className="it-error">{it.error}</span> : it.note && <span className="muted">{it.note}</span>}
               {it.bytes > 0 && <span className="muted"> {fmtSize(it.bytes)}</span>}
             </li>
           ))}
@@ -197,7 +197,7 @@ function UploadRow({ b, expanded, onToggle }: { b: UpBatch; expanded: boolean; o
               <span className="it-s">{f.state === "done" ? <Check role="img" aria-label="done" /> : f.state === "failed" ? <X role="img" aria-label="failed" /> : f.state === "running" ? <Loader role="img" aria-label="running" /> : <Circle role="img" aria-label="pending" />}</span>
               <span className="it-l">{f.rel}</span>
               {f.state === "running" && f.file.size > 0 && <span className="muted"> {Math.round((f.sent / f.file.size) * 100)}%</span>}
-              {f.error ? <Message kind="error">{f.error}</Message> : f.note && <span className="muted">{f.note}</span>}
+              {f.error ? <span className="it-error">{f.error}</span> : f.note && <span className="muted">{f.note}</span>}
             </li>
           ))}
           {b.files.length > 500 && <li className="muted">more items not shown</li>}

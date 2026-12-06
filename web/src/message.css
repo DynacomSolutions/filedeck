@@ -18,8 +18,8 @@
 }
 
 .app-message[data-kind="warning"]:not(:empty) {
-  border-color: var(--warn);
-  background: var(--surface-2);
+  border-color: var(--fd-diff);
+  background: color-mix(in srgb, var(--fd-diff) 12%, var(--surface-2));
 }
 
 .app-message svg {

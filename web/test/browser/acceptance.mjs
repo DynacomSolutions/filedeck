@@ -473,6 +473,13 @@ async function verifyPresentation(browser) {
     await opener.click();
     const dialog = page.getByRole('dialog', { name: 'Settings' });
     await dialog.waitFor({ state: 'visible' });
+    await dialog.getByRole('button', { name: 'Glossary' }).click();
+    const glossary = page.getByRole('dialog', { name: 'Glossary' });
+    await glossary.waitFor({ state: 'visible' });
+    await page.keyboard.press('Alt+s');
+    assert.equal(await page.locator('[data-view-kind="storage"][data-open]').count(), 0, 'Alt+S leaves Storage closed while the glossary is open');
+    await glossary.getByRole('button', { name: 'Close', exact: true }).click();
+    await glossary.waitFor({ state: 'hidden' });
     await page.getByRole('heading', { name: 'Reading presentation' }).waitFor({ state: 'visible' });
     const theme = dialog.getByRole('radiogroup', { name: 'Theme' });
     const pageColour = dialog.getByLabel('Page colour', { exact: true });

@@ -19,6 +19,10 @@ test("FileDeck uses the same case in the client, hub, manifest and wordmark", ()
   assert.match(readFileSync(new URL("../public/logo-wordmark.svg", import.meta.url), "utf8"), /aria-label="FileDeck".*>FileDeck<\/text>/);
   const css = readFileSync(new URL("styles.css", source), "utf8");
   assert.doesNotMatch(css, /\.brand-name\s*\{[^}]*text-transform\s*:\s*uppercase/);
+  const release = readFileSync(new URL("../../.github/workflows/release.yml", import.meta.url), "utf8");
+  assert.match(release, /org\.opencontainers\.image\.title=FileDeck\b/);
+  assert.match(release, /--title "FileDeck \$tag"/);
+  assert.doesNotMatch(readFileSync(new URL("browser/README.md", import.meta.url), "utf8"), /\bFiledeck\b/);
 });
 
 test("UI copy uses British spelling and Refresh for list actions", () => {
@@ -55,4 +59,26 @@ test("the glossary gives expansions and has a named dialog", () => {
   assert.equal(renderToStaticMarkup(createElement(Abbreviation, { term: "QR" })), '<abbr title="quick response">QR</abbr>');
   const glossary = renderToStaticMarkup(createElement(GlossaryButton));
   assert.match(glossary, /<button [^>]+aria-haspopup="dialog"[^>]*>.*Glossary<\/button><dialog[^>]+aria-labelledby=/);
+});
+
+test("dismissing app feedback focuses the programmatically focusable workspace", () => {
+  const app = readFileSync(new URL("App.tsx", source), "utf8");
+  assert.match(app, /<main [^>]*ref=\{mainRef\}[^>]*tabIndex=\{-1\}/);
+  assert.match(app, /aria-label="Dismiss message" onClick=\{\(\) => \{\s*mainRef\.current\?\.focus\(\{ preventScroll: true \}\)/);
+});
+
+test("routine workspace feedback has a visually hidden status region", () => {
+  const app = readFileSync(new URL("App.tsx", source), "utf8");
+  assert.match(app, /<div className="sr-only" role="status"><span key=\{routineStatus\.revision\}>\{routineStatus\.text\}<\/span><\/div>/);
+  assert.match(app, /setRoutineStatus\(`\$\{back \? "Back" : "Forward"\}: view`\)/);
+  assert.match(app, /setRoutineStatus\(`\$\{back \? "Back" : "Forward"\}: \$\{target\.node\}:\$\{target\.path\}`\)/);
+  assert.match(app, /setRoutineStatus\("Diff mark cleared"\)/);
+  assert.match(app, /setRoutineStatus\(zone === "center" \? "Swapped the two panels" : `Moved panel to the \$\{zone\}`\)/);
+});
+
+test("failed job items keep their errors as inline details", () => {
+  const jobs = readFileSync(new URL("Jobs.tsx", source), "utf8");
+  for (const item of ["it", "f"]) {
+    assert.ok(jobs.includes(`${item}.error ? <span className="it-error">{${item}.error}</span>`));
+  }
 });
