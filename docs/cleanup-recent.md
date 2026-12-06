@@ -10,7 +10,9 @@ With sign-in on, the hub verifies a signed response from the agent before it ret
 The signature covers the node, the signed claim and a fresh value for each request.
 For a virtual account, the first cleanup request asks for a binding. The agent resolves the local user and returns HTTP 204 with the signed binding.
 The hub saves the binding for that account, node and epoch before it asks for the cleanup data.
-The agent checks the binding against the current local UID every time. The Rust agent resolves accounts from `/etc/passwd` under the configured host root.
+The agent checks the binding against the current local UID every time.
+On Linux, the Rust agent reads accounts from `/etc/passwd` under the configured host root.
+On macOS, the Rust agent uses Directory Services.
 
 | Account type | Agent type | Hub type | Expected answer |
 | --- | --- | --- | --- |

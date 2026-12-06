@@ -253,6 +253,7 @@ async fn cleanup_route_requires_the_token_and_ignores_client_paths() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn cleanup_attests_only_after_resolving_the_current_virtual_uid() {
     use serde_json::json;

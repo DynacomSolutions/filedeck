@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::fs::{self, DirBuilder, File};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
+#[cfg(target_os = "linux")]
+use std::io::{BufRead, BufReader};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -243,7 +245,23 @@ fn read_key(path: &Path, owner: u32) -> io::Result<[u8; 32]> {
     Ok(key)
 }
 
-fn resolve_uid(root: &fd_fs::Root, name: &str) -> Result<u32, Denial> {
+fn resolve_uid(_root: &fd_fs::Root, name: &str) -> Result<u32, Denial> {
+    #[cfg(target_os = "macos")]
+    let lookup = |name: &str| {
+        // nix uses getpwnam_r, which reads macOS Directory Services.
+        nix::unistd::User::from_name(name)
+            .map(|entry| entry.map(|user| (user.uid.as_raw(), user.gid.as_raw())))
+            .map_err(|_| Denial::Unavailable)
+    };
+    #[cfg(target_os = "linux")]
+    let lookup = |name: &str| passwd_ids(_root, name);
+    resolve_uid_with(name, lookup)
+}
+
+fn resolve_uid_with(
+    name: &str,
+    lookup: impl FnOnce(&str) -> Result<Option<(u32, u32)>, Denial>,
+) -> Result<u32, Denial> {
     let lead = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     if name.len() > 64
         || !name.bytes().next().is_some_and(lead)
@@ -251,6 +269,14 @@ fn resolve_uid(root: &fd_fs::Root, name: &str) -> Result<u32, Denial> {
     {
         return Err(Denial::Forbidden);
     }
+    match lookup(name)? {
+        Some((uid, gid)) if uid != 0 && gid != 0 => Ok(uid),
+        _ => Err(Denial::Forbidden),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn passwd_ids(root: &fd_fs::Root, name: &str) -> Result<Option<(u32, u32)>, Denial> {
     let passwd = fd_fs::open_file(root, "/etc/passwd").map_err(|_| Denial::Unavailable)?;
     if passwd.size > 4 * 1024 * 1024 {
         return Err(Denial::Unavailable);
@@ -263,14 +289,12 @@ fn resolve_uid(root: &fd_fs::Root, name: &str) -> Result<u32, Denial> {
         }
         if let [_, _, uid, gid, _, _, _, ..] = fields.as_slice()
             && let (Ok(uid), Ok(gid)) = (uid.parse::<u32>(), gid.parse::<u32>())
-            && uid != 0
-            && gid != 0
         {
-            return Ok(uid);
+            return Ok(Some((uid, gid)));
         }
         return Err(Denial::Forbidden);
     }
-    Err(Denial::Forbidden)
+    Ok(None)
 }
 
 fn sign(key: &[u8], payload: &[u8]) -> Option<[u8; 32]> {
@@ -292,6 +316,49 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn resolves_directory_accounts_without_a_passwd_file() {
+        let lookup = |name: &str| match name {
+            "directory.alice" => Ok(Some((501, 20))),
+            "root" => Ok(Some((0, 0))),
+            "root-group" => Ok(Some((502, 0))),
+            "offline" => Err(Denial::Unavailable),
+            _ => Ok(None),
+        };
+        assert_eq!(resolve_uid_with("directory.alice", lookup).ok(), Some(501));
+        for name in ["root", "root-group", "unknown"] {
+            assert!(matches!(
+                resolve_uid_with(name, lookup),
+                Err(Denial::Forbidden)
+            ));
+        }
+        assert!(matches!(
+            resolve_uid_with("offline", lookup),
+            Err(Denial::Unavailable)
+        ));
+        assert!(matches!(
+            resolve_uid_with("../alice", |_| unreachable!(
+                "invalid names must not reach lookup"
+            )),
+            Err(Denial::Forbidden)
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_looks_up_accounts_outside_the_configured_root() {
+        let root = fd_fs::Root::new("/no-filedeck-passwd-fixture");
+        let account = nix::unistd::User::from_uid(nix::unistd::geteuid())
+            .unwrap()
+            .unwrap();
+        let resolved = resolve_uid(&root, &account.name);
+        if account.uid.is_root() || account.gid.as_raw() == 0 {
+            assert!(matches!(resolved, Err(Denial::Forbidden)));
+        } else {
+            assert_eq!(resolved.ok(), Some(account.uid.as_raw()));
+        }
+    }
 
     #[test]
     fn verify_typescript_claim_and_match_its_proof() {
