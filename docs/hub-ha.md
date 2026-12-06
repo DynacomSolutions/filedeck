@@ -150,10 +150,14 @@ Keep IPv6 /64 grouping, the separate tailnet name family and the 15 minute maxim
 
 Push claims need an expiry and a sent record. A crash between external delivery and its confirmation can produce a duplicate.
 
-For each due sample cycle, use `pg_try_advisory_xact_lock` with a reserved key on one checked-out Postgres connection.
-Read the last cycle inside that transaction. The holder makes bounded agent calls, then writes raw points, rollups, retention and the cycle marker together.
-A lock miss skips the run. Connection loss rolls back the cycle and releases the lock. A surviving replica can claim the next due cycle.
-Keep the sampler on a dedicated connection budget. Stop it before the pod completes its drain.
+One hub samples at a time. Each hub keeps one dedicated connection to the writable pooler and tries `pg_try_advisory_lock` on the reserved key `DISK_CYCLE_LOCK` every 5 s.
+The pooler uses session pooling, so the lock belongs to that client connection. The server drops the lock when the connection ends. A dead hub never blocks sampling.
+Silent network loss ends the lock when the pooler or server detects the dead client through TCP keep-alive. Those settings bound the takeover time for a node that loses power.
+A hub that holds the lock checks it on each try. A hub that is not the holder keeps trying and takes over within one try after the lock is free.
+The holder reads the last cycle, makes bounded agent calls, and then writes raw points, rollups, retention and the cycle marker in one transaction on the lock connection.
+The transaction checks `pg_locks` for the lock and re-reads the last cycle before it writes. Connection loss rolls back the cycle. A lost lock skips the cycle, so no write can follow a loss.
+A write fence skips the cycle before and during collection. On a drain, the hub stops the sampler, releases the lock and then closes the connections. The other hub takes over on its next try.
+Sampler metrics: `filedeck_disk_sampler_lock_held` (0 or 1), `filedeck_disk_sampler_takeovers_total` and `filedeck_disk_sampler_gap_seconds` (seconds since the last committed cycle on any hub). Alert on a gap above two intervals.
 
 Use SQLite's backup API for a WAL-consistent copy of each store.
 Record row counts and SHA-256 per table in primary key order. Canonicalise types, nulls and binary bytes the same way on both sides.
