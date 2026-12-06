@@ -3,7 +3,10 @@ import fsc from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { MiddlewareHandler } from "hono";
+import { AccountCalls, type AccountCall } from "./auth/account-calls.ts";
 import { USER_HEADER, type UserClaim } from "./auth/identity.ts";
+import { attestRunAs, matchesRunAs, RUN_AS_HEADER, runAsStore, type RunAsStore } from "./auth/run-as.ts";
+import { CLEANUP_RECENT_PATH } from "./cleanup-recent.ts";
 import { workerConfig, type Config } from "./config.ts";
 import { DISK_ACCESS_HEADER } from "./disk-history-types.ts";
 import { type AccountResolver, type LocalAccount } from "./local-accounts.ts";
@@ -46,7 +49,7 @@ import { JOBS_HEADER } from "./worker.ts";
  * also reach the account's worker for its jobs: agent-jobs.ts). The sign-in routes (`/api/auth/*`, agent-auth-routes.ts) carry no user. Archive jobs (`POST /api/jobs/compress`,
  * `/api/jobs/extract`) run as the account, in its worker.
  */
-export const ROOT_ROUTES: readonly RegExp[] = [/^\/healthz$/, /^\/readyz$/, /^\/metrics$/, /^\/api\/info$/, /^\/api\/node-status$/, /^\/api\/(?:du|groups)$/, /^\/api\/v1\/changes$/, /^\/api\/v1\/(?:disk-pressure(?:\/stream)?|pressure)$/, /^\/api\/v1\/view\/(?:node-status|changes|pressure|disk-pressure(?:\/stream)?)$/, /^\/api\/debug\/(?:heap|cpu-profile|heap-sample)$/, /^\/api\/jobs$/, /^\/api\/jobs\/[^/]+(?:\/cancel)?$/, /^\/api\/auth\/[a-z-]+$/];
+export const ROOT_ROUTES: readonly RegExp[] = [/^\/healthz$/, /^\/readyz$/, /^\/metrics$/, /^\/api\/info$/, /^\/api\/node-status$/, /^\/api\/(?:du|groups|cleanup\/recent)$/, /^\/api\/v1\/changes$/, /^\/api\/v1\/(?:disk-pressure(?:\/stream)?|pressure)$/, /^\/api\/v1\/view\/(?:node-status|changes|pressure|disk-pressure(?:\/stream)?)$/, /^\/api\/debug\/(?:heap|cpu-profile|heap-sample)$/, /^\/api\/jobs$/, /^\/api\/jobs\/[^/]+(?:\/cancel)?$/, /^\/api\/auth\/[a-z-]+$/];
 
 /**
  * The paths that exist only between the root process and a worker, over the worker's connection (`/_worker/*`, `/_root/*`, and any
@@ -68,11 +71,11 @@ export function workerKey(claim: UserClaim): string {
   return `virt:${claim.name}:${hash}`;
 }
 
-/** Remove credentials and client copies of the access confirmation before forwarding. */
-const DROP_REQUEST = ["authorization", "cookie", USER_HEADER, DISK_ACCESS_HEADER];
+/** Request headers the worker never gets: the agent token, the browser's cookies, the signed claim and run-as proof (the gate has used them) and client copies of the disk access confirmation. */
+const DROP_REQUEST = ["authorization", "cookie", USER_HEADER, RUN_AS_HEADER, DISK_ACCESS_HEADER];
 
 /** Response headers a worker may not set: cookies, the hop-by-hop headers (they are for this connection only) and the pool's job count. */
-const DROP_RESPONSE = new Set(["set-cookie", "connection", "keep-alive", "transfer-encoding", "upgrade", "te", "trailer", JOBS_HEADER]);
+const DROP_RESPONSE = new Set(["set-cookie", "connection", "keep-alive", "transfer-encoding", "upgrade", "te", "trailer", JOBS_HEADER, RUN_AS_HEADER]);
 const NULL_BODY = new Set([204, 205, 304]);
 
 const json = (error: string, status: number, headers?: Record<string, string>) => Response.json({ error }, { status, headers });
@@ -152,7 +155,7 @@ export function clientResponse(res: Response, key: string, log: (s: string) => v
  * `read-only volume` instead of the worker's `permission denied`. Accepted; the docs say so.
  */
 export function workerGate(
-  _cfg: Config,
+  cfg: Config,
   o: {
     pool: WorkerPool;
     accounts: AccountResolver;
@@ -163,18 +166,38 @@ export function workerGate(
   },
 ): MiddlewareHandler {
   const log = o.log ?? ((s) => console.error(s));
-  const aw = o.workers ?? accountWorkers(o);
+  const aw = o.workers ?? accountWorkers({ ...o, bindingStore: runAsStore(cfg.indexDir || (cfg.jobsFile && path.dirname(cfg.jobsFile)), cfg.node) });
   return async (c, next) => {
     // (a worker's own routes, and the root process's routes for its workers, exist only over the worker's connection)
     if (isMuxOnly(c.req.path)) return json("not found", 404);
     const claim = c.get("user") as UserClaim | undefined;
     const valid = !!claim && (claim.kind === "sys" || claim.kind === "virt") && typeof claim.epoch === "number";
+    if (claim?.accountChange) {
+      const jobList = c.req.method === "GET" && c.req.path === "/api/jobs";
+      const jobCancel = c.req.method === "POST" && /^\/api\/jobs\/[^/]+\/cancel$/.test(c.req.path);
+      if (!jobList && !jobCancel) return json("no user", 401);
+      return (await aw.epoch(claim)) ?? next();
+    }
+    if (claim?.runAsAttestation === null && c.req.path !== CLEANUP_RECENT_PATH) {
+      if (c.req.method !== "GET") return json("no user", 401);
+      const no = await aw.epoch(claim);
+      if (no) return no;
+      const attestation = await aw.bindRunAs(claim);
+      return new Response(null, { status: 204, headers: { [RUN_AS_HEADER]: attestation, "cache-control": "no-store" } });
+    }
     // act as root (a verified system claim only): the request runs in this process, as with sign-in off; no account lookup, no worker
     if (valid && isAsRoot(claim!)) return (await aw.epoch(claim!)) ?? next();
     if (isRootRoute(c.req.method, c.req.path)) {
       // (the epoch rule holds here too: the job and size routes reach the account's worker)
       const no = valid ? await aw.epoch(claim!) : null;
-      return no ?? next();
+      if (no) return no;
+      // Cleanup has its own check. Other root routes need a local account if
+      // the hub sent a binding or the route can call a worker.
+      const workerRoute = /^\/api\/(?:jobs(?:\/|$)|v1\/view\/|(?:du|groups)$)/.test(c.req.path);
+      if (claim?.kind === "virt" && c.req.path !== CLEANUP_RECENT_PATH && (workerRoute || claim.runAsAttestation !== undefined)) {
+        await aw.checkRunAs(claim);
+      }
+      return next();
     }
     // (agentUser has refused a request without a claim already; this is the last line)
     if (!valid) return json("no user", 401);
@@ -227,6 +250,13 @@ export interface AccountWorkers {
    * `worker failed to start`, 401 `account changed` (the epoch rose meanwhile). Call `epoch` first.
    */
   specFor(claim: UserClaim): Promise<WorkerSpec>;
+  /** Check the virtual claim's local account without starting a worker or preparing its folders. */
+  checkRunAs(claim: UserClaim): Promise<void>;
+  /** Resolve the local UID for a hub that has no stored binding yet. */
+  bindRunAs(claim: UserClaim): Promise<string>;
+  /** Start a root read that ends when a newer epoch arrives. */
+  startRootRead(claim: UserClaim): AccountCall;
+  isCurrent(claim: UserClaim): boolean;
   /** a failure of `pool.fetch` (or `fetchLive`) as the client gets it; the text of an unknown one is only logged */
   poolError(e: unknown, key: string, signal?: AbortSignal): Response;
 }
@@ -235,6 +265,7 @@ export function accountWorkers(o: {
   pool: WorkerPool;
   accounts: AccountResolver;
   spec: (claim: UserClaim, account: LocalAccount) => Promise<WorkerSpec>;
+  bindingStore: RunAsStore;
   log?: (s: string) => void;
   /** past how many accounts the epochs drop old entries (default `MAX_ACCOUNTS`; see `Epochs`) */
   maxAccounts?: number;
@@ -246,12 +277,16 @@ export function accountWorkers(o: {
    * per `kind:name`, the highest epoch seen; past `maxAccounts`, entries raised more than 65 s ago are dropped (`Epochs`: a claim signed before
    * then has expired), never a younger one
    */
-  const epochs = new Epochs(o.maxAccounts ?? MAX_ACCOUNTS, o.now ?? Date.now);
+  const maxAccounts = o.maxAccounts ?? MAX_ACCOUNTS;
+  const epochs = new Epochs(maxAccounts, o.now ?? Date.now);
+  const latestEpoch = (who: string) => epochs.get(who);
+  const rootReads = new AccountCalls();
+  const isCurrent = (claim: UserClaim) => claim.epoch >= (latestEpoch(`${claim.kind}:${claim.name}`) ?? -Infinity);
   /** per key, the fresh lookup in progress (one at a time per key; the requests that come meanwhile share it) */
   const fresh = new Map<string, Promise<LocalAccount | null>>();
   /** fresh when no worker runs for the key (a start then uses the account as it is now), else from the resolver's cache */
-  const lookup = (key: string, name: string): Promise<LocalAccount | null> => {
-    if (o.pool.list().some((w) => w.key === key)) return o.accounts.resolve(name, false);
+  const lookup = (key: string, name: string, forceFresh: boolean): Promise<LocalAccount | null> => {
+    if (!forceFresh && o.pool.list().some((w) => w.key === key)) return o.accounts.resolve(name, false);
     let p = fresh.get(key);
     if (!p) {
       p = o.accounts.resolve(name, true);
@@ -266,31 +301,77 @@ export function accountWorkers(o: {
   const refuse = (error: string, status: number): never => {
     throw new GateAnswer(json(error, status), error);
   };
+  const attestation = (claim: UserClaim, uid: number) => {
+    try {
+      const key = o.bindingStore.key(claim.runAsAttestation === null);
+      if (!key) throw new Error("run-as key missing");
+      return attestRunAs(key, claim, uid);
+    } catch {
+      if (typeof claim.runAsAttestation === "string") return refuse("no account on this machine", 403);
+      return refuse("local account binding unavailable", 503);
+    }
+  };
+  const checkVirtual = (claim: UserClaim, uid: number) => {
+    if (!isCurrent(claim)) return refuse("account changed", 401);
+    const presented = claim.runAsAttestation;
+    const expected = presented === undefined ? undefined : attestation(claim, uid);
+    if (typeof presented === "string" && (!expected || !matchesRunAs(presented, expected))) {
+      return refuse("no account on this machine", 403);
+    }
+    let matches: boolean;
+    try {
+      matches = o.bindingStore.bind(claim, uid);
+    } catch {
+      return refuse("local account binding unavailable", 503);
+    }
+    if (!matches) return refuse("no account on this machine", 403);
+    return expected;
+  };
+  const localAccount = async (claim: UserClaim, key: string, forceFresh: boolean): Promise<LocalAccount> => {
+    const name = claim.kind === "sys" ? claim.name : claim.runAs;
+    let account: LocalAccount | null;
+    try {
+      account = typeof name === "string" ? await lookup(key, name, forceFresh) : null;
+    } catch (e) {
+      log(`worker ${key}: account lookup failed: ${e instanceof Error ? e.message : String(e)}`);
+      return refuse("account lookup failed; try again", 503);
+    }
+    if (!account || account.uid === 0 || account.gid === 0) return refuse("no account on this machine", 403);
+    return account;
+  };
   return {
     async epoch(claim) {
       const who = `${claim.kind}:${claim.name}`;
-      const seen = epochs.get(who);
+      const seen = latestEpoch(who);
       if (seen !== undefined && claim.epoch < seen) return json("account changed", 401);
       if (seen === undefined || claim.epoch > seen) {
         epochs.raise(who, claim.epoch); // (before the wait, so a second request at the new epoch does not stop the account again)
         // the pool takes the old workers out of its map at once, so this request cannot reach one; a new start waits for their exit
         // (with the epoch, so a request at the old one that already waits inside the pool for a start is refused there too)
-        if (seen !== undefined) await o.pool.stopAccount(claim.kind, claim.name, claim.epoch);
+        if (seen !== undefined) {
+          rootReads.endAccount(claim.kind, claim.name);
+          await o.pool.stopAccount(claim.kind, claim.name, claim.epoch);
+        }
       }
       return null;
+    },
+    startRootRead(claim) {
+      return rootReads.start(claim.kind, claim.name);
+    },
+    isCurrent,
+    async checkRunAs(claim) {
+      const account = await localAccount(claim, workerKey(claim), true);
+      checkVirtual(claim, account.uid);
+    },
+    async bindRunAs(claim) {
+      const account = await localAccount(claim, workerKey(claim), true);
+      return checkVirtual(claim, account.uid)!.toString("hex");
     },
     async specFor(claim) {
       const who = `${claim.kind}:${claim.name}`;
       const key = workerKey(claim);
-      const name = claim.kind === "sys" ? claim.name : claim.runAs;
-      let account: LocalAccount | null;
-      try {
-        account = typeof name === "string" ? await lookup(key, name) : null;
-      } catch (e) {
-        log(`worker ${key}: account lookup failed: ${e instanceof Error ? e.message : String(e)}`);
-        return refuse("account lookup failed; try again", 503);
-      }
-      if (!account || account.uid === 0 || account.gid === 0) return refuse("no account on this machine", 403);
+      const account = await localAccount(claim, key, claim.kind === "virt");
+      if (claim.kind === "virt") checkVirtual(claim, account.uid);
       let spec: WorkerSpec;
       try {
         spec = await o.spec(claim, account);
@@ -300,7 +381,7 @@ export function accountWorkers(o: {
       }
       // the epoch may have risen while this request waited above: it must not start (or reach) a worker for the old one
       // (an entry dropped meanwhile was raised more than 65 s ago: it changes nothing for this claim)
-      const now = epochs.get(who);
+      const now = latestEpoch(who);
       if (now !== undefined && now !== claim.epoch) return refuse("account changed", 401);
       return spec;
     },

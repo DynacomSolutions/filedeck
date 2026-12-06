@@ -1,9 +1,17 @@
 import { createHmac, hkdfSync, timingSafeEqual } from "node:crypto";
+import { RUN_AS_ATTESTATION } from "./run-as.ts";
 
 /** A path a virtual account may use on one node, and whether it may change it. */
 export interface Grant {
   path: string;
   write: boolean;
+}
+
+/** Whether an account may read data for the whole node. */
+export function canReadWholeNode(
+  admin: boolean | undefined, grants: readonly Grant[] | undefined,
+): boolean {
+  return admin === true || grants?.some((grant) => grant.path === "/") === true;
 }
 
 /** What a virtual account may do on one node: the system user the agent acts as, and the paths it may reach. */
@@ -31,6 +39,12 @@ export interface UserClaim {
   /** The hub grants access to node diagnostics. */
   admin?: true;
   runAs?: string;
+  /** Null requests a first-use attestation. Omitted by older hubs. */
+  runAsAttestation?: string | null;
+  /** A fresh value for each signed cleanup request. */
+  cleanupNonce?: string;
+  /** A hub call that stops work after an account change. */
+  accountChange?: true;
   grants?: Grant[];
   /** The hub authorised this call to read machine-wide storage totals. */
   storageGroups?: true;
@@ -95,9 +109,12 @@ export function verifyClaim(value: string, agentToken: string, now: number): Use
     if (!c || typeof c !== "object" || typeof c.iat !== "number" || !Number.isFinite(c.iat)) return null;
     if (c.kind !== "sys" && c.kind !== "virt") return null;
     if (typeof c.name !== "string" || typeof c.epoch !== "number") return null;
+    if (c.accountChange !== undefined && (c.accountChange !== true || c.runAsAttestation !== undefined)) return null;
     if (c.storageGroups !== undefined && c.storageGroups !== true) return null;
     if (c.storageView !== undefined && (c.storageView !== true || c.storageGroups !== undefined)) return null;
     if (c.admin !== undefined && c.admin !== true) return null;
+    if (c.runAsAttestation !== undefined && (c.kind !== "virt" || (c.runAsAttestation !== null &&
+      (typeof c.runAsAttestation !== "string" || !RUN_AS_ATTESTATION.test(c.runAsAttestation))))) return null;
     // Only system accounts can set `asRoot`, and only to `true`.
     if (c.asRoot !== undefined && (c.asRoot !== true || c.kind !== "sys")) return null;
     // and its end, a number after the issue time, goes with it: neither without the other

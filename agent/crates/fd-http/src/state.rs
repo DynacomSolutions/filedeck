@@ -39,6 +39,7 @@ pub(crate) struct Inner {
     pub mounts: fd_fs::MountSource,
     pub kubelet_pods_dir: String,
     pub token_digest: [u8; 32],
+    pub(crate) cleanup_auth: crate::cleanup_auth::CleanupAuth,
     pub build: BuildInfo,
     pub started_at: u64,
     pub sizes: Option<Arc<Sizes>>,
@@ -99,6 +100,10 @@ impl AppState {
                 },
                 kubelet_pods_dir: config.kubelet_pods_dir.clone(),
                 token_digest: Sha256::digest(config.token.expose().as_bytes()).into(),
+                cleanup_auth: crate::cleanup_auth::CleanupAuth::new(
+                    config.token.expose(),
+                    config.index_dir.clone(),
+                ),
                 build: BuildInfo::current(),
                 started_at,
                 sizes,

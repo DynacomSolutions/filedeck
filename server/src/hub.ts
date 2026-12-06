@@ -19,6 +19,7 @@ import { Hono } from "hono";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { createAdaptorServer } from "@hono/node-server";
 import type { Server } from "node:http";
+import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import fs from "node:fs";
 import path from "node:path";
@@ -46,6 +47,7 @@ import { sqliteShareTokens } from "./hub-store/sharing.ts";
 import { apiTokenAuth, inactiveShare, registerShareTokens, ShareTokens } from "./api-token.ts";
 import { createReviewer, type PostReview } from "./k8s-auth.ts";
 import { renderIndex, renderManifest } from "./brand.ts";
+import { CLEANUP_RECENT_PATH } from "./cleanup-recent.ts";
 import { shellCsp, staticCacheControl, textCompression, webHeaders } from "./hub-web.ts";
 import { isBodyTooLarge, matchesHostList, requestGuard, stripBrowserContext } from "./request-guard.ts";
 import { audit, auditRefusal, clientOf, isAdminPath, trustProxies, type AuditSink } from "./audit.ts";
@@ -54,13 +56,14 @@ import { VaultSwitch, registerPeerRoutes, registerReadyz } from "./vault-switch.
 import { StreamDrain } from "./hub-ready.ts";
 import { isPasswordRoute, proxyWithVault, registerVaultRoutes } from "./vault-proxy.ts";
 import { Accounts, AuthDb, bootstrapAdmin } from "./auth/store.ts";
+import { RUN_AS_ATTESTATION, RUN_AS_HEADER, RUN_AS_PROBE, verifyCleanupRunAsProof } from "./auth/run-as.ts";
 import { Sessions } from "./auth/sessions.ts";
 import { Challenges } from "./auth/sshkey.ts";
 import { LoginLimiter } from "./auth/limiter.ts";
 import { ProxyList, readTailnet, stripTailnetHeaders, tailnetInputOf, TailnetSource } from "./auth/tailnet.ts";
 import { TailnetLinks } from "./auth/tailnet-links.ts";
 import { currentUser, userContext } from "./auth/context.ts";
-import { USER_HEADER } from "./auth/identity.ts";
+import { canReadWholeNode, signClaim, USER_HEADER } from "./auth/identity.ts";
 import { LiveStreams } from "./auth/streams.ts";
 import { markArrival, registerAuth, registerAuthOff, sessionKeyOf, sessionMethodOf, tailnetBinding, tokenIdentity, unavailableSystemAuth, type SystemAuth } from "./auth/routes.ts";
 import type { Identity } from "./auth/identity.ts";
@@ -95,7 +98,7 @@ export interface Target {
 /** The header the hub sets for the agent with the client address it saw itself; any copy a client sends is dropped. */
 export const CLIENT_HEADER = "x-filedeck-client";
 /** The client's copies of these are dropped: the hub sets its own (the user header is signed per node, see withAgentToken). */
-const HOP = new Set([CLIENT_HEADER, USER_HEADER, MOUNT_SAMPLE_HEADER, "connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "proxy-authorization", "proxy-authenticate", "host", "content-length"]);
+const HOP = new Set([CLIENT_HEADER, USER_HEADER, RUN_AS_HEADER, MOUNT_SAMPLE_HEADER, "connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "proxy-authorization", "proxy-authenticate", "host", "content-length"]);
 
 /** A copy of `init` without a Cookie header. */
 function withoutCookie(init: RequestInit | undefined): RequestInit {
@@ -404,9 +407,9 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     );
   };
   /** An agent call by node name, as whoever the caller runs as (the agent-work helpers in auth/account-work.ts). */
-  const callNode = (node: string, rest: string, init?: RequestInit): Promise<Response> => {
+  const callNode = (node: string, rest: string, init?: RequestInit, accountChange = false): Promise<Response> => {
     const n = cfg.nodes.find((x) => x.name === node);
-    return n ? agentCall(n, rest, init) : Promise.reject(new Error(`unknown node ${node}`));
+    return n ? agentCall(n, rest, init, false, accountChange) : Promise.reject(new Error(`unknown node ${node}`));
   };
   const callNodeView = (node: string, rest: string, init?: RequestInit): Promise<Response> => {
     const n = cfg.nodes.find((x) => x.name === node);
@@ -470,17 +473,96 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
       auth.sessions.asRootOf(id.asRootSession) === id.asRootUntil && cfg.admins.includes(id.name) && auth.accounts.epochOf("sys", id.name) === id.epoch && now < id.asRootUntil
     );
   };
+  const bindingUnavailable = () => Response.json({ error: "local account binding unavailable" }, { status: 503, headers: { "Retry-After": "10" } });
+  const accountChanged = () => Response.json({ error: "account changed" }, { status: 401 });
   // Every call to an agent names the person behind it (with auth on, a call with nobody behind it throws). Only the open
   // probes go out without a user header: they carry no data and are made for nobody in particular.
   // With auth on the client's cookie (its session) never goes to an agent, whatever path built the headers.
   // The agents' sign-in routes are the hub's alone (signInCall above): no person's request ever reaches them through here.
-  const agentCall = (n: { name: string; url: string }, rest: string, init?: RequestInit, storageGroups: boolean | "view" = false) => {
+  const agentCall = (n: { name: string; url: string }, rest: string, init?: RequestInit, storageGroups: boolean | "view" = false, accountChange = false) => {
     if (cfg.auth && isAgentAuthPath(rest)) return Promise.reject(new Error("the agents' sign-in routes are not forwarded"));
     if (cfg.auth) init = withoutCookie(init);
     if (isOpenProbe(rest)) return userContext.exit(() => agentFetch(n.url + rest, withAgentToken(init, cfg.agentToken, n.name)));
-    const p = agentFetch(n.url + rest, withAgentToken(init, cfg.agentToken, n.name, cfg.auth, asRootOk, storageGroups));
-    // (a call under act as root is counted until it settles, so switching off can wait for a job that is still being started)
+    const cleanup = normaliseAgentPath(rest)?.replace(/\/+$/, "") === CLEANUP_RECENT_PATH;
     const id = currentUser();
+    const send = async (binding?: string | null) => {
+      const nonce = auth && cleanup ? randomUUID() : undefined;
+      let request = withAgentToken(init, cfg.agentToken, n.name, cfg.auth, asRootOk, storageGroups, binding, nonce, accountChange);
+      if (cleanup && !cfg.auth && cfg.agentToken && request) {
+        // With sign-in off every caller of the hub is an administrator. The agent still needs a signed claim for cleanup data.
+        const headers = new Headers(request.headers);
+        headers.set(USER_HEADER, signClaim({ kind: "sys", name: "filedeck-hub", admin: true, epoch: 0, iat: Date.now() }, cfg.agentToken));
+        request = { ...request, headers };
+      }
+      const response = await agentFetch(n.url + rest, request);
+      if (!auth || !cleanup) return response;
+      if (response.status === 403) {
+        void response.body?.cancel();
+        return Response.json({ error: "no access to this machine" }, { status: 403 });
+      }
+      if (!response.ok) {
+        void response.body?.cancel();
+        if (response.status === 401) return accountChanged();
+        if (response.status === 400) {
+          return Response.json({ error: "sinceMs must be a non-negative integer and limit must be a positive integer" }, { status: 400 });
+        }
+        return bindingUnavailable();
+      }
+      const claim = new Headers(request?.headers).get(USER_HEADER);
+      const proof = response.headers.get(RUN_AS_HEADER);
+      const verified = cfg.agentToken && claim && proof
+        ? verifyCleanupRunAsProof(cfg.agentToken, n.name, claim, proof, binding === undefined ? "" : binding)
+        : undefined;
+      if (verified === undefined || response.status !== (binding === null ? 204 : 200)) {
+        void response.body?.cancel();
+        return bindingUnavailable();
+      }
+      if (id && auth.accounts.epochOf(id.kind, id.name) !== id.epoch) {
+        void response.body?.cancel();
+        return accountChanged();
+      }
+      return binding === null ? new Response(null, { status: 204, headers: { [RUN_AS_HEADER]: verified } }) : response;
+    };
+    // Track root calls so switching off can wait for a job that is still starting.
+    if (auth && id?.kind === "virt" && !accountChange) {
+      const accounts = auth.accounts;
+      const bound = async () => {
+        let binding: string | null | undefined;
+        try {
+          binding = accounts.runAsBinding(id.name, n.name, id.epoch);
+        } catch {
+          return bindingUnavailable();
+        }
+        if (binding === undefined) return accountChanged();
+        if (binding !== null) return send(binding);
+        // Older agents can answer a GET directly. Resolve the binding before sending a request with a body.
+        const inline = (init?.method ?? "GET") === "GET";
+        if (cleanup && !inline) return new Response(null, { status: 405 });
+        const response = await (inline
+          ? send(null)
+          : agentFetch(n.url + RUN_AS_PROBE, withAgentToken({ signal: init?.signal }, cfg.agentToken, n.name, true, asRootOk, false, null)));
+        if (!response.ok) return response;
+        const offered = response.headers.get(RUN_AS_HEADER);
+        if (!cleanup && inline && offered === null) return response;
+        void response.body?.cancel();
+        if (!cleanup && response.status === 200 && offered === null) return send(); // older agents answer with their usual node info
+        if (response.status !== 204 || offered === null || !RUN_AS_ATTESTATION.test(offered)) return bindingUnavailable();
+        try {
+          binding = accounts.bindRunAs(id.name, n.name, id.epoch, offered);
+        } catch {
+          // A concurrent first request can have saved the binding before this hub lost write access.
+          try {
+            binding = accounts.runAsBinding(id.name, n.name, id.epoch);
+          } catch {
+            return bindingUnavailable();
+          }
+        }
+        if (binding === null) return bindingUnavailable();
+        return binding === undefined ? accountChanged() : send(binding);
+      };
+      return bound();
+    }
+    const p = send();
     if (id?.kind === "sys" && id.asRootUntil !== undefined && asRootOk(id)) rootCalls.track(RootCalls.key(id.name, id.asRootUntil), p);
     return p;
   };
@@ -622,7 +704,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     return Promise.all([diffs.finishWork(signal), backgroundStopped]);
   });
   // more metric lines, added by parts of the hub that start later (the MCP server)
-  const extraMetrics: (() => string[])[] = [() => diskHistory.metricLines(nodeNames)];
+  const extraMetrics: (() => string[])[] = [() => diskHistory.metricLines(nodeNames), () => diskSampler.metricLines()];
   const metrics = new Hono().get("/metrics", async (c) => c.text([...(await health.lines()), ...groupIO.metricLines(), ...extraMetrics.flatMap((f) => f()), ""].join("\n")));
   if (cfg.hubMetricsPort) app.get("/metrics", (c) => c.notFound());
   else app.route("/", metrics);
@@ -823,7 +905,9 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     calls.endAccount(before.kind, before.name);
     const id: Identity = { ...before, epoch: auth.accounts.epochOf(before.kind, before.name) };
     const nodes = before.kind === "sys" ? cfg.nodes.map((n) => n.name) : Object.keys(before.nodes).filter((x) => nodeNames.has(x));
-    await endAccountWork({ id, nodes, ops, diffs, call: callNode });
+    // Job revocation delivers the new epoch with the previous grants, even after account deletion.
+    // It must stop old work without binding the previous run-as account to the new epoch.
+    await endAccountWork({ id, nodes, ops, diffs, call: (node, rest, init) => callNode(node, rest, init, true) });
     // a root job runs in the agent's root process, so the raised epoch does not stop it, and one still being started was not in the
     // listing above: each switch ends as Stop ends it (its calls settle, at most 2 s; its jobs are listed and cancelled; a late relist).
     // The switches end together, so they add at most 3 s to the change however many there are.
@@ -1296,16 +1380,21 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   // folder-only size replies are buffered to filter them: cap the requests that do so at once (memory <= max * AGENT_REPLY_LIMIT_BYTES)
   const FOLDER_DU_READS_MAX = 8;
   let folderDuReads = 0;
-  const proxyNode = async (c: import("hono").Context, dotOnly = false) => {
+  const proxyNode = async (c: import("hono").Context, route: "node" | "dot" | "cleanup" = "node") => {
     const url = new URL(c.req.url);
-    const [, family, segment, rest = "/"] = /^\/api\/(nodes|dot-nodes)\/([^/]+)(\/.*)$/.exec(url.pathname) ?? [];
+    const cleanup = route === "cleanup";
+    const dotOnly = route === "dot";
+    const [, family, segment, nodePath = "/"] = /^\/api\/(nodes|dot-nodes)\/([^/]+)(\/.*)$/.exec(url.pathname) ?? [];
+    const rest = cleanup ? CLEANUP_RECENT_PATH : nodePath;
     // Keep the markers on a separate route so older hubs cannot select a literal node.
     const dotNode = segment === "@." || segment === "@.." ? segment.slice(1) : undefined;
     if (dotOnly && (family !== "dot-nodes" || dotNode === undefined)) {
       return c.json({ error: "not found" }, 404);
     }
-    const node = dotOnly ? dotNode : c.req.param("node");
-    if (node === undefined) return noAccess(c);
+    const node = cleanup ? url.searchParams.get("node") : dotOnly ? dotNode : c.req.param("node");
+    if (cleanup && !node) return c.json({ error: "node is required" }, 400);
+    if (node === undefined || node === null) return noAccess(c);
+    if (cleanup && !nodeNames.has(node)) return noNode(c);
     // a node the caller may not use and one that does not exist look the same, so hidden node names stay hidden
     const id = currentUser();
     const shared = c.get("sharedRead");
@@ -1316,6 +1405,11 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     if (cfg.auth && isAgentAuthPath(rest)) return c.json({ error: "not found" }, 404);
     // Apply the same administrator check to diagnostics and the change stream.
     const agentPath = normaliseAgentPath(rest)?.replace(/\/+$/, "");
+    if (agentPath === CLEANUP_RECENT_PATH) {
+      if (!nodeNames.has(node)) return noNode(c);
+      const grants = id?.kind === "virt" && Object.hasOwn(id.nodes, node) ? id.nodes[node]?.grants : undefined;
+      if (cfg.auth && !canReadWholeNode(id?.admin, grants)) return noAccess(c);
+    }
     const diskRead = !nodeNames.has(node) ? undefined
       : agentPath === "/api/groups" ? "groups"
       : agentPath === "/api/mounts" ? "mounts"
@@ -1362,6 +1456,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
       // the zip download that redeems a one-use ticket must not be sent twice
       ...(c.req.method === "GET" && rest === "/api/fs/zip" && url.searchParams.has("ticket") ? { replay: false } : {}),
     };
+    if (cleanup) init.signal = AbortSignal.any([init.signal!, AbortSignal.timeout(8000)]);
     if (agentPath === "/api/mounts" || (isDu && disk?.folderOnly)) (init.headers as Headers).set("accept-encoding", "identity");
     (init.headers as Headers).delete(DISK_ACCESS_HEADER);
     stripBrowserContext(init.headers as Headers); // judged above; the agent sees a hub call
@@ -1396,6 +1491,14 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
         // encrypted archives / PDFs: the vault supplies (and saves) the password
         const r = await proxyWithVault({ vault, writable, owner: cfg.auth ? vaultOwner() : undefined, ownerHolds: ownerHoldsFor(currentUser()), node, target, method: c.req.method, rest, search: url.search, headers: init.headers as Headers, body: c.req.raw.body, signal: init.signal! });
         return cut(new Response(r.body, { status: r.status, headers: clean(r.headers, true) }));
+      }
+      if (cleanup) {
+        const query = new URLSearchParams();
+        for (const key of ["sinceMs", "limit"]) {
+          const value = url.searchParams.get(key);
+          if (value !== null) query.set(key, value);
+        }
+        url.search = query.toString();
       }
       const r = await target.fetch((viewRest ?? rest) + url.search, init);
       if (diskRead && disk && !disk.accepts(diskRead, r)) {
@@ -1471,8 +1574,9 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
       return c.json({ error: "agent unreachable" }, 502);
     }
   };
+  app.get(CLEANUP_RECENT_PATH, (c) => proxyNode(c, "cleanup"));
   app.all("/api/nodes/:node/*", (c) => proxyNode(c));
-  app.all("/api/dot-nodes/*", (c) => proxyNode(c, true));
+  app.all("/api/dot-nodes/*", (c) => proxyNode(c, "dot"));
 
   // SPA
   const index = path.join(cfg.staticDir, "index.html");

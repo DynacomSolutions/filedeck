@@ -1,0 +1,9 @@
+{"ts":"2026-12-06T12:05:00.000000000Z","node":"fixture","source":"sweep","what":"skew limit","bytesFreed":0}
+{"ts":"2026-12-06T12:05:00.001Z","node":"fixture","source":"sweep","what":"future","bytesFreed":0}
+{"ts":"2026-12-06t11:00:00.123456789z","node":"fixture","source":"sweep","what":"lowercase","bytesFreed":0}
+{"ts":"2026-12-06T10:00:00+00:00","node":"fixture","source":"sweep","what":"UTC offset","bytesFreed":0}
+{"ts":"2026-12-06T09:00:00-00:00","node":"fixture","source":"sweep","what":"negative zero offset","bytesFreed":0}
+{"ts":"2026-12-06 11:00:00Z","node":"fixture","source":"sweep","what":"space separator","bytesFreed":0}
+{"ts":"2026-12-06T10:00:00.1234567890Z","node":"fixture","source":"sweep","what":"overlong fraction","bytesFreed":0}
+{"ts":"2026-12-06T10:00:00+01:00","node":"fixture","source":"sweep","what":"non-UTC offset","bytesFreed":0}
+{"ts":"2026-12-06T10:00:60Z","node":"fixture","source":"sweep","what":"leap second","bytesFreed":0}

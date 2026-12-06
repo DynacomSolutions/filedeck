@@ -1,0 +1,12 @@
+{
+  "events": [
+    {"ts":"2026-12-06T11:09:00Z","source":"sweep","what":"shifted decimal","bytesFreed":5},
+    {"ts":"2026-12-06T11:08:00Z","source":"sweep","what":"two trailing zeroes","bytesFreed":1},
+    {"ts":"2026-12-06T11:07:00Z","source":"sweep","what":"decimal integer","bytesFreed":1},
+    {"ts":"2026-12-06T11:06:00Z","source":"sweep","what":"negative exponent","bytesFreed":1},
+    {"ts":"2026-12-06T11:05:00Z","source":"sweep","what":"positive exponent","bytesFreed":100},
+    {"ts":"2026-12-06T11:03:00Z","source":"sweep","what":"underflow with text 1e400","bytesFreed":0},
+    {"ts":"2026-12-06T11:02:00Z","source":"sweep","what":"large finite","bytesFreed":0}
+  ],
+  "skipped": 5
+}
