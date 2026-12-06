@@ -255,7 +255,7 @@ button.primary{border-color:var(--accent);color:var(--accent)}
 .kbd-help dl{margin:0;display:flex;flex-direction:column;gap:.3rem}
 .kbd-help dl>div{display:grid;grid-template-columns:minmax(9rem,12rem) 1fr;gap:.6rem;font-size:var(--text-sm);align-items:baseline}
 .kbd-help dt{white-space:nowrap}.kbd-help dd{margin:0;color:var(--fg-soft)}
-kbd{font:600 .72rem var(--mono);background:var(--surface-2);border:1px solid var(--border-strong);border-bottom-width:2px;border-radius:var(--radius-small);padding:.05rem .4rem}
+kbd{font:600 var(--text-xs) var(--mono);background:var(--surface-2);border:1px solid var(--border-strong);border-bottom-width:2px;border-radius:var(--radius-small);padding:.05rem .4rem}
 
 /* trash browser */
 .tr-tabs{display:flex;flex-wrap:wrap;gap:.35rem;padding:.5rem var(--gutter) 0}
@@ -740,7 +740,7 @@ button.danger{color:var(--danger-text)}
 .git-n svg{margin-right:1px}
 .git-u{color:var(--muted)}
 .git-c{color:var(--accent-text,var(--accent));font-weight:800}
-.git-st{display:inline-block;min-width:1.2rem;padding:0 .3rem;border:1px solid var(--border-strong);border-radius:var(--radius-small);background:var(--surface-2);color:var(--fg);font:700 .68rem/1.4 var(--mono);text-align:center;letter-spacing:.05em}
+.git-st{display:inline-block;min-width:1.2rem;padding:0 .3rem;border:1px solid var(--border-strong);border-radius:var(--radius-small);background:var(--surface-2);color:var(--fg);font:700 var(--text-xs)/1.4 var(--mono);text-align:center;letter-spacing:.05em}
 .git-st[data-st*="M"],.git-st[data-st*="S"],.git-st[data-st*="C"]{border-color:var(--accent-line);background:var(--accent-tint)}
 .git-st[data-st="U"],.git-st[data-st="I"]{color:var(--muted)}
 .ft th.git-th{cursor:default}

@@ -3921,6 +3921,9 @@ async function verifyGroupedStorage(browser, width, scheme) {
     if (width === 390) await page.getByRole('button', { name: 'Open navigation' }).click();
     await button.click();
     await chart.getByRole('button', { name: /disk0 \/ Share,/ }).waitFor();
+    await chart.getByRole('button', { name: /^Studio \/ disk0,/ }).click();
+    const flag = details.locator('small').filter({ hasText: /^Unattributed$/ });
+    assert.ok(await flag.evaluate((element) => parseFloat(getComputedStyle(element).fontSize) >= 12));
     const restrictedDrive = chart.getByRole('button', { name: /Studio \/ No access,/ });
     await restrictedDrive.first().waitFor();
     assert.equal(await panel.getByText('Payroll').count(), 0);

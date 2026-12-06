@@ -156,7 +156,7 @@
 }
 
 .storage-slice-list button span:last-child { text-align: right; font-variant-numeric: tabular-nums; }
-.storage-slice-list small { display: block; color: var(--muted); }
+.storage-slice-list small { display: block; color: var(--muted); font-size: var(--text-xs); }
 .storage-parent { display: inline-flex; gap: .3rem; align-items: center; margin-block: .55rem .1rem; }
 
 .storage-io-stats { margin: .9rem 0 .35rem; font-size: var(--text-xs); }
