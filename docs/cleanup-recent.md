@@ -1,7 +1,9 @@
 # Recent agent cleanup
 
 Use `GET /api/cleanup/recent?node=<name>` on the hub. With sign-in on, the account needs administrator rights or a grant for `/` on the node.
-The hub and agent return HTTP 403 when the account has only folder grants or has no confirmed permission.
+HTTP 403 means access denied. The hub or agent returns a JSON object with an `error` string.
+For example, the body can be `{"error":"no access to this machine"}` or `{"error":"no account on this machine"}`.
+Use the HTTP status to show the access denied state.
 Sharing tokens and scoped API tokens cannot read this route. If the agent is unreachable, the hub returns HTTP 502 with an error in JSON.
 
 On an agent, use `GET /api/cleanup/recent` with the usual agent credentials.
@@ -26,7 +28,8 @@ Blank lines do not count towards `skipped`. The agent sets `truncated` if the li
 The TypeScript agent also sets `truncated` if the 500 ms request deadline stops parsing.
 The agent skips lines over 8 KiB and records more than five minutes ahead of the request time.
 The agent also skips JSON records with more than 64 levels of nested objects or arrays.
-Timestamps use RFC 3339 with `T` or `t`, a UTC offset, and up to nine fractional digits. The agent rejects leap seconds.
+Write RFC 3339 timestamps with `T` or `t`, up to nine fractional digits, and a `Z` or `+00:00` suffix.
+The readers also accept lowercase `z` and `-00:00` for compatibility. They reject leap seconds and offsets away from UTC.
 
 On macOS, root must own each directory that holds a cleanup log, and only root may write to it.
 The Rust agent checks and opens the entry relative to a held directory descriptor.
