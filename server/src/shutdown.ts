@@ -30,6 +30,22 @@ export interface ShutdownOptions {
 }
 
 /**
+ * Run every cleanup step in order, even when an earlier one fails. Each failure is logged, and the call rejects at the end so the drain exits with code 1.
+ */
+export async function runCleanupSteps(steps: Array<() => Promise<unknown> | unknown>): Promise<void> {
+  const errors: unknown[] = [];
+  for (const step of steps) {
+    try {
+      await step();
+    } catch (error) {
+      errors.push(error);
+      console.error(`shutdown: cleanup step failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  if (errors.length) throw new AggregateError(errors, "cleanup failed");
+}
+
+/**
  * Graceful stop that always ends (for one server or several: the hub and its identity listener). `server.close()` alone waits for every open connection, and SSE feeds, long
  * downloads and keep-alive sockets can stay open forever; the pod then sits in Terminating. So: stop accepting,
  * drop idle sockets, cut the rest after `drainMs`, and exit at `hardMs` even if cleanup itself hangs.
@@ -97,10 +113,14 @@ export function installShutdown(servers: Server | Server[], cleanup: () => Promi
       }
       await drained;
       if (forcedExit) return;
-      await Promise.resolve().then(cleanup).catch(() => undefined);
+      let cleanupFailed = false;
+      await Promise.resolve().then(cleanup).catch((error) => {
+        cleanupFailed = true;
+        console.error(`shutdown: cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
+      });
       clearTimeout(hard);
       if (forcedExit) return;
-      exit(result === "forced" || cutRequests ? 1 : 0);
+      exit(result === "forced" || cutRequests || cleanupFailed ? 1 : 0);
     })();
   };
 }

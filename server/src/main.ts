@@ -12,7 +12,7 @@ import { noReplaceWarning } from "./noreplace.ts";
 import { selfCheckTools } from "./archive.ts";
 import { createHub, tailnetListener } from "./hub.ts";
 import { SERVER_KEEP_ALIVE_MS } from "./agent-fetch.ts";
-import { installShutdown } from "./shutdown.ts";
+import { installShutdown, runCleanupSteps } from "./shutdown.ts";
 import { startMcp } from "./mcp/index.ts";
 
 const startup = new AbortController();
@@ -101,7 +101,7 @@ if (metrics) servers.push(metrics);
 // Reserve time after the HA drain deadline to send the final stream frames and close resources.
 // The chart gives the pod 120 seconds, including the 5-second preStop hook.
 const haDrain = hub && cfg.hubHaDrain;
-stop = installShutdown(servers, async () => { await mcp?.stop(); await app.close(); }, {
+stop = installShutdown(servers, () => runCleanupSteps([() => mcp?.stop(), () => app.close()]), {
   fenceWrites: hub?.fenceWrites,
   onSignal: () => {
     const leaving = agent?.leave() ?? hub?.leave();
