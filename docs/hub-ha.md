@@ -293,6 +293,9 @@ Require a successful checkpoint with no busy readers. Then close the recovery co
 Use immutable source connections for the SQLite backup API.
 Record a SHA-256 digest for each database and each present `-wal`, `-shm` and `-journal` file at the final snapshot.
 Record absent files and verify that the digests and file presence stay the same during the fence.
+The transfer tool records these digests in the manifest. After the import it calls the drain check again and compares the digests. If the fence, a database file or a sidecar changed, it exits with code 2.
+The import compares Postgres with the manifest before it writes. It stops with code 1 and writes nothing if a row conflicts or is unexpected.
+The tool creates its export files, manifest and ledger with mode 0600. It creates a new export directory with mode 0700.
 Hub file jobs retain the lock until the admitted agent mutation returns and SQLite records its checkpoint.
 Jobs pause before the next agent request when the fence closes. The controller reports a pending drain while that work or its checkpoint remains active.
 Use a volume with working SQLite file locks. Restart any hub started in read-only mode after a confirmed return to SQLite writes.
