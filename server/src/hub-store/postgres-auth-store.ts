@@ -17,7 +17,7 @@ import type {
 } from "./auth.ts";
 import { authChangeTransaction, endSwitch, postgresRootSwitches } from "./postgres-auth.ts";
 import { checkPostgresAuthDurability, type PostgresDatabase, type PostgresSession } from "./postgres.ts";
-import { CHALLENGE_LOCK, LIMIT_PRUNE_LOCK } from "./schema.ts";
+import { CHALLENGE_LOCK, LIMIT_PRUNE_LOCK, TAKE_PRUNE_LOCK } from "./schema.ts";
 
 export type PostgresAuthOptions = {
   /** Idle and absolute session limits, and the longest act-as-root switch (ms). */
@@ -29,7 +29,20 @@ export type PostgresAuthOptions = {
   /** The tailnet source, as it decides which links count for the last administrator. */
   tailscale: "socket" | "headers" | null;
   challengeTtlMs?: number;
+  /** The most expired sessions that one auth change transaction deletes. A test can lower it. */
+  pruneBatch?: number;
+  /** Receives one sanitised line when the removal of a session backlog fails. The default is `console.error`. */
+  log?: (message: string) => void;
+  /** A monotonic clock in ms. The default is `performance.now`. A test can replace it. */
+  clock?: () => number;
 };
+
+/** Most expired sessions removed in one transaction, so the auth change lock is held briefly. */
+const PRUNE_BATCH = 200;
+/** Most extra transactions that one sign-in runs to remove a backlog of expired sessions. */
+const PRUNE_DRAIN_MAX = 25;
+/** The longest wall time that a sign-in spends on the extra session pruning after it. The rest waits for the next sign-in. */
+const PRUNE_DRAIN_MS = 250;
 
 const TOUCH_MS = 60_000;
 const CHALLENGE_TTL_MS = 60_000;
@@ -463,19 +476,52 @@ export function createPostgresAuthStore(db: PostgresDatabase, options: PostgresA
 
   /* ---------------------------------------------------------------- sessions */
 
-  const pruneSessions = async (tx: Tx, now: number) => {
-    const { rows } = await tx.query<{ id: string; created: string; root_switch_id: string | null }>(
-      `DELETE FROM filedeck.sessions WHERE $1::bigint - last_used > ${idleMs} OR $1::bigint - created >= ${maxMs} RETURNING id, created, root_switch_id`, [now]);
+  const pruneBatch = options.pruneBatch ?? PRUNE_BATCH;
+  if (!Number.isInteger(pruneBatch) || pruneBatch < 1 || pruneBatch > 1000) throw new Error("Invalid auth store pruneBatch: use an integer from 1 to 1000");
+  const log = options.log ?? ((message: string) => console.error(message));
+  const clock = options.clock ?? (() => performance.now());
+
+  /** Delete at most one batch of expired sessions. Returns how many it deleted. A full batch means that more can remain. */
+  const pruneSessions = async (tx: Tx, now: number): Promise<number> => {
+    const { rows } = await tx.query<{ id: string; created: string; root_switch_id: string | null }>(`
+      WITH picked AS MATERIALIZED (
+        SELECT id FROM filedeck.sessions WHERE $1::bigint - last_used > ${idleMs} OR $1::bigint - created >= ${maxMs}
+        ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED)
+      DELETE FROM filedeck.sessions WHERE id IN (SELECT id FROM picked)
+      RETURNING id, created, root_switch_id`, [now, pruneBatch]);
     for (const row of rows) {
       const until = Number(row.created) + maxMs;
       if (row.root_switch_id !== null) await endSwitch(tx, row.id, row.root_switch_id, String(now));
       await publish(tx, now < until ? { key: row.id, idle: true, until } : { key: row.id }, null, now);
     }
+    return rows.length;
+  };
+
+  /**
+   * Remove the rest of a backlog in separate short transactions, after the sign-in. It stops after PRUNE_DRAIN_MS of wall time.
+   * A failure leaves the rest for the next sign-in. It logs one line without row data, as the text of a database error can carry settings.
+   */
+  const drainSessions = async () => {
+    const began = clock();
+    try {
+      for (let i = 0; i < PRUNE_DRAIN_MAX; i++) {
+        const n = await write(async (tx) => pruneSessions(tx, await nowOf(tx)));
+        if (n < pruneBatch || clock() - began >= PRUNE_DRAIN_MS) return;
+      }
+    } catch (error) {
+      const code = (error as { code?: unknown } | null)?.code;
+      try {
+        log(`FileDeck Postgres session drain failed${typeof code === "string" && /^[A-Z0-9]{5}$/.test(code) ? ` (${code})` : ""}`);
+      } catch {
+        /* a failing log never fails the sign-in */
+      }
+    }
   };
 
   const sessions: HubAuthStore["sessions"] = {
     async issue(proof: SignInProof, address?: string, how?: SignInHow) {
-      return write(async (tx) => {
+      let more = false;
+      const raw = await write(async (tx) => {
         let current: number;
         // Recheck the account kind, the credential and the epoch of the proof in this transaction, under a lock on the account.
         if (proof.kind === "virt") {
@@ -500,7 +546,7 @@ export function createPostgresAuthStore(db: PostgresDatabase, options: PostgresA
           if (rows[0]?.account_kind !== proof.kind || rows[0].name !== proof.name) return undefined;
         }
         const now = await nowOf(tx);
-        await pruneSessions(tx, now);
+        more = await pruneSessions(tx, now) >= pruneBatch;
         const raw = randomBytes(32).toString("base64url");
         await tx.query(`
           INSERT INTO filedeck.sessions (id, kind, name, created, last_used, epoch, address, method, tailnet_subject, tailnet_login, tailnet_node, tailnet_source, tailnet_device)
@@ -509,6 +555,8 @@ export function createPostgresAuthStore(db: PostgresDatabase, options: PostgresA
           how?.tailnetLogin ?? null, how?.tailnetNode ?? null, how?.tailnetSource ?? null, how?.tailnetDevice ?? null]);
         return raw;
       });
+      if (raw !== undefined && more) await drainSessions();
+      return raw;
     },
 
     async lookup(raw, { touch }) {
@@ -705,6 +753,8 @@ export function createPostgresAuthStore(db: PostgresDatabase, options: PostgresA
   /**
    * Create the row if it is missing and lock it, in one statement. A second step could find the row deleted by a concurrent `succeed`.
    * ON CONFLICT DO UPDATE waits for the lock holder, and then it updates the row or inserts it again. It always returns one locked row.
+   * The no-op update writes a new row version for each lock, where FOR UPDATE writes none. That is the cost of the single statement:
+   * `INSERT ... DO NOTHING` followed by `SELECT ... FOR UPDATE` has the gap that a concurrent `succeed` can fill by deleting the row.
    */
   const lockLimit = async (tx: Tx, rule: string, subject: string, now: number): Promise<LimitRow> => {
     const { rows } = await tx.query<LimitRow>(`
@@ -723,20 +773,25 @@ export function createPostgresAuthStore(db: PostgresDatabase, options: PostgresA
     for (const [rule, subject] of sorted) out.set(limitKey(rule, subject), await lockLimit(tx, rule, subject, now));
     return out;
   };
+  /** Lock the rows, then read the clock again. A time read before the wait can be older than the time that the previous holder wrote. */
+  const lockLimitsAt = async (tx: Tx, begun: number, keys: [string, string][]) => {
+    const rows = await lockLimits(tx, begun, keys);
+    return { rows, now: Math.max(begun, await nowOf(tx)) };
+  };
   const saveLimit = async (tx: Tx, rule: string, subject: string, e: Entry | undefined) => {
     if (!e) {
       await tx.query("DELETE FROM filedeck.rate_limits WHERE rule = $1 AND subject = $2", [rule, subject]);
       return;
     }
     await tx.query(`
-      UPDATE filedeck.rate_limits SET window_start = $3, count = $4, times = $5::bigint[], streak = $6, blocked_until = $7, generation = $8
+      UPDATE filedeck.rate_limits SET window_start = GREATEST(window_start, $3), count = $4, times = $5::bigint[], streak = $6, blocked_until = $7, generation = $8
       WHERE rule = $1 AND subject = $2
     `, [rule, subject, e.times.at(-1) ?? 0, e.times.length, e.times, e.streak, e.streak > 0 ? e.until : null, e.gen]);
   };
   const nextGen = (previous: number, t: number) => () => Math.max(t, previous + 1);
 
-  const tryPruneLock = async (tx: Tx): Promise<boolean> => {
-    const { rows } = await tx.query<{ ok: boolean }>("SELECT pg_try_advisory_xact_lock($1::bigint) AS ok", [LIMIT_PRUNE_LOCK]);
+  const tryPruneLock = async (tx: Tx, key: number): Promise<boolean> => {
+    const { rows } = await tx.query<{ ok: boolean }>("SELECT pg_try_advisory_xact_lock($1::bigint) AS ok", [key]);
     return rows[0]!.ok;
   };
 
@@ -745,18 +800,24 @@ export function createPostgresAuthStore(db: PostgresDatabase, options: PostgresA
     const { rows } = await tx.query<{ n: string }>("SELECT count(*) AS n FROM filedeck.rate_limits WHERE rule = ANY($1::text[])", [SIGN_IN_RULES]);
     if (Number(rows[0]!.n) <= MAX_KEYS) return;
     // Two pruners that delete many rows in different orders can deadlock. One prunes, and the other skips: the next reserve prunes again.
-    if (!await tryPruneLock(tx)) return;
+    if (!await tryPruneLock(tx, LIMIT_PRUNE_LOCK)) return;
+    // A reserve locks its two keys in sorted order. This delete skips the rows that a reserve holds, so it never waits for one and cannot deadlock.
+    // MATERIALIZED: a plan that scans the subquery again would lock and delete more rows than the first scan picked.
     await tx.query(`
-      DELETE FROM filedeck.rate_limits WHERE rule = ANY($1::text[]) AND window_start + ${WINDOW_MS} <= $2
-        AND (streak = 0 OR blocked_until IS NULL OR $2 >= blocked_until + ${WINDOW_MS})
+      WITH picked AS MATERIALIZED (
+        SELECT rule, subject FROM filedeck.rate_limits WHERE rule = ANY($1::text[]) AND window_start + ${WINDOW_MS} <= $2
+          AND (streak = 0 OR blocked_until IS NULL OR $2 >= blocked_until + ${WINDOW_MS})
+        FOR UPDATE SKIP LOCKED)
+      DELETE FROM filedeck.rate_limits WHERE (rule, subject) IN (SELECT rule, subject FROM picked)
     `, [SIGN_IN_RULES, now]);
     const { rows: [left] } = await tx.query<{ n: string }>("SELECT count(*) AS n FROM filedeck.rate_limits WHERE rule = ANY($1::text[])", [SIGN_IN_RULES]);
     const excess = Number(left!.n) - Math.floor(MAX_KEYS * 0.9);
     if (excess <= 0) return;
     await tx.query(`
-      DELETE FROM filedeck.rate_limits WHERE (rule, subject) IN (
+      WITH picked AS MATERIALIZED (
         SELECT rule, subject FROM filedeck.rate_limits WHERE rule = ANY($1::text[])
-        ORDER BY (streak > 0 AND blocked_until > $2), cardinality(times), window_start LIMIT $3)
+        ORDER BY (streak > 0 AND blocked_until > $2), cardinality(times), window_start LIMIT $3 FOR UPDATE SKIP LOCKED)
+      DELETE FROM filedeck.rate_limits WHERE (rule, subject) IN (SELECT rule, subject FROM picked)
     `, [SIGN_IN_RULES, now, excess]);
   };
 
@@ -771,8 +832,8 @@ export function createPostgresAuthStore(db: PostgresDatabase, options: PostgresA
       const nameRule = family === "tailnet" ? "tailnet" : "name";
       const nameSubject = name.slice(0, 256);
       const addressSubject = addressKey(address);
-      return limitTransaction(async (tx, now): Promise<RateReservation> => {
-        const rows = await lockLimits(tx, now, [[nameRule, nameSubject], ["address", addressSubject]]);
+      return limitTransaction(async (tx, begun): Promise<RateReservation> => {
+        const { rows, now } = await lockLimitsAt(tx, begun, [[nameRule, nameSubject], ["address", addressSubject]]);
         const nameEntry = liveEntry(entryOf(rows.get(limitKey(nameRule, nameSubject))!), now);
         const addressEntry = liveEntry(entryOf(rows.get(limitKey("address", addressSubject))!), now);
         let wait = 0;
@@ -801,14 +862,14 @@ export function createPostgresAuthStore(db: PostgresDatabase, options: PostgresA
     },
 
     async succeed(reservationId) {
-      await limitTransaction(async (tx, now) => {
+      await limitTransaction(async (tx, begun) => {
         const { rows: [r] } = await tx.query<{
           name_rule: string; name_subject: string; address_subject: string; address_generation: string; attempt_at: string;
           address_raised: boolean; address_until: string; address_previous_until: string;
         }>("DELETE FROM filedeck.rate_reservations WHERE id = $1 RETURNING name_rule, name_subject, address_subject, address_generation, attempt_at, address_raised, address_until, address_previous_until", [reservationId]);
         // A repeated or expired reservation changes nothing.
         if (!r) return;
-        const rows = await lockLimits(tx, now, [[r.name_rule, r.name_subject], ["address", r.address_subject]]);
+        const { rows } = await lockLimitsAt(tx, begun, [[r.name_rule, r.name_subject], ["address", r.address_subject]]);
         // A good sign-in clears its name. The address keeps its count, except this attempt's own failure.
         await saveLimit(tx, r.name_rule, r.name_subject, undefined);
         const row = rows.get(limitKey("address", r.address_subject))!;
@@ -824,8 +885,11 @@ export function createPostgresAuthStore(db: PostgresDatabase, options: PostgresA
     async take(rule, subject) {
       const fixed = FIXED_RULES[rule];
       if (!fixed) throw new Error("Unknown rate rule");
-      return limitTransaction(async (tx, now) => {
-        const row = await lockLimit(tx, rule, subject, now);
+      return limitTransaction(async (tx, begun) => {
+        const row = await lockLimit(tx, rule, subject, begun);
+        // Read the clock again, now that the row lock is held. A clock read before the wait can be older than the window start that
+        // the previous holder wrote, and then the retry time would be longer than the window.
+        const now = Math.max(begun, await nowOf(tx));
         let start = Number(row.window_start);
         let count = row.count!;
         if (now - start >= fixed.windowMs) {
@@ -835,11 +899,21 @@ export function createPostgresAuthStore(db: PostgresDatabase, options: PostgresA
         if (count >= fixed.limit) return { ok: false, retryAfterMs: start + fixed.windowMs - now } as const;
         await tx.query("UPDATE filedeck.rate_limits SET window_start = $3, count = $4 WHERE rule = $1 AND subject = $2", [rule, subject, start, count + 1]);
         // Bound the keys as the in-memory window does: drop ended windows, then the oldest.
-        if (!await tryPruneLock(tx)) return { ok: true } as const;
-        await tx.query("DELETE FROM filedeck.rate_limits WHERE rule = $1 AND window_start + $2 <= $3", [rule, fixed.windowMs, now]);
+        if (!await tryPruneLock(tx, TAKE_PRUNE_LOCK)) return { ok: true } as const;
         await tx.query(`
-          DELETE FROM filedeck.rate_limits WHERE (rule, subject) IN (
-            SELECT rule, subject FROM filedeck.rate_limits WHERE rule = $1 ORDER BY window_start DESC, subject OFFSET ${MAX_KEYS - 1})
+          WITH picked AS MATERIALIZED (
+            SELECT rule, subject FROM filedeck.rate_limits WHERE rule = $1 AND window_start + $2 <= $3 FOR UPDATE SKIP LOCKED)
+          DELETE FROM filedeck.rate_limits WHERE (rule, subject) IN (SELECT rule, subject FROM picked)
+        `, [rule, fixed.windowMs, now]);
+        // Choose the oldest keys without a lock, and lock only those. FOR UPDATE with OFFSET also locks the rows that the OFFSET skips,
+        // and that would hold every live key until the commit, which waits for the synchronous standbys.
+        await tx.query(`
+          WITH victims AS MATERIALIZED (
+            SELECT rule, subject FROM filedeck.rate_limits WHERE rule = $1 ORDER BY window_start DESC, subject OFFSET ${MAX_KEYS - 1}),
+          picked AS MATERIALIZED (
+            SELECT r.rule, r.subject FROM filedeck.rate_limits r JOIN victims v ON r.rule = v.rule AND r.subject = v.subject
+            FOR UPDATE OF r SKIP LOCKED)
+          DELETE FROM filedeck.rate_limits d USING picked p WHERE d.rule = p.rule AND d.subject = p.subject
         `, [rule]);
         return { ok: true } as const;
       });
@@ -858,8 +932,8 @@ export function createPostgresAuthStore(db: PostgresDatabase, options: PostgresA
 
     async failToken(address) {
       const subject = addressKey(address);
-      return limitTransaction(async (tx, now) => {
-        const rows = await lockLimits(tx, now, [["token", subject]]);
+      return limitTransaction(async (tx, begun) => {
+        const { rows, now } = await lockLimitsAt(tx, begun, [["token", subject]]);
         const row = rows.get(limitKey("token", subject))!;
         const e = liveEntry(entryOf(row), now);
         const retryAfterMs = (e?.until ?? now) - now;

@@ -8,6 +8,9 @@ export const DISK_CYCLE_LOCK = 1480874003;
 export const CHALLENGE_LOCK = 1480874004;
 // Serialises the pruning of rate limit keys. Taken with a try, so a second pruner skips the work and never waits or deadlocks.
 export const LIMIT_PRUNE_LOCK = 1480874005;
+// Serialises the pruning of the fixed-window rule keys (`take`). It is apart from LIMIT_PRUNE_LOCK, so a steady stream of
+// successful `take` calls cannot make every sign-in prune skip. Taken with a try, like LIMIT_PRUNE_LOCK.
+export const TAKE_PRUNE_LOCK = 1480874006;
 
 export const migrations = [{
   version: 1,
