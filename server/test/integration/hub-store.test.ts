@@ -140,6 +140,42 @@ test("Postgres integration: concurrent migration and restricted runtime", {
         }
       });
 
+      await t.test("runtime startup rejects excess catalogue function grants", async () => {
+        const admin = createPostgresDatabase(loadPostgresConnection(env, "FILEDECK_POSTGRES_TEST_ADMIN_URL"));
+        const connection = loadPostgresConnection(env);
+        try {
+          for (const routine of [
+            "pg_ls_logdir()", "pg_ls_waldir()", "pg_read_file(text)", "pg_read_binary_file(text)",
+            "pg_stat_file(text)", "lo_import(text)", "lo_export(oid, text)",
+          ]) {
+            for (const grantee of ["PUBLIC", escapeIdentifier(runtimeRole)]) {
+              await admin.query(`GRANT EXECUTE ON FUNCTION pg_catalog.${routine} TO ${grantee}`);
+              try {
+                await assert.rejects(openPostgresRuntime(connection), /runtime grants do not match/);
+              } finally {
+                await admin.query(`REVOKE EXECUTE ON FUNCTION pg_catalog.${routine} FROM ${grantee}`);
+              }
+            }
+          }
+
+          await admin.transaction(async (tx) => {
+            await tx.query("SET LOCAL allow_system_table_mods = on");
+            await tx.query("CREATE EXTENSION dblink WITH SCHEMA pg_catalog");
+          });
+          try {
+            await assert.rejects(openPostgresRuntime(connection), /runtime grants do not match/);
+          } finally {
+            await admin.transaction(async (tx) => {
+              await tx.query("SET LOCAL allow_system_table_mods = on");
+              await tx.query("DROP EXTENSION dblink");
+            });
+          }
+          await (await openPostgresRuntime(connection)).close();
+        } finally {
+          await admin.close();
+        }
+      });
+
       await t.test("both startups reject an existing runtime-owned table", async () => {
         const role = escapeIdentifier(runtimeRole);
         await migrator.query(`GRANT CREATE ON SCHEMA filedeck TO ${role}`);

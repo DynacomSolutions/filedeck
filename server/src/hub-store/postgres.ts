@@ -173,6 +173,27 @@ export async function checkPostgresSchema(session: PostgresSession): Promise<voi
   }
 }
 
+// This is the routine ACL digest for an unprivileged login on the Postgres 17 image pinned in CI.
+const postgres17RoutineGrants = "0c2afe1b015c54cc0564d47ae30a22c1748e5bbdb1c0ae8e7ce0868c802176b9";
+
+const routineGrantDigest = `
+  SELECT encode(sha256(convert_to(string_agg(routine, chr(10) ORDER BY routine COLLATE "C"), 'UTF8')), 'hex')
+  FROM (
+    SELECT jsonb_build_array(n.nspname, p.proname, oidvectortypes(p.proargtypes),
+      CASE WHEN p.proacl IS NOT NULL THEN ARRAY(
+        SELECT jsonb_build_array(
+          CASE WHEN a.grantor = p.proowner THEN -1 ELSE a.grantor::bigint END,
+          CASE WHEN a.grantee = p.proowner THEN -1 ELSE a.grantee::bigint END,
+          a.privilege_type, a.is_grantable
+        )::text COLLATE "C" AS acl_entry
+        FROM aclexplode(p.proacl) a ORDER BY acl_entry
+      ) END
+    )::text AS routine
+    FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname IN ('pg_catalog', 'information_schema') AND has_function_privilege(p.oid, 'EXECUTE')
+  ) AS routines
+`;
+
 async function checkPostgresGrants(session: PostgresSession): Promise<void> {
   const { rows } = await session.query<{ valid: boolean }>(`
     WITH expected AS (
@@ -196,13 +217,12 @@ async function checkPostgresGrants(session: PostgresSession): Promise<void> {
       FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
       WHERE c.relnamespace IN (SELECT oid FROM system_namespaces) AND a.attacl IS NOT NULL
       UNION ALL
-      SELECT 'pg_proc'::regclass, p.oid, 0, coalesce(p.proacl, acldefault('f', p.proowner)), 'EXECUTE'
-      FROM pg_proc p WHERE p.pronamespace IN (SELECT oid FROM system_namespaces)
-      UNION ALL
       SELECT 'pg_type'::regclass, t.oid, 0, coalesce(t.typacl, acldefault('T', t.typowner)), 'USAGE'
       FROM pg_type t WHERE t.typnamespace IN (SELECT oid FROM system_namespaces)
     )
-    SELECT has_schema_privilege('filedeck', 'USAGE') AND NOT EXISTS (
+    SELECT current_setting('server_version_num')::integer / 10000 = 17
+    AND (${routineGrantDigest}) = $3
+    AND has_schema_privilege('filedeck', 'USAGE') AND NOT EXISTS (
       SELECT FROM expected e FULL JOIN objects o USING (name, sequence)
       WHERE o.oid IS NULL OR CASE WHEN o.sequence THEN EXISTS (
         SELECT FROM unnest(ARRAY['USAGE', 'SELECT', 'UPDATE']) AS p
@@ -283,7 +303,7 @@ async function checkPostgresGrants(session: PostgresSession): Promise<void> {
         AND NOT (d.classid = 'pg_namespace'::regclass AND d.objid = 'filedeck'::regnamespace)
         AND NOT (d.classid = 'pg_class'::regclass AND d.objid IN (SELECT oid FROM objects))
     ) AS valid
-  `, [JSON.stringify(runtimeTablePrivileges), runtimeSequences]);
+  `, [JSON.stringify(runtimeTablePrivileges), runtimeSequences, postgres17RoutineGrants]);
   if (rows[0]?.valid !== true) throw new Error("FileDeck Postgres runtime grants do not match the grant policy");
 }
 

@@ -202,6 +202,7 @@ jobs:
           done
           {
             echo "FILEDECK_POSTGRES_CA_FILE=$tls_dir/server.crt"
+            echo "FILEDECK_POSTGRES_TEST_ADMIN_URL=postgresql://postgres:filedeck_bootstrap_test@127.0.0.1:$POSTGRES_PORT/filedeck_test?sslmode=verify-full"
             echo "FILEDECK_POSTGRES_MIGRATOR_URL=postgresql://filedeck_migrator:$POSTGRES_MIGRATOR_PASSWORD@127.0.0.1:$POSTGRES_PORT/filedeck_test?sslmode=verify-full"
             echo "FILEDECK_POSTGRES_URL=postgresql://$FILEDECK_POSTGRES_RUNTIME_ROLE:$POSTGRES_RUNTIME_PASSWORD@127.0.0.1:$POSTGRES_PORT/filedeck_test?sslmode=verify-full"
           } >> "$GITHUB_ENV"
@@ -234,7 +235,7 @@ jobs:
           POSTGRES_SERVICE: ${{ job.services.postgres.id }}
         run: |
           set -o pipefail
-          sudo --preserve-env=FILEDECK_TEST_POSTGRES,FILEDECK_POSTGRES_RUNTIME_ROLE,FILEDECK_POSTGRES_CA_FILE,FILEDECK_POSTGRES_MIGRATOR_URL,FILEDECK_POSTGRES_URL \
+          sudo --preserve-env=FILEDECK_TEST_POSTGRES,FILEDECK_POSTGRES_RUNTIME_ROLE,FILEDECK_POSTGRES_CA_FILE,FILEDECK_POSTGRES_MIGRATOR_URL,FILEDECK_POSTGRES_URL,FILEDECK_POSTGRES_TEST_ADMIN_URL \
             env "PATH=$PATH" node --import tsx --test --test-reporter=tap server/test/integration/hub-store.test.ts | node scripts/check-test-skips.mjs
         timeout-minutes: 2
       - name: Stop Postgres before the root server suite

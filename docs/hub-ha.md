@@ -68,7 +68,9 @@ The tenant template makes the tenant role the database owner (`.cluster`, `infra
 Use `db-tenant-add --cloudwarden --split-owner` for FileDeck. The split separates the owner and migrator role from the non-owner runtime login.
 Preserve the existing default for other tenants.
 Only the migrator role can run DDL. Grant the runtime login database connect, FileDeck schema usage and the required object privileges.
-Revoke runtime access to the public schema. Keep the standard PostgreSQL catalogue access.
+Revoke runtime access to the public schema. Keep the standard PostgreSQL catalogue access for the restricted runtime login.
+Startup checks the routine ACLs against the stock PostgreSQL 17 catalogue from the pinned test image.
+When you update the image, verify the routine ACL digest as an unprivileged login on a clean cluster.
 Give the runtime login no superuser, `CREATEROLE`, `CREATEDB` or membership in the owner or migrator role.
 
 Connect to the writable pooler with `sslmode=verify-full`. Verify the server CA and the pooler hostname against the certificate SANs.
