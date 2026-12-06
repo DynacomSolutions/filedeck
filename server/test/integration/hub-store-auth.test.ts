@@ -291,6 +291,33 @@ test("Postgres auth store: accounts, sessions, challenges and rate limits", {
       await clean();
     });
 
+    await t.test("L4: a lookup whose touch loses to a concurrent revoke does not return the old row", async () => {
+      const caller = await admin();
+      await create(a, caller, "ha3-race");
+      const raw = (await a.sessions.issue({ kind: "virt", name: "ha3-race", epoch: 0, method: "password", passwordHash: hash("one") }))!;
+      const key = sessionKey(raw);
+      // The touch is due. Another transaction deletes the row and holds the lock while the lookup has its snapshot.
+      await migrator.query("UPDATE filedeck.sessions SET last_used = last_used - 90000, created = created - 90000 WHERE id = $1", [key]);
+      let lookup!: Promise<unknown>;
+      await migrator.transaction(async (tx) => {
+        await tx.query("DELETE FROM filedeck.sessions WHERE id = $1", [key]);
+        lookup = b.sessions.lookup(raw, { touch: true });
+        await delay(500);
+      });
+      assert.equal(await lookup, undefined);
+      // The same for touch().
+      const again = (await a.sessions.issue({ kind: "virt", name: "ha3-race", epoch: 0, method: "password", passwordHash: hash("one") }))!;
+      await migrator.query("UPDATE filedeck.sessions SET last_used = last_used - 90000, created = created - 90000 WHERE id = $1", [sessionKey(again)]);
+      let touch!: Promise<boolean>;
+      await migrator.transaction(async (tx) => {
+        await tx.query("DELETE FROM filedeck.sessions WHERE id = $1", [sessionKey(again)]);
+        touch = b.sessions.touch(again);
+        await delay(500);
+      });
+      assert.equal(await touch, false);
+      await clean();
+    });
+
     await t.test("sessions report their sign-in method, list, count and end by public ID", async () => {
       const caller = await admin();
       await create(a, caller, "ha3-info");

@@ -520,7 +520,9 @@ export function createPostgresAuthStore(db: PostgresDatabase, options: PostgresA
             WHERE sessions.id = live.id AND $2::boolean AND live.now - live.last_used >= ${TOUCH_MS}
             RETURNING sessions.id
           )
-          SELECT live.* FROM live
+          -- A due touch that hit no row means a concurrent revoke or touch took the row. Do not return the old snapshot then.
+          SELECT live.* FROM live LEFT JOIN touched ON touched.id = live.id
+          WHERE touched.id IS NOT NULL OR NOT ($2::boolean AND live.now - live.last_used >= ${TOUCH_MS})
         `, [sha(raw), touch]);
         return rows[0] && sessionRecord(rows[0], true);
       });
@@ -535,7 +537,8 @@ export function createPostgresAuthStore(db: PostgresDatabase, options: PostgresA
             UPDATE filedeck.sessions SET last_used = live.now FROM live
             WHERE sessions.id = live.id AND live.now - live.last_used >= ${TOUCH_MS} RETURNING sessions.id
           )
-          SELECT id FROM live
+          SELECT live.id FROM live LEFT JOIN touched ON touched.id = live.id
+          WHERE touched.id IS NOT NULL OR NOT (live.now - live.last_used >= ${TOUCH_MS})
         `, [sha(raw)]);
         return rows.length === 1;
       });
