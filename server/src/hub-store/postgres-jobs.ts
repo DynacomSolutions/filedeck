@@ -16,7 +16,8 @@ type DbRow = Omit<JobRow, "beat" | "created_at" | "finished_at" | "seen_at"> &
 type Row = JobRow & { fence: bigint; expired: boolean };
 /** `create`: this hub made the job and has not stored it yet. Only such a write may insert, so a stale owner cannot bring back a pruned row. */
 type Put = Omit<JobRow, "cancel"> & { fence: bigint; create: boolean };
-type Op = { sql: string; values: unknown[] };
+/** `id`: the one job row that the statement changes, so the flush can lock the rows of a transaction in one order. */
+type Op = { sql: string; values: unknown[]; id?: string };
 
 const live = (state: string) => state === "queued" || state === "running";
 const convert = (r: DbRow): Row => ({
@@ -176,8 +177,8 @@ export class PostgresJobStore implements HubJobStore {
     return lost;
   }
 
-  private op(sql: string, values: unknown[]) {
-    this.ops.push({ sql, values });
+  private op(sql: string, values: unknown[], id?: string) {
+    this.ops.push({ sql, values, id });
     this.schedule();
   }
 
@@ -185,7 +186,7 @@ export class PostgresJobStore implements HubJobStore {
     const r = this.rows.get(id);
     if (!this.canWrite() || !r || r.scope !== scope || !live(r.state)) return false;
     r.cancel = 1;
-    this.op(`UPDATE filedeck.hub_jobs SET cancel = 1 WHERE id = $1 AND scope = $2 AND ${LIVE}`, [id, scope]);
+    this.op(`UPDATE filedeck.hub_jobs SET cancel = 1 WHERE id = $1 AND scope = $2 AND ${LIVE}`, [id, scope], id);
     return true;
   }
 
@@ -198,7 +199,7 @@ export class PostgresJobStore implements HubJobStore {
     const r = this.rows.get(id);
     if (!this.canWrite() || !r || r.scope !== scope || r.cancel === 1 || !live(r.state)) return false;
     r.cancel = flag;
-    this.op(`UPDATE filedeck.hub_jobs SET cancel = $1 WHERE id = $2 AND scope = $3 AND cancel <> 1 AND ${LIVE}`, [flag, id, scope]);
+    this.op(`UPDATE filedeck.hub_jobs SET cancel = $1 WHERE id = $2 AND scope = $3 AND cancel <> 1 AND ${LIVE}`, [flag, id, scope], id);
     return true;
   }
 
@@ -207,7 +208,7 @@ export class PostgresJobStore implements HubJobStore {
     if (!this.canWrite()) return;
     const r = this.rows.get(id);
     if (r?.cancel === flag) r.cancel = 0;
-    this.op("UPDATE filedeck.hub_jobs SET cancel = 0 WHERE id = $1 AND cancel = $2", [id, flag]);
+    this.op("UPDATE filedeck.hub_jobs SET cancel = 0 WHERE id = $1 AND cancel = $2", [id, flag], id);
   }
 
   /** The owner is stopping: let another hub adopt its live jobs at once. */
@@ -228,7 +229,7 @@ export class PostgresJobStore implements HubJobStore {
       this.rows.delete(id);
       this.puts.delete(id);
     }
-    this.op("DELETE FROM filedeck.hub_jobs WHERE id = $1 AND scope = $2", [id, scope]);
+    this.op("DELETE FROM filedeck.hub_jobs WHERE id = $1 AND scope = $2", [id, scope], id);
   }
 
   /** Keep the newest `keep` finished rows of the scope; drop anything finished over a week ago. */
@@ -342,6 +343,10 @@ export class PostgresJobStore implements HubJobStore {
       let renewed = false;
       await this.bounded((signal) => this.db.transaction(async (tx) => {
         renewed = false;
+        // Two hubs write rows of each other (a cancel, a resume) while they write their own. Every transaction takes its row locks in the
+        // order of the ids, so two of them never wait for each other: a wait of that kind would last until the deadlock check, 1 s.
+        const ids = [...new Set([...puts.map(([id]) => id), ...ops.flatMap((o) => (o.id ? [o.id] : []))])].sort();
+        if (ids.length > 1) await tx.query("SELECT id FROM filedeck.hub_jobs WHERE id = ANY($1::text[]) ORDER BY id FOR UPDATE", [ids]);
         // A put that changes no row means the owner changed under us. The next refresh shows it and the queue stops the job at its next tick.
         for (const [, { row }] of puts) {
           const result = await this.upsert(tx, row);
@@ -354,13 +359,13 @@ export class PostgresJobStore implements HubJobStore {
       if (renewed) this.renewedAt = Math.max(this.renewedAt, started);
       return true;
     } catch (error) {
-      if (!permanent(error)) return this.failed();
+      if (!permanent(error)) return this.failed(error);
       // one bad statement must not hold the rest: write them one at a time and drop the ones that fail for good
       for (const [id, { row, version }] of puts) {
         try {
           await this.bounded((signal) => this.db.transaction((tx) => this.upsert(tx, row), signal));
         } catch (e) {
-          if (!permanent(e)) return this.failed();
+          if (!permanent(e)) return this.failed(e);
           this.log("dropped-put", "jobs: dropped a job write that the shared store refuses");
         }
         if (this.puts.get(id)?.version === version) this.puts.delete(id);
@@ -369,7 +374,7 @@ export class PostgresJobStore implements HubJobStore {
         try {
           await this.bounded(() => this.db.query(op.sql, op.values));
         } catch (e) {
-          if (!permanent(e)) return this.failed();
+          if (!permanent(e)) return this.failed(e);
           this.log("dropped-op", "jobs: dropped a statement that the shared store refuses");
         }
         this.ops.shift();
@@ -378,8 +383,9 @@ export class PostgresJobStore implements HubJobStore {
     }
   }
 
-  private failed(): false {
-    this.log("retry", "jobs: the shared store did not take the writes; they are tried again");
+  private failed(error: unknown): false {
+    const code = (error as { code?: string } | null)?.code;
+    this.log("retry", `jobs: the shared store did not take the writes${code ? ` (${code})` : ""}; they are tried again`);
     return false;
   }
 

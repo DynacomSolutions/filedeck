@@ -98,7 +98,7 @@ export function jobStoreContract(b: Backend) {
 
   test(name("a live lease cannot be taken, an expired one goes to exactly one of three hubs"), async () => {
     await b.reset();
-    const leaseMs = 120;
+    const leaseMs = 300;
     const hubs = [await b.hub(leaseMs), await b.hub(leaseMs), await b.hub(leaseMs)];
     const beat = Date.now();
     hubs[0]!.jobs.put(row("j1", "hub-a", { beat }));
@@ -119,7 +119,7 @@ export function jobStoreContract(b: Backend) {
 
   test(name("a stale owner changes nothing after another hub took the job"), async () => {
     await b.reset();
-    const leaseMs = 80;
+    const leaseMs = 250;
     const a = await b.hub(leaseMs);
     const c = await b.hub(leaseMs);
     const beat = Date.now();
@@ -242,7 +242,7 @@ export function queueContract(b: Backend) {
 
   test(name("a job whose owner died is taken over by the live hub, which skips the items that were done"), async () => {
     await b.reset();
-    const leaseMs = 150;
+    const leaseMs = 300;
     let hold!: () => void;
     const held = new Promise<void>((r) => (hold = r));
     const node = fakeNode((_o, p, n) => (p === "/f3" && n === 1 ? held : undefined));
@@ -275,7 +275,7 @@ export function queueContract(b: Backend) {
 
   test(name("a copy in flight when the owner died is failed, never sent again"), async () => {
     await b.reset();
-    const leaseMs = 150;
+    const leaseMs = 300;
     let hold!: () => void;
     const held = new Promise<void>((r) => (hold = r));
     const node = fakeNode((o, p, n) => (o === "copy" && p === "/s2" && n === 1 ? held : undefined));

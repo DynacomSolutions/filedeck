@@ -141,8 +141,10 @@ test("postgres: a live lease cannot be taken and a locked row is skipped, not wa
   assert.equal(await c.jobs.claim("j1", "hub-a", beat, "hub-c", Date.now()), false);
   assert.ok(Date.now() - t0 < 300, "the claim did not wait for the lock");
   release();
-  await nap(50);
-  assert.equal(await c.jobs.claim("j1", "hub-a", beat, "hub-c", Date.now()), true);
+  // the holder commits a moment later: a claim before that skips the row again
+  let taken = false;
+  for (const t1 = Date.now(); !taken && Date.now() - t1 < 3000; await nap(25)) taken = await c.jobs.claim("j1", "hub-a", beat, "hub-c", Date.now());
+  assert.equal(taken, true);
   // the fence rose with the claim
   const { rows: [r] } = await open().query<{ fence: string; owner: string }>("SELECT fence, owner FROM filedeck.hub_jobs WHERE id = 'j1'");
   assert.deepEqual({ ...r }, { fence: "1", owner: "hub-c" });
@@ -480,6 +482,7 @@ test("postgres: a database that does not answer does not hold the routes or the 
   const cut = flaky(open());
   const hubA = await hubWith({ leaseMs, db: cut.db, queryMs: 20_000 });
   const cold = flaky(open());
+  cold.state.hang = true; // this hub never reads the table
   const hubC = await hubWith({ leaseMs, db: cold.db, queryMs: 20_000 }); // never loaded the table
   const app = new Hono();
   const queue = registerOps(app, new Map([["N", node.target]]), () => false, { store: hubA.jobs, leaseMs, tickMs: 3_600_000 });
@@ -490,7 +493,6 @@ test("postgres: a database that does not answer does not hold the routes or the 
   await queue.tick();
   assert.equal(await hubA.jobs.settle?.(), true);
   cut.state.hang = true;
-  cold.state.hang = true;
   // the routes answer within the limit of the route, from the copy that the hub holds
   let t0 = Date.now();
   const list = await app.request("/api/ops/jobs");
