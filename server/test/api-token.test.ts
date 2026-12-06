@@ -449,6 +449,25 @@ test("concurrent sharing reads keep their own expiry", async (t) => {
   }
 });
 
+test("closing sharing tokens prevents a pending check from starting a read", async (t) => {
+  const db = new DatabaseSync(":memory:");
+  const store = sqliteShareTokens(db);
+  let resolveCheck!: (live: boolean) => void;
+  const liveCheck = new Promise<boolean>((resolve) => { resolveCheck = resolve; });
+  const live = t.mock.method(store, "live", () => liveCheck);
+  const shares = new ShareTokens(store, TOKEN, () => undefined);
+  t.after(() => { shares.close(); db.close(); });
+
+  const grant = { id: "closing", node: null, expiresAt: Date.now() + 60_000 };
+  const pending = shares.startRead(grant);
+  assert.equal(live.mock.callCount(), 1);
+  shares.close();
+  resolveCheck(true);
+  assert.equal(await pending, undefined);
+  assert.equal(await shares.startRead(grant), undefined);
+  assert.equal(live.mock.callCount(), 1);
+});
+
 test("stalled sharing-token checks time out and stop active reads", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
   const db = new DatabaseSync(":memory:");

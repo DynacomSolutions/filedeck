@@ -58,6 +58,7 @@ export class ShareTokens {
   private readonly reads = new Map<string, TokenReads>();
   private readonly pruneTimer?: NodeJS.Timeout;
   private readonly checkTimer: NodeJS.Timeout;
+  private closed = false;
 
   constructor(
     private readonly store: ShareTokenStore,
@@ -141,10 +142,11 @@ export class ShareTokens {
   }
 
   async startRead(share: ReadGrant): Promise<AccountCall | undefined> {
+    if (this.closed) return;
     const { id, expiresAt } = share;
     const expiryDeadline = performance.now() + (expiresAt - this.now());
     // Authentication can precede async middleware. Check again before starting the upstream call.
-    if (!await this.live(id) || expiresAt <= this.now()) return;
+    if (!await this.live(id) || this.closed || expiresAt <= this.now()) return;
     const remaining = expiryDeadline - performance.now();
     if (remaining <= 0) return;
     let active = this.reads.get(id);
@@ -180,6 +182,7 @@ export class ShareTokens {
   }
 
   close() {
+    this.closed = true;
     clearInterval(this.pruneTimer);
     clearInterval(this.checkTimer);
     for (const id of this.reads.keys()) this.endReads(id);
