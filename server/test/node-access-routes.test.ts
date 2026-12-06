@@ -574,3 +574,42 @@ test("a share link is judged as the account behind it: a bearer-only agent gives
   assert.deepEqual(await oldRead.json(), { error: AGENT_UPGRADE_PENDING });
   assert.equal((await read(await mint("new"), "new")).status, 200);
 });
+
+test("an administrator's API token on a whole-node route of an agent that does not confirm: the machine-wide views are served, the admin-only route is 503", async () => {
+  // a second hub, whose token acts as the administrator (alice) and may read holders and changes
+  const adminHub = createHub(
+    loadConfig({
+      FILEDECK_MODE: "hub", FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: T, FILEDECK_STATIC: tmp, FILEDECK_ADMINS: "alice",
+      NODES: `old=${OLD.url},new=${NEW.url}`, FILEDECK_API_TOKEN: "admin-token-node-access", FILEDECK_API_TOKEN_SCOPES: "holders,changes", FILEDECK_API_TOKEN_ACCOUNT: "alice",
+      FILEDECK_AUTH_FILE: path.join(tmp, "auth-admin.db"), FILEDECK_DIFF_DIR: path.join(tmp, "diff-admin"),
+    } as never),
+    undefined,
+    () => {},
+    { now: () => clock, system },
+  );
+  closers.push(adminHub);
+  const headers = { "x-filedeck-token": "admin-token-node-access" };
+  const call = (node: string, p: string) => adminHub.request(`http://localhost/api/nodes/${node}${p}`, { headers }, peer as never);
+  // the holders list is an admin-only route: it needs an agent that confirms
+  const asked = OLD.asked.length;
+  const holders = await call("old", "/api/v1/holders");
+  assert.equal(holders.status, 503);
+  assert.deepEqual(await holders.json(), { error: AGENT_UPGRADE_PENDING });
+  assert.equal(OLD.asked.length, asked, "the agent was not asked for data");
+  assert.equal((await call("new", "/api/v1/holders")).status, 200, "an agent that confirms serves it");
+  // a machine-wide view is open to an administrator on every agent (the token is no root, so it is the account's class that decides)
+  assert.equal((await call("old", "/api/v1/changes")).status, 200);
+});
+
+test("a share link on a whole-node route of an agent that does not confirm is refused at the hub, and the agent is not asked", async () => {
+  const owner = cookie("virt", "vfolder");
+  const res = await go(owner, "/api/connections/share-tokens", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ label: "x", node: "old" }) });
+  assert.equal(res.status, 201, await res.clone().text());
+  const { token } = (await res.json()) as { token: string };
+  const asked = OLD.asked.length;
+  for (const p of ["/api/v1/holders", "/api/v1/changes", "/api/node-status", "/api/cleanup/recent"]) {
+    const r = await hub.request(`http://localhost/api/nodes/old${p}`, { headers: { "x-filedeck-token": token } }, peer as never);
+    assert.equal(r.status, 403, p);
+  }
+  assert.equal(OLD.asked.length, asked, "the agent was not asked");
+});
