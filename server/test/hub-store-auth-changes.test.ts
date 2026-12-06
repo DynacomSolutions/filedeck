@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
 import type { HubAuthStore } from "../src/hub-store/auth.ts";
 import { AuthChangeReader } from "../src/hub-store/auth-changes.ts";
 
@@ -10,6 +9,7 @@ function store(onRead: () => void): HubAuthStore["changes"] {
 
 test("AuthChangeReader: a wall clock that steps back does not lengthen the stale limit", async (t) => {
   let stale = 0;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const wall = t.mock.method(Date, "now");
   const reader = new AuthChangeReader({
     // The wall clock steps back 10 s during the poll. A reader on Date.now would wait 10 s longer.
@@ -19,13 +19,14 @@ test("AuthChangeReader: a wall clock that steps back does not lengthen the stale
   reader.start();
   await reader.pollNow();
   assert.equal(reader.current(), true);
-  await delay(450);
+  t.mock.timers.tick(450);
   assert.equal(reader.current(), false);
   assert.equal(stale, 1);
   reader.stop();
 });
 
-test("AuthChangeReader: after stop and start, failed polls mark the reader stale", async () => {
+test("AuthChangeReader: after stop and start, failed polls mark the reader stale", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   let fail = false;
   let stale = 0;
   const reader = new AuthChangeReader({
@@ -45,7 +46,7 @@ test("AuthChangeReader: after stop and start, failed polls mark the reader stale
   await reader.pollNow();
   assert.equal(reader.current(), true);
   fail = true;
-  await delay(450);
+  t.mock.timers.tick(450);
   assert.equal(reader.current(), false);
   assert.equal(stale, 1, "the restarted reader goes stale on its own deadline");
   reader.stop();
