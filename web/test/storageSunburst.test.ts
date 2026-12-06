@@ -125,18 +125,17 @@ test("the app exposes every view as a real button that opens a panel, for every 
   assert.doesNotMatch(panel, /admin/i);
 });
 
-test("the left rail holds Storage only; Disk pressure is a tab of Storage; Jobs and Live events are buttons at the top right; Node health is gone", () => {
+test("the rail opens Storage, which has a Disk pressure tab; the header opens Active jobs and Live events", () => {
   const source = readFileSync(new URL("../src/ViewPanel.tsx", import.meta.url), "utf8");
   assert.match(source, /export const VIEW_ORDER = \["storage"\] as const/, "no Job status, Disk pressure, Node health or Live events entry in the left rail");
   assert.doesNotMatch(source, /^  (disk|nodes): \{ title/m, "no separate Disk pressure or Node health view");
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
   const header = app.slice(app.indexOf('className="site-header__actions"'), app.indexOf("</header>"));
   assert.match(header, /className="jobs-btn events-btn hide-phone"[^>]*aria-pressed=\{!!eventsLeaf\}[\s\S]*Live events/);
-  assert.match(header, /className=\{"jobs-btn"[\s\S]*Jobs/);
-  assert.ok(header.indexOf("events-btn") < header.indexOf('"jobs-btn" +'), "Live events sits next to Jobs, in the same style");
+  assert.match(header, /<button[^>]*aria-controls="jobs-panel"[^>]*>\s*<Ic\.Activity[^>]*\/>\s*<span className="bl">Active jobs<\/span>/);
+  assert.ok(header.indexOf("events-btn") < header.indexOf('aria-controls="jobs-panel"'), "Live events sits next to Active jobs");
   const panel = readFileSync(new URL("../src/ViewPanel.tsx", import.meta.url), "utf8");
-  assert.match(panel, /role="tablist" aria-label="Storage sections"/);
-  assert.match(panel, /className="props-tabs view-tabs"/, "the tab bar of Properties");
+  assert.match(panel, /<SegmentedControl kind="tabs"[^>]*label="Storage sections"/);
   assert.doesNotMatch(panel, /HeartPulse|Node health/);
 });
 

@@ -1,0 +1,56 @@
+/* WCAG AAA text contrast and clear control boundaries in both bundled themes. */
+:root:not([data-theme="light"]) {
+  --muted: #bbbbc5;
+  --fg-soft: #d8d8dd;
+  --accent-text: #a7c7ff;
+  --a11y-action-fill: #143b80;
+  --a11y-action-fill-hover: #0e2b60;
+  /* themed dark boundary: never a light grey outline on dark surfaces */
+  --a11y-control-boundary: #7a7a86;
+  --focus-ring: #a7c7ff;
+  --sel-mark: #a7c7ff;
+  --sel-bg: rgba(79, 140, 255, 0.2);
+  --fd-diff: #ffc777;
+  --fd-left: #8cc4ff;
+  --fd-right: #7ee0c0;
+  --fd-bad: #ff8f8f;
+  --danger-text: #ffb4ad;
+  --danger-tint: rgba(255, 120, 110, .14);
+}
+
+:root[data-theme="light"] {
+  --muted: #4a4a4a;
+  --fg-soft: #3d3d3d;
+  --accent-text: #16346c;
+  --a11y-action-fill: #143b80;
+  --a11y-action-fill-hover: #0e2b60;
+  --a11y-control-boundary: #626262;
+  --focus-ring: #16346c;
+  --sel-mark: #16346c;
+  --sel-bg: rgba(79, 140, 255, 0.16);
+  --fd-diff: #885400;
+  --fd-left: #165d9e;
+  --fd-right: #06694f;
+  --fd-bad: #a4262c;
+  --danger-text: #8c1d18;
+  --danger-tint: rgba(179, 38, 30, .1);
+}
+
+/* The text scale respects the root font size and keeps a 12px minimum. */
+:root {
+  --text-xs: max(12px, .75rem);
+  --text-sm: max(var(--text-xs), .8125rem);
+  --text-md: max(var(--text-xs), 1rem);
+  --text-lg: max(var(--text-xs), 1.1875rem);
+  --text-xl: max(var(--text-xs), 1.5rem);
+
+  --radius-small: 6px;
+  --radius-panel: 8px;
+  --radius-round: 999px;
+
+  --white: #fff;
+  --overlay-scrim: rgba(0, 0, 0, .5);
+  --dialog-scrim: rgba(0, 0, 0, .55);
+  --media-scrim: rgba(0, 0, 0, .6);
+  --jobs-shadow: 0 -1px 6px rgba(0, 0, 0, .12);
+}

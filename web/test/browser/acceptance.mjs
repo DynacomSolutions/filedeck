@@ -467,11 +467,22 @@ async function verifyPropsTabKeySequence(browser) {
 async function verifyPresentation(browser) {
   const { context, page } = await openPage(browser);
   try {
-    const opener = page.getByRole('button', { name: 'Settings' });
+    const opener = page.getByRole('button', { name: 'Settings', exact: true });
+    assert.equal(await opener.evaluate((button) => !!button.closest('.site-header__actions')), true);
+    assert.equal(await page.locator('.side').getByRole('button', { name: 'Settings', exact: true }).count(), 0);
     await opener.click();
     const dialog = page.getByRole('dialog', { name: 'Settings' });
     await dialog.waitFor({ state: 'visible' });
     await page.getByRole('heading', { name: 'Reading presentation' }).waitFor({ state: 'visible' });
+    const theme = dialog.getByRole('radiogroup', { name: 'Theme' });
+    const pageColour = dialog.getByLabel('Page colour', { exact: true });
+    const lightPageColour = await pageColour.inputValue();
+    await theme.getByRole('radio', { name: 'Dark' }).click();
+    await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
+    assert.notEqual(await pageColour.inputValue(), lightPageColour, 'theme colour inputs follow the selected theme');
+    await theme.getByRole('radio', { name: 'Light' }).click();
+    await page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
+    assert.equal(await pageColour.inputValue(), lightPageColour);
     const size = dialog.getByRole('slider', { name: 'Text size' });
     await size.fill('32');
     await page.waitForFunction(() => getComputedStyle(document.documentElement).getPropertyValue('--user-reading-size').trim() === '32px');
@@ -485,6 +496,7 @@ async function verifyPresentation(browser) {
       clippedAtMaxSize.push(...await control.evaluate((e) => {
         // A native radio or checkbox may be visually hidden behind its card: the label is what the user sees and presses.
         if (e instanceof HTMLInputElement && ['radio', 'checkbox'].includes(e.type) && e.labels?.[0]) { e = e.labels[0]; e.scrollIntoView({ block: 'nearest' }); }
+        e.scrollIntoView({ block: 'nearest', behavior: 'instant' });
         const r = e.getBoundingClientRect();
         const failures = [];
         for (let p = e.parentElement; p && p !== document.body; p = p.parentElement) {
@@ -522,7 +534,8 @@ async function verifyPresentation(browser) {
       }));
     }
     assert.deepEqual(clippedAtMaxSize, [], '32px reading presentation must not clip Settings controls');
-    const close = dialog.getByRole('button', { name: 'Close', exact: true });
+    const close = dialog.getByRole('button', { name: 'Close Settings', exact: true });
+    assert.equal(await close.innerText(), '', 'Settings uses an icon-only close button');
     await close.click();
     await dialog.waitFor({ state: 'detached' });
     assert.equal(await opener.evaluate((e) => e === document.activeElement), true, 'closing Settings restores focus to its opener');
@@ -665,6 +678,9 @@ async function verifyProperties(browser) {
     await page.getByRole('tab', { name: 'Git', exact: true }).focus();
     await page.keyboard.press('ArrowRight');
     assert.equal(await page.getByRole('tab', { name: 'Permissions', exact: true }).getAttribute('aria-selected'), 'true', 'ArrowRight must move between tabs');
+    assert.equal(await tabs.locator('button[tabindex="0"]').count(), 1);
+    assert.equal(await page.getByRole('tab', { name: 'Permissions', exact: true }).evaluate((tab) => tab === document.activeElement), true);
+    assert.equal(await tabs.evaluate((list) => list.classList.contains('segmented-control')), true);
     await page.getByRole('tab', { name: 'Permissions', exact: true }).click();
     const octal = page.getByRole('textbox', { name: 'Octal mode' });
     await octal.waitFor({ state: 'visible' });
@@ -715,7 +731,7 @@ async function verifyGitWorktrees(browser) {
     const url = page.url();
     await page.reload();
     await page.locator('.wt-name', { hasText: 'feature-checkout' }).waitFor({ state: 'visible' });
-    await page.getByRole('button', { name: 'Settings' }).click();
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
     await page.getByRole('dialog', { name: 'Settings' }).waitFor({ state: 'visible' });
     await page.goBack();
     await page.getByRole('dialog', { name: 'Settings' }).waitFor({ state: 'detached' });
@@ -762,16 +778,16 @@ async function verifyHistoryAndDirectLinks(browser) {
   assert.notEqual(gitPanelState, beforePanelState, 'panel selection should replace shareable URL state');
   assert.equal(await gitTab.getAttribute('aria-selected'), 'true', 'selected tab should become active');
   const initial = page.url();
-  await page.getByRole('button', { name: 'Settings' }).click();
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
   await page.getByRole('dialog', { name: 'Settings' }).waitFor({ state: 'visible' });
   const settingsURL = page.url();
   assert.notEqual(settingsURL, initial, 'Settings should push a URL state');
   const settingsDialog = page.getByRole('dialog', { name: 'Settings' });
-  await settingsDialog.getByRole('button', { name: 'Close', exact: true }).click();
+  await settingsDialog.getByRole('button', { name: 'Close Settings', exact: true }).click();
   await settingsDialog.waitFor({ state: 'detached' });
   assert.equal(page.url(), initial, 'closing Settings should return to its route boundary');
   assert.equal(await page.getByRole('tab', { name: 'Git', exact: true }).getAttribute('aria-selected'), 'true', 'closing Settings should restore the previously selected tab');
-  await page.getByRole('button', { name: 'Settings' }).click();
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
   await page.getByRole('dialog', { name: 'Settings' }).waitFor({ state: 'visible' });
   await page.goBack();
   await page.getByRole('dialog', { name: 'Settings' }).waitFor({ state: 'detached' });
@@ -863,7 +879,7 @@ async function verifyNestedViews(browser) {
     // while its contents are browsed, and Back/Forward restores route selection.
     await expectText(page, 'inside.txt');
     assert.match(page.url(), /package\.zip/, 'selected archive remains represented in the route');
-    await page.getByRole('button', { name: 'Settings' }).click();
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
     await page.getByRole('dialog', { name: 'Settings' }).waitFor({ state: 'visible' });
     await page.goBack();
     await page.getByRole('dialog', { name: 'Settings' }).waitFor({ state: 'detached' });
@@ -1195,6 +1211,10 @@ async function verifyAccessibility(browser, viewport, colorScheme) {
   if (focus && !focus.disabled && Number(focus.opacity) < 0.5) failures.push({ kind: 'focus-opacity', focus });
   await page.addStyleTag({ content: '* { line-height: 1.5 !important; letter-spacing: .12em !important; word-spacing: .16em !important; } p { margin-bottom: 2em !important; }' });
   assert.ok(await page.locator('.fp-scroll:visible').count(), 'file content should remain available with WCAG text-spacing overrides');
+  if (viewport.width === 1365) {
+    const count = page.locator('.selbar [role="status"]');
+    assert.ok(await count.evaluate((element) => element.scrollWidth <= element.clientWidth + 1), 'the selection count fits with increased text spacing');
+  }
   const spacingControls = page.locator('button:visible, a[href]:visible, [role="button"]:visible, [role="tab"]:visible');
   const spacingClips = [];
   for (let i = 0; i < await spacingControls.count(); i++) {
@@ -1793,13 +1813,25 @@ async function verifyPhoneSelectionHeader(browser) {
         const sorted = [...m.btns].sort((a, b) => a.l - b.l);
         for (let i = 1; i < sorted.length; i++) if (sorted[i].l < sorted[i - 1].r - 0.5) failures.push(`${tag}: "${sorted[i - 1].label}" overlaps "${sorted[i].label}"`);
         if (sorted[0]?.label !== 'Open navigation') failures.push(`${tag}: the menu button is not at the far left (${sorted[0]?.label})`);
-        if (sorted.at(-1)?.label !== 'Jobs') failures.push(`${tag}: the Jobs button is not at the far right (${sorted.at(-1)?.label})`);
+        if (sorted.at(-1)?.label !== 'Active jobs') failures.push(`${tag}: the Active jobs button is not at the far right (${sorted.at(-1)?.label})`);
         const shownActions = m.btns.map((b) => b.label).filter((l) => ['Copy', 'Cut', 'Download', 'Trash'].includes(l));
         if (!m.btns.some((b) => b.label === 'Clear')) failures.push(`${tag}: Clear is not visible`);
         await page.getByRole('button', { name: 'More selection actions' }).click();
         const items = await page.getByRole('menu').first().getByRole('menuitem').allInnerTexts();
         for (const a of ['Copy', 'Cut', 'Download', 'Trash']) if (!shownActions.includes(a) && !items.some((t) => t.trim().startsWith(a))) failures.push(`${tag}: "${a}" is neither shown nor in More (${items.join(' | ')})`);
         await page.keyboard.press('Escape');
+        const utilities = page.getByRole('button', { name: 'Utilities', exact: true });
+        await utilities.click();
+        await page.getByRole('menuitem', { name: 'Keyboard shortcuts', exact: true }).waitFor();
+        await page.waitForFunction(() => document.querySelector('.utility-btn')?.getAttribute('aria-expanded') === 'true');
+        await page.keyboard.press('Escape');
+        await page.waitForFunction(() => document.querySelector('.utility-btn')?.getAttribute('aria-expanded') === 'false');
+        await utilities.click();
+        await page.getByRole('menuitem', { name: 'Settings', exact: true }).click();
+        const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
+        await settings.getByRole('button', { name: 'Close Settings' }).click();
+        await settings.waitFor({ state: 'detached' });
+
         await page.addScriptTag({ path: axePath });
         const ax = await page.evaluate(async (tags) => window.axe.run(document.querySelector('.site-header'), { runOnly: { type: 'tag', values: tags } }), AXE_TAGS);
         for (const v of ax.violations) failures.push(`${tag}: axe ${v.id} on ${v.nodes.slice(0, 4).map((n) => n.target.join(' ')).join(', ')}`);
@@ -1822,6 +1854,25 @@ async function verifyNoHorizontalOverflow(browser) {
         await page.waitForTimeout(150);
         const o = await page.evaluate(() => ({ scroll: document.documentElement.scrollWidth, client: document.documentElement.clientWidth, body: document.body.scrollWidth }));
         if (o.scroll > o.client + 1 || o.body > o.client + 1) failures.push({ width, height, name, ...o });
+        if (name === 'folder list' && width <= 430) {
+          const toolbar = page.getByRole('toolbar', { name: /^File and folder actions for/ });
+          const clipped = await toolbar.evaluate((element) => {
+            const bar = element.getBoundingClientRect();
+            return Array.from(element.querySelectorAll('button')).filter((button) => {
+              const target = button.getBoundingClientRect();
+              return target.width > 0 && (target.right > bar.right + 1 || target.bottom > bar.bottom + 1);
+            }).map((button) => button.getAttribute('aria-label'));
+          });
+          assert.deepEqual(clipped, [], `file toolbar buttons fit at ${width}x${height}`);
+        }
+        if (width === 768 && name === 'folder list') {
+          const rows = page.locator('.fp.active .fp-scroll [data-path]');
+          await rows.nth(0).click({ modifiers: ['Control'] });
+          await rows.nth(1).click({ modifiers: ['Control'] });
+          await page.getByRole('button', { name: 'Utilities', exact: true }).click();
+          await page.getByRole('menuitem', { name: 'Keyboard shortcuts', exact: true }).click();
+          await page.getByRole('dialog', { name: 'Keyboard shortcuts', exact: true }).waitFor();
+        }
       } finally {
         await context.close();
       }
@@ -3580,7 +3631,7 @@ async function verifyInstallableApp(browser) {
 
     // Notifications: never asked on load; the Settings switch asks; a job that ends while hidden notifies once.
     assert.equal(await page.evaluate(() => window.__notify.asked), 0, 'permission is not asked on load');
-    await page.getByRole('button', { name: 'Settings' }).click();
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
     const dialog = page.getByRole('dialog', { name: 'Settings' });
     const sw = dialog.getByRole('switch', { name: /Notify me when a job ends/ });
     await sw.waitFor({ state: 'attached' });
@@ -3607,7 +3658,7 @@ async function verifyInstallableApp(browser) {
     page.on('request', onPush);
     try {
       await page.evaluate(() => { window.__pushMode = 'ok'; });
-      await page.getByRole('button', { name: 'Settings' }).click();
+      await page.getByRole('button', { name: 'Settings', exact: true }).click();
       const label = dialog.locator('label.set-opt', { hasText: 'Notify me when a job ends' });
       await label.click();
       await page.waitForFunction(() => !document.querySelector('[role=dialog] input[role=switch]')?.checked);
@@ -3729,7 +3780,8 @@ async function verifyGroupedStorage(browser, width, scheme) {
       : { nodes: node ? nodes.filter((entry) => entry.node === node) : nodes, unavailable: [], io: { status: 'available' } },
   });
   const panel = page.locator('[data-view="storage"]');
-  const mode = (name) => panel.getByRole('button', { name, exact: true });
+  const modes = panel.getByRole('radiogroup', { name: 'Colour by' });
+  const mode = (name) => modes.getByRole('radio', { name, exact: true });
   const chart = panel.getByRole('group', { name: 'Grouped storage sunburst' });
   const details = panel.getByRole('complementary', { name: 'Selected storage slice' });
   const selector = panel.getByLabel('Node', { exact: true });
@@ -3780,9 +3832,16 @@ async function verifyGroupedStorage(browser, width, scheme) {
     // the restricted part is named, not hidden, and holds no path
     await chart.getByRole('button', { name: /No access, .*You do not have access to this/ }).waitFor();
     const entries = await page.evaluate(() => history.length);
+    await mode('Storage size').focus();
+    await page.keyboard.press('ArrowLeft');
+    assert.equal(await mode('Write pressure').getAttribute('aria-checked'), 'true');
+    assert.equal(await mode('Write pressure').evaluate((radio) => document.activeElement === radio), true);
+    await page.keyboard.press('ArrowDown');
+    assert.equal(await mode('Storage size').getAttribute('aria-checked'), 'true');
+    assert.equal(await modes.locator('button[tabindex="0"]').count(), 1);
     for (const [name, file] of [['Storage size', 'size'], ['Read pressure', 'read'], ['Write pressure', 'write']]) {
       await mode(name).click();
-      assert.equal(await mode(name).getAttribute('aria-pressed'), 'true');
+      assert.equal(await mode(name).getAttribute('aria-checked'), 'true');
       assert.ok(await panel.locator('.view-body').evaluate((element) => element.scrollWidth <= element.clientWidth + 1), 'no sideways scroll');
       const studio = chart.getByRole('button', { name: /^Studio,/ });
       assert.equal((await studio.locator('title').textContent()).includes('Partial IO samples'), file === 'write');
@@ -3851,7 +3910,7 @@ async function verifyGroupedStorage(browser, width, scheme) {
     if (width === 390) await page.getByRole('navigation', { name: 'Panels' }).getByRole('button', { name: /Storage/ }).click();
     await details.getByRole('heading', { name: 'Projects' }).waitFor();
     assert.equal(await selector.inputValue(), 'Studio');
-    assert.equal(await mode('Write pressure').getAttribute('aria-pressed'), 'true');
+    assert.equal(await mode('Write pressure').getAttribute('aria-checked'), 'true');
     assert.equal(await panelCount(), 3);
     if (process.env.FILEDECK_STORAGE_SCREENSHOTS) {
       await page.screenshot({ path: resolve(evidenceDir, `storage-${width}-${scheme}-beside-files.png`), animations: 'disabled' });
@@ -3902,7 +3961,7 @@ async function verifyGroupedStorage(browser, width, scheme) {
       assert.equal(redirected.pathname, '/views/storage/~Studio');
       assert.equal(await panelCount(), 1, 'the view opens alone: no file panel is added');
       assert.equal(await selector.inputValue(), 'Studio');
-      assert.equal(await mode('Write pressure').getAttribute('aria-pressed'), 'true');
+      assert.equal(await mode('Write pressure').getAttribute('aria-checked'), 'true');
       if (process.env.FILEDECK_STORAGE_SCREENSHOTS && href === old[0]) {
         await page.screenshot({ path: resolve(evidenceDir, `storage-${width}-${scheme}-after-old-link.png`), animations: 'disabled' });
       }
@@ -3914,6 +3973,9 @@ async function verifyGroupedStorage(browser, width, scheme) {
     if (width === 390) await page.getByRole('button', { name: 'Open navigation' }).click();
     await button.click();
     await chart.getByRole('button', { name: /disk0 \/ Share,/ }).waitFor();
+    await chart.getByRole('button', { name: /^Studio \/ disk0,/ }).press('Enter');
+    const flag = details.locator('small').filter({ hasText: /^Unattributed$/ });
+    assert.ok(await flag.evaluate((element) => parseFloat(getComputedStyle(element).fontSize) >= 12));
     const restrictedDrive = chart.getByRole('button', { name: /Studio \/ No access,/ });
     await restrictedDrive.first().waitFor();
     assert.equal(await panel.getByText('Payroll').count(), 0);
@@ -4040,7 +4102,7 @@ async function verifyJobsStatus(browser) {
       } else if (kind === 'events') button = page.locator('.site-header .events-btn');
       else if (kind === 'jobs') {
         await page.locator('button[aria-controls="jobs-panel"]').click();
-        button = page.getByRole('button', { name: 'Open jobs and status' });
+        button = page.getByRole('button', { name: 'Open job status' });
       } else {
         if (size === 'narrow') await page.getByRole('button', { name: 'Open navigation' }).click();
         button = page.getByRole('button', { name, exact: true });
@@ -4058,7 +4120,7 @@ async function verifyJobsStatus(browser) {
     };
     try {
       await page.locator('button[aria-controls="jobs-panel"]').click();
-      await page.getByRole('button', { name: 'Open jobs and status' }).click();
+      await page.getByRole('button', { name: 'Open job status' }).click();
       const title = panel('jobs').getByRole('heading', { name: 'Job status' });
       await title.waitFor();
       assert.equal(new URL(page.url()).pathname, '/views/jobs');
@@ -4159,10 +4221,15 @@ async function verifyJobsStatus(browser) {
       assert.equal((await streamState()).aborted, true);
       assert.equal(await page.getByRole('link', { name: 'Storage', exact: true }).count(), 0, 'Storage is a panel of the app, not a status page');
 
-      // disk pressure is a panel too, with its own button
+      // Disk pressure shares the Storage panel and supports arrow navigation.
       await openView('storage', 'Storage');
-      await panel('storage').getByRole('tab', { name: 'Disk pressure' }).click();
-      assert.equal(await panel('storage').getByRole('tab', { name: 'Disk pressure' }).getAttribute('aria-selected'), 'true');
+      const storageTabs = panel('storage').getByRole('tablist', { name: 'Storage sections' });
+      const diskTab = storageTabs.getByRole('tab', { name: 'Disk pressure' });
+      await storageTabs.getByRole('tab', { name: 'Storage map', selected: true }).press('ArrowRight');
+      assert.equal(await diskTab.getAttribute('aria-selected'), 'true');
+      assert.equal(await diskTab.evaluate((tab) => tab === document.activeElement), true);
+      const diskPanel = panel('storage').getByRole('tabpanel', { name: 'Disk pressure' });
+      assert.equal(await diskPanel.getAttribute('id'), await diskTab.getAttribute('aria-controls'));
       assert.equal(viewLeaf('storage').b, 'disk', 'the tab is in the address');
       await page.waitForFunction(() => document.title.startsWith('Disk pressure · '));
       await panel('storage').getByRole('status').filter({ hasText: 'Select a node to open its live disk view.' }).waitFor();
@@ -4243,7 +4310,7 @@ async function verifyJobsStatus(browser) {
     const names = await plain.page.locator('.side-views button').allInnerTexts();
     assert.deepEqual(names.map((name) => name.trim()), ['Storage']);
     assert.equal(await plain.page.locator('.site-header .events-btn').count(), 1, 'Live events is at the top right');
-    assert.equal(await plain.page.getByRole('button', { name: 'Jobs' }).count(), 1, 'Jobs is at the top right');
+    assert.equal(await plain.page.getByRole('button', { name: 'Active jobs' }).count(), 1, 'Active jobs is at the top right');
     // an old link to a view that was for administrators opens the panel with data, and no message about administrators
     await plain.page.goto(new URL('/status/fixture-offline?section=nodes', baseURL).href);
     await plain.page.getByRole('tabpanel', { name: 'Health' }).getByText('The agent returned HTTP 401.').waitFor();
@@ -5163,15 +5230,20 @@ async function verifyFocusTargets(browser, width, colorScheme) {
       await shot('split-focus');
     }
     await close.click();
-    if (phone) await drawer.click();
-    await page.getByRole('button', { name: 'Settings', exact: true }).click();
+    if (phone) {
+      await page.getByRole('button', { name: 'Utilities', exact: true }).click();
+      await page.getByRole('menuitem', { name: 'Settings', exact: true }).click();
+    } else {
+      await page.getByRole('button', { name: 'Settings', exact: true }).click();
+    }
     const settings = page.getByRole('dialog', { name: 'Settings' });
+    const closeSettings = settings.getByRole('button', { name: 'Close Settings', exact: true });
     await settings.waitFor();
     const helper = await contrast(settings.locator('.set-opt.on .muted').first());
     check(helper.ratio >= 7, `selected option helper contrast is ${helper.ratio.toFixed(2)}:1`);
-    await ring(settings.getByRole('button', { name: 'Close', exact: true }), 'Settings header');
+    await ring(closeSettings, 'Settings header');
     await shot('settings');
-    await settings.getByRole('button', { name: 'Close', exact: true }).click();
+    await closeSettings.click();
     await trackedRow.click({ button: 'right' });
     const danger = page.getByRole('menuitem', { name: /Move to trash|Delete permanently/ }).first();
     await danger.waitFor();
@@ -5208,6 +5280,7 @@ async function verifyTabletFocusTargets(browser) {
     const header = page.locator('.site-header__inner');
     await header.locator('.selbar-actions').waitFor();
     assert.ok(await header.locator('button[aria-label="Keyboard shortcuts"]').isHidden());
+    await header.getByRole('button', { name: 'Utilities', exact: true }).click({ trial: true });
     await header.getByRole('button', { name: 'Jobs', exact: true }).click({ trial: true });
     await header.getByRole('button', { name: 'Clear', exact: true }).click({ trial: true });
     await header.getByRole('button', { name: 'More selection actions' }).click({ trial: true });

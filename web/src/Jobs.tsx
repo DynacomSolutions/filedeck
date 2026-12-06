@@ -472,14 +472,14 @@ export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, s
   return (
     <>
     {announcer}
-    <aside ref={rootRef} id="jobs-panel" className={"jobs-panel" + (shown ? " open" : "")} {...(modal ? { role: "dialog", "aria-label": "Jobs", tabIndex: -1 } : { "aria-label": "Jobs" })}>
+    <aside ref={rootRef} id="jobs-panel" className={"jobs-panel" + (shown ? " open" : "")} {...(modal ? { role: "dialog", "aria-label": "Active jobs", tabIndex: -1 } : { "aria-label": "Active jobs" })}>
     <section className="jobs" aria-labelledby="jobs-title">
       <h2 id="jobs-title" className="jobs-title">
-        Jobs
+        Active jobs
         <span className="n">{asking ? "needs an answer" : running > 0 ? `${running} running` : total > 0 ? total : history.length > 0 ? `${history.length} past` : "idle"}</span>
       </h2>
       <div className="jobs-body">
-        <button type="button" className="jobs-status-nav" onClick={onOpenStatus}>Open jobs and status</button>
+        <button type="button" className="jobs-status-nav" onClick={onOpenStatus}>Open job status</button>
         {onOpenEvents && <button type="button" className="jobs-status-nav" onClick={onOpenEvents}>Open live events</button>}
         {total > 0 ? (
           <ul>
