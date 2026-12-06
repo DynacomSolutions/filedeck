@@ -37,6 +37,7 @@ export class TailnetLinks {
     now?: () => number,
   ) {
     this.now = now ?? Date.now;
+    if (this.store.access?.readOnly) return;
     this.store.db.exec(`
       CREATE TABLE IF NOT EXISTS tailnet_links (
         subject TEXT PRIMARY KEY,

@@ -1,4 +1,5 @@
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
+import { openHubSqlite, type SqliteStoreAccess } from "../hub-store/sqlite-fence.ts";
 import { randomBytes, scrypt, scryptSync, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -24,17 +25,17 @@ export class AuthDb {
   readonly db: DatabaseSync;
   readonly hubId: string;
 
-  constructor(file: string) {
-    if (file !== ":memory:") fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    this.db = new DatabaseSync(file);
-    if (file !== ":memory:") {
+  constructor(file: string, readonly access?: SqliteStoreAccess) {
+    if (!access?.readOnly && file !== ":memory:") fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    this.db = openHubSqlite(file, access);
+    if (!access?.readOnly && file !== ":memory:") {
       try {
         fs.chmodSync(file, 0o600);
       } catch {
         /* a volume that does not support modes */
       }
     }
-    this.db.exec(`
+    if (!access?.readOnly) this.db.exec(`
       PRAGMA busy_timeout = 5000;
       PRAGMA journal_mode = WAL;
       CREATE TABLE IF NOT EXISTS meta (hub_id TEXT NOT NULL);
@@ -73,9 +74,16 @@ export class AuthDb {
     const row = this.db.prepare("SELECT hub_id FROM meta LIMIT 1").get() as { hub_id: string } | undefined;
     if (row) this.hubId = row.hub_id;
     else {
+      if (access?.readOnly) throw new Error("Missing hub ID in fenced auth store");
       this.hubId = randomBytes(16).toString("hex");
       this.db.prepare("INSERT INTO meta (hub_id) VALUES (?)").run(this.hubId);
     }
+  }
+
+  optionalWrite(run: () => void): void {
+    if (this.access) {
+      if (!this.access.readOnly) this.access.admission.optional(run);
+    } else run();
   }
 
   close() {
@@ -311,7 +319,7 @@ export class Accounts {
 
   bumpEpoch(kind: "sys" | "virt", name: string): number {
     if (kind === "sys") {
-      this.epochOf("sys", name);
+      this.db.prepare("INSERT OR IGNORE INTO sys_users (name, epoch) VALUES (?, 0)").run(name);
       this.db.prepare("UPDATE sys_users SET epoch = epoch + 1 WHERE name = ?").run(name);
     } else {
       const r = this.db.prepare("UPDATE accounts SET epoch = epoch + 1 WHERE name = ?").run(name);
@@ -322,8 +330,8 @@ export class Accounts {
 
   epochOf(kind: "sys" | "virt", name: string): number {
     if (kind === "sys") {
-      this.db.prepare("INSERT OR IGNORE INTO sys_users (name, epoch) VALUES (?, 0)").run(name);
-      return (this.db.prepare("SELECT epoch FROM sys_users WHERE name = ?").get(name) as { epoch: number }).epoch;
+      if (!this.store.access) this.db.prepare("INSERT OR IGNORE INTO sys_users (name, epoch) VALUES (?, 0)").run(name);
+      return (this.db.prepare("SELECT epoch FROM sys_users WHERE name = ?").get(name) as { epoch: number } | undefined)?.epoch ?? 0;
     }
     const r = this.db.prepare("SELECT epoch FROM accounts WHERE name = ?").get(name) as { epoch: number } | undefined;
     if (r) return r.epoch;

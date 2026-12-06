@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
+import { openHubSqlite, type SqliteStoreAccess } from "./hub-store/sqlite-fence.ts";
 import { inTransaction } from "./auth/tx.ts";
 import { Deadline } from "./deadline.ts";
 import { DAY, MAX_HISTORY_POINTS, type DiskHistoryConfig } from "./disk-history-types.ts";
@@ -58,11 +59,11 @@ export function historyRange(q: Record<string, string>, defaultStep: number) {
 export class DiskHistoryStore {
   private readonly db: DatabaseSync;
 
-  constructor(file: string, private readonly cfg: DiskHistoryConfig) {
-    if (file !== ":memory:") fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    this.db = new DatabaseSync(file);
-    if (file !== ":memory:") fs.chmodSync(file, 0o600);
-    this.db.exec(`
+  constructor(file: string, private readonly cfg: DiskHistoryConfig, access?: SqliteStoreAccess) {
+    if (!access?.readOnly && file !== ":memory:") fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    this.db = openHubSqlite(file, access);
+    if (!access?.readOnly && file !== ":memory:") fs.chmodSync(file, 0o600);
+    if (!access?.readOnly) this.db.exec(`
       PRAGMA busy_timeout = 1000;
       PRAGMA journal_mode = WAL;
       CREATE TABLE IF NOT EXISTS disk_cycle (id INTEGER PRIMARY KEY CHECK (id = 1), time INTEGER NOT NULL);

@@ -97,6 +97,7 @@ export class Sessions {
     private o: { idleMs: number; maxMs: number; now?: () => number },
   ) {
     this.now = o.now ?? Date.now;
+    if (this.store.access?.readOnly) return;
     this.store.db.exec(`
       CREATE TABLE IF NOT EXISTS sessions (
         id TEXT PRIMARY KEY,
@@ -275,15 +276,17 @@ export class Sessions {
     if (!r) return undefined;
     const t = this.now();
     const gone = (idle?: true) => {
-      this.db.prepare("DELETE FROM sessions WHERE id = ?").run(id);
-      this.ended(idle ? { key: id, idle, until: r.created + this.o.maxMs } : { key: id });
+      this.store.optionalWrite(() => {
+        this.db.prepare("DELETE FROM sessions WHERE id = ?").run(id);
+        this.ended(idle ? { key: id, idle, until: r.created + this.o.maxMs } : { key: id });
+      });
       return undefined;
     };
     if (t - r.created >= this.o.maxMs) return gone();
     if (r.kind === "virt" && !this.acc.get(r.name)) return gone();
     if (this.acc.epochOf(r.kind, r.name) > r.epoch) return gone();
     if (t - r.last_used > this.o.idleMs) return gone(true);
-    if (o.touch !== false && t - r.last_used >= TOUCH_MS) this.db.prepare("UPDATE sessions SET last_used = ? WHERE id = ?").run(t, id);
+    if (o.touch !== false && t - r.last_used >= TOUCH_MS) this.touch(raw);
     return { kind: r.kind, name: r.name, ...(typeof r.as_root_until === "number" ? { asRootUntil: r.as_root_until } : {}), ...howOf(r) };
   }
 
@@ -322,7 +325,9 @@ export class Sessions {
   touch(raw: string): void {
     const t = this.now();
     try {
-      this.db.prepare("UPDATE sessions SET last_used = ? WHERE id = ? AND ? - last_used >= ?").run(t, sha(raw), t, TOUCH_MS);
+      this.store.optionalWrite(() => {
+        this.db.prepare("UPDATE sessions SET last_used = ? WHERE id = ? AND ? - last_used >= ?").run(t, sha(raw), t, TOUCH_MS);
+      });
     } catch (error) {
       const code = (error as { errcode?: number }).errcode;
       // A read-only hub can admit a valid session without extending its idle period.

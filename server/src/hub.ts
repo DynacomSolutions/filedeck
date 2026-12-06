@@ -27,6 +27,9 @@ import { DISK_PRESSURE_PATH, DISK_PRESSURE_STREAM_PATH, pressureQuery } from "./
 import { registerOps } from "./ops-routes.ts";
 import type { OpQueue } from "./ops-queue.ts";
 import { JobStore } from "./job-store.ts";
+import { sqliteWriteFence } from "./readonly.ts";
+import { SqliteWriteUnavailable, sqliteWriteUnavailable, type SqliteStoreAccess } from "./hub-store/sqlite-fence.ts";
+import { createHubStore } from "./hub-store/index.ts";
 import type { Config } from "./config.ts";
 import { makeThumbnailer } from "./thumbs.ts";
 import { createSourceApp } from "./sources/source-app.ts";
@@ -37,7 +40,8 @@ import { nodeProbe } from "./node-probe.ts";
 import { canUseNode, isAgentAuthPath, isOpenProbe, NoAccessError, normaliseAgentPath, withAgentToken } from "./agent-auth.ts";
 import { agentFetch, type AgentFetchInit } from "./agent-fetch.ts";
 import { ChildListError, listChildren } from "./child-list.ts";
-import { apiTokenAuth } from "./api-token.ts";
+import { sqliteShareTokens } from "./hub-store/sharing.ts";
+import { apiTokenAuth, inactiveShare, registerShareTokens, ShareTokens } from "./api-token.ts";
 import { createReviewer, type PostReview } from "./k8s-auth.ts";
 import { renderIndex, renderManifest } from "./brand.ts";
 import { CLEANUP_RECENT_PATH } from "./cleanup-recent.ts";
@@ -207,17 +211,47 @@ export async function pushBound(auth: HubAuth, key: string): Promise<"ok" | "wai
   return b === "ok" ? "ok" : b === "unavailable" ? "wait" : "drop";
 }
 
-export function createHub(cfg: Config, injected?: Record<string, SourceBackend>, auditSink?: AuditSink, opts?: { now?: () => number; k8sReview?: PostReview; system?: SystemAuth; nodesWaitMs?: number; streamCheckMs?: number }) {
+type HubOptions = { now?: () => number; k8sReview?: PostReview; system?: SystemAuth; nodesWaitMs?: number; streamCheckMs?: number };
+
+export function createHub(cfg: Config, injected?: Record<string, SourceBackend>, auditSink?: AuditSink, opts?: HubOptions) {
+  return createHubStore(cfg.hubStore, {
+    sqlite: () => {
+      if (!cfg.sqliteFenceFile) return createSqliteHub(cfg, injected, auditSink, opts);
+      const { admission } = sqliteWriteFence(cfg.sqliteFenceFile);
+      const readOnly = !admission.allowsWrites();
+      const release = readOnly ? undefined : admission.acquire();
+      if (!readOnly && !release) throw new SqliteWriteUnavailable();
+      try {
+        return createSqliteHub(cfg, injected, auditSink, opts, { admission, readOnly });
+      } finally {
+        release?.();
+      }
+    },
+    postgres: () => { throw new Error("Postgres hub stores are not installed"); },
+  });
+}
+
+function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, auditSink?: AuditSink, opts?: HubOptions, access?: SqliteStoreAccess) {
   const app = new Hono() as Hono & { close(): Promise<void>; vault: Vault; vaultSwitch: VaultSwitch; leave(): Promise<void>; endStreams(): void; auth?: HubAuth; streams?: LiveStreams; systemAuth?: AgentSystemAuth; presence?: SysPresence; nodeTargets: ReadonlyMap<string, Target>; accountChanged(before: Identity): Promise<void>; accountCalls: AccountCalls };
+  const writable = () => !access || (!access.readOnly && access.admission.allowsWrites());
+  const storePresent = (file: string | undefined) => !access?.readOnly || !file || file === ":memory:" || fs.existsSync(file);
+  if (access) {
+    app.onError((error, c) => {
+      if (error instanceof SqliteWriteUnavailable) return sqliteWriteUnavailable();
+      if ("getResponse" in error && typeof error.getResponse === "function") return error.getResponse() as Response;
+      console.error(error);
+      return c.text("Internal Server Error", 500);
+    });
+  }
   // Sign-in state, only with auth on (off, nothing is opened or created).
   let auth: HubAuth | undefined;
   // the signed user header is keyed on the agent token, so there is no auth without one (main.ts says so first)
   if (cfg.auth && !cfg.agentToken) throw new Error("FILEDECK_AUTH=on needs FILEDECK_AGENT_TOKEN");
   if (cfg.auth) for (const n of cfg.authNodes) if (!cfg.nodes.some((x) => x.name === n)) throw new Error(`FILEDECK_AUTH_NODES names an unknown node: ${n}`);
   if (cfg.auth) {
-    const db = new AuthDb(cfg.authFile);
+    const db = new AuthDb(cfg.authFile, access);
     const accounts = new Accounts(db);
-    bootstrapAdmin(accounts, cfg.bootstrapAdminFile);
+    if (!access?.readOnly) bootstrapAdmin(accounts, cfg.bootstrapAdminFile);
     auth = {
       db,
       accounts,
@@ -265,6 +299,12 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   // editor saves are limited by the agent that takes them (its own maxEdit), not here
   app.use("*", requestGuard({ forward: true, allowedHosts: cfg.allowedHosts, audit: { who: "hub", sink: auditSink } }));
   app.use("*", audit("hub", auditSink));
+  if (access) {
+    app.use("*", async (c, next) => {
+      if (!writable() && !["GET", "HEAD", "OPTIONS"].includes(c.req.method)) return sqliteWriteUnavailable();
+      return next();
+    });
+  }
   const k8s = cfg.k8sAllow.length
     ? {
         review: createReviewer(
@@ -289,7 +329,14 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   // A dot-node marker needs a trailing slash even when it points to the agent root.
   app.all("/api/dot-nodes/@.", (c) => c.json({ error: "not found" }, 404));
   app.all("/api/dot-nodes/@..", (c) => c.json({ error: "not found" }, 404));
-  app.use("*", apiTokenAuth(cfg.apiToken, auth ? () => tokenIdentity(cfg, auth.accounts) : undefined, cfg.apiScopes, k8s));
+  const shareTokens = auth && (!access?.readOnly || auth.db.db.prepare(
+    "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'share_tokens'",
+  ).get()) ? new ShareTokens(sqliteShareTokens(auth.db.db, access), cfg.agentToken!, (kind, name) =>
+    kind === "virt" ? auth.accounts.identity(kind, name) ?? undefined
+      : { kind, name, admin: cfg.admins.includes(name), epoch: auth.accounts.epochOf(kind, name) },
+    opts?.now) : undefined;
+  app.use("*", apiTokenAuth(cfg.apiToken, auth ? () => tokenIdentity(cfg, auth.accounts) : undefined,
+    cfg.apiScopes, k8s, shareTokens, auth?.limiter ?? new LoginLimiter(opts?.now)));
   // System sign-in asks the agents in the sign-in order (auth/system.ts). Each call carries the agent token and nothing else of the
   // request: no user (nobody is signed in yet), no cookie, no client header; the body is built here.
   const signInCall = (node: string, rest: string, body: unknown, signal?: AbortSignal): Promise<Response> => {
@@ -367,7 +414,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   else registerAuthOff(app);
   // The vault file is shared with the other hub pod of a rollout through the writer switch (vault-switch.ts, docs/vault-switchover.md). The peer calls
   // go to the metrics listener, so the switch is on only where that listener exists.
-  const vault = new VaultSwitch({ file: cfg.vaultFile, secret: cfg.vaultKey, ttlMs: cfg.vaultTtlMs, maxMs: cfg.vaultMaxMs, peerUrl: cfg.hubMetricsPort ? cfg.vaultPeerUrl : undefined });
+  const vault = new VaultSwitch({ access, file: storePresent(cfg.vaultFile) ? cfg.vaultFile : undefined, secret: cfg.vaultKey, ttlMs: cfg.vaultTtlMs, maxMs: cfg.vaultMaxMs, peerUrl: cfg.hubMetricsPort ? cfg.vaultPeerUrl : undefined });
   app.vault = vault.vault;
   app.vaultSwitch = vault;
   const longStreams = new StreamDrain();
@@ -377,12 +424,15 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     if (unowned > 0) console.log(`vault: ${unowned} saved passwords from before sign-in was on are kept but not used; an administrator can forget them in Accounts`);
   }
   let opq: OpQueue | undefined;
+  const jobStore = cfg.jobsFile && storePresent(cfg.jobsFile) ? new JobStore(cfg.jobsFile, access) : undefined;
   let closed = false;
   let push: { store: PushStore; watch: PushWatch; listJobs: (who: Identity | undefined) => Promise<SourcedJob[]> } | undefined;
   const health = new LoopHealth();
-  const diskHistory = new DiskHistoryStore(cfg.diskHistoryFile ?? ":memory:", cfg.diskHistory);
+  const diskFile = storePresent(cfg.diskHistoryFile) ? cfg.diskHistoryFile : undefined;
+  const diskHistory = new DiskHistoryStore(diskFile ?? ":memory:", cfg.diskHistory, !diskFile && access?.readOnly ? undefined : access);
   app.close = async () => {
     closed = true;
+    shareTokens?.close();
     health.close();
     await diskSampler.stop();
     diskHistory.close();
@@ -390,6 +440,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     push?.store.close();
     app.streams?.close();
     await opq?.interrupt(); // stop at an item boundary and hand the running jobs over
+    jobStore?.close();
     await vault.close(); // lets go of the writer role and tells the waiting pod to take it
     auth?.db.close();
     await Promise.all([...sources.values()].map((s) => s.backend.close().catch(() => undefined)));
@@ -549,7 +600,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     store: diskHistory,
     intervalMs: cfg.diskHistory.intervalMs,
     nodes: [...nodeNames],
-    writer: () => vault.tryAcquire(),
+    writer: () => writable() && vault.tryAcquire(),
     now: opts?.now,
     read: async (name, signal) => {
       const node = cfg.nodes.find((n) => n.name === name)!;
@@ -704,7 +755,12 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     return c.json(await groupIO.join(nodes, unavailable, c.get("storageSizesOnly")), 200);
   });
 
+  if (shareTokens) registerShareTokens(app, shareTokens, sessionKeyOf, (node) =>
+    (sources.has(node) || cfg.nodes.some((n) => n.name === node)) && mayUse(node));
+
   app.get("/api/nodes", async (c) => {
+    const shared = c.get("sharedRead");
+    const inShare = (node: string) => shared?.node == null || shared.node === node;
     // a system account sees only the machines where it exists: wait (at most 2 s) for answers that are missing or old
     const id = currentUser();
     if (presence && id?.kind === "sys" && presence.due(id.name)) await presence.refresh(id.name, opts?.nodesWaitMs ?? 2000);
@@ -712,18 +768,19 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     // web app opens the machine at the first one
     const rootsOf = (node: string) => (cfg.auth && id?.kind === "virt" && Object.hasOwn(id.nodes, node) ? { roots: id.nodes[node]!.grants.map((g) => g.path) } : {});
     const nodes = await Promise.all(
-      cfg.nodes.filter((n) => mayUse(n.name)).map(async (n) => {
+      cfg.nodes.filter((n) => inShare(n.name) && mayUse(n.name)).map(async (n) => {
         // open probe: no token needed; one slow answer from a busy agent does not make it offline (node-probe.ts)
-        return { name: n.name, online: await probe(n.name, n.url), ...rootsOf(n.name) };
+        return { name: n.name, online: await probe(n.name, n.url), ...rootsOf(n.name), ...(shared ? { readOnly: true } : {}) };
       }),
     );
     // with sign-in on, only the sources the caller has access to; one it may only read says so
     const srcs = await Promise.all(
       [...sources.values()]
         .flatMap(({ config }) => {
+          if (!inShare(config.name)) return [];
           if (!cfg.auth) return [{ config, readOnly: fixedReadOnly(config.name) }];
           const access = sourceAccessOf(id, config.name);
-          return access ? [{ config, readOnly: !access.write || fixedReadOnly(config.name) }] : [];
+          return access ? [{ config, readOnly: !!shared || !access.write || fixedReadOnly(config.name) }] : [];
         })
         .map(async ({ config, readOnly }) => {
           const s = await sourceOnline(config.name);
@@ -736,7 +793,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   // Folder diff jobs run here: the hub reads both agents' listings and asks each agent to hash its own files.
   const diffs = registerHubDiff(app, agents, cfg.mode === "hub" ? cfg.diffDir : "", { mayUse });
   // Bulk copy/move/trash/delete/sync run as hub jobs (survive the browser closing, pausable, conflict policy).
-  opq = registerOps(app, agents, (n) => sources.has(n), cfg.jobsFile ? { store: new JobStore(cfg.jobsFile), leaseMs: 30_000 } : undefined, mayUse, mayChange);
+  opq = registerOps(app, agents, (n) => sources.has(n), jobStore ? { store: jobStore, leaseMs: 30_000 } : undefined, mayUse, mayChange, access);
   const ops = opq;
   /**
    * An account changed (password, keys, admin flag, machines, grants, sources, deletion, "end all sessions"): its epoch rises, which ends
@@ -795,8 +852,8 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   else registerAdminOff(app);
   // Job notifications by Web Push (push/): the hub keeps the browsers' subscriptions per account and session, and its watch lists each
   // subscribed account's jobs as that account (hub operations, compares, each machine's jobs) and sends one push per job that ended.
-  if (cfg.push) {
-    const store = new PushStore(cfg.pushFile);
+  if (cfg.push && storePresent(cfg.pushFile) && (!access?.readOnly || cfg.pushFile !== ":memory:")) {
+    const store = new PushStore(cfg.pushFile, undefined, access);
     const toId = (owner: string): Identity | undefined => {
       if (!auth) return undefined;
       const i = owner.indexOf(":");
@@ -833,6 +890,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     };
     const watch = new PushWatch({
       store,
+      writable,
       subject: cfg.pushSubject,
       signIn: !!auth,
       sessionState: auth
@@ -852,6 +910,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     // with them. A session that only went idle (the app is closed) keeps them until its absolute end: notifications while the app is
     // closed are the point. The end of an act-as-root switch leaves the session, and its subscriptions, as they are.
     auth?.sessions.onEnd((e) => {
+      if (!writable()) return;
       if ("key" in e) {
         if (e.idle && e.until) store.detach(e.key, e.until);
         else if (!e.asRoot) store.removeSession(e.key);
@@ -860,10 +919,10 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     push = { store, watch, listJobs };
     // (tests read the store through this)
     Object.assign(app, { push });
-    if (!closed) watch.start();
+    if (!closed && !access?.readOnly) watch.start();
   }
   registerPush(app, { store: push?.store, signIn: !!auth, hosts: cfg.pushHosts });
-  if (cfg.pushFile && cfg.pushFile !== ":memory:")
+  if (!access?.readOnly && cfg.pushFile && cfg.pushFile !== ":memory:")
     for (const f of [cfg.pushFile, cfg.pushFile + "-wal", cfg.pushFile + "-shm"]) {
       try {
         fs.chmodSync(f, 0o600);
@@ -871,7 +930,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
         /* not created */
       }
     }
-  for (const f of cfg.jobsFile ? [cfg.jobsFile, cfg.jobsFile + "-wal", cfg.jobsFile + "-shm"] : []) {
+  for (const f of !access?.readOnly && cfg.jobsFile ? [cfg.jobsFile, cfg.jobsFile + "-wal", cfg.jobsFile + "-shm"] : []) {
     try {
       fs.chmodSync(f, 0o600);
     } catch {
@@ -1252,7 +1311,8 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     if (node === undefined || node === null) return noAccess(c);
     if (cleanup && !nodeNames.has(node)) return noNode(c);
     // a node the caller may not use and one that does not exist look the same, so hidden node names stay hidden
-    if (!mayUse(node)) return noAccess(c);
+    const shared = c.get("sharedRead");
+    if (!mayUse(node) || (shared?.node != null && shared.node !== node)) return noAccess(c);
     const base = agents.get(node);
     if (!base) return c.json({ error: "unknown node" }, 404);
     // the agents' sign-in routes answer only the hub (they would be a way past its limiter)
@@ -1284,10 +1344,11 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     // The answer's type decides, not the request's Accept header: a client (a script with a stolen cookie) could leave that out.
     const session = app.streams && c.req.method === "GET" ? sessionKeyOf(c) : undefined;
     const upstream = session !== undefined ? new AbortController() : undefined;
+    const requestSignal = c.req.raw.signal;
     const init: AgentFetchInit & { duplex?: string } = {
       method: c.req.method,
       headers: clean(c.req.raw.headers, false),
-      signal: upstream ? AbortSignal.any([c.req.raw.signal, upstream.signal]) : c.req.raw.signal,
+      signal: upstream ? AbortSignal.any([requestSignal, upstream.signal]) : requestSignal,
       redirect: "manual",
       // the zip download that redeems a one-use ticket must not be sent twice
       ...(c.req.method === "GET" && rest === "/api/fs/zip" && url.searchParams.has("ticket") ? { replay: false } : {}),
@@ -1307,14 +1368,24 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     }
     // With sign-in on, every proxied request is the account's until its answer body is over, whatever its method: when the account
     // changes it is cut (a body on its way up fails, so the agent or source drops a partial upload; the answer stops).
+    const shareRead = shared && await shareTokens?.startRead(shared);
+    if (shared && (!shareRead || shareRead.signal.aborted)) return inactiveShare(c);
     const call = startCall(startsAgentJob(c.req.method, rest));
     const sendTo = viewRest ? viewAgents.get(node)! : base;
     const target = call ? cuttableTarget(sendTo, call.signal) : sendTo;
-    const cut = (res: Response) => (call ? cuttableResponse(res, call.signal, call.done) : res);
+    if (shareRead) init.signal = AbortSignal.any([init.signal!, shareRead.signal]);
+    const done = () => {
+      shareRead?.done();
+      call?.done();
+    };
+    const cut = (res: Response) => {
+      const signal = shareRead && call ? AbortSignal.any([init.signal!, call.signal]) : shareRead ? init.signal! : call?.signal;
+      return signal ? cuttableResponse(res, signal, done) : res;
+    };
     try {
       if (isPasswordRoute(c.req.method, rest)) {
         // encrypted archives / PDFs: the vault supplies (and saves) the password
-        const r = await proxyWithVault({ vault, owner: cfg.auth ? vaultOwner() : undefined, ownerHolds: ownerHoldsFor(currentUser()), node, target, method: c.req.method, rest, search: url.search, headers: init.headers as Headers, body: c.req.raw.body, signal: c.req.raw.signal });
+        const r = await proxyWithVault({ vault, writable, owner: cfg.auth ? vaultOwner() : undefined, ownerHolds: ownerHoldsFor(currentUser()), node, target, method: c.req.method, rest, search: url.search, headers: init.headers as Headers, body: c.req.raw.body, signal: init.signal! });
         return cut(new Response(r.body, { status: r.status, headers: clean(r.headers, true) }));
       }
       if (cleanup) {
@@ -1349,7 +1420,8 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
       if (app.streams && session !== undefined && upstream && id && endless) return trackLive(c, out, session, upstream, id);
       return out;
     } catch (e) {
-      call?.done();
+      done();
+      if (e instanceof SqliteWriteUnavailable) return sqliteWriteUnavailable();
       if ((e as Error).name === "AbortError") return new Response(null, { status: 499 });
       if (e instanceof NoAccessError) return noAccess(c);
       if (isBodyTooLarge(e)) return c.json({ error: "request body too large" }, 413);

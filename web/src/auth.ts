@@ -1,3 +1,5 @@
+import { SHARE_EXPIRED } from "./connectionShare";
+
 /**
  * Sign-in calls to the hub (server/src/auth/routes.ts) and the signed-out signal. With auth off the hub answers
  * `GET /api/auth/me` with `{auth:false}` and nothing else here is used.
@@ -8,11 +10,13 @@
  * the answer arrived (now + time left), so a browser clock that is off does not hide or keep the switch.
  */
 /** `method` is how the session signed in (`password`, `key` or `tailscale`); `tailnet` is the login or tag that matched, for a Tailscale session. */
-export type Account = { auth: true; kind: "sys" | "virt"; name: string; admin: boolean; asRootUntil?: number; asRootLeftMs?: number; asRootEndsAt?: number; method?: string; tailnet?: string };
+export type Account = { auth: true; kind: "sys" | "virt"; name: string; admin: boolean; shared?: boolean; asRootUntil?: number; asRootLeftMs?: number; asRootEndsAt?: number; method?: string; tailnet?: string };
 export type Me = { auth: false } | Account;
 
 /** A sign-in that did not work; the message is ready to show. */
 export class SignInError extends Error {}
+
+export class ShareInactiveError extends Error {}
 
 /**
  * `GET /api/auth/me` answered the gate's tailnet 503 (with its header): a Tailscale session while tailscaled does not
@@ -49,7 +53,7 @@ export async function me(): Promise<Me | "signed-out"> {
   const r = await fetch("/api/auth/me", { credentials: "same-origin" });
   if (isSignedOut(r)) return "signed-out";
   if (isTailnetDown(r)) throw new TailnetUnavailableError("Tailscale is not answering");
-  if (!r.ok) throw new HubAnswerError(r.status);
+  if (!r.ok) throw r.headers.get(SIGNED_OUT) === "share-inactive" ? new ShareInactiveError(SHARE_EXPIRED) : new HubAnswerError(r.status);
   const b = (await r.json()) as Partial<Account>;
   const m = whoFrom(b);
   for (const f of accountListeners) f(m);
@@ -62,7 +66,7 @@ function whoFrom(b: Partial<Account>): Me {
   // only a system account can act as root; a virtual account never carries the switch
   const asRoot = kind === "sys" && finite(b.asRootUntil) && finite(b.asRootLeftMs) ? { asRootUntil: b.asRootUntil, asRootLeftMs: b.asRootLeftMs, asRootEndsAt: Date.now() + Math.max(0, b.asRootLeftMs) } : {};
   const how = typeof b.method === "string" ? { method: b.method, ...(typeof b.tailnet === "string" ? { tailnet: b.tailnet } : {}) } : {};
-  return { auth: true, kind, name: b.name, admin: b.admin === true, ...asRoot, ...how };
+  return { auth: true, kind, name: b.name, admin: b.admin === true, ...(b.shared === true ? { shared: true } : {}), ...asRoot, ...how };
 }
 
 /**
@@ -217,7 +221,7 @@ let tailnetDownHandler: (() => void) | null = null;
  * answer; the session is kept). Uploads use XMLHttpRequest; they report through `noteXhr`, which calls the same
  * functions. Returns a function that puts the old fetch back.
  */
-export function installSignedOutWatch(onSignedOut: () => void, onTailnetDown?: () => void): () => void {
+export function installSignedOutWatch(onSignedOut: () => void, onTailnetDown?: () => void, onShareInactive?: () => void): () => void {
   const inner = globalThis.fetch;
   signedOutHandler = onSignedOut;
   tailnetDownHandler = onTailnetDown ?? null;
@@ -225,6 +229,8 @@ export function installSignedOutWatch(onSignedOut: () => void, onTailnetDown?: (
     const r = await inner(...args);
     if (isSignedOut(r)) onSignedOut();
     else if (isTailnetDown(r)) onTailnetDown?.();
+    else if (onShareInactive && r.status === 401 && r.headers.get(SIGNED_OUT) === "share-inactive" &&
+      (!r.url || new URL(r.url).origin === location.origin)) onShareInactive();
     return r;
   };
   globalThis.fetch = watched;
@@ -239,4 +245,9 @@ export function installSignedOutWatch(onSignedOut: () => void, onTailnetDown?: (
 export function noteXhr(x: Pick<XMLHttpRequest, "status" | "getResponseHeader">): void {
   if (x.status === 401 && x.getResponseHeader(SIGNED_OUT) === "signed-out") signedOutHandler?.();
   else if (isTailnetDown({ status: x.status, headers: { get: (h) => x.getResponseHeader(h) } })) tailnetDownHandler?.();
+}
+
+export async function endSharedConnection(): Promise<void> {
+  const r = await fetch("/api/connections/share-session", { method: "DELETE" });
+  if (!r.ok) throw new SignInError("Could not close the shared connection.");
 }
