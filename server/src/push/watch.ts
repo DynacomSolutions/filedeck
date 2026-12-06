@@ -1,5 +1,6 @@
 import type { Identity } from "../auth/identity.ts";
-import type { PushStore, PushSub } from "./store.ts";
+import type { PushSub } from "./store.ts";
+import type { HubPushStore } from "../hub-store/push.ts";
 import { sendPush } from "./webpush.ts";
 
 /**
@@ -23,6 +24,8 @@ export interface SourcedJob {
 const LOOK_BACK_MS = 24 * 3600_000;
 /** a machine's clock may be this far behind the hub's: an end stamped this much before the subscription still counts */
 const CLOCK_SLACK_MS = 60_000;
+/** how long a hub holds the claim of one send: well past the 15 s the send may take, short enough that a hub that died frees the key soon */
+const SEND_LEASE_MS = 60_000;
 /** accounts looked at side by side in one pass */
 const PARALLEL = 4;
 const cut = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
@@ -59,7 +62,7 @@ export type SessionState = { state: "valid" | "idle"; until: number } | { state:
 
 export interface PushWatchDeps {
   writable?: () => boolean;
-  store: PushStore;
+  store: HubPushStore;
   /** the VAPID contact */
   subject: string;
   signIn: boolean;
@@ -148,32 +151,32 @@ export class PushWatch {
    * The subscriptions of `owner` that may get a push now. Sign-in on: a valid session; a session gone idle (the app was closed) keeps
    * its subscriptions, without it, until its absolute end; anything else is removed. Rows of the other sign-in mode are removed.
    */
-  private live(owner: string): PushSub[] {
+  private async live(owner: string): Promise<PushSub[]> {
     const { store } = this.d;
     const now = (this.d.now ?? Date.now)();
     if (!this.d.signIn) {
-      if (owner !== "") store.removeOwner(owner);
-      return owner === "" ? store.of(owner) : [];
+      if (owner !== "") await store.removeOwner(owner);
+      return owner === "" ? await store.of(owner) : [];
     }
     if (owner === "") {
-      store.removeOwner(owner);
+      await store.removeOwner(owner);
       return [];
     }
-    for (const s of store.of(owner)) {
+    for (const s of await store.of(owner)) {
       if (s.session) {
         const st = this.d.sessionState?.(s.session) ?? { state: "gone" };
-        if (st.state === "idle") store.detach(s.session, st.until);
-        else if (st.state === "gone") store.removeSession(s.session);
-      } else if (s.until === null || s.until <= now) store.drop(s.endpoint);
+        if (st.state === "idle") await store.detach(s.session, st.until);
+        else if (st.state === "gone") await store.removeSession(s.session);
+      } else if (s.until === null || s.until <= now) await store.drop(s.endpoint);
     }
-    return store.of(owner);
+    return await store.of(owner);
   }
 
   private async pass(): Promise<void> {
     if (this.d.writable?.() === false) return;
     const { store } = this.d;
-    store.prune();
-    const owners = store.owners();
+    await store.prune();
+    const owners = [...(await store.owners())];
     const next = async () => {
       for (let o = owners.shift(); o !== undefined && !this.stopping.signal.aborted; o = owners.shift()) await this.forOwner(o);
     };
@@ -185,12 +188,12 @@ export class PushWatch {
     const { store } = this.d;
     const now = this.d.now ?? Date.now;
     try {
-      const subs = this.live(owner);
+      const subs = await this.live(owner);
       if (!subs.length) return;
       let id: Identity | undefined;
       if (this.d.signIn) {
         id = this.d.identityOf(owner);
-        if (!id) return void store.removeOwner(owner);
+        if (!id) return void (await store.removeOwner(owner));
       }
       const since = Math.min(...subs.map((s) => s.created));
       const jobs = await this.d.listJobs(id, this.stopping.signal);
@@ -199,13 +202,13 @@ export class PushWatch {
       const ends = endsToSend(jobs, since, now());
       if (!ends.length || this.stopping.signal.aborted) return;
       // the sessions are looked at again: one may have ended while the jobs were listed
-      const still = new Set(this.live(owner).map((s) => s.endpoint));
+      const still = new Set((await this.live(owner)).map((s) => s.endpoint));
       const sends: PushSub[] = [];
       for (const s of subs) {
         if (!still.has(s.endpoint)) continue;
         const b = s.session && this.d.bound ? await this.d.bound(s.session).catch(() => "wait" as const) : "ok";
         if (this.d.writable?.() === false) return;
-        if (b === "drop") store.removeSession(s.session!);
+        if (b === "drop") await store.removeSession(s.session!);
         else if (b === "ok") sends.push(s);
       }
       await Promise.all(sends.map((s) => this.sendTo(s, ends)));
@@ -219,35 +222,42 @@ export class PushWatch {
   private async sendTo(s: PushSub, ends: SourcedJob[]): Promise<void> {
     if (this.d.writable?.() === false) return;
     const { store } = this.d;
-    const keys = new Map<string, SourcedJob>();
+    const keys = new Map<string, { job: SourcedJob; claim: string }>();
     for (const j of endsToSend(ends, s.created, (this.d.now ?? Date.now)())) {
       const k = `${s.endpoint}|${j.source}|${j.id}`;
-      if (store.claim(k)) keys.set(k, j);
+      const claim = await store.claimSend(k, SEND_LEASE_MS);
+      if (claim !== undefined) keys.set(k, { job: j, claim });
     }
     if (!keys.size) return;
-    const giveBack = () => {
+    const giveBack = async () => {
       this.busy = true; // a send that failed is tried again at the next pass
-      keys.forEach((_, k) => store.unclaim(k));
+      await Promise.all([...keys].map(([k, v]) => store.releaseSend(k, v.claim)));
     };
+    const sent = () => Promise.all([...keys].map(([k, v]) => store.markSent(k, v.claim)));
     const host = new URL(s.endpoint).host;
     try {
       const status = await (this.d.send ?? sendPush)({
         endpoint: s.endpoint,
         keys: { p256dh: s.p256dh, auth: s.auth },
-        vapid: store.keys(),
+        vapid: await store.keys(),
         subject: this.d.subject,
-        payload: payloadFor([...keys.values()]),
+        payload: payloadFor([...keys.values()].map((v) => v.job)),
         signal: AbortSignal.any([this.stopping.signal, AbortSignal.timeout(15_000)]),
       });
       if (this.d.writable?.() === false) return;
-      if (status === 404 || status === 410) store.drop(s.endpoint);
-      else if (status === 429 || status >= 500) {
-        giveBack();
+      if (status === 404 || status === 410) {
+        await sent();
+        await store.drop(s.endpoint);
+      } else if (status === 429 || status >= 500) {
+        await giveBack();
         this.logOnce(`status:${host}:${status}`, `push: the push service ${host} answered ${status}; tried again at the next pass`);
-      } else if (status >= 400) this.logOnce(`status:${host}:${status}`, `push: the push service ${host} answered ${status}`);
+      } else {
+        await sent();
+        if (status >= 400) this.logOnce(`status:${host}:${status}`, `push: the push service ${host} answered ${status}`);
+      }
     } catch (e) {
       if (this.d.writable?.() === false) return;
-      giveBack();
+      await giveBack().catch(() => undefined);
       if (!this.stopping.signal.aborted) this.logOnce(`send:${host}`, `push: could not reach the push service ${host}: ${String((e as Error)?.message ?? e).split("\n")[0]}`);
     }
   }

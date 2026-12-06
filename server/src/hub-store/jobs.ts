@@ -1,19 +1,36 @@
-import type { StoreMethods } from "./index.ts";
+import type { Awaitable } from "./index.ts";
 import type { JobRow, JobStore } from "../job-store.ts";
 
-export type JobLease = { id: string; owner: string; fence: bigint };
-export type HubJobRow = JobRow & { fence: bigint; checkpoint: string | null };
-
-export interface HubJobStore extends StoreMethods<Pick<JobStore,
-  "promote" | "seen" | "seenAt" | "stateOf" | "setCancel" | "flagCancel" | "paramsBytes" | "liveCount" | "prune"
->> {
-  get(id: string, scope: string): Promise<HubJobRow | undefined>;
-  list(scope: string): Promise<HubJobRow[]>;
-  create(row: Omit<JobRow, "cancel">, leaseMs: number): Promise<JobLease | undefined>;
-  /** Claim only an expired lease. Resume external work only from a confirmed checkpoint. */
-  claim(id: string, owner: string, leaseMs: number): Promise<{ lease: JobLease; job: HubJobRow } | undefined>;
-  /** Return false after lease loss. Check the fence on each worker update, including release. */
-  update(lease: JobLease, patch: Partial<Pick<HubJobRow, "view" | "state" | "finished_at" | "checkpoint">>): Promise<boolean>;
-  beat(lease: JobLease, leaseMs: number): Promise<boolean>;
-  release(lease: JobLease): Promise<boolean>;
+/** The Postgres fence gate. A closed gate refuses every write and leaves reads open (requirement 10). */
+export interface WriteGate {
+  allowsWrites(): boolean;
 }
+
+/**
+ * The shared hub job store that the operations queue uses. `JobStore` (SQLite) implements it as it is. `PostgresJobStore` implements it
+ * with a cache that serves the synchronous reads and a write queue that carries the writes to Postgres.
+ *
+ * Ownership is a lease. A hub owns a job while it writes heartbeats before the lease ends. Another hub takes an expired job with
+ * `claim`, a compare-and-set on the owner and its last heartbeat. Every owner write checks the owner, so a stale owner changes nothing.
+ * `refresh` loads the shared state before a decision. `settle` waits until every queued write has reached the database.
+ */
+export interface HubJobStore extends Pick<JobStore,
+  "put" | "beatAll" | "get" | "list" | "setCancel" | "flagCancel" | "setFlag" | "flagged" | "clearFlag" | "paramsBytes" | "canceled"
+  | "orphans" | "watch" | "liveCount" | "release" | "delete" | "prune" | "close"
+> {
+  /** Compare and swap: only one hub wins a given (owner, beat). */
+  claim(id: string, from: string, beat: number, me: string, now: number): Awaitable<boolean>;
+  /** Load the shared state, after the queued writes. Skipped when the state is newer than `maxAgeMs`. SQLite has nothing to load. */
+  refresh?(maxAgeMs?: number): Promise<void>;
+  /** Wait for the queued writes. */
+  settle?(): Promise<void>;
+  /** False when the fence closed the store for writes. */
+  allowsWrites?(): boolean;
+  /**
+   * False when this hub could not renew its lease for a lease period. Another hub may own its jobs now, so the hub must stop them.
+   * `held` lists the ids that the caller still runs.
+   */
+  leaseHeld?(held: number): boolean;
+}
+
+export type HubJobRow = JobRow;

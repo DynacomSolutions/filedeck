@@ -1,7 +1,8 @@
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { Target } from "./hub.ts";
-import type { JobRow, JobStore } from "./job-store.ts";
+import type { JobRow } from "./job-store.ts";
+import type { HubJobStore } from "./hub-store/jobs.ts";
 import { ChildListError, listChildren } from "./child-list.ts";
 import { asOwner, ownerFrom, seesJob } from "./auth/job-owner.ts";
 import type { Identity } from "./auth/identity.ts";
@@ -218,7 +219,7 @@ export interface OpQueueDeps {
   concurrency?: number;
   keep?: number;
   /** a store shared with the other hub pod of a rollout: jobs survive a restart. leaseMs: how long a silent owner keeps its jobs */
-  shared?: { store: JobStore; leaseMs?: number; tickMs?: number };
+  shared?: { store: HubJobStore; leaseMs?: number; tickMs?: number };
   access?: SqliteStoreAccess;
 }
 
@@ -244,7 +245,7 @@ export class OpQueue {
     const sh = this.d.shared;
     if ((!sh && !this.d.access) || this.beatTimer || this.stopping) return;
     this.beatTimer = setInterval(() => {
-      this.tick();
+      void Promise.resolve(this.tick()).catch(() => undefined);
       if (this.working()) return;
       clearInterval(this.beatTimer);
       this.beatTimer = undefined;
@@ -568,8 +569,27 @@ export class OpQueue {
     this.jobs.delete(j.id);
   }
 
-  /** One heartbeat round. A busy database only skips it; nothing here waits. */
-  tick() {
+  /** Load the shared state before a read, unless it is newer than `maxAgeMs`. A store in a file has nothing to load; a database that fails leaves the last state. */
+  async fresh(maxAgeMs = 0): Promise<void> {
+    try {
+      await this.d.shared?.store.refresh?.(maxAgeMs);
+    } catch {
+      /* the last known state is shown */
+    }
+  }
+
+  /** Whether this hub knows the job, as its own or as a row of the shared store. */
+  has(id: string): boolean {
+    return this.jobs.has(id) || !!this.d.shared?.store.get(id, SCOPE);
+  }
+
+  private ticking?: Promise<void>;
+
+  /**
+   * One heartbeat round. A busy database only skips it; nothing here waits. A store that has to be read first (Postgres) returns a promise
+   * that ends with the round, and one round runs at a time.
+   */
+  tick(): void | Promise<void> {
     if (this.stopping) return;
     if (!this.writable()) {
       for (const j of this.jobs.values()) {
@@ -581,6 +601,31 @@ export class OpQueue {
     }
     const sh = this.d.shared;
     if (!sh) return;
+    const store = sh.store;
+    if (!store.refresh) return this.round(sh);
+    return (this.ticking ??= (async () => {
+      try {
+        // A hub that cannot renew its lease must stop at once: another hub may own its jobs by now, and none may run twice.
+        const held = [...this.jobs.values()].filter((j) => live(j.state) && !j.lost);
+        if (held.length && store.leaseHeld?.(held.length) === false) {
+          for (const j of held) {
+            this.drop(j);
+            j.abort.abort();
+            j.gate?.open();
+          }
+        }
+        await store.refresh!();
+        if (!this.stopping) await this.round(sh);
+      } catch {
+        /* try again next tick */
+      } finally {
+        this.ticking = undefined;
+      }
+    })());
+  }
+
+  private round(sh: NonNullable<OpQueueDeps["shared"]>): void | Promise<void> {
+    const claims: Promise<void>[] = [];
     try {
       if (this.pendingCancels.size > 0) this.retryCancels(sh);
       const now = Date.now();
@@ -603,12 +648,16 @@ export class OpQueue {
       }
       for (const r of sh.store.orphans(SCOPE, this.me, now - (sh.leaseMs ?? 30_000))) {
         if (this.jobs.has(r.id)) continue;
-        if (sh.store.claim(r.id, r.owner, r.beat, this.me, now)) this.adopt(r);
+        const won = sh.store.claim(r.id, r.owner, r.beat, this.me, now);
+        if (typeof won === "boolean") {
+          if (won) this.adopt(r);
+        } else claims.push(won.then((ok) => void (ok && !this.stopping && this.adopt(r)), () => undefined));
       }
       this.pump();
     } catch {
       /* try again next tick */
     }
+    if (claims.length) return Promise.all(claims).then(() => this.pump());
   }
 
   /**
@@ -679,6 +728,7 @@ export class OpQueue {
     for (const end = Date.now() + 300; this.running > 0 && Date.now() < end; ) await sleep(10);
     for (const j of liveJobs()) this.save(j);
     this.d.shared?.store.release(this.me);
+    await this.d.shared?.store.settle?.().catch(() => undefined);
   }
 
   private pump() {
@@ -810,9 +860,11 @@ export class OpQueue {
     }
   }
 
-  private writable(): boolean {
+  /** False while the store fence refuses writes (SQLite file fence or Postgres fence). Reads stay open. */
+  writable(): boolean {
     const access = this.d.access;
-    return !access || (!access.readOnly && access.admission.allowsWrites());
+    if (access && (access.readOnly || !access.admission.allowsWrites())) return false;
+    return this.d.shared?.store.allowsWrites?.() !== false;
   }
 
   private async flushOperation(j: Job) {
