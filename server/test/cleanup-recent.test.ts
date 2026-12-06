@@ -563,9 +563,10 @@ test("the hub keeps the first run-as binding across restarts and only needs writ
   const accounts = hub.auth!.accounts;
   const before = accounts.identity("virt", "bound")!;
   accounts.update("bound", { nodes: { fixture: { runAs: "bob", grants: [{ path: "/", write: false }] } } });
-  const epoch = accounts.bumpEpoch("virt", "bound");
   await hub.accountChanged!(before);
   assert.equal(jobLists, 1);
+  const epoch = accounts.epochOf("virt", "bound");
+  assert.ok(epoch > before.epoch);
   assert.equal(accounts.runAsBinding("bound", "fixture", epoch), null, "revocation never binds the previous run-as account");
   cookies.set("bound", "__Host-filedeck=" + hub.auth!.sessions.create("virt", "bound"));
   assert.equal((await read("bound")).status, 200);
