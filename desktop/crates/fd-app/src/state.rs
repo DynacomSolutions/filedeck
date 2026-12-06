@@ -251,8 +251,6 @@ pub struct StorageState {
     pub node: Option<String>,
     /// The id of the picked slice.
     pub selected: Option<String>,
-    /// The slice under the pointer.
-    pub hover: Option<String>,
     /// The server that answered, and what it said.
     pub server: Option<String>,
     pub result: Option<fd_client::groups::GroupsResult>,
@@ -260,6 +258,8 @@ pub struct StorageState {
     pub loading: bool,
     /// The node that the loaded answer is for.
     pub loaded_for: Option<Option<String>>,
+    /// When the last request went out.
+    pub fetched_at: Option<Instant>,
 }
 
 /// What the sidebar knows of one saved server: its connection and its nodes.
@@ -516,6 +516,8 @@ enum SharingRole {
 }
 
 /// How often a process looks at the files of the other processes.
+/// How often the Storage view asks the server again, as the web `storageRefreshMs`.
+pub(crate) const STORAGE_EVERY: Duration = Duration::from_secs(60);
 pub(crate) const OTHERS_EVERY: Duration = Duration::from_millis(500);
 
 /// The state of the sharing pill of this device.
@@ -926,7 +928,7 @@ impl AppState {
                         st.error = None;
                         st.loaded_for = Some(node);
                     }
-                    Err(e) => st.error = Some(fail_text("Storage", &e)),
+                    Err(e) => st.error = Some(crate::storage_view::groups_failure_text(&e)),
                 }
                 return;
             }
@@ -1268,6 +1270,10 @@ impl AppState {
     pub fn refresh(&mut self) {
         // read the access file again at the next poll
         self.storage_polled = None;
+        if self.tab() == Tab::Storage {
+            self.refresh_storage();
+            return;
+        }
         match self.tab() {
             Tab::Devices | Tab::AddServer | Tab::Settings => {
                 self.refresh_sharing();
@@ -1359,6 +1365,7 @@ impl AppState {
         let backend = (self.connector)(&endpoint);
         self.storage.server = Some(id.clone());
         self.storage.loading = true;
+        self.storage.fetched_at = Some(Instant::now());
         let tab = self.cur_id();
         self.send(
             tab,
@@ -1370,12 +1377,38 @@ impl AppState {
         );
     }
 
+    /// Asks the server again. The old answer stays on screen until the new one comes.
+    pub fn refresh_storage(&mut self) {
+        self.storage.loaded_for = None;
+        self.ensure_storage();
+    }
+
+    /// The web asks again every 60 s. The 10 s step while a group is first sized waits for the third PR.
+    pub fn poll_storage(&mut self) -> bool {
+        let shown = self
+            .ws
+            .panels
+            .iter()
+            .any(|p| p.active_tab().is_some_and(|t| t.kind == Tab::Storage));
+        let Some(at) = self.storage.fetched_at else {
+            return false;
+        };
+        if !shown || self.storage.loading || at.elapsed() < STORAGE_EVERY {
+            return false;
+        }
+        self.refresh_storage();
+        true
+    }
+
     /// Picks the node of the Storage selector, and asks the server again.
     pub fn set_storage_node(&mut self, node: Option<String>) {
         self.storage.node = node;
         self.storage.selected = None;
         self.storage.loading = false;
         self.storage.error = None;
+        // the data of the old node must not show under the new node
+        self.storage.result = None;
+        self.storage.loaded_for = None;
         self.ensure_storage();
     }
 

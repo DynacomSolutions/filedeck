@@ -12,13 +12,14 @@ use crate::ui::{Kind, Tcx, button, line, para};
 
 const WHEEL: f32 = 300.0;
 
-fn toggle(s: &AppState, p: &Palette) -> El {
-    let mut r = row().key("storage-modes").w_full().gap(6.0);
+fn toggle(c: &Tcx, p: &Palette) -> El {
+    let s = c.s;
+    let mut r = row().key(c.k("storage-modes")).w_full().gap(6.0);
     for mode in MODES {
         let on = s.storage.mode == mode;
         r = r.child(
             row()
-                .key(format!("storage-mode-{}", mode.label().to_lowercase()))
+                .key(c.k(&format!("storage-mode-{}", mode.label().to_lowercase())))
                 .role("button")
                 .label(mode.label())
                 .grow(1.0)
@@ -46,7 +47,8 @@ fn toggle(s: &AppState, p: &Palette) -> El {
     r
 }
 
-fn node_selector(s: &AppState, p: &Palette) -> El {
+fn node_selector(c: &Tcx, p: &Palette) -> El {
+    let s = c.s;
     let mut names: Vec<String> = s
         .storage_server()
         .and_then(|id| s.servers_live.get(&id))
@@ -71,15 +73,15 @@ fn node_selector(s: &AppState, p: &Palette) -> El {
             .on_press(move |s: &mut AppState| s.set_storage_node(node.clone()))
             .child(line(label, CELL, if on { p.accent_text } else { p.fg }))
     };
-    let mut r = row().key("storage-node").w_full().gap(6.0).wrap();
+    let mut r = row().key(c.k("storage-node")).w_full().gap(6.0).wrap();
     r = r.child(para("Node", CELL, p.muted));
     r = r.child(chip(
-        "storage-node-all".to_owned(),
+        c.k("storage-node-all"),
         "All nodes".to_owned(),
         None,
     ));
     for n in names {
-        r = r.child(chip(format!("storage-node-{n}"), n.clone(), Some(n)));
+        r = r.child(chip(c.k(&format!("storage-node-{n}")), n.clone(), Some(n)));
     }
     r
 }
@@ -99,9 +101,9 @@ fn swatch(paint: &Paint, tone: f32, p: &Palette, dark: bool) -> El {
     }
 }
 
-fn detail(slice: &Slice, p: &Palette) -> El {
-    let mut c = col()
-        .key("storage-detail")
+fn detail(c: &Tcx, slice: &Slice, p: &Palette) -> El {
+    let mut card = col()
+        .key(c.k("storage-detail"))
         .w_full()
         .gap(4.0)
         .px(12.0)
@@ -112,25 +114,25 @@ fn detail(slice: &Slice, p: &Palette) -> El {
         .child(para(format_bytes(slice.bytes), CELL, p.fg));
     if let Some(d) = &slice.drive {
         if !d.mounts.is_empty() {
-            c = c.child(para(
+            card = card.child(para(
                 format!("Mounted at {}", d.mounts.join(", ")),
                 SMALL,
                 p.muted,
             ));
         }
-        c = c.child(
-            para(used_line(d.used_bytes, d.capacity_bytes), SMALL, p.muted).key("storage-used"),
+        card = card.child(
+            para(used_line(d.used_bytes, d.capacity_bytes), SMALL, p.muted).key(c.k("storage-used")),
         );
     }
     if let Some(g) = &slice.group {
         for path in &g.paths {
-            c = c.child(para(path.clone(), SMALL, p.muted));
+            card = card.child(para(path.clone(), SMALL, p.muted));
         }
     }
-    c
+    card
 }
 
-/// "372.1 GiB used of 460.4 GiB", the line of the web detail card.
+/// "346.6 GiB used of 460.4 GiB", the line of the web detail card.
 pub(crate) fn used_line(used: Option<u64>, capacity: Option<u64>) -> String {
     match (used, capacity) {
         (Some(u), Some(c)) => format!("{} used of {}", format_bytes(u), format_bytes(c)),
@@ -181,16 +183,16 @@ pub(crate) fn storage_body(c: &Tcx, p: &Palette) -> El {
             p.muted,
         ))
         .child(
-            button("btn-storage-add", "Add Server", Kind::Primary, p)
+            button(&c.k("btn-storage-add"), "Add Server", Kind::Primary, p)
                 .on_press(|s: &mut AppState| s.open_add_server()),
         );
     }
-    body = body.child(toggle(s, p)).child(node_selector(s, p));
+    body = body.child(toggle(c, p)).child(node_selector(c, p));
     if s.storage.loading && s.storage.result.is_none() {
         body = body.child(para("Loading storage data…", BODY, p.muted));
     }
     if let Some(e) = &s.storage.error {
-        body = body.child(para(e.clone(), BODY, p.danger));
+        body = body.child(para(e.clone(), BODY, p.muted).key(c.k("storage-message")));
     }
     let Some(result) = &s.storage.result else {
         return body;
@@ -215,34 +217,16 @@ pub(crate) fn storage_body(c: &Tcx, p: &Palette) -> El {
     let selected = s.storage.selected.as_deref();
     let shown = selected.and_then(|id| slices.iter().find(|x| x.id == id));
     let focus = shown.or_else(|| slices.iter().find(|x| x.level == Level::Drive));
-    let related = |x: &Slice| match shown {
-        None => true,
-        Some(sh) => {
-            let drive_of = |y: &Slice| {
-                if y.level == Level::Drive {
-                    Some(y.id.clone())
-                } else {
-                    y.parent.clone()
-                }
-            };
-            x.node == sh.node
-                && (x.level == Level::Node
-                    || sh.level == Level::Node
-                    || drive_of(x) == drive_of(sh))
-        }
-    };
     let page = p.surface;
     let fg = p.fg;
-    let pts = slices.clone();
-    let wheel_slices = pts.clone();
     let sel_id = s.storage.selected.clone();
     let wheel = canvas(storage::wheel(
-        &wheel_slices,
+        &slices,
         mode,
         dark,
         fg,
         page,
-        &|x| !related_of(&sel_id, &pts, x),
+        &|x| !related_of(&sel_id, &slices, x),
         WHEEL,
     ))
     .key(c.k("storage-wheel"))
@@ -258,20 +242,19 @@ pub(crate) fn storage_body(c: &Tcx, p: &Palette) -> El {
         .child(text(label).font(CELL).color(p.muted))
         .child(text(value).font(crate::theme::H2).color(p.fg))
         .child(text(sub).font(SMALL).color(p.muted));
-    let _ = related;
     body = body.child(
         row().w_full().justify_center().child(
             col()
-                .key("storage-sunburst")
+                .key(c.k("storage-sunburst"))
                 .w(WHEEL)
                 .h(WHEEL)
                 .child(wheel)
-                .child(centre_el.key("storage-centre")),
+                .child(centre_el.key(c.k("storage-centre"))),
         ),
     );
     // the legend: one row for each slice with bytes, as the web `storage-key`
     let maximums = storage::ring_maximums(&marked, mode);
-    let mut legend = col().key("storage-legend").w_full().gap(2.0);
+    let mut legend = col().key(c.k("storage-legend")).w_full().gap(2.0);
     for x in &marked {
         let paint = storage::paint(x, mode, &maximums, dark);
         let indent = match x.level {
@@ -287,7 +270,7 @@ pub(crate) fn storage_body(c: &Tcx, p: &Palette) -> El {
         });
         legend = legend.child(
             row()
-                .key(format!("legend-{}", x.id))
+                .key(c.k(&format!("legend-{}", x.id)))
                 .role("button")
                 .label(x.description.clone())
                 .w_full()
@@ -304,7 +287,7 @@ pub(crate) fn storage_body(c: &Tcx, p: &Palette) -> El {
     }
     body = body.child(legend);
     if let Some(f) = focus {
-        body = body.child(detail(f, p));
+        body = body.child(detail(c, f, p));
     }
     body
 }
@@ -345,4 +328,19 @@ pub(crate) fn storage_scroll(c: &Tcx, p: &Palette) -> El {
                 .scroll(ScrollSpec::default())
                 .child(col().w_full().max_w(880.0).child(storage_body(c, p))),
         )
+}
+
+/// The text for a failed `/api/groups` call, with the rules of the web `fetchStorage`.
+pub(crate) fn groups_failure_text(e: &fd_client::ClientError) -> String {
+    use fd_client::ClientError;
+    match e {
+        ClientError::Status { status: 403, .. } => {
+            "Your account may not read storage totals on this hub.".to_owned()
+        }
+        // an older hub: no route, or a page that is not JSON
+        ClientError::Status { status: 404, .. } | ClientError::Json(_) => {
+            "This hub does not provide grouped storage data yet.".to_owned()
+        }
+        _ => "This hub could not provide grouped storage data.".to_owned(),
+    }
 }

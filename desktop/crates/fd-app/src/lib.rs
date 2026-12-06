@@ -50,7 +50,7 @@ fn setup(s: &mut AppState, waker: Waker) {
 }
 
 fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
-    let changed = s.pump() | mobile::sync_storage_access(s, now);
+    let changed = s.pump() | mobile::sync_storage_access(s, now) | s.poll_storage();
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     s.sync_tray();
     s.pace(now, changed, tx);

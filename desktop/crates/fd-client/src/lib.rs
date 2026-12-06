@@ -656,6 +656,8 @@ pub struct MockBackend {
     pub cleanup: Vec<CleanupGroup>,
     pub mounts: Vec<MountInfo>,
     pub groups: groups::GroupsResult,
+    /// When set, `groups` fails with this HTTP status.
+    pub groups_status: Option<u16>,
 }
 
 impl MockBackend {
@@ -734,6 +736,7 @@ impl MockBackend {
             }),
             mounts: Vec::new(),
             groups: groups::GroupsResult::default(),
+            groups_status: None,
             cleanup: vec![CleanupGroup {
                 id: "derived-data".to_owned(),
                 category: "build-cache".to_owned(),
@@ -751,6 +754,12 @@ impl MockBackend {
 
 impl Backend for MockBackend {
     fn groups(&self, node: Option<&str>) -> Result<groups::GroupsResult, ClientError> {
+        if let Some(status) = self.groups_status {
+            return Err(ClientError::Status {
+                status,
+                message: String::new(),
+            });
+        }
         let mut all = self.groups.clone();
         if let Some(node) = node {
             all.nodes.retain(|n| n.node == node);

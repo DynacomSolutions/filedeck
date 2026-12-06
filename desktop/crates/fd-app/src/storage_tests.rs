@@ -30,10 +30,20 @@ fn fixture() -> GroupsResult {
 }
 
 fn state(dark: bool) -> AppState {
+    state_with(dark).0
+}
+
+/// A state whose hub answer the test can change after the start.
+fn state_with(dark: bool) -> (AppState, Arc<std::sync::Mutex<MockBackend>>) {
     let mut mock = MockBackend::sample();
     mock.groups = fixture();
+    let shared = Arc::new(std::sync::Mutex::new(mock));
+    let hub = shared.clone();
     let mut s = AppState::new(
-        Arc::new(move |_| Arc::new(mock.clone())),
+        Arc::new(move |_| {
+            let m = hub.lock().map(|m| m.clone()).unwrap_or_default();
+            Arc::new(m)
+        }),
         ConfigStore::memory(),
         Jobs::inline(),
         Arc::new(FakeHost::default()),
@@ -54,7 +64,7 @@ fn state(dark: bool) -> AppState {
         share_port: None,
     });
     s.fetch_server_nodes("server-1");
-    s
+    (s, shared)
 }
 
 fn hexes(src: &str, name: &str) -> Vec<String> {
@@ -211,4 +221,86 @@ fn the_sunburst_draws_arcs_in_the_three_rings() {
         at(storage::RADIUS * scale + 30.0),
         "nothing outside the wheel"
     );
+}
+
+fn total(s: &AppState) -> usize {
+    s.storage.result.as_ref().map_or(0, |r| r.nodes.len())
+}
+
+#[test]
+fn refresh_asks_the_hub_again_on_the_storage_view() {
+    let (mut s, hub) = state_with(true);
+    s.open_view(Tab::Storage);
+    assert_eq!(total(&s), 1);
+    if let Ok(mut m) = hub.lock() {
+        m.groups.nodes.clear();
+    }
+    s.refresh();
+    assert_eq!(total(&s), 0, "Refresh fetched /api/groups again");
+}
+
+#[test]
+fn the_storage_view_asks_again_after_sixty_seconds_and_keeps_old_data_on_failure() {
+    let (mut s, hub) = state_with(true);
+    s.open_view(Tab::Storage);
+    assert!(!s.poll_storage(), "not yet due");
+    if let Ok(mut m) = hub.lock() {
+        m.groups_status = Some(500);
+    }
+    s.storage.fetched_at = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(61));
+    assert!(s.poll_storage(), "due after 60 s");
+    assert!(s.storage.error.is_some());
+    assert_eq!(total(&s), 1, "the old data stays on screen");
+}
+
+#[test]
+fn a_new_node_never_shows_the_data_of_the_old_node() {
+    let (mut s, hub) = state_with(true);
+    s.open_view(Tab::Storage);
+    if let Ok(mut m) = hub.lock() {
+        m.groups_status = Some(500);
+    }
+    s.set_storage_node(Some("other".to_owned()));
+    assert!(s.storage.result.is_none(), "old node data cleared");
+    // a late answer for the old node is dropped
+    s.apply(crate::worker::Response {
+        generation: 0,
+        view: 0,
+        payload: crate::worker::Payload::Groups("server-1".to_owned(), None, Ok(fixture())),
+    });
+    assert!(s.storage.result.is_none(), "late answer dropped");
+}
+
+#[test]
+fn a_failed_groups_call_gives_the_text_of_the_web_app() {
+    for (status, text) in [
+        (403, "Your account may not read storage totals on this hub."),
+        (404, "This hub does not provide grouped storage data yet."),
+        (500, "This hub could not provide grouped storage data."),
+    ] {
+        let (mut s, hub) = state_with(true);
+        if let Ok(mut m) = hub.lock() {
+            m.groups_status = Some(status);
+        }
+        s.open_view(Tab::Storage);
+        assert_eq!(s.storage.error.as_deref(), Some(text), "{status}");
+    }
+    let web = web("StorageSunburst.tsx");
+    for text in [
+        "Your account may not read storage totals on this hub.",
+        "This hub does not provide grouped storage data yet.",
+        "This hub could not provide grouped storage data.",
+    ] {
+        assert!(web.contains(text), "{text}");
+    }
+}
+
+#[test]
+fn the_storage_keys_carry_the_panel_suffix() {
+    let src = include_str!("storage_view.rs");
+    let bare = src
+        .lines()
+        .filter(|l| l.contains(".key(\"storage-") || l.contains(".key(\"legend-"))
+        .count();
+    assert_eq!(bare, 0, "every key goes through c.k()");
 }
