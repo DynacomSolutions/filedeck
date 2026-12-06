@@ -354,9 +354,9 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     );
   };
   /** An agent call by node name, as whoever the caller runs as (the agent-work helpers in auth/account-work.ts). */
-  const callNode = (node: string, rest: string, init?: RequestInit): Promise<Response> => {
+  const callNode = (node: string, rest: string, init?: RequestInit, accountChange = false): Promise<Response> => {
     const n = cfg.nodes.find((x) => x.name === node);
-    return n ? agentCall(n, rest, init) : Promise.reject(new Error(`unknown node ${node}`));
+    return n ? agentCall(n, rest, init, false, accountChange) : Promise.reject(new Error(`unknown node ${node}`));
   };
   const callNodeView = (node: string, rest: string, init?: RequestInit): Promise<Response> => {
     const n = cfg.nodes.find((x) => x.name === node);
@@ -411,14 +411,14 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   // probes go out without a user header: they carry no data and are made for nobody in particular.
   // With auth on the client's cookie (its session) never goes to an agent, whatever path built the headers.
   // The agents' sign-in routes are the hub's alone (signInCall above): no person's request ever reaches them through here.
-  const agentCall = (n: { name: string; url: string }, rest: string, init?: RequestInit, storageGroups: boolean | "view" = false) => {
+  const agentCall = (n: { name: string; url: string }, rest: string, init?: RequestInit, storageGroups: boolean | "view" = false, accountChange = false) => {
     if (cfg.auth && isAgentAuthPath(rest)) return Promise.reject(new Error("the agents' sign-in routes are not forwarded"));
     if (cfg.auth) init = withoutCookie(init);
     if (isOpenProbe(rest)) return userContext.exit(() => agentFetch(n.url + rest, withAgentToken(init, cfg.agentToken, n.name)));
     const send = (binding?: string) => agentFetch(n.url + rest, withAgentToken(init, cfg.agentToken, n.name, cfg.auth, asRootOk, storageGroups, binding));
     // (a call under act as root is counted until it settles, so switching off can wait for a job that is still being started)
     const id = currentUser();
-    if (auth && id?.kind === "virt") {
+    if (auth && id?.kind === "virt" && !accountChange) {
       const accounts = auth.accounts;
       const bound = async () => {
         let binding: string | null | undefined;
@@ -728,7 +728,9 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     calls.endAccount(before.kind, before.name);
     const id: Identity = { ...before, epoch: auth.accounts.epochOf(before.kind, before.name) };
     const nodes = before.kind === "sys" ? cfg.nodes.map((n) => n.name) : Object.keys(before.nodes).filter((x) => nodeNames.has(x));
-    await endAccountWork({ id, nodes, ops, diffs, call: callNode });
+    // Job revocation delivers the new epoch with the previous grants, even after account deletion.
+    // It must stop old work without binding the previous run-as account to the new epoch.
+    await endAccountWork({ id, nodes, ops, diffs, call: (node, rest, init) => callNode(node, rest, init, true) });
     // a root job runs in the agent's root process, so the raised epoch does not stop it, and one still being started was not in the
     // listing above: each switch ends as Stop ends it (its calls settle, at most 2 s; its jobs are listed and cancelled; a late relist).
     // The switches end together, so they add at most 3 s to the change however many there are.

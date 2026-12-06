@@ -48,6 +48,7 @@ export function fakeAgent() {
     await next();
   });
   app.get("/healthz", (c) => c.text("ok"));
+  app.get("/api/info", (c) => c.json({ node: "test" }));
   app.get("/api/jobs", (c) => c.json({ jobs: state.jobs }));
   app.get("/api/jobs/:id", (c) => {
     const j = state.jobs.find((x) => x.id === c.req.param("id"));

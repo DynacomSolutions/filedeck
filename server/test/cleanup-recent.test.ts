@@ -499,18 +499,20 @@ test("agent cleanup stops a read when a newer claim epoch arrives", { timeout: 5
 
 test("the hub keeps the first run-as binding across restarts and only needs writes for first use", async (t) => {
   const root = await rootDir(t);
-  const local = { alice: { uid: 1001 } };
+  const local = { alice: { uid: 1001 }, bob: { uid: 1003 } };
   const app = createAgent(loadConfig({
     FILEDECK_ROOT: root, FILEDECK_INDEX_DIR: path.join(root, "agent-state"), FILEDECK_NODE: "fixture",
     FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: AGENT_TOKEN,
   }), () => {}, { accounts: fakeResolver(local) });
   let probes = 0;
   let reads = 0;
+  let jobLists = 0;
   const server = await new Promise<ReturnType<typeof serve>>((resolve) => {
     const listening = serve({ hostname: "127.0.0.1", port: 0, fetch: (req) => {
       const { pathname } = new URL(req.url);
       if (pathname === RUN_AS_PROBE) probes++;
       if (pathname === CLEANUP_RECENT_PATH) reads++;
+      if (pathname === "/api/jobs") jobLists++;
       return app.fetch(req);
     } }, () => resolve(listening));
   });
@@ -557,6 +559,20 @@ test("the hub keeps the first run-as binding across restarts and only needs writ
     hub.auth!.db.db.exec("PRAGMA query_only = OFF");
   }
   assert.equal((await read("unbound")).status, 200);
+
+  const accounts = hub.auth!.accounts;
+  const before = accounts.identity("virt", "bound")!;
+  accounts.update("bound", { nodes: { fixture: { runAs: "bob", grants: [{ path: "/", write: false }] } } });
+  const epoch = accounts.bumpEpoch("virt", "bound");
+  await hub.accountChanged!(before);
+  assert.equal(jobLists, 1);
+  assert.equal(accounts.runAsBinding("bound", "fixture", epoch), null, "revocation never binds the previous run-as account");
+  cookies.set("bound", "__Host-filedeck=" + hub.auth!.sessions.create("virt", "bound"));
+  assert.equal((await read("bound")).status, 200);
+  const edited = accounts.identity("virt", "bound")!;
+  accounts.remove("bound");
+  await hub.accountChanged!(edited);
+  assert.equal(jobLists, 2, "revocation reaches the agent even after deletion");
 });
 
 test("the hub forwards only cleanup options, excludes scoped tokens and isolates an unreachable agent", async (t) => {
