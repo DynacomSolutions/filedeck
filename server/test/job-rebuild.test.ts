@@ -167,13 +167,19 @@ test("an adopted ancestor size walk waits for its adopted descendant", { timeout
   });
   orphan(a.jobsFile, "size", { path: "/tree/sub", fresh: true }, "adopt-desc");
   orphan(a.jobsFile, "size", { path: "/tree", fresh: true }, "adopt-anc");
+  let adoptionTimer: ReturnType<typeof setTimeout> | undefined;
   try {
-    await ancestorWaiting.promise;
+    // The adoption timer is unreferenced. Keep the process alive until the gate opens.
+    const adoptionTimeout = new Promise<never>((_, reject) => {
+      adoptionTimer = setTimeout(() => reject(new Error("adopted walks did not reach the lock gate")), 5000);
+    });
+    await Promise.race([ancestorWaiting.promise, adoptionTimeout]);
     await new Promise<void>((resolve) => setImmediate(resolve));
     assert.equal(ancestorAcquired, false);
     assert.deepEqual(walked, ["/tree/sub"]);
     assert.equal((a.app as unknown as { jobs: Jobs }).jobs.get("adopt-anc")?.state, "queued");
   } finally {
+    clearTimeout(adoptionTimer);
     finishChild.resolve();
   }
   const [child, ancestor] = await Promise.all([done(a, "adopt-desc"), done(a, "adopt-anc")]);
