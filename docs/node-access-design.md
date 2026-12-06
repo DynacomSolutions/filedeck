@@ -1,10 +1,11 @@
 # Node access: design of the shared check
 
-Status: design. Source: the route audit of 6 December 2026 (findings G1 to G11).
-This page describes a plan. It does not describe code that ships today, except where it says "done".
-The code change has its own pull request. The finished behaviour goes in `docs/node-access.md`.
+Status: shipped in PR 483 (squash `4235192` on `main`), with its review fixes. Source: the route audit of 6 December 2026 (findings G1 to G11).
+This page records why the check has its shape, what changed from the first plan, and the owner decisions.
+The behaviour of the code is in `docs/node-access.md`. If the two pages differ, the code and `docs/node-access.md` win.
+Sections 1 and 2 keep the first plan for history. Section 3 says what shipped.
 
-## 1. The problem
+## 1. The problem (as found)
 
 The hub sends most routes to an agent after one test: may this account use this node (`mayUse`).
 The agent must then apply the account rules. Not every agent does.
@@ -37,7 +38,9 @@ The Mac node runs `filedeckd`. A plain Unix account on another node can reach it
 | Administration | `/api/admin/*`, `/api/debug/*` | Hub administrator gate. | Not applicable. |
 | Metrics | hub `/metrics`, agent `/metrics` | None. Network policy. | Open probe on the hub when no metrics port is set (G10). |
 
-## 2. Design
+## 2. First plan (history)
+
+This section is the plan before the build. Section 3 lists each change from it.
 
 ### 2.1 One shared check
 
@@ -121,70 +124,135 @@ The contract test enumerates every route. It fails when a route is not classifie
 7. Run the agent contract suite in `spawn` and `url` modes (see [Contract tests](contract-tests.md)) so that another agent can prove its header.
 8. Assert that push `listJobs` and `cancelAgentJobs` skip an agent without the header.
 
-## 3. Decisions by the owner (6 December 2026)
+## 3. What shipped (PR 483)
+
+Check each line against `server/src/node-access.ts` and `server/src/hub.ts` on `main`.
+
+### 3.1 Changes from the first plan
+
+| First plan | Shipped |
+|---|---|
+| Agent sends `x-filedeck-access` on each response. | The hub asks `GET /api/info` of each agent, as the caller. The flag `accessHeader: true` means that the agent applies account rules. The TypeScript agent with sign-in on says it (`agent.ts`). The Rust agent has no such flag, so it does not confirm. A TypeScript agent with sign-in off says `false`. |
+| `guardAgentResponse` checks each response. | `decideNodeAccess` decides before the call. `needsConfirmation` tells the hub to probe first. A change never runs on an agent that cannot confirm. |
+| Unknown route gives 404. | A route that is not in the table gives 403, except for sign-in off and a caller that acts as root. |
+| Nine classes. | Eight classes (section 3.2). |
+| Report-only step, then enforce. | One step. The hub enforces. Roll back with the previous image. |
+| Lookup 404 means "absent" (presence rule). | Not shipped. An unknown answer still keeps a node open for a system account (`canUseNode`). The agent refuses a name it does not know. |
+| `fullView(id)` replaces the shortcuts. | Not shipped as one function. The shared check uses `canReadWholeNode` (an administrator, or a grant for exactly `/`). |
+| Contract test for every route. | Done: `server/test/node-access-routes.test.ts` (section 3.5). |
+
+### 3.2 Route classes
+
+`AGENT_ROUTES` has **77 entries** (counted by running the table on `main`). Each entry has one exact method, a class and a reason.
+
+| Class | Entries | Routes |
+|---|---|---|
+| `public` | 3 | `/healthz`, `/readyz`, `/api/info` |
+| `cleanup-log` | 1 | `/api/cleanup/recent` |
+| `whole-node-read` | 5 | `/api/node-status`, `/api/v1/changes`, `/api/v1/pressure`, `/api/v1/disk-pressure`, `/api/v1/disk-pressure/stream` |
+| `whole-node-view` | 1 | `/api/groups` |
+| `folder-read` | 39 | file and folder reads, `/api/mounts`, `/api/du`, `/api/events`, git, archive, PDF, trash list, upload status, `/api/fs/zip-ticket`, the five `/api/v1/view/*` routes |
+| `folder-write` | 18 | file and trash changes, uploads, `/api/jobs/compress`, `/extract`, `/drive-test` |
+| `own-jobs` | 5 | `GET /api/jobs`, `POST /api/jobs/size`, `GET` and `DELETE /api/jobs/:id`, `POST /api/jobs/:id/cancel` |
+| `admin` | 5 | `/api/v1/holders`, `/api/debug/heap`, `/api/debug/cpu-profile`, `/api/debug/heap-sample`, `/metrics` |
+
+Total: 3 + 1 + 5 + 1 + 39 + 18 + 5 + 5 = 77.
+`docs/node-access.md` showed 4 for `own-jobs`. The code has 5. That page is corrected in this branch.
+
+### 3.3 The relaxed rule (G3 and G5)
+
+The first plan made every account that is not root-capable wait for a confirming agent. The shipped rule is wider for one group.
+A caller that may read the whole node (`canReadWholeNode`: an administrator, or a virtual account with a grant on exactly `/`) needs **no confirmation** for:
+
+- `whole-node-read` routes, from any agent.
+- `whole-node-view` (`/api/groups`), from any agent. The disk rules of `docs/disks-api.md` still apply to this route.
+- `cleanup-log`. The agent signs a proof and the hub checks it.
+
+Reason: the agents apply no account rule to the `whole-node-read` routes. The hub's check is the guard. An old agent changes nothing for them.
+Every other route still needs a confirming agent (`pending`, 503), an administrator with Act as root off included.
+An administrator keeps the machine-wide views on a Mac node. Files, folders, jobs and the holders list on that node need Act as root.
+
+### 3.4 Review fixes M1 and M2
+
+- **M1.** The hub refuses (403) a path that holds an escaped slash, backslash, question mark, hash or percent sign (`%2F`, `%5C`, `%3F`, `%23`, `%25`). It also refuses a path whose class changes when it is decoded. The agent is not asked. The agent reads these escapes another way than the hub. A path could otherwise look `public` and reach a private route. A route is `public` only by its plain name.
+- **M2.** The agent `/metrics` through the hub is for callers that act as root and for administrators. Other accounts get 403, a grant on `/` included. The class is `admin`. `/healthz` and `/readyz` stay public.
+
+### 3.5 The probe cache
+
+The hub keeps the answer of `GET /api/info` for each node (`CONFIRM_MS` and `NOT_CONFIRM_MS` in `hub.ts`):
+
+- A positive answer (`accessHeader: true`) is kept **15 seconds**.
+- A negative answer is kept **10 seconds**.
+- The hub keeps only a 200 answer in JSON. A 401, a 500 or text that is not JSON is not kept. The caller gets the agent's own 401, or a 502 with `agent unavailable`. The next caller is asked again.
+- The hub drops the kept answer after a connection error on the call, and after a 401 from the agent.
+
+The brief for this update said 60 seconds for a positive answer. The code on `main` says 15 seconds. This page follows the code. Change the constant and this line together if the owner wants 60.
+
+### 3.6 Tests that prove it
+
+All are in `server/test/node-access-routes.test.ts` unless named.
+
+| Claim | Test |
+|---|---|
+| Every route of the TypeScript agent, its worker and the Rust agent is in the table. No stale entry. | The first four tests of the file. The Rust ones skip when the Rust sources are missing. |
+| M1 | `M1:` tests (a class test and a hub test that asserts 403 and "the agent was not asked"). |
+| M2 | `M2:` tests (class, and hub 403 for three account kinds). |
+| Fail closed for an administrator with Act as root off | `hub: an administrator with Act as root off is treated as any account ...` |
+| Probe: only a 200 JSON answer is kept | `L1:` |
+| Probe: a 401 drops the kept answer | `L2:` |
+| Client copies of the confirmation headers do not make an agent confirm | `hub: a client's own copy of a confirmation header ...` |
+
+Gaps (no test today):
+
+- The 15 s and 10 s lifetimes. No test checks the two times.
+- The drop of the kept answer after a **connection error**. `L2:` covers the 401 case only.
+
+## 4. Decisions by the owner (6 December 2026)
 
 | Id | Decision | Effect |
 |---|---|---|
-| G1 | **YES.** Non-root accounts lose access now on bearer-only agents. | The Rust `filedeckd` on the Mac and any TypeScript agent with sign-in off serve only root-capable callers. Default is deny. A missing header gives 503 `agent upgrade pending`. |
-| G3 | **KEEP.** Administrators with Act as root off keep the machine-wide views and all-job lists. | `fullView` includes them. No change to `mayReadChanges`, the `full` flag of `/api/groups` or `seesJob` for administrators. |
-| G5 | **KEEP.** Administrators with Act as root off, and virtual accounts with a grant for `/`, keep the whole-node cleanup log. | `cleanup` stays as in PR 461. |
+| G1 | **YES.** Non-root accounts lose access now on bearer-only agents. | The Rust `filedeckd` and any TypeScript agent with sign-in off serve a non-root caller only the `public` routes and, for an administrator or a grant on `/`, the machine-wide views. A missing confirmation gives 503 `agent upgrade pending`. |
+| G3 | **KEEP.** Administrators with Act as root off keep the machine-wide views. | See section 3.3. |
+| G5 | **KEEP.** Administrators and a grant on `/` keep the whole-node cleanup log. | Class `cleanup-log`. |
 
-Consequences:
+Administrators with Act as root off still run file operations as the Unix user. Only the machine-wide views are wider.
+G2, G6, G7 and G8 close in the shared check. G6 was a bug: a grant on `/` does not skip the confirmation on disk routes.
 
-- `fullView(id)` replaces the scattered shortcuts (`mayReadChanges`, the `full` flag, `seesJob`, `canReadWholeNode`) with one definition.
-  Because of G3 and G5 it is true for: sign-in off, an administrator (any Act as root state), and a virtual account with a grant for `/` where a class names it.
-  The cleanup class keeps its own rule from PR 461.
-- Administrators with Act as root off still run file operations as the Unix user. Only the machine-wide views are wider.
-- The account model text changes. The old text said that system accounts with Act as root off, including administrators, run as the Unix user.
-  The new text says: system accounts with Act as root off run file operations as the Unix user.
-  Administrators also keep the machine-wide views, all-job lists and the whole-node cleanup log.
-  A virtual account with a grant for `/` keeps the whole-node cleanup log.
-  Non-root accounts get no access to a node whose agent cannot confirm the check. They see "agent upgrade pending".
-- G2, G6, G7, G8 close in the shared check. G6 is a bug, not a policy choice: `diskAccess` must require the header for a grant for `/` too.
+## 5. Open questions: the defaults the owner accepted
 
-### Open questions (no decision yet)
+| Id | Question | Accepted default | State and proof |
+|---|---|---|---|
+| O1 | G9: what does `/api/info` show to a caller that does not act as root? | Version and health only. | **Shipped.** The hub answers `{ ok, version, accessHeader }` (`hub.ts`, the `/api/info` branch of the proxy). No path, host or node id. Test: `O1:`. The hub's own `/api/info` is unchanged. |
+| O2 | G11: the 30 s cache of `cachedOpen` in view streams. | The cache is made for one caller. A root view is never served to a non-root caller. | **Shipped.** `status-view.ts` calls `cachedOpen(mayOpenFor(c, ...))` for each request, from the caller's own claim. No cache is shared. Test: `O2:` (a root cache and a plain cache give different answers, and the source has one `cachedOpen(` call with the caller's claim). There is no end-to-end test with two callers on one hub. |
+| O3 | G10: `/metrics` on the main hub port. | Not on the public hub port. | **Not shipped.** Board row 297. Today `hub.ts` serves the hub's own `/metrics` on the main port when `FILEDECK_HUB_METRICS_PORT` is not set. The chart sets the port. M2 covers only the agent `/metrics` through the hub. |
+| O4 | A lookup route on the Mac node. | Later. | **Not shipped.** Board row 298. The Mac agent keeps "agent upgrade pending" for non-root callers until the Rust agent verifies claims and confirms. |
+| O5 | An agent without the confirmation, and an administrator with Act as root off. | Fail closed. | **Shipped, with one limit.** Files, folders, jobs and the holders list give 503. The machine-wide views (`whole-node-read` and `whole-node-view`) stay open to that administrator on every agent (section 3.3). Test: `O5:` and the administrator test in section 3.6. |
 
-| Id | Question | Options and effects |
-|---|---|---|
-| O1 | G9: what does `/api/info` show to a caller that is not root-capable? | (a) Only `node`, `version` and `sandbox`. The UI loses the root and read-only prefix list for those accounts. (b) Keep the full answer. No UI change, and the paths stay visible. |
-| O2 | G11: the 30 s cache of `cachedOpen` in view streams. | (a) Accept the risk. A mode change shows events for up to 30 s. (b) Cut the cache to 5 s for streams. More access checks per stream. |
-| O3 | G10: `/metrics` on the main hub port when no metrics port is set. | (a) Answer 404 on the main port when sign-in is on. Scrapers on that port break until they use the metrics port. (b) Always 404 on the main port. (c) Keep it. The chart sets a metrics port, so chart installs are safe. |
-| O4 | Should the Mac node get a lookup route now, before the Rust agent verifies claims? | (a) Yes. System accounts can sign in there and the presence rule is exact, but the node stays closed to non-root callers. (b) No. Wait for the Rust claim check. Less work now. |
-| O5 | Does an administrator with Act as root off still see an agent without the header in `fullview` routes? | (a) Yes. Administrators are root-capable for views only. (b) No. They get 503 like others. Safer, but the Mac node status disappears for them. |
+Note on O5: the owner text said "no fullview routes". The code keeps the machine-wide views for administrators (the G3 decision). This page follows the code. Ask the owner if "no fullview routes" must also close those views.
 
-## 4. Rollout plan
+## 6. Release note
 
-Order: agents first, then hub. Each step ships alone and keeps the previous step working.
+Upgrade the agents first, then the hub.
 
-| Step | Change | Old agent with new hub | New agent with old hub | What users see | Tests |
-|---|---|---|---|---|---|
-| 1 | Agent: send `x-filedeck-access` next to `x-filedeck-disk-access`. Add `confirmed(c)` and the closing middleware. Add the lookup route to the TypeScript agent with sign-in off. | Not applicable. | The old hub ignores the new header. | Nothing. | Header present on worker answers. Absent on root answers without `confirmed(c)`. |
-| 2 | Hub: add `AGENT_ROUTES`, `guardAgentResponse` in `agentCall` in report-only mode. It logs would-be refusals and a metric. Treat a lookup 404 as absent. | The hub logs each missing header. Behaviour is unchanged. | Works. | Nothing. | The contract test of section 2.6. The log shows every missing header. |
-| 3 | Hub: enforce. Missing header gives 503 `agent upgrade pending`. Accept `x-filedeck-disk-access` as an alias for disk routes only. | Non-root accounts see 503 on bearer-only nodes (the Mac node, TypeScript agents with sign-in off). Root-capable accounts see no change. | Works. The old hub is more open, as today. | Non-root accounts lose the Mac node until it upgrades. The UI shows the upgrade message. | Matrix of 2.6 point 3. A job list excludes the other accounts' jobs. |
-| 4 | Rust agent: verify claims and send the header. Add the lookup route. | Works. The header appears. | Works. | Non-root accounts regain the Mac node. | Rust contract run in `url` mode. Header on every listed route. |
-| 5 | Hub: drop the `x-filedeck-disk-access` alias. Replace administrator shortcuts with `fullView`. Update the account model text. | The alias agents from before step 1 get 503 on disk routes. Check that none run. | Works. | Nothing new. | `fullView` test for each caller. Docs check. |
+- Non-root users see "agent upgrade pending" on the Mac node and on nodes with sign-in off, until the agents on those nodes are upgraded.
+- The web app shows "This machine's agent is being upgraded. Try again soon." It does not show an offline state.
+- Administrators with Act as root off keep the machine-wide views on those nodes. Files, folders and jobs need Act as root.
+- A root-acting user and a hub with sign-in off see no change.
+- An older hub does not read the flag, so it keeps its old behaviour.
 
-Mixed-version rules:
-
-- Old agent with new hub: closed for non-root-capable callers from step 3. This is the intended G1 change.
-- New agent with old hub: the old hub sends no new rules, so behaviour equals today. The agent still enforces what it can.
-- During a Helm rollout, a TypeScript agent that restarts with sign-in off gives a short 503 window, not an open window.
-- Roll back by setting the hub back to report-only. Do this with a configuration flag, not a new image.
-
-## 5. Status
+## 7. Status
 
 Done (merged to `main`):
 
-- PR 460: disk overview API and `x-filedeck-disk-access` for disk routes. Closes G7.
-- PR 461: recent agent cleanup with a signed claim and run-as proof.
+- PR 460: disk overview API. Closes G7.
+- PR 461: recent agent cleanup with a signed claim and proof.
 - PR 464: Mac metrics and cleanup events in the disk overview.
-- PR 473: `/api/disks` hardening. Cleanup events and Mac metrics need `canReadWholeNode`. This closes G4.
+- PR 473: `/api/disks` hardening. Closes G4.
+- PR 483: the shared check, the route table, the probe, M1 and M2, and the contract tests. Closes G1, G2, G6 and G8.
 
 Not done:
 
-- The shared check, `AGENT_ROUTES` and `x-filedeck-access` (G1, G2, G6, G8).
-- The lookup route and the presence rule (G1).
-- `fullView` and the account model text (G3, G5 wording).
-- The contract test that lists every route.
-- Open questions O1 to O5 (G9, G10, G11 and two rollout points).
-- The Rust agent claim check.
+- Hub `/metrics` off the public port (O3, row 297).
+- The lookup route and the presence rule for the Mac node (O4, row 298).
+- The Rust agent claim check, so that the Mac node can confirm.
+- Tests for the probe lifetimes and the connection-error drop.
