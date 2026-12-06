@@ -14,7 +14,8 @@ type DbRow = Omit<JobRow, "beat" | "created_at" | "finished_at" | "seen_at"> &
   { beat: string; created_at: string; finished_at: string | null; seen_at: string; fence: string; expired: boolean };
 /** A cached row: the stored columns, the fence of the owner's lease and whether the lease had ended when the row was read. */
 type Row = JobRow & { fence: bigint; expired: boolean };
-type Put = Omit<JobRow, "cancel"> & { fence: bigint };
+/** `create`: this hub made the job and has not stored it yet. Only such a write may insert, so a stale owner cannot bring back a pruned row. */
+type Put = Omit<JobRow, "cancel"> & { fence: bigint; create: boolean };
 type Op = { sql: string; values: unknown[] };
 
 const live = (state: string) => state === "queued" || state === "running";
@@ -35,7 +36,12 @@ export interface PostgresJobStoreOptions {
   /** How long writes wait to join one transaction. */
   flushMs?: number;
   log?: (message: string) => void;
+  /** The longest that one statement or transaction may take. A longer one is cancelled and counts as a failed write. Default 8 s. */
+  queryMs?: number;
 }
+
+/** The time that a database call may take before the store gives up on it. The pool settings of the hub use the same value. */
+export const HUB_QUERY_MS = 8000;
 
 /**
  * Hub jobs in Postgres, shared by every hub. The operations queue reads the store without waiting, so this class keeps a copy of the table.
@@ -50,7 +56,11 @@ export class PostgresJobStore implements HubJobStore {
   private rows = new Map<string, Row>();
   private loaded = false;
   private loadedAt = 0;
-  private lastContact = Date.now();
+  /**
+   * When the last committed write that renewed a lease began (monotonic clock). The lease of the database clock began at or after that
+   * moment, so a lease measured from here never outlives the real one. A read does not renew a lease, and nor does a claim that took nothing.
+   */
+  private renewedAt = performance.now();
   private puts = new Map<string, { row: Put; version: number }>();
   private ops: Op[] = [];
   private version = 0;
@@ -58,7 +68,7 @@ export class PostgresJobStore implements HubJobStore {
   private refreshing?: Promise<void>;
   private timer?: ReturnType<typeof setTimeout>;
   private closed = false;
-  private lastLog = 0;
+  private readonly lastLog = new Map<string, number>();
   private readonly leaseMs: number;
 
   constructor(private readonly db: PostgresDatabase, private readonly o: PostgresJobStoreOptions = {}) {
@@ -75,7 +85,7 @@ export class PostgresJobStore implements HubJobStore {
   }
 
   leaseHeld(held: number): boolean {
-    return held === 0 || Date.now() - this.lastContact < this.leaseMs * 0.8;
+    return held === 0 || performance.now() - this.renewedAt < this.leaseMs * 0.8;
   }
 
   // ------------------------------------------------------------------ reads (from the copy)
@@ -134,14 +144,16 @@ export class PostgresJobStore implements HubJobStore {
       fence: old?.fence ?? 0n, expired: false,
     };
     this.rows.set(r.id, row);
-    this.queuePut({ ...r, user: old ? old.user : (r.user ?? null), fence: row.fence });
+    this.queuePut({ ...r, user: old ? old.user : (r.user ?? null), fence: row.fence, create: !old });
     return true;
   }
 
   private queuePut(row: Put) {
     // A write that keeps the stored params (null) must not hide params that an earlier write of the same job has not stored yet.
-    const earlier = this.puts.get(row.id)?.row.params ?? null;
+    const before = this.puts.get(row.id)?.row;
+    const earlier = before?.params ?? null;
     if (row.params === null && earlier !== null) row = { ...row, params: earlier };
+    if (before?.create && !row.create) row = { ...row, create: true };
     this.puts.set(row.id, { row, version: ++this.version });
     this.schedule();
   }
@@ -159,7 +171,7 @@ export class PostgresJobStore implements HubJobStore {
       r.view = view;
       r.beat = now;
       const { cancel: _cancel, seen_at: _seen, expired: _expired, ...put } = r;
-      this.queuePut({ ...put, params: null });
+      this.queuePut({ ...put, params: null, create: false });
     }
     return lost;
   }
@@ -238,13 +250,15 @@ export class PostgresJobStore implements HubJobStore {
   /** Compare and swap on the lease. Only one hub wins a given (owner, beat), and only once the lease has ended. */
   async claim(id: string, from: string, beat: number, me: string, now: number): Promise<boolean> {
     if (!this.canWrite()) return false;
-    const { rows: [r] } = await this.db.query<{ cancel: number; fence: string; view: string; state: string; params: string | null }>(`
+    const started = performance.now();
+    const { rows: [r] } = await this.bounded(() => this.db.query<{ cancel: number; fence: string; view: string; state: string; params: string | null }>(`
       UPDATE filedeck.hub_jobs SET owner = $4, beat = $5, fence = fence + 1, lease_until = ${DB_NOW} + $6
       WHERE id = (SELECT id FROM filedeck.hub_jobs
         WHERE id = $1 AND owner = $2 AND beat = $3 AND ${LIVE} AND coalesce(lease_until, 0) < ${DB_NOW} FOR UPDATE SKIP LOCKED)
       RETURNING cancel, fence, view, state, params
-    `, [id, from, beat, me, now, this.leaseMs]);
-    this.lastContact = Date.now();
+    `, [id, from, beat, me, now, this.leaseMs]));
+    // the statement ran in one transaction of its own: a row that it took holds a lease of the database clock from a moment after `started`
+    if (r) this.renewedAt = Math.max(this.renewedAt, started);
     const row = this.rows.get(id);
     if (r && row) Object.assign(row, { owner: me, beat: now, cancel: r.cancel, fence: BigInt(r.fence), view: r.view, state: r.state, params: r.params, expired: false });
     return r !== undefined;
@@ -256,6 +270,7 @@ export class PostgresJobStore implements HubJobStore {
     if (this.timer || this.closed) return;
     this.timer = setTimeout(() => {
       this.timer = undefined;
+      // flush() writes nothing while the fence is closed: the queue stays and the next try finds the gate open
       void this.flush().then((ok) => ok || this.schedule(1000));
     }, delay);
     this.timer.unref();
@@ -265,7 +280,34 @@ export class PostgresJobStore implements HubJobStore {
     return this.puts.size > 0 || this.ops.length > 0;
   }
 
+  /** Run a database call with a time limit. The signal ends a transaction at the limit, and the pool drops its connection. */
+  private bounded<T>(run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const control = new AbortController();
+    const limit = this.o.queryMs ?? HUB_QUERY_MS;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        control.abort();
+        reject(new Error("FileDeck Postgres operation timed out"));
+      }, limit);
+      timer.unref();
+    });
+    const call = run(control.signal);
+    call.catch(() => undefined); // a call that ends after the limit must not raise an unhandled rejection
+    return Promise.race([call, expired]).finally(() => clearTimeout(timer));
+  }
+
+  /** The write of one job. Only a job that this hub made and has not stored yet is inserted; every other write changes the row it owns. */
   private upsert(tx: PostgresSession, r: Put) {
+    const values = [r.id, r.scope, r.kind, r.title, r.params, r.view, r.state, r.owner, r.beat, r.created_at, r.finished_at, r.user ?? null, this.leaseMs, r.fence.toString()];
+    if (!r.create) {
+      return tx.query(`
+        UPDATE filedeck.hub_jobs SET
+          params = CASE $2::text WHEN '' THEN NULL ELSE coalesce($2::text, params) END,
+          view = $3, state = $4, beat = $6, finished_at = $7, lease_until = ${DB_NOW} + $8
+        WHERE id = $1 AND owner = $5 AND fence = $9
+      `, [r.id, r.params, r.view, r.state, r.owner, r.beat, r.finished_at, this.leaseMs, r.fence.toString()]);
+    }
     return tx.query(`
       INSERT INTO filedeck.hub_jobs AS j (id, scope, kind, title, params, view, state, owner, beat, created_at, finished_at, "user", lease_until)
       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, ${DB_NOW} + $13)
@@ -273,7 +315,7 @@ export class PostgresJobStore implements HubJobStore {
         params = CASE excluded.params WHEN '' THEN NULL ELSE coalesce(excluded.params, j.params) END,
         view = excluded.view, state = excluded.state, beat = excluded.beat, finished_at = excluded.finished_at, lease_until = excluded.lease_until
         WHERE j.owner = excluded.owner AND j.fence = $14
-    `, [r.id, r.scope, r.kind, r.title, r.params, r.view, r.state, r.owner, r.beat, r.created_at, r.finished_at, r.user ?? null, this.leaseMs, r.fence.toString()]);
+    `, values);
   }
 
   /** One transaction: the newest put of each job, then the other statements in order. A statement that fails for good is dropped. */
@@ -281,38 +323,54 @@ export class PostgresJobStore implements HubJobStore {
     const puts = [...this.puts];
     const ops = this.ops.slice();
     if (!puts.length && !ops.length) return true;
-    const done = (ids: Map<string, number>, count: number) => {
-      for (const [id, version] of ids) if (this.puts.get(id)?.version === version) this.puts.delete(id);
+    // The fence closed: what is queued stays queued, and it goes out when the gate opens.
+    if (!this.canWrite()) return false;
+    const done = (written: Map<string, number>, count: number) => {
+      for (const [id, version] of written) {
+        const kept = this.puts.get(id);
+        if (!kept) continue;
+        // the job is stored now: a later write of it only updates
+        if (kept.version === version) this.puts.delete(id);
+        else this.puts.set(id, { ...kept, row: { ...kept.row, create: false } });
+      }
       this.ops.splice(0, count);
     };
     const versions = new Map(puts.map(([id, p]) => [id, p.version]));
+    // before the statements run: the lease that they write began after this moment
+    const started = performance.now();
     try {
-      await this.db.transaction(async (tx) => {
+      let renewed = false;
+      await this.bounded((signal) => this.db.transaction(async (tx) => {
+        renewed = false;
         // A put that changes no row means the owner changed under us. The next refresh shows it and the queue stops the job at its next tick.
-        for (const [, { row }] of puts) await this.upsert(tx, row);
+        for (const [, { row }] of puts) {
+          const result = await this.upsert(tx, row);
+          if ((result.rowCount ?? 0) > 0 && live(row.state)) renewed = true;
+        }
         for (const op of ops) await tx.query(op.sql, op.values);
-      });
+      }, signal));
       done(versions, ops.length);
-      this.lastContact = Date.now();
+      // only a committed write that took or renewed a live row renews the lease
+      if (renewed) this.renewedAt = Math.max(this.renewedAt, started);
       return true;
     } catch (error) {
       if (!permanent(error)) return this.failed();
       // one bad statement must not hold the rest: write them one at a time and drop the ones that fail for good
       for (const [id, { row, version }] of puts) {
         try {
-          await this.db.transaction((tx) => this.upsert(tx, row));
+          await this.bounded((signal) => this.db.transaction((tx) => this.upsert(tx, row), signal));
         } catch (e) {
           if (!permanent(e)) return this.failed();
-          this.log("jobs: dropped a job write that the shared store refuses");
+          this.log("dropped-put", "jobs: dropped a job write that the shared store refuses");
         }
         if (this.puts.get(id)?.version === version) this.puts.delete(id);
       }
       for (const op of ops) {
         try {
-          await this.db.query(op.sql, op.values);
+          await this.bounded(() => this.db.query(op.sql, op.values));
         } catch (e) {
           if (!permanent(e)) return this.failed();
-          this.log("jobs: dropped a statement that the shared store refuses");
+          this.log("dropped-op", "jobs: dropped a statement that the shared store refuses");
         }
         this.ops.shift();
       }
@@ -321,18 +379,19 @@ export class PostgresJobStore implements HubJobStore {
   }
 
   private failed(): false {
-    this.log("jobs: the shared store did not take the writes; they are tried again");
+    this.log("retry", "jobs: the shared store did not take the writes; they are tried again");
     return false;
   }
 
-  private log(message: string) {
+  /** One limit for each kind of message, so a retry message never hides a dropped write. */
+  private log(kind: string, message: string) {
     const now = Date.now();
-    if (now - this.lastLog < 60_000) return;
-    this.lastLog = now;
+    if (now - (this.lastLog.get(kind) ?? 0) < 60_000) return;
+    this.lastLog.set(kind, now);
     (this.o.log ?? console.error)(message);
   }
 
-  /** Write what is queued. One flush runs at a time and the next one starts after it. Returns false when the database refused or was unreachable. */
+  /** Write what is queued. One flush runs at a time and the next one starts after it. Returns false when the database refused or was unreachable, or the fence is closed. */
   flush(): Promise<boolean> {
     const run = async (): Promise<boolean> => {
       for (let i = 0; i < 5 && this.pending(); i++) if (!(await this.flushOnce())) return false;
@@ -343,8 +402,10 @@ export class PostgresJobStore implements HubJobStore {
     return (this.flushing = tracked);
   }
 
-  async settle(): Promise<void> {
+  /** Wait for the queued writes. True when the database holds all of them (a closed fence or an unreachable database gives false). */
+  async settle(): Promise<boolean> {
     await this.flush();
+    return !this.pending();
   }
 
   /** Load the table, after the queued writes. A pending write that did not reach the database stays on top of what was loaded. */
@@ -352,7 +413,7 @@ export class PostgresJobStore implements HubJobStore {
     if (this.loaded && Date.now() - this.loadedAt < maxAgeMs) return Promise.resolve();
     return (this.refreshing ??= (async () => {
       await this.flush();
-      const { rows } = await this.db.query<DbRow>(`SELECT ${COLUMNS} FROM filedeck.hub_jobs`);
+      const { rows } = await this.bounded(() => this.db.query<DbRow>(`SELECT ${COLUMNS} FROM filedeck.hub_jobs`));
       const next = new Map<string, Row>();
       for (const r of rows) next.set(r.id, convert(r));
       // a row we still have to write, and the rows we deleted, are what we know best
@@ -362,7 +423,8 @@ export class PostgresJobStore implements HubJobStore {
       }
       this.rows = next;
       this.loaded = true;
-      this.loadedAt = this.lastContact = Date.now();
+      // a read shows the table; it does not renew a lease
+      this.loadedAt = Date.now();
     })().finally(() => { this.refreshing = undefined; }));
   }
 

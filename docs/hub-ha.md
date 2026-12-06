@@ -117,6 +117,14 @@ Apply migrations with one controlled migrator. Use additive changes while adjace
 Use transactions for vault updates, auth changes, root expiry and job claims. Assign each job claim an increasing fencing value.
 Match the fencing value on every update. Wait for a confirmed checkpoint before resuming operations with external file side effects.
 An ambiguous file operation needs reconciliation against the source and destination before any retry.
+
+The Postgres job store (`server/src/hub-store/postgres-jobs.ts`) applies these rules as follows:
+
+- **Lease time.** A hub measures its lease with a monotonic clock, from the moment before its last committed write that took or renewed a job row (a heartbeat or a claim). A read, a claim that took nothing and a late commit do not renew it. The hub starts no new item and aborts its agent requests at 80% of the lease.
+- **Running mark.** The queue waits until the database holds the "running" mark of an item before it starts the file work of that item. It starts no item while queued writes wait. A store in a file has written the mark already.
+- **Closed fence.** A closed fence stops every write to Postgres, also the writes that were queued before it closed. The queue keeps them and writes them when the fence opens.
+- **Time limits.** Each database call has a limit of 8 s, and the connection uses TCP keepalive. The job routes wait 3 s for a load, then answer from the copy that the hub holds. A hub with no copy answers 503 with `Retry-After`. The tick checks the lease before it waits for the database.
+- **Inserts.** Only the hub that made a job may insert its row. A stale owner can only update a row that it still owns.
 Read session and epoch validity from the writable primary. Capture the account kind, credential or binding, and epoch before verification.
 Recheck that snapshot in the session insert transaction. Reject issuance if the account changed during verification.
 A slower verifier can use an epoch compare-and-set if all relevant hub credential and account-kind changes invalidate its snapshot.

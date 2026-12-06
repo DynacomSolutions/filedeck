@@ -108,15 +108,22 @@ export function registerOps(app: Hono, agents: Map<string, Target>, isSource: (n
       return fail(e);
     }
   });
+  const storeBusy = (c: import("hono").Context) => {
+    c.header("retry-after", "2");
+    return c.json({ error: "The shared job store does not answer yet; try again in a few seconds." }, 503);
+  };
   app.get("/api/ops/jobs", async (c) => {
-    await queue.fresh(250);
+    // the store answers within a limit; a late database leaves the copy that this hub holds
+    if (!(await queue.fresh(250)) && !queue.hasCopy()) return storeBusy(c);
     return c.json({ jobs: queue.list(currentUser()) });
   });
   // every route on one job: a job the caller may not see is not found
   const own = async (c: import("hono").Context, next: () => Promise<void>) => {
     const id = c.req.param("id") ?? "";
     // a job that another hub made a moment ago is not in the shared copy yet: an unknown id reads the store at once
-    await queue.fresh(queue.has(id) ? 250 : 0);
+    const known = queue.has(id);
+    // an id that the copy does not know cannot be called missing while the store does not answer
+    if (!(await queue.fresh(known ? 250 : 0)) && !known) return storeBusy(c);
     return queue.visible(id, currentUser()) ? next() : c.json({ error: "not found" }, 404);
   };
   app.use("/api/ops/jobs/:id", own);

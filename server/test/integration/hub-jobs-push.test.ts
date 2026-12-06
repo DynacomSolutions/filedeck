@@ -8,7 +8,9 @@ import { PostgresPushStore } from "../../src/hub-store/postgres-push.ts";
 import { createPostgresDatabase, type PostgresDatabase } from "../../src/hub-store/postgres.ts";
 import { SqliteWriteUnavailable } from "../../src/hub-store/sqlite-fence.ts";
 import { registerOps } from "../../src/ops-routes.ts";
-import type { OpView } from "../../src/ops-queue.ts";
+import type { OpSpec, OpView } from "../../src/ops-queue.ts";
+import { runAs } from "../../src/auth/context.ts";
+import type { Identity } from "../../src/auth/identity.ts";
 import {
   fakeNode, finish, jobStoreContract, nap, pushContract, queueContract, queueOf, rm, sync, until, type Backend, type Hub,
 } from "../hub-jobs-backends.ts";
@@ -17,16 +19,30 @@ const enabled = process.env.FILEDECK_TEST_POSTGRES === "1";
 const skip = !enabled && "Set FILEDECK_TEST_POSTGRES=1 and supply dedicated test database credentials";
 const env = process.env;
 
-/** A database that can be cut off, as a network failure or a failover does. */
+/**
+ * A database that can be cut off, as a network failure or a failover does. `writesDown`: reads work and writes fail. `commitMs`: a commit
+ * that returns late (a synchronous replica that is slow). `hang`: a half-open connection, where a call never answers.
+ */
 function flaky(db: PostgresDatabase) {
-  const state = { down: false };
-  const guard = <T>(run: () => Promise<T>) => (state.down ? Promise.reject(new Error("FileDeck Postgres operation failed")) : run());
+  const state = { down: false, writesDown: false, commitMs: 0, hang: false };
+  const hung: ((error: Error) => void)[] = [];
+  const guard = <T>(run: () => Promise<T>, write: boolean) => {
+    if (state.hang) return new Promise<T>((_, reject) => hung.push(reject));
+    if (state.down || (write && state.writesDown)) return Promise.reject(new Error("FileDeck Postgres operation failed"));
+    return run();
+  };
   const wrapped: PostgresDatabase = {
-    query: (sql, values) => guard(() => db.query(sql, values)),
-    transaction: (run, signal) => guard(() => db.transaction(run, signal)),
+    query: (sql, values) => guard(() => db.query(sql, values), !/^\s*SELECT/i.test(sql)),
+    transaction: (run, signal) => guard(async () => {
+      const result = await db.transaction(run, signal);
+      if (state.commitMs) await nap(state.commitMs);
+      return result;
+    }, true),
     close: () => db.close(),
   };
-  return { db: wrapped, state };
+  /** End every call that hangs, so a store can close. */
+  const release = () => hung.splice(0).forEach((reject) => reject(new Error("FileDeck Postgres operation failed")));
+  return { db: wrapped, state, release };
 }
 
 const dbs: PostgresDatabase[] = [];
@@ -86,9 +102,9 @@ if (enabled) {
   pushContract(postgres);
 }
 
-const hubWith = async (o: { leaseMs: number; db?: PostgresDatabase; gate?: { allowsWrites(): boolean } }): Promise<Hub> => {
+const hubWith = async (o: { leaseMs: number; db?: PostgresDatabase; gate?: { allowsWrites(): boolean }; flushMs?: number; queryMs?: number; log?: (m: string) => void }): Promise<Hub> => {
   const db = o.db ?? open();
-  const jobs = new PostgresJobStore(db, { leaseMs: o.leaseMs, flushMs: 5, pollMs: 50, gate: o.gate, log: () => undefined });
+  const jobs = new PostgresJobStore(db, { leaseMs: o.leaseMs, flushMs: o.flushMs ?? 5, pollMs: 50, gate: o.gate, log: o.log ?? (() => undefined), queryMs: o.queryMs });
   const push = new PostgresPushStore(db, o.gate);
   stores.push(jobs, push);
   return { jobs, push };
@@ -301,4 +317,231 @@ test("postgres: an expired send claim goes to another hub, and the first holder 
   const third = await a.push.claimSend("k2", 5000);
   assert.equal(await a.push.releaseSend("k2", third!), true);
   assert.ok(await c.push.claimSend("k2", 5000));
+});
+
+// ------------------------------------------------------------------ the lease, the in-flight mark, the fence and a database that does not answer
+
+const copyOf = (n: number): OpSpec => ({
+  op: "copy", items: Array.from({ length: n }, (_, i) => ({ node: "N", path: `/f${i + 1}` })), dst: { node: "N", dir: "/dst" }, conflict: "overwrite",
+});
+
+test("postgres: a hub whose writes fail but whose reads work stops its jobs at 80% of the lease", { skip }, async () => {
+  await postgres.reset();
+  const leaseMs = 500;
+  let hold!: () => void;
+  const held = new Promise<void>((r) => (hold = r));
+  const node = fakeNode((_o, p, n) => (p === "/f2" && n === 1 ? held : undefined));
+  const cut = flaky(open());
+  const hubA = await hubWith({ leaseMs, db: cut.db });
+  const hubB = await hubWith({ leaseMs });
+  const a = queueOf(hubA, node.target, leaseMs);
+  const b = queueOf(hubB, node.target, leaseMs);
+  const id = a.create(rm(4)).id;
+  await until(() => node.calls.includes("delete /f2"), "item 2 in flight");
+  await a.tick();
+  assert.equal(await hubA.jobs.settle?.(), true); // a committed write renewed the lease
+  assert.equal(hubA.jobs.leaseHeld?.(1), true);
+  cut.state.writesDown = true;
+  const t0 = Date.now();
+  // every tick reads the table with success, which must not count as a renewal
+  while (hubA.jobs.leaseHeld?.(1) !== false && Date.now() - t0 < leaseMs * 3) {
+    await a.tick();
+    await nap(20);
+  }
+  assert.equal(hubA.jobs.leaseHeld?.(1), false);
+  assert.ok(Date.now() - t0 < leaseMs, "stopped before the lease ended");
+  await a.tick();
+  hold(); // the request that hub A had in flight ends
+  await nap(100);
+  assert.equal(node.calls.filter((c) => c === "delete /f3").length, 0, "hub A starts no new item");
+  const v = await finish(b, id);
+  assert.equal(v.state, "done");
+  for (const p of ["/f1", "/f3", "/f4"]) assert.equal(node.calls.filter((c) => c === `delete ${p}`).length, 1, p);
+});
+
+test("postgres: a commit that returns late does not extend the lease", { skip }, async () => {
+  await postgres.reset();
+  const leaseMs = 600;
+  const cut = flaky(open());
+  const hubA = await hubWith({ leaseMs, db: cut.db });
+  cut.state.commitMs = 400; // the statement ran at once, the answer came 400 ms later
+  const started = Date.now();
+  hubA.jobs.put(row("j1", "hub-a"));
+  assert.equal(await hubA.jobs.settle?.(), true);
+  assert.ok(Date.now() - started >= 400);
+  assert.equal(hubA.jobs.leaseHeld?.(1), true, "80 ms of the 480 ms are left");
+  await nap(100);
+  // 500 ms passed since the statement ran: the lease of the database has 100 ms left, and 80% of it is over
+  assert.equal(hubA.jobs.leaseHeld?.(1), false);
+});
+
+test("postgres: the running mark of an item is in the database before its file work starts", { skip }, async () => {
+  await postgres.reset();
+  const probe = open();
+  const cut = flaky(open());
+  const hubA = await hubWith({ leaseMs: 5000, db: cut.db });
+  const marks: string[] = [];
+  let id = "";
+  const node = fakeNode(async (op, p, n) => {
+    if (op !== "copy" || n !== 1) return;
+    const { rows } = await probe.query<{ view: string }>("SELECT view FROM filedeck.hub_jobs WHERE id = $1", [id]);
+    marks.push(rows[0] ? (JSON.parse(rows[0].view) as { _p: { c: string } })._p.c : "no row");
+  });
+  const a = queueOf(hubA, node.target, 5000);
+  cut.state.down = true; // the first write cannot reach the database
+  id = a.create(copyOf(2)).id;
+  await nap(600);
+  assert.deepEqual(node.calls, [], "no file work while the mark is unconfirmed");
+  cut.state.down = false;
+  await until(() => node.calls.includes("copy /f1"), "item 1 starts");
+  assert.ok(marks[0]?.startsWith("r"), `item 1 was marked running when its file work started: ${marks[0]}`);
+  await finish(a, id);
+  assert.equal(marks[1]?.startsWith("dr"), true, `item 2: ${marks[1]}`);
+});
+
+test("postgres: an owner that dies right after the running mark leaves an item that the new owner does not copy again", { skip }, async () => {
+  await postgres.reset();
+  const leaseMs = 300;
+  const node = fakeNode((op, p, n) => (op === "copy" && p === "/f1" && n === 1 ? new Promise<void>(() => undefined) : undefined)); // never answers
+  const hubA = await hubWith({ leaseMs });
+  const hubB = await hubWith({ leaseMs });
+  const a = queueOf(hubA, node.target, leaseMs);
+  const b = queueOf(hubB, node.target, leaseMs);
+  const id = a.create(copyOf(2)).id;
+  await until(() => node.calls.includes("copy /f1"), "item 1 in flight");
+  // hub A dies here: no tick, no release
+  await nap(leaseMs + 100);
+  await finish(b, id);
+  assert.equal(node.calls.filter((c) => c === "copy /f1").length, 1, "item 1 was not copied twice");
+  assert.equal(node.calls.filter((c) => c === "copy /f2").length, 1);
+  assert.equal(b.get(id)?.items?.[0]?.state, "failed"); // the destination may be half written: reported, not repeated
+});
+
+test("postgres: writes queued before the fence closed wait for it to open", { skip }, async () => {
+  await postgres.reset();
+  const probe = open();
+  const gate = { open: true, allowsWrites() { return this.open; } };
+  const a = await hubWith({ leaseMs: 5000, gate, flushMs: 150 });
+  const state = async () => (await probe.query<{ id: string; cancel: number }>("SELECT id, cancel FROM filedeck.hub_jobs ORDER BY id")).rows;
+  a.jobs.put(row("j1", "hub-a"));
+  await a.jobs.settle?.();
+  assert.equal(a.jobs.put(row("j2", "hub-a")), true); // queued
+  assert.equal(a.jobs.setCancel("j1", "ops"), true); // queued
+  gate.open = false; // the fence closes before the flush timer fires
+  await nap(400); // the timer fired and found a closed gate
+  assert.equal(await a.jobs.settle?.(), false);
+  assert.deepEqual(await state(), [{ id: "j1", cancel: 0 }], "nothing reached the database");
+  assert.equal(a.jobs.get("j2", "ops")?.id, "j2", "the copy keeps the write");
+  // a refresh does not flush it either
+  await a.jobs.refresh?.();
+  assert.deepEqual(await state(), [{ id: "j1", cancel: 0 }]);
+  gate.open = true;
+  assert.equal(await a.jobs.settle?.(), true);
+  assert.deepEqual(await state(), [{ id: "j1", cancel: 1 }, { id: "j2", cancel: 0 }]);
+});
+
+test("postgres: a dropped write is logged although a retry message came a moment before", { skip }, async () => {
+  await postgres.reset();
+  const messages: string[] = [];
+  const cut = flaky(open());
+  const a = await hubWith({ leaseMs: 5000, db: cut.db, log: (m) => messages.push(m) });
+  cut.state.down = true;
+  a.jobs.put(row("j1", "hub-a"));
+  assert.equal(await a.jobs.settle?.(), false);
+  cut.state.down = false;
+  // a state that the database refuses for good (a text that holds a NUL byte)
+  a.jobs.put({ ...row("j2", "hub-a"), title: "bad\0title" });
+  await a.jobs.settle?.();
+  assert.ok(messages.some((m) => /tried again/.test(m)));
+  assert.ok(messages.some((m) => /dropped/.test(m)), messages.join("\n"));
+});
+
+test("postgres: a stale owner cannot bring back a row that was pruned", { skip }, async () => {
+  await postgres.reset();
+  const probe = open();
+  const a = await hubWith({ leaseMs: 5000 });
+  a.jobs.put(row("j1", "hub-a"));
+  await a.jobs.settle?.();
+  await probe.query("DELETE FROM filedeck.hub_jobs WHERE id = 'j1'"); // another hub finished the job and pruned it
+  a.jobs.beatAll("hub-a", [{ id: "j1", view: "{}" }], Date.now());
+  assert.equal(await a.jobs.settle?.(), true);
+  assert.equal((await probe.query("SELECT id FROM filedeck.hub_jobs")).rows.length, 0);
+});
+
+test("postgres: a database that does not answer does not hold the routes or the tick", { skip }, async () => {
+  await postgres.reset();
+  const leaseMs = 500;
+  let hold!: () => void;
+  const held = new Promise<void>((r) => (hold = r));
+  const node = fakeNode((_o, p, n) => (p === "/f2" && n === 1 ? held : undefined));
+  const cut = flaky(open());
+  const hubA = await hubWith({ leaseMs, db: cut.db, queryMs: 20_000 });
+  const cold = flaky(open());
+  const hubC = await hubWith({ leaseMs, db: cold.db, queryMs: 20_000 }); // never loaded the table
+  const app = new Hono();
+  const queue = registerOps(app, new Map([["N", node.target]]), () => false, { store: hubA.jobs, leaseMs, tickMs: 3_600_000 });
+  const coldApp = new Hono();
+  registerOps(coldApp, new Map([["N", node.target]]), () => false, { store: hubC.jobs, leaseMs, tickMs: 3_600_000 });
+  const id = queue.create(rm(4)).id;
+  await until(() => node.calls.includes("delete /f2"), "item 2 in flight");
+  await queue.tick();
+  assert.equal(await hubA.jobs.settle?.(), true);
+  cut.state.hang = true;
+  cold.state.hang = true;
+  // the routes answer within the limit of the route, from the copy that the hub holds
+  let t0 = Date.now();
+  const list = await app.request("/api/ops/jobs");
+  assert.equal(list.status, 200);
+  assert.deepEqual(((await list.json()) as { jobs: OpView[] }).jobs.map((j) => j.id), [id]);
+  assert.ok(Date.now() - t0 < 5000, `the list took ${Date.now() - t0} ms`);
+  t0 = Date.now();
+  assert.equal((await app.request(`/api/ops/jobs/${id}`)).status, 200);
+  assert.ok(Date.now() - t0 < 5000);
+  // a hub with no copy answers 503, which the client may try again
+  t0 = Date.now();
+  const busy = await coldApp.request("/api/ops/jobs");
+  assert.equal(busy.status, 503);
+  assert.ok(busy.headers.get("retry-after"));
+  assert.ok(Date.now() - t0 < 5000);
+  // the tick waits for the database, and the next tick still ends the jobs of a hub that cannot renew its lease
+  const first = queue.tick();
+  await nap(leaseMs * 0.8 + 100);
+  void queue.tick();
+  hold();
+  await nap(150);
+  assert.equal(hubA.jobs.leaseHeld?.(1), false);
+  assert.equal(node.calls.filter((c) => c === "delete /f3").length, 0, "no new item after the lease stopped");
+  await first; // the tick ends at its own limit
+  cut.release();
+  cold.release();
+  cut.state.hang = false;
+  cold.state.hang = false;
+});
+
+test("postgres: an account never reads a job of another account through the other hub", { skip }, async () => {
+  await postgres.reset();
+  let hold!: () => void;
+  const held = new Promise<void>((r) => (hold = r));
+  const node = fakeNode((_o, p) => (p === "/f1" ? held : undefined));
+  const hubA = await hubWith({ leaseMs: 30_000 });
+  const hubB = await hubWith({ leaseMs: 30_000 });
+  const mk = (hub: Hub) => {
+    const app = new Hono();
+    return { app, queue: registerOps(app, new Map([["N", node.target]]), () => false, { store: hub.jobs, leaseMs: 30_000, tickMs: 3_600_000 }) };
+  };
+  const a = mk(hubA);
+  const b = mk(hubB);
+  const alice: Identity = { kind: "sys", name: "alice", admin: false, epoch: 1 };
+  const bob: Identity = { kind: "sys", name: "bob", admin: false, epoch: 1 };
+  const id = runAs(alice, () => a.queue.create(rm(2), alice)).id;
+  await hubA.jobs.settle?.();
+  const get = (who: Identity, path: string, method = "GET") => runAs(who, async () => b.app.request(path, { method }));
+  assert.equal((await get(alice, `/api/ops/jobs/${id}`)).status, 200);
+  for (const [path, method] of [[`/api/ops/jobs/${id}`, "GET"], [`/api/ops/jobs/${id}/cancel`, "POST"], [`/api/ops/jobs/${id}/pause`, "POST"]] as const) {
+    assert.equal((await get(bob, path, method)).status, 404, `${method} ${path}`);
+  }
+  assert.deepEqual(((await (await get(bob, "/api/ops/jobs")).json()) as { jobs: OpView[] }).jobs, []);
+  assert.equal((await (await get(alice, "/api/ops/jobs")).json() as { jobs: OpView[] }).jobs.length, 1);
+  hold();
+  await finish(a.queue, id);
 });

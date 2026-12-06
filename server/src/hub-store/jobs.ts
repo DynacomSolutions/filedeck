@@ -22,8 +22,8 @@ export interface HubJobStore extends Pick<JobStore,
   claim(id: string, from: string, beat: number, me: string, now: number): Awaitable<boolean>;
   /** Load the shared state, after the queued writes. Skipped when the state is newer than `maxAgeMs`. SQLite has nothing to load. */
   refresh?(maxAgeMs?: number): Promise<void>;
-  /** Wait for the queued writes. */
-  settle?(): Promise<void>;
+  /** Wait for the queued writes. True when the shared store holds all of them; false while a write waits (database down or fence closed). */
+  settle?(): Promise<boolean>;
   /** False when the fence closed the store for writes. */
   allowsWrites?(): boolean;
   /**

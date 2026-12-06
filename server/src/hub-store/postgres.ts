@@ -30,8 +30,16 @@ export class PostgresCommitUnconfirmed extends Error {
   }
 }
 
-export function createPostgresDatabase(connection: PostgresConnection): PostgresDatabase {
-  const pool = new pg.Pool(connection.poolOptions());
+export interface PostgresLimits {
+  /** Cancel a statement (server side) and give up waiting for a reply (client side) after this long. */
+  queryTimeoutMs?: number;
+}
+
+export function createPostgresDatabase(connection: PostgresConnection, limits: PostgresLimits = {}): PostgresDatabase {
+  const pool = new pg.Pool({
+    ...connection.poolOptions(),
+    ...(limits.queryTimeoutMs ? { query_timeout: limits.queryTimeoutMs, statement_timeout: limits.queryTimeoutMs } : {}),
+  });
   // pg evicts an idle client on an error. A later query checks the current connection.
   pool.on("error", () => {});
   const session = (client: PoolClient | pg.Pool): PostgresSession => ({

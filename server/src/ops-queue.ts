@@ -183,6 +183,16 @@ const STATE = { p: "pending", r: "running", d: "done", s: "skipped", f: "failed"
 const MAX_PARAMS_BYTES = 8 * 1024 * 1024;
 const live = (s: string) => s === "queued" || s === "running";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** The longest that a request or a tick waits for the shared store to load. A store that does not answer cannot hold them. */
+const READ_LIMIT_MS = 3000;
+/** Wait for `p`, but not longer than `ms`. The work itself goes on (the store has its own limit). */
+const within = <T>(p: Promise<T> | undefined, ms: number): Promise<T | undefined> => {
+  if (!p) return Promise.resolve(undefined);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("the shared store did not answer in time")), ms); timer.unref(); });
+  p.catch(() => undefined);
+  return Promise.race([p, late]).finally(() => clearTimeout(timer));
+};
 const INTERRUPTED = "Interrupted by a restart; the destination may be incomplete";
 
 function itemsOf(spec: OpSpec): ItemView[] {
@@ -569,13 +579,54 @@ export class OpQueue {
     this.jobs.delete(j.id);
   }
 
-  /** Load the shared state before a read, unless it is newer than `maxAgeMs`. A store in a file has nothing to load; a database that fails leaves the last state. */
-  async fresh(maxAgeMs = 0): Promise<void> {
+  /**
+   * Load the shared state before a read, unless it is newer than `maxAgeMs`. A store in a file has nothing to load. A database that fails or
+   * does not answer within `limitMs` leaves the last state. True when the state is current, or when the store has nothing to load.
+   */
+  async fresh(maxAgeMs = 0, limitMs = READ_LIMIT_MS): Promise<boolean> {
     try {
-      await this.d.shared?.store.refresh?.(maxAgeMs);
+      await within(this.d.shared?.store.refresh?.(maxAgeMs), limitMs);
+      return true;
     } catch {
-      /* the last known state is shown */
+      return false; // the last known state is shown
     }
+  }
+
+  /** Whether this hub holds a copy of the shared state to answer from (a store in a file always does). */
+  hasCopy(): boolean {
+    const sh = this.d.shared;
+    return !sh || sh.store.liveCount(SCOPE) >= 0;
+  }
+
+  /** False when this hub cannot renew its lease any longer: another hub may own its jobs, so it starts nothing and sends no request. */
+  private leaseOk(): boolean {
+    return this.d.shared?.store.leaseHeld?.(1) !== false;
+  }
+
+  /** Stop every live job of this hub at once. The lease is over, so another hub may adopt them. */
+  private stopStale(store: HubJobStore) {
+    const held = [...this.jobs.values()].filter((j) => live(j.state) && !j.lost);
+    if (!held.length || store.leaseHeld?.(held.length) !== false) return;
+    for (const j of held) {
+      this.drop(j);
+      j.abort.abort();
+      j.gate?.open();
+    }
+  }
+
+  /**
+   * Wait until the shared store holds every queued write, before an item does work that cannot be undone. A hub that takes the work up
+   * again after a crash must find the "running" mark, or it copies the item twice. A queue in a file has written it already.
+   */
+  private async durable(j: Job) {
+    const store = this.d.shared?.store;
+    if (!store?.settle) return;
+    while (!(await store.settle())) {
+      if (!this.leaseOk()) this.stopStale(store);
+      if (j.abort.signal.aborted || j.lost || this.stopping) throw new Aborted();
+      await sleep(this.d.shared?.tickMs ? Math.min(250, this.d.shared.tickMs) : 250);
+    }
+    if (j.abort.signal.aborted || j.lost || this.stopping) throw new Aborted();
   }
 
   /** Whether this hub knows the job, as its own or as a row of the shared store. */
@@ -603,18 +654,13 @@ export class OpQueue {
     if (!sh) return;
     const store = sh.store;
     if (!store.refresh) return this.round(sh);
+    // A hub that cannot renew its lease must stop at once: another hub may own its jobs by now, and none may run twice.
+    // This runs on every tick, also while an earlier round still waits for a database that does not answer.
+    this.stopStale(store);
     return (this.ticking ??= (async () => {
       try {
-        // A hub that cannot renew its lease must stop at once: another hub may own its jobs by now, and none may run twice.
-        const held = [...this.jobs.values()].filter((j) => live(j.state) && !j.lost);
-        if (held.length && store.leaseHeld?.(held.length) === false) {
-          for (const j of held) {
-            this.drop(j);
-            j.abort.abort();
-            j.gate?.open();
-          }
-        }
-        await store.refresh!();
+        await within(store.refresh!(), READ_LIMIT_MS);
+        this.stopStale(store);
         if (!this.stopping) await this.round(sh);
       } catch {
         /* try again next tick */
@@ -908,6 +954,10 @@ export class OpQueue {
         let release: (() => void) | undefined;
         for (;;) {
           if (j.abort.signal.aborted || j.lost) throw new Aborted();
+          if (!this.leaseOk()) {
+            this.stopStale(this.d.shared!.store);
+            throw new Aborted();
+          }
           if (!this.writable()) {
             await this.checkFence(j);
             continue;
@@ -1104,7 +1154,10 @@ export class OpQueue {
       const iv = j.items[i]!;
       if (iv.state !== "pending") continue;
       iv.state = "running";
-      if (s.kind === "copy") this.save(j);
+      if (s.kind === "copy") {
+        this.save(j);
+        await this.durable(j);
+      }
       try {
         if (s.kind === "mkdir") {
           j.progress.current = `mkdir ${s.path}`;
@@ -1174,6 +1227,7 @@ export class OpQueue {
       j.progress.current = it.path;
       this.save(j); // a restart must find this item in flight: its destination may be half written
       const before = j.progress.bytes;
+      await this.durable(j); // the mark is in the shared store before the first file changes
       try {
         const r = await this.copyOne(j, ctx, it, spec.dst, { overwrite: false, preserveTimes, move: spec.op === "move" }, iv);
         iv.state = r === "skipped" ? "skipped" : "done";
