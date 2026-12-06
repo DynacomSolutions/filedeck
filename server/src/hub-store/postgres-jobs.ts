@@ -68,6 +68,8 @@ export class PostgresJobStore implements HubJobStore {
   private lostIds = new Set<string>();
   /** Rows that were in the copy and are gone from the table (pruned, deleted by a peer): a late write of a finished job must not bring one back. */
   private gone = new Set<string>();
+  /** New jobs of this hub whose insert committed: id and the moment (monotonic) that the commit returned. A read that began before it may not show the row. */
+  private inserted = new Map<string, number>();
   private puts = new Map<string, { row: Put; version: number }>();
   private ops: Op[] = [];
   private version = 0;
@@ -276,6 +278,7 @@ export class PostgresJobStore implements HubJobStore {
       this.puts.delete(id);
       this.remember(this.gone, id);
       this.renewedAt.delete(id);
+      this.inserted.delete(id);
     }
     this.op("DELETE FROM filedeck.hub_jobs WHERE id = $1 AND scope = $2", [id, scope], id);
   }
@@ -290,6 +293,10 @@ export class PostgresJobStore implements HubJobStore {
         this.rows.delete(r.id);
         this.puts.delete(r.id);
         this.remember(this.gone, r.id);
+        // the row leaves the copy: its clock entry (a job that stopStale dropped, or that a peer took and finished) leaves with it
+        this.renewedAt.delete(r.id);
+        this.lostIds.delete(r.id);
+        this.inserted.delete(r.id);
       }
     });
     this.op(`DELETE FROM filedeck.hub_jobs WHERE scope = $1 AND finished_at IS NOT NULL AND (finished_at < $2 OR id NOT IN
@@ -380,7 +387,10 @@ export class PostgresJobStore implements HubJobStore {
     // The fence closed: what is queued stays queued, and it goes out when the gate opens.
     if (!this.canWrite()) return false;
     const done = (written: Map<string, number>, count: number) => {
+      const committed = performance.now();
       for (const [id, version] of written) {
+        const sent = puts.find(([pid]) => pid === id)?.[1].row;
+        if (sent?.create && live(sent.state)) this.inserted.set(id, committed);
         const kept = this.puts.get(id);
         if (!kept) continue;
         // the job is stored now: a later write of it only updates
@@ -482,6 +492,7 @@ export class PostgresJobStore implements HubJobStore {
     if (this.loaded && Date.now() - this.loadedAt < maxAgeMs) return Promise.resolve();
     return (this.refreshing ??= (async () => {
       await this.flush();
+      const began = performance.now();
       const { rows } = await this.bounded(() => this.db.query<DbRow>(`SELECT ${COLUMNS} FROM filedeck.hub_jobs`, undefined, this.limits()));
       const next = new Map<string, Row>();
       for (const r of rows) {
@@ -495,7 +506,19 @@ export class PostgresJobStore implements HubJobStore {
         const db = next.get(id);
         if (!db || db.owner === row.owner) next.set(id, { ...(db ?? { cancel: 0, seen_at: 0, expired: false }), ...row, params: row.params ?? db?.params ?? null });
       }
-      for (const id of this.rows.keys()) if (!next.has(id)) this.remember(this.gone, id);
+      for (const [id, at] of this.inserted) if (at < began) this.inserted.delete(id);
+      for (const [id, old] of this.rows) {
+        if (next.has(id)) continue;
+        // A new job of this hub whose insert committed after this read began is not in the read yet: it is not gone.
+        // A finished write of it must still reach the table (else the row stays running, and a peer runs the job again).
+        if (live(old.state) && this.inserted.has(id)) continue;
+        this.remember(this.gone, id);
+      }
+      // a clock entry of a job that left the copy, or that is no longer live in the table, is of no use
+      for (const id of this.renewedAt.keys()) {
+        const row = next.get(id);
+        if (row ? !live(row.state) : !this.inserted.has(id)) this.renewedAt.delete(id);
+      }
       this.rows = next;
       this.loaded = true;
       // a read shows the table; it does not renew a lease

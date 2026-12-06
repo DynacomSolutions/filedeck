@@ -5,7 +5,7 @@ import { loadPostgresConnection } from "../../src/config.ts";
 import { migrateHubStore } from "../../src/hub-store/migrate.ts";
 import { PostgresJobStore } from "../../src/hub-store/postgres-jobs.ts";
 import { PostgresPushStore } from "../../src/hub-store/postgres-push.ts";
-import { createPostgresDatabase, type PostgresDatabase } from "../../src/hub-store/postgres.ts";
+import { createPostgresDatabase, type PostgresCallLimits, type PostgresDatabase } from "../../src/hub-store/postgres.ts";
 import { SqliteWriteUnavailable } from "../../src/hub-store/sqlite-fence.ts";
 import { registerOps } from "../../src/ops-routes.ts";
 import type { OpSpec, OpView } from "../../src/ops-queue.ts";
@@ -652,6 +652,79 @@ test("postgres: a finished job that a peer pruned is not brought back by a late 
   assert.equal(a.jobs.put({ ...row("j2", "hub-a"), state: "done", finished_at: Date.now(), params: "" }), true);
   await a.jobs.settle?.();
   assert.deepEqual((await probe.query("SELECT id FROM filedeck.hub_jobs")).rows, [{ id: "j2" }]);
+});
+
+/** A database whose next read of the jobs table takes its snapshot now and answers only when `release` runs. */
+function slowRead(db: PostgresDatabase) {
+  const state: { snapshot?: Promise<unknown>; release?: () => void; armed: boolean } = { armed: false };
+  const wrapped: PostgresDatabase = {
+    ...db,
+    query: (async (sql: string, values?: unknown[], limits?: PostgresCallLimits) => {
+      if (!state.armed || !/^\s*SELECT/i.test(sql) || !/FROM filedeck\.hub_jobs\s*$/.test(sql.trim())) return db.query(sql, values, limits);
+      state.armed = false;
+      const result = await db.query(sql, values, limits); // the snapshot is taken here
+      await new Promise<void>((resolve) => { state.release = resolve; });
+      return result;
+    }) as PostgresDatabase["query"],
+    transaction: (run, signal, limits) => db.transaction(run, signal, limits),
+    close: () => db.close(),
+  };
+  return { db: wrapped, state };
+}
+
+test("postgres: a job that is made while a read runs and finishes before the next tick ends done, not running", { skip }, async () => {
+  await postgres.reset();
+  const probe = open();
+  const slow = slowRead(open());
+  const a = await hubWith({ leaseMs: 5000, db: slow.db });
+  slow.state.armed = true;
+  const reading = a.jobs.refresh?.(); // the read starts before the job exists
+  await until(() => slow.state.release !== undefined, "the read to start");
+  a.jobs.put(row("j1", "hub-a"));
+  assert.equal(await a.jobs.settle?.(), true); // the insert commits while the read waits
+  slow.state.release!();
+  await reading;
+  // the job finishes before the next tick saves it again
+  assert.equal(a.jobs.put({ ...row("j1", "hub-a"), state: "done", finished_at: Date.now(), params: "" }), true);
+  assert.equal(await a.jobs.settle?.(), true);
+  assert.deepEqual((await probe.query("SELECT state, owner FROM filedeck.hub_jobs WHERE id = 'j1'")).rows, [{ state: "done", owner: "hub-a" }]);
+});
+
+test("postgres: a finished job whose row a peer pruned is not brought back, also after a read that began later", { skip }, async () => {
+  await postgres.reset();
+  const probe = open();
+  const a = await hubWith({ leaseMs: 5000 });
+  a.jobs.put(row("j1", "hub-a"));
+  await a.jobs.settle?.();
+  await nap(5);
+  await probe.query("DELETE FROM filedeck.hub_jobs WHERE id = 'j1'"); // a peer pruned the row
+  await a.jobs.refresh?.(); // the read began after the insert committed: the row is gone, not late
+  assert.equal(a.jobs.put({ ...row("j1", "hub-a"), state: "done", finished_at: Date.now(), params: "" }), true);
+  assert.equal(await a.jobs.settle?.(), true);
+  assert.equal((await probe.query("SELECT id FROM filedeck.hub_jobs")).rows.length, 0);
+});
+
+test("postgres: the lease clock of a job that left the copy is dropped", { skip }, async () => {
+  await postgres.reset();
+  const probe = open();
+  const a = await hubWith({ leaseMs: 5000 });
+  const clock = (a.jobs as unknown as { renewedAt: Map<string, number> }).renewedAt;
+  a.jobs.put(row("j1", "hub-a"));
+  a.jobs.put(row("j2", "hub-a"));
+  await a.jobs.settle?.();
+  assert.deepEqual([...clock.keys()].sort(), ["j1", "j2"]);
+  // a peer took j1 and finished it, and pruned j2
+  await probe.query("UPDATE filedeck.hub_jobs SET owner = 'hub-b', state = 'done', finished_at = $1 WHERE id = 'j1'", [Date.now()]);
+  await probe.query("DELETE FROM filedeck.hub_jobs WHERE id = 'j2'");
+  await nap(5);
+  await a.jobs.refresh?.();
+  assert.deepEqual([...clock.keys()], []);
+  // prune clears the entry of a row that it drops too
+  a.jobs.put(row("j3", "hub-a"));
+  await a.jobs.settle?.();
+  (a.jobs as unknown as { rows: Map<string, { finished_at: number | null }> }).rows.get("j3")!.finished_at = 1; // as a peer showed it
+  a.jobs.prune("ops", 0, Date.now());
+  assert.deepEqual([...clock.keys()], []);
 });
 
 test("postgres: a stale owner clears no request and releases no row", { skip }, async () => {
