@@ -30,6 +30,7 @@ use crate::watch::WatchState;
 pub struct Options {
     /// the folder served as `/`
     pub root: String,
+    pub mounts: fd_fs::MountSource,
     /// a stored folder is reused while its inode and mtime match and it was read less than this long ago
     pub ttl_ms: i64,
     /// cap on the entries of one answer
@@ -46,6 +47,7 @@ impl Options {
     pub fn new(root: impl Into<String>) -> Self {
         Self {
             root: root.into(),
+            mounts: fd_fs::MountSource { table: None },
             ttl_ms: 30 * 60_000,
             max_entries: 500_000,
             commit_chunk: 5000,

@@ -56,6 +56,10 @@ impl Sizes {
     /// Open the store named by the settings. A store that cannot be opened at all leaves `None`: the size routes then say so.
     pub fn open(config: &Config) -> Option<Arc<Self>> {
         let mut o = Options::new(config.root.clone());
+        let mounts = MountSource {
+            table: config.proc_mounts.clone(),
+        };
+        o.mounts = mounts.clone();
         o.ttl_ms = i64::try_from(config.index_revalidate_ms).unwrap_or(i64::MAX);
         o.max_entries = config.walk_max_entries;
         let file = config
@@ -70,9 +74,7 @@ impl Sizes {
             runs: Mutex::new(HashMap::new()),
             refreshing: Mutex::new(HashSet::new()),
             root: config.root.clone(),
-            mounts: MountSource {
-                table: config.proc_mounts.clone(),
-            },
+            mounts,
             kubelet_pods_dir: config.kubelet_pods_dir.clone(),
             du_wait_ms: config.du_wait_ms,
             refresh_max: config.job_concurrency.max(1),

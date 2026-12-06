@@ -178,6 +178,17 @@ pub struct Ctl {
     pub progress: Arc<Progress>,
     #[cfg(test)]
     timeout_at: Option<String>,
+    #[cfg(test)]
+    device_at: Option<fn(&str, u64) -> u64>,
+}
+
+impl Ctl {
+    fn device(&self, _path: &str, md: &Metadata) -> f64 {
+        let dev = md.dev();
+        #[cfg(test)]
+        let dev = self.device_at.map_or(dev, |device| device(_path, dev));
+        num(dev)
+    }
 }
 
 /// The totals of one folder, as the size job reports them.
@@ -446,7 +457,7 @@ impl Store {
             ..Mode::scan(false, 0)
         };
         let _active = self.begin_walk(p);
-        let mut walker = Walker::new(self, ctl, p, &st, mode);
+        let mut walker = Walker::new(self, ctl, p, mode, policy);
         match walker.run(&real, &st) {
             Ok(root) => {
                 let read = walker.read;
@@ -499,7 +510,8 @@ impl Store {
     ) -> Result<(Row, Done), StoreError> {
         // busy until it ends: a folder that is being read is never vouched for
         let _active = self.begin_walk(virtual_path);
-        let mut w = Walker::new(self, ctl, virtual_path, st, mode);
+        let policy = FillMountPolicy::read(&self.opts.root, &self.opts.mounts, "");
+        let mut w = Walker::new(self, ctl, virtual_path, mode, &policy);
         let root = w.run(real, st)?;
         Ok((
             root,
@@ -525,7 +537,6 @@ struct Walker<'a> {
     s: &'a Store,
     ctl: &'a Ctl,
     virtual_path: String,
-    dev: f64,
     fresh: bool,
     /// when the scan began, unless it began too long ago to trust its own rows
     since: Option<i64>,
@@ -552,6 +563,7 @@ struct Walker<'a> {
     paused: Duration,
     start_marks: Vec<(String, i64)>,
     mode: Mode<'a>,
+    policy: &'a FillMountPolicy,
     mounts: MountRefresh,
     batch: (usize, Instant),
     /// the time the watcher became ready when the walk began (`i64::MAX` without a watcher)
@@ -561,7 +573,13 @@ struct Walker<'a> {
 }
 
 impl<'a> Walker<'a> {
-    fn new(s: &'a Store, ctl: &'a Ctl, virtual_path: &str, st: &Metadata, mode: Mode<'a>) -> Self {
+    fn new(
+        s: &'a Store,
+        ctl: &'a Ctl,
+        virtual_path: &str,
+        mode: Mode<'a>,
+        policy: &'a FillMountPolicy,
+    ) -> Self {
         let (fresh, since) = (mode.fresh, mode.since);
         let real_now = now_ms();
         let since = (since > 0 && real_now - since < RESUME_MAX_MS).then_some(since);
@@ -580,7 +598,6 @@ impl<'a> Walker<'a> {
             s,
             ctl,
             virtual_path: virtual_path.to_owned(),
-            dev: num(st.dev()),
             fresh,
             since,
             now,
@@ -605,6 +622,7 @@ impl<'a> Walker<'a> {
             paused: Duration::ZERO,
             start_marks,
             mode,
+            policy,
             mounts: MountRefresh::default(),
             batch: (0, Instant::now()),
             ready0: s.ready_at(),
@@ -789,7 +807,7 @@ impl<'a> Walker<'a> {
                 if n.touch {
                     Item {
                         path: n.row.path.clone(),
-                        dev: self.mode.automatic.is_none().then_some(n.row.dev),
+                        dev: None,
                         touch: Some(n.row.seen_at),
                         purge: None,
                         mounts: None,
@@ -798,7 +816,9 @@ impl<'a> Walker<'a> {
                 } else {
                     Item {
                         path: n.row.path.clone(),
-                        dev: self.mode.automatic.is_none().then_some(n.row.dev),
+                        dev: (self.mode.automatic.is_none()
+                            && !self.policy.same_subvolume_mount(&n.row.path, &n.row.path))
+                        .then_some(n.row.dev),
                         touch: None,
                         purge: n.purge.then_some(n.row.seen_at),
                         mounts: (!n.reused).then(|| n.mnts.clone()),
@@ -947,7 +967,7 @@ impl<'a> Walker<'a> {
             cur.clone_from(&c.virtual_path);
         }
         let ino = num(c.md.ino());
-        let dev = num(c.md.dev());
+        let dev = self.ctl.device(&c.virtual_path, &c.md);
         let stored = match c.stored {
             Some(s) => Some(s),
             None => self.s.get_with_kids(&c.virtual_path)?,
@@ -1011,7 +1031,7 @@ impl<'a> Walker<'a> {
                 (!self.fresh || s.scanned_at >= since)
                     && !(is_root && self.mode.force)
                     && (s.ino - ino).abs() < f64::EPSILON
-                    && (s.dev - self.dev).abs() < f64::EPSILON
+                    && (s.dev - dev).abs() < f64::EPSILON
                     && (s.mtime_ms - mtime_ms(&c.md)).abs() < f64::EPSILON
                     && (!self.mode.whole() || s.own.mounts == 0 && s.own.errors == 0)
                     && s.scanned_at > 0
@@ -1031,18 +1051,22 @@ impl<'a> Walker<'a> {
             let mut more = st.own.dirs - st.own.mounts > 0;
             while reusable && more {
                 self.canceled()?;
-                let page = self.s.kid_page(&c.virtual_path, self.dev, &after, PAGE)?;
+                let page = self.s.kid_page(&c.virtual_path, dev, &after, PAGE)?;
                 more = i64::try_from(page.len()).unwrap_or(0) == PAGE;
                 if let Some(l) = page.last() {
                     after.clone_from(&l.path);
                 }
                 let stats: Vec<Option<Metadata>> = page
                     .iter()
-                    .map(|k| fs::symlink_metadata(c.real.join(base_name(&k.path))).ok())
+                    .map(|k| {
+                        (!self.policy.is_mountpoint(&k.path))
+                            .then(|| fs::symlink_metadata(c.real.join(base_name(&k.path))).ok())
+                            .flatten()
+                    })
                     .collect();
-                reusable = stats.iter().all(|m| {
+                reusable = page.iter().zip(&stats).all(|(k, m)| {
                     m.as_ref().is_some_and(|m| {
-                        m.is_dir() && (num(m.dev()) - self.dev).abs() < f64::EPSILON
+                        m.is_dir() && (self.ctl.device(&k.path, m) - dev).abs() < f64::EPSILON
                     })
                 });
                 let n = i64::try_from(page.len()).unwrap_or(0);
@@ -1113,6 +1137,9 @@ impl<'a> Walker<'a> {
             partial: false,
         };
         let purge = self.mode.automatic.is_some()
+            || self
+                .policy
+                .same_subvolume_mount(&c.virtual_path, &c.virtual_path)
             || stored_kids > 0
             || stored
                 .as_ref()
@@ -1211,9 +1238,9 @@ impl<'a> Walker<'a> {
                     keep_overlapping_marks(&mut self.start_marks, &v);
                     continue;
                 }
-                if let Some(fill) = self.mode.automatic
-                    && let policy = self.mounts.policy(fill.policy)
-                    && policy.boundary(&v)
+                let policy = self.mounts.policy(self.policy);
+                if policy.is_mountpoint(&v)
+                    || (self.mode.automatic.is_some() && !policy.eligible(&v))
                 {
                     self.incomplete = true;
                     keep_overlapping_marks(&mut self.start_marks, &v);
@@ -1261,9 +1288,10 @@ impl<'a> Walker<'a> {
                 let ft = md.file_type();
                 if ft.is_dir() {
                     own.dirs += 1;
-                    let cross_device = (num(md.dev()) - top.node.row.dev).abs() > f64::EPSILON;
+                    let dev = self.ctl.device(&v, &md);
+                    let cross_device = (dev - top.node.row.dev).abs() > f64::EPSILON;
                     let enter = !cross_device
-                        || self.mode.automatic.is_some_and(|fill| {
+                        || if let Some(fill) = self.mode.automatic {
                             match self.mounts.cross_device(
                                 &self.s.opts.root,
                                 fill.policy,
@@ -1277,16 +1305,16 @@ impl<'a> Walker<'a> {
                                     false
                                 }
                             }
-                        });
+                        } else {
+                            policy.same_subvolume_mount(&top.vpath, &v)
+                        };
                     if !enter {
                         self.incomplete = true;
                         keep_overlapping_marks(&mut self.start_marks, &v);
                         // another filesystem: like du -x, neither entered nor counted
                         own.mounts += 1;
                         if top.node.mnts.len() < MOUNTS_PER_DIR {
-                            top.node
-                                .mnts
-                                .push((virtual_join(&top.vpath, &name), num(md.dev())));
+                            top.node.mnts.push((virtual_join(&top.vpath, &name), dev));
                         }
                     } else {
                         own.disk += disk;
@@ -1298,7 +1326,7 @@ impl<'a> Walker<'a> {
                             && prior.dirty.is_none()
                             && prior.parent == top.vpath
                             && (prior.ino - num(md.ino())).abs() < f64::EPSILON
-                            && (prior.dev - num(md.dev())).abs() < f64::EPSILON
+                            && (prior.dev - dev).abs() < f64::EPSILON
                             && (prior.mtime_ms - mtime_ms(&md)).abs() < f64::EPSILON
                         {
                             top.node.row.tot.add(&prior.tot, 1);
@@ -1347,20 +1375,15 @@ impl<'a> Walker<'a> {
             },
             Cursor::Stored(sc) => loop {
                 self.canceled()?;
+                let Some(top) = self.frames.last() else {
+                    return Ok(None);
+                };
+                let dev = top.node.row.dev;
                 if sc.buf.is_empty() {
                     if sc.done {
                         return Ok(self.end_stored(sc));
                     }
-                    let page = self.s.kid_page(
-                        &self
-                            .frames
-                            .last()
-                            .map(|f| f.node.row.path.clone())
-                            .unwrap_or_default(),
-                        self.dev,
-                        &sc.after,
-                        PAGE,
-                    )?;
+                    let page = self.s.kid_page(&top.vpath, dev, &sc.after, PAGE)?;
                     if i64::try_from(page.len()).unwrap_or(0) < PAGE {
                         sc.done = true;
                     }
@@ -1369,7 +1392,9 @@ impl<'a> Walker<'a> {
                     };
                     sc.after.clone_from(&l.path);
                     for k in page {
-                        let m = fs::symlink_metadata(sc.rpath.join(base_name(&k.path))).ok();
+                        let m = (!self.policy.is_mountpoint(&k.path))
+                            .then(|| fs::symlink_metadata(sc.rpath.join(base_name(&k.path))).ok())
+                            .flatten();
                         sc.buf.push_back((k, m));
                     }
                 }
@@ -1380,7 +1405,7 @@ impl<'a> Walker<'a> {
                 let real = sc.rpath.join(base_name(&k.path));
                 if let Some(md) = m
                     && md.is_dir()
-                    && (num(md.dev()) - self.dev).abs() < f64::EPSILON
+                    && (self.ctl.device(&k.path, &md) - dev).abs() < f64::EPSILON
                 {
                     return Ok(Some(Child {
                         virtual_path: k.path.clone(),
@@ -1440,6 +1465,50 @@ mod tests {
     use crate::Options;
 
     #[test]
+    fn a_fresh_scan_preserves_btrfs_subvolume_totals() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("root");
+        fs::create_dir_all(root.join("data/projects/subvol/nested"))?;
+        fs::write(root.join("data/projects/subvol/nested/file"), b"abc")?;
+        fs::write(
+            dir.path().join("mountinfo"),
+            "1 0 8:1 / / rw - ext4 /dev/root rw\n2 1 0:42 / /data rw - btrfs /dev/data rw\n",
+        )?;
+        let root = root.to_str().ok_or("invalid root")?;
+        let mut opts = Options::new(root);
+        opts.mounts.table = Some(dir.path().join("mounts"));
+        let policy = FillMountPolicy::read(root, &opts.mounts, "");
+        let store = Store::open(None, opts)?;
+        let ctl = Ctl {
+            device_at: Some(|path, dev| {
+                if crate::vpath::at_or_below(path, "/data/projects/subvol") {
+                    dev + 1
+                } else {
+                    dev
+                }
+            }),
+            ..Ctl::default()
+        };
+        let fill = store
+            .scan_fill(
+                "/data",
+                &ctl,
+                FillScan {
+                    policy: &policy,
+                    expected: policy.mount("/data"),
+                    repair: None,
+                    foreground_running: &|| false,
+                    resume: &mut FillResume::default(),
+                },
+            )?
+            .ok_or("missing fill")?;
+        let fresh = store.scan_read("/data", &ctl, true, 0)?;
+        assert_eq!(fill.res.bytes, 3);
+        assert_eq!(fill.res, fresh.res);
+        Ok(())
+    }
+
+    #[test]
     fn a_mount_discovered_during_the_walk_is_never_opened() -> Result<(), Box<dyn std::error::Error>>
     {
         for table_available in [true, false] {
@@ -1466,7 +1535,7 @@ mod tests {
                 }),
                 ..Mode::scan(false, 0)
             };
-            let mut walker = Walker::new(&store, &ctl, "/ordinary", &md, mode);
+            let mut walker = Walker::new(&store, &ctl, "/ordinary", mode, &policy);
             walker.open_in(
                 Child {
                     virtual_path: "/ordinary".into(),
@@ -1581,7 +1650,7 @@ mod tests {
             ..Mode::scan(false, 0)
         };
         let ctl = Ctl::default();
-        let mut walker = Walker::new(&store, &ctl, "/", &fs::metadata(root)?, mode);
+        let mut walker = Walker::new(&store, &ctl, "/", mode, &policy);
         walker.batch.0 = 128;
         walker.checkpoint()?;
         assert!(!foreground.load(Ordering::Relaxed));
