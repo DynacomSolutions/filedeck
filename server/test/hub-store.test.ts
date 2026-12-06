@@ -13,7 +13,7 @@ import pg from "pg";
 import { loadConfig, loadPostgresConnection } from "../src/config.ts";
 import { createHubStore } from "../src/hub-store/index.ts";
 import { migrateHubStore } from "../src/hub-store/migrate.ts";
-import { checkPostgresSchema, createPostgresDatabase, type PostgresDatabase, type PostgresSession } from "../src/hub-store/postgres.ts";
+import { checkPostgresSchema, createPostgresDatabase, openPostgresRuntime, type PostgresDatabase, type PostgresSession } from "../src/hub-store/postgres.ts";
 import { authChangeTransaction } from "../src/hub-store/postgres-auth.ts";
 import { migrations, MIGRATION_LOCK } from "../src/hub-store/schema.ts";
 import { createHub } from "../src/hub.ts";
@@ -77,6 +77,21 @@ test("Postgres accepts verified TLS from a URL file and rejects weaker settings"
   assert.throws(() => loadConfig({ ...env, FILEDECK_POSTGRES_URL: postgresUrl }), /Set only one/);
   assert.throws(() => loadConfig({ ...env, FILEDECK_POSTGRES_CA_FILE: file("url") }), /PEM CA certificate/);
   assert.throws(() => createHub(config), /Postgres hub stores are not installed/);
+});
+
+test("Postgres startup reports an unsupported major version before checking grants", async (t) => {
+  const calls: string[] = [];
+  t.mock.method(pg.Pool.prototype, "query", async (sql: string) => {
+    calls.push(sql);
+    return { rows: [{ major: 18 }] };
+  });
+  const file = fixture(t);
+  writeFileSync(file("ca.pem"), rootCertificates[0]!);
+  const connection = loadPostgresConnection({
+    FILEDECK_POSTGRES_URL: postgresUrl, FILEDECK_POSTGRES_CA_FILE: file("ca.pem"),
+  });
+  await assert.rejects(openPostgresRuntime(connection), /PostgreSQL major version 18 is not supported, supported: 17/);
+  assert.deepEqual(calls, ["SELECT current_setting('server_version_num')::integer / 10000 AS major"]);
 });
 
 test("Postgres checks credential and CA descriptors and accepts projected Secret files", (t) => {

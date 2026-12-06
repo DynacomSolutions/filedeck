@@ -223,8 +223,7 @@ async function checkPostgresGrants(session: PostgresSession): Promise<void> {
       SELECT 'pg_type'::regclass, t.oid, 0, coalesce(t.typacl, acldefault('T', t.typowner)), 'USAGE'
       FROM pg_type t WHERE t.typnamespace IN (SELECT oid FROM system_namespaces)
     )
-    SELECT current_setting('server_version_num')::integer / 10000 = 17
-    AND (${routineGrantDigest}) = $3
+    SELECT (${routineGrantDigest}) = $3
     AND has_schema_privilege('filedeck', 'USAGE') AND NOT EXISTS (
       SELECT FROM expected e FULL JOIN objects o USING (name, sequence)
       WHERE o.oid IS NULL OR CASE WHEN o.sequence THEN EXISTS (
@@ -313,6 +312,13 @@ async function checkPostgresGrants(session: PostgresSession): Promise<void> {
 export async function openPostgresRuntime(connection: PostgresConnection): Promise<PostgresDatabase> {
   const database = createPostgresDatabase(connection);
   try {
+    const supportedMajor = 17;
+    const { rows: [version] } = await database.query<{ major: number }>(
+      "SELECT current_setting('server_version_num')::integer / 10000 AS major",
+    );
+    if (version?.major !== supportedMajor) {
+      throw new Error(`PostgreSQL major version ${version?.major ?? "unknown"} is not supported, supported: ${supportedMajor}`);
+    }
     await checkPostgresSchema(database);
     await checkPostgresGrants(database);
     return database;
