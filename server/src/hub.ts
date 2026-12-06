@@ -788,8 +788,8 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   // more metric lines, added by parts of the hub that start later (the MCP server)
   const extraMetrics: (() => string[])[] = [() => diskHistory.metricLines(nodeNames), () => diskSampler.metricLines()];
   const metrics = new Hono().get("/metrics", async (c) => c.text([...(await health.lines()), ...groupIO.metricLines(), ...extraMetrics.flatMap((f) => f()), ""].join("\n")));
-  if (cfg.hubMetricsPort) app.get("/metrics", (c) => c.notFound());
-  else app.route("/", metrics);
+  // The hub port never serves /metrics (it is public and the metrics name nodes). They are served only by the metrics app, on FILEDECK_HUB_METRICS_PORT.
+  app.get("/metrics", (c) => c.notFound());
   app.get("/api/info", (c) => {
     c.header("Cache-Control", "no-store");
     return c.json({ mode: "hub", version: APP_VERSION, dotNodeRoutes: true });

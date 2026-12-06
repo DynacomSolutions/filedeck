@@ -635,7 +635,7 @@ Rejection codes to prove: a missing or wrong token gives HTTP 401, a foreign `Or
 
 ## Metrics
 
-The MCP server adds these lines to the hub metrics, on the hub metrics port (`hub.metricsPort`, `FILEDECK_HUB_METRICS_PORT`). Without that setting they are on the hub's HTTP port, as the other hub metrics are.
+The MCP server adds these lines to the hub metrics, on the hub metrics port (`hub.metricsPort`, `FILEDECK_HUB_METRICS_PORT`). Without that setting the hub has no metrics: the hub's HTTP port answers 404 for `/metrics`.
 
 | Name | Type | Labels | Meaning |
 |---|---|---|---|

@@ -308,7 +308,7 @@ test("mount proxy adds sampled alias alerts, omits group alerts and strips the c
   assert.equal(all.status, 200);
   assert.deepEqual((await all.json()).mounts, [{ ...mount(85), ...alias, alert: "high" }, group]);
   assert.equal((await (await hub.request(q("online", "/bind"))).json()).points[0].used, 85);
-  assert.match(await (await hub.request("/metrics")).text(), /filedeck_fs_alert\{[^\n]+\} 1/);
+  assert.match(await (await hub.metrics.request("/metrics")).text(), /filedeck_fs_alert\{[^\n]+\} 1/);
 });
 
 test("internal mount sampling requires the agent token and returns capacity without a user claim", async (t) => {

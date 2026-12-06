@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { blockMs, LoginLimiter } from "../../src/auth/limiter.ts";
+import { addressKey, blockMs, LoginLimiter } from "../../src/auth/limiter.ts";
 import { sessionKey } from "../../src/auth/sessions.ts";
 import { keyFingerprint } from "../../src/auth/sshkey.ts";
 import { loadPostgresConnection } from "../../src/config.ts";
@@ -883,6 +883,68 @@ test("Postgres auth store: accounts, sessions, challenges and rate limits", {
       });
       assert.equal((await migrator.query("SELECT 1 FROM filedeck.rate_limits WHERE rule = 'name' AND subject = 'ha3-held-5'")).rowCount, 1, "the held row stays");
       assert.equal((await migrator.query("SELECT 1 FROM filedeck.rate_limits WHERE rule = 'name' AND subject = 'ha3-held-6'")).rowCount, 0, "other ended keys go");
+      await clean();
+    });
+
+    await t.test("L11: a succeed that holds a reservation row and a reserve that deletes expired reservations do not deadlock", async () => {
+      // Old order: succeed took the reservation row and then the limit rows, and reserve took the limit rows and then the reservation row.
+      // Both reserves use the name "ha3-dl". The first uses address .160 and the second .161. Rows lock in sorted order, so succeed takes
+      // address .160 first and the name row last, and the second reserve takes address .161 and the name row.
+      const first = await a.limits.reserve("ha3-dl", "203.0.113.160", "name");
+      assert.ok(first.ok);
+      await migrator.query("UPDATE filedeck.rate_reservations SET expires_at = 1 WHERE name_subject = 'ha3-dl'");
+      const waiting = async (xid: string) =>
+        Number((await migrator.query("SELECT count(*) AS n FROM pg_locks WHERE locktype = 'transactionid' AND NOT granted AND transactionid = $1::text::xid", [xid])).rows[0]!.n) > 0;
+      let succeeded: Promise<void> | undefined;
+      let reserved: Promise<unknown> | undefined;
+      let reservedDone = false;
+      await migrator.transaction(async (tx) => {
+        // Hold the first address row, so succeed deletes its reservation row and then waits for this row.
+        await tx.query("SELECT 1 FROM filedeck.rate_limits WHERE rule = 'address' AND subject = $1 FOR UPDATE", [addressKey("203.0.113.160")]);
+        const holder = String((await tx.query<{ x: string }>("SELECT pg_current_xact_id()::xid::text AS x")).rows[0]!.x);
+        succeeded = b.limits.succeed(first.id);
+        await until(() => waiting(holder), 20_000, "succeed waits for the held address row");
+        const owner = String((await migrator.query("SELECT xmax::text AS x FROM filedeck.rate_reservations WHERE id = $1", [first.id])).rows[0]!.x);
+        assert.notEqual(owner, "0", "succeed holds the reservation row");
+        reserved = a.limits.reserve("ha3-dl", "203.0.113.161", "name").finally(() => { reservedDone = true; });
+        // Old code: the reserve waits for the reservation row of succeed. New code: it skips that row and ends.
+        await until(async () => reservedDone || await waiting(owner), 20_000, "the second reserve ends or waits for the reservation row");
+      });
+      const results = await Promise.allSettled([succeeded!, reserved!]);
+      assert.deepEqual(results.filter((r) => r.status === "rejected"), [], "neither call failed with a deadlock (40P01)");
+      assert.equal((await migrator.query("SELECT 1 FROM filedeck.rate_reservations WHERE id = $1", [first.id])).rowCount, 0, "succeed removed its reservation");
+      await clean();
+    });
+
+    await t.test("L12: the oldest-key prune of the sign-in keys locks its victims again and checks that they did not change", async () => {
+      const now = Date.now();
+      await migrator.query(`
+        INSERT INTO filedeck.rate_limits (rule, subject, window_start, count, times)
+        SELECT 'name', 'ha3-open-' || g, $1, 1, ARRAY[$1::bigint] FROM generate_series(1, 10100) g
+      `, [now]);
+      await migrator.query(`
+        INSERT INTO filedeck.rate_limits (rule, subject, window_start, count, times, streak, blocked_until, generation)
+        VALUES ('name', 'ha3-blocked', $1, 1, ARRAY[$1::bigint], 5, $2, $1)
+      `, [now, now + 600_000]);
+      const seen: string[] = [];
+      const spy = new Proxy(dbA, {
+        get(target, key) {
+          if (key !== "transaction") return Reflect.get(target, key, target);
+          return (fn: (tx: { query: (...args: never[]) => unknown }) => unknown, ...rest: unknown[]) =>
+            (target.transaction as (...args: unknown[]) => unknown)((tx: { query: (sql: string, ...more: unknown[]) => unknown }) =>
+              fn({ ...tx, query: (sql: string, ...more: unknown[]) => { seen.push(sql); return tx.query(sql, ...more); } } as never), ...rest);
+        },
+      });
+      const store = createPostgresAuthStore(spy, baseOptions);
+      assert.ok((await store.limits.reserve("ha3-open-trigger", "203.0.113.162", "name")).ok);
+      const prune = seen.filter((sql) => /ORDER BY \(streak > 0/.test(sql));
+      assert.equal(prune.length, 1, "the ordered prune ran once");
+      assert.match(prune[0]!, /FOR UPDATE OF r SKIP LOCKED/);
+      assert.match(prune[0]!, /r\.generation = v\.generation/);
+      assert.match(prune[0]!, /r\.window_start = v\.window_start/);
+      const { rows } = await migrator.query("SELECT count(*) AS n FROM filedeck.rate_limits WHERE rule = ANY($1::text[])", [["name", "tailnet", "address", "token"]]);
+      assert.ok(Number(rows[0]!.n) <= 9_000, "the prune went down to 90% of the cap");
+      assert.equal((await migrator.query("SELECT 1 FROM filedeck.rate_limits WHERE rule = 'name' AND subject = 'ha3-blocked'")).rowCount, 1, "an active block is pruned last");
       await clean();
     });
 

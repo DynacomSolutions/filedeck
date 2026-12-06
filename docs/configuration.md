@@ -78,6 +78,7 @@ Hub settings:
 
 Hub settings. See [MCP server](mcp.md). The server is off unless `FILEDECK_MCP_PORT` is set.
 
+- `FILEDECK_HUB_METRICS_PORT`: the private port of the hub metrics (1024 to 65535, different from `PORT`). The hub serves `/metrics` only there. On the hub HTTP port `/metrics` answers 404, with sign-in on or off. Unset means no hub metrics. The chart always sets it (`hub.metricsPort`, default 9091), so a chart scrape does not change.
 - `FILEDECK_MCP_PORT`: the port of the MCP listener (1024 to 65535, different from `PORT` and `FILEDECK_HUB_METRICS_PORT`). The chart sets it with `hub.mcp.port` when `hub.mcp.enabled` is true.
 - `FILEDECK_MCP_GRANTS_FILE`: a JSON file that lists the grants (id, token file, resources, tools, account). The hub reads it and the token files again when their folder changes (no timer). A grant that is removed or changed stops working with no restart. Without this file the listener does not start. Chart: `hub.mcp.grants`.
 - `FILEDECK_MCP_TLS_CERT` and `FILEDECK_MCP_TLS_KEY`: PEM files of the certificate chain and the key. With them the listener serves HTTPS only, and it reads them again when their folder changes (no timer). Both or neither. Chart: `hub.mcp.tls.secretName` (a `kubernetes.io/tls` Secret).

@@ -79,6 +79,8 @@ export class PostgresSessionLock {
   #failing = false;
   /** Count of write failures of class 25 or 42 in a row, reset by a committed write. It sets the backoff. */
   #faults = 0;
+  /** Count of all such faults, never reset. A tick compares it with its value from before, and a committed write does not hide a fault. */
+  #faultTotal = 0;
   #lastFault?: string;
 
   constructor(connection: PostgresConnection, key: number, options: SessionLockOptions = {}) {
@@ -167,8 +169,8 @@ export class PostgresSessionLock {
           this.#drop();
           // Back off, so the same fault does not move the lock between the hubs every retry. Say it once per change of code.
           this.#faults++;
+          this.#faultTotal++;
           // The next tick was set while this hub held the lock, at the short ping interval. Replace it, or this hub would take the lock again at once.
-          clearTimeout(this.#timer);
           this.#schedule(lockBackoffMs(this.#retryMs, this.#faults));
           if (code !== this.#lastFault) {
             this.#lastFault = code;
@@ -197,8 +199,8 @@ export class PostgresSessionLock {
   async #tick() {
     try {
       // A write fault while this tick waits behind it moves the lock away and sets the backoff. This tick then skips its step, or it would retake the lock at once.
-      const faultsBefore = this.#faults;
-      await this.#serial(() => (this.#faults > faultsBefore ? Promise.resolve() : this.#step()));
+      const faultsBefore = this.#faultTotal;
+      await this.#serial(() => (this.#faultTotal > faultsBefore ? Promise.resolve() : this.#step()));
       this.#failing = false;
     } catch (error) {
       this.#held = false;

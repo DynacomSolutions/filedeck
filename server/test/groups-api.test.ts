@@ -9,6 +9,22 @@ import { runGroups } from "../src/groups-cli.ts";
 import { DISK_ACCESS_HEADER } from "../src/disk-history-types.ts";
 import { signClaim, USER_HEADER } from "../src/auth/identity.ts";
 
+test("the hub port gives 404 for /metrics with sign-in on and off, with and without a metrics port", async (t) => {
+  const cases: Record<string, string>[] = [
+    { FILEDECK_MODE: "hub" },
+    { FILEDECK_MODE: "hub", FILEDECK_HUB_METRICS_PORT: "9091" },
+    { FILEDECK_MODE: "hub", FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: "t" },
+    { FILEDECK_MODE: "hub", FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: "t", FILEDECK_HUB_METRICS_PORT: "9091" },
+  ];
+  for (const env of cases) {
+    const hub = createHub(loadConfig(env as never));
+    t.after(() => hub.close());
+    const res = await hub.request("/metrics");
+    assert.equal(res.status, 404, JSON.stringify(env));
+    assert.doesNotMatch(await res.text(), /filedeck_/, "no metric on the hub port");
+  }
+});
+
 test("the dedicated hub metrics listener only serves metrics with sign-in off", async (t) => {
   const cfg = loadConfig({ FILEDECK_MODE: "hub", FILEDECK_HUB_METRICS_PORT: "9091" });
   const hub = createHub(cfg);
@@ -67,7 +83,7 @@ test("hub lists node groups, reports unavailable nodes and limits the token to s
   const refused = await hub.request("/api/groups", { method: "POST", headers });
   assert.equal(refused.status, 403);
   assert.equal((await refused.json()).error, "forbidden: this token may only read grouped storage sizes");
-  assert.match(await (await hub.request("/metrics")).text(), /filedeck_group_io_requests_total 0/);
+  assert.match(await (await hub.metrics.request("/metrics")).text(), /filedeck_group_io_requests_total 0/);
 });
 
 test("signed-in group totals omit nodes without account access (any account may ask: groups-access.test.ts)", async (t) => {
