@@ -282,7 +282,7 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ env.FILEDECK_RELEASE_VERSION }}
             org.opencontainers.image.revision=${{ env.RELEASE_REVISION }}
-            org.opencontainers.image.title=Filedeck
+            org.opencontainers.image.title=FileDeck
             org.opencontainers.image.description=Web file manager with per-node agents and a hub
         timeout-minutes: 15
       - name: Install Trivy from the release asset URL
@@ -440,7 +440,7 @@ jobs:
               exit 1
             fi
             # Persist the marker before uploading. A retry can recover the draft for this tag and commit.
-            gh release create "$tag" --draft --verify-tag --title "Filedeck $tag" --notes "$marker" --generate-notes
+            gh release create "$tag" --draft --verify-tag --title "FileDeck $tag" --notes "$marker" --generate-notes
             release=$("${view[@]}")
           fi
           draft=$(jq -r '.isDraft' <<<"$release")

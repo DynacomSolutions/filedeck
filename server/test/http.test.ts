@@ -100,7 +100,7 @@ test("hub fills branding into index.html and ignores logo and links", async () =
     return { html, deep };
   };
   const neutral = await mk({});
-  assert.match(neutral.html, /<title>Filedeck<\/title>/);
+  assert.match(neutral.html, /<title>FileDeck<\/title>/);
   assert.ok(!neutral.html.includes("links"));
   assert.match(neutral.html, /"themeKey":"filedeck-theme"/);
   assert.equal(neutral.deep, neutral.html);
@@ -115,7 +115,7 @@ test("hub fills branding into index.html and ignores logo and links", async () =
 
 test("hub fills the brand name into the home-screen title and the app manifest", async () => {
   fs.writeFileSync(path.join(tmp, "index.html"), "<meta name=\"apple-mobile-web-app-title\" content=\"%%NAME%%\"><script>%%BOOT%%</script>");
-  const manifest = { id: "/", name: "Filedeck", short_name: "Filedeck", start_url: "/", display: "standalone", icons: [{ src: "/icon-192.png", sizes: "192x192" }] };
+  const manifest = { id: "/", name: "FileDeck", short_name: "FileDeck", start_url: "/", display: "standalone", icons: [{ src: "/icon-192.png", sizes: "192x192" }] };
   fs.writeFileSync(path.join(tmp, "site.webmanifest"), JSON.stringify(manifest));
   const mk = async (env: Record<string, string>) => {
     const s = await new Promise<ReturnType<typeof serve>>((res) => {
@@ -129,7 +129,7 @@ test("hub fills the brand name into the home-screen title and the app manifest",
     return out;
   };
   const neutral = await mk({});
-  assert.match(neutral.html, /content="Filedeck"/);
+  assert.match(neutral.html, /content="FileDeck"/);
   assert.deepEqual(neutral.manifest, manifest);
   assert.match(String(neutral.type), /^application\/manifest\+json/);
   const branded = await mk({ FILEDECK_BRAND: JSON.stringify({ name: "Acme \"Files\"", title: "Acme file manager" }) });

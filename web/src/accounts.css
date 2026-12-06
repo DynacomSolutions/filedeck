@@ -67,7 +67,6 @@
 .acc-pick-list li button svg{flex:none}
 .acc-pick-at{font-size:var(--text-xs);padding:.2rem .5rem;overflow-wrap:anywhere}
 .acc-pick-empty{font-size:var(--text-sm);padding:.4rem .5rem}
-.acc-pick-list .ad-err{padding:.2rem .5rem}
 
 /* the Tailscale links section (account editor and System users editor) */
 .acc-tl{display:flex;flex-direction:column;gap:.6rem}

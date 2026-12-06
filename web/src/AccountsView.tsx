@@ -1,3 +1,4 @@
+import { Message } from "./Message";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import * as Ic from "lucide-react";
 import { Tip } from "./Tooltip";
@@ -176,7 +177,7 @@ export function AccountsView({ account, onClose }: { account: Account; onClose: 
         ) : (
           <section className="set-sec acc-list" aria-labelledby={`${uid}-list`}>
             <h2 id={`${uid}-list`} ref={listHeading} tabIndex={-1}>Virtual accounts</h2>
-            <p className="muted">Accounts that exist only in Filedeck. Each one acts as a system user on the machines it may use, and sees only the folders given to it.</p>
+            <p className="muted">Accounts that exist only in FileDeck. Each one acts as a system user on the machines it may use, and sees only the folders given to it.</p>
             {data && data.overview.unownedPasswords > 0 && (
               <section className="acc-warn acc-notice" aria-label="Old saved passwords">
                 <Ic.KeyRound aria-hidden="true" />
@@ -190,10 +191,10 @@ export function AccountsView({ account, onClose }: { account: Account; onClose: 
             )}
             <div className="vault-bar">
               <button type="button" className="primary" disabled={!data} onClick={() => (setStatus(""), setEditing({}))}><Ic.UserPlus aria-hidden="true" /> New account</button>
-              <Tip label="Reload the list"><button type="button" onClick={load}><Ic.RefreshCw aria-hidden="true" /> Refresh</button></Tip>
+              <Tip label="Refresh the list"><button type="button" onClick={load}><Ic.RefreshCw aria-hidden="true" /> Refresh</button></Tip>
               <span className="muted vault-count">{data ? `${data.accounts.length} ${data.accounts.length === 1 ? "account" : "accounts"}` : err ? "" : "Loading..."}</span>
             </div>
-            {err && <div className="ad-err" role="alert">{err}</div>}
+            {err && <Message kind="error">{err}</Message>}
             <div className="vault-wrap" role="region" aria-label="Virtual accounts table" tabIndex={0}>
               <table className="ft acc-table">
                 <thead>
@@ -303,7 +304,7 @@ function DeleteAccount({ v, self, onClose, onDeleted }: { v: AccountView; self: 
       <p id={msgId} className="pad0">
         Delete the account <bdi>{v.name}</bdi>? Its sessions and jobs end, and its saved passwords are forgotten.{self ? " This is your own account: this page signs out." : ""}
       </p>
-      <div className="ad-err" role="alert">{err}</div>
+      <Message kind="error">{err}</Message>
       <div className="modal-actions">
         <button type="button" autoFocus disabled={busy} onClick={onClose}><Ic.X aria-hidden="true" /> Cancel</button>
         <button type="submit" className="danger" disabled={busy} aria-busy={busy || undefined} onClick={() => void go()}>

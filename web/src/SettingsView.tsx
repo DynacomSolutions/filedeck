@@ -1,3 +1,4 @@
+import { GlossaryButton } from "./TechnicalGlossary";
 import { useRef } from "react";
 import { SavedPasswords } from "./SavedPasswords";
 import { PresentationSettings } from "./PresentationSettings";
@@ -30,6 +31,7 @@ export function SettingsView({ onClose, theme }: { onClose: () => void; theme: R
       <div className="ed-head" role="group" aria-label="Toolbar">
         <b>Settings</b>
         <span className="ed-spacer" />
+        <GlossaryButton />
         <PanelCloseButton label="Close Settings" shortcut="Esc" onClose={onClose} />
       </div>
       <div className="ed-body set-body">

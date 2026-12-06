@@ -15,6 +15,7 @@ const bars = read("../src/bars.css");
 const viewPanel = read("../src/viewPanel.css");
 const status = read("../src/status.css");
 const sunburst = read("../src/storageSunburst.css");
+const message = read("../src/message.css");
 
 type Mode = "dark" | "light";
 const DARK = ':root:not([data-theme="light"])';
@@ -69,6 +70,22 @@ for (const mode of ["dark", "light"] as Mode[]) {
       const ratio = contrastRatio(colour, background);
       assert.ok(ratio >= minimum, `${label}: ${ratio.toFixed(2)}:1, required ${minimum}:1`);
     }
+  });
+
+  test(`${mode}: warning messages keep the amber border and reach 7:1 text contrast`, () => {
+    const rule = block(message, '.app-message[data-kind="warning"]:not(:empty)');
+    assert.match(rule, /border-color:\s*var\(--fd-diff\)/);
+    const tint = rule.match(/background:\s*color-mix\(in srgb, var\(--fd-diff\) (\d+)%, var\(--surface-2\)\)/);
+    assert.ok(tint);
+    assert.match(block(message, ".app-message"), /color:\s*var\(--fg\)/);
+    const fg = token(theme, mode === "dark" ? ":root" : LIGHT, "--fg");
+    const amber = token(designTokens, sel[mode], "--fd-diff");
+    const rgb = [1, 3, 5].map((i) => parseInt(amber.slice(i, i + 2), 16));
+    const fill = `rgba(${rgb.join(",")},${Number(tint[1]) / 100})`;
+    const surface = surfaces[mode][1]!;
+    const ratio = contrastBetween(fg, fill, surface);
+    assert.ok(ratio >= 7, `warning text: ${ratio.toFixed(2)}:1, required 7:1`);
+    assert.ok(contrastBetween(amber, fill, surface) >= 3, "warning border must reach 3:1");
   });
 
   test(`${mode}: completed job text reaches 7:1 on its tint`, () => {

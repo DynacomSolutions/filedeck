@@ -28,7 +28,7 @@ export function PresentationSettings() {
   return (
     <section className="set-sec presentation-sec" aria-labelledby="set-presentation">
       <h2 id="set-presentation">Reading presentation</h2>
-      <p className="muted">Adjust the text and page colours, font, size, spacing and line width. Changes are saved in this browser and apply across Filedeck.</p>
+      <p className="muted">Adjust the text and page colours, font, size, spacing and line width. Changes are saved in this browser and apply across FileDeck.</p>
       <div className="presentation-grid">
         <div className="presentation-field"><label htmlFor="presentation-foreground">Text colour</label><input id="presentation-foreground" aria-label="Text colour" type="color" value={s.foreground || themeText} onChange={(e) => setPresentation({ foreground: e.target.value })} />
           <button type="button" onClick={() => setPresentation({ foreground: "" })}>Use theme text colour</button>

@@ -1,3 +1,4 @@
+import { Message } from "./Message";
 import useSWR from "swr";
 import type { HubNodeStatus, NodeStatus } from "../../server/src/node-status-types.ts";
 import { BACKGROUND_HEADER } from "./api";
@@ -111,8 +112,8 @@ export function NodeStatusCards({ node, sections, label }: { node: string; secti
   return (
     <section className="status-node" aria-label={`${label} on ${node}`}>
       {isLoading && <p role="status">Loading {label.toLowerCase()}…</p>}
-      {error && <p role="alert" className="status-message">{error.message}{hasData && " Showing the last available data."}</p>}
-      {hasData && !entry && <p className="status-message" role="status">No accessible nodes.</p>}
+      {error && <Message kind="error">{error.message}{hasData && " Showing the last available data."}</Message>}
+      {hasData && !entry && <Message>No accessible nodes.</Message>}
       {entry?.state === "available" && <>
         <p className="status-subtitle">Updated <StatusTime at={entry.status.sampledAt} /></p>
         <div className="status-node-grid">
@@ -121,7 +122,7 @@ export function NodeStatusCards({ node, sections, label }: { node: string; secti
           {sections.includes("journal") && <NodeJournal status={entry.status} />}
         </div>
       </>}
-      {entry && entry.state !== "available" && <p className="status-message" role="status">{entry.state === "unsupported" ? "This agent does not provide node health yet." : entry.reason ?? "Node health is unavailable."}</p>}
+      {entry && entry.state !== "available" && <Message>{entry.state === "unsupported" ? "This agent does not provide node health yet." : entry.reason ?? "Node health is unavailable."}</Message>}
     </section>
   );
 }

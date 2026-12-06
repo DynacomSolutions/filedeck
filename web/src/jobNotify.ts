@@ -8,7 +8,7 @@ export interface NotifyContext {
   enabled: boolean;
   /** Notification.permission, or "unsupported" */
   permission: string;
-  /** another Filedeck tab of this browser is on screen (its tray shows the result) */
+  /** another FileDeck tab of this browser is on screen (its tray shows the result) */
   otherTabVisible: boolean;
 }
 

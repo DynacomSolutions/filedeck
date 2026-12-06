@@ -66,7 +66,7 @@ function grantPath(v: unknown): string {
     if (e instanceof PathError) throw new InputError(`folder path: ${e.message}`);
     throw e;
   }
-  if (parts.some(isReservedName)) throw new InputError("folder path may not go through a folder reserved for Filedeck's own use");
+  if (parts.some(isReservedName)) throw new InputError("folder path may not go through a folder reserved for FileDeck's own use");
   return "/" + parts.join("/");
 }
 

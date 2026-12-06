@@ -1,3 +1,4 @@
+import { Message } from "./Message";
 import { lazy, Suspense, useEffect, useId, useState } from "react";
 import type { TextFile } from "./api";
 import { ApiError, api } from "./api";
@@ -64,7 +65,7 @@ export function GitInlineDiff({ node, path }: { node: string; path: string }) {
   return (
     <div className="git-inline-diff" data-testid="git-inline-diff" data-path={path}>
       {state.kind === "loading" && <div className="pad muted" role="status">Loading HEAD and working tree diff...</div>}
-      {state.kind === "error" && <div className="ed-banner err" role="alert">{state.message}</div>}
+      {state.kind === "error" && <Message kind="error">{state.message}</Message>}
       {state.kind === "ready" && (
         <>
           <div className="git-inline-diff-meta muted">

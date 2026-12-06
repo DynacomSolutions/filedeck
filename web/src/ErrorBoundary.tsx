@@ -2,7 +2,7 @@ import { Component, type ErrorInfo, type ReactNode } from "react";
 import { errorText, isChunkError, keysChanged } from "./errorText";
 
 interface Props {
-  /** what failed, in words: "Filedeck", "The diff viewer", "This panel" */
+  /** what failed, in words: "FileDeck", "The diff viewer", "This panel" */
   what: string;
   /** the whole app (full-page message) or one part of it (message in place) */
   scope?: "root" | "view";
@@ -26,7 +26,7 @@ export class ErrorBoundary extends Component<Props, State> {
   }
 
   componentDidCatch(error: unknown, info: ErrorInfo) {
-    console.error("Filedeck view failed", error, info.componentStack);
+    console.error("FileDeck view failed", error, info.componentStack);
   }
 
   componentDidUpdate(prev: Props) {

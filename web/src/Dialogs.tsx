@@ -1,3 +1,4 @@
+import { Message } from "./Message";
 import { useId, useState } from "react";
 import { Modal } from "./ArchiveDialog";
 import * as Ic from "lucide-react";
@@ -26,7 +27,7 @@ export function NameDialog({ title, label, initial = "", action, allowSlash, onS
         {label}
         <input autoFocus value={name} aria-invalid={!!err || undefined} aria-describedby={err ? errorId : undefined} onChange={(e) => (setName(e.target.value), setErr(""))} onFocus={(e) => e.currentTarget.select()} />
       </label>
-      {err && <div id={errorId} className="fp-err" role="alert">{err}</div>}
+      {err && <Message kind="error" id={errorId}>{err}</Message>}
       <div className="modal-actions">
         <button type="button" onClick={onClose}><Ic.X /> Cancel</button>
         <button type="submit" disabled={busy} onClick={() => void go()}><Ic.Check /> {action}</button>
@@ -67,7 +68,7 @@ export function LinkDialog({ existing, onSubmit, onClose }: { existing?: { name:
         Points to (relative to the link's folder, or an absolute path)
         <input autoFocus={!!existing} value={target} aria-invalid={!!err && errorField === "target" || undefined} aria-describedby={err && errorField === "target" ? errorId : undefined} onChange={(e) => (setTarget(e.target.value), setErr(""))} onKeyDown={(e) => e.key === "Enter" && void go()} />
       </label>
-      {err && <div id={errorId} className="fp-err" role="alert">{err}</div>}
+      {err && <Message kind="error" id={errorId}>{err}</Message>}
       <div className="modal-actions">
         <button type="button" onClick={onClose}><Ic.X /> Cancel</button>
         <button type="submit" disabled={busy} onClick={() => void go()}>{existing ? <Ic.Save /> : <Ic.Plus />} {existing ? "Save" : "Create"}</button>

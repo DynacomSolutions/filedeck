@@ -5,5 +5,7 @@ export interface Brand {
   icon: string;
   themeKey: string;
 }
-const DEFAULT: Brand = { name: "Filedeck", title: "Filedeck", icon: "/favicon.svg", themeKey: "filedeck-theme" };
-export const brand: Brand = { ...DEFAULT, ...((window as unknown as { __FILEDECK__?: Partial<Brand> }).__FILEDECK__ ?? {}) };
+const APP_NAME = "FileDeck";
+
+const DEFAULT: Brand = { name: APP_NAME, title: APP_NAME, icon: "/favicon.svg", themeKey: "filedeck-theme" };
+export const brand: Brand = { ...DEFAULT, ...((globalThis as { __FILEDECK__?: Partial<Brand> }).__FILEDECK__ ?? {}) };
