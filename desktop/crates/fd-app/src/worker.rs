@@ -69,6 +69,12 @@ pub enum Job {
         backend: Arc<dyn Backend>,
         ticket: Ticket,
     },
+    /// The grouped storage data of a hub, for the Storage view. It belongs to no tab.
+    Groups {
+        backend: Arc<dyn Backend>,
+        server: String,
+        node: Option<String>,
+    },
     Cleanup {
         backend: Arc<dyn Backend>,
         ticket: Ticket,
@@ -111,6 +117,12 @@ pub enum Payload {
     List(Ticket, Result<Vec<FsEntry>, ClientError>),
     Du(Ticket, Result<Vec<DuEntry>, ClientError>),
     Pressure(Ticket, Result<DiskPressureSnapshot, ClientError>),
+    /// The groups of a hub: the server id, the node asked for, the answer.
+    Groups(
+        String,
+        Option<String>,
+        Result<fd_client::groups::GroupsResult, ClientError>,
+    ),
     Cleanup(Ticket, Result<Vec<CleanupGroup>, ClientError>),
     Approve(Ticket, Vec<String>, Result<TrashJobResponse, ClientError>),
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -196,6 +208,14 @@ pub fn execute_into(req: Request, sink: &mut dyn FnMut(Response)) {
         Job::Pressure { backend, ticket } => {
             let r = backend.disk_pressure(&ticket.node);
             give(Payload::Pressure(ticket, r));
+        }
+        Job::Groups {
+            backend,
+            server,
+            node,
+        } => {
+            let r = backend.groups(node.as_deref());
+            give(Payload::Groups(server, node, r));
         }
         Job::Cleanup { backend, ticket } => {
             let r = backend.cleanup_candidates(&ticket.node);

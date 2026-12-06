@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+pub mod groups;
 pub mod share_link;
 
 #[derive(Debug, Error)]
@@ -207,6 +208,12 @@ pub trait Backend: Send + Sync {
     fn disk_pressure(&self, node: &str) -> Result<DiskPressureSnapshot, ClientError>;
     fn cleanup_candidates(&self, node: &str) -> Result<Vec<CleanupGroup>, ClientError>;
     fn approve_trash(&self, node: &str, paths: &[String]) -> Result<TrashJobResponse, ClientError>;
+
+    /// The grouped storage data of the hub (`GET /api/groups`), for one node or for all. A
+    /// backend with no hub behind it has none.
+    fn groups(&self, _node: Option<&str>) -> Result<groups::GroupsResult, ClientError> {
+        Ok(groups::GroupsResult::default())
+    }
 
     /// True for a backend that reads the device the app runs on, with no server in between.
     fn is_local(&self) -> bool {
@@ -509,6 +516,13 @@ struct MountsEnvelope {
 }
 
 impl Backend for ServerClient {
+    fn groups(&self, node: Option<&str>) -> Result<groups::GroupsResult, ClientError> {
+        match node {
+            Some(node) => self.get_json(&format!("/api/groups?node={}", percent_encode(node))),
+            None => self.get_json("/api/groups"),
+        }
+    }
+
     fn list_nodes(&self) -> Result<Vec<NodeInfo>, ClientError> {
         let env: NodesEnvelope = self.get_json("/api/nodes")?;
         Ok(env.nodes)
@@ -641,6 +655,9 @@ pub struct MockBackend {
     pub pressure: Option<DiskPressureSnapshot>,
     pub cleanup: Vec<CleanupGroup>,
     pub mounts: Vec<MountInfo>,
+    pub groups: groups::GroupsResult,
+    /// When set, `groups` fails with this HTTP status.
+    pub groups_status: Option<u16>,
 }
 
 impl MockBackend {
@@ -718,6 +735,8 @@ impl MockBackend {
                 }],
             }),
             mounts: Vec::new(),
+            groups: groups::GroupsResult::default(),
+            groups_status: None,
             cleanup: vec![CleanupGroup {
                 id: "derived-data".to_owned(),
                 category: "build-cache".to_owned(),
@@ -734,6 +753,20 @@ impl MockBackend {
 }
 
 impl Backend for MockBackend {
+    fn groups(&self, node: Option<&str>) -> Result<groups::GroupsResult, ClientError> {
+        if let Some(status) = self.groups_status {
+            return Err(ClientError::Status {
+                status,
+                message: String::new(),
+            });
+        }
+        let mut all = self.groups.clone();
+        if let Some(node) = node {
+            all.nodes.retain(|n| n.node == node);
+        }
+        Ok(all)
+    }
+
     fn list_nodes(&self) -> Result<Vec<NodeInfo>, ClientError> {
         Ok(self.nodes.clone())
     }
@@ -1253,6 +1286,61 @@ mod tests {
         assert_eq!(entries[0].display_size(), Some(0));
         assert_eq!(entries[0].size_scanned_at, Some(42));
         assert_eq!(entries[1].display_size(), None);
+        Ok(())
+    }
+
+    const MACBOOK_GROUPS: &str = include_str!("../tests/fixtures/groups-macbook.json");
+
+    #[test]
+    fn groups_parse_the_hub_answer_and_sum_to_the_used_bytes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let all: groups::GroupsResult = serde_json::from_str(MACBOOK_GROUPS)?;
+        let drive = &all.nodes[0].drives[0];
+        assert_eq!(all.nodes[0].node, "macbook-m3-max");
+        assert_eq!(drive.groups.len(), 15);
+        assert_eq!(drive.used_bytes, Some(372_116_357_120));
+        assert_eq!(drive.capacity_bytes, Some(494_384_795_648));
+        assert_eq!(drive.group_bytes(), 372_116_357_120);
+        assert_eq!(all.total_bytes(), 372_116_357_120);
+        assert_eq!(drive.label(), "disk0");
+        assert!(drive.groups.iter().any(|g| g.unattributed));
+        Ok(())
+    }
+
+    #[test]
+    fn the_mock_backend_gives_groups_for_one_node_or_all() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut mock = MockBackend::sample();
+        mock.groups = serde_json::from_str(MACBOOK_GROUPS)?;
+        assert_eq!(mock.groups(None)?.nodes.len(), 1);
+        assert_eq!(mock.groups(Some("macbook-m3-max"))?.nodes.len(), 1);
+        assert!(mock.groups(Some("other"))?.nodes.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn the_server_client_asks_the_hub_for_groups_by_node() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let server = mock_json(listener, vec![MACBOOK_GROUPS, MACBOOK_GROUPS]);
+        let client = ServerClient::new(base, Some("test-credential".to_owned()));
+        assert_eq!(client.groups(None)?.nodes.len(), 1);
+        assert_eq!(
+            client.groups(Some("mac book"))?.total_bytes(),
+            372_116_357_120
+        );
+        let requests = server.join().map_err(|_| "server thread")??;
+        assert!(
+            requests[0].starts_with("GET /api/groups HTTP/1.1"),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            requests[1].starts_with("GET /api/groups?node=mac%20book HTTP/1.1"),
+            "{}",
+            requests[1]
+        );
         Ok(())
     }
 }

@@ -67,7 +67,14 @@ pub(crate) fn fixture(root: &Path) -> PathBuf {
 
 pub(crate) fn state(home: &Path, phone: bool, dark: bool) -> AppState {
     let mut s = AppState::new(
-        Arc::new(|_| Arc::new(MockBackend::sample())),
+        Arc::new(|_| {
+            let mut m = MockBackend::sample();
+            m.groups = serde_json::from_str(include_str!(
+                "../../fd-client/tests/fixtures/groups-macbook.json"
+            ))
+            .unwrap_or_default();
+            Arc::new(m)
+        }),
         ConfigStore::memory(),
         Jobs::inline(),
         Arc::new(crate::sharing::fake::FakeHost::default()),
@@ -328,7 +335,7 @@ fn render_web_side_by_side_screenshots() {
     let scenes: [(&str, Setup); 7] = [
         ("01-files", |_| {}),
         ("02-jobs-open", |s| s.jobs_open = true),
-        ("03-storage", |s| s.open_view(Tab::Sizes)),
+        ("03-storage", |s| s.open_view(Tab::Storage)),
         ("04-job-status", |s| s.open_view(Tab::Jobs)),
         ("05-disk", |s| s.open_view(Tab::Pressure)),
         ("06-nodes", |s| s.open_view(Tab::Nodes)),
