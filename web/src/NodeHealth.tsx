@@ -29,7 +29,7 @@ export function NodeScans({ status }: Card) {
   const full = own.filter((root) => root.fullScan).length;
   const lastScan = Math.max(0, ...scanned.map((root) => root.scannedAt ?? 0));
   return (
-    <section className="status-card" aria-label="Size scans">
+    <section className="status-card">
       <h3>Size scans</h3>
       <dl className="status-facts">
         <div><dt>First full scan</dt><dd>{full === own.length ? "Complete for all listed roots" : `${full} of ${own.length} roots fully scanned`}</dd></div>
@@ -54,7 +54,7 @@ export function NodeWatcher({ status }: Card) {
   const unwatched = [...new Set([...watcher.unwatchedPaths, ...watcher.coverage.filter((mount) => mount.state === "unwatched").map((mount) => mount.path)])];
   const uncertain = watcher.coverage.filter((mount) => mount.state === "unknown" && !mount.restricted);
   return (
-    <section className="status-card" aria-label="Watcher">
+    <section className="status-card">
       <h3>Watcher</h3>
       <dl className="status-facts">
         <div><dt>{watcher.kind === "fanotify" ? "Fanotify" : "Native watcher"}</dt><dd>{watcher.running ? watcher.ready ? "On" : "Starting or degraded" : "Off"}</dd></div>
@@ -78,7 +78,7 @@ export function NodeWatcher({ status }: Card) {
 export function NodeJournal({ status }: Card) {
   const { journal } = status;
   return (
-    <section className="status-card" aria-label="Event journal">
+    <section className="status-card">
       <h3>Event journal</h3>
       <dl className="status-facts">
         <div><dt>Stream</dt><dd>{journal.serving ? "Available" : "Unavailable"}</dd></div>
@@ -128,5 +128,5 @@ export function NodeStatusCards({ node, sections, label }: { node: string; secti
 
 /** The health of a node (every item of the old Node health view): the content of the Health tab of a node's info panel. */
 export function NodeHealth({ node }: { node: string }) {
-  return <NodeStatusCards node={node} sections={["scans", "watcher", "journal"]} label="Node health" />;
+  return <NodeStatusCards node={node} sections={["scans", "watcher", "journal"]} label={`Health of ${node}`} />;
 }

@@ -5037,6 +5037,7 @@ async function verifyReflow(browser) {
     vault: true,
   };
   const desktop = { width: 1280, height: 900 };
+  const tablet = { width: 768, height: 900 };
   const phone = { width: 390, height: 844 };
   const short = [{ width: 320, height: 256 }, { width: 640, height: 400 }];
   for (const colorScheme of ['light', 'dark']) {
@@ -5051,7 +5052,7 @@ async function verifyReflow(browser) {
         await context.close();
       }
     };
-    for (const viewport of [desktop, phone, ...short]) {
+    for (const viewport of [desktop, tablet, phone, ...short]) {
       for (const [view, tree, bar, body] of [
         ['files', file, '.fp-bar', '.fp-scroll'],
         ['jobs', jobs, '.view-bar', '.view-body'],
@@ -5086,20 +5087,21 @@ async function verifyReflow(browser) {
         });
       }
     }
-    await screen('split', desktop, stateOf(split, { a: jobs.i }), async (page) => {
-      const summary = page.locator('.status-job-summary').first();
-      await summary.waitFor();
-      const issues = await summary.evaluate((el) => {
-        const issues = [];
-        const panels = [...document.querySelectorAll('.main .fp')];
-        if (panels.some((panel) => panel.clientWidth < 280)) issues.push('a split panel is too narrow');
-        if (getComputedStyle(el).gridTemplateColumns.split(' ').length !== 1) issues.push('the narrow job row does not stack');
-        const scroller = document.querySelector('.workspace');
-        if (!scroller || scroller.scrollWidth <= scroller.clientWidth) issues.push('the split workspace cannot scroll horizontally');
-        return issues;
+    for (const viewport of [desktop, tablet]) {
+      await screen('split', viewport, stateOf(split, { a: jobs.i }), async (page) => {
+        const summary = page.locator('.status-job-summary').first();
+        await summary.waitFor();
+        return summary.evaluate((el) => {
+          const issues = [];
+          const panels = [...document.querySelectorAll('.main .fp')];
+          if (panels.some((panel) => panel.clientWidth < 280)) issues.push('a split panel is too narrow');
+          if (getComputedStyle(el).gridTemplateColumns.split(' ').length !== 1) issues.push('the narrow job row does not stack');
+          const scroller = document.querySelector('.workspace');
+          if (!scroller || scroller.scrollWidth <= scroller.clientWidth) issues.push('the split workspace cannot scroll horizontally');
+          return issues;
+        });
       });
-      return issues;
-    });
+    }
     for (const viewport of [desktop, phone]) {
       await screen('shortcuts', viewport, directState({ sh: 1 }), async (page) => {
         const row = page.locator('.kbd-help dl > div').filter({ hasText: 'Context menu: Copy to folder' });

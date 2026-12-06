@@ -28,7 +28,7 @@ import { GitCompareArrows, Keyboard, X } from "lucide-react";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { Tip } from "./Tooltip";
 import { PHONE_QUERY, usePhone } from "./viewport";
-import { PANEL_MIME, dockPanel, insertLeaf, keyDock, pickZone, type DropZone } from "./dock";
+import { PANEL_MIME, dockPanel, insertLeaf, keyDock, minWorkspaceWidth, pickZone, type DropZone } from "./dock";
 import { PendingTabs, WINDOW_ID, dragEndPoint, isTabDrag, openTabChannel, popupFeatures, readTab, releasedOutside, sourceRemoval, tearOffUrl, writeTab, type Point, type TabPayload } from "./windowTabs";
 import * as Ic from "lucide-react";
 import { AccountMenu } from "./AccountMenu";
@@ -105,17 +105,6 @@ const mapTree = (t: Tree, fn: (l: Leaf) => Tree | null): Tree | null => {
 };
 /** every panel, views too: a file panel may be closed as long as another panel (a view) stays, so a layout can hold only views */
 const count = (t: Tree): number => leaves(t).length;
-
-const MIN_PANEL_WIDTH = 288;
-const PANEL_GAP = 10;
-
-function minWorkspaceWidth(tree: Tree): number {
-  if (tree.kind === "leaf") return MIN_PANEL_WIDTH;
-  const widths = tree.children.map(minWorkspaceWidth);
-  return tree.dir === "horizontal"
-    ? widths.reduce((sum, width) => sum + width, PANEL_GAP * (widths.length - 1))
-    : Math.max(...widths);
-}
 
 interface HState {
   idx: number;
@@ -462,6 +451,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
     else setJobsOpenSaved(!jobsOpen);
   };
   const jobsRoot = useRef<HTMLElement>(null);
+  const [panelGap] = useState(() => Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--panel-gap")) || 0);
   // The phone drawers sit under the header, whatever height it has (a wrapped banner makes it taller).
   const appRef = useRef<HTMLDivElement>(null);
   const headerRef = useRef<HTMLElement>(null);
@@ -775,7 +765,8 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
     update((l) => (l.id === lid ? null : l));
     if (activeId === lid) setActiveId(rest ?? "");
     // keyboard focus goes back to what opened the view (its sidebar button; on a phone the sidebar is shut, so its menu button), so it is never lost
-    setTimeout(() => document.querySelector<HTMLElement>(phoneRef.current ? ".drawer-btn" : `.side-view-btn[data-view-kind="${kind}"]`)?.focus(), 0);
+    // Job status and Live events open from the buttons at the top right, so focus goes to those
+    setTimeout(() => document.querySelector<HTMLElement>(phoneRef.current && kind !== "jobs" ? ".drawer-btn" : kind === "jobs" ? 'button[aria-controls="jobs-panel"]' : kind === "events" ? ".site-header .events-btn" : `.side-view-btn[data-view-kind="${kind}"]`)?.focus(), 0);
   };
   // the sidebar gives the folder to open: a machine's own row already opens the machine's home (rowOpens in nodeHome.ts)
   const openFromSide = (node: string, path: string, how: How) => {
@@ -984,7 +975,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
         key={t.id + ":" + t.children.map((c) => c.id).join(",")}
         orientation={t.dir}
         id={t.id}
-        style={{ minWidth: minWorkspaceWidth(t) }}
+        style={{ minWidth: minWorkspaceWidth(t, panelGap) }}
         defaultLayout={t.sizes && t.sizes.length === t.children.length ? Object.fromEntries(t.children.map((c, i) => [c.id, t.sizes![i]!])) : undefined}
         onLayoutChanged={(l) => {
           const sizes = t.children.map((c) => l[c.id] ?? 0);
@@ -993,7 +984,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
       >
         {t.children.flatMap((c, i) => [
           i > 0 ? <Separator key={c.id + "s"} className={"sep " + t.dir} /> : null,
-          <Panel key={c.id} id={c.id} minSize={t.dir === "horizontal" ? minWorkspaceWidth(c) : "10%"}>
+          <Panel key={c.id} id={c.id} minSize={t.dir === "horizontal" ? minWorkspaceWidth(c, panelGap) : "10%"}>
             {render(c, total)}
           </Panel>,
         ])}
