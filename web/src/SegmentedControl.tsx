@@ -1,5 +1,4 @@
 import type { KeyboardEvent, ReactNode } from "react";
-import "./segmentedControl.css";
 
 type Option<T extends string> = { id: T; label: string; content?: ReactNode };
 type Props<T extends string> = {
