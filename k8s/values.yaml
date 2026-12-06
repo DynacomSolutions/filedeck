@@ -172,6 +172,11 @@ hub:
   metricsPort: 9091
   # Optional VictoriaMetrics base URL for the storage IO view.
   victoriaMetricsUrl: ""
+  # Optional base URLs for the disk overview query sources.
+  vmQueryUrl: ""
+  vlogsQueryUrl: ""
+  # Enable after the node agents support /api/cleanup/recent.
+  diskAgentCleanup: false
   # Number of reverse proxies (an ingress controller, a load balancer) between users and the hub whose X-Forwarded-For
   # header the hub may believe, counted from the hub's side: 1 = the last entry was added by your proxy. 0 (the default)
   # means the hub uses the connection's own address and ignores the header, so a client talking to the hub directly cannot

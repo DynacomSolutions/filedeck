@@ -1,0 +1,10 @@
+{
+  "status": "success",
+  "data": {
+    "resultType": "matrix",
+    "result": [
+      {"metric":{"__name__":"mac_node_vm_admission_free_bytes","node":"macbook-m3-max"},"values":[[1796513400,"536870912"],[1796515200,"1073741824"]]},
+      {"metric":{"__name__":"mac_node_image_cache_total_bytes","node":"macbook-m3-max"},"values":[[1796513400,"67108864"],[1796515200,"50331648"]]}
+    ]
+  }
+}
