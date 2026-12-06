@@ -14,21 +14,26 @@ The agent checks the binding against the current local UID every time.
 On Linux, the Rust agent reads accounts from `/etc/passwd` under the configured host root.
 On macOS, the Rust agent uses Directory Services.
 
-| Account type | Agent type | Hub type | Expected answer |
-| --- | --- | --- | --- |
-| System administrator | Updated TypeScript with sign-in on, or updated Rust | Updated with sign-in on | HTTP 200 after the hub verifies the response. |
-| Virtual administrator or virtual account with a grant for `/` | Updated TypeScript with sign-in on, or updated Rust | Updated with sign-in on | HTTP 200 after the hub verifies the response and saves or finds the binding. |
-| Virtual account with cleanup access and a changed UID, unknown local user or invalid binding | Updated TypeScript with sign-in on, or updated Rust | Updated with sign-in on | HTTP 403. |
-| Virtual account with cleanup access and no saved binding | Updated TypeScript with sign-in on, or updated Rust | Updated with sign-in on and a read-only account store | HTTP 503. A saved binding still permits HTTP 200. |
-| Signed-in account without cleanup access | Any | Updated with sign-in on | HTTP 403. |
-| Signed-in account with cleanup access | Older agent without signed cleanup responses | Updated with sign-in on | HTTP 503 if the agent returns data without a valid proof or has no cleanup route. |
-| Signed-in account with cleanup access | Updated TypeScript with sign-in off | Updated or older | HTTP 503 if the claim has the required permissions and fields. |
-| Caller without a signed claim | Updated agent | Updated with sign-in off | HTTP 403. |
-| Caller with agent-token access | Older agent without a cleanup route | Updated with sign-in off | HTTP 404. |
-| Folder-only, pending or unknown account | Updated agent | Older hub using the generic node proxy | HTTP 403. |
-| Virtual account with cleanup access | Updated agent | Older hub using the generic node proxy | HTTP 403 if the claim omits the binding. |
-| System administrator | Updated TypeScript with sign-in on, or updated Rust | Older hub using the generic node proxy | HTTP 200 if the signed administrator claim is valid. |
-| Any | Older agent | Older hub | The generic node proxy can reach routes that exist on the agent. |
+| Account | Hub | Agent | Cleanup data | File worker routes |
+| --- | --- | --- | --- | --- |
+| System administrator | New, sign-in on | New (TypeScript or Rust) | HTTP 200 after the hub verifies the signed proof. | Not applicable. |
+| System administrator | New, sign-in off | New (TypeScript or Rust) | HTTP 200. The hub signs an administrator claim for the call. | Not applicable. |
+| System administrator | Old | New | HTTP 200 if the forwarded signed claim is valid. | Unchanged. |
+| System account that is not an administrator, pending or unknown | Any | New | HTTP 403. | Unchanged. |
+| Virtual account with a grant for `/` | New, sign-in on | New | HTTP 200 after a verified binding. First use needs one write to the account store. | Allowed while the UID matches the recorded binding. |
+| Virtual account with a grant for `/` | New, read-only account store, no saved binding | New | HTTP 503. A saved binding still gives HTTP 200. | Not applicable. |
+| Virtual account with a grant for `/` | Old | New | HTTP 403. The old hub sends no binding. | Allowed only while the UID matches the record. TypeScript agent only. |
+| Virtual account with a grant for `/` | New, sign-in on | New TypeScript agent with sign-in off | HTTP 503. This agent cannot verify a local account. | Not applicable. |
+| Folder-only, pending or unknown virtual account | Any | New | HTTP 403. | Per folder grant, as before. |
+| Virtual account with replaced UID | Any | New | HTTP 403, with or without a hub binding, after a restart or eviction. | HTTP 403 on every route that reaches a worker or a root job. |
+| Virtual account after key loss | New or old | New | HTTP 403. A claim with a binding cannot create the key. | Recorded UID still applies (TypeScript). The next epoch can bind again. |
+| Caller without a claim, or with a claim signed by another key | Any | New | HTTP 403. | Unchanged. |
+| Signed-in account with cleanup access | New | Old (no signed proof) | HTTP 503 if the agent returns data without a valid proof, or HTTP 404 if it has no route. | Unchanged. |
+| Any | Old | Old | The generic node proxy reaches the routes that exist on the agent. | Unchanged. |
+
+An older hub reaches the new agent only through its generic node proxy. The agent refuses cleanup unless the claim proves the permission.
+A hub account change reaches only `GET /api/jobs` and `POST /api/jobs/<id>/cancel` through a separate claim.
+This claim never starts a worker and never binds a UID.
 
 The agent refuses requests with missing or invalid claims. It also refuses virtual claims that omit their binding.
 A first-use claim requests only a binding and gets no cleanup data.
@@ -39,7 +44,8 @@ The TypeScript agent saves a UID record per virtual account and epoch in the sam
 An older hub can use a recorded binding only while the local UID stays the same.
 If the agent already has a key but has no UID record for the account and epoch, use the updated hub first.
 If the key is lost or rotated, saved bindings fail with HTTP 403 on the next request.
-Both agents read the key for each signed binding check.
+The TypeScript agent keeps no key in memory. It reads the key file for each signed binding check, and the Rust agent does the same.
+A lost key stops signed bindings at once, with no restart needed. A restart does not bring them back.
 Advance the account epoch to allow a new binding.
 
 On an agent, use `GET /api/cleanup/recent` with the usual agent credentials.
