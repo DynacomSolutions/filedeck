@@ -295,6 +295,10 @@ jobs:
     if: needs.changes.outputs.chart == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        helm: [v3.17.3, v4.3.0]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -306,7 +310,7 @@ jobs:
         timeout-minutes: 2
       - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
         with:
-          version: v3.17.3
+          version: ${{ matrix.helm }}
         timeout-minutes: 5
       - run: helm lint k8s
         timeout-minutes: 5
@@ -318,7 +322,23 @@ jobs:
           tar -xzf "$file" -C "$RUNNER_TEMP" bin/linux/amd64/egctl
           echo "$RUNNER_TEMP/bin/linux/amd64" >> "$GITHUB_PATH"
         timeout-minutes: 2
-      - run: scripts/check-chart-render.sh
+      - name: Check chart renders
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          baseline=()
+          if [[ -n "$BASE_SHA" ]]; then
+            git fetch --no-tags --depth=1 origin "$BASE_SHA"
+            # Verify SQLite compatibility when the chart first introduces HA.
+            if ! git cat-file -e "$BASE_SHA:k8s/templates/hub-pdb.yaml"; then
+              chart_dir=$(mktemp -d)
+              trap 'rm -rf -- "$chart_dir"' EXIT
+              git archive "$BASE_SHA" k8s | tar -x -C "$chart_dir"
+              baseline=("$chart_dir/k8s")
+            fi
+          fi
+          scripts/check-chart-render.sh "${baseline[@]}"
         timeout-minutes: 2
       - run: python3 scripts/check-release-retry.py
         timeout-minutes: 2

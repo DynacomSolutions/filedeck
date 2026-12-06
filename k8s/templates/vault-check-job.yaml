@@ -1,4 +1,4 @@
-{{- if and .Values.vaultCheck.enabled .Values.vault.keySecret .Values.vaultCheck.existingClaim }}
+{{- if and (eq .Values.hub.store.type "sqlite") .Values.vaultCheck.enabled .Values.vault.keySecret .Values.vaultCheck.existingClaim }}
 {{- $claim := printf "%s-vault" (include "filedeck.name" .) }}
 {{- if ne .Values.vaultCheck.existingClaim $claim }}
 {{- fail (printf "vaultCheck.existingClaim must name the hub's claim (%s)" $claim) }}

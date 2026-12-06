@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use fd_client::share_link::ShareLink;
+use fd_client::share_link::{SHARE_INACTIVE, ShareLink};
 use fd_client::{
     Backend, CleanupGroup, ClientError, DiskHistory, DiskPressureSnapshot, DuEntry, FsEntry,
     MockBackend, MountInfo, NodeInfo, ServerClient,
@@ -123,10 +123,18 @@ pub enum Conn {
 }
 
 /// What a connector needs to reach one server.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Endpoint {
     pub address: String,
     pub token: Option<String>,
+}
+
+impl std::fmt::Debug for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Endpoint")
+            .field("address", &self.address)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Makes the HTTP backend for an endpoint. Tests give one that returns a mock.
@@ -1567,6 +1575,19 @@ impl AppState {
             .imported_link
             .as_ref()
             .filter(|link| self.server_address.text.trim() == link.url());
+        let scanned = self.imported_link.as_ref().and_then(ShareLink::credential);
+        if let Some(credential) = scanned {
+            if imported.is_none() && self.server_token.text.trim() == credential.token {
+                self.form_error = Some(
+                    "Scan a sharing token for this address or clear the access token.".to_owned(),
+                );
+                return;
+            }
+            if credential.expired() && self.server_token.text.trim() == credential.token {
+                self.form_error = Some(SHARE_INACTIVE.to_owned());
+                return;
+            }
+        }
         let node = imported.and_then(ShareLink::node).map(str::to_owned);
         let base = imported.map_or(self.server_address.text.as_str(), ShareLink::base_url);
         let address = match normalise_address(base) {
@@ -1576,7 +1597,27 @@ impl AppState {
                 return;
             }
         };
-        if let Some(saved) = self.config.servers.iter().find(|s| s.address == address) {
+        if let Some(saved) = self
+            .config
+            .servers
+            .iter_mut()
+            .find(|s| s.address == address)
+        {
+            if imported.and_then(ShareLink::credential).is_some()
+                && !self.server_token.text.trim().is_empty()
+            {
+                let id = saved.id.clone();
+                saved.token = self.server_token.text.trim().to_owned();
+                self.form_error = None;
+                self.imported_link = None;
+                self.save_config();
+                self.set_tab(Tab::Devices);
+                self.fetch_server_nodes(&id);
+                if let Some(node) = node {
+                    self.open_imported_node(id, node);
+                }
+                return;
+            }
             if let Some(node) = &node {
                 let id = saved.id.clone();
                 self.form_error = None;
