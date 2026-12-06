@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import { openHubSqlite, type SqliteStoreAccess } from "./hub-store/sqlite-fence.ts";
+import { openHubSqlite, SqliteWriteUnavailable, type SqliteStoreAccess } from "./hub-store/sqlite-fence.ts";
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -253,8 +253,14 @@ export class Vault {
     } catch {
       /* busy: the log stays and the next writer's checkpoint takes it */
     }
-    this.db.exec("PRAGMA query_only = ON");
-    this.tableReady();
+    try {
+      this.db.exec("PRAGMA query_only = ON");
+      this.tableReady();
+    } catch (error) {
+      // Under the SQLite fence the store is read only already, and a reader may have to wait for an idle writer of another store to let go.
+      // The role and the lock must still go, so this is not an error here.
+      if (!(error instanceof SqliteWriteUnavailable)) throw error;
+    }
   }
 
   /** A follower reads only a table the writer has made (and moved over to the current columns); until then it sees an empty vault. */

@@ -197,8 +197,12 @@ export class PostgresSessionLock {
     this.#schedule(this.#delay());
   }
 
+  /**
+   * The holder pings every retryMs, always: a longer wait would pass the idle timeout of the session and move the lock. Only a hub that
+   * does not hold the lock backs off after faults.
+   */
   #delay(): number {
-    return lockBackoffMs(this.#retryMs, this.#faults);
+    return this.#held ? this.#retryMs : lockBackoffMs(this.#retryMs, this.#faults);
   }
 
   async #step() {

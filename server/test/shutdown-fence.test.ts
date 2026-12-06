@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { DatabaseSync } from "node:sqlite";
 import { serve } from "@hono/node-server";
 import type { Server } from "node:http";
 import { loadConfig } from "../src/config.ts";
@@ -13,7 +14,7 @@ import { openHubSqlite, SqliteWriteUnavailable } from "../src/hub-store/sqlite-f
 import { sqliteWriteFence } from "../src/readonly.ts";
 import { installShutdown } from "../src/shutdown.ts";
 
-function fixture(t: { after: (fn: () => void) => void }, withFence: boolean) {
+function fixture(t: { after: (fn: () => void) => void }, withFence: boolean, managedVault = false) {
   const dir = mkdtempSync(join(tmpdir(), "filedeck-shutdown-fence-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   mkdirSync(join(dir, "static"));
@@ -28,6 +29,8 @@ function fixture(t: { after: (fn: () => void) => void }, withFence: boolean) {
     FILEDECK_VAULT_KEY: "test-vault-key-at-least-16-bytes", FILEDECK_STATIC: join(dir, "static"),
     FILEDECK_VAULT_FILE: join(dir, "vault.sqlite"), NODES: "a=http://127.0.0.1:9",
     ...(withFence ? { FILEDECK_SQLITE_FENCE_FILE: join(dir, "state") } : {}),
+    // the writer switch of the vault (role file and WriterLock) is on only with a peer URL and the metrics listener
+    ...(managedVault ? { FILEDECK_HUB_METRICS_PORT: "19091", FILEDECK_VAULT_PEER_URL: "http://127.0.0.1:19091" } : {}),
   });
   return { dir, cfg, publish };
 }
@@ -47,7 +50,11 @@ test("a forced exit calls the real app.fenceWrites: every store refuses writes a
   const stop = installShutdown(server, () => hub.close(), {
     fenceWrites: hub.fenceWrites,
     hold: () => new Promise<void>(() => undefined), // never ends: only the second signal can exit
-    exit: (c) => { code ??= c; },
+    // The fence comes before the exit: at this point a write to a store already fails.
+    exit: (c) => {
+      code ??= c;
+      assert.throws(() => hub.vault.put("a", "/at-exit", "test-password", { owner: "virt:alice" }), /readonly/);
+    },
   });
   t.mock.method(console, "error", () => undefined);
   stop();
@@ -79,4 +86,29 @@ test("a drain behind the SQLite fence file ends with every writer released and t
   assert.equal(controller.drained(files), true, "no writer is left on any store after the drain");
   assert.equal(controller.allowsWrites(), false, "the drain leaves the fence closed");
   assert.throws(() => openHubSqlite(cfg.vaultFile!, { admission: controller.admission, readOnly: false }), SqliteWriteUnavailable, "a late writer is refused");
+});
+
+test("a SIGTERM right after the fence, with an idle auth writer still registered, still releases the vault and closes every store", async (t) => {
+  const { dir, cfg, publish } = fixture(t, true, true);
+  const hub = createHub(cfg);
+  const roleFile = `${cfg.vaultFile}.writer.json`;
+  const lockFile = `${cfg.vaultFile}.writer-lock`;
+  assert.equal(existsSync(roleFile), true, "the pod holds the writer role");
+  const server = await listen(hub);
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  t.mock.method(console, "error", () => undefined);
+  let exited: (code: number) => void;
+  const exit = new Promise<number>((resolve) => { exited = resolve; });
+  const stop = installShutdown(server, () => hub.close(), { fenceWrites: hub.fenceWrites, exit: (c) => exited(c), untimed: true });
+  // No wait for the drain: the 100 ms retire timer of the auth store has not run, so its idle writer still holds the shared writers lock.
+  publish("fenced\n");
+  stop();
+  assert.equal(await exit, 0, "a clean drain exits with 0");
+  assert.equal(existsSync(roleFile), false, "the role file is cleared");
+  // The lock is free: another connection can take it. A held lock is an open EXCLUSIVE transaction and the file would be busy.
+  const probe = new DatabaseSync(lockFile);
+  t.after(() => probe.close());
+  assert.doesNotThrow(() => { probe.exec("PRAGMA busy_timeout = 0"); probe.exec("BEGIN EXCLUSIVE"); probe.exec("ROLLBACK"); }, "the WriterLock is released");
+  assert.throws(() => hub.auth!.db.db.prepare("SELECT 1"), /closed/, "the auth store is closed");
+  assert.equal(sqliteWriteFence(join(dir, "state")).drained([cfg.vaultFile!, cfg.authFile].filter((file) => existsSync(file))), true, "no writer is left");
 });
