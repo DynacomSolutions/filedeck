@@ -7,7 +7,7 @@ import { test, type TestContext } from "node:test";
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import { loadConfig } from "../src/config.ts";
-import { DiskHistoryStore, OVERVIEW_HISTORY_SQL } from "../src/disk-history.ts";
+import { DiskHistoryStore, overviewHistoryQuery } from "../src/disk-history.ts";
 import { DAY, DISK_ACCESS_HEADER, DISK_HISTORY_PATH, DISKS_PATH } from "../src/disk-history-types.ts";
 import { DISK_OVERVIEW_BYTES, diskState, diskOverview, type DiskConsumers } from "../src/disk-overview.ts";
 import { runDisks } from "../src/disks-cli.ts";
@@ -79,11 +79,8 @@ test("overview history backfills existing aliases and seeks indexed identities i
   const store = new DiskHistoryStore(file, config);
   t.after(() => store.close());
   const mounts = [mount("/alias", 0, "/dev/alias"), mount("/other", 0), mount("/missing", 0)];
-  const hours = Math.floor(when / hour);
-  const plan = db.prepare("EXPLAIN QUERY PLAN " + OVERVIEW_HISTORY_SQL)
-    .all("hq", JSON.stringify(mounts.map((m) => [m.mountpoint, m.device])),
-      hours - 168, when - 7 * DAY, hours - 168, hours, when - 7 * DAY, when)
-    .map((row) => row.detail).join("\n");
+  const { sql, bindings } = overviewHistoryQuery("hq", mounts, when - 7 * DAY, when);
+  const plan = db.prepare("EXPLAIN QUERY PLAN " + sql).all(bindings).map((row) => row.detail).join("\n");
   assert.match(plan, /SEARCH disk_fs_lookup .*node=\? AND mountpoint=\? AND device=\?/);
   assert.match(plan, /SEARCH d USING INDEX disk_hour_fs_time .*fs=\? AND time>\? AND time<\?/);
   assert.doesNotMatch(plan, /SCAN (?:disk_fs(?:_lookup)?|disk_hour|d)\b/);
@@ -91,6 +88,11 @@ test("overview history backfills existing aliases and seeks indexed identities i
     [700, 300, undefined]);
   store.record(when, [{ node: "hq", mounts: [mount("/data", 750)] }]);
   assert.deepEqual(store.overviewHistory("hq", mounts[0]!, when).week.points, []);
+});
+
+test("the overview history query uses portable SQL", () => {
+  const { sql } = overviewHistoryQuery("hq", [mount("/data", 0)], when - 7 * DAY, when);
+  assert.doesNotMatch(sql, /\b(?:INDEXED\s+BY|PRAGMA|json_each)\b/i);
 });
 
 test("the hub combines grouped local mounts, handles an offline node and shares a ten-second response", async (t) => {

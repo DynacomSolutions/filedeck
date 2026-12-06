@@ -21,23 +21,33 @@ type NodeSample = { node: string; mounts: Capacity[] };
 
 type Identity = Pick<Mount, "mountpoint" | "device">;
 
-export const OVERVIEW_HISTORY_SQL = `
-  WITH selected AS MATERIALIZED (
-    SELECT CAST(m.key AS INTEGER) AS idx, (
-      SELECT fs FROM disk_fs_lookup WHERE node = ? AND mountpoint = m.value ->> 0 AND device = m.value ->> 1
-      ORDER BY seen DESC, canonical DESC, fs DESC LIMIT 1
-    ) AS fs FROM json_each(?) AS m
-  )
-  SELECT f.idx, d.time, d.total, d.used, d.free, d.high
-  FROM selected AS f JOIN disk_hour AS d ON d.fs = f.fs AND d.hour = (
-    SELECT hour FROM disk_hour WHERE fs = f.fs AND hour <= ? AND time < ? ORDER BY hour DESC LIMIT 1
-  )
-  UNION ALL
-  SELECT f.idx, d.time, d.total, d.used, d.free, d.high
-  FROM selected AS f CROSS JOIN disk_hour AS d INDEXED BY disk_hour_fs_time ON d.fs = f.fs
-  WHERE d.hour BETWEEN ? AND ? AND d.time BETWEEN ? AND ?
-  ORDER BY idx, time
-`;
+export function overviewHistoryQuery(node: string, mounts: readonly Identity[], since: number, until: number) {
+  const values = mounts.map((_, i) => `(${i}, CAST($${2 * i + 2} AS TEXT), CAST($${2 * i + 3} AS TEXT))`);
+  const first = `$${values.length * 2 + 2}`;
+  const last = `$${values.length * 2 + 3}`;
+  const args = [node, ...mounts.flatMap(({ mountpoint, device }) => [mountpoint, device]), since, until];
+  // The PostgreSQL integration test in PR 458 will check the plan when it lands.
+  const sql = `
+    WITH mounts(idx, mountpoint, device) AS (VALUES ${values.join(", ")}),
+    selected AS MATERIALIZED (
+      SELECT m.idx, (
+        SELECT fs FROM disk_fs_lookup WHERE node = $1 AND mountpoint = m.mountpoint AND device = m.device
+        ORDER BY seen DESC, canonical DESC, fs DESC LIMIT 1
+      ) AS fs FROM mounts AS m
+    )
+    SELECT f.idx, d.time, d.total, d.used, d.free, d.high
+    FROM selected AS f CROSS JOIN disk_hour AS d
+    WHERE d.fs = f.fs AND d.hour = (
+      SELECT hour FROM disk_hour WHERE fs = f.fs AND time < ${first} ORDER BY time DESC LIMIT 1
+    )
+    UNION ALL
+    SELECT f.idx, d.time, d.total, d.used, d.free, d.high
+    FROM selected AS f CROSS JOIN disk_hour AS d
+    WHERE d.fs = f.fs AND d.time BETWEEN ${first} AND ${last}
+    ORDER BY idx, time
+  `;
+  return { sql, bindings: Object.fromEntries(args.map((value, i) => [`$${i + 1}`, value])) };
+}
 
 function lookupRows(source: string) {
   return `
@@ -240,12 +250,8 @@ export class DiskHistoryStore {
 
   overviewHistories(node: string, mounts: readonly Identity[], until: number) {
     if (!mounts.length) return [];
-    const week = until - 7 * DAY;
-    const startHour = Math.floor(week / HOUR);
-    const rows = this.db.prepare(OVERVIEW_HISTORY_SQL).all(
-      node, JSON.stringify(mounts.map(({ mountpoint, device }) => [mountpoint, device])),
-      startHour, week, startHour, Math.floor(until / HOUR), week, until,
-    ) as unknown as (Reading & { idx: number })[];
+    const { sql, bindings } = overviewHistoryQuery(node, mounts, until - 7 * DAY, until);
+    const rows = this.db.prepare(sql).all(bindings) as unknown as (Reading & { idx: number })[];
     const grouped = mounts.map((): Reading[] => []);
     for (const { idx, ...row } of rows) grouped[idx]!.push(row);
     return grouped.map((group) => overviewWindows(group, until));
