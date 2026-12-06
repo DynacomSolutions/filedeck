@@ -12,6 +12,7 @@ use tokio::sync::oneshot;
 struct Entry {
     id: u64,
     path: String,
+    aliases: Vec<String>,
     granted: bool,
     since: Instant,
     wake: Option<oneshot::Sender<()>>,
@@ -30,6 +31,10 @@ struct State {
 #[derive(Default)]
 pub struct Locks {
     state: Mutex<State>,
+}
+
+fn overlap_aliases(a: &[String], b: &[String]) -> bool {
+    a.iter().any(|p| b.iter().any(|q| overlaps(p, q)))
 }
 
 fn lock(m: &Mutex<State>) -> MutexGuard<'_, State> {
@@ -65,14 +70,22 @@ impl Locks {
 
     /// Take a place for `path`. The lock is granted at once when nothing ahead overlaps it.
     pub fn request(self: &Arc<Self>, path: &str) -> Guard {
+        self.request_with_aliases(path, vec![path.to_owned()])
+    }
+
+    pub fn request_with_aliases(self: &Arc<Self>, path: &str, aliases: Vec<String>) -> Guard {
         let mut s = lock(&self.state);
         let id = s.next_id;
         s.next_id += 1;
-        let free = !s.queue.iter().any(|e| overlaps(&e.path, path));
+        let free = !s
+            .queue
+            .iter()
+            .any(|e| overlap_aliases(&e.aliases, &aliases));
         let (tx, rx) = oneshot::channel();
         let mut entry = Entry {
             id,
             path: path.to_owned(),
+            aliases,
             granted: free,
             since: Instant::now(),
             wake: None,
@@ -99,7 +112,10 @@ impl Locks {
     /// The change watcher uses this: it never queues, so it never blocks the scans that come after it.
     pub fn try_request(self: &Arc<Self>, path: &str) -> Option<Guard> {
         let mut s = lock(&self.state);
-        if s.queue.iter().any(|e| overlaps(&e.path, path)) {
+        if s.queue
+            .iter()
+            .any(|e| e.aliases.iter().any(|a| overlaps(a, path)))
+        {
             return None;
         }
         let id = s.next_id;
@@ -113,6 +129,7 @@ impl Locks {
         s.queue.push_back(Entry {
             id,
             path: path.to_owned(),
+            aliases: vec![path.to_owned()],
             granted: true,
             since: Instant::now(),
             wake: None,
@@ -132,7 +149,11 @@ impl Locks {
         while i < s.queue.len() {
             if !s.queue[i].granted {
                 let p = s.queue[i].path.clone();
-                let blocked = s.queue.iter().take(i).any(|e| overlaps(&e.path, &p));
+                let blocked = s
+                    .queue
+                    .iter()
+                    .take(i)
+                    .any(|e| overlap_aliases(&e.aliases, &s.queue[i].aliases));
                 if !blocked {
                     s.queue[i].granted = true;
                     s.grants += 1;

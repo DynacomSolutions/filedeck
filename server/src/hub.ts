@@ -1415,6 +1415,13 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
         let body: unknown;
         try {
           body = await readLimitedJson(cut(r));
+        } catch (e) {
+          // A retry cannot shrink the agent reply: answer 413 with a fixed text and no Retry-After.
+          if (e instanceof AgentReplyTooLarge) {
+            done();
+            return c.json({ error: "folder size answer is too large; reduce --max-depth" }, 413);
+          }
+          throw e;
         } finally {
           folderDuReads--;
         }

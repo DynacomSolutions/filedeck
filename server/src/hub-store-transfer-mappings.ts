@@ -80,7 +80,7 @@ function vaultKey(secret: Buffer): Buffer {
 export function vaultRowDecrypts(id: string, blob: Uint8Array, secret: Buffer): boolean {
   try {
     const b = Buffer.from(blob);
-    const decipher = createDecipheriv("aes-256-gcm", vaultKey(secret), b.subarray(0, 12));
+    const decipher = createDecipheriv("aes-256-gcm", vaultKey(secret), b.subarray(0, 12), { authTagLength: 16 });
     decipher.setAAD(Buffer.from(id));
     decipher.setAuthTag(b.subarray(12, 28));
     decipher.update(b.subarray(28));

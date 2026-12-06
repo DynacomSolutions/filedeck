@@ -27,6 +27,7 @@ tokio-util.workspace = true
 [dev-dependencies]
 fd-fs.workspace = true
 http-body-util.workspace = true
+rusqlite.workspace = true
 tempfile.workspace = true
 tower.workspace = true
 

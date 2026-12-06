@@ -4,7 +4,7 @@ import type { EventBus } from "./events/bus.ts";
 import { execFile } from "node:child_process";
 import path from "node:path";
 import { promisify } from "node:util";
-import { listMounts, type Mount } from "./mounts.ts";
+import { fillMountPolicy, listMounts, type Mount } from "./mounts.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -14,7 +14,7 @@ export interface MacWatchStore {
   notePending?(items: { path: string; dueAt: number; modify: boolean }[], modifyMs: number): Promise<boolean>;
 }
 
-export interface MacWatchOptions { root: string; procMounts: string; settleMs?: number; reconcileMs?: number; /** every change is published here as well, as well as FSEvents tells it (no entry names for a rename: a lookup tells created from removed) */ bus?: EventBus }
+export interface MacWatchOptions { root: string; procMounts: string; settleMs?: number; reconcileMs?: number; onMountChange?: () => void; onReady?: () => void; kubeletPodsDir?: string; /** every change is published here as well, as well as FSEvents tells it (no entry names for a rename: a lookup tells created from removed) */ bus?: EventBus }
 
 export interface MacWatchStatus {
   running: boolean; ready: boolean; mounts: number; watched: number; covered: number; unsupported: number; aliases: number; unwatched: number; excluded: number;
@@ -33,6 +33,7 @@ export class MacWatch {
   private lostEvents = 0;
   private excluded = 0;
   private reconcileError = "";
+  private mountSignature = "";
   private readonly settleMs: number;
 
   constructor(private readonly store: MacWatchStore, private readonly o: MacWatchOptions) { this.settleMs = o.settleMs ?? 1000; }
@@ -89,6 +90,14 @@ export class MacWatch {
   private async reconcile() {
     if (this.stopped) return;
     try {
+      if (this.o.onMountChange) {
+        const policy = await fillMountPolicy(this.o.root, this.o.procMounts, this.o.kubeletPodsDir ?? "");
+        const signature = JSON.stringify(policy.mounts.map((m) => policy.identity(m.mountpoint)).sort());
+        if (signature !== this.mountSignature) {
+          this.mountSignature = signature;
+          this.o.onMountChange();
+        }
+      }
       const mounts = await this.mountList();
       const virtual = (p: string) => p === "/dev" || p === "/System/Volumes/VM" || p === "/System/Volumes/Preboot" || p === "/System/Volumes/Update" || p.startsWith("/private/var/vm");
       const local = mounts.filter((m) => !m.network && !m.unreachable && !virtual(m.mountpoint));
@@ -111,7 +120,10 @@ export class MacWatch {
       this.mounts = mounts;
       const first = !this.ready;
       this.ready = true;
-      this.readyAt = Date.now();
+      if (first) {
+        this.readyAt = Date.now();
+        this.o.onReady?.();
+      }
       if (this.o.bus) {
         this.o.bus.ready = this.unwatched.size === 0;
         if (first) this.o.bus.publish({ kind: "ready", scope: "node", ...(this.unwatched.size ? { unwatched: [...this.unwatched].map((p) => this.virtual(p) ?? p) } : {}) });

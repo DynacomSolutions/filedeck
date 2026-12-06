@@ -3,6 +3,8 @@
 //! The wire protocol is the one of the TypeScript agent, byte for byte where a client can see it.
 
 mod auth;
+#[cfg(test)]
+mod coverage_tests;
 mod files;
 mod groups;
 mod info;

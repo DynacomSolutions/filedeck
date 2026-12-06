@@ -315,6 +315,7 @@ impl Worker {
             self.add(spec);
         }
         self.core.started();
+        self.core.mount_changed();
     }
 
     fn add(&mut self, spec: &StreamSpec) {

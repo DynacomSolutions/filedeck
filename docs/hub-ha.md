@@ -59,6 +59,10 @@ Import vault, auth, disk history, jobs and Web Push. Record each absent source f
 9. **Challenges and rate limits.** Commit challenge consumption before signature verification, even if the proof then fails. Reserve the name and address together before verification. Preserve the current bounds, key families and active blocks across a deployment.
 10. **Read-only window.** Require a durable fence for all SQLite writers, including startup and writes during reads. After the final snapshot, permit zero writes to SQLite until a confirmed abort or reverse cutover. Keep warm Postgres production writers disabled until the confirmed flip.
 
+   The Postgres vault store has no drain of its own. The wiring item must add a drain for this requirement: it must stop vault writes at the fence and let in-flight writes finish.
+
+   A hub never deletes a vault row it cannot decrypt (a wrong or new `FILEDECK_VAULT_KEY`). It hides the row and logs one line when more than three rows fail. No table holds a key check value, so a wrong key is found by that log line until a later migration adds one.
+
 ## Postgres storage and migration
 
 Add `FILEDECK_HUB_STORE=sqlite|postgres` and a matching chart value. Keep SQLite as the default.

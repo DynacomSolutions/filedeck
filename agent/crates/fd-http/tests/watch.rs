@@ -60,6 +60,7 @@ async fn fx() -> Fx {
         WatchConfig {
             root: root.to_str().unwrap().to_owned(),
             mounts: fd_fs::MountSource { table: None },
+            kubelet_pods_dir: String::new(),
             exclude: vec![],
             ignore: Arc::new(|_| false),
             saved: vec![],

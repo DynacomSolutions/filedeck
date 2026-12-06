@@ -31,6 +31,8 @@ const allowed = [
   /^worker helpers: skipped \((?:git|bsdtar|ffmpeg|7zz|qpdf) not installed here\)$/,
   // server/test/trash-owners.test.ts: the bind-mount restore test needs CAP_SYS_ADMIN, which root in the image build lacks; the CI root pass sets FILEDECK_REQUIRE_MOUNT=1.
   /^trash live: skipped \(bind mounts not permitted here\)$/,
+  // The scan coverage test requires a Linux bind mount. The CI root pass sets FILEDECK_REQUIRE_MOUNT=1.
+  /^scan coverage: (?:Linux bind mounts are required|bind mounts are not permitted here)$/,
   // server/test/{host-helpers,host-pam}.test.ts: the host helper tests (filedeck-id, filedeck-pam) need root (the chroot, and the test PAM
   // service files in /etc/pam.d) and a glibc machine (dynamic glibc helpers); the root pass sets FILEDECK_REQUIRE_HOST_HELPERS=1, which
   // turns the glibc skip into a failure.

@@ -2,10 +2,20 @@ import type { ActiveRootSwitch, HubAuthStore, RootSwitchEnd } from "./auth.ts";
 import { checkPostgresAuthDurability, type PostgresDatabase, type PostgresSession } from "./postgres.ts";
 import { AUTH_CHANGE_LOCK } from "./schema.ts";
 
-/** Use for each auth transaction that publishes changes. This lock stays held through commit. */
+/** The longest wait for the change lock. A holder that waits for standbys must not queue every auth write of every hub behind it. */
+export const AUTH_LOCK_TIMEOUT_MS = 3000;
+/**
+ * The longest time of one statement, the commit included. A commit that waits for a synchronous standby longer than this is cancelled by the server.
+ * The server then reports a warning after the local commit. The database wrapper turns it into `PostgresCommitUnconfirmed`, so the call fails closed.
+ */
+export const AUTH_STATEMENT_TIMEOUT_MS = 8000;
+
+/** Use for each auth transaction that publishes changes. This lock stays held through commit, but never for longer than the limits above. */
 export async function authChangeTransaction<T>(db: PostgresDatabase, run: (tx: PostgresSession) => Promise<T>): Promise<T> {
   const result = await db.transaction(async (tx) => {
     await tx.query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+    await tx.query(`SET LOCAL lock_timeout = ${AUTH_LOCK_TIMEOUT_MS}`);
+    await tx.query(`SET LOCAL statement_timeout = ${AUTH_STATEMENT_TIMEOUT_MS}`);
     await tx.query("SELECT pg_advisory_xact_lock($1::bigint)", [AUTH_CHANGE_LOCK]);
     await checkPostgresAuthDurability(tx);
     await tx.query("SET LOCAL synchronous_commit = on");

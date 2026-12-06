@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { DiskOverviewSources } from "../src/disk-overview-sources.ts";
+import { cleanupError, DiskOverviewSources } from "../src/disk-overview-sources.ts";
 import { DAY } from "../src/disk-history-types.ts";
 
 const at = Date.parse("2026-12-06T00:00:00Z");
@@ -56,8 +56,8 @@ test("cleanup uses fixed query bounds, merges both sources and removes duplicate
     assert.equal(url.searchParams.get("end"), "2026-12-06T00:00:00.000Z");
     assert.equal(url.searchParams.get("limit"), "200");
     assert.equal(url.searchParams.get("query"),
-      'node:="hq0" ((unit:=systemd-journald _msg:"Vacuuming done, freed") OR ' +
-      '(unit:in(kubelet,k3s,k3s-agent) (_msg:"Disk usage on image filesystem is over the high threshold" OR ' +
+      'node:="hq0" ((unit:="systemd-journald" _msg:"Vacuuming done, freed") OR ' +
+      '(unit:in("kubelet","k3s","k3s-agent") (_msg:"Disk usage on image filesystem is over the high threshold" OR ' +
       '_msg:"Removing image to free bytes" OR _msg:"Image garbage collection failed multiple times in a row"))) ' +
       '| sort by (_time desc) | limit 200 | fields _time,node,unit,_msg');
     // Ignore a foreign node, an unrelated message and an event outside the time window.
@@ -67,11 +67,12 @@ test("cleanup uses fixed query bounds, merges both sources and removes duplicate
     const old = logs.replaceAll("2026-12-05", "2026-12-04");
     return new Response(logs + foreign + unrelated + "\n" + old);
   });
-  const events = await source.cleanupEvents("hq0", at, signal, async (node, rest) => {
+  const { events, error } = await source.cleanupEvents("hq0", at, signal, async (node, rest) => {
     assert.equal(node, "hq0");
     assert.equal(rest, `/api/cleanup/recent?sinceMs=${at - DAY}&limit=200`);
     return new Response(fixture("agent-cleanup.json"));
   });
+  assert.equal(error, undefined);
   assert.deepEqual(events.map(({ ts, source, bytesFreed }) => [ts, source, bytesFreed]), [
     ["2026-12-05T23:55:01.085Z", "image-gc", null],
     ["2026-12-05T23:50:00.000Z", "sweep", 4096],
@@ -82,15 +83,15 @@ test("cleanup uses fixed query bounds, merges both sources and removes duplicate
 test("sources are off by default and LogsQL accepts only safe configured names", async () => {
   const off = new DiskOverviewSources({}, nodes, failFetch);
   assert.equal(await off.macMetrics(at, signal), null);
-  assert.deepEqual(await off.cleanupEvents("hq0", at, signal, assert.fail), []);
+  assert.deepEqual(await off.cleanupEvents("hq0", at, signal, assert.fail), { events: [] });
   const enabled = new DiskOverviewSources(cfg, nodes, failFetch);
-  assert.deepEqual(await enabled.cleanupEvents("unlisted", at, signal, assert.fail), []);
+  assert.deepEqual(await enabled.cleanupEvents("unlisted", at, signal, assert.fail), { events: [] });
   let queries = 0;
   const logs = new DiskOverviewSources({ vlogsQueryUrl: base }, nodes, async () => {
     queries++;
     return new Response("");
   });
-  assert.deepEqual(await logs.cleanupEvents('bad" OR *', at, signal), []);
+  assert.deepEqual(await logs.cleanupEvents('bad" OR *', at, signal), { events: [] });
   assert.equal(queries, 0);
 });
 
@@ -109,9 +110,12 @@ test("invalid JSON, unexpected metrics and responses over 1 MiB fail closed", as
   }
   for (const response of ["{bad", "{}", " ".repeat(1024 * 1024 + 1)]) {
     const source = new DiskOverviewSources(cfg, nodes, async () => new Response(response));
-    assert.deepEqual(await source.cleanupEvents("hq0", at, signal), []);
+    // A bad line is skipped without an error. An oversize body is a failed source.
+    const failed = response.length > 100 ? { error: cleanupError } : {};
+    assert.deepEqual(await source.cleanupEvents("hq0", at, signal), { events: [], ...failed });
     const merged = await source.cleanupEvents("hq0", at, signal, async () => new Response(fixture("agent-cleanup.json")));
-    assert.equal(merged.length, 2);
+    assert.equal(merged.events.length, 2);
+    assert.equal(merged.error, failed.error);
   }
 });
 
@@ -128,5 +132,36 @@ test("the five-second deadline covers the response body of both sources", async 
   const sources = new DiskOverviewSources(cfg, nodes, mock);
   const [mac, logs] = await Promise.all([sources.macMetrics(at, signal), sources.cleanupEvents("hq0", at, signal)]);
   assert.deepEqual(mac, { error: "metrics query timed out" });
-  assert.deepEqual(logs, []);
+  assert.deepEqual(logs, { events: [], error: cleanupError });
+});
+
+test("one malformed log line is skipped and a failed source is reported with fixed text", async () => {
+  const logs = fixture("vlogs.jsonl");
+  const source = new DiskOverviewSources({ vlogsQueryUrl: base }, nodes, async () => new Response("{not json /secret/path\n" + logs));
+  const good = await new DiskOverviewSources({ vlogsQueryUrl: base }, nodes, async () => new Response(logs)).cleanupEvents("hq0", at, signal);
+  const result = await source.cleanupEvents("hq0", at, signal);
+  assert.deepEqual(result, good);
+  assert.ok(result.events.length > 0);
+  const failed = await new DiskOverviewSources(cfg, nodes, async () => new Response("/secret/path", { status: 500 })).cleanupEvents("hq0", at, signal);
+  assert.deepEqual(failed, { events: [], error: cleanupError });
+  assert.ok(!JSON.stringify(failed).includes("secret"));
+});
+
+test("a UTF-8 failure cancels the body at once and event text never splits a surrogate pair", async () => {
+  let cancelled = false;
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(new Uint8Array([0xff, 0xfe])); },
+    cancel() { cancelled = true; },
+  });
+  const source = new DiskOverviewSources({ vlogsQueryUrl: base }, nodes, async () => new Response(body));
+  assert.deepEqual(await source.cleanupEvents("hq0", at, signal), { events: [], error: cleanupError });
+  assert.ok(cancelled);
+  const line = (msg: string) => JSON.stringify({ node: "hq0", unit: "kubelet", _time: "2026-12-05T23:00:00Z", _msg: msg }) + "\n";
+  const what = "Removing image to free bytes " + "a".repeat(482) + "\u{1F600}tail";
+  // The high surrogate sits at index 511, so a plain cut at 512 would split the pair.
+  assert.ok(what.charCodeAt(511) >= 0xd800 && what.charCodeAt(511) <= 0xdbff);
+  const cut = await new DiskOverviewSources({ vlogsQueryUrl: base }, nodes, async () => new Response(line(what))).cleanupEvents("hq0", at, signal);
+  const text = cut.events[0]!.what;
+  assert.ok(text.length <= 512);
+  assert.doesNotMatch(text, /[\ud800-\udbff]$/);
 });
