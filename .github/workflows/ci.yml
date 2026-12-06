@@ -68,6 +68,8 @@ jobs:
               server/*) server=true; image=true ;;
               web/*) web=true; server=true; image=true ;;
               scripts/check-test-skips.mjs) server=true; web=true; chart=true; image=true; hub_ha=true ;;
+              # the route table of the agent: the server job holds the route scan (server/test/node-access-routes.test.ts reads these files)
+              agent/crates/fd-http/src/*) agent=true; contract_rust=true; server=true ;;
               agent/*) agent=true; contract_rust=true ;;
               scripts/ci-image-smoke.sh) image=true ;;
               k8s/*|scripts/*) chart=true ;;

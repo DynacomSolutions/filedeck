@@ -47,7 +47,7 @@ test("hub exports heap metrics and both hub and agent report version on /api/inf
   const hub = createHub(hubCfg);
   t.after(() => hub.close());
 
-  const metricsRes = await hub.request("/metrics");
+  const metricsRes = await hub.metrics.request("/metrics");
   assert.equal(metricsRes.status, 200);
   const metrics = await metricsRes.text();
   assert.match(metrics, /filedeck_process_heap_used_bytes \d+/);

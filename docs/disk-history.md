@@ -58,7 +58,7 @@ The CLI defaults to 24 hours. It accepts a duration in whole minutes, hours or d
 
 ## Prometheus
 
-The hub exports these gauges on its existing `/metrics` listener. Each has the labels `node`, `mount` and `device`.
+The hub exports these gauges on its metrics port (`FILEDECK_HUB_METRICS_PORT`, `hub.metricsPort`), never on the hub HTTP port. Each has the labels `node`, `mount` and `device`.
 
 | Gauge | Value |
 |---|---|
