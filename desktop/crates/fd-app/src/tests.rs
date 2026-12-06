@@ -156,7 +156,7 @@ fn first_run_opens_this_device_in_browse_with_no_server_and_no_daemon() {
     assert_eq!(counts.nodes.load(Ordering::SeqCst), 0, "no call was made");
 
     // the Devices page still offers the first server
-    tap(&mut rt, "tab-devices");
+    tap(&mut rt, "hdr-servers");
     assert!(rt.find("card-this-device").is_some());
     assert!(rt.find("card-add-server-empty").is_some());
     assert!(rt.find("btn-add-server").is_some());
@@ -175,7 +175,7 @@ fn add_server_form_validates_saves_and_connects() {
         device(),
     );
     let mut rt = runtime(state, (390.0, 844.0));
-    tap(&mut rt, "tab-devices");
+    tap(&mut rt, "hdr-servers");
     tap(&mut rt, "btn-add-server");
     assert_eq!(rt.state.tab(), Tab::AddServer);
     for key in [
@@ -262,7 +262,7 @@ fn servers_can_be_reconnected_and_removed_with_a_confirm_press() {
     tap(&mut rt, "node-node-b");
     assert_eq!(rt.state.tab(), Tab::Browse);
     assert_eq!(rt.state.cur().selected_node.as_deref(), Some("node-b"));
-    tap(&mut rt, "tab-devices");
+    tap(&mut rt, "hdr-servers");
 
     tap(&mut rt, "btn-remove-server-1");
     assert_eq!(rt.state.config.servers.len(), 2, "first press only asks");
@@ -414,15 +414,15 @@ fn navigation_is_a_drawer_on_phones_and_a_sidebar_on_desktops() {
     narrow.rt_frames();
     assert!(narrow.find("btn-drawer").is_some(), "the drawer button");
     assert!(narrow.find("sidebar").is_none());
-    assert!(narrow.find("tab-devices").is_none(), "no bottom bar");
+    assert!(narrow.find("tab-nodes").is_none(), "no bottom bar");
     tap(&mut narrow, "btn-drawer");
     let (_, y0) = pos(&narrow, "tab-sizes");
-    let (_, y1) = pos(&narrow, "tab-devices");
+    let (_, y1) = pos(&narrow, "tab-nodes");
     assert!(y1 > y0, "the view buttons stack in the drawer");
 
     let mut wide = runtime(AppState::demo(), (1100.0, 700.0));
     wide.rt_frames();
-    let (x, y0) = pos(&wide, "tab-devices");
+    let (x, y0) = pos(&wide, "tab-nodes");
     let (_, y1) = pos(&wide, "tab-sizes");
     assert!(
         x < crate::sidebar::width(&wide.state, 1100.0),
@@ -475,7 +475,13 @@ fn cleanup_item_is_ticked_and_approved_through_the_worker() {
     assert_eq!(rt.state.cur().nodes.len(), 2);
     assert_eq!(rt.state.cur().selected_node.as_deref(), Some("node-a"));
 
-    tap(&mut rt, "tab-cleanup");
+    // the Cleanup view has no sidebar button any more: it opens from the model, and a press redraws
+    rt.state.set_tab(Tab::Cleanup);
+    tap(&mut rt, "btn-drawer");
+    rt.pointer_down(370.0, 400.0);
+    rt.pointer_up(370.0, 400.0);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.tab(), Tab::Cleanup);
     assert!(rt.state.cur().selected_cleanup.is_empty());
 
@@ -916,7 +922,7 @@ fn a_narrow_window_shows_one_panel_and_the_panel_strip() {
         .count();
     assert_eq!(shown, 1, "a phone shows the focused panel only");
     assert!(
-        rt.find("tab-devices").is_none(),
+        rt.find("tab-nodes").is_none(),
         "the views are in the drawer"
     );
     assert!(rt.find("panel-strip").is_some(), "the panel tabs show");

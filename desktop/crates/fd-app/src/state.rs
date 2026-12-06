@@ -50,6 +50,12 @@ pub enum Tab {
     Sizes,
     Pressure,
     Cleanup,
+    /// The Job status view (web `jobs`).
+    Jobs,
+    /// The Node health view (web `nodes`).
+    Nodes,
+    /// The Live events view (web `events`).
+    Events,
     Settings,
     /// The form that adds a server. It is not in the navigation: Devices stays lit.
     AddServer,
@@ -57,13 +63,26 @@ pub enum Tab {
 
 impl Tab {
     /// The tabs in the navigation, in order.
-    pub const ALL: [Tab; 6] = [
+    pub const ALL: [Tab; 9] = [
         Tab::Browse,
         Tab::Sizes,
+        Tab::Jobs,
         Tab::Pressure,
+        Tab::Nodes,
+        Tab::Events,
         Tab::Cleanup,
         Tab::Devices,
         Tab::Settings,
+    ];
+
+    /// The view buttons of the sidebar, in the order of the web `VIEW_ORDER`
+    /// (web/src/ViewPanel.tsx). A test reads that constant and compares.
+    pub const VIEW_ORDER: [Tab; 5] = [
+        Tab::Sizes,
+        Tab::Jobs,
+        Tab::Pressure,
+        Tab::Nodes,
+        Tab::Events,
     ];
 
     pub fn label(self) -> &'static str {
@@ -73,6 +92,9 @@ impl Tab {
             Tab::Sizes => "Storage",
             Tab::Pressure => "Disk pressure",
             Tab::Cleanup => "Cleanup",
+            Tab::Jobs => "Job status",
+            Tab::Nodes => "Node health",
+            Tab::Events => "Live events",
             Tab::Settings => "Settings",
         }
     }
@@ -84,6 +106,9 @@ impl Tab {
             Tab::Sizes => "tab-sizes",
             Tab::Pressure => "tab-pressure",
             Tab::Cleanup => "tab-cleanup",
+            Tab::Jobs => "tab-jobs",
+            Tab::Nodes => "tab-nodes",
+            Tab::Events => "tab-events",
             Tab::Settings => "tab-settings",
         }
     }
@@ -1148,6 +1173,57 @@ impl AppState {
             self.select_source(Source::Local);
         }
         self.ensure_loaded();
+    }
+
+    /// A view button of the sidebar, as the web `openView` works: the view opens as a panel
+    /// beside the focused one, or the panel that already shows it takes the focus.
+    pub fn open_view(&mut self, tab: Tab) {
+        self.drawer_open = false;
+        self.panel_menu = None;
+        let open = self
+            .ws
+            .panels
+            .iter()
+            .find_map(|p| p.tabs.iter().find(|t| t.kind == tab).map(|t| t.id));
+        if let Some(id) = open {
+            self.ws.activate(id);
+            self.ensure_visible();
+            return;
+        }
+        let at = self.ws.focus;
+        // the panel that you start from keeps the tab that it shows
+        let kept = self.ws.panel(at).and_then(|p| p.active_tab()).map(|t| t.id);
+        let before: Vec<TabId> = self
+            .ws
+            .panels
+            .iter()
+            .flat_map(|p| p.tabs.iter().map(|t| t.id))
+            .collect();
+        self.add_tab(at, tab);
+        let new = self
+            .ws
+            .panels
+            .iter()
+            .flat_map(|p| p.tabs.iter().map(|t| t.id))
+            .find(|id| !before.contains(id));
+        if let Some(id) = new {
+            self.ws.split_tab(id, at, Side::Right);
+            if let Some(k) = kept {
+                self.ws.activate(k);
+            }
+            self.ws.activate(id);
+            self.ensure_visible();
+            self.ensure_loaded();
+        }
+    }
+
+    /// How many panels show a folder. A view panel does not count (web `folderLeaves`).
+    pub fn folder_panels(&self) -> usize {
+        self.ws
+            .panels
+            .iter()
+            .filter(|p| p.active_tab().is_some_and(|t| t.kind == Tab::Browse))
+            .count()
     }
 
     /// Reloads the open view: the server list on Devices, the open tab's data elsewhere.
@@ -2368,6 +2444,11 @@ impl AppState {
             2 => Some(true),
             _ => None,
         }
+    }
+
+    /// How many views have a fetch out: the count on the header Jobs button.
+    pub fn running_jobs(&self) -> usize {
+        self.views.values().filter(|v| v.busy()).count()
     }
 
     /// True while a fetch of any tab is out.
