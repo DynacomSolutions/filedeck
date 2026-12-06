@@ -1823,6 +1823,10 @@ async function verifyPhoneSelectionHeader(browser) {
         const utilities = page.getByRole('button', { name: 'Utilities', exact: true });
         await utilities.click();
         await page.getByRole('menuitem', { name: 'Keyboard shortcuts', exact: true }).waitFor();
+        await page.waitForFunction(() => document.querySelector('.utility-btn')?.getAttribute('aria-expanded') === 'true');
+        await page.keyboard.press('Escape');
+        await page.waitForFunction(() => document.querySelector('.utility-btn')?.getAttribute('aria-expanded') === 'false');
+        await utilities.click();
         await page.getByRole('menuitem', { name: 'Settings', exact: true }).click();
         const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
         await settings.getByRole('button', { name: 'Close Settings' }).click();

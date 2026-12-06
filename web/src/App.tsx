@@ -695,6 +695,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
   // directly, more offer a menu of pairs.
   const [utilitiesMenu, setUtilitiesMenu] = useState<DOMRect | null>(null);
   const openHelp = () => { closeDrawer(); setHelp(true); };
+  const openSettings = () => { closeDrawer(); setSettingsOpen(true); };
   const toggleSettings = () => {
     closeDrawer();
     if (settingsOpen) closeView(() => setSettingsOpen(false));
@@ -1056,7 +1057,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
             <Tip label="Keyboard shortcuts" shortcut="?"><button type="button" className="utility-direct" onClick={openHelp} aria-label="Keyboard shortcuts"><Keyboard /></button></Tip>
             <Tip label="Settings"><button type="button" className="utility-direct" aria-label="Settings" aria-pressed={settingsOpen} onClick={toggleSettings}><Ic.Settings /></button></Tip>
             <Tip label="Utilities">
-              <button type="button" className="utility-btn" aria-label="Utilities" aria-haspopup="menu" aria-expanded={!!utilitiesMenu}
+              <button type="button" className="utility-btn" aria-label="Utilities" aria-haspopup="menu" aria-expanded={false}
                 onClick={(event) => setUtilitiesMenu(event.currentTarget.getBoundingClientRect())}><Ic.Ellipsis aria-hidden="true" /></button>
             </Tip>
             <button type="button" ref={disksButton} className="disks-btn" aria-pressed={!!disks}
@@ -1082,7 +1083,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
         </div>
       </header>
       {utilitiesMenu && <ContextMenu x={utilitiesMenu.left} y={utilitiesMenu.bottom + 2} onClose={() => setUtilitiesMenu(null)} items={[
-        { label: "Settings", icon: Ic.Settings, onSelect: toggleSettings },
+        { label: "Settings", icon: Ic.Settings, onSelect: openSettings },
         { label: "Keyboard shortcuts", icon: Keyboard, onSelect: openHelp },
       ]} />}
       {cmpMenu && <ContextMenu x={cmpMenu.x} y={cmpMenu.y} items={cmpMenu.items} onClose={() => setCmpMenu(null)} />}
