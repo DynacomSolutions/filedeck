@@ -29,6 +29,23 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+    # The same Postgres service as the server jobs of ci.yml: the export and import tests of the server suite need it, and the skip gate rejects their skips.
+    services:
+      postgres:
+        image: docker.io/library/postgres:17-bookworm@sha256:1eff563f6c868b9b433566e9f3cf6e5c79fbd3b95bf70ec7277d376cdbfc50d7
+        env:
+          POSTGRES_PASSWORD: filedeck_bootstrap_test
+          POSTGRES_DB: filedeck_test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d filedeck_test"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    env:
+      FILEDECK_TEST_POSTGRES: '1'
+      FILEDECK_POSTGRES_RUNTIME_ROLE: filedeck_runtime
     outputs:
       version: ${{ steps.meta.outputs.version }}
     steps:
@@ -120,6 +137,12 @@ jobs:
           command -v smbclient
       - run: npm ci --no-audit --no-fund
         timeout-minutes: 5
+      - name: Configure the Postgres test database
+        uses: ./.github/actions/postgres-test-db
+        with:
+          service: ${{ job.services.postgres.id }}
+          port: ${{ job.services.postgres.ports['5432'] }}
+        timeout-minutes: 2
       - name: Verify the tagged release
         shell: bash
         run: |

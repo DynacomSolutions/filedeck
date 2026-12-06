@@ -16,6 +16,8 @@ Release retries compare the image digest with its release record tag in GHCR. A 
 Node access check ([docs/node-access.md](docs/node-access.md)): the hub now denies by default on agents that cannot confirm access. Upgrade the agents first, then the hub.
 Until the Mac agent (`filedeckd`) and any agent with sign-in off are upgraded, accounts that do not act as root see "agent upgrade pending" for files, folders and jobs on those nodes.
 Administrators with Act as root off keep the machine-wide views and the whole-node cleanup log, where the agent supports them. The hub now refuses `/metrics` of an agent for accounts that are not administrators.
+The hub refuses node access on an unknown route until its agent is upgraded.
+The hub never serves `/metrics` on the hub port. A hub without Helm and without `FILEDECK_HUB_METRICS_PORT` serves no `/metrics`.
 
 ## Automatic deployment
 

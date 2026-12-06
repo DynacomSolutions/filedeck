@@ -1105,3 +1105,5 @@ kbd{background:var(--surface-3);box-shadow:var(--shadow-1)}
 .side-view-btn[aria-pressed=true]::before{content:"";position:absolute;inset-block:8px;inset-inline-start:0;border-inline-start:3px solid var(--sel-mark)}
 @media(forced-colors:active){.side-view-btn[aria-pressed=true]::before{border-color:ButtonText}}
 .jobs-btn[aria-pressed=true]{background:var(--accent-tint);color:var(--accent-text)}
+/* a narrow window (a tablet): the header keeps room for the selection actions beside Disks, Live events and Jobs, so no button sits under another */
+@media(max-width:900px) and (min-width:701px){.site-header__actions .tip:has(>.hide-phone[aria-label="Keyboard shortcuts"]){display:none}}
