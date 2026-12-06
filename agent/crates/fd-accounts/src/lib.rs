@@ -1,3 +1,4 @@
+#![deny(unsafe_code)]
 //! The supplementary groups of an account, by `getgrouplist`, on Linux and macOS.
 //!
 //! `nix` has no `getgrouplist` on Apple targets, and `fd-http` forbids `unsafe`, so this one call lives here. The caller gets
@@ -28,6 +29,7 @@ pub fn group_ids(name: &str, gid: u32) -> Result<Vec<u32>, String> {
         let mut count = libc::c_int::try_from(size).map_err(|e| e.to_string())?;
         // SAFETY: `c` is a NUL-terminated string that lives through the call; `buf` has room for `count` ids and `count` is the
         // length we pass, so the call writes inside `buf`; both pointers are valid and not shared.
+        #[allow(unsafe_code)]
         let res = unsafe {
             libc::getgrouplist(
                 c.as_ptr(),
@@ -62,6 +64,28 @@ pub fn group_ids(name: &str, gid: u32) -> Result<Vec<u32>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The same set as `id -G` for the current user (the real call, not the primary group the function adds itself).
+    #[test]
+    fn the_groups_of_the_current_user_equal_id_dash_capital_g() {
+        let id = |flag: &str| std::process::Command::new("id").arg(flag).output().ok();
+        let (Some(names), Some(gids), Some(me)) = (id("-un"), id("-G"), id("-g")) else {
+            return; // no `id` here
+        };
+        if !names.status.success() || !gids.status.success() {
+            return;
+        }
+        let name = String::from_utf8(names.stdout).unwrap().trim().to_owned();
+        let primary: u32 = String::from_utf8(me.stdout).unwrap().trim().parse().unwrap();
+        let mut want: Vec<u32> = String::from_utf8(gids.stdout)
+            .unwrap()
+            .split_whitespace()
+            .map(|g| g.parse().unwrap())
+            .collect();
+        want.sort_unstable();
+        want.dedup();
+        assert_eq!(group_ids(&name, primary).unwrap(), want);
+    }
 
     #[test]
     fn root_is_in_group_zero() {

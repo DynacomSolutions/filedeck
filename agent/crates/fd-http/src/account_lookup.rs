@@ -66,28 +66,70 @@ fn classify(found: Found) -> Answer {
     }
 }
 
-/// The account and every group id of it, from the machine. An error is a failed lookup (the route answers 503), never a "no".
+/// What the machine says, in three reads. A seam: tests give fake ones. Every read may fail, and a failure is a 503, never a "no".
 #[cfg(unix)]
-fn system_account(name: &str) -> Result<Found, String> {
-    system_account_with(name, fd_accounts::group_ids)
+struct Reads<U, G, Z> {
+    /// the account of a name: the real name, uid and gid (`None` for no such account)
+    user: U,
+    /// the group ids of an account: its real name and primary gid
+    groups: G,
+    /// the members listed in group 0
+    root_members: Z,
 }
 
+type UserRow = Option<(String, u32, u32)>;
+
 #[cfg(unix)]
-fn system_account_with(
-    name: &str,
-    groups_of: impl Fn(&str, u32) -> Result<Vec<u32>, String>,
-) -> Result<Found, String> {
-    use nix::unistd::User;
-    let Some(user) = User::from_name(name).map_err(|e| e.to_string())? else {
+fn system_account(name: &str) -> Result<Found, String> {
+    use nix::unistd::{Gid, Group, User};
+    account_with(
+        name,
+        &Reads {
+            user: |n: &str| -> Result<UserRow, String> {
+                Ok(User::from_name(n)
+                    .map_err(|e| e.to_string())?
+                    .map(|u| (u.name, u.uid.as_raw(), u.gid.as_raw())))
+            },
+            groups: fd_accounts::group_ids,
+            root_members: || -> Result<Vec<String>, String> {
+                Ok(Group::from_gid(Gid::from_raw(0))
+                    .map_err(|e| e.to_string())?
+                    .map(|g| g.mem)
+                    .unwrap_or_default())
+            },
+        },
+    )
+}
+
+/// The account and every group id of it. The groups are asked for the real name the user database gave (a case-insensitive database
+/// finds `alice` for `ALICE`, and the group files compare names exactly). `getgrouplist` cannot say that a directory lookup failed, so
+/// the members of group 0 are read too: an account listed there is refused.
+#[cfg(unix)]
+fn account_with<U, G, Z>(name: &str, reads: &Reads<U, G, Z>) -> Result<Found, String>
+where
+    U: Fn(&str) -> Result<UserRow, String>,
+    G: Fn(&str, u32) -> Result<Vec<u32>, String>,
+    Z: Fn() -> Result<Vec<String>, String>,
+{
+    let Some((real, uid, gid)) = (reads.user)(name)? else {
         return Ok(None);
     };
-    let (uid, gid) = (user.uid.as_raw(), user.gid.as_raw());
-    let mut groups = groups_of(name, gid)?;
+    let mut groups = (reads.groups)(&real, gid)?;
     groups.push(gid);
+    if (reads.root_members)()?.iter().any(|m| *m == real) {
+        groups.push(0);
+    }
     Ok(Some((uid, gid, groups)))
 }
 
 pub(crate) async fn lookup(body: Bytes) -> Response {
+    lookup_with(body, system_account).await
+}
+
+async fn lookup_with(
+    body: Bytes,
+    resolve: impl Fn(&str) -> Result<Found, String> + Send + 'static,
+) -> Response {
     let Some(name) = name_of(&body) else {
         return json_error(StatusCode::BAD_REQUEST, "a name is needed");
     };
@@ -105,7 +147,7 @@ pub(crate) async fn lookup(body: Bytes) -> Response {
     let n = name.clone();
     let done = tokio::task::spawn_blocking(move || {
         let _place = place;
-        system_account(&n)
+        resolve(&n)
     })
     .await;
     match done {
@@ -161,14 +203,81 @@ mod tests {
         assert_eq!(classify(Some((501, 20, vec![20, 0]))), Answer::Refused);
     }
 
-    #[cfg(unix)]
+    fn user(real: &str, uid: u32) -> impl Fn(&str) -> Result<UserRow, String> + use<'_> {
+        move |n| Ok(n.eq_ignore_ascii_case(real).then(|| (real.to_owned(), uid, 20)))
+    }
+
     #[test]
-    fn a_supplementary_group_zero_is_refused_and_a_failed_groups_call_is_an_error() {
-        // root exists on every system; the fake groups call decides what the account is
-        let found = system_account_with("root", |_, _| Ok(vec![20, 0])).unwrap();
+    fn a_supplementary_group_zero_is_refused() {
+        let r = Reads {
+            user: user("alice", 501),
+            groups: |_: &str, _| Ok(vec![20, 0]),
+            root_members: || Ok(vec![]),
+        };
+        assert_eq!(classify(account_with("alice", &r).unwrap()), Answer::Refused);
+    }
+
+    #[test]
+    fn the_groups_are_asked_for_the_real_name_not_the_given_one() {
+        let seen = std::cell::RefCell::new(String::new());
+        let r = Reads {
+            user: user("alice", 501),
+            groups: |n: &str, _| {
+                *seen.borrow_mut() = n.to_owned();
+                // a group file compares names exactly: only the real name is in group 0
+                Ok(if n == "alice" { vec![20, 0] } else { vec![20] })
+            },
+            root_members: || Ok(vec![]),
+        };
+        let found = account_with("ALICE", &r).unwrap();
+        assert_eq!(*seen.borrow(), "alice");
         assert_eq!(classify(found), Answer::Refused);
-        assert!(system_account_with("root", |_, _| Err("boom".into())).is_err());
-        let none = system_account_with("no-such-user-zq7", |_, _| unreachable!()).unwrap();
-        assert_eq!(classify(none), Answer::Missing);
+    }
+
+    #[test]
+    fn a_member_of_group_zero_by_its_list_is_refused_and_others_are_not() {
+        let r = |members: Vec<String>| Reads {
+            user: user("alice", 501),
+            groups: |_: &str, _| Ok(vec![20]),
+            root_members: move || Ok(members.clone()),
+        };
+        let listed = account_with("ALICE", &r(vec!["bob".into(), "alice".into()])).unwrap();
+        assert_eq!(classify(listed), Answer::Refused);
+        let other = account_with("alice", &r(vec!["bob".into()])).unwrap();
+        assert_eq!(classify(other), Answer::Exists);
+    }
+
+    #[test]
+    fn every_failed_read_is_an_error_and_an_unknown_name_reads_nothing_more() {
+        let ok_user = user("alice", 501);
+        let bad = |u: bool, g: bool, z: bool| {
+            let r = Reads {
+                user: |n: &str| if u { Err("u".to_owned()) } else { ok_user(n) },
+                groups: |_: &str, _| if g { Err("g".to_owned()) } else { Ok(vec![20]) },
+                root_members: || if z { Err("z".to_owned()) } else { Ok(vec![]) },
+            };
+            account_with("alice", &r)
+        };
+        assert!(bad(true, false, false).is_err());
+        assert!(bad(false, true, false).is_err());
+        assert!(bad(false, false, true).is_err());
+        assert!(bad(false, false, false).is_ok());
+        let none = Reads {
+            user: user("alice", 501),
+            groups: |_: &str, _| unreachable!(),
+            root_members: || unreachable!(),
+        };
+        assert_eq!(classify(account_with("bob", &none).unwrap()), Answer::Missing);
+    }
+
+    #[tokio::test]
+    async fn the_route_answers_503_for_a_failed_read_and_refuses_a_fake_group_zero() {
+        let body = || Bytes::from_static(br#"{"name":"alice"}"#);
+        let res = lookup_with(body(), |_| Err("boom".to_owned())).await;
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let res = lookup_with(body(), |_| Ok(Some((501, 20, vec![20, 0])))).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+        assert_eq!(&bytes[..], br#"{"exists":false,"refused":true}"#);
     }
 }

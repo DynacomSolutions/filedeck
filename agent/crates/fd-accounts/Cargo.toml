@@ -9,9 +9,9 @@ publish.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# The one crate of the agent that may use `unsafe`: its only unsafe call is `getgrouplist`, which `nix` does not offer on macOS.
+# `unsafe` is denied here and allowed on the one `getgrouplist` call, which `nix` does not offer on macOS (fd-watch has its own macOS unsafe).
 [lints.rust]
-unsafe_code = "allow"
+unsafe_code = "deny"
 unused_must_use = "deny"
 
 [lints.clippy]
