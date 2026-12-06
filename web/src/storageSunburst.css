@@ -77,7 +77,7 @@
 .storage-ring-scale li > span { text-transform: capitalize; font-weight: 600; }
 
 .storage-swatches { gap: 1px; }
-.storage-legend i { display: inline-block; width: 8px; height: 8px; border-radius: var(--radius-small); flex: none; }
+.storage-legend i { display: inline-block; width: 8px; height: 8px; border-radius: 1px; flex: none; }
 .storage-swatch-partial { background: repeating-linear-gradient(45deg, var(--hl-text) 0 1px, transparent 1px 5px); border: 1px solid var(--hl-text-disabled); }
 .storage-swatch-stale { background: radial-gradient(circle, var(--hl-text) 1px, transparent 1.5px) 0 0 / 5px 5px; border: 1px solid var(--hl-text-disabled); }
 /* the legend rows: LegendSwatch.tsx and the rows of NodeSunburstChart.tsx */
@@ -90,7 +90,7 @@
 .storage-key-group button { padding-inline-start: 1.75rem; font-size: var(--text-xs); color: var(--hl-text-secondary); }
 .storage-key-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .storage-key-value, .storage-key-share { color: var(--hl-text-secondary); font-variant-numeric: tabular-nums; text-align: right; }
-.storage-swatch { display: inline-block; width: 8px; height: 8px; border-radius: var(--radius-small); flex: none; }
+.storage-swatch { display: inline-block; width: 8px; height: 8px; border-radius: 1px; flex: none; }
 .storage-swatch-tone { background: color-mix(in srgb, var(--hl-text) calc(var(--tone) * 100%), transparent); border: 1px solid var(--hl-text-disabled); }
 .storage-swatch-hatch { border: 1px solid var(--hl-text-disabled); background-image: repeating-linear-gradient(45deg, transparent 0 1.5px, var(--hl-text-secondary) 1.5px 2.2px); }
 .storage-swatch-stripes { border: 1px solid var(--hl-text-disabled); background-image: repeating-linear-gradient(45deg, transparent 0 1.5px, var(--hl-text-secondary) 1.5px 3.2px); }
