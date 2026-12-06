@@ -23,7 +23,7 @@ export async function authChangeTransaction<T>(db: PostgresDatabase, run: (tx: P
 
 type RootSession = { name: string; root_switch_id: string | null; as_root_until: string | null; now: string; created: string };
 
-async function endSwitch(tx: PostgresSession, key: string, switchId: string, now: string): Promise<void> {
+export async function endSwitch(tx: PostgresSession, key: string, switchId: string, now: string): Promise<void> {
   const change: RootSwitchEnd["end"] = { key, asRoot: true };
   await tx.query("INSERT INTO filedeck.auth_changes(event, switch_id, created) VALUES ($1, $2, $3)", [JSON.stringify(change), switchId, now]);
 }
@@ -87,6 +87,18 @@ export function postgresRootSwitches(db: PostgresDatabase, options: {
         await tx.query("UPDATE filedeck.sessions SET root_switch_id = $1, as_root_until = $2 WHERE id = $3", [id, until, key]);
         for (const old of ended) await endSwitch(tx, old.id, old.root_switch_id, row.now);
         return BigInt(id);
+      });
+    },
+    expire() {
+      return authChangeTransaction(db, async (tx) => {
+        const { rows } = await tx.query<{ id: string; root_switch_id: string; now: string }>(`
+          UPDATE filedeck.sessions SET root_switch_id = NULL, as_root_until = NULL
+          FROM (SELECT floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint AS now) t
+          WHERE kind = 'sys' AND root_switch_id IS NOT NULL AND as_root_until <= t.now
+          RETURNING id, root_switch_id, t.now
+        `);
+        for (const row of rows) await endSwitch(tx, row.id, row.root_switch_id, row.now);
+        return rows.length;
       });
     },
     clear(key, id) {
