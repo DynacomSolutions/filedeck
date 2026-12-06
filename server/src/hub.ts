@@ -595,12 +595,10 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
       // Check the mount path as the caller, without a capacity probe or a scan.
       try {
         const signal = AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(8000)]);
-        const restricted = restrictedSystemDiskAccess(id);
-        if (restricted && !await diskAccessSupported(callNode, node, signal)) return diskUpgradePending(c);
         const res = await callNode(node, "/api/fs/stat?" + new URLSearchParams({ path: mount }), { signal });
         void res.body?.cancel().catch(() => undefined);
         if (!res.ok) return noAccess(c);
-        if (restricted && res.headers.get(DISK_ACCESS_HEADER) !== "1") return diskUpgradePending(c);
+        if (res.headers.get(DISK_ACCESS_HEADER) !== "1") return diskUpgradePending(c);
       } catch {
         return c.json({ error: "agent unreachable" }, 502);
       }

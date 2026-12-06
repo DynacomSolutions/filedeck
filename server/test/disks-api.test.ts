@@ -217,7 +217,7 @@ test("a bearer-only agent supplies mount totals but no virtual account consumers
   assert.deepEqual(changed.nodes[0].mounts.map((m: { path: string }) => m.path), ["/private"]);
 });
 
-test("disk stat and history both wait for an agent upgrade for a restricted system account", async (t) => {
+test("disk history requires a permission check for system accounts with Act as root off", async (t) => {
   const file = path.join(fixtures(t), "disks.sqlite");
   const history = new DiskHistoryStore(file, config);
   history.record(when - hour, [{ node: "hq", mounts: [mount("/team", 460)] }]);
@@ -258,16 +258,19 @@ test("disk stat and history both wait for an agent upgrade for a restricted syst
     assert.deepEqual(await res.json(), { error: "agent upgrade pending" });
   };
   await pending(await request(stat, reader));
+  assert.equal(statCalls, 0, "the restricted stat proxy skips the request to the old agent");
   await pending(await request(trend, reader));
-  assert.equal(statCalls, 0, "the restricted request does not read old-agent data");
+  await pending(await request(trend, admin));
 
   const adminStat = await request(stat, admin);
   assert.equal(adminStat.status, 200);
   assert.deepEqual(await adminStat.json(), { size: 42 });
+  h.auth!.sessions.setAsRoot(admin, Date.now() + 60_000);
   const adminTrend = await request(trend, admin);
   assert.equal(adminTrend.status, 200);
   assert.equal((await adminTrend.json()).points[0].used, 460);
 
+  h.auth!.sessions.setAsRoot(admin, null);
   upgraded = true;
   await pending(await request(stat, reader));
   await pending(await request(trend, reader));
@@ -275,6 +278,9 @@ test("disk stat and history both wait for an agent upgrade for a restricted syst
   attested = true;
   assert.equal((await request(stat, reader)).status, 200);
   assert.equal((await request(trend, reader)).status, 200);
+  const verifiedAdminTrend = await request(trend, admin);
+  assert.equal(verifiedAdminTrend.status, 200);
+  assert.equal((await verifiedAdminTrend.json()).points[0].used, 460);
   statStatus = 403;
   assert.equal((await request(stat, reader)).status, 403);
   assert.equal((await request(trend, reader)).status, 403);
