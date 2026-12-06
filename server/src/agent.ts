@@ -18,7 +18,7 @@ import * as trash from "./trash.ts";
 import { onTrashed } from "./fsops.ts";
 import { Deadline } from "./deadline.ts";
 import { agentAuth, agentUser } from "./agent-auth.ts";
-import { MOUNT_SAMPLE_HEADER } from "./disk-history-types.ts";
+import { DISK_ACCESS_HEADER, MOUNT_SAMPLE_HEADER } from "./disk-history-types.ts";
 import { sandboxInfo, sandboxSummary } from "./sandbox.ts";
 import { audit, trustProxies, type AuditSink } from "./audit.ts";
 import { requestGuard } from "./request-guard.ts";
@@ -80,7 +80,7 @@ export interface AgentOptions {
  * Sign-in off: no lookup, no pool, no gate; every route runs here as before.
  */
 export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptions = {}) {
-  const app = new Hono();
+  const app = new Hono() as Hono & { leave(): Promise<void>; close(): Promise<void> };
   let pool: WorkerPool | undefined;
   let accounts: AccountResolver | undefined;
   let specs: WorkerSpecs | undefined;
@@ -147,6 +147,14 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
     }
   });
   app.use("*", agentUser(cfg, auditSink, debugOpen)); // with auth on: a valid signed user header, or 401
+  // The worker confirms stat itself. These routes confirm successful checks here.
+  for (const route of ["/api/mounts", "/api/du"]) {
+    app.use(route, async (c, next) => {
+      await next();
+      const user = c.get("user");
+      if (c.req.method === "GET" && c.res.ok && user && user.asRoot !== true) c.header(DISK_ACCESS_HEADER, "1");
+    });
+  }
   app.use("*", requestGuard({ maxEdit: cfg.maxEdit, audit: { who: `agent:${cfg.node}`, sink: auditSink } }));
   app.use("*", audit(`agent:${cfg.node}`, auditSink));
   app.use("*", (_c, next) => withReadOnly(cfg.root, cfg.readOnly, next)); // the pinned operations re-check where their descriptors really point
@@ -177,7 +185,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
     const a = signInLookups;
     registerAgentAuthRoutes(app, { pam, keys, accounts: async () => a });
   }
-  app.get("/api/info", async (c) => c.json({ node: cfg.node, root: cfg.root, version: APP_VERSION, watches: files.watches.size, readOnly: cfg.readOnly, sandbox: await sandboxSummary() }));
+  app.get("/api/info", async (c) => c.json({ node: cfg.node, root: cfg.root, version: APP_VERSION, accessHeader: cfg.auth, watches: files.watches.size, readOnly: cfg.readOnly, sandbox: await sandboxSummary() }));
   // The jobs of this process (kept in the shared job file when there is one), the file routes, the folder sizes and the job list, all over the same jobs
   const jobs = makeAgentJobs(cfg);
   Object.assign(app, { jobs }); // (tests read a job's owner through it)
@@ -480,7 +488,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
       );
       await sizes.releaseLease();
     })());
-  (app as unknown as { leave: () => Promise<void> }).leave = leave;
+  app.leave = leave;
 
   // Trash retention: every volume's trash loses what is older than the age limit, then its oldest items while it is over its cap. No timer runs while the
   // trash is empty. One one-shot timer waits for the next deadline: the oldest item's age limit, a short delay after an item went in (for the cap), or a retry
@@ -540,7 +548,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   if (retentionOn) sweepAt.set(Date.now() + settle);
   (app as unknown as { sweepTrash: () => Promise<void> }).sweepTrash = sweepTrash;
 
-  (app as unknown as { close: () => Promise<void> }).close = async () => {
+  app.close = async () => {
     stopTrashWatch?.();
     rulesFile?.close();
     fill.close();

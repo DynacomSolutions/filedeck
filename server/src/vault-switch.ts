@@ -121,6 +121,7 @@ export class VaultSwitch implements VaultStore {
   readonly id = randomUUID();
   private writer: boolean;
   private draining = false;
+  private writesFenced = false;
   private closed = false;
   private readyAnswered = false;
   private taking: Promise<void> | undefined;
@@ -189,7 +190,7 @@ export class VaultSwitch implements VaultStore {
   }
 
   private takeWriterRole(): boolean {
-    if (!this.lock || this.closed || Date.now() < this.yieldUntil || !this.lock.tryTake()) return false;
+    if (!this.lock || this.closed || this.writesFenced || Date.now() < this.yieldUntil || !this.lock.tryTake()) return false;
     this.writer = true;
     this.successor = undefined;
     try {
@@ -211,9 +212,13 @@ export class VaultSwitch implements VaultStore {
     if (!this.writer) return;
     this.vault.becameFollower();
     this.writer = false;
-    this.lock?.release();
+    // Remove the role file while the lock is still held. After the release, a successor can publish its own address, and the removal would delete it.
+    try {
+      this.clearRole();
+    } finally {
+      this.lock?.release();
+    }
     this.yieldUntil = Date.now() + YIELD_MS; // the pod that asked takes the free lock, not this one
-    this.clearRole();
   }
 
   /** The holder's answer to a pod that asks for the role (`/internal/vault/handoff`). */
@@ -271,6 +276,10 @@ export class VaultSwitch implements VaultStore {
   }
 
   /** Readiness: not draining, and the vault answers a real read without writing. */
+  get isDraining(): boolean {
+    return this.draining;
+  }
+
   warm(): boolean {
     if (this.draining || this.closed) return false;
     try {
@@ -301,8 +310,7 @@ export class VaultSwitch implements VaultStore {
     this.release();
     this.closed = true;
     if (wasWriter && this.managed) {
-      const next = this.readNext();
-      this.clearRole();
+      const next = this.readNext(); // the role file is gone already: release() removed it under the lock
       if (next && next.id !== this.id) {
         try {
           const r = await this.peer(next.url, "/internal/vault/take", {}, 1500);
@@ -317,18 +325,29 @@ export class VaultSwitch implements VaultStore {
 
   /* ------------------------------------------------------------------ writes */
 
+  fenceWrites(): void {
+    this.writesFenced = true;
+    this.vault.fenceWrites();
+  }
+
+  private assertWritable(m: WriteMethod): void {
+    if (this.writesFenced) throw new VaultWriteFailed(m, "hub is shutting down; retry");
+  }
+
   private local(m: WriteMethod, args: unknown[]): unknown {
     return (this.vault[m] as (...a: unknown[]) => unknown)(...args);
   }
 
   /** The write of a peer that forwarded it here. 409 when this pod cannot take the role either, so the caller looks again. */
   applyForwarded(m: WriteMethod, args: unknown[]): { ok: true; result: unknown } | { ok: false } {
+    this.assertWritable(m);
     if (!this.cutoverWritable()) throw new SqliteWriteUnavailable();
     if (!this.writer && !this.tryAcquire()) return { ok: false };
     return { ok: true, result: this.local(m, args.map((a) => (a === null ? undefined : a))) };
   }
 
   private run<T>(m: WriteMethod, args: unknown[]): Maybe<T> {
+    this.assertWritable(m);
     if (!this.cutoverWritable()) throw new SqliteWriteUnavailable();
     if (this.writer) return this.guarded(() => this.local(m, args) as T);
     return this.forward<T>(m, args);
@@ -338,6 +357,7 @@ export class VaultSwitch implements VaultStore {
     let why = "no writer";
     const until = Date.now() + WRITE_WAIT_MS;
     for (let i = 0; Date.now() < until; i++) {
+      this.assertWritable(m);
       if (!this.cutoverWritable()) throw new SqliteWriteUnavailable();
       if (this.writer) return this.guarded(() => this.local(m, args) as T);
       if (this.tryAcquire()) continue;
@@ -506,23 +526,7 @@ export class VaultSwitch implements VaultStore {
   }
 }
 
-/**
- * Readiness: a real warm check (`warm`: the page shell renders, and the vault answers a read). The first 200 lets this pod ask for the writer role;
- * from the start of a drain it is 503.
- */
-export function registerReadyz(app: Hono, sw: VaultSwitch, warm: () => Promise<void>, onReady?: () => void) {
-  app.get("/readyz", async (c) => {
-    try {
-      if (!sw.warm()) return c.text("not ready", 503);
-      await warm();
-    } catch {
-      return c.text("not ready", 503);
-    }
-    sw.readyServed();
-    onReady?.();
-    return c.text("ready");
-  });
-}
+export { registerReadyz } from "./hub-ready.ts";
 
 /**
  * The three peer calls, on the metrics listener only (it is not in the public route). Each needs the peer token, which comes from the vault key

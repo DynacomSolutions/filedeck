@@ -231,6 +231,8 @@ export class Vault {
     if (!this.canWrite()) throw new NotWriter(what);
   }
 
+  fenceWrites(): void { this.db.exec("PRAGMA query_only = ON"); }
+
   close() {
     this.db.close();
   }

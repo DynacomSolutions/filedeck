@@ -13,6 +13,7 @@ import { setTrashScope } from "./trash-scope.ts";
 import { listPublicMounts } from "./mounts.ts";
 import { withReadOnly } from "./pinwalk.ts";
 import { Mux } from "./worker-proto.ts";
+import { DISK_ACCESS_HEADER } from "./disk-history-types.ts";
 import type { Config } from "./config.ts";
 
 /**
@@ -52,6 +53,11 @@ export function createWorkerApp(cfg: Config, grants?: Grant[]): Hono {
       res.headers.set(JOBS_HEADER, n);
       c.res = res;
     }
+  });
+  // The account worker applies its grants and Unix permissions before it returns a stat result.
+  app.use("/api/fs/stat", async (c, next) => {
+    await next();
+    if (c.req.method === "GET" && [200, 403, 404].includes(c.res.status)) c.header(DISK_ACCESS_HEADER, "1");
   });
   if (grants) app.use("*", grantGuard(cfg.root, grants)); // (after the job count step, so a refusal carries the count too)
   app.use("*", (_c, next) => withReadOnly(cfg.root, cfg.readOnly, next)); // the pinned operations re-check where their descriptors really point

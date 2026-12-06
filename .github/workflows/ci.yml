@@ -214,6 +214,7 @@ jobs:
       - run: npm run build -w server
         if: matrix.suite == 'user'
         timeout-minutes: 5
+      # The two Postgres files run one after the other: hub-store.test.ts removes synchronous replication and adds grants for a while.
       - name: Run server tests with the TAP skip gate
         if: matrix.suite == 'user'
         shell: bash
@@ -396,6 +397,10 @@ jobs:
     if: needs.changes.outputs.chart == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        helm: [v3.17.3, v4.3.0]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -407,10 +412,18 @@ jobs:
         timeout-minutes: 2
       - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
         with:
-          version: v3.17.3
+          version: ${{ matrix.helm }}
         timeout-minutes: 5
       - run: helm lint k8s
         timeout-minutes: 5
+      - name: Install Envoy Gateway translator
+        run: |
+          file="$RUNNER_TEMP/egctl_v1.10.0_linux_amd64.tar.gz"
+          curl -fsSL https://github.com/envoyproxy/gateway/releases/download/v1.10.0/egctl_v1.10.0_linux_amd64.tar.gz -o "$file"
+          echo "db69030407dc4bcf9384ef5fa91f2c758e506e0dd8250994d4e7ae89a9b5216a  $file" | sha256sum -c
+          tar -xzf "$file" -C "$RUNNER_TEMP" bin/linux/amd64/egctl
+          echo "$RUNNER_TEMP/bin/linux/amd64" >> "$GITHUB_PATH"
+        timeout-minutes: 2
       - name: Check chart renders
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}

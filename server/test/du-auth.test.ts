@@ -155,11 +155,12 @@ test("a virtual account gets sizes inside its grants only, without the folders i
   assert.deepEqual(direct.sort(), ["/a/x", "/a/y"]);
 });
 
-test("denied stored siblings do not change the restricted cached children response", async () => {
+test("stored children and disk consumers exclude folders that the runAs user cannot list", async () => {
   const index = path.join(work, "restricted-children");
   fs.mkdirSync(index);
   const cfg = loadConfig({ FILEDECK_ROOT: root, FILEDECK_INDEX_DIR: index, FILEDECK_NODE: "t" } as never);
   const jobs = new Jobs();
+  const checked = new Set<string>();
   const access = sizeAccess(cfg, {
     jobs, followers: new Followers(jobs),
     pool: {
@@ -167,6 +168,7 @@ test("denied stored siblings do not change the restricted cached children respon
         const { paths } = await req.json() as { paths: string[] };
         assert.ok(paths.length <= MAX_CAN_LIST);
         assert.ok(paths.every((p) => p === "/a" || p.startsWith("/a/")), "grants precede worker checks");
+        paths.forEach((p) => checked.add(p));
         return Response.json({ ok: paths.map((p) => p === "/a" || p === "/a/x") });
       },
     },
@@ -195,6 +197,15 @@ test("denied stored siblings do not change the restricted cached children respon
       };
       const expected = await read();
       assert.deepEqual((JSON.parse(expected) as Answer).entries.map((e) => e.path), ["/a/x"]);
+      copy.run("/a/z");
+      checked.clear();
+      const response = await a.request("/api/du?path=/a&cachedOnly=1&topConsumers=1");
+      assert.equal(response.status, 200);
+      const consumers = await response.json() as { state: string; children: Entry[] };
+      assert.equal(consumers.state, "stored");
+      assert.deepEqual(consumers.children.map((row) => row.path), ["/a/x"]);
+      assert.ok(checked.has("/a/z"), "the worker denied a stored folder inside the grant");
+
       // Also exercise a stored path outside the prefix, with an inconsistent parent.
       copy.run("/ab/outside");
       let inserted = 0;

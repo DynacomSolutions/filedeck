@@ -6,6 +6,7 @@ import { createHub } from "../src/hub.ts";
 import { createAgent } from "../src/agent.ts";
 import { loadConfig } from "../src/config.ts";
 import { runGroups } from "../src/groups-cli.ts";
+import { DISK_ACCESS_HEADER } from "../src/disk-history-types.ts";
 import { signClaim, USER_HEADER } from "../src/auth/identity.ts";
 
 test("the dedicated hub metrics listener only serves metrics with sign-in off", async (t) => {
@@ -77,7 +78,7 @@ test("signed-in group totals omit nodes without account access (any account may 
       if (target.pathname.endsWith("/api/auth/lookup")) return Response.json({ exists: target.pathname.startsWith("/visible/") });
       if (target.pathname.endsWith("/api/groups")) {
         groupRequests.push(target.pathname);
-        return Response.json({ drives: [], labels: [] });
+        return Response.json({ drives: [], labels: [] }, { headers: { [DISK_ACCESS_HEADER]: "1" } });
       }
       return new Response(null, { status: 404 });
     } }, () => resolve(running));
