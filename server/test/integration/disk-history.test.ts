@@ -275,18 +275,22 @@ test("Postgres disk history: advisory-lock sampler on the store contract", {
   });
 
   await t.test("the write fence refuses a cycle before and during collection", async () => {
-    let fenced = true;
+    let fenced = false;
     const store = hub({ writable: () => !fenced });
     store.activate();
     await until(() => store.leadership().held);
+    fenced = true;
     let collected = 0;
     assert.equal(await store.sampleCycle(THEN, async () => { collected++; return one(70); }), false);
     assert.equal(collected, 0);
     fenced = false;
+    // A fenced hub gives up the lock, so wait until this hub holds it again.
+    await until(() => store.leadership().held);
     assert.equal(await store.sampleCycle(THEN, async () => { fenced = true; return one(70); }), false);
     assert.equal(await count("disk_sample"), 0);
     assert.equal(await store.lastCycle(), undefined);
     fenced = false;
+    await until(() => store.leadership().held);
     assert.equal(await store.sampleCycle(THEN, async () => one(70)), true);
     assert.equal(await store.lastCycle(), THEN);
     await reset();
