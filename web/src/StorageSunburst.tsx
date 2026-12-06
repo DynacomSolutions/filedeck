@@ -319,7 +319,7 @@ export function StorageSunburst({ view, update, openFolder }: {
             </g>
           </svg>
           <div className="storage-legend">
-            <ul className="storage-key" aria-label="Legend">
+            <ul className="storage-key" aria-label="Legend" tabIndex={-1}>
               {marked.map((slice) => {
                 const paint = paintOf(slice);
                 const restricted = slice.group?.restricted || slice.drive?.restricted;
