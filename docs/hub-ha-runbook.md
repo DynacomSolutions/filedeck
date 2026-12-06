@@ -653,7 +653,8 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
     Run `check_drain "$NODE" "$EVIDENCE/targets-$NODE.tsv"`.
     A cycle is complete when it has a result for each check and target, and a valid `E` row.
     The checker stops at the first complete cycle that supplies the last required closing request.
-    Require four passing results per cycle target. Each result must record HTTP 200, curl exit code 0 and `PASS`.
+    Require four results per cycle target. Check each result inside the drain and each required bracketing result.
+    Each of these results must record HTTP 200, curl exit code 0 and `PASS`.
     Require each result to record a valid remote IPv4 address. A pinned result must reach its named IP.
     Require each readiness result to record exactly `ready` in the detail field.
     Require each request to start within its cycle.
@@ -676,12 +677,38 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
     ```bash
     check_drain() (
       test "$#" -eq 2 || exit 1
-      flock -s 9 || exit 1
-      gawk -F '\t' -v timeout="${PROBE_TIMEOUT:?}" -v period_seconds="${PROBE_PERIOD:?}" \
+      if ! exec 9>>"$EVIDENCE/probe.lock" || ! flock -s 9; then
+        printf 'Drain %s FAIL - cannot lock the probe log\n' "$1"
+        exit 1
+      fi
+      status=0
+      verdict=$(gawk -F '\t' -v timeout="${PROBE_TIMEOUT:?}" -v period_seconds="${PROBE_PERIOD:?}" \
         -v allowance="${PROBE_ALLOWANCE_MS:?}" '
+        function report(location, reason) {
+          print location ": " reason > "/dev/stderr"
+          if (failure == "") failure = reason
+        }
         function fail(reason) {
-          print FILENAME ":" FNR ": " reason > "/dev/stderr"
-          failed = 1
+          report(FILENAME ":" FNR, reason)
+        }
+        function cycle_fail(reason) {
+          cycle_errors[++cycle_error_count] = reason
+          cycle_error_lines[cycle_error_count] = FNR
+        }
+        function finish_cycle(last_time, i) {
+          if (last_time >= start - max_gap) {
+            for (i = 1; i <= cycle_error_count; i++) {
+              report(FILENAME ":" cycle_error_lines[i], cycle_errors[i])
+            }
+          }
+          delete cycle_errors
+          delete cycle_error_lines
+          cycle_error_count = 0
+        }
+        function check_result(key, i) {
+          if (key in probe_errors && i in probe_errors[key]) {
+            report(FILENAME ":" probe_lines[key][i], probe_errors[key][i])
+          }
         }
         function epoch(value) {
           return value ~ /^[0-9]{13}$/
@@ -693,13 +720,14 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
           }
           return 1
         }
-        function check_gaps(target, check, from, until, need_after, key, last, i, point, sampled) {
+        function check_gaps(target, check, from, until, need_after, key, last, i, point, sampled, opening) {
           key = target SUBSEP check
           last = from == start ? 0 : from
           for (i = 1; i <= sample_count[key]; i++) {
             point = samples[key][i]
             if (point <= from && from == start) {
               last = point
+              opening = i
               sampled = 1
               continue
             }
@@ -709,8 +737,12 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
             if (last && point - last > max_gap) fail("request gap for " target " " check)
             last = point
             sampled = 1
-            if (point >= until) break
+            if (point >= until) {
+              if (point > end) check_result(key, i)
+              break
+            }
           }
+          if (opening && samples[key][opening] < start) check_result(key, opening)
           if (need_after && last < end) {
             fail("missing request at or after drain end for " target " " check)
           }
@@ -784,11 +816,15 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
         $1 == "C" {
           now = $3 + 0
           if (epoch($3) && now > end + max_gap) exit
-          if (open || NF < 5 || $2 !~ /^[1-9][0-9]*$/ || ($2 "") != sprintf("%.0f", cycle_count + 1) ||
-              !epoch($3) || $4 != "dns") fail("invalid or skipped cycle")
-          if (cycle_count && (now <= cycle_start || now < completed)) fail("overlapping or unordered cycles")
+          if (open) {
+            cycle_fail("missing cycle end")
+            finish_cycle(latest_request)
+          }
+          if (NF < 5 || $2 !~ /^[1-9][0-9]*$/ || ($2 "") != sprintf("%.0f", cycle_number + 1) ||
+              !epoch($3) || $4 != "dns") cycle_fail("invalid or skipped cycle")
+          if (cycle_number && (now <= cycle_start || now < completed)) cycle_fail("overlapping or unordered cycles")
           cycle_start = now
-          cycle_count++
+          cycle_number = $2 ~ /^[1-9][0-9]*$/ ? $2 + 0 : cycle_number + 1
           cycle_id = $2 ""
           open = 1
           delete targets
@@ -799,7 +835,7 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
           longest_duration = 0
           for (i = 4; i <= NF; i++) {
             if ((i > 4 && !ipv4($i)) || $i in targets) {
-              fail("invalid or duplicate target")
+              cycle_fail("invalid or duplicate target " $i)
             } else {
               targets[$i] = 1
               target_count++
@@ -809,57 +845,77 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
         }
         $1 == "R" {
           key = $4 SUBSEP $5
+          pair = $4 " " $5
           request_time = $3 + 0
           if (!open || NF != 11 || ($2 "") != cycle_id || !($4 in targets) ||
               $5 !~ /^(info|ready|session|stored)$/ || key in seen) {
-            fail("unexpected or duplicate probe result")
+            cycle_fail("unexpected or duplicate probe result for " pair)
           } else {
             seen[key] = 1
             results++
             if (request_time >= start - max_gap && request_time <= end + max_gap) {
-              samples[key][++sample_count[key]] = request_time
+              sample = ++sample_count[key]
+              samples[key][sample] = request_time
               if (request_time >= end) delete closing[key]
+              reason = ""
+              if ($4 == "dns" && !ipv4($6)) reason = "invalid DNS remote IP"
+              else if ($4 != "dns" && $6 != $4) reason = "pinned remote IP differs from target"
+              else if ($8 !~ /^200$/ || $9 !~ /^0$/ || $10 != "PASS") reason = "probe failed"
+              else if ($5 == "ready" && $11 != "ready") reason = "invalid readiness detail"
+              if (reason != "") {
+                probe_errors[key][sample] = reason " for " pair
+                probe_lines[key][sample] = FNR
+                if (request_time >= start && request_time <= end) check_result(key, sample)
+              }
             }
           }
-          if ($4 == "dns" && !ipv4($6)) fail("invalid DNS remote IP")
-          if ($4 != "dns" && $6 != $4) fail("pinned remote IP differs from target")
-          if ($8 !~ /^200$/ || $9 !~ /^0$/ || $10 != "PASS") fail("probe failed")
-          if ($5 == "ready" && $11 != "ready") fail("invalid readiness detail")
-          if (!epoch($3) || request_time < cycle_start) fail("request time before cycle start")
+          if (!epoch($3) || request_time < cycle_start) cycle_fail("request time before cycle start for " pair)
           if (request_time > latest_request) latest_request = request_time
           duration = $7 + 0
-          if ($7 !~ /^[0-9]+[.][0-9]+$/ || duration > timeout) fail("invalid curl duration or timeout")
+          if ($7 !~ /^[0-9]+[.][0-9]+$/ || duration > timeout) {
+            cycle_fail("invalid curl duration or timeout for " pair)
+          }
           if (duration > longest_duration) longest_duration = duration
           next
         }
         $1 == "E" {
           valid_end = open && NF == 3 && ($2 "") == cycle_id && epoch($3) && $3 >= latest_request
-          if (!valid_end) fail("invalid cycle end or request after cycle end")
+          if (!valid_end) cycle_fail("invalid cycle end or request after cycle end")
           completed = $3 + 0
           open = 0
           if (longest_duration > (completed - cycle_start + allowance) / 1000) {
-            fail("curl duration exceeds cycle duration plus allowance")
+            cycle_fail("curl duration exceeds cycle duration plus allowance")
           }
           complete = results == 4 * target_count
-          if (!complete) fail("missing probe results")
+          if (!complete) {
+            for (target in targets) {
+              for (c in checks) {
+                if (!((target SUBSEP checks[c]) in seen)) {
+                  cycle_fail("missing probe results for " target " " checks[c])
+                }
+              }
+            }
+          }
           if (cycle_start <= end + max_gap && completed >= start - max_gap) {
             expected_count = 0
             for (p = 1; p <= period; p++) {
               if (cycle_start < pin_from[p] || cycle_start >= pin_until[p]) continue
               ip = pin_ip[p]
               expected_count++
-              if (!(ip in targets)) fail("missing expected target " ip)
+              if (!(ip in targets)) cycle_fail("missing expected target " ip)
             }
-            if (target_count > expected_count + 1) fail("unexpected target in cycle header")
+            if (target_count > expected_count + 1) cycle_fail("unexpected target in cycle header")
           }
+          finish_cycle(completed > latest_request ? completed : latest_request)
           if (valid_end && complete && !length(closing)) {
             done = 1
             exit
           }
           next
         }
-        { fail("unknown probe record") }
+        { cycle_fail("unknown probe record") }
         END {
+          finish_cycle(end)
           if (!done) fail("probe does not cover the drain")
           for (c in checks) {
             check_gaps("dns", checks[c], start, end, 1)
@@ -868,26 +924,34 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
                          window_closes_after_drain[window])
             }
           }
-          exit failed ? 1 : 0
+          print failure == "" ? "PASS" : "FAIL - " failure
+          exit failure == "" ? 0 : 1
         }
-      ' "$EVIDENCE/drain-$1.tsv" "$2" "$EVIDENCE/probe.tsv"
-    ) 9>>"$EVIDENCE/probe.lock"
+      ' "$EVIDENCE/drain-$1.tsv" "$2" "$EVIDENCE/probe.tsv") || status=$?
+      printf 'Drain %s %s\n' "$1" "${verdict:-FAIL - cannot read the drain evidence}"
+      exit "$status"
+    )
     ```
 
     After the last drain, check all three against the same `probe.tsv` file.
-    Require each drain to end before the next drain starts.
+    Each drain gives one verdict. A failed probe verdict identifies the target and check.
+    The whole proof fails if any drain fails. Require each drain to end before the next drain starts.
 
     ```bash
-    check_drain "$HOME_A" "$EVIDENCE/targets-$HOME_A.tsv" &&
-      check_drain "$HOME_B" "$EVIDENCE/targets-$HOME_B.tsv" &&
-      check_drain "$HOME_C" "$EVIDENCE/targets-$HOME_C.tsv" &&
+    (
+      status=0
+      check_drain "$HOME_A" "$EVIDENCE/targets-$HOME_A.tsv" || status=1
+      check_drain "$HOME_B" "$EVIDENCE/targets-$HOME_B.tsv" || status=1
+      check_drain "$HOME_C" "$EVIDENCE/targets-$HOME_C.tsv" || status=1
       gawk -F '\t' '
         FNR == 1 && ARGIND > 1 && $2 <= previous_end {
           print FILENAME ": drain must start after the previous drain ends" > "/dev/stderr"
           exit 1
         }
         FNR == 2 { previous_end = $2 }
-      ' "$EVIDENCE/drain-$HOME_A.tsv" "$EVIDENCE/drain-$HOME_B.tsv" "$EVIDENCE/drain-$HOME_C.tsv"
+      ' "$EVIDENCE/drain-$HOME_A.tsv" "$EVIDENCE/drain-$HOME_B.tsv" "$EVIDENCE/drain-$HOME_C.tsv" || status=1
+      exit "$status"
+    )
     ```
 
     **Checkpoint.** Require zero non-200 replies, transport failures, excessive request gaps and lost sign-in sessions during the planned drains.
