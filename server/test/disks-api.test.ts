@@ -217,7 +217,7 @@ test("a bearer-only agent supplies mount totals but no virtual account consumers
   assert.deepEqual(changed.nodes[0].mounts.map((m: { path: string }) => m.path), ["/private"]);
 });
 
-test("disk history requires a permission check for system accounts with Act as root off", async (t) => {
+test("mixed-version agents must confirm disk access for system accounts with Act as root off", async (t) => {
   const file = path.join(fixtures(t), "disks.sqlite");
   const history = new DiskHistoryStore(file, config);
   history.record(when - hour, [{ node: "hq", mounts: [mount("/team", 460)] }]);
@@ -228,6 +228,14 @@ test("disk history requires a permission check for system accounts with Act as r
   let statCalls = 0;
   const agent = new Hono()
     .get("/api/info", (c) => c.json(upgraded ? { accessHeader: true } : {}))
+    .get("/api/mounts", (c) => {
+      if (attested) c.header(DISK_ACCESS_HEADER, "1");
+      return c.json({ mounts: [mount("/team", 500)] });
+    })
+    .get("/api/du", (c) => {
+      if (attested) c.header(DISK_ACCESS_HEADER, "1");
+      return c.json({ state: "stored", children: [consumer("/team/member")], largestChildChildren: [], truncated: false });
+    })
     .get("/api/fs/stat", (c) => {
       statCalls++;
       assert.equal(c.req.query("path"), "/team");
@@ -249,6 +257,12 @@ test("disk history requires a permission check for system accounts with Act as r
   const admin = h.auth!.sessions.create("sys", "admin");
   const request = (route: string, session: string) => h.request(route, { headers: { cookie: "__Host-filedeck=" + session } });
   const stat = "/api/nodes/hq/api/fs/stat?path=/team";
+  const consumers = "/api/nodes/hq/api/du?path=/team&cachedOnly=1&topConsumers=1";
+  const overview = async () => {
+    const res = await request(DISKS_PATH, admin);
+    assert.equal(res.status, 200);
+    return (await res.json() as Awaited<ReturnType<typeof diskOverview>>).nodes[0]!;
+  };
   const trend = DISK_HISTORY_PATH + "?" + new URLSearchParams({
     node: "hq", mount: "/team", since: String(when - hour), until: String(when),
   });
@@ -261,6 +275,10 @@ test("disk history requires a permission check for system accounts with Act as r
   assert.equal(statCalls, 0, "the restricted stat proxy skips the request to the old agent");
   await pending(await request(trend, reader));
   await pending(await request(trend, admin));
+  await pending(await request(consumers, admin));
+  const oldNode = await overview();
+  assert.equal(oldNode.error, "agent upgrade pending");
+  assert.deepEqual(oldNode.mounts, []);
 
   const adminStat = await request(stat, admin);
   assert.equal(adminStat.status, 200);
@@ -271,7 +289,19 @@ test("disk history requires a permission check for system accounts with Act as r
   assert.equal((await adminTrend.json()).points[0].used, 460);
 
   h.auth!.sessions.setAsRoot(admin, null);
+  attested = true;
+  const previousNode = await overview();
+  assert.equal(previousNode.error, undefined);
+  assert.deepEqual(previousNode.mounts.map((row) => [row.path, row.used]), [["/team", 500]]);
+  assert.deepEqual(previousNode.mounts[0]!.consumers.children, [consumer("/team/member")]);
+  assert.equal((await request(trend, admin)).status, 200);
+  const previousConsumers = await request(consumers, admin);
+  assert.equal(previousConsumers.status, 200);
+  assert.deepEqual((await previousConsumers.json()).children, [consumer("/team/member")]);
+
   upgraded = true;
+  attested = false;
+  await pending(await request(consumers, admin));
   await pending(await request(stat, reader));
   await pending(await request(trend, reader));
 
@@ -297,7 +327,6 @@ test("history access is independent of consumer reads and SQLite errors stay on 
   });
   const headers = { [DISK_ACCESS_HEADER]: "1" };
   const report = await diskOverview(["ok", "failed", "denied"], when, config, store, async (node, route) => {
-    if (route === "/api/info") return Response.json({ accessHeader: true });
     if (route.startsWith("/api/mounts")) return Response.json({ mounts: [mount("/data", 800)] }, { headers });
     if (route.startsWith("/api/fs/stat")) return new Response(null, { status: node === "denied" ? 403 : 200, headers });
     return new Response(null, { status: 503 });

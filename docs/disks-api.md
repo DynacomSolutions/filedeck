@@ -4,8 +4,19 @@
 With sign-in on, the hub checks access for each request so changes to folder permissions take effect on the next read.
 A signed-in account or a configured API token with the `fs-read` scope can use this route.
 
-Upgrade the agents first, then the hub. During a hub-first upgrade, disk routes that require agent access checks return HTTP 503 with `agent upgrade pending`.
-Retry after the agent upgrade. The overview reports this reason on the affected system account's node entry.
+## Rollout
+
+Upgrade the agents first, then the hub. The hub uses the agent's response header to confirm that it checked Unix permissions.
+
+| Agent version | Account type | Expected result |
+|---|---|---|
+| Bearer-only or older agent without the response header | System account with Act as root off, including an administrator | History and top consumers return HTTP 503 with `agent upgrade pending` and `Retry-After`. The overview shows this error for the node and omits its mounts. |
+| Previous agent with the response header and no `accessHeader` flag in `/api/info` | System account with Act as root off, including an administrator | History, overview and top consumers return data for paths the agent confirms the account can access. |
+| Current agent with the response header and the `/api/info` flag | System account with Act as root off, including an administrator | The same Unix permission checks apply. |
+| Any supported agent | Administrator with Act as root on | The hub returns history, overview and top consumers without a Unix permission check for the account. |
+| Bearer-only agent | Virtual account with node grants | History and overview show permitted mounts. Top consumer data still requires a permission check by the agent. |
+
+## Response
 
 | Field | Value |
 |---|---|

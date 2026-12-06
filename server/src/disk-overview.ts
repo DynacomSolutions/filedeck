@@ -197,7 +197,6 @@ async function readNode(
   const checkAgent = access === "system";
   let mounts: Mount[];
   try {
-    if (checkAgent && !await diskAccessSupported(call, node, signal)) return { ...missing, error: DISK_ACCESS_PENDING };
     const result = await agentRequest(signal, async () => {
       const res = await call(node, "/api/mounts?all=1", { headers: { "accept-encoding": "identity" }, signal });
       if (!res.ok || (checkAgent && res.headers.get(DISK_ACCESS_HEADER) !== "1")) {

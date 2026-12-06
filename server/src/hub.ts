@@ -1229,11 +1229,10 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     // Apply the same administrator check to diagnostics and the change stream.
     const agentPath = normaliseAgentPath(rest)?.replace(/\/+$/, "");
     const topConsumers = agentPath === "/api/du" && url.searchParams.getAll("topConsumers").includes("1");
-    const checkDiskAccess = nodeNames.has(node) && (
-      (topConsumers && (id?.kind === "virt" || (id?.kind === "sys" && !asRootOk(id)))) ||
-      (restrictedSystemDiskAccess(id) && (agentPath === "/api/fs/stat" ||
-        (agentPath === "/api/mounts" && url.searchParams.getAll("all").includes("1"))))
-    );
+    const legacyDiskRoute = nodeNames.has(node) && restrictedSystemDiskAccess(id) &&
+      (agentPath === "/api/fs/stat" || (agentPath === "/api/mounts" && url.searchParams.getAll("all").includes("1")));
+    const checkDiskAccess = legacyDiskRoute || (nodeNames.has(node) && topConsumers &&
+      (id?.kind === "virt" || (id?.kind === "sys" && !asRootOk(id))));
     const isPressure = agentPath === DISK_PRESSURE_PATH || agentPath === DISK_PRESSURE_STREAM_PATH || agentPath === "/api/v1/pressure";
     const isChanges = agentPath === undefined || agentPath === changesPath;
     // the status routes of an account that is not an administrator go to the agent's view routes (only what the account may open); any other
@@ -1291,7 +1290,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
       return signal ? cuttableResponse(res, signal, done) : res;
     };
     try {
-      if (checkDiskAccess) {
+      if (legacyDiskRoute) {
         const signal = AbortSignal.any([init.signal!, ...(call ? [call.signal] : []), AbortSignal.timeout(8000)]);
         if (!await diskAccessSupported(callNode, node, signal)) {
           done();
