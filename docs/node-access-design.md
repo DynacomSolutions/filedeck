@@ -77,7 +77,7 @@ Internal callers then use it too: disk history, `/api/disks`, push `listJobs`, `
 | `account` | file, trash, archive, pdf, git, events, `transfer`, compare, ops, `jobs/size`, `jobs/:id` | `mayUse` on the node. | Yes, unless root-capable. |
 | `jobs` | `GET /api/jobs`, push `listJobs`, `cancelAgentJobs` | `mayUse`. | Yes, unless root-capable. Without it the hub skips the agent. |
 | `disk` | `mounts`, `stat`, `du`, `groups` restricted, disk history, `/api/disks` | `mayUse` and the grant rules of PR 460. | Yes, for every account that is not root-capable. This includes a virtual account with a grant for `/` (G6). |
-| `fullview` | `/api/status`, `/api/v1/changes`, pressure, disk pressure, `groups` full, holders, all-job lists | `fullView(id)` (section 3). | No for `fullView`. Others use the view routes with the header. |
+| `fullview` | `/api/status`, `/api/v1/changes`, pressure, disk pressure, `groups` full, holders, all-job lists | `fullView(id)` (section 4). | No for `fullView`. Others use the view routes with the header. |
 | `cleanup` | `GET /api/cleanup/recent` | `canReadWholeNode` and the signed run-as proof. | Signed proof instead of the header. |
 | `admin` | `/api/admin/*`, `/api/debug/*` | Administrator. | No. |
 | `none` | `/metrics`, SPA, assets | See open question O3 for `/metrics`. | No. |
