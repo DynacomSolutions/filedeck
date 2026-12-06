@@ -360,7 +360,20 @@ test("automatic scans accept a stat device change inside a data mount", async (t
   const scan = (p: string) => app.sizes.scanRead(p, undefined, false, undefined, undefined, undefined, {
     policy, needed: async () => true, denied: () => false, skipCurrent: true, foregroundRunning: () => false,
   });
-  assert.equal((await scan("/data")).res.bytes, 9);
+  const filled = await scan("/data");
+  assert.equal(filled.res.bytes, 9);
+  assert.deepEqual(await app.sizes.scan("/data", undefined, true), filled.res);
+  const stat = fs.promises.stat.bind(fs.promises);
+  t.mock.method(fs.promises, "stat", async (...args: Parameters<typeof stat>) => {
+    const st = await stat(...args);
+    if (args[0] === sub && typeof st.dev === "number") st.dev += 1;
+    return st;
+  });
+  fs.appendFileSync(path.join(sub, "file"), "grow");
+  assert.equal((await app.sizes.scan("/data/sub", undefined, true)).bytes, 13);
+  assert.equal((await app.sizes.treeTop("/data"))?.tot.bytes, 13);
+  fs.truncateSync(path.join(sub, "file"), 9);
+  await app.sizes.scan("/data/sub", undefined, true);
   assert.equal((await app.sizes.treeTop("/data/sub"))?.dev, fs.statSync(sub).dev + 1);
   assert.equal((await scan("/data/sub/nested")).res.bytes, 12);
   const response = await app.request("/api/du?path=/data&depth=3&cachedOnly=1&oneFileSystem=1");
@@ -415,6 +428,83 @@ for (const tableAvailable of [true, false]) {
     assert.equal(app.sizes.markedSince("/ordinary/new", (await app.sizes.treeTop("/ordinary"))!.scanned_at), !tableAvailable);
   });
 }
+
+for (const when of ["during", "at the end of"] as const) {
+  test(`an automatic scan detects a same-device bind added ${when} the walk`, async (t) => {
+    const { dir, root, app, config } = setup();
+    t.after(() => app.close());
+    const tree = path.join(root, "tree");
+    fs.mkdirSync(path.join(tree, "bind/child"), { recursive: true });
+    fs.writeFileSync(path.join(tree, "file"), "kept");
+    fs.writeFileSync(path.join(tree, "bind/child/file"), "excluded");
+    const table = path.join(dir, "mountinfo");
+    const dev = mountDevice(BigInt(fs.statSync(tree).dev));
+    fs.writeFileSync(table, `1 0 ${dev} / / rw - ext4 /dev/data rw\n`);
+    const initial = await fillMountPolicy(root, config.procMounts, "");
+    fs.appendFileSync(table, `2 1 ${dev} /elsewhere /tree/bind rw - ext4 /dev/data rw\n`);
+    const current = await fillMountPolicy(root, config.procMounts, "");
+    let clock = 0;
+    let opened = 0;
+    let refreshes = 0;
+    t.mock.method(performance, "now", () => clock);
+    const policy = {
+      ...initial,
+      refresh: async () => {
+        refreshes++;
+        assert.equal(await app.sizes.treeTop("/tree"), undefined);
+        return current;
+      },
+    };
+    const opendir = fs.promises.opendir.bind(fs.promises);
+    t.mock.method(fs.promises, "opendir", async (...args: Parameters<typeof opendir>) => {
+      if (args[0] === tree) {
+        opened++;
+        if (when === "during") clock += 1000;
+      }
+      if (when === "during") assert.ok(!String(args[0]).startsWith(path.join(tree, "bind")));
+      return opendir(...args);
+    });
+    const result = await app.sizes.scanRead("/tree", undefined, false, undefined, undefined, undefined, {
+      policy, needed: async () => true, denied: () => false, skipCurrent: true, foregroundRunning: () => false,
+    });
+    assert.equal(result.res.bytes, 4);
+    assert.equal(result.res.mountsSkipped, 1);
+    assert.equal(opened, 2);
+    assert.equal(refreshes, 1);
+    assert.equal((await app.sizes.treeTop("/tree"))?.tot.bytes, 4);
+  });
+}
+
+test("a walk finishes 2,000 sibling Btrfs subvolumes within one refresh window", async (t) => {
+  const { dir, root, app, config } = setup();
+  t.after(() => app.close());
+  const tree = path.join(root, "tree");
+  fs.mkdirSync(tree);
+  for (let i = 0; i < 2000; i++) fs.mkdirSync(path.join(tree, String(i)));
+  fs.writeFileSync(path.join(dir, "mountinfo"), "1 0 8:1 / / rw - btrfs /dev/data rw\n");
+  const initial = await fillMountPolicy(root, config.procMounts, "");
+  let refreshes = 0;
+  let clock = 0;
+  const policy = { ...initial, refresh: async () => { refreshes++; return initial; } };
+  t.mock.method(performance, "now", () => clock);
+  const lstat = fs.promises.lstat.bind(fs.promises);
+  t.mock.method(fs.promises, "lstat", async (...args: Parameters<typeof lstat>) => {
+    const st = await lstat(...args);
+    const index = path.relative(tree, String(args[0]));
+    if (/^\d+$/.test(index) && typeof st.dev === "number") {
+      st.dev += Number(index) + 1;
+      clock += 0.1;
+    }
+    return st;
+  });
+  const result = await app.sizes.scanRead("/tree", undefined, false, undefined, undefined, undefined, {
+    policy, needed: async () => true, denied: () => false, skipCurrent: true, foregroundRunning: () => false,
+    run: { resume: { stamps: [] }, budgetMs: 300 },
+  });
+  assert.equal(result.res.dirs, 2000);
+  assert.equal(result.res.mountsSkipped, 0);
+  assert.equal(refreshes, 2);
+});
 
 test("configured group walks skip denied children and same-device binds", async (t) => {
   const { dir, root, app } = setup({ FILEDECK_SCAN_DENY: "/data/denied" });

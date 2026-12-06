@@ -433,7 +433,7 @@ const FILTER_BATCH = 256;
  */
 export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAccess = {}): SizeStore & { groupScan: FillHost } {
   jobs.abandonMs = cfg.duAbandonMs;
-  const sizes = new SizeStore(cfg.indexDir ? path.join(cfg.indexDir, `sizes-${cfg.node}.db`) : spillPath("sizes"), { root: cfg.root, ttlMs: cfg.indexRevalidateMs, maxEntries: cfg.walkMaxEntries, cpuShare: cfg.walkCpuShare });
+  const sizes = new SizeStore(cfg.indexDir ? path.join(cfg.indexDir, `sizes-${cfg.node}.db`) : spillPath("sizes"), { root: cfg.root, ttlMs: cfg.indexRevalidateMs, maxEntries: cfg.walkMaxEntries, cpuShare: cfg.walkCpuShare, mountPolicy: () => fillMountPolicy(cfg.root, cfg.procMounts, cfg.kubeletPodsDir) });
 
   // The job exists at once; it waits for the lock of its subtree (overlapping scans run one after the other) without a job slot.
   // A scan of a folder below a walk that runs does not wait for that walk (see SizeStore.lock with `nest`): its job then starts at once, outside the job limit,

@@ -144,6 +144,12 @@ interface WalkHook {
   leave(p: string, probe?: boolean): Promise<void>;
 }
 
+class MountLayoutChanged extends FsError {
+  constructor(readonly policy: FillMountPolicy, readonly affected: string[]) {
+    super(409, "the mount layout changed during the size scan. Try again.");
+  }
+}
+
 interface AutomaticScan {
   policy: FillMountPolicy;
   denied: (path: string) => boolean;
@@ -510,7 +516,7 @@ const commit = ({ items, last, walkStart, walkEnd, spine }) => {
     if (spine) for (const row of spine) partialPut(row);
     if (old) {
       const anc = [];
-      for (let a = parentOf(last.path); a && (!last.mount || last.mount === "/" || a === last.mount || a.startsWith(last.mount + "/")); a = parentOf(a)) { const r = get.get(a); if (!r) continue; if (Number(r.dev) !== last.dev) break; anc.push(a); }
+      for (let a = parentOf(last.path); a && (!last.mount || last.mount === "/" || a === last.mount || a.startsWith(last.mount + "/")); a = parentOf(a)) { const r = get.get(a); if (!r) continue; if (!last.subvolumes && Number(r.dev) !== last.dev) break; anc.push(a); }
       if (anc.length) {
         const set = METRICS.map((m) => "tot_" + m + " = tot_" + m + " + " + Math.trunc(last.tot[m] - Number(old["tot_" + m]))).join(", ");
         db.prepare("UPDATE sizes SET " + set + " WHERE path IN (" + anc.map(() => "?").join(",") + ")").run(...anc);
@@ -648,7 +654,7 @@ export class SizeStore {
 
   constructor(
     file: string,
-    private o: { root: string; ttlMs: number; /** cap on rows `tree` returns and on rows remembered while uncached */ maxEntries: number; commitChunk?: number; /** tests: every read on the worker sleeps this long, to show the main thread is not held */ readDelayMs?: number; walLimitBytes?: number; /** folders whose own size is above this are streamed with opendir, smaller ones read with one readdir (tests set it) */ streamAbove?: number; /** the writer lease lapses after this long without a heartbeat */ leaseMs?: number; /** tests: a walk writes what it has (and its partial totals) at least this often */ flushMs?: number; /** a new generation at most this often (default 10 min) */ healEveryMs?: number; /** tests: see VACUUM_MIN_FREE */ vacuumMinFreePages?: number; /** tests: see COMPACT_MIN_FREE */ compactMinFreeBytes?: number; /** share of the container's CPU limit a walk may use (default 0.6, 0 = no pacing; see cpu-pace.ts) */ cpuShare?: number; walkTimeoutMs?: number; /** tests: the pacer to use */ pacer?: Pacer },
+    private o: { root: string; ttlMs: number; /** cap on rows `tree` returns and on rows remembered while uncached */ maxEntries: number; commitChunk?: number; /** tests: every read on the worker sleeps this long, to show the main thread is not held */ readDelayMs?: number; walLimitBytes?: number; /** folders whose own size is above this are streamed with opendir, smaller ones read with one readdir (tests set it) */ streamAbove?: number; /** the writer lease lapses after this long without a heartbeat */ leaseMs?: number; /** tests: a walk writes what it has (and its partial totals) at least this often */ flushMs?: number; /** a new generation at most this often (default 10 min) */ healEveryMs?: number; /** tests: see VACUUM_MIN_FREE */ vacuumMinFreePages?: number; /** tests: see COMPACT_MIN_FREE */ compactMinFreeBytes?: number; /** share of the container's CPU limit a walk may use (default 0.6, 0 = no pacing; see cpu-pace.ts) */ cpuShare?: number; walkTimeoutMs?: number; mountPolicy?: () => Promise<FillMountPolicy>; /** tests: the pacer to use */ pacer?: Pacer },
   ) {
     this.pace = o.pacer ?? cpuPacer({ share: o.cpuShare });
     this.base = this.file = file;
@@ -1659,13 +1665,13 @@ export class SizeStore {
     this.db!.prepare("DELETE FROM mountpoints WHERE path = ? OR (path > ? AND path < ?)").run(p, ...below(p));
     this.db!.prepare("DELETE FROM partial WHERE path = ? OR (path > ? AND path < ?)").run(p, ...below(p));
   }
-  /** Add `d` to the totals of the stored ancestors of `p`, up to the first one on another device (a mount point's parent does not contain it). */
-  private addToAncestors(p: string, d: Sums, dev: number, mount?: string) {
+  /** Add `d` to the stored ancestors within the owning mount. Btrfs subvolumes can use different device numbers. */
+  private addToAncestors(p: string, d: Sums, dev: number, mount?: string, subvolumes = false) {
     const anc: string[] = [];
     for (let a = parentOf(p); a && (!mount || atOrBelow(a, mount)); a = parentOf(a)) {
       const row = this.getInline(a);
       if (!row) continue;
-      if (row.dev !== dev) break;
+      if (!subvolumes && row.dev !== dev) break;
       anc.push(a);
     }
     if (!anc.length) return;
@@ -1687,10 +1693,10 @@ export class SizeStore {
    * A walk that fails after rows were written marks the subtree stale so the next scan re-reads it (parents above would
    * otherwise keep totals from before).
    */
-  private async walk(virtual: string, real: string, st: Stats, ctl: JobCtl, mode: { fresh: boolean; /** when the scan (job) began: rows written since are its own and are kept when it runs again after a restart, whatever their age (a rescan keeps only those) */ since?: number; force?: boolean; trust?: boolean; /** the scan lock this walk runs under: scans of folders below it go beside it (see `lock`) */ held?: Held; automatic?: AutomaticScan }): Promise<Walk> {
+  private async walk(virtual: string, real: string, st: Stats, ctl: JobCtl, mode: { fresh: boolean; /** when the scan (job) began: rows written since are its own and are kept when it runs again after a restart, whatever their age (a rescan keeps only those) */ since?: number; force?: boolean; trust?: boolean; /** the scan lock this walk runs under: scans of folders below it go beside it (see `lock`) */ held?: Held; automatic?: AutomaticScan; policy?: FillMountPolicy }): Promise<Walk> {
     /** the generation it reads and writes, taken before anything it decides: after a move to another one it writes nothing more (its rows were checked against the old file) */
     let deadline = performance.now() + Math.min(this.o.walkTimeoutMs ?? 30 * 60_000, mode.automatic?.run?.budgetMs ?? Infinity);
-    const initialMounts = mode.automatic?.policy;
+    const initialMounts = mode.policy ?? mode.automatic?.policy;
     const resume = mode.automatic?.run?.resume;
     const layout = initialMounts?.layout(virtual);
     if (resume && resume.layout !== layout) {
@@ -1778,31 +1784,43 @@ export class SizeStore {
     };
     let mountPolicy = initialMounts;
     let mountRefreshAt = -Infinity;
-    let refreshed = false;
+    const mountCheckStarted = performance.now();
     let mountChanged = false;
-    const boundary = (p: string) => mode.automatic &&
-      (mode.automatic.denied(p) || mountPolicy!.boundary(p));
-    const crossDevice = async (parent: string, child: string) => {
+    let mountSnapshotCurrent = true;
+    const knownDevices = new Set([dev]);
+    const refreshMounts = async (reason: "periodic" | "device" | "finish") => {
       if (!initialMounts) return false;
-      const wait = 1000 - (performance.now() - mountRefreshAt);
-      if (wait > 0 && !mountPolicy!.sameSubvolumeMount(parent, child)) {
-        if (refreshed && mountPolicy!.boundary(child)) return false;
-        dirty = true;
-        return false;
-      }
-      // A cached table cannot confirm that this new device is a subvolume.
-      if (wait > 0) await sleepMs(Math.ceil(wait));
-      canceled();
+      const at = performance.now();
+      if (reason !== "finish" && (at - mountRefreshAt < 1000
+        || (reason === "periodic" && at - mountCheckStarted < 1000))) return mountSnapshotCurrent;
       const current = await initialMounts.refresh().catch(() => undefined);
       mountRefreshAt = performance.now();
-      refreshed = !!current;
-      mountChanged ||= current?.layout(virtual) !== layout;
-      if (current) mountPolicy = current;
-      if (current?.boundary(child)) return false;
-      if (current?.sameSubvolumeMount(parent, child)
-        && current.identity(parent) === initialMounts.identity(parent)) return true;
-      dirty = true;
-      return false;
+      mountSnapshotCurrent = !!current;
+      if (!current) return false;
+      if (current.layout(virtual) !== layout) {
+        // The layout can affect completed folders as well as cursors and entries still in the queue.
+        // Restart the walk at its root so no aggregate from the previous layout reaches the store.
+        mountChanged = true;
+        const changed = new Set([...initialMounts.points, ...current.points]);
+        const affected = [...changed].filter((p) => atOrBelow(p, virtual) && initialMounts.identity(p) !== current.identity(p));
+        throw new MountLayoutChanged(current, affected);
+      }
+      mountPolicy = current;
+      return true;
+    };
+    const boundary = (p: string) => mode.automatic &&
+      (mode.automatic.denied(p) || mountPolicy!.boundary(p));
+    const sameSubvolumeMount = (parent: string, child: string) =>
+      !!mountPolicy?.sameSubvolumeMount(parent, child);
+    const confirmDevice = async (child: string, device: number) => {
+      if (!knownDevices.has(device) && mountPolicy!.device(child) !== device) {
+        if (!(await refreshMounts("device"))) {
+          dirty = true;
+          return false;
+        }
+        knownDevices.add(device);
+      }
+      return true;
     };
 
     let lastFlush = Date.now();
@@ -1819,7 +1837,8 @@ export class SizeStore {
         return [n.path, n.parent, n.dev, virtual, at, ...METRICS.map((m) => t[m])];
       });
     };
-    const mount = mode.automatic?.policy.mountpoint(virtual);
+    const mount = initialMounts?.mountpoint(virtual);
+    const subvolumes = sameSubvolumeMount(virtual, virtual);
     const flush = async (last: Node | null, afterTimeout = false) => {
       if (last) await drain();
       if (afterTimeout) interrupted();
@@ -1828,20 +1847,20 @@ export class SizeStore {
       buf = [];
       lastFlush = Date.now();
       if (this.db) {
-        if (this.file === ":memory:") this.safe(() => this.commitInline(last, part, virtual, spine(last), mount, !!mode.automatic), false);
+        if (this.file === ":memory:") this.safe(() => this.commitInline(last, part, virtual, spine(last), mount, subvolumes, !!mode.automatic), false);
         else {
           // a file-backed store writes on the worker thread: the main thread only reads, so a stalled disk cannot hold the event loop
           const items = part.map((n) =>
             n.touch
               ? { path: n.path, dev: n.dev, touch: n.seen_at }
-              : { path: n.path, dev: mode.automatic ? null : n.dev, purge: n.purge ? n.seen_at : null, mounts: n.reused ? undefined : (n.mnts ?? []), row: [n.path, n.parent, n.ino, n.dev, n.mtime_ms, n.scanned_at, n.seen_at, n.ver, ...METRICS.map((m) => n.own[m]), ...METRICS.map((m) => n.tot[m])] },
+              : { path: n.path, dev: mode.automatic || subvolumes ? null : n.dev, purge: n.purge ? n.seen_at : null, mounts: n.reused ? undefined : (n.mnts ?? []), row: [n.path, n.parent, n.ino, n.dev, n.mtime_ms, n.scanned_at, n.seen_at, n.ver, ...METRICS.map((m) => n.own[m]), ...METRICS.map((m) => n.tot[m])] },
           );
           const t0 = performance.now();
           const first = !walkStarted;
           walkStarted = true;
           if (sw !== this.switches) fenced = true;
           else inflight.push(
-            this.send({ op: "commit", items, last: last ? { path: last.path, dev: last.dev, tot: last.tot, mount } : null, walkStart: first ? { path: virtual, started: now } : undefined, walkEnd: last && !last.up ? virtual : undefined, spine: spine(last) }).then(
+            this.send({ op: "commit", items, last: last ? { path: last.path, dev: last.dev, tot: last.tot, mount, subvolumes } : null, walkStart: first ? { path: virtual, started: now } : undefined, walkEnd: last && !last.up ? virtual : undefined, spine: spine(last) }).then(
               () => {
                 if (last && !last.up) walkClosed = true;
                 if (performance.now() - t0 > SLOW_SEND_MS) slowLog("size-commit", performance.now() - t0, virtual);
@@ -1879,7 +1898,7 @@ export class SizeStore {
         if (row) {
           // the walk reads these children's first page itself a moment later: share the read
           if (firstPages.size >= 128) firstPages.clear();
-          const p = this.kidPage(v, dev, "");
+          const p = this.kidPage(v, row.dev, "");
           firstPages.set(v, p);
           kids = await p;
         }
@@ -1947,7 +1966,7 @@ export class SizeStore {
       if (cutsFull) return void this.markStale(n.path); // too many cuts to tell whether this scan is below one
       if (cuts.some((c) => atOrBelow(r.path, c))) return; // never part of this walk
       // not passed, but unreached: the folder is gone (or no longer a folder here) since the walk listed its parent, so the walk never counted it: nothing to add
-      const here = await fs.lstat(resolveRead(this.o.root, r.path).real).then((x) => x.isDirectory() && Number(x.dev) === dev, () => false);
+      const here = await fs.lstat(resolveRead(this.o.root, r.path).real).then((x) => x.isDirectory() && (Number(x.dev) === dev || sameSubvolumeMount(virtual, r.path)), () => false);
       if (!here || r.unknown) return void this.markStale(n.path); // (or the change of the scan could not be measured)
       if (r.delta) addTo(n.tot, r.delta);
       // the scan rewrote the rows of its folder with its own stamp: the purge of its parent (this walk's `n`) must not drop them
@@ -1957,8 +1976,12 @@ export class SizeStore {
     /** `n` has all its children: its totals are final. Store it and roll it into its parent. */
     const finish = async (n: Node) => {
       canceled();
-      buf.push(n);
       const up = n.up;
+      if (!up) {
+        await drain();
+        await refreshMounts("finish");
+      }
+      buf.push(n);
       if (up) addTo(up.tot, n.tot);
       else root = n;
       if (!up || due()) {
@@ -2040,6 +2063,7 @@ export class SizeStore {
             const closing = eof ? close() : undefined;
             const got = await Promise.all(pend);
             await closing;
+            await refreshMounts("periodic");
             batch = [];
             i = 0;
             for (const g of got) {
@@ -2050,10 +2074,11 @@ export class SizeStore {
               if (g.s.isDirectory()) {
                 node.own.dirs++;
                 const v = virtualJoin(vpath, g.n);
-                if (boundary(v) || (Number(g.s.dev) !== node.dev && !(await crossDevice(vpath, v)))) {
+                if (boundary(v) || (Number(g.s.dev) !== node.dev && !sameSubvolumeMount(vpath, v))) {
                   skip(v);
                   // a mount point: another filesystem, like du -x neither entered nor counted (not even its root folder); remembered to be listed on its own
                   node.own.mounts++;
+                  if (subvolumes) buf.push({ ...node, path: v, seen_at: stamp, reused: true, touch: true });
                   if ((node.mnts ??= []).length < MOUNTS_PER_DIR) node.mnts.push([v, Number(g.s.dev)]);
                 } else {
                   node.own.disk += disk;
@@ -2101,7 +2126,7 @@ export class SizeStore {
       let at = 0;
       let after = page.length ? page[page.length - 1]!.path : "";
       let done = node.own.dirs - node.own.mounts === 0 || (!!first && first.complete); // no stored children, or the cached pages were all of them
-      const fetch = (a: string) => this.kidPage(node.path, dev, a);
+      const fetch = (a: string) => this.kidPage(node.path, node.dev, a);
       const want = node.own.dirs - node.own.mounts;
       let handed = 0;
       /** the end of the children: rows the store did not give (a busy read) are errors, and the subtree is marked stale */
@@ -2133,7 +2158,7 @@ export class SizeStore {
             handed++;
             const real = path.join(rpath, path.posix.basename(k.path));
             const s = stats![at - 1];
-            if (s?.isDirectory() && Number(s.dev) === dev) return { virtual: k.path, real, s, stored: k };
+            if (s?.isDirectory() && Number(s.dev) === node.dev) return { virtual: k.path, real, s, stored: k };
             skip(k.path);
             // gone since the check: counted as an unreadable folder, and the next scan re-reads this one
             node.own.errors++;
@@ -2201,7 +2226,18 @@ export class SizeStore {
           return null;
         }
       }
-      let reusable = !mode.automatic && (!mode.fresh || (!!stored && stored.scanned_at >= (since ?? Infinity))) && !(t.root && mode.force) && !!stored && stored.ino === ino && stored.dev === dev && stored.mtime_ms === s.mtimeMs && (!whole || (stored.own.mounts === 0 && stored.own.errors === 0)) && stored.scanned_at > 0 && stored.dirty === undefined && stored.scanned_at > marked && (watchedTrust || now - stored.scanned_at < this.o.ttlMs || stored.scanned_at >= (since ?? Infinity)) && storedKids === stored.own.dirs - stored.own.mounts;
+      if (t.up && Number(s.dev) !== t.up.dev && !(await confirmDevice(t.virtual, Number(s.dev)))) {
+        skip(t.virtual);
+        const disk = Number(s.blocks) * 512;
+        t.up.own.disk -= disk;
+        if (t.up.ownIn) t.up.tot.disk -= disk;
+        t.up.own.mounts++;
+        if (t.up.ownIn) t.up.tot.mounts++;
+        if ((t.up.mnts ??= []).length < MOUNTS_PER_DIR) t.up.mnts.push([t.virtual, Number(s.dev)]);
+        buf.push({ ...t.up, path: t.virtual, seen_at: stamp, reused: true, touch: true });
+        return null;
+      }
+      let reusable = !mode.automatic && (!mode.fresh || (!!stored && stored.scanned_at >= (since ?? Infinity))) && !(t.root && mode.force) && !!stored && stored.ino === ino && stored.dev === Number(s.dev) && stored.mtime_ms === s.mtimeMs && (!whole || (stored.own.mounts === 0 && stored.own.errors === 0)) && stored.scanned_at > 0 && stored.dirty === undefined && stored.scanned_at > marked && (watchedTrust || now - stored.scanned_at < this.o.ttlMs || stored.scanned_at >= (since ?? Infinity)) && storedKids === stored.own.dirs - stored.own.mounts;
       let first: { page: Row[]; ks: (Stats | null)[]; complete: boolean } | undefined;
       if (reusable) {
         // every stored child folder must still be a folder on this device, otherwise this folder's counts are stale
@@ -2210,7 +2246,7 @@ export class SizeStore {
           canceled();
           const early = after === "" ? firstPages.get(t.virtual) : undefined;
           firstPages.delete(t.virtual);
-          const page = (early && (await early)) || (await this.kidPage(t.virtual, dev, after));
+          const page = (early && (await early)) || (await this.kidPage(t.virtual, Number(s.dev), after));
           if (!page) {
             reusable = false; // could not read the stored children: re-read the folder
             break;
@@ -2218,7 +2254,7 @@ export class SizeStore {
           more = page.length === PAGE;
           if (page.length) after = page[page.length - 1]!.path;
           const ks = await Promise.all(page.map((k) => fs.lstat(path.join(t.real, path.posix.basename(k.path))).catch(() => null)));
-          reusable = ks.every((k) => k && k.isDirectory() && Number(k.dev) === dev);
+          reusable = ks.every((k) => k && k.isDirectory() && Number(k.dev) === Number(s.dev));
           if (reusable) page.forEach((k) => ahead(k.path, path.join(t.real, path.posix.basename(k.path)), k));
           first ??= { page: [], ks: [], complete: false };
           if (first.page.length < CACHED) {
@@ -2311,6 +2347,7 @@ export class SizeStore {
       let steps = 0;
       while (frames.length) {
         canceled();
+        await refreshMounts("periodic");
         if (mode.automatic) await checkpoint();
         // the kernel's dentry and inode cache of what was stat-ed must not fill the cgroup (see memcg.ts); close to the limit the walk waits for the reclaim
         // (at most RELIEF_PAUSES short pauses per step; a cgroup that stays tight starts the shared back-off in memcg.ts, so the walks do not charge memory at every step)
@@ -2347,6 +2384,11 @@ export class SizeStore {
       const resumable = resume && e instanceof FsError && e.status === 504 && !mountChanged && !dirty && !fenced;
       if (resumable && !root && buf.length) await flush(null, true).catch(() => undefined);
       await drain();
+      if (written && !fenced && e instanceof MountLayoutChanged && e.affected.length) {
+        // These checkpoints belong to the old layout. Remove them before the new mount can become a scan target.
+        const at = e.affected.map((p) => [p, ...below(p), now]);
+        await this.txn([{ sql: "DELETE FROM sizes WHERE (path = ? OR (path > ? AND path < ?)) AND scanned_at = ?", rows: at }]);
+      }
       // Mark older totals stale while keeping rows from this fill eligible for the next attempt.
       if (written) {
         const keep = resumable && !dirty && !fenced ? (resume.stamps[0] ?? now) : since;
@@ -2405,7 +2447,7 @@ export class SizeStore {
   }
 
   /** The writer worker's `commit` (WRITER_WORKER) for a store that has no file: one transaction. `last` = the start folder, whose change is added to the ancestors. */
-  private commitInline(last: Row | null, part: Node[], walk: string, spine?: (string | number)[][], mount?: string, automatic = false): boolean {
+  private commitInline(last: Row | null, part: Node[], walk: string, spine?: (string | number)[][], mount?: string, subvolumes = false, automatic = false): boolean {
     const db = this.db!;
     db.exec("BEGIN");
     try {
@@ -2418,7 +2460,7 @@ export class SizeStore {
         }
         if (n.purge) {
           // drop the stored child folders this walk did not see (same as the worker's `purge`)
-          for (let after = "", r = this.kidStale(n.path, automatic ? null : n.dev, n.seen_at, after); r.length; r = this.kidStale(n.path, automatic ? null : n.dev, n.seen_at, after)) {
+          for (let after = "", r = this.kidStale(n.path, automatic || subvolumes ? null : n.dev, n.seen_at, after); r.length; r = this.kidStale(n.path, automatic || subvolumes ? null : n.dev, n.seen_at, after)) {
             for (const k of r) this.delTree(k);
             after = r[r.length - 1]!;
           }
@@ -2434,7 +2476,7 @@ export class SizeStore {
       if (last && old) {
         const d = { ...last.tot };
         addTo(d, old.tot, -1);
-        this.addToAncestors(last.path, d, last.dev, mount);
+        this.addToAncestors(last.path, d, last.dev, mount, subvolumes);
       }
       if (last && !(last as Node).up) between("DELETE FROM partial WHERE path = ? OR (path > ? AND path < ?)", walk);
       db.exec("COMMIT");
@@ -2533,8 +2575,11 @@ export class SizeStore {
         }
         throw e;
       }
-      // a walk above never enters another device: it has nothing to wait for or to take from this scan
-      for (const c of held?.mine ?? []) if (c.holder.walk && c.holder.walk.dev !== Number(st.dev)) c.settle(null);
+      let policy = automatic?.policy ?? await this.o.mountPolicy?.();
+      for (const c of held?.mine ?? []) {
+        if (c.holder.walk && c.holder.walk.dev !== Number(st.dev)
+          && !policy?.sameSubvolumeMount(c.holder.path, r.virtual)) c.settle(null);
+      }
       if (!st.isDirectory()) return { res: { path: r.virtual, files: 1, dirs: 0, symlinks: 0, other: 0, bytes: st.size, diskBytes: Number(st.blocks) * 512, truncated: false, mountsSkipped: 0, errors: 0 }, read: 0, untrusted: false };
       await this.tail;
       // The previous scan is the expected total (progress and ETA); read before the walk replaces it.
@@ -2543,8 +2588,21 @@ export class SizeStore {
         ctl.progress.totalEntries = prev.tot.files + prev.tot.dirs + prev.tot.symlinks + prev.tot.other;
         ctl.progress.totalBytes = prev.tot.bytes;
       }
-      const w = await this.walk(r.virtual, r.real, st, ctl, { fresh: !!fresh, since: typeof fresh === "number" ? fresh : since, held, automatic });
-      return { res: this.result(w.root), read: w.read, untrusted: w.untrusted, ...(after ? { extra: await after() } : {}) };
+      for (let attempt = 0; ; attempt++) {
+        let w: Walk;
+        try {
+          w = await this.walk(r.virtual, r.real, st, ctl, { fresh: !!fresh || attempt > 0, since: attempt ? undefined : typeof fresh === "number" ? fresh : since, held, automatic, policy });
+        } catch (e) {
+          if (!(e instanceof MountLayoutChanged) || attempt > 0) throw e;
+          policy = e.policy;
+          if (automatic && (!policy.eligible(r.virtual) || policy.identity(r.virtual) !== automatic.policy.identity(r.virtual))) throw e;
+          const current = automatic ? await fillDirectory(this.o.root, r.virtual, policy) : await fs.stat(r.real);
+          if (!current?.isDirectory()) throw e;
+          st = current;
+          continue;
+        }
+        return { res: this.result(w.root), read: w.read, untrusted: w.untrusted, ...(after ? { extra: await after() } : {}) };
+      }
     } finally {
       if (held) {
         // Scans of folders below this one that went beside it end first (small and bounded): a walk that fails or is canceled never lets another in while one still writes.
@@ -2891,7 +2949,7 @@ export class SizeStore {
       return undefined;
     }
     await this.tail;
-    await this.walk(v, real, st, ctl, { fresh: false, force: true, trust: true });
+    await this.walk(v, real, st, ctl, { fresh: false, force: true, trust: true, policy: await this.o.mountPolicy?.() });
     return undefined;
   }
 
