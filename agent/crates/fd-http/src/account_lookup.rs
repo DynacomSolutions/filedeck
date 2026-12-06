@@ -116,7 +116,7 @@ where
     };
     let mut groups = (reads.groups)(&real, gid)?;
     groups.push(gid);
-    if (reads.root_members)()?.iter().any(|m| *m == real) {
+    if (reads.root_members)()?.contains(&real) {
         groups.push(0);
     }
     Ok(Some((uid, gid, groups)))
@@ -204,7 +204,10 @@ mod tests {
     }
 
     fn user(real: &str, uid: u32) -> impl Fn(&str) -> Result<UserRow, String> + use<'_> {
-        move |n| Ok(n.eq_ignore_ascii_case(real).then(|| (real.to_owned(), uid, 20)))
+        move |n| {
+            Ok(n.eq_ignore_ascii_case(real)
+                .then(|| (real.to_owned(), uid, 20)))
+        }
     }
 
     #[test]
@@ -214,7 +217,10 @@ mod tests {
             groups: |_: &str, _| Ok(vec![20, 0]),
             root_members: || Ok(vec![]),
         };
-        assert_eq!(classify(account_with("alice", &r).unwrap()), Answer::Refused);
+        assert_eq!(
+            classify(account_with("alice", &r).unwrap()),
+            Answer::Refused
+        );
     }
 
     #[test]
@@ -267,7 +273,10 @@ mod tests {
             groups: |_: &str, _| unreachable!(),
             root_members: || unreachable!(),
         };
-        assert_eq!(classify(account_with("bob", &none).unwrap()), Answer::Missing);
+        assert_eq!(
+            classify(account_with("bob", &none).unwrap()),
+            Answer::Missing
+        );
     }
 
     #[tokio::test]

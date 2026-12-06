@@ -76,7 +76,11 @@ mod tests {
             return;
         }
         let name = String::from_utf8(names.stdout).unwrap().trim().to_owned();
-        let primary: u32 = String::from_utf8(me.stdout).unwrap().trim().parse().unwrap();
+        let primary: u32 = String::from_utf8(me.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
         let mut want: Vec<u32> = String::from_utf8(gids.stdout)
             .unwrap()
             .split_whitespace()
