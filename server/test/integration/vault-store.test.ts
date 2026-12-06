@@ -117,9 +117,31 @@ test("a row whose id changed no longer decrypts (the id is the associated data)"
     const e = await store.put("n", "/a.zip", SECRET);
     await admin.query("UPDATE filedeck.vault_entries SET id = 'other-id' WHERE id = $1", [e.id]);
     assert.equal(await store.get("n", "/a.zip", undefined, false), undefined);
-    assert.equal((await store.rows()).length, 0, "the damaged row is removed");
+    assert.equal((await store.rows()).length, 1, "the damaged row is kept, only hidden");
   } finally {
     await store.close();
+    await admin.query("DELETE FROM filedeck.vault_entries");
+  }
+});
+
+test("two hubs with two keys: the wrong-key hub reads absent and the row survives for the right-key hub", { skip }, async () => {
+  const { now } = clock();
+  const warnings: string[] = [];
+  const good = new PostgresVault(await openPostgresRuntime(loadPostgresConnection(env)), { secret: KEY, now });
+  const bad = new PostgresVault(await openPostgresRuntime(loadPostgresConnection(env)), { secret: "a-different-vault-key-of-length", now, warn: (l) => warnings.push(l) });
+  try {
+    await admin.query("DELETE FROM filedeck.vault_entries");
+    for (let i = 0; i < 5; i++) await good.put("n", `/f${i}.zip`, `pw-${i}`, { remember: i === 0 });
+    for (let i = 0; i < 5; i++) assert.equal(await bad.get("n", `/f${i}.zip`), undefined, "the wrong key reads absent");
+    assert.equal((await good.rows()).length, 5, "no row was removed");
+    for (let i = 0; i < 5; i++) assert.equal((await good.get("n", `/f${i}.zip`, undefined, false))?.password, `pw-${i}`);
+    assert.equal(warnings.length, 1, "one warning, after more than three rows failed");
+    assert.doesNotMatch(warnings[0]!, /pw-|a-different|f\d\.zip/);
+    await bad.get("n", "/f0.zip");
+    assert.equal(warnings.length, 1, "the warning is not repeated");
+  } finally {
+    await good.close();
+    await bad.close();
     await admin.query("DELETE FROM filedeck.vault_entries");
   }
 });

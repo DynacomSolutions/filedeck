@@ -185,7 +185,7 @@ export async function proxyWithVault(o: {
     }
   };
 
-  let hit: { password: string; id: string; scope: Scope } | undefined;
+  let hit: { password: string; id: string; scope: Scope; created: number } | undefined;
   if (typed) headers.set("x-filedeck-password", b64(typed));
   else if (file && file.startsWith("/")) {
     hit = await o.vault.get(o.node, file, undefined, false, o.owner);
@@ -209,8 +209,9 @@ export async function proxyWithVault(o: {
     // The saved password does not open this file. A file's own entry is stale (changed or re-encrypted), so it is
     // forgotten; a folder entry is only a guess for this file and keeps serving the others in the folder. Either way
     // the request is repeated without it, so whatever needs no password (an archive's file names) still works.
-    const id = hit.id;
-    if (hit.scope === "file" && o.writable?.() !== false) await Promise.resolve().then(() => o.vault.forget(id)).catch(() => undefined); // best effort: a failure is counted by the vault
+    const { id, created } = hit;
+    // Only the row that was read: a password saved again on another hub since (same id) stays.
+    if (hit.scope === "file" && o.writable?.() !== false) await Promise.resolve().then(() => o.vault.forget(id, o.owner, created)).catch(() => undefined); // best effort: a failure is counted by the vault
     await r.body?.cancel().catch(() => undefined);
     const bare = new Headers(headers);
     bare.delete("x-filedeck-password");

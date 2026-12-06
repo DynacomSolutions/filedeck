@@ -409,8 +409,8 @@ export class VaultSwitch implements VaultStore {
   extend(id: string, owner?: Owner) {
     return this.sync<VaultEntryView | undefined>("extend", [id, owner]);
   }
-  forget(id: string, owner?: Owner) {
-    return this.sync<boolean>("forget", [id, owner]);
+  forget(id: string, owner?: Owner, ifCreated?: number) {
+    return this.sync<boolean>("forget", [id, owner, ifCreated]);
   }
   forgetPath(node: string, p: string, owner?: Owner) {
     return this.sync<number>("forgetPath", [node, p, owner]);

@@ -30,7 +30,12 @@ export interface PostgresVaultOptions {
    * instead of deleting them or recording a use.
    */
   canWrite?: () => boolean;
+  /** Receives the one-line warning about rows this hub cannot decrypt (no secret in it). Default: the console. */
+  warn?: (line: string) => void;
 }
+
+/** How many different rows may fail to decrypt before the hub says so: a wrong key fails every row, a damaged row only one. */
+export const UNREADABLE_WARN_AFTER = 3;
 
 interface Row {
   id: string;
@@ -62,6 +67,8 @@ export class PostgresVault implements HubVaultStore {
   private readonly key: Buffer;
   private readonly now: () => number;
   private readonly canWrite: () => boolean;
+  private readonly warn: (line: string) => void;
+  private readonly unreadable = new Set<string>();
 
   constructor(private readonly db: PostgresDatabase, o: PostgresVaultOptions) {
     const secret = Buffer.from(o.secret);
@@ -71,6 +78,19 @@ export class PostgresVault implements HubVaultStore {
     this.maxMs = o.maxMs ?? DEFAULT_MAX_MS;
     this.now = o.now ?? Date.now;
     this.canWrite = o.canWrite ?? (() => true);
+    this.warn = o.warn ?? ((line) => console.warn(line));
+  }
+
+  /**
+   * A row this hub cannot decrypt is hidden, never removed: another hub with the right key (a rolling update, a bad Secret on one
+   * pod) still reads it. Many such rows mean a wrong key, so the hub says so once. Expiry or a forget removes the row.
+   */
+  private noteUnreadable(id: string): void {
+    if (this.unreadable.size > UNREADABLE_WARN_AFTER) return;
+    this.unreadable.add(id);
+    if (this.unreadable.size > UNREADABLE_WARN_AFTER) {
+      this.warn(`vault: more than ${UNREADABLE_WARN_AFTER} saved passwords cannot be decrypted with this hub's vault key. Check that every hub of the database uses the same FILEDECK_VAULT_KEY. The rows are kept.`);
+    }
   }
 
   private writing(what: string) {
@@ -169,18 +189,22 @@ export class PostgresVault implements HubVaultStore {
     if (!row || !this.alive(row)) return undefined;
     const password = openVault(this.key, row.id, row.blob);
     if (password === undefined) {
-      // Delete only the bytes that were read: another hub may have put a good password under the same id since.
-      if (this.canWrite()) await this.db.query("DELETE FROM filedeck.vault_entries WHERE id = $1 AND blob = $2", [row.id, row.blob]).catch(() => undefined);
+      this.noteUnreadable(row.id);
       return undefined;
     }
     if (touch && this.canWrite()) await this.touch(row.id).catch(() => undefined);
-    return { password, id: row.id, remembered: row.remembered, scope: row.scope };
+    return { password, id: row.id, remembered: row.remembered, scope: row.scope, created: Number(row.created) };
   }
 
   async touch(id: string): Promise<void> {
     this.writing("touch");
-    // Never move a use backwards: two hubs with a small clock difference keep the later one.
-    await this.db.query("UPDATE filedeck.vault_entries SET last_used = greatest(last_used, $1::bigint) WHERE id = $2", [this.now(), id]);
+    // Never move a use backwards: two hubs with a small clock difference keep the later one. An entry that expired meanwhile
+    // (a long proxied request) is not revived.
+    await this.db.query(
+      `UPDATE filedeck.vault_entries SET last_used = greatest(last_used, $1::bigint)
+       WHERE id = $2 AND (remembered OR (last_used + $3::bigint > $1::bigint AND created + $4::bigint > $1::bigint))`,
+      [this.now(), id, this.ttlMs, this.maxMs],
+    );
   }
 
   async extend(id: string, owner?: Owner): Promise<VaultEntryView | undefined> {
@@ -211,10 +235,12 @@ export class PostgresVault implements HubVaultStore {
     return rows.filter((r) => this.alive(r)).map((r) => this.view(r));
   }
 
-  async forget(id: string, owner?: Owner): Promise<boolean> {
+  /** `ifCreated` limits the removal to the row saved at that time: a password saved again since (same id) stays. */
+  async forget(id: string, owner?: Owner, ifCreated?: number): Promise<boolean> {
     this.writing("forget");
     const [w, a] = this.mine(owner, 2);
-    const { rowCount } = await this.db.query(`DELETE FROM filedeck.vault_entries WHERE id = $1${w}`, [id, ...a]);
+    const c = ifCreated === undefined ? "" : ` AND created = $${a.length + 2}::bigint`;
+    const { rowCount } = await this.db.query(`DELETE FROM filedeck.vault_entries WHERE id = $1${w}${c}`, [id, ...a, ...(ifCreated === undefined ? [] : [ifCreated])]);
     return (rowCount ?? 0) > 0;
   }
 

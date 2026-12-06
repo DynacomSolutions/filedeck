@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { HubVaultStore } from "../src/hub-store/vault.ts";
-import { NotWriter, openVault, vaultKey } from "../src/vault.ts";
+import { NotWriter, openVault, sealVault, vaultKey } from "../src/vault.ts";
 
 export const MIN = 60_000;
 export const HOUR = 60 * MIN;
@@ -156,14 +156,61 @@ export function vaultStoreCases(backend: Backend) {
     await v.close();
   });
 
-  t("a wrong key or a damaged row reads as absent and the row goes", async (s, { c, now }) => {
+  t("a wrong key or a damaged row reads as absent; SQLite (one writer) removes the row, Postgres (many hubs) keeps it", async (s, { c, now }) => {
     const v = await open(s, { c, now });
     await v.put("n", "/f.zip", SECRET);
     await v.close();
     const other = await open(s, { c, now }, { secret: "another-secret-of-enough-length" });
     assert.equal(await other.get("n", "/f.zip"), undefined);
-    assert.equal((await other.rows()).length, 0);
+    assert.equal((await other.rows()).length, backend.name === "postgres" ? 1 : 0);
     await other.close();
+  });
+
+  t("a use after the entry expired does not revive it, and a remembered entry is always touched", async (s, { c, now }) => {
+    const v = await open(s, { c, now });
+    const e = await v.put("n", "/f.zip", SECRET);
+    const kept = await v.put("n", "/r.zip", SECRET, { remember: true });
+    c.t += 31 * MIN;
+    await v.touch(e.id);
+    await v.touch(kept.id);
+    const rows = new Map((await v.rows()).map((r) => [r.id, r]));
+    assert.equal(rows.get(e.id)!.lastUsed, e.lastUsed, "the expired entry is not touched");
+    assert.equal(rows.get(kept.id)!.lastUsed, c.t, "a remembered entry has no expiry");
+    assert.equal(await v.get("n", "/f.zip", undefined, false), undefined);
+    // the absolute cap holds too: a sliding window that is still open does not pass created + max
+    const w = await open(s, { c, now }, { ttlMs: 10 * HOUR, maxMs: 2 * HOUR });
+    const capped = await w.put("n", "/c.zip", SECRET);
+    c.t += 3 * HOUR;
+    await w.touch(capped.id);
+    assert.equal((await w.rows()).find((r) => r.id === capped.id)!.lastUsed, capped.lastUsed, "past the cap is not touched");
+    await v.close();
+    await w.close();
+  });
+
+  t("forget with the created time removes only the row that was read", async (s, { c, now }) => {
+    const v = await open(s, { c, now });
+    const first = await v.put("n", "/f.zip", "old");
+    c.t += MIN;
+    const second = await v.put("n", "/f.zip", "new");
+    assert.equal(second.id, first.id);
+    assert.equal(await v.forget(first.id, undefined, first.createdAt), false, "a stale 401 does not remove the new password");
+    assert.equal((await v.get("n", "/f.zip", undefined, false))?.password, "new");
+    assert.equal(await v.forget(second.id, undefined, second.createdAt), true);
+    assert.equal((await v.rows()).length, 0);
+    await v.close();
+  });
+
+  t("a short or damaged ciphertext never opens", async () => {
+    const key = vaultKey(Buffer.from(KEY));
+    const sealed = sealVault(key, "id-1", "pw");
+    assert.equal(openVault(key, "id-1", sealed), "pw");
+    assert.equal(openVault(key, "id-1", sealed.subarray(0, 27)), undefined, "shorter than IV and tag");
+    assert.equal(openVault(key, "id-1", sealed.subarray(0, 12)), undefined);
+    // an empty password is valid: IV and a 16 byte tag only
+    assert.equal(openVault(key, "id-1", sealVault(key, "id-1", "")), "");
+    const bad = Buffer.from(sealed);
+    bad.writeUInt8(bad.readUInt8(bad.length - 1) ^ 1, bad.length - 1);
+    assert.equal(openVault(key, "id-1", bad), undefined);
   });
 
   t("a hub under the write fence refuses writes and deletes and records nothing", async (s, { c, now }) => {

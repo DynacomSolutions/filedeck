@@ -119,11 +119,15 @@ export function sealVault(key: Buffer, id: string, password: string): Buffer {
   return Buffer.concat([iv, c.getAuthTag(), ct]);
 }
 
-/** The password of a sealed row, or undefined for a wrong key (rotated secret) or a tampered row. */
+/** The shortest sealed row: a 12 byte IV, a 16 byte tag and no text. */
+export const VAULT_MIN_BLOB = 28;
+
+/** The password of a sealed row, or undefined for a wrong key (rotated secret), a short row or a tampered row. */
 export function openVault(key: Buffer, id: string, blob: Uint8Array): string | undefined {
   try {
     const b = Buffer.from(blob);
-    const d = createDecipheriv("aes-256-gcm", key, b.subarray(0, 12));
+    if (b.length < VAULT_MIN_BLOB) return undefined;
+    const d = createDecipheriv("aes-256-gcm", key, b.subarray(0, 12), { authTagLength: 16 });
     d.setAAD(Buffer.from(id));
     d.setAuthTag(b.subarray(12, 28));
     return Buffer.concat([d.update(b.subarray(28)), d.final()]).toString("utf8");
@@ -366,7 +370,7 @@ export class Vault {
    * A use refreshes the sliding TTL (never past the absolute cap); `touch: false` peeks without counting as a use.
    * Only `owner`'s entries are looked at.
    */
-  get(node: string, p: string, fid?: string, touch = true, owner?: Owner): { password: string; id: string; remembered: boolean; scope: Scope } | undefined {
+  get(node: string, p: string, fid?: string, touch = true, owner?: Owner): { password: string; id: string; remembered: boolean; scope: Scope; created: number } | undefined {
     this.purge();
     if (!this.tableReady()) return undefined;
     const pth = normPath(p);
@@ -393,13 +397,19 @@ export class Vault {
         if (this.canWrite()) this.access.admission.optional(() => this.touch(id));
       } else this.touch(id);
     }
-    return { password, id: row.id, remembered: !!row.remembered, scope: row.scope };
+    return { password, id: row.id, remembered: !!row.remembered, scope: row.scope, created: row.created };
   }
 
-  /** Record a use: pushes the sliding expiry out (never past the absolute cap). */
+  /**
+   * Record a use: pushes the sliding expiry out (never past the absolute cap). An entry that has expired meanwhile
+   * (a long proxied request) is not revived: the update then changes nothing.
+   */
   touch(id: string) {
     this.writing("touch");
-    this.db.prepare("UPDATE entries SET last_used = ? WHERE id = ?").run(this.now(), id);
+    const t = this.now();
+    this.db
+      .prepare("UPDATE entries SET last_used = ? WHERE id = ? AND (remembered = 1 OR (last_used + ? > ? AND created + ? > ?))")
+      .run(t, id, this.ttlMs, t, this.maxMs, t);
   }
 
   /** Extend an entry from the settings page, while preserving its absolute lifetime cap. */
@@ -445,10 +455,12 @@ export class Vault {
     return (this.db.prepare(`SELECT * FROM entries WHERE 1${w} ORDER BY last_used DESC`).all(...a) as unknown as Row[]).filter((r) => this.alive(r)).map((r) => this.view(r));
   }
 
-  forget(id: string, owner?: Owner): boolean {
+  /** `ifCreated` limits the delete to the row saved at that time: a password saved again since (same id) stays. */
+  forget(id: string, owner?: Owner, ifCreated?: number): boolean {
     this.writing("forget");
     const [w, a] = this.mine(owner);
-    return Number(this.db.prepare(`DELETE FROM entries WHERE id = ?${w}`).run(id, ...a).changes) > 0;
+    const c = ifCreated === undefined ? "" : " AND created = ?";
+    return Number(this.db.prepare(`DELETE FROM entries WHERE id = ?${w}${c}`).run(id, ...a, ...(ifCreated === undefined ? [] : [ifCreated])).changes) > 0;
   }
 
   /**
