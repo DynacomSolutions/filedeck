@@ -150,20 +150,26 @@ export function SelectionBar({ refs, panelCount, picked, dests, onClear, onDiff,
   ];
   // on a read-only node a selection can be copied out and downloaded; cut and trash would change it
   const offered = selectionActions(primary, anyFrozen);
-  // On a phone the bar is only as wide as the space between the menu and Jobs buttons: show the actions that fit, put the rest in More.
+  // Show the actions that fit in a narrow header. Put the rest in More.
   const hasSel = refs.length > 0;
   useLayoutEffect(() => {
     const el = barRef.current;
-    if (!phone || !el || !hasSel) return setFit(Infinity);
+    if (!el || !hasSel) return setFit(Infinity);
+    const narrowHeader = window.matchMedia("(max-width: 900px)");
     const measure = () => {
+      if (!phone && !narrowHeader.matches) return setFit(Infinity);
       const count = el.querySelector("b");
-      setFit(phoneActionsFit(el.clientWidth, count ? count.scrollWidth : 0, offered.length));
+      const gap = parseFloat(getComputedStyle(el).columnGap);
+      setFit(phoneActionsFit(el.clientWidth - gap, count ? count.scrollWidth : 0, offered.length));
     };
     measure();
-    if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(measure);
-    ro.observe(el);
-    return () => ro.disconnect();
+    const ro = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(measure);
+    ro?.observe(el);
+    narrowHeader.addEventListener("change", measure);
+    return () => {
+      ro?.disconnect();
+      narrowHeader.removeEventListener("change", measure);
+    };
   }, [phone, hasSel, refs.length, offered.length]);
   const shown = offered.slice(0, fit);
   const hidden = offered.slice(shown.length);

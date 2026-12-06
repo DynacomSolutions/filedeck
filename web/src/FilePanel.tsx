@@ -1150,6 +1150,8 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
         {...(view !== "grid" ? { "aria-rowcount": visible.length + 1 } : {})}
         onFocus={(e) => {
           listHadFocus.current = true;
+          const row = (e.target as HTMLElement).closest<HTMLElement>("tr.up");
+          if (row) revealRow(e.currentTarget, row);
           // Tabbing into the list selects the first entry so the arrow keys have somewhere to start. A mouse click
           // also focuses the list but must not: selecting (and scrolling to) the first row between mousedown and
           // mouseup made clicks on rows further down land elsewhere. :focus-visible is true for keyboard focus only.
@@ -1302,7 +1304,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
     // A table row at the top edge would sit under the sticky header: the geometry below accounts for the header too.
     if (row && block === "nearest" && at > 0) {
       if (row.tagName === "TR") revealRow(sc, row);
-      else row.scrollIntoView({ block: "nearest" });
+      else row.scrollIntoView({ block: "nearest", inline: "nearest" });
       return;
     }
     // the first entry: show everything above it too (the "up" row)
