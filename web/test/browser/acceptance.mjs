@@ -4009,7 +4009,11 @@ async function verifyJobsStatus(browser) {
       while (await page.locator('[data-view]').count()) await page.locator('[data-view] button[aria-label^="Close the"]').first().click();
       // Storage opens from the left rail; Live events and Job status from the buttons at the top right (the Jobs button, then its link)
       let button;
-      if (kind === 'events') button = page.locator('.site-header .events-btn');
+      if (kind === 'events' && size === 'narrow') {
+        // on a phone the header has no room: Live events opens from the Jobs drawer
+        await page.locator('button[aria-controls="jobs-panel"]').click();
+        button = page.getByRole('button', { name: 'Open live events' });
+      } else if (kind === 'events') button = page.locator('.site-header .events-btn');
       else if (kind === 'jobs') {
         await page.locator('button[aria-controls="jobs-panel"]').click();
         button = page.getByRole('button', { name: 'Open jobs and status' });

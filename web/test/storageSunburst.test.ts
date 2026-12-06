@@ -128,7 +128,7 @@ test("the left rail holds Storage only; Disk pressure is a tab of Storage; Jobs 
   assert.doesNotMatch(source, /^  (disk|nodes): \{ title/m, "no separate Disk pressure or Node health view");
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
   const header = app.slice(app.indexOf('className="site-header__actions"'), app.indexOf("</header>"));
-  assert.match(header, /className="jobs-btn events-btn"[^>]*aria-pressed=\{!!eventsLeaf\}[\s\S]*Live events/);
+  assert.match(header, /className="jobs-btn events-btn hide-phone"[^>]*aria-pressed=\{!!eventsLeaf\}[\s\S]*Live events/);
   assert.match(header, /className=\{"jobs-btn"[\s\S]*Jobs/);
   assert.ok(header.indexOf("events-btn") < header.indexOf('"jobs-btn" +'), "Live events sits next to Jobs, in the same style");
   const panel = readFileSync(new URL("../src/ViewPanel.tsx", import.meta.url), "utf8");
