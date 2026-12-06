@@ -1,0 +1,4 @@
+{"ts":"2026-12-06T11:00:00Z","node":"fixture","source":"sweep","what":"positive overflow","bytesFreed":0,"unused":1e400,"unused":0}
+{"ts":"2026-12-06T11:01:00Z","node":"fixture","source":"sweep","what":"negative overflow","bytesFreed":0,"unused":[{"value":-1e400}]}
+{"ts":"2026-12-06T11:02:00Z","node":"fixture","source":"sweep","what":"large finite","bytesFreed":0,"unused":1e308}
+{"ts":"2026-12-06T11:03:00Z","node":"fixture","source":"sweep","what":"underflow with text 1e400","bytesFreed":0,"unused":1e-400}

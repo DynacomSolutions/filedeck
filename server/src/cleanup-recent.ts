@@ -44,11 +44,13 @@ function timestamp(ts: string): number {
 // Consume escaped backslashes and complete pairs before testing for an unpaired surrogate.
 const jsonEscapes = /\\u[dD][89aAbB][\da-fA-F]{2}\\u[dD][c-fC-F][\da-fA-F]{2}|(\\u[dD][89a-fA-F][\da-fA-F]{2})|\\./g;
 
+const jsonNumber = /-?(?:0|[1-9]\d*)(?:\.\d+)?([eE][+-]?\d+)?/y;
+
 function jsonEvent(line: string): Event | undefined {
   let depth = 0;
   let inString = false;
   for (let i = 0; i < line.length; i++) {
-    const char = line[i];
+    const char = line[i]!;
     if (inString) {
       if (char === "\\") i++;
       else if (char === '"') inString = false;
@@ -58,6 +60,13 @@ function jsonEvent(line: string): Event | undefined {
       if (++depth > MAX_JSON_DEPTH) return;
     } else if (char === "}" || char === "]") {
       depth--;
+    } else if (char === "-" || (char >= "0" && char <= "9")) {
+      // Check the raw token so a duplicate key cannot hide an infinite value.
+      jsonNumber.lastIndex = i;
+      const token = jsonNumber.exec(line);
+      if (!token) return;
+      if ((token[1] || token[0].length >= 309) && !Number.isFinite(Number(token[0]))) return;
+      i = jsonNumber.lastIndex - 1;
     }
   }
   if (line.includes("\\u")) {

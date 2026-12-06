@@ -899,6 +899,23 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_rejects_overflowing_json_numbers_in_the_shared_fixture() {
+        let host = tempfile::tempdir().unwrap();
+        let fixture = include_str!("../../../../server/test/fixtures/cleanup-recent/numbers.jsonl");
+        write(host.path(), LOGS[0], fixture);
+        let report = from_fixtures(host.path(), false);
+        assert_eq!(
+            report
+                .events
+                .iter()
+                .map(|e| e.what.as_str())
+                .collect::<Vec<_>>(),
+            ["underflow with text 1e400", "large finite"]
+        );
+        assert_eq!(report.skipped, 2);
+    }
+
+    #[test]
     fn cleanup_keeps_a_full_line_at_the_tail_boundary_and_at_most_500_events() {
         let host = tempfile::tempdir().unwrap();
         let record = |what: String| serde_json::json!({"ts":"2026-12-06T00:00:00Z","node":"fixture","source":"sweep","what":what,"bytesFreed":20});
