@@ -534,14 +534,14 @@ button.danger{color:var(--danger-text)}
 .side-status span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 /* header: count + actions + Compare; lower-priority labels collapse to icon-only (still the accessible name) before anything wraps */
 .site-header .site-header__actions{margin-left:0}
-.selbar{overflow:hidden}
-.selbar>.tip{flex:none;max-width:100%}.selbar b{overflow:visible;text-overflow:clip}.selbar b.selbar-none{font-weight:500;color:var(--muted)}
+.selbar{container:selection / inline-size}
+.selbar>.tip{flex:0 1 auto;min-width:0;max-width:100%}.selbar b.selbar-none{font-weight:500;color:var(--muted)}
 .selbar-actions button.selbar-clear{padding:0;width:var(--btn-h,32px);color:var(--muted)}.selbar-actions button.selbar-clear:hover{color:var(--fg)}
 .selbar-actions button,.site-header__actions button{gap:var(--btn-gap)}
 .selbar-actions button{padding:0 .6rem}
 .site-header__actions{margin-left:auto}
-/* Selection actions collapse by measured width (Selection.tsx); the fixed header buttons by container width. */
-.selbar-actions[data-icons] .bl{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+/* Keep selection controls visible as the header utilities take more space. */
+@container selection (max-width:540px){.selbar-actions .bl{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}}
 .site-header__actions .diffmark-label{display:inline-block;max-width:10rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:middle}
 @container hdr (max-width:860px){.bl{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}}
 @media(max-width:700px),(max-height:500px) and (max-width:1000px){.app{flex-direction:column}.side{flex:0 0 auto;height:auto;max-height:26vh;width:100%;box-shadow:var(--shadow-1)}.side-brand{display:none}}
