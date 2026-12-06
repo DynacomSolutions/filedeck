@@ -56,7 +56,7 @@ import { LoginLimiter } from "./auth/limiter.ts";
 import { ProxyList, readTailnet, stripTailnetHeaders, tailnetInputOf, TailnetSource } from "./auth/tailnet.ts";
 import { TailnetLinks } from "./auth/tailnet-links.ts";
 import { currentUser, userContext } from "./auth/context.ts";
-import { canReadWholeNode, USER_HEADER } from "./auth/identity.ts";
+import { canReadWholeNode, signClaim, USER_HEADER } from "./auth/identity.ts";
 import { LiveStreams } from "./auth/streams.ts";
 import { markArrival, registerAuth, registerAuthOff, sessionKeyOf, sessionMethodOf, tailnetBinding, tokenIdentity, unavailableSystemAuth, type SystemAuth } from "./auth/routes.ts";
 import type { Identity } from "./auth/identity.ts";
@@ -420,7 +420,13 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     const id = currentUser();
     const send = async (binding?: string | null) => {
       const nonce = auth && cleanup ? randomUUID() : undefined;
-      const request = withAgentToken(init, cfg.agentToken, n.name, cfg.auth, asRootOk, storageGroups, binding, nonce, accountChange);
+      let request = withAgentToken(init, cfg.agentToken, n.name, cfg.auth, asRootOk, storageGroups, binding, nonce, accountChange);
+      if (cleanup && !cfg.auth && cfg.agentToken && request) {
+        // With sign-in off every caller of the hub is an administrator. The agent still needs a signed claim for cleanup data.
+        const headers = new Headers(request.headers);
+        headers.set(USER_HEADER, signClaim({ kind: "sys", name: "filedeck-hub", admin: true, epoch: 0, iat: Date.now() }, cfg.agentToken));
+        request = { ...request, headers };
+      }
       const response = await agentFetch(n.url + rest, request);
       if (!auth || !cleanup) return response;
       if (response.status === 403) {

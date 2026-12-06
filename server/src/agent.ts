@@ -180,20 +180,21 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
     const token = cfg.agentToken;
     if (!claim || !signedClaim || !token || !canReadWholeNode(claim.admin, claim.kind === "virt" ? claim.grants : undefined)) return denied();
     if (claim.kind === "virt" && claim.runAsAttestation === undefined) return denied();
-    if (!workers) return c.json({ error: "local account binding unavailable" }, 503);
-    const current = () => workers.isCurrent(claim);
+    // A virtual account needs the local account rules. An administrator claim needs none.
+    if (claim.kind === "virt" && !workers) return c.json({ error: "local account binding unavailable" }, 503);
+    const current = () => !workers || workers.isCurrent(claim);
     if (!current()) return denied();
-    const read = workers.startRootRead(claim);
+    const read = workers?.startRootRead(claim) ?? { signal: new AbortController().signal, done() {} };
     try {
       const headers: Record<string, string> = { "cache-control": "no-store" };
       if (claim.kind === "virt") {
         if (claim.runAsAttestation === null) {
-          const binding = await workers.bindRunAs(claim);
+          const binding = await workers!.bindRunAs(claim);
           if (read.signal.aborted || !current()) return denied();
           headers[RUN_AS_HEADER] = cleanupRunAsProof(token, cfg.node, signedClaim, binding);
           return c.body(null, 204, headers);
         }
-        await workers.checkRunAs(claim);
+        await workers!.checkRunAs(claim);
         headers[RUN_AS_HEADER] = cleanupRunAsProof(token, cfg.node, signedClaim, claim.runAsAttestation!);
       } else {
         headers[RUN_AS_HEADER] = cleanupRunAsProof(token, cfg.node, signedClaim, "");

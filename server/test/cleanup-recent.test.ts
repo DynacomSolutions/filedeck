@@ -521,6 +521,30 @@ test("agent cleanup keeps the bound UID across cache eviction and agent restart"
   assert.equal((await reader(2, await bind(2, RUN_AS_PROBE))).status, 200, "the next epoch can bind the new UID and key");
 });
 
+test("a hub with sign-in off still reads cleanup from an agent that requires a signed claim", async (t) => {
+  const root = await rootDir(t);
+  await fixture(root, LOG);
+  const app = createAgent(loadConfig({
+    FILEDECK_ROOT: root, FILEDECK_INDEX_DIR: path.join(root, "agent-state"), FILEDECK_NODE: "fixture", FILEDECK_AGENT_TOKEN: AGENT_TOKEN,
+  }), () => {});
+  const server = await new Promise<ReturnType<typeof serve>>((resolve) => {
+    const listening = serve({ hostname: "127.0.0.1", port: 0, fetch: app.fetch }, () => resolve(listening));
+  });
+  t.after(async () => {
+    server.close();
+    if ("closeAllConnections" in server) server.closeAllConnections();
+    await (app as unknown as { close(): Promise<void> }).close();
+  });
+  const hub = createHub(loadConfig({
+    FILEDECK_MODE: "hub", FILEDECK_STATIC: root, FILEDECK_AGENT_TOKEN: AGENT_TOKEN,
+    NODES: `fixture=http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+  }), undefined, () => {});
+  t.after(() => hub.close());
+  const response = await hub.request(CLEANUP_RECENT_PATH + "?node=fixture&sinceMs=0");
+  assert.equal(response.status, 200);
+  assert.equal(((await response.json()) as { node: string }).node, "fixture");
+});
+
 test("a binding probe does not reserve a UID the hub never saved", async (t) => {
   const root = await rootDir(t);
   const local = { alice: { uid: 1001 } };
