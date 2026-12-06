@@ -552,7 +552,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
     }
     try {
       await api.startOp(spec);
-      onStatus(`${label} queued (see Jobs)`);
+      onStatus(`${label} queued (see Active jobs)`);
     } catch (e) {
       onStatus(`${label} failed: ${(e as Error).message}`);
     }
@@ -787,7 +787,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
         const { picked, dirs } = await gatherDrop(dropped);
         if (!picked.length && !dirs.length) return onStatus("Nothing to upload");
         enqueueUpload(node, destDir, picked, dirs);
-        onStatus(`Uploading ${picked.length} file(s)${dirs.length ? ` in ${dirs.length} folder(s)` : ""} (see Jobs)`);
+        onStatus(`Uploading ${picked.length} file(s)${dirs.length ? ` in ${dirs.length} folder(s)` : ""} (see Active jobs)`);
       } catch (err) {
         onStatus(`Upload failed: ${(err as Error).message}`);
       }
@@ -1646,14 +1646,14 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
             e.target.value = "";
             if (!files.length) return;
             enqueueUpload(node, path, pickedFromInput(files));
-            onStatus(`Uploading ${files.length} file(s) (see Jobs)`);
+            onStatus(`Uploading ${files.length} file(s) (see Active jobs)`);
           }} />
         <input ref={folderInput} type="file" hidden {...({ webkitdirectory: "", directory: "" } as object)} onChange={(e) => {
             const files = Array.from(e.target.files ?? []);
             e.target.value = "";
             if (!files.length) return;
             enqueueUpload(node, path, pickedFromInput(files));
-            onStatus(`Uploading folder, ${files.length} file(s) (see Jobs)`);
+            onStatus(`Uploading folder, ${files.length} file(s) (see Active jobs)`);
           }} />
       </div>
       </header>
