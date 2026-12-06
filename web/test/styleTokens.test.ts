@@ -11,7 +11,9 @@ const pixels = /(-?(?:\d+(?:\.\d+)?|\.\d+))px\b/gi;
 const colourTokens = new Set(["designTokens.css", "designTokens.ts", "storagePalette.ts"]);
 
 function hasSmallPixelSize(value: string): boolean {
-  return Array.from(value.matchAll(pixels)).some((size) => Number(size[1]) < 12);
+  // A pixel offset in a calculation does not give the resulting text size.
+  const explicit = value.replace(/\bcalc\(\s*(?:([+-]?(?:\d+(?:\.\d+)?|\.\d+)px)\s*|[^()]*)\)/gi, (_, size) => size ?? "");
+  return Array.from(explicit.matchAll(pixels)).some((size) => Number(size[1]) < 12);
 }
 
 function filesIn(dir: string): string[] {
@@ -20,6 +22,13 @@ function filesIn(dir: string): string[] {
     return entry.isDirectory() ? filesIn(path) : [path];
   });
 }
+
+test("the text size check ignores offsets and detects explicit pixel sizes", () => {
+  assert.equal(hasSmallPixelSize("calc(1rem - 2px)"), false);
+  assert.equal(hasSmallPixelSize("10px"), true);
+  assert.equal(hasSmallPixelSize("calc(10px)"), true);
+  assert.equal(hasSmallPixelSize("max(10px, calc(1rem - 2px))"), true);
+});
 
 test("web styles use colour tokens and keep explicit pixel text at 12px or above", () => {
   const problems: string[] = [];
