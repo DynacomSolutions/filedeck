@@ -521,6 +521,54 @@ test("agent cleanup keeps the bound UID across cache eviction and agent restart"
   assert.equal((await reader(2, await bind(2, RUN_AS_PROBE))).status, 200, "the next epoch can bind the new UID and key");
 });
 
+test("a binding probe does not reserve a UID the hub never saved", async (t) => {
+  const root = await rootDir(t);
+  const local = { alice: { uid: 1001 } };
+  const app = createAgent(loadConfig({ FILEDECK_ROOT: root, FILEDECK_INDEX_DIR: path.join(root, "agent-state"), FILEDECK_NODE: "fixture", FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: AGENT_TOKEN }),
+    () => {}, { accounts: fakeResolver(local) });
+  t.after(() => (app as unknown as { close(): Promise<void> }).close());
+  const request = (runAsAttestation: string | null, route = CLEANUP_RECENT_PATH) => app.request(route, {
+    headers: {
+      authorization: `Bearer ${AGENT_TOKEN}`,
+      [USER_HEADER]: signClaim({ kind: "virt", name: "reader", runAs: "alice", grants: [{ path: "/", write: false }], epoch: 1, iat: Date.now(), runAsAttestation }, AGENT_TOKEN),
+    },
+  });
+  const lost = bindingFrom(await request(null));
+  assert.ok(lost, "the hub failed to save this binding");
+  local.alice.uid = 1002;
+  const saved = bindingFrom(await request(null));
+  assert.ok(saved);
+  assert.notEqual(saved, lost);
+  assert.equal((await request(saved)).status, 200);
+  assert.equal((await request(lost)).status, 403);
+  assert.equal((await request(saved, "/api/fs/stat?path=/")).status !== 403, true);
+  local.alice.uid = 1001;
+  assert.equal((await request(saved)).status, 403);
+});
+
+test("an account-change call reaches the job routes only, even when the local account is gone", async (t) => {
+  const root = await rootDir(t);
+  const local: Record<string, { uid: number }> = { alice: { uid: 1001 } };
+  const app = createAgent(loadConfig({ FILEDECK_ROOT: root, FILEDECK_INDEX_DIR: path.join(root, "agent-state"), FILEDECK_NODE: "fixture", FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: AGENT_TOKEN }),
+    () => {}, { accounts: fakeResolver(local) });
+  t.after(() => (app as unknown as { close(): Promise<void> }).close());
+  const call = (route: string, method = "GET", extra: object = {}) => app.request(route, {
+    method,
+    headers: {
+      authorization: `Bearer ${AGENT_TOKEN}`,
+      [USER_HEADER]: signClaim({ kind: "virt", name: "reader", runAs: "alice", grants: [], epoch: 1, iat: Date.now(), accountChange: true, ...extra }, AGENT_TOKEN),
+    },
+  });
+  delete local.alice;
+  const listed = await call("/api/jobs");
+  assert.equal(listed.status, 200, "root-owned jobs stay listed when the account is gone: " + await listed.clone().text());
+  assert.notEqual((await call("/api/jobs/none/cancel", "POST")).status, 403);
+  for (const [route, method] of [["/api/fs/stat?path=/", "GET"], ["/api/jobs/compress", "POST"], [CLEANUP_RECENT_PATH, "GET"]] as const) {
+    assert.ok([401, 403].includes((await call(route, method)).status), `${method} ${route} must refuse an account-change claim`);
+  }
+  assert.equal(verifyClaim(signClaim({ kind: "virt", name: "reader", runAs: "alice", grants: [], epoch: 1, iat: Date.now(), accountChange: true, runAsAttestation: null }, AGENT_TOKEN), AGENT_TOKEN, Date.now()), null);
+});
+
 test("agent cleanup stops a read when a newer claim epoch arrives", { timeout: 5000 }, async (t) => {
   const root = await rootDir(t);
   const log = (process.platform === "darwin" ? "private/" : "") + LOG;
