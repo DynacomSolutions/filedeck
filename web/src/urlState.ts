@@ -495,13 +495,24 @@ function folderFromWire(g: unknown, ids: string[]): FolderState | null {
  * One panel of each view kind: a second Job status (or Storage, ...) in an address is dropped. The app opens a view once (`withView`), and the
  * Job status panel reads the app's one jobs tray, so two of them would only fight over the job that is open.
  */
-export function dedupeViews(t: Tree | null, seen: Set<string> = new Set()): Tree | null {
+export function dedupeViews(t: Tree | null, seen: Map<string, Leaf & { view: LeafView }> = new Map()): Tree | null {
   if (!t) return null;
   if (t.kind === "leaf") {
     if (!t.view) return t;
-    if (seen.has(t.view.kind)) return null;
-    seen.add(t.view.kind);
-    return t;
+    const kept = seen.get(t.view.kind);
+    if (kept) {
+      // an old address with Storage and Disk pressure holds two Storage leaves: the dropped one gives the options the kept one does not set
+      const extra: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(t.view)) {
+        const have = (kept.view as Record<string, unknown>)[key];
+        if (value !== undefined && value !== null && value !== "size" && (have === undefined || have === null || have === "size")) extra[key] = value;
+      }
+      kept.view = { ...kept.view, ...extra } as LeafView;
+      return null;
+    }
+    const copy = { ...t, view: t.view };
+    seen.set(t.view.kind, copy);
+    return copy;
   }
   const children = t.children.map((c) => dedupeViews(c, seen)).filter((c): c is Tree => c !== null);
   if (children.length === 0) return null;

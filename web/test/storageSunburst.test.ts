@@ -269,3 +269,13 @@ test("closing Job status or Live events returns focus to its button at the top r
   const panel = readFileSync(new URL("../src/ViewPanel.tsx", import.meta.url), "utf8");
   assert.match(panel, /: devices\?\.map\(\(device\) => \([\s\S]*<NodeHealth node=\{device\.name\} \/>/, "no node chosen: the health of every node");
 });
+
+test("an old address with Storage and Disk pressure keeps the options of both in the one Storage panel", () => {
+  const wire = "?s=" + encodeURIComponent(JSON.stringify({ t: { i: "p3", d: "h", k: [
+    { i: "p1", n: "", p: "/", vw: { k: "storage", n: "a", m: "read", s: "s1" } },
+    { i: "p2", n: "", p: "/", vw: { k: "disk", n: "a", d: "nvme0n1", t: 10, x: "cgroup" } },
+  ] }, a: "p1" }));
+  const tree = decodeState(wire)!.tree as Leaf;
+  assert.equal(tree.kind, "leaf");
+  assert.deepEqual(tree.view, { kind: "storage", node: "a", mode: "read", slice: "s1", tab: "disk", disk: "nvme0n1", top: 10, consumer: "cgroup" });
+});

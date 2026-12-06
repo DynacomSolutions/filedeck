@@ -1878,7 +1878,8 @@ fn web_views() -> Vec<(String, String)> {
 fn the_view_buttons_have_the_order_and_names_of_the_web_app() {
     let web = web_views();
     // The web app now has the Storage button only (Disk pressure is a tab of it; Jobs and Live events open from the header). The desktop
-    // follows in another task: until then its first button must match the web one.
+    // follows in another task: until then its first button must match the web one. This check is weaker on purpose: board row 308 owns
+    // making it strict again (an exact match of the desktop and web buttons).
     assert_eq!(web.len(), 1, "{web:?}");
     let desktop: Vec<(String, String)> = Tab::VIEW_ORDER
         .iter()

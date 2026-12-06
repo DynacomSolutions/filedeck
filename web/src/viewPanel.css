@@ -32,3 +32,5 @@
 .view-body .disk-restricted { background: var(--surface-2); }
 .view-body .disk-table { min-width: 38rem; }
 .view-body .disk-table td, .view-body .disk-table th[scope="col"] { white-space: nowrap; }
+.view-body .storage-node-health { margin-top: 1rem; padding-top: .5rem; border-top: 1px solid var(--border); }
+.view-body .storage-node-health h3 { margin: 0 0 .4rem; font-size: .95rem; }
