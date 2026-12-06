@@ -61,6 +61,10 @@ pub struct FillResume {
 }
 
 impl FillResume {
+    pub fn set_mount_retry(&mut self, retry: bool) {
+        self.mount_retry = retry;
+    }
+
     pub fn take_mount_retry(&mut self) -> bool {
         std::mem::take(&mut self.mount_retry)
     }
@@ -449,7 +453,7 @@ impl Store {
             return Ok(None);
         }
         let real = Path::new(&self.opts.root).join(p.trim_start_matches('/'));
-        let layout = policy.layout(p);
+        let layout = policy.layout(p, true);
         if layout != resume.layout {
             resume.stamps.clear();
             resume.layout = layout;
@@ -481,7 +485,7 @@ impl Store {
                     && resume.mount_retry
                     && !walker.dirty
                 {
-                    resume.layout = policy.layout(p);
+                    resume.layout = policy.layout(p, true);
                     if walker.written {
                         resume.stamps.push(stamp);
                     }
@@ -718,16 +722,17 @@ impl<'a> Walker<'a> {
         let before = self.mounts.current.as_ref().unwrap_or(self.policy);
         let after = before.refresh(&self.s.opts.root);
         self.mounts.last = Some(Instant::now());
+        let automatic = self.mode.automatic.is_some();
         let Some(after) = after else {
-            if before.layout(&self.virtual_path).is_empty() {
+            if before.layout(&self.virtual_path, automatic).is_empty() {
                 return Ok(());
             }
             self.mounts.changed = true;
             self.mounts.current = None;
             return Err(StoreError::MountChanged);
         };
-        let old = before.layout(&self.virtual_path);
-        let new = after.layout(&self.virtual_path);
+        let old = before.layout(&self.virtual_path, automatic);
+        let new = after.layout(&self.virtual_path, automatic);
         if old != new {
             self.mounts.changed = true;
             // A changed layout can affect completed rows, the current prefix and queued children.
@@ -1915,6 +1920,81 @@ mod tests {
         assert!(!foreground.load(Ordering::Relaxed));
         walker.started = Instant::now() - (store.opts.walk_timeout + walker.paused / 2);
         assert!(walker.canceled().is_ok());
+        Ok(())
+    }
+
+    /// Check the mount table of a walk of `/` after `added` lines joined it.
+    fn mount_check_after(
+        automatic: bool,
+        base: &str,
+        added: &str,
+    ) -> Result<(Result<(), StoreError>, bool), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root)?;
+        let root = root.to_str().ok_or("invalid root")?;
+        let source = fd_fs::MountSource {
+            table: Some(dir.path().join("mounts")),
+        };
+        let table = dir.path().join("mountinfo");
+        let root_line = "1 0 8:1 / / rw - ext4 /dev/data rw\n";
+        fs::write(&table, format!("{root_line}{base}"))?;
+        let policy = FillMountPolicy::read(root, &source, "");
+        let store = Store::open(None, Options::new(root))?;
+        let ctl = Ctl::default();
+        let mode = Mode {
+            automatic: automatic.then_some(FillWalk {
+                foreground_running: &|| false,
+                resume_stamps: &[],
+            }),
+            ..Mode::scan(false, 0)
+        };
+        let mut walker = Walker::new(&store, &ctl, "/", mode, &policy);
+        walker.mounts.started -= Duration::from_secs(1);
+        fs::write(&table, format!("{root_line}{base}{added}"))?;
+        let result = walker.check_mounts(MountCheck::Periodic);
+        Ok((result, walker.mounts.changed))
+    }
+
+    #[test]
+    fn a_mount_under_a_hidden_prefix_does_not_stop_a_walk_of_the_root()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pod = "2 1 0:30 / /var/lib/kubelet/pods/x rw - tmpfs tmpfs rw\n";
+        let snap = "3 1 8:9 / /snap/core/1 rw - squashfs /dev/loop1 ro\n";
+        for automatic in [true, false] {
+            for added in [pod, snap] {
+                let (result, changed) = mount_check_after(automatic, "", added)?;
+                assert!(result.is_ok(), "automatic {automatic}");
+                assert!(!changed);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_mount_inside_a_nested_mount_that_is_not_entered_does_not_stop_a_walk()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let nested = "2 1 8:2 / /data rw - ext4 /dev/other rw\n";
+        let inner = "3 2 8:3 / /data/inner/x rw - ext4 /dev/inner rw\n";
+        for automatic in [true, false] {
+            let (result, changed) = mount_check_after(automatic, nested, inner)?;
+            assert!(result.is_ok(), "automatic {automatic}");
+            assert!(!changed);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_mount_in_a_reachable_path_still_stops_a_walk() -> Result<(), Box<dyn std::error::Error>> {
+        let data = "2 1 8:2 / /data/disk rw - ext4 /dev/other rw\n";
+        for automatic in [true, false] {
+            let (result, changed) = mount_check_after(automatic, "", data)?;
+            assert!(
+                matches!(result, Err(StoreError::MountChanged)),
+                "automatic {automatic}"
+            );
+            assert!(changed);
+        }
         Ok(())
     }
 }

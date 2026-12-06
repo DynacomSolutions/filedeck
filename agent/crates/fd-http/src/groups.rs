@@ -452,6 +452,8 @@ impl CacheRepairs {
 }
 
 const MAX_FILL_RETRIES: u32 = 3;
+/// First wait before a mount that changed during its walk is tried again. It doubles each time.
+const MOUNT_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 struct FillCandidate<T> {
     path: String,
@@ -500,15 +502,23 @@ impl<T> FillQueue<T> {
     fn finish(&mut self, mut candidate: FillCandidate<T>, state: Option<JobState>, now: Instant) {
         match state {
             Some(JobState::Canceled) => self.0.push_back(candidate),
-            Some(JobState::Failed) if candidate.retries < MAX_FILL_RETRIES => {
+            Some(JobState::Failed) => {
                 let mount_retry = crate::sizes::lock(&candidate.resume).take_mount_retry();
-                candidate.ready_at = if mount_retry {
-                    now
-                } else {
-                    now + RETRY_DELAY * 2_u32.pow(candidate.retries)
-                };
-                candidate.retries += 1;
-                self.0.push_back(candidate);
+                if candidate.retries < MAX_FILL_RETRIES {
+                    candidate.ready_at = now
+                        + if mount_retry {
+                            MOUNT_RETRY_DELAY * 2_u32.pow(candidate.retries)
+                        } else {
+                            RETRY_DELAY * 2_u32.pow(candidate.retries)
+                        };
+                    candidate.retries += 1;
+                    self.0.push_back(candidate);
+                } else if mount_retry {
+                    // A busy host keeps changing its mounts: queue the mount again, never leave it unfilled.
+                    candidate.retries = 0;
+                    candidate.ready_at = now + RETRY_DELAY;
+                    self.0.push_back(candidate);
+                }
             }
             _ => {}
         }
@@ -829,6 +839,29 @@ mod tests {
         queue.replace("/a".into(), 2);
         let replacement = queue.ready(Instant::now()).unwrap();
         assert_eq!((replacement.target, replacement.retries), (2, 0));
+    }
+
+    #[test]
+    fn mount_retries_back_off_and_the_mount_is_queued_again_after_the_last_try() {
+        let mut queue = FillQueue::default();
+        queue.replace("/a".into(), 1);
+        let mut now = Instant::now();
+        let mount_failure = |queue: &mut FillQueue<i32>, now: Instant| {
+            let item = queue.ready(now).unwrap();
+            crate::sizes::lock(&item.resume).set_mount_retry(true);
+            queue.finish(item, Some(JobState::Failed), now);
+        };
+        for retry in 0..MAX_FILL_RETRIES {
+            mount_failure(&mut queue, now);
+            assert!(queue.ready(now).is_none(), "retry {retry} has a delay");
+            now += MOUNT_RETRY_DELAY * 2_u32.pow(retry);
+            assert_eq!(queue.next_at(), Some(now));
+        }
+        mount_failure(&mut queue, now);
+        assert!(queue.ready(now).is_none());
+        now += RETRY_DELAY;
+        let again = queue.ready(now).unwrap();
+        assert_eq!(again.retries, 0);
     }
 
     #[test]

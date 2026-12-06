@@ -654,12 +654,51 @@ impl FillMountPolicy {
         (!next.mounts.is_empty()).then_some(next)
     }
 
-    pub fn layout(&self, root: &str) -> Vec<FillMount> {
+    /// The mounts that can change what a walk of `root` reads: the mounts at or above it, and those it can reach.
+    /// An automatic walk never enters a rejected path or a nested mount. A foreground walk never enters a nested
+    /// mount on another device. A mount below such a path cannot change the walk, so it is not in the layout.
+    pub fn layout(&self, root: &str, automatic: bool) -> Vec<FillMount> {
         self.mounts
             .values()
-            .filter(|m| under(&m.mountpoint, root) || under(root, &m.mountpoint))
+            .filter(|m| under(root, &m.mountpoint) || self.reachable(root, m, automatic))
             .cloned()
             .collect()
+    }
+
+    fn reachable(&self, root: &str, m: &FillMount, automatic: bool) -> bool {
+        if !under(&m.mountpoint, root) {
+            return false;
+        }
+        if !automatic && !m.eligible && self.rejected_path(&m.mountpoint) {
+            return false;
+        }
+        let mut dir = Path::new(&m.mountpoint).parent();
+        while let Some(parent) = dir.and_then(Path::to_str) {
+            if parent == root || !under(parent, root) {
+                break;
+            }
+            let blocked = if automatic {
+                self.boundary(parent)
+            } else {
+                self.mounts.get(parent).is_some_and(|nested| {
+                    self.mount(&parent_path(parent))
+                        .and_then(FillMount::dev)
+                        .zip(nested.dev())
+                        .is_some_and(|(outer, inner)| outer != inner)
+                        && !self.same_subvolume_mount(&parent_path(parent), parent)
+                })
+            };
+            if blocked {
+                return false;
+            }
+            dir = Path::new(parent).parent();
+        }
+        true
+    }
+
+    /// A path that automatic walks never enter, whatever its mount.
+    fn rejected_path(&self, p: &str) -> bool {
+        self.runtime(p) || fill_system_path(p) || HIDDEN_PREFIXES.iter().any(|q| under(p, q))
     }
 
     pub fn data_mounts(&self) -> impl Iterator<Item = &FillMount> {
@@ -758,6 +797,13 @@ impl FillMountPolicy {
         }
         Ok(stat)
     }
+}
+
+fn parent_path(p: &str) -> String {
+    Path::new(p)
+        .parent()
+        .and_then(Path::to_str)
+        .map_or_else(|| "/".to_owned(), str::to_owned)
 }
 
 fn fill_system_path(p: &str) -> bool {
@@ -974,8 +1020,8 @@ mod tests {
         )
         .unwrap();
         let after = before.refresh("/").unwrap();
-        assert_ne!(before.layout("/"), after.layout("/"));
-        assert_eq!(before.layout("/other"), after.layout("/other"));
+        assert_ne!(before.layout("/", true), after.layout("/", true));
+        assert_eq!(before.layout("/other", true), after.layout("/other", true));
     }
 
     const HOST: &str =
