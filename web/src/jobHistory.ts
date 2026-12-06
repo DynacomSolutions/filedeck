@@ -70,7 +70,9 @@ export function parseHistory(raw: string | null): HistoryEntry[] {
  */
 export const endTime = (endedAt: number | undefined, createdAt: number, initial: boolean, now: number): number => endedAt ?? (initial ? createdAt : now);
 
+const spokenOutcomes: Record<Outcome, string> = { done: "finished", failed: "failed", canceled: "cancelled" };
+
 /** One sentence per job that ended while the page was open, for a screen-reader status region. */
 export function announceEnded(entries: HistoryEntry[]): string {
-  return entries.map((e) => `${e.title} ${e.outcome === "done" ? "finished" : e.outcome}${e.outcome === "failed" && e.detail ? `: ${e.detail}` : ""}.`).join(" ");
+  return entries.map((e) => `${e.title} ${spokenOutcomes[e.outcome]}${e.outcome === "failed" && e.detail ? `: ${e.detail}` : ""}.`).join(" ");
 }

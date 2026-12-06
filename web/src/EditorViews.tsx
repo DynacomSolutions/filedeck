@@ -1,3 +1,4 @@
+import { Message } from "./Message";
 import { Tip } from "./Tooltip";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { DiffEditor, Editor } from "@monaco-editor/react";
@@ -97,16 +98,16 @@ const eolOf = (m: MonacoEditor.ITextModel | null | undefined): EolName | null =>
 
 /** Says that a save changes the line endings of a file that mixes them. Always in the page, so a screen reader announces the text when it appears. */
 function EolNotice({ text }: { text: string }) {
-  return <div className="ed-banner ed-notice" role="status">{text && <span>{text}</span>}</div>;
+  return <Message>{text && <span>{text}</span>}</Message>;
 }
 
 function Conflict({ onOverwrite, onReload }: { onOverwrite: () => void; onReload: () => void }) {
   return (
-    <div className="ed-banner" role="alert">
+    <Message kind="error">
       <span>This file changed on disk since you opened it.</span>
       <button onClick={onOverwrite}><Ic.Replace /> Overwrite</button>
       <button onClick={onReload}><Ic.RotateCw /> Discard my edits and reload</button>
-    </div>
+    </Message>
   );
 }
 
@@ -227,7 +228,7 @@ export function TextEditor({ file, onClose, onStatus, inline = false, extra }: {
         {extra}
       </div>
       {conflict !== null && <Conflict onOverwrite={() => void save(true)} onReload={() => load(true)} />}
-      {err && <div className="ed-banner err" role="alert">{err}</div>}
+      {err && <Message kind="error">{err}</Message>}
       <EolNotice text={eol ? eolNotice(eol, modelEol ?? eol.written) : ""} />
       <div className="ed-body">
         {loaded && (
@@ -428,7 +429,7 @@ export function DiffViewer({ left, right, onClose, onStatus, overlay, inPane = f
         {extra}
       </div>
       {conflict !== null && <Conflict onOverwrite={() => void save(true)} onReload={() => load(true)} />}
-      {err && <div className="ed-banner err" role="alert">{err}</div>}
+      {err && <Message kind="error">{err}</Message>}
       <EolNotice text={eol ? eolNotice(eol, modelEol ?? eol.written) : ""} />
       <div className="ed-body">
         {l && r && (

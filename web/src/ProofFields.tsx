@@ -1,3 +1,4 @@
+import { Message } from "./Message";
 import { useEffect, useId, useRef, useState } from "react";
 import { attemptFailure, MAX_KEY_FILE, METHODS, missingProof, keyFileError, sentence, type Method, type ProofField } from "./proofFields";
 
@@ -168,7 +169,7 @@ export function ProofFields({ f, groupLabel, focusPassword }: { f: Fields; group
           )}
         </>
       )}
-      <p id={f.errId} className="signin-err" role="alert">{f.err}</p>
+      <Message kind="error" id={f.errId}>{f.err}</Message>
     </>
   );
 }

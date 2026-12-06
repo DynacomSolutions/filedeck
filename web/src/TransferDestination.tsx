@@ -1,3 +1,4 @@
+import { Message } from "./Message";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, parent, type Entry } from "./api";
 import { useNodes } from "./data";
@@ -73,14 +74,14 @@ export function TransferDestination({ kind, items, initialNode, initialPath, onC
         <span>Destination folder: <strong>{node}:{dir}</strong></span>
         <button type="button" aria-label="Up one destination folder" disabled={!canGoUp(nodes.find((n) => n.name === node), dir)} onClick={() => goDir(parent(dir))}><Ic.ArrowUp /> Up</button>
       </div>
-      {error && <div className="fp-err" role="alert">{error}</div>}
+      {error && <Message kind="error">{error}</Message>}
       {loading && <p role="status">Loading folders...</p>}
       {/* stays mounted while loading, so the button that was pressed keeps focus until the new folders replace it */}
       <div ref={listRef} tabIndex={-1} className="transfer-destination-list" role="group" aria-label="Folders in destination" aria-busy={loading} style={loading && !entries.length ? { display: "none" } : undefined}>
         {entries.map((entry) => <button key={entry.path} type="button" onClick={() => !loading && goDir(entry.path)}><Ic.Folder /> {entry.name}</button>)}
         {!loading && !entries.length && !error && <p className="muted">No subfolders</p>}
       </div>
-      {!valid && <p className="fp-err" role="alert">A folder cannot be copied or moved into itself or a folder inside it.</p>}
+      {!valid && <Message kind="error">A folder cannot be copied or moved into itself or a folder inside it.</Message>}
       <div className="modal-actions">
         <button type="button" onClick={onClose}><Ic.X /> Cancel</button>
         <button type="button" className={kind === "move" ? "danger" : undefined} disabled={loading || !!error || !valid} onClick={() => { onChoose(node, dir); onClose(); }}>

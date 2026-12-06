@@ -8,8 +8,6 @@
 .vault-table td,.vault-table th{white-space:nowrap}
 .vault-empty{padding:1rem .6rem}
 .vault-sec{max-width:64rem}
-.vault-warning{display:flex;align-items:flex-start;gap:.45rem;margin:.65rem 0;padding:.55rem .7rem;border:1px solid var(--warn);border-radius:var(--radius-btn);color:var(--fg);background:color-mix(in srgb,var(--warn) 12%,transparent)}
-.vault-warning svg{width:1.1rem;flex:none;color:var(--warn)}
 .vault-expiry-warning{display:block;color:var(--warn);font-size:.75rem}
 .vault-maxed{white-space:normal;text-align:left;font-size:.75rem}
 .vault-act{display:flex;justify-content:flex-end;align-items:center;gap:.35rem;flex-wrap:wrap}

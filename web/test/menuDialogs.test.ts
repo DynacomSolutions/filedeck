@@ -78,7 +78,7 @@ test("confirm dialogs name their message, archive errors are tied to fields, hel
   assert.match(src("Dialogs.tsx"), /describedBy=\{messageId\}/);
   assert.match(src("ArchiveDialog.tsx"), /aria-describedby=\{describedBy\}/);
   const archive = src("ArchiveDialog.tsx");
-  assert.match(archive, /<div id=\{errId\} className="ad-err" role="alert">/);
+  assert.match(archive, /<Message kind="error" id=\{errId\}>/);
   assert.match(archive, /fieldErr\("vol"\)/);
   const help = src("Shortcuts.tsx");
   assert.match(help, /\["Alt\+PageDown \/ Alt\+PageUp", "Next \/ previous panel's file list/);

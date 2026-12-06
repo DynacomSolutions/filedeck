@@ -11,7 +11,7 @@ import qrcode from 'qrcode-generator';
 const require = createRequire(import.meta.url);
 const axePath = require.resolve('axe-core/axe.min.js');
 const baseURL = process.env.FILEDECK_URL;
-if (!baseURL) throw new Error('Set FILEDECK_URL to the local build or deployed Filedeck URL.');
+if (!baseURL) throw new Error('Set FILEDECK_URL to the local build or deployed FileDeck URL.');
 const nodeName = 'browser-fixture';
 const tracked = '/work/tracked.txt';
 const plain = '/outside.txt';
@@ -3525,7 +3525,7 @@ async function verifyInstallableApp(browser) {
     assert.match(m.type, /^application\/manifest\+json/, 'the manifest is served as a manifest');
     assert.equal(m.cache, 'no-cache', 'the manifest is revalidated');
     assert.equal(m.swCache, 'no-cache', 'the service worker script is revalidated');
-    for (const [k, v] of Object.entries({ id: '/', name: 'Filedeck', short_name: 'Filedeck', start_url: '/', scope: '/', display: 'standalone', theme_color: '#151518', background_color: '#0c0c0e' })) assert.equal(m.body[k], v, `manifest ${k}`);
+    for (const [k, v] of Object.entries({ id: '/', name: 'FileDeck', short_name: 'FileDeck', start_url: '/', scope: '/', display: 'standalone', theme_color: '#151518', background_color: '#0c0c0e' })) assert.equal(m.body[k], v, `manifest ${k}`);
     assert.ok(m.body.categories.includes('productivity'), 'manifest categories');
     for (const [purpose, size] of [['any', 192], ['any', 512], ['maskable', 192], ['maskable', 512], ['monochrome', 512]]) {
       const icon = m.icons.find((i) => i.purpose === purpose && i.sizes === `${size}x${size}`);
@@ -3567,7 +3567,7 @@ async function verifyInstallableApp(browser) {
     await page.waitForFunction(() => window.__notify.asked === 1);
     await expectChecked(sw);
     // no push service here: the switch stays on and says notifications come only while a tab is open
-    await dialog.getByText(/cannot send notifications while Filedeck is closed/).waitFor({ timeout: 10000 });
+    await dialog.getByText(/cannot send notifications while FileDeck is closed/).waitFor({ timeout: 10000 });
     await runAxe(page, 'Settings App section (light)', failures);
     await page.keyboard.press('Escape');
     await page.evaluate(() => { window.__hidden = true; });
@@ -3595,7 +3595,7 @@ async function verifyInstallableApp(browser) {
       const posted = pushLog.find((x) => x.method === 'POST')?.body;
       assert.equal(posted?.endpoint, 'https://fcm.googleapis.com/fcm/send/acceptance-stand-in');
       assert.ok(posted?.keys?.p256dh && posted?.keys?.auth, 'with its keys');
-      assert.equal(await dialog.getByText(/cannot send notifications while Filedeck is closed/).count(), 0, 'no fallback note when push works');
+      assert.equal(await dialog.getByText(/cannot send notifications while FileDeck is closed/).count(), 0, 'no fallback note when push works');
       const key = await page.evaluate(async () => (await (await fetch('/api/push/key')).json()).publicKey);
       assert.equal(atob(key.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (key.length % 4)) % 4)).length, 65, 'the hub has a P-256 public key');
       await label.click();
@@ -3611,7 +3611,7 @@ async function verifyInstallableApp(browser) {
     // A new build: the changed worker waits, the page offers Reload and does not reload by itself; Reload switches.
     door.swSuffix = '\n// next build\n';
     await page.evaluate(() => { window.__sameLoad = true; return navigator.serviceWorker.getRegistration().then((r) => r.update()); });
-    const banner = page.getByRole('status').filter({ hasText: 'A new version of Filedeck is ready.' });
+    const banner = page.getByRole('status').filter({ hasText: 'A new version of FileDeck is ready.' });
     await banner.waitFor({ state: 'visible', timeout: 15000 });
     await page.waitForTimeout(1000);
     assert.equal(await page.evaluate(() => window.__sameLoad), true, 'the page does not reload before Reload is pressed');
@@ -3619,7 +3619,7 @@ async function verifyInstallableApp(browser) {
     await Promise.all([page.waitForEvent('load', { timeout: 15000 }), banner.getByRole('button', { name: 'Reload' }).click()]);
     await page.locator('.fp').first().waitFor({ state: 'visible', timeout: 15000 });
     assert.equal(await page.evaluate(() => window.__sameLoad), undefined, 'Reload loads the page again');
-    assert.equal(await page.getByText('A new version of Filedeck is ready.').count(), 0, 'the new version runs, no banner');
+    assert.equal(await page.getByText('A new version of FileDeck is ready.').count(), 0, 'the new version runs, no banner');
 
     // Without a hub: a reload opens the stored shell and says the hub is not reachable, in both themes and at 320 px.
     await page.unroute('**/api/**');
@@ -3627,7 +3627,7 @@ async function verifyInstallableApp(browser) {
     for (const scheme of ['light', 'dark']) {
       await page.evaluate((t) => localStorage.setItem('filedeck-theme', t), scheme);
       await page.reload({ waitUntil: 'domcontentloaded' });
-      await page.getByRole('heading', { name: 'Filedeck hub not reachable' }).waitFor({ state: 'visible', timeout: 15000 });
+      await page.getByRole('heading', { name: 'FileDeck hub not reachable' }).waitFor({ state: 'visible', timeout: 15000 });
       // the card fades in; contrast is measured once it is fully shown
       await page.waitForFunction(() => document.getAnimations().every((a) => a.playState !== 'running'));
       await runAxe(page, `hub not reachable (${scheme})`, failures);
@@ -5163,5 +5163,5 @@ if (failed.length) {
   console.error(`Failed: ${failed.join('; ')}`);
   process.exitCode = 1;
 } else {
-  console.log('Filedeck acceptance passed with deterministic fake API fixtures.');
+  console.log('FileDeck acceptance passed with deterministic fake API fixtures.');
 }

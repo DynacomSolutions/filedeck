@@ -1,3 +1,5 @@
+import { Abbreviation } from "./TechnicalGlossary";
+import { Message, type MessageKind, type ReportMessage } from "./Message";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { brand } from "./brand";
 import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
@@ -342,7 +344,7 @@ function Sidebar({ nodesState, current, onOpen, onTrash, footer, phone, drawer, 
       </div>
       <nav className="connection-nav" aria-label="Connections">
         <button type="button" onClick={() => onConnectionPanel({ kind: "share" })}>Share server</button>
-        <button type="button" onClick={() => onConnectionPanel({ kind: "add" })}>Add by QR</button>
+        <button type="button" onClick={() => onConnectionPanel({ kind: "add" })}>Add by <Abbreviation term="QR" /></button>
       </nav>
       <nav className="side-views" aria-label="Views">
         {views.map(({ kind, open }) => {
@@ -470,7 +472,8 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
   const [connectionPanel, setConnectionPanel] = useState(() => connectionPanelFromPath(window.location.pathname));
   const [disks, setDisks] = useState(() => parseDisksRoute(splitConnectionPath(window.location.pathname).routePath, window.location.search));
   const disksButton = useRef<HTMLButtonElement>(null);
-  const [status, setStatus] = useState("");
+  const [feedback, setFeedback] = useState<{ text: string; kind: MessageKind }>({ text: "", kind: "status" });
+  const setStatus: ReportMessage = useCallback((text, kind = "status") => setFeedback({ text, kind }), []);
   const [trash, setTrash] = useState<TrashState | null>(initial?.trash ?? null);
   const [settingsOpen, setSettingsOpen] = useState(initial?.settings ?? false);
   const [help, setHelp] = useState(initial?.help ?? false);
@@ -779,7 +782,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
   const dock = (src: string, target: string, zone: DropZone): boolean => {
     const next = tree ? dockPanel(tree, src, target, zone, id) : null;
     if (!next) {
-      setStatus("Cannot move the panel there");
+      setStatus("Cannot move the panel there", "error");
       return false;
     }
     setTree(next);
@@ -825,7 +828,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
     const fresh: Leaf = { ...snap, id: id() };
     const next = insertLeaf(tree, fresh, target, zone, id);
     if (!next) {
-      setStatus("Cannot move the panel there");
+      setStatus("Cannot move the panel there", "error");
       return;
     }
     setTree(next);
@@ -839,7 +842,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
     if (!l) return false;
     const w = window.open(tearOffUrl(l, window.location.pathname), "_blank", popupFeatures(at ?? undefined));
     if (!w) {
-      setStatus("The browser blocked the new window. Allow pop-ups for this site, or use Pop out to new window.");
+      setStatus("The browser blocked the new window. Allow pop-ups for this site, or use Pop out to new window.", "error");
       return false;
     }
     removePanel(lid);
@@ -989,18 +992,11 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
     );
   };
 
-  // Status line and compare notes. On a phone they sit under the file list: the drawer is hidden until opened, and a hidden live region is never read out.
-  const notices = (
-    <>
-      <CompareInfo />
-      <div className="side-status" role="status"><Tip label={status || "No messages"} fill><span>{status}</span></Tip></div>
-    </>
-  );
   return (
     <div className="app" ref={appRef}>
       <FolderJobsProvider lists={jobsSnapshot?.jobs}>
       <CompareCtx.Provider value={routedCompare}>
-      <Sidebar views={viewButtons} onView={openView} phone={phone} drawer={navOpen} onCloseDrawer={closeDrawer} nodesState={nodesState} current={folderTarget && { node: folderTarget.node, path: folderTarget.path }} onConnectionPanel={setConnectionPanel} onOpen={(n, p, h) => { closeDrawer(); openFromSide(n, p, h); }} onTrash={(node) => { closeDrawer(); setTrash({ node, volume: "" }); }} footer={<>{!phone && notices}<div className="side-foot"><ThemeMenu /><Tip label="Keyboard shortcuts"><button type="button" className="phone-only side-set" aria-label="Keyboard shortcuts" onClick={() => { closeDrawer(); setHelp(true); }}><Keyboard /></button></Tip><Tip label="Settings"><button type="button" className="side-set" aria-label="Settings" aria-pressed={settingsOpen} onClick={() => { closeDrawer(); if (settingsOpen) closeView(() => setSettingsOpen(false)); else setSettingsOpen(true); }}><Ic.Settings /></button></Tip></div></>} />
+      <Sidebar views={viewButtons} onView={openView} phone={phone} drawer={navOpen} onCloseDrawer={closeDrawer} nodesState={nodesState} current={folderTarget && { node: folderTarget.node, path: folderTarget.path }} onConnectionPanel={setConnectionPanel} onOpen={(n, p, h) => { closeDrawer(); openFromSide(n, p, h); }} onTrash={(node) => { closeDrawer(); setTrash({ node, volume: "" }); }} footer={<>{!phone && <CompareInfo />}<div className="side-foot"><ThemeMenu /><Tip label="Keyboard shortcuts"><button type="button" className="phone-only side-set" aria-label="Keyboard shortcuts" onClick={() => { closeDrawer(); setHelp(true); }}><Keyboard /></button></Tip><Tip label="Settings"><button type="button" className="side-set" aria-label="Settings" aria-pressed={settingsOpen} onClick={() => { closeDrawer(); if (settingsOpen) closeView(() => setSettingsOpen(false)); else setSettingsOpen(true); }}><Ic.Settings /></button></Tip></div></>} />
       {connectionPanel && <Suspense fallback={null}><ConnectionPanel route={connectionPanel} base={window.location.origin + deployment.basePath} serverName={brand.name} canMint={!!account && !account.shared} onClose={() => {
         const entry = history.state as HState | null;
         if (entry?.routeStart !== undefined && entry.routeStart > 0) {
@@ -1065,6 +1061,14 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
           </div>
         </div>
       </header>
+      <div className="app-feedback">
+        <Message>{feedback.kind === "status" ? feedback.text : ""}</Message>
+        <Message kind={feedback.kind === "warning" ? "warning" : "error"}>{feedback.kind !== "status" ? feedback.text : ""}</Message>
+        {feedback.text && <button type="button" aria-label="Dismiss message" onClick={() => {
+          appRef.current?.querySelector<HTMLElement>("main")?.focus({ preventScroll: true });
+          setStatus("");
+        }}><Ic.X aria-hidden="true" /></button>}
+      </div>
       {cmpMenu && <ContextMenu x={cmpMenu.x} y={cmpMenu.y} items={cmpMenu.items} onClose={() => setCmpMenu(null)} />}
       <div className="body">
         <main className="main" aria-label={disks ? "Disks workspace" : "File panels"}>
@@ -1091,7 +1095,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
           ) : tree ? render(tree, count(tree)) : <div className="pad muted" role="status">{unsupportedDevice ? DOT_NODE_UNAVAILABLE : initialDevice && nodesState.nodes
             ? "This device is unavailable to your account."
             : nodesState.error ? "The node list is unavailable." : "Loading nodes…"}</div>}
-          {phone && <div className="phone-foot">{notices}</div>}
+          {phone && <div className="phone-foot"><CompareInfo /></div>}
           {trash && (
             <ErrorBoundary what="The trash view" onClose={() => closeView(() => setTrash(null))}>
               <Suspense fallback={null}>

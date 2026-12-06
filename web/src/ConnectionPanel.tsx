@@ -1,3 +1,4 @@
+import { Abbreviation } from "./TechnicalGlossary";
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import { Camera, Upload } from "lucide-react";
 import { decodeConnection, parseConnectionCredential, savedConnectionTarget, secureConnection, SHARE_EXPIRED, shareConnection, type Connection, type ConnectionCredential, type ConnectionPanelRoute } from "./connectionShare";
@@ -246,7 +247,7 @@ export function AddConnection({ origin }: { origin: string }) {
   const accept = useCallback((code: string) => {
     const connection = decodeConnection(code);
     if (!connection) {
-      setError("This QR code does not contain a valid Filedeck connection.");
+      setError("This QR code does not contain a valid FileDeck connection.");
       return false;
     }
     setError(connection.credential && connection.credential.expiresAt <= Date.now() ? SHARE_EXPIRED : "");
@@ -284,7 +285,7 @@ export function AddConnection({ origin }: { origin: string }) {
 
   return (
     <>
-      <p>Scan a QR code with your camera, or upload a photo of one.</p>
+      <p>Scan a <Abbreviation term="QR" /> code with your camera, or upload a photo of one.</p>
       <div className="connection-actions">
         <button type="button" disabled={reading || saving} onClick={() => {
           setError("");
@@ -370,7 +371,7 @@ export function ConnectionPanel({ route, base, serverName, canMint = false, onCl
 
   const node = route.kind === "share" ? route.node : undefined;
   const shared = useMemo(() => shareConnection(base, serverName, node), [base, serverName, node]);
-  const title = route.kind === "add" ? "Add by QR" : route.node === undefined ? "Share server" : "Share device";
+  const title = route.kind === "add" ? <>Add by <Abbreviation term="QR" /></> : route.node === undefined ? "Share server" : "Share device";
 
   return (
     <dialog

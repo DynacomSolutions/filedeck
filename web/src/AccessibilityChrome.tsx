@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 
-const APP_TITLE = "Filedeck";
+import { brand } from "./brand";
 
 function isVisibleDialog(dialog: HTMLElement): boolean {
   if (dialog.closest("[hidden], [aria-hidden='true']")) return false;
@@ -29,7 +29,7 @@ function pageTitle() {
     return zIndex >= chosenZ ? candidate : chosen;
   }, null);
   const dialog = focused && dialogs.includes(focused) ? focused : topmost;
-  if (dialog) return `${dialogName(dialog)} · ${APP_TITLE}`;
+  if (dialog) return `${dialogName(dialog)} · ${brand.title}`;
 
   const focusedList = document.activeElement?.closest<HTMLElement>(".fp-scroll[aria-label]");
   const activeList = document.querySelector<HTMLElement>(".fp.active .fp-scroll[aria-label]");
@@ -39,9 +39,9 @@ function pageTitle() {
     : "";
   const separator = locationText.lastIndexOf(" on ");
   const location: [string, string] | null = separator < 0 ? null : [locationText.slice(0, separator), locationText.slice(separator + 4)];
-  if (location) return `${location[0]} · ${location[1]} · ${APP_TITLE}`;
+  if (location) return `${location[0]} · ${location[1]} · ${brand.title}`;
 
-  return `Files · ${APP_TITLE}`;
+  return `Files · ${brand.title}`;
 }
 
 /** Adds a skip target and keeps the browser title useful as panels and dialogs change. */

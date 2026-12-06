@@ -1,3 +1,5 @@
+import { ViewLede } from "./TechnicalGlossary";
+import { Message } from "./Message";
 import { useEffect, useRef, useState } from "react";
 import { BACKGROUND_HEADER } from "./api";
 import { checkSignedIn, streamRetryDelay } from "./eventStream";
@@ -128,7 +130,7 @@ function ChangeFeed({ url }: { url: string }) {
         <button type="button" onClick={() => { pending.current = []; setRows([]); }}>Clear</button>
       </div>
       <p className="status-subtitle">Showing {rows.length} of up to {CHANGE_ROW_LIMIT} recent events</p>
-      {rows.length === 0 && <p className="status-message">No events received.</p>}
+      {rows.length === 0 && <Message>No events received.</Message>}
       <ul className="status-rows status-event-list" aria-label="Recent change events">
         {rows.filter((event, i, all) => !(event.kind === "noaccess" && all[i + 1]?.kind === "noaccess")).reverse().map((event) => (
           <li className="status-row status-event" key={event.id} title={event.kind === "noaccess" ? "You do not have access to this" : undefined}>
@@ -149,8 +151,8 @@ export function StatusEvents({ route, navigate }: { route: StatusRoute; navigate
   const url = route.node ? changesUrl(route.node, route) : null;
   return (
     <section className="status-section" aria-labelledby="status-events-title">
-      <div className="status-section-head"><div><h2 id="status-events-title">Live events</h2><p>File and folder changes from one node.</p></div></div>
-      {!url ? <p className="status-message">Select a node to open its event stream.</p> : <>
+      <div className="status-section-head"><div><h2 id="status-events-title">Live events</h2><ViewLede>File and folder changes from one node.</ViewLede></div></div>
+      {!url ? <Message>Select a node to open its event stream.</Message> : <>
         <form className="status-filters" onSubmit={(e) => {
           e.preventDefault();
           navigate({ ...route, prefix: draft.prefix.trim() || undefined, glob: draft.glob.trim() || undefined });

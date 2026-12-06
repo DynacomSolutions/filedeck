@@ -5,6 +5,8 @@ import "./legacyRedirect";
 import { App } from "./App";
 import { swrConfig } from "./data";
 import "./styles.css";
+import "./message.css";
+import "./glossary.css";
 import "./accessibility.css";
 import "./sidebar.css";
 import "./phone.css";
@@ -149,7 +151,7 @@ function Root() {
     <>
       <UpdateBanner />
       <AccessibilityChrome />
-      <ErrorBoundary what="Filedeck" scope="root">
+      <ErrorBoundary what="FileDeck" scope="root">
         <App account={view.auth ? view : undefined} />
       </ErrorBoundary>
       {retry && <TailnetBanner {...waitProps} />}

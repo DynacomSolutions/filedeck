@@ -1,3 +1,4 @@
+import type { ReportMessage } from "./Message";
 // In-place folder compare (Total Commander / WinMerge style): two open panels show the two
 // sides of one diff result, rows aligned by relative path, scrolling and navigation synced.
 // The diff itself is the existing hub job (/api/diff/jobs); sync actions are one hub op job.
@@ -129,7 +130,7 @@ export interface CompareCtl {
   deletePreset: () => void;
   scrollers: React.MutableRefObject<{ left: HTMLElement | null; right: HTMLElement | null }>;
   syncScroll: (from: Side, top: number) => void;
-  onStatus: (m: string) => void;
+  onStatus: ReportMessage;
   filtersActive: boolean;
 }
 export interface CompareSummary {
@@ -153,7 +154,7 @@ interface HookArgs {
   patchLeaf: (id: string, p: Partial<Leaf>) => void;
   activeId: string;
   onFileDiff: (l: Loc, r: Loc) => void;
-  onStatus: (m: string) => void;
+  onStatus: ReportMessage;
 }
 
 export function useCompare({ state, setState, leafOf, patchLeaf, activeId, onFileDiff, onStatus }: HookArgs): CompareCtl | null {
@@ -294,7 +295,7 @@ export function useCompare({ state, setState, leafOf, patchLeaf, activeId, onFil
           }
         }
         if (j.state === "failed" || j.state === "canceled") {
-          setErr(j.state === "failed" ? (j.error ?? "Comparison failed") : "Comparison canceled");
+          setErr(j.state === "failed" ? (j.error ?? "Comparison failed") : "Comparison cancelled");
           return;
         }
         // A finished compare stays live: the hub follows both sides' change feeds, so keep reading (more slowly).
@@ -474,7 +475,7 @@ export function useCompare({ state, setState, leafOf, patchLeaf, activeId, onFil
     try {
       all = await api.diffSubtree(jobId, tops);
     } catch (e) {
-      return onStatus((e as Error).message);
+      return onStatus((e as Error).message, "error");
     }
     const final = all.filter((r) => r.status !== "pending") as (DiffRow & { status: DiffStatus })[];
     if (final.length < all.length) onStatus(`${all.length - final.length} selected rows are still being compared and were left out`);
@@ -490,7 +491,7 @@ export function useCompare({ state, setState, leafOf, patchLeaf, activeId, onFil
       exactSel.current = exact;
       setSelectedState(exact);
     } catch (e) {
-      onStatus((e as Error).message);
+      onStatus((e as Error).message, "error");
     }
   };
   /** The plan becomes one hub job: it keeps running when the compare or the browser is closed. */

@@ -1,3 +1,5 @@
+import { ViewLede } from "./TechnicalGlossary";
+import { Message } from "./Message";
 import useSWR from "swr";
 import type { HubNodeStatus, NodeStatus } from "../../server/src/node-status-types.ts";
 import { BACKGROUND_HEADER } from "./api";
@@ -111,8 +113,8 @@ export function NodeStatusCards({ node, sections, label }: { node: string; secti
   return (
     <section className="status-node" aria-label={label}>
       {isLoading && <p role="status">Loading {label.toLowerCase()}…</p>}
-      {error && <p role="status" className="status-message">{error.message}{hasData && " Showing the last available data."}</p>}
-      {hasData && !entry && <p className="status-message">No accessible nodes.</p>}
+      {error && <Message kind="error">{error.message}{hasData && " Showing the last available data."}</Message>}
+      {hasData && !entry && <Message>No accessible nodes.</Message>}
       {entry?.state === "available" && <>
         <p className="status-subtitle">Updated <StatusTime at={entry.status.sampledAt} /></p>
         <div className="status-node-grid">
@@ -121,12 +123,17 @@ export function NodeStatusCards({ node, sections, label }: { node: string; secti
           {sections.includes("journal") && <NodeJournal status={entry.status} />}
         </div>
       </>}
-      {entry && entry.state !== "available" && <p className="status-message">{entry.state === "unsupported" ? "This agent does not provide node health yet." : entry.reason ?? "Node health is unavailable."}</p>}
+      {entry && entry.state !== "available" && <Message>{entry.state === "unsupported" ? "This agent does not provide node health yet." : entry.reason ?? "Node health is unavailable."}</Message>}
     </section>
   );
 }
 
 /** The health of a node (every item of the old Node health view): the content of the Health tab of a node's info panel. */
 export function NodeHealth({ node }: { node: string }) {
-  return <NodeStatusCards node={node} sections={["scans", "watcher", "journal"]} label="Node health" />;
+  return (
+    <>
+      <ViewLede>Check size scans, the watcher and the event journal on this node.</ViewLede>
+      <NodeStatusCards node={node} sections={["scans", "watcher", "journal"]} label="Node health" />
+    </>
+  );
 }

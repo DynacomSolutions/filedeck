@@ -1,3 +1,4 @@
+import { Message } from "./Message";
 import { lazy, Suspense, useEffect, useId, useRef, useState } from "react";
 import * as Ic from "lucide-react";
 import { api, fmtDate, type GitBlob, type GitDiff, type GitFile, type TextFile, type WorktreeList } from "./api";
@@ -117,15 +118,15 @@ function GitBranchDiff({ node, root, branch, headSha, tick }: { node: string; ro
     return () => { live = false; };
   }, [node, root, branch, headSha, tick]);
 
-  if (state.kind === "loading") return <section className="git-branch-diff" data-testid="git-branch-diff" aria-label="Branch comparison"><h4>Branch diff</h4><div className="muted perm-hint" role="status">Loading comparison with main...</div></section>;
-  if (state.kind === "unavailable" || state.kind === "error") return <section className="git-branch-diff" data-testid="git-branch-diff" aria-label="Branch comparison"><h4>Branch diff</h4><div className="muted perm-hint" role="status">{state.message}</div></section>;
+  if (state.kind === "loading") return <section className="git-branch-diff" data-testid="git-branch-diff" aria-label="Branch comparison"><h4>Branch diff</h4><Message>Loading comparison with main...</Message></section>;
+  if (state.kind === "unavailable" || state.kind === "error") return <section className="git-branch-diff" data-testid="git-branch-diff" aria-label="Branch comparison"><h4>Branch diff</h4><Message kind={state.kind === "error" ? "error" : "status"}>{state.message}</Message></section>;
   const { data, baseRef } = state;
   const branchName = branch ?? `detached at ${shortHash(data.head.sha)}`;
   return (
     <section className="git-branch-diff" data-testid="git-branch-diff" data-base-ref={baseRef} data-head-sha={data.head.sha} aria-label="Branch comparison">
       <h4>Branch diff: {branchName} against {baseRef} ({data.mergeBase.slice(0, 8)} merge base)</h4>
-      {data.note && <div className="muted perm-hint">{data.note}</div>}
-      {data.files.length === 0 ? <div className="muted perm-hint" role="status">No committed branch changes compared with {baseRef}.</div> : (
+      {data.note && <Message>{data.note}</Message>}
+      {data.files.length === 0 ? <Message>No committed branch changes compared with {baseRef}.</Message> : (
         <ul className="git-branch-files" aria-label="Changed files against main">
           {data.files.map((file) => {
             const occurrence = scope + file.path;
@@ -148,7 +149,7 @@ function GitBranchDiff({ node, root, branch, headSha, tick }: { node: string; ro
           })}
         </ul>
       )}
-      {data.truncated && <div className="muted perm-hint">The changed-file list is truncated.</div>}
+      {data.truncated && <Message>The changed-file list is truncated.</Message>}
     </section>
   );
 }
@@ -182,7 +183,7 @@ export function GitBranchFileDiff({ node, root, data, file }: { node: string; ro
   return <div className="git-inline-diff" data-testid="git-branch-diff-editor" data-path={file.path}>
     <div className="git-inline-diff-meta muted">{file.oldPath ? `${file.oldPath} → ${file.path} · ` : ""}{data.base.ref} versus {data.head.ref} (read-only)</div>
     {state.kind === "loading" && <div className="pad muted" role="status">Loading committed file versions...</div>}
-    {state.kind === "error" && <div className="ed-banner err" role="alert">Unable to load committed diff: {state.message}</div>}
+    {state.kind === "error" && <Message kind="error">Unable to load committed diff: {state.message}</Message>}
     {state.kind === "message" && <div className="pad muted" role="status">{state.text}</div>}
     {state.kind === "ready" && <div className="git-inline-diff-editor git-content-editor"><Suspense fallback={<div className="pad muted" role="status">Loading editor...</div>}><GitInlineDiffEditor node={node} path={file.path} head={state.base} working={state.head} modelId={modelId} /></Suspense></div>}
   </div>;
@@ -212,7 +213,7 @@ function GitWorktrees({ node, root, onOpen, hrefFor }: { node: string; root: str
   return (
     <section className="git-worktrees" aria-label="Repository worktrees">
       <h4>Worktrees</h4>
-      {err ? <div className="muted perm-hint" role="status">Worktrees unavailable: {err}</div> : !data ? <div className="muted perm-hint" role="status">Loading worktrees...</div> : data.worktrees.length ? (
+      {err ? <Message kind="error">Worktrees unavailable: {err}</Message> : !data ? <Message>Loading worktrees...</Message> : data.worktrees.length ? (
         <>
           <ul className="wt-list" aria-label="Repository worktrees">
             {data.worktrees.map((w) => {
@@ -238,9 +239,9 @@ function GitWorktrees({ node, root, onOpen, hrefFor }: { node: string; root: str
               )}</li>;
             })}
           </ul>
-          {data.truncated && <div className="muted perm-hint" role="status">The worktree list is truncated. Some entries may not be shown.</div>}
+          {data.truncated && <Message>The worktree list is truncated. Some entries may not be shown.</Message>}
         </>
-      ) : <div className="muted perm-hint" role="status">No worktrees found.</div>}
+      ) : <Message>No worktrees found.</Message>}
     </section>
   );
 }
@@ -260,7 +261,7 @@ export function GitSection({ node, path, tick, onReveal, onOpenWorktree, worktre
       live = false;
     };
   }, [node, path, tick, onApplicability]);
-  if (err) return <div className="muted perm-hint">Git details unavailable: {err}</div>;
+  if (err) return <Message kind="error">Git details unavailable: {err}</Message>;
   if (!info) return <SkeletonLines lines={3} />;
   const r = info.repo;
   if (!r) return null;
@@ -337,7 +338,7 @@ export function GitSection({ node, path, tick, onReveal, onOpenWorktree, worktre
                 </li>
               })}
             </ul>
-            {r.counts[k] > r.lists[k].length && <div className="muted perm-hint">Showing the first {r.listCap} of {r.counts[k].toLocaleString()}.</div>}
+            {r.counts[k] > r.lists[k].length && <Message>Showing the first {r.listCap} of {r.counts[k].toLocaleString()}.</Message>}
           </details>
         ) : null,
       )}

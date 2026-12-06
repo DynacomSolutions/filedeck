@@ -1,3 +1,4 @@
+import { Message } from "./Message";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { useUploads, pauseUpload, resumeUpload, cancelUpload, retryFailed, dismissUpload, type UpBatch } from "./uploads";
 import { api, emitOpFinished, startedOps, fmtSize, onJobStarted, opLive, type DiffJobView, type JobView, type NodeInfo, type OpJob } from "./api";
@@ -138,7 +139,7 @@ function OpRow({ job, stale, detail, expanded, onToggle, onChange }: { job: OpJo
             <button onClick={() => answer("overwrite")}>{job.conflict.dstType === "dir" && job.conflict.srcType === "dir" ? <Ic.Merge /> : <Ic.Replace />} {job.conflict.dstType === "dir" && job.conflict.srcType === "dir" ? "Merge" : "Overwrite"}</button>
             <button className="primary" onClick={() => answer("rename")}><Ic.CopyPlus /> Keep both</button>
           </div>
-          {askErr && <div className="fp-err" role="alert">{askErr}</div>}
+          {askErr && <Message kind="error">{askErr}</Message>}
           <label className="ck"><input type="checkbox" checked={all} onChange={(e) => setAll(e.target.checked)} /><span className="ck-box" aria-hidden="true"><Ic.Check /></span><span>Apply to all remaining</span></label>
         </div>
       )}
@@ -150,7 +151,7 @@ function OpRow({ job, stale, detail, expanded, onToggle, onChange }: { job: OpJo
             <li key={i} className={"it " + it.state}>
               <span className="it-s">{it.state === "done" ? <Check role="img" aria-label="done" /> : it.state === "failed" ? <X role="img" aria-label="failed" /> : it.state === "skipped" ? <Minus role="img" aria-label="skipped" /> : it.state === "running" ? <Loader role="img" aria-label="running" /> : <Circle role="img" aria-label="pending" />}</span>
               <span className="it-l">{it.label}</span>
-              {(it.note || it.error) && <span className={it.error ? "fp-err" : "muted"}> {it.error ?? it.note}</span>}
+              {it.error ? <Message kind="error">{it.error}</Message> : it.note && <span className="muted">{it.note}</span>}
               {it.bytes > 0 && <span className="muted"> {fmtSize(it.bytes)}</span>}
             </li>
           ))}
@@ -196,7 +197,7 @@ function UploadRow({ b, expanded, onToggle }: { b: UpBatch; expanded: boolean; o
               <span className="it-s">{f.state === "done" ? <Check role="img" aria-label="done" /> : f.state === "failed" ? <X role="img" aria-label="failed" /> : f.state === "running" ? <Loader role="img" aria-label="running" /> : <Circle role="img" aria-label="pending" />}</span>
               <span className="it-l">{f.rel}</span>
               {f.state === "running" && f.file.size > 0 && <span className="muted"> {Math.round((f.sent / f.file.size) * 100)}%</span>}
-              {(f.note || f.error) && <span className={f.error ? "fp-err" : "muted"}> {f.error ?? f.note}</span>}
+              {f.error ? <Message kind="error">{f.error}</Message> : f.note && <span className="muted">{f.note}</span>}
             </li>
           ))}
           {b.files.length > 500 && <li className="muted">more items not shown</li>}
@@ -497,7 +498,7 @@ export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, s
                   <li key={h.key}>
                     <div className="h-line">
                       <span className="h-title">{h.title}</span>
-                      <span className={"h-out " + h.outcome}>{h.outcome}</span>
+                      <span className={"h-out " + h.outcome}>{h.outcome === "canceled" ? "cancelled" : h.outcome}</span>
                     </div>
                     <div className="muted h-detail">{[fmtAt(h.at), h.where, h.detail].filter(Boolean).join(" · ")}</div>
                   </li>

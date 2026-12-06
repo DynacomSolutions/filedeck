@@ -1,4 +1,32 @@
-/** Plain-language explanations for technical terms exposed by Filedeck's UI. */
+import { useId, useRef } from "react";
+import type { ReactNode } from "react";
+
+const ABBREVIATIONS = {
+  GiB: "gibibyte",
+  TiB: "tebibyte",
+  SFTP: "SSH File Transfer Protocol",
+  S3: "Simple Storage Service",
+  SMB: "Server Message Block",
+  WebDAV: "Web Distributed Authoring and Versioning",
+  QR: "quick response",
+  TTL: "time to live",
+  "SHA-256": "Secure Hash Algorithm 256-bit",
+} as const;
+
+export function Abbreviation({ term }: { term: keyof typeof ABBREVIATIONS }) {
+  return <abbr title={ABBREVIATIONS[term]}>{term}</abbr>;
+}
+
+export function SourceType({ type }: { type?: string }) {
+  switch (type?.toLowerCase()) {
+    case "s3": return <Abbreviation term="S3" />;
+    case "sftp": return <Abbreviation term="SFTP" />;
+    case "smb": return <Abbreviation term="SMB" />;
+    case "webdav": return <Abbreviation term="WebDAV" />;
+    default: return (type ?? "net").toUpperCase();
+  }
+}
+
 export const TECHNICAL_TERMS = [
   {
     term: "Node",
@@ -33,6 +61,54 @@ export const TECHNICAL_TERMS = [
     description: "Time to live: how long a saved password remains available before it expires.",
   },
   {
+    term: "GiB",
+    description: "A gibibyte is 1,024 mebibytes, or 1,073,741,824 bytes.",
+  },
+  {
+    term: "TiB",
+    description: "A tebibyte is 1,024 gibibytes.",
+  },
+  {
+    term: "Inode",
+    description: "A record for a file or folder on a filesystem. If there are no free inodes, you cannot create files, even when space remains.",
+  },
+  {
+    term: "SFTP",
+    description: "SSH File Transfer Protocol. It transfers files over an encrypted SSH connection.",
+  },
+  {
+    term: "S3",
+    description: "Simple Storage Service. It stores objects in buckets. The object names can form folder-like paths.",
+  },
+  {
+    term: "SMB",
+    description: "Server Message Block. It lets devices share files and folders over a network.",
+  },
+  {
+    term: "WebDAV",
+    description: "Web Distributed Authoring and Versioning. It lets you work with files on a web server.",
+  },
+  {
+    term: "QR",
+    description: "Quick response. A QR code is a square barcode you can scan to add a connection.",
+  },
+  {
+    term: "Unattributed",
+    description: "Allocated space that the storage scan did not assign to a folder group.",
+  },
+  {
+    term: "Pressure",
+    description: "How heavily work uses storage. Disk pressure can show how busy a disk is and how long work waits for reads or writes.",
+  },
+  {
+    term: "Watcher",
+    description: "The service on a node that detects changes to files and folders.",
+  },
+  {
+    term: "Event journal",
+    description: "A record of recent file and folder changes. The Live events view reads from it.",
+  },
+  {
     term: "Glob",
     description: "A simple filename pattern. For example, *.pdf matches filenames ending in .pdf.",
   },
@@ -50,14 +126,48 @@ export function TechnicalGlossary() {
   return (
     <details className="technical-glossary">
       <summary>Technical terms explained</summary>
-      <dl>
-        {TECHNICAL_TERMS.map(({ term, description }) => (
-          <div key={term}>
-            <dt>{term}</dt>
-            <dd>{description}</dd>
-          </div>
-        ))}
-      </dl>
+      <GlossaryTerms />
     </details>
   );
+}
+
+function GlossaryTerms() {
+  return (
+    <dl>
+      {TECHNICAL_TERMS.map(({ term, description }) => (
+        <div key={term}>
+          <dt>{term === "Hash (SHA-256)" ? <>Hash (<Abbreviation term="SHA-256" />)</> :
+            Object.hasOwn(ABBREVIATIONS, term) ? <Abbreviation term={term as keyof typeof ABBREVIATIONS} /> : term}</dt>
+          <dd>{description}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+export function GlossaryLink() {
+  const id = useId();
+  const dialog = useRef<HTMLDialogElement>(null);
+  return (
+    <>
+      <a className="glossary-link" href={`#${id}`} aria-haspopup="dialog" onClick={(event) => {
+        event.preventDefault();
+        event.currentTarget.focus();
+        dialog.current?.showModal();
+      }}>Glossary</a>
+      <dialog ref={dialog} id={id} className="glossary-dialog" aria-labelledby={`${id}-heading`}
+        onMouseDown={(event) => event.stopPropagation()}
+        onKeyDown={(event) => { if (event.key === "Escape") event.stopPropagation(); }}>
+        <header>
+          <h2 id={`${id}-heading`}>Glossary</h2>
+          <button type="button" onClick={() => dialog.current?.close()}>Close</button>
+        </header>
+        <GlossaryTerms />
+      </dialog>
+    </>
+  );
+}
+
+export function ViewLede({ children }: { children: ReactNode }) {
+  return <div className="view-lede">{children} <GlossaryLink /></div>;
 }

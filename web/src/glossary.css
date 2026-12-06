@@ -1,0 +1,49 @@
+.glossary-link {
+  display: inline-block;
+  color: var(--accent-text);
+  text-decoration: underline;
+  line-height: 1.5;
+  padding-block: .35rem;
+}
+
+.glossary-dialog {
+  box-sizing: border-box;
+  width: min(36rem, calc(100% - 2rem));
+  max-height: calc(100dvh - 2rem);
+  margin: auto;
+  padding: 1rem;
+  overflow: auto;
+  border: 1px solid var(--a11y-control-boundary);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--fg);
+  box-shadow: var(--shadow-3);
+}
+
+.glossary-dialog::backdrop {
+  background: rgb(0 0 0 / 55%);
+}
+
+.glossary-dialog header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.glossary-dialog h2 {
+  margin: 0;
+}
+
+.glossary-dialog button {
+  min-height: 44px;
+}
+
+.glossary-dialog dt {
+  font-weight: 700;
+}
+
+.glossary-dialog dd {
+  margin: .2rem 0 1rem;
+  line-height: 1.5;
+}

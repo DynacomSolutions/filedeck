@@ -1,3 +1,4 @@
+import { Message } from "./Message";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import * as Ic from "lucide-react";
 import { Tip } from "./Tooltip";
@@ -85,11 +86,11 @@ export function SessionsTab({ account }: { account: Account }) {
         <h2 id={`${uid}-h`} ref={heading} tabIndex={-1}>Signed in</h2>
         <p className="muted">Every session that is signed in to this hub now. Ending one session leaves the account's jobs running. Ending all of an account's sessions cancels its jobs too.</p>
         <div className="vault-bar">
-          <Tip label="Reload the list"><button type="button" onClick={load}><Ic.RefreshCw aria-hidden="true" /> Refresh</button></Tip>
+          <Tip label="Refresh the list"><button type="button" onClick={load}><Ic.RefreshCw aria-hidden="true" /> Refresh</button></Tip>
           <span className="muted vault-count">{list ? `${list.length} ${list.length === 1 ? "session" : "sessions"}` : err ? "" : "Loading..."}</span>
         </div>
         <div className="acc-status" role="status">{status}</div>
-        {err && <div className="ad-err" role="alert">{err}</div>}
+        {err && <Message kind="error">{err}</Message>}
         <div className="vault-wrap" role="region" aria-label="Signed-in sessions table" tabIndex={0}>
           <table className="ft sess-table">
             <thead>
@@ -193,7 +194,7 @@ export function ConfirmDialog({ title, confirm, busy, error, onClose, onConfirm,
   return (
     <Modal title={title} onClose={() => !busy && onClose()} describedBy={msgId}>
       <p id={msgId} className="pad0">{children}</p>
-      {error !== undefined && <div className="ad-err" role="alert">{error}</div>}
+      {error !== undefined && <Message kind="error">{error}</Message>}
       <div className="modal-actions">
         <button type="button" autoFocus disabled={busy} onClick={onClose}><Ic.X aria-hidden="true" /> Cancel</button>
         <button type="submit" className="danger" disabled={busy} aria-busy={busy || undefined} onClick={onConfirm}>

@@ -1,5 +1,5 @@
 /**
- * Runtime branding. The image ships neutral ("Filedeck", no logos, no external
+ * Runtime branding. The image ships neutral ("FileDeck", no logos, no external
  * links); a deployment sets FILEDECK_BRAND (JSON) to carry its own name,
  * page title and the localStorage key of its theme
  * switch. The hub writes the validated result into index.html, so the page
@@ -16,7 +16,7 @@ export interface Brand {
   themeKey: string;
 }
 
-export const DEFAULT_BRAND: Brand = { name: "Filedeck", title: "Filedeck", icon: "/favicon.svg", themeKey: "filedeck-theme" };
+export const DEFAULT_BRAND: Brand = { name: "FileDeck", title: "FileDeck", icon: "/favicon.svg", themeKey: "filedeck-theme" };
 
 const safeUrl = (v: unknown): string | null => (typeof v === "string" && v.length <= 300 && (/^\/(?!\/)[^\s"'<>]*$/.test(v) || /^https:\/\/[^\s"'<>]+$/.test(v)) ? v : null);
 const text = (v: unknown, max: number): string | null => (typeof v === "string" && v.trim() && v.length <= max ? v.trim() : null);

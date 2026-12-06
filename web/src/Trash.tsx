@@ -1,3 +1,4 @@
+import { Message, type ReportMessage } from "./Message";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { api, fmtDate, fmtSize, parent, type TrashItem, type TrashResult, type TrashVolume } from "./api";
 import { Modal } from "./ArchiveDialog";
@@ -17,7 +18,7 @@ type Dlg =
 const dirOf = (p: string) => (p ? parent(p) : "");
 
 /** Per-node trash: one tab per volume that has a trash store; restore, restore elsewhere, delete, empty. */
-export function TrashBrowser({ node, volume, onVolume, onClose, onStatus }: { node: string; volume: string; onVolume: (v: string) => void; onClose: () => void; onStatus: (m: string) => void }) {
+export function TrashBrowser({ node, volume, onVolume, onClose, onStatus }: { node: string; volume: string; onVolume: (v: string) => void; onClose: () => void; onStatus: ReportMessage }) {
   const [vols, setVols] = useState<TrashVolume[] | null>(null);
   const [err, setErr] = useState("");
   const [sel, setSel] = useState<Set<string>>(new Set());
@@ -87,7 +88,7 @@ export function TrashBrowser({ node, volume, onVolume, onClose, onStatus }: { no
       const clash = results.filter((r) => r.conflict).map((r) => r.id);
       if (clash.length) setDlg({ k: "conflict", ids: clash, toDir: o.toDir });
     } catch (e) {
-      onStatus(`Restore failed: ${(e as Error).message}`);
+      onStatus(`Restore failed: ${(e as Error).message}`, "error");
     } finally {
       setBusy(false);
       load();
@@ -98,7 +99,7 @@ export function TrashBrowser({ node, volume, onVolume, onClose, onStatus }: { no
     try {
       summarise("Delete permanently", (await api.trashDelete(node, vol, ids)).results);
     } catch (e) {
-      onStatus(`Delete failed: ${(e as Error).message}`);
+      onStatus(`Delete failed: ${(e as Error).message}`, "error");
     } finally {
       setBusy(false);
       load();
@@ -154,7 +155,7 @@ export function TrashBrowser({ node, volume, onVolume, onClose, onStatus }: { no
         <b>Trash</b>
         <span className="muted">{node}</span>
         <span className="ed-spacer" />
-        <Tip label="Reload"><button onClick={load}><Ic.RefreshCw /> Refresh</button></Tip>
+        <Tip label="Refresh the list"><button onClick={load}><Ic.RefreshCw /> Refresh</button></Tip>
         <Tip label="Close" shortcut="Esc"><button onClick={onClose}><Ic.X /> Close</button></Tip>
       </div>
       {vols && vols.length > 0 && (
@@ -188,7 +189,7 @@ export function TrashBrowser({ node, volume, onVolume, onClose, onStatus }: { no
         <button disabled={!items.length || busy} onClick={() => setDlg({ k: "empty" })}><Ic.Trash2 /> Empty trash...</button>
         <span className="muted tr-count">{items.length ? `${items.length} item(s)${current?.truncated ? " (list truncated)" : ""}${ids.length ? `, ${ids.length} selected` : ""}` : ""}</span>
       </div>
-      {err && <div className="ed-banner err" role="alert">{err}</div>}
+      {err && <Message kind="error">{err}</Message>}
       <div className="ed-body tr-body" id={`${uid}-panel`} role="tabpanel" aria-labelledby={`${uid}-tab-${Math.max(0, vols?.findIndex((v) => v.volume === current?.volume) ?? 0)}`}>
         {!vols && !err && <div className="pad muted">Loading...</div>}
         {vols && !items.length && <div className="pad muted">{vols.length ? "The trash is empty on this volume." : "Nothing has been trashed on this node."}</div>}
@@ -246,7 +247,7 @@ export function TrashBrowser({ node, volume, onVolume, onClose, onStatus }: { no
       )}
       {dlg?.k === "empty" && <EmptyDialog volume={vol} count={items.length} onClose={() => setDlg(null)} onRun={(days) => {
         setBusy(true);
-        api.trashEmpty(node, vol, days).then((r) => onStatus(`Emptied ${vol}: ${r.removed} removed${r.failed ? `, ${r.failed} failed` : ""}`), (e: Error) => onStatus(`Empty failed: ${e.message}`)).finally(() => (setBusy(false), load()));
+        api.trashEmpty(node, vol, days).then((r) => onStatus(`Emptied ${vol}: ${r.removed} removed${r.failed ? `, ${r.failed} failed` : ""}`), (e: Error) => onStatus(`Empty failed: ${e.message}`, "error")).finally(() => (setBusy(false), load()));
       }} />}
       {dlg?.k === "to" && (
         <NameDialog

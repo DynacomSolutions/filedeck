@@ -55,6 +55,6 @@ test("a job already finished when its source first answers does not look freshly
 });
 
 test("ended jobs are announced with their outcome", () => {
-  assert.equal(announceEnded([e("Copy", 1), e("Move", 2, { outcome: "failed", detail: "disk full" }), e("Zip", 3, { outcome: "canceled" })]), "Copy finished. Move failed: disk full. Zip canceled.");
+  assert.equal(announceEnded([e("Copy", 1), e("Move", 2, { outcome: "failed", detail: "disk full" }), e("Zip", 3, { outcome: "canceled" })]), "Copy finished. Move failed: disk full. Zip cancelled.");
   assert.equal(announceEnded([]), "");
 });

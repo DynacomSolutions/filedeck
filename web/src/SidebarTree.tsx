@@ -1,3 +1,4 @@
+import { SourceType } from "./TechnicalGlossary";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import useSWR, { useSWRConfig } from "swr";
 import { ChevronRight, Database, Ellipsis, FolderClosed, HardDrive, Network, Server, Star, Trash2 } from "lucide-react";
@@ -269,7 +270,7 @@ export function SideTree({ nodesState, current, onOpen, onTrash, onShare }: { no
       t.icon = <><span className={"dot " + (n.online ? "on" : "off")} aria-hidden="true" />{store ? <Database /> : <Network />}</>;
       t.expandable = n.online;
       t.offline = !n.online;
-      t.extra = <span className="net-badge">{store ? "S3" : (n.type ?? "net").toUpperCase()}</span>;
+      t.extra = <span className="net-badge"><SourceType type={store ? "s3" : n.type} /></span>;
       t.tip = `${store ? "object store (read only)" : (n.type ?? "network")} ${n.host ?? ""}${n.online ? "" : n.offlineReason === "host-key-changed" ? " - host key changed, connection refused" : " - unreachable"}`;
       return t;
     };

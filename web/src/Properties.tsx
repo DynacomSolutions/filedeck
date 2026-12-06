@@ -1,3 +1,4 @@
+import { Message, type ReportMessage } from "./Message";
 import { useEffect, useId, useRef, useState } from "react";
 import { api, fmtDate, fmtMode, fmtSize, stat, type Entry, type JobView, type PermsResult, type Props } from "./api";
 import { useFolderJob } from "./FolderJobs";
@@ -82,7 +83,7 @@ function useJob(node: string) {
  * Details of one entry for the properties pane, with recursive size, chmod and chown. The pane remounts it (key) when the selection
  * changes. Folder size jobs belong to the app's jobs list.
  */
-export function PropertiesPanel({ node, path, entry, onChanged, onStatus, gitTick = 0, onReveal, onDiffHead, onOpenWorktree, worktreeHref, selectedTab = "details", onTabChange }: { node: string; path: string; entry?: Entry; onChanged: () => void; onStatus: (m: string) => void; gitTick?: number; onReveal?: (p: string) => void; onDiffHead?: (p: string) => void; onOpenWorktree?: (path: string) => void; worktreeHref?: (path: string) => string; selectedTab?: PropsTab; onTabChange: (tab: PropsTab) => void }) {
+export function PropertiesPanel({ node, path, entry, onChanged, onStatus, gitTick = 0, onReveal, onDiffHead, onOpenWorktree, worktreeHref, selectedTab = "details", onTabChange }: { node: string; path: string; entry?: Entry; onChanged: () => void; onStatus: ReportMessage; gitTick?: number; onReveal?: (p: string) => void; onDiffHead?: (p: string) => void; onOpenWorktree?: (path: string) => void; worktreeHref?: (path: string) => string; selectedTab?: PropsTab; onTabChange: (tab: PropsTab) => void }) {
   const [p, setP] = useState<Props | null>(null);
   const [basic, setBasic] = useState<Entry | null>(entry ?? null);
   const [err, setErr] = useState("");
@@ -266,7 +267,7 @@ export function PropertiesPanel({ node, path, entry, onChanged, onStatus, gitTic
   };
   return (
     <div className="pp" role="region" aria-label={`Properties of ${path.slice(path.lastIndexOf("/") + 1) || "/"}`} aria-busy={!p && !basic && !err}>
-      {err && <div className="fp-err" role="alert">{err}</div>}
+      {err && <Message kind="error">{err}</Message>}
       {!p && !basic && !err && <SkeletonLines lines={7} />}
       <div className="props-tabs" role="tablist" aria-label="Properties sections">
         {tabs.map(({ id, label }) => (
@@ -432,7 +433,7 @@ export function PropertiesPanel({ node, path, entry, onChanged, onStatus, gitTic
               <button type="button" aria-label="Apply group" disabled={!groupDraft || !group.trim() || busy !== null} onClick={() => (setGroupDraft(false), commitName("group"))}>Apply</button>
             </div>
           </div>
-          <div className="muted perm-hint">Owner and group changes apply when you press Enter or choose Apply. Names come from the host; a number is taken as an id.</div>
+          <Message>Owner and group changes apply when you press Enter or choose Apply. Names come from the host; a number is taken as an id.</Message>
           {isDir && (
             <div className="perm-row">
               <Dropdown label="Apply to" value={scope} onChange={(v) => setScope(v as typeof scope)} options={[
@@ -451,7 +452,7 @@ export function PropertiesPanel({ node, path, entry, onChanged, onStatus, gitTic
               {slot("tree")}
             </div>
           )}
-          {permErr && <div className="fp-err" id={`${tabBase}-perm-err`} role="alert">{permErr}</div>}
+          {permErr && <Message kind="error" id={`${tabBase}-perm-err`}>{permErr}</Message>}
           {permJob.job && live(permJob.job) && (
             <div className="muted">
               Applying... {permJob.job.progress.entries.toLocaleString()} entries <button type="button" onClick={permJob.cancel}><Ic.X /> Cancel</button>

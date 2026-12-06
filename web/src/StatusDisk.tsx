@@ -1,3 +1,5 @@
+import { ViewLede } from "./TechnicalGlossary";
+import { Message } from "./Message";
 import { useCallback, useEffect, useRef, useState } from "react";
 import useSWR from "swr";
 import { BACKGROUND_HEADER, fmtSize } from "./api";
@@ -130,7 +132,7 @@ function Filesystems({ list }: { list: Filesystem[] }) {
 }
 
 function ConsumerTable({ node, consumers }: { node: string; consumers: Consumer[] }) {
-  if (consumers.length === 0) return <p className="status-message">No consumers in this sample.</p>;
+  if (consumers.length === 0) return <Message>No consumers in this sample.</Message>;
   return (
     <div className="disk-table-wrap">
       <table className="disk-table">
@@ -216,11 +218,11 @@ function Summary({ navigate, route }: { route: StatusRoute; navigate: (route: St
     if (!r.ok) throw new Error(`The summary is unavailable (HTTP ${r.status}).`);
     return r.json();
   }, { revalidateOnFocus: false, revalidateOnReconnect: false, shouldRetryOnError: false });
-  if (error) return <p className="status-message" role="status">{error.message}</p>;
+  if (error) return <Message kind="error">{error.message}</Message>;
   if (!data) return <p role="status">Loading nodes…</p>;
   return (
     <>
-      <p className="status-message">Select a node to open its live disk view.</p>
+      <Message>Select a node to open its live disk view.</Message>
       <ul className="status-rows" aria-label="Nodes">
         {data.map((n) => (
           <li className="status-row" key={n.node}>
@@ -291,9 +293,9 @@ function Live({ node, route, navigate }: { node: string; route: StatusRoute; nav
           {[5, 10, 20, 50, 100].map((n) => <option key={n} value={n}>Top {n}</option>)}
         </select></label>
       </div>
-      {fsMessage && <p className="status-message" role="status">{fsMessage}</p>}
-      {!snapshot && <p className="status-message">Waiting for the first sample…</p>}
-      {missing && <p className="status-message" role="status">The disk {route.disk} is not on this node.</p>}
+      {fsMessage && <Message kind="error">{fsMessage}</Message>}
+      {!snapshot && <Message>Waiting for the first sample…</Message>}
+      {missing && <Message>The disk {route.disk} is not on this node.</Message>}
       {snapshot && disks.map((d) => (
         <Disk key={d.name} node={node} disk={d} snapshot={snapshot} points={history[d.name] ?? []} filesystems={filesystems} route={route} navigate={navigate} />
       ))}
@@ -304,7 +306,7 @@ function Live({ node, route, navigate }: { node: string; route: StatusRoute; nav
 export function StatusDisk({ route, navigate }: { route: StatusRoute; navigate: (route: StatusRoute) => void }) {
   return (
     <section className="status-section" aria-labelledby="status-disk-title">
-      <div className="status-section-head"><div><h2 id="status-disk-title">Disk pressure</h2><p>Load of each disk, the filesystem level and the workloads and folders that cause it. The stream is open only while this page is visible.</p></div></div>
+      <div className="status-section-head"><div><h2 id="status-disk-title">Disk pressure</h2><ViewLede>Load for each disk and the workloads and folders that cause it. The stream stays open while this view is visible.</ViewLede></div></div>
       {route.node ? <Live key={route.node} node={route.node} route={route} navigate={navigate} /> : <Summary route={route} navigate={navigate} />}
     </section>
   );

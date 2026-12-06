@@ -1,3 +1,4 @@
+import { Message } from "./Message";
 import { useCallback, useEffect, useState } from "react";
 import { api, fmtDate, type VaultEntry } from "./api";
 import { ConfirmDialog } from "./Dialogs";
@@ -50,17 +51,17 @@ export function SavedPasswords() {
         {v && !v.persistent ? <><Ic.TriangleAlert /> No vault key is configured, so saved passwords are held in memory only and are lost when the hub restarts.</> : ""}
       </p>
       {expiringSoon.length > 0 && (
-        <div className="vault-warning" role="alert">
+        <Message kind="warning">
           <Ic.TriangleAlert />
           <span>{expiringSoon.length === 1 ? "A saved password expires within the next minute." : `${expiringSoon.length} saved passwords expire within the next minute.`} {expiringSoon.some((e) => !atLifetimeLimit(e)) ? "Use “Keep active” to renew the idle timeout where the maximum lifetime allows." : "Re-enter the password after it expires."}</span>
-        </div>
+        </Message>
       )}
       <div className="vault-bar">
-        <Tip label="Reload the list"><button onClick={load}><Ic.RefreshCw /> Refresh</button></Tip>
+        <Tip label="Refresh the list"><button onClick={load}><Ic.RefreshCw /> Refresh</button></Tip>
         <button disabled={!entries.length} onClick={() => setConfirm(true)}><Ic.Trash2 /> Forget all</button>
         <span className="muted vault-count">{v ? `${entries.length} saved` : "Loading..."}</span>
       </div>
-      {err && <div className="ad-err" role="alert">{err}</div>}
+      {err && <Message kind="error">{err}</Message>}
       <div className="vault-wrap" role="region" aria-label="Saved passwords table" tabIndex={0}>
         <table className="ft vault-table">
           <thead>

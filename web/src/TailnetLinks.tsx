@@ -1,3 +1,4 @@
+import { Message } from "./Message";
 import { useId, useRef, useState, type RefObject } from "react";
 import * as Ic from "lucide-react";
 import type { Overview } from "./admin";
@@ -109,7 +110,7 @@ export function TailnetLinks({ links, onChange, mode, disabled, start, pending, 
         </div>
         <span id={`${uid}-help`} className="muted acc-help">For example alice@github or tag:server.</span>
         {typing && <span id={`${uid}-risk`} className="muted acc-help">{TAG_RISK}</span>}
-        <div className="ad-err" role="alert" id={`${uid}-err`}>{err}</div>
+        <Message kind="error" id={`${uid}-err`}>{err}</Message>
       </div>
     </section>
   );
