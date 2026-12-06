@@ -11,6 +11,7 @@ export async function authChangeTransaction<T>(db: PostgresDatabase, run: (tx: P
     await tx.query("SET LOCAL synchronous_commit = on");
     const value = await run(tx);
     await checkPostgresAuthDurability(tx);
+    await tx.query("SET LOCAL client_min_messages = warning");
     return value;
   });
   await checkPostgresAuthDurability(db);

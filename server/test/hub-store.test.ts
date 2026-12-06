@@ -13,6 +13,7 @@ import { loadConfig, loadPostgresConnection } from "../src/config.ts";
 import { createHubStore } from "../src/hub-store/index.ts";
 import { migrateHubStore } from "../src/hub-store/migrate.ts";
 import { checkPostgresSchema, createPostgresDatabase, type PostgresDatabase, type PostgresSession } from "../src/hub-store/postgres.ts";
+import { authChangeTransaction } from "../src/hub-store/postgres-auth.ts";
 import { migrations, MIGRATION_LOCK } from "../src/hub-store/schema.ts";
 import { createHub } from "../src/hub.ts";
 import { COOKIE } from "../src/auth/routes.ts";
@@ -537,6 +538,43 @@ test("a checked-out Postgres client can disconnect without an unhandled error", 
     }), { message: "FileDeck Postgres operation failed" });
     assert.deepEqual(calls, ["BEGIN", "COMMIT", "ROLLBACK"]);
     assert.equal(client.listenerCount("error"), 0);
+  } finally {
+    await db.close();
+  }
+});
+
+test("a synchronous replication warning prevents auth commit acknowledgement", async (t) => {
+  const file = fixture(t);
+  writeFileSync(file("ca.pem"), rootCertificates[0]!);
+  const connection = loadPostgresConnection({
+    FILEDECK_POSTGRES_URL: postgresUrl, FILEDECK_POSTGRES_CA_FILE: file("ca.pem"),
+  });
+  const calls: string[] = [];
+  let warn = true;
+  const client = Object.assign(new EventEmitter(), {
+    async query(sql: string) {
+      calls.push(sql);
+      if (sql === "COMMIT" && warn) {
+        client.emit("notice", { code: "01000", message: "canceling wait for synchronous replication due to user request" });
+      }
+      return { rows: [{ valid: true }], rowCount: 1 };
+    },
+    release() {},
+  });
+  t.mock.method(pg.Pool.prototype, "connect", async () => client);
+  t.mock.method(pg.Pool.prototype, "query", client.query);
+  const db = createPostgresDatabase(connection);
+  try {
+    await assert.rejects(authChangeTransaction(db, async () => true), {
+      message: /revocation not confirmed/,
+      retryable: true,
+    });
+    assert.equal(calls.at(-1), "COMMIT");
+    assert.equal(client.listenerCount("notice"), 0);
+
+    warn = false;
+    assert.equal(await authChangeTransaction(db, async () => true), true);
+    assert.equal(client.listenerCount("notice"), 0);
   } finally {
     await db.close();
   }

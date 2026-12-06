@@ -22,6 +22,14 @@ class PostgresError extends Error {
   }
 }
 
+export class PostgresCommitUnconfirmed extends Error {
+  readonly retryable = true;
+
+  constructor() {
+    super("FileDeck Postgres revocation not confirmed by synchronous replication");
+  }
+}
+
 export function createPostgresDatabase(connection: PostgresConnection): PostgresDatabase {
   const pool = new pg.Pool(connection.poolOptions());
   // pg evicts an idle client on an error. A later query checks the current connection.
@@ -48,22 +56,32 @@ export function createPostgresDatabase(connection: PostgresConnection): Postgres
       }
       const tx = session(client);
       let discard = false;
+      let committed = false;
+      let commitWarning = false;
+      // PostgreSQL can report a cancelled replication wait as a warning after local commit.
+      const onNotice = (notice: { code?: string }) => {
+        if (notice.code === "01000") commitWarning = true;
+      };
       // A checked-out client can disconnect while the transaction awaits external work.
       const onError = () => { discard = true; };
       client.on("error", onError);
       try {
         await tx.query("BEGIN");
         const result = await run(tx);
+        client.on("notice", onNotice);
         await tx.query("COMMIT");
+        committed = true;
+        if (commitWarning) throw new PostgresCommitUnconfirmed();
         return result;
       } catch (error) {
         try {
-          await tx.query("ROLLBACK");
+          if (!committed) await tx.query("ROLLBACK");
         } catch {
           discard = true;
         }
         throw error;
       } finally {
+        client.removeListener("notice", onNotice);
         client.removeListener("error", onError);
         client.release(discard);
       }
