@@ -1,13 +1,15 @@
 import { lazy, Suspense, useEffect, useRef } from "react";
-import { Activity, ExternalLink, Gauge, GripVertical, HardDrive, Map as MapIcon, Radio, X } from "lucide-react";
+import { Activity, ExternalLink, Gauge, GripVertical, HardDrive, Map as MapIcon, Radio } from "lucide-react";
 import { useNodes } from "./data";
 import type { JobsSnapshot } from "./Jobs";
 import { StatusDisk } from "./StatusDisk";
 import { StatusEvents } from "./StatusEvents";
 import { StatusJobsPanel } from "./StatusJobsPanel";
-import { NodeStatusCards } from "./NodeHealth";
-import { routeOfView, viewOfRoute } from "./statusRoute";
+import { NodeHealth, NodeStatusCards } from "./NodeHealth";
+import { routeOfView, viewAfterRoute } from "./statusRoute";
 import { Tip } from "./Tooltip";
+import { PanelCloseButton } from "./PanelCloseButton";
+import { SegmentedControl } from "./SegmentedControl";
 import type { Leaf, LeafView } from "./urlState";
 import type { StorageView } from "./storageSunburst";
 import "./status.css";
@@ -29,8 +31,8 @@ export const VIEW_ORDER = ["storage"] as const satisfies readonly LeafView["kind
 
 /** the tabs of the Storage view */
 const STORAGE_TABS = [
-  { id: "map", label: "Storage map", Icon: MapIcon },
-  { id: "disk", label: "Disk pressure", Icon: Gauge },
+  { id: "map", label: "Storage map", content: <><MapIcon size={15} aria-hidden="true" /> Storage map</> },
+  { id: "disk", label: "Disk pressure", content: <><Gauge size={15} aria-hidden="true" /> Disk pressure</> },
 ] as const;
 
 type Props = {
@@ -67,19 +69,12 @@ export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFold
   const missing = !!devices && !!view.node && !selected;
   const waitingForNode = !!view.node && devices === undefined;
   useEffect(() => {
-    if (focusKey > 0) heading.current?.focus({ preventScroll: true });
+    if (focusKey > 0 && section.current?.classList.contains("active")) {
+      heading.current?.focus({ preventScroll: true });
+    }
   }, [focusKey]);
   const tab = view.kind === "storage" && view.tab === "disk" ? "disk" : "map";
   const tabIds = (id: string) => ({ tab: `${leaf.id}-tab-${id}`, panel: `${leaf.id}-tabpanel` });
-  const tabKey = (e: React.KeyboardEvent<HTMLButtonElement>) => {
-    const at = STORAGE_TABS.findIndex((t) => t.id === tab);
-    const next = e.key === "ArrowRight" ? (at + 1) % STORAGE_TABS.length : e.key === "ArrowLeft" ? (at + STORAGE_TABS.length - 1) % STORAGE_TABS.length : e.key === "Home" ? 0 : e.key === "End" ? STORAGE_TABS.length - 1 : -1;
-    if (next < 0 || view.kind !== "storage") return;
-    e.preventDefault();
-    e.stopPropagation();
-    pickTab(STORAGE_TABS[next]!.id);
-    document.getElementById(tabIds(STORAGE_TABS[next]!.id).tab)?.focus();
-  };
   /** the tab is a filter of the panel: it replaces the history entry like every other panel option */
   const pickTab = (id: "map" | "disk") => {
     if (view.kind !== "storage") return;
@@ -96,16 +91,23 @@ export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFold
             <StorageSunburst view={shown} openFolder={onOpenFolder}
               update={(patch) => onPatch({ ...view, ...(patch.mode ? { mode: patch.mode } : {}), ...("selected" in patch ? { slice: patch.selected ?? null } : {}) })} />
           </Suspense>
-          {view.node && <NodeStatusCards node={view.node} sections={["scans"]} label="Size scans" />}
+          {view.node
+            ? <NodeStatusCards node={view.node} sections={["scans"]} label="Size scans" />
+            : devices?.map((device) => (
+              <section key={device.name} className="storage-node-health" aria-label={`Health of ${device.name}`}>
+                <h3>{device.name}</h3>
+                <NodeHealth node={device.name} />
+              </section>
+            ))}
         </>
       );
     }
-    if (error) return <p className="status-message" role="status">The node list is unavailable.</p>;
+    if (error) return <p className="status-message" role="alert">The node list is unavailable.</p>;
     if (devices && devices.length === 0 && view.kind !== "jobs") return <p className="status-message" role="status">Your account may not open any node, so there is nothing to show.</p>;
     if (missing) return <p className="status-message" role="status">This node is unavailable to your account.</p>;
     if (waitingForNode) return <p className="status-message" role="status">Loading node…</p>;
     const route = routeOfView(view);
-    const navigate = (next: typeof route) => onPatch(viewOfRoute(next));
+    const navigate = (next: typeof route) => onPatch(viewAfterRoute(view, next));
     if (view.kind === "jobs") return <StatusJobsPanel snapshot={jobsSnapshot ?? NO_JOBS_YET} route={route} navigate={navigate} />;
     if (view.kind === "events") return <StatusEvents key={view.node ?? ""} route={route} navigate={navigate} />;
     return <StatusDisk route={route} navigate={navigate} />;
@@ -115,9 +117,11 @@ export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFold
       ref={section}
       data-fp={leaf.id}
       data-view={view.kind}
+      data-document-title={tab === "disk" ? "Disk pressure" : title}
       tabIndex={-1}
       aria-labelledby={`${leaf.id}-title`}
       className={"fp view-panel" + (active ? " active" : "")}
+      onFocus={onFocus}
       onMouseDown={(e) => {
         onFocus();
         if (!(e.target as Element).closest("input,button,select,textarea,a,[role=button]")) section.current?.focus({ preventScroll: true });
@@ -153,22 +157,15 @@ export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFold
           </label>
           <div className="fp-actions">
             {onPopOut && <Tip label="Pop out to new window"><button type="button" aria-label="Pop out to new window" onClick={onPopOut}><ExternalLink /></button></Tip>}
-            <Tip label={`Close ${title.toLowerCase()}`}><button type="button" aria-label={`Close the ${title.toLowerCase()} view`} onClick={onClose}><X /></button></Tip>
+            <PanelCloseButton label={`Close the ${title.toLowerCase()} view`} onClose={onClose} />
           </div>
         </div>
       </header>
       {view.kind === "storage" && (
-        <div className="props-tabs view-tabs" role="tablist" aria-label="Storage sections">
-          {STORAGE_TABS.map(({ id, label, Icon: TabIcon }) => (
-            <button key={id} type="button" id={tabIds(id).tab} role="tab" aria-selected={tab === id} aria-controls={tabIds(id).panel}
-              tabIndex={tab === id ? 0 : -1} className={tab === id ? "on" : ""} onClick={() => pickTab(id)} onKeyDown={tabKey}>
-              <TabIcon size={15} aria-hidden="true" /> {label}
-            </button>
-          ))}
-        </div>
+        <SegmentedControl kind="tabs" className="view-tabs" tabIds={tabIds} label="Storage sections"
+          options={STORAGE_TABS} value={tab} onChange={pickTab} />
       )}
-      <div className="view-body status-page" id={view.kind === "storage" ? tabIds(tab).panel : undefined} role={view.kind === "storage" ? "tabpanel" : "region"}
-        aria-label={view.kind === "storage" ? undefined : `${title} content`} aria-labelledby={view.kind === "storage" ? tabIds(tab).tab : undefined} tabIndex={0}>
+      <div className="view-body status-page" id={view.kind === "storage" ? tabIds(tab).panel : undefined} role={view.kind === "storage" ? "tabpanel" : undefined} aria-labelledby={view.kind === "storage" ? tabIds(tab).tab : undefined} tabIndex={0}>
         <div className="status-wrap">{body()}</div>
       </div>
     </section>

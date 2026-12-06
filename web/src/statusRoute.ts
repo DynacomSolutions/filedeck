@@ -1,5 +1,5 @@
 import { storageView } from "./storageSunburst";
-import { CHANGE_KINDS, CONSUMER_KINDS, JOB_FILTERS, encodeState, type Leaf, type LeafView } from "./urlState";
+import { CHANGE_KINDS, CONSUMER_KINDS, JOB_FILTERS, workspaceUrl, type Leaf, type LeafView } from "./urlState";
 
 export { CHANGE_KINDS, CONSUMER_KINDS, JOB_FILTERS };
 
@@ -88,6 +88,12 @@ export function viewOfRoute(route: StatusRoute): LeafView {
   }
 }
 
+/** The view after a route change inside a panel: a Storage panel keeps the map's mode and slice when the route changes (the Disk pressure tab), so the map is as it was. */
+export function viewAfterRoute(view: LeafView, route: StatusRoute): LeafView {
+  const target = viewOfRoute(route);
+  return view.kind === "storage" && target.kind === "storage" ? { ...target, mode: view.mode, slice: view.slice } : target;
+}
+
 /** The status route that a view panel's section component reads (it asks for a route and gives a route back). Storage without the Disk pressure tab has none. */
 export function routeOfView(view: LeafView): StatusRoute {
   const node = view.node;
@@ -126,17 +132,17 @@ export function legacyViewUrl(pathname: string, search: string, hash: string): s
     // Node health is no panel: a node's health is in its info panel, so the link opens the node's folder panel on the Health tab
     if (route.section === "nodes" && route.node) {
       const leaf: Leaf = { kind: "leaf", id: "p1", node: route.node, path: "/", pv: { dock: "right", size: 40, tab: "props" }, pt: "health" };
-      return "/" + encodeState({ tree: leaf, active: leaf.id }) + hash;
+      return workspaceUrl({ tree: leaf, active: leaf.id }) + hash;
     }
   }
   const leaf: Leaf = { kind: "leaf", id: "p1", node: "", path: "/", view };
-  return "/" + encodeState({ tree: leaf, active: leaf.id }) + hash;
+  return workspaceUrl({ tree: leaf, active: leaf.id }) + hash;
 }
 
 /** The address of the app with only the panel of this status route open: for a link that is opened in a new tab (a click in the app changes the panel in place). */
 export function viewAddress(route: StatusRoute): string {
   const leaf: Leaf = { kind: "leaf", id: "p1", node: "", path: "/", view: viewOfRoute(route) };
-  return "/" + encodeState({ tree: leaf, active: leaf.id });
+  return workspaceUrl({ tree: leaf, active: leaf.id });
 }
 
 export function changesUrl(node: string, route: StatusRoute, since?: string): string {

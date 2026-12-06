@@ -1,3 +1,5 @@
+import { useSyncExternalStore } from "react";
+import { THEME_COLOR, WHITE } from "./designTokens";
 import { cssColourToHex, DEFAULT_PRESENTATION, minimumParagraphSpace, setPresentation, usePresentation, type ReadingFont } from "./presentation";
 import "./presentation.css";
 import { Dropdown } from "./Dropdown";
@@ -8,10 +10,21 @@ const FONTS: { value: ReadingFont; label: string }[] = [
   { value: "mono", label: "Monospaced" },
 ];
 
+function subscribeTheme(update: () => void) {
+  const observer = new MutationObserver(update);
+  observer.observe(document.documentElement, { attributeFilter: ["data-theme"] });
+  return () => observer.disconnect();
+}
+
+const currentTheme = () => document.documentElement.dataset.theme;
+const serverTheme = () => undefined;
+
 export function PresentationSettings() {
   const s = usePresentation();
-  const themeText = typeof document === "undefined" ? "#ffffff" : cssColourToHex(getComputedStyle(document.documentElement).getPropertyValue("--fg"), "#ffffff");
-  const themePage = typeof document === "undefined" ? "#151518" : cssColourToHex(getComputedStyle(document.documentElement).getPropertyValue("--bg"), "#151518");
+  const themeName = useSyncExternalStore(subscribeTheme, currentTheme, serverTheme);
+  const theme = themeName ? getComputedStyle(document.documentElement) : undefined;
+  const themeText = cssColourToHex(theme?.getPropertyValue("--fg") ?? "", WHITE);
+  const themePage = cssColourToHex(theme?.getPropertyValue("--bg") ?? "", THEME_COLOR.dark);
   return (
     <section className="set-sec presentation-sec" aria-labelledby="set-presentation">
       <h2 id="set-presentation">Reading presentation</h2>

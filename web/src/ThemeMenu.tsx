@@ -24,8 +24,7 @@ const stored = (): Pref => {
 const resolve = (p: Pref): "light" | "dark" =>
   p !== "auto" ? p : window.matchMedia?.("(prefers-color-scheme: light)").matches ? "light" : "dark";
 
-/** Light / Dark / Auto segmented control pinned to the sidebar bottom; the storage key comes from the deployment branding so sibling pages can share the choice. */
-export function ThemeMenu() {
+export function useTheme() {
   const [pref, setPref] = useState<Pref>(stored);
 
   // The attribute always holds the resolved scheme; Auto re-resolves live when the system setting changes.
@@ -46,6 +45,10 @@ export function ThemeMenu() {
       /* storage unavailable */
     }
   };
+  return { pref, pick };
+}
+
+export function ThemeMenu({ pref, pick }: ReturnType<typeof useTheme>) {
   const move = (e: React.KeyboardEvent, i: number) => {
     const d = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 0;
     if (!d) return;

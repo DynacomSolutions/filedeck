@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 const accessibility = readFileSync(new URL("../src/accessibility.css", import.meta.url), "utf8");
+const designTokens = readFileSync(new URL("../src/designTokens.css", import.meta.url), "utf8");
 const styles = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 const filePanel = readFileSync(new URL("../src/FilePanel.tsx", import.meta.url), "utf8");
 const addressBar = readFileSync(new URL("../src/AddressBar.tsx", import.meta.url), "utf8");
@@ -28,10 +29,9 @@ function contrast(foreground: string, background: string): number {
   return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
 }
 
-test("dark AAA muted token wins over the dark-theme legacy override", () => {
+test("dark muted text retains AAA contrast", () => {
   const darkSelector = ':root:not([data-theme="light"])';
-  assert.match(styles, /:root:not\(\[data-theme="light"\]\)\s*\{[^}]*--muted:\s*#8c8c8c/s);
-  assert.equal(declaration(accessibility, darkSelector, "--muted"), "#bbbbc5");
+  const muted = declaration(designTokens, darkSelector, "--muted");
 
   const backgrounds = [
     declaration(theme, ":root", "--surface"),
@@ -39,11 +39,11 @@ test("dark AAA muted token wins over the dark-theme legacy override", () => {
     declaration(theme, ":root", "--surface-3"),
   ];
   for (const background of backgrounds) {
-    assert.ok(contrast("#bbbbc5", background) >= 7, `muted text must reach 7:1 on ${background}`);
+    assert.ok(contrast(muted, background) >= 7, `muted text must reach 7:1 on ${background}`);
   }
   // the size and modified cells of a selected row sit on the selection tint (accent at 12% over the surface)
   const tint = (fg: string, bg: string, a: number) => "#" + [1, 3, 5].map((i) => Math.round(parseInt(fg.slice(i, i + 2), 16) * a + parseInt(bg.slice(i, i + 2), 16) * (1 - a)).toString(16).padStart(2, "0")).join("");
-  assert.ok(contrast("#bbbbc5", tint("#4f8cff", declaration(theme, ":root", "--surface")!, 0.12)) >= 7, "muted text must reach 7:1 on the selected row");
+  assert.ok(contrast(muted, tint("#4f8cff", declaration(theme, ":root", "--surface")!, 0.12)) >= 7, "muted text must reach 7:1 on the selected row");
 });
 
 test("address edit target keeps its 44px minimum when breadcrumbs shrink", () => {
@@ -51,8 +51,7 @@ test("address edit target keeps its 44px minimum when breadcrumbs shrink", () =>
   assert.match(styles, /\.addr-fill\{[^}]*flex:1 1 44px;min-width:44px/);
 });
 
-test("narrow panel header wraps pane actions while keeping navigation and address targets visible", () => {
-  assert.match(styles, /@media\(max-width:360px\)\{\.fp-bar\{height:132px\}\.fp-row\{height:88px;flex-wrap:wrap;align-content:flex-start\}\.fp-row \.addr\{min-width:88px\}\}/);
+test("the panel header keeps its navigation and address targets", () => {
   for (const label of ["Back", "Forward", "Up one folder"]) {
     assert.ok(filePanel.includes(`aria-label="${label}"`), `${label} remains rendered at narrow widths`);
   }

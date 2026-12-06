@@ -178,7 +178,7 @@ export function viewCloseTarget(index: number, routeStart: number): number | nul
  * kind "nodes" (the old Node health panel) as the node's folder panel with its info panel on the Health tab.
  */
 type WView = { k: LeafView["kind"] | "disk" | "nodes"; n?: string; m?: string; s?: string; b?: string; f?: string; j?: string; p?: string; g?: string; c?: string; e?: string; d?: string; t?: number; x?: string };
-type WLeaf = { i: string; n: string; p: string; vw?: WView; s?: string; m?: string[]; o?: string; h?: 0 | 1; v?: [string, number] | [string, number, "p" | "w"]; pt?: "details" | "git" | "permissions" | "health"; wp?: string; c?: string; pe?: 1; e?: [string, string]; gd?: [string, string]; q?: string; z?: WSearch; w?: "g" | "l"; x?: 1 };
+type WLeaf = { i: string; n?: string; p?: string; vw?: WView; s?: string; m?: string[]; o?: string; h?: 0 | 1; v?: [string, number] | [string, number, "p" | "w"]; pt?: "details" | "git" | "permissions" | "health"; wp?: string; c?: string; pe?: 1; e?: [string, string]; gd?: [string, string]; q?: string; z?: WSearch; w?: "g" | "l"; x?: 1 };
 type WSearch = { q?: string; m?: string; s?: 1; c?: string; r?: 1; k?: 1; t?: string };
 type WSplit = { i: string; d: "h" | "v"; k: WTree[]; z?: number[] };
 type WTree = WLeaf | WSplit;
@@ -267,6 +267,49 @@ export const MAX_URL_LENGTH = 6000;
  * selection); the rest of the layout always stays.
  */
 export function encodeState(s: AppState): string {
+  return encodeLayout(s, "");
+}
+
+export function workspaceUrl(s: AppState, base = ""): string {
+  const panels = leaves(s.tree);
+  const active = panels.find((panel) => panel.id === s.active) ?? panels[0]!;
+  const route = active.view
+    ? "/views/" + active.view.kind + (active.view.node ? "/~" + encodeURIComponent(active.view.node) : "")
+    : active.node && active.path.startsWith("/")
+      ? "/files/~" + encodeURIComponent(active.node) + active.path.split("/").map(encodePathPart).join("/")
+      : "";
+  return route ? base + encodeLayout({ ...s, active: active.id }, route) : base + "/" + encodeState(s);
+}
+
+function encodePathPart(part: string): string {
+  const escaped = part === "." || part === ".." || part.startsWith("~");
+  return (escaped ? "~" : "") + encodeURIComponent(part);
+}
+
+export function splitWorkspacePath(pathname: string): { basePath: string; routePath: string } | null {
+  const match = /\/(?:files\/~[^/]+(?:\/.*)?|views\/(?:storage|jobs|events)(?:\/~[^/]+)?\/?)$/.exec(pathname);
+  return match ? { basePath: pathname.slice(0, match.index), routePath: match[0] } : null;
+}
+
+function workspaceLocation(pathname: string): Loc | { kind: LeafView["kind"]; node: string | null } | null {
+  const route = splitWorkspacePath(pathname)?.routePath;
+  if (!route) return null;
+  const [, section, name, ...parts] = route.split("/");
+  if (section === "views") {
+    const node = parts[0] ? decodeURIComponent(parts[0].slice(1)) : null;
+    return { kind: name as LeafView["kind"], node };
+  }
+  const node = decodeURIComponent(name!.slice(1));
+  const path = "/" + parts.map((part) => decodeURIComponent(part.startsWith("~") ? part.slice(1) : part)).join("/");
+  return { node, path };
+}
+
+function wireLeaf(t: WTree, id: string): WLeaf | undefined {
+  if ("k" in t) return Array.isArray(t.k) ? t.k.map((child) => wireLeaf(child, id)).find(Boolean) : undefined;
+  return t.i === id ? t : undefined;
+}
+
+function encodeLayout(s: AppState, route: string): string {
   const stages: { sync: boolean; sels: boolean; panels: boolean }[] = [
     { sync: true, sels: true, panels: true },
     { sync: false, sels: true, panels: true },
@@ -275,14 +318,20 @@ export function encodeState(s: AppState): string {
   ];
   let url = "";
   for (const st of stages) {
-    url = encodeWith(s, st);
+    url = route + encodeWith(s, st, !!route);
     if (url.length <= MAX_URL_LENGTH) break;
   }
   return url;
 }
 
-function encodeWith(s: AppState, keep: { sync: boolean; sels: boolean; panels: boolean }): string {
+function encodeWith(s: AppState, keep: { sync: boolean; sels: boolean; panels: boolean }, locationInPath: boolean): string {
   const w: Wire = { t: toWire(s.tree, keep.sels), a: s.active };
+  const active = locationInPath ? wireLeaf(w.t, w.a) : undefined;
+  if (active) {
+    delete active.n;
+    delete active.p;
+    if (active.vw) delete active.vw.n;
+  }
   if (s.trash) w.r = [s.trash.node, s.trash.volume];
   if (keep.panels && s.panelSel?.length) w.ps = s.panelSel;
   if (s.settings) w.se = 1;
@@ -446,13 +495,24 @@ function folderFromWire(g: unknown, ids: string[]): FolderState | null {
  * One panel of each view kind: a second Job status (or Storage, ...) in an address is dropped. The app opens a view once (`withView`), and the
  * Job status panel reads the app's one jobs tray, so two of them would only fight over the job that is open.
  */
-export function dedupeViews(t: Tree | null, seen: Set<string> = new Set()): Tree | null {
+export function dedupeViews(t: Tree | null, seen: Map<string, Leaf & { view: LeafView }> = new Map()): Tree | null {
   if (!t) return null;
   if (t.kind === "leaf") {
     if (!t.view) return t;
-    if (seen.has(t.view.kind)) return null;
-    seen.add(t.view.kind);
-    return t;
+    const kept = seen.get(t.view.kind);
+    if (kept) {
+      // an old address with Storage and Disk pressure holds two Storage leaves: the dropped one gives the options the kept one does not set
+      const extra: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(t.view)) {
+        const have = (kept.view as Record<string, unknown>)[key];
+        if (value !== undefined && value !== null && value !== "size" && (have === undefined || have === null || have === "size")) extra[key] = value;
+      }
+      kept.view = { ...kept.view, ...extra } as LeafView;
+      return null;
+    }
+    const copy = { ...t, view: t.view };
+    seen.set(t.view.kind, copy);
+    return copy;
   }
   const children = t.children.map((c) => dedupeViews(c, seen)).filter((c): c is Tree => c !== null);
   if (children.length === 0) return null;
@@ -460,12 +520,33 @@ export function dedupeViews(t: Tree | null, seen: Set<string> = new Set()): Tree
   return { ...t, children, ...(children.length === t.children.length ? {} : { sizes: undefined }) };
 }
 
-/** Parse `?s=...`; null when absent or malformed (the app then starts fresh). */
-export function decodeState(search: string): AppState | null {
+/** Restore the workspace from its path and layout, or from a legacy layout. */
+export function decodeState(search: string, pathname = "/"): AppState | null {
   try {
     const raw = new URLSearchParams(search).get("s");
-    if (!raw) return null;
+    const location = workspaceLocation(pathname);
+    if (!raw) {
+      if (!location) return null;
+      const seed: WLeaf = "path" in location
+        ? { i: "p1", n: location.node, p: location.path }
+        : { i: "p1", vw: { k: location.kind, ...(location.node ? { n: location.node } : {}) } };
+      const tree = fromWire(seed);
+      return tree ? { tree, active: tree.id } : null;
+    }
     const w = JSON.parse(raw) as Wire;
+    if (location) {
+      const active = wireLeaf(w.t, w.a);
+      if (!active) return null;
+      if ("path" in location) {
+        if (active.vw) return null;
+        active.n = location.node;
+        active.p = location.path;
+      } else {
+        if (active.vw?.k !== location.kind) return null;
+        if (location.node) active.vw.n = location.node;
+        else delete active.vw.n;
+      }
+    }
     const tree = dedupeViews(fromWire(w.t));
     if (!tree) return null;
     const ids = leaves(tree).map((l) => l.id);

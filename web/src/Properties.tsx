@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
+import { SegmentedControl } from "./SegmentedControl";
 import { api, fmtDate, fmtMode, fmtSize, stat, type Entry, type JobView, type PermsResult, type Props } from "./api";
 import { useFolderJob } from "./FolderJobs";
 import { sizeResult } from "./folderSizes";
@@ -101,7 +102,7 @@ export function PropertiesPanel({ node, path, entry, onChanged, onStatus, gitTic
   const [ownerDraft, setOwnerDraft] = useState(false);
   const [groupDraft, setGroupDraft] = useState(false);
   const tabBase = useId().replace(/:/g, "");
-  const tabRefs = useRef<Partial<Record<PropsTab, HTMLButtonElement | null>>>({});
+  const tabIds = (id: PropsTab) => ({ tab: `${tabBase}-${id}-tab`, panel: `${tabBase}-${id}-panel` });
   const sizeJob = useFolderJob(node, path, p?.path);
   const permJob = useJob(node);
   const running = useRef({ node, perm: permJob.job });
@@ -251,41 +252,13 @@ export function PropertiesPanel({ node, path, entry, onChanged, onStatus, gitTic
         ? "health"
         : "details";
   const tabs = PROP_TABS.filter(({ id }) => id === "details" || (id === "git" && gitAvailable === true) || (id === "permissions" && permissionsAvailable === true) || (id === "health" && nodeRoot));
-  const tabKey = (e: React.KeyboardEvent<HTMLButtonElement>, current: PropsTab) => {
-    const at = tabs.findIndex((tab) => tab.id === current);
-    const next = e.key === "ArrowRight" ? (at + 1) % tabs.length
-      : e.key === "ArrowLeft" ? (at + tabs.length - 1) % tabs.length
-        : e.key === "Home" ? 0
-          : e.key === "End" ? tabs.length - 1 : -1;
-    if (next < 0) return;
-    e.preventDefault();
-    e.stopPropagation();
-    const tab = tabs[next]!.id;
-    onTabChange(tab);
-    tabRefs.current[tab]?.focus();
-  };
   return (
-    <div className="pp" role="region" aria-label={`Properties of ${path.slice(path.lastIndexOf("/") + 1) || "/"}`} aria-busy={!p && !basic && !err}>
+    <div className="pp" aria-busy={!p && !basic && !err}>
       {err && <div className="fp-err" role="alert">{err}</div>}
       {!p && !basic && !err && <SkeletonLines lines={7} />}
-      <div className="props-tabs" role="tablist" aria-label="Properties sections">
-        {tabs.map(({ id, label }) => (
-          <button
-            key={id}
-            ref={(el) => { tabRefs.current[id] = el; }}
-            type="button"
-            id={`${tabBase}-${id}-tab`}
-            role="tab"
-            aria-selected={activeTab === id}
-            aria-controls={`${tabBase}-${id}-panel`}
-            tabIndex={activeTab === id ? 0 : -1}
-            className={activeTab === id ? "on" : ""}
-            onClick={() => onTabChange(id)}
-            onKeyDown={(e) => tabKey(e, id)}
-          >{label}</button>
-        ))}
-      </div>
-      <section id={`${tabBase}-details-panel`} className="props-tabpanel" role="tabpanel" aria-labelledby={`${tabBase}-details-tab`} tabIndex={0} hidden={activeTab !== "details"}>
+      <SegmentedControl kind="tabs" tabIds={tabIds} label="Properties sections"
+        options={tabs} value={activeTab} onChange={onTabChange} />
+      <section id={tabIds("details").panel} className="props-tabpanel" role="tabpanel" aria-labelledby={tabIds("details").tab} tabIndex={0} hidden={activeTab !== "details"}>
       <dl className="props">
         {rows.map(([k, v]) => (
           <div key={k}>
@@ -330,17 +303,17 @@ export function PropertiesPanel({ node, path, entry, onChanged, onStatus, gitTic
       {!p && (basic || err) && !err && <SkeletonLines lines={5} />}
       </section>
       {p && onReveal && onDiffHead && (
-        <section id={`${tabBase}-git-panel`} className="props-tabpanel" role="tabpanel" aria-labelledby={`${tabBase}-git-tab`} tabIndex={0} hidden={activeTab !== "git"}>
+        <section id={tabIds("git").panel} className="props-tabpanel" role="tabpanel" aria-labelledby={tabIds("git").tab} tabIndex={0} hidden={activeTab !== "git"}>
           <GitSection node={node} path={path} tick={gitTick} onReveal={onReveal} onOpenWorktree={onOpenWorktree} worktreeHref={worktreeHref} onApplicability={setGitAvailable} extra={(root) => <PrDiffSection key={`${node}\0${root}`} node={node} root={root} />} />
         </section>
       )}
       {nodeRoot && (
-        <section id={`${tabBase}-health-panel`} className="props-tabpanel" role="tabpanel" aria-labelledby={`${tabBase}-health-tab`} tabIndex={0} hidden={activeTab !== "health"}>
+        <section id={tabIds("health").panel} className="props-tabpanel" role="tabpanel" aria-labelledby={tabIds("health").tab} tabIndex={0} hidden={activeTab !== "health"}>
           {activeTab === "health" && <NodeHealth node={node} />}
         </section>
       )}
       {p && p.type !== "other" && (
-        <section id={`${tabBase}-permissions-panel`} className="props-tabpanel" role="tabpanel" aria-labelledby={`${tabBase}-permissions-tab`} tabIndex={0} hidden={activeTab !== "permissions"}>
+        <section id={tabIds("permissions").panel} className="props-tabpanel" role="tabpanel" aria-labelledby={tabIds("permissions").tab} tabIndex={0} hidden={activeTab !== "permissions"}>
         <fieldset className="perm" aria-busy={busy !== null}>
           <legend>Permissions</legend>
           <table className="perm-grid">
@@ -470,7 +443,7 @@ export function PropertiesMulti({ entries }: { entries: Entry[] }) {
   const files = entries.filter((e) => e.type === "file").length;
   const bytes = entries.reduce((n, e) => (e.type === "file" ? n + e.size : n), 0);
   return (
-    <div className="pp" role="region" aria-label={`Properties of ${entries.length.toLocaleString()} items`}>
+    <div className="pp">
       <dl className="props">
         <div><dt>Selected</dt><dd>{entries.length.toLocaleString()} items</dd></div>
         <div><dt>Files</dt><dd>{files.toLocaleString()} · {fmtSize(bytes)} ({bytes.toLocaleString()} bytes)</dd></div>

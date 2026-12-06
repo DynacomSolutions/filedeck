@@ -78,9 +78,10 @@ test("the part an account has no access to stays in a disk's list whatever kind 
   assert.deepEqual(consumersOf(disk, "process").map((c) => c.id), ["pid:1:1", "restricted"]);
   assert.deepEqual(consumersOf(disk, undefined).map((c) => c.id), ["pid:1:1", "/c", "restricted"]);
   const address = viewAddress({ node: "alpha", section: "disk", disk: "nvme0n1", top: 5 });
-  assert.match(address, /^\/\?s=/);
+  assert.match(address, /^\/views\/storage\/~alpha\?s=/);
   assert.equal(address.includes("/status"), false, "an address of the app, not the old page");
-  const state = decodeState(address.slice(1))!;
+  const url = new URL(address, "https://files.test");
+  const state = decodeState(url.search, url.pathname)!;
   assert.deepEqual(leaves(state.tree)[0]!.view, { kind: "storage", node: "alpha", mode: "size", slice: null, tab: "disk", disk: "nvme0n1", top: 5 });
 });
 
