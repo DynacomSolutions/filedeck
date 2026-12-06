@@ -1034,6 +1034,7 @@ kbd{background:var(--surface-3);box-shadow:var(--shadow-1)}
   .site-header__inner{height:44px}
   .selbar b.selbar-none{display:none}
   .hide-phone{display:none!important}
+  .site-header__actions .tip:has(>.hide-phone){display:none}
   /* the bar is the space between the menu and Jobs buttons: the count, the actions that fit (SelectionBar measures; the rest are in More) and Clear, each action a 44px target, nothing clipped */
   .selbar{overflow:hidden;gap:0 .3rem}
   .selbar>.tip{flex:0 1 auto;min-width:0;max-width:5.5rem;overflow:hidden}.selbar b{overflow:hidden;text-overflow:ellipsis}
