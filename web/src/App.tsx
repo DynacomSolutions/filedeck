@@ -18,7 +18,7 @@ import { JobsTray, type JobsInfo, type JobsSnapshot } from "./Jobs";
 import { FolderJobsProvider } from "./FolderJobs";
 import { useNodes } from "./data";
 import { SideTree, type How, type NodesState } from "./SidebarTree";
-import { ThemeMenu } from "./ThemeMenu";
+import { useTheme } from "./ThemeMenu";
 import { ShortcutHelp } from "./Shortcuts";
 import { TrashBrowser } from "./Trash";
 import { SettingsView } from "./SettingsView";
@@ -472,6 +472,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
   const disksButton = useRef<HTMLButtonElement>(null);
   const [status, setStatus] = useState("");
   const [trash, setTrash] = useState<TrashState | null>(initial?.trash ?? null);
+  const theme = useTheme();
   const [settingsOpen, setSettingsOpen] = useState(initial?.settings ?? false);
   const [help, setHelp] = useState(initial?.help ?? false);
   // the Accounts view (administrators): not in the URL, so a shared link never opens it
@@ -1000,7 +1001,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
     <div className="app" ref={appRef}>
       <FolderJobsProvider lists={jobsSnapshot?.jobs}>
       <CompareCtx.Provider value={routedCompare}>
-      <Sidebar views={viewButtons} onView={openView} phone={phone} drawer={navOpen} onCloseDrawer={closeDrawer} nodesState={nodesState} current={folderTarget && { node: folderTarget.node, path: folderTarget.path }} onConnectionPanel={setConnectionPanel} onOpen={(n, p, h) => { closeDrawer(); openFromSide(n, p, h); }} onTrash={(node) => { closeDrawer(); setTrash({ node, volume: "" }); }} footer={<>{!phone && notices}<div className="side-foot"><ThemeMenu /><Tip label="Keyboard shortcuts"><button type="button" className="phone-only side-set" aria-label="Keyboard shortcuts" onClick={() => { closeDrawer(); setHelp(true); }}><Keyboard /></button></Tip><Tip label="Settings"><button type="button" className="side-set" aria-label="Settings" aria-pressed={settingsOpen} onClick={() => { closeDrawer(); if (settingsOpen) closeView(() => setSettingsOpen(false)); else setSettingsOpen(true); }}><Ic.Settings /></button></Tip></div></>} />
+      <Sidebar views={viewButtons} onView={openView} phone={phone} drawer={navOpen} onCloseDrawer={closeDrawer} nodesState={nodesState} current={folderTarget && { node: folderTarget.node, path: folderTarget.path }} onConnectionPanel={setConnectionPanel} onOpen={(n, p, h) => { closeDrawer(); openFromSide(n, p, h); }} onTrash={(node) => { closeDrawer(); setTrash({ node, volume: "" }); }} footer={!phone && notices} />
       {connectionPanel && <Suspense fallback={null}><ConnectionPanel route={connectionPanel} base={window.location.origin + deployment.basePath} serverName={brand.name} canMint={!!account && !account.shared} onClose={() => {
         const entry = history.state as HState | null;
         if (entry?.routeStart !== undefined && entry.routeStart > 0) {
@@ -1014,7 +1015,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
       <div className="app-col">
       <header className="site-header" ref={headerRef}>
         <div className="site-header__inner">
-          <Tip label="Folders and settings"><button type="button" className="phone-only drawer-btn" data-drawer-toggle aria-label={navOpen ? "Close navigation" : "Open navigation"} aria-controls="side-drawer" aria-expanded={navOpen} onClick={() => setDrawer((d) => (d === "nav" ? null : "nav"))}><Ic.Menu /></button></Tip>
+          <Tip label="Folders"><button type="button" className="phone-only drawer-btn" data-drawer-toggle aria-label={navOpen ? "Close navigation" : "Open navigation"} aria-controls="side-drawer" aria-expanded={navOpen} onClick={() => setDrawer((d) => (d === "nav" ? null : "nav"))}><Ic.Menu /></button></Tip>
           <span className="hdr-brand phone-only" aria-hidden="true"><BrandMark /></span>
           {!disks && <SelectionBar
             refs={Object.values(sels).flat()}
@@ -1042,7 +1043,12 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
                 <button aria-label="Compare panels" aria-haspopup={panelSel.length > 2 ? "menu" : undefined} onClick={compareClick}><GitCompareArrows /> <span className="bl">Compare panels</span></button>
               </Tip>
             )}
-            <Tip label="Keyboard shortcuts" shortcut="?"><button className="hide-phone" onClick={() => setHelp(true)} aria-label="Keyboard shortcuts"><Keyboard /></button></Tip>
+            <Tip label="Keyboard shortcuts" shortcut="?"><button type="button" onClick={() => { closeDrawer(); setHelp(true); }} aria-label="Keyboard shortcuts"><Keyboard /></button></Tip>
+            <Tip label="Settings"><button type="button" aria-label="Settings" aria-pressed={settingsOpen} onClick={() => {
+              closeDrawer();
+              if (settingsOpen) closeView(() => setSettingsOpen(false));
+              else setSettingsOpen(true);
+            }}><Ic.Settings /></button></Tip>
             <button type="button" ref={disksButton} className="disks-btn" aria-pressed={!!disks}
               aria-controls={disks ? "disks-panel" : undefined} onClick={() => {
                 if (disks) closeDisks();
@@ -1056,9 +1062,9 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
                 <Ic.Radio aria-hidden="true" /> <span className="bl">Live events</span>
               </button>
             </Tip>
-            <Tip label="Jobs">
+            <Tip label="Active jobs">
               <button type="button" className={"jobs-btn" + (jobsInfo.asking ? " attn" : "")} data-drawer-toggle aria-controls="jobs-panel" aria-expanded={jobsShown} onClick={toggleJobs}>
-                <Ic.Activity /> <span className="bl">Jobs</span>
+                <Ic.Activity aria-hidden="true" /> <span className="bl">Active jobs</span>
                 {(jobsInfo.asking || jobsInfo.running > 0) && <><span className="jobs-badge">{jobsInfo.asking ? "!" : jobsInfo.running}</span><span className="sr-only">{jobsInfo.asking ? " needs an answer" : " running"}</span></>}
               </button>
             </Tip>
@@ -1099,7 +1105,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
               </Suspense>
             </ErrorBoundary>
           )}
-          {settingsOpen && <ErrorBoundary what="Settings" onClose={() => closeView(() => setSettingsOpen(false))}><SettingsView onClose={() => closeView(() => setSettingsOpen(false))} /></ErrorBoundary>}
+          {settingsOpen && <ErrorBoundary what="Settings" onClose={() => closeView(() => setSettingsOpen(false))}><SettingsView theme={theme} onClose={() => closeView(() => setSettingsOpen(false))} /></ErrorBoundary>}
           {accountsOpen && account?.admin && (
             <ErrorBoundary what="The Accounts view" onClose={closeAccounts}>
               <Suspense fallback={null}>

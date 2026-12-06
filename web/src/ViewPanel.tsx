@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useRef } from "react";
-import { Activity, ExternalLink, Gauge, GripVertical, HardDrive, Map as MapIcon, Radio, X } from "lucide-react";
+import { Activity, ExternalLink, Gauge, GripVertical, HardDrive, Map as MapIcon, Radio } from "lucide-react";
 import { useNodes } from "./data";
 import type { JobsSnapshot } from "./Jobs";
 import { StatusDisk } from "./StatusDisk";
@@ -8,6 +8,7 @@ import { StatusJobsPanel } from "./StatusJobsPanel";
 import { NodeStatusCards } from "./NodeHealth";
 import { routeOfView, viewOfRoute } from "./statusRoute";
 import { Tip } from "./Tooltip";
+import { PanelCloseButton } from "./PanelCloseButton";
 import type { Leaf, LeafView } from "./urlState";
 import type { StorageView } from "./storageSunburst";
 import "./status.css";
@@ -153,7 +154,7 @@ export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFold
           </label>
           <div className="fp-actions">
             {onPopOut && <Tip label="Pop out to new window"><button type="button" aria-label="Pop out to new window" onClick={onPopOut}><ExternalLink /></button></Tip>}
-            <Tip label={`Close ${title.toLowerCase()}`}><button type="button" aria-label={`Close the ${title.toLowerCase()} view`} onClick={onClose}><X /></button></Tip>
+            <PanelCloseButton label={`Close the ${title.toLowerCase()} view`} onClose={onClose} />
           </div>
         </div>
       </header>

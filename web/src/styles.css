@@ -650,12 +650,6 @@ button.danger{color:var(--danger-text)}
 .more-tiles{grid-column:1/-1;height:2px}
 .ft tr.more td{padding:0;border:0}
 /* settings view and its sidebar entry */
-.side-foot{flex:none;display:flex;align-items:center;gap:.4rem;margin:.55rem .7rem .7rem}
-.side-foot .theme-seg{flex:1;min-width:0;margin:0}
-.side-foot .tip{flex:none;display:inline-flex}
-.side-set{flex:none;width:32px;min-height:32px;padding:0;background:var(--surface-2);color:var(--muted);box-shadow:var(--shadow-1)}
-.side-set[aria-pressed=true]{background:var(--accent-tint);color:var(--fg)}
-.side-set svg{width:16px;height:16px}
 .set-body{overflow:auto;padding:1.2rem var(--gutter)}
 .set-sec{max-width:42rem;display:flex;flex-direction:column;gap:.7rem}
 .set-sec h2{font-size:.72rem;font-weight:700;text-transform:uppercase;letter-spacing:.1em;color:var(--muted);margin:0}
@@ -1053,7 +1047,7 @@ kbd{background:var(--surface-3);box-shadow:var(--shadow-1)}
   .jobs-panel{display:flex;right:0;transform:translateX(102%);background:var(--surface)}
   .side.open,.jobs-panel.open{transform:none;visibility:visible;transition:transform .18s ease}
   .drawer-back{display:block;position:fixed;left:0;right:0;bottom:0;top:calc(var(--vv-top,0px) + var(--hdr-h,44px));z-index:65;background:rgba(0,0,0,.5)}
-  .hdr-brand{position:absolute;left:50%;top:0;height:100%;transform:translateX(-50%);display:flex;align-items:center;pointer-events:none}
+  .hdr-brand{display:flex;align-items:center;min-width:0;overflow:hidden;pointer-events:none}
   .site-header__inner{position:relative}
   /* a selection brings its actions into the middle of the bar: the mark gives way */
   .site-header__inner:has(.selbar-actions) .hdr-brand{display:none}
@@ -1100,3 +1094,6 @@ kbd{background:var(--surface-3);box-shadow:var(--shadow-1)}
 .side-view-btn{display:flex;align-items:center;justify-content:flex-start;gap:.55rem;width:100%;min-height:36px;padding:0 .7rem;text-align:left}
 .side-view-btn[data-open]{background:var(--accent-tint);border-color:var(--accent-line)}
 .jobs-btn[aria-pressed=true]{background:var(--accent-tint);color:var(--accent-text)}
+
+.set-sec .theme-seg{width:fit-content;margin:0}
+.panel-close-btn{min-width:44px;min-height:44px;justify-content:center}

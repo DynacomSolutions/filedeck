@@ -468,6 +468,8 @@ async function verifyPresentation(browser) {
   const { context, page } = await openPage(browser);
   try {
     const opener = page.getByRole('button', { name: 'Settings' });
+    assert.equal(await opener.evaluate((button) => !!button.closest('.site-header__actions')), true);
+    assert.equal(await page.locator('.side').getByRole('button', { name: 'Settings' }).count(), 0);
     await opener.click();
     const dialog = page.getByRole('dialog', { name: 'Settings' });
     await dialog.waitFor({ state: 'visible' });
@@ -522,7 +524,8 @@ async function verifyPresentation(browser) {
       }));
     }
     assert.deepEqual(clippedAtMaxSize, [], '32px reading presentation must not clip Settings controls');
-    const close = dialog.getByRole('button', { name: 'Close', exact: true });
+    const close = dialog.getByRole('button', { name: 'Close Settings', exact: true });
+    assert.equal(await close.innerText(), '', 'Settings uses an icon-only close button');
     await close.click();
     await dialog.waitFor({ state: 'detached' });
     assert.equal(await opener.evaluate((e) => e === document.activeElement), true, 'closing Settings restores focus to its opener');
@@ -767,7 +770,7 @@ async function verifyHistoryAndDirectLinks(browser) {
   const settingsURL = page.url();
   assert.notEqual(settingsURL, initial, 'Settings should push a URL state');
   const settingsDialog = page.getByRole('dialog', { name: 'Settings' });
-  await settingsDialog.getByRole('button', { name: 'Close', exact: true }).click();
+  await settingsDialog.getByRole('button', { name: 'Close Settings', exact: true }).click();
   await settingsDialog.waitFor({ state: 'detached' });
   assert.equal(page.url(), initial, 'closing Settings should return to its route boundary');
   assert.equal(await page.getByRole('tab', { name: 'Git', exact: true }).getAttribute('aria-selected'), 'true', 'closing Settings should restore the previously selected tab');
@@ -1770,7 +1773,7 @@ async function verifyPhoneSelectionHeader(browser) {
         const sorted = [...m.btns].sort((a, b) => a.l - b.l);
         for (let i = 1; i < sorted.length; i++) if (sorted[i].l < sorted[i - 1].r - 0.5) failures.push(`${tag}: "${sorted[i - 1].label}" overlaps "${sorted[i].label}"`);
         if (sorted[0]?.label !== 'Open navigation') failures.push(`${tag}: the menu button is not at the far left (${sorted[0]?.label})`);
-        if (sorted.at(-1)?.label !== 'Jobs') failures.push(`${tag}: the Jobs button is not at the far right (${sorted.at(-1)?.label})`);
+        if (sorted.at(-1)?.label !== 'Active jobs') failures.push(`${tag}: the Active jobs button is not at the far right (${sorted.at(-1)?.label})`);
         const shownActions = m.btns.map((b) => b.label).filter((l) => ['Copy', 'Cut', 'Download', 'Trash'].includes(l));
         if (!m.btns.some((b) => b.label === 'Clear')) failures.push(`${tag}: Clear is not visible`);
         await page.getByRole('button', { name: 'More selection actions' }).click();
@@ -4011,7 +4014,7 @@ async function verifyJobsStatus(browser) {
       if (kind === 'events') button = page.locator('.site-header .events-btn');
       else if (kind === 'jobs') {
         await page.locator('button[aria-controls="jobs-panel"]').click();
-        button = page.getByRole('button', { name: 'Open jobs and status' });
+        button = page.getByRole('button', { name: 'Open job status' });
       } else {
         if (size === 'narrow') await page.getByRole('button', { name: 'Open navigation' }).click();
         button = page.getByRole('button', { name, exact: true });
@@ -4029,7 +4032,7 @@ async function verifyJobsStatus(browser) {
     };
     try {
       await page.locator('button[aria-controls="jobs-panel"]').click();
-      await page.getByRole('button', { name: 'Open jobs and status' }).click();
+      await page.getByRole('button', { name: 'Open job status' }).click();
       const title = panel('jobs').getByRole('heading', { name: 'Job status' });
       await title.waitFor();
       assert.equal(new URL(page.url()).pathname, '/', 'a panel of the app, never another page');
@@ -4192,7 +4195,7 @@ async function verifyJobsStatus(browser) {
     const names = await plain.page.locator('.side-views button').allInnerTexts();
     assert.deepEqual(names.map((name) => name.trim()), ['Storage']);
     assert.equal(await plain.page.locator('.site-header .events-btn').count(), 1, 'Live events is at the top right');
-    assert.equal(await plain.page.getByRole('button', { name: 'Jobs' }).count(), 1, 'Jobs is at the top right');
+    assert.equal(await plain.page.getByRole('button', { name: 'Active jobs' }).count(), 1, 'Active jobs is at the top right');
     // an old link to a view that was for administrators opens the panel with data, and no message about administrators
     await plain.page.goto(new URL('/status/fixture-offline?section=nodes', baseURL).href);
     await plain.page.getByRole('tabpanel', { name: 'Health' }).getByText('The agent returned HTTP 401.').waitFor();
