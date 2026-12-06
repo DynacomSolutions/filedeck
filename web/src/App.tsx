@@ -1042,7 +1042,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
                 <button aria-label="Compare panels" aria-haspopup={panelSel.length > 2 ? "menu" : undefined} onClick={compareClick}><GitCompareArrows /> <span className="bl">Compare panels</span></button>
               </Tip>
             )}
-                        <Tip label="Keyboard shortcuts" shortcut="?"><button className="hide-phone" onClick={() => setHelp(true)} aria-label="Keyboard shortcuts"><Keyboard /></button></Tip>
+            <Tip label="Keyboard shortcuts" shortcut="?"><button className="hide-phone" onClick={() => setHelp(true)} aria-label="Keyboard shortcuts"><Keyboard /></button></Tip>
             <button type="button" ref={disksButton} className="disks-btn" aria-pressed={!!disks}
               aria-controls={disks ? "disks-panel" : undefined} onClick={() => {
                 if (disks) closeDisks();
@@ -1052,7 +1052,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
             </button>
             {account && <AccountMenu account={account} onAsRoot={asRoot.start} onAccounts={account.admin ? openAccounts : undefined} />}
             <Tip label="Live events">
-              <button type="button" className="jobs-btn events-btn" data-view-kind="events" aria-pressed={!!eventsLeaf} onClick={() => { if (eventsLeaf) closePanelView(eventsLeaf.id); else openView("events"); }}>
+              <button type="button" className="jobs-btn events-btn hide-phone" data-view-kind="events" aria-pressed={!!eventsLeaf} onClick={() => { if (eventsLeaf) closePanelView(eventsLeaf.id); else openView("events"); }}>
                 <Ic.Radio aria-hidden="true" /> <span className="bl">Live events</span>
               </button>
             </Tip>
@@ -1115,7 +1115,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
             </ErrorBoundary>
           )}
         </main>
-        <JobsTray nodes={nodes} statusMode={!!jobsView} statusOp={jobsOp} onSnapshot={setJobsSnapshot} onOpenStatus={() => { if (phoneRef.current) closeDrawer(); openView("jobs"); }} shown={jobsShown} modal={phone && jobsShown} rootRef={jobsRoot} onInfo={onJobsInfo} />
+        <JobsTray nodes={nodes} statusMode={!!jobsView} statusOp={jobsOp} onSnapshot={setJobsSnapshot} onOpenStatus={() => { if (phoneRef.current) closeDrawer(); openView("jobs"); }} onOpenEvents={() => { if (phoneRef.current) closeDrawer(); openView("events"); }} shown={jobsShown} modal={phone && jobsShown} rootRef={jobsRoot} onInfo={onJobsInfo} />
         {phone && drawer === "jobs" && <DrawerGuard root={jobsRoot} onClose={closeDrawer} />}
       </div>
       </div>

@@ -244,7 +244,7 @@ export interface JobsSnapshot {
   loading: boolean;
 }
 
-export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, statusOp, statusMode, onSnapshot, onOpenStatus }: {
+export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, statusOp, statusMode, onSnapshot, onOpenStatus, onOpenEvents }: {
   nodes: NodeInfo[];
   shown?: boolean;
   modal?: boolean;
@@ -259,6 +259,7 @@ export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, s
   onSnapshot?: (snapshot: JobsSnapshot) => void;
   /** the tray's link to the full status view (a panel of the app) */
   onOpenStatus?: () => void;
+  onOpenEvents?: () => void;
 }) {
   const [jobs, setJobs] = useState<Record<string, JobView[]>>({});
   const [ops, setOps] = useState<OpJob[]>([]);
@@ -466,6 +467,7 @@ export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, s
       </h2>
       <div className="jobs-body">
         <button type="button" className="jobs-status-nav" onClick={onOpenStatus}>Open jobs and status</button>
+        {onOpenEvents && <button type="button" className="jobs-status-nav" onClick={onOpenEvents}>Open live events</button>}
         {total > 0 ? (
           <ul>
             {upRows.map((b) => (
