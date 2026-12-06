@@ -292,9 +292,9 @@ async function installFixture(page, opts = {}) {
       if (typeof body.mode === 'number' && (body.path || tracked) === tracked) fakeMode = body.mode;
       return json({ changed: 1, errors: 0 });
     }
-    if (opts.status && pathname === '/api/status') {
+    if (pathname === '/api/status') {
       const selected = url.searchParams.get('node');
-      return json({ nodes: opts.status.nodes.filter(({ node }) => !selected || node === selected) });
+      return json({ nodes: (opts.status?.nodes ?? []).filter(({ node }) => !selected || node === selected) });
     }
     if (opts.status && pathname === '/api/groups') return json({ error: 'not found' }, 404);
     if (opts.status && /\/api\/nodes\/[^/]+\/api\/v1\/disk-pressure\/stream$/.test(pathname)) {
