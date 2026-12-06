@@ -636,7 +636,7 @@ async function verifyOperations(browser) {
     const extended = vault.page.waitForResponse((response) => response.request().method() === 'POST' && new URL(response.url()).pathname === `/api/vault/${vaultEntryId}/extend`);
     await renew.click();
     await extended;
-    await vault.page.waitForFunction(() => !document.querySelector('.vault-warning'));
+    await warning.waitFor({ state: 'hidden' });
     assert.ok(vaultListCalls >= 2, 'renewal should refresh the vault list');
     assert.equal(await vault.page.getByRole('button', { name: 'Keep the saved password for /work/tracked.txt active' }).count(), 0, 'renewed entry should leave the near-expiry state');
   } finally {
@@ -3379,10 +3379,10 @@ async function verifyMixedLineEndingsNotice(browser) {
       const notice = editor.getByRole('status').filter({ hasText: 'line endings' });
       await notice.waitFor({ state: 'visible', timeout: 8000 });
       assert.equal((await notice.innerText()).trim(), expected, `the notice names what a save writes at ${width}px`);
-      const box = await page.evaluate(() => {
-        const n = document.querySelector('.ed .ed-notice').getBoundingClientRect();
-        const body = document.querySelector('.ed .ed-body').getBoundingClientRect();
-        return { noticeBottom: n.bottom, bodyTop: body.top, right: n.right, overflow: document.documentElement.scrollWidth > innerWidth };
+      const box = await notice.evaluate((element) => {
+        const noticeBox = element.getBoundingClientRect();
+        const bodyBox = element.closest('.ed').querySelector('.ed-body').getBoundingClientRect();
+        return { noticeBottom: noticeBox.bottom, bodyTop: bodyBox.top, right: noticeBox.right, overflow: document.documentElement.scrollWidth > innerWidth };
       });
       assert.ok(box.noticeBottom <= box.bodyTop + 0.5, `the notice does not cover the editor text at ${width}px`);
       assert.ok(box.right <= width && !box.overflow, `the notice fits the window at ${width}px`);
@@ -3395,7 +3395,7 @@ async function verifyMixedLineEndingsNotice(browser) {
     const editor = page.getByRole('dialog', { name: 'Editing tracked.txt' });
     await editor.locator('.monaco-editor .view-lines').waitFor({ state: 'visible', timeout: 20000 });
     await page.waitForFunction(() => /saved\s*text/.test(document.querySelector('.monaco-editor .view-lines')?.textContent ?? ''), null, { timeout: 20000 });
-    assert.equal((await editor.locator('.ed-notice').innerText()).trim(), '', 'a file with one kind of line ending shows no notice');
+    assert.equal(await editor.getByRole('status').filter({ hasText: 'line endings' }).count(), 0, 'a file with one kind of line ending shows no notice');
   } finally {
     await context.close();
   }
