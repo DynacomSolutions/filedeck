@@ -9,6 +9,7 @@ import { APP_VERSION } from "./version.ts";
 import { loadGroupRulesByNode } from "./group-rules.ts";
 import type { AgentGroups } from "./group-agent.ts";
 import { FsError } from "./fsops.ts";
+import { cleanVirtual, PathError } from "./paths.ts";
 import { fanIn } from "./events/fanin.ts";
 import { VIEW_OF, VIEW_PATHS } from "./status-view.ts";
 import { filterFromParams } from "./events/filter.ts";
@@ -1229,10 +1230,26 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     // Apply the same administrator check to diagnostics and the change stream.
     const agentPath = normaliseAgentPath(rest)?.replace(/\/+$/, "");
     const topConsumers = agentPath === "/api/du" && url.searchParams.getAll("topConsumers").includes("1");
+    const isStat = agentPath === "/api/fs/stat";
     const legacyDiskRoute = nodeNames.has(node) && restrictedSystemDiskAccess(id) &&
-      (agentPath === "/api/fs/stat" || (agentPath === "/api/mounts" && url.searchParams.getAll("all").includes("1")));
-    const checkDiskAccess = legacyDiskRoute || (nodeNames.has(node) && topConsumers &&
-      (id?.kind === "virt" || (id?.kind === "sys" && !asRootOk(id))));
+      agentPath === "/api/mounts" && url.searchParams.getAll("all").includes("1");
+    const systemNeedsCheck = id?.kind === "sys" && !asRootOk(id);
+    let folderStat = false;
+    if (nodeNames.has(node) && isStat && id?.kind === "virt") {
+      const { grants } = id.nodes[node]!;
+      folderStat = !mountInGrants("/", grants);
+      if (folderStat) {
+        try {
+          const paths = c.req.queries("path") ?? ["/"];
+          if (paths.some((value) => !mountInGrants("/" + cleanVirtual(value).join("/"), grants))) return noAccess(c);
+        } catch (e) {
+          if (e instanceof PathError) return noAccess(c);
+          throw e;
+        }
+      }
+    }
+    const checkDiskAccess = legacyDiskRoute || (nodeNames.has(node) &&
+      ((isStat && (systemNeedsCheck || folderStat)) || (topConsumers && (systemNeedsCheck || id?.kind === "virt"))));
     const isPressure = agentPath === DISK_PRESSURE_PATH || agentPath === DISK_PRESSURE_STREAM_PATH || agentPath === "/api/v1/pressure";
     const isChanges = agentPath === undefined || agentPath === changesPath;
     // the status routes of an account that is not an administrator go to the agent's view routes (only what the account may open); any other
@@ -1262,6 +1279,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
       ...(c.req.method === "GET" && rest === "/api/fs/zip" && url.searchParams.has("ticket") ? { replay: false } : {}),
     };
     if (agentPath === "/api/mounts") (init.headers as Headers).set("accept-encoding", "identity");
+    (init.headers as Headers).delete(DISK_ACCESS_HEADER);
     stripBrowserContext(init.headers as Headers); // judged above; the agent sees a hub call
     if (cfg.auth) (init.headers as Headers).delete("cookie"); // the session stays with the hub (network sources too)
     // who is asking, as this hub saw it (the last hop of the forwarded chain behind a proxy, else the socket's peer: what the audit log records)

@@ -225,6 +225,7 @@ test("mixed-version agents must confirm disk access for system accounts with Act
   let upgraded = false;
   let statStatus = 200;
   let attested = false;
+  let statHeader: string | undefined;
   let statCalls = 0;
   const agent = new Hono()
     .get("/api/info", (c) => c.json(upgraded ? { accessHeader: true } : {}))
@@ -239,8 +240,10 @@ test("mixed-version agents must confirm disk access for system accounts with Act
     .get("/api/fs/stat", (c) => {
       statCalls++;
       assert.equal(c.req.query("path"), "/team");
+      assert.equal(c.req.header(DISK_ACCESS_HEADER), undefined);
       if (statStatus === 403) return c.json({ error: "permission denied" }, 403);
-      if (attested) c.header(DISK_ACCESS_HEADER, "1");
+      const header = statHeader ?? (attested ? "1" : undefined);
+      if (header !== undefined) c.header(DISK_ACCESS_HEADER, header);
       return c.json({ size: 42 });
     });
   const server = await new Promise<ReturnType<typeof serve>>((resolve) => {
@@ -255,7 +258,10 @@ test("mixed-version agents must confirm disk access for system accounts with Act
   t.after(() => h.close());
   const reader = h.auth!.sessions.create("sys", "reader");
   const admin = h.auth!.sessions.create("sys", "admin");
-  const request = (route: string, session: string) => h.request(route, { headers: { cookie: "__Host-filedeck=" + session } });
+  h.auth!.accounts.create({ name: "virtual", admin: false, nodes: { hq: { runAs: "reader", grants: [{ path: "/team", write: false }] } } });
+  const virtual = h.auth!.sessions.create("virt", "virtual");
+  const request = (route: string, session: string, headers?: Record<string, string>) =>
+    h.request(route, { headers: { ...headers, cookie: "__Host-filedeck=" + session } });
   const stat = "/api/nodes/hq/api/fs/stat?path=/team";
   const consumers = "/api/nodes/hq/api/du?path=/team&cachedOnly=1&topConsumers=1";
   const overview = async () => {
@@ -272,7 +278,10 @@ test("mixed-version agents must confirm disk access for system accounts with Act
     assert.deepEqual(await res.json(), { error: "agent upgrade pending" });
   };
   await pending(await request(stat, reader));
-  assert.equal(statCalls, 0, "the restricted stat proxy skips the request to the old agent");
+  await pending(await request(stat, admin, { [DISK_ACCESS_HEADER]: "1" }));
+  await pending(await request(stat, virtual));
+  assert.equal((await request("/api/nodes/hq/api/fs/stat?path=/private", virtual)).status, 403);
+  assert.equal(statCalls, 3, "the proxy refuses paths outside the grant before calling the agent");
   await pending(await request(trend, reader));
   await pending(await request(trend, admin));
   await pending(await request(consumers, admin));
@@ -280,16 +289,23 @@ test("mixed-version agents must confirm disk access for system accounts with Act
   assert.equal(oldNode.error, "agent upgrade pending");
   assert.deepEqual(oldNode.mounts, []);
 
-  const adminStat = await request(stat, admin);
-  assert.equal(adminStat.status, 200);
-  assert.deepEqual(await adminStat.json(), { size: 42 });
   h.auth!.sessions.setAsRoot(admin, Date.now() + 60_000);
+  assert.equal((await request(stat, admin)).status, 200);
   const adminTrend = await request(trend, admin);
   assert.equal(adminTrend.status, 200);
   assert.equal((await adminTrend.json()).points[0].used, 460);
 
   h.auth!.sessions.setAsRoot(admin, null);
   attested = true;
+  for (const session of [admin, reader, virtual]) {
+    const res = await request(stat, session);
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { size: 42 });
+  }
+  assert.equal((await request("/api/nodes/hq/api/fs/stat?path=/private", virtual)).status, 403);
+  statHeader = "0";
+  await pending(await request(stat, admin));
+  statHeader = undefined;
   const previousNode = await overview();
   assert.equal(previousNode.error, undefined);
   assert.deepEqual(previousNode.mounts.map((row) => [row.path, row.used]), [["/team", 500]]);
@@ -313,6 +329,9 @@ test("mixed-version agents must confirm disk access for system accounts with Act
   assert.equal((await verifiedAdminTrend.json()).points[0].used, 460);
   statStatus = 403;
   assert.equal((await request(stat, reader)).status, 403);
+  const deniedStat = await request(stat, admin);
+  assert.equal(deniedStat.status, 403);
+  assert.deepEqual(await deniedStat.json(), { error: "permission denied" });
   assert.equal((await request(trend, reader)).status, 403);
 });
 
