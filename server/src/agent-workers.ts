@@ -171,6 +171,12 @@ export function workerGate(
     if (isMuxOnly(c.req.path)) return json("not found", 404);
     const claim = c.get("user") as UserClaim | undefined;
     const valid = !!claim && (claim.kind === "sys" || claim.kind === "virt") && typeof claim.epoch === "number";
+    if (claim?.accountChange) {
+      const jobList = c.req.method === "GET" && c.req.path === "/api/jobs";
+      const jobCancel = c.req.method === "POST" && /^\/api\/jobs\/[^/]+\/cancel$/.test(c.req.path);
+      if (!jobList && !jobCancel) return json("no user", 401);
+      return (await aw.epoch(claim)) ?? next();
+    }
     if (claim?.runAsAttestation === null && c.req.path !== CLEANUP_RECENT_PATH) {
       if (c.req.method !== "GET") return json("no user", 401);
       const no = await aw.epoch(claim);
@@ -184,8 +190,10 @@ export function workerGate(
       // (the epoch rule holds here too: the job and size routes reach the account's worker)
       const no = valid ? await aw.epoch(claim!) : null;
       if (no) return no;
-      // Cleanup checks after its whole-node grant and sets its own denial body.
-      if (claim?.kind === "virt" && c.req.path !== CLEANUP_RECENT_PATH) {
+      // Cleanup has its own check. Other root routes need a local account if
+      // the hub sent a binding or the route can call a worker.
+      const workerRoute = /^\/api\/(?:jobs(?:\/|$)|v1\/view\/|(?:du|groups)$)/.test(c.req.path);
+      if (claim?.kind === "virt" && c.req.path !== CLEANUP_RECENT_PATH && (workerRoute || claim.runAsAttestation !== undefined)) {
         await aw.checkRunAs(claim);
       }
       return next();

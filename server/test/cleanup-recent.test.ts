@@ -583,7 +583,10 @@ test("the hub keeps the first run-as binding across restarts and only needs writ
       const claim = verifyClaim(req.headers.get(USER_HEADER) ?? "", AGENT_TOKEN, Date.now());
       if (claim?.runAsAttestation === null) probes++;
       else if (pathname === CLEANUP_RECENT_PATH) reads++;
-      if (pathname === "/api/jobs") jobLists++;
+      if (pathname === "/api/jobs") {
+        assert.equal(claim?.accountChange, true);
+        jobLists++;
+      }
       if (pathname === "/api/mounts" && typeof claim?.runAsAttestation === "string") {
         return Response.json({ mounts: [] });
       }

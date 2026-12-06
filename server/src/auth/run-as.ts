@@ -32,6 +32,8 @@ export function runAsStore(stateDir: string, node: string): RunAsStore {
       const file = path.join(bindings, account);
       const stored = readPrivateFile(file, 4);
       if (stored) return stored.readUInt32BE() === uid;
+      // The hub can fail to save a probe. Record the UID when it presents the signed binding.
+      if (claim.runAsAttestation === null) return true;
       // A key from an earlier release can have live hub bindings without a record here.
       // Only a verified attestation or a binding probe can initialise these accounts.
       if (claim.runAsAttestation === undefined && readPrivateFile(keyFile, 32)) return false;

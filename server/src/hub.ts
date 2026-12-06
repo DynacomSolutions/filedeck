@@ -420,7 +420,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     const id = currentUser();
     const send = async (binding?: string | null) => {
       const nonce = auth && cleanup ? randomUUID() : undefined;
-      const request = withAgentToken(init, cfg.agentToken, n.name, cfg.auth, asRootOk, storageGroups, binding, nonce);
+      const request = withAgentToken(init, cfg.agentToken, n.name, cfg.auth, asRootOk, storageGroups, binding, nonce, accountChange);
       const response = await agentFetch(n.url + rest, request);
       if (!auth || !cleanup) return response;
       if (response.status === 403) {

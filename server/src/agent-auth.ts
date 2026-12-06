@@ -129,6 +129,7 @@ export function withAgentToken(
   storageGroups: boolean | "view" = false,
   runAsAttestation?: string | null,
   cleanupNonce?: string,
+  accountChange = false,
 ): RequestInit | undefined {
   let id = currentUser();
   if (requireUser && !id) throw new Error("agent call without an identity");
@@ -142,6 +143,7 @@ export function withAgentToken(
     if (!claim) throw new NoAccessError();
     if (claim.kind === "virt" && runAsAttestation !== undefined) claim.runAsAttestation = runAsAttestation;
     if (cleanupNonce !== undefined) claim.cleanupNonce = cleanupNonce;
+    if (accountChange) claim.accountChange = true;
     if (storageGroups === "view") claim.storageView = true;
     else if (storageGroups) claim.storageGroups = true;
     headers.set(USER_HEADER, signClaim(claim, token));

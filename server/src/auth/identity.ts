@@ -43,6 +43,8 @@ export interface UserClaim {
   runAsAttestation?: string | null;
   /** A fresh value for each signed cleanup request. */
   cleanupNonce?: string;
+  /** A hub call that stops work after an account change. */
+  accountChange?: true;
   grants?: Grant[];
   /** The hub authorised this call to read machine-wide storage totals. */
   storageGroups?: true;
@@ -107,6 +109,7 @@ export function verifyClaim(value: string, agentToken: string, now: number): Use
     if (!c || typeof c !== "object" || typeof c.iat !== "number" || !Number.isFinite(c.iat)) return null;
     if (c.kind !== "sys" && c.kind !== "virt") return null;
     if (typeof c.name !== "string" || typeof c.epoch !== "number") return null;
+    if (c.accountChange !== undefined && (c.accountChange !== true || c.runAsAttestation !== undefined)) return null;
     if (c.storageGroups !== undefined && c.storageGroups !== true) return null;
     if (c.storageView !== undefined && (c.storageView !== true || c.storageGroups !== undefined)) return null;
     if (c.admin !== undefined && c.admin !== true) return null;
