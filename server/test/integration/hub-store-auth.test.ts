@@ -9,7 +9,7 @@ import { loadPostgresConnection } from "../../src/config.ts";
 import type { AccountMutation, AuthChange, HubAuthStore, SignInProof } from "../../src/hub-store/auth.ts";
 import { AuthChangeReader } from "../../src/hub-store/auth-changes.ts";
 import { AUTH_LOCK_TIMEOUT_MS } from "../../src/hub-store/postgres-auth.ts";
-import { AUTH_CHANGE_LOCK } from "../../src/hub-store/schema.ts";
+import { AUTH_CHANGE_LOCK, LIMIT_PRUNE_LOCK } from "../../src/hub-store/schema.ts";
 import { migrateHubStore } from "../../src/hub-store/migrate.ts";
 import { createPostgresAuthStore, type PostgresAuthOptions } from "../../src/hub-store/postgres-auth-store.ts";
 import { createPostgresDatabase, openPostgresRuntime, type PostgresDatabase } from "../../src/hub-store/postgres.ts";
@@ -777,6 +777,52 @@ test("Postgres auth store: accounts, sessions, challenges and rate limits", {
       }
       const { rows } = await migrator.query("SELECT count(*) AS n FROM filedeck.rate_limits WHERE rule = ANY($1::text[])", [["name", "tailnet", "address", "token"]]);
       assert.ok(Number(rows[0]!.n) <= 10_000, "the pruning kept the key count under the cap");
+      await clean();
+    });
+
+    await t.test("L8: challenge pruning has its own lock, so a held sign-in prune lock does not stop it", async () => {
+      const old = Date.now() - 120_000;
+      await migrator.query("INSERT INTO filedeck.rate_limits (rule, subject, window_start, count) VALUES ('challenge', '203.0.113.141', $1, 3)", [old]);
+      await migrator.transaction(async (tx) => {
+        await tx.query("SELECT pg_advisory_xact_lock($1::bigint)", [LIMIT_PRUNE_LOCK]);
+        assert.deepEqual(await a.limits.take("challenge", "203.0.113.140"), { ok: true });
+      });
+      const { rows } = await migrator.query("SELECT subject FROM filedeck.rate_limits WHERE rule = 'challenge' ORDER BY subject");
+      assert.deepEqual(rows.map((r) => r.subject), ["203.0.113.140"], "the ended window was pruned while the sign-in prune lock was held");
+      await clean();
+    });
+
+    await t.test("L9: the sign-in prune skips rows that a reserve holds and does not wait for them", async () => {
+      await migrator.query(`
+        INSERT INTO filedeck.rate_limits (rule, subject, window_start, count)
+        SELECT 'name', 'ha3-held-' || g, 1, 0 FROM generate_series(1, 10200) g ON CONFLICT DO NOTHING
+      `);
+      await migrator.transaction(async (tx) => {
+        await tx.query("SELECT 1 FROM filedeck.rate_limits WHERE rule = 'name' AND subject = 'ha3-held-5' FOR UPDATE");
+        const outcome = await Promise.race([
+          a.limits.reserve("ha3-held-trigger", "203.0.113.142", "name"),
+          delay(20_000, undefined, { ref: false }).then(() => "waited" as const),
+        ]);
+        assert.notEqual(outcome, "waited", "the prune did not wait for the held row");
+      });
+      assert.equal((await migrator.query("SELECT 1 FROM filedeck.rate_limits WHERE rule = 'name' AND subject = 'ha3-held-5'")).rowCount, 1, "the held row stays");
+      assert.equal((await migrator.query("SELECT 1 FROM filedeck.rate_limits WHERE rule = 'name' AND subject = 'ha3-held-6'")).rowCount, 0, "other ended keys go");
+      await clean();
+    });
+
+    await t.test("L10: a backlog of expired sessions goes in short transactions", async () => {
+      const small = createPostgresAuthStore(dbA, { ...baseOptions, pruneBatch: 5 });
+      await migrator.query(`
+        INSERT INTO filedeck.sessions (id, kind, name, created, last_used, epoch)
+        SELECT 'ha3-old-' || g, 'sys', 'ha3-old', 1, 1, 0 FROM generate_series(1, 23) g
+      `);
+      await migrator.query("INSERT INTO filedeck.sys_users(name) VALUES ('ha3-new') ON CONFLICT DO NOTHING");
+      const before = Number((await migrator.query("SELECT coalesce(max(id), 0) AS m FROM filedeck.auth_changes")).rows[0]!.m);
+      assert.ok(await small.sessions.issue({ kind: "sys", name: "ha3-new", epoch: 0, method: "password" } as SignInProof));
+      assert.equal((await migrator.query("SELECT 1 FROM filedeck.sessions WHERE name = 'ha3-old'")).rowCount, 0, "the whole backlog is gone");
+      const { rows } = await migrator.query("SELECT xmin::text AS tx, count(*) AS n FROM filedeck.auth_changes WHERE id > $1 GROUP BY xmin", [before]);
+      assert.equal(rows.reduce((sum, r) => sum + Number(r.n), 0), 23, "one change for each deleted session");
+      assert.ok(rows.every((r) => Number(r.n) <= 5), "no transaction holds the change lock for more than one batch");
       await clean();
     });
 
