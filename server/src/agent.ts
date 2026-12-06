@@ -147,11 +147,12 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
     }
   });
   app.use("*", agentUser(cfg, auditSink, debugOpen)); // with auth on: a valid signed user header, or 401
-  // These routes enforce the signed caller's permissions when sign-in is on.
-  for (const route of ["/api/mounts", "/api/fs/stat", "/api/du"]) {
+  // The worker confirms stat itself. These routes confirm successful checks here.
+  for (const route of ["/api/mounts", "/api/du"]) {
     app.use(route, async (c, next) => {
       await next();
-      if (c.req.method === "GET" && c.res.ok && c.get("user")) c.header(DISK_ACCESS_HEADER, "1");
+      const user = c.get("user");
+      if (c.req.method === "GET" && c.res.ok && user && user.asRoot !== true) c.header(DISK_ACCESS_HEADER, "1");
     });
   }
   app.use("*", requestGuard({ maxEdit: cfg.maxEdit, audit: { who: `agent:${cfg.node}`, sink: auditSink } }));
@@ -184,7 +185,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
     const a = signInLookups;
     registerAgentAuthRoutes(app, { pam, keys, accounts: async () => a });
   }
-  app.get("/api/info", async (c) => c.json({ node: cfg.node, root: cfg.root, version: APP_VERSION, watches: files.watches.size, readOnly: cfg.readOnly, sandbox: await sandboxSummary() }));
+  app.get("/api/info", async (c) => c.json({ node: cfg.node, root: cfg.root, version: APP_VERSION, accessHeader: cfg.auth, watches: files.watches.size, readOnly: cfg.readOnly, sandbox: await sandboxSummary() }));
   // The jobs of this process (kept in the shared job file when there is one), the file routes, the folder sizes and the job list, all over the same jobs
   const jobs = makeAgentJobs(cfg);
   Object.assign(app, { jobs }); // (tests read a job's owner through it)

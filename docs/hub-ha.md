@@ -67,7 +67,10 @@ Use the `filedeck` database on the shared CloudNativePG cluster `pg-shared` in n
 The tenant template makes the tenant role the database owner (`.cluster`, `infra/databases/templates/databases.yaml:21`).
 Use `db-tenant-add --cloudwarden --split-owner` for FileDeck. The split separates the owner and migrator role from the non-owner runtime login.
 Preserve the existing default for other tenants.
-Only the migrator role can run DDL. Give the runtime login only the required table and sequence privileges, with database connect and schema usage.
+Only the migrator role can run DDL. Grant the runtime login database connect, FileDeck schema usage and the required object privileges.
+Revoke runtime access to the public schema. Keep the standard PostgreSQL catalogue access for the restricted runtime login.
+Startup checks the routine ACLs against the stock PostgreSQL 17 catalogue from the pinned test image.
+When you update the image, verify the routine ACL digest as an unprivileged login on a clean cluster.
 Give the runtime login no superuser, `CREATEROLE`, `CREATEDB` or membership in the owner or migrator role.
 
 Connect to the writable pooler with `sslmode=verify-full`. Verify the server CA and the pooler hostname against the certificate SANs.
@@ -87,7 +90,9 @@ Through the writable pooler as the FileDeck runtime login, check that `synchrono
 The tenant guard resets unsafe database and role overrides. It cannot detect per-transaction overrides (`infra/databases/README.md:360-366`).
 If FileDeck bypasses synchronous commit, correct the database or role default and remove unsafe transaction overrides before cutover.
 If standby membership or quorum is wrong, correct the cluster settings before cutover.
-Acknowledge logout and other auth changes only after the synchronous commit succeeds. Require proof that the promoted primary contains those commits. If the quorum cannot prove this, keep authentication closed.
+Acknowledge logout and other auth changes only after the synchronous commit succeeds.
+A cancelled replication wait returns a retryable error. Retry the requested change until PostgreSQL confirms a synchronous commit.
+A retry writes a WAL record even if the primary already applied the change. Require proof that the promoted primary contains those commits. If the quorum cannot prove this, keep authentication closed.
 
 > The default of 15 s made the switchover of 18 Nov 2026 19:51 UTC pause writes for 30.4 s, although CNPG switched in about 13 s.
 
@@ -99,6 +104,7 @@ Measure FileDeck recovery through the current pooler in the drain proof.
 | --- | --- |
 | `vault_entries` | Keep the entry ID primary key. Use a unique expression index on `coalesce(owner, ''), node, scope, path`. Index `(node, fid)`. Store ciphertext as `bytea`. |
 | `hub_identity`, `accounts`, `account_keys`, `sys_users`, `retired_accounts`, `hub_flags`, `source_grants`, `tailnet_links`, `sessions` | Preserve the stable hub ID, identity keys, links, grants and unique session hashes. Index session ownership and expiry. Preserve epoch and root expiry checks. |
+| `sharing_tokens` | Keep the digest, public ID, owner and epoch, node scope and expiry. Index expiry. |
 | `auth_challenges`, `rate_limits` | Use unique challenge IDs. Key limits by rule and subject. Give each reservation its own ID for refunds. |
 | `auth_changes`, reader cursors, root switches | Use commit-ordered change IDs and one durable cursor per hub. Keep the per-account switch allocator independent of session rows. |
 | `disk_cycle`, `disk_fs`, `disk_sample`, `disk_hour` | Keep the singleton cycle row. Keep filesystem IDs and the unique node, mountpoint and device key. Keep sample and hour compound keys, foreign keys and retention indexes. |
@@ -118,6 +124,8 @@ Condition a touch on an existing row, its current epoch and its unexpired idle a
 External system password changes or account disables do not raise the hub epoch. The runbook must explicitly revoke the account in FileDeck.
 Block new proofs during the external change, then bump the hub epoch and verify session and switch revocation on both hubs.
 [Sign-in](../server/src/auth/routes.ts#L324) · [Sessions](../server/src/auth/sessions.ts#L187) · [Account changes](../server/src/auth/admin-routes.ts#L356) · [System verification](../server/src/auth/system.ts#L52)
+
+The Postgres token store must serialise concurrent sharing token inserts for each owner. Use a row lock or advisory lock on the owner to enforce the per-owner limit.
 
 Allocate each change ID under a Postgres transaction lock that serialises auth changes through commit. A bare sequence can expose IDs out of commit order.
 Poll the writable primary even when notifications are available. Notifications only wake readers.
@@ -227,17 +235,41 @@ A two-second probe is a sampled measure. Keep request and edge logs to detect fa
 ### Cutover
 
 1. Rehearse both directions in staging. Measure backup, import and verification with production-sized data.
-2. Provision the tenant and schema. Warm the Postgres hubs for read-only checks. Keep production traffic on SQLite.
-3. Record the durable SQLite write fence. Continue serving reads. Return HTTP 503 with `Retry-After` for writes during the read-only window.
-4. Drain all SQLite write transactions. Make every old connection read-only. Verify that every writer observes the fence.
-5. Record the final write sequence. Use the SQLite backup API to take WAL-consistent snapshots of all five stores.
-6. Import the snapshots and active auth limits. Verify counts, checksums and vault decryption before the flip.
-7. Switch the Service to the Ready Postgres hubs. Publish the home DNS records. Verify that reads reach Postgres.
-8. Drain the SQLite hub. Confirm the flip before you enable Postgres production writes.
-9. Verify both hubs on distinct home nodes. Verify a signed-in read and a disposable write through the Service.
+2. Verify that the SQLite PV has reclaim policy `Retain`.
+3. Sync the SQLite deployment with `vault.persistence.protectFromPruning=true` before cutover.
+4. Verify that the live claim has `argocd.argoproj.io/sync-options: Prune=false,Delete=false`.
+5. Provision the tenant and schema. Warm the Postgres hubs for read-only checks. Keep production traffic on SQLite.
+6. Record the durable SQLite write fence. Continue serving reads. Return HTTP 503 with `Retry-After` for writes during the read-only window.
+7. Drain all SQLite write transactions. Make every old connection read-only. Verify that every writer observes the fence.
+8. Record the final write sequence. Use the SQLite backup API to take WAL-consistent snapshots of all five stores.
+9. Import the snapshots and active auth limits. Verify counts, checksums and vault decryption before the flip.
+10. Switch the Service to the Ready Postgres hubs. Publish the home DNS records. Verify that reads reach Postgres.
+11. Drain the SQLite hub. Confirm the flip before you enable Postgres production writes.
+12. Verify both hubs on distinct home nodes. Verify a signed-in read and a disposable write through the Service.
 
 The five stores are `vault.sqlite`, `auth.sqlite`, `disk-history.sqlite`, `jobs.sqlite` and `push.sqlite`.
-Keep the fence in durable cutover state. Check it before opening any SQLite writer, including after a restart. Missing or unknown fence state denies writes.
+Set `FILEDECK_SQLITE_FENCE_FILE` to the same file on the SQLite volume for every hub that can write to it.
+Complete the rollout with this setting before you start the cutover. Keep the state file and its companion lock in a protected directory.
+The controller publishes `sqlite-writable\n` or `fenced\n` by atomic replacement. Sync the replacement file and its parent directory.
+Missing or unknown state denies writes, including on restart.
+Keep both companion files at the same paths and inodes while any hub runs.
+The files are `<fence-file>.lock.sqlite` and `<fence-file>.lock.sqlite.writers`.
+The controller must pass the configured paths for all five stores to `sqliteWriteFence(file).drained(storeFiles)`.
+Require a successful result before you record the final write sequence.
+Every admitted writer holds the companion lock through commit or rollback. Each writable connection holds a shared lock on the writer registry until it closes.
+The controller must acquire both locks in exclusive mode before it confirms the drain.
+A hot rollback journal or any WAL with frames blocks the drain and fenced reads.
+A fenced reader opens the store in immutable mode after it acquires the writer registry lock in exclusive mode.
+Retry the read if a writer still holds the registry lock.
+Keep the database and sidecars together. Abort the cutover through the confirmed pre-flip abort procedure.
+After you confirm that SQLite can write again, recover any hot journal and run `PRAGMA wal_checkpoint(TRUNCATE)` on each store with retained WAL frames.
+Require a successful checkpoint with no busy readers. Then close the recovery connections, publish the fence again and repeat the drain.
+Use immutable source connections for the SQLite backup API.
+Record a SHA-256 digest for each database and each present `-wal`, `-shm` and `-journal` file at the final snapshot.
+Record absent files and verify that the digests and file presence stay the same during the fence.
+Hub file jobs retain the lock until the admitted agent mutation returns and SQLite records its checkpoint.
+Jobs pause before the next agent request when the fence closes. The controller reports a pending drain while that work or its checkpoint remains active.
+Use a volume with working SQLite file locks. Restart any hub started in read-only mode after a confirmed return to SQLite writes.
 Cover startup migrations and bootstrap, vault handover, background jobs, sampling, Web Push and maintenance. Apply the fence at the store boundary as well as request admission.
 Signed-in reads can touch sessions or delete invalid sessions. A system epoch lookup can insert a row, and a vault read can purge expired entries.
 During the window, use read-only validity and expiry checks with no deferred write. Make a missing system epoch read side-effect free.
@@ -316,11 +348,16 @@ Switch the Service and DNS to the Ready SQLite hub. Confirm the reverse flip bef
 Use one PR per item. Agree on the store interfaces and schema before the store PRs integrate.
 The file list includes proposed new paths.
 
+The chart blocks Postgres mode until the server supports it.
+After items 2 to 5 pass the warm readiness checks, set `$postgresServerSupported` in the chart helper to `true`.
+Set the minimum chart app version and hub image tag to the first supported server version.
+The warm readiness check must verify the writable pooler and the required schema.
+
 | Item | Files | Dependency |
 | --- | --- | --- |
 | 1. Store interface, Postgres schema and migrator | `server/src/hub-store/`, `server/src/config.ts`, `server/src/hub.ts` (store selection), `server/src/readonly.ts`, `server/package.json`, `package-lock.json` | None. Define backend selection and the read-only guard for cutover. |
 | 2. Vault store | `server/src/vault.ts`, `server/src/vault-proxy.ts`, `server/test/vault.test.ts` | Item 1 store contract and vault schema. |
-| 3. Auth store (accounts, sessions, challenges and rate limits) | `server/src/auth/`, `server/test/auth-*.test.ts` | Item 1 store contract and auth schema. |
+| 3. Auth store (accounts, sessions, challenges and rate limits) | `server/src/auth/`, `server/test/auth-*.test.ts` | Item 1 store contract and auth schema. Implement the account mutation, bootstrap and owner token limits. Test concurrent token insertion. |
 | 4. Disk history store and advisory-lock sampler | `server/src/disk-history.ts`, `server/src/hub.ts` (sampler start and stop), `server/test/disk-history.test.ts` | Item 1 store contract and history schema. |
 | 5. Jobs and push stores | `server/src/job-store.ts`, `server/src/ops-queue.ts`, `server/src/push/`, `server/test/job-store.test.ts`, `server/test/push-*.test.ts` | Item 1 store contract and job and push schemas. |
 | 6. Chart replicas, anti-affinity, PDB, probes and no PVC in Postgres mode | `k8s/values.yaml`, `k8s/templates/hub.yaml`, `k8s/templates/hub-pdb.yaml`, `k8s/templates/vault-pvc.yaml`, `scripts/check-chart-render.sh` | Item 1 configuration contract. Coordinates probe and drain behaviour with item 7. |

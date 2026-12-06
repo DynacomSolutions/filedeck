@@ -11,9 +11,12 @@ import type { SourceConfig } from "./sources/types.ts";
 import { parseSizeGauges } from "./size-gauges.ts";
 import type { DiskHistoryConfig } from "./disk-history-types.ts";
 import { DEFAULT_SIZE_EXCLUDE, parseSizeExclude } from "./size-exclude.ts";
+import { PostgresConnection, readPostgresFile, type HubStoreConfig } from "./hub-store/settings.ts";
 
 export interface Config {
   mode: "agent" | "hub";
+  hubStore?: HubStoreConfig;
+  sqliteFenceFile?: string;
   host: string | undefined;
   port: number;
   hubMetricsPort?: number;
@@ -265,6 +268,30 @@ function readSecret(env: NodeJS.ProcessEnv, name: string): string | undefined {
   return undefined;
 }
 
+export function loadPostgresConnection(env: NodeJS.ProcessEnv, key = "FILEDECK_POSTGRES_URL"): PostgresConnection {
+  if (env[key] !== undefined && env[`${key}_FILE`] !== undefined) {
+    throw new Error(`Set only one of ${key} and ${key}_FILE`);
+  }
+  let url = env[key];
+  const file = env[`${key}_FILE`];
+  if (file !== undefined) {
+    try {
+      url = readPostgresFile(file, true).toString("utf8").trim();
+    } catch {
+      throw new Error(`${key}_FILE must be a private regular file owned by root or the hub user`);
+    }
+  }
+  return new PostgresConnection(url, env.FILEDECK_POSTGRES_CA_FILE, key);
+}
+
+function hubStoreSettings(env: NodeJS.ProcessEnv): HubStoreConfig {
+  switch (env.FILEDECK_HUB_STORE ?? "sqlite") {
+    case "sqlite": return { kind: "sqlite" };
+    case "postgres": return { kind: "postgres", connection: loadPostgresConnection(env) };
+    default: throw new Error("FILEDECK_HUB_STORE must be sqlite or postgres");
+  }
+}
+
 /**
  * Mount table of the host. /proc/mounts is /proc/self/mounts, so under a host root mounted in a container it would be the
  * container's own table; PID 1 of the host's mount namespace is what we want.
@@ -406,6 +433,10 @@ function debugSwitch(v: string | undefined): boolean {
 export function loadConfig(env = process.env): Config {
   const vaultFile = env.FILEDECK_VAULT_FILE ?? "/var/lib/filedeck-vault/vault.sqlite";
   const mode = env.FILEDECK_MODE === "hub" ? "hub" : "agent";
+  const sqliteFenceFile = mode === "hub" ? env.FILEDECK_SQLITE_FENCE_FILE : undefined;
+  if (sqliteFenceFile !== undefined && !path.isAbsolute(sqliteFenceFile)) {
+    throw new Error("FILEDECK_SQLITE_FENCE_FILE must be an absolute path");
+  }
   const root = (env.FILEDECK_ROOT ?? "/host").replace(/\/+$/, "") || "/";
   const port = Number(env.PORT ?? 8080);
   const hubMetricsPort = mode === "hub" && env.FILEDECK_HUB_METRICS_PORT
@@ -425,6 +456,8 @@ export function loadConfig(env = process.env): Config {
   if (!Number.isInteger(mcpSessionsPerGrant) || mcpSessionsPerGrant < 1 || mcpSessionsPerGrant > 256) throw new Error("FILEDECK_MCP_SESSIONS_PER_GRANT must be between 1 and 256");
   return {
     mode,
+    hubStore: mode === "hub" ? hubStoreSettings(env) : undefined,
+    sqliteFenceFile,
     host: env.FILEDECK_HOST || undefined,
     port,
     hubMetricsPort,

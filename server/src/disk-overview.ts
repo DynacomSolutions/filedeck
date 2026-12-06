@@ -1,9 +1,9 @@
 import type { DiskHistoryStore } from "./disk-history.ts";
 import { readCapacities } from "./disk-history.ts";
-import type { DiskOverviewSources } from "./disk-overview-sources.ts";
 import { DISK_ACCESS_HEADER, type DiskHistoryConfig } from "./disk-history-types.ts";
 import { isDataMount } from "./mounts.ts";
 import { cleanVirtual } from "./paths.ts";
+import type { DiskOverviewSources } from "./disk-overview-sources.ts";
 import { mountInGrants, type Grant } from "./grant-guard.ts";
 
 export interface DiskConsumer {
@@ -28,12 +28,37 @@ type AgentCall = (node: string, rest: string, init: RequestInit) => Promise<Resp
 
 export const DISK_OVERVIEW_BYTES = 2 * 1024 * 1024;
 const MAX_MOUNTS = 64;
+const MAX_HISTORY_MOUNTS = 512;
 const MAX_AGENT_CALLS = 8;
+const NODE_TIMEOUT_MS = 8_000;
+const QUEUE_TIMEOUT_MS = 16_000;
 const CONSUMER_BYTES = 128 * 1024;
 const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 
-type DiskAccess = "system" | ((node: string) => Grant[]);
-const accessUnavailable = "access check not available";
+type DiskRead = "mounts" | "stat" | "du" | "consumers" | "groups";
+
+export function diskAccess(systemNeedsCheck = false, grants?: Grant[], restrictGroups = false) {
+  const allowsPath = (path: unknown): path is string => canonicalDiskPath(path) && (!grants || mountInGrants(path, grants));
+  const folderOnly = grants !== undefined && !allowsPath("/");
+  const checkGroupView = systemNeedsCheck || folderOnly || restrictGroups;
+  return {
+    allowsPath,
+    folderOnly,
+    // Cleanup events and Mac metrics cover the whole node: only a caller who may read all of it sees them.
+    canReadWholeNode: !systemNeedsCheck && !folderOnly,
+    checkHistoryPath: systemNeedsCheck,
+    checkGroupView,
+    accepts(read: DiskRead, response: Response): boolean {
+      const needsHeader = systemNeedsCheck || ((read === "stat" || read === "du") && folderOnly)
+        || (read === "consumers" && grants !== undefined) || (read === "groups" && checkGroupView);
+      return !needsHeader || response.headers.get(DISK_ACCESS_HEADER) === "1";
+    },
+  };
+}
+
+type DiskAccess = ReturnType<typeof diskAccess>;
+export const DISK_ACCESS_PENDING = "agent upgrade pending";
+const consumersUnavailable = "consumers not available for this account";
 
 export function canonicalDiskPath(value: unknown): value is string {
   if (typeof value !== "string") return false;
@@ -42,6 +67,70 @@ export function canonicalDiskPath(value: unknown): value is string {
   } catch {
     return false;
   }
+}
+
+/** The most bytes the hub buffers from one agent reply that it must filter (folder size rows, mounts). */
+export const AGENT_REPLY_LIMIT_BYTES = 8 * 1024 * 1024;
+
+export class AgentReplyTooLarge extends Error {
+  constructor(readonly limit: number) {
+    super(`agent reply is larger than ${limit} bytes`);
+  }
+}
+
+/** Read a JSON reply, never holding more than `limit` bytes. Past the limit the upstream body is cancelled. */
+export async function readLimitedJson(res: Response, limit = AGENT_REPLY_LIMIT_BYTES): Promise<unknown> {
+  const declared = Number(res.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > limit) {
+    void res.body?.cancel().catch(() => undefined);
+    throw new AgentReplyTooLarge(limit);
+  }
+  const reader = res.body?.getReader();
+  if (!reader) return JSON.parse("");
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > limit) {
+        void reader.cancel().catch(() => undefined);
+        throw new AgentReplyTooLarge(limit);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+}
+
+/** Keep only rows in the folder grant, and omit mount names outside the grant. */
+export function restrictDuRows(body: unknown, ranked: boolean, access: DiskAccess) {
+  const data = body as {
+    path?: unknown;
+    entries?: { path: string; mount?: string }[];
+    children?: DiskConsumer[];
+    largestChildChildren?: DiskConsumer[];
+    error?: unknown;
+  } | null;
+  if (ranked) {
+    if (!Array.isArray(data?.children) || !Array.isArray(data.largestChildChildren)) return;
+    const children = data.children.filter((row) => access.allowsPath(row?.path));
+    return {
+      ...data, children,
+      largestChildChildren: children.length && children[0] === data.children[0]
+        ? data.largestChildChildren.filter((row) => access.allowsPath(row?.path)) : [],
+    };
+  }
+  if (!access.allowsPath(data?.path) || !Array.isArray(data?.entries)) return;
+  const entries = data.entries.filter((row) => access.allowsPath(row?.path)).map((row) => {
+    if (row.mount === undefined || access.allowsPath(row.mount)) return row;
+    const { mount: _mount, ...entry } = row;
+    return entry;
+  });
+  return { ...data, entries, ...(data.error === undefined ? {} : { error: "stored sizes unavailable" }) };
 }
 
 // Fetch can complete at the headers. Keep the deadline active until parsing finishes.
@@ -95,6 +184,8 @@ const emptyHistory: History = {
 };
 const unavailable: DiskConsumers = { state: "unavailable", children: [], largestChildChildren: [], truncated: false };
 
+// Later sources can supply these fields without changing the overview route.
+
 export function diskState(percent: number | null, hasHistory: boolean, cfg: DiskHistoryConfig) {
   if (percent === null || !hasHistory) return "no data";
   if (percent >= cfg.highPercent) return "red";
@@ -122,19 +213,19 @@ function consumerRows(rows: unknown[], parent: string, allowed: (path: string) =
 }
 
 async function readConsumers(
-  call: AgentCall, node: string, mount: Mount, signal: AbortSignal, checkAgent: boolean, allowed: (path: string) => boolean,
+  call: AgentCall, node: string, mount: Mount, signal: AbortSignal, access: DiskAccess,
 ): Promise<{ consumers: DiskConsumers; error?: string }> {
   try {
     const query = new URLSearchParams({ path: mount.mountpoint, depth: "0", cachedOnly: "1", topConsumers: "1" });
     return await agentRequest(signal, async () => {
       const res = await call(node, "/api/du?" + query, { signal });
+      if (!access.accepts("consumers", res)) {
+        cancelBody(res);
+        return { consumers: unavailable, error: access.checkHistoryPath ? DISK_ACCESS_PENDING : consumersUnavailable };
+      }
       if (!res.ok || res.status === 204) {
         cancelBody(res);
         return { consumers: unavailable, ...(res.status >= 500 ? { error: "stored sizes unavailable for one or more mounts" } : {}) };
-      }
-      if (checkAgent && res.headers.get(DISK_ACCESS_HEADER) !== "1") {
-        cancelBody(res);
-        return { consumers: unavailable, error: accessUnavailable };
       }
       const body = await boundedJSON(res, CONSUMER_BYTES, signal) as DiskConsumers;
       if (body?.state === "unavailable") return { consumers: unavailable, error: "stored sizes unavailable for one or more mounts" };
@@ -143,12 +234,12 @@ async function readConsumers(
           !Array.isArray(body.largestChildChildren) || body.largestChildChildren.length > 15 ||
           typeof body.truncated !== "boolean") throw new Error("invalid stored sizes answer");
       if (body.state === "not stored yet") return { consumers: { ...unavailable, state: body.state } };
-      const children = consumerRows(body.children, mount.mountpoint, allowed);
+      const children = consumerRows(body.children, mount.mountpoint, access.allowsPath);
       const largest = children[0];
       return { consumers: {
         state: body.state, children, truncated: body.truncated,
         largestChildChildren: largest && largest.path === body.children[0]?.path
-          ? consumerRows(body.largestChildChildren, largest.path, allowed) : [],
+          ? consumerRows(body.largestChildChildren, largest.path, access.allowsPath) : [],
       } };
     });
   } catch {
@@ -158,22 +249,40 @@ async function readConsumers(
 
 async function readNode(
   node: string, at: number, cfg: DiskHistoryConfig, store: DiskHistoryStore, call: AgentCall, signal: AbortSignal,
-  access: DiskAccess | undefined, rowBudget: number,
+  access: DiskAccess, rowBudget: number, historyBudget: { remaining: number }, sources?: DiskOverviewSources,
 ) {
-  const missing = { node, state: "no data" as const, mounts: [] };
-  const grants = typeof access === "function" ? access(node) : undefined;
-  const allowed = (path: string) => !grants || mountInGrants(path, grants);
-  const checkAgent = access === "system";
+  // Only a whole-node caller gets sources. Others get no events and no mac field, with no error.
+  // The source reads start now and run beside the agent reads.
+  const whole = access.canReadWholeNode;
+  const isMac = node === "macbook-m3-max";
+  const extras = Promise.all([
+    whole && isMac ? sources?.macMetrics(at, signal) : undefined,
+    whole ? sources?.cleanupEvents(node, at, signal, call) : undefined,
+  ]);
+  const storage = await readStorage(node, at, cfg, store, call, signal, access, rowBudget, historyBudget);
+  const [mac, cleanup] = await extras;
+  return { node, cleanup: cleanup ?? [], ...(whole && isMac ? { mac: mac ?? null } : {}), ...storage };
+}
+
+async function readStorage(
+  node: string, at: number, cfg: DiskHistoryConfig, store: DiskHistoryStore, call: AgentCall, signal: AbortSignal,
+  access: DiskAccess, rowBudget: number, historyBudget: { remaining: number },
+) {
+  const missing = { state: "no data" as const, mounts: [] };
   let mounts: Mount[];
   try {
     const result = await agentRequest(signal, async () => {
       const res = await call(node, "/api/mounts?all=1", { headers: { "accept-encoding": "identity" }, signal });
-      if (!res.ok || (checkAgent && res.headers.get(DISK_ACCESS_HEADER) !== "1")) {
+      if (!access.accepts("mounts", res)) {
         cancelBody(res);
-        return { error: res.ok ? accessUnavailable : res.status >= 500 ? "agent unavailable" : "mounts unavailable" };
+        return { error: DISK_ACCESS_PENDING };
+      }
+      if (!res.ok) {
+        cancelBody(res);
+        return { error: res.status >= 500 ? "agent unavailable" : "mounts unavailable" };
       }
       const rows = readCapacities(await boundedJSON(res, DISK_OVERVIEW_BYTES, signal));
-      return { mounts: rows.filter((m) => isDataMount(m) && canonicalDiskPath(m.mountpoint) && allowed(m.mountpoint)) };
+      return { mounts: rows.filter((m) => isDataMount(m) && access.allowsPath(m.mountpoint)) };
     });
     if (!result.mounts) return { ...missing, error: result.error };
     mounts = result.mounts;
@@ -184,27 +293,35 @@ async function readNode(
   for (const mount of mounts) if (!distinct.has(mount.mountpoint)) distinct.set(mount.mountpoint, mount);
   const overview = [];
   const errors = new Set<string>();
-  let omittedMounts = 0;
-  let considered = 0;
-  for (const mount of distinct.values()) {
+  const limited = [...distinct.values()].slice(0, MAX_MOUNTS);
+  const withCapacity = limited.filter((mount) => !mount.unreachable && mount.total > 0);
+  // Reserve only the mounts this node can query. No await separates the read and update.
+  const historyMounts = withCapacity.slice(0, historyBudget.remaining);
+  historyBudget.remaining -= historyMounts.length;
+  const histories = new Map<string, History>();
+  try {
+    const values = store.overviewHistories(node, historyMounts, at);
+    historyMounts.forEach((mount, i) => histories.set(mount.mountpoint, values[i]!));
+    if (historyMounts.length < withCapacity.length) errors.add("disk history limit reached");
+  } catch {
+    errors.add("disk history unavailable for one or more mounts");
+  }
+  let omittedMounts = distinct.size - limited.length;
+  for (const [index, mount] of limited.entries()) {
     if (signal.aborted) {
       errors.add("agent request timed out");
-      omittedMounts += distinct.size - considered;
+      omittedMounts += limited.length - index;
       break;
     }
-    if (considered++ >= MAX_MOUNTS) {
-      omittedMounts += distinct.size - considered + 1;
-      break;
-    }
-    if (checkAgent) {
+    if (access.checkHistoryPath) {
       try {
         const res = await agentRequest(signal, () => call(node, "/api/fs/stat?" + new URLSearchParams({ path: mount.mountpoint }), { signal }));
         cancelBody(res);
+        if (!access.accepts("stat", res)) return { ...missing, error: DISK_ACCESS_PENDING };
         if (!res.ok) {
           if (res.status >= 500) errors.add("mount access unavailable");
           continue;
         }
-        if (res.headers.get(DISK_ACCESS_HEADER) !== "1") return { ...missing, error: accessUnavailable };
       } catch {
         errors.add(signal.aborted ? "agent request timed out" : "mount access unavailable");
         continue;
@@ -212,16 +329,9 @@ async function readNode(
     }
     const hasCapacity = !mount.unreachable && mount.total > 0;
     const percent = hasCapacity ? mount.used / mount.total * 100 : null;
-    let history = emptyHistory;
-    if (hasCapacity) {
-      try {
-        history = store.overviewHistory(node, mount, at);
-      } catch {
-        errors.add("disk history unavailable for one or more mounts");
-      }
-    }
-    const result = hasCapacity ? await readConsumers(call, node, mount, signal, checkAgent, allowed) : undefined;
-    if (result?.error === accessUnavailable) return { ...missing, error: accessUnavailable };
+    const history = histories.get(mount.mountpoint) ?? emptyHistory;
+    const result = hasCapacity ? await readConsumers(call, node, mount, signal, access) : undefined;
+    if (result?.error === DISK_ACCESS_PENDING) return { ...missing, error: DISK_ACCESS_PENDING };
     if (result?.error) errors.add(result.error);
     const { alert, day, week } = history;
     const row = {
@@ -241,40 +351,15 @@ async function readNode(
     rowBudget -= bytes;
   }
   return {
-    node, mounts: overview,
+    mounts: overview,
     state: overview.some((m) => m.state !== "no data") ? "ok" as const : "no data" as const,
     ...(errors.size ? { error: [...errors].join(", ") } : {}),
     ...(omittedMounts ? { omittedMounts } : {}),
   };
 }
 
-async function addSources(
-  storage: ReturnType<typeof readNode>, node: string, at: number, rowBudget: number,
-  signal: AbortSignal, sources?: DiskOverviewSources, cleanupCall?: AgentCall,
-) {
-  const isMac = node === "macbook-m3-max";
-  const [data, mac, events] = await Promise.all([
-    storage,
-    isMac ? sources?.macMetrics(at, signal) : undefined,
-    cleanupCall ? sources?.cleanupEvents(node, at, signal, cleanupCall) : undefined,
-  ]);
-
-  // The node envelope reserves space for empty fields and short error messages.
-  let remaining = rowBudget - data.mounts.reduce((bytes, mount) => bytes + jsonBytes(mount) + 1, 0);
-  const metrics = mac && jsonBytes(mac) > remaining ? { error: "metrics exceed the overview limit" } : mac;
-  if (metrics && !("error" in metrics)) remaining -= jsonBytes(metrics);
-  const cleanup = [];
-  for (const entry of events ?? []) {
-    remaining -= jsonBytes(entry) + 1;
-    if (remaining < 0) break;
-    cleanup.push(entry);
-  }
-  return { ...data, cleanup, ...(isMac ? { mac: metrics ?? null } : {}) };
-}
-
 export async function diskOverview(
-  nodes: readonly string[], at: number, cfg: DiskHistoryConfig, store: DiskHistoryStore, call: AgentCall, signal: AbortSignal, access?: DiskAccess,
-  sources?: DiskOverviewSources, includeCleanup = true,
+  nodes: readonly string[], at: number, cfg: DiskHistoryConfig, store: DiskHistoryStore, call: AgentCall, signal: AbortSignal, accessOf: (node: string) => DiskAccess = () => diskAccess(), sources?: DiskOverviewSources,
 ) {
   // Reserve space for the envelope and each node's status, errors and omission count.
   const selected: string[] = [];
@@ -286,18 +371,29 @@ export async function diskOverview(
     budget -= bytes;
   }
   const rowBudget = Math.floor(budget / Math.max(1, selected.length));
-  const results: Awaited<ReturnType<typeof addSources>>[] = [];
+  const historyBudget = { remaining: MAX_HISTORY_MOUNTS };
+  const results: Awaited<ReturnType<typeof readNode>>[] = [];
   let next = 0;
-  // Each node can make a cleanup call while its mount request runs.
-  const workerLimit = includeCleanup && sources?.agentCleanupEnabled ? MAX_AGENT_CALLS / 2 : MAX_AGENT_CALLS;
-  await Promise.all(Array.from({ length: Math.min(workerLimit, selected.length) }, async () => {
-    while (next < selected.length) {
-      const i = next++;
-      const node = selected[i]!;
-      const storage = readNode(node, at, cfg, store, call, signal, access, rowBudget);
-      results[i] = await addSources(storage, node, at, rowBudget, signal, sources, includeCleanup ? call : undefined);
-    }
-  }));
-  const omittedNodes = nodes.length - selected.length;
+  // Stop starting nodes at the queue deadline. Each started node gets its full allowance.
+  let queueExpired = false;
+  const queueTimer = setTimeout(() => { queueExpired = true; }, QUEUE_TIMEOUT_MS);
+  try {
+    await Promise.all(Array.from({ length: Math.min(MAX_AGENT_CALLS, selected.length) }, async () => {
+      while (!queueExpired && !signal.aborted && next < selected.length) {
+        const i = next++;
+        const timeout = new AbortController();
+        const timer = setTimeout(() => timeout.abort(), NODE_TIMEOUT_MS);
+        try {
+          results[i] = await readNode(selected[i]!, at, cfg, store, call,
+            AbortSignal.any([signal, timeout.signal]), accessOf(selected[i]!), rowBudget, historyBudget, sources);
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+    }));
+  } finally {
+    clearTimeout(queueTimer);
+  }
+  const omittedNodes = nodes.length - next;
   return { at, nodes: results, ...(omittedNodes ? { omittedNodes } : {}) };
 }

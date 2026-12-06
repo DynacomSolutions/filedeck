@@ -48,6 +48,27 @@ test("nodes, du, list and stat", async (t) => {
   assert.match(missing.content[0]!.text!, /^not found/);
 });
 
+test("MCP du requires agent confirmation and stays inside the account grant", async (t) => {
+  const b = await boot({ auth: true, account: "reader", admin: false });
+  t.after(() => b.close());
+  b.hub.auth!.accounts.update("reader", { nodes: { n: { runAs: "svc", grants: [{ path: "/data", write: false }] } } });
+  const c = await b.connect();
+  b.agent.state.duAccess = undefined;
+  const unconfirmed = await call(c, "filedeck_du", { node: "n", path: "/data" });
+  assert.equal(unconfirmed.isError, true);
+  assert.match(unconfirmed.content[0]!.text!, /agent upgrade pending/);
+
+  const before = b.agent.state.hits.get("/api/du");
+  const outside = await call(c, "filedeck_du", { node: "n", path: "/private" });
+  assert.equal(outside.isError, true);
+  assert.match(outside.content[0]!.text!, /^forbidden/);
+  assert.equal(b.agent.state.hits.get("/api/du"), before);
+
+  b.agent.state.duAccess = "1";
+  const confirmed = await call(c, "filedeck_du", { node: "n", path: "/data" });
+  assert.deepEqual(confirmed.structuredContent?.entries.map((row: { path: string }) => row.path), ["/data", "/data/a"]);
+});
+
 test("scan status, node status, jobs and storage groups", async (t) => {
   const b = await boot();
   t.after(() => b.close());

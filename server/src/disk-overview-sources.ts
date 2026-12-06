@@ -168,10 +168,6 @@ export class DiskOverviewSources {
     private readonly fetchQuery: typeof fetch = fetch,
   ) {}
 
-  get agentCleanupEnabled(): boolean {
-    return this.cfg.diskAgentCleanup === true;
-  }
-
   private async query(url: URL, signal: AbortSignal) {
     signal.throwIfAborted();
     return this.queries.run(async () => readText(await this.fetchQuery(url, { signal, redirect: "error" })), signal);

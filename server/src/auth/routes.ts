@@ -204,7 +204,7 @@ export function registerAuth(app: Hono, deps: AuthDeps): void {
         return b === "unavailable" ? "unavailable" : undefined;
       }
       if (b !== "ok") {
-        sessions.destroy(raw);
+        deps.db.optionalWrite(() => sessions.destroy(raw));
         setAuditTailnet(c, { ...part, reason: b.reason });
         markSessionEnded(c); // a read is not audited otherwise
         return undefined;

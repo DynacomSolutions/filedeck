@@ -5,6 +5,7 @@ import type { JobRow, JobStore } from "./job-store.ts";
 import { ChildListError, listChildren } from "./child-list.ts";
 import { asOwner, ownerFrom, seesJob } from "./auth/job-owner.ts";
 import type { Identity } from "./auth/identity.ts";
+import { SqliteWriteUnavailable, type SqliteOperation, type SqliteStoreAccess } from "./hub-store/sqlite-fence.ts";
 
 /**
  * Hub-side queue for bulk file operations (copy, move, trash, delete, folder-diff sync).
@@ -67,6 +68,12 @@ export interface OpView {
   createdAt: number;
   startedAt?: number;
   finishedAt?: number;
+}
+
+class FencedUpload extends Error {
+  constructor() {
+    super("Storage cutover stopped the paused upload. Retry after cutover.");
+  }
 }
 
 export class OpError extends Error {
@@ -141,6 +148,9 @@ interface Job {
   wasWaiting?: boolean;
   /** the spec is in the store */
   specStored?: boolean;
+  operation?: SqliteOperation;
+  uploading?: boolean;
+  fencePaused?: boolean;
 }
 
 /**
@@ -209,6 +219,7 @@ export interface OpQueueDeps {
   keep?: number;
   /** a store shared with the other hub pod of a rollout: jobs survive a restart. leaseMs: how long a silent owner keeps its jobs */
   shared?: { store: JobStore; leaseMs?: number; tickMs?: number };
+  access?: SqliteStoreAccess;
 }
 
 export class OpQueue {
@@ -231,13 +242,13 @@ export class OpQueue {
   /** Start the shared-store tick. It stops itself when this process has no job and the store holds no live row (`working`), and the next job starts it again. */
   private arm() {
     const sh = this.d.shared;
-    if (!sh || this.beatTimer || this.stopping) return;
+    if ((!sh && !this.d.access) || this.beatTimer || this.stopping) return;
     this.beatTimer = setInterval(() => {
       this.tick();
       if (this.working()) return;
       clearInterval(this.beatTimer);
       this.beatTimer = undefined;
-    }, sh.tickMs ?? 1000);
+    }, sh?.tickMs ?? 1000);
     this.beatTimer.unref();
   }
 
@@ -245,14 +256,21 @@ export class OpQueue {
   private working(): boolean {
     if (this.pendingCancels.size) return true;
     for (const j of this.jobs.values()) if (live(j.state) || j.dirty) return true;
-    return this.d.shared!.store.liveCount(SCOPE) !== 0;
+    return (this.d.shared?.store.liveCount(SCOPE) ?? 0) !== 0;
   }
 
   create(spec: OpSpec, owner?: Identity): OpView {
     const job = this.build(spec, randomUUID(), Date.now());
     job.user = owner;
     this.jobs.set(job.id, job);
-    this.save(job);
+    try {
+      if (!this.writable()) throw new SqliteWriteUnavailable();
+      this.save(job, true, true);
+    } catch (error) {
+      this.jobs.delete(job.id);
+      throw error;
+    }
+    this.arm();
     this.prune();
     this.pump();
     return this.view(job, false);
@@ -291,7 +309,10 @@ export class OpQueue {
   }
 
   private view(j: Job, withItems: boolean): OpView {
-    const state: OpState = j.state === "running" ? (j.waiting ? "waiting" : j.paused ? "paused" : "running") : j.state === "queued" && j.paused ? "paused" : j.state;
+    let state: OpState = j.state;
+    if (j.fencePaused && live(j.state)) state = "paused";
+    else if (j.state === "running" && j.waiting) state = "waiting";
+    else if (j.paused && live(j.state)) state = "paused";
     const v: OpView = {
       id: j.id,
       kind: "ops",
@@ -504,14 +525,14 @@ export class OpQueue {
   }
 
   /** Write the job through. Per-item updates (force=false) of a big job are coalesced to one write per 250 ms; the tick flushes the rest. */
-  private save(j: Job, force = true) {
+  private save(j: Job, force = true, reportFence = false): boolean {
     const sh = this.d.shared;
-    if (!sh || j.lost) return;
+    if (!sh || j.lost) return true;
     this.arm();
     const now = Date.now();
     if (!force && j.items.length > FINISHED_ITEMS && now - j.savedAt < 250) {
       j.dirty = true;
-      return;
+      return false;
     }
     j.savedAt = now;
     const fin = j.finishedAt !== undefined;
@@ -522,15 +543,23 @@ export class OpQueue {
       // over the cap the job is stored without its spec: it shows up, but a restart fails it instead of resuming it
       params = sh.store.paramsBytes(SCOPE) + spec.length > MAX_PARAMS_BYTES ? null : spec;
     }
-    const ok = sh.store.put({
-      id: j.id, scope: SCOPE, kind: "ops", title: j.title, params, view: this.stored(j),
-      state: j.state, owner: this.me, beat: now, created_at: j.createdAt, finished_at: j.finishedAt ?? null,
-      user: j.user ? JSON.stringify(j.user) : null,
-    });
+    let ok: boolean;
+    try {
+      ok = sh.store.put({
+        id: j.id, scope: SCOPE, kind: "ops", title: j.title, params, view: this.stored(j),
+        state: j.state, owner: this.me, beat: now, created_at: j.createdAt, finished_at: j.finishedAt ?? null,
+        user: j.user ? JSON.stringify(j.user) : null,
+      });
+    } catch (error) {
+      if (!(error instanceof SqliteWriteUnavailable) || reportFence) throw error;
+      j.dirty = true;
+      return false;
+    }
     if (ok && !fin && params !== null) j.specStored = true;
     j.dirty = !ok;
     const row = ok ? undefined : sh.store.get(j.id, SCOPE);
     if (row && row.owner !== this.me) this.drop(j);
+    return ok;
   }
 
   /** Another hub owns the job now: forget it here (the running code stops at its next checkpoint). */
@@ -541,8 +570,17 @@ export class OpQueue {
 
   /** One heartbeat round. A busy database only skips it; nothing here waits. */
   tick() {
+    if (this.stopping) return;
+    if (!this.writable()) {
+      for (const j of this.jobs.values()) {
+        if (!j.paused || !j.uploading || !j.operation || j.abort.signal.aborted) continue;
+        j.abort.abort(new FencedUpload());
+        j.gate?.open();
+      }
+      return;
+    }
     const sh = this.d.shared;
-    if (!sh || this.stopping) return;
+    if (!sh) return;
     try {
       if (this.pendingCancels.size > 0) this.retryCancels(sh);
       const now = Date.now();
@@ -567,6 +605,7 @@ export class OpQueue {
         if (this.jobs.has(r.id)) continue;
         if (sh.store.claim(r.id, r.owner, r.beat, this.me, now)) this.adopt(r);
       }
+      this.pump();
     } catch {
       /* try again next tick */
     }
@@ -643,7 +682,7 @@ export class OpQueue {
   }
 
   private pump() {
-    if (this.stopping) return;
+    if (this.stopping || !this.writable()) return;
     for (const j of this.jobs.values()) {
       if (this.running >= (this.d.concurrency ?? 2) || this.slotWaiters.length) return; // a resumed job goes first
       if (j.state !== "queued" || j.paused) continue; // a job paused before it started waits without a slot
@@ -656,21 +695,32 @@ export class OpQueue {
       void asOwner(j.user, () => this.exec(j))
         .catch((e) => {
           if (this.stopping || j.lost) return; // interrupted or taken over: the job is not finished, so it is not recorded as canceled
-          if (j.abort.signal.aborted || e instanceof Aborted) j.state = "canceled";
+          const reason: unknown = j.abort.signal.reason;
+          if (reason instanceof FencedUpload) {
+            j.state = "failed";
+            j.error = reason.message;
+          } else if (j.abort.signal.aborted || e instanceof Aborted) j.state = "canceled";
           else {
             j.state = "failed";
             j.error = e instanceof OpError ? e.message : "operation failed";
           }
         })
-        .finally(() => {
-          j.closed = true;
-          this.release(j);
-          if ((this.stopping || j.lost) && live(j.state)) return;
-          j.finishedAt = Date.now();
-          j.progress.current = "";
-          this.save(j);
-          this.prune();
-          this.pump();
+        .finally(async () => {
+          try {
+            if ((this.stopping || j.lost) && live(j.state)) {
+              await this.flushOperation(j);
+              return;
+            }
+            j.finishedAt = Date.now();
+            j.progress.current = "";
+            if (j.operation) await this.flushOperation(j);
+            else this.save(j);
+            this.prune();
+          } finally {
+            j.closed = true;
+            this.release(j);
+            this.pump();
+          }
         });
     }
   }
@@ -760,17 +810,80 @@ export class OpQueue {
     }
   }
 
-  private target(node: string): Target {
+  private writable(): boolean {
+    const access = this.d.access;
+    return !access || (!access.readOnly && access.admission.allowsWrites());
+  }
+
+  private async flushOperation(j: Job) {
+    const operation = j.operation;
+    if (!operation) return;
+    if (live(j.state) && !this.writable()) j.fencePaused = true;
+    // Keep drain pending if the result cannot yet be saved.
+    await this.saveCheckpoint(j, operation);
+    operation.release();
+    j.operation = undefined;
+  }
+
+  private async saveCheckpoint(j: Job, operation: SqliteOperation) {
+    while (!operation.checkpoint(() => this.save(j, true, true))) await sleep(100);
+  }
+
+  private async checkFence(j: Job) {
+    if (this.writable()) {
+      j.fencePaused = false;
+      return;
+    }
+    j.fencePaused = true;
+    await this.flushOperation(j);
+    this.release(j);
+    while (!this.writable()) {
+      if (j.abort.signal.aborted || j.lost || this.stopping) throw new Aborted();
+      await sleep(100);
+    }
+    await this.acquire(j);
+    j.fencePaused = false;
+  }
+
+  private target(j: Job, node: string): Target {
     const t = this.d.agents.get(node);
     if (!t) throw new OpError(404, `unknown node ${node}`);
     // a connection failure is reported by node name; the address and the system's wording never reach a job view
     return {
       fetch: async (rest, init) => {
+        const admission = this.d.access?.admission;
+        const mutates = init?.method === "POST" || init?.method === "PUT";
+        let release: (() => void) | undefined;
+        for (;;) {
+          if (j.abort.signal.aborted || j.lost) throw new Aborted();
+          if (!this.writable()) {
+            await this.checkFence(j);
+            continue;
+          }
+          if (!admission) break;
+          if (j.operation) {
+            release = admission.acquire(0);
+            if (release) break;
+          } else if (mutates) {
+            const operation = admission.acquireOperation();
+            if (operation) {
+              j.operation = operation;
+              await this.saveCheckpoint(j, operation);
+              continue;
+            }
+          } else {
+            release = admission.acquire(0);
+            if (release) break;
+          }
+          await sleep(100);
+        }
         try {
           return await t.fetch(rest, init);
         } catch (e) {
           if (connectionFailure(e)) throw new OpError(502, `agent unreachable (${node})`);
           throw e;
+        } finally {
+          release?.();
         }
       },
     };
@@ -778,9 +891,13 @@ export class OpQueue {
 
   private ctx(j: Job) {
     const sig = j.abort.signal;
-    const checkpoint = async () => {
+    const checkpoint = async (stream = false) => {
       if (sig.aborted || j.lost) throw new Aborted();
+      // An admitted upload must finish before the drain can confirm.
+      const admittedStream = stream && !!j.operation;
+      if (!admittedStream) await this.checkFence(j);
       if (j.paused && j.gate) {
+        if (!admittedStream) await this.flushOperation(j);
         this.release(j); // a paused job does not keep other jobs from running
         try {
           while (j.paused && j.gate) {
@@ -790,6 +907,7 @@ export class OpQueue {
         } finally {
           await this.acquire(j);
         }
+        if (!admittedStream) await this.checkFence(j);
         if (sig.aborted || j.lost) throw new Aborted();
       }
     };
@@ -801,6 +919,7 @@ export class OpQueue {
     const ask = async (c: PendingConflict): Promise<Choice> => {
       if (j.policy !== "ask") return j.policy as Choice;
       await checkpoint();
+      await this.flushOperation(j);
       this.release(j); // waiting for the user: the slot is free for other jobs
       const answer = await new Promise<{ action: Choice; all: boolean }>((resolve, reject) => {
         j.waiting = { conflict: c, resolve };
@@ -810,6 +929,7 @@ export class OpQueue {
         j.waiting = undefined;
         await this.acquire(j);
       });
+      await checkpoint();
       if (answer.all) j.policy = answer.action;
       return answer.action;
     };
@@ -850,8 +970,8 @@ export class OpQueue {
   }
 
   /** Remove one path: node trash, or permanent on a network source (which has no trash). */
-  private async removePath(node: string, p: string, signal: AbortSignal, permanent: boolean) {
-    const t = this.target(node);
+  private async removePath(j: Job, node: string, p: string, signal: AbortSignal, permanent: boolean) {
+    const t = this.target(j, node);
     const perm = permanent || this.d.isSource(node);
     await this.json(t, perm ? "/api/fs/delete" : "/api/fs/trash", { paths: [p] }, signal, perm ? "delete" : "trash");
   }
@@ -898,7 +1018,7 @@ export class OpQueue {
       iv.state = "running";
       j.progress.current = it.path;
       try {
-        await this.removePath(it.node, it.path, ctx.sig, spec.op === "delete");
+        await this.removePath(j, it.node, it.path, ctx.sig, spec.op === "delete");
         iv.state = "done";
         j.counts.done++;
       } catch (e) {
@@ -913,7 +1033,8 @@ export class OpQueue {
         }
       }
       j.progress.entries++;
-      this.save(j, false);
+      if (j.operation) await this.flushOperation(j);
+      else this.save(j, false);
     }
   }
 
@@ -935,11 +1056,11 @@ export class OpQueue {
       try {
         if (s.kind === "mkdir") {
           j.progress.current = `mkdir ${s.path}`;
-          const r = await this.target(s.node).fetch("/api/fs/mkdir", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ path: s.path }), signal: ctx.sig });
+          const r = await this.target(j, s.node).fetch("/api/fs/mkdir", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ path: s.path }), signal: ctx.sig });
           if (!r.ok && r.status !== 409) throw await this.failed(r, "mkdir");
         } else if (s.kind === "trash") {
           j.progress.current = `trash ${s.path}`;
-          await this.removePath(s.node, s.path, ctx.sig, false);
+          await this.removePath(j, s.node, s.path, ctx.sig, false);
         } else {
           j.progress.current = s.src.path;
           const before = j.progress.bytes;
@@ -962,7 +1083,8 @@ export class OpQueue {
         }
       }
       j.progress.entries++;
-      this.save(j, false);
+      if (j.operation) await this.flushOperation(j);
+      else this.save(j, false);
     }
   }
 
@@ -975,7 +1097,7 @@ export class OpQueue {
       for (let i = 0; i < spec.items.length; i++) {
         await ctx.boundary();
         const it = spec.items[i]!;
-        const t = this.target(it.node);
+        const t = this.target(j, it.node);
         // an item that cannot be read now is not counted; its own turn reports the cause and the other items still run
         const st = await this.statOf(t, it.path, ctx.sig).catch((e) => {
           if (ctx.sig.aborted) throw new Aborted();
@@ -1012,7 +1134,8 @@ export class OpQueue {
         j.counts.failed++;
       }
       iv.bytes = j.progress.bytes - before;
-      this.save(j, false);
+      if (j.operation) await this.flushOperation(j);
+      else this.save(j, false);
     }
   }
 
@@ -1029,8 +1152,8 @@ export class OpQueue {
     iv?: ItemView,
   ): Promise<"done" | "skipped"> {
     if (!src.path.startsWith("/") || src.path === "/") throw new OpError(400, "invalid source path");
-    const srcT = this.target(src.node);
-    const dstT = this.target(dst.node);
+    const srcT = this.target(j, src.node);
+    const dstT = this.target(j, dst.node);
     const st = await this.statOf(srcT, src.path, ctx.sig);
     let isLink = false;
     if (!st) throw new OpError(404, "source not found");
@@ -1081,7 +1204,7 @@ export class OpQueue {
           merge = true;
           force = o.overwrite || j.policy !== "skip";
         } else if (cur.type !== st.type) {
-          await this.removePath(dst.node, target, ctx.sig, false);
+          await this.removePath(j, dst.node, target, ctx.sig, false);
           free = true;
         } else replaceFile = true;
       }
@@ -1122,13 +1245,13 @@ export class OpQueue {
   ): Promise<"done" | "skipped"> {
     if (o.move && st.viaLink) throw new OpError(400, "a link cannot be moved this way; copy it, or move what it points at");
     const res: TreeRes = { errors: 0, skipped: 0 };
-    await this.tree(j, ctx, this.target(src.node), src.path, st, this.target(dst.node), dst.dir, useName, overwriteFile || force, o, res, 0);
+    await this.tree(j, ctx, this.target(j, src.node), src.path, st, this.target(j, dst.node), dst.dir, useName, overwriteFile || force, o, res, 0);
     if (res.errors > 0) throw new OpError(502, `${res.errors} item${res.errors === 1 ? "" : "s"} failed${res.firstError ? `, first: ${res.firstError}` : ""}${o.move ? "; the source was kept" : ""}`);
     if (res.skipped > 0) {
       if (iv) iv.note = `${res.skipped} item${res.skipped === 1 ? "" : "s"} skipped${o.move ? "; the source was kept" : ""}`;
       return o.move ? "skipped" : "done";
     }
-    if (o.move) await this.removePath(src.node, src.path, ctx.sig, false);
+    if (o.move) await this.removePath(j, src.node, src.path, ctx.sig, false);
     return "done";
   }
 
@@ -1239,7 +1362,7 @@ export class OpQueue {
       let sent = 0;
       const body = new ReadableStream<Uint8Array>({
         async pull(ctl) {
-          await ctx.checkpoint(); // parks a paused stream and frees the slot; takes one again (once per job, however many wait) on resume
+          await ctx.checkpoint(true); // parks a paused stream and frees the slot; takes one again (once per job, however many wait) on resume
           const r = reader ? await reader.read() : { done: true as const, value: undefined };
           if (r.done) return ctl.close();
           sent += r.value.length;
@@ -1249,8 +1372,9 @@ export class OpQueue {
         cancel(reason) {
           return reader?.cancel(reason);
         },
-      });
+      }, { highWaterMark: 0 });
       try {
+        j.uploading = true;
         const up = await dst.fetch(
           `/api/fs/upload?dir=${q(dir)}&name=${q(name)}` + (overwrite ? "&overwrite=1" : "") + (o.preserveTimes && st.mtime ? `&mtime=${Math.floor(st.mtime)}` : ""),
           { method: "PUT", body, duplex: "half", headers, signal: ctx.sig } as RequestInit,
@@ -1264,6 +1388,8 @@ export class OpQueue {
         // a destination that failed without reading the body (unreachable, no access): the source's read stream is closed here
         await reader?.cancel().catch(() => undefined);
         throw e;
+      } finally {
+        j.uploading = false;
       }
     };
     j.pausedDuring = false;

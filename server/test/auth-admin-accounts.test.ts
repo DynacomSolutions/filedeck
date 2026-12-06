@@ -664,14 +664,18 @@ test("an administrator demoted or signed out while the machines are asked gets 4
     w.a.lookupGate = undefined;
     return out;
   };
-  // demoted in the store while a create waits on the machines
+  // A separate administrator revokes the first caller while the create waits.
+  const admin = await signIn(h, "vadmin");
   let cookie = await signIn(h, "vadmin2", PW2);
-  const post = await held(cookie, "POST", "/api/admin/accounts", { name: "newbie", password: PW2, nodes: share }, () => h.auth!.accounts.update("vadmin2", { admin: false }));
+  const post = await held(cookie, "POST", "/api/admin/accounts", { name: "newbie", password: PW2, nodes: share }, async () => {
+    assert.equal((await send(h, "PATCH", "/api/admin/accounts/vadmin2", admin, { admin: false })).status, 200);
+  });
   assert.equal(post.status, 403, post.text);
   assert.deepEqual(post.json, { error: "administrators only" });
   assert.equal(h.auth!.accounts.get("newbie"), undefined);
   // the same for a change of machines
   h.auth!.accounts.update("vadmin2", { admin: true });
+  cookie = await signIn(h, "vadmin2", PW2);
   const patch = await held(cookie, "PATCH", "/api/admin/accounts/carol", { nodes: share }, () => h.auth!.accounts.update("vadmin2", { admin: false }));
   assert.equal(patch.status, 403, patch.text);
   assert.deepEqual(h.auth!.accounts.get("carol")!.nodes, {});
@@ -683,7 +687,33 @@ test("an administrator demoted or signed out while the machines are asked gets 4
   });
   assert.equal(out.status, 403, out.text);
   assert.equal(h.auth!.accounts.get("newbie"), undefined);
-  assert.equal(w.changed.length, 0);
+  assert.deepEqual(w.changed.map(({ name }) => name), ["vadmin2"]);
+});
+
+test("an account mutation rolls back account fields, source grants and the epoch together", async (t) => {
+  const { h, grants, changed } = await world();
+  const admin = await signIn(h, "vadmin");
+  assert.equal((await send(h, "POST", "/api/admin/accounts", admin, { name: "guest", password: PW2 })).status, 201);
+  const guest = await signIn(h, "guest", PW2);
+  const account = h.auth!.accounts.get("guest");
+  const bump = h.auth!.accounts.bumpEpoch.bind(h.auth!.accounts);
+  const failure = t.mock.method(h.auth!.accounts, "bumpEpoch", (...args: Parameters<typeof bump>) => {
+    bump(...args);
+    throw new Error("account mutation failed");
+  });
+  const patch = { admin: true, sources: { s1: { write: true } } };
+  const route = "/api/admin/accounts/guest";
+  assert.equal((await send(h, "PATCH", route, admin, patch)).status, 500);
+  assert.deepEqual(h.auth!.accounts.get("guest"), account);
+  assert.deepEqual(grants.forAccount("virt", "guest"), {});
+  assert.equal((await send(h, "GET", "/api/auth/me", guest)).status, 200);
+  assert.deepEqual(changed, []);
+
+  failure.mock.restore();
+  assert.equal((await send(h, "PATCH", route, admin, patch)).status, 200);
+  assert.equal(h.auth!.accounts.get("guest")!.admin, true);
+  assert.deepEqual(grants.forAccount("virt", "guest"), patch.sources);
+  assert.equal((await send(h, "GET", "/api/auth/me", guest)).status, 401);
 });
 
 test("the epoch rises in the store transaction itself: old sessions end even when accountChanged never runs", async () => {
