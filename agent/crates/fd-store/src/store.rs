@@ -710,6 +710,41 @@ impl Store {
         Ok(())
     }
 
+    /// Remove completed rows from an invalid attempt, including totals above the changed mount.
+    pub(crate) fn discard_walk_rows(
+        &self,
+        root: &str,
+        path: &str,
+        stamp: i64,
+        resumed: &[i64],
+    ) -> Result<bool, StoreError> {
+        let (lo, hi) = below(path);
+        let mut paths = vec![path.to_owned()];
+        while let Some(p) = paths.last().filter(|p| p.as_str() != root) {
+            paths.push(parent_of(p));
+        }
+        let stamps = std::iter::once(&stamp)
+            .chain(resumed)
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let marks = vec!["?"; paths.len()].join(",");
+        let affected =
+            format!("scanned_at IN ({stamps}) AND (path > ? AND path < ? OR path IN ({marks}))");
+        let args = || params_from_iter([&lo, &hi].into_iter().chain(&paths));
+        let mut writer = lock(&self.writer);
+        let tx = writer.transaction()?;
+        tx.execute(
+            &format!(
+                "DELETE FROM mountpoints WHERE parent IN (SELECT path FROM sizes WHERE {affected})"
+            ),
+            args(),
+        )?;
+        let removed = tx.execute(&format!("DELETE FROM sizes WHERE {affected}"), args())?;
+        tx.commit()?;
+        Ok(removed > 0)
+    }
+
     /// Remove the stored rows of a folder that is gone, with its subtree.
     pub fn delete_tree(&self, p: &str) -> Result<(), StoreError> {
         let w = lock(&self.writer);

@@ -489,7 +489,12 @@ impl<T> FillQueue<T> {
         match state {
             Some(JobState::Canceled) => self.0.push_back(candidate),
             Some(JobState::Failed) if candidate.retries < MAX_FILL_RETRIES => {
-                candidate.ready_at = now + RETRY_DELAY * 2_u32.pow(candidate.retries);
+                let mount_retry = crate::sizes::lock(&candidate.resume).take_mount_retry();
+                candidate.ready_at = if mount_retry {
+                    now
+                } else {
+                    now + RETRY_DELAY * 2_u32.pow(candidate.retries)
+                };
                 candidate.retries += 1;
                 self.0.push_back(candidate);
             }

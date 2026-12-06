@@ -6,7 +6,7 @@
 //! point: counted in `mounts`, not entered. The walk keeps one frame per level, so its memory follows the depth of the
 //! tree, not its size. Hard links count once per link, as in the TypeScript store.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, Metadata, ReadDir};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -58,6 +58,13 @@ pub(crate) struct Mode<'a> {
 pub struct FillResume {
     stamps: Vec<i64>,
     layout: Vec<FillMount>,
+    mount_retry: bool,
+}
+
+impl FillResume {
+    pub fn take_mount_retry(&mut self) -> bool {
+        std::mem::take(&mut self.mount_retry)
+    }
 }
 
 pub struct FillScan<'a> {
@@ -70,67 +77,27 @@ pub struct FillScan<'a> {
 
 #[derive(Clone, Copy)]
 struct FillWalk<'a> {
-    policy: &'a FillMountPolicy,
     foreground_running: &'a dyn Fn() -> bool,
     resume_stamps: &'a [i64],
 }
 
-#[derive(Default)]
 struct MountRefresh {
-    last: Option<(Instant, Option<FillMountPolicy>)>,
+    last: Instant,
+    current: Option<FillMountPolicy>,
     changed: bool,
 }
 
 impl MountRefresh {
     fn policy<'a>(&'a self, initial: &'a FillMountPolicy) -> &'a FillMountPolicy {
-        self.last
-            .as_ref()
-            .and_then(|(_, policy)| policy.as_ref())
-            .unwrap_or(initial)
+        self.current.as_ref().unwrap_or(initial)
     }
 
-    /// Check a device change against the latest table before opening the directory.
-    fn cross_device(
-        &mut self,
-        root: &str,
-        initial: &FillMountPolicy,
-        walk_root: &str,
-        parent: &str,
-        child: &str,
-    ) -> Option<bool> {
-        const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
-        if let Some((at, _)) = &self.last {
-            let wait = REFRESH_INTERVAL.saturating_sub(at.elapsed());
-            if !wait.is_zero() {
-                if !self.policy(initial).same_subvolume_mount(parent, child) {
-                    return self
-                        .last
-                        .as_ref()
-                        .and_then(|(_, policy)| policy.as_ref())
-                        .filter(|policy| policy.boundary(child))
-                        .map(|_| false);
-                }
-                // A cached table cannot confirm that this new device is a subvolume.
-                std::thread::sleep(wait);
-            }
+    fn new() -> Self {
+        Self {
+            last: Instant::now(),
+            current: None,
+            changed: false,
         }
-        let next = initial.refresh(root);
-        self.changed |= next
-            .as_ref()
-            .is_none_or(|p| p.layout(walk_root) != initial.layout(walk_root));
-        self.last = Some((Instant::now(), next));
-        let (_, Some(current)) = self.last.as_ref()? else {
-            return None;
-        };
-        if current.boundary(child) {
-            return Some(false);
-        }
-        if current.mount(parent) == initial.mount(parent)
-            && current.same_subvolume_mount(parent, child)
-        {
-            return Some(true);
-        }
-        None
     }
 }
 
@@ -408,6 +375,7 @@ impl Store {
             foreground_running,
             resume,
         } = scan;
+        resume.mount_retry = false;
         if !self.is_writer() {
             return Err(StoreError::status(
                 503,
@@ -450,7 +418,6 @@ impl Store {
         }
         let mode = Mode {
             automatic: Some(FillWalk {
-                policy,
                 foreground_running,
                 resume_stamps: &resume.stamps,
             }),
@@ -470,8 +437,17 @@ impl Store {
                 }))
             }
             Err(e) => {
+                resume.mount_retry = matches!(e, StoreError::MountChanged);
                 let stamp = walker.now;
-                if e.status_code() == 504
+                if let Some(policy) = walker.mounts.current.as_ref()
+                    && resume.mount_retry
+                    && !walker.dirty
+                {
+                    resume.layout = policy.layout(p);
+                    if walker.written {
+                        resume.stamps.push(stamp);
+                    }
+                } else if e.status_code() == 504
                     && walker.written
                     && !walker.dirty
                     && !walker.mounts.changed
@@ -510,9 +486,18 @@ impl Store {
     ) -> Result<(Row, Done), StoreError> {
         // busy until it ends: a folder that is being read is never vouched for
         let _active = self.begin_walk(virtual_path);
-        let policy = FillMountPolicy::read(&self.opts.root, &self.opts.mounts, "");
+        let mut policy = FillMountPolicy::read(&self.opts.root, &self.opts.mounts, "");
         let mut w = Walker::new(self, ctl, virtual_path, mode, &policy);
-        let root = w.run(real, st)?;
+        let root = match w.run(real, st) {
+            Err(StoreError::MountChanged) => {
+                policy = w.mounts.current.take().unwrap_or_else(|| {
+                    FillMountPolicy::read(&self.opts.root, &self.opts.mounts, "")
+                });
+                w = Walker::new(self, ctl, virtual_path, mode, &policy);
+                w.run(real, &fs::symlink_metadata(real)?)?
+            }
+            result => result?,
+        };
         Ok((
             root,
             Done {
@@ -623,7 +608,7 @@ impl<'a> Walker<'a> {
             start_marks,
             mode,
             policy,
-            mounts: MountRefresh::default(),
+            mounts: MountRefresh::new(),
             batch: (0, Instant::now()),
             ready0: s.ready_at(),
             untrusted: false,
@@ -674,6 +659,72 @@ impl<'a> Walker<'a> {
                 self.batch = (0, Instant::now());
             }
         }
+        self.check_mounts(false)
+    }
+
+    /// Refresh the table independently of device changes. An unopened child uses the new policy.
+    fn check_mounts(&mut self, final_check: bool) -> Result<(), StoreError> {
+        const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+        let resume_stamps = self
+            .mode
+            .automatic
+            .map_or(&[][..], |fill| fill.resume_stamps);
+        if !final_check && self.mounts.last.elapsed() < REFRESH_INTERVAL {
+            return Ok(());
+        }
+        self.mounts.last = Instant::now();
+        let before = self.mounts.current.as_ref().unwrap_or(self.policy);
+        let Some(after) = before.refresh(&self.s.opts.root) else {
+            if before.layout(&self.virtual_path).is_empty() {
+                return Ok(());
+            }
+            self.mounts.changed = true;
+            self.mounts.current = None;
+            return Err(StoreError::MountChanged);
+        };
+        let old = before.layout(&self.virtual_path);
+        let new = after.layout(&self.virtual_path);
+        if old != new {
+            self.mounts.changed = true;
+            let mut retry = final_check || !resume_stamps.is_empty();
+            for path in old
+                .iter()
+                .chain(&new)
+                .map(|m| &m.mountpoint)
+                .collect::<BTreeSet<_>>()
+            {
+                if before.mount(path) == after.mount(path) {
+                    continue;
+                }
+                let affected = if crate::vpath::at_or_below(path, &self.virtual_path) {
+                    path.as_str()
+                } else {
+                    self.virtual_path.as_str()
+                };
+                retry |= before.is_mountpoint(path)
+                    || crate::vpath::at_or_below(&self.virtual_path, path)
+                    || self.frames.iter().zip(&self.cursors).any(|(f, cursor)| {
+                        crate::vpath::at_or_below(&f.vpath, path)
+                            || (matches!(cursor, Cursor::Stored(_))
+                                && crate::vpath::at_or_below(path, &f.vpath))
+                    })
+                    || self
+                        .buf
+                        .iter()
+                        .any(|n| crate::vpath::overlaps(&n.row.path, path));
+                retry |= self.s.discard_walk_rows(
+                    &self.virtual_path,
+                    affected,
+                    self.now,
+                    resume_stamps,
+                )?;
+            }
+            if retry {
+                self.mounts.current = Some(after);
+                return Err(StoreError::MountChanged);
+            }
+        }
+        self.mounts.current = Some(after);
         Ok(())
     }
 
@@ -683,8 +734,13 @@ impl<'a> Walker<'a> {
                 self.finish_walk()?;
                 Ok(root)
             }
-            Err(e) => {
+            Err(mut e) => {
                 // A rescan keeps the folders it finished (rows stamped since it began are final); everything older is stale.
+                if e.status_code() == 504
+                    && let Err(mount_error) = self.check_mounts(true)
+                {
+                    e = mount_error;
+                }
                 let resumable = self
                     .mode
                     .automatic
@@ -696,8 +752,12 @@ impl<'a> Walker<'a> {
                 {
                     self.dirty = true;
                 }
-                if self.written {
-                    let at = if let Some(fill) = resumable.filter(|_| !self.dirty) {
+                if self.written || matches!(e, StoreError::MountChanged) {
+                    let reusable = resumable.is_some()
+                        || (matches!(e, StoreError::MountChanged) && self.mounts.current.is_some());
+                    let at = if let Some(fill) =
+                        self.mode.automatic.filter(|_| reusable && !self.dirty)
+                    {
                         fill.resume_stamps.first().copied().unwrap_or(self.now) - 1
                     } else {
                         self.since.map_or_else(|| now_ms().max(self.now), |s| s - 1)
@@ -754,6 +814,9 @@ impl<'a> Walker<'a> {
         self.canceled()?;
         let tot = n.row.tot;
         let is_root = self.frames.is_empty();
+        if is_root {
+            self.check_mounts(true)?;
+        }
         if let Some(up) = self.frames.last_mut() {
             up.node.row.tot.add(&tot, 1);
         } else {
@@ -1286,24 +1349,7 @@ impl<'a> Walker<'a> {
                     own.dirs += 1;
                     let dev = self.ctl.device(&v, &md);
                     let cross_device = (dev - top.node.row.dev).abs() > f64::EPSILON;
-                    let enter = !cross_device
-                        || if let Some(fill) = self.mode.automatic {
-                            match self.mounts.cross_device(
-                                &self.s.opts.root,
-                                fill.policy,
-                                &self.virtual_path,
-                                &top.vpath,
-                                &v,
-                            ) {
-                                Some(enter) => enter,
-                                None => {
-                                    self.dirty = true;
-                                    false
-                                }
-                            }
-                        } else {
-                            policy.same_subvolume_mount(&top.vpath, &v)
-                        };
+                    let enter = !cross_device || policy.same_subvolume_mount(&top.vpath, &v);
                     if !enter {
                         self.incomplete = true;
                         keep_overlapping_marks(&mut self.start_marks, &v);
@@ -1370,7 +1416,7 @@ impl<'a> Walker<'a> {
                 }
             },
             Cursor::Stored(sc) => loop {
-                self.canceled()?;
+                self.checkpoint()?;
                 let Some(top) = self.frames.last() else {
                     return Ok(None);
                 };
@@ -1528,8 +1574,8 @@ mod tests {
     }
 
     #[test]
-    fn a_mount_discovered_during_the_walk_is_never_opened() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn a_same_device_bind_discovered_during_the_walk_is_never_opened()
+    -> Result<(), Box<dyn std::error::Error>> {
         for table_available in [true, false] {
             let dir = tempfile::tempdir()?;
             let root = dir.path().join("root");
@@ -1548,7 +1594,6 @@ mod tests {
             let md = fs::metadata(&real)?;
             let mode = Mode {
                 automatic: Some(FillWalk {
-                    policy: &policy,
                     foreground_running: &|| false,
                     resume_stamps: &[],
                 }),
@@ -1564,30 +1609,102 @@ mod tests {
                 },
                 true,
             )?;
-            // Give the new directory a different device by changing its parent's observed device.
-            walker
-                .frames
-                .last_mut()
-                .ok_or("missing parent frame")?
-                .node
-                .row
-                .dev += 1.0;
+            walker.mounts.last -= Duration::from_secs(1);
             if table_available {
                 fs::write(
                     &table,
-                    format!("{original}2 1 0:50 / /ordinary/new rw - tmpfs tmpfs rw\n"),
+                    format!("{original}2 1 8:1 /source /ordinary/new rw - btrfs /dev/data rw\n"),
                 )?;
             } else {
                 fs::remove_file(&table)?;
             }
-            assert!(
-                walker.next_child()?.is_none(),
-                "the walker handed out the excluded subtree"
-            );
-            assert_eq!(walker.dirty, !table_available);
+            match walker.next_child() {
+                Ok(None) if table_available => {}
+                Err(StoreError::MountChanged) if !table_available => {}
+                _ => return Err("the walker handed out the excluded subtree".into()),
+            }
         }
         Ok(())
     }
+    #[test]
+    fn the_final_mount_check_discards_rows_from_a_late_bind()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("root");
+        fs::create_dir_all(root.join("tree/bind/nested"))?;
+        fs::write(root.join("tree/bind/nested/file"), b"abc")?;
+        let root = root.to_str().ok_or("invalid root")?;
+        let source = fd_fs::MountSource {
+            table: Some(dir.path().join("mounts")),
+        };
+        let table = dir.path().join("mountinfo");
+        let original = "1 0 8:1 / / rw - ext4 /dev/data rw\n";
+        fs::write(&table, original)?;
+        let policy = FillMountPolicy::read(root, &source, "");
+        let mut opts = Options::new(root);
+        opts.commit_chunk = 1;
+        let store = Store::open(None, opts)?;
+        let ctl = Ctl::default();
+        let mode = Mode {
+            automatic: Some(FillWalk {
+                foreground_running: &|| false,
+                resume_stamps: &[],
+            }),
+            ..Mode::scan(false, 0)
+        };
+        let mut walker = Walker::new(&store, &ctl, "/tree", mode, &policy);
+        let real = Path::new(root).join("tree");
+        walker.open_in(
+            Child {
+                virtual_path: "/tree".into(),
+                md: fs::metadata(&real)?,
+                real,
+                stored: None,
+            },
+            true,
+        )?;
+        while walker.frames.len() > 1 || store.get("/tree/bind")?.is_none() {
+            if let Some(child) = walker.next_child()? {
+                walker.open_in(child, false)?;
+            } else {
+                let frame = walker.frames.pop().ok_or("missing frame")?;
+                walker.cursors.pop();
+                walker.finish(frame.node)?;
+            }
+        }
+        fs::write(
+            &table,
+            format!("{original}2 1 8:1 /source /tree/bind rw - ext4 /dev/data rw\n"),
+        )?;
+        assert!(walker.next_child()?.is_none());
+        let frame = walker.frames.pop().ok_or("missing root frame")?;
+        assert!(matches!(
+            walker.finish(frame.node),
+            Err(StoreError::MountChanged)
+        ));
+        assert!(store.get("/tree")?.is_none());
+        assert!(store.get("/tree/bind")?.is_none());
+        assert!(store.get("/tree/bind/nested")?.is_none());
+
+        let policy = policy.refresh(root).ok_or("missing updated mount table")?;
+        let result = store
+            .scan_fill(
+                "/tree",
+                &ctl,
+                FillScan {
+                    policy: &policy,
+                    expected: None,
+                    repair: None,
+                    foreground_running: &|| false,
+                    resume: &mut FillResume::default(),
+                },
+            )?
+            .ok_or("missing retried scan")?;
+        assert_eq!(result.res.bytes, 0);
+        assert_eq!(result.res.mounts_skipped, 1);
+        Ok(())
+    }
+
     #[test]
     fn a_timed_out_fill_keeps_completed_branches_for_its_retry()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1662,7 +1779,6 @@ mod tests {
         let foreground_running = || foreground.swap(false, Ordering::Relaxed);
         let mode = Mode {
             automatic: Some(FillWalk {
-                policy: &policy,
                 foreground_running: &foreground_running,
                 resume_stamps: &[],
             }),
