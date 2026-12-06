@@ -175,39 +175,38 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   const root = cfg.root;
   app.get(CLEANUP_RECENT_PATH, async (c) => {
     const claim = c.get("user") as UserClaim | undefined;
-    if (cfg.auth && !canReadWholeNode(claim?.admin, claim?.kind === "virt" ? claim.grants : undefined)) {
-      return c.json({ error: "no access to this machine" }, 403);
-    }
-    const current = () => !claim || !workers || workers.isCurrent(claim);
     const denied = () => c.json({ error: "no access to this machine" }, 403);
+    const signedClaim = c.req.header(USER_HEADER);
+    const token = cfg.agentToken;
+    if (!claim || !signedClaim || !token || !canReadWholeNode(claim.admin, claim.kind === "virt" ? claim.grants : undefined)) return denied();
+    if (claim.kind === "virt" && claim.runAsAttestation === undefined) return denied();
+    if (!workers) return c.json({ error: "local account binding unavailable" }, 503);
+    const current = () => workers.isCurrent(claim);
     if (!current()) return denied();
-    const read = claim && workers?.startRootRead(claim);
+    const read = workers.startRootRead(claim);
     try {
       const headers: Record<string, string> = { "cache-control": "no-store" };
-      const signedClaim = c.req.header(USER_HEADER);
-      const token = cfg.agentToken;
-      if (claim?.kind === "virt") {
-        if (!workers || !signedClaim || !token || claim.runAsAttestation === undefined) return denied();
+      if (claim.kind === "virt") {
         if (claim.runAsAttestation === null) {
           const binding = await workers.bindRunAs(claim);
-          if (read?.signal.aborted || !current()) return denied();
+          if (read.signal.aborted || !current()) return denied();
           headers[RUN_AS_HEADER] = cleanupRunAsProof(token, cfg.node, signedClaim, binding);
           return c.body(null, 204, headers);
         }
         await workers.checkRunAs(claim);
-        headers[RUN_AS_HEADER] = cleanupRunAsProof(token, cfg.node, signedClaim, claim.runAsAttestation);
-      } else if (claim && signedClaim && token) {
+        headers[RUN_AS_HEADER] = cleanupRunAsProof(token, cfg.node, signedClaim, claim.runAsAttestation!);
+      } else {
         headers[RUN_AS_HEADER] = cleanupRunAsProof(token, cfg.node, signedClaim, "");
       }
-      const report = await cleanupRecent(root, cfg.node, new URL(c.req.url).searchParams, undefined, undefined, read?.signal);
-      if (read?.signal.aborted || !current()) return denied();
+      const report = await cleanupRecent(root, cfg.node, new URL(c.req.url).searchParams, undefined, undefined, read.signal);
+      if (read.signal.aborted || !current()) return denied();
       if ("error" in report) return c.json(report, 400);
       return c.json(report, 200, headers);
     } catch (error) {
-      if (read?.signal.aborted || !current() || (error instanceof GateAnswer && error.res.status === 403)) return denied();
+      if (read.signal.aborted || !current() || (error instanceof GateAnswer && error.res.status === 403)) return denied();
       throw error;
     } finally {
-      read?.done();
+      read.done();
     }
   });
 

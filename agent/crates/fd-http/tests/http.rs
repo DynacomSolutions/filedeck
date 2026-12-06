@@ -179,6 +179,40 @@ async fn metrics_hold_no_path_node_or_token() {
     }
 }
 
+fn cleanup_claim(claim: serde_json::Value, signed: bool) -> String {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    let mut key = [0; 32];
+    hkdf::Hkdf::<Sha256>::new(None, TOKEN.as_bytes())
+        .expand(b"filedeck-user-header-v1", &mut key)
+        .unwrap();
+    let payload = URL_SAFE_NO_PAD.encode(claim.to_string());
+    let mut mac = Hmac::<Sha256>::new_from_slice(&key).unwrap();
+    mac.update(payload.as_bytes());
+    let signature = if signed {
+        URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    } else {
+        URL_SAFE_NO_PAD.encode([0; 32])
+    };
+    format!("{payload}.{signature}")
+}
+
+async fn signed_cleanup(app: &axum::Router, url: &str, claim: String) -> axum::response::Response {
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .uri(url)
+                .header(header::AUTHORIZATION, bearer())
+                .header("x-filedeck-user", claim)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn cleanup_route_requires_the_token_and_ignores_client_paths() {
     let host = tempfile::tempdir().unwrap();
@@ -192,10 +226,17 @@ async fn cleanup_route_requires_the_token_and_ignores_client_paths() {
     let url = "/api/cleanup/recent?path=/decoy&sinceMs=0";
     assert_eq!(call(&app, url, None).await.0, StatusCode::UNAUTHORIZED);
     let auth = bearer();
-    let (status, headers, body) = call(&app, url, Some(&auth)).await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(call(&app, url, Some(&auth)).await.0, StatusCode::FORBIDDEN);
+    let system = serde_json::json!({
+        "kind": "sys", "name": "admin", "admin": true, "epoch": 1, "iat": fd_store::now_ms()
+    });
+    let wire = cleanup_claim(system, true);
+    let (parts, body) = signed_cleanup(&app, url, wire.clone()).await.into_parts();
+    let headers = parts.headers;
+    let body = body.collect().await.unwrap().to_bytes();
+    assert_eq!(parts.status, StatusCode::OK);
     assert_eq!(headers[header::CACHE_CONTROL], "no-store");
-    let report: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(report["node"], "zq-node-7");
     assert_eq!(report["windowStartMs"], 0);
     assert_eq!(report["events"], serde_json::json!([]));
@@ -205,19 +246,16 @@ async fn cleanup_route_requires_the_token_and_ignores_client_paths() {
         })
     );
     assert_eq!(
-        call(&app, "/api/cleanup/recent?limit=0", Some(&auth))
+        signed_cleanup(&app, "/api/cleanup/recent?limit=0", wire)
             .await
-            .0,
+            .status(),
         StatusCode::BAD_REQUEST
     );
 }
 
 #[tokio::test]
 async fn cleanup_attests_only_after_resolving_the_current_virtual_uid() {
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    use hmac::{Hmac, Mac};
     use serde_json::json;
-    use sha2::Sha256;
 
     let host = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(host.path()).unwrap();
@@ -229,40 +267,15 @@ async fn cleanup_attests_only_after_resolving_the_current_virtual_uid() {
         ("FILEDECK_ROOT", root.to_str().unwrap()),
         ("FILEDECK_INDEX_DIR", dir.to_str().unwrap()),
     ]);
-    let mut key = [0; 32];
-    hkdf::Hkdf::<Sha256>::new(None, TOKEN.as_bytes())
-        .expand(b"filedeck-user-header-v1", &mut key)
-        .unwrap();
     let claim = json!({
         "kind": "virt", "name": "reader", "epoch": 2, "iat": fd_store::now_ms(),
         "runAs": "alice", "grants": [{"path": "/", "write": false}]
     });
-    let send = |claim: serde_json::Value, signed: bool| {
-        let app = app.clone();
-        async move {
-            let payload = URL_SAFE_NO_PAD.encode(claim.to_string());
-            let mut mac = Hmac::<Sha256>::new_from_slice(&key).unwrap();
-            mac.update(payload.as_bytes());
-            let signature = if signed {
-                URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
-            } else {
-                URL_SAFE_NO_PAD.encode([0; 32])
-            };
-            app.oneshot(
-                Request::builder()
-                    .uri("/api/cleanup/recent")
-                    .header(header::AUTHORIZATION, bearer())
-                    .header("x-filedeck-user", format!("{payload}.{signature}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap()
-        }
-    };
+    let send =
+        |claim, signed| signed_cleanup(&app, "/api/cleanup/recent", cleanup_claim(claim, signed));
     assert_eq!(
         send(claim.clone(), false).await.status(),
-        StatusCode::UNAUTHORIZED
+        StatusCode::FORBIDDEN
     );
     assert_eq!(
         send(claim.clone(), true).await.status(),

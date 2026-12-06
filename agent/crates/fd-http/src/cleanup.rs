@@ -552,10 +552,8 @@ pub(crate) async fn recent(
             Ok(signed) => signed,
             Err(e) => return e.response(),
         };
-        if let Some(signed) = &signed
-            && signed.probe
-        {
-            return match auth.ensure_current(signed) {
+        if signed.probe {
+            return match auth.ensure_current(&signed) {
                 Ok(()) => (
                     StatusCode::NO_CONTENT,
                     [
@@ -581,20 +579,17 @@ pub(crate) async fn recent(
             limit,
             cfg!(target_os = "macos"),
         );
-        if let Some(signed) = &signed {
-            if let Err(e) = auth.ensure_current(signed) {
-                return e.response();
-            }
-            return (
-                [
-                    (header::CACHE_CONTROL.as_str(), "no-store"),
-                    (RUN_AS_HEADER, &signed.proof),
-                ],
-                axum::Json(report),
-            )
-                .into_response();
+        if let Err(e) = auth.ensure_current(&signed) {
+            return e.response();
         }
-        ([(header::CACHE_CONTROL, "no-store")], axum::Json(report)).into_response()
+        (
+            [
+                (header::CACHE_CONTROL.as_str(), "no-store"),
+                (RUN_AS_HEADER, &signed.proof),
+            ],
+            axum::Json(report),
+        )
+            .into_response()
     });
     result.await.unwrap_or_else(|_| {
         json_error(

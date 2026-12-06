@@ -350,7 +350,7 @@ test("the agent requires the normal credentials and reads only fixed paths", asy
   const url = CLEANUP_RECENT_PATH + "?path=/decoy&sinceMs=0";
   const headers: Record<string, string> = { authorization: `Bearer ${AGENT_TOKEN}` };
   assert.equal((await app.request(url)).status, 401);
-  assert.equal((await app.request(url, { headers })).status, 401);
+  assert.equal((await app.request(url, { headers })).status, 403);
   headers[USER_HEADER] = signClaim({ kind: "sys", name: "alice", admin: true, epoch: 1, iat: Date.now() }, AGENT_TOKEN);
   const res = await app.request(url, { headers });
   assert.equal(res.status, 200);
@@ -383,6 +383,37 @@ test("the agent requires the normal credentials and reads only fixed paths", asy
   const unknown = await app.request(url, { headers });
   assert.equal(unknown.status, 403);
   assert.deepEqual(await unknown.json(), { error: "no access to this machine" });
+});
+
+test("sign-in off still refuses cleanup from an older hub without a whole-node claim", async (t) => {
+  const root = await rootDir(t);
+  await fixture(root, LOG);
+  const app = createAgent(loadConfig({
+    FILEDECK_ROOT: root, FILEDECK_INDEX_DIR: path.join(root, "agent-state"),
+    FILEDECK_NODE: "fixture", FILEDECK_AGENT_TOKEN: AGENT_TOKEN,
+  }), () => {});
+  t.after(() => (app as unknown as { close(): Promise<void> }).close());
+  const headers: Record<string, string> = { authorization: `Bearer ${AGENT_TOKEN}` };
+  const request = () => app.request(CLEANUP_RECENT_PATH + "?sinceMs=0", { headers });
+  const reader = { kind: "virt" as const, name: "reader", runAs: "alice", epoch: 1, iat: Date.now() };
+  const sign = (claim: Parameters<typeof signClaim>[0], token = AGENT_TOKEN) => signClaim(claim, token);
+  for (const wire of [
+    undefined,
+    sign({ ...reader, grants: [{ path: "/", write: false }] }, "wrong-key"),
+    sign({ ...reader, grants: [{ path: "/team", write: false }] }),
+    sign({ ...reader, grants: [{ path: "/", write: false }] }),
+    sign({ ...reader, grants: [] }),
+    sign({ kind: "sys", name: "unknown", epoch: 1, iat: Date.now() }),
+  ]) {
+    if (wire !== undefined) headers[USER_HEADER] = wire;
+    const response = await request();
+    assert.equal(response.status, 403);
+    assert.deepEqual(await response.json(), { error: "no access to this machine" });
+  }
+  headers[USER_HEADER] = sign({
+    ...reader, grants: [{ path: "/", write: false }], runAsAttestation: "a".repeat(64),
+  });
+  assert.equal((await request()).status, 503);
 });
 
 test("agent cleanup requires a current local account for a whole-node virtual grant", async (t) => {

@@ -1,6 +1,6 @@
 # Recent agent cleanup
 
-Use `GET /api/cleanup/recent?node=<name>` on the hub. With sign-in on, the account needs administrator rights or a grant for `/` on the node.
+Use `GET /api/cleanup/recent?node=<name>` on the hub. The agent requires a signed claim for an administrator or an account with a grant for `/` on the node.
 HTTP 403 means access denied. The hub or agent returns a JSON object with an `error` string.
 When the hub or agent refuses access to the node, the body is `{"error":"no access to this machine"}`.
 Use the HTTP status to show the access denied state.
@@ -19,12 +19,17 @@ The agent checks the binding against the current local UID every time. The Rust 
 | Virtual account with cleanup access and a changed UID, unknown local user or invalid binding | Updated TypeScript with sign-in on, or updated Rust | Updated with sign-in on | HTTP 403. |
 | Virtual account with cleanup access and no saved binding | Updated TypeScript with sign-in on, or updated Rust | Updated with sign-in on and a read-only account store | HTTP 503. A saved binding still permits HTTP 200. |
 | Signed-in account without cleanup access | Any | Updated with sign-in on | HTTP 403. |
-| Signed-in account with cleanup access | Older agent without signed cleanup responses, or TypeScript with sign-in off | Updated with sign-in on | HTTP 503 if the agent returns data without a valid proof or has no cleanup route. |
-| Caller with agent-token access | Updated Rust, or TypeScript with sign-in off and a cleanup route | Updated with sign-in off | HTTP 200 for a valid request. No account binding applies. |
+| Signed-in account with cleanup access | Older agent without signed cleanup responses | Updated with sign-in on | HTTP 503 if the agent returns data without a valid proof or has no cleanup route. |
+| Signed-in account with cleanup access | Updated TypeScript with sign-in off | Updated or older | HTTP 503 if the claim has the required permissions and fields. |
+| Caller without a signed claim | Updated agent | Updated with sign-in off | HTTP 403. |
 | Caller with agent-token access | Older agent without a cleanup route | Updated with sign-in off | HTTP 404. |
-| Any | Any | Older hub | The hub has no dedicated cleanup route and does not request cleanup data. |
+| Folder-only, pending or unknown account | Updated agent | Older hub using the generic node proxy | HTTP 403. |
+| Virtual account with cleanup access | Updated agent | Older hub using the generic node proxy | HTTP 403 if the claim omits the binding. |
+| System administrator | Updated TypeScript with sign-in on, or updated Rust | Older hub using the generic node proxy | HTTP 200 if the signed administrator claim is valid. |
+| Any | Older agent | Older hub | The generic node proxy can reach routes that exist on the agent. |
 
-A virtual claim that omits its binding gets HTTP 403 at an updated agent. A first-use claim requests only a binding and gets no cleanup data.
+The agent refuses requests with missing or invalid claims. It also refuses virtual claims that omit their binding.
+A first-use claim requests only a binding and gets no cleanup data.
 The node key is stored in `run-as/` under `FILEDECK_INDEX_DIR`, with mode `0600`.
 Without an index directory, the TypeScript agent uses the job store directory if set. Both agents can use `~/.local/state/filedeck`.
 Keep the key directory on persistent storage and keep the key private.

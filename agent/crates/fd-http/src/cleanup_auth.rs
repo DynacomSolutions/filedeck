@@ -67,7 +67,6 @@ pub(crate) struct CleanupAuth {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Denial {
-    InvalidClaim,
     AccountChanged,
     Forbidden,
     Unavailable,
@@ -76,7 +75,6 @@ pub(crate) enum Denial {
 impl Denial {
     pub(crate) fn response(self) -> axum::response::Response {
         let (status, error) = match self {
-            Self::InvalidClaim => (StatusCode::UNAUTHORIZED, "no user"),
             Self::AccountChanged => (StatusCode::UNAUTHORIZED, "account changed"),
             Self::Forbidden => (StatusCode::FORBIDDEN, "no access to this machine"),
             Self::Unavailable => (
@@ -144,13 +142,12 @@ impl CleanupAuth {
         state: &AppState,
         headers: &HeaderMap,
         now: i64,
-    ) -> Result<Option<SignedRead>, Denial> {
-        let Some(wire) = headers.get(USER_HEADER) else {
-            // The Rust agent also serves hubs with sign-in off, which send only the bearer token.
-            return Ok(None);
-        };
-        let wire = wire.to_str().map_err(|_| Denial::InvalidClaim)?;
-        let claim = self.verify(wire, now).ok_or(Denial::InvalidClaim)?;
+    ) -> Result<SignedRead, Denial> {
+        let wire = headers
+            .get(USER_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .ok_or(Denial::Forbidden)?;
+        let claim = self.verify(wire, now).ok_or(Denial::Forbidden)?;
         self.observe(&claim, now)?;
         let node = &state.inner.node;
         let mut probe = false;
@@ -186,11 +183,11 @@ impl CleanupAuth {
         };
         let payload = json!(["filedeck-cleanup-run-as-v1", node, wire, binding]);
         let mac = sign_hex(&state.inner.token_digest, &payload)?;
-        Ok(Some(SignedRead {
+        Ok(SignedRead {
             claim,
             proof: format!("{binding}.{mac}"),
             probe,
-        }))
+        })
     }
 
     fn load_key(&self, node: &str, create: bool) -> io::Result<[u8; 32]> {
