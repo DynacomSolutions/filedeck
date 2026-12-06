@@ -42,7 +42,7 @@ This audit lists the routes that this change covers. It is not a full audit of e
 
 The node proxy uses the same handler for `/api/nodes/:node`, `/api/dot-nodes/@.` and `/api/dot-nodes/@..`.
 For folder-only `du` reads, the hub removes rows and mount references outside the grant.
-The hub reads such a reply with a limit of 8 MiB (8,388,608 bytes). It uses the same limit for mount lists. If the agent sends more, the hub cancels the agent reply and returns 503 with `Retry-After: 10`. The error names the limit and holds no path data.
+The hub reads such a reply with a limit of 8 MiB (8,388,608 bytes). It uses the same limit for mount lists. If the agent sends more, the hub cancels the agent reply. A folder-only `du` read returns 413 with the fixed text `folder size answer is too large; reduce --max-depth`, no path data and no `Retry-After`, because a retry cannot help. Reduce `--max-depth` or ask for a smaller folder. A larger mount list returns 503 with `Retry-After: 10`.
 The hub allows 8 folder-only `du` reads at the same time. A ninth request gets 503 with `Retry-After: 5`.
 A `du` response without stored data (204) or with a pending scan (202) still needs confirmation when the matrix requires it.
 The CLI and API tokens with the `du` scope use the same proxy and account checks.
