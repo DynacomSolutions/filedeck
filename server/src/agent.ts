@@ -18,7 +18,7 @@ import * as trash from "./trash.ts";
 import { onTrashed } from "./fsops.ts";
 import { Deadline } from "./deadline.ts";
 import { agentAuth, agentUser } from "./agent-auth.ts";
-import { canReadWholeNode, type UserClaim } from "./auth/identity.ts";
+import { USER_HEADER, canReadWholeNode, type UserClaim } from "./auth/identity.ts";
 import { MOUNT_SAMPLE_HEADER } from "./disk-history-types.ts";
 import { sandboxInfo, sandboxSummary } from "./sandbox.ts";
 import { audit, trustProxies, type AuditSink } from "./audit.ts";
@@ -62,7 +62,7 @@ import { iotracePath } from "./pressure/helper.ts";
 import { pressureMetricLines, registerPressureRoutes } from "./pressure/routes.ts";
 import { LoopHealth } from "./loop-health.ts";
 import { APP_VERSION } from "./version.ts";
-import { runAsKey } from "./auth/run-as.ts";
+import { cleanupRunAsProof, RUN_AS_HEADER, runAsKey } from "./auth/run-as.ts";
 
 export interface AgentOptions {
   /** the account lookup (sign-in on); default: `makeResolver` */
@@ -183,14 +183,26 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
     if (!current()) return denied();
     const read = claim && workers?.startRootRead(claim);
     try {
+      const headers: Record<string, string> = { "cache-control": "no-store" };
+      const signedClaim = c.req.header(USER_HEADER);
+      const token = cfg.agentToken;
       if (claim?.kind === "virt") {
-        if (!workers || typeof claim.runAsAttestation !== "string") return denied();
+        if (!workers || !signedClaim || !token || claim.runAsAttestation === undefined) return denied();
+        if (claim.runAsAttestation === null) {
+          const binding = await workers.bindRunAs(claim);
+          if (read?.signal.aborted || !current()) return denied();
+          headers[RUN_AS_HEADER] = cleanupRunAsProof(token, cfg.node, signedClaim, binding);
+          return c.body(null, 204, headers);
+        }
         await workers.checkRunAs(claim);
+        headers[RUN_AS_HEADER] = cleanupRunAsProof(token, cfg.node, signedClaim, claim.runAsAttestation);
+      } else if (claim && signedClaim && token) {
+        headers[RUN_AS_HEADER] = cleanupRunAsProof(token, cfg.node, signedClaim, "");
       }
       const report = await cleanupRecent(root, cfg.node, new URL(c.req.url).searchParams, undefined, undefined, read?.signal);
       if (read?.signal.aborted || !current()) return denied();
       if ("error" in report) return c.json(report, 400);
-      return c.json(report, 200, { "cache-control": "no-store" });
+      return c.json(report, 200, headers);
     } catch (error) {
       if (read?.signal.aborted || !current() || (error instanceof GateAnswer && error.res.status === 403)) return denied();
       throw error;

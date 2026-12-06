@@ -171,7 +171,7 @@ export function workerGate(
     if (isMuxOnly(c.req.path)) return json("not found", 404);
     const claim = c.get("user") as UserClaim | undefined;
     const valid = !!claim && (claim.kind === "sys" || claim.kind === "virt") && typeof claim.epoch === "number";
-    if (claim?.runAsAttestation === null) {
+    if (claim?.runAsAttestation === null && c.req.path !== CLEANUP_RECENT_PATH) {
       if (c.req.method !== "GET") return json("no user", 401);
       const no = await aw.epoch(claim);
       if (no) return no;

@@ -48,7 +48,7 @@ import { VaultSwitch, registerPeerRoutes, registerReadyz } from "./vault-switch.
 import { StreamDrain } from "./hub-ready.ts";
 import { isPasswordRoute, proxyWithVault, registerVaultRoutes } from "./vault-proxy.ts";
 import { Accounts, AuthDb, bootstrapAdmin } from "./auth/store.ts";
-import { RUN_AS_ATTESTATION, RUN_AS_HEADER, RUN_AS_PROBE } from "./auth/run-as.ts";
+import { RUN_AS_ATTESTATION, RUN_AS_HEADER, RUN_AS_PROBE, verifyCleanupRunAsProof } from "./auth/run-as.ts";
 import { Sessions } from "./auth/sessions.ts";
 import { Challenges } from "./auth/sshkey.ts";
 import { LoginLimiter } from "./auth/limiter.ts";
@@ -415,9 +415,33 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     if (cfg.auth && isAgentAuthPath(rest)) return Promise.reject(new Error("the agents' sign-in routes are not forwarded"));
     if (cfg.auth) init = withoutCookie(init);
     if (isOpenProbe(rest)) return userContext.exit(() => agentFetch(n.url + rest, withAgentToken(init, cfg.agentToken, n.name)));
-    const send = (binding?: string) => agentFetch(n.url + rest, withAgentToken(init, cfg.agentToken, n.name, cfg.auth, asRootOk, storageGroups, binding));
-    // (a call under act as root is counted until it settles, so switching off can wait for a job that is still being started)
+    const cleanup = normaliseAgentPath(rest)?.replace(/\/+$/, "") === CLEANUP_RECENT_PATH;
     const id = currentUser();
+    const send = async (binding?: string | null) => {
+      const request = withAgentToken(init, cfg.agentToken, n.name, cfg.auth, asRootOk, storageGroups, binding);
+      const response = await agentFetch(n.url + rest, request);
+      if (!auth || !cleanup) return response;
+      if (response.status === 403) {
+        void response.body?.cancel();
+        return Response.json({ error: "no access to this machine" }, { status: 403 });
+      }
+      if (!response.ok && response.status !== 404 && response.status !== 405 && response.status >= 400) return response;
+      const claim = new Headers(request?.headers).get(USER_HEADER);
+      const proof = response.headers.get(RUN_AS_HEADER);
+      const verified = cfg.agentToken && claim && proof
+        ? verifyCleanupRunAsProof(cfg.agentToken, n.name, claim, proof, binding === undefined ? "" : binding)
+        : undefined;
+      if (verified === undefined || response.status !== (binding === null ? 204 : 200)) {
+        void response.body?.cancel();
+        return bindingUnavailable();
+      }
+      if (id && auth.accounts.epochOf(id.kind, id.name) !== id.epoch) {
+        void response.body?.cancel();
+        return accountChanged();
+      }
+      return binding === null ? new Response(null, { status: 204, headers: { [RUN_AS_HEADER]: verified } }) : response;
+    };
+    // Track root calls so switching off can wait for a job that is still starting.
     if (auth && id?.kind === "virt" && !accountChange) {
       const accounts = auth.accounts;
       const bound = async () => {
@@ -431,20 +455,15 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
         if (binding !== null) return send(binding);
         // Older agents can answer a GET directly. Resolve the binding before sending a request with a body.
         const inline = (init?.method ?? "GET") === "GET";
+        if (cleanup && !inline) return new Response(null, { status: 405 });
         const response = await (inline
-          ? agentFetch(n.url + rest, withAgentToken(init, cfg.agentToken, n.name, true, asRootOk, storageGroups, null))
+          ? send(null)
           : agentFetch(n.url + RUN_AS_PROBE, withAgentToken({ signal: init?.signal }, cfg.agentToken, n.name, true, asRootOk, false, null)));
-        if (!response.ok) {
-          if (response.status === 403 && normaliseAgentPath(rest) === CLEANUP_RECENT_PATH) {
-            void response.body?.cancel();
-            return Response.json({ error: "no access to this machine" }, { status: 403 });
-          }
-          return response;
-        }
+        if (!response.ok) return response;
         const offered = response.headers.get(RUN_AS_HEADER);
-        if (inline && offered === null) return response;
+        if (!cleanup && inline && offered === null) return response;
         void response.body?.cancel();
-        if (response.status === 200 && offered === null) return send(); // older agents answer with their usual node info
+        if (!cleanup && response.status === 200 && offered === null) return send(); // older agents answer with their usual node info
         if (response.status !== 204 || offered === null || !RUN_AS_ATTESTATION.test(offered)) return bindingUnavailable();
         try {
           binding = accounts.bindRunAs(id.name, n.name, id.epoch, offered);

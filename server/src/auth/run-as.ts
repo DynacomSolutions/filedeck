@@ -70,3 +70,19 @@ export function attestRunAs(key: Buffer, claim: UserClaim, uid: number): Buffer 
 export function matchesRunAs(attestation: string, expected: Buffer): boolean {
   return RUN_AS_ATTESTATION.test(attestation) && timingSafeEqual(Buffer.from(attestation, "hex"), expected);
 }
+
+
+/** Sign a cleanup response for the node and the exact claim sent by the hub. */
+export function cleanupRunAsProof(token: string, node: string, claim: string, binding: string): string {
+  const key = createHash("sha256").update(token).digest();
+  const mac = createHmac("sha256", key).update(JSON.stringify(["filedeck-cleanup-run-as-v1", node, claim, binding])).digest("hex");
+  return `${binding}.${mac}`;
+}
+
+export function verifyCleanupRunAsProof(token: string, node: string, claim: string, proof: string, expected: string | null): string | undefined {
+  const [binding, mac, extra] = proof.split(".");
+  if (binding === undefined || mac === undefined || extra !== undefined || !RUN_AS_ATTESTATION.test(mac)) return;
+  if (expected === null ? !RUN_AS_ATTESTATION.test(binding) : binding !== expected) return;
+  const want = cleanupRunAsProof(token, node, claim, binding);
+  if (timingSafeEqual(Buffer.from(proof), Buffer.from(want))) return binding;
+}

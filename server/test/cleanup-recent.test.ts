@@ -10,7 +10,7 @@ import { test, type TestContext } from "node:test";
 import { serve } from "@hono/node-server";
 import { createAgent } from "../src/agent.ts";
 import { signClaim, USER_HEADER, verifyClaim } from "../src/auth/identity.ts";
-import { RUN_AS_HEADER, RUN_AS_PROBE } from "../src/auth/run-as.ts";
+import { cleanupRunAsProof, RUN_AS_HEADER, RUN_AS_PROBE } from "../src/auth/run-as.ts";
 import { CLEANUP_RECENT_PATH, cleanupRecent, openCheckedCleanupFile, openCleanupFile } from "../src/cleanup-recent.ts";
 import { loadConfig } from "../src/config.ts";
 import { createHub } from "../src/hub.ts";
@@ -22,6 +22,10 @@ const NOW = Date.parse("2026-12-06T12:00:00Z");
 const LOG = "var/lib/agent-cleanup/events.jsonl";
 const MAC_LOG = "Library/Application Support/dynacom-mac-node/logs/cache-gc.log";
 const AGENT_TOKEN = "cleanup-test-agent-token";
+
+function bindingFrom(response: Response): string | undefined {
+  return response.headers.get(RUN_AS_HEADER)?.split(".", 1)[0];
+}
 
 async function rootDir(t: TestContext) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "cleanup-recent-")));
@@ -362,7 +366,7 @@ test("the agent requires the normal credentials and reads only fixed paths", asy
   for (const grants of [[{ path: "/", write: false }], [{ path: "/team/a", write: true }], []]) {
     if (grants[0]?.path === "/") {
       headers[USER_HEADER] = signClaim({ kind: "virt", name: "reader", runAs: "alice", grants, epoch: 1, iat: Date.now(), runAsAttestation: null }, AGENT_TOKEN);
-      runAsAttestation = (await app.request(url, { headers })).headers.get(RUN_AS_HEADER) ?? undefined;
+      runAsAttestation = bindingFrom(await app.request(url, { headers }));
       assert.ok(runAsAttestation);
     }
     headers[USER_HEADER] = signClaim({ kind: "virt", name: "reader", runAs: "alice", grants, epoch: 1, iat: Date.now(), runAsAttestation }, AGENT_TOKEN);
@@ -395,7 +399,7 @@ test("agent cleanup requires a current local account for a whole-node virtual gr
   });
   assert.equal((await request(null)).status, 403);
   local.alice = { uid: 1001 };
-  const binding = (await request(null)).headers.get(RUN_AS_HEADER);
+  const binding = bindingFrom(await request(null));
   assert.ok(binding);
   assert.equal((await request(binding)).status, 200);
   local.alice = { uid: 1002 };
@@ -430,7 +434,7 @@ test("agent cleanup keeps the bound UID across cache eviction and agent restart"
     const response = await reader(epoch, null, route);
     assert.equal(response.status, 204);
     assert.equal(await response.text(), "", "a probe claim cannot read cleanup");
-    const binding = response.headers.get(RUN_AS_HEADER);
+    const binding = bindingFrom(response);
     assert.ok(binding);
     return binding;
   };
@@ -477,7 +481,7 @@ test("agent cleanup stops a read when a newer claim epoch arrives", { timeout: 5
       [USER_HEADER]: signClaim({ kind: "virt", name: "reader", runAs: "alice", grants: [{ path: "/", write: false }], epoch, iat: Date.now(), runAsAttestation }, AGENT_TOKEN),
     },
   });
-  const binding = (await request(CLEANUP_RECENT_PATH, 1, null)).headers.get(RUN_AS_HEADER);
+  const binding = bindingFrom(await request(CLEANUP_RECENT_PATH, 1, null));
   assert.ok(binding);
 
   let opened!: () => void;
@@ -601,6 +605,7 @@ test("the hub keeps the first run-as binding across restarts and only needs writ
 test("the hub forwards only cleanup options, excludes scoped tokens and isolates an unreachable agent", async (t) => {
   const root = await rootDir(t);
   const seen: string[] = [];
+  let proofFor: "missing" | "invalid" | "another node" | "another account" | "another epoch" = "missing";
   const agent = await new Promise<ReturnType<typeof serve>>((resolve) => {
     const server = serve({
       hostname: "127.0.0.1", port: 0,
@@ -608,7 +613,20 @@ test("the hub forwards only cleanup options, excludes scoped tokens and isolates
         if (new URL(req.url).pathname !== CLEANUP_RECENT_PATH) return new Response(null, { status: 404 });
         seen.push(new URL(req.url).search);
         assert.equal(req.headers.get("authorization"), `Bearer ${AGENT_TOKEN}`);
-        return Response.json({ node: "fixture" });
+        if (proofFor === "missing") return Response.json({ node: "fixture" });
+        const wire = req.headers.get(USER_HEADER)!;
+        const claim = verifyClaim(wire, AGENT_TOKEN, Date.now())!;
+        const binding = claim.runAsAttestation ?? "a".repeat(64);
+        const headers = {
+          [RUN_AS_HEADER]: proofFor === "invalid" ? `${binding}.${"b".repeat(64)}`
+            : cleanupRunAsProof(AGENT_TOKEN, proofFor === "another node" ? "another" : "fixture", signClaim({
+              ...claim,
+              name: proofFor === "another account" ? "another" : claim.name,
+              epoch: proofFor === "another epoch" ? claim.epoch + 1 : claim.epoch,
+            }, AGENT_TOKEN), binding),
+        };
+        return claim.runAsAttestation === null ? new Response(null, { status: 204, headers })
+          : Response.json({ node: "fixture" }, { headers });
       },
     }, () => resolve(server));
   });
@@ -652,10 +670,22 @@ test("the hub forwards only cleanup options, excludes scoped tokens and isolates
     }
     const cookie = "__Host-filedeck=" + signedHub.auth!.sessions.create("virt", "whole");
     const response = await signedHub.request(route, { headers: { cookie } });
-    assert.equal(response.status, 200);
-    assert.deepEqual(await response.json(), { node: "fixture" });
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), { error: "local account binding unavailable" });
   }
+  assert.equal(signedHub.auth!.accounts.runAsBinding("whole", "fixture", 0), null);
   assert.deepEqual(seen, ["?sinceMs=10&limit=1", "?sinceMs=10&limit=1", ""]);
+  const cookie = "__Host-filedeck=" + signedHub.auth!.sessions.create("virt", "whole");
+  for (const badProof of ["invalid", "another node", "another account", "another epoch"] as const) {
+    proofFor = badProof;
+    assert.equal((await signedHub.request(url, { headers: { cookie } })).status, 503, badProof);
+    assert.equal(signedHub.auth!.accounts.runAsBinding("whole", "fixture", 0), null, badProof);
+  }
+  signedHub.auth!.accounts.bindRunAs("whole", "fixture", 0, "a".repeat(64));
+  for (const badProof of ["missing", "invalid", "another node", "another account", "another epoch"] as const) {
+    proofFor = badProof;
+    assert.equal((await signedHub.request(url, { headers: { cookie } })).status, 503, badProof);
+  }
   await closeAgent();
   const unavailable = await hub.request(url);
   assert.equal(unavailable.status, 502);
