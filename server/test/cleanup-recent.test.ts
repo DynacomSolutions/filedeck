@@ -586,7 +586,7 @@ test("an account-change call reaches the job routes only, even when the local ac
   delete local.alice;
   const listed = await call("/api/jobs");
   assert.equal(listed.status, 200, "root-owned jobs stay listed when the account is gone: " + await listed.clone().text());
-  assert.notEqual((await call("/api/jobs/none/cancel", "POST")).status, 403);
+  assert.equal((await call("/api/jobs/none/cancel", "POST")).status, 404);
   for (const [route, method] of [["/api/fs/stat?path=/", "GET"], ["/api/jobs/compress", "POST"], [CLEANUP_RECENT_PATH, "GET"]] as const) {
     assert.ok([401, 403].includes((await call(route, method)).status), `${method} ${route} must refuse an account-change claim`);
   }
@@ -800,6 +800,7 @@ test("the hub forwards only cleanup options, excludes scoped tokens and isolates
     const cookie = "__Host-filedeck=" + signedHub.auth!.sessions.create("virt", "whole");
     const response = await signedHub.request(route, { headers: { cookie } });
     assert.equal(response.status, 503);
+    assert.equal(response.headers.get("retry-after"), "10");
     assert.deepEqual(await response.json(), { error: "local account binding unavailable" });
   }
   assert.equal(signedHub.auth!.accounts.runAsBinding("whole", "fixture", 0), null);

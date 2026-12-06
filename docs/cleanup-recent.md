@@ -28,10 +28,11 @@ On macOS, the Rust agent uses Directory Services.
 | Virtual account with replaced UID | Any | New | HTTP 403, with or without a hub binding, after a restart or eviction. | HTTP 403 on every route that reaches a worker or a root job. |
 | Virtual account after key loss | New or old | New | HTTP 403. A claim with a binding cannot create the key. | Recorded UID still applies (TypeScript). The next epoch can bind again. |
 | Caller without a claim, or with a claim signed by another key | Any | New | HTTP 403. | Unchanged. |
-| Signed-in account with cleanup access | New | Old (no signed proof) | HTTP 503 if the agent returns data without a valid proof, or HTTP 404 if it has no route. | Unchanged. |
+| Signed-in account with cleanup access | New | Old (no signed proof) | HTTP 503 if the agent returns data without a valid proof, or if it has no route. The hub turns every agent status other than 400, 401 and 403 into HTTP 503. | Unchanged. |
 | Any | Old | Old | The generic node proxy reaches the routes that exist on the agent. | Unchanged. |
 
 An older hub reaches the new agent only through its generic node proxy. The agent refuses cleanup unless the claim proves the permission.
+Every HTTP 503 from the binding check carries `Retry-After: 10`.
 A hub account change reaches only `GET /api/jobs` and `POST /api/jobs/<id>/cancel` through a separate claim.
 This claim never starts a worker and never binds a UID.
 

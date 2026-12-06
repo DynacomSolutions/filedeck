@@ -18,11 +18,33 @@ import type { FillHost } from "./group-fill.ts";
 
 const bad = (m: string) => new ops.FsError(400, m);
 
+async function readNameTable(root: string, real: string, forConsumer: boolean): Promise<string> {
+  const limit = 1024 * 1024;
+  const handle = await openChecked(root, real, C.O_RDONLY | C.O_NONBLOCK);
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile()) return "";
+    if (!forConsumer) return await handle.readFile("utf8");
+    if (stat.size > limit) return "";
+    const buffer = Buffer.allocUnsafe(stat.size);
+    let used = 0;
+    while (used < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, used, buffer.length - used, used);
+      if (!bytesRead) break;
+      used += bytesRead;
+    }
+    return buffer.toString("utf8", 0, used);
+  } finally {
+    await handle.close();
+  }
+}
+
 /** id -> name from the host's own passwd/group (read through the confined resolver, never the container's). */
-async function nameTable(root: string, file: "passwd" | "group"): Promise<Map<number, string>> {
+async function nameTable(root: string, file: "passwd" | "group", forConsumer = false): Promise<Map<number, string>> {
   const m = new Map<number, string>();
   try {
-    const text = await fs.readFile(resolveRead(root, `/etc/${file}`).real, "utf8");
+    const { real } = resolveRead(root, `/etc/${file}`);
+    const text = await readNameTable(root, real, forConsumer);
     for (const line of text.split("\n")) {
       const f = line.split(":");
       if (f.length < 3 || line.startsWith("#")) continue;
@@ -680,7 +702,7 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
     const q = c.req.query.bind(c.req);
     const depth = q("depth") === undefined ? 1 : Number(q("depth"));
     if (!Number.isInteger(depth) || depth < 0 || depth > 64) throw bad("depth must be an integer between 0 and 64");
-    for (const k of ["all", "fresh", "cachedOnly", "children", "oneFileSystem"]) if (q(k) !== undefined && q(k) !== "0" && q(k) !== "1") throw bad(`${k} must be 0 or 1`);
+    for (const k of ["all", "fresh", "cachedOnly", "children", "oneFileSystem", "topConsumers"]) if (q(k) !== undefined && q(k) !== "0" && q(k) !== "1") throw bad(`${k} must be 0 or 1`);
     // (sign-in on: before this process looks at the path, and before anything about the folder is told)
     if (o.canList && !(await o.canList(c, ["/" + cleanVirtual(q("path") ?? "/").join("/")]))[0]) {
       await o.inside?.(c, q("path") ?? "/", false);
@@ -699,6 +721,40 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
     if (q("refresh") !== undefined && q("refresh") !== "auto") throw bad("refresh must be auto");
     const auto = q("refresh") === "auto";
     if (auto && (fresh || flag(q("cachedOnly")))) throw bad("refresh=auto conflicts with fresh and cachedOnly");
+    if (flag(q("topConsumers"))) {
+      if (!flag(q("cachedOnly")) || fresh || all || flag(q("children"))) throw bad("topConsumers requires cachedOnly=1 without fresh, all or children");
+      const check = o.cachedChildren ? o.cachedChildren(c) : o.canList?.bind(undefined, c);
+      const empty = { children: [], largestChildChildren: [], truncated: false };
+      const top = await sizes.consumerRoot(r.virtual);
+      if (top === null) return c.json({ state: "unavailable", ...empty });
+      const rootStored = top && top.scanned_at > 0 && top.dev === stat.dev && top.ino === stat.ino;
+      const direct = await sizes.largestStoredChildren(r.virtual, stat.dev, check);
+      if (!direct) return c.json({ state: "unavailable", ...empty });
+      if (!rootStored && !direct.entries.length && !direct.truncated) return c.json({ state: "not stored yet", ...empty });
+      const largest = direct.entries[0];
+      const nested = largest
+        ? await sizes.largestStoredChildren(largest.path, stat.dev, check)
+        : { entries: [], truncated: false };
+      if (!nested) return c.json({ state: "unavailable", ...empty });
+      const users = await nameTable(cfg.root, "passwd", true);
+      const withOwner = (entries: typeof direct.entries) => Promise.all(entries.map(async ({ ino, ...entry }) => {
+        let s;
+        try {
+          const resolved = resolveWrite(cfg.root, entry.path);
+          if (resolved.virtual === entry.path) s = await fs.lstat(resolved.real);
+        } catch {
+          return { ...entry, owner: null, stale: true };
+        }
+        if (!s?.isDirectory() || s.dev !== stat.dev || s.ino !== ino) return { ...entry, owner: null, stale: true };
+        return {
+          ...entry,
+          owner: { uid: s.uid, name: users.get(s.uid) ?? null },
+          stale: s.mtimeMs !== entry.mtime || !(await sizes.vouches(entry.path)),
+        };
+      }));
+      const [children, largestChildChildren] = await Promise.all([withOwner(direct.entries), withOwner(nested.entries)]);
+      return c.json({ state: "stored", children, largestChildChildren, truncated: direct.truncated || nested.truncated });
+    }
     if (flag(q("children"))) {
       if (!flag(q("cachedOnly")) || fresh || all) throw bad("children requires cachedOnly=1 without fresh or all");
       if (flag(q("oneFileSystem"))) throw bad("children conflicts with oneFileSystem");

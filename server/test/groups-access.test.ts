@@ -5,18 +5,13 @@ import { serve } from "@hono/node-server";
 import { createHub } from "../src/hub.ts";
 import { createAgent } from "../src/agent.ts";
 import { loadConfig } from "../src/config.ts";
+import { DISK_ACCESS_HEADER } from "../src/disk-history-types.ts";
 import { signClaim, USER_HEADER, verifyClaim, type UserClaim } from "../src/auth/identity.ts";
 import { Hono } from "hono";
 import { RESTRICTED_NAME, groupsAnswer, mayOpenFor, restrictGroups, withGroupPaths } from "../src/group-access.ts";
 import type { AgentGroups } from "../src/group-agent.ts";
 import { containsPath, parseGroupRules } from "../src/group-rules.ts";
 import type { GroupsResult } from "../src/group-types.ts";
-
-/**
- * Who sees which storage groups. An administrator (and the read-only token) sees every group of every node. Any other account sees the nodes
- * it may use, and on them the groups whose folders it may open (the same check as folder sizes); the bytes of the rest of a drive go into one
- * "No access" part with no name and no path. Nothing of a node the account may not use is sent.
- */
 
 const T = "agent-secret-groups";
 const rules = parseGroupRules(JSON.stringify({ n: [
@@ -122,7 +117,8 @@ test("the full view names every group and gives its folders", () => {
 
 /** A node's agent: it answers `/api/groups` as the real agent does for the claim that comes with the call. */
 async function fakeAgents(t: { after(fn: () => void): void }, nodes: Record<string, string[]>) {
-  const calls: { node: string; claim: UserClaim | null }[] = [];
+  const calls: { node: string; claim: UserClaim | null; access: string | null }[] = [];
+  const legacy = { reply: undefined as { status: 200 | 403 | 404 | 500; header?: string } | undefined };
   const servers = await Promise.all(Object.entries(nodes).map(([node, open]) => new Promise<{ node: string; url: string }>((resolve) => {
     const s = serve({ port: 0, hostname: "127.0.0.1", fetch: async (req) => {
       const u = new URL(req.url);
@@ -131,17 +127,21 @@ async function fakeAgents(t: { after(fn: () => void): void }, nodes: Record<stri
       if (!u.pathname.endsWith("/api/groups")) return new Response(null, { status: 404 });
       const header = req.headers.get(USER_HEADER);
       const claim = header ? verifyClaim(header, T, Date.now()) : null;
-      calls.push({ node, claim });
+      calls.push({ node, claim, access: req.headers.get(DISK_ACCESS_HEADER) });
+      if (legacy.reply) {
+        const { status, header } = legacy.reply;
+        return Response.json(withGroupPaths(report(node), rules), { status, headers: header ? { [DISK_ACCESS_HEADER]: header } : {} });
+      }
       if (claim?.storageGroups === true) return Response.json(withGroupPaths(report(node), rules));
       if (claim?.storageView === true) {
         const grants = claim.kind === "virt" ? claim.grants!.map((g) => g.path) : open;
-        return Response.json(await restrictGroups(report(node), rules, grantsOpen(grants)));
+        return Response.json(await restrictGroups(report(node), rules, grantsOpen(grants)), { headers: { [DISK_ACCESS_HEADER]: "1" } });
       }
       return Response.json({ error: "administrators only" }, { status: 403 });
     } }, () => resolve({ node, url: `http://127.0.0.1:${(s.address() as AddressInfo).port}/${node}` }));
     t.after(() => s.close());
   })));
-  return { calls, nodes: servers.map(({ node, url }) => `${node}=${url}`).join(",") };
+  return { calls, legacy, nodes: servers.map(({ node, url }) => `${node}=${url}`).join(",") };
 }
 
 async function fixture(t: { after(fn: () => void): void }, nodes: Record<string, string[]>, env: Record<string, string> = {}) {
@@ -149,9 +149,13 @@ async function fixture(t: { after(fn: () => void): void }, nodes: Record<string,
   const hub = createHub(loadConfig({ FILEDECK_MODE: "hub", NODES: agents.nodes, FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: T, FILEDECK_ADMINS: "operator",
     FILEDECK_VAULT_FILE: ":memory:", FILEDECK_AUTH_FILE: ":memory:", FILEDECK_JOBS_FILE: ":memory:", FILEDECK_PUSH_FILE: ":memory:", ...env }));
   t.after(() => hub.close());
-  const sys = (name: string) => ({ cookie: `__Host-filedeck=${hub.auth!.sessions.create("sys", name)}` });
-  const virt = (name: string, access: Record<string, string[]>) => {
-    hub.auth!.accounts.create({ name, password: `pw-${name}-123`, admin: false,
+  const sys = (name: string, asRoot = false) => {
+    const session = hub.auth!.sessions.create("sys", name);
+    if (asRoot) hub.auth!.sessions.setAsRoot(session, Date.now() + 60_000);
+    return { cookie: `__Host-filedeck=${session}` };
+  };
+  const virt = (name: string, access: Record<string, string[]>, admin = false) => {
+    hub.auth!.accounts.create({ name, password: `pw-${name}-123`, admin,
       nodes: Object.fromEntries(Object.entries(access).map(([node, paths]) => [node, { runAs: "guest", grants: paths.map((path) => ({ path, write: false })) }])) });
     return { cookie: `__Host-filedeck=${hub.auth!.sessions.create("virt", name)}` };
   };
@@ -162,10 +166,10 @@ async function fixture(t: { after(fn: () => void): void }, nodes: Record<string,
   return { hub, agents, sys, virt, get };
 }
 
-test("an administrator sees every group of every node, and the agents are asked for the full view", async (t) => {
+test("an administrator acting as root gets the full view", async (t) => {
   const f = await fixture(t, { alpha: [], beta: [] });
   await f.hub.presence!.refresh("operator");
-  const { status, body } = await f.get(f.sys("operator"));
+  const { status, body } = await f.get(f.sys("operator", true));
   assert.equal(status, 200);
   assert.deepEqual(body.nodes.map((n) => n.node), ["alpha", "beta"]);
   assert.deepEqual(body.nodes[0]!.drives[0]!.groups.map((g) => g.name), ["Photos", "Payroll", "Media", "Unattributed"]);
@@ -185,6 +189,39 @@ test("an account limited to one folder of one node sees that group, the rest of 
   assert.equal(drive.usedBytes, 9000);
   for (const word of ["Payroll", "payroll", "Media", "beta", "Model-beta"]) assert.ok(!text.includes(word), word);
   assert.ok(f.agents.calls.every((c) => c.node === "alpha" && c.claim?.storageView === true && c.claim.storageGroups === undefined));
+});
+
+test("group routes require confirmation when the caller needs a restricted view", async (t) => {
+  const f = await fixture(t, { alpha: ["/data/photos"], ".": ["/data/photos"] });
+  await f.hub.presence!.refresh("operator");
+  await f.hub.presence!.refresh("reader");
+  const grants = { alpha: ["/data/photos"], ".": ["/data/photos"] };
+  for (const headers of [f.virt("limited", grants), f.virt("limited-admin", grants, true), f.sys("reader"), f.sys("operator")]) {
+    for (const route of ["/api/groups", "/api/groups?node=alpha", "/api/nodes/alpha/api/groups", "/api/dot-nodes/@./api/groups"]) {
+      for (const status of [200, 403, 404, 500] as const) {
+        for (const header of [undefined, "0", "1, 1"]) {
+          f.agents.legacy.reply = { status, header };
+          const res = await f.hub.request(route, { headers: { ...headers, [DISK_ACCESS_HEADER]: "1" } });
+          assert.equal(res.status, 503, route);
+          assert.equal(res.headers.get("retry-after"), "10", route);
+          assert.deepEqual(await res.json(), { error: "agent upgrade pending" }, route);
+        }
+      }
+      f.agents.legacy.reply = undefined;
+      const res = await f.hub.request(route, { headers });
+      assert.equal(res.status, 200, route);
+      const body = await res.text();
+      assert.match(body, /\/data\/photos/, route);
+      assert.doesNotMatch(body, /payroll|media/i, route);
+    }
+  }
+  assert.ok(f.agents.calls.every((call) => call.access === null && call.claim?.storageView === true));
+  f.agents.legacy.reply = { status: 200 };
+  const full = f.sys("operator", true);
+  assert.match((await f.get(full)).text, /payroll/);
+  const direct = await f.hub.request("/api/nodes/alpha/api/groups", { headers: full });
+  assert.equal(direct.status, 200);
+  assert.match(await direct.text(), /payroll/);
 });
 
 test("a limited account cannot read the group names, paths or drives of another node through /api/groups", async (t) => {
@@ -272,6 +309,7 @@ test("the agent's route answers a storage view with only what the account may op
   for (const word of ["Payroll", "/srv/hr", "hr-drive", "Model-hr", "container"]) assert.ok(!text.includes(word), word);
   // the full view is a different claim: it names everything
   const full = await groupsApp({ storageGroups: true }, () => false).request("/api/groups");
+  assert.equal(full.headers.get(DISK_ACCESS_HEADER), null);
   const fullText = await full.text();
   assert.ok(fullText.includes("Payroll") && fullText.includes("/srv/hr/payroll") && fullText.includes("hr-drive"));
   // no claim of either kind: refused
@@ -305,7 +343,7 @@ test("the agent's check is the folder-size check: the account's own rights first
   assert.deepEqual(await mayOpenFor({} as never, { inside } as never)(["/data/photos"]), [false]);
 });
 
-test("the read-only token sees what its account sees: everything for an admin account, only what it may open for another", async (t) => {
+test("the read-only token gets only the group sizes its account may see", async (t) => {
   const token = { "x-filedeck-token": "size-fixture" };
   // a non-admin account: the node it may use, the group it may open, no folder paths (the token reads sizes only)
   const plain = await fixture(t, { alpha: [], beta: [] }, { FILEDECK_API_TOKEN: "size-fixture", FILEDECK_API_TOKEN_SCOPES: "groups", FILEDECK_API_TOKEN_ACCOUNT: "tokuser" });
@@ -316,12 +354,11 @@ test("the read-only token sees what its account sees: everything for an admin ac
   assert.deepEqual(seen.body.nodes[0]!.drives[0]!.groups.map((g) => g.name), ["Photos", "Unattributed", RESTRICTED_NAME]);
   for (const word of ["Payroll", "beta", "/data/"]) assert.ok(!seen.text.includes(word), word);
   assert.ok(plain.agents.calls.every((c) => c.claim?.storageView === true));
-  // an administrator account: every group, still no paths
-  const admin = await fixture(t, { alpha: [], beta: [] }, { FILEDECK_API_TOKEN: "size-fixture", FILEDECK_API_TOKEN_SCOPES: "groups", FILEDECK_API_TOKEN_ACCOUNT: "operator" });
+  const admin = await fixture(t, { alpha: ["/data/photos"], beta: [] }, { FILEDECK_API_TOKEN: "size-fixture", FILEDECK_API_TOKEN_SCOPES: "groups", FILEDECK_API_TOKEN_ACCOUNT: "operator" });
   await admin.hub.presence!.refresh("operator");
   const all = await admin.get(token);
   assert.equal(all.status, 200);
   assert.deepEqual(all.body.nodes.map((n) => n.node), ["alpha", "beta"]);
-  assert.deepEqual(all.body.nodes[0]!.drives[0]!.groups.map((g) => g.name), ["Photos", "Payroll", "Media", "Unattributed"]);
-  assert.ok(!all.text.includes("/data/payroll"));
+  assert.deepEqual(all.body.nodes[0]!.drives[0]!.groups.map((g) => g.name), ["Photos", "Unattributed", RESTRICTED_NAME]);
+  assert.ok(!all.text.includes("/data/"));
 });

@@ -1,13 +1,14 @@
 import { GroupIO } from "./group-io.ts";
 import { LoopHealth } from "./loop-health.ts";
 import { DiskHistoryStore, DiskSampler, historyRange, readCapacities } from "./disk-history.ts";
-import { DISK_HISTORY_PATH, MOUNT_SAMPLE_HEADER } from "./disk-history-types.ts";
-import { mountInGrants } from "./grant-guard.ts";
+import { DISK_ACCESS_HEADER, DISK_HISTORY_PATH, DISKS_PATH, MOUNT_SAMPLE_HEADER } from "./disk-history-types.ts";
+import { AgentReplyTooLarge, canonicalDiskPath, DISK_ACCESS_PENDING, diskAccess, readLimitedJson, restrictDuRows, diskOverview } from "./disk-overview.ts";
 import type { Mount } from "./mounts.ts";
 import { APP_VERSION } from "./version.ts";
 import { loadGroupRulesByNode } from "./group-rules.ts";
 import type { AgentGroups } from "./group-agent.ts";
 import { FsError } from "./fsops.ts";
+import { cleanVirtual, PathError } from "./paths.ts";
 import { fanIn } from "./events/fanin.ts";
 import { VIEW_OF, VIEW_PATHS } from "./status-view.ts";
 import { filterFromParams } from "./events/filter.ts";
@@ -457,7 +458,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
       auth.sessions.asRootOf(id.asRootSession) === id.asRootUntil && cfg.admins.includes(id.name) && auth.accounts.epochOf("sys", id.name) === id.epoch && now < id.asRootUntil
     );
   };
-  const bindingUnavailable = () => Response.json({ error: "local account binding unavailable" }, { status: 503 });
+  const bindingUnavailable = () => Response.json({ error: "local account binding unavailable" }, { status: 503, headers: { "Retry-After": "10" } });
   const accountChanged = () => Response.json({ error: "account changed" }, { status: 401 });
   // Every call to an agent names the person behind it (with auth on, a call with nobody behind it throws). Only the open
   // probes go out without a user header: they carry no data and are made for nobody in particular.
@@ -705,19 +706,30 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     await stopped;
   };
 
+  const diskAccessUnavailable = (c: import("hono").Context, error = DISK_ACCESS_PENDING) =>
+    c.json({ error }, 503, { "Retry-After": "10", "Cache-Control": "no-store" });
+  const diskAccessFor = (id: Identity | undefined, node: string, restrictGroups = false) =>
+    diskAccess(id?.kind === "sys" && !asRootOk(id), id?.kind === "virt" ? id.nodes[node]?.grants ?? [] : undefined, restrictGroups);
+  const groupAccessFor = (id: Identity | undefined, node: string) =>
+    diskAccessFor(id, node, !!auth && !isAdmin(cfg, auth.accounts, id));
+
   app.get(DISK_HISTORY_PATH, async (c) => {
     const { node, mount } = c.req.query();
     const range = historyRange(c.req.query(), cfg.diskHistory.intervalMs);
-    if (!node || !mount?.startsWith("/") || !range) return c.json({ error: "node, mount and a bounded range of up to 2000 points are required" }, 400);
+    if (!node || !canonicalDiskPath(mount) || !range) return c.json({ error: "node, mount and a bounded range of up to 2000 points are required" }, 400);
     if (!nodeNames.has(node) || !mayUse(node)) return noNode(c);
     const id = currentUser();
-    if (id?.kind === "virt" && !mountInGrants(mount, id.nodes[node]!.grants)) return noAccess(c);
-    if (id?.kind === "sys") {
+    if (auth && !id) return noAccess(c);
+    const access = diskAccessFor(id, node);
+    if (!access.allowsPath(mount)) return noAccess(c);
+    if (access.checkHistoryPath) {
       // Check the mount path as the caller, without a capacity probe or a scan.
       try {
         const signal = AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(8000)]);
         const res = await callNode(node, "/api/fs/stat?" + new URLSearchParams({ path: mount }), { signal });
-        await res.body?.cancel();
+        void res.body?.cancel().catch(() => undefined);
+        if (!access.accepts("stat", res)) return diskAccessUnavailable(c);
+        if (res.status >= 500) return diskAccessUnavailable(c, "agent unavailable");
         if (!res.ok) return noAccess(c);
       } catch {
         return c.json({ error: "agent unreachable" }, 502);
@@ -727,18 +739,21 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   });
 
   app.get("/api/groups", async (c) => {
-    // An administrator, the read-only token and sign-in off get every group. Any other account gets what it may open on the nodes it may
-    // use: each agent filters by the account's own folders (group-access.ts), so no name or path of another folder leaves a machine.
-    if (auth && !currentUser()) return c.json({ error: "administrators only" }, 403); // (a call with no account behind it: as before)
-    const full = !auth || isAdmin(cfg, auth.accounts, currentUser());
+    const id = currentUser();
+    if (auth && !id) return c.json({ error: "administrators only" }, 403);
     const name = c.req.query("node");
     const visible = cfg.nodes.filter((n) => mayUse(n.name));
     const targets = name === undefined ? visible : visible.filter((n) => n.name === name);
     if (name !== undefined && !targets.length) return c.json({ error: "unknown node" }, 404);
     const signal = AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(8000)]);
-    const replies = await Promise.all(targets.map(async (n): Promise<AgentGroups | null> => {
+    const replies = await Promise.all(targets.map(async (n): Promise<AgentGroups | null | false> => {
+      const access = groupAccessFor(id, n.name);
       try {
-        const res = await agentCall(n, "/api/groups", { signal }, full ? true : "view");
+        const res = await agentCall(n, "/api/groups", { signal }, access.checkGroupView ? "view" : true);
+        if (!access.accepts("groups", res)) {
+          void res.body?.cancel().catch(() => undefined);
+          return false;
+        }
         if (!res.ok) {
           await res.body?.cancel();
           return null;
@@ -750,9 +765,10 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
         return null;
       }
     }));
-    const nodes = replies.filter((n): n is AgentGroups => n !== null);
+    if (replies.includes(false)) return diskAccessUnavailable(c);
+    const nodes = replies.filter((n): n is AgentGroups => !!n);
     const unavailable = targets.filter((_, i) => replies[i] === null).map((n) => n.name);
-    return c.json(await groupIO.join(nodes, unavailable, c.get("storageSizesOnly")), 200);
+    return c.json(await groupIO.join(nodes, unavailable, c.get("storageSizesOnly")), 200, { "Cache-Control": "no-store" });
   });
 
   if (shareTokens) registerShareTokens(app, shareTokens, sessionKeyOf, (node) =>
@@ -813,6 +829,43 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     const root = !jobRoute && id.kind === "sys" && id.asRootUntil !== undefined && asRootOk(id) ? { key: RootCalls.key(id.name, id.asRootUntil), until: id.asRootUntil } : undefined;
     return calls.start(id.kind, id.name, root, { jobStart: jobRoute });
   };
+  // Only sign-in off can share an answer. Signed-in requests check current access on every read.
+  let diskCache: { expires: number; json: Promise<string> } | undefined;
+  app.get(DISKS_PATH, async (c) => {
+    const id = currentUser();
+    if (auth && !id) return noAccess(c);
+    const nodes = [...nodeNames].filter(mayUse);
+    const now = opts?.now ?? Date.now;
+    const at = now();
+    const asRoot = id?.kind === "sys" && asRootOk(id);
+    const call = startCall();
+    try {
+      const read = () => diskOverview(nodes, at, cfg.diskHistory, diskHistory, callNode,
+        call ? AbortSignal.any([call.signal, c.req.raw.signal]) : new AbortController().signal,
+        (node) => diskAccessFor(id, node),
+      );
+      let answer;
+      if (auth) {
+        answer = JSON.stringify(await read());
+      } else {
+        if (!diskCache || diskCache.expires <= at) {
+          const entry = { expires: Infinity, json: read().then((data) => JSON.stringify(data)) };
+          diskCache = entry;
+          void entry.json.then(() => {
+            entry.expires = now() + 10_000;
+          }, () => {
+            if (diskCache === entry) diskCache = undefined;
+          });
+        }
+        answer = await diskCache.json;
+      }
+      if (call?.signal.aborted || (id && auth && auth.accounts.epochOf(id.kind, id.name) !== id.epoch) ||
+          (asRoot && id?.kind === "sys" && !asRootOk(id))) return noAccess(c);
+      return c.body(answer, 200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+    } finally {
+      call?.done();
+    }
+  });
   app.accountChanged = async (before: Identity): Promise<void> => {
     if (!auth) return;
     // a system administrator's act-as-root switches still on: read before the sessions go, their root jobs are cancelled below
@@ -1295,6 +1348,9 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     }
   });
 
+  // folder-only size replies are buffered to filter them: cap the requests that do so at once (memory <= max * AGENT_REPLY_LIMIT_BYTES)
+  const FOLDER_DU_READS_MAX = 8;
+  let folderDuReads = 0;
   const proxyNode = async (c: import("hono").Context, route: "node" | "dot" | "cleanup" = "node") => {
     const url = new URL(c.req.url);
     const cleanup = route === "cleanup";
@@ -1311,6 +1367,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     if (node === undefined || node === null) return noAccess(c);
     if (cleanup && !nodeNames.has(node)) return noNode(c);
     // a node the caller may not use and one that does not exist look the same, so hidden node names stay hidden
+    const id = currentUser();
     const shared = c.get("sharedRead");
     if (!mayUse(node) || (shared?.node != null && shared.node !== node)) return noAccess(c);
     const base = agents.get(node);
@@ -1321,9 +1378,26 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     const agentPath = normaliseAgentPath(rest)?.replace(/\/+$/, "");
     if (agentPath === CLEANUP_RECENT_PATH) {
       if (!nodeNames.has(node)) return noNode(c);
-      const id = currentUser();
       const grants = id?.kind === "virt" && Object.hasOwn(id.nodes, node) ? id.nodes[node]?.grants : undefined;
       if (cfg.auth && !canReadWholeNode(id?.admin, grants)) return noAccess(c);
+    }
+    const diskRead = !nodeNames.has(node) ? undefined
+      : agentPath === "/api/groups" ? "groups"
+      : agentPath === "/api/mounts" ? "mounts"
+      : agentPath === "/api/fs/stat" ? "stat"
+      : agentPath === "/api/du" ? (url.searchParams.getAll("topConsumers").includes("1") ? "consumers" : "du")
+      : undefined;
+    if (diskRead && auth && !id) return noAccess(c);
+    const disk = diskRead === "groups" ? groupAccessFor(id, node) : diskRead ? diskAccessFor(id, node) : undefined;
+    const isDu = diskRead === "du" || diskRead === "consumers";
+    if (disk?.folderOnly && (diskRead === "stat" || isDu)) {
+      try {
+        const paths = c.req.queries("path") ?? ["/"];
+        if (paths.some((value) => !disk.allowsPath("/" + cleanVirtual(value).join("/")))) return noAccess(c);
+      } catch (e) {
+        if (e instanceof PathError) return noAccess(c);
+        throw e;
+      }
     }
     const isPressure = agentPath === DISK_PRESSURE_PATH || agentPath === DISK_PRESSURE_STREAM_PATH || agentPath === "/api/v1/pressure";
     const isChanges = agentPath === undefined || agentPath === changesPath;
@@ -1354,7 +1428,8 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
       ...(c.req.method === "GET" && rest === "/api/fs/zip" && url.searchParams.has("ticket") ? { replay: false } : {}),
     };
     if (cleanup) init.signal = AbortSignal.any([init.signal!, AbortSignal.timeout(8000)]);
-    if (agentPath === "/api/mounts") (init.headers as Headers).set("accept-encoding", "identity");
+    if (agentPath === "/api/mounts" || (isDu && disk?.folderOnly)) (init.headers as Headers).set("accept-encoding", "identity");
+    (init.headers as Headers).delete(DISK_ACCESS_HEADER);
     stripBrowserContext(init.headers as Headers); // judged above; the agent sees a hub call
     if (cfg.auth) (init.headers as Headers).delete("cookie"); // the session stays with the hub (network sources too)
     // who is asking, as this hub saw it (the last hop of the forwarded chain behind a proxy, else the socket's peer: what the audit log records)
@@ -1371,7 +1446,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     const shareRead = shared && await shareTokens?.startRead(shared);
     if (shared && (!shareRead || shareRead.signal.aborted)) return inactiveShare(c);
     const call = startCall(startsAgentJob(c.req.method, rest));
-    const sendTo = viewRest ? viewAgents.get(node)! : base;
+    const sendTo = viewRest || (diskRead === "groups" && disk?.checkGroupView) ? viewAgents.get(node)! : base;
     const target = call ? cuttableTarget(sendTo, call.signal) : sendTo;
     if (shareRead) init.signal = AbortSignal.any([init.signal!, shareRead.signal]);
     const done = () => {
@@ -1397,10 +1472,44 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
         url.search = query.toString();
       }
       const r = await target.fetch((viewRest ?? rest) + url.search, init);
+      if (diskRead && disk && !disk.accepts(diskRead, r)) {
+        void r.body?.cancel().catch(() => undefined);
+        done();
+        return diskAccessUnavailable(c);
+      }
       const type = (r.headers.get("content-type") ?? "").toLowerCase();
-      if (c.req.method === "GET" && agentPath === "/api/mounts" && nodeNames.has(node) && r.ok && type.startsWith("application/json")) {
-        const body = await r.json() as { mounts: Mount[] };
-        const mounts = body.mounts.map((m) => {
+      if (c.req.method === "GET" && isDu && disk?.folderOnly && r.status === 200) {
+        // the hub holds at most one limited reply per request, and only a few requests at a time
+        if (folderDuReads >= FOLDER_DU_READS_MAX) {
+          void r.body?.cancel().catch(() => undefined);
+          done();
+          return c.json({ error: "too many folder size reads" }, 503, { "Retry-After": "5" });
+        }
+        folderDuReads++;
+        let body: unknown;
+        try {
+          body = await readLimitedJson(cut(r));
+        } finally {
+          folderDuReads--;
+        }
+        const sizes = restrictDuRows(body, diskRead === "consumers", disk);
+        if (!sizes) return c.json({ error: "stored sizes unavailable" }, 502);
+        const headers = clean(r.headers, false);
+        headers.delete("content-encoding");
+        headers.delete("etag");
+        headers.set("cache-control", "no-store");
+        return Response.json(sizes, { headers });
+      }
+      if (c.req.method === "GET" && diskRead === "mounts" && disk?.folderOnly && (!r.ok || !type.startsWith("application/json"))) {
+        void r.body?.cancel().catch(() => undefined);
+        done();
+        return c.json({ error: "mounts unavailable" }, 502);
+      }
+      if (c.req.method === "GET" && diskRead === "mounts" && r.ok && type.startsWith("application/json")) {
+        const body = await readLimitedJson(r) as { mounts: Mount[] };
+        const rows = disk?.folderOnly ? body.mounts.filter((m) => disk.allowsPath(m.mountpoint)) : body.mounts;
+        const mounts = rows.map((m) => {
+          if (disk?.folderOnly && m.aliases) m = { ...m, aliases: m.aliases.filter((alias) => disk.allowsPath(alias.mountpoint)) };
           if (m.group) return m;
           const alert = diskHistory.alert(node, m);
           return alert ? { ...m, alert } : m;
@@ -1409,14 +1518,13 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
         headers.delete("content-encoding");
         headers.delete("etag");
         headers.set("cache-control", "no-store");
-        return cut(Response.json({ ...body, mounts }, { status: r.status, headers }));
+        return cut(Response.json(disk?.folderOnly ? { mounts } : { ...body, mounts }, { status: r.status, headers }));
       }
       // an answer that never ends by itself (an event stream, the change feed, the disk pressure feed): the drain ends it. Any other answer, a finite NDJSON listing
       // or search included, is left to finish.
       const endless = type.startsWith("text/event-stream") || (type.startsWith("application/x-ndjson") && (isChanges || agentPath === DISK_PRESSURE_STREAM_PATH));
       const cutOut = cut(new Response(r.body, { status: r.status, headers: clean(r.headers, true) }));
       const out = endless ? longStreams.track(cutOut) : cutOut;
-      const id = currentUser();
       if (app.streams && session !== undefined && upstream && id && endless) return trackLive(c, out, session, upstream, id);
       return out;
     } catch (e) {
@@ -1424,6 +1532,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
       if (e instanceof SqliteWriteUnavailable) return sqliteWriteUnavailable();
       if ((e as Error).name === "AbortError") return new Response(null, { status: 499 });
       if (e instanceof NoAccessError) return noAccess(c);
+      if (e instanceof AgentReplyTooLarge) return c.json({ error: `agent reply is larger than ${e.limit} bytes` }, 503, { "Retry-After": "10" });
       if (isBodyTooLarge(e)) return c.json({ error: "request body too large" }, 413);
       return c.json({ error: "agent unreachable" }, 502);
     }

@@ -1,6 +1,7 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createAgent } from "../src/agent.ts";
@@ -84,6 +85,57 @@ test("chmod on one entry, with guards", async () => {
   assert.equal((await post("/api/fs/perms", { path: "/tree/.filedeck-trash", mode: 0o755 })).status, 403);
   assert.equal((await post("/api/fs/perms", { path: "/tree/link", mode: 0o777 })).status, 400);
   assert.equal(fs.statSync(path.join(outside, "target.txt")).mode & 0o777, 0o600);
+});
+
+test("chown by name resolves accounts in a large passwd file", async () => {
+  const passwd = path.join(tmp, "etc/passwd");
+  const original = fs.readFileSync(passwd, "utf8");
+  try {
+    fs.writeFileSync(passwd, "#".repeat(1024 * 1024) + "\n" + original);
+    const response = await post("/api/fs/perms", { path: "/tree/a.txt", owner: "tester" });
+    assert.equal(response.status, 200, await response.text());
+  } finally {
+    fs.writeFileSync(passwd, original);
+  }
+});
+
+test("props and chown use the checked passwd and group descriptors after a pathname swap", async (t) => {
+  const tables = new Set([path.join(tmp, "etc/passwd"), path.join(tmp, "etc/group")]);
+  const open = fsp.open;
+  const replacements = new Set<string>();
+  t.mock.method(fsp, "open", async (...args: Parameters<typeof open>) => {
+    const handle = await open(...args);
+    const file = args[0];
+    if (typeof file === "string" && tables.has(file)) {
+      const stat = handle.stat.bind(handle);
+      t.mock.method(handle, "stat", async () => {
+        const checked = await stat();
+        fs.renameSync(file, file + ".checked");
+        replacements.add(file);
+        fs.writeFileSync(file, "");
+        return checked;
+      });
+    }
+    return handle;
+  });
+  const restore = () => {
+    for (const file of replacements) fs.renameSync(file + ".checked", file);
+    replacements.clear();
+  };
+  try {
+    const response = await app.request("/api/fs/props?path=/tree/a.txt");
+    const { owner, group } = await response.json();
+    assert.deepEqual([...replacements].sort(), [...tables].sort());
+    assert.equal(owner, "tester");
+    assert.equal(group, "testers");
+    restore();
+
+    const changed = await post("/api/fs/perms", { path: "/tree/a.txt", owner: "tester", group: "testers" });
+    assert.equal(changed.status, 200, await changed.text());
+    assert.deepEqual([...replacements].sort(), [...tables].sort());
+  } finally {
+    restore();
+  }
 });
 
 test("recursive chmod is a job, scoped, and does not follow links or touch the trash store", async () => {

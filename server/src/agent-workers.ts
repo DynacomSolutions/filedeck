@@ -8,6 +8,7 @@ import { USER_HEADER, type UserClaim } from "./auth/identity.ts";
 import { attestRunAs, matchesRunAs, RUN_AS_HEADER, runAsStore, type RunAsStore } from "./auth/run-as.ts";
 import { CLEANUP_RECENT_PATH } from "./cleanup-recent.ts";
 import { workerConfig, type Config } from "./config.ts";
+import { DISK_ACCESS_HEADER } from "./disk-history-types.ts";
 import { type AccountResolver, type LocalAccount } from "./local-accounts.ts";
 import { Epochs, MAX_ACCOUNTS, PoolFull, StaleEpoch, type WorkerPool, type WorkerSpec } from "./worker-pool.ts";
 import { WorkerGone } from "./worker-proto.ts";
@@ -70,8 +71,8 @@ export function workerKey(claim: UserClaim): string {
   return `virt:${claim.name}:${hash}`;
 }
 
-/** Request headers the worker never gets: the agent token, the browser's cookies and the signed claim (the gate has used them). */
-const DROP_REQUEST = ["authorization", "cookie", USER_HEADER, RUN_AS_HEADER];
+/** Request headers the worker never gets: the agent token, the browser's cookies, the signed claim and run-as proof (the gate has used them) and client copies of the disk access confirmation. */
+const DROP_REQUEST = ["authorization", "cookie", USER_HEADER, RUN_AS_HEADER, DISK_ACCESS_HEADER];
 
 /** Response headers a worker may not set: cookies, the hop-by-hop headers (they are for this connection only) and the pool's job count. */
 const DROP_RESPONSE = new Set(["set-cookie", "connection", "keep-alive", "transfer-encoding", "upgrade", "te", "trailer", JOBS_HEADER, RUN_AS_HEADER]);
