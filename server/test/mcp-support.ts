@@ -8,7 +8,7 @@ import type { AddressInfo } from "node:net";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ResourceListChangedNotificationSchema, ResourceUpdatedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
-import { createHub } from "../src/hub.ts";
+import { createHub } from "./hub-fixture.ts";
 import { loadConfig } from "../src/config.ts";
 import { DISK_ACCESS_HEADER } from "../src/disk-history-types.ts";
 import { createMcp, type McpOptions } from "../src/mcp/index.ts";

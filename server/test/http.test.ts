@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createAgent } from "../src/agent.ts";
-import { createHub } from "../src/hub.ts";
+import { createHub } from "./hub-fixture.ts";
 import { loadConfig } from "../src/config.ts";
 import { parseMounts } from "../src/mounts.ts";
 import { serve } from "@hono/node-server";

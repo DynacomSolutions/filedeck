@@ -248,7 +248,7 @@ export function AccountEditor({
             )}
           </div>
           <Check checked={form.admin} onChange={(admin) => set({ admin })}>
-            Administrator <span className="muted">Can manage accounts and use every network source. Sees the machine-wide views and the cleanup log, also without Act as root.</span>
+            Administrator <span className="muted">Can manage accounts and use every network source. Sees the machine-wide views and the cleanup log, also without Act as root, where the agent supports them.</span>
           </Check>
           {!canSignIn && <p className="muted acc-help">Without a password, a key or a tailnet link that works now, this account cannot sign in.</p>}
         </section>

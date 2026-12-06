@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import { serve } from "@hono/node-server";
 import type { AddressInfo } from "node:net";
 import { createAgent } from "../src/agent.ts";
-import { createHub } from "../src/hub.ts";
+import { createHub } from "./hub-fixture.ts";
 import { loadConfig } from "../src/config.ts";
 
 const INDEX = `<!doctype html><html><head><title>%%TITLE%%</title><link rel="icon" href="%%ICON%%" /><script>%%BOOT%%</script></head><body><div id="root"></div><script type="module" src="/assets/index-AbCd1234.js"></script></body></html>`;

@@ -14,7 +14,7 @@ import { loadConfig } from "../src/config.ts";
 import { runAs } from "../src/auth/context.ts";
 import type { Identity } from "../src/auth/identity.ts";
 import type { SystemAuth } from "../src/auth/routes.ts";
-import { AGENT_ROUTES, AGENT_UPGRADE_PENDING, decideNodeAccess, testAssumeAgentsConfirm, NOT_FORWARDED, routeClass, type Caller, type RouteClass } from "../src/node-access.ts";
+import { AGENT_ROUTES, AGENT_UPGRADE_PENDING, decideNodeAccess, NOT_FORWARDED, routeClass, type Caller, type RouteClass } from "../src/node-access.ts";
 
 /**
  * The contract of the shared node-access check (docs/node-access.md):
@@ -31,20 +31,20 @@ const rustSources = path.resolve(here, "../../agent/crates/fd-http/src");
 const hasRust = fs.existsSync(rustSources);
 
 /** Every route of the TypeScript agent (sign-in on, every optional route on) and of its account worker. */
-async function typescriptRoutes(): Promise<{ method: string; path: string }[]> {
+interface Found { methods: string[]; path: string }
+async function typescriptRoutes(): Promise<Found[]> {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "fd-node-access-")));
   const env = { FILEDECK_ROOT: root, FILEDECK_NODE: "t", FILEDECK_AGENT_TOKEN: "t", FILEDECK_AUTH: "on", FILEDECK_MOUNT_FILL: "off", FILEDECK_PRESSURE: "on", FILEDECK_PRESSURE_LEVELS: '{"/":{"warn":10}}', FILEDECK_DEBUG_PROFILING: "on", FILEDECK_INDEX_DIR: path.join(root, "state") };
   fs.mkdirSync(env.FILEDECK_INDEX_DIR);
   const cfg = loadConfig(env as never);
   const agent = createAgent(cfg) as unknown as Hono & { close(): Promise<void> };
   try {
-    const out = new Map<string, { method: string; path: string }>();
+    const out = new Map<string, Found>();
     for (const app of [agent, createWorkerApp(cfg)]) {
       for (const r of app.routes) {
-        if (r.path.includes("*")) continue;
-        // (a route that answers every method is a check step or a catch-all: asked as GET)
-        const method = r.method === "ALL" ? "GET" : r.method;
-        out.set(`${method} ${r.path}`, { method, path: r.path });
+        // (a route that answers every method is a check step: its handlers are listed on their own; HEAD is a GET)
+        if (r.path.includes("*") || r.method === "ALL" || r.method === "HEAD") continue;
+        out.set(`${r.method} ${r.path}`, { methods: [r.method], path: r.path });
       }
     }
     return [...out.values()];
@@ -54,35 +54,48 @@ async function typescriptRoutes(): Promise<{ method: string; path: string }[]> {
   }
 }
 
-/** The routes of the Rust agent, read from its router (`.route("...")`) and from its list of change routes. */
-function rustRoutes(): { method: string; path: string }[] {
-  const out: { method: string; path: string }[] = [];
+/**
+ * The routes of the Rust agent, read from its router: every `.route("path", get(..).delete(..))` with the methods it names (also over several lines),
+ * and its list of change routes, which answer every method with 403.
+ */
+function rustRoutes(): Found[] {
+  const out: Found[] = [];
   for (const f of fs.readdirSync(rustSources).filter((n) => n.endsWith(".rs"))) {
     const text = fs.readFileSync(path.join(rustSources, f), "utf8");
-    for (const m of text.matchAll(/\.route\(\s*"([^"]+)"\s*,\s*(get|post|any)\(/g)) out.push({ method: m[2] === "post" ? "POST" : "GET", path: m[1]!.replace(/\{[a-z_]+\}/g, ":id") });
+    const calls = [...text.matchAll(/\.route\(\s*"([^"]+)"\s*,/g)];
+    calls.forEach((m, i) => {
+      const body = text.slice(m.index! + m[0].length, calls[i + 1]?.index ?? m.index! + m[0].length + 400).split(/\.merge\(|\.fallback\(|\.layer\(/)[0]!;
+      const methods = [...body.matchAll(/\b(get|post|put|delete|patch)\(/g)].map((x) => x[1]!.toUpperCase());
+      if (methods.length) out.push({ methods, path: m[1]!.replace(/\{[a-z_]+\}/g, ":id") });
+    });
     const write = /const WRITE: &\[&str\] = &\[([^\]]*)\]/.exec(text);
-    for (const m of write?.[1]?.matchAll(/"([^"]+)"/g) ?? []) out.push({ method: "POST", path: m[1]! });
+    for (const m of write?.[1]?.matchAll(/"([^"]+)"/g) ?? []) out.push({ methods: ["POST", "PUT", "PATCH", "DELETE"], path: m[1]! });
   }
   return out;
 }
 
+/** A route is in the table when one of its methods has an entry of exactly that method (a route that answers all of them: at least one). */
+const listed = (r: Found, all = false) => (all ? r.methods.every : r.methods.some).call(r.methods, (m: string) => routeClass(m, r.path) !== undefined);
+
 test("every route of the TypeScript agent and its worker is in the hub route table", async () => {
   const routes = await typescriptRoutes();
   assert.ok(routes.length > 80, `only ${routes.length} routes found: the enumeration is broken`);
-  const missing = routes.filter((r) => !NOT_FORWARDED.some((re) => re.test(r.path)) && routeClass(r.method, r.path) === undefined);
+  const missing = routes.filter((r) => !NOT_FORWARDED.some((re) => re.test(r.path)) && !listed(r, true));
   assert.deepEqual(missing, [], "add these routes to AGENT_ROUTES in src/node-access.ts, with a class and a reason");
 });
 
 test("every route of the Rust agent is in the hub route table", { skip: !hasRust && "no Rust sources in this build" }, () => {
   const routes = rustRoutes();
   assert.ok(routes.length > 25, `only ${routes.length} routes found: the enumeration is broken`);
-  const missing = routes.filter((r) => routeClass(r.method, r.path) === undefined);
+  // every method the router names is an entry of that method (the change routes, which answer every method with 403, need one entry)
+  const missing = routes.filter((r) => !listed(r, r.methods.length < 4));
   assert.deepEqual(missing, [], "add these routes to AGENT_ROUTES in src/node-access.ts, with a class and a reason");
+  assert.ok(routes.some((r) => r.path === "/api/jobs/:id" && r.methods.includes("DELETE")), "the scan reads a route over several lines and a method other than get and post");
 });
 
 test("every entry of the route table is a route of an agent (no stale entry)", { skip: !hasRust && "no Rust sources in this build" }, async () => {
   const known = [...(await typescriptRoutes()), ...rustRoutes()];
-  const stale = AGENT_ROUTES.filter((e) => !known.some((r) => (e.path === r.path || (e.path.includes(":") && r.path.includes(":") && e.path === r.path)) ));
+  const stale = AGENT_ROUTES.filter((e) => !known.some((r) => e.path === r.path && r.methods.includes(e.method)));
   // (entries that name a route no agent registers on this platform are listed here, with the reason)
   const allowed = new Set(["/api/fs/zip-ticket"]);
   assert.deepEqual(stale.filter((e) => !allowed.has(e.path)).map((e) => e.path), []);
@@ -92,7 +105,7 @@ test("every entry has a reason and a class, and no path is listed twice for one 
   const seen = new Set<string>();
   for (const e of AGENT_ROUTES) {
     assert.ok(e.why.length > 3, e.path);
-    const key = `${e.methods}:${e.path}`;
+    const key = `${e.method}:${e.path}`;
     assert.ok(!seen.has(key), `listed twice: ${key}`);
     seen.add(key);
   }
@@ -104,13 +117,43 @@ test("a route that is not in the table has no class, whatever the method, and pa
   assert.equal(routeClass("GET", "/api/fs/write"), undefined, "a read method on a write route is not listed");
   assert.equal(routeClass("GET", "/api/fs/list/"), "folder-read");
   assert.equal(routeClass("GET", "/api/fs/../debug/heap"), "admin", "dot segments are resolved before the class is read");
-  assert.equal(routeClass("GET", "/api/%66s/list"), "folder-read", "escapes are resolved");
+  assert.equal(routeClass("GET", "/api/%66s/list"), "folder-read", "escapes of plain characters are resolved");
+  assert.equal(routeClass("GET", "/%68ealthz"), undefined, "a route is public only by its plain name");
+  assert.equal(routeClass("GET", "/api/jobs/../healthz"), undefined, "a path that resolves to a public route is not public");
   assert.equal(routeClass("GET", "/api/jobs/size"), "own-jobs");
   assert.equal(routeClass("POST", "/api/jobs/size"), "own-jobs");
   assert.equal(routeClass("POST", "/api/jobs/abc/cancel"), "own-jobs");
   assert.equal(routeClass("DELETE", "/api/jobs/abc"), "own-jobs");
   assert.equal(routeClass("GET", "/api/jobs/a/b"), undefined);
+  // L4: one entry per method, so a new method on a known path is not absorbed
+  for (const m of ["PUT", "PATCH", "POST", "DELETE2"]) assert.equal(routeClass(m, "/api/jobs/abc"), undefined, `${m} /api/jobs/:id`);
+  assert.equal(routeClass("GET", "/api/jobs/abc"), "own-jobs");
+  assert.equal(routeClass("HEAD", "/api/jobs/abc"), "own-jobs", "HEAD is a GET");
+  assert.equal(routeClass("PUT", "/api/fs/write"), "folder-write");
+  for (const m of ["POST", "PATCH", "DELETE", "GET"]) assert.equal(routeClass(m, "/api/fs/write"), undefined, `${m} /api/fs/write`);
+  assert.equal(routeClass("PATCH", "/api/upload/chunk"), "folder-write");
+  assert.equal(routeClass("POST", "/api/upload/chunk"), undefined);
+  assert.equal(routeClass("PATCH", "/api/jobs/abc/cancel"), undefined);
   assert.equal(routeClass("GET", "/api/auth/lookup"), undefined, "the sign-in routes are not forwarded");
+});
+
+test("M1: an escaped slash, backslash, question mark, hash or percent sign never makes a path public or listed", () => {
+  const probes = [
+    "/api/jobs/x%2F..%2F..%2F..%2Fhealthz", "/healthz%3Fx", "/api/v1/changes%2F..%2F..%2F..%2Fmetrics", "/api/jobs/x%2f..%2fhealthz", "/healthz%23x",
+    "/api/jobs/x%5C..%5Chealthz", "/api/fs/list%25", "/api/info%2F", "/api/jobs/x/%2e%2e/%2e%2e/healthz",
+  ];
+  for (const p of probes) for (const m of ["GET", "POST"]) assert.equal(routeClass(m, p), undefined, `${m} ${p}`);
+  // a query string may hold anything: it is not part of the route
+  assert.equal(routeClass("GET", "/api/fs/list?path=%2Fsrv%2Fshare%3F%23%25"), "folder-read");
+  assert.equal(routeClass("GET", "/healthz?x=1"), "public");
+  assert.equal(routeClass("GET", "/HEALTHZ"), "public", "the case is the agent's own business: the class is the same either way");
+});
+
+test("M2: /metrics is for administrators, healthz and readyz stay public", () => {
+  assert.equal(routeClass("GET", "/metrics"), "admin");
+  assert.equal(routeClass("GET", "/healthz"), "public");
+  assert.equal(routeClass("GET", "/readyz"), "public");
+  assert.equal(decideNodeAccess({ caller: { signInOff: false, rootActing: false, admin: false, grants: [{ path: "/", write: true }] }, agentConfirms: true, route: routeClass("GET", "/metrics") }).kind, "deny");
 });
 
 // ---------------------------------------------------------------- 2. the matrix
@@ -124,8 +167,8 @@ const callers: Record<string, Caller> = {
   "virtual account, folder grant": { signInOff: false, rootActing: false, admin: false, grants: [grant("/team")] },
   "virtual account, grant /": { signInOff: false, rootActing: false, admin: false, grants: [grant("/")] },
   "virtual administrator, folder grant": { signInOff: false, rootActing: false, admin: true, grants: [grant("/team")] },
-  "scoped API token of a system account": { signInOff: false, rootActing: false, admin: false, via: "token" },
-  "share link of a virtual account": { signInOff: false, rootActing: false, admin: false, grants: [grant("/team")], via: "share" },
+  "scoped API token of a system account": { signInOff: false, rootActing: false, admin: false },
+  "share link of a virtual account": { signInOff: false, rootActing: false, admin: false, grants: [grant("/team")] },
 };
 type Out = "allow" | "allow-folder-only" | "deny" | "pending";
 const classes: RouteClass[] = ["public", "cleanup-log", "whole-node-read", "whole-node-view", "folder-read", "folder-write", "own-jobs", "admin"];
@@ -139,7 +182,7 @@ const expected: Record<string, Partial<Record<RouteClass, [Out, Out]>>> = {
     "folder-write": ["pending", "allow"], "own-jobs": ["pending", "allow"], admin: ["deny", "deny"],
   },
   "administrator, Act as root off": {
-    public: ["allow", "allow"], "cleanup-log": ["allow", "allow"], "whole-node-read": ["pending", "allow"], "whole-node-view": ["pending", "allow"], "folder-read": ["pending", "allow"],
+    public: ["allow", "allow"], "cleanup-log": ["allow", "allow"], "whole-node-read": ["allow", "allow"], "whole-node-view": ["allow", "allow"], "folder-read": ["pending", "allow"],
     "folder-write": ["pending", "allow"], "own-jobs": ["pending", "allow"], admin: ["pending", "allow"],
   },
   "virtual account, folder grant": {
@@ -147,11 +190,11 @@ const expected: Record<string, Partial<Record<RouteClass, [Out, Out]>>> = {
     "folder-write": ["pending", "allow-folder-only"], "own-jobs": ["pending", "allow-folder-only"], admin: ["deny", "deny"],
   },
   "virtual account, grant /": {
-    public: ["allow", "allow"], "cleanup-log": ["allow", "allow"], "whole-node-read": ["pending", "allow"], "whole-node-view": ["pending", "allow"], "folder-read": ["pending", "allow"],
+    public: ["allow", "allow"], "cleanup-log": ["allow", "allow"], "whole-node-read": ["allow", "allow"], "whole-node-view": ["allow", "allow"], "folder-read": ["pending", "allow"],
     "folder-write": ["pending", "allow"], "own-jobs": ["pending", "allow"], admin: ["deny", "deny"],
   },
   "virtual administrator, folder grant": {
-    public: ["allow", "allow"], "cleanup-log": ["allow", "allow"], "whole-node-read": ["pending", "allow"], "whole-node-view": ["pending", "allow"], "folder-read": ["pending", "allow"],
+    public: ["allow", "allow"], "cleanup-log": ["allow", "allow"], "whole-node-read": ["allow", "allow"], "whole-node-view": ["allow", "allow"], "folder-read": ["pending", "allow"],
     "folder-write": ["pending", "allow"], "own-jobs": ["pending", "allow"], admin: ["pending", "allow"],
   },
 };
@@ -207,6 +250,36 @@ async function fake(confirms: boolean | undefined): Promise<Fake> {
   return f;
 }
 
+/** An agent whose `/api/info` and answers are set by the test, to see what the hub keeps and for how long. */
+interface Flaky extends Fake {
+  info: "confirms" | "no" | "401" | "500" | "garbage";
+  /** the answer to a call that is not the probe: 200, or the agent's own 401 */
+  call: 200 | 401;
+  probes: number;
+}
+async function flaky(): Promise<Flaky> {
+  const f: Flaky = { url: "", asked: [], info: "confirms", call: 200, probes: 0 };
+  const app = new Hono();
+  app.get("/api/info", (c) => {
+    f.probes++;
+    if (f.info === "401") return c.json({ error: "account changed" }, 401);
+    if (f.info === "500") return c.json({ error: "busy" }, 500);
+    if (f.info === "garbage") return c.text("<html>not json</html>");
+    return c.json({ node: "n", accessHeader: f.info === "confirms" });
+  });
+  app.all("*", (c) => {
+    const p = new URL(c.req.url).pathname;
+    if (!p.startsWith("/api/auth/")) f.asked.push(`${c.req.method} ${p}`);
+    return f.call === 401 ? c.json({ error: "no user" }, 401) : c.json({ secret: SECRET, mounts: [], entries: [] });
+  });
+  const srv = await new Promise<Server>((res) => {
+    const s: Server = serve({ fetch: app.fetch, port: 0 }, () => res(s));
+  });
+  servers.push(srv);
+  f.url = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  return f;
+}
+
 const system: SystemAuth = {
   async password(name, pw) {
     return name === "alice" && pw === RIGHT;
@@ -217,12 +290,10 @@ const system: SystemAuth = {
 };
 const peer = { incoming: { socket: { remoteAddress: "127.0.0.1", encrypted: false } } };
 
-before(() => testAssumeAgentsConfirm(false));
-after(() => testAssumeAgentsConfirm(true));
-
 let OLD: Fake; // Rust agent or TypeScript agent with sign-in off: no `accessHeader`
 let OFF: Fake; // says `accessHeader: false`
 let NEW: Fake; // TypeScript agent with sign-in on
+let FLAKY: Flaky;
 let hub: Hub;
 const clock = Date.now();
 
@@ -230,17 +301,18 @@ before(async () => {
   tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "fd-node-access-hub-")));
   fs.writeFileSync(path.join(tmp, "index.html"), "<!doctype html><title>t</title>");
   [OLD, OFF, NEW] = [await fake(undefined), await fake(false), await fake(true)];
+  FLAKY = await flaky();
   hub = createHub(
     loadConfig({
       FILEDECK_MODE: "hub", FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: T, FILEDECK_STATIC: tmp, FILEDECK_ADMINS: "alice",
-      NODES: `old=${OLD.url},off=${OFF.url},new=${NEW.url}`, FILEDECK_AUTH_FILE: path.join(tmp, "auth.db"), FILEDECK_DIFF_DIR: path.join(tmp, "diff"),
+      NODES: `old=${OLD.url},off=${OFF.url},new=${NEW.url},flaky=${FLAKY.url}`, FILEDECK_API_TOKEN: "scoped-token-node-access", FILEDECK_API_TOKEN_SCOPES: "fs-read", FILEDECK_API_TOKEN_ACCOUNT: "bob", FILEDECK_AUTH_FILE: path.join(tmp, "auth.db"), FILEDECK_DIFF_DIR: path.join(tmp, "diff"),
     } as never),
     undefined,
     () => {},
     { now: () => clock, system },
   );
   closers.push(hub);
-  const nodes = Object.fromEntries(["old", "off", "new"].map((n) => [n, { runAs: "guest", grants: [{ path: "/team", write: true }] }]));
+  const nodes = Object.fromEntries(["old", "off", "new", "flaky"].map((n) => [n, { runAs: "guest", grants: [{ path: "/team", write: true }] }]));
   hub.auth!.accounts.create({ name: "vfolder", password: "pw-vfolder-123", admin: false, nodes });
   hub.auth!.accounts.create({ name: "vroot", password: "pw-vroot-1234", admin: false, nodes: Object.fromEntries(Object.keys(nodes).map((n) => [n, { runAs: "guest", grants: [{ path: "/", write: true }] }])) });
 });
@@ -310,9 +382,12 @@ test("hub: a system account is served by an agent that confirms", async () => {
 test("hub: an administrator with Act as root off is treated as any account for files and jobs, and still reads the machine-wide views", async () => {
   const alice = cookie("sys", "alice");
   await expectPending(alice, "old", OLD, [...reads, ...writes]);
-  // decision G3: the machine-wide views stay open to administrators, from an agent that confirms. A bearer-only agent applies no rule: fail closed (O5)
-  await expectPending(alice, "old", OLD, ["GET /api/nodes/N/api/v1/changes", "GET /api/nodes/N/api/node-status", "GET /api/nodes/N/api/v1/holders", "GET /api/nodes/N/api/groups"]);
-  await expectServed(alice, "new", [...reads, ...writes, "GET /api/nodes/N/api/v1/changes", "GET /api/nodes/N/api/node-status"]);
+  // decision G3 (relaxed): the machine-wide views stay open to administrators on every agent: the agents apply no account rule to them, the hub's check is the guard
+  await expectServed(alice, "old", ["GET /api/nodes/N/api/v1/changes", "GET /api/nodes/N/api/node-status"]);
+  // (the disk routes, groups included, keep their own rule for mixed-version agents: docs/disks-api.md)
+  // the administrators-only routes still need an agent that confirms
+  await expectPending(alice, "old", OLD, ["GET /api/nodes/N/api/v1/holders"]);
+  await expectServed(alice, "new", [...reads, ...writes, "GET /api/nodes/N/api/v1/changes", "GET /api/nodes/N/api/node-status", "GET /api/nodes/N/api/v1/holders"]);
 });
 
 test("hub: Act as root keeps the access it has today on every agent", async () => {
@@ -364,11 +439,54 @@ test("hub: a client's own copy of a confirmation header does not make an agent c
   assert.equal(res.status, 503);
 });
 
-test("O5: an agent without the confirmation and an administrator with Act as root off get no full-view route; Act as root keeps it", async () => {
-  const full = ["GET /api/nodes/N/api/v1/changes", "GET /api/nodes/N/api/node-status", "GET /api/nodes/N/api/v1/disk-pressure", "GET /api/nodes/N/api/v1/holders", "GET /api/nodes/N/api/groups"];
-  await expectPending(cookie("sys", "alice"), "old", OLD, full);
-  await expectPending(cookie("sys", "alice"), "off", OFF, full);
-  await expectServed(await asRoot(cookie("sys", "alice")), "old", full);
+test("O5: an agent without the confirmation, and an administrator with Act as root off: no file, job or admin route; the machine-wide views are the hub's check", async () => {
+  const alice = cookie("sys", "alice");
+  const closed = ["GET /api/nodes/N/api/v1/holders", "GET /api/nodes/N/api/fs/list?path=/", "GET /api/nodes/N/api/jobs", "PUT /api/nodes/N/api/fs/write?path=/x"];
+  await expectPending(alice, "old", OLD, closed);
+  await expectPending(alice, "off", OFF, closed);
+  await expectServed(await asRoot(cookie("sys", "alice")), "old", closed);
+  // a caller that is not a whole-node caller gets the filtered view of these routes, and only from an agent that confirms
+  const full = ["GET /api/nodes/N/api/v1/changes", "GET /api/nodes/N/api/node-status", "GET /api/nodes/N/api/v1/disk-pressure"];
+  await expectPending(cookie("sys", "bob"), "old", OLD, full);
+  await expectPending(cookie("virt", "vfolder"), "old", OLD, [...full, "GET /api/nodes/N/api/groups"]);
+  // and the whole-node-read routes that have no view (holders, the cleanup log) are refused outright
+  assert.equal((await go(cookie("sys", "bob"), "/api/nodes/old/api/v1/holders")).status, 403);
+  assert.equal((await go(cookie("virt", "vfolder"), "/api/nodes/old/api/cleanup/recent")).status, 403);
+});
+
+test("L3: the hub asks the agent unless it is told otherwise: the default is no confirmation", async () => {
+  // this file's hub is made without `agentsConfirm`, and the bearer-only fake gives 503 although NODE_TEST_CONTEXT is set (the test runner sets it)
+  assert.ok(process.env.NODE_TEST_CONTEXT);
+  assert.equal((await go(cookie("sys", "bob"), "/api/nodes/old/api/fs/list?path=/")).status, 503);
+});
+
+test("M1: an escaped path that the agent reads another way is refused with 403, and the agent is not asked", async () => {
+  const probes = ["api/jobs/x%2F..%2F..%2F..%2Fhealthz", "healthz%3Fx", "api/v1/changes%2F..%2F..%2F..%2Fmetrics", "api/fs/list%23x", "api/jobs%5Cx"];
+  for (const [who, c] of [["a system account", cookie("sys", "bob")], ["an administrator", cookie("sys", "alice")], ["a virtual account", cookie("virt", "vroot")]] as const) {
+    for (const node of ["old", "new"]) {
+      const fake = node === "old" ? OLD : NEW;
+      for (const p of probes) {
+        const before = fake.asked.length;
+        const res = await go(c, `/api/nodes/${node}/${p}`);
+        assert.equal(res.status, 403, `${who} ${node} ${p}`);
+        assert.equal(fake.asked.length, before, `${who} ${node} ${p}: the agent was not asked`);
+      }
+    }
+  }
+});
+
+test("M2: the agent's metrics are for administrators only, and healthz and readyz stay open", async () => {
+  for (const [who, c] of [["a system account", cookie("sys", "bob")], ["a folder account", cookie("virt", "vfolder")], ["a grant on /", cookie("virt", "vroot")]] as const) {
+    for (const node of ["old", "new"]) {
+      const before = (node === "old" ? OLD : NEW).asked.length;
+      assert.equal((await go(c, `/api/nodes/${node}/metrics`)).status, 403, `${who} ${node}`);
+      assert.equal((node === "old" ? OLD : NEW).asked.length, before, "the agent was not asked");
+      assert.equal((await go(c, `/api/nodes/${node}/healthz`)).status, 200, `${who} ${node} healthz`);
+      assert.equal((await go(c, `/api/nodes/${node}/readyz`)).status, 200, `${who} ${node} readyz`);
+    }
+  }
+  assert.equal((await go(await asRoot(cookie("sys", "alice")), "/api/nodes/old/metrics")).status, 200, "Act as root");
+  assert.equal((await go(cookie("sys", "alice"), "/api/nodes/new/metrics")).status, 200, "an administrator, from an agent that confirms");
 });
 
 test("O1: a caller that does not act as root learns the version and health from /api/info, never a path, host or node id", async () => {
@@ -394,4 +512,65 @@ test("O2: the 30 s folder cache of a view is made for one caller and never share
   const uses = source.split("\n").filter((l) => /cachedOpen\(/.test(l) && !/export function cachedOpen|^\s*\/\//.test(l));
   assert.equal(uses.length, 1, uses.join("\n"));
   assert.match(uses[0]!, /const open = cachedOpen\(mayOpenFor\(c, o\.access\)\)/, "the key is the caller's own claim (c)");
+});
+
+// ---------------------------------------------------------------- the probe (L1, L2)
+
+test("L1: one bad answer of the probe is given to that caller only, and nothing is kept: the next caller is served", async () => {
+  FLAKY.info = "401";
+  const bob = cookie("sys", "bob");
+  const one = await go(bob, "/api/nodes/flaky/api/fs/list?path=/");
+  assert.equal(one.status, 401, "the agent's own 401, for this caller");
+  for (const info of ["500", "garbage"] as const) {
+    FLAKY.info = info;
+    const bad = await go(bob, "/api/nodes/flaky/api/fs/list?path=/");
+    assert.equal(bad.status, 502, info);
+    assert.ok(!(await bad.text()).includes(SECRET));
+  }
+  const asked = FLAKY.asked.length;
+  FLAKY.info = "confirms";
+  const ok = await go(cookie("sys", "carol"), "/api/nodes/flaky/api/fs/list?path=/");
+  assert.equal(ok.status, 200, "no 503 is kept from the bad answers");
+  assert.equal(FLAKY.asked.length, asked + 1);
+});
+
+test("L2: an agent that stops confirming is not trusted for more than a short time, and a 401 from it makes the hub ask again at once", async () => {
+  const bob = cookie("sys", "bob");
+  FLAKY.info = "confirms";
+  assert.equal((await go(bob, "/api/nodes/flaky/api/fs/list?path=/")).status, 200);
+  // the agent restarts with sign-in off, but the hub kept "confirms": a 401 of any call ends what it kept
+  FLAKY.info = "no";
+  FLAKY.call = 401;
+  assert.equal((await go(bob, "/api/nodes/flaky/api/fs/list?path=/")).status, 401);
+  FLAKY.call = 200;
+  const asked = FLAKY.asked.length;
+  const res = await go(bob, "/api/nodes/flaky/api/fs/list?path=/");
+  assert.equal(res.status, 503, "asked again, and the agent now says no");
+  assert.equal(FLAKY.asked.length, asked, "the agent was not asked for data");
+  FLAKY.info = "confirms";
+});
+
+// ---------------------------------------------------------------- a token and a share link (doubt 7)
+
+test("a scoped API token is judged as its account: a bearer-only agent gives 503, an agent that confirms serves it", async () => {
+  const headers = { "x-filedeck-token": "scoped-token-node-access" };
+  const old = await hub.request("http://localhost/api/nodes/old/api/fs/list?path=/", { headers }, peer as never);
+  assert.equal(old.status, 503);
+  assert.deepEqual(await old.json(), { error: AGENT_UPGRADE_PENDING });
+  assert.equal((await hub.request("http://localhost/api/nodes/new/api/fs/list?path=/", { headers }, peer as never)).status, 200);
+  assert.equal((await hub.request("http://localhost/api/nodes/new/api/brand-new", { headers }, peer as never)).status, 403, "an unlisted route is refused for the token too");
+});
+
+test("a share link is judged as the account behind it: a bearer-only agent gives 503, an agent that confirms serves it", async () => {
+  const owner = cookie("virt", "vfolder");
+  const mint = async (node: string) => {
+    const res = await go(owner, "/api/connections/share-tokens", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ label: "x", node }) });
+    assert.equal(res.status, 201, await res.clone().text());
+    return ((await res.json()) as { token: string }).token;
+  };
+  const read = (token: string, node: string) => hub.request(`http://localhost/api/nodes/${node}/api/fs/list?path=/team`, { headers: { "x-filedeck-token": token } }, peer as never);
+  const oldRead = await read(await mint("old"), "old");
+  assert.equal(oldRead.status, 503);
+  assert.deepEqual(await oldRead.json(), { error: AGENT_UPGRADE_PENDING });
+  assert.equal((await read(await mint("new"), "new")).status, 200);
 });

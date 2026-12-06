@@ -13,7 +13,7 @@ import { signClaim, USER_HEADER, verifyClaim } from "../src/auth/identity.ts";
 import { cleanupRunAsProof, RUN_AS_HEADER, RUN_AS_PROBE } from "../src/auth/run-as.ts";
 import { CLEANUP_RECENT_PATH, cleanupRecent, openCheckedCleanupFile, openCleanupFile } from "../src/cleanup-recent.ts";
 import { loadConfig } from "../src/config.ts";
-import { createHub } from "../src/hub.ts";
+import { createHub } from "./hub-fixture.ts";
 import { MAX_ACCOUNTS } from "../src/worker-pool.ts";
 import { fakeResolver } from "./worker-env.ts";
 

@@ -8,7 +8,7 @@ import http from "node:http";
 import { serve } from "@hono/node-server";
 import type { AddressInfo } from "node:net";
 import { DatabaseSync } from "node:sqlite";
-import { createHub } from "../src/hub.ts";
+import { createHub } from "./hub-fixture.ts";
 import { loadConfig } from "../src/config.ts";
 import { StreamDrain } from "../src/hub-ready.ts";
 import { installShutdown } from "../src/shutdown.ts";

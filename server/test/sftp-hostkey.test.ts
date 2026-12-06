@@ -7,7 +7,7 @@ import { serve } from "@hono/node-server";
 import type { AddressInfo } from "node:net";
 import ssh2 from "ssh2";
 import { createAgent } from "../src/agent.ts";
-import { createHub } from "../src/hub.ts";
+import { createHub } from "./hub-fixture.ts";
 import { loadConfig } from "../src/config.ts";
 import { HOST_KEY_CHANGED, SftpBackend } from "../src/sources/sftp.ts";
 import { FsError } from "../src/fsops.ts";

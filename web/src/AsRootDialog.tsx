@@ -26,7 +26,7 @@ export function AsRootDialog({ name, onStarted, onClose }: { name: string; onSta
   };
   return (
     <Modal title="Act as root" onClose={close} describedBy={noteId}>
-      <p id={noteId} className="signin-note">Give your password or key again. For 15 minutes, or until you stop it, Filedeck acts as root for you. Without it, you still see the machine-wide views and the cleanup log.</p>
+      <p id={noteId} className="signin-note">Give your password or key again. For 15 minutes, or until you stop it, Filedeck acts as root for you. Without it, you still see the machine-wide views and the cleanup log, where the agent supports them.</p>
       <ProofFields f={f} groupLabel="Confirm with" focusPassword />
       <div className="modal-actions">
         <button type="button" onClick={close}><X aria-hidden="true" /> Cancel</button>

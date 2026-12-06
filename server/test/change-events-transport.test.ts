@@ -8,7 +8,7 @@ import { Hono } from "hono";
 import { serve } from "@hono/node-server";
 import type { AddressInfo } from "node:net";
 import { createAgent as makeAgent } from "../src/agent.ts";
-import { createHub } from "../src/hub.ts";
+import { createHub } from "./hub-fixture.ts";
 import { loadConfig } from "../src/config.ts";
 import { EventBus } from "../src/events/bus.ts";
 import { DirWatchers } from "../src/events/dirwatch.ts";

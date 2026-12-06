@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { serve } from "@hono/node-server";
 import type { AddressInfo } from "node:net";
-import { createHub } from "../../src/hub.ts";
+import { createHub } from "../hub-fixture.ts";
 import { loadConfig } from "../../src/config.ts";
 import { USER_HEADER, verifyClaim } from "../../src/auth/identity.ts";
 import { ContractUnsupported, agentUnderTest, contractTest, dropFixtureRoot, fixtureRoot, hasOpenMode } from "./agent-under-test.ts";

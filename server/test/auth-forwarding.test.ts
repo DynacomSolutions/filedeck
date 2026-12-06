@@ -6,7 +6,7 @@ import path from "node:path";
 import type { AddressInfo } from "node:net";
 import { serve } from "@hono/node-server";
 import { createAgent } from "../src/agent.ts";
-import { createHub } from "../src/hub.ts";
+import { createHub } from "./hub-fixture.ts";
 import { loadConfig } from "../src/config.ts";
 import { USER_HEADER, verifyClaim, type NodeAccess, type UserClaim } from "../src/auth/identity.ts";
 import { withAgentToken, canUseNode, NoAccessError } from "../src/agent-auth.ts";

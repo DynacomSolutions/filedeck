@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { serve } from "@hono/node-server";
 import type { AddressInfo } from "node:net";
 import { createAgent } from "../src/agent.ts";
-import { createHub } from "../src/hub.ts";
+import { createHub } from "./hub-fixture.ts";
 import { loadConfig } from "../src/config.ts";
 import { compileGlobs, splitPatterns } from "../src/glob.ts";
 import { Jobs } from "../src/jobs.ts";
