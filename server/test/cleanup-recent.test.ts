@@ -514,6 +514,9 @@ test("the hub keeps the first run-as binding across restarts and only needs writ
       if (claim?.runAsAttestation === null) probes++;
       else if (pathname === CLEANUP_RECENT_PATH) reads++;
       if (pathname === "/api/jobs") jobLists++;
+      if (pathname === "/api/mounts" && typeof claim?.runAsAttestation === "string") {
+        return Response.json({ mounts: [] });
+      }
       return app.fetch(req);
     } }, () => resolve(listening));
   });
@@ -529,7 +532,7 @@ test("the hub keeps the first run-as binding across restarts and only needs writ
   let hub = start();
   t.after(() => hub.close());
   const cookies = new Map<string, string>();
-  for (const name of ["bound", "unbound"]) {
+  for (const name of ["bound", "unbound", "mounts-first"]) {
     hub.auth!.accounts.create({ name, admin: false, nodes: { fixture: { runAs: "alice", grants: [{ path: "/", write: false }] } } });
     cookies.set(name, "__Host-filedeck=" + hub.auth!.sessions.create("virt", name));
   }
@@ -574,6 +577,13 @@ test("the hub keeps the first run-as binding across restarts and only needs writ
   accounts.remove("bound");
   await hub.accountChanged!(edited);
   assert.equal(jobLists, 2, "revocation reaches the agent even after deletion");
+
+  const mounts = await hub.request("/api/nodes/fixture/api/mounts", {
+    headers: { cookie: cookies.get("mounts-first")! },
+  });
+  assert.equal(mounts.status, 200);
+  assert.deepEqual(await mounts.json(), { mounts: [] });
+  assert.equal(typeof accounts.runAsBinding("mounts-first", "fixture", 0), "string");
 });
 
 test("the hub forwards only cleanup options, excludes scoped tokens and isolates an unreachable agent", async (t) => {

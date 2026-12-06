@@ -156,7 +156,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   app.use("*", readOnlyGuard(cfg.root, cfg.readOnly));
   app.use("/api/mounts", async (c, next) => {
     await next();
-    if (c.req.method !== "GET" || !c.res.ok) return;
+    if (c.req.method !== "GET" || c.res.status !== 200) return;
     // The worker still chooses which mounts the account can see. Add stored
     // totals only for directories it can list, as on the folder size route.
     const response = c.res;
