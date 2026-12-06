@@ -5,7 +5,7 @@ import useSWRImmutable from "swr/immutable";
 import { Group, Panel, Separator } from "react-resizable-panels";
 import { api, DOT_NODE_UNAVAILABLE, isDotNode, onJobStarted, supportsDotNodeRoutes, type Entry, type NodeInfo } from "./api";
 import { FilePanel } from "./FilePanel";
-import { DEFAULT_UI, decodeState, encodeState, folderLeaves, isSyncPreviewReady, leaves, maxId, withView, viewCloseTarget, viewHistoryAction, viewIdentity, type FolderState, type Leaf, type LeafView, type SyncState, type Tree, type TrashState } from "./urlState";
+import { DEFAULT_UI, decodeState, encodeState, splitWorkspacePath, workspaceUrl, folderLeaves, isSyncPreviewReady, leaves, maxId, withView, viewCloseTarget, viewHistoryAction, viewIdentity, type FolderState, type Leaf, type LeafView, type SyncState, type Tree, type TrashState } from "./urlState";
 import { comparePairs, isMultiPanel, panelsAfterClick, pruneMissing, togglePanelSelection, type ClickKind } from "./panelSelection";
 import { panelGhost } from "./panelGhost";
 import type { FileRef } from "./EditorViews";
@@ -87,10 +87,11 @@ function DockSlot({ id, dragging, onDock, onDockTab, children }: { id: string; d
 }
 
 // Restored from the URL before first render so panel ids keep matching.
-const deployment = splitConnectionPath(window.location.pathname);
+const workspacePath = splitWorkspacePath(window.location.pathname);
+const deployment = splitConnectionPath(workspacePath?.basePath ?? window.location.pathname);
 const initialDevice = deviceFromPath(deployment.routePath);
 const needsDotRoute = initialDevice !== null && isDotNode(initialDevice);
-const urlState = decodeState(deployment.routePath === DISKS_ROUTE ? (history.state as HState | null)?.diskWorkspace ?? "" : window.location.search);
+const urlState = decodeState(deployment.routePath === DISKS_ROUTE ? (history.state as HState | null)?.diskWorkspace ?? "" : window.location.search, window.location.pathname);
 const initialState = initialDevice && urlState && !folderLeaves(urlState.tree).some((panel) => panel.node === initialDevice) ? null : urlState;
 let seq = initialState ? maxId(initialState.tree) + 1 : 1;
 const id = () => `p${seq++}`;
@@ -144,21 +145,21 @@ function useUrlHistory(tree: Tree | null, active: string, diff: { left: FileRef;
     // between Settings, Trash, a diff, and a sync plan creates a real entry.
     const panelPath = connectionPanel ? connectionPanelPath(connectionPanel) : disks ? DISKS_ROUTE : "";
     const routeKey = viewIdentity(route) + panelPath;
-    const device = initialDevice && (!tree || folderLeaves(tree).some((panel) => panel.node === initialDevice)) ? devicePath(initialDevice) : "/";
-    const search = tree ? encodeState({ tree, active, ...route, ...(panelSel.length ? { panelSel } : {}) }) : "";
-    const diskEntry = disks && !connectionPanel ? { diskWorkspace: search } : {};
-    const url = disks && !connectionPanel ? disksUrl(deployment.basePath, disks) : deployment.basePath + (panelPath || device) + search;
+    const device = initialDevice && (!tree || folderLeaves(tree).some((panel) => panel.node === initialDevice)) ? devicePath(initialDevice) : "";
+    const state = tree ? { tree, active, ...route, ...(panelSel.length ? { panelSel } : {}) } : null;
+    const diskEntry = disks && !connectionPanel ? { diskWorkspace: state ? encodeState(state) : "" } : {};
+    const url = (disks && !connectionPanel ? disksUrl(deployment.basePath, disks)
+      : panelPath ? deployment.basePath + panelPath + (state ? encodeState(state) : "")
+        : state ? workspaceUrl(state, deployment.basePath + device)
+          : deployment.basePath + (device || "/")) + window.location.hash;
     latest.current.url = url;
     latest.current.paths = paths;
     let changed: string | undefined;
     if (prev.current && !fromPop.current) changed = Object.keys(paths).find((k) => prev.current![k] && (prev.current![k]!.node !== paths[k]!.node || prev.current![k]!.path !== paths[k]!.path));
     prev.current = paths;
-    if (fromPop.current) {
-      fromPop.current = false;
-      prevRoute.current = routeKey;
-      return;
-    }
-    const routeAction = viewHistoryAction(prevRoute.current, routeKey, replaceOnClose.current);
+    const restoring = fromPop.current;
+    fromPop.current = false;
+    const routeAction = restoring ? "none" : viewHistoryAction(prevRoute.current, routeKey, replaceOnClose.current);
     const routeChanged = prevRoute.current !== null && routeAction !== "none";
     prevRoute.current = routeKey;
     try {
@@ -202,12 +203,12 @@ function useUrlHistory(tree: Tree | null, active: string, diff: { left: FileRef;
       if (close && arrival.idx === close.root) {
         closeAtRoot.current = null;
         replaceOnClose.current = true;
-        const rootState = decodeState(arrival.diskWorkspace ?? window.location.search);
+        const rootState = decodeState(arrival.diskWorkspace ?? window.location.search, window.location.pathname);
         if (rootState) restoreRoute(rootState);
         close.fallback();
         return;
       }
-      const restored = decodeState(arrival.diskWorkspace ?? window.location.search);
+      const restored = decodeState(arrival.diskWorkspace ?? window.location.search, window.location.pathname);
       const focused = latest.current.active;
       const back = arrival.idx < departed.idx;
       const owner = back ? departed.panel : arrival.panel;
@@ -227,10 +228,11 @@ function useUrlHistory(tree: Tree | null, active: string, diff: { left: FileRef;
       // A panel-navigation entry restores only that panel's own folder; layout, selection and the other panels stay as they are.
       const target = arrival.paths[focused];
       if (!target) return;
+      const saved = restored && folderLeaves(restored.tree).find((panel) => panel.id === focused && panel.node === target.node && panel.path === target.path);
       fromPop.current = true;
       setTree((t) => {
         if (!t) return t;
-        const go = (n: Tree): Tree => (n.kind === "leaf" ? (n.id === focused && !n.view ? { ...n, node: target.node, path: target.path, sel: undefined, closed: undefined, gitDiff: undefined } : n) : { ...n, children: n.children.map(go) });
+        const go = (n: Tree): Tree => (n.kind === "leaf" ? (n.id === focused && !n.view ? { ...n, node: target.node, path: target.path, sel: saved?.sel, ns: saved?.ns, sels: saved?.sels, closed: undefined, gitDiff: undefined } : n) : { ...n, children: n.children.map(go) });
         return go(t);
       });
       setStatus(`${back ? "Back" : "Forward"}: ${target.node}:${target.path}`);
@@ -838,7 +840,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
   const popOut = (lid: string, at?: Point | null) => {
     const l = leafOf(lid);
     if (!l) return false;
-    const w = window.open(tearOffUrl(l, window.location.pathname), "_blank", popupFeatures(at ?? undefined));
+    const w = window.open(tearOffUrl(l, deployment.basePath), "_blank", popupFeatures(at ?? undefined));
     if (!w) {
       setStatus("The browser blocked the new window. Allow pop-ups for this site, or use Pop out to new window.");
       return false;
@@ -981,7 +983,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
         }}
       >
         {t.children.flatMap((c, i) => [
-          i > 0 ? <Separator key={c.id + "s"} className={"sep " + t.dir} aria-label={`Resize panels ${i} and ${i + 1}`} /> : null,
+          i > 0 ? <Separator key={c.id + "s"} className={"sep " + t.dir} aria-label={`Resize workspace panels ${i} and ${i + 1}`} /> : null,
           <Panel key={c.id} id={c.id} minSize="10%">
             {render(c, total)}
           </Panel>,

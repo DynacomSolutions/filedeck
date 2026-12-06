@@ -10,6 +10,7 @@ import { dropEntries, enqueueUpload, gatherDrop, pickedFromInput } from "./uploa
 import { CompressDialog, ExtractDialog } from "./ArchiveDialog";
 import { getDrag, hasFiles, setDrag } from "./DragData";
 import { Preview } from "./Preview";
+import { splitConnectionPath } from "./connectionShare";
 import { isModelName } from "./modelFormats";
 import { isPreviewableEntry, sidePaneToggles, sidePaneView } from "./sidePane";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
@@ -29,7 +30,7 @@ import { compareEntrySize, sizeAge, sizeJobLive } from "./folderSizes";
 import { gitApi, type GitListing } from "./git";
 import { GitBadge, GitPill } from "./GitUi";
 import { isBookmarked, toggleBookmark, useBookmarks } from "./bookmarks";
-import { EMPTY_SEARCH, MAX_SELS, encodeState, type Dock, type Leaf, type Loc, type SearchForm, type SortKey } from "./urlState";
+import { EMPTY_SEARCH, MAX_SELS, splitWorkspacePath, workspaceUrl, type Dock, type Leaf, type Loc, type SearchForm, type SortKey } from "./urlState";
 import { selectAllPaths, type ClickKind } from "./panelSelection";
 import { ClipboardPaste, Copy, CopyPlus, FolderUp, Link2, ListChecks, RefreshCw, Ellipsis, Eye, EyeOff, ArrowLeft, ArrowRight, ArrowUp, Archive, ChevronDown, ChevronUp, CircleX, Columns2, CornerLeftUp, Diff, Download, ExternalLink, FilePen, FilePlus, FolderPlus, GitBranch, GripVertical, LayoutGrid, List, PackageOpen, PanelBottom, PanelLeft, PanelRight, PanelTop, Pencil, Rows2, Search, SquareCheck, Star, Trash2, Upload, X, type LucideIcon } from "lucide-react";
 import { Tip } from "./Tooltip";
@@ -858,22 +859,26 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
   // Nothing selected: Properties shows the open folder itself.
   const folderProps = !propsFor && sel.size <= 1 && !cursor;
   const propsKey = propsFor ?? (sel.size > 1 ? null : cursor ?? path);
+  const paneHeading = `${leaf.id}-side-title`;
   const propsPane =
     propsKey !== null ? (
-      <div className="pv">
+      <div className="pv" role="region" aria-labelledby={paneHeading}>
         <div className="pv-head">
-          <Tip label={propsKey}><b className="pv-title">{propsKey === "/" ? `${node}:/` : base(propsKey)}</b></Tip>
+          <h2 id={paneHeading} className="pv-title">
+            <span className="sr-only">Properties of </span>
+            <Tip label={propsKey} fill><span>{propsKey === "/" ? `${node}:/` : base(propsKey)}</span></Tip>
+          </h2>
           <span className="muted">{propsFor || folderProps ? "Folder" : "Active"}</span>
           {paneExtra}
         </div>
         <div className="pv-body pp-body" data-testid="git-branch-diff-scroll">
-          <PropertiesPanel key={`${node}\0${propsKey}`} node={node} path={propsKey} {...(!propsFor && only ? { entry: only } : {})} onChanged={refresh} onStatus={onStatus} gitTick={tick} selectedTab={leaf.pt ?? "details"} onTabChange={(pt) => onPatch({ pt })} onReveal={(p) => goTo(node, parent(p), p)} onOpenWorktree={(p) => { setClosedFor(null); setPropsFor(null); navigate(node, p); }} worktreeHref={(p) => encodeState({ tree: { kind: "leaf", id: leaf.id, node, path: p, pv: { dock: leaf.pv?.dock ?? "right", size: leaf.pv?.size ?? 40, tab: "props" }, pt: "git" }, active: leaf.id })} {...(onDiffHead ? { onDiffHead: (p: string) => onDiffHead(node, p) } : {})} />
+          <PropertiesPanel key={`${node}\0${propsKey}`} node={node} path={propsKey} {...(!propsFor && only ? { entry: only } : {})} onChanged={refresh} onStatus={onStatus} gitTick={tick} selectedTab={leaf.pt ?? "details"} onTabChange={(pt) => onPatch({ pt })} onReveal={(p) => goTo(node, parent(p), p)} onOpenWorktree={(p) => { setClosedFor(null); setPropsFor(null); navigate(node, p); }} worktreeHref={(p) => workspaceUrl({ tree: { kind: "leaf", id: leaf.id, node, path: p, pv: { dock: leaf.pv?.dock ?? "right", size: leaf.pv?.size ?? 40, tab: "props" }, pt: "git" }, active: leaf.id }, splitWorkspacePath(location.pathname)?.basePath ?? splitConnectionPath(location.pathname).basePath)} {...(onDiffHead ? { onDiffHead: (p: string) => onDiffHead(node, p) } : {})} />
         </div>
       </div>
     ) : sel.size > 1 ? (
-      <div className="pv">
+      <div className="pv" role="region" aria-labelledby={paneHeading}>
         <div className="pv-head">
-          <b>{sel.size.toLocaleString()} items</b>
+          <h2 id={paneHeading} className="pv-title"><span className="sr-only">Properties of </span>{sel.size.toLocaleString()} items</h2>
           <span className="muted">Selected</span>
           {paneExtra}
         </div>
@@ -897,9 +902,9 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
   ) : previewEntry ? (
     <Preview node={node} entry={previewEntry} onEdit={frozen ? undefined : (n, p) => setEditing({ node: n, path: p })} extra={paneExtra} />
   ) : emptyOpen ? (
-    <div className="pv">
+    <div className="pv" role="region" aria-labelledby={paneHeading}>
       <div className="pv-head">
-        <b className="pv-title">Preview</b>
+        <h2 id={paneHeading} className="pv-title">Preview</h2>
         {paneExtra}
       </div>
       <div className="pv-body pp-empty"><p className="muted pad">Select a file to preview</p></div>
@@ -1709,9 +1714,9 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
         <Group key={dock + (narrow ? "-n" : "")} orientation={horizontal ? "horizontal" : "vertical"} id={`${leaf.id}-pv`} {...(pane ? { defaultLayout: { list: 100 - pvSize, pv: pvSize } } : {})}
           onLayoutChanged={(l) => { const v = l.pv; if (typeof v === "number" && v >= 10 && v <= 90 && Math.abs(v - pvSize) > 0.5) onPatch({ pv: { dock: savedDock, size: v, ...(pvTab ? { tab: pvTab } : {}) } }); }}>
           {first && pane && <Panel id="pv" minSize={narrow ? "40%" : "15%"}>{pane}</Panel>}
-          {first && pane && <Separator className={"sep " + (horizontal ? "horizontal" : "vertical")} aria-label="Resize file list and side panel" />}
+          {first && pane && <Separator className={"sep " + (horizontal ? "horizontal" : "vertical")} aria-label="Resize side panel" />}
           <Panel id="list" minSize={narrow ? "30%" : "20%"}>{listing}</Panel>
-          {!first && pane && <Separator className={"sep " + (horizontal ? "horizontal" : "vertical")} aria-label="Resize file list and side panel" />}
+          {!first && pane && <Separator className={"sep " + (horizontal ? "horizontal" : "vertical")} aria-label="Resize side panel" />}
           {!first && pane && <Panel id="pv" minSize={narrow ? "40%" : "15%"}>{pane}</Panel>}
         </Group>
       )}

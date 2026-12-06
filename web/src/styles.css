@@ -984,6 +984,7 @@ kbd{background:var(--surface-3);box-shadow:var(--shadow-1)}
 .ed.inline .ed-head .pv-extra,.ed.in-pane .ed-head .pv-extra{flex:none;margin-left:0}
 .pv{container:pvpane/inline-size}
 .pv-head .pv-title{min-width:3.5rem}
+.pv-head h2.pv-title{margin:0;font-size:inherit;font-weight:700}
 @media(max-width:700px),(max-height:500px) and (max-width:1000px){.fp .pv-head{align-items:center;min-width:0}.pv-head .pv-meta{display:none}}
 /* Use icon labels in narrow panes and let the controls wrap when needed. */
 @container pvpane (max-width:440px){
