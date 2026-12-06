@@ -32,7 +32,10 @@ The agent refuses requests with missing or invalid claims. It also refuses virtu
 A first-use claim requests only a binding and gets no cleanup data.
 The node key is stored in `run-as/` under `FILEDECK_INDEX_DIR`, with mode `0600`.
 Without an index directory, the TypeScript agent uses the job store directory if set. Both agents can use `~/.local/state/filedeck`.
-Keep the key directory on persistent storage and keep the key private.
+Keep the key directory on persistent storage and keep its contents private.
+The TypeScript agent saves a UID record per virtual account and epoch in the same directory.
+An older hub can use a recorded binding only while the local UID stays the same.
+If the agent already has a key but has no UID record for the account and epoch, use the updated hub first.
 If the key is lost or rotated, saved bindings fail with HTTP 403. Advance the account epoch to allow a new binding.
 
 On an agent, use `GET /api/cleanup/recent` with the usual agent credentials.

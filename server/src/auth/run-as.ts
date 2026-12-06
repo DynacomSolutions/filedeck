@@ -8,55 +8,88 @@ export const RUN_AS_PROBE = "/api/info";
 export const RUN_AS_HEADER = "x-filedeck-run-as";
 export const RUN_AS_ATTESTATION = /^[a-f0-9]{64}$/;
 
-/** The key stays with one node. Create it only when a hub uses the binding protocol. */
-export function runAsKey(stateDir: string, node: string): () => Buffer {
-  const dir = path.join(stateDir || path.join(os.homedir(), ".local", "state", "filedeck"), "run-as");
-  const file = path.join(dir, createHash("sha256").update(node).digest("hex") + ".key");
-  let key: Buffer | undefined;
-  return () => (key ??= loadKey(dir, file));
+export interface RunAsStore {
+  key(): Buffer;
+  bind(claim: UserClaim, uid: number): boolean;
 }
 
-function loadKey(dir: string, file: string): Buffer {
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const owner = process.getuid?.();
-  const stat = fs.lstatSync(dir);
-  if (!stat.isDirectory() || stat.uid !== owner || (stat.mode & 0o777) !== 0o700) throw new Error("unsafe run-as key directory");
-  const read = () => {
-    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-    try {
-      const st = fs.fstatSync(fd);
-      if (!st.isFile() || st.uid !== owner || (st.mode & 0o777) !== 0o600 || st.size !== 32) throw new Error("unsafe run-as key file");
-      const key = fs.readFileSync(fd);
-      if (key.length !== 32) throw new Error("invalid run-as key file");
-      return key;
-    } finally {
-      fs.closeSync(fd);
-    }
+/** Keep the key and UID bindings under the node's private state directory. */
+export function runAsStore(stateDir: string, node: string): RunAsStore {
+  const dir = path.join(stateDir || path.join(os.homedir(), ".local", "state", "filedeck"), "run-as");
+  const nodeHash = createHash("sha256").update(node).digest("hex");
+  const keyFile = path.join(dir, nodeHash + ".key");
+  const bindings = path.join(dir, nodeHash + ".uids");
+  let key: Buffer | undefined;
+  return {
+    key() {
+      if (key) return key;
+      privateDir(dir);
+      return key = readPrivateFile(keyFile, 32) ?? publishFile(keyFile, randomBytes(32));
+    },
+    bind(claim, uid) {
+      privateDir(dir);
+      privateDir(bindings);
+      const account = createHash("sha256").update(JSON.stringify([claim.name, claim.epoch])).digest("hex");
+      const file = path.join(bindings, account);
+      const stored = readPrivateFile(file, 4);
+      if (stored) return stored.readUInt32BE() === uid;
+      // A key from an earlier release can have live hub bindings without a record here.
+      // Only a verified attestation or a binding probe can initialise these accounts.
+      if (claim.runAsAttestation === undefined && readPrivateFile(keyFile, 32)) return false;
+      const value = Buffer.alloc(4);
+      value.writeUInt32BE(uid);
+      return publishFile(file, value).readUInt32BE() === uid;
+    },
   };
+}
+
+function privateDir(dir: string): void {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const stat = fs.lstatSync(dir);
+  if (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o700) throw new Error("unsafe run-as directory");
+}
+
+function readPrivateFile(file: string, size: number): Buffer | undefined {
+  let fd: number;
   try {
-    return read();
+    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw e;
   }
-  // Publish a complete key without replacing the winner of a concurrent start.
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.uid !== process.getuid?.() || (st.mode & 0o777) !== 0o600 || st.size !== size) throw new Error("unsafe run-as file");
+    const value = fs.readFileSync(fd);
+    if (value.length !== size) throw new Error("invalid run-as file");
+    return value;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function publishFile(file: string, value: Buffer): Buffer {
+  // Publish a complete file and retain the winner of a concurrent write.
   const tmp = file + "." + randomBytes(16).toString("hex");
   const fd = fs.openSync(tmp, "wx", 0o600);
   try {
     fs.fchmodSync(fd, 0o600);
-    fs.writeFileSync(fd, randomBytes(32));
+    fs.writeFileSync(fd, value);
     fs.fsyncSync(fd);
     try {
       fs.linkSync(tmp, file);
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
     }
-    const parent = fs.openSync(dir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+    const parent = fs.openSync(path.dirname(file), fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
     try {
       fs.fsyncSync(parent);
     } finally {
       fs.closeSync(parent);
     }
-    return read();
+    const stored = readPrivateFile(file, value.length);
+    if (!stored) throw new Error("run-as file disappeared");
+    return stored;
   } finally {
     fs.closeSync(fd);
     fs.unlinkSync(tmp);

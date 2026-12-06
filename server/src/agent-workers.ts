@@ -5,7 +5,7 @@ import path from "node:path";
 import type { MiddlewareHandler } from "hono";
 import { AccountCalls, type AccountCall } from "./auth/account-calls.ts";
 import { USER_HEADER, type UserClaim } from "./auth/identity.ts";
-import { attestRunAs, matchesRunAs, RUN_AS_HEADER, runAsKey } from "./auth/run-as.ts";
+import { attestRunAs, matchesRunAs, RUN_AS_HEADER, runAsStore, type RunAsStore } from "./auth/run-as.ts";
 import { CLEANUP_RECENT_PATH } from "./cleanup-recent.ts";
 import { workerConfig, type Config } from "./config.ts";
 import { type AccountResolver, type LocalAccount } from "./local-accounts.ts";
@@ -165,7 +165,7 @@ export function workerGate(
   },
 ): MiddlewareHandler {
   const log = o.log ?? ((s) => console.error(s));
-  const aw = o.workers ?? accountWorkers({ ...o, bindingKey: runAsKey(cfg.indexDir, cfg.node) });
+  const aw = o.workers ?? accountWorkers({ ...o, bindingStore: runAsStore(cfg.indexDir || (cfg.jobsFile && path.dirname(cfg.jobsFile)), cfg.node) });
   return async (c, next) => {
     // (a worker's own routes, and the root process's routes for its workers, exist only over the worker's connection)
     if (isMuxOnly(c.req.path)) return json("not found", 404);
@@ -185,7 +185,7 @@ export function workerGate(
       const no = valid ? await aw.epoch(claim!) : null;
       if (no) return no;
       // Cleanup checks after its whole-node grant and sets its own denial body.
-      if (claim?.kind === "virt" && typeof claim.runAsAttestation === "string" && c.req.path !== CLEANUP_RECENT_PATH) {
+      if (claim?.kind === "virt" && c.req.path !== CLEANUP_RECENT_PATH) {
         await aw.checkRunAs(claim);
       }
       return next();
@@ -256,7 +256,7 @@ export function accountWorkers(o: {
   pool: WorkerPool;
   accounts: AccountResolver;
   spec: (claim: UserClaim, account: LocalAccount) => Promise<WorkerSpec>;
-  bindingKey: () => Buffer;
+  bindingStore: RunAsStore;
   log?: (s: string) => void;
   /** past how many accounts the epochs drop old entries (default `MAX_ACCOUNTS`; see `Epochs`) */
   maxAccounts?: number;
@@ -270,9 +270,7 @@ export function accountWorkers(o: {
    */
   const maxAccounts = o.maxAccounts ?? MAX_ACCOUNTS;
   const epochs = new Epochs(maxAccounts, o.now ?? Date.now);
-  // Only older hubs need a process-local fallback. Keep recent entries and retire the oldest at capacity.
-  const legacyBindings = new Map<string, { epoch: number; uid: number }>();
-  const latestEpoch = (who: string) => epochs.get(who) ?? legacyBindings.get(who)?.epoch;
+  const latestEpoch = (who: string) => epochs.get(who);
   const rootReads = new AccountCalls();
   const isCurrent = (claim: UserClaim) => claim.epoch >= (latestEpoch(`${claim.kind}:${claim.name}`) ?? -Infinity);
   /** per key, the fresh lookup in progress (one at a time per key; the requests that come meanwhile share it) */
@@ -296,25 +294,27 @@ export function accountWorkers(o: {
   };
   const attestation = (claim: UserClaim, uid: number) => {
     try {
-      return attestRunAs(o.bindingKey(), claim, uid);
+      return attestRunAs(o.bindingStore.key(), claim, uid);
     } catch {
       if (typeof claim.runAsAttestation === "string") return refuse("no account on this machine", 403);
       return refuse("local account binding unavailable", 503);
     }
   };
   const checkVirtual = (claim: UserClaim, uid: number) => {
-    const who = `virt:${claim.name}`;
     if (!isCurrent(claim)) return refuse("account changed", 401);
-    if (typeof claim.runAsAttestation === "string") {
-      if (!matchesRunAs(claim.runAsAttestation, attestation(claim, uid))) return refuse("no account on this machine", 403);
-      return;
+    const presented = claim.runAsAttestation;
+    const expected = presented === undefined ? undefined : attestation(claim, uid);
+    if (typeof presented === "string" && (!expected || !matchesRunAs(presented, expected))) {
+      return refuse("no account on this machine", 403);
     }
-    const binding = legacyBindings.get(who);
-    if (binding && binding.uid !== uid) return refuse("no account on this machine", 403);
-    if (claim.runAsAttestation === null) return;
-    legacyBindings.delete(who);
-    legacyBindings.set(who, { epoch: claim.epoch, uid });
-    if (legacyBindings.size > maxAccounts) legacyBindings.delete(legacyBindings.keys().next().value!);
+    let matches: boolean;
+    try {
+      matches = o.bindingStore.bind(claim, uid);
+    } catch {
+      return refuse("local account binding unavailable", 503);
+    }
+    if (!matches) return refuse("no account on this machine", 403);
+    return expected;
   };
   const localAccount = async (claim: UserClaim, key: string, forceFresh: boolean): Promise<LocalAccount> => {
     const name = claim.kind === "sys" ? claim.name : claim.runAs;
@@ -334,7 +334,6 @@ export function accountWorkers(o: {
       const seen = latestEpoch(who);
       if (seen !== undefined && claim.epoch < seen) return json("account changed", 401);
       if (seen === undefined || claim.epoch > seen) {
-        legacyBindings.delete(who);
         epochs.raise(who, claim.epoch); // (before the wait, so a second request at the new epoch does not stop the account again)
         // the pool takes the old workers out of its map at once, so this request cannot reach one; a new start waits for their exit
         // (with the epoch, so a request at the old one that already waits inside the pool for a start is refused there too)
@@ -355,13 +354,12 @@ export function accountWorkers(o: {
     },
     async bindRunAs(claim) {
       const account = await localAccount(claim, workerKey(claim), true);
-      checkVirtual(claim, account.uid);
-      return attestation(claim, account.uid).toString("hex");
+      return checkVirtual(claim, account.uid)!.toString("hex");
     },
     async specFor(claim) {
       const who = `${claim.kind}:${claim.name}`;
       const key = workerKey(claim);
-      const account = await localAccount(claim, key, claim.runAsAttestation !== undefined);
+      const account = await localAccount(claim, key, claim.kind === "virt");
       if (claim.kind === "virt") checkVirtual(claim, account.uid);
       let spec: WorkerSpec;
       try {

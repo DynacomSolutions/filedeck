@@ -10,7 +10,8 @@ import { Hono } from "hono";
 import { createAgent } from "../src/agent.ts";
 import { loadConfig } from "../src/config.ts";
 import { signClaim, USER_HEADER, type UserClaim } from "../src/auth/identity.ts";
-import { accountWorkers, isRootRoute, makeWorkerSpecs, workerGate, workerKey } from "../src/agent-workers.ts";
+import { attestRunAs, runAsStore } from "../src/auth/run-as.ts";
+import { GateAnswer, accountWorkers, isRootRoute, makeWorkerSpecs, workerGate, workerKey } from "../src/agent-workers.ts";
 import { landlockRoots } from "../src/account-dirs.ts";
 import { MAX_ACCOUNTS, PoolFull, StaleEpoch, startWorkerProcess, type StartWorker, type WorkerPool, type WorkerSpec } from "../src/worker-pool.ts";
 import { WorkerGone } from "../src/worker-proto.ts";
@@ -48,7 +49,7 @@ after(async () => {
 const accounts = () => fakeResolver({ alice: {}, guest: {}, toor: { uid: 0 } });
 
 function agent(env: Record<string, string> = {}, opts: { accounts?: AccountResolver; startWorker?: StartWorker } = { accounts: accounts() }): Agent {
-  const app = createAgent(loadConfig({ FILEDECK_ROOT: tmp, FILEDECK_NODE: "t", FILEDECK_AGENT_TOKEN: T, FILEDECK_AUTH: "on", ...env } as never), () => {}, opts);
+  const app = createAgent(loadConfig({ FILEDECK_ROOT: tmp, FILEDECK_NODE: "t", FILEDECK_AGENT_TOKEN: T, FILEDECK_AUTH: "on", FILEDECK_INDEX_DIR: path.join(tmp, "agent-state"), ...env } as never), () => {}, opts);
   apps.push(app);
   return app;
 }
@@ -578,7 +579,7 @@ test("Landlock roots: a grant whose path is changed between its check and its op
 test("bounded maps: epochs for a bounded number of accounts; an account's folders are checked again once its worker has stopped", async () => {
   const fakePool = { stopAccount: async () => {}, list: () => [] } as unknown as WorkerPool;
   let t = 1_000_000;
-  const aw = accountWorkers({ pool: fakePool, accounts: accounts(), spec: async () => assert.fail("not used"), bindingKey: () => Buffer.alloc(32), now: () => t });
+  const aw = accountWorkers({ pool: fakePool, accounts: accounts(), spec: async () => assert.fail("not used"), bindingStore: { key: () => Buffer.alloc(32), bind: () => true }, now: () => t });
   assert.equal(await aw.epoch(sys("first", 5)), null);
   // more accounts than the bound, all within 65 s (a claim lives 60 s, plus 5 s of clock skew): nothing is dropped
   for (let i = 0; i < MAX_ACCOUNTS; i++) assert.equal(await aw.epoch(sys(`n${i}`, 1)), null);
@@ -603,10 +604,31 @@ test("bounded maps: epochs for a bounded number of accounts; an account's folder
   }
 });
 
+test("legacy workers use the UID recorded by a signed request across restarts", async () => {
+  const local = { guest: { uid: 1001 } };
+  const state = path.join(tmp, "bound-worker-state");
+  const pool = { stopAccount: async () => {}, list: () => [] } as unknown as WorkerPool;
+  const start = () => accountWorkers({
+    pool, accounts: fakeResolver(local), bindingStore: runAsStore(state, "t"),
+    spec: async (claim, account) => ({ account, key: workerKey(claim) } as WorkerSpec),
+  });
+  const legacy = virt("bound", [{ path: "/", write: false }]);
+  const key = runAsStore(state, "t").key();
+  const bound = { ...legacy, runAsAttestation: attestRunAs(key, legacy, 1001).toString("hex") };
+  let workers = start();
+  const forbidden = (error: unknown) => error instanceof GateAnswer && error.res.status === 403;
+  await assert.rejects(workers.specFor(legacy), forbidden, "an older hub cannot initialise a binding on upgrade");
+  assert.equal((await workers.specFor(bound)).account.uid, 1001);
+  workers = start();
+  assert.equal((await workers.specFor(legacy)).account.uid, 1001);
+  local.guest.uid = 1002;
+  await assert.rejects(start().specFor(legacy), forbidden);
+});
+
 test("ten thousand virtual accounts can bind and prepare a worker", async () => {
   const pool = { stopAccount: async () => {}, list: () => [] } as unknown as WorkerPool;
   const aw = accountWorkers({
-    pool, accounts: accounts(), bindingKey: () => Buffer.alloc(32),
+    pool, accounts: accounts(), bindingStore: { key: () => Buffer.alloc(32), bind: () => true },
     spec: async (claim, account) => ({ account, key: workerKey(claim) } as WorkerSpec),
   });
   for (let i = 0; i < 10_000; i++) {
@@ -792,7 +814,7 @@ function gateApp(o: { fetch?: (spec: WorkerSpec, req: Request) => Promise<Respon
   });
   app.use(
     "*",
-    workerGate(loadConfig({ FILEDECK_ROOT: tmp, FILEDECK_NODE: "t" } as never), {
+    workerGate(loadConfig({ FILEDECK_ROOT: tmp, FILEDECK_NODE: "t", FILEDECK_INDEX_DIR: path.join(tmp, "gate-state") } as never), {
       pool,
       accounts: o.accounts ?? accounts(),
       spec: async (claim, account) => ({ key: workerKey(claim), kind: claim.kind, name: claim.name, epoch: claim.epoch, account, init: {} as never }),

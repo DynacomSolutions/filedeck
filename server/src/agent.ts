@@ -62,7 +62,7 @@ import { iotracePath } from "./pressure/helper.ts";
 import { pressureMetricLines, registerPressureRoutes } from "./pressure/routes.ts";
 import { LoopHealth } from "./loop-health.ts";
 import { APP_VERSION } from "./version.ts";
-import { cleanupRunAsProof, RUN_AS_HEADER, runAsKey } from "./auth/run-as.ts";
+import { cleanupRunAsProof, RUN_AS_HEADER, runAsStore } from "./auth/run-as.ts";
 
 export interface AgentOptions {
   /** the account lookup (sign-in on); default: `makeResolver` */
@@ -122,7 +122,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
     // stopped, its account's thumbnail cache is emptied)
     pool = new WorkerPool({ max: cfg.maxWorkers, idleMs: cfg.workerIdleMs, start: opts.startWorker, rootHandler: rootRequests(cfg), onStopped: (s) => ws.stopped(s), beforeStart: (s) => ws.emptied(s.account.uid) });
     // (one set of account rules, epochs included, for the gate and for the root routes that reach a worker)
-    workers = accountWorkers({ pool, accounts, spec: specs.spec, bindingKey: runAsKey(cfg.indexDir || (cfg.jobsFile && path.dirname(cfg.jobsFile)), cfg.node) });
+    workers = accountWorkers({ pool, accounts, spec: specs.spec, bindingStore: runAsStore(cfg.indexDir || (cfg.jobsFile && path.dirname(cfg.jobsFile)), cfg.node) });
     void sandboxInfo().then((i) =>
       console.error(
         landlockForVirtual(i)

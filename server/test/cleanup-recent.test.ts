@@ -471,7 +471,7 @@ test("agent cleanup keeps the bound UID across cache eviction and agent restart"
   };
   const binding = await bind(1);
   const keyDir = path.join(state, "run-as");
-  const files = await fs.readdir(keyDir);
+  const files = (await fs.readdir(keyDir)).filter((file) => file.endsWith(".key"));
   assert.equal(files.length, 1);
   const keyFile = path.join(keyDir, files[0]!);
   assert.equal((await fs.stat(keyFile)).mode & 0o777, 0o600);
@@ -485,6 +485,27 @@ test("agent cleanup keeps the bound UID across cache eviction and agent restart"
   assert.equal((await reader(1, binding)).status, 403);
   await close();
   app = start();
+  for (const [route, method] of [
+    ["/api/fs/stat?path=/", "GET"],
+    ["/api/mounts", "GET"],
+    ["/api/du?path=/", "GET"],
+    ["/api/groups", "GET"],
+    ["/api/jobs", "GET"],
+    ["/api/jobs/old-job", "GET"],
+    ["/api/jobs/old-job/cancel", "POST"],
+    ["/api/jobs/old-job", "DELETE"],
+    ["/api/jobs/compress", "POST"],
+    ["/api/jobs/extract", "POST"],
+  ] as const) {
+    const claim = {
+      kind: "virt" as const, name: "reader", runAs: "alice", grants: [{ path: "/", write: false }], epoch: 1, iat: now,
+    };
+    const response = await app.request(route, {
+      method,
+      headers: { authorization: `Bearer ${AGENT_TOKEN}`, [USER_HEADER]: signClaim(claim, AGENT_TOKEN) },
+    });
+    assert.equal(response.status, 403, `${method} ${route} must refuse the changed UID after restart`);
+  }
   const denied = await reader(1, binding);
   assert.equal(denied.status, 403);
   assert.deepEqual(await denied.json(), { error: "no access to this machine" });
