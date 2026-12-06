@@ -14,7 +14,7 @@
   --fd-left: #8cc4ff;
   --fd-right: #7ee0c0;
   --fd-bad: #ff8f8f;
-  --danger-text: #ff8f86;
+  --danger-text: #ffb4ad;
   --danger-tint: rgba(255, 120, 110, .14);
 }
 
@@ -33,7 +33,7 @@
   --fd-left: #165d9e;
   --fd-right: #06694f;
   --fd-bad: #a4262c;
-  --danger-text: #b3261e;
+  --danger-text: #8c1d18;
   --danger-tint: rgba(179, 38, 30, .1);
 }
 
