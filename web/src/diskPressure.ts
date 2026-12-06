@@ -1,3 +1,5 @@
+import { workspaceUrl } from "./urlState";
+
 // Pure helpers of the disk pressure view (StatusDisk.tsx). The shapes are those of server/src/pressure/types.ts.
 
 import type { Consumer, DiskSnapshot, Snapshot } from "../../server/src/pressure/types.ts";
@@ -75,9 +77,9 @@ export function fmtRate(n: number): string {
   return n >= 100 ? n.toFixed(0) : n >= 10 ? n.toFixed(1) : n.toFixed(2);
 }
 
-/** A link that opens a folder in the file browser (the app's `?s=` state). */
+/** Open a folder in the file browser. */
 export function browserUrl(node: string, path: string): string {
-  return "/?" + new URLSearchParams({ s: JSON.stringify({ t: { i: "p1", n: node, p: path }, a: "p1" }) });
+  return workspaceUrl({ tree: { kind: "leaf", id: "p1", node, path }, active: "p1" });
 }
 
 /** The folder a consumer row names, when it has one. */

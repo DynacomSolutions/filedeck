@@ -5,6 +5,8 @@ import "./legacyRedirect";
 import { App } from "./App";
 import { swrConfig } from "./data";
 import "./styles.css";
+import "./designTokens.css";
+import "./segmentedControl.css";
 import "./accessibility.css";
 import "./sidebar.css";
 import "./phone.css";

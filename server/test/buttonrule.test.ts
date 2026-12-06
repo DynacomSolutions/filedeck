@@ -43,6 +43,9 @@ test("no link-styled buttons: no className=\"link\" and no underline or link-col
 
 test("the button-styled download anchor shares the standard button metrics", () => {
   const css0 = read("styles.css");
-  assert.match(css0, /a\.btn-a\{[^}]*border-radius:var\(--radius-btn\)/);
+  const buttonRadius = css0.match(/^button\{[^}]*border-radius:(var\(--[\w-]+\))/m)?.[1];
+  const downloadRadius = css0.match(/^a\.btn-a\{[^}]*border-radius:(var\(--[\w-]+\))/m)?.[1];
+  assert.ok(buttonRadius, "the standard button uses a radius token");
+  assert.equal(downloadRadius, buttonRadius);
   assert.match(css0, /a\.btn-a\{[^}]*text-decoration:none/);
 });
