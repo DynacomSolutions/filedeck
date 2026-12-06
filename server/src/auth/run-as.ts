@@ -9,7 +9,7 @@ export const RUN_AS_HEADER = "x-filedeck-run-as";
 export const RUN_AS_ATTESTATION = /^[a-f0-9]{64}$/;
 
 export interface RunAsStore {
-  key(): Buffer;
+  key(create: boolean): Buffer | undefined;
   bind(claim: UserClaim, uid: number): boolean;
 }
 
@@ -19,12 +19,11 @@ export function runAsStore(stateDir: string, node: string): RunAsStore {
   const nodeHash = createHash("sha256").update(node).digest("hex");
   const keyFile = path.join(dir, nodeHash + ".key");
   const bindings = path.join(dir, nodeHash + ".uids");
-  let key: Buffer | undefined;
   return {
-    key() {
-      if (key) return key;
+    key(create) {
       privateDir(dir);
-      return key = readPrivateFile(keyFile, 32) ?? publishFile(keyFile, randomBytes(32));
+      const key = readPrivateFile(keyFile, 32);
+      return key ?? (create ? publishFile(keyFile, randomBytes(32)) : undefined);
     },
     bind(claim, uid) {
       privateDir(dir);

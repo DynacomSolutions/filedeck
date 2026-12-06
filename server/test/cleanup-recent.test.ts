@@ -511,8 +511,10 @@ test("agent cleanup keeps the bound UID across cache eviction and agent restart"
   assert.deepEqual(await denied.json(), { error: "no access to this machine" });
   local.alice.uid = 1001;
   assert.equal((await reader(1, binding)).status, 200, "restart keeps the same key");
-  await close();
   await fs.unlink(keyFile);
+  assert.equal((await reader(1, binding)).status, 403, "key loss invalidates a binding before restart");
+  await assert.rejects(fs.stat(keyFile), { code: "ENOENT" }, "a bound claim cannot regenerate the key");
+  await close();
   app = start();
   assert.equal((await reader(1, binding)).status, 403, "losing the key cannot rebind the same epoch");
   local.alice.uid = 1002;

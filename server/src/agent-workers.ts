@@ -294,7 +294,9 @@ export function accountWorkers(o: {
   };
   const attestation = (claim: UserClaim, uid: number) => {
     try {
-      return attestRunAs(o.bindingStore.key(), claim, uid);
+      const key = o.bindingStore.key(claim.runAsAttestation === null);
+      if (!key) throw new Error("run-as key missing");
+      return attestRunAs(key, claim, uid);
     } catch {
       if (typeof claim.runAsAttestation === "string") return refuse("no account on this machine", 403);
       return refuse("local account binding unavailable", 503);

@@ -613,7 +613,7 @@ test("legacy workers use the UID recorded by a signed request across restarts", 
     spec: async (claim, account) => ({ account, key: workerKey(claim) } as WorkerSpec),
   });
   const legacy = virt("bound", [{ path: "/", write: false }]);
-  const key = runAsStore(state, "t").key();
+  const key = runAsStore(state, "t").key(true)!;
   const bound = { ...legacy, runAsAttestation: attestRunAs(key, legacy, 1001).toString("hex") };
   let workers = start();
   const forbidden = (error: unknown) => error instanceof GateAnswer && error.res.status === 403;
