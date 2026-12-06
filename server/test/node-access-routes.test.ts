@@ -27,6 +27,8 @@ import { AGENT_ROUTES, AGENT_UPGRADE_PENDING, decideNodeAccess, testAssumeAgents
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const rustSources = path.resolve(here, "../../agent/crates/fd-http/src");
+// (the Docker image build copies no Rust sources: the Rust checks run in the CI jobs that have the checkout)
+const hasRust = fs.existsSync(rustSources);
 
 /** Every route of the TypeScript agent (sign-in on, every optional route on) and of its account worker. */
 async function typescriptRoutes(): Promise<{ method: string; path: string }[]> {
@@ -71,14 +73,14 @@ test("every route of the TypeScript agent and its worker is in the hub route tab
   assert.deepEqual(missing, [], "add these routes to AGENT_ROUTES in src/node-access.ts, with a class and a reason");
 });
 
-test("every route of the Rust agent is in the hub route table", () => {
+test("every route of the Rust agent is in the hub route table", { skip: !hasRust && "no Rust sources in this build" }, () => {
   const routes = rustRoutes();
   assert.ok(routes.length > 25, `only ${routes.length} routes found: the enumeration is broken`);
   const missing = routes.filter((r) => routeClass(r.method, r.path) === undefined);
   assert.deepEqual(missing, [], "add these routes to AGENT_ROUTES in src/node-access.ts, with a class and a reason");
 });
 
-test("every entry of the route table is a route of an agent (no stale entry)", async () => {
+test("every entry of the route table is a route of an agent (no stale entry)", { skip: !hasRust && "no Rust sources in this build" }, async () => {
   const known = [...(await typescriptRoutes()), ...rustRoutes()];
   const stale = AGENT_ROUTES.filter((e) => !known.some((r) => (e.path === r.path || (e.path.includes(":") && r.path.includes(":") && e.path === r.path)) ));
   // (entries that name a route no agent registers on this platform are listed here, with the reason)
