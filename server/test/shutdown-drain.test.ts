@@ -518,6 +518,39 @@ for (const mode of ["clean", "cancelled", "forced", "forced-connected"] as const
   });
 }
 
+test("HA shutdown exits with code 1 when the socket timer cuts a metrics request", { timeout: 5_000 }, async (t) => {
+  const web = http.createServer();
+  const metrics = http.createServer();
+  await listen(web);
+  const port = await listen(metrics);
+  const log = t.mock.method(console, "error", () => {});
+  const cleanup = t.mock.fn();
+  const exited = deferred<number>();
+  const stop = installShutdown([web, metrics], cleanup, {
+    boundHold: true,
+    hold: async () => {},
+    drainMs: 20,
+    exit: exited.resolve,
+  });
+  const request = http.get({ host: "127.0.0.1", port, path: "/metrics", agent: false });
+  t.after(() => {
+    request.destroy();
+    web.close();
+    metrics.close();
+    metrics.closeAllConnections();
+  });
+  const failed = once(request, "error");
+  await once(metrics, "request");
+  stop();
+  const [error] = await failed;
+  assert.equal(error.code, "ECONNRESET");
+  assert.equal(await exited.promise, 1);
+  assert.equal(cleanup.mock.callCount(), 1);
+  assert.deepEqual(log.mock.calls.map(({ arguments: args }) => args), [
+    ["shutdown: forced socket closure cut 1 unfinished request(s)"],
+  ]);
+});
+
 test("HA shutdown exits with code 1 if the hold exceeds the hard limit", { timeout: 5_000 }, async (t) => {
   const server = http.createServer();
   const port = await listen(server);

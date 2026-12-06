@@ -1,4 +1,4 @@
-import type { Server } from "node:http";
+import type { Server, ServerResponse } from "node:http";
 
 export type DrainResult = "forced" | "active" | void;
 
@@ -40,6 +40,8 @@ export function installShutdown(servers: Server | Server[], cleanup: () => Promi
   const all = Array.isArray(servers) ? servers : [servers];
   let started = false;
   let forcedExit = false;
+  let cutRequests = false;
+  const responses = new Set<ServerResponse>();
   const exitForced = (afterFence?: () => void) => {
     forcedExit = true;
     try {
@@ -50,8 +52,14 @@ export function installShutdown(servers: Server | Server[], cleanup: () => Promi
       exit(1);
     }
   };
-  // Close idle connections as soon as the last response on them finishes.
-  if (o.untimed || o.boundHold) for (const s of all) s.on("request", (_req, res) => void res.on("close", () => started && s.closeIdleConnections()));
+  for (const s of all) s.on("request", (_req, res) => {
+    if (!o.untimed) responses.add(res);
+    res.once("close", () => {
+      responses.delete(res);
+      // Close idle connections when their last response ends.
+      if (started && (o.untimed || o.boundHold)) s.closeIdleConnections();
+    });
+  });
   return (): void => {
     if (started) return exitForced();
     started = true;
@@ -66,7 +74,12 @@ export function installShutdown(servers: Server | Server[], cleanup: () => Promi
       if (held && !o.boundHold) void held.then(startHardLimit);
       else startHardLimit();
     }
-    const drain = o.untimed ? undefined : setTimeout(() => all.forEach((s) => s.closeAllConnections()), drainMs);
+    const drain = o.untimed ? undefined : setTimeout(() => {
+      const unfinished = [...responses].filter((res) => !res.writableFinished && !res.destroyed);
+      cutRequests = unfinished.length > 0;
+      if (cutRequests) console.error(`shutdown: forced socket closure cut ${unfinished.length} unfinished request(s)`);
+      all.forEach((s) => s.closeAllConnections());
+    }, drainMs);
     drain?.unref();
     // Registered before close(): the callback fires only when the last socket is gone, not when listening stops.
     const drained = Promise.all(all.map((s) => new Promise<void>((r) => s.close(() => r())))).then(() => undefined);
@@ -79,6 +92,7 @@ export function installShutdown(servers: Server | Server[], cleanup: () => Promi
       if (forcedExit) return;
       if (result === "active") {
         clearTimeout(hard);
+        clearTimeout(drain);
         return exitForced(() => all.forEach((s) => s.closeAllConnections()));
       }
       await drained;
@@ -86,7 +100,7 @@ export function installShutdown(servers: Server | Server[], cleanup: () => Promi
       await Promise.resolve().then(cleanup).catch(() => undefined);
       clearTimeout(hard);
       if (forcedExit) return;
-      exit(result === "forced" ? 1 : 0);
+      exit(result === "forced" || cutRequests ? 1 : 0);
     })();
   };
 }
