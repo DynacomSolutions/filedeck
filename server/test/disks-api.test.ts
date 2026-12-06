@@ -9,10 +9,11 @@ import { Hono } from "hono";
 import { loadConfig } from "../src/config.ts";
 import { DiskHistoryStore, overviewHistoryQuery } from "../src/disk-history.ts";
 import { DAY, DISK_ACCESS_HEADER, DISK_HISTORY_PATH, DISKS_PATH } from "../src/disk-history-types.ts";
+import { DiskOverviewSources } from "../src/disk-overview-sources.ts";
 import { DISK_OVERVIEW_BYTES, diskAccess, diskState, diskOverview, type DiskConsumers } from "../src/disk-overview.ts";
 import { runDisks } from "../src/disks-cli.ts";
 import { stat } from "../src/fsops.ts";
-import { createHub } from "../src/hub.ts";
+import { createHub } from "./hub-fixture.ts";
 import { Jobs } from "../src/jobs.ts";
 import { registerSizeRoutes } from "../src/props.ts";
 import { RANK_FIRST, RANK_SMALLER, RANK_TIES, SizeStore } from "../src/size-store.ts";
@@ -1021,6 +1022,7 @@ test("cleanup events and Mac metrics count against the response budget", async (
   }));
   const sources = {
     macMetrics: async () => ({ current: [], day: [{ metric: "mac_node_image_cache_total_bytes", points: Array.from({ length: 20_000 }, (_, i) => ({ time: i, value: i })) }], week: [] }),
+    eventsEnabled: true,
     cleanupEvents: async () => ({ events, error: "cleanup events unavailable" }),
   };
   const result = await diskOverview(nodes, when, config, store, async () => new Response("offline", { status: 503 }),
@@ -1033,6 +1035,43 @@ test("cleanup events and Mac metrics count against the response budget", async (
   assert.deepEqual("mac" in mac ? mac.mac : undefined, { error: "metrics too large" });
   assert.ok(mac.cleanup.length > 0 && mac.cleanup.length < 200);
   assert.equal(mac.cleanupError, "cleanup events unavailable");
+});
+
+test("a whole-node caller gets mac null when the metrics source is off, and no field on other nodes", async (t) => {
+  const store = new DiskHistoryStore(path.join(fixtures(t), "mac-null.sqlite"), config);
+  t.after(() => store.close());
+  const nodes = new Set(["macbook-m3-max", "hq0"]);
+  const offline = async () => new Response("offline", { status: 503 });
+  const sources = new DiskOverviewSources({ vlogsQueryUrl: "http://queries.test" }, nodes, async () => new Response(""));
+  const result = await diskOverview([...nodes], when, config, store, offline, new AbortController().signal, () => diskAccess(), sources);
+  const mac = result.nodes.find((n) => n.node === "macbook-m3-max")!;
+  assert.equal("mac" in mac, true);
+  assert.equal((mac as { mac?: unknown }).mac, null);
+  assert.equal("mac" in result.nodes.find((n) => n.node === "hq0")!, false);
+  // A caller who cannot read the whole node gets no field at all.
+  const folder = await diskOverview([...nodes], when, config, store, offline, new AbortController().signal,
+    () => diskAccess(false, [{ path: "/team", write: false }]), sources);
+  assert.equal(folder.nodes.some((n) => "mac" in n), false);
+});
+
+test("the events reserve applies only when an event source is on", async (t) => {
+  const store = new DiskHistoryStore(path.join(fixtures(t), "reserve.sqlite"), config);
+  t.after(() => store.close());
+  const nodes = Array.from({ length: 100 }, (_, i) => `node-${i}`);
+  const offline = async () => new Response("offline", { status: 503 });
+  const run = (cfg: ConstructorParameters<typeof DiskOverviewSources>[0]) => diskOverview(nodes, when, config, store, offline,
+    new AbortController().signal, () => diskAccess(), new DiskOverviewSources(cfg, new Set(nodes), async () => new Response("")));
+  const off = await run({});
+  assert.equal(off.nodes.length, 100);
+  assert.equal(off.omittedNodes, undefined);
+  assert.ok(Buffer.byteLength(JSON.stringify(off)) <= DISK_OVERVIEW_BYTES);
+  for (const cfg of [{ vlogsQueryUrl: "http://queries.test" }, { diskAgentCleanup: true }]) {
+    const on = await run(cfg);
+    assert.ok(on.nodes.length < 100);
+    assert.ok((on.omittedNodes ?? 0) > 0);
+    assert.equal(on.nodes.length + (on.omittedNodes ?? 0), 100);
+    assert.ok(Buffer.byteLength(JSON.stringify(on)) <= DISK_OVERVIEW_BYTES);
+  }
 });
 
 test("the ninth parallel folder-only size read is refused, and the counter is released after an error and an abort", async (t) => {

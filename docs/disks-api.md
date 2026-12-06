@@ -6,7 +6,7 @@ A signed-in account or a configured API token with the `fs-read` scope can use t
 
 ## Rollout
 
-Upgrade the agents first, then the hub. Only the agent's response header `x-filedeck-disk-access: 1` confirms that the agent applied the caller's access rules.
+Upgrade the agents first, then the hub. Every other agent route has the same rule: see [Node access check](node-access.md). A bearer-only agent also gets `agent upgrade pending` for files and jobs, not only for the disk routes. Only the agent's response header `x-filedeck-disk-access: 1` confirms that the agent applied the caller's access rules.
 The hub removes any copy from the client request. Agents can supply the header even if their `/api/info` response lacks the `accessHeader` flag.
 
 | Account | Success with header `1` | Bearer-only reply, any status | Reply with another header value | Error with header `1` |
@@ -129,7 +129,7 @@ For stat, mounts and folder sizes, an Act as root call needs no confirmation. A 
 | `nodes[].omittedMounts` | Number of mounts that exceeded the mount, time or response limits for this node. Present only when greater than zero. |
 | `nodes[].mounts[]` | Local data mounts from the grouped mount list. The hub excludes network mounts, pseudo-filesystems and grouped runtime mounts. |
 | `nodes[].cleanup` | Up to 200 recent cleanup events, newest first, and at most 32 KiB of JSON for each node. Empty unless the caller may read the whole node (see below). |
-| `nodes[].cleanupError` | The fixed text `cleanup events unavailable`. Present only when a cleanup source failed to answer. The events of the other source still appear. The text holds no path data. |
+| `nodes[].cleanupError` | A fixed text. `cleanup events unavailable` means a cleanup source failed to answer. `cleanup events unreadable` means VictoriaLogs returned lines but the hub could not read any of them. The events of the other source still appear. The text holds no path data or log content. |
 | `nodes[].mac` | Current metrics and history for `macbook-m3-max` only. If the metrics source is off, the value is `null`. Absent unless the caller may read the whole node and the hub uses its sources for that caller (see below). A scoped API token never gets this field. |
 
 Each mount has these fields.
@@ -203,9 +203,10 @@ The timestamp uses UTC and `what` is plain text. An unknown amount is `null`.
 VictoriaLogs supplies journal vacuum summaries and kubelet image GC messages.
 The kubelet can log an image size before removal, so the hub reports `null` for these messages.
 The hub merges the agent and VictoriaLogs results, removes exact duplicates and keeps events from a source if the other fails.
-If a source fails, the node has the field `cleanupError`. A log line that the hub cannot read is skipped. The other lines still count.
+If a source fails, the node has the field `cleanupError`. A log line that the hub cannot read is skipped. The other lines still count. If VictoriaLogs returns lines and the hub reads none of them (for example, the log shipper renamed a field), the node has `cleanupError` with the text `cleanup events unreadable`.
 The response has a limit of 2 MiB (`DISK_OVERVIEW_BYTES`). Cleanup events and Mac metrics count against it.
 For each node that may get them, the hub reserves 32 KiB for cleanup events, and 128 KiB more for the Mac node.
+The hub reserves the 32 KiB only when VictoriaLogs or agent cleanup is on. With both off, the reserve is zero.
 The hub drops the oldest events that do not fit. If the Mac metrics are larger than their allowance, `mac` is `{ "error": "metrics too large" }`.
 The reserve can raise `omittedNodes` when many nodes are configured.
 The text of `what` has at most 512 characters.

@@ -314,3 +314,31 @@ fn render_side_panel_screenshots() {
     }
     let _ = fs::remove_dir_all(dir.join("home-fixture"));
 }
+
+/// Screenshots for the side-by-side check with the web app: 1280x800, dark, the same views in the
+/// same order. Set `FD_PARITY_SHOTS=<dir>` to write `desktop-NN-<name>.png`.
+#[test]
+fn render_web_side_by_side_screenshots() {
+    let Some(dir) = std::env::var_os("FD_PARITY_SHOTS") else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let _ = fs::create_dir_all(&dir);
+    let home = fixture(&dir);
+    let scenes: [(&str, Setup); 7] = [
+        ("01-files", |_| {}),
+        ("02-jobs-open", |s| s.jobs_open = true),
+        ("03-storage", |s| s.open_view(Tab::Sizes)),
+        ("04-job-status", |s| s.open_view(Tab::Jobs)),
+        ("05-disk", |s| s.open_view(Tab::Pressure)),
+        ("06-nodes", |s| s.open_view(Tab::Nodes)),
+        ("07-events", |s| s.open_view(Tab::Events)),
+    ];
+    for (name, setup) in scenes {
+        let mut s = state(&home, false, true);
+        setup(&mut s);
+        let rt = Runtime::new(s, view, (1280.0, 800.0), Env::new(true, 1.0));
+        write(&dir, &format!("desktop-{name}"), rt, (1280.0, 800.0));
+    }
+    let _ = fs::remove_dir_all(dir.join("home-fixture"));
+}

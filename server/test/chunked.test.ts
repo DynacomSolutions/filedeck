@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { serve } from "@hono/node-server";
 import { createAgent } from "../src/agent.ts";
-import { createHub } from "../src/hub.ts";
+import { createHub } from "./hub-fixture.ts";
 import { loadConfig } from "../src/config.ts";
 import { STALE_MS } from "../src/chunked.ts";
 

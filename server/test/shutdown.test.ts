@@ -153,6 +153,23 @@ test("cleanup: app.close rejects, exit code is 1", async () => {
   assert.equal(code, 1);
 });
 
+test("cleanup: a failed step is logged with its name, and a nested failure is not logged twice", async () => {
+  const lines: string[] = [];
+  const original = console.error;
+  console.error = (line: unknown) => { lines.push(String(line)); };
+  try {
+    const inner = () => runCleanupSteps([{ name: "inner", run: () => Promise.reject(new Error("boom")) }]);
+    await assert.rejects(runCleanupSteps([{ name: "mcp stop", run: () => Promise.reject(new Error("stop failed")) }, () => Promise.reject(new Error("plain")), { name: "app close", run: inner }]));
+  } finally {
+    console.error = original;
+  }
+  assert.deepEqual(lines, [
+    "shutdown: cleanup step mcp stop failed: stop failed",
+    "shutdown: cleanup step 2 of 3 failed: plain",
+    "shutdown: cleanup step inner failed: boom",
+  ]);
+});
+
 test("cleanup: both steps succeed, exit code is 0", async () => {
   const ran: string[] = [];
   const code = await drainCode(() => runCleanupSteps([() => void ran.push("mcp"), () => void ran.push("app")]));

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { createHub } from "../src/hub.ts";
+import { createHub } from "./hub-fixture.ts";
 import type { SystemAuth } from "../src/auth/routes.ts";
 import { loadConfig } from "../src/config.ts";
 

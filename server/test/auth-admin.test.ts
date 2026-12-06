@@ -7,7 +7,7 @@ import { generateKeyPairSync } from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { Hono } from "hono";
-import { createHub } from "../src/hub.ts";
+import { createHub } from "./hub-fixture.ts";
 import { loadConfig } from "../src/config.ts";
 import { Vault } from "../src/vault.ts";
 import { adminBody } from "../src/audit.ts";

@@ -1,6 +1,7 @@
 import type { Context, Hono } from "hono";
 import { currentUser } from "../auth/context.ts";
-import { pushHostAllowed, type PushStore } from "./store.ts";
+import { pushHostAllowed } from "./store.ts";
+import type { HubPushStore } from "../hub-store/push.ts";
 
 /** subscriptions kept per account; a new one past this replaces the oldest */
 const MAX_PER_OWNER = 20;
@@ -17,14 +18,14 @@ export const pushOwner = (): string => {
  * with the account and the session (it ends with the session). `DELETE /api/push/subscribe`: removes the caller's own. Off
  * (`FILEDECK_PUSH=off`): every route answers 404, and the page keeps to its local notifications.
  */
-export function registerPush(app: Hono, o: { store?: PushStore; signIn: boolean; hosts: string[] }): void {
+export function registerPush(app: Hono, o: { store?: HubPushStore; signIn: boolean; hosts: string[] }): void {
   const off = (c: Context) => c.json({ error: "push notifications are off" }, 404);
   const { store } = o;
   if (!store) {
     app.all("/api/push/*", off);
     return;
   }
-  app.get("/api/push/key", (c) => c.json({ publicKey: store.keys().publicKey }));
+  app.get("/api/push/key", async (c) => c.json({ publicKey: (await store.keys()).publicKey }));
   app.post("/api/push/subscribe", async (c) => {
     const b = (await c.req.json().catch(() => null)) as { endpoint?: unknown; keys?: { p256dh?: unknown; auth?: unknown } } | null;
     const endpoint = b?.endpoint;
@@ -37,14 +38,14 @@ export function registerPush(app: Hono, o: { store?: PushStore; signIn: boolean;
     // a subscription ends with its session: a request with none (the API token) cannot make one
     if (o.signIn && !session) return c.json({ error: "push notifications need a signed-in session" }, 403);
     const owner = pushOwner();
-    store.add({ endpoint, p256dh, auth, owner, session });
-    const mine = store.of(owner);
-    for (const s of mine.slice(0, Math.max(0, mine.length - MAX_PER_OWNER))) store.drop(s.endpoint);
+    await store.add({ endpoint, p256dh, auth, owner, session });
+    const mine = await store.of(owner);
+    for (const s of mine.slice(0, Math.max(0, mine.length - MAX_PER_OWNER))) await store.drop(s.endpoint);
     return c.json({ ok: true });
   });
   app.delete("/api/push/subscribe", async (c) => {
     const b = (await c.req.json().catch(() => null)) as { endpoint?: unknown } | null;
     if (typeof b?.endpoint !== "string") return c.json({ error: "endpoint: required" }, 400);
-    return c.json({ removed: store.remove(b.endpoint, pushOwner()) });
+    return c.json({ removed: await store.remove(b.endpoint, pushOwner()) });
   });
 }

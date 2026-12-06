@@ -37,7 +37,7 @@ export function SavedPasswords() {
     void api.vaultExtend(id).then(load, (e: Error) => setErr(e.message)).finally(() => setExtending(null));
   };
   const entries = v?.entries ?? [];
-  const expiringSoon = entries.filter((e) => e.expiresAt !== null && e.expiresAt > now && e.expiresAt - now <= 60_000);
+  const expiringSoon = entries.filter((e) => !e.undecryptable && e.expiresAt !== null && e.expiresAt > now && e.expiresAt - now <= 60_000);
   const atLifetimeLimit = (e: VaultEntry) => Boolean(v && e.createdAt + v.maxHours * 3_600_000 <= now + 60_000);
   return (
     <section className="set-sec vault-sec" aria-labelledby="set-pw">
@@ -81,7 +81,7 @@ export function SavedPasswords() {
                     <span>{e.scope === "folder" ? <Ic.Folder className="ico" /> : <Ic.FileLock className="ico" />}<b>{e.node}</b> {e.path}</span>
                   </Tip>
                 </td>
-                <td>{e.scope === "folder" ? "All files in folder" : "This file"}</td>
+                <td>{e.scope === "folder" ? "All files in folder" : "This file"}{e.undecryptable && <span className="vault-expiry-warning">Cannot decrypt, forget it</span>}</td>
                 <td>{e.remembered ? <span className="pill">Remembered</span> : "Expiring"}</td>
                 <td className="num">{fmtDate(e.lastUsed)}</td>
                 <td className="num">{e.expiresAt === null ? "Never" : <>{fmtDate(e.expiresAt)}{expiringSoon.includes(e) && <span className="vault-expiry-warning">Expires soon</span>}</>}</td>

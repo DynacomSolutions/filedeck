@@ -8,7 +8,7 @@ import { Readable } from "node:stream";
 import { serve } from "@hono/node-server";
 import type { AddressInfo } from "node:net";
 import { createAgent } from "../src/agent.ts";
-import { createHub } from "../src/hub.ts";
+import { createHub } from "./hub-fixture.ts";
 import { loadConfig } from "../src/config.ts";
 import { SftpBackend } from "../src/sources/sftp.ts";
 import { WebdavBackend, davTimeouts } from "../src/sources/webdav.ts";

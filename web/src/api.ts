@@ -1,4 +1,6 @@
+import { apiErrorText } from "./agentPending";
 import type { DiffMode, DiffStatus, Loc, SearchForm } from "./urlState";
+import type { DiskOverview } from "./disks";
 import { noteXhr } from "./auth";
 import { splitConnectionPath } from "./connectionShare";
 export interface Entry {
@@ -137,6 +139,8 @@ export interface VaultEntry {
   createdAt: number;
   lastUsed: number;
   expiresAt: number | null;
+  /** The server holds the row but cannot decrypt it (a wrong or new vault key). Forget it to save a new password. */
+  undecryptable?: boolean;
 }
 
 async function j<T>(r: Response): Promise<T> {
@@ -150,7 +154,7 @@ async function j<T>(r: Response): Promise<T> {
     } catch {
       /* not json */
     }
-    throw new ApiError(msg, r.status, code);
+    throw new ApiError(apiErrorText(r.status, msg), r.status, code);
   }
   return (await r.json()) as T;
 }
@@ -631,6 +635,7 @@ export const api = {
       })
       .then((r) => (noteSources(r.nodes), r)),
   mounts: (node: string) => fetch(`${nodeBase(node)}/api/mounts`).then((r) => j<{ mounts: Mount[] }>(r)),
+  disks: (url: string) => fetch(url, { cache: "no-store" }).then((r) => j<DiskOverview>(r)),
   diskHistory: (node: string, mount: string, until = Date.now()) => {
     const q = new URLSearchParams({ node, mount, since: String(until - 86_400_000), until: String(until), step: "14400" });
     return fetch(`/api/v1/disk-history?${q}`).then((r) => j<DiskHistory>(r));

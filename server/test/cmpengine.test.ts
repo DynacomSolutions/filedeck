@@ -10,7 +10,7 @@ import { DEFAULT_OPTIONS } from "../src/folderdiff.ts";
 import { localSource } from "../src/folderdiff.ts";
 import { createAgent } from "../src/agent.ts";
 import { loadConfig } from "../src/config.ts";
-import { createHub } from "../src/hub.ts";
+import { createHub } from "./hub-fixture.ts";
 import { serve } from "@hono/node-server";
 import type { AddressInfo } from "node:net";
 import { setImmediate } from "node:timers/promises";

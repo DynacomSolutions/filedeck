@@ -9,7 +9,7 @@ import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { serve } from "@hono/node-server";
 import type { AddressInfo } from "node:net";
-import { createHub } from "../src/hub.ts";
+import { createHub } from "./hub-fixture.ts";
 import { hitsReadOnly, jobMayWrite, parseReadOnly, reachesReadOnly, readOnlyForms } from "../src/readonly.ts";
 
 test("parseReadOnly keeps absolute prefixes only", () => {

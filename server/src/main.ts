@@ -101,7 +101,7 @@ if (metrics) servers.push(metrics);
 // Reserve time after the HA drain deadline to send the final stream frames and close resources.
 // The chart gives the pod 120 seconds, including the 5-second preStop hook.
 const haDrain = hub && cfg.hubHaDrain;
-stop = installShutdown(servers, () => runCleanupSteps([() => mcp?.stop(), () => app.close()]), {
+stop = installShutdown(servers, () => runCleanupSteps([{ name: "mcp stop", run: () => mcp?.stop() }, { name: "app close", run: () => app.close() }]), {
   fenceWrites: hub?.fenceWrites,
   onSignal: () => {
     const leaving = agent?.leave() ?? hub?.leave();

@@ -314,8 +314,11 @@ fn the_sidebar_lists_this_device_and_every_server_with_its_nodes() {
         "tree-node-server-1-node-b",
         "btn-add-server-side",
         "tab-sizes",
+        "tab-jobs",
         "tab-pressure",
-        "tab-cleanup",
+        "tab-nodes",
+        "tab-events",
+        "tree-trash",
         "tab-settings",
     ] {
         assert!(rt.find(key).is_some(), "{key} missing");
@@ -638,7 +641,10 @@ fn a_phone_has_a_top_bar_a_drawer_and_no_bottom_bar() {
         [
             "Browse",
             "Storage",
+            "Job status",
             "Disk pressure",
+            "Node health",
+            "Live events",
             "Cleanup",
             "Devices",
             "Settings"
@@ -650,17 +656,22 @@ fn a_phone_has_a_top_bar_a_drawer_and_no_bottom_bar() {
     assert!(rt.find("drawer").is_some());
     for key in [
         "tab-sizes",
+        "tab-jobs",
         "tab-pressure",
-        "tab-cleanup",
-        "tab-devices",
+        "tab-nodes",
+        "tab-events",
         "tab-settings",
         "theme-dark",
     ] {
         assert!(rt.find(key).is_some(), "{key} missing from the drawer");
     }
-    // a press on the dimmed page, right of the 300 point drawer, closes it
-    rt.pointer_down(370.0, 400.0);
-    rt.pointer_up(370.0, 400.0);
+    // a press on the dimmed page, right of the drawer, closes it
+    let scrim = rect(&rt, "drawer-scrim");
+    let drawer = rect(&rt, "drawer");
+    let x = (drawer[0] + drawer[2] + scrim[0] + scrim[2]) / 2.0;
+    let y = scrim[1] + scrim[3] / 2.0;
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.drawer_open);
     let _ = std::fs::remove_dir_all(&home);
@@ -1828,4 +1839,257 @@ fn the_empty_folder_notes_are_short_and_honest() {
         all.iter().any(|t| t.starts_with("No visible items")),
         "{all:?}"
     );
+}
+
+// ---- views and the Jobs panel match the web app --------------------------------------------
+
+fn web_file(name: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../web/src")
+        .join(name);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// The kinds of the web `VIEW_ORDER` and the title of each, read from web/src/ViewPanel.tsx.
+fn web_views() -> Vec<(String, String)> {
+    let src = web_file("ViewPanel.tsx");
+    let order = src
+        .split("export const VIEW_ORDER = [")
+        .nth(1)
+        .and_then(|t| t.split(']').next())
+        .unwrap_or_else(|| panic!("VIEW_ORDER in ViewPanel.tsx"));
+    order
+        .split(',')
+        .map(|k| k.trim().trim_matches('"').to_owned())
+        .filter(|k| !k.is_empty())
+        .map(|kind| {
+            let after = src
+                .split(&format!("  {kind}: {{ title: \""))
+                .nth(1)
+                .unwrap_or_else(|| panic!("title of {kind}"));
+            let title = after.split('"').next().unwrap_or_default().to_owned();
+            (kind, title)
+        })
+        .collect()
+}
+
+#[test]
+fn the_view_buttons_have_the_order_and_names_of_the_web_app() {
+    let web = web_views();
+    assert_eq!(web.len(), 5, "{web:?}");
+    let desktop: Vec<(String, String)> = Tab::VIEW_ORDER
+        .iter()
+        .map(|t| {
+            (
+                t.key().trim_start_matches("tab-").to_owned(),
+                t.label().to_owned(),
+            )
+        })
+        .collect();
+    let web_kind = |k: &str| -> String {
+        match k {
+            "storage" => "sizes",
+            "disk" => "pressure",
+            other => other,
+        }
+        .to_owned()
+    };
+    let web: Vec<(String, String)> = web.into_iter().map(|(k, t)| (web_kind(&k), t)).collect();
+    assert_eq!(desktop, web);
+}
+
+#[test]
+fn the_jobs_panel_is_as_wide_as_the_web_one() {
+    let css = web_file("styles.css");
+    let rem: f32 = css
+        .split(".jobs-panel{display:none;flex:0 0 ")
+        .nth(1)
+        .and_then(|t| t.split("rem").next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("the .jobs-panel width"));
+    assert_eq!(crate::theme::JOBS_PANEL_WIDTH, rem * 16.0);
+}
+
+#[test]
+fn jobs_open_in_a_right_panel_under_the_header_and_not_at_the_bottom() {
+    let home = scratch("jobs-panel");
+    let mut rt = run(state(&home), (1280.0, 800.0));
+    assert!(
+        rt.find("jobs-card").is_none(),
+        "closed at the start, as on the web"
+    );
+    tap(&mut rt, "hdr-jobs");
+    for _ in 0..90 {
+        rt.frame(1.0 / 60.0);
+    }
+    let r = rect(&rt, "jobs-card");
+    assert_eq!(r[0] + r[2], 1280.0, "against the right edge: {r:?}");
+    assert_eq!(r[2], crate::theme::JOBS_PANEL_WIDTH);
+    assert!(r[1] >= HEADER_H, "under the header: {r:?}");
+    assert!(
+        r[3] > 400.0,
+        "the full height, not a strip at the bottom: {r:?}"
+    );
+    assert!(
+        rect(&rt, "side-views")[0] < r[0],
+        "the sidebar stays on the left"
+    );
+    tap(&mut rt, "hdr-jobs");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("jobs-card").is_none());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_view_button_opens_a_panel_beside_the_active_one_and_a_second_press_focuses_it() {
+    let home = scratch("open-view");
+    let mut s = state(&home);
+    s.set_tab(Tab::Browse);
+    let mut rt = run(s, (1280.0, 800.0));
+    let first = rt.state.ws.focus;
+    tap(&mut rt, "tab-jobs");
+    assert_eq!(
+        rt.state.ws.panels.len(),
+        2,
+        "a new panel, not a replaced tab"
+    );
+    assert_eq!(
+        rt.state
+            .ws
+            .panel(first)
+            .and_then(|p| p.active_tab())
+            .map(|t| t.kind),
+        Some(Tab::Browse)
+    );
+    assert_eq!(rt.state.tab(), Tab::Jobs);
+    rt.frame(1.0 / 60.0);
+    let new_panel = rt.state.ws.focus;
+    let old = rect(&rt, &format!("panel-{first}"));
+    let new = rect(&rt, &format!("panel-{new_panel}"));
+    assert_ne!(new_panel, first);
+    assert!(
+        new[0] >= old[0] + old[2] - 1.0,
+        "the view panel sits right of the files: {old:?} {new:?}"
+    );
+    // press Browse's panel then the button again: no third panel
+    rt.state.ws.focus_panel(first);
+    tap(&mut rt, "tab-jobs");
+    assert_eq!(rt.state.ws.panels.len(), 2);
+    assert_eq!(rt.state.tab(), Tab::Jobs);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn opening_a_view_keeps_the_active_tab_of_the_source_panel() {
+    let home = scratch("keep-tab");
+    let mut s = state(&home);
+    s.set_tab(Tab::Browse);
+    let panel = s.ws.focus;
+    let browse = s.ws.panel(panel).and_then(|p| p.active_tab()).map(|t| t.id);
+    s.ws.add_tab(panel, Tab::Pressure);
+    s.ws.add_tab(panel, Tab::Cleanup);
+    if let Some(b) = browse {
+        s.ws.activate(b);
+    }
+    s.open_view(Tab::Nodes);
+    assert_eq!(
+        s.ws.panel(panel)
+            .and_then(|p| p.active_tab())
+            .map(|t| t.kind),
+        Some(Tab::Browse),
+        "the source panel switched its tab"
+    );
+    assert_eq!(s.tab(), Tab::Nodes);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_touch_device_with_a_wide_window_keeps_the_side_jobs_panel() {
+    let home = scratch("touch-wide");
+    let mut s = state(&home);
+    s.control = Control::None;
+    s.set_tab(Tab::Browse);
+    s.jobs_open = true;
+    let rt = run(s, (1280.0, 900.0));
+    let jobs = rect(&rt, "jobs-card");
+    assert_eq!(jobs[2], 320.0, "the card is 20 rem wide: {jobs:?}");
+    let files = rect(&rt, "panel-1");
+    assert!(files[2] > 400.0, "the files keep their width: {files:?}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn compare_shows_only_for_two_folder_panels() {
+    let home = scratch("compare-folders");
+    let mut s = state(&home);
+    s.set_tab(Tab::Browse);
+    s.open_view(Tab::Jobs);
+    assert_eq!(s.ws.panels.len(), 2);
+    let rt = run(s, (1280.0, 800.0));
+    assert!(
+        rt.find("hdr-compare").is_none(),
+        "Compare panels shows for one folder panel and one view panel"
+    );
+    let mut s = rt.state;
+    let first = s.ws.panel_order()[0];
+    s.split_panel(first);
+    let rt = run(s, (1280.0, 800.0));
+    assert!(
+        rt.find("hdr-compare").is_some(),
+        "two folder panels compare"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn the_phone_jobs_panel_sits_under_the_page_and_the_files_keep_their_height() {
+    let home = scratch("phone-jobs");
+    let mut s = state(&home);
+    s.control = Control::None;
+    s.set_tab(Tab::Browse);
+    s.jobs_open = true;
+    let rt = run(s, (390.0, 844.0));
+    let jobs = rect(&rt, "jobs-card");
+    assert!(jobs[1] > 60.0, "below the top bar: {jobs:?}");
+    assert!(
+        jobs[1] + jobs[3] <= 844.0 + 0.5,
+        "inside the window: {jobs:?}"
+    );
+    let files = rect(&rt, "panel-1");
+    assert!(files[3] > 200.0, "the files do not shrink to 0: {files:?}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn on_a_phone_open_jobs_and_status_closes_the_jobs_drawer() {
+    let home = scratch("phone-jobs-close");
+    let mut s = state(&home);
+    s.control = Control::None;
+    s.set_tab(Tab::Browse);
+    s.jobs_open = true;
+    let mut rt = run(s, (390.0, 844.0));
+    tap(&mut rt, "btn-jobs-status");
+    assert!(!rt.state.jobs_open, "the drawer closed");
+    assert_eq!(rt.state.tab(), Tab::Jobs);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn the_new_menu_does_not_offer_a_view_that_is_open() {
+    let home = scratch("new-menu");
+    let mut s = state(&home);
+    s.set_tab(Tab::Browse);
+    s.open_view(Tab::Jobs);
+    let first = s.ws.panel_order()[0];
+    s.panel_menu = Some((first, crate::state::PanelMenu::New));
+    let rt = run(s, (1280.0, 800.0));
+    assert!(
+        rt.find(&format!("add-{first}-tab-jobs")).is_none(),
+        "Job status is open"
+    );
+    assert!(
+        rt.find(&format!("add-{first}-tab-nodes")).is_some(),
+        "Node health is not"
+    );
+    let _ = std::fs::remove_dir_all(&home);
 }

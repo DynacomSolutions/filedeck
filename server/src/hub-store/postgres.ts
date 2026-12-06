@@ -7,10 +7,28 @@ export interface PostgresSession {
   query<Row extends QueryResultRow = QueryResultRow>(sql: string, values?: unknown[]): Promise<{ rows: Row[]; rowCount: number | null }>;
 }
 
+/**
+ * Server-side limits of one call. They apply to the transaction of the call only (`SET LOCAL`), so they work through a pooler in
+ * transaction mode. A pooler refuses the same setting as a connection startup option.
+ */
+export interface PostgresCallLimits {
+  /** Cancel a statement that runs longer than this. */
+  statementMs?: number;
+  /** Cancel a statement that waits longer than this for a lock. */
+  lockMs?: number;
+}
+
 export interface PostgresDatabase extends PostgresSession {
-  transaction<T>(run: (session: PostgresSession) => Promise<T>, signal?: AbortSignal): Promise<T>;
+  /** With `limits`, the statement runs in a short transaction of its own that sets them first. */
+  query<Row extends QueryResultRow = QueryResultRow>(sql: string, values?: unknown[], limits?: PostgresCallLimits): Promise<{ rows: Row[]; rowCount: number | null }>;
+  transaction<T>(run: (session: PostgresSession) => Promise<T>, signal?: AbortSignal, limits?: PostgresCallLimits): Promise<T>;
   close(): Promise<void>;
 }
+
+const wholeMs = (ms: number) => Math.max(1, Math.trunc(ms));
+/** `SET LOCAL` statements for the limits (whole numbers only, so nothing from outside reaches the text). */
+const setLocal = (limits: PostgresCallLimits) =>
+  `${limits.statementMs ? `SET LOCAL statement_timeout = ${wholeMs(limits.statementMs)}; ` : ""}${limits.lockMs ? `SET LOCAL lock_timeout = ${wholeMs(limits.lockMs)}; ` : ""}`;
 
 class PostgresError extends Error {
   readonly code?: string;
@@ -30,8 +48,16 @@ export class PostgresCommitUnconfirmed extends Error {
   }
 }
 
-export function createPostgresDatabase(connection: PostgresConnection): PostgresDatabase {
-  const pool = new pg.Pool(connection.poolOptions());
+export interface PostgresLimits {
+  /** Give up waiting for a reply (client side) after this long. The server-side limit is `PostgresCallLimits`, set for each call. */
+  queryTimeoutMs?: number;
+}
+
+export function createPostgresDatabase(connection: PostgresConnection, limits: PostgresLimits = {}): PostgresDatabase {
+  const pool = new pg.Pool({
+    ...connection.poolOptions(),
+    ...(limits.queryTimeoutMs ? { query_timeout: limits.queryTimeoutMs } : {}),
+  });
   // pg evicts an idle client on an error. A later query checks the current connection.
   pool.on("error", () => {});
   const session = (client: PoolClient | pg.Pool): PostgresSession => ({
@@ -45,9 +71,13 @@ export function createPostgresDatabase(connection: PostgresConnection): Postgres
       }
     },
   });
-  return {
-    ...session(pool),
-    async transaction(run, signal) {
+  const poolSession = session(pool);
+  const database: PostgresDatabase = {
+    // Without values the call is one simple query of several statements, which Postgres runs as one implicit transaction: no extra round trips.
+    query: (sql, values, limits) => !limits ? poolSession.query(sql, values)
+      : values?.length ? database.transaction((tx) => tx.query(sql, values), undefined, limits)
+        : poolSession.query(`${setLocal(limits)}${sql}`),
+    async transaction(run, signal, limits) {
       signal?.throwIfAborted();
       let client: PoolClient;
       try {
@@ -75,6 +105,7 @@ export function createPostgresDatabase(connection: PostgresConnection): Postgres
       try {
         signal?.throwIfAborted();
         await tx.query("BEGIN");
+        if (limits && setLocal(limits)) await tx.query(setLocal(limits));
         const result = await run(tx);
         signal?.throwIfAborted();
         client.on("notice", onNotice);
@@ -108,6 +139,7 @@ export function createPostgresDatabase(connection: PostgresConnection): Postgres
       }
     },
   };
+  return database;
 }
 
 export async function schemaVersions(session: PostgresSession): Promise<number[]> {

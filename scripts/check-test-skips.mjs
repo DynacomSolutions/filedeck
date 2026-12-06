@@ -52,6 +52,9 @@ const allowed = [
   // The macOS leg of the Rust agent sets FILEDECK_CONTRACT_REQUIRE_WATCHER=1 and fails instead of skipping.
   /^no change watcher is ready on this agent here$/,
   /^the event socket needs an agent started as a child process$/,
+  // server/test/contract/hub-ha.test.ts: it needs two hubs on the Postgres service of the contract-ha job, which sets FILEDECK_HA_CONTRACT=1.
+  // The server and contract jobs have no such service for this file, so it skips there.
+  /^hub HA contract: skipped \(FILEDECK_HA_CONTRACT not set\)$/,
 ];
 
 rl.on("close", () => {

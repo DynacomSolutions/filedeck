@@ -4,6 +4,7 @@ import { DISK_ACCESS_HEADER, type DiskHistoryConfig } from "./disk-history-types
 import { isDataMount } from "./mounts.ts";
 import { cleanVirtual } from "./paths.ts";
 import type { DiskOverviewSources } from "./disk-overview-sources.ts";
+import { AGENT_UPGRADE_PENDING } from "./node-access.ts";
 import { mountInGrants, type Grant } from "./grant-guard.ts";
 
 export interface DiskConsumer {
@@ -62,7 +63,7 @@ export function diskAccess(systemNeedsCheck = false, grants?: Grant[], restrictG
 }
 
 type DiskAccess = ReturnType<typeof diskAccess>;
-export const DISK_ACCESS_PENDING = "agent upgrade pending";
+export const DISK_ACCESS_PENDING = AGENT_UPGRADE_PENDING;
 const consumersUnavailable = "consumers not available for this account";
 
 export function canonicalDiskPath(value: unknown): value is string {
@@ -382,7 +383,9 @@ export async function diskOverview(
   const selected: string[] = [];
   let budget = DISK_OVERVIEW_BYTES - 128;
   for (const node of nodes) {
-    const extras = sources && accessOf(node).canReadWholeNode ? CLEANUP_BYTES + (node === MAC_NODE ? MAC_BYTES : 0) : 0;
+    // Reserve room only for what this node can return: events need an enabled event source.
+    const extras = sources && accessOf(node).canReadWholeNode
+      ? (sources.eventsEnabled ? CLEANUP_BYTES : 0) + (node === MAC_NODE ? MAC_BYTES : 0) : 0;
     const bytes = jsonBytes(node) + 512 + extras;
     if (bytes > budget) break;
     selected.push(node);

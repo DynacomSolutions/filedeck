@@ -7,10 +7,11 @@ import { spawnSync } from "node:child_process";
 import { serve } from "@hono/node-server";
 import type { AddressInfo } from "node:net";
 import { createAgent } from "../src/agent.ts";
-import { createHub } from "../src/hub.ts";
+import { createHub } from "./hub-fixture.ts";
 import { loadConfig } from "../src/config.ts";
 import { haveSevenZip } from "../src/sevenzip.ts";
 import { Vault, normPath } from "../src/vault.ts";
+import { SqliteWriteUnavailable } from "../src/hub-store/sqlite-fence.ts";
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -164,7 +165,7 @@ test("encrypted at rest: the file holds no plaintext, survives a restart, and a 
   b.close();
   const wrong = new Vault({ file, secret: KEY + "-rotated" });
   assert.equal(wrong.get("n", "/secret/path.zip"), undefined, "a rotated key cannot decrypt old rows");
-  assert.equal(wrong.list().length, 0, "the unreadable row was dropped");
+  assert.deepEqual(wrong.list().map((e) => e.undecryptable), [true], "the unreadable row is kept and marked");
   wrong.close();
 });
 
@@ -385,4 +386,19 @@ test("hub: a typed password is saved, reused without the client sending it, and 
     hubSrv.close();
     await hub.close();
   }
+});
+
+test("the follower hand-over logs a checkpoint or recovery wait, and stays silent for draining writers", (t) => {
+  const warnings: string[] = [];
+  const vault = new Vault({ warn: (line) => warnings.push(line) });
+  t.after(() => vault.close());
+  const internals = Vault.prototype as unknown as { tableReady(): boolean };
+  const messages = ["SQLite writers are still draining", "SQLite WAL requires a checkpoint", "SQLite rollback journal requires recovery"];
+  let next = 0;
+  t.mock.method(internals, "tableReady", () => { throw new SqliteWriteUnavailable(messages[next++]); });
+  for (let i = 0; i < messages.length; i++) assert.doesNotThrow(() => vault.becameFollower(), "the role still goes");
+  assert.deepEqual(warnings, [
+    "vault: the hand-over to read-only left the table unchecked (SQLite WAL requires a checkpoint)",
+    "vault: the hand-over to read-only left the table unchecked (SQLite rollback journal requires recovery)",
+  ]);
 });

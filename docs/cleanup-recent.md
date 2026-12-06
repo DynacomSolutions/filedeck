@@ -1,6 +1,6 @@
 # Recent agent cleanup
 
-Use `GET /api/cleanup/recent?node=<name>` on the hub. The agent requires a signed claim for an administrator or an account with a grant for `/` on the node.
+Use `GET /api/cleanup/recent?node=<name>` on the hub. The agent requires a signed claim for an administrator or an account with a grant for `/` on the node. An administrator with Act as root off reads the whole-node log, as does a virtual account with a grant for `/` (decision, see [Node access check](node-access.md)).
 HTTP 403 means access denied. The hub or agent returns a JSON object with an `error` string.
 When the hub or agent refuses access to the node, the body is `{"error":"no access to this machine"}`.
 Use the HTTP status to show the access denied state.
@@ -51,6 +51,7 @@ Advance the account epoch to allow a new binding.
 
 On an agent, use `GET /api/cleanup/recent` with the usual agent credentials.
 Both routes accept `sinceMs` (inclusive Unix time in milliseconds) and `limit` (a positive integer).
+The hub gives each read an 8 second limit. The route `/api/nodes/<node>/api/cleanup/recent` has the same limit, and it forwards only `sinceMs` and `limit`.
 The default start is 24 hours before the request. The default and maximum limits are 500 events.
 
 The response contains `node`, `windowStartMs`, `events`, `sources`, `truncated` and `skipped`.

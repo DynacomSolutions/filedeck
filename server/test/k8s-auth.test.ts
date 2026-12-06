@@ -8,7 +8,7 @@ import path from "node:path";
 import { serve } from "@hono/node-server";
 import type { AddressInfo } from "node:net";
 import { createAgent as makeAgent } from "../src/agent.ts";
-import { createHub } from "../src/hub.ts";
+import { createHub } from "./hub-fixture.ts";
 import { loadConfig } from "../src/config.ts";
 import { createReviewer, type PostReview } from "../src/k8s-auth.ts";
 

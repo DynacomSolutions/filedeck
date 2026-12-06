@@ -1,7 +1,8 @@
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { Target } from "./hub.ts";
-import type { JobRow, JobStore } from "./job-store.ts";
+import type { JobRow } from "./job-store.ts";
+import type { HubJobStore } from "./hub-store/jobs.ts";
 import { ChildListError, listChildren } from "./child-list.ts";
 import { asOwner, ownerFrom, seesJob } from "./auth/job-owner.ts";
 import type { Identity } from "./auth/identity.ts";
@@ -182,6 +183,16 @@ const STATE = { p: "pending", r: "running", d: "done", s: "skipped", f: "failed"
 const MAX_PARAMS_BYTES = 8 * 1024 * 1024;
 const live = (s: string) => s === "queued" || s === "running";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** The longest that a request or a tick waits for the shared store to load. A store that does not answer cannot hold them. */
+const READ_LIMIT_MS = 3000;
+/** Wait for `p`, but not longer than `ms`. The work itself goes on (the store has its own limit). */
+const within = <T>(p: Promise<T> | undefined, ms: number): Promise<T | undefined> => {
+  if (!p) return Promise.resolve(undefined);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("the shared store did not answer in time")), ms); timer.unref(); });
+  p.catch(() => undefined);
+  return Promise.race([p, late]).finally(() => clearTimeout(timer));
+};
 const INTERRUPTED = "Interrupted by a restart; the destination may be incomplete";
 
 function itemsOf(spec: OpSpec): ItemView[] {
@@ -218,7 +229,7 @@ export interface OpQueueDeps {
   concurrency?: number;
   keep?: number;
   /** a store shared with the other hub pod of a rollout: jobs survive a restart. leaseMs: how long a silent owner keeps its jobs */
-  shared?: { store: JobStore; leaseMs?: number; tickMs?: number };
+  shared?: { store: HubJobStore; leaseMs?: number; tickMs?: number };
   access?: SqliteStoreAccess;
 }
 
@@ -245,7 +256,7 @@ export class OpQueue {
     const sh = this.d.shared;
     if ((!sh && !this.d.access) || this.beatTimer || this.stopping) return;
     this.beatTimer = setInterval(() => {
-      this.tick();
+      void Promise.resolve(this.tick()).catch(() => undefined);
       if (this.working()) return;
       clearInterval(this.beatTimer);
       this.beatTimer = undefined;
@@ -569,10 +580,73 @@ export class OpQueue {
     this.jobs.delete(j.id);
   }
 
-  /** One heartbeat round. A busy database only skips it; nothing here waits. */
-  tick() {
+  /**
+   * Load the shared state before a read, unless it is newer than `maxAgeMs`. A store in a file has nothing to load. A database that fails or
+   * does not answer within `limitMs` leaves the last state. True when the state is current, or when the store has nothing to load.
+   */
+  async fresh(maxAgeMs = 0, limitMs = READ_LIMIT_MS): Promise<boolean> {
+    try {
+      await within(this.d.shared?.store.refresh?.(maxAgeMs), limitMs);
+      return true;
+    } catch {
+      return false; // the last known state is shown
+    }
+  }
+
+  /** Whether this hub holds a copy of the shared state to answer from (a store in a file always does). */
+  hasCopy(): boolean {
+    const sh = this.d.shared;
+    return !sh || sh.store.liveCount(SCOPE) >= 0;
+  }
+
+  /** False when this hub cannot renew the lease of the job any longer: another hub may own it, so it sends no request for it. */
+  private leaseOk(j: Job): boolean {
+    return this.d.shared?.store.leaseHeld?.(j.id) !== false;
+  }
+
+  /** Stop each live job whose lease is over, at once. Another hub may adopt it. The other jobs of this hub go on. */
+  private stopStale(store: HubJobStore) {
+    for (const j of [...this.jobs.values()]) {
+      if (!live(j.state) || j.lost || store.leaseHeld?.(j.id) !== false) continue;
+      this.drop(j);
+      j.abort.abort();
+      j.gate?.open();
+    }
+  }
+
+  /**
+   * Wait until the shared store holds every queued write, before an item does work that cannot be undone. A hub that takes the work up
+   * again after a crash must find the "running" mark, or it copies the item twice. A queue in a file has written it already.
+   */
+  private async durable(j: Job) {
+    const store = this.d.shared?.store;
+    if (!store?.settle) return;
+    while (!(await store.settle())) {
+      this.stopStale(store);
+      if (j.abort.signal.aborted || j.lost || this.stopping) throw new Aborted();
+      await sleep(this.d.shared?.tickMs ? Math.min(250, this.d.shared.tickMs) : 250);
+    }
+    // a settle that wrote nothing for this job (the store refused its write) must not pass: the job may be another hub's now
+    this.stopStale(store);
+    if (j.abort.signal.aborted || j.lost || this.stopping) throw new Aborted();
+  }
+
+  /** Whether this hub knows the job, as its own or as a row of the shared store. */
+  has(id: string): boolean {
+    return this.jobs.has(id) || !!this.d.shared?.store.get(id, SCOPE);
+  }
+
+  private ticking?: Promise<void>;
+
+  /**
+   * One heartbeat round. A busy database only skips it; nothing here waits. A store that has to be read first (Postgres) returns a promise
+   * that ends with the round, and one round runs at a time.
+   */
+  tick(): void | Promise<void> {
     if (this.stopping) return;
     if (!this.writable()) {
+      // a closed gate stops the renewals, so the lease check must still run
+      if (this.d.shared) this.stopStale(this.d.shared.store);
       for (const j of this.jobs.values()) {
         if (!j.paused || !j.uploading || !j.operation || j.abort.signal.aborted) continue;
         j.abort.abort(new FencedUpload());
@@ -582,6 +656,26 @@ export class OpQueue {
     }
     const sh = this.d.shared;
     if (!sh) return;
+    const store = sh.store;
+    if (!store.refresh) return this.round(sh);
+    // A hub that cannot renew its lease must stop at once: another hub may own its jobs by now, and none may run twice.
+    // This runs on every tick, also while an earlier round still waits for a database that does not answer.
+    this.stopStale(store);
+    return (this.ticking ??= (async () => {
+      try {
+        await within(store.refresh!(), READ_LIMIT_MS);
+        this.stopStale(store);
+        if (!this.stopping) await this.round(sh);
+      } catch {
+        /* try again next tick */
+      } finally {
+        this.ticking = undefined;
+      }
+    })());
+  }
+
+  private round(sh: NonNullable<OpQueueDeps["shared"]>): void | Promise<void> {
+    const claims: Promise<void>[] = [];
     try {
       if (this.pendingCancels.size > 0) this.retryCancels(sh);
       const now = Date.now();
@@ -604,20 +698,26 @@ export class OpQueue {
       }
       for (const r of sh.store.orphans(SCOPE, this.me, now - (sh.leaseMs ?? 30_000))) {
         if (this.jobs.has(r.id)) continue;
-        if (sh.store.claim(r.id, r.owner, r.beat, this.me, now)) this.adopt(r);
+        const won = sh.store.claim(r.id, r.owner, r.beat, this.me, now);
+        if (typeof won === "boolean") {
+          if (won) this.adopt(r);
+        } else claims.push(won.then((ok) => void (ok && !this.stopping && this.adopt(r)), () => undefined));
       }
       this.pump();
     } catch {
       /* try again next tick */
     }
+    if (claims.length) return Promise.all(claims).then(() => this.pump());
   }
 
   /**
    * Carry on a job whose owner is gone. Finished items are skipped by the loops. The item that was in flight: a copy/move is
    * marked failed (a half-written destination, never retried), anything else is retried (a 404 then counts as done).
    */
-  private adopt(r: JobRow) {
+  private adopt(listed: JobRow) {
     const sh = this.d.shared!;
+    // the claim set the copy to the row that it took; `listed` is older (read before the claim)
+    const r = sh.store.get(listed.id, SCOPE) ?? listed;
     try {
       if (!r.params) throw new Error("not resumable");
       const spec = (JSON.parse(r.params) as { spec: OpSpec }).spec;
@@ -681,6 +781,7 @@ export class OpQueue {
     if (waitForExecutions) await Promise.all(this.executions);
     for (const j of liveJobs()) this.save(j);
     this.d.shared?.store.release(this.me);
+    await this.d.shared?.store.settle?.().catch(() => undefined);
   }
 
   private pump() {
@@ -815,9 +916,11 @@ export class OpQueue {
     }
   }
 
-  private writable(): boolean {
+  /** False while the store fence refuses writes (SQLite file fence or Postgres fence). Reads stay open. */
+  writable(): boolean {
     const access = this.d.access;
-    return !access || (!access.readOnly && access.admission.allowsWrites());
+    if (access && (access.readOnly || !access.admission.allowsWrites())) return false;
+    return this.d.shared?.store.allowsWrites?.() !== false;
   }
 
   private async flushOperation(j: Job) {
@@ -861,6 +964,10 @@ export class OpQueue {
         let release: (() => void) | undefined;
         for (;;) {
           if (j.abort.signal.aborted || j.lost) throw new Aborted();
+          if (!this.leaseOk(j)) {
+            this.stopStale(this.d.shared!.store);
+            throw new Aborted();
+          }
           if (!this.writable()) {
             await this.checkFence(j);
             continue;
@@ -1057,7 +1164,10 @@ export class OpQueue {
       const iv = j.items[i]!;
       if (iv.state !== "pending") continue;
       iv.state = "running";
-      if (s.kind === "copy") this.save(j);
+      if (s.kind === "copy") {
+        this.save(j);
+        await this.durable(j);
+      }
       try {
         if (s.kind === "mkdir") {
           j.progress.current = `mkdir ${s.path}`;
@@ -1127,6 +1237,7 @@ export class OpQueue {
       j.progress.current = it.path;
       this.save(j); // a restart must find this item in flight: its destination may be half written
       const before = j.progress.bytes;
+      await this.durable(j); // the mark is in the shared store before the first file changes
       try {
         const r = await this.copyOne(j, ctx, it, spec.dst, { overwrite: false, preserveTimes, move: spec.op === "move" }, iv);
         iv.state = r === "skipped" ? "skipped" : "done";

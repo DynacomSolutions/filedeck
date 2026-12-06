@@ -7,7 +7,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { createHash } from "node:crypto";
 import type { AddressInfo } from "node:net";
-import { createHub } from "../src/hub.ts";
+import { createHub } from "./hub-fixture.ts";
 import { createSourceApp } from "../src/sources/source-app.ts";
 import { loadConfig } from "../src/config.ts";
 import { hashPassword } from "../src/auth/store.ts";

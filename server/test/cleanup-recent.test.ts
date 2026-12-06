@@ -13,7 +13,7 @@ import { signClaim, USER_HEADER, verifyClaim } from "../src/auth/identity.ts";
 import { cleanupRunAsProof, RUN_AS_HEADER, RUN_AS_PROBE } from "../src/auth/run-as.ts";
 import { CLEANUP_RECENT_PATH, cleanupRecent, openCheckedCleanupFile, openCleanupFile } from "../src/cleanup-recent.ts";
 import { loadConfig } from "../src/config.ts";
-import { createHub } from "../src/hub.ts";
+import { createHub } from "./hub-fixture.ts";
 import { MAX_ACCOUNTS } from "../src/worker-pool.ts";
 import { fakeResolver } from "./worker-env.ts";
 
@@ -820,6 +820,88 @@ test("the hub forwards only cleanup options, excludes scoped tokens and isolates
   const unavailable = await hub.request(url);
   assert.equal(unavailable.status, 502);
   assert.deepEqual(await unavailable.json(), { error: "agent unreachable" });
+});
+
+test("the disks overview reads agent cleanup through the signed agent call and fails closed on a bad proof", async (t) => {
+  const root = await rootDir(t);
+  let proofFor: "missing" | "invalid" | "good" = "missing";
+  const event = { ts: new Date(NOW - 3_600_000).toISOString(), source: "sweep", what: "/cache/old", bytesFreed: 42 };
+  const agent = await new Promise<ReturnType<typeof serve>>((resolve) => {
+    const server = serve({
+      hostname: "127.0.0.1", port: 0,
+      fetch: (req) => {
+        const { pathname } = new URL(req.url);
+        if (pathname !== CLEANUP_RECENT_PATH) return new Response("offline", { status: 503 });
+        assert.equal(req.headers.get("authorization"), `Bearer ${AGENT_TOKEN}`);
+        if (proofFor === "missing") return Response.json({ node: "fixture", events: [event] });
+        const wire = req.headers.get(USER_HEADER)!;
+        const claim = verifyClaim(wire, AGENT_TOKEN, Date.now())!;
+        const binding = claim.runAsAttestation ?? "a".repeat(64);
+        const headers = {
+          [RUN_AS_HEADER]: proofFor === "invalid" ? `${binding}.${"b".repeat(64)}`
+            : cleanupRunAsProof(AGENT_TOKEN, "fixture", wire, binding),
+        };
+        return claim.runAsAttestation === null ? new Response(null, { status: 204, headers })
+          : Response.json({ node: "fixture", events: [event] }, { headers });
+      },
+    }, () => resolve(server));
+  });
+  t.after(() => new Promise<void>((resolve) => agent.close(() => resolve())));
+  const hub = createHub(loadConfig({
+    FILEDECK_MODE: "hub", FILEDECK_STATIC: root, FILEDECK_AUTH: "on", FILEDECK_AUTH_FILE: ":memory:",
+    FILEDECK_PUSH: "off", FILEDECK_DISK_AGENT_CLEANUP: "on", FILEDECK_AGENT_TOKEN: AGENT_TOKEN,
+    NODES: `fixture=http://127.0.0.1:${(agent.address() as AddressInfo).port}`,
+  }), undefined, () => {}, { now: () => NOW });
+  t.after(() => hub.close());
+  hub.auth!.accounts.create({ name: "whole", admin: false, nodes: { fixture: { runAs: "alice", grants: [{ path: "/", write: false }] } } });
+  const cookie = "__Host-filedeck=" + hub.auth!.sessions.create("virt", "whole");
+  const overview = async () => {
+    const res = await hub.request("/api/disks", { headers: { cookie } });
+    assert.equal(res.status, 200);
+    return (await res.json() as { nodes: { cleanup: unknown[]; cleanupError?: string }[] }).nodes[0]!;
+  };
+  for (const bad of ["missing", "invalid"] as const) {
+    proofFor = bad;
+    const node = await overview();
+    assert.deepEqual(node.cleanup, [], bad);
+    assert.equal(node.cleanupError, "cleanup events unavailable", bad);
+  }
+  proofFor = "good";
+  const node = await overview();
+  assert.deepEqual(node.cleanup, [event]);
+  assert.equal(node.cleanupError, undefined);
+});
+
+test("the generic node route gives cleanup the 8 s limit and forwards only the cleanup options", async (t) => {
+  const root = await rootDir(t);
+  const seen: string[] = [];
+  const agent = await new Promise<ReturnType<typeof serve>>((resolve) => {
+    const server = serve({
+      hostname: "127.0.0.1", port: 0,
+      fetch: (req) => {
+        seen.push(new URL(req.url).pathname + new URL(req.url).search);
+        return Response.json({ node: "fixture" });
+      },
+    }, () => resolve(server));
+  });
+  t.after(() => new Promise<void>((resolve) => agent.close(() => resolve())));
+  const hub = createHub(loadConfig({
+    FILEDECK_MODE: "hub", FILEDECK_STATIC: root, FILEDECK_AGENT_TOKEN: AGENT_TOKEN,
+    NODES: `fixture=http://127.0.0.1:${(agent.address() as AddressInfo).port}`,
+  }), undefined, () => {});
+  t.after(() => hub.close());
+  const timeout = t.mock.method(AbortSignal, "timeout");
+  const limits = () => timeout.mock.calls.filter((call) => call.arguments[0] === 8000).length;
+  const before = limits();
+  const res = await hub.request("/api/nodes/fixture" + CLEANUP_RECENT_PATH + "?sinceMs=10&limit=1&path=/decoy&node=other");
+  assert.equal(res.status, 200);
+  assert.deepEqual(seen, [CLEANUP_RECENT_PATH + "?sinceMs=10&limit=1"]);
+  assert.equal(limits() - before, 1, "the generic route sets the 8 s limit");
+  // Another path on the generic route keeps its query and gets no cleanup limit.
+  const mark = limits();
+  await hub.request("/api/nodes/fixture/api/other?keep=1");
+  assert.equal(seen[1], "/api/other?keep=1");
+  assert.equal(limits(), mark);
 });
 
 test("sharing credentials cannot reach either cleanup route", async (t) => {

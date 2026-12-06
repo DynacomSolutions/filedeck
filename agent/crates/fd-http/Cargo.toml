@@ -35,7 +35,6 @@ tokio-util.workspace = true
 fd-fs.workspace = true
 http-body-util.workspace = true
 rusqlite.workspace = true
-tempfile.workspace = true
 tower.workspace = true
 
 [lints]

@@ -717,7 +717,7 @@ test("the hub drops a client-sent client header and sets its own from what it sa
   await new Promise((r) => upstream.once("listening", r));
   try {
     const port = (upstream.address() as import("node:net").AddressInfo).port;
-    const { createHub } = await import("../src/hub.ts");
+    const { createHub } = await import("./hub-fixture.ts");
     const hub = createHub(loadConfig({ NODES: `n1=http://127.0.0.1:${port}`, FILEDECK_MODE: "hub", FILEDECK_TRUSTED_PROXIES: "1" } as never));
     await hub.request("/api/nodes/n1/api/info", { headers: { "x-filedeck-client": "forged-by-client" } });
     await hub.request("/api/nodes/n1/api/info", { headers: { "x-filedeck-client": "forged-by-client", "x-forwarded-for": "1.1.1.1, 203.0.113.9" } });

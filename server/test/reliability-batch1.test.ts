@@ -5,7 +5,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { createAgent } from "../src/agent.ts";
 import { loadConfig } from "../src/config.ts";
-import { createHub } from "../src/hub.ts";
+import { createHub } from "./hub-fixture.ts";
 import { GrantStore } from "../src/mcp/grants.ts";
 import { isScanDenied, parsePathList } from "../src/readonly.ts";
 import { APP_VERSION } from "../src/version.ts";

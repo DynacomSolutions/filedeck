@@ -29,20 +29,28 @@ export interface ShutdownOptions {
   afterClose?: () => void;
 }
 
+/** The failure `runCleanupSteps` throws. Its steps are logged one by one already, so an outer run does not log it again. */
+export class CleanupFailed extends AggregateError {}
+
+export type CleanupStep = () => Promise<unknown> | unknown;
+
 /**
- * Run every cleanup step in order, even when an earlier one fails. Each failure is logged, and the call rejects at the end so the drain exits with code 1.
+ * Run every cleanup step in order, even when an earlier one fails. Each failure is logged with the name of the step (its place in the list when it has
+ * no name), and the call rejects at the end so the drain exits with code 1.
  */
-export async function runCleanupSteps(steps: Array<() => Promise<unknown> | unknown>): Promise<void> {
+export async function runCleanupSteps(steps: Array<CleanupStep | { name: string; run: CleanupStep }>): Promise<void> {
   const errors: unknown[] = [];
-  for (const step of steps) {
+  for (const [index, step] of steps.entries()) {
+    const run = typeof step === "function" ? step : step.run;
+    const name = typeof step === "function" ? `${index + 1} of ${steps.length}` : step.name;
     try {
-      await step();
+      await run();
     } catch (error) {
       errors.push(error);
-      console.error(`shutdown: cleanup step failed: ${error instanceof Error ? error.message : String(error)}`);
+      if (!(error instanceof CleanupFailed)) console.error(`shutdown: cleanup step ${name} failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
-  if (errors.length) throw new AggregateError(errors, "cleanup failed");
+  if (errors.length) throw new CleanupFailed(errors, "cleanup failed");
 }
 
 /**
