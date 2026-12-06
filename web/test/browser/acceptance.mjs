@@ -95,6 +95,8 @@ async function installFixture(page, opts = {}) {
     if (opts.tailnetDown) return json({ error: 'tailnet identity unavailable' }, 503, TAILNET_DOWN);
     // opts.nodesBody / opts.lists: a check's own node list and folder listings (by path), answered before the shared fixtures
     if (opts.nodesBody && pathname === '/api/nodes') return json(opts.nodesBody);
+    // opts.disksStatus: an error status for /api/disks, with server text that the page must never show
+    if (opts.disks && pathname === '/api/disks') return opts.disksStatus ? json({ error: 'refused for /srv/secret/path' }, opts.disksStatus) : json(opts.disks);
     if (opts.storageGroups && pathname === '/api/groups') return json(opts.storageGroups(url.searchParams.get('node')));
     if (opts.lists?.[url.searchParams.get('path')] && pathname.includes('/api/fs/list')) return json({ path: url.searchParams.get('path'), entries: opts.lists[url.searchParams.get('path')], truncated: false });
     // Sign-in is off unless a check asks for a signed-out or signed-in hub. opts.session ({ out }) lets a check end the
@@ -4754,7 +4756,260 @@ async function verifySharedNodeFolderRequests(browser) {
   }
 }
 
+function diskOverviewFixture() {
+  const GiB = 1024 ** 3;
+  const at = Date.UTC(2026, 11, 6);
+  const hour = 3600_000;
+  const mount = (path, device, percent, state, consumerState = 'not stored yet') => {
+    const size = 1024 * GiB;
+    const used = Math.round(size * percent / 100);
+    const trend = (period, values, change) => ({
+      points: values.map((value, i) => ({ time: at - period * hour * (1 - i / (values.length - 1)), used: used - value * GiB, total: size, free: size - used + value * GiB })),
+      changeBytes: change * GiB,
+    });
+    const emptyTrend = { points: [], changeBytes: null };
+    return { path, device, percent, state, size, used, free: size - used,
+      day: trend(24, [28, 22, 24, 18, 19, 9, 0], 28),
+      week: state === 'no data' ? emptyTrend : trend(168, [94, 30, 42, 16, 25, -5, 0], 94),
+      consumers: { state: consumerState, truncated: false, children: consumerState === 'stored' ? [
+        { path: '/data/projects', bytes: 420 * GiB, owner: { name: 'alex', uid: 1000 }, scannedAt: at - 3 * hour, stale: false },
+        { path: '/data/research-archive-with-a-long-name-that-needs-to-wrap', bytes: 280 * GiB, owner: { name: 'research', uid: 1001 }, scannedAt: at - 48 * hour, stale: true },
+      ] : [] },
+    };
+  };
+  // The documented Mac shape: `current` has one value per series, `day` has up to 288 points and `week` up to 336.
+  const macSeries = (metric, count, step, base, swing) => ({ metric, points: Array.from({ length: count }, (_, i) => ({
+    time: at - (count - 1 - i) * step, value: Math.round(base + swing * Math.sin(i / 9)) })) });
+  const mac = {
+    current: [
+      { metric: 'mac_node_vm_admission_free_bytes', time: at, value: 214 * GiB },
+      { metric: 'mac_node_image_cache_total_bytes', time: at, value: 12.5 * GiB },
+      { metric: 'mac_node_vm_admission_enabled', time: at, value: 1 },
+      { metric: 'mac_node_vm_admission_waiting', pod: 'builder-<b>7</b>', time: at, value: 2 },
+    ],
+    day: [macSeries('mac_node_vm_admission_free_bytes', 288, 300_000, 200 * GiB, 30 * GiB), macSeries('mac_node_image_cache_total_bytes', 288, 300_000, 12 * GiB, 2 * GiB)],
+    week: [macSeries('mac_node_vm_admission_free_bytes', 336, 1_800_000, 210 * GiB, 40 * GiB), macSeries('mac_node_image_cache_total_bytes', 336, 1_800_000, 11 * GiB, 3 * GiB)],
+  };
+  return { at, omittedNodes: 1, nodes: [
+    // /data is red by the server's state, /scratch is 86.8% with no history and must not count as red.
+    { node: nodeName, state: 'ok', omittedMounts: 2, cleanup: [], mounts: [
+      mount('/data', '/dev/nvme0n1p2', 86.8, 'red', 'stored'), mount('/archive', '/dev/sdb1', 82, 'amber'), mount('/scratch', '/dev/sdc1', 86.8, 'no data')] },
+    { node: 'macbook-m3-max', state: 'ok', mounts: [mount('/Volumes/Data', '/dev/disk1s2', 64, 'green')], mac,
+      cleanupError: 'cleanup events unavailable', cleanup: [{ ts: '2026-12-05T22:00:00Z', source: 'image-gc', what: 'Cleared <b>test cache</b>', bytesFreed: 1024 ** 3 }] },
+    // A caller who may not read the whole node gets an empty cleanup list.
+    { node: 'fixture-scoped', state: 'ok', cleanup: [], mounts: [mount('/srv', '/dev/sdd1', 40, 'green')] },
+    { node: 'fixture-offline', state: 'no data', cleanup: [], error: 'Agent unavailable <b>offline</b>', mounts: [] },
+  ] };
+}
+
+async function verifyDisksPanel(browser) {
+  const disks = diskOverviewFixture();
+  const fixture = { disks, lists: { '/data/projects': [entry('/data/projects/report.txt')] } };
+  const { context, page, diagnostics } = await openPage(browser, { viewport: { width: 360, height: 900 }, fixture });
+  const opener = page.getByRole('button', { name: 'Disks', exact: true });
+  const panel = page.getByRole('region', { name: 'Disks', exact: true });
+  const node = panel.getByRole('combobox', { name: 'Node' });
+  const red = panel.getByRole('link', { name: '1 red mount' });
+  const amber = panel.getByRole('link', { name: '1 amber mount' });
+  const assertUrl = (expected) => page.waitForURL(new URL(expected, baseURL).toString());
+  const assertMounts = async (headings) => {
+    await panel.getByRole('article').first().waitFor();
+    assert.deepEqual(await panel.locator('article h4').allTextContents(), headings);
+  };
+  try {
+    await opener.focus();
+    await page.keyboard.press('Enter');
+    await assertUrl('/disks');
+    await red.waitFor();
+    await focusStaysOn(page, panel.getByRole('heading', { name: 'Disks', exact: true }), 'opening focuses the panel heading');
+    for (const control of [node, panel.getByRole('button', { name: 'Close Disks' }), panel.getByRole('region', { name: 'Disk overview' }), red]) {
+      await page.keyboard.press('Tab');
+      await focusStaysOn(page, control, 'Tab follows the panel controls in order');
+    }
+    await page.keyboard.press('Enter');
+    await assertUrl('/disks?state=red');
+    await assertMounts(['/data']);
+    await panel.getByText('Incomplete result. Nodes omitted: 1. Mounts omitted: 2.').waitFor();
+    await panel.getByText('Agent unavailable <b>offline</b>', { exact: true }).waitFor();
+    await page.keyboard.press('Tab');
+    await focusStaysOn(page, amber, 'the red filter keeps focus on its link');
+    await page.keyboard.press('Enter');
+    await assertUrl('/disks?state=amber');
+    await assertMounts(['/archive']);
+    assert.equal(await amber.getAttribute('aria-current'), 'true');
+    await page.goBack();
+    await panel.waitFor({ state: 'hidden' });
+    await focusStaysOn(page, opener, 'browser Back to the files focuses the Disks button');
+    await page.goForward();
+    await assertUrl('/disks?state=amber');
+    await assertMounts(['/archive']);
+    await node.selectOption(nodeName);
+    await assertUrl('/disks?node=' + nodeName + '&state=amber');
+    await panel.getByText('Agent unavailable <b>offline</b>', { exact: true }).waitFor();
+    await panel.getByRole('link', { name: 'Clear filters' }).click();
+    await assertUrl('/disks');
+    await assertMounts(['/data', '/archive', '/scratch', '/Volumes/Data', '/srv']);
+    await panel.getByText('No cleanup events to show.').first().waitFor();
+    assert.equal(await panel.getByText('No history', { exact: true }).count() >= 1, true, 'a mount at 86.8% with no history shows No history');
+    assert.equal(await panel.locator('.disks-badge[data-capacity="no data"]').count(), 1, 'the no-history mount is neither red nor amber');
+    const scoped = panel.locator('.disks-node').filter({ has: page.getByRole('heading', { name: 'fixture-scoped' }) });
+    await scoped.getByText('No cleanup events to show.', { exact: true }).waitFor();
+    assert.equal(await panel.getByText('No cleanup events in 24 h.').count(), 0, 'an empty cleanup list never claims that nothing was cleaned');
+    await panel.getByRole('link', { name: '/data/projects' }).click();
+    await page.getByRole('row', { name: /report\.txt/ }).waitFor();
+    await page.goBack();
+    await assertUrl('/disks');
+    await panel.waitFor();
+    await panel.getByRole('button', { name: 'Close Disks' }).focus();
+    await page.keyboard.press('Escape');
+    await panel.waitFor({ state: 'hidden' });
+    await focusStaysOn(page, opener, 'closing returns focus to the app bar');
+    await page.goto(new URL('/disks?node=macbook-m3-max', baseURL).href);
+    await assertMounts(['/Volumes/Data']);
+    await panel.getByText('Cleared <b>test cache</b>', { exact: true }).waitFor();
+    await panel.getByText('cleanup events unavailable', { exact: true }).waitFor();
+    assert.equal(await panel.locator('.disks-records b').count(), 0, 'cleanup and Mac text never create markup');
+    assert.equal(await panel.locator('pre').count(), 0, 'Mac metrics are a summary, not raw JSON');
+    await panel.getByText('Mac metrics', { exact: true }).waitFor();
+    await panel.locator('.disks-mac').getByText('214 GiB').waitFor();
+    await panel.locator('.disks-mac').getByText('On', { exact: true }).waitFor();
+    await panel.locator('.disks-mac-ranges li').first().getByText(/^Min /).waitFor();
+    assert.equal(await panel.locator('.disks-mac-ranges li').count(), 4, 'day and week each give min, max and latest for both series');
+    assert.equal(await node.inputValue(), 'macbook-m3-max');
+    await page.reload();
+    await assertMounts(['/Volumes/Data']);
+    assert.deepEqual(diagnostics.filter((entry) => entry.type === 'pageerror'), []);
+  } finally {
+    await context.close();
+  }
+}
+
+async function verifyDisksAccessChange(browser) {
+  const disks = diskOverviewFixture();
+  const fixture = {
+    disks, account: 'fixture-admin', kind: 'sys', admin: true,
+    asRoot: { until: Date.now() + 10 * 60_000 },
+  };
+  const { context, page } = await openPage(browser, { state: '/disks', fixture });
+  const panel = page.getByRole('region', { name: 'Disks', exact: true });
+  const banner = page.locator('.asroot-banner');
+  try {
+    await banner.waitFor();
+    await panel.getByRole('link', { name: '/data/projects' }).waitFor();
+    await panel.getByText('Cleared <b>test cache</b>', { exact: true }).waitFor();
+    let respond;
+    const responseGate = new Promise((resolve) => { respond = resolve; });
+    await page.route('**/api/disks', async (route) => {
+      await responseGate;
+      await route.fulfill({ status: 503, json: { error: 'disk overview unavailable' } });
+    });
+    try {
+      await banner.getByRole('button', { name: 'Stop' }).click();
+      await banner.waitFor({ state: 'hidden' });
+      await panel.getByText('Loading disk overview…').waitFor();
+      assert.equal(await panel.getByRole('article').count(), 0, 'the refresh hides the previous access period');
+    } finally {
+      respond();
+    }
+    await panel.getByText('Disk overview is not ready. Try again in a moment.').waitFor();
+    assert.equal(await panel.locator('.disks-node').count(), 0, 'a failed refresh cannot show the previous access period');
+  } finally {
+    await context.close();
+  }
+}
+
+async function verifyDisksLayout(browser, width, colorScheme) {
+  const fixture = { disks: diskOverviewFixture(), account: 'fixture-user' };
+  const viewport = { width, height: width === 360 ? 1120 : 1000 };
+  const { context, page } = await openPage(browser, { viewport, colorScheme, state: '/disks', fixture });
+  const region = page.getByRole('region', { name: 'Disk overview' });
+  const engine = browser.browserType().name();
+  const shot = (suffix = '') => page.screenshot({ path: resolve(evidenceDir, `disks-${engine}-${width}-${colorScheme}${suffix}.png`), animations: 'disabled' });
+  const fits = async () => {
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, 'the page fits the viewport');
+    assert.equal(await region.evaluate((el) => el.scrollWidth <= el.clientWidth + 1), true, 'the disk cards fit the panel');
+  };
+  try {
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await region.getByRole('link', { name: '/data/projects' }).waitFor();
+    await region.getByText('Not stored yet.').first().waitFor();
+    await region.getByText('Cleared <b>test cache</b>', { exact: true }).waitFor();
+    assert.equal(await region.getByText('No cleanup events to show.', { exact: true }).count(), 3, 'every node without cleanup events shows the neutral text');
+    assert.equal(await region.locator('polyline').count(), 9);
+    assert.equal(await region.getByText('Agent unavailable <b>offline</b>', { exact: true }).count(), 1);
+    assert.equal(await region.locator('.disks-error b').count(), 0, 'API text never creates markup');
+    await fits();
+    const failures = [];
+    await runAxe(page, `Disks at ${width}px in ${colorScheme}`, failures);
+    assert.deepEqual(failures, []);
+    await shot();
+    if (width === 360) {
+      await region.getByRole('heading', { name: 'macbook-m3-max' }).scrollIntoViewIfNeeded();
+      await region.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+      await shot('-details');
+    } else if (width === 1280) {
+      const resize = page.getByRole('separator', { name: 'Resize left panel' });
+      await resize.focus();
+      await page.keyboard.press('End');
+      assert.equal(await resize.getAttribute('aria-valuenow'), await resize.getAttribute('aria-valuemax'));
+      await fits();
+    }
+    if (width !== 768) {
+      // The real Mac shape, a node with an empty cleanup list and active node and state filters.
+      await region.getByRole('heading', { name: 'Mac metrics' }).scrollIntoViewIfNeeded();
+      // Each shot is one node card, so the shots differ even when the panel is scrolled to its end.
+      const nodeShot = (name, suffix) => region.locator('.disks-node').filter({ has: page.getByRole('heading', { name, exact: true }) })
+        .screenshot({ path: resolve(evidenceDir, `disks-${engine}-${width}-${colorScheme}${suffix}.png`), animations: 'disabled' });
+      await nodeShot('macbook-m3-max', '-mac');
+      await nodeShot('fixture-scoped', '-no-cleanup');
+      await page.goto(new URL(`/disks?node=${nodeName}&state=red`, baseURL).href);
+      await region.getByRole('article').first().waitFor();
+      assert.deepEqual(await region.locator('article h4').allTextContents(), ['/data']);
+      await fits();
+      await shot('-filters');
+    }
+  } finally {
+    await context.close();
+  }
+}
+
+async function verifyDisksError(browser, width, colorScheme) {
+  const requests = [];
+  const fixture = { disks: diskOverviewFixture(), disksStatus: 403, account: 'fixture-user', requests };
+  const { context, page } = await openPage(browser, { viewport: { width, height: width === 360 ? 800 : 700 }, colorScheme, state: '/disks', fixture });
+  const region = page.getByRole('region', { name: 'Disk overview' });
+  const engine = browser.browserType().name();
+  try {
+    await region.getByText('You do not have access to the disk overview.', { exact: true }).waitFor();
+    assert.equal(await page.getByText('secret').count(), 0, 'server text never reaches the page');
+    const failures = [];
+    await runAxe(page, `Disks 403 at ${width}px in ${colorScheme}`, failures);
+    assert.deepEqual(failures, []);
+    await page.screenshot({ path: resolve(evidenceDir, `disks-${engine}-${width}-${colorScheme}-403.png`), animations: 'disabled' });
+    if (width === 360 && colorScheme === 'light') {
+      await page.waitForTimeout(6500);
+      assert.equal(requests.filter((r) => r.startsWith('/api/disks')).length, 1, 'a refusal is not retried');
+    }
+  } finally {
+    await context.close();
+  }
+  const temporary = await openPage(browser, { viewport: { width, height: 700 }, colorScheme, state: '/disks', fixture: { disks: diskOverviewFixture(), disksStatus: 503, account: 'fixture-user' } });
+  try {
+    await temporary.page.getByText('Disk overview is not ready. Try again in a moment.', { exact: true }).waitFor();
+  } finally {
+    await temporary.context.close();
+  }
+}
+
 const allChecks = [
+  ['Disks panel navigation and keyboard', verifyDisksPanel],
+  ['Disks panel clears data when root access ends', verifyDisksAccessChange],
+  ...['light', 'dark'].flatMap((scheme) => [360, 768, 1280].map((width) => [
+    `Disks panel ${width}px ${scheme}`, (browser) => verifyDisksLayout(browser, width, scheme),
+  ])),
+  ...['light', 'dark'].flatMap((scheme) => [360, 1280].map((width) => [
+    `Disks panel error ${width}px ${scheme}`, (browser) => verifyDisksError(browser, width, scheme),
+  ])),
   ['connection QR focus with a hidden opener', verifyConnectionQrFocus],
   ...['light', 'dark'].map((scheme) => [`QR image buttons (${scheme})`, (browser) => verifyQrImageButtons(browser, scheme)]),
   ['sharing token QR lifecycle', verifySharingToken],
