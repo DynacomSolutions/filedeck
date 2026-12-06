@@ -15,6 +15,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use fd_core::Config;
+use fd_fs::FillMount;
 use fd_groups::{
     AgentGroups, DeviceAt, DriveMap, GroupMount, GroupRule, Label, Source, Space, StoredSize,
     describe_apfs, group_mount, group_storage, mount_info_for_root, parse_mount_info,
@@ -23,7 +24,7 @@ use fd_groups::{
 use serde_json::Value;
 use tokio::sync::Mutex;
 
-use crate::jobs::State as JobState;
+use crate::jobs::{MOUNT_FILL_CONCURRENCY, State as JobState};
 use crate::json_error;
 use crate::sizes::Sizes;
 use crate::state::AppState;
@@ -481,7 +482,18 @@ impl<T> FillQueue<T> {
     }
 
     fn ready(&mut self, now: Instant) -> Option<FillCandidate<T>> {
-        let i = self.0.iter().position(|c| c.ready_at <= now)?;
+        self.ready_where(now, |_| true)
+    }
+
+    fn ready_where(
+        &mut self,
+        now: Instant,
+        ready: impl Fn(&str) -> bool,
+    ) -> Option<FillCandidate<T>> {
+        let i = self
+            .0
+            .iter()
+            .position(|c| c.ready_at <= now && ready(&c.path))?;
         self.0.remove(i)
     }
 
@@ -507,7 +519,13 @@ impl<T> FillQueue<T> {
     }
 }
 
-/// Keep a cursor over the mount table and one active job. The walker discovers children as it reads them.
+fn disjoint_from_active(path: &str, active: &[(FillCandidate<FillMount>, String)]) -> bool {
+    active
+        .iter()
+        .all(|(item, _)| !fd_store::overlaps(path, &item.path))
+}
+
+/// Fill two disjoint mounts at a time. The walker discovers children as it reads them.
 pub(crate) fn start_fill(state: &AppState) {
     let g = Arc::clone(&state.inner.groups);
     let watching = Arc::clone(&state.inner.watching);
@@ -521,13 +539,16 @@ pub(crate) fn start_fill(state: &AppState) {
         let mut known = BTreeMap::new();
         let mut pending = FillQueue::default();
         let mut rules = FillQueue::default();
+        let mut active: Vec<(FillCandidate<FillMount>, String)> = Vec::new();
         loop {
-            if !wait_for_idle(&sizes).await {
-                return;
-            }
-            tokio::time::sleep(FILL_PAUSE).await;
-            if sizes.jobs.live_count() != 0 {
-                continue;
+            if active.is_empty() {
+                if !wait_for_idle(&sizes).await {
+                    return;
+                }
+                tokio::time::sleep(FILL_PAUSE).await;
+                if sizes.jobs.live_count() != 0 {
+                    continue;
+                }
             }
             reload |= g.mount_fill && watching.mount_reload.swap(false, Ordering::AcqRel);
             if reload {
@@ -550,18 +571,67 @@ pub(crate) fn start_fill(state: &AppState) {
                     known = next;
                 }
             }
-            if sizes.jobs.live_count() != 0 {
-                continue;
+            let changed = sizes.jobs.changed().notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if sizes.stopping() {
+                return;
             }
-            if let Some(candidate) = pending.ready(Instant::now()) {
+            let mut i = 0;
+            while i < active.len() {
+                let state = sizes.jobs.snapshot(&active[i].1).map(|job| job.state);
+                if state.is_some_and(JobState::live) {
+                    i += 1;
+                    continue;
+                }
+                let (candidate, _) = active.swap_remove(i);
+                if known.get(&candidate.path) == Some(&candidate.target)
+                    && !pending.0.iter().any(|c| c.path == candidate.path)
+                {
+                    pending.finish(candidate, state, Instant::now());
+                }
+            }
+            while active.len() < MOUNT_FILL_CONCURRENCY
+                && sizes.jobs.live_count() <= active.len()
+                && let Some(candidate) =
+                    pending.ready_where(Instant::now(), |path| disjoint_from_active(path, &active))
+            {
                 let job = sizes.start_fill_scan(
                     &candidate.path,
                     Some(candidate.target.clone()),
                     None,
                     Arc::clone(&candidate.resume),
                 );
-                let state = fill_state(&sizes, &job).await;
-                pending.finish(candidate, state, Instant::now());
+                if let Some(id) = job["id"].as_str() {
+                    active.push((candidate, id.to_owned()));
+                }
+            }
+            if !active.is_empty() {
+                let next_mount = (active.len() < MOUNT_FILL_CONCURRENCY
+                    && sizes.jobs.live_count() <= active.len())
+                .then(|| {
+                    pending
+                        .0
+                        .iter()
+                        .filter(|c| disjoint_from_active(&c.path, &active))
+                        .map(|c| c.ready_at)
+                        .min()
+                })
+                .flatten();
+                tokio::select! {
+                    () = watching.mount_changed.notified() => {},
+                    () = &mut changed => {},
+                    () = async {
+                        if let Some(at) = next_mount {
+                            tokio::time::sleep_until(at.into()).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {},
+                }
+                continue;
+            }
+            if sizes.jobs.live_count() != 0 {
                 continue;
             }
             if rules_pending {
@@ -611,12 +681,6 @@ pub(crate) fn start_fill(state: &AppState) {
                 .chain(rules.next_at())
                 .chain(repair_at)
                 .min();
-            let changed = sizes.jobs.changed().notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            if sizes.stopping() {
-                return;
-            }
             tokio::select! {
                 () = watching.mount_changed.notified() => {},
                 () = watching.repair_changed.notified() => {},

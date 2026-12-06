@@ -118,6 +118,7 @@ struct Inner {
 
 /// A running scan stops counting against the concurrency limit after this long, so a small scan queued behind it still starts.
 const BIG_SCAN_MS: u64 = 30_000;
+pub(crate) const MOUNT_FILL_CONCURRENCY: usize = 2;
 
 pub struct Jobs {
     inner: Mutex<Inner>,
@@ -355,7 +356,11 @@ impl Jobs {
                         pick = Some(i);
                         break;
                     }
-                    if !g.jobs.iter().any(|j| j.state == State::Running) {
+                    if g.running < MOUNT_FILL_CONCURRENCY
+                        && g.jobs
+                            .iter()
+                            .all(|j| j.state != State::Running || j.origin == Origin::Groups)
+                    {
                         pick = pick.or(Some(i));
                     }
                 }

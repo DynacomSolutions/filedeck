@@ -447,6 +447,44 @@ async fn configured_groups_obey_the_mount_fill_policy() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn two_disjoint_idle_mount_fills_run_at_the_same_time() {
+    let f = fx("{}");
+    let root = f._tmp.path().join("root");
+    for mount in ["a", "b"] {
+        let dir = root.join(mount);
+        std::fs::create_dir(&dir).unwrap();
+        for item in 0..512 {
+            std::fs::write(dir.join(item.to_string()), b"x").unwrap();
+        }
+    }
+    std::fs::write(
+        f._tmp.path().join("mountinfo"),
+        "1 0 0:1 / / rw - overlay overlay rw\n2 1 8:1 / /a rw - ext4 /dev/a rw\n3 1 8:2 / /b rw - ext4 /dev/b rw\n",
+    )
+    .unwrap();
+    f.state.start_watching().await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (_, _, jobs) = call(&f.app, "GET", "/api/jobs", &auth(), None).await;
+            let jobs = jobs["jobs"].as_array().unwrap();
+            let done = |path| {
+                jobs.iter()
+                    .find(|j| j["path"] == path && j["state"] == "done")
+            };
+            if let (Some(a), Some(b)) = (done("/a"), done("/b")) {
+                assert!(a["startedAt"].as_i64().unwrap() < b["finishedAt"].as_i64().unwrap());
+                assert!(b["startedAt"].as_i64().unwrap() < a["finishedAt"].as_i64().unwrap());
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn automatic_scan_skips_a_real_same_device_runtime_bind() {
     use std::process::Command;
 
