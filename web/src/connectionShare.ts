@@ -125,7 +125,7 @@ export function shareConnection(base: string, serverName: string, node?: string)
 
 export function encodeConnection(connection: Connection): string {
   const parsed = parseConnection(connection);
-  if (!parsed) throw new Error("Invalid Filedeck connection.");
+  if (!parsed) throw new Error("Invalid FileDeck connection.");
   const credential = parsed.credential;
   return "filedeck://add?v=" + (credential ? "2" : "1") +
     "&name=" + encodeURIComponent(parsed.name) + "&url=" + encodeURIComponent(parsed.url) +

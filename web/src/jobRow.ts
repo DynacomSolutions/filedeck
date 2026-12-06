@@ -16,7 +16,7 @@ const PILLS: Record<string, { label: string; tone: Tone }> = {
   waiting: { label: "waiting for you", tone: "amber" },
   done: { label: "done", tone: "green" },
   failed: { label: "failed", tone: "red" },
-  canceled: { label: "canceled", tone: "muted" },
+  canceled: { label: "cancelled", tone: "muted" },
 };
 
 /** The status pill of a job: text always names the state, the tone only adds to it. `who` is "agent" or "hub" for a lost connection. */

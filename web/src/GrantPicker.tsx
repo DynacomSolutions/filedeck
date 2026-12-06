@@ -1,3 +1,4 @@
+import { Message } from "./Message";
 import { useEffect, useId, useState } from "react";
 import * as Ic from "lucide-react";
 import { Modal } from "./ArchiveDialog";
@@ -65,7 +66,7 @@ export function GrantPicker({ node, onPick, onClose }: { node: string; onPick: (
       </div>
       <div className="acc-pick-list" role="region" aria-label="Folders" aria-busy={!result.dirs && !result.err} tabIndex={0}>
         <div className="acc-pick-at muted">In <bdi>{at.dir}</bdi></div>
-        {result.err && <div className="ad-err" role="alert">{result.err}</div>}
+        {result.err && <Message kind="error">{result.err}</Message>}
         {!result.dirs && !result.err && <div className="muted acc-pick-empty">Loading...</div>}
         <ul>
           {at.dir !== "/" && (

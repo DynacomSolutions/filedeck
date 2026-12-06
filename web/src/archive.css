@@ -6,7 +6,6 @@
 .modal textarea{resize:vertical;min-height:4.4rem;font-family:var(--mono,ui-monospace,monospace);font-size:var(--text-sm)}
 .modal input:disabled,.modal select:disabled,.modal textarea:disabled{opacity:.5;cursor:not-allowed}
 .ad-note{margin:0;min-height:2.6em;font-size:var(--text-xs)}
-.ad-err{min-height:1.3em;color:var(--accent-text);font-size:var(--text-sm);font-weight:500}
 .ad-pw-in{display:flex;align-items:center;gap:.5rem}.ad-pw-in svg{flex:none;width:16px;height:16px}
 @media (max-width:560px){.ad-grid{grid-template-columns:1fr}}
 .av-lock{display:flex;flex-direction:column;gap:.6rem;align-items:flex-start;padding:1.2rem;max-width:420px}

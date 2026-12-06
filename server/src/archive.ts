@@ -1544,7 +1544,7 @@ async function walkSizes(dirReal: string, rel: string, sizes: Map<string, number
   for await (const e of d) {
     if (isReservedName(e.name)) {
       // never archived (another volume's trash store, work folder or staging folder): kept out by an exact exclude, not counted
-      if (reserved.length >= 5000) throw new ArchiveError(400, "the selection holds too many of Filedeck's own folders");
+      if (reserved.length >= 5000) throw new ArchiveError(400, "the selection holds too many of FileDeck's own folders");
       reserved.push(rel + "/" + e.name);
       continue;
     }
@@ -1569,12 +1569,12 @@ const O_PATH = 0o10000000; // Linux: a descriptor that names the inode and can d
 /**
  * What a compression or zip tool may read, as descriptors of this process.
  *  - Up to `GRANT_LIMIT` items: each selected entry on its own, opened path-only and without following a link (no read, so a FIFO, a device
- *    or a socket in the selection is never opened for reading), and never the folder that holds them: unselected siblings and Filedeck's own
+ *    or a socket in the selection is never opened for reading), and never the folder that holds them: unselected siblings and FileDeck's own
  *    folders next to the selection stay closed to the tool. A selected link needs no grant (the tool stores the link itself), nor does
  *    anything that is not a file or a folder.
  *  - More items than that (or more than this process may hold open): the pinned source folder itself (`wholeFolder`). bsdtar is told the
  *    names explicitly and stores links as links, so it archives only the selection, but it can read unselected siblings.
- * Folders inside an entry cannot be taken out of its grant (Landlock allows by hierarchy), so Filedeck's own folders found inside an entry are
+ * Folders inside an entry cannot be taken out of its grant (Landlock allows by hierarchy), so FileDeck's own folders found inside an entry are
  * kept out by the tools' exclude patterns, not by the kernel (see docs/security.md).
  */
 /** Where the grant fallbacks are reported (tests replace it). */
@@ -1707,7 +1707,7 @@ async function compressInto(srcAt: string, srcFd: number, outAt: string, plan: C
       }
       if (plan.splitBytes) args.push(`-v${plan.splitBytes}b`);
       for (const x of plan.exclude) args.push(`-xr!${x}`);
-      // Filedeck's own folders at any depth. The exact names are excluded by name wherever they are (with wildcard matching off these are
+      // FileDeck's own folders at any depth. The exact names are excluded by name wherever they are (with wildcard matching off these are
       // literal names); with wildcards on (user excludes given) the staging prefix is a pattern too. With wildcards off the staging prefix
       // cannot be written as a pattern, so those folders are excluded by the exact paths found while the selection was scanned.
       args.push(`-xr!${TRASH_DIR}`, `-xr!${WORK_DIR}`);

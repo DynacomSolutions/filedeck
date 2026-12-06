@@ -1,7 +1,7 @@
 {
   "id": "/",
-  "name": "Filedeck",
-  "short_name": "Filedeck",
+  "name": "FileDeck",
+  "short_name": "FileDeck",
   "description": "Web file manager for your machines and storage",
   "start_url": "/",
   "scope": "/",

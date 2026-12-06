@@ -1,3 +1,4 @@
+import { Abbreviation } from "./TechnicalGlossary";
 import { lazy, Suspense, useEffect, useId, useRef, useState } from "react";
 import { LogIn, ScanLine } from "lucide-react";
 import { brand } from "./brand";
@@ -86,7 +87,7 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
         </label>
         <ProofFields f={f} groupLabel="Sign in with" />
         <div className="modal-actions">
-          <button type="button" disabled={f.busy} onClick={() => setAdd(true)}><ScanLine aria-hidden="true" /> Add by QR</button>
+          <button type="button" disabled={f.busy} onClick={() => setAdd(true)}><ScanLine aria-hidden="true" /> Add by <Abbreviation term="QR" /></button>
           <button type="submit" disabled={f.busy}><LogIn aria-hidden="true" /> {f.busy ? "Signing in..." : "Sign in"}</button>
         </div>
       </form>

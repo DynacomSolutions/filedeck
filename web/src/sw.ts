@@ -113,7 +113,7 @@ sw.addEventListener("fetch", (e) => {
 /** how long a notification click keeps the worker waiting for the window */
 const WINDOW_WAIT_MS = 5000;
 
-// A job notification (jobNotify.ts) was clicked: bring the open Filedeck window forward, or open one. Chrome on Android never settles
+// A job notification (jobNotify.ts) was clicked: bring the open FileDeck window forward, or open one. Chrome on Android never settles
 // openWindow() for an installed app's window; waited on without a limit, the click would keep this worker busy for good, and a new
 // version could not take over ("Reload" would do nothing). The window opens either way; the worker only stops waiting for it.
 sw.addEventListener("notificationclick", (e) => {
@@ -132,7 +132,7 @@ sw.addEventListener("notificationclick", (e) => {
 });
 
 // A job ended (the hub's push watch, push/watch.ts on the hub). Always shown: a push made with userVisibleOnly must show a notification,
-// or the browser shows its own "updated in the background" one and may end the subscription. With a Filedeck window on screen (its jobs
+// or the browser shows its own "updated in the background" one and may end the subscription. With a FileDeck window on screen (its jobs
 // tray shows the end too) it is shown without sound or vibration.
 sw.addEventListener("push", (e) => {
   e.waitUntil(

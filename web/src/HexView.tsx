@@ -1,3 +1,4 @@
+import { Message } from "./Message";
 import { SkeletonLines } from "./Skeleton";
 import { useEffect, useState } from "react";
 import { fileUrl } from "./api";
@@ -76,7 +77,7 @@ export function HexView({ node, path, size }: { node: string; path: string; size
           <input value={jump} onChange={(e) => setJump(e.target.value)} placeholder="Go to offset" aria-label="Go to offset (0x.. hex, or decimal)" size={12} />
         </form>
       </div>
-      {err && <div className="fp-err" role="alert">{err}</div>}
+      {err && <Message kind="error">{err}</Message>}
       {bytes === null && !err && <SkeletonLines lines={12} />}
       {bytes && size === 0 && <div className="pv-empty muted">Empty file</div>}
       <pre className="pv-hexdump" aria-label="Hex dump" tabIndex={0}>

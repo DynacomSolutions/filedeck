@@ -1,3 +1,4 @@
+import { Message } from "./Message";
 import { useEffect, useState } from "react";
 import { api, fileUrl, passwordState, pdfDecryptedUrl, type Pw } from "./api";
 import { PasswordInput, RememberOptions, type LockState } from "./ArchiveDialog";
@@ -66,7 +67,7 @@ export function PdfView({ node, path, name }: { node: string; path: string; name
       >
         <PasswordInput value={draft} onChange={setDraft} state={lock} errorId={err ? "pdf-pw-err" : undefined} />
         <RememberOptions remember={remember} setRemember={setRemember} folder={folder} setFolder={setFolder} />
-        <div className="ad-err" id="pdf-pw-err" role="alert">{err}</div>
+        <Message kind="error" id="pdf-pw-err">{err}</Message>
         <button type="submit" disabled={!draft || busy}><Ic.LockOpen /> Unlock</button>
       </form>
     </div>

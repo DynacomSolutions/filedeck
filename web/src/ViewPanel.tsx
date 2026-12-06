@@ -1,3 +1,5 @@
+import { Abbreviation, ViewLede } from "./TechnicalGlossary";
+import { Message } from "./Message";
 import { lazy, Suspense, useEffect, useRef } from "react";
 import { Activity, ExternalLink, Gauge, GripVertical, HardDrive, Map as MapIcon, Radio } from "lucide-react";
 import { useNodes } from "./data";
@@ -86,7 +88,7 @@ export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFold
       const shown: StorageView = { mode: view.mode, node: view.node, selected: view.slice };
       return (
         <>
-          <p className="view-lede">Storage, read and write pressure{view.node ? ` on ${view.node}` : ""}. Your account sees only the nodes and folders it may open.</p>
+          <ViewLede>Storage, read and write pressure{view.node ? ` on ${view.node}` : ""}. Your account sees only the nodes and folders it may open. Sizes use units such as <Abbreviation term="GiB" /> and <Abbreviation term="TiB" />.</ViewLede>
           <Suspense fallback={<p className="storage-message" role="status">Loading storage data…</p>}>
             <StorageSunburst view={shown} openFolder={onOpenFolder}
               update={(patch) => onPatch({ ...view, ...(patch.mode ? { mode: patch.mode } : {}), ...("selected" in patch ? { slice: patch.selected ?? null } : {}) })} />
@@ -102,10 +104,10 @@ export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFold
         </>
       );
     }
-    if (error) return <p className="status-message" role="alert">The node list is unavailable.</p>;
-    if (devices && devices.length === 0 && view.kind !== "jobs") return <p className="status-message" role="status">Your account may not open any node, so there is nothing to show.</p>;
-    if (missing) return <p className="status-message" role="status">This node is unavailable to your account.</p>;
-    if (waitingForNode) return <p className="status-message" role="status">Loading node…</p>;
+    if (error) return <Message kind="error">The node list is unavailable.</Message>;
+    if (devices && devices.length === 0 && view.kind !== "jobs") return <Message>Your account may not open any node, so there is nothing to show.</Message>;
+    if (missing) return <Message>This node is unavailable to your account.</Message>;
+    if (waitingForNode) return <Message>Loading node…</Message>;
     const route = routeOfView(view);
     const navigate = (next: typeof route) => onPatch(viewAfterRoute(view, next));
     if (view.kind === "jobs") return <StatusJobsPanel snapshot={jobsSnapshot ?? NO_JOBS_YET} route={route} navigate={navigate} />;

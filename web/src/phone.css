@@ -1,6 +1,5 @@
 /* Phone layout extras: notices under the file list, and compact chrome when the window is short. */
 .phone-foot{flex:none;display:flex;flex-direction:column;min-height:0;max-height:40%;overflow:auto}
-.phone-foot .side-status:has(span:empty){height:0}
 
 /* Give the workspace room for file rows at high zoom. The header scrolls with it. */
 @media(max-height:400px){

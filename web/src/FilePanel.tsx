@@ -1,3 +1,4 @@
+import { Message, type ReportMessage } from "./Message";
 import { PANEL_MIME } from "./dock";
 import { usePhone } from "./viewport";
 import { Dropdown } from "./Dropdown";
@@ -116,7 +117,7 @@ interface Props {
   onTrash: (node: string) => void;
   /** Ctrl/Cmd+click (toggle) or Shift+click (range) on an item: the selected panels follow */
   onClickSelect: (kind: ClickKind, stillSelectedHere: boolean) => void;
-  onStatus: (msg: string) => void;
+  onStatus: ReportMessage;
 }
 
 type Modal =
@@ -555,7 +556,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
       await api.startOp(spec);
       onStatus(`${label} queued (see Active jobs)`);
     } catch (e) {
-      onStatus(`${label} failed: ${(e as Error).message}`);
+      onStatus(`${label} failed: ${(e as Error).message}`, "error");
     }
   };
   const transferOp = (op: "copy" | "move", items: { node: string; path: string }[], to: string, dir: string) =>
@@ -567,7 +568,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
       await fn();
       onStatus(label + " done");
     } catch (e) {
-      onStatus(`${label} failed: ${(e as Error).message}`);
+      onStatus(`${label} failed: ${(e as Error).message}`, "error");
     }
     refresh();
   };
@@ -656,7 +657,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
   const copyPaths = (paths: string[]) =>
     copyText(paths.join("\n")).then(
       () => onStatus(`Copied ${paths.length > 1 ? paths.length + " paths" : paths[0]}`),
-      (e: Error) => onStatus(`Copy path failed: ${e.message}`),
+      (e: Error) => onStatus(`Copy path failed: ${e.message}`, "error"),
     );
   const duplicate = (picked: Entry[]) => run("Duplicate", () => api.copy(node, picked.map((x) => x.path), path));
   const trashEntries = (picked: Entry[], extra: SelRef[] = others) => queueOp("Trash", trashSpec(combine(picked, extra)));
@@ -705,7 +706,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
         const n = rs.reduce((a, r) => a + r.removed, 0);
         onStatus(n ? `Forgot ${n} saved password(s)` : "No saved password here");
       })
-      .catch((e: Error) => onStatus(e.message));
+      .catch((e: Error) => onStatus(e.message, "error"));
   const startCreate = (dir: string, type: "file" | "folder") => (frozen ? refuse() : dir === path && !cside && !leaf.sr ? setCreating(type) : setModal({ k: "new", dir, type }));
   const rowItemsAll = (picked: Entry[], extra: SelRef[] = others): MenuItem[] => {
     const one = picked.length === 1 ? picked[0]! : undefined;
@@ -790,7 +791,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
         enqueueUpload(node, destDir, picked, dirs);
         onStatus(`Uploading ${picked.length} file(s)${dirs.length ? ` in ${dirs.length} folder(s)` : ""} (see Active jobs)`);
       } catch (err) {
-        onStatus(`Upload failed: ${(err as Error).message}`);
+        onStatus(`Upload failed: ${(err as Error).message}`, "error");
       }
     }
   };
@@ -991,7 +992,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
             const v = e.currentTarget.value.trim();
             if (v && v !== en.name) {
               const bad = plainNameError(v);
-              if (bad) return onStatus(`Rename failed: ${bad}`); // stay in the editor so the name can be corrected
+              if (bad) return onStatus(`Rename failed: ${bad}`, "error"); // stay in the editor so the name can be corrected
             }
             setRenaming(null);
             focusList();
@@ -1693,17 +1694,17 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
       )}
       <div className="visually-hidden" role="status" aria-live="polite">{!cside && !leaf.sr ? listSays : ""}</div>
       {noAccessStore && (
-        <div className="fp-err fp-noaccess">
-          <span role="alert">No access. Your account has no access to <bdi>{node}</bdi>. Ask an administrator for it.</span>
-        </div>
+        <Message kind="error" className="fp-noaccess">
+          <span>No access. Your account has no access to <bdi>{node}</bdi>. Ask an administrator for it.</span>
+        </Message>
       )}
-      {err && !noAccess && !noAccessStore && <div id={createErrorId} className="fp-err" role="alert">{err}</div>}
+      {err && !noAccess && !noAccessStore && <Message kind="error" id={createErrorId}>{err}</Message>}
       {noAccess && (
         // outside the list (a grid or listbox holds rows only); the message is the alert, the button is next to it
-        <div className="fp-err fp-noaccess">
-          <span role="alert">You have no access to this folder.</span>
+        <Message kind="error" className="fp-noaccess">
+          <span>You have no access to this folder.</span>
           <button type="button" className="primary" onClick={() => navigate(node, noAccess)}>Open <bdi>{noAccess}</bdi></button>
-        </div>
+        </Message>
       )}
       {pane && phone ? (
         // Phone: one view at a time. The side pane takes the whole panel; its close button returns to the list.

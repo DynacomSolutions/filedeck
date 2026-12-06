@@ -1,3 +1,4 @@
+import { Message } from "./Message";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { api, passwordState, type ArchiveFormat, type OverwritePolicy, type Pw } from "./api";
 import { Tip } from "./Tooltip";
@@ -170,7 +171,7 @@ export function CompressDialog({ groups, onClose, onStatus }: { groups: Compress
         {spec.hint}
         {groups.length > 1 ? ` The items sit in ${groups.length} folders, so ${groups.length} archives are made.` : ""}
       </p>
-      <div id={errId} className="ad-err" role="alert">{err}</div>
+      <Message kind="error" id={errId}>{err}</Message>
       <div className="modal-actions">
         <button type="button" onClick={onClose}><Ic.X /> Cancel</button>
         <button type="submit" disabled={busy} onClick={() => void go()}><Ic.Archive /> Compress</button>
@@ -301,7 +302,7 @@ export function ExtractDialog({
           <RememberOptions remember={remember} setRemember={setRemember} folder={folder} setFolder={setFolder} disabled={lock === "none"} />
         )}
       </div>
-      <div id={errId} className="ad-err" role="alert">{err}</div>
+      <Message kind="error" id={errId}>{err}</Message>
       <div className="modal-actions">
         <button type="button" onClick={onClose}><Ic.X /> Cancel</button>
         <button type="submit" disabled={busy} onClick={() => void go()}><Ic.PackageOpen /> Extract</button>

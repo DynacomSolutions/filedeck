@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 
-const APP_TITLE = "Filedeck";
+import { brand } from "./brand";
 
 function isVisibleDialog(dialog: HTMLElement): boolean {
   if (dialog.closest("[hidden], [aria-hidden='true']")) return false;
@@ -29,13 +29,13 @@ function pageTitle() {
     return zIndex >= chosenZ ? candidate : chosen;
   }, null);
   const dialog = focused && dialogs.includes(focused) ? focused : topmost;
-  if (dialog) return `${dialogName(dialog)} · ${APP_TITLE}`;
+  if (dialog) return `${dialogName(dialog)} · ${brand.title}`;
 
   const activePanel = document.querySelector<HTMLElement>(".fp.active");
   const viewTitle = activePanel?.getAttribute("data-document-title");
-  if (viewTitle) return `${viewTitle} · ${APP_TITLE}`;
-  if (activePanel?.querySelector('[role="tab"][aria-selected="true"][id$="-health-tab"]')) return `Node health · ${APP_TITLE}`;
-  if (document.querySelector('main[aria-label="Disks workspace"]')) return `Disks · ${APP_TITLE}`;
+  if (viewTitle) return `${viewTitle} · ${brand.title}`;
+  if (activePanel?.querySelector('[role="tab"][aria-selected="true"][id$="-health-tab"]')) return `Node health · ${brand.title}`;
+  if (document.querySelector('main[aria-label="Disks workspace"]')) return `Disks · ${brand.title}`;
 
   const focusedList = document.activeElement?.closest<HTMLElement>(".fp-scroll[aria-label]");
   const activeList = document.querySelector<HTMLElement>(".fp.active .fp-scroll[aria-label]");
@@ -45,9 +45,9 @@ function pageTitle() {
     : "";
   const separator = locationText.lastIndexOf(" on ");
   const location: [string, string] | null = separator < 0 ? null : [locationText.slice(0, separator), locationText.slice(separator + 4)];
-  if (location) return `${location[0]} · ${location[1]} · ${APP_TITLE}`;
+  if (location) return `${location[0]} · ${location[1]} · ${brand.title}`;
 
-  return `Files · ${APP_TITLE}`;
+  return `Files · ${brand.title}`;
 }
 
 /** Adds a skip target and keeps the browser title useful as panels and dialogs change. */

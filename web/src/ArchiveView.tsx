@@ -1,3 +1,4 @@
+import { Message } from "./Message";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, fmtSize, parent, passwordState, type ArchiveEntry, type Entry, type Pw } from "./api";
 import { ExtractDialog, PasswordInput, RememberOptions } from "./ArchiveDialog";
@@ -83,7 +84,7 @@ export function ArchiveView({ node, entry }: { node: string; entry: Entry }) {
           >
             <PasswordInput value={draft} onChange={setDraft} state={lock} errorId={lock === "incorrect" ? "av-pw-err" : undefined} />
             <RememberOptions remember={remember} setRemember={setRemember} folder={folder} setFolder={setFolder} />
-            <div className="ad-err" id="av-pw-err" role="alert">{lock === "incorrect" ? "Wrong password." : ""}</div>
+            <Message kind="error" id="av-pw-err">{lock === "incorrect" ? "Wrong password." : ""}</Message>
             <button type="submit" disabled={!draft}><Ic.LockOpen /> Unlock</button>
           </form>
         </div>
@@ -107,7 +108,7 @@ export function ArchiveView({ node, entry }: { node: string; entry: Entry }) {
         {data?.encrypted && <span className="muted"><Ic.Lock /> encrypted</span>}
         <span className="muted" role="status">{msg}</span>
       </div>
-      {err && <div className="fp-err" role="alert">{err}</div>}
+      {err && <Message kind="error">{err}</Message>}
       {data && (
         <table className="ft av-table">
           <thead>
@@ -140,7 +141,7 @@ export function ArchiveView({ node, entry }: { node: string; entry: Entry }) {
           </tbody>
         </table>
       )}
-      {data?.truncated && <div className="fp-err">Listing truncated; extract to see everything.</div>}
+      {data?.truncated && <Message>The list is incomplete. Extract the archive to see everything.</Message>}
       {dialog && (
         <ExtractDialog
           node={node}

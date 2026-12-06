@@ -1,3 +1,4 @@
+import { Message } from "./Message";
 import { useEffect, useMemo, useRef, useState } from "react";
 import * as Ic from "lucide-react";
 import { api, type GitDiff, type GitRefs } from "./api";
@@ -130,16 +131,16 @@ export function PrDiffSection({ node, root }: { node: string; root: string }) {
         )}
         <button type="submit" disabled={busy}><Ic.GitCompareArrows /> Show changes</button>
       </form>
-      {err && <div className="ed-banner err" role="alert">{err}</div>}
+      {err && <Message kind="error">{err}</Message>}
       {busy && <SkeletonLines lines={3} />}
       {data && !busy && (
         <>
-          <div className="muted perm-hint" role="status">
+          <Message>
             {data.pr ? `#${data.pr}: ` : ""}{data.head.ref} @ {data.head.sha.slice(0, 8)} against {data.base.ref} (merge base {data.mergeBase.slice(0, 8)}) · {data.files.length} file(s), <span className="pr-add">+{totals.add}</span> <span className="pr-del">-{totals.del}</span>
             {data.truncated ? " (list truncated)" : ""}{data.note ? ` · ${data.note}` : ""}
-          </div>
+          </Message>
           {data.files.length > 8 && <input type="search" className="git-pr-filter" aria-label="Filter changed files" placeholder="Filter files" value={filter} onChange={(e) => setFilter(e.target.value)} />}
-          {data.files.length === 0 ? <div className="muted perm-hint">No changes.</div> : (
+          {data.files.length === 0 ? <Message>No changes.</Message> : (
             <ul className="git-branch-files" aria-label="Files changed in the pull request">
               {files.map((f) => {
                 const isOpen = open.has(f.path);

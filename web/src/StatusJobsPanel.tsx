@@ -1,3 +1,5 @@
+import { ViewLede } from "./TechnicalGlossary";
+import { Message } from "./Message";
 import { ChevronRight } from "lucide-react";
 import { fmtSize, type OpJob } from "./api";
 import type { JobsSnapshot } from "./Jobs";
@@ -52,6 +54,7 @@ export function StatusJobsPanel({ snapshot, route, navigate }: {
   });
   return (
     <div className="status-section">
+      <ViewLede>Background jobs for the nodes your account can open.</ViewLede>
       <div className="status-section-head">
         <div>
           {!snapshot.loading && <p>{active.length - queued} in progress · {queued} queued · {recent} finished</p>}
@@ -60,10 +63,10 @@ export function StatusJobsPanel({ snapshot, route, navigate }: {
           <option value="">All jobs</option><option value="active">Active</option><option value="recent">Recent</option><option value="failed">Failed</option>
         </select></label>
       </div>
-      {failures.length > 0 && <p className="status-message" role="alert">Last update failed for {failures.join(", ")}. Previously received jobs may be out of date.</p>}
+      {failures.length > 0 && <Message kind="error">Last update failed for {failures.join(", ")}. Previously received jobs may be out of date.</Message>}
       {snapshot.loading && <p role="status">Loading jobs…</p>}
-      {!snapshot.loading && !rows.length && <p className="status-message" role="status">No jobs for this view.</p>}
-      {route.job && !snapshot.loading && !rows.some((row) => row.key === route.job) && <p className="status-message" role="status">This job is no longer available.</p>}
+      {!snapshot.loading && !rows.length && <Message>No jobs for this view.</Message>}
+      {route.job && !snapshot.loading && !rows.some((row) => row.key === route.job) && <Message>This job is no longer available.</Message>}
       <ul className="status-rows status-job-rows" aria-label="Jobs">
         {rows.map((row) => {
           const { job, key, nodes, source } = row;

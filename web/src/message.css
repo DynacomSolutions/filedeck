@@ -1,0 +1,49 @@
+.app-message {
+  color: var(--fg);
+  font-size: var(--text-md);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.app-message:not(:empty) {
+  padding: .5rem .75rem;
+  border: 1px solid var(--accent-line);
+  border-radius: var(--radius-small);
+  background: var(--accent-tint);
+}
+
+.app-message[data-kind="error"]:not(:empty) {
+  border-color: var(--danger-text);
+  background: var(--danger-tint);
+}
+
+.app-message[data-kind="warning"]:not(:empty) {
+  border-color: var(--fd-diff);
+  background: color-mix(in srgb, var(--fd-diff) 12%, var(--surface-2));
+}
+
+.app-message svg {
+  width: 1.1em;
+  vertical-align: text-bottom;
+}
+
+.app-feedback {
+  display: flex;
+  flex: none;
+  align-items: flex-start;
+  gap: .5rem;
+}
+
+.app-feedback:has(.app-message:not(:empty)) {
+  margin: .5rem var(--gutter);
+}
+
+.app-feedback .app-message:not(:empty) {
+  min-width: 0;
+  flex: 1;
+}
+
+.app-feedback button {
+  min-width: 44px;
+  min-height: 44px;
+}

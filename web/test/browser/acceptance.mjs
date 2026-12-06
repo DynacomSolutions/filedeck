@@ -11,7 +11,7 @@ import qrcode from 'qrcode-generator';
 const require = createRequire(import.meta.url);
 const axePath = require.resolve('axe-core/axe.min.js');
 const baseURL = process.env.FILEDECK_URL;
-if (!baseURL) throw new Error('Set FILEDECK_URL to the local build or deployed Filedeck URL.');
+if (!baseURL) throw new Error('Set FILEDECK_URL to the local build or deployed FileDeck URL.');
 const nodeName = 'browser-fixture';
 const tracked = '/work/tracked.txt';
 const plain = '/outside.txt';
@@ -473,6 +473,13 @@ async function verifyPresentation(browser) {
     await opener.click();
     const dialog = page.getByRole('dialog', { name: 'Settings' });
     await dialog.waitFor({ state: 'visible' });
+    await dialog.getByRole('button', { name: 'Glossary' }).click();
+    const glossary = page.getByRole('dialog', { name: 'Glossary' });
+    await glossary.waitFor({ state: 'visible' });
+    await page.keyboard.press('Alt+s');
+    assert.equal(await page.locator('[data-view-kind="storage"][data-open]').count(), 0, 'Alt+S leaves Storage closed while the glossary is open');
+    await glossary.getByRole('button', { name: 'Close', exact: true }).click();
+    await glossary.waitFor({ state: 'hidden' });
     await page.getByRole('heading', { name: 'Reading presentation' }).waitFor({ state: 'visible' });
     const theme = dialog.getByRole('radiogroup', { name: 'Theme' });
     const pageColour = dialog.getByLabel('Page colour', { exact: true });
@@ -649,7 +656,7 @@ async function verifyOperations(browser) {
     const extended = vault.page.waitForResponse((response) => response.request().method() === 'POST' && new URL(response.url()).pathname === `/api/vault/${vaultEntryId}/extend`);
     await renew.click();
     await extended;
-    await vault.page.waitForFunction(() => !document.querySelector('.vault-warning'));
+    await warning.waitFor({ state: 'hidden' });
     assert.ok(vaultListCalls >= 2, 'renewal should refresh the vault list');
     assert.equal(await vault.page.getByRole('button', { name: 'Keep the saved password for /work/tracked.txt active' }).count(), 0, 'renewed entry should leave the near-expiry state');
   } finally {
@@ -3454,10 +3461,10 @@ async function verifyMixedLineEndingsNotice(browser) {
       const notice = editor.getByRole('status').filter({ hasText: 'line endings' });
       await notice.waitFor({ state: 'visible', timeout: 8000 });
       assert.equal((await notice.innerText()).trim(), expected, `the notice names what a save writes at ${width}px`);
-      const box = await page.evaluate(() => {
-        const n = document.querySelector('.ed .ed-notice').getBoundingClientRect();
-        const body = document.querySelector('.ed .ed-body').getBoundingClientRect();
-        return { noticeBottom: n.bottom, bodyTop: body.top, right: n.right, overflow: document.documentElement.scrollWidth > innerWidth };
+      const box = await notice.evaluate((element) => {
+        const noticeBox = element.getBoundingClientRect();
+        const bodyBox = element.closest('.ed').querySelector('.ed-body').getBoundingClientRect();
+        return { noticeBottom: noticeBox.bottom, bodyTop: bodyBox.top, right: noticeBox.right, overflow: document.documentElement.scrollWidth > innerWidth };
       });
       assert.ok(box.noticeBottom <= box.bodyTop + 0.5, `the notice does not cover the editor text at ${width}px`);
       assert.ok(box.right <= width && !box.overflow, `the notice fits the window at ${width}px`);
@@ -3470,7 +3477,7 @@ async function verifyMixedLineEndingsNotice(browser) {
     const editor = page.getByRole('dialog', { name: 'Editing tracked.txt' });
     await editor.locator('.monaco-editor .view-lines').waitFor({ state: 'visible', timeout: 20000 });
     await page.waitForFunction(() => /saved\s*text/.test(document.querySelector('.monaco-editor .view-lines')?.textContent ?? ''), null, { timeout: 20000 });
-    assert.equal((await editor.locator('.ed-notice').innerText()).trim(), '', 'a file with one kind of line ending shows no notice');
+    assert.equal(await editor.getByRole('status').filter({ hasText: 'line endings' }).count(), 0, 'a file with one kind of line ending shows no notice');
   } finally {
     await context.close();
   }
@@ -3600,7 +3607,7 @@ async function verifyInstallableApp(browser) {
     assert.match(m.type, /^application\/manifest\+json/, 'the manifest is served as a manifest');
     assert.equal(m.cache, 'no-cache', 'the manifest is revalidated');
     assert.equal(m.swCache, 'no-cache', 'the service worker script is revalidated');
-    for (const [k, v] of Object.entries({ id: '/', name: 'Filedeck', short_name: 'Filedeck', start_url: '/', scope: '/', display: 'standalone', theme_color: '#151518', background_color: '#0c0c0e' })) assert.equal(m.body[k], v, `manifest ${k}`);
+    for (const [k, v] of Object.entries({ id: '/', name: 'FileDeck', short_name: 'FileDeck', start_url: '/', scope: '/', display: 'standalone', theme_color: '#151518', background_color: '#0c0c0e' })) assert.equal(m.body[k], v, `manifest ${k}`);
     assert.ok(m.body.categories.includes('productivity'), 'manifest categories');
     for (const [purpose, size] of [['any', 192], ['any', 512], ['maskable', 192], ['maskable', 512], ['monochrome', 512]]) {
       const icon = m.icons.find((i) => i.purpose === purpose && i.sizes === `${size}x${size}`);
@@ -3642,7 +3649,7 @@ async function verifyInstallableApp(browser) {
     await page.waitForFunction(() => window.__notify.asked === 1);
     await expectChecked(sw);
     // no push service here: the switch stays on and says notifications come only while a tab is open
-    await dialog.getByText(/cannot send notifications while Filedeck is closed/).waitFor({ timeout: 10000 });
+    await dialog.getByText(/cannot send notifications while FileDeck is closed/).waitFor({ timeout: 10000 });
     await runAxe(page, 'Settings App section (light)', failures);
     await page.keyboard.press('Escape');
     await page.evaluate(() => { window.__hidden = true; });
@@ -3670,7 +3677,7 @@ async function verifyInstallableApp(browser) {
       const posted = pushLog.find((x) => x.method === 'POST')?.body;
       assert.equal(posted?.endpoint, 'https://fcm.googleapis.com/fcm/send/acceptance-stand-in');
       assert.ok(posted?.keys?.p256dh && posted?.keys?.auth, 'with its keys');
-      assert.equal(await dialog.getByText(/cannot send notifications while Filedeck is closed/).count(), 0, 'no fallback note when push works');
+      assert.equal(await dialog.getByText(/cannot send notifications while FileDeck is closed/).count(), 0, 'no fallback note when push works');
       const key = await page.evaluate(async () => (await (await fetch('/api/push/key')).json()).publicKey);
       assert.equal(atob(key.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (key.length % 4)) % 4)).length, 65, 'the hub has a P-256 public key');
       await label.click();
@@ -3686,7 +3693,7 @@ async function verifyInstallableApp(browser) {
     // A new build: the changed worker waits, the page offers Reload and does not reload by itself; Reload switches.
     door.swSuffix = '\n// next build\n';
     await page.evaluate(() => { window.__sameLoad = true; return navigator.serviceWorker.getRegistration().then((r) => r.update()); });
-    const banner = page.getByRole('status').filter({ hasText: 'A new version of Filedeck is ready.' });
+    const banner = page.getByRole('status').filter({ hasText: 'A new version of FileDeck is ready.' });
     await banner.waitFor({ state: 'visible', timeout: 15000 });
     await page.waitForTimeout(1000);
     assert.equal(await page.evaluate(() => window.__sameLoad), true, 'the page does not reload before Reload is pressed');
@@ -3694,7 +3701,7 @@ async function verifyInstallableApp(browser) {
     await Promise.all([page.waitForEvent('load', { timeout: 15000 }), banner.getByRole('button', { name: 'Reload' }).click()]);
     await page.locator('.fp').first().waitFor({ state: 'visible', timeout: 15000 });
     assert.equal(await page.evaluate(() => window.__sameLoad), undefined, 'Reload loads the page again');
-    assert.equal(await page.getByText('A new version of Filedeck is ready.').count(), 0, 'the new version runs, no banner');
+    assert.equal(await page.getByText('A new version of FileDeck is ready.').count(), 0, 'the new version runs, no banner');
 
     // Without a hub: a reload opens the stored shell and says the hub is not reachable, in both themes and at 320 px.
     await page.unroute('**/api/**');
@@ -3702,7 +3709,7 @@ async function verifyInstallableApp(browser) {
     for (const scheme of ['light', 'dark']) {
       await page.evaluate((t) => localStorage.setItem('filedeck-theme', t), scheme);
       await page.reload({ waitUntil: 'domcontentloaded' });
-      await page.getByRole('heading', { name: 'Filedeck hub not reachable' }).waitFor({ state: 'visible', timeout: 15000 });
+      await page.getByRole('heading', { name: 'FileDeck hub not reachable' }).waitFor({ state: 'visible', timeout: 15000 });
       // the card fades in; contrast is measured once it is fully shown
       await page.waitForFunction(() => document.getAnimations().every((a) => a.playState !== 'running'));
       await runAxe(page, `hub not reachable (${scheme})`, failures);
@@ -5226,9 +5233,12 @@ async function verifyReflow(browser) {
         await settings.getByText('1 saved', { exact: true }).waitFor();
         if (viewport.width !== phone.width) {
           const control = page.getByRole('button', { name: viewport.width === desktop.width ? 'Settings' : 'Utilities', exact: true });
+          const glossary = settings.getByRole('button', { name: 'Glossary', exact: true });
           await settings.getByRole('button', { name: 'Close Settings', exact: true }).focus();
           await page.keyboard.press('Shift+Tab');
-          assert.ok(!await settings.evaluate((el) => el.contains(document.activeElement)), 'Tab can leave Settings for the app header');
+          assert.ok(await glossary.evaluate((el) => el === document.activeElement), 'Shift+Tab from Close Settings reaches the glossary');
+          await page.keyboard.press('Shift+Tab');
+          assert.ok(await page.locator('.site-header').evaluate((el) => el.contains(document.activeElement)), 'Shift+Tab from the glossary reaches the app header');
           await control.focus();
           assert.ok(await control.evaluate((el) => el === document.activeElement), 'Settings leaves the header control usable');
           if (viewport.width === tablet.width) {
@@ -5574,5 +5584,5 @@ if (failed.length) {
   console.error(`Failed: ${failed.join('; ')}`);
   process.exitCode = 1;
 } else {
-  console.log('Filedeck acceptance passed with deterministic fake API fixtures.');
+  console.log('FileDeck acceptance passed with deterministic fake API fixtures.');
 }

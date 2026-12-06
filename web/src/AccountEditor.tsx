@@ -1,3 +1,4 @@
+import { Message } from "./Message";
 import { useEffect, useId, useRef, useState, type MutableRefObject } from "react";
 import * as Ic from "lucide-react";
 import { Modal } from "./ArchiveDialog";
@@ -287,7 +288,7 @@ export function AccountEditor({
                 <button type="button" disabled={newKey.trim() === ""} aria-busy={busy === "key" || undefined} onClick={() => changeKey(() => addKey(existing.name, newKey.trim()))}>
                   <Ic.KeyRound aria-hidden="true" /> {busy === "key" ? "Saving…" : "Add key"}
                 </button>
-                <div className="ad-err" role="alert">{keyErr}</div>
+                <Message kind="error">{keyErr}</Message>
               </div>
             </>
           )}
@@ -297,7 +298,7 @@ export function AccountEditor({
 
         <section className="set-sec" aria-labelledby={ids.name + "-m"}>
           <h3 id={ids.name + "-m"}>Machines</h3>
-          <p className="muted">On each machine the account acts as a system user and sees only the folders given here. The first folder is the one Filedeck opens.</p>
+          <p className="muted">On each machine the account acts as a system user and sees only the folders given here. The first folder is the one FileDeck opens.</p>
           {form.machines.length === 0 && <p className="muted">No machines are configured.</p>}
           {form.machines.map((m) => {
             const isGone = gone.machines.includes(m.node);
@@ -379,9 +380,9 @@ export function AccountEditor({
         </section>
 
         <div className="acc-actions">
-          <div className="ad-err acc-err" role="alert" id={ids.err}>
+          <Message kind="error" id={ids.err} className="acc-err">
             {err.length === 1 ? err[0] : err.length > 1 ? <ul>{err.map((x) => <li key={x}>{x}</li>)}</ul> : null}
-          </div>
+          </Message>
           <button type="button" onClick={() => requestClose()}><Ic.X aria-hidden="true" /> Cancel</button>
           <button type="button" className="primary" onClick={save} aria-busy={busy === "save" || undefined} aria-describedby={err.length ? ids.err : undefined}>
             <Ic.Check aria-hidden="true" /> {busy === "save" ? "Saving…" : existing ? "Save" : "Create account"}

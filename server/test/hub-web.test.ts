@@ -30,7 +30,7 @@ before(async () => {
   fs.writeFileSync(path.join(stat, "assets/index-AbCd1234.js"), "console.log('x');\n".repeat(500));
   fs.writeFileSync(path.join(stat, "assets/theme.css"), "body{margin:0}\n".repeat(200));
   fs.writeFileSync(path.join(stat, "sw.js"), "self.addEventListener('fetch', () => {});\n");
-  fs.writeFileSync(path.join(stat, "site.webmanifest"), JSON.stringify({ name: "Filedeck", short_name: "Filedeck", start_url: "/" }));
+  fs.writeFileSync(path.join(stat, "site.webmanifest"), JSON.stringify({ name: "FileDeck", short_name: "FileDeck", start_url: "/" }));
   for (let i = 0; i < 80; i++) fs.writeFileSync(path.join(root, `a-rather-long-file-name-number-${i}.txt`), "x");
   fs.writeFileSync(path.join(root, "big.txt"), "line of text\n".repeat(2000));
   const mounts = path.join(tmp, "mounts");
@@ -140,7 +140,7 @@ test("the service worker and the manifest are revalidated on every load, the man
   assert.equal(mf.status, 200);
   assert.equal(mf.headers["cache-control"], "no-cache");
   assert.match(String(mf.headers["content-type"]), /^application\/manifest\+json/);
-  assert.equal(JSON.parse(mf.body.toString()).name, "Filedeck");
+  assert.equal(JSON.parse(mf.body.toString()).name, "FileDeck");
 });
 
 test("with an allowlist the hub answers only to listed hosts (healthz stays open)", async () => {

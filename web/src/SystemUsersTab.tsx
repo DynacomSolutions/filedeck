@@ -1,3 +1,4 @@
+import { Message } from "./Message";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import * as Ic from "lucide-react";
 import { Tip } from "./Tooltip";
@@ -136,7 +137,7 @@ export function SystemUsersTab({ account, ctl }: { account: Account; ctl?: React
       <p className="muted">System users are not listed by the hub until they sign in or get a source or a Tailscale link. Users with links are listed too. Add one here to give it network sources or Tailscale links before it signs in. Administrators are named in the hub's settings and cannot be changed here.</p>
       <div className="vault-bar">
         <button type="button" className="primary" ref={addButton} disabled={!data} aria-expanded={adding} onClick={() => (setStatus(""), setAdding(true))}><Ic.UserPlus aria-hidden="true" /> Add system user</button>
-        <Tip label="Reload the list"><button type="button" onClick={load}><Ic.RefreshCw aria-hidden="true" /> Refresh</button></Tip>
+        <Tip label="Refresh the list"><button type="button" onClick={load}><Ic.RefreshCw aria-hidden="true" /> Refresh</button></Tip>
         <span className="muted vault-count">{data ? `${data.system.length} ${data.system.length === 1 ? "user" : "users"}` : err ? "" : "Loading..."}</span>
       </div>
       {adding && (
@@ -160,7 +161,7 @@ export function SystemUsersTab({ account, ctl }: { account: Account; ctl?: React
             aria-invalid={nameErr ? true : undefined}
             onChange={(e) => (setName(e.target.value), setNameErr(""))}
           />
-          <div className="ad-err" role="alert" id={`${uid}-e`}>{nameErr}</div>
+          <Message kind="error" id={`${uid}-e`}>{nameErr}</Message>
           <div className="sys-row">
             <button type="submit" className="primary"><Ic.ArrowRight aria-hidden="true" /> Continue</button>
             <button type="button" onClick={closeAdd}><Ic.X aria-hidden="true" /> Cancel</button>
@@ -168,7 +169,7 @@ export function SystemUsersTab({ account, ctl }: { account: Account; ctl?: React
         </form>
       )}
       <div className="acc-status" role="status">{status}</div>
-      {err && <div className="ad-err" role="alert">{err}</div>}
+      {err && <Message kind="error">{err}</Message>}
       <div className="vault-wrap" role="region" aria-label="System users table" tabIndex={0}>
         <table className="ft sys-table">
           <thead>
@@ -370,7 +371,7 @@ function SourcesEditor({ account, user, overview: ov, headingRef, closeRef, onCa
         )}
         <TailnetLinks links={links} mode={ov.tailscale} disabled={busy} start={base.links} pending={pending} onPending={setPending} inputRef={linkField} onChange={setLinks} />
         <div className="acc-actions">
-          <div className="ad-err acc-err" role="alert" id={errId}>{err}</div>
+          <Message kind="error" id={errId} className="acc-err">{err}</Message>
           <button type="button" onClick={() => requestClose()}><Ic.X aria-hidden="true" /> Cancel</button>
           <button type="button" className="primary" ref={saveButton} disabled={busy || !dirty} aria-busy={busy || undefined} aria-describedby={errId} onClick={clickSave}>
             <Ic.Check aria-hidden="true" /> {busy ? "Saving…" : "Save"}

@@ -1,3 +1,4 @@
+import type { ReportMessage } from "./Message";
 // Selection that spans panels: every panel reports what it has selected, App merges the reports,
 // and the actions here run on the combined list (hub jobs take items from any node).
 import { useLayoutEffect, useRef, useState } from "react";
@@ -65,14 +66,14 @@ const clickDownload = (href: string, name = "") => {
 };
 
 /** Start one download per group, spaced out so the browser does not drop them. A long name list is exchanged for a one-use ticket instead of going in the URL. */
-export function downloadRefs(refs: SelRef[], onStatus?: (m: string) => void) {
+export function downloadRefs(refs: SelRef[], onStatus?: ReportMessage) {
   groupRefs(refs).forEach((g, i) => {
     setTimeout(() => {
       if (g.single) return clickDownload(fileUrl(g.node, g.single.path, "download"));
       if (zipFitsInUrl(g.node, g.dir, g.names)) return clickDownload(zipUrl(g.node, g.dir, g.names));
       zipTicketUrl(g.node, g.dir, g.names)
         .then((url) => clickDownload(url))
-        .catch((e: Error) => onStatus?.(`Download failed: ${e.message}`));
+        .catch((e: Error) => onStatus?.(`Download failed: ${e.message}`, "error"));
     }, i * 600);
   });
 }
@@ -103,7 +104,7 @@ export interface BarProps {
   onClear: () => void;
   onDiff: (a: SelRef, b: SelRef) => void;
   /** starts the compare (picked panels, the only two panels, or a picker) */
-  onStatus: (m: string) => void;
+  onStatus: ReportMessage;
 }
 
 export function SelectionBar({ refs, panelCount, picked, dests, onClear, onDiff, onStatus }: BarProps) {
@@ -122,7 +123,7 @@ export function SelectionBar({ refs, panelCount, picked, dests, onClear, onDiff,
       await api.startOp(spec);
       onStatus(`${label} queued (see Active jobs)`);
     } catch (e) {
-      onStatus(`${label} failed: ${(e as Error).message}`);
+      onStatus(`${label} failed: ${(e as Error).message}`, "error");
     }
   };
   const destItems = (op: "copy" | "move"): MenuItem[] => {

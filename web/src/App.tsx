@@ -1,3 +1,5 @@
+import { Abbreviation } from "./TechnicalGlossary";
+import { Message, type MessageKind, type ReportMessage } from "./Message";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { brand } from "./brand";
 import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
@@ -129,7 +131,7 @@ const pathsOf = (t: Tree) => Object.fromEntries(leaves(t).map((l) => [l.id, { no
  * preview, editor) replaces the current entry. Back/forward only walks the entries
  * made by the focused panel and restores that panel's own folder.
  */
-function useUrlHistory(tree: Tree | null, active: string, diff: { left: FileRef; right: FileRef } | null, folder: FolderState | null, trash: TrashState | null, panelSel: string[], settings: boolean, help: boolean, sync: SyncState | null, setTree: React.Dispatch<React.SetStateAction<Tree | null>>, setStatus: (m: string) => void, restoreRoute: (state: NonNullable<ReturnType<typeof decodeState>>) => void, replaceOnClose: React.MutableRefObject<boolean>, closeAtRoot: React.MutableRefObject<{ root: number; fallback: () => void } | null>, connectionPanel: ConnectionPanelRoute | null, setConnectionPanel: (route: ConnectionPanelRoute | null) => void, disks: DisksRoute | null, setDisks: (route: DisksRoute | null) => void, disksButton: React.RefObject<HTMLButtonElement | null>) {
+function useUrlHistory(tree: Tree | null, active: string, diff: { left: FileRef; right: FileRef } | null, folder: FolderState | null, trash: TrashState | null, panelSel: string[], settings: boolean, help: boolean, sync: SyncState | null, setTree: React.Dispatch<React.SetStateAction<Tree | null>>, setRoutineStatus: (text: string) => void, restoreRoute: (state: NonNullable<ReturnType<typeof decodeState>>) => void, replaceOnClose: React.MutableRefObject<boolean>, closeAtRoot: React.MutableRefObject<{ root: number; fallback: () => void } | null>, connectionPanel: ConnectionPanelRoute | null, setConnectionPanel: (route: ConnectionPanelRoute | null) => void, disks: DisksRoute | null, setDisks: (route: DisksRoute | null) => void, disksButton: React.RefObject<HTMLButtonElement | null>) {
   const cur = useRef<HState | null>((history.state as HState | null) && typeof (history.state as HState).idx === "number" ? (history.state as HState) : null);
   const prev = useRef<Record<string, { node: string; path: string }> | null>(null);
   const fromPop = useRef(false);
@@ -216,7 +218,7 @@ function useUrlHistory(tree: Tree | null, active: string, diff: { left: FileRef;
       if (routeTransition) {
         fromPop.current = true;
         if (restored) restoreRoute(restored);
-        setStatus(`${back ? "Back" : "Forward"}: view`);
+        setRoutineStatus(`${back ? "Back" : "Forward"}: view`);
         return;
       }
       if (owner !== focused) {
@@ -235,11 +237,11 @@ function useUrlHistory(tree: Tree | null, active: string, diff: { left: FileRef;
         const go = (n: Tree): Tree => (n.kind === "leaf" ? (n.id === focused && !n.view ? { ...n, node: target.node, path: target.path, sel: saved?.sel, ns: saved?.ns, sels: saved?.sels, closed: undefined, gitDiff: undefined } : n) : { ...n, children: n.children.map(go) });
         return go(t);
       });
-      setStatus(`${back ? "Back" : "Forward"}: ${target.node}:${target.path}`);
+      setRoutineStatus(`${back ? "Back" : "Forward"}: ${target.node}:${target.path}`);
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
-  }, [setTree, setStatus, restoreRoute, replaceOnClose, closeAtRoot, setConnectionPanel, setDisks, disksButton]);
+  }, [setTree, setRoutineStatus, restoreRoute, replaceOnClose, closeAtRoot, setConnectionPanel, setDisks, disksButton]);
 }
 
 /** The header buttons that open a drawer: a tap on one is handled by the button, not as a tap outside. */
@@ -344,7 +346,7 @@ function Sidebar({ nodesState, current, onOpen, onTrash, footer, phone, drawer, 
       </div>
       <nav className="connection-nav" aria-label="Connections">
         <button type="button" onClick={() => onConnectionPanel({ kind: "share" })}>Share server</button>
-        <button type="button" onClick={() => onConnectionPanel({ kind: "add" })}>Add by QR</button>
+        <button type="button" onClick={() => onConnectionPanel({ kind: "add" })}>Add by <Abbreviation term="QR" /></button>
       </nav>
       <nav className="side-views" aria-label="Views">
         {views.map(({ kind, open }) => {
@@ -473,7 +475,13 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
   const [connectionPanel, setConnectionPanel] = useState(() => connectionPanelFromPath(window.location.pathname));
   const [disks, setDisks] = useState(() => parseDisksRoute(splitConnectionPath(window.location.pathname).routePath, window.location.search));
   const disksButton = useRef<HTMLButtonElement>(null);
-  const [status, setStatus] = useState("");
+  const mainRef = useRef<HTMLElement>(null);
+  const [routineStatus, setRoutineFeedback] = useState({ text: "", revision: 0 });
+  const setRoutineStatus = useCallback((text: string) => {
+    setRoutineFeedback(({ revision }) => ({ text, revision: revision + 1 }));
+  }, []);
+  const [feedback, setFeedback] = useState<{ text: string; kind: MessageKind }>({ text: "", kind: "status" });
+  const setStatus: ReportMessage = useCallback((text, kind = "status") => setFeedback({ text, kind }), []);
   const [trash, setTrash] = useState<TrashState | null>(initial?.trash ?? null);
   const theme = useTheme();
   const [settingsOpen, setSettingsOpen] = useState(initial?.settings ?? false);
@@ -517,7 +525,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
         setDiffMark(null);
       } else if (diffMark) {
         setDiffMark(null);
-        setStatus("Diff mark cleared");
+        setRoutineStatus("Diff mark cleared");
       } else {
         setDiffMark(f);
         setStatus(`Marked ${f.path} for diff; select another file and press the diff button`);
@@ -595,7 +603,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
     suppressSyncCapture.current = !state.sync;
     setSyncRoute(state.sync ?? null);
   }, []);
-  useUrlHistory(tree, activeId, diff, compare, trash, panelSel, settingsOpen, help, syncRoute, setTree, setStatus, restoreRoute, replaceOnClose, closeAtRoot, connectionPanel, setConnectionPanel, disks, setDisks, disksButton);
+  useUrlHistory(tree, activeId, diff, compare, trash, panelSel, settingsOpen, help, syncRoute, setTree, setRoutineStatus, restoreRoute, replaceOnClose, closeAtRoot, connectionPanel, setConnectionPanel, disks, setDisks, disksButton);
   const closeView = (fallback: () => void) => {
     const entry = history.state as HState | null;
     if (entry?.view) {
@@ -690,7 +698,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
     if (!la || !lb || a === b) return;
     setCompare({ left: { node: la.node, path: la.path }, right: { node: lb.node, path: lb.path }, opts: DEFAULT_UI, preset: "", lp: a, rp: b, rel: "", hide: [] });
     setPanelSel([]);
-    setStatus(`Comparing ${la.node}:${la.path} with ${lb.node}:${lb.path}`);
+    setRoutineStatus(`Comparing ${la.node}:${la.path} with ${lb.node}:${lb.path}`);
   };
   // "Compare panels" lives in the global toolbar and appears once more than one panel is selected: two selected panels compare
   // directly, more offer a menu of pairs.
@@ -734,6 +742,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if (e.code !== "KeyS" || !e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      if (document.querySelector("dialog.glossary-dialog[open]")) return;
       // Option+S types a letter on a Mac: never take it from a field
       if ((e.target as HTMLElement | null)?.closest("input,textarea,select,[contenteditable=true],.monaco-editor")) return;
       e.preventDefault();
@@ -792,12 +801,12 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
   const dock = (src: string, target: string, zone: DropZone): boolean => {
     const next = tree ? dockPanel(tree, src, target, zone, id) : null;
     if (!next) {
-      setStatus("Cannot move the panel there");
+      setStatus("Cannot move the panel there", "error");
       return false;
     }
     setTree(next);
     setActiveId(src);
-    setStatus(zone === "center" ? "Swapped the two panels" : `Moved panel to the ${zone}`);
+    setRoutineStatus(zone === "center" ? "Swapped the two panels" : `Moved panel to the ${zone}`);
     return true;
   };
   // Panels between browser windows. A drag started here is "pending" until a target window confirms the drop (then the panel leaves this
@@ -838,7 +847,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
     const fresh: Leaf = { ...snap, id: id() };
     const next = insertLeaf(tree, fresh, target, zone, id);
     if (!next) {
-      setStatus("Cannot move the panel there");
+      setStatus("Cannot move the panel there", "error");
       return;
     }
     setTree(next);
@@ -852,7 +861,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
     if (!l) return false;
     const w = window.open(tearOffUrl(l, deployment.basePath), "_blank", popupFeatures(at ?? undefined));
     if (!w) {
-      setStatus("The browser blocked the new window. Allow pop-ups for this site, or use Pop out to new window.");
+      setStatus("The browser blocked the new window. Allow pop-ups for this site, or use Pop out to new window.", "error");
       return false;
     }
     removePanel(lid);
@@ -1003,18 +1012,11 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
     );
   };
 
-  // Status line and compare notes. On a phone they sit under the file list: the drawer is hidden until opened, and a hidden live region is never read out.
-  const notices = (
-    <>
-      <CompareInfo />
-      <div className="side-status" role="status"><Tip label={status || "No messages"} fill><span>{status}</span></Tip></div>
-    </>
-  );
   return (
     <div className="app" ref={appRef}>
       <FolderJobsProvider lists={jobsSnapshot?.jobs}>
       <CompareCtx.Provider value={routedCompare}>
-      <Sidebar views={viewButtons} onView={openView} phone={phone} drawer={navOpen} onCloseDrawer={closeDrawer} nodesState={nodesState} current={folderTarget && { node: folderTarget.node, path: folderTarget.path }} onConnectionPanel={setConnectionPanel} onOpen={(n, p, h) => { closeDrawer(); openFromSide(n, p, h); }} onTrash={(node) => { closeDrawer(); setTrash({ node, volume: "" }); }} footer={!phone && notices} />
+      <Sidebar views={viewButtons} onView={openView} phone={phone} drawer={navOpen} onCloseDrawer={closeDrawer} nodesState={nodesState} current={folderTarget && { node: folderTarget.node, path: folderTarget.path }} onConnectionPanel={setConnectionPanel} onOpen={(n, p, h) => { closeDrawer(); openFromSide(n, p, h); }} onTrash={(node) => { closeDrawer(); setTrash({ node, volume: "" }); }} footer={!phone && <CompareInfo />} />
       {connectionPanel && <Suspense fallback={null}><ConnectionPanel route={connectionPanel} base={window.location.origin + deployment.basePath} serverName={brand.name} canMint={!!account && !account.shared} onClose={() => {
         const entry = history.state as HState | null;
         if (entry?.routeStart !== undefined && entry.routeStart > 0) {
@@ -1084,13 +1086,22 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
           </div>
         </div>
       </header>
+      <div className="sr-only" role="status"><span key={routineStatus.revision}>{routineStatus.text}</span></div>
+      <div className="app-feedback">
+        <Message>{feedback.kind === "status" ? feedback.text : ""}</Message>
+        <Message kind={feedback.kind === "warning" ? "warning" : "error"}>{feedback.kind !== "status" ? feedback.text : ""}</Message>
+        {feedback.text && <button type="button" aria-label="Dismiss message" onClick={() => {
+          mainRef.current?.focus({ preventScroll: true });
+          setStatus("");
+        }}><Ic.X aria-hidden="true" /></button>}
+      </div>
       {utilitiesMenu && <ContextMenu x={utilitiesMenu.left} y={utilitiesMenu.bottom + 2} onClose={() => setUtilitiesMenu(null)} items={[
         { label: "Settings", icon: Ic.Settings, onSelect: openSettings },
         { label: "Keyboard shortcuts", icon: Keyboard, onSelect: openHelp },
       ]} />}
       {cmpMenu && <ContextMenu x={cmpMenu.x} y={cmpMenu.y} items={cmpMenu.items} onClose={() => setCmpMenu(null)} />}
       <div className="body">
-        <main className="main" aria-label={disks ? "Disks workspace" : "File panels"}>
+        <main className="main" ref={mainRef} tabIndex={-1} aria-label={disks ? "Disks workspace" : "File panels"}>
           <h1 className="visually-hidden">{disks ? "FileDeck" : "Files"}</h1>
           <div className="workspace" inert={settingsOpen || (accountsOpen && account?.admin)}>
           {disks ? (
@@ -1115,7 +1126,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
           ) : tree ? render(tree, count(tree)) : <div className="pad muted" role="status">{unsupportedDevice ? DOT_NODE_UNAVAILABLE : initialDevice && nodesState.nodes
             ? "This device is unavailable to your account."
             : nodesState.error ? "The node list is unavailable." : "Loading nodes…"}</div>}
-          {phone && <div className="phone-foot">{notices}</div>}
+          {phone && <div className="phone-foot"><CompareInfo /></div>}
           </div>
           {trash && (
             <ErrorBoundary what="The trash view" onClose={() => closeView(() => setTrash(null))}>
