@@ -5054,7 +5054,13 @@ async function verifyReflow(browser) {
         await screen(view, viewport, stateOf(tree, { a: tree.i }), async (page) => {
           await page.locator(body).waitFor();
           if (view === 'files') await page.getByRole('button', { name: 'New', exact: true }).waitFor();
-          if (view === 'jobs') await page.locator('.status-job-summary').first().waitFor();
+          if (view === 'jobs') {
+            const summary = page.locator('.status-job-summary').first();
+            await summary.waitFor();
+            if (viewport.width === phone.width) {
+              assert.equal(await summary.evaluate((el) => getComputedStyle(el).gridTemplateColumns.split(' ').length), 1, 'job rows stack at phone width');
+            }
+          }
           return page.locator(bar).evaluate((el, { body, height }) => {
             const issues = [];
             const bounds = el.getBoundingClientRect();
@@ -5115,7 +5121,7 @@ async function verifyReflow(browser) {
           if (el.getAttribute('aria-modal') === 'true') issues.push('Settings claims to be modal');
           if (location.scrollWidth > location.clientWidth + 1) issues.push('Location header clips');
           if (desktop && wrap.scrollWidth > wrap.clientWidth + 1) issues.push('Saved passwords overflows at desktop width');
-          if ([...el.querySelectorAll('.set-opt .muted')].some((help) => help.id !== 'set-notify-help' && help.textContent.trim().length > 80)) issues.push('folder option helper exceeds 80 characters');
+          if ([...el.querySelectorAll('.set-opt .muted')].some((help) => help.innerText.split('\n').some((line) => line.trim().length > 80))) issues.push('an option helper line exceeds 80 characters');
           return issues;
         }, viewport.width === desktop.width);
       });

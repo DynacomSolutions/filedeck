@@ -96,6 +96,10 @@
   gap: .55rem;
 }
 
+.status-job-rows {
+  container: job-rows / inline-size;
+}
+
 .status-job-summary {
   display: grid;
   grid-template-columns: minmax(0, 2fr) auto minmax(0, 1fr);
@@ -244,7 +248,7 @@
   grid-column: 1 / -1;
 }
 
-@container fp (max-width: 360px) {
+@container job-rows (max-width: 360px) {
   .status-job-summary {
     grid-template-columns: minmax(0, 1fr);
   }
