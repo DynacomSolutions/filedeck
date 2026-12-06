@@ -75,11 +75,7 @@ fn node_selector(c: &Tcx, p: &Palette) -> El {
     };
     let mut r = row().key(c.k("storage-node")).w_full().gap(6.0).wrap();
     r = r.child(para("Node", CELL, p.muted));
-    r = r.child(chip(
-        c.k("storage-node-all"),
-        "All nodes".to_owned(),
-        None,
-    ));
+    r = r.child(chip(c.k("storage-node-all"), "All nodes".to_owned(), None));
     for n in names {
         r = r.child(chip(c.k(&format!("storage-node-{n}")), n.clone(), Some(n)));
     }
@@ -121,7 +117,8 @@ fn detail(c: &Tcx, slice: &Slice, p: &Palette) -> El {
             ));
         }
         card = card.child(
-            para(used_line(d.used_bytes, d.capacity_bytes), SMALL, p.muted).key(c.k("storage-used")),
+            para(used_line(d.used_bytes, d.capacity_bytes), SMALL, p.muted)
+                .key(c.k("storage-used")),
         );
     }
     if let Some(g) = &slice.group {

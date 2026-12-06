@@ -247,7 +247,8 @@ fn the_storage_view_asks_again_after_sixty_seconds_and_keeps_old_data_on_failure
     if let Ok(mut m) = hub.lock() {
         m.groups_status = Some(500);
     }
-    s.storage.fetched_at = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(61));
+    s.storage.fetched_at =
+        std::time::Instant::now().checked_sub(std::time::Duration::from_secs(61));
     assert!(s.poll_storage(), "due after 60 s");
     assert!(s.storage.error.is_some());
     assert_eq!(total(&s), 1, "the old data stays on screen");
