@@ -5155,10 +5155,43 @@ async function verifyFocusTargets(browser, width, colorScheme) {
   assert.deepEqual(failures, []);
 }
 
+async function verifyTabletFocusTargets(browser) {
+  const { context, page } = await openPage(browser, {
+    viewport: { width: 768, height: 1024 },
+    state: appState({ props: true, selected: tracked }),
+  });
+  try {
+    const header = page.locator('.site-header__inner');
+    await header.locator('.selbar-actions').waitFor();
+    assert.ok(await header.locator('button[aria-label="Keyboard shortcuts"]').isHidden());
+    await header.getByRole('button', { name: 'Jobs', exact: true }).click({ trial: true });
+    const overlaps = await header.locator('button:visible').evaluateAll((buttons) => {
+      const bounds = buttons.map((button) => button.getBoundingClientRect()).sort((a, b) => a.left - b.left);
+      return bounds.some((box, index) => index > 0 && box.left < bounds[index - 1].right - 0.5);
+    });
+    assert.equal(overlaps, false, 'the tablet header buttons fit beside each other');
+
+    await page.locator('nav.side-views').getByRole('button', { name: 'Storage' }).click();
+    await page.getByRole('button', { name: 'Close the storage view' }).waitFor();
+    for (const selector of ['.sep.side-resize', '.main > [data-group] > .sep', '[data-fp="p1"] .sep']) {
+      const separator = page.locator(selector);
+      await separator.waitFor();
+      const { width, height } = await separator.boundingBox();
+      assert.ok(width >= 43.5 && height >= 43.5, `${selector} is ${width} × ${height} at 768px`);
+      await separator.click({ trial: true });
+    }
+    await page.locator('[data-fp="p1"]').getByRole('button', { name: 'Close panel', exact: true }).click({ trial: true });
+    await page.screenshot({ path: resolve(evidenceDir, 'focus-targets-768-tablet.png'), animations: 'disabled' });
+  } finally {
+    await context.close();
+  }
+}
+
 const allChecks = [
   ...['light', 'dark'].flatMap((scheme) => [1280, 390].map((width) => [
     `accessibility focus targets ${width}px ${scheme}`, (browser) => verifyFocusTargets(browser, width, scheme),
   ])),
+  ['accessibility focus targets 768px tablet', verifyTabletFocusTargets],
   ['Disks panel navigation and keyboard', verifyDisksPanel],
   ['Disks panel clears data when root access ends', verifyDisksAccessChange],
   ...['light', 'dark'].flatMap((scheme) => [360, 768, 1280].map((width) => [
