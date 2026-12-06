@@ -59,7 +59,9 @@ export function AppSettings() {
           <span>
             <b>Notify me when a job ends</b>
             <span className="muted" id="set-notify-help">
-              Copy, move, compress, extract, sync and compare jobs that finish or fail, also while {brand.name} is closed; uploads while it is open. Kept in this browser.
+              Alerts for copy, move, compress, extract, sync and compare jobs.<br />
+              Works while the app is closed. Upload alerts need an open tab.<br />
+              This setting applies to this browser.
             </span>
           </span>
         </label>

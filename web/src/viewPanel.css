@@ -11,6 +11,18 @@
 @container (max-width: 460px) { .view-node-text { display: none; } .view-node select { max-width: 7.5rem; } }
 .view-node select { min-height: 2rem; max-width: 12rem; min-width: 0; background: var(--surface); color: var(--fg); border: 1px solid var(--a11y-control-boundary); border-radius: var(--radius-small); }
 .view-panel a[data-nav] { text-decoration-line: underline; }
+@container fp (max-width: 400px) {
+  .view-bar .fp-row {
+    display: grid;
+    grid-template-columns: auto auto minmax(0, 1fr) auto;
+    height: auto;
+  }
+  .view-title { grid-column: 3 / 5; white-space: normal; overflow-wrap: anywhere; }
+  .view-node { grid-column: 1 / 4; grid-row: 2; margin-inline: 0; }
+  .view-node select { max-width: min(100%, 12rem); }
+  .view-bar .fp-actions { grid-column: 4; grid-row: 2; }
+  .view-tabs { flex-wrap: wrap; }
+}
 .view-body:focus-visible { outline: 2px solid var(--focus-ring, var(--accent)); outline-offset: -2px; }
 .view-body { flex: 1; min-height: 0; overflow: auto; padding: .75rem; }
 .view-lede { margin: 0 0 .6rem; color: var(--muted); font-size: var(--text-sm); }

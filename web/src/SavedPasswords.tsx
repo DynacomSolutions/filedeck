@@ -66,11 +66,11 @@ export function SavedPasswords() {
           <thead>
             <tr>
               <th>Location</th>
-              <th className="vault-scope">Scope</th>
+              <th>Scope</th>
               <th className="vault-kept">Kept</th>
               <th className="vault-date">Last used</th>
               <th className="vault-date">Expires at</th>
-              <th className="vault-act"><span className="visually-hidden">Actions</span></th>
+              <th><span className="visually-hidden">Actions</span></th>
             </tr>
           </thead>
           <tbody>
@@ -85,10 +85,10 @@ export function SavedPasswords() {
                 <td>{e.remembered ? <span className="pill">Remembered</span> : "Expiring"}</td>
                 <td className="num">{fmtDate(e.lastUsed)}</td>
                 <td className="num">{e.expiresAt === null ? "Never" : <>{fmtDate(e.expiresAt)}{expiringSoon.includes(e) && <span className="vault-expiry-warning">Expires soon</span>}</>}</td>
-                <td className="vault-act">
+                <td><div className="vault-act">
                   {expiringSoon.includes(e) && (atLifetimeLimit(e) ? <span className="vault-maxed">Maximum lifetime; re-enter after expiry</span> : <button type="button" onClick={() => extend(e.id)} disabled={extending === e.id} aria-label={`Keep the saved password for ${e.path} active`}>{extending === e.id ? "Keeping..." : "Keep active"}</button>)}
                   <Tip label="Forget this saved password"><button aria-label={`Forget the saved password for ${e.path}`} onClick={() => void forget(e.id)}><Ic.KeyRound /> Forget</button></Tip>
-                </td>
+                </div></td>
               </tr>
             ))}
             {v && !entries.length && (
