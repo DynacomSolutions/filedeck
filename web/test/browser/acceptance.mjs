@@ -3305,6 +3305,7 @@ async function verifyShortWindowRows(browser) {
   const { context, page } = await openPage(browser, { viewport: { width: 844, height: 390 }, state: `?s=${encodeURIComponent(JSON.stringify({ t: { i: 'p1', n: nodeName, p: '/big' }, a: 'p1' }))}` });
   try {
     await page.locator('.fp-scroll [data-path]').first().waitFor({ state: 'visible' });
+    assert.ok(await page.locator('.fp-bar').evaluate((bar) => bar.scrollWidth <= bar.clientWidth + 1), 'the compact toolbar fits without horizontal scrolling');
     const rows = await page.evaluate(() => {
       const list = document.querySelector('.fp-scroll').getBoundingClientRect();
       const head = document.querySelector('.fp-scroll thead')?.getBoundingClientRect();

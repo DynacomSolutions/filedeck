@@ -1081,7 +1081,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
       <div className="body">
         <main className="main" aria-label={disks ? "Disks workspace" : "File panels"}>
           <h1 className="visually-hidden">{disks ? "FileDeck" : "Files"}</h1>
-          <div className="workspace" inert={settingsOpen}>
+          <div className="workspace" inert={settingsOpen || (accountsOpen && account?.admin)}>
           {disks ? (
             <DisksPanel route={disks} base={deployment.basePath} access={asRoot.view.stopping ? "stopping" : asRoot.view.endsAt !== undefined ? "root" : "account"} onFilter={setDisks} onClose={closeDisks}
               onOpen={(node, path) => {

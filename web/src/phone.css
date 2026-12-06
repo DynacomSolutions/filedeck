@@ -13,6 +13,15 @@
   .site-header__inner{height:36px}
   .site-header .drawer-btn,.site-header .jobs-btn,.site-header .disks-btn,.site-header .selbar-actions button{min-height:32px!important;height:32px!important}
   .main{padding:.15rem}
+
+  @container fp (min-width:820px){
+    .fp-bar:has(>.fp-row){height:auto;flex-flow:row wrap}
+    .fp-bar>.fp-row{flex:1 0 27rem}
+    .fp-bar>.fp-row:has(.git-chip){flex-basis:100%}
+    .fp-bar>.fp-row .addr{min-width:5rem}
+    .fp-bar>.fp-tools .fp-menubtn{width:44px;padding:0}
+    .fp-bar>.fp-tools .fp-caret,.fp-bar>.fp-tools .fp-menubtn-l{display:none}
+  }
 }
 
 /* Compare on a phone: the toolbar already names both sides and holds the "Compare by" choice, so the notes under the list keep only the run summary and Options (more compared rows stay in view). */
