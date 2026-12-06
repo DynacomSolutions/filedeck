@@ -3,6 +3,7 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::os::unix::fs::MetadataExt;
 use std::time::Duration;
 
 use axum::body::Body;
@@ -30,6 +31,10 @@ struct Fx {
 }
 
 fn fx(rules: &str) -> Fx {
+    fixture(rules, "on")
+}
+
+fn fixture(rules: &str, mount_fill: &str) -> Fx {
     let tmp = tempfile::tempdir().unwrap();
     let base = std::fs::canonicalize(tmp.path()).unwrap();
     let root = base.join("root");
@@ -40,7 +45,14 @@ fn fx(rules: &str) -> Fx {
     std::fs::write(root.join("t/b/f"), vec![1u8; 9_000]).unwrap();
     std::fs::write(root.join("t/c/f"), "x").unwrap();
     std::fs::write(base.join("mounts"), "/dev/x / ext4 rw 0 0\n").unwrap();
-    std::fs::write(base.join("mountinfo"), "36 1 8:1 / / rw - ext4 /dev/x rw\n").unwrap();
+    let dev = std::fs::metadata(&root).unwrap().dev();
+    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+    let minor = (dev & 0xff) | ((dev >> 12) & 0xffffff00);
+    std::fs::write(
+        base.join("mountinfo"),
+        format!("36 1 {major}:{minor} / / rw - ext4 /dev/x rw\n"),
+    )
+    .unwrap();
     std::fs::write(base.join("groups.json"), rules).unwrap();
     let env = [
         ("FILEDECK_AGENT_TOKEN", TOKEN.to_owned()),
@@ -59,6 +71,7 @@ fn fx(rules: &str) -> Fx {
             base.join("groups.json").to_str().unwrap().to_owned(),
         ),
         ("FILEDECK_WATCH", "off".to_owned()),
+        ("FILEDECK_MOUNT_FILL", mount_fill.to_owned()),
     ];
     let config = Config::load(
         &|k| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone()),
@@ -259,16 +272,16 @@ async fn no_rules_means_one_unattributed_part_per_drive() {
 }
 
 #[tokio::test]
-async fn the_groups_fill_scans_each_rule_path_once_and_runs_nothing_else() {
+async fn the_mount_fill_also_supplies_sizes_for_group_rules() {
     let f = fx(RULES);
     f.state.start_watching().await;
-    // the fill runs one scan at a time; wait for the three rule paths to have rows
+    // The mount scan supplies each child row.
     let mut done = false;
     for _ in 0..400 {
         let (_, _, jobs) = call(&f.app, "GET", "/api/jobs", &auth(), None).await;
         let list = jobs["jobs"].as_array().unwrap();
         let finished = list.iter().filter(|j| j["state"] == "done").count();
-        if finished >= 3 && list.iter().all(|j| j["state"] == "done") {
+        if finished >= 1 && list.iter().all(|j| j["state"] == "done") {
             done = true;
             break;
         }
@@ -279,14 +292,97 @@ async fn the_groups_fill_scans_each_rule_path_once_and_runs_nothing_else() {
     let list = jobs["jobs"].as_array().unwrap();
     let mut titles: Vec<&str> = list.iter().map(|j| j["title"].as_str().unwrap()).collect();
     titles.sort_unstable();
-    assert_eq!(titles, ["Size of a", "Size of b", "Size of c"]);
-    assert!(list.iter().all(|j| j["origin"] == "cli"));
+    assert_eq!(titles, ["Size of /"]);
+    assert!(list.iter().all(|j| j["origin"] == "groups"));
     let (_, _, body) = call(&f.app, "GET", "/api/groups", &auth(), None).await;
     let d = &body["drives"][0];
     for name in ["Alpha", "Beta", "Idle"] {
         assert_eq!(group(d, name)["notStored"], false, "{name}");
         assert!(group(d, name)["bytes"].as_i64().unwrap() > 0, "{name}");
     }
+}
+
+#[tokio::test]
+async fn configured_group_sizes_run_before_queued_cache_repairs() {
+    let f = fixture(r#"{"w":[{"name":"Cold group","paths":["/t/c"]}]}"#, "off");
+    scan(&f.app, "/t/a").await;
+    std::fs::remove_file(f._tmp.path().join("root/t/a/f")).unwrap();
+    let (status, _, cached) = call(
+        &f.app,
+        "GET",
+        "/api/du?path=/t/a&cachedOnly=1",
+        &auth(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cached["stale"], true);
+
+    f.state.start_watching().await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (_, _, answer) = call(&f.app, "GET", "/api/jobs", &auth(), None).await;
+            let mut scans = answer["jobs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|j| j["origin"] == "groups")
+                .collect::<Vec<_>>();
+            if scans.len() == 2 && scans.iter().all(|j| j["state"] == "done") {
+                scans.sort_by_key(|j| j["createdAt"].as_i64().unwrap());
+                assert_eq!(scans[0]["path"], "/t/c");
+                assert_eq!(scans[1]["path"], "/t/a");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cached_du_lists_subvolume_rows_on_the_same_mount() {
+    let f = fixture(RULES, "off");
+    let base = f._tmp.path();
+    // Store the directory totals before changing the simulated mount layout.
+    scan(&f.app, "/t").await;
+    let db = rusqlite::Connection::open(base.join("state/sizes-w.db")).unwrap();
+    db.execute(
+        "UPDATE sizes SET dev = 123456 WHERE path IN ('/t/a', '/t/b')",
+        [],
+    )
+    .unwrap();
+    std::fs::write(
+        base.join("mountinfo"),
+        concat!(
+            "1 0 8:1 / /t rw - btrfs /dev/data rw\n",
+            "2 1 8:2 / /t/b rw - ext4 /dev/other rw\n",
+            "3 1 8:1 /alias /t/c rw - btrfs /dev/data rw\n",
+        ),
+    )
+    .unwrap();
+    let (status, _, body) = call(
+        &f.app,
+        "GET",
+        "/api/du?path=/t&depth=3&cachedOnly=1&oneFileSystem=1",
+        &auth(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let entries = body["entries"].as_array().unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["path"] == "/t/a" && e["bytes"] == 20_000)
+    );
+    assert!(!entries.iter().any(|e| e["path"] == "/t/b"));
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["path"] == "/t/c" && e["bytes"] == 1)
+    );
 }
 
 #[tokio::test]
@@ -315,4 +411,168 @@ async fn the_metrics_count_requests() {
         !text.contains("filedeck_groups_last_success_timestamp_seconds 0\n"),
         "{text}"
     );
+}
+
+#[tokio::test]
+async fn configured_groups_obey_the_mount_fill_policy() {
+    let allowed = "/t/allowed-group-directory";
+    let denied = "/proc/excluded";
+    let f = fixture(
+        &json!({"w":[{"name":"Allowed","paths":[allowed]},{"name":"Excluded","paths":[denied]}]})
+            .to_string(),
+        "off",
+    );
+    for p in [allowed, denied] {
+        std::fs::create_dir_all(f._tmp.path().join("root").join(p.trim_start_matches('/')))
+            .unwrap();
+    }
+    f.state.start_watching().await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (_, _, jobs) = call(&f.app, "GET", "/api/jobs", &auth(), None).await;
+            let scans = jobs["jobs"].as_array().unwrap();
+            assert!(!scans.iter().any(|j| j["path"] == denied));
+            if scans
+                .iter()
+                .any(|j| j["path"] == allowed && j["state"] == "done")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn two_disjoint_idle_mount_fills_run_at_the_same_time() {
+    let f = fx("{}");
+    let root = f._tmp.path().join("root");
+    for mount in ["a", "b"] {
+        let dir = root.join(mount);
+        std::fs::create_dir(&dir).unwrap();
+        for item in 0..512 {
+            std::fs::write(dir.join(item.to_string()), b"x").unwrap();
+        }
+    }
+    std::fs::create_dir(root.join("a/child")).unwrap();
+    std::fs::write(
+        f._tmp.path().join("mountinfo"),
+        "1 0 0:1 / / rw - overlay overlay rw\n2 1 8:1 / /a rw - ext4 /dev/a rw\n3 2 8:2 / /a/child rw - ext4 /dev/child rw\n4 1 8:3 / /b rw - ext4 /dev/b rw\n",
+    )
+    .unwrap();
+    f.state.start_watching().await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (_, _, jobs) = call(&f.app, "GET", "/api/jobs", &auth(), None).await;
+            let jobs = jobs["jobs"].as_array().unwrap();
+            let done = |path| {
+                jobs.iter()
+                    .find(|j| j["path"] == path && j["state"] == "done")
+            };
+            if let (Some(a), Some(b), Some(child)) = (done("/a"), done("/b"), done("/a/child")) {
+                assert!(a["startedAt"].as_i64().unwrap() < b["finishedAt"].as_i64().unwrap());
+                assert!(b["startedAt"].as_i64().unwrap() < a["finishedAt"].as_i64().unwrap());
+                assert!(a["finishedAt"].as_i64().unwrap() <= child["startedAt"].as_i64().unwrap());
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn automatic_scan_skips_a_real_same_device_runtime_bind() {
+    use std::process::Command;
+
+    struct Bind(std::path::PathBuf);
+    impl Drop for Bind {
+        fn drop(&mut self) {
+            let out = Command::new("umount").arg(&self.0).output();
+            assert!(
+                out.is_ok_and(|out| out.status.success()),
+                "could not unmount {}",
+                self.0.display()
+            );
+        }
+    }
+
+    let f = fx("{}");
+    let root = std::fs::canonicalize(f._tmp.path().join("root")).unwrap();
+    let bind = root.join("var/lib/docker/bind");
+    std::fs::create_dir_all(&bind).unwrap();
+    if std::env::var("FILEDECK_SKIP_BIND_TEST").as_deref() == Ok("1")
+        && std::env::var("FILEDECK_REQUIRE_MOUNT").as_deref() != Ok("1")
+    {
+        eprintln!("Skipping bind mount test (FILEDECK_SKIP_BIND_TEST=1)");
+        return;
+    }
+    let attempt = Command::new("mount")
+        .arg("--bind")
+        .arg(root.join("t"))
+        .arg(&bind)
+        .output()
+        .unwrap();
+    assert!(
+        attempt.status.success(),
+        "bind mount failed: {}",
+        String::from_utf8_lossy(&attempt.stderr).trim()
+    );
+    let _bind = Bind(bind.clone());
+    let table = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    let real = bind.to_str().unwrap();
+    let line = table
+        .lines()
+        .find(|line| line.split_whitespace().nth(4) == Some(real))
+        .unwrap();
+    let path = f._tmp.path().join("mountinfo");
+    let initial = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        path,
+        format!(
+            "{initial}{}\n",
+            line.replacen(real, "/var/lib/docker/bind", 1)
+        ),
+    )
+    .unwrap();
+
+    f.state.start_watching().await;
+    let wait = async {
+        loop {
+            let (_, _, jobs) = call(&f.app, "GET", "/api/jobs", &auth(), None).await;
+            if jobs["jobs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|j| j["path"] == "/" && j["state"] == "done")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), wait)
+        .await
+        .unwrap();
+    let (_, _, body) = call(
+        &f.app,
+        "GET",
+        "/api/du?path=/&cachedOnly=1&depth=4",
+        &auth(),
+        None,
+    )
+    .await;
+    let entries = body["entries"].as_array().unwrap();
+    assert_eq!(entries[0]["bytes"], 29_001);
+    assert!(!entries.iter().any(|e| {
+        e["path"]
+            .as_str()
+            .unwrap()
+            .starts_with("/var/lib/docker/bind/")
+    }));
 }

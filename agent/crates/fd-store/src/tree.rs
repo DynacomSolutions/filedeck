@@ -1,8 +1,9 @@
 //! The answer of `du`: the folder, then depth first each folder followed by its files (with `all`), its mount points and its
 //! child folders, down to `depth`. Rows are read a page at a time, so memory is one page whatever the size of the answer.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 
 use rusqlite::params;
 use serde::Serialize;
@@ -57,6 +58,169 @@ pub struct TreeEnd {
     pub partial: bool,
 }
 
+struct KnownBranch {
+    top: DuEntry,
+    children: Vec<Self>,
+    source: Option<String>,
+}
+
+struct PartialTree<'a> {
+    store: &'a Store,
+    walks: &'a HashMap<String, String>,
+    budget: usize,
+    read_budget: usize,
+    truncated: bool,
+    all: bool,
+    one_file_system: bool,
+}
+
+impl PartialTree<'_> {
+    fn branch(&mut self, p: &str, dev: f64, root: bool) -> Result<KnownBranch, StoreError> {
+        let mut children = BTreeSet::new();
+        let prefix = if p == "/" { "" } else { p };
+        for w in self.walks.keys() {
+            if let Some(tail) = w.strip_prefix(prefix).and_then(|v| v.strip_prefix('/'))
+                && !tail.is_empty()
+            {
+                let name = tail.split('/').next().unwrap_or_default();
+                children.insert(virtual_join(p, name));
+            }
+        }
+        let mut top = DuEntry {
+            path: p.to_owned(),
+            kind: EntryType::Dir,
+            bytes: 0,
+            disk_bytes: 0,
+            files: 0,
+            dirs: 0,
+            scanned_at: None,
+            partial: true,
+        };
+        let source = self.walks.get(p);
+        if !root && children.is_empty() {
+            let from = source.map_or(p, String::as_str);
+            let partial = if source.is_some() {
+                self.store.partial_top(from)?
+            } else {
+                None
+            };
+            if let Some(row) = partial.or(self.store.tree_top(from)?) {
+                top = as_entry(&row);
+                top.path = p.to_owned();
+                top.partial |= source.is_some();
+                if row.dev != dev {
+                    top.kind = EntryType::Mount;
+                }
+                return Ok(KnownBranch {
+                    top,
+                    children: Vec::new(),
+                    source: Some(from.to_owned()),
+                });
+            }
+            return Ok(KnownBranch {
+                top,
+                children: Vec::new(),
+                source: None,
+            });
+        }
+        let current_dev = if root {
+            dev
+        } else {
+            crate::resolve_read(&self.store.opts.root, p)
+                .ok()
+                .and_then(|r| fs::metadata(r.real).ok())
+                .map_or(dev, |m| m.dev() as f64)
+        };
+        if current_dev != dev {
+            top.kind = EntryType::Mount;
+        }
+        let limit = self.read_budget.min(5000);
+        let paths: Vec<String> = self.store.read(|c| {
+            let mut s = c.prepare_cached(
+                "SELECT path FROM sizes WHERE parent = ? AND path != ? ORDER BY path LIMIT ?",
+            )?;
+            let rows = s.query_map(
+                params![p, p, i64::try_from(limit + 1).unwrap_or(5001)],
+                |r| r.get(0),
+            )?;
+            rows.collect()
+        })?;
+        self.truncated |= paths.len() > limit;
+        self.read_budget -= paths.len().min(limit);
+        children.extend(paths.into_iter().take(limit));
+        let mut branches = Vec::new();
+        for child in children {
+            let branch = self.branch(&child, current_dev, false)?;
+            if branch.top.kind != EntryType::Mount {
+                top.bytes = top.bytes.saturating_add(branch.top.bytes);
+                top.disk_bytes = top.disk_bytes.saturating_add(branch.top.disk_bytes);
+                top.files = top.files.saturating_add(branch.top.files);
+                top.dirs = top.dirs.saturating_add(branch.top.dirs).saturating_add(1);
+            }
+            branches.push(branch);
+        }
+        Ok(KnownBranch {
+            top,
+            children: branches,
+            source: None,
+        })
+    }
+
+    fn send(&mut self, e: DuEntry, emit: &mut Emit<'_>) -> Result<(), StoreError> {
+        if self.budget == 0 {
+            self.truncated = true;
+            return Ok(());
+        }
+        self.budget -= 1;
+        emit(e)
+    }
+
+    fn output(
+        &mut self,
+        branch: KnownBranch,
+        depth: u32,
+        emit: &mut Emit<'_>,
+    ) -> Result<(), StoreError> {
+        if self.one_file_system && branch.top.kind == EntryType::Mount {
+            return Ok(());
+        }
+        let p = branch.top.path.clone();
+        let dir = branch.top.kind == EntryType::Dir;
+        self.send(branch.top, emit)?;
+        if depth == 0 || !dir {
+            return Ok(());
+        }
+        if let Some(source) = branch.source {
+            let end = self.store.tree_each(
+                &source,
+                depth,
+                self.all,
+                self.one_file_system,
+                &mut |mut e| {
+                    if e.path != source {
+                        e.path = format!("{p}{}", &e.path[source.len()..]);
+                        self.send(e, emit)?;
+                    }
+                    Ok(())
+                },
+            )?;
+            self.truncated |= end.truncated;
+        }
+        for child in branch.children {
+            self.output(child, depth - 1, emit)?;
+        }
+        Ok(())
+    }
+}
+
+pub struct PartialView<'a> {
+    pub depth: u32,
+    pub all: bool,
+    pub one_file_system: bool,
+    pub dev: f64,
+    pub walks: &'a HashMap<String, String>,
+}
+
 enum Stop {
     /// the entry cap is reached
     Full,
@@ -104,6 +268,7 @@ struct Reader<'a> {
     swept: String,
     skips: Vec<String>,
     jump: Option<String>,
+    policy: Option<&'a fd_fs::FillMountPolicy>,
 }
 
 impl Reader<'_> {
@@ -218,8 +383,28 @@ impl Reader<'_> {
             }
             return Ok(());
         }
-        let up_dev = self.open.get(&r.parent).map(|u| u.dev);
-        if up_dev.is_none_or(|d| (d - r.dev).abs() > f64::EPSILON) {
+        let included = if let Some(parent) = self.open.get(&r.parent) {
+            let same_device = (parent.dev - r.dev).abs() <= f64::EPSILON;
+            let same_mount = same_device
+                || self
+                    .policy
+                    .is_some_and(|p| p.same_subvolume_mount(&r.parent, &r.path));
+            if same_mount
+                && (parent.own.mounts > 0 || parent.partial)
+                && (!same_device || self.policy.is_some_and(|p| p.is_mountpoint(&r.path)))
+            {
+                let skipped = self.s.read(|db| {
+                    db.prepare_cached("SELECT EXISTS (SELECT 1 FROM mountpoints WHERE path = ?)")?
+                        .query_row([&r.path], |row| row.get::<_, bool>(0))
+                })?;
+                !skipped
+            } else {
+                same_mount
+            }
+        } else {
+            false
+        };
+        if !included {
             if self.skips.len() < 64 {
                 self.skips.push(r.path.clone());
             }
@@ -235,6 +420,30 @@ impl Reader<'_> {
 }
 
 impl Store {
+    /// Read known child totals while a descendant walk is still running.
+    pub fn partial_tree_each(
+        &self,
+        virtual_path: &str,
+        view: PartialView<'_>,
+        emit: &mut Emit<'_>,
+    ) -> Result<TreeEnd, StoreError> {
+        let mut reader = PartialTree {
+            store: self,
+            walks: view.walks,
+            budget: self.opts.max_entries,
+            read_budget: self.opts.max_entries.clamp(1, 20_000),
+            truncated: false,
+            all: view.all,
+            one_file_system: view.one_file_system,
+        };
+        let branch = reader.branch(virtual_path, view.dev, true)?;
+        reader.output(branch, view.depth, emit)?;
+        Ok(TreeEnd {
+            found: true,
+            truncated: reader.truncated,
+            partial: true,
+        })
+    }
     /// The tree under `virtual_path`, streamed to `emit` (a failure of `emit` ends the read). At most `max_entries`
     /// entries go out (then `truncated`). Folders that a running walk has entered and not finished stand in with what
     /// it counted so far (`partial`).
@@ -244,6 +453,18 @@ impl Store {
         depth: u32,
         all: bool,
         one_file_system: bool,
+        emit: &mut Emit<'_>,
+    ) -> Result<TreeEnd, StoreError> {
+        self.tree_each_with_policy(virtual_path, depth, all, one_file_system, None, emit)
+    }
+
+    pub fn tree_each_with_policy(
+        &self,
+        virtual_path: &str,
+        depth: u32,
+        all: bool,
+        one_file_system: bool,
+        policy: Option<&fd_fs::FillMountPolicy>,
         emit: &mut Emit<'_>,
     ) -> Result<TreeEnd, StoreError> {
         let Some(top) = self.tree_top(virtual_path)? else {
@@ -274,6 +495,7 @@ impl Store {
             swept: String::new(),
             skips: Vec::new(),
             jump: None,
+            policy,
         };
         match run(&mut rd, virtual_path) {
             Ok(()) => Ok(TreeEnd {

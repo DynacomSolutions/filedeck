@@ -1,3 +1,4 @@
+import type { FillScan } from "./mount-fill.ts";
 import type { StoredGroupSize } from "./group-engine.ts";
 import type { GroupRule } from "./group-rules.ts";
 import type { GroupScanning, StorageDrive, StorageGroup } from "./group-types.ts";
@@ -20,7 +21,12 @@ export interface LiveScan {
 const PAUSE_RECHECK_MS = 30_000;
 
 /** How a scan of the fill ended. */
-export type FillOutcome = "done" | "failed" | "canceled";
+export type FillOutcome = "done" | "failed" | "canceled" | "timedOut";
+
+export interface FillRun {
+  resume: { stamps: number[]; layout?: string; mountRetry?: boolean };
+  budgetMs?: number;
+}
 
 /** What the fill asks of the size job queue (props.ts). */
 export interface FillHost {
@@ -32,10 +38,8 @@ export interface FillHost {
    * Starts one size scan of the lowest priority, and calls `ended` once when the job reaches its end. "live": a scan is queued or runs for this folder already, so none is
    * made. "refused": this process is stopping. "skipped": the folder cannot be scanned (it is outside the agent's root).
    */
-  start(path: string, ended: (outcome: FillOutcome) => void): "started" | "live" | "refused" | "skipped";
+  start(path: string, ended: (outcome: FillOutcome) => void, mountFill?: FillScan, run?: FillRun): "started" | "live" | "refused" | "skipped";
   live(path: string): LiveScan | undefined;
-  /** Stops the scan of this folder that this fill started (a running or queued one); its end is reported with "canceled". */
-  cancel?(path: string): void;
 }
 
 /**
@@ -64,7 +68,6 @@ export class GroupFill {
   /** no scan starts before this time (the gap after a scan) */
   private notBefore = 0;
   private wake: NodeJS.Timeout | undefined;
-  private budget: NodeJS.Timeout | undefined;
   /** folders left out (excluded, or stopped at their time budget), and counts for metrics */
   readonly skipped = new Set<string>();
   excluded = 0;
@@ -72,6 +75,7 @@ export class GroupFill {
   pausedChecks = 0;
   /** scans stopped at the time budget, per folder: the retry waits longer each time (the rows a scan wrote stay, so each try goes on from there) */
   private readonly budgetStops = new Map<string, number>();
+  private readonly runs = new Map<string, FillRun>();
   private readonly retryTimers = new Set<NodeJS.Timeout>();
 
   constructor(private readonly o: {
@@ -86,9 +90,10 @@ export class GroupFill {
     now?: () => number;
     /** a folder for which this says true is never scanned by the fill (build caches, container stores): it is listed in the log once */
     exclude?: (path: string) => boolean;
+    eligible?: (path: string) => Promise<boolean>;
     /** wait this long after a scan before the next one starts (default 0: the agent sets 2 s, FILEDECK_GROUPS_FILL_GAP_MS) */
     gapMs?: number;
-    /** a scan that runs longer than this is stopped; the partial rows stay, and its folder is tried again after a growing wait (retryMs) (default 0 = no limit: the agent sets 15 min, FILEDECK_GROUPS_FILL_BUDGET_MS) */
+    /** active walk time per attempt; its folder is tried again after a growing wait (retryMs) (default 0 = no limit: the agent sets 15 min, FILEDECK_GROUPS_FILL_BUDGET_MS) */
     budgetMs?: number;
     /** the first wait before a folder stopped at its budget is tried again (default 1 h); it doubles each time up to `retryMaxMs` (default 24 h) */
     retryMs?: number;
@@ -180,19 +185,35 @@ export class GroupFill {
       } catch {
         /* unreadable: scan it */
       }
+      const eligible = await this.o.eligible?.(path).catch((e: Error) => {
+        this.o.log?.(`groups: cannot check the scan policy for ${path} (${e.message})`);
+        return false;
+      }) ?? true;
       if (!this.o.host.idle()) {
         // another job came while the size was read: the folder keeps its place, and waits for the next idle event
         this.current = undefined;
         return;
       }
-      if (!this.needs(row)) {
+      if (!eligible) {
+        this.runs.delete(path);
+        this.waiting.shift();
+        this.current = undefined;
+        this.skipped.add(path);
+        this.excluded++;
+        continue;
+      }
+      if (!this.needs(row) && !this.runs.get(path)?.resume.stamps.length) {
         // a person scanned it while it waited: nothing to do
+        this.runs.delete(path);
         this.waiting.shift();
         this.current = undefined;
         this.o.log?.(`groups: size scan of ${path} not needed, a size is stored now`);
         continue;
       }
-      const answer = this.o.host.start(path, (outcome) => this.ended(path, outcome));
+      const run = this.runs.get(path) ?? { resume: { stamps: [] }, budgetMs: this.o.budgetMs || undefined };
+      this.runs.set(path, run);
+      const answer = this.o.host.start(path, (outcome) => this.ended(path, outcome), undefined, run);
+      if (answer !== "started") this.runs.delete(path);
       this.waiting.shift();
       if (answer !== "started") this.current = undefined;
       if (answer === "refused") {
@@ -204,7 +225,6 @@ export class GroupFill {
       if (answer === "started") {
         if (this.current) this.current.startedAt = (this.o.now ?? Date.now)();
         this.started++;
-        this.armBudget(path);
         this.o.log?.(`groups: size scan of ${path} started`);
       }
     }
@@ -220,50 +240,41 @@ export class GroupFill {
     this.wake.unref();
   }
 
-  /** The time budget of one scan: past it the scan is stopped, and its folder is tried again after a wait that doubles each time. */
-  private armBudget(path: string): void {
-    const ms = this.o.budgetMs ?? 0;
-    if (!ms || !this.o.host.cancel) return;
-    clearTimeout(this.budget);
-    this.budget = setTimeout(() => {
-      if (this.current?.path !== path) return;
-      this.overBudget++;
-      this.skipped.add(path);
-      const tries = (this.budgetStops.get(path) ?? 0) + 1;
-      this.budgetStops.set(path, tries);
-      const wait = Math.min(this.o.retryMaxMs ?? 24 * 3600_000, (this.o.retryMs ?? 3600_000) * 2 ** (tries - 1));
-      this.o.log?.(`groups: size scan of ${path} stopped after ${Math.round(ms / 1000)} s (time budget); the rows it wrote stay, the fill goes on with the next folder and tries this one again in ${Math.round(wait / 60_000)} min`);
-      const t = setTimeout(() => {
-        this.retryTimers.delete(t);
-        this.skipped.delete(path);
-        if (!this.waiting.includes(path) && this.current?.path !== path) this.waiting.push(path);
-        this.next();
-      }, wait);
-      t.unref();
-      this.retryTimers.add(t);
-      this.o.host.cancel!(path);
-    }, ms);
-    this.budget.unref();
+  private retryAfterBudget(path: string, ms: number): void {
+    this.overBudget++;
+    this.skipped.add(path);
+    const tries = (this.budgetStops.get(path) ?? 0) + 1;
+    this.budgetStops.set(path, tries);
+    const wait = Math.min(this.o.retryMaxMs ?? 24 * 3600_000, (this.o.retryMs ?? 3600_000) * 2 ** (tries - 1));
+    this.o.log?.(`groups: size scan of ${path} exceeded its time budget after ${Math.round(ms / 1000)} s. The next attempt starts in ${Math.round(wait / 60_000)} min.`);
+    const t = setTimeout(() => {
+      this.retryTimers.delete(t);
+      this.skipped.delete(path);
+      if (!this.waiting.includes(path) && this.current?.path !== path) this.waiting.push(path);
+      this.next();
+    }, wait);
+    t.unref();
+    this.retryTimers.add(t);
   }
 
   /** Stops the timers (the process is stopping). */
   close(): void {
     clearTimeout(this.wake);
-    clearTimeout(this.budget);
-    this.wake = this.budget = undefined;
+    this.wake = undefined;
+    this.runs.clear();
     for (const t of this.retryTimers) clearTimeout(t);
     this.retryTimers.clear();
   }
 
   private ended(path: string, outcome: FillOutcome): void {
-    clearTimeout(this.budget);
-    this.budget = undefined;
     this.notBefore = (this.o.now ?? Date.now)() + (this.o.gapMs ?? 0);
     const seconds = Math.round(((this.o.now ?? Date.now)() - (this.current?.startedAt ?? 0)) / 100) / 10;
     this.current = undefined;
     // a scan that a person's scan cancelled (the folder overlaps it) goes back to the end of the list, for later. One that failed is asked for again at the next load.
     if (outcome === "canceled" && !this.waiting.includes(path) && !this.skipped.has(path)) this.waiting.push(path);
     if (outcome === "failed") this.asked.delete(path);
+    if (outcome === "timedOut") this.retryAfterBudget(path, this.o.budgetMs || seconds * 1000);
+    else this.runs.delete(path);
     this.o.log?.(`groups: size scan of ${path} ${outcome} after ${seconds} s${this.waiting.length ? `, ${this.waiting.length} to go` : ""}`);
     this.next();
   }

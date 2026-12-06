@@ -1,8 +1,9 @@
 import { execFile } from "node:child_process";
-import type { StatsFs } from "node:fs";
+import type { Stats, StatsFs } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
+import { isReservedName } from "./paths.ts";
 
 export interface Mount {
   device: string;
@@ -84,7 +85,7 @@ export function parseMounts(text: string, opts: { all?: boolean } = {}) {
 type RawMount = Pick<Mount, "device" | "mountpoint" | "fstype" | "runtime" | "aliases">;
 
 function under(mountpoint: string, prefix: string): boolean {
-  return mountpoint === prefix || mountpoint.startsWith(prefix + "/");
+  return mountpoint === prefix || mountpoint.startsWith(prefix === "/" ? "/" : prefix + "/");
 }
 
 /** Unfiltered mount paths, including binds and runtime mounts. Paths use the agent's root. */
@@ -193,6 +194,7 @@ export async function readMountTable(root: string, procMounts: string): Promise<
 }
 
 interface MountInfo extends RawMount {
+  id: string;
   dev: string;
   fsroot: string;
 }
@@ -202,13 +204,188 @@ function parseMountInfo(text: string): Map<string, MountInfo> {
   const mounts = new Map<string, MountInfo>();
   for (const line of text.split("\n")) {
     const [before, after] = line.split(" - ");
-    const [, , dev, root, point] = before?.split(" ") ?? [];
+    const [id, , dev, root, point] = before?.split(" ") ?? [];
     const [fstype, source] = after?.split(" ") ?? [];
-    if (!dev || !/^\d+:\d+$/.test(dev) || !root || !point || !fstype || !source) continue;
+    if (!id || !dev || !/^\d+:\d+$/.test(dev) || !root || !point || !fstype || !source) continue;
     const mountpoint = unescapeMount(point);
-    mounts.set(mountpoint, { device: unescapeMount(source), mountpoint, fstype, dev, fsroot: unescapeMount(root) });
+    mounts.set(mountpoint, { device: unescapeMount(source), mountpoint, fstype, id, dev, fsroot: unescapeMount(root) });
   }
   return mounts;
+}
+
+/** Use filesystem coordinates to find the other paths of a bind-mounted folder. */
+export async function scanAliases(root: string, procMounts: string): Promise<(virtual: string) => string[]> {
+  return aliasesFor(parseMountInfo(await readMountInfoText(root, procMounts)));
+}
+
+function aliasesFor(table: Map<string, MountInfo>, backing = false) {
+  const points = new Set(table.keys());
+  const underRoot = (p: string, base: string) => base === "/" || under(p, base);
+  const coordinate = (p: string, m: MountInfo) => path.posix.join(m.fsroot, path.posix.relative(m.mountpoint, p));
+  const key = (m: MountInfo) => backing ? JSON.stringify([m.fstype, m.device, m.fstype === "btrfs" ? "" : m.dev]) : m.dev;
+  const devices = new Map<string, MountInfo[]>();
+  for (const m of table.values()) {
+    const mounts = devices.get(key(m)) ?? [];
+    mounts.push(m);
+    devices.set(key(m), mounts);
+  }
+  return (virtual: string) => {
+    const source = table.get(mountOf(points, virtual));
+    if (!source) return [virtual];
+    const at = coordinate(virtual, source);
+    const aliases = [virtual];
+    for (const m of devices.get(key(source)) ?? []) {
+      if (m === source || !underRoot(at, m.fsroot)) continue;
+      const alias = path.posix.join(m.mountpoint, path.posix.relative(m.fsroot, at));
+      const visible = table.get(mountOf(points, alias));
+      if ((backing || (visible && key(visible) === key(source) && coordinate(alias, visible) === at)) && !aliases.includes(alias)) aliases.push(alias);
+    }
+    return aliases;
+  };
+}
+
+const SYSTEM_VOLUMES = [
+  "/private/var/run/com.apple.security.cryptexd", "/private/var/vm",
+  "/System/Volumes/VM", "/System/Volumes/Preboot", "/System/Volumes/Update",
+  "/System/Volumes/xarts", "/System/Volumes/iSCPreboot", "/System/Volumes/Hardware",
+];
+type FillMount = RawMount & Partial<Pick<MountInfo, "id" | "dev" | "fsroot">>;
+
+async function mountTableForFill(root: string, procMounts: string): Promise<FillMount[]> {
+  const table = parseMountTable(await readMountTable(root, procMounts));
+  if (table.length || process.platform !== "darwin" || procMounts !== (root === "/" ? "/proc/mounts" : `${root}/proc/1/mounts`)) return table;
+  const { stdout } = await promisify(execFile)("/sbin/mount", [], { timeout: 5000 }).catch(() => ({ stdout: "" }));
+  return stdout.split("\n").flatMap((line) => {
+    const m = /^(.*?) on (.*) \(([^,)]+)[^)]*\)$/.exec(line);
+    if (!m || (root !== "/" && !under(m[2]!, root))) return [];
+    return [{ device: m[1]!, mountpoint: root === "/" ? m[2]! : m[2]!.slice(root.length) || "/", fstype: m[3]! }];
+  });
+}
+
+export interface FillMountPolicy {
+  mounts: FillMount[];
+  sourcePaths(path: string): string[];
+  eligible(path: string): boolean;
+  identity(path: string): string | undefined;
+  mountpoint(path: string): string | undefined;
+  excludedMount(path: string): boolean;
+  points: ReadonlySet<string>;
+  refresh(): Promise<FillMountPolicy | undefined>;
+  layout(root: string, automatic: boolean): string;
+  sameSubvolumeMount(parent: string, child: string): boolean;
+  boundary(path: string): boolean;
+  device(path: string): number | undefined;
+}
+
+/** A mount snapshot for automatic scans. The table includes excluded mounts so a walk can avoid them before I/O. */
+export async function fillMountPolicy(root: string, procMounts: string, kubeletPodsDir: string): Promise<FillMountPolicy> {
+  const info = parseMountInfo(await readMountInfoText(root, procMounts));
+  const mounts = info.size ? [...info.values()] : await mountTableForFill(root, procMounts);
+  const table = new Map(mounts.map((m) => [m.mountpoint, m]));
+  const points = new Set(table.keys());
+  const aliases = aliasesFor(info, true);
+  const pods = kubeletPodsDir.replace(/\/+$/, "");
+  const runtime = (p: string) => isRuntime(p, pods) || !!runtimeParent(p, pods);
+  const pathsOutsideRuntime = new Set([...info.values()]
+    .filter((m) => !runtime(m.mountpoint)).map((m) => m.dev));
+  const localStorage = (m: FillMount) => !PSEUDO.has(m.fstype) && !networkKind(m.fstype)
+    && m.fstype !== "tmpfs" && m.fstype !== "shm" && isStorage(m);
+  const allowed = (m: FillMount) => {
+    if (!localStorage(m) || SYSTEM_VOLUMES.some((p) => under(m.mountpoint, p))) return false;
+    if (runtime(m.mountpoint)) return m.fsroot === "/" && !!m.dev && !pathsOutsideRuntime.has(m.dev);
+    return !HIDDEN_PREFIXES.some((p) => under(m.mountpoint, p));
+  };
+  const eligibleMounts = new Set(mounts.filter(allowed));
+  const mount = (p: string) => table.get(mountOf(points, p));
+  const excludedMount = (p: string) => {
+    const m = mount(p);
+    return !!m && !eligibleMounts.has(m) && !(m.mountpoint === "/" && m.fstype === "overlay");
+  };
+  const eligible = (p: string) => {
+    const m = mount(p);
+    if (excludedMount(p) || SYSTEM_VOLUMES.some((q) => under(p, q))) return false;
+    if (runtime(p)) return !!m && runtime(m.mountpoint);
+    return !HIDDEN_PREFIXES.some((q) => under(p, q));
+  };
+  const identity = (p: string) => {
+    const m = mount(p);
+    return m && JSON.stringify([m.id, m.dev, m.fsroot, m.mountpoint, m.device, m.fstype]);
+  };
+  const sameSubvolume = (parent: string, child: string) => {
+    const m = mount(child);
+    return m?.fstype === "btrfs" && m === mount(parent);
+  };
+  const boundary = (p: string) => points.has(p) || !eligible(p);
+  const rejectedPath = (p: string) => runtime(p) || SYSTEM_VOLUMES.some((q) => under(p, q))
+    || HIDDEN_PREFIXES.some((q) => under(p, q));
+  /**
+   * A mount below the scan root can change the walk only when the walk can reach it. An automatic walk never enters a
+   * rejected path or a nested mount. A foreground walk never enters a nested mount on another device.
+   */
+  const reachable = (p: string, scanRoot: string, automatic: boolean) => {
+    if (!under(p, scanRoot)) return false;
+    const m = table.get(p)!;
+    if (!automatic && !eligibleMounts.has(m) && rejectedPath(p)) return false;
+    for (let parent = path.posix.dirname(p); parent !== scanRoot && under(parent, scanRoot); parent = path.posix.dirname(parent)) {
+      const nested = table.get(parent);
+      const blocked = automatic ? boundary(parent) : !!nested && !!nested.dev
+        && !!mount(path.posix.dirname(parent))?.dev && nested.dev !== mount(path.posix.dirname(parent))!.dev
+        && !sameSubvolume(path.posix.dirname(parent), parent);
+      if (blocked) return false;
+    }
+    return true;
+  };
+  return {
+    mounts: [...eligibleMounts],
+    sourcePaths: (p) => aliases(p).slice(1),
+    eligible,
+    identity,
+    mountpoint: (p: string) => mount(p)?.mountpoint,
+    excludedMount,
+    points,
+    refresh: async (): Promise<FillMountPolicy | undefined> => {
+      const current = await fillMountPolicy(root, procMounts, kubeletPodsDir);
+      return current.points.size ? current : undefined;
+    },
+    layout: (scanRoot: string, automatic: boolean) => JSON.stringify([...points]
+      .filter((p) => under(scanRoot, p) || reachable(p, scanRoot, automatic)).sort().map(identity)),
+    sameSubvolumeMount: sameSubvolume,
+    boundary,
+    device: (p: string) => {
+      const expected = mount(p)?.dev;
+      if (!expected) return;
+      const [major, minor] = expected.split(":").map(BigInt) as [bigint, bigint];
+      return Number(((major & 0xfffn) << 8n) | ((major & ~0xfffn) << 32n)
+        | (minor & 0xffn) | ((minor & ~0xffn) << 12n));
+    },
+  };
+}
+
+/** Probe each component without following a symlink or entering an excluded mount. */
+export async function fillDirectory(root: string, virtual: string, policy: FillMountPolicy): Promise<Stats | undefined> {
+  if (!policy.eligible(virtual)) return;
+  const parts = virtual.split("/").filter(Boolean);
+  if (!virtual.startsWith("/") || parts.some((p) => p === "." || p === ".." || isReservedName(p))) return;
+  let point = "";
+  let stat: Stats | undefined;
+  for (const part of parts.length ? parts : [""]) {
+    point += "/" + part;
+    if (policy.excludedMount(point)) return;
+    try {
+      stat = await fs.lstat(path.join(root, point));
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") return;
+      throw e;
+    }
+    if (!stat.isDirectory()) return;
+  }
+  return stat;
+}
+
+/** Convert Linux st_dev to the major and minor format in mountinfo. */
+export function mountDevice(dev: bigint): string {
+  return `${((dev >> 8n) & 0xfffn) | ((dev >> 32n) & ~0xfffn)}:${(dev & 0xffn) | ((dev >> 12n) & 0xffffff00n)}`;
 }
 
 /** Read mountinfo beside the mount table. Rebase the process namespace when the host table is unavailable. */
