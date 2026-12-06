@@ -382,7 +382,9 @@ export async function diskOverview(
   const selected: string[] = [];
   let budget = DISK_OVERVIEW_BYTES - 128;
   for (const node of nodes) {
-    const extras = sources && accessOf(node).canReadWholeNode ? CLEANUP_BYTES + (node === MAC_NODE ? MAC_BYTES : 0) : 0;
+    // Reserve room only for what this node can return: events need an enabled event source.
+    const extras = sources && accessOf(node).canReadWholeNode
+      ? (sources.eventsEnabled ? CLEANUP_BYTES : 0) + (node === MAC_NODE ? MAC_BYTES : 0) : 0;
     const bytes = jsonBytes(node) + 512 + extras;
     if (bytes > budget) break;
     selected.push(node);
