@@ -36,10 +36,6 @@ function hasWalFrames(file: string): boolean {
   return (statSync(`${file}-wal`, { throwIfNoEntry: false })?.size ?? 0) > WAL_HEADER_BYTES;
 }
 
-function hasWalIndex(file: string): boolean {
-  return statSync(`${file}-shm`, { throwIfNoEntry: false })?.isFile() === true;
-}
-
 type Release = () => void;
 
 export interface SqliteOperation {
@@ -136,38 +132,17 @@ export class SqliteWriteAdmission {
   }
 
   openReader(file: string): DatabaseSync {
-    const registry = `${this.file}.writers`;
-    const exclusive = this.tryLock(registry);
-    if (exclusive) {
-      try {
-        if (hasHotJournal(file)) throw new SqliteWriteUnavailable("SQLite rollback journal requires recovery");
-        // A reader can keep a committed WAL in place after the last writer closes.
-        if (hasWalFrames(file)) {
-          if (!hasWalIndex(file)) throw new SqliteWriteUnavailable("SQLite WAL has frames but no index");
-          return new DatabaseSync(file, { readOnly: true });
-        }
-        // SQLite can create WAL sidecars on a read-only open of a WAL-mode file.
-        const url = pathToFileURL(file);
-        url.searchParams.set("immutable", "1");
-        return new DatabaseSync(url, { readOnly: true });
-      } finally {
-        exclusive.close();
-      }
-    }
-    // Initialise WAL reads before the controller can confirm the drain.
-    const shared = this.tryLock(registry, 1000, true);
-    if (!shared) throw new SqliteWriteUnavailable();
-    let reader: DatabaseSync | undefined;
+    const exclusive = this.tryLock(`${this.file}.writers`);
+    if (!exclusive) throw new SqliteWriteUnavailable("SQLite writers are still draining");
     try {
       if (hasHotJournal(file)) throw new SqliteWriteUnavailable("SQLite rollback journal requires recovery");
-      reader = new DatabaseSync(file, { readOnly: true });
-      reader.exec("PRAGMA busy_timeout = 1000; SELECT count(*) FROM sqlite_schema");
-      return reader;
-    } catch (error) {
-      reader?.close();
-      throw error;
+      if (hasWalFrames(file)) throw new SqliteWriteUnavailable("SQLite WAL requires a checkpoint");
+      // An immutable connection does not create or update SQLite sidecars.
+      const url = pathToFileURL(file);
+      url.searchParams.set("immutable", "1");
+      return new DatabaseSync(url, { readOnly: true });
     } finally {
-      shared.close();
+      exclusive.close();
     }
   }
 
@@ -181,7 +156,7 @@ export class SqliteWriteAdmission {
       if (!writers) return false;
       try {
         return this.state() === "fenced\n" && files.every((file) =>
-          file === ":memory:" || (!hasHotJournal(file) && (!hasWalFrames(file) || hasWalIndex(file))));
+          file === ":memory:" || (!hasHotJournal(file) && !hasWalFrames(file)));
       } finally {
         writers.close();
       }
