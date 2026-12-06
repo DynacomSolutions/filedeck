@@ -117,15 +117,31 @@ const holdersOf = async (h: Holders, p: string): Promise<HoldersAnswer> => {
   return { ...a, holders, held: holders.length > 0 || a.mounts.length > 0 };
 };
 
+/** a pid that is a child of this test, or in the process group of one */
+const isOwn = (pid: number): boolean => {
+  const own = new Set(children.map((c) => c.pid));
+  return own.has(pid) || own.has(groupOf(pid) ?? -1);
+};
+
+/**
+ * The answer once no process of this test shares a file table or folders. The helper sees the entire host: a concurrent fork can briefly share an address
+ * space or table, and kernel threads (the children of pid 2) share one folder table for as long as one of them lives, even when they hold nothing in this
+ * fixture. The host is not ours to quiet, so a sharing group of other processes only is not waited for: its reason is taken from the answer, and the
+ * answer is a proof when nothing else is left.
+ */
 async function afterSharingClears(h: Holders, p: string, first?: HoldersAnswer): Promise<HoldersAnswer> {
   const deadline = Date.now() + 15_000;
   let answer = first ?? await holdersOf(h, p);
-  // The helper sees the entire host. A concurrent fork can briefly share an address space or table, even when it holds nothing in this fixture.
-  while (answer.reasons.length === 1 && /^\d+ processes share a file table or folders /.test(answer.reasons[0]!)) {
+  const isSharing = (r: string) => /^\d+ processes share a file table or folders /.test(r);
+  while (answer.reasons.some(isSharing)) {
     const remaining = deadline - Date.now();
     assert.ok(remaining > 0, answer.reasons.join("; "));
-    await until(async () => h.table.gaps().shared.length === 0, remaining, "the host processes stop sharing");
+    await until(async () => !h.table.gaps().shared.some(isOwn), remaining, "the processes of this test stop sharing");
     answer = await holdersOf(h, p);
+    if (!h.table.gaps().shared.some(isOwn)) {
+      const reasons = answer.reasons.filter((r) => !isSharing(r));
+      return { ...answer, reasons, proven: reasons.length === 0 };
+    }
   }
   return answer;
 }
