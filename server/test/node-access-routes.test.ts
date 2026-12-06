@@ -88,9 +88,15 @@ test("every route of the Rust agent is in the hub route table", { skip: !hasRust
   const routes = rustRoutes();
   assert.ok(routes.length > 25, `only ${routes.length} routes found: the enumeration is broken`);
   // every method the router names is an entry of that method (the change routes, which answer every method with 403, need one entry)
-  const missing = routes.filter((r) => !listed(r, r.methods.length < 4));
+  const missing = routes.filter((r) => !NOT_FORWARDED.some((re) => re.test(r.path)) && !listed(r, r.methods.length < 4));
   assert.deepEqual(missing, [], "add these routes to AGENT_ROUTES in src/node-access.ts, with a class and a reason");
   assert.ok(routes.some((r) => r.path === "/api/jobs/:id" && r.methods.includes("DELETE")), "the scan reads a route over several lines and a method other than get and post");
+});
+
+test("both agents have the account lookup route the hub calls (POST /api/auth/lookup, not forwarded to callers)", { skip: !hasRust && "no Rust sources in this build" }, async () => {
+  const has = (rs: Found[]) => rs.some((r) => r.path === "/api/auth/lookup" && r.methods.includes("POST"));
+  assert.ok(has(rustRoutes()), "the Rust agent has no /api/auth/lookup");
+  assert.ok(has(await typescriptRoutes()), "the TypeScript agent has no /api/auth/lookup");
 });
 
 test("every entry of the route table is a route of an agent (no stale entry)", { skip: !hasRust && "no Rust sources in this build" }, async () => {
