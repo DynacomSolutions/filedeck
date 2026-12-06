@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { chromium, firefox } from 'playwright';
-import { isEnhancedContrastFailure } from './contrast.mjs';
+import { composite, contrastRatio, isEnhancedContrastFailure } from './contrast.mjs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { mkdir, writeFile } from 'node:fs/promises';
@@ -292,9 +292,9 @@ async function installFixture(page, opts = {}) {
       if (typeof body.mode === 'number' && (body.path || tracked) === tracked) fakeMode = body.mode;
       return json({ changed: 1, errors: 0 });
     }
-    if (opts.status && pathname === '/api/status') {
+    if (pathname === '/api/status') {
       const selected = url.searchParams.get('node');
-      return json({ nodes: opts.status.nodes.filter(({ node }) => !selected || node === selected) });
+      return json({ nodes: (opts.status?.nodes ?? []).filter(({ node }) => !selected || node === selected) });
     }
     if (opts.status && pathname === '/api/groups') return json({ error: 'not found' }, 404);
     if (opts.status && /\/api\/nodes\/[^/]+\/api\/v1\/disk-pressure\/stream$/.test(pathname)) {
@@ -5254,8 +5254,187 @@ async function verifyReflow(browser) {
   assert.deepEqual(failures, [], 'toolbar, view panel, shortcuts and Settings reflow');
 }
 
+async function verifyFocusTargets(browser, width, colorScheme) {
+  const phone = width === 390;
+  const viewport = { width, height: phone ? 844 : 800 };
+  const fixture = {
+    mounts: [{ mountpoint: '/', device: '/dev/root', fstype: 'ext4', alert: 'high', total: 100, used: 95, free: 5 }],
+    storageGroups: () => ({ nodes: [], unavailable: [], io: { status: 'disabled' } }),
+  };
+  const { context, page } = await openPage(browser, { viewport, colorScheme, state: appState({ props: !phone, selected: phone ? null : tracked }), fixture });
+  const failures = [];
+  const check = (pass, message) => { if (!pass) failures.push(message); };
+  const shot = (name) => page.screenshot({ path: resolve(evidenceDir, `focus-targets-${width}-${colorScheme}-${name}.png`), animations: 'disabled' });
+  const contrast = async (target, marker = false) => {
+    const sample = await target.evaluate((el, pseudo) => {
+      const styles = getComputedStyle(el, pseudo ? '::before' : null);
+      const fills = [];
+      for (let node = el; node; node = node.parentElement) fills.unshift(getComputedStyle(node).backgroundColor);
+      return { ink: pseudo ? styles.borderInlineStartColor : styles.color, fills, markerWidth: parseFloat(styles.borderInlineStartWidth) };
+    }, marker);
+    const background = sample.fills.reduce((under, fill) => `rgb(${composite(fill, under).join(',')})`, 'rgb(255,255,255)');
+    return { ratio: contrastRatio(sample.ink, background), width: sample.markerWidth };
+  };
+  const targets = async (selector, edge) => {
+    const controls = await page.locator(selector).all();
+    check(controls.length > 0, `missing ${selector}`);
+    for (const control of controls) {
+      const box = await control.boundingBox();
+      if (!box) continue;
+      check(box.width >= 43.5 && box.height >= 43.5, `${selector} is ${box.width} × ${box.height}`);
+      if (edge) {
+        const parent = await control.evaluate((el, sel) => {
+          const r = el.closest(sel).getBoundingClientRect();
+          return { left: r.left, right: r.right };
+        }, edge);
+        check(box.x >= parent.left - 1 && box.x + box.width <= parent.right + 1, `${selector} is clipped by ${edge}`);
+      }
+    }
+  };
+  const ring = async (control, name) => {
+    await page.keyboard.press('Tab');
+    await control.focus();
+    const width = await control.evaluate((el) => el.matches(':focus-visible') ? getComputedStyle(el).outlineWidth : '0px');
+    check(width === '2px', `${name} keyboard outline is ${width}`);
+  };
+  try {
+    const drawer = page.getByRole('button', { name: 'Open navigation' });
+    const panel = page.locator('[data-fp="p1"]');
+    const list = panel.locator('.fp-scroll');
+    const trackedRow = list.locator(`[data-path="${tracked}"]`);
+    await trackedRow.waitFor();
+    await targets('.fp-grip');
+    await targets('.crumbs button', '.crumbs');
+    await ring(panel.getByRole('button', { name: 'New', exact: true }), 'file toolbar');
+    if (!phone) {
+      await targets('.pv-head button', '.pv-head');
+      await targets('.sep.side-resize');
+      await targets('.fp .sep');
+      await ring(page.getByRole('button', { name: 'Keyboard shortcuts' }).first(), 'site header');
+    }
+    await shot('files');
+    if (phone) await drawer.click();
+    const badge = page.getByRole('img', { name: 'High disk usage' });
+    await badge.waitFor();
+    const badgeContrast = await contrast(badge);
+    check(badgeContrast.ratio >= 7, `rail alert contrast is ${badgeContrast.ratio.toFixed(2)}:1`);
+    const storage = page.locator('nav.side-views').getByRole('button', { name: 'Storage' });
+    check(await storage.getAttribute('aria-pressed') === 'false', 'Storage does not expose its closed state');
+    await storage.click();
+    const close = page.getByRole('button', { name: 'Close the storage view' });
+    await close.waitFor();
+    await page.getByText('Loading storage data…', { exact: true }).waitFor({ state: 'hidden' });
+    if (phone) await drawer.click();
+    check(await storage.getAttribute('aria-pressed') === 'true', 'Storage does not expose its open state');
+    const marker = await contrast(storage, true);
+    check(marker.width >= 3 && marker.ratio >= 3, `Storage state marker is ${marker.width}px at ${marker.ratio.toFixed(2)}:1`);
+    await shot('storage');
+    if (phone) await page.getByRole('button', { name: 'Close navigation' }).click();
+    if (!phone) {
+      const splitter = page.locator('.workspace > [data-group] > .sep');
+      await targets('.workspace > [data-group] > .sep');
+      check(!!await splitter.getAttribute('aria-label'), 'the panel splitter has no accessible name');
+      const modified = list.getByRole('button', { name: 'Modified' });
+      const up = list.getByRole('button', { name: /Up one folder/ });
+      await page.keyboard.press('Tab');
+      for (const control of [modified, up]) {
+        await control.focus();
+        const geometry = await control.evaluate((el) => {
+          const list = el.closest('.fp-scroll');
+          const outer = list.getBoundingClientRect();
+          const inner = el.getBoundingClientRect();
+          return { scroll: list.scrollLeft, fits: inner.left >= outer.left - 1 && inner.right <= outer.left + list.clientWidth + 1 };
+        });
+        check(geometry.fits && geometry.scroll === 0, `focus moves the list sideways or clips ${await control.textContent()}`);
+      }
+      await shot('split-focus');
+    }
+    await close.click();
+    if (phone) {
+      await page.getByRole('button', { name: 'Utilities', exact: true }).click();
+      await page.getByRole('menuitem', { name: 'Settings', exact: true }).click();
+    } else {
+      await page.getByRole('button', { name: 'Settings', exact: true }).click();
+    }
+    const settings = page.getByRole('dialog', { name: 'Settings' });
+    const closeSettings = settings.getByRole('button', { name: 'Close Settings', exact: true });
+    await settings.waitFor();
+    const helper = await contrast(settings.locator('.set-opt.on .muted').first());
+    check(helper.ratio >= 7, `selected option helper contrast is ${helper.ratio.toFixed(2)}:1`);
+    await ring(closeSettings, 'Settings header');
+    await shot('settings');
+    await closeSettings.click();
+    await trackedRow.click({ button: 'right' });
+    const danger = page.getByRole('menuitem', { name: /Move to trash|Delete permanently/ }).first();
+    await danger.waitFor();
+    const dangerContrast = await contrast(danger);
+    check(dangerContrast.ratio >= 7, `danger menu text contrast is ${dangerContrast.ratio.toFixed(2)}:1`);
+    await shot('danger');
+    await page.keyboard.press('Escape');
+    if (phone) {
+      const previewHead = panel.locator('.pv-head');
+      if (!await previewHead.isVisible()) {
+        await trackedRow.click();
+        if (!await previewHead.isVisible()) await panel.getByRole('button', { name: 'Preview in the side panel' }).click();
+      }
+      await previewHead.waitFor();
+      await targets('.pv-head button', '.pv-head');
+      await ring(panel.getByRole('button', { name: 'Close preview', exact: true }), 'preview header');
+      await shot('preview');
+    } else {
+      await targets('.colh-handle', '.fp-scroll');
+      await ring(list.getByRole('button', { name: 'Name', exact: true }), 'column header');
+    }
+  } finally {
+    await context.close();
+  }
+  assert.deepEqual(failures, []);
+}
+
+async function verifyTabletFocusTargets(browser) {
+  const { context, page } = await openPage(browser, {
+    viewport: { width: 768, height: 1024 },
+    state: appState({ props: true, selected: tracked }),
+  });
+  try {
+    const header = page.locator('.site-header__inner');
+    await header.locator('.selbar-actions').waitFor();
+    assert.ok(await header.locator('button[aria-label="Keyboard shortcuts"]').isHidden());
+    await header.getByRole('button', { name: 'Utilities', exact: true }).click({ trial: true });
+    await header.getByRole('button', { name: 'Active jobs', exact: true }).click({ trial: true });
+    await header.getByRole('button', { name: 'Clear', exact: true }).click({ trial: true });
+    await header.getByRole('button', { name: 'More selection actions' }).click({ trial: true });
+    const overlaps = await header.locator('button:visible').evaluateAll((buttons) => {
+      const bounds = buttons.map((button) => button.getBoundingClientRect()).sort((a, b) => a.left - b.left);
+      return bounds.some((box, index) => index > 0 && box.left < bounds[index - 1].right - 0.5);
+    });
+    assert.equal(overlaps, false, 'the tablet header buttons fit beside each other');
+
+    await page.locator('nav.side-views').getByRole('button', { name: 'Storage' }).click();
+    await page.getByRole('button', { name: 'Close the storage view' }).waitFor();
+    for (const selector of ['.sep.side-resize', '.workspace > [data-group] > .sep', '[data-fp="p1"] .sep']) {
+      const separator = page.locator(selector);
+      await separator.waitFor();
+      const { width, height } = await separator.boundingBox();
+      assert.ok(width >= 43.5 && height >= 43.5, `${selector} is ${width} × ${height} at 768px`);
+      await separator.click({ trial: true });
+    }
+    const files = page.locator('[data-fp="p1"]');
+    for (const name of ['Close panel', 'More actions', 'Preview in the side panel']) {
+      await files.getByRole('button', { name, exact: true }).click({ trial: true });
+    }
+    await page.screenshot({ path: resolve(evidenceDir, 'focus-targets-768-tablet.png'), animations: 'disabled' });
+  } finally {
+    await context.close();
+  }
+}
+
 const allChecks = [
   ['toolbar, view panel, shortcuts and Settings reflow', verifyReflow],
+  ...['light', 'dark'].flatMap((scheme) => [1280, 390].map((width) => [
+    `accessibility focus targets ${width}px ${scheme}`, (browser) => verifyFocusTargets(browser, width, scheme),
+  ])),
+  ['accessibility focus targets 768px tablet', verifyTabletFocusTargets],
   ['Disks panel navigation and keyboard', verifyDisksPanel],
   ['Disks panel clears data when root access ends', verifyDisksAccessChange],
   ...['light', 'dark'].flatMap((scheme) => [360, 768, 1280].map((width) => [

@@ -545,8 +545,11 @@ export function AddressBar({ node, path, active, hidden, onGo, onCrumbMenu, labe
     ro.observe(el);
     return () => ro.disconnect();
   }, [editing]);
-  const shownSegs = segs.map((sg, i) => ({ sg, i })).filter(({ i }) => i === 0 || i > folded);
-  const hiddenSegs = segs.slice(1, folded + 1);
+  const foldRoot = tight && segs.length > 1;
+  const shownSegs = segs.map((sg, i) => ({ sg, i })).filter(({ i }) =>
+    foldRoot ? i === segs.length - 1 : i === 0 || i > folded
+  );
+  const hiddenSegs = foldRoot ? segs.slice(0, -1) : segs.slice(1, folded + 1);
   const openMore = (btn: HTMLElement) => {
     if (pop?.kind === "more") return setPop(null);
     popOpener.current = btn;
@@ -607,7 +610,7 @@ export function AddressBar({ node, path, active, hidden, onGo, onCrumbMenu, labe
       <nav className={"crumbs" + (tight ? " tight" : "")} aria-label={label} ref={navRef}>
         {shownSegs.map(({ sg, i }) => (
           <span className={"crumb" + (i === segs.length - 1 ? " last" : "")} key={sg.path}>
-            {i === folded + 1 && folded > 0 && (
+            {i === (foldRoot ? segs.length - 1 : folded + 1) && hiddenSegs.length > 0 && (
               <Tip label="Show the hidden parent folders">
                 <button type="button" className={"crumb-more" + (pop?.kind === "more" ? " open" : "")} aria-label="Show hidden parent folders" aria-haspopup="menu" aria-expanded={pop?.kind === "more"} onClick={(e) => openMore(e.currentTarget)}>
                   <Ic.Ellipsis aria-hidden="true" />
