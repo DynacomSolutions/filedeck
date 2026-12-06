@@ -24,14 +24,14 @@ let n = 0;
 const folder = () => fs.mkdtempSync(path.join(work, `t${n++}-`));
 
 /** One hub pod: its switch, and the listener that answers the peer calls and the readiness probe, as the hub's metrics port and main port do. */
-async function pod(dir: string, o: { shared?: string } = {}) {
+async function pod(dir: string, o: { shared?: string; clock?: () => number } = {}) {
   const app = new Hono();
   const port = await new Promise<number>((resolve) => {
     const s = serve({ fetch: app.fetch, hostname: "127.0.0.1", port: 0 }, (i) => resolve(i.port)) as Server;
     servers.push(s);
   });
   const url = `http://127.0.0.1:${port}`;
-  const sw = new VaultSwitch({ file: path.join(dir, "vault.sqlite"), secret: KEY, peerUrl: url, log: () => undefined });
+  const sw = new VaultSwitch({ file: path.join(dir, "vault.sqlite"), secret: KEY, peerUrl: url, log: () => undefined, ...(o.clock ? { clock: o.clock } : {}) });
   switches.push(sw);
   registerPeerRoutes(app, sw);
   registerReadyz(app, sw, async () => undefined);
@@ -63,7 +63,9 @@ test("a pod that is not ready never takes the role: the old writer keeps it and 
 test("hand-over under a stream of writes on both pods: no failed write, never two writers, every write kept", async () => {
   const dir = folder();
   const a = await pod(dir);
-  const b = await pod(dir);
+  // A counting clock replaces wall time: every read adds 10 ms, so the hand-over time depends on the number of clock reads only.
+  let ticks = 0;
+  const b = await pod(dir, { clock: () => ++ticks * 10 });
   let both = 0;
   let stop = false;
   const watch = (async () => {
@@ -108,8 +110,10 @@ test("hand-over under a stream of writes on both pods: no failed write, never tw
   assert.ok(b.sw.metricLines().some((l) => l === "filedeck_vault_writer 1"));
   assert.ok(b.sw.metricLines().some((l) => l.startsWith('filedeck_vault_handoff_total{result="handed_over"} 1')));
   assert.ok(b.sw.metricLines().some((l) => l === "filedeck_vault_handoff_seconds_count 1"));
+  // One hand-over reads the clock twice (start and end), with no retry between: 10 ms by the counting clock, whatever the machine speed.
   const took = Number(b.sw.metricLines().find((l) => l.startsWith("filedeck_vault_handoff_seconds_sum "))!.split(" ")[1]);
-  assert.ok(took < 1, `the hand-over took ${took} s`);
+  assert.equal(ticks, 2, "one hand-over attempt reads the clock twice");
+  assert.ok(Math.abs(took - 0.01) < 1e-9, `the hand-over took ${took} counted seconds`);
   assert.ok(a.sw.metricLines().some((l) => l === "filedeck_vault_write_failed_total 0"));
 });
 
