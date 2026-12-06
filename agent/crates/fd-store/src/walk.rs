@@ -832,11 +832,7 @@ impl<'a> Walker<'a> {
                 path: r.path.clone(),
                 dev: r.dev,
                 tot: r.tot,
-                mount: self
-                    .mode
-                    .automatic
-                    .and_then(|fill| fill.policy.mount(&r.path))
-                    .map(|m| m.mountpoint.clone()),
+                policy: self.mounts.policy(self.policy),
             })
         } else {
             None
@@ -1464,8 +1460,7 @@ mod tests {
     use super::*;
     use crate::Options;
 
-    #[test]
-    fn a_fresh_scan_preserves_btrfs_subvolume_totals() -> Result<(), Box<dyn std::error::Error>> {
+    fn btrfs_tree() -> Result<(tempfile::TempDir, Store, Ctl), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let root = dir.path().join("root");
         fs::create_dir_all(root.join("data/projects/subvol/nested"))?;
@@ -1477,7 +1472,6 @@ mod tests {
         let root = root.to_str().ok_or("invalid root")?;
         let mut opts = Options::new(root);
         opts.mounts.table = Some(dir.path().join("mounts"));
-        let policy = FillMountPolicy::read(root, &opts.mounts, "");
         let store = Store::open(None, opts)?;
         let ctl = Ctl {
             device_at: Some(|path, dev| {
@@ -1489,6 +1483,13 @@ mod tests {
             }),
             ..Ctl::default()
         };
+        Ok((dir, store, ctl))
+    }
+
+    #[test]
+    fn a_fresh_scan_preserves_btrfs_subvolume_totals() -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, store, ctl) = btrfs_tree()?;
+        let policy = FillMountPolicy::read(&store.opts.root, &store.opts.mounts, "");
         let fill = store
             .scan_fill(
                 "/data",
@@ -1505,6 +1506,24 @@ mod tests {
         let fresh = store.scan_read("/data", &ctl, true, 0)?;
         assert_eq!(fill.res.bytes, 3);
         assert_eq!(fill.res, fresh.res);
+        Ok(())
+    }
+
+    #[test]
+    fn a_subvolume_rescan_updates_ancestors_through_the_mount_root()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, store, ctl) = btrfs_tree()?;
+        store.scan_read("/", &ctl, true, 0)?;
+        store.scan_read("/data", &ctl, true, 0)?;
+        fs::write(
+            dir.path().join("root/data/projects/subvol/nested/file"),
+            b"abcdef",
+        )?;
+        store.scan_read("/data/projects/subvol/nested", &ctl, true, 0)?;
+        for path in ["/data/projects/subvol", "/data/projects", "/data"] {
+            assert_eq!(store.get(path)?.ok_or("missing ancestor")?.tot.bytes, 6);
+        }
+        assert_eq!(store.get("/")?.ok_or("missing root")?.tot.bytes, 0);
         Ok(())
     }
 

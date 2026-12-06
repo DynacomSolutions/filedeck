@@ -665,28 +665,26 @@ impl Store {
         Ok(())
     }
 
-    /// Add the change the walk made to its start folder to the stored folders above it, up to the first other device.
+    /// Add the change to stored folders above the start folder, up to its mount root.
     fn roll_into_ancestors(
         &self,
         w: &Connection,
-        last: &Last,
+        last: &Last<'_>,
         old: &Row,
     ) -> Result<(), StoreError> {
         let mut anc: Vec<String> = Vec::new();
         let mut a = parent_of(&last.path);
-        while !a.is_empty()
-            && last
-                .mount
-                .as_ref()
-                .is_none_or(|m| crate::vpath::at_or_below(&a, m))
-        {
+        let mount = last.policy.mount(&last.path);
+        while !a.is_empty() && last.policy.mount(&a) == mount {
             let row: Option<f64> = w
                 .prepare_cached("SELECT dev FROM sizes WHERE path = ?")?
                 .query_row([&a], |r| r.get::<_, Option<f64>>(0))
                 .ok()
                 .flatten();
             if let Some(dev) = row {
-                if (dev - last.dev).abs() > f64::EPSILON {
+                if (dev - last.dev).abs() > f64::EPSILON
+                    && !last.policy.same_subvolume_mount(&a, &last.path)
+                {
                     break;
                 }
                 anc.push(a.clone());
@@ -818,16 +816,16 @@ pub(crate) struct Item {
 
 /// The start folder of a walk: its change goes to the folders above it.
 #[derive(Debug)]
-pub(crate) struct Last {
+pub(crate) struct Last<'a> {
     pub path: String,
-    pub mount: Option<String>,
+    pub policy: &'a fd_fs::FillMountPolicy,
     pub dev: f64,
     pub tot: Sums,
 }
 
 pub(crate) struct Commit<'a> {
     pub items: &'a [Item],
-    pub last: Option<&'a Last>,
+    pub last: Option<&'a Last<'a>>,
     pub walk_start: Option<(String, i64)>,
     pub walk_end: Option<String>,
     pub spine: Vec<Vec<rusqlite::types::Value>>,
