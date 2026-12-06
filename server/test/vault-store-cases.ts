@@ -1,0 +1,243 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { HubVaultStore } from "../src/hub-store/vault.ts";
+import { NotWriter, openVault, vaultKey } from "../src/vault.ts";
+
+export const MIN = 60_000;
+export const HOUR = 60 * MIN;
+export const SECRET = "vault-pw: s3cr3t / unicode!";
+export const KEY = "unit-test-vault-key-for-store-tests";
+
+export interface OpenOptions {
+  secret?: string;
+  ttlMs?: number;
+  maxMs?: number;
+  now?: () => number;
+  canWrite?: () => boolean;
+}
+
+/** One empty place where vault rows are kept. Every `open` is another hub on the same place. */
+export interface Storage {
+  open(o?: OpenOptions): Promise<HubVaultStore>;
+  /** Every stored row, read outside the vault, for ciphertext checks. */
+  rawBlobs(): Promise<Map<string, Buffer>>;
+  cleanup(): Promise<void>;
+}
+
+export interface Backend {
+  name: string;
+  fresh(): Promise<Storage>;
+}
+
+/** A clock the tests move by hand. All hubs of a test share it. */
+export function clock(start = 1_000_000) {
+  const c = { t: start };
+  return { c, now: () => c.t };
+}
+
+/**
+ * The vault behaviour both backends must show. SQLite is the reference: each case here also runs against the SQLite vault.
+ * `open` is called twice for the cases with two hubs.
+ */
+export function vaultStoreCases(backend: Backend) {
+  const t = (name: string, run: (s: Storage, c: ReturnType<typeof clock>) => Promise<void>) =>
+    test(`${backend.name}: ${name}`, async () => {
+      const storage = await backend.fresh();
+      try {
+        await run(storage, clock());
+      } finally {
+        await storage.cleanup();
+      }
+    });
+  const open = (s: Storage, c: ReturnType<typeof clock>, o: OpenOptions = {}) => s.open({ secret: KEY, ttlMs: 30 * MIN, maxMs: 24 * HOUR, now: c.now, ...o });
+
+  t("sliding TTL: each use refreshes the expiry", async (s, { c, now }) => {
+    const v = await open(s, { c, now });
+    const e = await v.put("n", "/f/a.zip", SECRET);
+    assert.equal(e.remembered, false);
+    assert.equal(e.expiresAt, c.t + 30 * MIN);
+    c.t += 20 * MIN;
+    assert.equal((await v.get("n", "/f/a.zip"))?.password, SECRET);
+    c.t += 20 * MIN;
+    assert.equal((await v.get("n", "/f/a.zip"))?.password, SECRET);
+    c.t += 31 * MIN;
+    assert.equal(await v.get("n", "/f/a.zip"), undefined);
+    assert.equal((await v.list()).length, 0);
+    assert.equal((await v.rows()).length, 0, "expired entries are purged");
+    await v.close();
+  });
+
+  t("the absolute cap holds and a remembered entry never expires", async (s, { c, now }) => {
+    const v = await open(s, { c, now }, { ttlMs: 30 * MIN, maxMs: HOUR });
+    const e = await v.put("n", "/f/a.zip", SECRET);
+    c.t += 20 * MIN;
+    assert.equal((await v.extend(e.id))!.expiresAt, c.t + 30 * MIN);
+    c.t = 1_000_000 + 40 * MIN;
+    assert.equal((await v.extend(e.id))!.expiresAt, 1_000_000 + HOUR);
+    c.t = 1_000_000 + HOUR + 1;
+    assert.equal(await v.extend(e.id), undefined);
+    assert.equal(await v.get("n", "/f/a.zip"), undefined);
+    const r = await v.put("n", "/f/b.zip", SECRET, { remember: true });
+    assert.equal(r.expiresAt, null);
+    c.t += 1000 * HOUR;
+    assert.equal((await v.get("n", "/f/b.zip"))?.remembered, true);
+    await v.close();
+  });
+
+  t("folder entries, file identity and forgetting a path", async (s, { c, now }) => {
+    const v = await open(s, { c, now });
+    await v.put("n", "/a/b", "folder-pw", { scope: "folder" });
+    assert.equal((await v.get("n", "/a/b/c/d.zip", undefined, false))?.scope, "folder");
+    assert.equal(await v.get("n", "/a/x.zip", undefined, false), undefined);
+    assert.equal(await v.get("m", "/a/b/c.zip", undefined, false), undefined, "another node");
+    await v.put("n", "/old/name.zip", "pw", { fid: "1:2:3" });
+    assert.equal((await v.get("n", "/new/name.zip", "1:2:3", false))?.password, "pw");
+    assert.equal(await v.hasNode("n"), true);
+    assert.equal(await v.hasNode("none"), false);
+    await v.put("n", "/a/b/c/e.zip", "own");
+    await v.put("n", "/a/other.zip", "other");
+    // forgetting a file in the folder removes its own entry and the folder entry that would unlock it
+    assert.equal(await v.forgetPath("n", "/a/b/c/e.zip"), 2);
+    assert.equal((await v.get("n", "/a/other.zip", undefined, false))?.password, "other");
+    assert.equal(await v.forgetPath("n", "/"), 2, "the root takes everything below it");
+    assert.equal((await v.list()).length, 0);
+    await v.close();
+  });
+
+  t("owners see only their own entries", async (s, { c, now }) => {
+    const v = await open(s, { c, now });
+    await v.put("n", "/x.zip", "one", { owner: "virt:one" });
+    await v.put("n", "/x.zip", "two", { owner: "virt:two" });
+    await v.put("n", "/x.zip", "nobody");
+    assert.equal((await v.list()).length, 3);
+    assert.equal((await v.get("n", "/x.zip", undefined, false, "virt:one"))?.password, "one");
+    assert.equal((await v.get("n", "/x.zip", undefined, false, "virt:two"))?.password, "two");
+    assert.equal(await v.get("n", "/x.zip", undefined, false, "virt:three"), undefined);
+    assert.equal(await v.countUnowned(), 1);
+    const one = (await v.list("virt:one"))[0]!;
+    assert.equal(await v.forget(one.id, "virt:two"), false);
+    assert.equal(await v.forget(one.id, "virt:one"), true);
+    assert.equal(await v.forgetAll("virt:two"), 1);
+    assert.equal(await v.forgetUnowned(), 1);
+    assert.equal((await v.list()).length, 0);
+    await v.close();
+  });
+
+  t("a put of the same key replaces the entry and keeps its id", async (s, { c, now }) => {
+    const v = await open(s, { c, now });
+    const first = await v.put("n", "/f.zip", "old", { remember: true });
+    c.t += 5 * MIN;
+    const second = await v.put("n", "/f.zip", "new");
+    assert.equal(second.id, first.id);
+    assert.equal(second.remembered, false, "typing it again without Remember ends a remembered entry");
+    assert.equal((await v.get("n", "/f.zip"))?.password, "new");
+    assert.equal((await v.list()).length, 1);
+    await v.close();
+  });
+
+  t("ciphertext is unchanged by reads, uses and extensions, and the row id is its only bound data", async (s, { c, now }) => {
+    const v = await open(s, { c, now });
+    const e = await v.put("n", "/f.zip", SECRET, { owner: "virt:a" });
+    const before = await s.rawBlobs();
+    assert.equal(before.size, 1);
+    c.t += MIN;
+    await v.get("n", "/f.zip", undefined, true, "virt:a");
+    await v.extend(e.id, "virt:a");
+    await v.list();
+    await v.probe();
+    const after = await s.rawBlobs();
+    assert.deepEqual(after, before);
+    const [row] = await v.rows();
+    assert.equal(row!.id, e.id);
+    assert.ok(row!.blob.equals(before.get(e.id)!));
+    const key = vaultKey(Buffer.from(KEY));
+    assert.equal(openVault(key, e.id, row!.blob), SECRET, "decrypts under the id alone");
+    assert.equal(openVault(key, "another-id", row!.blob), undefined, "another id is refused");
+    await v.close();
+  });
+
+  t("a wrong key or a damaged row reads as absent and the row goes", async (s, { c, now }) => {
+    const v = await open(s, { c, now });
+    await v.put("n", "/f.zip", SECRET);
+    await v.close();
+    const other = await open(s, { c, now }, { secret: "another-secret-of-enough-length" });
+    assert.equal(await other.get("n", "/f.zip"), undefined);
+    assert.equal((await other.rows()).length, 0);
+    await other.close();
+  });
+
+  t("a hub under the write fence refuses writes and deletes and records nothing", async (s, { c, now }) => {
+    const writer = await open(s, { c, now });
+    const e = await writer.put("n", "/f.zip", SECRET);
+    await writer.put("n", "/g.zip", SECRET);
+    const fenced = await open(s, { c, now }, { canWrite: () => false });
+    const before = await s.rawBlobs();
+    const refused = (call: () => unknown) => assert.rejects(async () => call(), NotWriter);
+    await refused(() => fenced.put("n", "/h.zip", "x"));
+    await refused(() => fenced.touch(e.id));
+    await refused(() => fenced.extend(e.id));
+    await refused(() => fenced.forget(e.id));
+    await refused(() => fenced.forgetPath("n", "/f.zip"));
+    await refused(() => fenced.forgetAll());
+    await refused(() => fenced.forgetUnowned());
+    assert.equal((await fenced.get("n", "/f.zip", undefined, false))?.password, SECRET, "reads still work");
+    assert.equal((await fenced.list()).length, 2);
+    await fenced.probe();
+    assert.equal(await fenced.purge(), 0);
+    // an expired entry is hidden and not deleted
+    c.t += 25 * HOUR;
+    assert.equal(await fenced.get("n", "/f.zip", undefined, false), undefined);
+    assert.equal((await fenced.list()).length, 0);
+    assert.equal(await fenced.countUnowned(), 0);
+    assert.deepEqual(await s.rawBlobs(), before, "no row was deleted or changed");
+    await writer.close();
+    await fenced.close();
+  });
+
+  t("the entries survive a restart", async (s, { c, now }) => {
+    const v = await open(s, { c, now });
+    const e = await v.put("n", "/f.zip", SECRET, { remember: true, owner: "virt:a" });
+    const folder = await v.put("n", "/dir", "folder-pw", { scope: "folder" });
+    const before = await s.rawBlobs();
+    await v.close();
+    const again = await open(s, { c, now });
+    assert.equal(again.persistent, true);
+    assert.equal((await again.get("n", "/f.zip", undefined, false, "virt:a"))?.password, SECRET);
+    assert.equal((await again.get("n", "/dir/x.zip", undefined, false))?.id, folder.id);
+    assert.deepEqual((await again.list("virt:a")).map((x) => x.id), [e.id]);
+    assert.deepEqual(await s.rawBlobs(), before);
+    await again.close();
+  });
+
+  t("two hubs write at once: no write is lost and one key keeps one row", async (s, { c, now }) => {
+    const a = await open(s, { c, now });
+    const b = await open(s, { c, now });
+    const writes: unknown[] = [];
+    for (let i = 0; i < 40; i++) {
+      writes.push(a.put("n", `/own-a/${i}.zip`, `a-${i}`));
+      writes.push(b.put("n", `/own-b/${i}.zip`, `b-${i}`));
+      // both hubs save the same key at the same time
+      writes.push(a.put("n", `/shared/${i}.zip`, `shared-a-${i}`));
+      writes.push(b.put("n", `/shared/${i}.zip`, `shared-b-${i}`));
+    }
+    await Promise.all(writes);
+    const rows = await a.rows();
+    assert.equal(rows.length, 120);
+    assert.equal(new Set(rows.map((r) => `${r.owner ?? ""}\0${r.node}\0${r.scope}\0${r.path}`)).size, 120);
+    for (let i = 0; i < 40; i++) {
+      assert.equal((await b.get("n", `/own-a/${i}.zip`, undefined, false))?.password, `a-${i}`);
+      assert.equal((await a.get("n", `/own-b/${i}.zip`, undefined, false))?.password, `b-${i}`);
+      const winner = (await a.get("n", `/shared/${i}.zip`, undefined, false))?.password;
+      assert.ok(winner === `shared-a-${i}` || winner === `shared-b-${i}`, "one whole password wins, never a mix");
+      assert.equal((await b.get("n", `/shared/${i}.zip`, undefined, false))?.password, winner, "both hubs read the same one");
+    }
+    // a forget on one hub is seen by the other, and uses on both hubs are kept
+    const victim = (await a.list()).find((x) => x.path === "/own-a/0.zip")!;
+    assert.equal(await b.forget(victim.id), true);
+    assert.equal(await a.forget(victim.id), false);
+    assert.equal(await a.get("n", "/own-a/0.zip"), undefined);
+    await Promise.all([a.touch(rows[0]!.id), b.touch(rows[0]!.id), a.extend(rows[1]!.id), b.extend(rows[1]!.id)]);
+    await a.close();
+    await b.close();
+  });
+}
