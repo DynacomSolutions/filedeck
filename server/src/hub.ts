@@ -2,8 +2,7 @@ import { GroupIO } from "./group-io.ts";
 import { LoopHealth } from "./loop-health.ts";
 import { DiskHistoryStore, DiskSampler, historyRange, readCapacities } from "./disk-history.ts";
 import { DISK_ACCESS_HEADER, DISK_HISTORY_PATH, DISKS_PATH, MOUNT_SAMPLE_HEADER } from "./disk-history-types.ts";
-import { canonicalDiskPath, DISK_ACCESS_PENDING, diskAccessSupported, diskOverview } from "./disk-overview.ts";
-import { mountInGrants } from "./grant-guard.ts";
+import { canonicalDiskPath, DISK_ACCESS_PENDING, diskAccess, diskOverview } from "./disk-overview.ts";
 import type { Mount } from "./mounts.ts";
 import { APP_VERSION } from "./version.ts";
 import { loadGroupRulesByNode } from "./group-rules.ts";
@@ -582,8 +581,8 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
 
   const diskAccessUnavailable = (c: import("hono").Context, error = DISK_ACCESS_PENDING) =>
     c.json({ error }, 503, { "Retry-After": "10", "Cache-Control": "no-store" });
-  const restrictedSystemDiskAccess = (id: Identity | undefined) =>
-    id?.kind === "sys" && !!auth && !isAdmin(cfg, auth.accounts, id);
+  const diskAccessFor = (id: Identity | undefined, node: string) =>
+    diskAccess(id?.kind === "sys" && !asRootOk(id), id?.kind === "virt" ? id.nodes[node]?.grants ?? [] : undefined);
 
   app.get(DISK_HISTORY_PATH, async (c) => {
     const { node, mount } = c.req.query();
@@ -591,16 +590,18 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     if (!node || !canonicalDiskPath(mount) || !range) return c.json({ error: "node, mount and a bounded range of up to 2000 points are required" }, 400);
     if (!nodeNames.has(node) || !mayUse(node)) return noNode(c);
     const id = currentUser();
-    if (id?.kind === "virt" && !mountInGrants(mount, id.nodes[node]!.grants)) return noAccess(c);
-    if (id?.kind === "sys" && !asRootOk(id)) {
+    if (auth && !id) return noAccess(c);
+    const access = diskAccessFor(id, node);
+    if (!access.allowsPath(mount)) return noAccess(c);
+    if (access.checkHistoryPath) {
       // Check the mount path as the caller, without a capacity probe or a scan.
       try {
         const signal = AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(8000)]);
         const res = await callNode(node, "/api/fs/stat?" + new URLSearchParams({ path: mount }), { signal });
         void res.body?.cancel().catch(() => undefined);
+        if (!access.accepts("stat", res)) return diskAccessUnavailable(c);
         if (res.status >= 500) return diskAccessUnavailable(c, "agent unavailable");
         if (!res.ok) return noAccess(c);
-        if (res.headers.get(DISK_ACCESS_HEADER) !== "1") return diskAccessUnavailable(c);
       } catch {
         return c.json({ error: "agent unreachable" }, 502);
       }
@@ -708,7 +709,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     try {
       const read = () => diskOverview(nodes, at, cfg.diskHistory, diskHistory, callNode,
         call ? AbortSignal.any([call.signal, c.req.raw.signal]) : new AbortController().signal,
-        id?.kind === "virt" ? (node) => id.nodes[node]?.grants ?? [] : id?.kind === "sys" && !asRoot ? "system" : undefined,
+        (node) => diskAccessFor(id, node),
       );
       let answer;
       if (auth) {
@@ -1230,27 +1231,22 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     if (cfg.auth && isAgentAuthPath(rest)) return c.json({ error: "not found" }, 404);
     // Apply the same administrator check to diagnostics and the change stream.
     const agentPath = normaliseAgentPath(rest)?.replace(/\/+$/, "");
-    const topConsumers = agentPath === "/api/du" && url.searchParams.getAll("topConsumers").includes("1");
-    const isStat = agentPath === "/api/fs/stat";
-    const legacyDiskRoute = nodeNames.has(node) && restrictedSystemDiskAccess(id) &&
-      agentPath === "/api/mounts" && url.searchParams.getAll("all").includes("1");
-    const systemNeedsCheck = id?.kind === "sys" && !asRootOk(id);
-    let folderStat = false;
-    if (nodeNames.has(node) && isStat && id?.kind === "virt") {
-      const { grants } = id.nodes[node]!;
-      folderStat = !mountInGrants("/", grants);
-      if (folderStat) {
-        try {
-          const paths = c.req.queries("path") ?? ["/"];
-          if (paths.some((value) => !mountInGrants("/" + cleanVirtual(value).join("/"), grants))) return noAccess(c);
-        } catch (e) {
-          if (e instanceof PathError) return noAccess(c);
-          throw e;
-        }
+    const diskRead = !nodeNames.has(node) ? undefined
+      : agentPath === "/api/mounts" ? "mounts"
+      : agentPath === "/api/fs/stat" ? "stat"
+      : agentPath === "/api/du" && url.searchParams.getAll("topConsumers").includes("1") ? "consumers"
+      : undefined;
+    if (diskRead && auth && !id) return noAccess(c);
+    const disk = diskRead ? diskAccessFor(id, node) : undefined;
+    if (disk?.folderOnly && diskRead !== "mounts") {
+      try {
+        const paths = c.req.queries("path") ?? ["/"];
+        if (paths.some((value) => !disk.allowsPath("/" + cleanVirtual(value).join("/")))) return noAccess(c);
+      } catch (e) {
+        if (e instanceof PathError) return noAccess(c);
+        throw e;
       }
     }
-    const checkDiskAccess = legacyDiskRoute || (nodeNames.has(node) &&
-      ((isStat && (systemNeedsCheck || folderStat)) || (topConsumers && (systemNeedsCheck || id?.kind === "virt"))));
     const isPressure = agentPath === DISK_PRESSURE_PATH || agentPath === DISK_PRESSURE_STREAM_PATH || agentPath === "/api/v1/pressure";
     const isChanges = agentPath === undefined || agentPath === changesPath;
     // the status routes of an account that is not an administrator go to the agent's view routes (only what the account may open); any other
@@ -1309,28 +1305,28 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
       return signal ? cuttableResponse(res, signal, done) : res;
     };
     try {
-      if (legacyDiskRoute) {
-        const signal = AbortSignal.any([init.signal!, ...(call ? [call.signal] : []), AbortSignal.timeout(8000)]);
-        if (!await diskAccessSupported(callNode, node, signal)) {
-          done();
-          return diskAccessUnavailable(c);
-        }
-      }
       if (isPasswordRoute(c.req.method, rest)) {
         // encrypted archives / PDFs: the vault supplies (and saves) the password
         const r = await proxyWithVault({ vault, owner: cfg.auth ? vaultOwner() : undefined, ownerHolds: ownerHoldsFor(currentUser()), node, target, method: c.req.method, rest, search: url.search, headers: init.headers as Headers, body: c.req.raw.body, signal: init.signal! });
         return cut(new Response(r.body, { status: r.status, headers: clean(r.headers, true) }));
       }
       const r = await target.fetch((viewRest ?? rest) + url.search, init);
-      if (checkDiskAccess && (isStat || r.ok) && r.headers.get(DISK_ACCESS_HEADER) !== "1") {
+      if (diskRead && disk && !disk.accepts(diskRead, r)) {
         void r.body?.cancel().catch(() => undefined);
         done();
         return diskAccessUnavailable(c);
       }
       const type = (r.headers.get("content-type") ?? "").toLowerCase();
-      if (c.req.method === "GET" && agentPath === "/api/mounts" && nodeNames.has(node) && r.ok && type.startsWith("application/json")) {
+      if (c.req.method === "GET" && diskRead === "mounts" && disk?.folderOnly && (!r.ok || !type.startsWith("application/json"))) {
+        void r.body?.cancel().catch(() => undefined);
+        done();
+        return c.json({ error: "mounts unavailable" }, 502);
+      }
+      if (c.req.method === "GET" && diskRead === "mounts" && r.ok && type.startsWith("application/json")) {
         const body = await r.json() as { mounts: Mount[] };
-        const mounts = body.mounts.map((m) => {
+        const rows = disk?.folderOnly ? body.mounts.filter((m) => disk.allowsPath(m.mountpoint)) : body.mounts;
+        const mounts = rows.map((m) => {
+          if (disk?.folderOnly && m.aliases) m = { ...m, aliases: m.aliases.filter((alias) => disk.allowsPath(alias.mountpoint)) };
           if (m.group) return m;
           const alert = diskHistory.alert(node, m);
           return alert ? { ...m, alert } : m;
@@ -1339,7 +1335,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
         headers.delete("content-encoding");
         headers.delete("etag");
         headers.set("cache-control", "no-store");
-        return cut(Response.json({ ...body, mounts }, { status: r.status, headers }));
+        return cut(Response.json(disk?.folderOnly ? { mounts } : { ...body, mounts }, { status: r.status, headers }));
       }
       // an answer that never ends by itself (an event stream, the change feed, the disk pressure feed): the drain ends it. Any other answer, a finite NDJSON listing
       // or search included, is left to finish.

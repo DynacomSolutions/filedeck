@@ -34,7 +34,23 @@ const QUEUE_TIMEOUT_MS = 16_000;
 const CONSUMER_BYTES = 128 * 1024;
 const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 
-type DiskAccess = "system" | ((node: string) => Grant[]);
+type DiskRead = "mounts" | "stat" | "consumers";
+
+export function diskAccess(systemNeedsCheck = false, grants?: Grant[]) {
+  const allowsPath = (path: unknown): path is string => canonicalDiskPath(path) && (!grants || mountInGrants(path, grants));
+  const folderOnly = grants !== undefined && !allowsPath("/");
+  return {
+    allowsPath,
+    folderOnly,
+    checkHistoryPath: systemNeedsCheck,
+    accepts(read: DiskRead, response: Response): boolean {
+      const needsHeader = systemNeedsCheck || (read === "stat" && folderOnly) || (read === "consumers" && grants !== undefined);
+      return !needsHeader || response.headers.get(DISK_ACCESS_HEADER) === "1";
+    },
+  };
+}
+
+type DiskAccess = ReturnType<typeof diskAccess>;
 export const DISK_ACCESS_PENDING = "agent upgrade pending";
 const consumersUnavailable = "consumers not available for this account";
 
@@ -87,19 +103,6 @@ async function boundedJSON(res: Response, limit: number, signal: AbortSignal): P
   }
 }
 
-/** The capability gates rollout compatibility. Each data response still proves access. */
-export function diskAccessSupported(call: AgentCall, node: string, signal: AbortSignal): Promise<boolean> {
-  return agentRequest(signal, async () => {
-    const res = await call(node, "/api/info", { signal });
-    if (!res.ok) {
-      cancelBody(res);
-      return false;
-    }
-    const info = await boundedJSON(res, CONSUMER_BYTES, signal) as { accessHeader?: boolean } | null;
-    return info?.accessHeader === true;
-  });
-}
-
 function cancelBody(res: Response) {
   void res.body?.cancel().catch(() => undefined);
 }
@@ -142,26 +145,19 @@ function consumerRows(rows: unknown[], parent: string, allowed: (path: string) =
 }
 
 async function readConsumers(
-  call: AgentCall, node: string, mount: Mount, signal: AbortSignal, access: DiskAccess | undefined, allowed: (path: string) => boolean,
+  call: AgentCall, node: string, mount: Mount, signal: AbortSignal, access: DiskAccess,
 ): Promise<{ consumers: DiskConsumers; error?: string }> {
   try {
     const query = new URLSearchParams({ path: mount.mountpoint, depth: "0", cachedOnly: "1", topConsumers: "1" });
     return await agentRequest(signal, async () => {
       const res = await call(node, "/api/du?" + query, { signal });
-      // The authenticated size route uses the browse worker to check each folder.
-      if (typeof access === "function" && (
-        res.status === 401 || res.status === 403 || (res.ok && res.headers.get(DISK_ACCESS_HEADER) !== "1")
-      )) {
+      if (!access.accepts("consumers", res)) {
         cancelBody(res);
-        return { consumers: unavailable, error: consumersUnavailable };
+        return { consumers: unavailable, error: access.checkHistoryPath ? DISK_ACCESS_PENDING : consumersUnavailable };
       }
       if (!res.ok || res.status === 204) {
         cancelBody(res);
         return { consumers: unavailable, ...(res.status >= 500 ? { error: "stored sizes unavailable for one or more mounts" } : {}) };
-      }
-      if (access === "system" && res.headers.get(DISK_ACCESS_HEADER) !== "1") {
-        cancelBody(res);
-        return { consumers: unavailable, error: DISK_ACCESS_PENDING };
       }
       const body = await boundedJSON(res, CONSUMER_BYTES, signal) as DiskConsumers;
       if (body?.state === "unavailable") return { consumers: unavailable, error: "stored sizes unavailable for one or more mounts" };
@@ -170,12 +166,12 @@ async function readConsumers(
           !Array.isArray(body.largestChildChildren) || body.largestChildChildren.length > 15 ||
           typeof body.truncated !== "boolean") throw new Error("invalid stored sizes answer");
       if (body.state === "not stored yet") return { consumers: { ...unavailable, state: body.state } };
-      const children = consumerRows(body.children, mount.mountpoint, allowed);
+      const children = consumerRows(body.children, mount.mountpoint, access.allowsPath);
       const largest = children[0];
       return { consumers: {
         state: body.state, children, truncated: body.truncated,
         largestChildChildren: largest && largest.path === body.children[0]?.path
-          ? consumerRows(body.largestChildChildren, largest.path, allowed) : [],
+          ? consumerRows(body.largestChildChildren, largest.path, access.allowsPath) : [],
       } };
     });
   } catch {
@@ -185,26 +181,27 @@ async function readConsumers(
 
 async function readNode(
   node: string, at: number, cfg: DiskHistoryConfig, store: DiskHistoryStore, call: AgentCall, signal: AbortSignal,
-  access: DiskAccess | undefined, rowBudget: number, historyBudget: { remaining: number },
+  access: DiskAccess, rowBudget: number, historyBudget: { remaining: number },
 ) {
   const base = {
     node, cleanup: cleanupEvents(node, at - DAY),
     ...(node === "macbook-m3-max" ? { mac: macMetrics() } : {}),
   };
   const missing = { ...base, state: "no data" as const, mounts: [] };
-  const grants = typeof access === "function" ? access(node) : undefined;
-  const allowed = (path: string) => !grants || mountInGrants(path, grants);
-  const checkAgent = access === "system";
   let mounts: Mount[];
   try {
     const result = await agentRequest(signal, async () => {
       const res = await call(node, "/api/mounts?all=1", { headers: { "accept-encoding": "identity" }, signal });
-      if (!res.ok || (checkAgent && res.headers.get(DISK_ACCESS_HEADER) !== "1")) {
+      if (!access.accepts("mounts", res)) {
         cancelBody(res);
-        return { error: res.ok ? DISK_ACCESS_PENDING : res.status >= 500 ? "agent unavailable" : "mounts unavailable" };
+        return { error: DISK_ACCESS_PENDING };
+      }
+      if (!res.ok) {
+        cancelBody(res);
+        return { error: res.status >= 500 ? "agent unavailable" : "mounts unavailable" };
       }
       const rows = readCapacities(await boundedJSON(res, DISK_OVERVIEW_BYTES, signal));
-      return { mounts: rows.filter((m) => isDataMount(m) && canonicalDiskPath(m.mountpoint) && allowed(m.mountpoint)) };
+      return { mounts: rows.filter((m) => isDataMount(m) && access.allowsPath(m.mountpoint)) };
     });
     if (!result.mounts) return { ...missing, error: result.error };
     mounts = result.mounts;
@@ -235,15 +232,15 @@ async function readNode(
       omittedMounts += limited.length - index;
       break;
     }
-    if (checkAgent) {
+    if (access.checkHistoryPath) {
       try {
         const res = await agentRequest(signal, () => call(node, "/api/fs/stat?" + new URLSearchParams({ path: mount.mountpoint }), { signal }));
         cancelBody(res);
+        if (!access.accepts("stat", res)) return { ...missing, error: DISK_ACCESS_PENDING };
         if (!res.ok) {
           if (res.status >= 500) errors.add("mount access unavailable");
           continue;
         }
-        if (res.headers.get(DISK_ACCESS_HEADER) !== "1") return { ...missing, error: DISK_ACCESS_PENDING };
       } catch {
         errors.add(signal.aborted ? "agent request timed out" : "mount access unavailable");
         continue;
@@ -252,7 +249,7 @@ async function readNode(
     const hasCapacity = !mount.unreachable && mount.total > 0;
     const percent = hasCapacity ? mount.used / mount.total * 100 : null;
     const history = histories.get(mount.mountpoint) ?? emptyHistory;
-    const result = hasCapacity ? await readConsumers(call, node, mount, signal, access, allowed) : undefined;
+    const result = hasCapacity ? await readConsumers(call, node, mount, signal, access) : undefined;
     if (result?.error === DISK_ACCESS_PENDING) return { ...missing, error: DISK_ACCESS_PENDING };
     if (result?.error) errors.add(result.error);
     const { alert, day, week } = history;
@@ -281,7 +278,7 @@ async function readNode(
 }
 
 export async function diskOverview(
-  nodes: readonly string[], at: number, cfg: DiskHistoryConfig, store: DiskHistoryStore, call: AgentCall, signal: AbortSignal, access?: DiskAccess,
+  nodes: readonly string[], at: number, cfg: DiskHistoryConfig, store: DiskHistoryStore, call: AgentCall, signal: AbortSignal, accessOf: (node: string) => DiskAccess = () => diskAccess(),
 ) {
   // Reserve space for the envelope and each node's status, errors and omission count.
   const selected: string[] = [];
@@ -307,7 +304,7 @@ export async function diskOverview(
         const timer = setTimeout(() => timeout.abort(), NODE_TIMEOUT_MS);
         try {
           results[i] = await readNode(selected[i]!, at, cfg, store, call,
-            AbortSignal.any([signal, timeout.signal]), access, rowBudget, historyBudget);
+            AbortSignal.any([signal, timeout.signal]), accessOf(selected[i]!), rowBudget, historyBudget);
         } finally {
           clearTimeout(timer);
         }
