@@ -183,7 +183,10 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
     if (!current()) return denied();
     const read = claim && workers?.startRootRead(claim);
     try {
-      if (claim?.kind === "virt") await workers?.checkRunAs(claim);
+      if (claim?.kind === "virt") {
+        if (!workers || typeof claim.runAsAttestation !== "string") return denied();
+        await workers.checkRunAs(claim);
+      }
       const report = await cleanupRecent(root, cfg.node, new URL(c.req.url).searchParams, undefined, undefined, read?.signal);
       if (read?.signal.aborted || !current()) return denied();
       if ("error" in report) return c.json(report, 400);

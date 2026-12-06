@@ -358,8 +358,14 @@ test("the agent requires the normal credentials and reads only fixed paths", asy
   assert.equal((await app.request(CLEANUP_RECENT_PATH + "?limit=0", { headers })).status, 400);
 
   await fixture(root, LOG);
-  for (const grants of [[{ path: "/team/a", write: true }], [], [{ path: "/", write: false }]]) {
-    headers[USER_HEADER] = signClaim({ kind: "virt", name: "reader", runAs: "alice", grants, epoch: 1, iat: Date.now() }, AGENT_TOKEN);
+  let runAsAttestation: string | undefined;
+  for (const grants of [[{ path: "/", write: false }], [{ path: "/team/a", write: true }], []]) {
+    if (grants[0]?.path === "/") {
+      headers[USER_HEADER] = signClaim({ kind: "virt", name: "reader", runAs: "alice", grants, epoch: 1, iat: Date.now(), runAsAttestation: null }, AGENT_TOKEN);
+      runAsAttestation = (await app.request(url, { headers })).headers.get(RUN_AS_HEADER) ?? undefined;
+      assert.ok(runAsAttestation);
+    }
+    headers[USER_HEADER] = signClaim({ kind: "virt", name: "reader", runAs: "alice", grants, epoch: 1, iat: Date.now(), runAsAttestation }, AGENT_TOKEN);
     const response = await app.request(url, { headers });
     if (grants[0]?.path === "/") {
       assert.equal(response.status, 200);
@@ -381,20 +387,23 @@ test("agent cleanup requires a current local account for a whole-node virtual gr
   const app = createAgent(loadConfig({ FILEDECK_ROOT: root, FILEDECK_NODE: "fixture", FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: AGENT_TOKEN }),
     () => {}, { accounts: fakeResolver(local) });
   t.after(() => (app as unknown as { close(): Promise<void> }).close());
-  const headers = {
-    authorization: `Bearer ${AGENT_TOKEN}`,
-    [USER_HEADER]: signClaim({ kind: "virt", name: "reader", runAs: "alice", grants: [{ path: "/", write: false }], epoch: 1, iat: Date.now() }, AGENT_TOKEN),
-  };
-  const request = () => app.request(CLEANUP_RECENT_PATH, { headers });
-  assert.equal((await request()).status, 403);
+  const request = (runAsAttestation: string | null) => app.request(CLEANUP_RECENT_PATH, {
+    headers: {
+      authorization: `Bearer ${AGENT_TOKEN}`,
+      [USER_HEADER]: signClaim({ kind: "virt", name: "reader", runAs: "alice", grants: [{ path: "/", write: false }], epoch: 1, iat: Date.now(), runAsAttestation }, AGENT_TOKEN),
+    },
+  });
+  assert.equal((await request(null)).status, 403);
   local.alice = { uid: 1001 };
-  assert.equal((await request()).status, 200);
+  const binding = (await request(null)).headers.get(RUN_AS_HEADER);
+  assert.ok(binding);
+  assert.equal((await request(binding)).status, 200);
   local.alice = { uid: 1002 };
-  assert.equal((await request()).status, 403);
+  assert.equal((await request(binding)).status, 403);
   local.alice = { uid: 0 };
-  assert.equal((await request()).status, 403);
+  assert.equal((await request(binding)).status, 403);
   delete local.alice;
-  assert.equal((await request()).status, 403);
+  assert.equal((await request(binding)).status, 403);
 });
 
 test("agent cleanup keeps the bound UID across cache eviction and agent restart", async (t) => {
@@ -414,7 +423,7 @@ test("agent cleanup keeps the bound UID across cache eviction and agent restart"
       [USER_HEADER]: signClaim(claim, AGENT_TOKEN),
     },
   });
-  const reader = (epoch: number, runAsAttestation: string | null, route?: string) => request({
+  const reader = (epoch: number, runAsAttestation: string | null | undefined, route?: string) => request({
     kind: "virt", name: "reader", runAs: "alice", grants: [{ path: "/", write: false }], epoch, iat: now, runAsAttestation,
   }, route);
   const bind = async (epoch: number, route?: string) => {
@@ -437,6 +446,7 @@ test("agent cleanup keeps the bound UID across cache eviction and agent restart"
     assert.equal((await request({ kind: "sys", name: `other-${i}`, epoch: 1, iat: now })).status, 403);
   }
   local.alice.uid = 1002;
+  assert.equal((await reader(1, undefined)).status, 403, "an older hub cannot bypass the saved UID");
   assert.equal((await reader(1, binding)).status, 403);
   await close();
   app = start();
@@ -461,12 +471,14 @@ test("agent cleanup stops a read when a newer claim epoch arrives", { timeout: 5
   const app = createAgent(loadConfig({ FILEDECK_ROOT: root, FILEDECK_NODE: "fixture", FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: AGENT_TOKEN }),
     () => {}, { accounts: fakeResolver({ alice: {} }) });
   t.after(() => (app as unknown as { close(): Promise<void> }).close());
-  const request = (url: string, epoch: number) => app.request(url, {
+  const request = (url: string, epoch: number, runAsAttestation?: string | null) => app.request(url, {
     headers: {
       authorization: `Bearer ${AGENT_TOKEN}`,
-      [USER_HEADER]: signClaim({ kind: "virt", name: "reader", runAs: "alice", grants: [{ path: "/", write: false }], epoch, iat: Date.now() }, AGENT_TOKEN),
+      [USER_HEADER]: signClaim({ kind: "virt", name: "reader", runAs: "alice", grants: [{ path: "/", write: false }], epoch, iat: Date.now(), runAsAttestation }, AGENT_TOKEN),
     },
   });
+  const binding = (await request(CLEANUP_RECENT_PATH, 1, null)).headers.get(RUN_AS_HEADER);
+  assert.ok(binding);
 
   let opened!: () => void;
   let resume!: () => void;
@@ -484,7 +496,7 @@ test("agent cleanup stops a read when a newer claim epoch arrives", { timeout: 5
     }
     return open(...args);
   });
-  const reading = request(CLEANUP_RECENT_PATH + "?sinceMs=0", 1);
+  const reading = request(CLEANUP_RECENT_PATH + "?sinceMs=0", 1, binding);
   try {
     await opening;
     assert.equal((await request("/api/info", 2)).status, 200);
