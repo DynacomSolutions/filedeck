@@ -1,9 +1,10 @@
 import { hubToken, hubUrl } from "./cli-auth.ts";
-import { DISK_HISTORY_PATH, DAY, MAX_HISTORY_POINTS } from "./disk-history-types.ts";
+import { DISK_HISTORY_PATH, DISKS_PATH, DAY, MAX_HISTORY_POINTS } from "./disk-history-types.ts";
+import type { diskOverview } from "./disk-overview.ts";
 import { DEFAULT_HUB, type RunIo } from "./du-cli.ts";
 import type { Mount } from "./mounts.ts";
 
-export const DISKS_USAGE = "       filedeck disks [--json] [--since 24h] [node]";
+export const DISKS_USAGE = "       filedeck disks [--json] [--since 24h | --overview] [node]";
 
 export function parseDisks(args: string[]) {
   let json = false;
@@ -39,7 +40,8 @@ type DiskRow = {
 };
 
 export async function runDisks(args: string[], env: NodeJS.ProcessEnv, io: RunIo): Promise<number> {
-  const options = parseDisks(args);
+  const overview = args.includes("--overview");
+  const options = overview && args.includes("--since") ? undefined : parseDisks(args.filter((arg) => arg !== "--overview"));
   if (!options || args.includes("--help")) {
     io[args.includes("--help") ? "out" : "err"](`${DISKS_USAGE}\n`);
     return args.includes("--help") ? 0 : 2;
@@ -62,6 +64,30 @@ export async function runDisks(args: string[], env: NodeJS.ProcessEnv, io: RunIo
     }
     return await r.json() as T;
   };
+  if (overview) {
+    try {
+      const { at, nodes, omittedNodes } = await get<Awaited<ReturnType<typeof diskOverview>>>(DISKS_PATH);
+      if (omittedNodes) io.err(`filedeck disks: the hub omitted ${omittedNodes} ${omittedNodes === 1 ? "node" : "nodes"}\n`);
+      const selected = options.node === undefined ? nodes : nodes.filter(({ node }) => node === options.node);
+      if (options.node !== undefined && !selected.length) {
+        if (omittedNodes) {
+          const available = await get<{ nodes: { name: string }[] }>("/api/nodes");
+          if (available.nodes.some(({ name }) => name === options.node)) {
+            throw new Error(`node ${options.node} was omitted from the overview`);
+          }
+        }
+        throw new Error("unknown node");
+      }
+      io.out(JSON.stringify({ at, nodes: selected, ...(omittedNodes ? { omittedNodes } : {}) }, null, 2) + "\n");
+      const incomplete = selected.some(({ error, omittedMounts, mounts }) =>
+        error || omittedMounts || mounts.some(({ consumers }) => consumers.truncated),
+      );
+      return omittedNodes || incomplete ? 1 : 0;
+    } catch (e) {
+      io.err(`filedeck disks: ${(e as Error).message}\n`);
+      return 1;
+    }
+  }
   const rows: DiskRow[] = [];
   let failed = false;
   const until = io.now();
