@@ -6,7 +6,7 @@ A signed-in account or a configured API token with the `fs-read` scope can use t
 
 ## Rollout
 
-Upgrade the agents first, then the hub. Only the agent's response header `x-filedeck-disk-access: 1` confirms a Unix permission check.
+Upgrade the agents first, then the hub. Only the agent's response header `x-filedeck-disk-access: 1` confirms that the agent applied the caller's access rules.
 The hub removes any copy from the client request. Agents can supply the header even if their `/api/info` response lacks the `accessHeader` flag.
 
 | Account | Success with header `1` | Bearer-only reply, any status | Reply with another header value | Error with header `1` |
@@ -42,10 +42,28 @@ A mount response with an error gives a folder-only account a generic 502. The ov
 |---|---|
 | `GET /api/v1/disk-pressure`, `GET /api/v1/disk-pressure/stream`, `GET /api/v1/disk-pressure/nodes` and the node proxy forms | Sign-in off and administrators use the full diagnostics routes. Other signed-in accounts use the agent's view routes. |
 | Node proxy `GET /api/v1/pressure` | Uses the same full or limited diagnostics view. |
-| `GET /api/groups` | The hub sends a signed full or limited view claim. |
-| Node proxy `GET /api/groups` | With sign-in on, the agent requires a group view claim. The generic proxy does not send one. |
 
-The disk access header does not select the diagnostics or group views. See [Disk pressure](disk-pressure.md).
+The diagnostics use their own view routes. See [Disk pressure](disk-pressure.md).
+
+### Routes that return storage group paths
+
+| Hub route or caller | How it gets group paths |
+|---|---|
+| `GET /api/groups` and `GET /api/groups?node=<node>` | Sends a signed claim for the required view. If any requested agent replies without the required header, the hub returns retryable 503 for the full request. |
+| `GET /api/nodes/:node/api/groups` | Sends a signed `storageView` claim when the caller needs a restricted view. The hub checks the header before forwarding the status or body. |
+| `GET /api/dot-nodes/@./api/groups` and `GET /api/dot-nodes/@../api/groups` | Use the same node proxy handler and checks. |
+| MCP `filedeck_storage_groups` | Calls `GET /api/groups` under the MCP account after it checks the grant for the requested nodes. |
+| Groups API token | Uses the account's access rules through `GET /api/groups`. The hub omits group paths, and the token cannot use the node proxy for groups. |
+
+| Account | Agent replies with `1` | Bearer-only reply or any other header value |
+|---|---|---|
+| Sign-in off, Act as root on, or a virtual administrator with a grant for `/` | The hub requests the full view on the aggregate route. The direct proxy uses the agent's normal routes. | Same. The direct proxy preserves the agent status. An agent with sign-in on refuses direct full-view calls without a group claim. |
+| System account with Act as root off, including administrators | The hub uses the agent's restricted view. | The hub returns `agent upgrade pending` with status 503 and `Retry-After: 10`. |
+| Folder-only virtual account, including administrators, or any non-admin virtual account | The hub uses the restricted view. The agent uses the account's own worker and grant. | The hub returns the same retryable 503. |
+| Identity pending or unknown | The sign-in gate refuses the request. | Same. |
+
+The TypeScript agent sends the group header after it applies the restricted view. A full report or a failure before the filter finishes carries no confirmation.
+The Rust agent cannot confirm the account's permissions. Its restricted group replies carry no confirmation, so the hub gives a retryable 503.
 
 ## Response
 

@@ -1,3 +1,4 @@
+import { DISK_ACCESS_HEADER } from "./disk-history-types.ts";
 import type { Context } from "hono";
 import type { SizeAccess } from "./props.ts";
 import type { AgentGroups } from "./group-agent.ts";
@@ -110,5 +111,5 @@ export async function groupsAnswer(
   const report = await o.read();
   const headers = { "cache-control": "no-store" };
   if (!o.auth || claim?.storageGroups === true) return c.json(withGroupPaths(report, o.rules), 200, headers);
-  return c.json(await restrictGroups(report, o.rules, mayOpenFor(c, o.access)), 200, headers);
+  return c.json(await restrictGroups(report, o.rules, mayOpenFor(c, o.access)), 200, { ...headers, [DISK_ACCESS_HEADER]: "1" });
 }

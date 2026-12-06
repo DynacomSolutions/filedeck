@@ -34,17 +34,20 @@ const QUEUE_TIMEOUT_MS = 16_000;
 const CONSUMER_BYTES = 128 * 1024;
 const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 
-type DiskRead = "mounts" | "stat" | "consumers";
+type DiskRead = "mounts" | "stat" | "consumers" | "groups";
 
-export function diskAccess(systemNeedsCheck = false, grants?: Grant[]) {
+export function diskAccess(systemNeedsCheck = false, grants?: Grant[], restrictGroups = false) {
   const allowsPath = (path: unknown): path is string => canonicalDiskPath(path) && (!grants || mountInGrants(path, grants));
   const folderOnly = grants !== undefined && !allowsPath("/");
+  const checkGroupView = systemNeedsCheck || folderOnly || restrictGroups;
   return {
     allowsPath,
     folderOnly,
     checkHistoryPath: systemNeedsCheck,
+    checkGroupView,
     accepts(read: DiskRead, response: Response): boolean {
-      const needsHeader = systemNeedsCheck || (read === "stat" && folderOnly) || (read === "consumers" && grants !== undefined);
+      const needsHeader = systemNeedsCheck || (read === "stat" && folderOnly)
+        || (read === "consumers" && grants !== undefined) || (read === "groups" && checkGroupView);
       return !needsHeader || response.headers.get(DISK_ACCESS_HEADER) === "1";
     },
   };

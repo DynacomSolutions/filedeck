@@ -581,8 +581,10 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
 
   const diskAccessUnavailable = (c: import("hono").Context, error = DISK_ACCESS_PENDING) =>
     c.json({ error }, 503, { "Retry-After": "10", "Cache-Control": "no-store" });
-  const diskAccessFor = (id: Identity | undefined, node: string) =>
-    diskAccess(id?.kind === "sys" && !asRootOk(id), id?.kind === "virt" ? id.nodes[node]?.grants ?? [] : undefined);
+  const diskAccessFor = (id: Identity | undefined, node: string, restrictGroups = false) =>
+    diskAccess(id?.kind === "sys" && !asRootOk(id), id?.kind === "virt" ? id.nodes[node]?.grants ?? [] : undefined, restrictGroups);
+  const groupAccessFor = (id: Identity | undefined, node: string) =>
+    diskAccessFor(id, node, !!auth && !isAdmin(cfg, auth.accounts, id));
 
   app.get(DISK_HISTORY_PATH, async (c) => {
     const { node, mount } = c.req.query();
@@ -610,18 +612,21 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
   });
 
   app.get("/api/groups", async (c) => {
-    // An administrator, the read-only token and sign-in off get every group. Any other account gets what it may open on the nodes it may
-    // use: each agent filters by the account's own folders (group-access.ts), so no name or path of another folder leaves a machine.
-    if (auth && !currentUser()) return c.json({ error: "administrators only" }, 403); // (a call with no account behind it: as before)
-    const full = !auth || isAdmin(cfg, auth.accounts, currentUser());
+    const id = currentUser();
+    if (auth && !id) return c.json({ error: "administrators only" }, 403);
     const name = c.req.query("node");
     const visible = cfg.nodes.filter((n) => mayUse(n.name));
     const targets = name === undefined ? visible : visible.filter((n) => n.name === name);
     if (name !== undefined && !targets.length) return c.json({ error: "unknown node" }, 404);
     const signal = AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(8000)]);
-    const replies = await Promise.all(targets.map(async (n): Promise<AgentGroups | null> => {
+    const replies = await Promise.all(targets.map(async (n): Promise<AgentGroups | null | false> => {
+      const access = groupAccessFor(id, n.name);
       try {
-        const res = await agentCall(n, "/api/groups", { signal }, full ? true : "view");
+        const res = await agentCall(n, "/api/groups", { signal }, access.checkGroupView ? "view" : true);
+        if (!access.accepts("groups", res)) {
+          void res.body?.cancel().catch(() => undefined);
+          return false;
+        }
         if (!res.ok) {
           await res.body?.cancel();
           return null;
@@ -633,9 +638,10 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
         return null;
       }
     }));
-    const nodes = replies.filter((n): n is AgentGroups => n !== null);
+    if (replies.includes(false)) return diskAccessUnavailable(c);
+    const nodes = replies.filter((n): n is AgentGroups => !!n);
     const unavailable = targets.filter((_, i) => replies[i] === null).map((n) => n.name);
-    return c.json(await groupIO.join(nodes, unavailable, c.get("storageSizesOnly")), 200);
+    return c.json(await groupIO.join(nodes, unavailable, c.get("storageSizesOnly")), 200, { "Cache-Control": "no-store" });
   });
 
   if (shareTokens) registerShareTokens(app, shareTokens, sessionKeyOf, (node) =>
@@ -1232,13 +1238,14 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     // Apply the same administrator check to diagnostics and the change stream.
     const agentPath = normaliseAgentPath(rest)?.replace(/\/+$/, "");
     const diskRead = !nodeNames.has(node) ? undefined
+      : agentPath === "/api/groups" ? "groups"
       : agentPath === "/api/mounts" ? "mounts"
       : agentPath === "/api/fs/stat" ? "stat"
       : agentPath === "/api/du" && url.searchParams.getAll("topConsumers").includes("1") ? "consumers"
       : undefined;
     if (diskRead && auth && !id) return noAccess(c);
-    const disk = diskRead ? diskAccessFor(id, node) : undefined;
-    if (disk?.folderOnly && diskRead !== "mounts") {
+    const disk = diskRead === "groups" ? groupAccessFor(id, node) : diskRead ? diskAccessFor(id, node) : undefined;
+    if (disk?.folderOnly && (diskRead === "stat" || diskRead === "consumers")) {
       try {
         const paths = c.req.queries("path") ?? ["/"];
         if (paths.some((value) => !disk.allowsPath("/" + cleanVirtual(value).join("/")))) return noAccess(c);
@@ -1293,7 +1300,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     const shareRead = shared && shareTokens?.startRead(shared);
     if (shared && !shareRead) return inactiveShare(c);
     const call = startCall(startsAgentJob(c.req.method, rest));
-    const sendTo = viewRest ? viewAgents.get(node)! : base;
+    const sendTo = viewRest || (diskRead === "groups" && disk?.checkGroupView) ? viewAgents.get(node)! : base;
     const target = call ? cuttableTarget(sendTo, call.signal) : sendTo;
     if (shareRead) init.signal = AbortSignal.any([init.signal!, shareRead.signal]);
     const done = () => {
