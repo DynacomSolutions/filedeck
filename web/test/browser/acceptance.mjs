@@ -4172,6 +4172,10 @@ async function verifyJobsStatus(browser) {
       await page.reload();
       await panel('storage').getByRole('tab', { name: 'Disk pressure', selected: true }).waitFor();
       assert.equal(await page.locator('.side-views button').count(), 1, 'Storage is the only view in the left rail');
+      await page.route('**/api/v1/disk-pressure/nodes', (route) => route.fulfill({ status: 503, json: { error: 'Disk pressure unavailable' } }));
+      await page.reload();
+      await panel('storage').getByRole('alert').filter({ hasText: 'The summary is unavailable (HTTP 503)' }).waitFor();
+      await page.unroute('**/api/v1/disk-pressure/nodes');
 
       // the old status addresses go into the app, with the panel open and the node and filters kept
       const landings = [

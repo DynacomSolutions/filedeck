@@ -67,7 +67,9 @@ export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFold
   const missing = !!devices && !!view.node && !selected;
   const waitingForNode = !!view.node && devices === undefined;
   useEffect(() => {
-    if (focusKey > 0) heading.current?.focus({ preventScroll: true });
+    if (focusKey > 0 && section.current?.classList.contains("active")) {
+      heading.current?.focus({ preventScroll: true });
+    }
   }, [focusKey]);
   const tab = view.kind === "storage" && view.tab === "disk" ? "disk" : "map";
   const tabIds = (id: string) => ({ tab: `${leaf.id}-tab-${id}`, panel: `${leaf.id}-tabpanel` });
