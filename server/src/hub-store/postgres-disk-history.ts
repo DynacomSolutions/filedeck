@@ -28,18 +28,39 @@ class Fenced extends Error {
 export interface SessionLockOptions {
   /** Time between tries to take the lock, and between checks of a held lock. */
   retryMs?: number;
+  /**
+   * The server ends a lock session that stays silent this long. A live holder pings every retryMs, so only a dead or frozen
+   * holder reaches it. It bounds the takeover time when a node loses power and no FIN or RST ever reaches Postgres.
+   * Default: the larger of 3 x retryMs and 15 s.
+   */
+  idleTimeoutMs?: number;
+  /** The longest time one write transaction may run before the lock connection is dropped. Default 60 s. */
+  writeTimeoutMs?: number;
+  /** False while a durable write fence holds this hub read-only. A fenced hub never holds the lock. */
+  allowed?: () => boolean;
   log?: (error: Error) => void;
 }
 
 /**
  * A session-level advisory lock held by one dedicated connection. The server drops the lock when this connection ends,
  * so a dead hub never blocks the other one. The holder runs its writes on this same connection: after a loss, no write can follow.
+ *
+ * The connection must be a session, not a transaction-pooled one: a pooler in transaction mode moves each statement to any
+ * server connection and the lock then belongs to a random one. The ping compares the backend pid and drops the session when it changes.
+ *
+ * A dead holder: a TCP keep-alive on the client ends only the client's own view. The server side of a silent link can stay up for
+ * about 2 h 11 min (Linux defaults), so the lock session sets idle_session_timeout and idle_in_transaction_session_timeout.
+ * Postgres then ends a session that missed its pings, even behind a session-mode pooler.
  */
 export class PostgresSessionLock {
   readonly #connection: PostgresConnection;
   readonly #key: number;
   readonly #retryMs: number;
   readonly #log: (error: Error) => void;
+  readonly #idleTimeoutMs: number;
+  readonly #writeTimeoutMs: number;
+  readonly #allowed: () => boolean;
+  #pid?: number;
   #client?: pg.Client;
   #held = false;
   #takeovers = 0;
@@ -53,6 +74,9 @@ export class PostgresSessionLock {
     this.#key = key;
     this.#retryMs = options.retryMs ?? 5000;
     this.#log = options.log ?? ((error) => console.error(error.message));
+    this.#idleTimeoutMs = options.idleTimeoutMs ?? Math.max(this.#retryMs * 3, 15_000);
+    this.#writeTimeoutMs = options.writeTimeoutMs ?? 60_000;
+    this.#allowed = options.allowed ?? (() => true);
   }
 
   get held(): boolean { return this.#held; }
@@ -72,7 +96,7 @@ export class PostgresSessionLock {
     if (client && this.#held) {
       // Release at once, so the other hub takes over without waiting for the connection to close.
       try {
-        await client.query("SELECT pg_advisory_unlock($1::bigint)", [this.#key]);
+        await this.#bounded(client.query("SELECT pg_advisory_unlock($1::bigint)", [this.#key]));
       } catch { /* The connection closes next and the server drops the lock. */ }
     }
     this.#held = false;
@@ -90,7 +114,7 @@ export class PostgresSessionLock {
           return Array.isArray(result) ? (result.at(-1) ?? { rows: [], rowCount: null }) : result;
         },
       };
-      try {
+      const attempt = async () => {
         await tx.query("BEGIN");
         const { rows } = await tx.query<{ held: boolean }>(`
           SELECT EXISTS (
@@ -101,14 +125,20 @@ export class PostgresSessionLock {
         const result = await work(tx);
         await tx.query("COMMIT");
         return result;
+      };
+      try {
+        // A write on a dead path must not hang: on a timeout the connection is dropped, which rolls back and releases the lock.
+        return await this.#bounded(attempt(), this.#writeTimeoutMs, () => this.#drop());
       } catch (error) {
         try {
-          await client.query("ROLLBACK");
+          await this.#bounded(client.query("ROLLBACK"));
         } catch {
           // The connection is unusable. Dropping it also drops the lock.
           this.#drop();
         }
         if (error instanceof NotHeld) this.#held = false;
+        // A read-only or privilege failure (classes 25 and 42) will repeat: leave the lock for the other hub.
+        if (/^(25|42)/.test(String((error as { code?: unknown } | null)?.code ?? ""))) this.#drop();
         throw error instanceof NotHeld || error instanceof Fenced ? error : sanitized(error);
       }
     });
@@ -141,6 +171,11 @@ export class PostgresSessionLock {
 
   async #step() {
     if (!this.#running) return;
+    // A fenced hub keeps no lock and takes none: the other hub samples.
+    if (!this.#allowed()) {
+      this.#drop();
+      return;
+    }
     if (!this.#client) {
       const options = this.#connection.poolOptions();
       // Keep the startup parameters the pool uses: the pooler accepts these. Keep-alive lets a silent network drop end the session.
@@ -151,31 +186,48 @@ export class PostgresSessionLock {
           this.#drop();
         }
       });
-      await client.connect();
+      await this.#bounded(client.connect(), undefined, () => this.#destroy(client));
       if (!this.#running) {
         await client.end().catch(() => {});
         return;
       }
       this.#client = client;
+      try {
+        // Settings of this session only. The server ends a session that goes silent, so a dead holder cannot keep the lock.
+        const ms = String(Math.max(1, Math.floor(this.#idleTimeoutMs)));
+        await this.#bounded(client.query(
+          "SELECT set_config('idle_session_timeout', $1, false), set_config('idle_in_transaction_session_timeout', $1, false)", [`${ms}ms`]));
+      } catch (error) {
+        // Without the timeouts a dead holder could block sampling for hours: fail closed.
+        this.#drop();
+        throw error;
+      }
     }
     const client = this.#client;
     if (!this.#held) {
-      const { rows } = await this.#bounded(client.query<{ ok: boolean }>("SELECT pg_try_advisory_lock($1::bigint) AS ok", [this.#key]));
+      const { rows } = await this.#bounded(client.query<{ ok: boolean; pid: number }>(
+        "SELECT pg_try_advisory_lock($1::bigint) AS ok, pg_backend_pid() AS pid", [this.#key]));
       if (rows[0]?.ok === true) {
         this.#held = true;
+        this.#pid = rows[0].pid;
         this.#takeovers++;
       }
     } else {
-      await this.#bounded(client.query("SELECT 1"));
+      // This ping also keeps the session out of the idle timeout. A new backend pid means a transaction-mode pooler: drop the lock.
+      const { rows } = await this.#bounded(client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid"));
+      if (rows[0]?.pid !== this.#pid) {
+        this.#drop();
+        throw new Error("The pooler must use session pooling for the disk sampler lock");
+      }
     }
   }
 
-  async #bounded<T>(query: Promise<T>): Promise<T> {
+  async #bounded<T>(query: Promise<T>, ms = Math.max(this.#retryMs * 3, 10_000), onTimeout?: () => void): Promise<T> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       return await Promise.race([
         query,
-        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("timeout")), Math.max(this.#retryMs * 3, 10_000)); }),
+        new Promise<never>((_, reject) => { timer = setTimeout(() => { onTimeout?.(); reject(new Error("timeout")); }, ms); }),
       ]);
     } finally {
       clearTimeout(timer);
@@ -186,7 +238,10 @@ export class PostgresSessionLock {
     const client = this.#client;
     this.#client = undefined;
     this.#held = false;
-    if (!client) return;
+    if (client) this.#destroy(client);
+  }
+
+  #destroy(client: pg.Client) {
     client.on("error", () => {});
     // Destroy the socket first: a graceful end waits for a server that may never answer.
     (client as unknown as { connection?: { stream?: { destroy(): void } } }).connection?.stream?.destroy();
@@ -218,7 +273,7 @@ export class PostgresDiskHistoryStore implements HubDiskHistoryStore {
     this.#db = o.database;
     this.#cfg = o.cfg;
     this.#writable = o.writable ?? (() => true);
-    this.#lock = new PostgresSessionLock(o.connection, DISK_CYCLE_LOCK, o.lock);
+    this.#lock = new PostgresSessionLock(o.connection, DISK_CYCLE_LOCK, { allowed: this.#writable, ...o.lock });
   }
 
   /** Start taking part in the sampler election. */

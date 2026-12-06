@@ -37,11 +37,11 @@ test("Postgres disk history: advisory-lock sampler on the store contract", {
   pools.push(runtime);
 
   // Each store is one hub: its own pool and its own lock connection.
-  const hub = (options: { writable?: () => boolean; config?: typeof cfg } = {}) => {
+  const hub = (options: { writable?: () => boolean; config?: typeof cfg; lock?: { retryMs?: number; idleTimeoutMs?: number } } = {}) => {
     const database = createPostgresDatabase(connection);
     pools.push(database);
     const store = new PostgresDiskHistoryStore({
-      database, connection, cfg: options.config ?? cfg, writable: options.writable, lock: { retryMs: RETRY, log: () => {} },
+      database, connection, cfg: options.config ?? cfg, writable: options.writable, lock: { retryMs: RETRY, ...options.lock, log: () => {} },
     });
     stores.push(store);
     return store;
@@ -218,6 +218,41 @@ test("Postgres disk history: advisory-lock sampler on the store contract", {
     assert.equal(await running, false);
     assert.equal(await count("disk_sample"), 1);
     assert.equal((await runtime.query<{ used: string }>("SELECT used FROM filedeck.disk_sample")).rows[0]!.used, "80");
+    await reset();
+  });
+
+  await t.test("a silent holder session ends by the idle timeout and the other hub takes over without a terminate", async () => {
+    // The first hub pings only every 60 s, like a frozen holder. The server ends its session after 600 ms of silence.
+    const frozen = hub({ lock: { retryMs: 60_000, idleTimeoutMs: 600 } });
+    frozen.activate();
+    await until(() => frozen.leadership().held);
+    const other = hub();
+    other.activate();
+    const started = Date.now();
+    await until(() => other.leadership().held, 4000);
+    assert.ok(Date.now() - started < 4000);
+    assert.equal(other.leadership().takeovers, 1);
+    assert.equal((await holderPids()).length, 1);
+    // The ended session is seen as lost and the frozen hub writes nothing.
+    assert.equal(await frozen.sampleCycle(THEN, async () => one(1)), false);
+    assert.equal(await count("disk_sample"), 0);
+    await reset();
+  });
+
+  await t.test("a fenced hub does not take the lock and releases a held one", async () => {
+    let writable = true;
+    const a = hub({ writable: () => writable });
+    a.activate();
+    await until(() => a.leadership().held);
+    writable = false;
+    await until(() => !a.leadership().held);
+    await delay(RETRY * 4);
+    assert.equal(a.leadership().held, false);
+    assert.equal((await holderPids()).length, 0);
+    const b = hub();
+    b.activate();
+    await until(() => b.leadership().held);
+    assert.equal(a.leadership().held, false);
     await reset();
   });
 
