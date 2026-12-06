@@ -338,7 +338,7 @@ export function registerHubDiff(app: Hono, agents: Map<string, Target>, diffDir 
     signal.addEventListener("abort", cancel, { once: true });
     if (signal.aborted) cancel();
     try {
-      await Promise.all(active);
+      await Promise.all([...active, ...Array.from(sessions.values(), (compare) => compare.stopLive())]);
     } finally {
       signal.removeEventListener("abort", cancel);
     }
