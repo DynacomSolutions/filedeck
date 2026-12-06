@@ -46,6 +46,7 @@ const SHARE_CHECK_DEADLINE_MS = 5000;
 type ActiveRead = {
   abort: AbortController;
   expiresAt: number;
+  expiryDeadline: number;
   expiryTimer: NodeJS.Timeout;
   checkDeadline?: NodeJS.Timeout;
   count: number;
@@ -149,10 +150,15 @@ export class ShareTokens {
       active = {
         abort: new AbortController(),
         expiresAt,
+        expiryDeadline,
         expiryTimer: setTimeout(() => this.endReads(id), Math.ceil(remaining)).unref(),
         count: 0,
       };
       this.reads.set(id, active);
+    } else if (expiryDeadline < active.expiryDeadline) {
+      clearTimeout(active.expiryTimer);
+      active.expiryDeadline = expiryDeadline;
+      active.expiryTimer = setTimeout(() => this.endReads(id), Math.ceil(remaining)).unref();
     }
     const read = active;
     this.resetCheckDeadline(id, read);
