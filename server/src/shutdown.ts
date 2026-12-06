@@ -40,11 +40,12 @@ export function installShutdown(servers: Server | Server[], cleanup: () => Promi
   const all = Array.isArray(servers) ? servers : [servers];
   let started = false;
   let forcedExit = false;
-  const exitForced = () => {
+  const exitForced = (afterFence?: () => void) => {
     forcedExit = true;
     try {
       o.fenceWrites?.();
     } finally {
+      afterFence?.();
       console.error("shutdown: forced exit");
       exit(1);
     }
@@ -59,7 +60,7 @@ export function installShutdown(servers: Server | Server[], cleanup: () => Promi
     let hard: NodeJS.Timeout | undefined;
     if (!o.untimed) {
       const startHardLimit = () => {
-        hard = setTimeout(exitForced, hardMs);
+        hard = setTimeout(() => exitForced(), hardMs);
         if (!o.boundHold) hard.unref();
       };
       if (held && !o.boundHold) void held.then(startHardLimit);
@@ -73,16 +74,19 @@ export function installShutdown(servers: Server | Server[], cleanup: () => Promi
     if (o.untimed) o.afterClose?.();
     void drained.then(() => clearTimeout(drain));
     // A closed socket does not prove that its handler has stopped.
-    void Promise.all([drained, held]).then(async ([, result]) => {
+    void (async () => {
+      const result = await held;
       if (forcedExit) return;
       if (result === "active") {
         clearTimeout(hard);
-        return exitForced();
+        return exitForced(() => all.forEach((s) => s.closeAllConnections()));
       }
+      await drained;
+      if (forcedExit) return;
       await Promise.resolve().then(cleanup).catch(() => undefined);
       clearTimeout(hard);
       if (forcedExit) return;
       exit(result === "forced" ? 1 : 0);
-    });
+    })();
   };
 }

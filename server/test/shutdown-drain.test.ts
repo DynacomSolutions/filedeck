@@ -418,8 +418,11 @@ test("HA SIGTERM exits with code 1 when MCP reaches the shared deadline after we
   assert.doesNotMatch(await slow, /"id":2/);
 });
 
-for (const mode of ["clean", "cancelled", "forced"] as const) {
-  test(`HA shutdown after a client disconnects: ${mode}`, { timeout: 10_000 }, async (t) => {
+for (const mode of ["clean", "cancelled", "forced", "forced-connected"] as const) {
+  const remainsConnected = mode === "forced-connected";
+  const forced = remainsConnected || mode === "forced";
+  test(remainsConnected ? "HA shutdown fences a late vault write while the HTTP connection is still open"
+    : `HA shutdown after a client disconnects: ${mode}`, { timeout: 10_000 }, async (t) => {
     const app = new Hono();
     const streams = new StreamDrain(true);
     const started = deferred();
@@ -470,7 +473,7 @@ for (const mode of ["clean", "cancelled", "forced"] as const) {
     }, {
       fenceWrites: () => store.fenceWrites(),
       onSignal: () => streams.begin(),
-      hold: () => streams.finish(deadline.promise, undefined, mode === "forced" ? 20 : 5_000),
+      hold: () => streams.finish(deadline.promise, undefined, forced ? 20 : 5_000),
       boundHold: true,
       exit: (code) => {
         log.push("exit");
@@ -478,12 +481,14 @@ for (const mode of ["clean", "cancelled", "forced"] as const) {
       },
     });
     await started.promise;
-    request.destroy();
-    await responseClosed.promise;
+    if (!remainsConnected) {
+      request.destroy();
+      await responseClosed.promise;
+    }
 
     const listenerClosed = once(server, "close");
     stop();
-    await listenerClosed;
+    if (!remainsConnected) await listenerClosed;
     await setImmediate();
     assert.deepEqual(log, [], "store cleanup and exit wait even after the HTTP listener closes");
     if (mode !== "clean") {
@@ -492,9 +497,9 @@ for (const mode of ["clean", "cancelled", "forced"] as const) {
       assert.match(log[0]!, /forced drain .* GET \/slow/);
       assert.deepEqual(log.slice(1), ["cancel requested"], "stores stay open when cancellation starts");
     }
-    if (mode !== "forced") release.resolve();
+    if (!forced) release.resolve();
     assert.equal(await exited.promise, mode === "clean" ? 0 : 1);
-    if (mode === "forced") {
+    if (forced) {
       assert.match(log[2]!, /handlers still active after the cancellation grace: GET \/slow/);
       assert.deepEqual(log.slice(3), ["shutdown: forced exit", "exit"]);
       assert.equal(cleanupStarted, false);
@@ -502,6 +507,7 @@ for (const mode of ["clean", "cancelled", "forced"] as const) {
       const error = await write.promise;
       assert.ok(error instanceof VaultWriteFailed);
       assert.match(error.message, /retry/);
+      await responseClosed.promise;
       assert.equal(store.hasNode("n"), false);
       assert.throws(() => store.vault.put("n", "/archive.zip", "test"), /readonly/);
     } else {
