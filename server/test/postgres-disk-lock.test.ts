@@ -53,7 +53,7 @@ test("a hub that holds the lock pings every retry interval, whatever the count o
   const runNextTick = async () => {
     const before = callbacks.length;
     const added = new Promise<void>((resolve) => { scheduled = resolve; });
-    callbacks[before - 1]();
+    callbacks[before - 1]!();
     await added;
     assert.equal(callbacks.length, before + 1);
   };

@@ -1,4 +1,4 @@
-import type { DrainResult } from "./shutdown.ts";
+import { runCleanupSteps, type DrainResult } from "./shutdown.ts";
 import { GroupIO } from "./group-io.ts";
 import { LoopHealth } from "./loop-health.ts";
 import { DiskHistoryStore, DiskSampler, historyRange, readCapacities } from "./disk-history.ts";
@@ -447,19 +447,23 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   let backgroundStopped: Promise<unknown> | undefined;
   app.close = async () => {
     closed = true;
-    shareTokens?.close();
-    health.close();
-    if (cfg.hubHaDrain) diffs.closeSessions();
-    await diskSampler.stop();
-    diskHistory.close();
-    await push?.watch.stop();
-    push?.store.close();
-    app.streams?.close();
-    await (backgroundStopped ?? opq?.interrupt()); // stop at an item boundary and hand the running jobs over
-    jobStore?.close();
-    await vault.close(); // lets go of the writer role and tells the waiting pod to take it
-    auth?.db.close();
-    await Promise.all([...sources.values()].map((s) => s.backend.close().catch(() => undefined)));
+    // Every step runs, even when an earlier one fails (a store that is still draining must not keep the vault, the auth store and the backends open).
+    // A failed step is logged once, and the call rejects at the end so the drain exits with code 1.
+    await runCleanupSteps([
+      () => shareTokens?.close(),
+      () => health.close(),
+      () => { if (cfg.hubHaDrain) diffs.closeSessions(); },
+      () => diskSampler.stop(),
+      () => diskHistory.close(),
+      () => push?.watch.stop(),
+      () => push?.store.close(),
+      () => app.streams?.close(),
+      () => backgroundStopped ?? opq?.interrupt(), // stop at an item boundary and hand the running jobs over
+      () => jobStore?.close(),
+      () => vault.close(), // lets go of the writer role and tells the waiting pod to take it
+      () => auth?.db.close(),
+      () => Promise.all([...sources.values()].map((s) => s.backend.close().catch(() => undefined))),
+    ]);
   };
   /**
    * Act as root, checked again before each agent call (also a job's, whose owner was stored when it started, maybe before a restart): the
