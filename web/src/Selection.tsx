@@ -120,7 +120,7 @@ export function SelectionBar({ refs, panelCount, picked, dests, onClear, onDiff,
   const queue = async (label: string, spec: OpSpec) => {
     try {
       await api.startOp(spec);
-      onStatus(`${label} queued (see Jobs)`);
+      onStatus(`${label} queued (see Active jobs)`);
     } catch (e) {
       onStatus(`${label} failed: ${(e as Error).message}`);
     }

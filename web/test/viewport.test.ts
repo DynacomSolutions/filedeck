@@ -130,6 +130,7 @@ test("phone selection bar clips nothing: it measures what fits and puts the rest
   assert.match(bar, /phoneActionsFit\(/);
   assert.match(bar, /\.\.\.hidden\.map\(/);
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
-  assert.match(app, /className="hide-phone" onClick/);
-  assert.match(app, /phone-only side-set" aria-label="Keyboard shortcuts"/);
+  const header = app.slice(app.indexOf('<header className="site-header"'), app.indexOf("</header>"));
+  assert.match(header, /aria-label="Keyboard shortcuts"/);
+  assert.match(header, /aria-label="Settings"/);
 });

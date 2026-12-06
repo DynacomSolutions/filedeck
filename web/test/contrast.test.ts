@@ -6,6 +6,7 @@ import { composite, contrastBetween, contrastRatio } from "./browser/contrast.mj
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
 const accessibility = read("../src/accessibility.css");
+const designTokens = read("../src/designTokens.css");
 const styles = read("../src/styles.css");
 const columns = read("../src/columns.css");
 const sidebar = read("../src/sidebar.css");
@@ -32,13 +33,12 @@ const surfaces: Record<Mode, string[]> = {
   light: ["--surface", "--surface-2", "--surface-3"].map((n) => token(theme, ':root[data-theme="light"]', n)),
 };
 const sel: Record<Mode, string> = { dark: DARK, light: LIGHT };
-const fdLine = (mode: Mode) => styles.match(mode === "dark" ? /\n:root\{--fd-diff:[^}]*\}/ : /\n:root\[data-theme="light"\]\{--fd-diff:[^}]*\}/)![0];
-const fd = (mode: Mode, name: string) => fdLine(mode).match(new RegExp(`${name}:(#[0-9a-f]{6})`))![1]!;
+
 
 for (const mode of ["dark", "light"] as Mode[]) {
   test(`${mode}: control boundary and focus ring reach 3:1 on every surface`, () => {
-    const boundary = token(accessibility, sel[mode], "--a11y-control-boundary");
-    const ring = token(accessibility, sel[mode], "--focus-ring");
+    const boundary = token(designTokens, sel[mode], "--a11y-control-boundary");
+    const ring = token(designTokens, sel[mode], "--focus-ring");
     for (const surface of surfaces[mode]) {
       assert.ok(contrastRatio(boundary, surface) >= 3, `boundary ${boundary} on ${surface}`);
       assert.ok(contrastRatio(ring, surface) >= 3, `ring ${ring} on ${surface}`);
@@ -46,8 +46,8 @@ for (const mode of ["dark", "light"] as Mode[]) {
   });
 
   test(`${mode}: the selection mark reaches 3:1 against the selection fill on every surface`, () => {
-    const mark = token(accessibility, sel[mode], "--sel-mark");
-    const fill = token(accessibility, sel[mode], "--sel-bg");
+    const mark = token(designTokens, sel[mode], "--sel-mark");
+    const fill = token(designTokens, sel[mode], "--sel-bg");
     for (const surface of surfaces[mode]) {
       const filled = `#${composite(fill, surface).map((v: number) => Math.round(v).toString(16).padStart(2, "0")).join("")}`;
       assert.ok(contrastRatio(mark, filled) >= 3, `mark ${mark} on ${filled}`);
@@ -57,7 +57,7 @@ for (const mode of ["dark", "light"] as Mode[]) {
 
   test(`${mode}: compare status colours reach 4.5:1 on their own tints`, () => {
     for (const name of ["--fd-diff", "--fd-left", "--fd-right", "--fd-bad"]) {
-      const colour = fd(mode, name);
+      const colour = token(designTokens, sel[mode], name);
       for (const surface of surfaces[mode].slice(0, 2)) {
         for (const alpha of [0.1, 0.12, 0.14]) {
           const [r, g, b] = [1, 3, 5].map((i) => parseInt(colour.slice(i, i + 2), 16));
@@ -71,7 +71,7 @@ for (const mode of ["dark", "light"] as Mode[]) {
 
 test("the light usage bar fill is drawn with the text accent, not the 2.6:1 brand blue", () => {
   assert.match(accessibility, /:root\[data-theme="light"\] \.side \.bar i\s*\{\s*background:\s*var\(--accent-text\)/);
-  const fill = token(accessibility, LIGHT, "--sel-mark");
+  const fill = token(designTokens, LIGHT, "--sel-mark");
   assert.ok(contrastRatio(fill, surfaces.light[2]!) >= 3);
 });
 
@@ -106,7 +106,7 @@ for (const mode of ["dark", "light"] as Mode[]) {
   test(`${mode}: text on the duller header band (--band) keeps AA contrast and the band differs from the toolbar`, () => {
     assert.match(bars, /--band:var\(--bg\)/);
     const band = token(theme, mode === "dark" ? ":root" : ':root[data-theme="light"]', "--bg");
-    const muted = token(accessibility, sel[mode], "--muted");
+    const muted = token(designTokens, sel[mode], "--muted");
     const fg = token(theme, mode === "dark" ? ":root" : ':root[data-theme="light"]', "--fg");
     assert.ok(contrastRatio(muted, band) >= 4.5, `muted ${muted} on ${band}`);
     assert.ok(contrastRatio(fg, band) >= 4.5, `fg ${fg} on ${band}`);
@@ -119,7 +119,7 @@ test("bar buttons draw the highlight inset and keep a thin keyboard-only focus r
   assert.match(bars, /--gap-hl:4px/);
   assert.match(bars, /::before\{content:"";position:absolute;inset:var\(--gap-hl\)/);
   assert.match(bars, /outline:1px solid var\(--focus-ring,var\(--accent\)\)!important/);
-  assert.match(bars, /\.fp-tools-side button\.tab-on::before\{inset:var\(--gap-hl\) 0 0 0;border-radius:6px 6px 0 0;background:var\(--band\)/);
+  assert.match(bars, /\.fp-tools-side button\.tab-on::before\{inset:var\(--gap-hl\) 0 0 0;border-radius:var\(--radius-small\) var\(--radius-small\) 0 0;background:var\(--band\)/);
 });
 
 test("buttons in the band bars draw the same inset highlight", () => {
