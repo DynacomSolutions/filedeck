@@ -4,6 +4,7 @@ import { createHash, hkdfSync, randomUUID, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { Hono } from "hono";
+import type { StoreMethods } from "./hub-store/index.ts";
 import { Vault, type Owner, type PutOptions, type VaultEntryView, type VaultOptions } from "./vault.ts";
 
 /**
@@ -26,21 +27,12 @@ import { Vault, type Owner, type PutOptions, type VaultEntryView, type VaultOpti
 export type Maybe<T> = T | Promise<T>;
 
 /** What the hub uses of the vault. `Vault` is one (always the writer); `VaultSwitch` is the other (a write may be forwarded and so return a promise). */
-export interface VaultStore {
+export interface VaultStore extends StoreMethods<Pick<Vault,
+  "get" | "hasNode" | "list" | "countUnowned" | "put" | "touch" | "extend" | "forget" | "forgetPath" | "forgetAll" | "forgetUnowned"
+>> {
   readonly persistent: boolean;
   readonly ttlMs: number;
   readonly maxMs: number;
-  get: Vault["get"];
-  hasNode: Vault["hasNode"];
-  list: Vault["list"];
-  countUnowned: Vault["countUnowned"];
-  put(node: string, p: string, password: string, o?: PutOptions): Maybe<VaultEntryView>;
-  touch(id: string): Maybe<void>;
-  extend(id: string, owner?: Owner): Maybe<VaultEntryView | undefined>;
-  forget(id: string, owner?: Owner): Maybe<boolean>;
-  forgetPath(node: string, p: string, owner?: Owner): Maybe<number>;
-  forgetAll(owner?: Owner): Maybe<number>;
-  forgetUnowned(): Maybe<number>;
 }
 
 export class VaultWriteFailed extends Error {
@@ -417,8 +409,8 @@ export class VaultSwitch implements VaultStore {
   extend(id: string, owner?: Owner) {
     return this.sync<VaultEntryView | undefined>("extend", [id, owner]);
   }
-  forget(id: string, owner?: Owner) {
-    return this.sync<boolean>("forget", [id, owner]);
+  forget(id: string, owner?: Owner, ifCreated?: number) {
+    return this.sync<boolean>("forget", [id, owner, ifCreated]);
   }
   forgetPath(node: string, p: string, owner?: Owner) {
     return this.sync<number>("forgetPath", [node, p, owner]);
