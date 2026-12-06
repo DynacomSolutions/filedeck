@@ -14,7 +14,7 @@ import { PostgresDiskHistoryStore } from "../../src/hub-store/postgres-disk-hist
 import { createPostgresDatabase, type PostgresDatabase } from "../../src/hub-store/postgres.ts";
 import { DISK_CYCLE_LOCK } from "../../src/hub-store/schema.ts";
 import { PostgresVault } from "../../src/hub-store/vault.ts";
-import { NotWriter } from "../../src/vault.ts";
+import { NotWriter, VaultKeyMismatch } from "../../src/vault.ts";
 import { openRuntime, until } from "../hub-store-helpers.ts";
 import { KEY } from "../vault-store-cases.ts";
 
@@ -67,8 +67,8 @@ test("two hubs on one Postgres", { skip }, async (t) => {
   });
   await clean();
   /** Each case removes its rows and stops its hubs, also when it fails, so one failure does not hide the next case. */
-  const check = (name: string, run: () => Promise<void>, options: { todo?: string } = {}) =>
-    t.test(name, options, async () => { try { await run(); } finally { await clean(); } });
+  const check = (name: string, run: () => Promise<void>) =>
+    t.test(name, async () => { try { await run(); } finally { await clean(); } });
 
   /** One hub's auth store on its own pool. */
   const authHub = async () => createPostgresAuthStore(await pool(), authOptions);
@@ -123,7 +123,7 @@ test("two hubs on one Postgres", { skip }, async (t) => {
     assert.equal((await b.limits.reserve("ha9-other", "198.51.100.30", "name")).ok, false, "the address is blocked on B");
   });
 
-  await check("requirement 5: an entry written on A is read on B, and a hub with the wrong key cannot read it", async () => {
+  await check("vault wrong-key rule: an entry written on A is read on B, and a hub with the wrong key cannot read it", async () => {
     const warnings: string[] = [];
     const a = new PostgresVault(await pool(), { secret: KEY });
     const b = new PostgresVault(await pool(), { secret: KEY });
@@ -140,16 +140,15 @@ test("two hubs on one Postgres", { skip }, async (t) => {
     assert.deepEqual(await wrong.rows(), before);
   });
 
-  // docs/hub-ha.md requirement 5 says a hub with the wrong key must not destroy a row it cannot read. Today `put` upserts on the unique
-  // key, so the wrong-key hub replaces the ciphertext and the right-key hubs lose the password. The case stays `todo` until the vault
-  // store refuses that write. A failure of a `todo` case does not fail the job.
-  await check("requirement 5: a hub with the wrong key cannot replace an entry it cannot read", async () => {
+  await check("vault wrong-key rule: a hub with the wrong key cannot replace an entry it cannot read", async () => {
     const good = new PostgresVault(await pool(), { secret: KEY });
     const wrong = new PostgresVault(await pool(), { secret: BAD_KEY, warn: () => {} });
     await good.put("ha9-n", "/keep.zip", "pw-keep", { remember: true });
-    await wrong.put("ha9-n", "/keep.zip", "overwrite").catch(() => undefined);
+    const before = await good.rows();
+    await assert.rejects(wrong.put("ha9-n", "/keep.zip", "overwrite"), VaultKeyMismatch);
+    assert.deepEqual(await good.rows(), before, "the refused save leaves the row as it was");
     assert.equal((await good.get("ha9-n", "/keep.zip", undefined, false))?.password, "pw-keep");
-  }, { todo: "the Postgres vault put replaces a row that the hub cannot decrypt (item 2 follow-up)" });
+  });
 
   /** A disk history store on its own pool and lock connection: one hub. */
   const diskHub = (options: { writable?: () => boolean; retryMs?: number } = {}) => {
@@ -172,7 +171,7 @@ test("two hubs on one Postgres", { skip }, async (t) => {
     return { first, second: hubs.find((h) => h !== first)! };
   };
 
-  await check("requirement 10: exactly one hub holds the sampler lock, and the other takes it when the holder stops", async () => {
+  await check("item 4: exactly one hub holds the sampler lock, and the other takes it when the holder stops", async () => {
     const [a, b] = [diskHub(), diskHub()];
     a.activate();
     b.activate();
@@ -196,28 +195,35 @@ test("two hubs on one Postgres", { skip }, async (t) => {
     assert.equal(await cycles(), 2);
   });
 
-  await check("requirement 10: the lock passes to the other hub when the holder loses its database session", async () => {
+  await check("item 4: after the holder loses its database session, exactly one hub holds the lock and one cycle is written", async () => {
     const [a, b] = [diskHub(), diskHub()];
     a.activate();
     b.activate();
-    const { first, second } = await only([a, b]);
+    const { first } = await only([a, b]);
     assert.equal(await first.sampleCycle(THEN, async () => sample(70)), true);
     const [pid] = await holderPids();
-    const killed = Date.now();
     await monitor.query("SELECT pg_terminate_backend($1)", [pid]);
-    await until(() => second.leadership().held, 3000, "the survivor to take the lock");
-    assert.ok(Date.now() - killed < 3000);
-    await until(() => !first.leadership().held, 3000, "the old holder to see the loss");
+    // The killed hub may reconnect first, so either hub may hold the lock now. Exactly one does, on a new backend.
+    await until(async () => {
+      const pids = await holderPids();
+      return pids.length === 1 && pids[0] !== pid && [a, b].filter((h) => h.leadership().held).length === 1;
+    }, 5000, "exactly one hub to hold the lock on a new backend");
     await delay(RETRY * 4);
     assert.equal((await holderPids()).length, 1, "still exactly one holder");
-    // The cycle that the first holder committed is not due again. The old holder writes nothing.
-    assert.equal(await first.sampleCycle(THEN + config.intervalMs, async () => sample(71)), false);
-    assert.equal(await second.sampleCycle(THEN, async () => sample(72)), false);
-    assert.equal(await second.sampleCycle(THEN + config.intervalMs, async () => sample(73)), true);
+    const holder = [a, b].find((h) => h.leadership().held)!;
+    const other = holder === a ? b : a;
+    // The cycle that the first holder committed is not due again. Neither hub writes it a second time.
+    assert.equal(await holder.sampleCycle(THEN, async () => sample(72)), false);
+    assert.equal(await other.sampleCycle(THEN, async () => sample(72)), false);
+    assert.equal(await cycles(), 1);
+    // The next cycle is written once, by the holder. The other hub writes nothing.
+    assert.equal(await other.sampleCycle(THEN + config.intervalMs, async () => sample(71)), false);
+    assert.equal(await holder.sampleCycle(THEN + config.intervalMs, async () => sample(73)), true);
+    assert.equal(await holder.sampleCycle(THEN + config.intervalMs, async () => sample(74)), false);
     assert.equal(await cycles(), 2);
   });
 
-  await check("requirement 8: a fenced hub writes nothing to the sampler store, the vault, and the other hub keeps writing", async () => {
+  await check("requirement 10: a fenced hub writes nothing to the sampler store, the vault, and the other hub keeps writing", async () => {
     let fenced = false;
     const a = diskHub({ writable: () => !fenced });
     const b = diskHub();

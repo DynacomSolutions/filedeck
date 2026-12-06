@@ -136,7 +136,7 @@ Each hub has its own connection pools and its own advisory-lock connection, as t
 `createHub` cannot use the Postgres store yet, so the file drives the stores through their public interfaces: auth, vault and disk history.
 It asserts only what two hubs can show. The per-store cases stay in `server/test/integration/`. Shared helpers are in `server/test/hub-store-helpers.ts`.
 
-The file skips unless `FILEDECK_HA_CONTRACT=1`. The skip text is on the allow list of `scripts/check-test-skips.mjs`, so the `server` and `contract` jobs, which have no such database, still pass.
+The file skips unless `FILEDECK_HA_CONTRACT=1`. The skip text is on the allow list of `scripts/check-test-skips.mjs`, so the `server` and `contract` jobs, which have no such database, still pass. The `contract-ha` job also asserts that the top-level case ran (`ok N - two hubs on one Postgres`), so a missing `FILEDECK_HA_CONTRACT` fails that job.
 
 ### The job
 
@@ -166,13 +166,13 @@ Use a database that holds nothing you keep. Each case removes the rows it makes 
 |---|---|
 | A session made on A is valid on B. After a revocation on A, B refuses it at once, and the change reader of B sees the change within 5 s. A stale proof gets no session on either hub. | 2 |
 | A challenge is used once across hubs. The limit of 20 challenge requests per address counts over both hubs. Five failed sign-ins from alternating hubs block the name and the address on both. | 9 |
-| An entry written on A is read on B. A hub with the wrong vault key reads nothing, deletes nothing and logs one line. | 5 |
-| Exactly one hub holds the disk sampler lock, only the holder collects and writes a cycle, and the other hub takes the lock when the holder stops. | 10 |
-| The lock passes to the other hub when the holder loses its database session (`pg_terminate_backend`). No cycle repeats. | 10 |
-| A fenced hub does not collect, does not hold the lock and writes nothing. A fenced vault refuses puts and purges. The other hub keeps writing. | 8 |
-| `todo`: a hub with the wrong vault key cannot replace an entry it cannot read. Today the put replaces the row. | 5 |
+| An entry written on A is read on B. A hub with the wrong vault key reads nothing, deletes nothing and logs one line. | vault wrong-key rule |
+| Exactly one hub holds the disk sampler lock, only the holder collects and writes a cycle, and the other hub takes the lock when the holder stops. | item 4 |
+| After `pg_terminate_backend` of the holder, exactly one hub holds the lock (either hub may win), the committed cycle is not written again and the next cycle is written once. | item 4 |
+| A fenced hub does not collect, does not hold the lock and writes nothing. A fenced vault refuses puts and purges. The other hub keeps writing. | 10 |
+| A hub with the wrong vault key cannot replace an entry it cannot read. The put throws `VaultKeyMismatch` and the row is unchanged. | vault wrong-key rule |
 | `todo` (item 5, PR 470): a lease held by A is not claimed by B until it expires. | jobs |
 | `todo` (item 5, PR 470): create a job after idle longer than 0.8 x lease. | jobs |
 | `todo` (item 5, PR 470): a rejected heartbeat while another job renews. | jobs |
 
-The `todo` cases do not fail the job. Replace the jobs cases with real ones when item 5 is on `main`.
+The jobs `todo` cases do not fail the job. Item 9 is not complete: the file has no two real hub processes and no jobs cases. Replace the jobs cases with real ones when item 5 is on `main`.

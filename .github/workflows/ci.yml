@@ -511,7 +511,10 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          (cd server && node --import tsx --test --test-timeout=300000 --test-reporter=tap test/contract/hub-ha.test.ts) | node scripts/check-test-skips.mjs
+          tap="$RUNNER_TEMP/hub-ha.tap"
+          (cd server && node --import tsx --test --test-timeout=300000 --test-reporter=tap test/contract/hub-ha.test.ts) | tee "$tap" | node scripts/check-test-skips.mjs
+          # The skip gate allows the skip text of this file. The job must run the cases, so a skip fails here.
+          grep -Eq '^ok [0-9]+ - two hubs on one Postgres$' "$tap"
         timeout-minutes: 5
 
   contract-rust:

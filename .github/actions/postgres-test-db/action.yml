@@ -1,7 +1,7 @@
 name: Configure the Postgres test database
 description: >-
   Prepare the Postgres 17 service container of a CI job for the Hub HA tests: TLS, the migrator and runtime roles and two synchronous
-  standbys. It exports the FILEDECK_POSTGRES_* settings to the later steps of the job.
+  standbys. It reads the runtime login name from FILEDECK_POSTGRES_RUNTIME_ROLE in the env of the job (the one source) and exports the FILEDECK_POSTGRES_* settings to the later steps of the job.
 inputs:
   service:
     description: The container ID of the service (job.services.postgres.id).
@@ -9,9 +9,6 @@ inputs:
   port:
     description: The host port of the service (job.services.postgres.ports['5432']).
     required: true
-  runtime-role:
-    description: The name of the runtime login.
-    default: filedeck_runtime
 runs:
   using: composite
   steps:
@@ -20,11 +17,11 @@ runs:
       env:
         INPUT_SERVICE: ${{ inputs.service }}
         INPUT_PORT: ${{ inputs.port }}
-        FILEDECK_POSTGRES_RUNTIME_ROLE: ${{ inputs.runtime-role }}
         POSTGRES_MIGRATOR_PASSWORD: filedeck_migrator_test
         POSTGRES_RUNTIME_PASSWORD: filedeck_runtime_test
       run: |
             set -euo pipefail
+            : "${FILEDECK_POSTGRES_RUNTIME_ROLE:?Set FILEDECK_POSTGRES_RUNTIME_ROLE in the env of the job}"
             tls_dir=$(mktemp -d "$RUNNER_TEMP/filedeck-postgres.XXXXXX")
             openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=FileDeck CI' \
               -addext 'subjectAltName=IP:127.0.0.1' -keyout "$tls_dir/server.key" -out "$tls_dir/server.crt"
