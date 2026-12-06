@@ -37,11 +37,11 @@ test("Postgres disk history: advisory-lock sampler on the store contract", {
   pools.push(runtime);
 
   // Each store is one hub: its own pool and its own lock connection.
-  const hub = (options: { writable?: () => boolean; config?: typeof cfg; lock?: { retryMs?: number; idleTimeoutMs?: number } } = {}) => {
+  const hub = (options: { writable?: () => boolean; config?: typeof cfg; lock?: { retryMs?: number; idleTimeoutMs?: number; skipTimeoutCheck?: boolean; log?: (error: Error) => void } } = {}) => {
     const database = createPostgresDatabase(connection);
     pools.push(database);
     const store = new PostgresDiskHistoryStore({
-      database, connection, cfg: options.config ?? cfg, writable: options.writable, lock: { retryMs: RETRY, ...options.lock, log: () => {} },
+      database, connection, cfg: options.config ?? cfg, writable: options.writable, lock: { retryMs: RETRY, log: () => {}, ...options.lock },
     });
     stores.push(store);
     return store;
@@ -223,7 +223,7 @@ test("Postgres disk history: advisory-lock sampler on the store contract", {
 
   await t.test("a silent holder session ends by the idle timeout and the other hub takes over without a terminate", async () => {
     // The first hub pings only every 60 s, like a frozen holder. The server ends its session after 600 ms of silence.
-    const frozen = hub({ lock: { retryMs: 60_000, idleTimeoutMs: 600 } });
+    const frozen = hub({ lock: { retryMs: 60_000, idleTimeoutMs: 600, skipTimeoutCheck: true } });
     frozen.activate();
     await until(() => frozen.leadership().held);
     const other = hub();
@@ -236,6 +236,31 @@ test("Postgres disk history: advisory-lock sampler on the store contract", {
     // The ended session is seen as lost and the frozen hub writes nothing.
     assert.equal(await frozen.sampleCycle(THEN, async () => one(1)), false);
     assert.equal(await count("disk_sample"), 0);
+    await reset();
+  });
+
+  await t.test("a persistent class 42 write error drops the lock, logs once per change and the sampler recovers after the repair", async () => {
+    const logs: string[] = [];
+    const a = hub({ lock: { log: (error) => logs.push(error.message) } });
+    a.activate();
+    await until(() => a.leadership().held);
+    const broken = async (): Promise<NodeSample[]> => {
+      // The write transaction then fails with 42P01 (undefined table), a class 42 error that repeats until the repair.
+      await migrator.query("ALTER TABLE filedeck.disk_cycle RENAME TO disk_cycle_moved");
+      return one(5);
+    };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await until(() => a.leadership().held, 10_000);
+      try {
+        await assert.rejects(a.sampleCycle(THEN, broken), /disk sampler failed \(42P01\)/);
+        assert.equal(a.leadership().held, false, "the failing hub drops the lock");
+      } finally {
+        await migrator.query("ALTER TABLE IF EXISTS filedeck.disk_cycle_moved RENAME TO disk_cycle");
+      }
+    }
+    assert.equal(logs.filter((line) => /42P01/.test(line)).length, 1, "the same code is logged once");
+    await until(() => a.leadership().held, 10_000);
+    assert.equal(await a.sampleCycle(THEN, async () => one(6)), true, "a committed write ends the backoff");
     await reset();
   });
 

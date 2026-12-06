@@ -164,7 +164,7 @@ test("encrypted at rest: the file holds no plaintext, survives a restart, and a 
   b.close();
   const wrong = new Vault({ file, secret: KEY + "-rotated" });
   assert.equal(wrong.get("n", "/secret/path.zip"), undefined, "a rotated key cannot decrypt old rows");
-  assert.equal(wrong.list().length, 0, "the unreadable row was dropped");
+  assert.deepEqual(wrong.list().map((e) => e.undecryptable), [true], "the unreadable row is kept and marked");
   wrong.close();
 });
 

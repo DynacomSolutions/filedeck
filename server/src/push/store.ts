@@ -3,6 +3,7 @@ import { openHubSqlite, type SqliteStoreAccess } from "../hub-store/sqlite-fence
 import fs from "node:fs";
 import path from "node:path";
 import { makeVapidKeys, type VapidKeys } from "./webpush.ts";
+import type { HubPushStore } from "../hub-store/push.ts";
 
 /**
  * The hub's push store: its VAPID key pair, the browsers' push subscriptions (each with the account and the session it was made in),
@@ -44,7 +45,7 @@ export function pushHostAllowed(endpoint: string, extra: string[]): boolean {
   return [...PUSH_HOSTS, ...extra.map((x) => x.toLowerCase())].includes(h) || PUSH_DOMAINS.some((d) => h.endsWith("." + d));
 }
 
-export class PushStore {
+export class PushStore implements HubPushStore {
   private readonly db: DatabaseSync;
 
   constructor(file: string, private readonly now: () => number = Date.now, access?: SqliteStoreAccess) {
@@ -78,6 +79,11 @@ export class PushStore {
       r = read()!;
     }
     return { publicKey: r.public, privateKey: r.private };
+  }
+
+  keysIfPresent(): VapidKeys | undefined {
+    const r = this.db.prepare("SELECT public, private FROM vapid WHERE id = 1").get() as { public: string; private: string } | undefined;
+    return r && { publicKey: r.public, privateKey: r.private };
   }
 
   /** Keeps a subscription; the same browser again for the same account keeps its start time, so no end is lost between two pages. */
@@ -124,6 +130,17 @@ export class PushStore {
   /** The send failed: the next pass tries it again. */
   unclaim(key: string): void {
     this.db.prepare("DELETE FROM sent WHERE key = ?").run(key);
+  }
+  /** The claim of `claim` is the record of the send: the file store keeps no lease, a pod that dies after it loses that one push. */
+  claimSend(key: string): string | undefined {
+    return this.claim(key) ? key : undefined;
+  }
+  markSent(): boolean {
+    return true;
+  }
+  releaseSend(key: string): boolean {
+    this.unclaim(key);
+    return true;
   }
   prune(): void {
     this.db.prepare("DELETE FROM sent WHERE at < ?").run(this.now() - CLAIM_KEEP_MS);

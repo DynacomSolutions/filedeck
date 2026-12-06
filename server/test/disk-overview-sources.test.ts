@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { cleanupError, DiskOverviewSources } from "../src/disk-overview-sources.ts";
+import { cleanupError, cleanupUnreadable, DiskOverviewSources } from "../src/disk-overview-sources.ts";
 import { DAY } from "../src/disk-history-types.ts";
 
 const at = Date.parse("2026-12-06T00:00:00Z");
@@ -110,8 +110,8 @@ test("invalid JSON, unexpected metrics and responses over 1 MiB fail closed", as
   }
   for (const response of ["{bad", "{}", " ".repeat(1024 * 1024 + 1)]) {
     const source = new DiskOverviewSources(cfg, nodes, async () => new Response(response));
-    // A bad line is skipped without an error. An oversize body is a failed source.
-    const failed = response.length > 100 ? { error: cleanupError } : {};
+    // A body with no readable line gives the unreadable text. An oversize body is a failed source.
+    const failed = { error: response.length > 100 ? cleanupError : cleanupUnreadable };
     assert.deepEqual(await source.cleanupEvents("hq0", at, signal), { events: [], ...failed });
     const merged = await source.cleanupEvents("hq0", at, signal, async () => new Response(fixture("agent-cleanup.json")));
     assert.equal(merged.events.length, 2);
@@ -145,6 +145,33 @@ test("one malformed log line is skipped and a failed source is reported with fix
   const failed = await new DiskOverviewSources(cfg, nodes, async () => new Response("/secret/path", { status: 500 })).cleanupEvents("hq0", at, signal);
   assert.deepEqual(failed, { events: [], error: cleanupError });
   assert.ok(!JSON.stringify(failed).includes("secret"));
+});
+
+test("log lines that are all unreadable give a fixed error, while lines that parse and do not match give none", async () => {
+  const lines = ["{not json /secret/path", JSON.stringify({ _time: "2026-12-05T20:00:00Z", message: "/secret/renamed" })];
+  const unreadable = await new DiskOverviewSources({ vlogsQueryUrl: base }, nodes, async () => new Response(lines.join("\n") + "\n"))
+    .cleanupEvents("hq0", at, signal);
+  assert.deepEqual(unreadable, { events: [], error: cleanupUnreadable });
+  assert.equal(cleanupUnreadable, "cleanup events unreadable");
+  assert.ok(!JSON.stringify(unreadable).includes("secret"));
+  // Valid lines for another node parse fine and are only filtered out.
+  const other = JSON.stringify({ _time: "2026-12-05T20:00:00Z", _msg: "Removing image to free bytes", node: "other", unit: "kubelet" });
+  assert.deepEqual(await new DiskOverviewSources({ vlogsQueryUrl: base }, nodes, async () => new Response(other + "\n"))
+    .cleanupEvents("hq0", at, signal), { events: [] });
+  // No lines is not an error.
+  assert.deepEqual(await new DiskOverviewSources({ vlogsQueryUrl: base }, nodes, async () => new Response(""))
+    .cleanupEvents("hq0", at, signal), { events: [] });
+  // One readable line among bad ones keeps the events and gives no error.
+  const good = await new DiskOverviewSources({ vlogsQueryUrl: base }, nodes, async () => new Response(fixture("vlogs.jsonl")))
+    .cleanupEvents("hq0", at, signal);
+  const mixed = await new DiskOverviewSources({ vlogsQueryUrl: base }, nodes, async () => new Response(lines.join("\n") + "\n" + fixture("vlogs.jsonl")))
+    .cleanupEvents("hq0", at, signal);
+  assert.deepEqual(mixed, good);
+  assert.equal(mixed.error, undefined);
+  // A failed agent source still reports the unavailable text, not the unreadable text.
+  const both = await new DiskOverviewSources(cfg, nodes, async () => new Response(lines.join("\n")))
+    .cleanupEvents("hq0", at, signal, async () => new Response("no", { status: 500 }));
+  assert.equal(both.error, cleanupError);
 });
 
 test("a UTF-8 failure cancels the body at once and event text never splits a surrogate pair", async () => {

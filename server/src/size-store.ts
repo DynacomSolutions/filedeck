@@ -2425,8 +2425,9 @@ export class SizeStore {
           }
         } else resume.stamps = [];
       }
-      if (walkStarted && !fenced) void this.write("DELETE FROM walking WHERE path = ?", [virtual]); // marked stale above
-      if (written && !fenced) void this.write("DELETE FROM partial WHERE path = ? OR (path > ? AND path < ?)", [virtual, ...below(virtual)]); // counts of a walk that stopped
+      if (walkStarted && !fenced) await this.write("DELETE FROM walking WHERE path = ?", [virtual]); // marked stale above
+      // (awaited: the caller reads right after the error, and a `partial` row still there would show counts of a walk that stopped; `write` never rejects)
+      if (written && !fenced) await this.write("DELETE FROM partial WHERE path = ? OR (path > ? AND path < ?)", [virtual, ...below(virtual)]); // counts of a walk that stopped
       throw e;
     } finally {
       if (nest) {

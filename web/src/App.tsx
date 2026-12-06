@@ -37,6 +37,8 @@ import type { Account } from "./auth";
 import { openPath } from "./nodeHome";
 import { connectionPanelFromPath, connectionPanelPath, deviceFromPath, devicePath, splitConnectionPath, type ConnectionPanelRoute } from "./connectionShare";
 import "./connectionPanel.css";
+import { DisksPanel } from "./DisksPanel";
+import { DISKS_ROUTE, disksUrl, parseDisksRoute, type DisksRoute } from "./disks";
 
 const ConnectionPanel = lazy(() => import("./ConnectionPanel").then((m) => ({ default: m.ConnectionPanel })));
 
@@ -88,7 +90,7 @@ function DockSlot({ id, dragging, onDock, onDockTab, children }: { id: string; d
 const deployment = splitConnectionPath(window.location.pathname);
 const initialDevice = deviceFromPath(deployment.routePath);
 const needsDotRoute = initialDevice !== null && isDotNode(initialDevice);
-const urlState = decodeState(window.location.search);
+const urlState = decodeState(deployment.routePath === DISKS_ROUTE ? (history.state as HState | null)?.diskWorkspace ?? "" : window.location.search);
 const initialState = initialDevice && urlState && !folderLeaves(urlState.tree).some((panel) => panel.node === initialDevice) ? null : urlState;
 let seq = initialState ? maxId(initialState.tree) + 1 : 1;
 const id = () => `p${seq++}`;
@@ -115,6 +117,8 @@ interface HState {
   route?: string;
   /** first history index for the current view, so Close can leave in-view folder entries */
   routeStart?: number;
+  /** The file workspace can be restored while the URL names the Disks panel. */
+  diskWorkspace?: string;
 }
 const pathsOf = (t: Tree) => Object.fromEntries(leaves(t).map((l) => [l.id, { node: l.node, path: l.path }]));
 
@@ -124,7 +128,7 @@ const pathsOf = (t: Tree) => Object.fromEntries(leaves(t).map((l) => [l.id, { no
  * preview, editor) replaces the current entry. Back/forward only walks the entries
  * made by the focused panel and restores that panel's own folder.
  */
-function useUrlHistory(tree: Tree | null, active: string, diff: { left: FileRef; right: FileRef } | null, folder: FolderState | null, trash: TrashState | null, panelSel: string[], settings: boolean, help: boolean, sync: SyncState | null, setTree: React.Dispatch<React.SetStateAction<Tree | null>>, setStatus: (m: string) => void, restoreRoute: (state: NonNullable<ReturnType<typeof decodeState>>) => void, replaceOnClose: React.MutableRefObject<boolean>, closeAtRoot: React.MutableRefObject<{ root: number; fallback: () => void } | null>, connectionPanel: ConnectionPanelRoute | null, setConnectionPanel: (route: ConnectionPanelRoute | null) => void) {
+function useUrlHistory(tree: Tree | null, active: string, diff: { left: FileRef; right: FileRef } | null, folder: FolderState | null, trash: TrashState | null, panelSel: string[], settings: boolean, help: boolean, sync: SyncState | null, setTree: React.Dispatch<React.SetStateAction<Tree | null>>, setStatus: (m: string) => void, restoreRoute: (state: NonNullable<ReturnType<typeof decodeState>>) => void, replaceOnClose: React.MutableRefObject<boolean>, closeAtRoot: React.MutableRefObject<{ root: number; fallback: () => void } | null>, connectionPanel: ConnectionPanelRoute | null, setConnectionPanel: (route: ConnectionPanelRoute | null) => void, disks: DisksRoute | null, setDisks: (route: DisksRoute | null) => void, disksButton: React.RefObject<HTMLButtonElement | null>) {
   const cur = useRef<HState | null>((history.state as HState | null) && typeof (history.state as HState).idx === "number" ? (history.state as HState) : null);
   const prev = useRef<Record<string, { node: string; path: string }> | null>(null);
   const fromPop = useRef(false);
@@ -138,11 +142,12 @@ function useUrlHistory(tree: Tree | null, active: string, diff: { left: FileRef;
     // Keep the history identity separate from its serialised contents. Choosing
     // another PR file or trash volume updates this view in place, while moving
     // between Settings, Trash, a diff, and a sync plan creates a real entry.
-    const panelPath = connectionPanel ? connectionPanelPath(connectionPanel) : "";
+    const panelPath = connectionPanel ? connectionPanelPath(connectionPanel) : disks ? DISKS_ROUTE : "";
     const routeKey = viewIdentity(route) + panelPath;
     const device = initialDevice && (!tree || folderLeaves(tree).some((panel) => panel.node === initialDevice)) ? devicePath(initialDevice) : "/";
     const search = tree ? encodeState({ tree, active, ...route, ...(panelSel.length ? { panelSel } : {}) }) : "";
-    const url = deployment.basePath + (panelPath || device) + search;
+    const diskEntry = disks && !connectionPanel ? { diskWorkspace: search } : {};
+    const url = disks && !connectionPanel ? disksUrl(deployment.basePath, disks) : deployment.basePath + (panelPath || device) + search;
     latest.current.url = url;
     latest.current.paths = paths;
     let changed: string | undefined;
@@ -160,28 +165,28 @@ function useUrlHistory(tree: Tree | null, active: string, diff: { left: FileRef;
       if (routeChanged && routeAction === "replace") {
         replaceOnClose.current = false;
         const old = cur.current;
-        const st: HState = { idx: old?.idx ?? 0, panel: old?.panel ?? active, paths, view: !!routeKey, route: routeKey };
+        const st: HState = { ...diskEntry, idx: old?.idx ?? 0, panel: old?.panel ?? active, paths, view: !!routeKey, route: routeKey };
         history.replaceState(st, "", url);
         cur.current = st;
         return;
       }
       if ((changed || (routeChanged && routeAction === "push")) && cur.current) {
         const idx = cur.current.idx + 1;
-        const st: HState = { idx, panel: changed ?? active, paths, view: !!routeKey, route: routeKey, ...(routeKey ? { routeStart: routeChanged ? idx : cur.current.routeStart ?? cur.current.idx } : {}) };
+        const st: HState = { ...diskEntry, idx, panel: changed ?? active, paths, view: !!routeKey, route: routeKey, ...(routeKey ? { routeStart: routeChanged ? idx : cur.current.routeStart ?? cur.current.idx } : {}) };
         history.pushState(st, "", url);
         cur.current = st;
       } else {
         const old = cur.current;
         const keep = old ? Object.fromEntries(Object.entries(old.paths).filter(([k]) => k in paths)) : {};
         const idx = old?.idx ?? 0;
-        const st: HState = { idx, panel: old?.panel ?? "init", paths: { ...paths, ...keep }, view: !!routeKey, route: routeKey, ...(routeKey ? { routeStart: old?.routeStart ?? old?.idx ?? 0 } : {}) };
+        const st: HState = { ...diskEntry, idx, panel: old?.panel ?? "init", paths: { ...paths, ...keep }, view: !!routeKey, route: routeKey, ...(routeKey ? { routeStart: old?.routeStart ?? old?.idx ?? 0 } : {}) };
         history.replaceState(st, "", url);
         cur.current = st;
       }
     } catch {
       /* history unavailable (sandboxed frame) */
     }
-  }, [tree, active, diff, folder, trash, panelSel, settings, help, sync, connectionPanel]);
+  }, [tree, active, diff, folder, trash, panelSel, settings, help, sync, connectionPanel, disks]);
 
   useEffect(() => {
     const onPop = (e: PopStateEvent) => {
@@ -190,16 +195,19 @@ function useUrlHistory(tree: Tree | null, active: string, diff: { left: FileRef;
       if (!arrival || typeof arrival.idx !== "number" || !departed) return;
       cur.current = arrival;
       setConnectionPanel(connectionPanelFromPath(window.location.pathname));
+      const restoredDisks = parseDisksRoute(splitConnectionPath(window.location.pathname).routePath, window.location.search);
+      setDisks(restoredDisks);
+      if (!restoredDisks && departed.route?.endsWith(DISKS_ROUTE)) disksButton.current?.focus({ preventScroll: true });
       const close = closeAtRoot.current;
       if (close && arrival.idx === close.root) {
         closeAtRoot.current = null;
         replaceOnClose.current = true;
-        const rootState = decodeState(window.location.search);
+        const rootState = decodeState(arrival.diskWorkspace ?? window.location.search);
         if (rootState) restoreRoute(rootState);
         close.fallback();
         return;
       }
-      const restored = decodeState(window.location.search);
+      const restored = decodeState(arrival.diskWorkspace ?? window.location.search);
       const focused = latest.current.active;
       const back = arrival.idx < departed.idx;
       const owner = back ? departed.panel : arrival.panel;
@@ -229,7 +237,7 @@ function useUrlHistory(tree: Tree | null, active: string, diff: { left: FileRef;
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
-  }, [setTree, setStatus, restoreRoute, replaceOnClose, closeAtRoot, setConnectionPanel]);
+  }, [setTree, setStatus, restoreRoute, replaceOnClose, closeAtRoot, setConnectionPanel, setDisks, disksButton]);
 }
 
 /** The header buttons that open a drawer: a tap on one is handled by the button, not as a tap outside. */
@@ -460,6 +468,8 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
   const [tree, setTree] = useState<Tree | null>(initial?.tree ?? null);
   const [activeId, setActiveId] = useState(initial?.active ?? "");
   const [connectionPanel, setConnectionPanel] = useState(() => connectionPanelFromPath(window.location.pathname));
+  const [disks, setDisks] = useState(() => parseDisksRoute(splitConnectionPath(window.location.pathname).routePath, window.location.search));
+  const disksButton = useRef<HTMLButtonElement>(null);
   const [status, setStatus] = useState("");
   const [trash, setTrash] = useState<TrashState | null>(initial?.trash ?? null);
   const [settingsOpen, setSettingsOpen] = useState(initial?.settings ?? false);
@@ -581,7 +591,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
     suppressSyncCapture.current = !state.sync;
     setSyncRoute(state.sync ?? null);
   }, []);
-  useUrlHistory(tree, activeId, diff, compare, trash, panelSel, settingsOpen, help, syncRoute, setTree, setStatus, restoreRoute, replaceOnClose, closeAtRoot, connectionPanel, setConnectionPanel);
+  useUrlHistory(tree, activeId, diff, compare, trash, panelSel, settingsOpen, help, syncRoute, setTree, setStatus, restoreRoute, replaceOnClose, closeAtRoot, connectionPanel, setConnectionPanel, disks, setDisks, disksButton);
   const closeView = (fallback: () => void) => {
     const entry = history.state as HState | null;
     if (entry?.view) {
@@ -603,6 +613,10 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
     fallback();
   };
 
+  const closeDisks = () => {
+    closeView(() => setDisks(null));
+    disksButton.current?.focus();
+  };
   const update = (fn: (l: Leaf) => Tree | null) => setTree((t) => (t ? mapTree(t, fn) : t));
   const patchLeaf = (lid: string, p: Partial<Leaf>) => update((l) => (l.id === lid ? { ...l, ...p } : l));
   const leafOf = (lid: string) => (tree ? leaves(tree).find((l) => l.id === lid) : undefined);
@@ -695,6 +709,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
   /** A view button (and Alt+S for Storage): the view opens as a panel beside the active one, or the open one gets the focus. */
   const openView = (kind: LeafView["kind"]) => {
     closeDrawer();
+    setDisks(null);
     const view: LeafView = kind === "storage" ? { kind, node: null, mode: "size", slice: null } : { kind, node: null };
     const r = tree ? withView(tree, view, activeId, id) : { tree: { kind: "leaf", id: id(), node: "", path: "/", view } as Leaf, focus: "" };
     if (!tree) r.focus = r.tree.id;
@@ -751,7 +766,11 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
     setTimeout(() => document.querySelector<HTMLElement>(phoneRef.current ? ".drawer-btn" : `.side-view-btn[data-view-kind="${kind}"]`)?.focus(), 0);
   };
   // the sidebar gives the folder to open: a machine's own row already opens the machine's home (rowOpens in nodeHome.ts)
-  const openFromSide = (node: string, path: string, how: How) => (how === "panel" || !folderTarget ? openPanel(node, path) : openInActive(node, path));
+  const openFromSide = (node: string, path: string, how: How) => {
+    setDisks(null);
+    if (how === "panel" || !folderTarget) openPanel(node, path);
+    else openInActive(node, path);
+  };
   const split = (lid: string) => (dir: "horizontal" | "vertical") =>
     update((l) => (l.id === lid ? { kind: "split", id: id(), dir, children: [l, leaf(l.node, l.path)] } : l));
 
@@ -997,7 +1016,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
         <div className="site-header__inner">
           <Tip label="Folders and settings"><button type="button" className="phone-only drawer-btn" data-drawer-toggle aria-label={navOpen ? "Close navigation" : "Open navigation"} aria-controls="side-drawer" aria-expanded={navOpen} onClick={() => setDrawer((d) => (d === "nav" ? null : "nav"))}><Ic.Menu /></button></Tip>
           <span className="hdr-brand phone-only" aria-hidden="true"><BrandMark /></span>
-          <SelectionBar
+          {!disks && <SelectionBar
             refs={Object.values(sels).flat()}
             panelCount={Object.keys(sels).length}
             picked={panelSel}
@@ -1008,22 +1027,29 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
             }}
             onDiff={(a, b) => setDiff({ left: { node: a.node, path: a.path }, right: { node: b.node, path: b.path } })}
             onStatus={setStatus}
-          />
+          />}
           {asRoot.view.endsAt !== undefined && <AsRootBanner endsAt={asRoot.view.endsAt} stopping={asRoot.view.stopping} stopFailed={asRoot.view.stopFailed} onStop={() => void asRoot.stop()} />}
           <div className="site-header__actions">
-            {diffMark && (
+            {!disks && diffMark && (
               <Tip label="Clear diff mark">
                 <button onClick={() => setDiffMark(null)}>
                   <Ic.Diff /> <span className="bl diffmark-label">Diff mark: {diffMark.path.slice(diffMark.path.lastIndexOf("/") + 1)}</span> <X />
                 </button>
               </Tip>
             )}
-            {multiPanel && (
+            {!disks && multiPanel && (
               <Tip label={isMultiPanel(panelSel) ? `Compare two of the ${panelSel.length} selected panels in place` : "Compare the two panels in place"}>
                 <button aria-label="Compare panels" aria-haspopup={panelSel.length > 2 ? "menu" : undefined} onClick={compareClick}><GitCompareArrows /> <span className="bl">Compare panels</span></button>
               </Tip>
             )}
                         <Tip label="Keyboard shortcuts" shortcut="?"><button className="hide-phone" onClick={() => setHelp(true)} aria-label="Keyboard shortcuts"><Keyboard /></button></Tip>
+            <button type="button" ref={disksButton} className="disks-btn" aria-pressed={!!disks}
+              aria-controls={disks ? "disks-panel" : undefined} onClick={() => {
+                if (disks) closeDisks();
+                else { closeDrawer(); setDisks({ node: null, state: null }); }
+              }}>
+              <Ic.HardDrive aria-hidden="true" /> Disks
+            </button>
             {account && <AccountMenu account={account} onAsRoot={asRoot.start} onAccounts={account.admin ? openAccounts : undefined} />}
             <Tip label="Jobs">
               <button type="button" className={"jobs-btn" + (jobsInfo.asking ? " attn" : "")} data-drawer-toggle aria-controls="jobs-panel" aria-expanded={jobsShown} onClick={toggleJobs}>
@@ -1036,9 +1062,16 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
       </header>
       {cmpMenu && <ContextMenu x={cmpMenu.x} y={cmpMenu.y} items={cmpMenu.items} onClose={() => setCmpMenu(null)} />}
       <div className="body">
-        <main className="main" aria-label="File panels">
-          <h1 className="visually-hidden">Files</h1>
-          {tree && phone && tree.kind === "split" ? (
+        <main className="main" aria-label={disks ? "Disks workspace" : "File panels"}>
+          <h1 className="visually-hidden">{disks ? "FileDeck" : "Files"}</h1>
+          {disks ? (
+            <DisksPanel route={disks} base={deployment.basePath} access={asRoot.view.stopping ? "stopping" : asRoot.view.endsAt !== undefined ? "root" : "account"} onFilter={setDisks} onClose={closeDisks}
+              onOpen={(node, path) => {
+                setDisks(null);
+                openPanel(node, path);
+                requestAnimationFrame(() => document.querySelector<HTMLElement>(".main .fp.active")?.focus({ preventScroll: true }));
+              }} />
+          ) : tree && phone && tree.kind === "split" ? (
             // Phone: panels are not squeezed side by side; one is shown and a strip switches between them.
             <>
               <nav className="phone-tabs" aria-label="Panels">

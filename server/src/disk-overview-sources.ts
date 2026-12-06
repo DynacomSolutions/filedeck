@@ -23,13 +23,14 @@ type MacMetrics = {
   week: (LabelledMetric & { points: Point[] })[];
 };
 type CleanupEvent = { ts: string; source: string; what: string; bytesFreed: number | null };
-type CleanupRead = { events: CleanupEvent[]; failed: boolean };
+type CleanupRead = { events: CleanupEvent[]; failed: boolean; unreadable?: boolean };
 type AgentCall = (node: string, rest: string, init: RequestInit) => Promise<Response>;
 
 const timeoutMs = 5_000;
 const maxBytes = 1024 * 1024;
 const eventLimit = 200;
 export const cleanupError = "cleanup events unavailable";
+export const cleanupUnreadable = "cleanup events unreadable";
 const agentSources = new Set(["sweep", "podsweep", "exit-cleanup", "gentle-rm", "journal", "image-gc", "mac-cache-gc"]);
 const journalMessage = "Vacuuming done, freed";
 const kubeletMessages = [
@@ -185,6 +186,11 @@ export class DiskOverviewSources {
     private readonly fetchQuery: typeof fetch = fetch,
   ) {}
 
+  /** True when at least one cleanup event source is on. */
+  get eventsEnabled(): boolean {
+    return Boolean(this.cfg.vlogsQueryUrl || this.cfg.diskAgentCleanup);
+  }
+
   private async query(url: URL, signal: AbortSignal) {
     signal.throwIfAborted();
     return this.queries.run(async () => readText(await this.fetchQuery(url, { signal, redirect: "error" })), signal);
@@ -233,15 +239,21 @@ export class DiskOverviewSources {
       const lines = text.trim().split("\n");
       if (lines.length > eventLimit) return { events: [], failed: true };
       // One bad line is skipped. The other lines still count.
-      return { events: lines.flatMap((line) => {
+      let lineCount = 0;
+      let readable = 0;
+      const events = lines.flatMap((line) => {
         if (!line.trim()) return [];
+        lineCount++;
         try {
           const entry = logEvent(json(line), node, since, at);
+          readable++;
           return entry ? [entry] : [];
         } catch {
           return [];
         }
-      }), failed: false };
+      });
+      // Lines came back but none could be read: the shipper may have changed a field name.
+      return { events, failed: false, ...(lineCount > 0 && readable === 0 ? { unreadable: true } : {}) };
     } catch {
       return { events: [], failed: true };
     }
@@ -264,6 +276,6 @@ export class DiskOverviewSources {
       seen.add(key);
       return true;
     }).slice(0, eventLimit);
-    return { events, ...(logs.failed || agent.failed ? { error: cleanupError } : {}) };
+    return { events, ...(logs.failed || agent.failed ? { error: cleanupError } : logs.unreadable ? { error: cleanupUnreadable } : {}) };
   }
 }

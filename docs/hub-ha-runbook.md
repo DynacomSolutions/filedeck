@@ -205,6 +205,7 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
    Verify `ANY 1` lists both standbys and both are streaming members in state `quorum`.
    Verify `synchronous_commit` is `on` or `remote_apply` for auth transactions.
    Verify the pooler validates the CA and hostname with `verify-full`.
+   Verify the pooler uses session pooling (`pool_mode = session`). A transaction pooler can leak the disk sampler session lock to a pooled server connection, and the other hub then cannot sample.
    In staging, configure a deployed hub with a wrong CA and verify it rejects the connection.
    Repeat with a trusted CA and a wrong pooler hostname. Verify the hub stays unready in both cases.
    Inspect hub errors and traces for both failures. Verify they redact connection strings.
@@ -365,6 +366,16 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
    Run the controlled import with both production writers fenced. Use the final write sequence as the source boundary.
    Compare canonical checksums and counts for each store. Compare every vault row ID, metadata field and ciphertext against the source manifest.
    Verify every vault row decrypts in memory under the deployed key. Retain only counts, checksums and sanitised errors.
+
+   The tool is `server/src/hub-store-transfer.ts` (`npm run transfer:hub`). Its exit codes are 0 verified, 1 mismatch or conflict, 2 usage, fence or connection error.
+   Run `import --dry-run` first. It exits with code 1 if the target holds a conflicting or unexpected row, and with code 0 only if nothing blocks the import.
+   A hub can be fenced late, or the fence can open again, after the tool starts. The tool checks the fence before it records each table in the ledger,
+   and again after the last table. If the fence is not closed or a database file, `-wal` or `-journal` file changed, it exits with code 2 and prints
+   "The SQLite fence or a source file changed during the import". It ignores `-shm`.
+   Rows already inserted stay in Postgres, and the ledger lists the finished tables. Do not flip. Publish the fence again, run the drain check,
+   take a new manifest if any source file changed, and run `import` again. A repeat run skips the finished tables and checks every row.
+   For `export`, the tool reads each store file again after it moves it into place, and the manifest after it writes it. A mismatch deletes the new files and exits with code 1.
+   If the file system has no hard links, the tool copies the file, syncs it, and renames it. It never replaces a file that exists.
 
    Transfer the unexpired challenges, counter windows, reservations, streaks and block deadlines.
    If the state is unavailable, discard outstanding challenges. Deny new sign-in, challenge and root proofs for 16 minutes.

@@ -75,6 +75,9 @@ export class PostgresConnection {
       },
       options: "-c search_path=pg_catalog",
       connectionTimeoutMillis: 5000,
+      // A half-open connection (a failed node, a dropped route) must show as an error within seconds, not after the kernel gives up.
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 5000,
     };
   }
 

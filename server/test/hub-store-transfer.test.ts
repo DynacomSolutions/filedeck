@@ -13,7 +13,7 @@ import { TailnetLinks } from "../src/auth/tailnet-links.ts";
 import { loadPostgresConnection } from "../src/config.ts";
 import { DiskHistoryStore } from "../src/disk-history.ts";
 import { DAY } from "../src/disk-history-types.ts";
-import { runTransfer, safeError, TransferError, type TransferIo } from "../src/hub-store-transfer.ts";
+import { placeFile, runTransfer, safeError, TransferError, type TransferIo } from "../src/hub-store-transfer.ts";
 import { transferMappings } from "../src/hub-store-transfer-mappings.ts";
 import { sqliteShareTokens } from "../src/hub-store/sharing.ts";
 import { migrateHubStore } from "../src/hub-store/migrate.ts";
@@ -456,6 +456,52 @@ test("dry run writes nothing: no rows, no manifest, no ledger", { skip: postgres
   });
 });
 
+test("dry run exits with 1 when the target holds a conflicting or unexpected row, and writes nothing", { skip: postgresReason }, async () => {
+  await withDatabase(async (pg, f) => {
+    const io = { ...pg.io, env: { ...pg.io.env, FILEDECK_VAULT_KEY: VAULT_KEY } };
+    assert.equal((await transfer(importArgs(f), io)).code, 0);
+    const dry = () => transfer([...importArgs(f), "--dry-run"], io);
+    assert.equal((await dry()).code, 0, "a target that equals the source has no conflict");
+    await pg.admin.query("UPDATE filedeck.vault_entries SET path = path || '-edited' WHERE id = (SELECT min(id) FROM filedeck.vault_entries)");
+    let r = await dry();
+    assert.equal(r.code, 1, r.text);
+    assert.match(r.text, /conflicts=1/);
+    assert.match(r.text, /dry run: the target holds conflicting or unexpected rows. Nothing was written/);
+    await pg.admin.query("UPDATE filedeck.vault_entries SET path = regexp_replace(path, '-edited$', '')");
+    await pg.admin.query("INSERT INTO filedeck.push_sent (key, at) VALUES ('evt:extra', 5)");
+    r = await dry();
+    assert.equal(r.code, 1, r.text);
+    assert.match(r.text, /table push\.sent would import rows=0 existing=2 conflicts=0 unexpected=1/);
+  });
+});
+
+test("a fence that opens after the first table stops the import before that table is recorded in the ledger", { skip: postgresReason }, async () => {
+  await withDatabase(async (pg, f) => {
+    const io = { ...pg.io, env: { ...pg.io.env, FILEDECK_VAULT_KEY: VAULT_KEY } };
+    const manifest = path.join(f.dir, "out", "source.json");
+    let opened = false;
+    const r = await transfer(importArgs(f), { ...io, hooks: { afterBatch: (table) => {
+      if (table === "vault.entries" && !opened) { opened = true; fs.writeFileSync(f.fence, "sqlite-writable\n"); }
+    } } });
+    assert.equal(r.code, 2, r.text);
+    assert.match(r.text, /fence or a source file changed/);
+    assert.equal(fs.existsSync(`${manifest}.ledger`), false, "no table is recorded as done after the fence opened");
+    assert.ok(!/result: verified/.test(r.text));
+  });
+});
+
+test("an -shm file that appears during the import is not a change of the source", { skip: postgresReason }, async () => {
+  await withDatabase(async (pg, f) => {
+    const io = { ...pg.io, env: { ...pg.io.env, FILEDECK_VAULT_KEY: VAULT_KEY } };
+    let changed = false;
+    const r = await transfer(importArgs(f), { ...io, hooks: { afterBatch: (table) => {
+      if (table === "push.sent" && !changed) { changed = true; fs.writeFileSync(`${f.files.auth}-shm`, "x"); }
+    } } });
+    assert.equal(r.code, 0, r.text);
+    assert.match(r.text, /result: verified/);
+  });
+});
+
 test("a corrupt target row fails verification with exit 1 and a sanitised message", { skip: postgresReason }, async () => {
   await withDatabase(async (pg, f) => {
     const io = { ...pg.io, env: { ...pg.io.env, FILEDECK_VAULT_KEY: VAULT_KEY } };
@@ -606,7 +652,7 @@ test("a sequence is never lowered by an import", { skip: postgresReason }, async
 test("an import fails with exit 2 when the fence, a sidecar or a source file changes during the run", { skip: postgresReason }, async () => {
   for (const [name, change, pattern] of [
     ["a sidecar appears", (f: Fixture) => fs.writeFileSync(`${f.files.vault}-wal`, ""), /fence or a source file changed/],
-    ["a sidecar appears and changes", (f: Fixture) => fs.writeFileSync(`${f.files.auth}-shm`, "x"), /fence or a source file changed/],
+    ["a journal appears and changes", (f: Fixture) => fs.writeFileSync(`${f.files.auth}-journal`, "x"), /fence or a source file changed/],
     ["the fence opens", (f: Fixture) => fs.writeFileSync(f.fence, "sqlite-writable\n"), /fence or a source file changed/],
     ["a source file changes", (f: Fixture) => fs.appendFileSync(f.files.jobs!, Buffer.alloc(16)), /fence or a source file changed/],
   ] as const) {
@@ -712,4 +758,86 @@ test("export checks every target first: a different file leaves no other store i
       fs.rmSync(second, { recursive: true, force: true });
     }
   });
+});
+
+/* ------------------------------------------------------------ placing a file */
+
+const eperm = () => Object.assign(new Error("operation not permitted"), { code: "EPERM" });
+
+function placement() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-place-"));
+  const partial = path.join(dir, "vault.sqlite.partial");
+  const final = path.join(dir, "vault.sqlite");
+  fs.writeFileSync(partial, "exported bytes", { mode: 0o600 });
+  return { dir, partial, final, left: () => fs.readdirSync(dir).sort() };
+}
+
+test("placeFile: a hard link puts the file in place and keeps the partial for the caller to remove", () => {
+  const p = placement();
+  try {
+    assert.equal(placeFile(p.partial, p.final, "vault"), "linked");
+    assert.equal(fs.readFileSync(p.final, "utf8"), "exported bytes");
+    assert.equal(fs.statSync(p.final).mode & 0o777, 0o600);
+  } finally {
+    fs.rmSync(p.dir, { recursive: true, force: true });
+  }
+});
+
+test("placeFile: without hard links it copies, syncs and renames, with mode 0600 and no temporary file left", () => {
+  for (const code of ["EPERM", "ENOTSUP", "EXDEV", "EMLINK", "ENOSYS", "EOPNOTSUPP"]) {
+    const p = placement();
+    try {
+      const attempts: string[] = [];
+      const result = placeFile(p.partial, p.final, "vault", (from, to) => {
+        attempts.push(`${path.basename(from)}>${path.basename(to)}`);
+        throw Object.assign(new Error("no links"), { code });
+      });
+      assert.equal(result, "copied", code);
+      assert.deepEqual(attempts, ["vault.sqlite.partial>vault.sqlite"]);
+      assert.equal(fs.readFileSync(p.final, "utf8"), "exported bytes");
+      assert.equal(fs.statSync(p.final).mode & 0o777, 0o600);
+      assert.deepEqual(p.left(), ["vault.sqlite", "vault.sqlite.partial"], `${code}: no copy or claim file is left`);
+    } finally {
+      fs.rmSync(p.dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("placeFile: it never replaces a file that exists, with or without hard links", () => {
+  for (const link of [undefined, () => { throw eperm(); }]) {
+    const p = placement();
+    try {
+      fs.writeFileSync(p.final, "someone else");
+      assert.throws(() => placeFile(p.partial, p.final, "vault", link), /Refusing to replace the different file for store vault/);
+      assert.equal(fs.readFileSync(p.final, "utf8"), "someone else");
+      assert.deepEqual(p.left(), ["vault.sqlite", "vault.sqlite.partial"]);
+    } finally {
+      fs.rmSync(p.dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("placeFile: a file that appears between the failed link and the claim is refused and kept", () => {
+  const p = placement();
+  try {
+    // The link fails and, in the same moment, another process creates the final file.
+    assert.throws(() => placeFile(p.partial, p.final, "vault", () => {
+      fs.writeFileSync(p.final, "late file");
+      throw eperm();
+    }), /Refusing to replace/);
+    assert.equal(fs.readFileSync(p.final, "utf8"), "late file");
+    assert.deepEqual(p.left(), ["vault.sqlite", "vault.sqlite.partial"]);
+  } finally {
+    fs.rmSync(p.dir, { recursive: true, force: true });
+  }
+});
+
+test("placeFile: another link error is not hidden by the copy fallback", () => {
+  const p = placement();
+  try {
+    assert.throws(() => placeFile(p.partial, p.final, "vault", () => { throw Object.assign(new Error("disk"), { code: "EIO" }); }), /disk/);
+    assert.equal(fs.existsSync(p.final), false);
+  } finally {
+    fs.rmSync(p.dir, { recursive: true, force: true });
+  }
 });
