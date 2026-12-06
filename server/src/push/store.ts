@@ -1,4 +1,5 @@
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
+import { openHubSqlite, type SqliteStoreAccess } from "../hub-store/sqlite-fence.ts";
 import fs from "node:fs";
 import path from "node:path";
 import { makeVapidKeys, type VapidKeys } from "./webpush.ts";
@@ -46,17 +47,17 @@ export function pushHostAllowed(endpoint: string, extra: string[]): boolean {
 export class PushStore {
   private readonly db: DatabaseSync;
 
-  constructor(file: string, private readonly now: () => number = Date.now) {
-    if (file !== ":memory:") fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    this.db = new DatabaseSync(file);
-    if (file !== ":memory:") {
+  constructor(file: string, private readonly now: () => number = Date.now, access?: SqliteStoreAccess) {
+    if (!access?.readOnly && file !== ":memory:") fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    this.db = openHubSqlite(file, access);
+    if (!access?.readOnly && file !== ":memory:") {
       try {
         fs.chmodSync(file, 0o600);
       } catch {
         /* a volume that does not support modes */
       }
     }
-    this.db.exec(`
+    if (!access?.readOnly) this.db.exec(`
       PRAGMA busy_timeout = 5000;
       PRAGMA journal_mode = WAL;
       CREATE TABLE IF NOT EXISTS vapid (id INTEGER PRIMARY KEY CHECK (id = 1), public TEXT NOT NULL, private TEXT NOT NULL);

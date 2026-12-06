@@ -84,6 +84,31 @@ test("bootstrap", () => {
   assert.equal(acc.epochOf("virt", "admin"), 1);
 });
 
+test("bootstrap rolls back the first administrator if the marker write fails", (t) => {
+  const db = new AuthDb(":memory:");
+  const acc = new Accounts(db);
+  const d = tmp();
+  t.after(() => {
+    db.close();
+    fs.rmSync(d, { recursive: true, force: true });
+  });
+  const file = path.join(d, "admin.json");
+  fs.writeFileSync(file, JSON.stringify({ name: "admin", passwordHash: hashPassword("pw") }));
+  const markUsed = acc.markBootstrapUsed.bind(acc);
+  const marker = t.mock.method(acc, "markBootstrapUsed", () => {
+    markUsed();
+    throw new Error("marker write failed");
+  });
+  assert.throws(() => bootstrapAdmin(acc, file), /marker write failed/);
+  assert.equal(acc.get("admin"), undefined);
+  assert.equal(acc.bootstrapUsed(), false);
+
+  marker.mock.restore();
+  bootstrapAdmin(acc, file);
+  assert.equal(acc.get("admin")?.admin, true);
+  assert.equal(acc.bootstrapUsed(), true);
+});
+
 test("bootstrap runs once: a deleted first administrator is not made again, and a removed file does not stop the start", () => {
   const db = new AuthDb(":memory:");
   const acc = new Accounts(db);

@@ -7,6 +7,9 @@ import os from "node:os";
 import path from "node:path";
 import { serve } from "@hono/node-server";
 import type { AddressInfo } from "node:net";
+import { DatabaseSync } from "node:sqlite";
+import { ShareTokens } from "../src/api-token.ts";
+import { sqliteShareTokens } from "../src/hub-store/sharing.ts";
 import { createAgent as makeAgent } from "../src/agent.ts";
 // a file-backed size store starts a writer thread: close every agent so the test process can exit
 const agents: { close(): Promise<void> }[] = [];
@@ -349,8 +352,187 @@ for (const end of ["revoke", "expire", "revoke on another hub"] as const) {
     } else {
       assert.equal((await revoker.request(`${sharePath}/${id}`, { method: "DELETE", headers: { cookie: owner } })).status, 200);
     }
-    await Promise.all([failed, upstreamClosed]);
+    const closed = Promise.all([failed, upstreamClosed]);
+    if (otherHub) {
+      const deadline = AbortSignal.timeout(5000);
+      await Promise.race([closed, new Promise<never>((_, reject) => {
+        deadline.addEventListener("abort", () => reject(new Error("Revoked download remained open after 5 s")), { once: true });
+      })]);
+    } else await closed;
     assert.equal(h.accountCalls.size(), 0);
     assert.equal((await h.request("/api/info", { headers })).status, 401);
   });
 }
+
+for (const direction of ["backward", "forward"] as const) {
+  test(`a ${direction} wall clock jump preserves the sharing read expiry bound`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    const db = new DatabaseSync(":memory:");
+    const store = sqliteShareTokens(db);
+    const live = t.mock.method(store, "live", () => true);
+    let now = Date.UTC(2026, 0, 1);
+    const shares = new ShareTokens(store, TOKEN, () => undefined, () => now);
+    t.after(() => { shares.close(); db.close(); });
+
+    const read = await shares.startRead({ id: direction, node: null, expiresAt: now + 1400 });
+    assert.ok(read);
+    now += direction === "backward" ? -3_600_000 : 3_600_000;
+    assert.equal(read.signal.aborted, false);
+    t.mock.timers.tick(1000);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    if (direction === "backward") {
+      assert.equal(live.mock.callCount(), 2);
+      assert.equal(read.signal.aborted, false);
+      t.mock.timers.tick(400);
+    } else {
+      assert.equal(live.mock.callCount(), 1);
+    }
+    assert.equal(read.signal.aborted, true);
+  });
+}
+
+test("concurrent sharing reads keep their own expiry", async (t) => {
+  for (const order of [[0, 1], [1, 0]] as const) {
+    for (const earlyCompletion of ["neither", "first", "second"] as const) {
+      await t.test(`checks finish in order ${order.join(", ")} with early completion of ${earlyCompletion}`, async (t) => {
+        t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+        let monotonicNow = 0;
+        t.mock.method(performance, "now", () => monotonicNow);
+        const db = new DatabaseSync(":memory:");
+        const store = sqliteShareTokens(db);
+        const resolveChecks: Array<(live: boolean) => void> = [];
+        t.mock.method(store, "live", () => resolveChecks.length === 2 ? true :
+          new Promise<boolean>((resolve) => resolveChecks.push(resolve)));
+        let now = Date.UTC(2026, 0, 1);
+        const shares = new ShareTokens(store, TOKEN, () => undefined, () => now);
+        t.after(() => { shares.close(); db.close(); });
+
+        const grant = { id: "concurrent", node: null, expiresAt: now + 900 };
+        const firstRead = shares.startRead(grant);
+        now -= 5000;
+        monotonicNow = 100;
+        t.mock.timers.tick(100);
+        const secondRead = shares.startRead(grant);
+
+        const pending = [firstRead, secondRead] as const;
+        for (const index of order) {
+          resolveChecks[index]!(true);
+          await pending[index];
+        }
+        const [first, second] = await Promise.all(pending);
+        assert.ok(first);
+        assert.ok(second);
+        if (earlyCompletion === "first") first.done();
+        if (earlyCompletion === "second") second.done();
+
+        monotonicNow = 899;
+        t.mock.timers.tick(799);
+        assert.equal(first.signal.aborted, false);
+        assert.equal(second.signal.aborted, false);
+        monotonicNow = 900;
+        t.mock.timers.tick(1);
+        assert.equal(first.signal.aborted, earlyCompletion !== "first");
+        assert.equal(second.signal.aborted, false);
+
+        for (const deadline of [1000, 2000, 3000, 4000, 5000, 5999]) {
+          t.mock.timers.tick(deadline - monotonicNow);
+          monotonicNow = deadline;
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          assert.equal(second.signal.aborted, false);
+        }
+        monotonicNow = 6000;
+        t.mock.timers.tick(1);
+        assert.equal(second.signal.aborted, earlyCompletion !== "second");
+      });
+    }
+  }
+});
+
+test("SQLite revocation stops reads with pending liveness checks", async (t) => {
+  for (const [label, activeCount, pendingCount] of [
+    ["one pending read", 0, 1],
+    ["a registered read and a pending read", 1, 1],
+    ["two pending reads of one token", 0, 2],
+  ] as const) {
+    await t.test(label, async (t) => {
+      const owner = { kind: "virt", name: "owner", epoch: 1, admin: false, nodes: {} } as const;
+      const db = new DatabaseSync(":memory:");
+      const store = sqliteShareTokens(db);
+      const shares = new ShareTokens(store, TOKEN, () => owner);
+      t.after(() => { shares.close(); db.close(); });
+
+      const share = await shares.mint(owner, label, null, 1);
+      assert.ok(share);
+      const active = await Promise.all(Array.from({ length: activeCount }, () => shares.startRead(share)));
+      const live = store.live;
+      let release!: () => void;
+      const blocked = new Promise<void>((resolve) => { release = resolve; });
+      const check = t.mock.method(store, "live", async (id: string, now: number) => {
+        const snapshot = live(id, now);
+        assert.equal(snapshot, true);
+        await blocked;
+        return snapshot;
+      });
+      const pending = Array.from({ length: pendingCount }, () => shares.startRead(share));
+      try {
+        assert.equal(check.mock.callCount(), pendingCount);
+        assert.equal(await shares.revoke(owner, share.id), true);
+        for (const read of active) {
+          assert.ok(read);
+          assert.equal(read.signal.aborted, true);
+        }
+      } finally {
+        release();
+      }
+      assert.deepEqual(await Promise.all(pending), Array(pendingCount).fill(undefined));
+    });
+  }
+});
+
+test("closing sharing tokens prevents a pending check from starting a read", async (t) => {
+  const db = new DatabaseSync(":memory:");
+  const store = sqliteShareTokens(db);
+  let resolveCheck!: (live: boolean) => void;
+  const liveCheck = new Promise<boolean>((resolve) => { resolveCheck = resolve; });
+  const live = t.mock.method(store, "live", () => liveCheck);
+  const shares = new ShareTokens(store, TOKEN, () => undefined);
+  t.after(() => { shares.close(); db.close(); });
+
+  const grant = { id: "closing", node: null, expiresAt: Date.now() + 60_000 };
+  const pending = shares.startRead(grant);
+  assert.equal(live.mock.callCount(), 1);
+  shares.close();
+  resolveCheck(true);
+  assert.equal(await pending, undefined);
+  assert.equal(await shares.startRead(grant), undefined);
+  assert.equal(live.mock.callCount(), 1);
+});
+
+test("stalled sharing-token checks time out and stop active reads", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const db = new DatabaseSync(":memory:");
+  const store = sqliteShareTokens(db);
+  const checks: AbortSignal[] = [];
+  let started = false;
+  t.mock.method(store, "live", (_id: string, _now: number, signal: AbortSignal) => {
+    if (!started) return true;
+    checks.push(signal);
+    return new Promise<boolean>(() => {});
+  });
+  const shares = new ShareTokens(store, TOKEN, () => undefined);
+  t.after(() => { shares.close(); db.close(); });
+
+  const read = await shares.startRead({ id: "stalled", node: null, expiresAt: Date.now() + 3_600_000 });
+  assert.ok(read);
+  started = true;
+  t.mock.timers.tick(1000);
+  t.mock.timers.tick(1000);
+  assert.equal(checks.length, 2);
+  assert.equal(read.signal.aborted, false);
+
+  const stopped = new Promise<void>((resolve) => read.signal.addEventListener("abort", () => resolve(), { once: true }));
+  t.mock.timers.tick(1000);
+  await stopped;
+  assert.ok(checks.every((signal) => signal.aborted));
+});

@@ -54,6 +54,7 @@ fn ddl() -> String {
     {own}, {tot}
   ) WITHOUT ROWID;
   CREATE INDEX IF NOT EXISTS sizes_parent ON sizes(parent);
+  CREATE INDEX IF NOT EXISTS sizes_rank ON sizes(parent, dev, tot_disk DESC, path) WHERE scanned_at > 0;
   CREATE TABLE IF NOT EXISTS pending (path TEXT PRIMARY KEY, due_at INTEGER NOT NULL, last_run INTEGER, taker INTEGER) WITHOUT ROWID;
   CREATE INDEX IF NOT EXISTS pending_due ON pending(due_at);
   CREATE INDEX IF NOT EXISTS pending_idle_run ON pending(due_at, last_run);
