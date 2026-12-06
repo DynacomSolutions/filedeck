@@ -61,6 +61,8 @@ export class AuthChangeReader {
 
   stop(): void {
     this.stopped = true;
+    // The deadline is gone, so nothing could mark the reader stale later. A restart must confirm again first.
+    this.fresh = false;
     clearTimeout(this.poller);
     clearTimeout(this.deadline);
   }

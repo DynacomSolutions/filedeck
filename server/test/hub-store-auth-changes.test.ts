@@ -24,3 +24,29 @@ test("AuthChangeReader: a wall clock that steps back does not lengthen the stale
   assert.equal(stale, 1);
   reader.stop();
 });
+
+test("AuthChangeReader: after stop and start, failed polls mark the reader stale", async () => {
+  let fail = false;
+  let stale = 0;
+  const reader = new AuthChangeReader({
+    store: { read: async () => { if (fail) throw new Error("down"); return []; }, advance: async () => {} } as unknown as HubAuthStore["changes"],
+    reader: "test", apply: () => {}, onStale: () => { stale++; }, staleMs: 200, pollMs: 50,
+  });
+  reader.start();
+  await reader.pollNow();
+  assert.equal(reader.current(), true);
+  reader.stop();
+  assert.equal(reader.current(), false, "a stopped reader does not claim to be current");
+  fail = true;
+  reader.start();
+  await reader.pollNow();
+  assert.equal(reader.current(), false, "a failed poll after the restart never confirms the reader");
+  fail = false;
+  await reader.pollNow();
+  assert.equal(reader.current(), true);
+  fail = true;
+  await delay(450);
+  assert.equal(reader.current(), false);
+  assert.equal(stale, 1, "the restarted reader goes stale on its own deadline");
+  reader.stop();
+});
