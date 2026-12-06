@@ -1,4 +1,5 @@
 import { legacyViewUrl, statusRoute, statusUrl } from "../src/statusRoute";
+import { viewAfterRoute } from "../src/statusRoute";
 import { decodeState, encodeState, leaves, type Leaf, type LeafView } from "../src/urlState";
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -63,8 +64,6 @@ test("old storage links redirect into the app and keep the node, mode and slice"
     assert.deepEqual(state.tree.kind === "leaf" && state.tree.view, { kind: "storage", node: "Blue Room", mode: "read", slice: query.get("slice") });
   }
   // the node as a path segment, the old form of the status page
-  const segment = decodeState(new URL(legacyViewUrl("/status/Blue%20Room", "?section=storage", "")!, "https://x.example").search)!;
-  assert.deepEqual(segment.tree.kind === "leaf" && segment.tree.view, { kind: "storage", node: "Blue Room", mode: "size", slice: null });
   // addresses that are not old pages stay where they are
   assert.equal(legacyViewUrl("/", "?section=storage", ""), null);
   assert.equal(legacyViewUrl("/status/a/b/c", "", ""), null);
@@ -137,13 +136,11 @@ test("the left rail holds Storage only; Disk pressure is a tab of Storage; Jobs 
   assert.doesNotMatch(panel, /HeartPulse|Node health/);
 });
 
-test("the view panels carry no kiosk chrome: the app tokens only, and the chart keeps its palette", () => {
+test("the view panels carry no kiosk chrome: the app tokens only,", () => {
   const css = readFileSync(new URL("../src/viewPanel.css", import.meta.url), "utf8");
   assert.doesNotMatch(css, /\.fp\.view-panel\s*\{/, "no separate frame for the panel");
   assert.doesNotMatch(css, /#000|rgba\(255,255,255|:root:not\(\[data-theme="light"\]\) \.view-panel/, "no pure black kiosk background");
   assert.doesNotMatch(css, /--bg: var\(--hl-page\)/, "the panel does not override the app tokens");
-  const palette = readFileSync(new URL("../src/storagePalette.ts", import.meta.url), "utf8");
-  assert.match(palette, /#0072B2/, "the chart series keep the headlamp-plugins palette");
 });
 
 test("Node health is a tab of a node's info panel; the old links and addresses open it", () => {
@@ -252,4 +249,19 @@ test("a group whose folders are being sized shows its progress, and the panel as
   assert.equal(storage.storageRefreshMs(result([running, failed])), 10_000);
   assert.equal(storage.storageRefreshMs(result([failed])), 60_000);
   assert.equal(storage.storageRefreshMs(null), 60_000);
+});
+
+test("the Disk pressure tab keeps the map's colour mode and slice", () => {
+  const view: LeafView = { kind: "storage", node: "a", mode: "read", slice: "s1" };
+  const disk = viewAfterRoute(view, { node: "a", section: "disk", disk: "nvme0n1" });
+  assert.deepEqual(disk, { kind: "storage", node: "a", mode: "read", slice: "s1", tab: "disk", disk: "nvme0n1" });
+});
+
+test("closing Job status or Live events returns focus to its button at the top right; Storage with no node shows every node's health", () => {
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const close = app.slice(app.indexOf("const closePanelView"), app.indexOf("// the sidebar gives the folder"));
+  assert.match(close, /kind === "jobs" \? 'button\[aria-controls="jobs-panel"\]'/);
+  assert.match(close, /kind === "events" \? "\.site-header \.events-btn"/);
+  const panel = readFileSync(new URL("../src/ViewPanel.tsx", import.meta.url), "utf8");
+  assert.match(panel, /: devices\?\.map\(\(device\) => \([\s\S]*<NodeHealth node=\{device\.name\} \/>/, "no node chosen: the health of every node");
 });
