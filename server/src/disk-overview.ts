@@ -35,7 +35,7 @@ const CONSUMER_BYTES = 128 * 1024;
 const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 
 type DiskAccess = "system" | ((node: string) => Grant[]);
-const accessUnavailable = "access check not available";
+export const DISK_ACCESS_PENDING = "agent upgrade pending";
 const consumersUnavailable = "consumers not available for this account";
 
 export function canonicalDiskPath(value: unknown): value is string {
@@ -85,6 +85,19 @@ async function boundedJSON(res: Response, limit: number, signal: AbortSignal): P
     cancel();
     reader.releaseLock();
   }
+}
+
+/** The capability gates rollout compatibility. Each data response still proves access. */
+export function diskAccessSupported(call: AgentCall, node: string, signal: AbortSignal): Promise<boolean> {
+  return agentRequest(signal, async () => {
+    const res = await call(node, "/api/info", { signal });
+    if (!res.ok) {
+      cancelBody(res);
+      return false;
+    }
+    const info = await boundedJSON(res, CONSUMER_BYTES, signal) as { accessHeader?: boolean } | null;
+    return info?.accessHeader === true;
+  });
 }
 
 function cancelBody(res: Response) {
@@ -148,7 +161,7 @@ async function readConsumers(
       }
       if (access === "system" && res.headers.get(DISK_ACCESS_HEADER) !== "1") {
         cancelBody(res);
-        return { consumers: unavailable, error: accessUnavailable };
+        return { consumers: unavailable, error: DISK_ACCESS_PENDING };
       }
       const body = await boundedJSON(res, CONSUMER_BYTES, signal) as DiskConsumers;
       if (body?.state === "unavailable") return { consumers: unavailable, error: "stored sizes unavailable for one or more mounts" };
@@ -184,11 +197,12 @@ async function readNode(
   const checkAgent = access === "system";
   let mounts: Mount[];
   try {
+    if (checkAgent && !await diskAccessSupported(call, node, signal)) return { ...missing, error: DISK_ACCESS_PENDING };
     const result = await agentRequest(signal, async () => {
       const res = await call(node, "/api/mounts?all=1", { headers: { "accept-encoding": "identity" }, signal });
       if (!res.ok || (checkAgent && res.headers.get(DISK_ACCESS_HEADER) !== "1")) {
         cancelBody(res);
-        return { error: res.ok ? accessUnavailable : res.status >= 500 ? "agent unavailable" : "mounts unavailable" };
+        return { error: res.ok ? DISK_ACCESS_PENDING : res.status >= 500 ? "agent unavailable" : "mounts unavailable" };
       }
       const rows = readCapacities(await boundedJSON(res, DISK_OVERVIEW_BYTES, signal));
       return { mounts: rows.filter((m) => isDataMount(m) && canonicalDiskPath(m.mountpoint) && allowed(m.mountpoint)) };
@@ -230,7 +244,7 @@ async function readNode(
           if (res.status >= 500) errors.add("mount access unavailable");
           continue;
         }
-        if (res.headers.get(DISK_ACCESS_HEADER) !== "1") return { ...missing, error: accessUnavailable };
+        if (res.headers.get(DISK_ACCESS_HEADER) !== "1") return { ...missing, error: DISK_ACCESS_PENDING };
       } catch {
         errors.add(signal.aborted ? "agent request timed out" : "mount access unavailable");
         continue;
@@ -240,7 +254,7 @@ async function readNode(
     const percent = hasCapacity ? mount.used / mount.total * 100 : null;
     const history = histories.get(mount.mountpoint) ?? emptyHistory;
     const result = hasCapacity ? await readConsumers(call, node, mount, signal, access, allowed) : undefined;
-    if (result?.error === accessUnavailable) return { ...missing, error: accessUnavailable };
+    if (result?.error === DISK_ACCESS_PENDING) return { ...missing, error: DISK_ACCESS_PENDING };
     if (result?.error) errors.add(result.error);
     const { alert, day, week } = history;
     const row = {

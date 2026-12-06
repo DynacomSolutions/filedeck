@@ -4,6 +4,9 @@
 With sign-in on, the hub checks access for each request so changes to folder permissions take effect on the next read.
 A signed-in account or a configured API token with the `fs-read` scope can use this route.
 
+Upgrade the agents first, then the hub. During a hub-first upgrade, disk routes that require agent access checks return HTTP 503 with `agent upgrade pending`.
+Retry after the agent upgrade. The overview reports this reason on the affected system account's node entry.
+
 | Field | Value |
 |---|---|
 | `at` | Time of the overview in Unix milliseconds. |

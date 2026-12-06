@@ -8,7 +8,7 @@ import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import { loadConfig } from "../src/config.ts";
 import { DiskHistoryStore, OVERVIEW_HISTORY_SQL } from "../src/disk-history.ts";
-import { DAY, DISK_ACCESS_HEADER, DISKS_PATH } from "../src/disk-history-types.ts";
+import { DAY, DISK_ACCESS_HEADER, DISK_HISTORY_PATH, DISKS_PATH } from "../src/disk-history-types.ts";
 import { DISK_OVERVIEW_BYTES, diskState, diskOverview, type DiskConsumers } from "../src/disk-overview.ts";
 import { runDisks } from "../src/disks-cli.ts";
 import { createHub } from "../src/hub.ts";
@@ -155,7 +155,8 @@ test("a bearer-only agent supplies mount totals but no virtual account consumers
   history.record(when - hour, [{ node: "hq", mounts: [mount("/team", 460), mount("/private", 900)] }]);
   history.close();
   let permission: "unchecked" | "allowed" | "denied" = "unchecked";
-  const upstream = new Hono().get("/api/mounts", (c) => c.json({
+  const upstream = new Hono().get("/api/info", (c) => c.json({ accessHeader: permission !== "unchecked" }))
+    .get("/api/mounts", (c) => c.json({
     mounts: [mount("/team", 500), mount("/private", 930), mount("/team/../private", 990)],
   })).get("/api/du", (c) => {
     if (permission === "denied") return c.text("permission denied", 403);
@@ -183,8 +184,8 @@ test("a bearer-only agent supplies mount totals but no virtual account consumers
   const reader = cookie("virt");
   const readAsReader = () => h.request(DISKS_PATH, { headers: { cookie: reader } });
   const proxy = await h.request("/api/nodes/hq/api/du?path=/team&cachedOnly=1&topConsumers=1", { headers: { cookie: reader } });
-  assert.equal(proxy.status, 403);
-  assert.deepEqual(await proxy.json(), { error: "access check not available" });
+  assert.equal(proxy.status, 503);
+  assert.deepEqual(await proxy.json(), { error: "agent upgrade pending" });
   const text = await (await readAsReader()).text();
   assert.doesNotMatch(text, /private/);
   const first = JSON.parse(text);
@@ -196,7 +197,7 @@ test("a bearer-only agent supplies mount totals but no virtual account consumers
   assert.equal(first.nodes[0].error, "consumers not available for this account");
   assert.equal(first.nodes[0].mounts[0].week.points[0].used, 460);
   const restricted = await (await get("sys")).json();
-  assert.equal(restricted.nodes[0].error, "access check not available");
+  assert.equal(restricted.nodes[0].error, "agent upgrade pending");
   assert.deepEqual(restricted.nodes[0].mounts, []);
 
   permission = "allowed";
@@ -214,6 +215,69 @@ test("a bearer-only agent supplies mount totals but no virtual account consumers
   assert.deepEqual(changed.nodes[0].mounts.map((m: { path: string }) => m.path), ["/private"]);
 });
 
+test("disk stat and history both wait for an agent upgrade for a restricted system account", async (t) => {
+  const file = path.join(fixtures(t), "disks.sqlite");
+  const history = new DiskHistoryStore(file, config);
+  history.record(when - hour, [{ node: "hq", mounts: [mount("/team", 460)] }]);
+  history.close();
+  let upgraded = false;
+  let statStatus = 200;
+  let attested = false;
+  let statCalls = 0;
+  const agent = new Hono()
+    .get("/api/info", (c) => c.json(upgraded ? { accessHeader: true } : {}))
+    .get("/api/fs/stat", (c) => {
+      statCalls++;
+      assert.equal(c.req.query("path"), "/team");
+      if (statStatus === 403) return c.json({ error: "permission denied" }, 403);
+      if (attested) c.header(DISK_ACCESS_HEADER, "1");
+      return c.json({ size: 42 });
+    });
+  const server = await new Promise<ReturnType<typeof serve>>((resolve) => {
+    const server = serve({ fetch: agent.fetch, hostname: "127.0.0.1", port: 0 }, () => resolve(server));
+  });
+  t.after(() => server.close());
+  const h = createHub(loadConfig({
+    FILEDECK_MODE: "hub", FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: "agent-test-token", FILEDECK_PUSH: "off",
+    FILEDECK_ADMINS: "admin", FILEDECK_DISK_HISTORY_FILE: file,
+    NODES: "hq=http://127.0.0.1:" + (server.address() as { port: number }).port,
+  }), undefined, () => {}, { now: () => when });
+  t.after(() => h.close());
+  const reader = h.auth!.sessions.create("sys", "reader");
+  const admin = h.auth!.sessions.create("sys", "admin");
+  const request = (route: string, session: string) => h.request(route, { headers: { cookie: "__Host-filedeck=" + session } });
+  const stat = "/api/nodes/hq/api/fs/stat?path=/team";
+  const trend = DISK_HISTORY_PATH + "?" + new URLSearchParams({
+    node: "hq", mount: "/team", since: String(when - hour), until: String(when),
+  });
+  const pending = async (res: Response) => {
+    assert.equal(res.status, 503);
+    assert.ok(res.headers.get("retry-after"));
+    assert.deepEqual(await res.json(), { error: "agent upgrade pending" });
+  };
+  await pending(await request(stat, reader));
+  await pending(await request(trend, reader));
+  assert.equal(statCalls, 0, "the restricted request does not read old-agent data");
+
+  const adminStat = await request(stat, admin);
+  assert.equal(adminStat.status, 200);
+  assert.deepEqual(await adminStat.json(), { size: 42 });
+  const adminTrend = await request(trend, admin);
+  assert.equal(adminTrend.status, 200);
+  assert.equal((await adminTrend.json()).points[0].used, 460);
+
+  upgraded = true;
+  await pending(await request(stat, reader));
+  await pending(await request(trend, reader));
+
+  attested = true;
+  assert.equal((await request(stat, reader)).status, 200);
+  assert.equal((await request(trend, reader)).status, 200);
+  statStatus = 403;
+  assert.equal((await request(stat, reader)).status, 403);
+  assert.equal((await request(trend, reader)).status, 403);
+});
+
 test("history access is independent of consumer reads and SQLite errors stay on their node", async (t) => {
   const store = new DiskHistoryStore(":memory:", config);
   t.after(() => store.close());
@@ -225,6 +289,7 @@ test("history access is independent of consumer reads and SQLite errors stay on 
   });
   const headers = { [DISK_ACCESS_HEADER]: "1" };
   const report = await diskOverview(["ok", "failed", "denied"], when, config, store, async (node, route) => {
+    if (route === "/api/info") return Response.json({ accessHeader: true });
     if (route.startsWith("/api/mounts")) return Response.json({ mounts: [mount("/data", 800)] }, { headers });
     if (route.startsWith("/api/fs/stat")) return new Response(null, { status: node === "denied" ? 403 : 200, headers });
     return new Response(null, { status: 503 });

@@ -2,7 +2,7 @@ import { GroupIO } from "./group-io.ts";
 import { LoopHealth } from "./loop-health.ts";
 import { DiskHistoryStore, DiskSampler, historyRange, readCapacities } from "./disk-history.ts";
 import { DISK_ACCESS_HEADER, DISK_HISTORY_PATH, DISKS_PATH, MOUNT_SAMPLE_HEADER } from "./disk-history-types.ts";
-import { canonicalDiskPath, diskOverview } from "./disk-overview.ts";
+import { canonicalDiskPath, DISK_ACCESS_PENDING, diskAccessSupported, diskOverview } from "./disk-overview.ts";
 import { mountInGrants } from "./grant-guard.ts";
 import type { Mount } from "./mounts.ts";
 import { APP_VERSION } from "./version.ts";
@@ -579,6 +579,11 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     await stopped;
   };
 
+  const diskUpgradePending = (c: import("hono").Context) =>
+    c.json({ error: DISK_ACCESS_PENDING }, 503, { "Retry-After": "10", "Cache-Control": "no-store" });
+  const restrictedSystemDiskAccess = (id: Identity | undefined) =>
+    id?.kind === "sys" && !!auth && !isAdmin(cfg, auth.accounts, id);
+
   app.get(DISK_HISTORY_PATH, async (c) => {
     const { node, mount } = c.req.query();
     const range = historyRange(c.req.query(), cfg.diskHistory.intervalMs);
@@ -590,10 +595,12 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
       // Check the mount path as the caller, without a capacity probe or a scan.
       try {
         const signal = AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(8000)]);
+        const restricted = restrictedSystemDiskAccess(id);
+        if (restricted && !await diskAccessSupported(callNode, node, signal)) return diskUpgradePending(c);
         const res = await callNode(node, "/api/fs/stat?" + new URLSearchParams({ path: mount }), { signal });
         void res.body?.cancel().catch(() => undefined);
         if (!res.ok) return noAccess(c);
-        if (res.headers.get(DISK_ACCESS_HEADER) !== "1") return c.json({ error: "access check not available" }, 503);
+        if (restricted && res.headers.get(DISK_ACCESS_HEADER) !== "1") return diskUpgradePending(c);
       } catch {
         return c.json({ error: "agent unreachable" }, 502);
       }
@@ -1214,6 +1221,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     const node = dotOnly ? dotNode : c.req.param("node");
     if (node === undefined) return noAccess(c);
     // a node the caller may not use and one that does not exist look the same, so hidden node names stay hidden
+    const id = currentUser();
     const shared = c.get("sharedRead");
     if (!mayUse(node) || (shared?.node != null && shared.node !== node)) return noAccess(c);
     const base = agents.get(node);
@@ -1222,6 +1230,12 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     if (cfg.auth && isAgentAuthPath(rest)) return c.json({ error: "not found" }, 404);
     // Apply the same administrator check to diagnostics and the change stream.
     const agentPath = normaliseAgentPath(rest)?.replace(/\/+$/, "");
+    const topConsumers = agentPath === "/api/du" && url.searchParams.getAll("topConsumers").includes("1");
+    const checkDiskAccess = nodeNames.has(node) && (
+      (topConsumers && (id?.kind === "virt" || (id?.kind === "sys" && !asRootOk(id)))) ||
+      (restrictedSystemDiskAccess(id) && (agentPath === "/api/fs/stat" ||
+        (agentPath === "/api/mounts" && url.searchParams.getAll("all").includes("1"))))
+    );
     const isPressure = agentPath === DISK_PRESSURE_PATH || agentPath === DISK_PRESSURE_STREAM_PATH || agentPath === "/api/v1/pressure";
     const isChanges = agentPath === undefined || agentPath === changesPath;
     // the status routes of an account that is not an administrator go to the agent's view routes (only what the account may open); any other
@@ -1279,19 +1293,23 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
       return signal ? cuttableResponse(res, signal, done) : res;
     };
     try {
+      if (checkDiskAccess) {
+        const signal = AbortSignal.any([init.signal!, ...(call ? [call.signal] : []), AbortSignal.timeout(8000)]);
+        if (!await diskAccessSupported(callNode, node, signal)) {
+          done();
+          return diskUpgradePending(c);
+        }
+      }
       if (isPasswordRoute(c.req.method, rest)) {
         // encrypted archives / PDFs: the vault supplies (and saves) the password
         const r = await proxyWithVault({ vault, owner: cfg.auth ? vaultOwner() : undefined, ownerHolds: ownerHoldsFor(currentUser()), node, target, method: c.req.method, rest, search: url.search, headers: init.headers as Headers, body: c.req.raw.body, signal: init.signal! });
         return cut(new Response(r.body, { status: r.status, headers: clean(r.headers, true) }));
       }
       const r = await target.fetch((viewRest ?? rest) + url.search, init);
-      const id = currentUser();
-      if (agentPath === "/api/du" && url.searchParams.getAll("topConsumers").includes("1") &&
-          (id?.kind === "virt" || (id?.kind === "sys" && !asRootOk(id))) &&
-          r.headers.get(DISK_ACCESS_HEADER) !== "1") {
+      if (checkDiskAccess && r.ok && r.headers.get(DISK_ACCESS_HEADER) !== "1") {
         void r.body?.cancel().catch(() => undefined);
         done();
-        return c.json({ error: "access check not available" }, 403);
+        return diskUpgradePending(c);
       }
       const type = (r.headers.get("content-type") ?? "").toLowerCase();
       if (c.req.method === "GET" && agentPath === "/api/mounts" && nodeNames.has(node) && r.ok && type.startsWith("application/json")) {

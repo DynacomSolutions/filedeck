@@ -184,7 +184,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
     const a = signInLookups;
     registerAgentAuthRoutes(app, { pam, keys, accounts: async () => a });
   }
-  app.get("/api/info", async (c) => c.json({ node: cfg.node, root: cfg.root, version: APP_VERSION, watches: files.watches.size, readOnly: cfg.readOnly, sandbox: await sandboxSummary() }));
+  app.get("/api/info", async (c) => c.json({ node: cfg.node, root: cfg.root, version: APP_VERSION, accessHeader: cfg.auth, watches: files.watches.size, readOnly: cfg.readOnly, sandbox: await sandboxSummary() }));
   // The jobs of this process (kept in the shared job file when there is one), the file routes, the folder sizes and the job list, all over the same jobs
   const jobs = makeAgentJobs(cfg);
   Object.assign(app, { jobs }); // (tests read a job's owner through it)
