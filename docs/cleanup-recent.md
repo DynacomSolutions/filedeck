@@ -1,6 +1,6 @@
 # Recent agent cleanup
 
-Use `GET /api/cleanup/recent?node=<name>` on the hub. The agent requires a signed claim for an administrator or an account with a grant for `/` on the node.
+Use `GET /api/cleanup/recent?node=<name>` on the hub. The agent requires a signed claim for an administrator or an account with a grant for `/` on the node. An administrator with Act as root off reads the whole-node log, as does a virtual account with a grant for `/` (decision, see [Node access check](node-access.md)).
 HTTP 403 means access denied. The hub or agent returns a JSON object with an `error` string.
 When the hub or agent refuses access to the node, the body is `{"error":"no access to this machine"}`.
 Use the HTTP status to show the access denied state.

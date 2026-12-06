@@ -4,6 +4,7 @@ import { DISK_ACCESS_HEADER, type DiskHistoryConfig } from "./disk-history-types
 import { isDataMount } from "./mounts.ts";
 import { cleanVirtual } from "./paths.ts";
 import type { DiskOverviewSources } from "./disk-overview-sources.ts";
+import { AGENT_UPGRADE_PENDING } from "./node-access.ts";
 import { mountInGrants, type Grant } from "./grant-guard.ts";
 
 export interface DiskConsumer {
@@ -62,7 +63,7 @@ export function diskAccess(systemNeedsCheck = false, grants?: Grant[], restrictG
 }
 
 type DiskAccess = ReturnType<typeof diskAccess>;
-export const DISK_ACCESS_PENDING = "agent upgrade pending";
+export const DISK_ACCESS_PENDING = AGENT_UPGRADE_PENDING;
 const consumersUnavailable = "consumers not available for this account";
 
 export function canonicalDiskPath(value: unknown): value is string {

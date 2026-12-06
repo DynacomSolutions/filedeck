@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import { serve } from "@hono/node-server";
 import type { AddressInfo } from "node:net";
 import { createAgent } from "../src/agent.ts";
-import { createHub } from "../src/hub.ts";
+import { createHub } from "./hub-fixture.ts";
 import { loadConfig } from "../src/config.ts";
 import { haveSevenZip } from "../src/sevenzip.ts";
 import { Vault, normPath } from "../src/vault.ts";

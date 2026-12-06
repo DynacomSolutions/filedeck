@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { serve } from "@hono/node-server";
-import { createHub, pushBound, tailnetListener } from "../src/hub.ts";
+import { createHub, pushBound, tailnetListener } from "./hub-fixture.ts";
 import { loadConfig } from "../src/config.ts";
 import { ADDR, closeRigs, fakeSystem, NODE_NAME, rig, type Mode } from "./tailnet-env.ts";
 

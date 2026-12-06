@@ -16,7 +16,7 @@ import { migrateHubStore } from "../src/hub-store/migrate.ts";
 import { checkPostgresSchema, createPostgresDatabase, openPostgresRuntime, type PostgresDatabase, type PostgresSession } from "../src/hub-store/postgres.ts";
 import { authChangeTransaction } from "../src/hub-store/postgres-auth.ts";
 import { migrations, MIGRATION_LOCK } from "../src/hub-store/schema.ts";
-import { createHub } from "../src/hub.ts";
+import { createHub } from "./hub-fixture.ts";
 import { COOKIE } from "../src/auth/routes.ts";
 import { DiskHistoryStore } from "../src/disk-history.ts";
 import { openHubSqlite, SqliteWriteUnavailable } from "../src/hub-store/sqlite-fence.ts";

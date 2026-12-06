@@ -155,7 +155,7 @@ test("a large streamed upload and an event stream still stream through agentFetc
 });
 
 test("through the hub: the zip-ticket GET is not repeated, an ordinary GET is, and a bodiless POST uses the pool", async () => {
-  const { createHub } = await import("../src/hub.ts");
+  const { createHub } = await import("./hub-fixture.ts");
   const { loadConfig } = await import("../src/config.ts");
   const { serve } = await import("@hono/node-server");
   const f = await flaky();

@@ -40,6 +40,7 @@ import { OBJECT_STORE_READ_ONLY, OBJECT_STORE_TYPES } from "./sources/objectstor
 import { buildSources } from "./sources/registry.ts";
 import type { SourceBackend } from "./sources/types.ts";
 import { nodeProbe } from "./node-probe.ts";
+import { AGENT_UPGRADE_PENDING, decideNodeAccess, needsConfirmation, routeClass, type Caller } from "./node-access.ts";
 import { canUseNode, isAgentAuthPath, isOpenProbe, NoAccessError, normaliseAgentPath, withAgentToken } from "./agent-auth.ts";
 import { agentFetch, type AgentFetchInit } from "./agent-fetch.ts";
 import { ChildListError, listChildren } from "./child-list.ts";
@@ -214,7 +215,11 @@ export async function pushBound(auth: HubAuth, key: string): Promise<"ok" | "wai
   return b === "ok" ? "ok" : b === "unavailable" ? "wait" : "drop";
 }
 
-type HubOptions = { now?: () => number; k8sReview?: PostReview; system?: SystemAuth; nodesWaitMs?: number; streamCheckMs?: number };
+type HubOptions = {
+  now?: () => number; k8sReview?: PostReview; system?: SystemAuth; nodesWaitMs?: number; streamCheckMs?: number;
+  /** Tests only: treat every agent as one that applies the account rules, without asking it (the test agents are bearer-only fakes). Default false. */
+  agentsConfirm?: boolean;
+};
 
 export function createHub(cfg: Config, injected?: Record<string, SourceBackend>, auditSink?: AuditSink, opts?: HubOptions) {
   return createHubStore(cfg.hubStore, {
@@ -483,7 +488,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   // probes go out without a user header: they carry no data and are made for nobody in particular.
   // With auth on the client's cookie (its session) never goes to an agent, whatever path built the headers.
   // The agents' sign-in routes are the hub's alone (signInCall above): no person's request ever reaches them through here.
-  const agentCall = (n: { name: string; url: string }, rest: string, init?: RequestInit, storageGroups: boolean | "view" = false, accountChange = false) => {
+  const agentSend = (n: { name: string; url: string }, rest: string, init?: RequestInit, storageGroups: boolean | "view" = false, accountChange = false) => {
     if (cfg.auth && isAgentAuthPath(rest)) return Promise.reject(new Error("the agents' sign-in routes are not forwarded"));
     if (cfg.auth) init = withoutCookie(init);
     if (isOpenProbe(rest)) return userContext.exit(() => agentFetch(n.url + rest, withAgentToken(init, cfg.agentToken, n.name)));
@@ -569,6 +574,79 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     const p = send();
     if (id?.kind === "sys" && id.asRootUntil !== undefined && asRootOk(id)) rootCalls.track(RootCalls.key(id.name, id.asRootUntil), p);
     return p;
+  };
+  /**
+   * Whether the agent of `n` applies the account rules of the caller (docs/node-access.md): its `/api/info` says `accessHeader: true`. A TypeScript agent
+   * with sign-in on says it. The Rust agent and a TypeScript agent with sign-in off do not. Asked as the caller, answers kept for a short time, and read
+   * before a call is sent, so a change never runs on an agent that cannot confirm.
+   */
+  /** What the probe found: true or false, or the answer to give this caller (not kept). */
+  type Probe = boolean | { status: number; text: string };
+  const confirmations = new Map<string, { value: Promise<Probe>; until: number }>();
+  /** The answers of the check itself (the 503, a 502 for a probe that failed): the routes that rewrite an agent's failure pass them on as they are. */
+  const upgradePending = new WeakSet<Response>();
+  const checkAnswer = (body: string, status: number, retry: boolean) => {
+    const res = Response.json({ error: body }, { status, headers: { ...(retry ? { "Retry-After": "10" } : {}), "Cache-Control": "no-store" } });
+    upgradePending.add(res);
+    return res;
+  };
+  /** How long an answer of the agent is kept. Only a 200 answer in JSON is kept; any other answer is not. */
+  const CONFIRM_MS = 15_000;
+  const NOT_CONFIRM_MS = 10_000;
+  /** True or false for an agent that answered, else the response for this caller (the agent's own 401, or a 502): nothing is kept for that. */
+  const agentConfirms = (n: { name: string; url: string }): Promise<Probe> => {
+    const now = Date.now();
+    if (opts?.agentsConfirm) return Promise.resolve(true);
+    const known = confirmations.get(n.name);
+    if (known && known.until > now) return known.value;
+    const entry: { value: Promise<Probe>; until: number } = { value: Promise.resolve(false), until: now + CONFIRM_MS };
+    entry.value = (async (): Promise<Probe> => {
+      const res = await agentFetch(n.url + "/api/info", withAgentToken({ signal: AbortSignal.timeout(5000) }, cfg.agentToken, n.name, cfg.auth, asRootOk));
+      if (res.status === 401) return { status: 401, text: (await res.text().catch(() => "")).slice(0, 500) }; // (the agent's own refusal, for this caller: an identity that is out of date)
+      // only a 200 answer in JSON counts (the Rust agent has no `accessHeader`: it does not confirm)
+      let info: { accessHeader?: unknown } | null | undefined;
+      try {
+        info = res.ok ? ((await res.json()) as { accessHeader?: unknown } | null) : undefined;
+      } catch {
+        info = undefined;
+      }
+      if (info === undefined || info === null || typeof info !== "object") return { status: 502, text: JSON.stringify({ error: "agent unavailable" }) };
+      const flag = info.accessHeader === true;
+      if (!flag) entry.until = Date.now() + NOT_CONFIRM_MS;
+      return flag;
+    })();
+    confirmations.set(n.name, entry);
+    // a probe that failed or gave no definite answer is not kept
+    const forget = () => { if (confirmations.get(n.name) === entry) confirmations.delete(n.name); };
+    entry.value.then((v) => { if (typeof v !== "boolean") forget(); }, forget);
+    return entry.value;
+  };
+  /** Every call to an agent passes the shared check (node-access.ts). Sign-in off: every caller acts as root and nothing is checked. */
+  const agentCall = async (n: { name: string; url: string }, rest: string, init?: RequestInit, storageGroups: boolean | "view" = false, accountChange = false): Promise<Response> => {
+    if (!cfg.auth || !auth || /^\/(healthz|readyz)(\?|$)/.test(rest) || isAgentAuthPath(rest)) return agentSend(n, rest, init, storageGroups, accountChange);
+    const id = currentUser();
+    if (!id) return agentSend(n, rest, init, storageGroups, accountChange); // (throws: a call without an identity)
+    const caller: Caller = {
+      signInOff: false,
+      rootActing: id.kind === "sys" && id.asRootUntil !== undefined && asRootOk(id),
+      admin: isAdmin(cfg, auth.accounts, id),
+      grants: id.kind === "virt" ? id.nodes[n.name]?.grants : undefined,
+    };
+    const route = routeClass(init?.method ?? "GET", rest);
+    if (decideNodeAccess({ caller, agentConfirms: true, route }).kind === "deny") throw new NoAccessError();
+    if (needsConfirmation({ caller, route })) {
+      const yes = await agentConfirms(n);
+      if (typeof yes === "object") {
+        const answer = new Response(yes.text, { status: yes.status, headers: { "content-type": "application/json", "Cache-Control": "no-store" } });
+        upgradePending.add(answer);
+        return answer;
+      }
+      if (!yes) return checkAnswer(AGENT_UPGRADE_PENDING, 503, true);
+    }
+    // an agent that stops confirming (restarted with sign-in off) or stops answering is asked again before the next call
+    const sent = await agentSend(n, rest, init, storageGroups, accountChange).catch((e) => { confirmations.delete(n.name); throw e; });
+    if (sent.status === 401) confirmations.delete(n.name);
+    return sent;
   };
   const agents = new Map<string, Target>(cfg.nodes.map((n) => [n.name, { fetch: async (rest, init) => agentCall(n, rest, init) }]));
   app.nodeTargets = agents; // (tests reach the agent calls through it)
@@ -1444,6 +1522,8 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     // only, and never with sign-in off (judged on the normalised path, as for the change stream).
     const isDebug = agentPath !== undefined && /^\/api\/debug(\/|$)/.test(agentPath);
     if (isDebug && !(cfg.auth && mayReadChanges())) return c.json({ error: "administrators only" }, 403);
+    // the agent's metrics name workloads, pods and paths when an operator turns those on: administrators only (with sign-in off, as before)
+    if (cfg.auth && agentPath === "/metrics" && !mayReadChanges()) return c.json({ error: "administrators only" }, 403);
     // a request without a body (content-length 0 and no transfer-encoding) is sent as such, so it uses a pooled connection like a GET; only a real body is streamed on a connection of its own
     const len0 = c.req.header("content-length");
     const hasBody = !["GET", "HEAD"].includes(c.req.method) && (c.req.header("transfer-encoding") !== undefined || (len0 === undefined ? c.req.raw.body !== null : len0 !== "0"));
@@ -1507,6 +1587,22 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
         url.search = query.toString();
       }
       const r = await target.fetch((viewRest ?? rest) + url.search, init);
+      if (upgradePending.has(r)) {
+        done();
+        return r;
+      }
+      const who0 = currentUser();
+      if (cfg.auth && agentPath === "/api/info" && c.req.method === "GET" && r.ok && !(who0?.kind === "sys" && who0.asRootUntil !== undefined && asRootOk(who0))) {
+        // a caller that does not act as root learns the version and that the agent is up, never a path, a host or a node id
+        try {
+          const info = await readLimitedJson(cut(r)) as { version?: unknown; accessHeader?: unknown } | null;
+          done();
+          return c.json({ ok: true, ...(typeof info?.version === "string" ? { version: info.version } : {}), ...(typeof info?.accessHeader === "boolean" ? { accessHeader: info.accessHeader } : {}) });
+        } catch {
+          done();
+          return c.json({ error: "agent unavailable" }, 502);
+        }
+      }
       if (diskRead && disk && !disk.accepts(diskRead, r)) {
         void r.body?.cancel().catch(() => undefined);
         done();

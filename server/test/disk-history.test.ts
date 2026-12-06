@@ -12,7 +12,7 @@ import { loadConfig } from "../src/config.ts";
 import { DiskHistoryStore, DiskSampler, readCapacities } from "../src/disk-history.ts";
 import { DAY, DISK_HISTORY_PATH, MOUNT_SAMPLE_HEADER } from "../src/disk-history-types.ts";
 import { parseDisks, runDisks } from "../src/disks-cli.ts";
-import { createHub } from "../src/hub.ts";
+import { createHub } from "./hub-fixture.ts";
 import { listPublicMounts } from "../src/mounts.ts";
 import { SqliteWriteUnavailable } from "../src/hub-store/sqlite-fence.ts";
 import { sqliteWriteFence } from "../src/readonly.ts";

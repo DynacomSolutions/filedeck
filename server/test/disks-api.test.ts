@@ -13,7 +13,7 @@ import { DiskOverviewSources } from "../src/disk-overview-sources.ts";
 import { DISK_OVERVIEW_BYTES, diskAccess, diskState, diskOverview, type DiskConsumers } from "../src/disk-overview.ts";
 import { runDisks } from "../src/disks-cli.ts";
 import { stat } from "../src/fsops.ts";
-import { createHub } from "../src/hub.ts";
+import { createHub } from "./hub-fixture.ts";
 import { Jobs } from "../src/jobs.ts";
 import { registerSizeRoutes } from "../src/props.ts";
 import { RANK_FIRST, RANK_SMALLER, RANK_TIES, SizeStore } from "../src/size-store.ts";

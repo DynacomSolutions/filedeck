@@ -7,7 +7,7 @@ import { generateKeyPairSync, sign } from "node:crypto";
 import net from "node:net";
 import type { AddressInfo } from "node:net";
 import { serve } from "@hono/node-server";
-import { createHub } from "../src/hub.ts";
+import { createHub } from "./hub-fixture.ts";
 import type { SystemAuth } from "../src/auth/routes.ts";
 import { loadConfig } from "../src/config.ts";
 import { loginMessage } from "../src/auth/sshkey.ts";

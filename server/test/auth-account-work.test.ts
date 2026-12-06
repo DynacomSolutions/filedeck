@@ -5,7 +5,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import type { AddressInfo } from "node:net";
-import { createHub, type Target } from "../src/hub.ts";
+import { createHub, type Target } from "./hub-fixture.ts";
 import { loadConfig } from "../src/config.ts";
 import { OpQueue } from "../src/ops-queue.ts";
 import { JobStore } from "../src/job-store.ts";

@@ -73,7 +73,7 @@ test("the forwarded chain is believed only as far as the configured number of pr
 });
 
 test("audit user: hub and agent lines both name the account", async () => {
-  const { createHub } = await import("../src/hub.ts");
+  const { createHub } = await import("./hub-fixture.ts");
   const { serve } = await import("@hono/node-server");
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-audit-user-")));
   const T = "agent-secret-audit";
@@ -125,7 +125,7 @@ test("audit leaves the user out when there is none", async () => {
 });
 
 test("a sign-in body keeps only its name: a string or an array body gives no body, never the secret", async () => {
-  const { createHub } = await import("../src/hub.ts");
+  const { createHub } = await import("./hub-fixture.ts");
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-audit-signin-")));
   const lines: string[] = [];
   const hub = createHub(loadConfig({ FILEDECK_MODE: "hub", FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: "agent-secret-signin", FILEDECK_STATIC: tmp } as never), undefined, (l) => lines.push(l));

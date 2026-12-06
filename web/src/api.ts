@@ -1,3 +1,4 @@
+import { apiErrorText } from "./agentPending";
 import type { DiffMode, DiffStatus, Loc, SearchForm } from "./urlState";
 import type { DiskOverview } from "./disks";
 import { noteXhr } from "./auth";
@@ -153,7 +154,7 @@ async function j<T>(r: Response): Promise<T> {
     } catch {
       /* not json */
     }
-    throw new ApiError(msg, r.status, code);
+    throw new ApiError(apiErrorText(r.status, msg), r.status, code);
   }
   return (await r.json()) as T;
 }

@@ -6,7 +6,7 @@ import path from "node:path";
 import type { AddressInfo } from "node:net";
 import { Hono } from "hono";
 import { serve } from "@hono/node-server";
-import { createHub } from "../src/hub.ts";
+import { createHub } from "./hub-fixture.ts";
 import { createAgent } from "../src/agent.ts";
 import { loadConfig } from "../src/config.ts";
 import { USER_HEADER, signClaim, verifyClaim, type UserClaim } from "../src/auth/identity.ts";

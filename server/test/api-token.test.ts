@@ -18,7 +18,7 @@ const createAgent = (cfg: Parameters<typeof makeAgent>[0]) => {
   agents.push(a as unknown as { close(): Promise<void> });
   return a;
 };
-import { createHub } from "../src/hub.ts";
+import { createHub } from "./hub-fixture.ts";
 import { loadConfig } from "../src/config.ts";
 
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-apitoken-")));
