@@ -51,6 +51,7 @@ Advance the account epoch to allow a new binding.
 
 On an agent, use `GET /api/cleanup/recent` with the usual agent credentials.
 Both routes accept `sinceMs` (inclusive Unix time in milliseconds) and `limit` (a positive integer).
+The hub gives each read an 8 second limit. The route `/api/nodes/<node>/api/cleanup/recent` has the same limit, and it forwards only `sinceMs` and `limit`.
 The default start is 24 hours before the request. The default and maximum limits are 500 events.
 
 The response contains `node`, `windowStartMs`, `events`, `sources`, `truncated` and `skipped`.

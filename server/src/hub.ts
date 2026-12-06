@@ -1456,7 +1456,9 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
       // the zip download that redeems a one-use ticket must not be sent twice
       ...(c.req.method === "GET" && rest === "/api/fs/zip" && url.searchParams.has("ticket") ? { replay: false } : {}),
     };
-    if (cleanup) init.signal = AbortSignal.any([init.signal!, AbortSignal.timeout(8000)]);
+    // The dedicated route and the generic node route share the 8 s limit and the query filter.
+    const cleanupRead = cleanup || agentPath === CLEANUP_RECENT_PATH;
+    if (cleanupRead) init.signal = AbortSignal.any([init.signal!, AbortSignal.timeout(8000)]);
     if (agentPath === "/api/mounts" || (isDu && disk?.folderOnly)) (init.headers as Headers).set("accept-encoding", "identity");
     (init.headers as Headers).delete(DISK_ACCESS_HEADER);
     stripBrowserContext(init.headers as Headers); // judged above; the agent sees a hub call
@@ -1492,7 +1494,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
         const r = await proxyWithVault({ vault, writable, owner: cfg.auth ? vaultOwner() : undefined, ownerHolds: ownerHoldsFor(currentUser()), node, target, method: c.req.method, rest, search: url.search, headers: init.headers as Headers, body: c.req.raw.body, signal: init.signal! });
         return cut(new Response(r.body, { status: r.status, headers: clean(r.headers, true) }));
       }
-      if (cleanup) {
+      if (cleanupRead) {
         const query = new URLSearchParams();
         for (const key of ["sinceMs", "limit"]) {
           const value = url.searchParams.get(key);
