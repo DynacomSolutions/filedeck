@@ -1,9 +1,9 @@
-import { useId, useRef, useState, useSyncExternalStore, type KeyboardEvent } from "react";
+import { useEffect, useId, useRef, useState, useSyncExternalStore, type KeyboardEvent } from "react";
 import { SegmentedControl } from "./SegmentedControl";
 import useSWR from "swr";
 import { ArrowLeft, FolderOpen, HardDrive } from "lucide-react";
 import { BACKGROUND_HEADER, fmtDate, fmtSize } from "./api";
-import { RADIUS, ringMaximums, ringScale, scanningLabel, scanningWord, sliceHasPartialIO, sliceLabel, slicePaint, slicePath, sliceValue, storageModes, storageRefreshMs, storageRings, storageSlices, type Paint, type Slice, type StorageMode, type StorageView } from "./storageSunburst";
+import { RADIUS, ringMaximums, nearestRemaining, ringScale, scanningLabel, scanningWord, sliceHasPartialIO, sliceLabel, slicePaint, slicePath, sliceValue, storageModes, storageRefreshMs, storageRings, storageSlices, type Paint, type Slice, type StorageMode, type StorageView } from "./storageSunburst";
 import type { Mode } from "./storagePalette";
 import type { GroupsResult, IOPressure, Statistics } from "../../server/src/group-types";
 import "./storageSunburst.css";
@@ -242,6 +242,59 @@ export function StorageSunburst({ view, update, openFolder }: {
   const paintOf = (slice: Slice) => slicePaint(slice, mode, maximums, theme);
   const accessNote = "You do not have access to this";
 
+  /**
+   * Escape in the chart or the legend clears the highlight (hover or keyboard) and the selection, and keeps focus where it is.
+   * It is consumed only when it clears something, so a second Escape still closes the drawer or dialog around the view.
+   */
+  const clearHighlight = (event: KeyboardEvent<SVGPathElement | HTMLButtonElement>) => {
+    if (event.key !== "Escape" || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return false;
+    if (!hover && !selected) return false;
+    event.preventDefault();
+    event.stopPropagation();
+    setHover(null);
+    if (selected) update({ selected: null });
+    return true;
+  };
+
+  /**
+   * Keyboard focus that a refresh would drop to the page body: the focused slice reaches 0 bytes, or the marked list empties
+   * while the switch has focus. Remember where focus was, and move it to the nearest slice left, else the plot, else the switch.
+   */
+  const plot = useRef<HTMLDivElement>(null);
+  const tableSwitch = useRef<HTMLButtonElement>(null);
+  const lastFocus = useRef<{ region: "chart" | "legend" | "switch"; id?: string; order: string[]; element: Element } | null>(null);
+  const markedIds = marked.map((slice) => slice.id);
+  const remember = (event: { currentTarget: Element }, region: "chart" | "legend" | "switch", id?: string) => {
+    lastFocus.current = { region, id, order: markedIds, element: event.currentTarget };
+  };
+  const forget = (event: { currentTarget: Element }) => {
+    const element = event.currentTarget;
+    // focus left on purpose (the element is still there a moment later): nothing to restore. A removed element stays remembered.
+    setTimeout(() => { if (element.isConnected && lastFocus.current?.element === element) lastFocus.current = null; }, 0);
+  };
+  const orderKey = markedIds.join("\n");
+  useEffect(() => {
+    const last = lastFocus.current;
+    const active = document.activeElement;
+    if (!last || (active && active !== document.body)) return;
+    const root = plot.current?.closest(".storage-sunburst") ?? null;
+    if (!root) return;
+    const find = (region: string, id: string) => Array.from(root.querySelectorAll<HTMLElement>(
+      region === "chart" ? ".storage-wheel [data-slice]" : ".storage-key [data-slice]")).find((element) => element.dataset.slice === id);
+    let target: HTMLElement | null | undefined;
+    if (last.id && last.region !== "switch") {
+      const near = nearestRemaining(last.order, last.id, markedIds);
+      target = near ? find(last.region, near) : null;
+    }
+    target ??= plot.current;
+    target ??= tableSwitch.current;
+    if (target) {
+      target.focus({ preventScroll: true });
+      lastFocus.current = null;
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [orderKey, showTable]);
+
   return <div className="storage-sunburst">
     <div className="storage-controls">
       <SegmentedControl kind="radio" className="storage-toggle" label="Colour by" value={mode}
@@ -254,7 +307,8 @@ export function StorageSunburst({ view, update, openFolder }: {
             <span className="storage-toggle-short" aria-hidden="true">{shortLabels[choice]}</span>
           </>,
         }))} />
-      {marked.length > 0 && <button type="button" className="storage-table-switch" role="switch" aria-checked={showTable} onClick={() => setShowTable(!showTable)}>
+      {marked.length > 0 && <button type="button" className="storage-table-switch" role="switch" aria-checked={showTable} ref={tableSwitch}
+        onFocus={(event) => remember(event, "switch")} onBlur={forget} onClick={() => setShowTable(!showTable)}>
         <span aria-hidden="true" />
         Show as table
       </button>}
@@ -265,7 +319,7 @@ export function StorageSunburst({ view, update, openFolder }: {
     {error && <p className="storage-message" role="status">{error.message}</p>}
     {!!data?.unavailable.length && <p className="storage-warning" role="status">Unavailable nodes: {data.unavailable.join(", ")}</p>}
     {data && <div className="storage-layout">
-      <div className="storage-plot">
+      <div className="storage-plot" ref={plot} tabIndex={-1}>
         {marked.length > 0 ? showTable ? <StorageTable slices={marked} total={total} mode={mode} /> : <>
           <svg className="storage-wheel" viewBox="-200 -200 400 400" role="group" aria-labelledby={`${id}-title`} aria-describedby={`${id}-desc`}>
             <title id={`${id}-title`}>Grouped storage sunburst</title>
@@ -295,15 +349,16 @@ export function StorageSunburst({ view, update, openFolder }: {
               const name = `${slice.description}, ${fmtSize(slice.bytes)}${mode !== "size" ? `, ${value === null ? "pressure unavailable" : format(value, mode)}` : ""}${flags.length ? `, ${flags.join(", ")}` : ""}`;
               const empty = paint.kind === "hatch" || paint.kind === "stripes";
               return <g key={slice.id}>
-                <path d={d} className={`storage-mark storage-mark-${paint.kind}`} role="button" tabIndex={chartTabStop === slice.id ? 0 : -1}
+                <path d={d} data-slice={slice.id} className={`storage-mark storage-mark-${paint.kind}`} role="button" tabIndex={chartTabStop === slice.id ? 0 : -1}
                   {...(paint.kind === "fill" ? { fill: paint.fill } : paint.kind === "tone" ? {} : { fill: `url(#${id}-${paint.kind})` })}
                   style={paint.kind === "tone" ? { fillOpacity: paint.opacity } : undefined}
                   strokeWidth={empty ? 0.4 * S : 0.75 * S}
                   aria-label={name} aria-pressed={selected === slice.id} data-highlighted={shownSlice?.id === slice.id || undefined}
                   onClick={() => { setChartFocus(slice.id); setSelected(slice.id); }}
                   onMouseEnter={() => setHover(slice.id)} onMouseLeave={() => setHover(null)}
-                  onFocus={() => { setChartFocus(slice.id); setHover(slice.id); }} onBlur={() => setHover(null)}
+                  onFocus={(event) => { setChartFocus(slice.id); setHover(slice.id); remember(event, "chart", slice.id); }} onBlur={(event) => { setHover(null); forget(event); }}
                   onKeyDown={(event) => {
+                    if (clearHighlight(event)) return;
                     moveStorageFocus(event);
                     if (event.key === "Enter" || event.key === " ") {
                       event.preventDefault();
@@ -329,11 +384,11 @@ export function StorageSunburst({ view, update, openFolder }: {
                 const paint = paintOf(slice);
                 const restricted = slice.group?.restricted || slice.drive?.restricted;
                 return <li key={slice.id} className={`storage-key-${slice.level}`}>
-                  <button type="button" tabIndex={legendTabStop === slice.id ? 0 : -1}
+                  <button type="button" tabIndex={legendTabStop === slice.id ? 0 : -1} data-slice={slice.id}
                     aria-pressed={selected === slice.id} data-highlighted={shownSlice?.id === slice.id || undefined}
                     onClick={() => setSelected(slice.id)} onMouseEnter={() => setHover(slice.id)} onMouseLeave={() => setHover(null)}
-                    onFocus={() => { setLegendFocus(slice.id); setHover(slice.id); }} onBlur={() => setHover(null)}
-                    onKeyDown={moveStorageFocus} title={restricted ? accessNote : slice.description}>
+                    onFocus={(event) => { setLegendFocus(slice.id); setHover(slice.id); remember(event, "legend", slice.id); }} onBlur={(event) => { setHover(null); forget(event); }}
+                    onKeyDown={(event) => { if (!clearHighlight(event)) moveStorageFocus(event); }} title={restricted ? accessNote : slice.description}>
                     <Swatch paint={paint} />
                     <span className="storage-key-label">{slice.label}</span>
                     <span className="storage-key-value">{fmtSize(slice.bytes)}</span>

@@ -3779,13 +3779,20 @@ async function verifyGroupedStorage(browser, width, scheme) {
   ] }];
   const requests = [];
   let answer = 'all';
+  // 'shrunk': a refresh finds the Projects group at 0 bytes; 'empty': a refresh finds no allocated bytes at all
+  let refreshed = 'full';
+  const current = () => refreshed === 'empty'
+    ? nodes.map((entry) => ({ ...entry, drives: entry.drives.map((d) => ({ ...d, groups: d.groups.map((g) => ({ ...g, bytes: 0 })) })) }))
+    : refreshed === 'shrunk'
+      ? nodes.map((entry) => ({ ...entry, drives: entry.drives.map((d) => ({ ...d, groups: d.groups.map((g) => (g.name === 'Projects' ? { ...g, bytes: 0 } : g)) })) }))
+      : nodes;
   await installFixture(page, {
     requests, status: { nodes: [], jobs: [] }, account: 'ann',
     nodesBody: { nodes: nodes.map(({ node }) => ({ name: node, online: true })) },
     storageGroups: (node) => answer === 'none'
       ? { nodes: [], unavailable: [], io: { status: 'disabled' } }
       : answer === 'grant' ? { nodes: oneGrant, unavailable: [], io: { status: 'available' } }
-      : { nodes: node ? nodes.filter((entry) => entry.node === node) : nodes, unavailable: [], io: { status: 'available' } },
+      : { nodes: node ? current().filter((entry) => entry.node === node) : current(), unavailable: [], io: { status: 'available' } },
   });
   const panel = page.locator('[data-view="storage"]');
   const modes = panel.getByRole('radiogroup', { name: 'Colour by' });
@@ -3863,6 +3870,83 @@ async function verifyGroupedStorage(browser, width, scheme) {
     assert.ok(await focused(keys.first()));
     await page.keyboard.press('Tab');
     assert.equal(await legend.locator(':focus').count(), 0, 'Tab leaves the legend after one stop');
+
+    // legend: the value and share cells line up from row to row, and the legend adds no scroll area of its own
+    const columns = await legend.locator('li').evaluateAll((rows) => rows.slice(0, 4).map((row) => ({
+      value: row.querySelector('.storage-key-value').getBoundingClientRect().right,
+      share: row.querySelector('.storage-key-share').getBoundingClientRect().right,
+      right: row.getBoundingClientRect().right,
+    })));
+    assert.ok(columns.length >= 2 && columns.every((c) => Math.abs(c.value - columns[0].value) < 0.5 && Math.abs(c.share - columns[0].share) < 0.5), 'the legend value and share columns align across rows');
+    assert.ok(columns.every((c) => c.share <= c.right + 0.5), 'the legend rows do not overflow');
+    assert.equal(await legend.evaluate((list) => ['overflowY', 'overflowX'].map((axis) => getComputedStyle(list)[axis]).join()), 'visible,visible', 'the legend is not a nested scroll area');
+    assert.ok(await legend.evaluate((list) => list.scrollHeight <= list.clientHeight + 1), 'the legend shows every row without scrolling inside itself');
+    if (process.env.FILEDECK_STORAGE_SCREENSHOTS) {
+      await keys.first().focus();
+      await page.keyboard.press('ArrowDown');
+      await legend.scrollIntoViewIfNeeded();
+      await page.screenshot({ path: resolve(evidenceDir, `storage-${width}-${scheme}-legend-focus.png`), animations: 'disabled' });
+      await tableSwitch.focus();
+    }
+    // selection and hover use a dashed text-colour outline, keyboard focus the heavy focus-ring colour
+    const stroke = (locator) => locator.evaluate((element) => { const s = getComputedStyle(element); return { colour: s.stroke, width: parseFloat(s.strokeWidth), dash: s.strokeDasharray }; });
+    await arcs.first().focus();
+    assert.ok(await focused(arcs.first()));
+    await arcs.nth(3).hover();
+    await page.waitForFunction(() => document.querySelectorAll('.storage-mark[data-highlighted]').length === 1);
+    const ring = await stroke(arcs.first());
+    const cue = await stroke(arcs.nth(3));
+    assert.notEqual(cue.colour, ring.colour, 'the highlight is not in the focus-ring colour');
+    assert.ok(cue.width < ring.width, 'the highlight is thinner than the focus ring');
+    assert.equal(ring.dash, 'none', 'the focus ring is solid');
+    assert.notEqual(cue.dash, 'none', 'the highlight is dashed, so it does not rely on colour');
+    const surface = await panel.locator('.storage-sunburst').evaluate((element) => {
+      let node = element;
+      while (node && getComputedStyle(node).backgroundColor === 'rgba(0, 0, 0, 0)') node = node.parentElement;
+      return getComputedStyle(node).backgroundColor;
+    });
+    assert.ok(contrastRatio(cue.colour, surface) >= 3, 'the highlight reaches 3:1');
+    assert.ok(contrastRatio(ring.colour, surface) >= 3, 'the focus ring reaches 3:1');
+    await page.mouse.move(0, 0);
+    // Escape clears the highlight and the selection, keeps focus, and does not reach the panel or a dialog around it
+    await keys.nth(1).focus();
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => document.querySelectorAll('.storage-key button[aria-pressed="true"]').length === 1);
+    await page.evaluate(() => { window.__escapes = 0; document.addEventListener('keydown', (e) => { if (e.key === 'Escape') window.__escapes++; }); });
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => document.querySelectorAll('.storage-key button[aria-pressed="true"], .storage-mark[data-highlighted], .storage-key button[data-highlighted]').length === 0);
+    assert.ok(await focused(keys.nth(1)), 'focus stays on the legend row after Escape');
+    assert.equal(await page.evaluate(() => window.__escapes), 0, 'Escape that clears the chart does not reach the panel');
+    assert.equal(await panel.count(), 1);
+    await page.keyboard.press('Escape');
+    assert.equal(await page.evaluate(() => window.__escapes), 1, 'with nothing to clear, Escape goes on to the panel');
+    await arcs.nth(2).focus();
+    await page.keyboard.press('Enter');
+    await page.keyboard.press('Escape');
+    assert.equal(await panel.locator('.storage-mark[aria-pressed="true"]').count(), 0, 'Escape clears the selection from the chart too');
+    assert.ok(await focused(arcs.nth(2)), 'focus stays on the slice after Escape');
+    // a refresh that drops the focused slice moves focus to the nearest slice, never to the page body
+    // SWR revalidates on a window focus event at most once in 5 s
+    await page.waitForTimeout(5200);
+    const dropped = legend.getByRole('button', { name: /Projects/ });
+    await dropped.focus();
+    const droppedName = 'Projects';
+    refreshed = 'shrunk';
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await page.waitForFunction((name) => ![...document.querySelectorAll('.storage-key-label')].some((e) => e.textContent === name), droppedName, { timeout: 15000 });
+    assert.ok(await legend.evaluate((list) => list.contains(document.activeElement) && document.activeElement !== document.body), 'focus stays in the legend when its slice goes ' + await page.evaluate(() => document.activeElement?.outerHTML.slice(0, 120)));
+    await keys.first().focus();
+    await tableSwitch.focus();
+    await page.waitForTimeout(5200);
+    refreshed = 'empty';
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await panel.locator('.storage-empty').waitFor({ timeout: 15000 });
+    assert.ok(await panel.locator('.storage-plot').evaluate((element) => element === document.activeElement), 'focus moves to the chart area when no slice is left');
+    await page.waitForTimeout(5200);
+    refreshed = 'full';
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await chart.waitFor({ timeout: 15000 });
+    await tableSwitch.focus();
     const arcCount = await arcs.count();
     await tableSwitch.press('Space');
     const table = panel.getByRole('table', { name: 'Grouped storage data' });
