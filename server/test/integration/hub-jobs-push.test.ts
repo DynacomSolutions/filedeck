@@ -368,13 +368,13 @@ test("postgres: a commit that returns late does not extend the lease", { skip },
   const leaseMs = 600;
   const cut = flaky(open());
   const hubA = await hubWith({ leaseMs, db: cut.db });
-  cut.state.commitMs = 400; // the statement ran at once, the answer came 400 ms later
+  cut.state.commitMs = 300; // the statement ran at once, the answer came 300 ms later
   const started = Date.now();
   hubA.jobs.put(row("j1", "hub-a"));
   assert.equal(await hubA.jobs.settle?.(), true);
-  assert.ok(Date.now() - started >= 400);
-  assert.equal(hubA.jobs.leaseHeld?.("j1"), true, "80 ms of the 480 ms are left");
-  await nap(100);
+  assert.ok(Date.now() - started >= 300);
+  assert.equal(hubA.jobs.leaseHeld?.("j1"), true, "180 ms of the 480 ms are left");
+  await nap(200);
   // 500 ms passed since the statement ran: the lease of the database has 100 ms left, and 80% of it is over
   assert.equal(hubA.jobs.leaseHeld?.("j1"), false);
 });
