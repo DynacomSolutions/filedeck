@@ -202,3 +202,26 @@ test("without a peer address the vault is one plain writer, and a Vault without 
   assert.deepEqual(v.list(), []);
   v.close();
 });
+
+test("the old writer never deletes the role file of its successor", async () => {
+  const dir = folder();
+  const a = await pod(dir);
+  const b = await pod(dir);
+  assert.equal(a.sw.isWriter, true);
+  // Simulated interleaving: when the old writer reads its role file, a successor tries to take the lock and publish its address in the same instant.
+  const inner = a.sw as unknown as { readRole(): unknown };
+  const read = inner.readRole.bind(a.sw);
+  let raced = false;
+  inner.readRole = () => {
+    const value = read();
+    if (!raced) {
+      raced = true;
+      b.sw.tryAcquire(); // succeeds only if the old writer already let go of the lock
+    }
+    return value;
+  };
+  await a.sw.close();
+  assert.equal(b.sw.tryAcquire(), true, "the successor holds the role");
+  const role = JSON.parse(fs.readFileSync(path.join(dir, "vault.sqlite.writer.json"), "utf8"));
+  assert.equal(role.url, b.url, "the role file names the successor");
+});

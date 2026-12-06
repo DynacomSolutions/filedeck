@@ -27,6 +27,7 @@ export interface McpOptions {
   /** more modules, added without a change to the core (for example disk verification) */
   modules?: (metrics: McpMetrics) => McpModule[];
   log?: (msg: string) => void;
+  startupSignal?: AbortSignal;
   idleMs?: number;
   keepAliveMs?: number;
   /** whether the hub's own listener answers (see McpHttpOptions.hubHealthy) */
@@ -55,6 +56,7 @@ const serverVersion = (): string => {
  */
 export async function createMcp(cfg: Config, hub: McpHub, o: McpOptions = {}): Promise<McpHttp | undefined> {
   if (cfg.mode !== "hub" || cfg.mcpPort === undefined) return undefined;
+  o.startupSignal?.throwIfAborted();
   const log = o.log ?? ((m: string) => console.error(m));
   if (!cfg.mcpGrantsFile) {
     log("FILEDECK_MCP_PORT is set but FILEDECK_MCP_GRANTS_FILE is not: the MCP server is not started");
@@ -75,10 +77,11 @@ export async function createMcp(cfg: Config, hub: McpHub, o: McpOptions = {}): P
     return undefined;
   }
   const grants = new GrantStore({ file: cfg.mcpGrantsFile, log });
-  if (!(await grants.reload())) {
+  if (!(await grants.reload(o.startupSignal))) {
     log("the MCP server is not started: its grants file cannot be used");
     return undefined;
   }
+  o.startupSignal?.throwIfAborted();
   const metrics = new McpMetrics();
   const callerFor = (account: string | undefined) => makeHubCaller({ cfg, fetch: (req) => hub.fetch(req), accounts: hub.auth?.accounts, account });
   const core = new CoreModule({ nodes: cfg.nodes.map((n) => n.name), pollMs: cfg.mcpPollMs });
@@ -133,6 +136,10 @@ export async function startMcp(cfg: Config, hub: McpHub, o: McpOptions = {}): Pr
   // readiness asks the hub's /readyz (a real warm check, and the first answer lets the pod ask for the vault writer role); liveness keeps /healthz
   const hubReady = async () => (await fetch(`http://${loopback}:${cfg.port}/readyz`, { signal: AbortSignal.timeout(2000) })).ok;
   const http = await createMcp(cfg, hub, { hubHealthy, hubReady, ...o });
+  if (o.startupSignal?.aborted) {
+    await http?.stop();
+    o.startupSignal.throwIfAborted();
+  }
   if (!http) {
     if (cfg.mode === "hub" && cfg.mcpPort !== undefined) throw new McpStartError();
     return undefined;

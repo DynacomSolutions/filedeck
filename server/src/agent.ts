@@ -80,7 +80,7 @@ export interface AgentOptions {
  * Sign-in off: no lookup, no pool, no gate; every route runs here as before.
  */
 export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptions = {}) {
-  const app = new Hono();
+  const app = new Hono() as Hono & { leave(): Promise<void>; close(): Promise<void> };
   let pool: WorkerPool | undefined;
   let accounts: AccountResolver | undefined;
   let specs: WorkerSpecs | undefined;
@@ -488,7 +488,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
       );
       await sizes.releaseLease();
     })());
-  (app as unknown as { leave: () => Promise<void> }).leave = leave;
+  app.leave = leave;
 
   // Trash retention: every volume's trash loses what is older than the age limit, then its oldest items while it is over its cap. No timer runs while the
   // trash is empty. One one-shot timer waits for the next deadline: the oldest item's age limit, a short delay after an item went in (for the cap), or a retry
@@ -548,7 +548,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   if (retentionOn) sweepAt.set(Date.now() + settle);
   (app as unknown as { sweepTrash: () => Promise<void> }).sweepTrash = sweepTrash;
 
-  (app as unknown as { close: () => Promise<void> }).close = async () => {
+  app.close = async () => {
     stopTrashWatch?.();
     rulesFile?.close();
     fill.close();
