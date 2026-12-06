@@ -110,7 +110,7 @@ type NodeSection = "scans" | "watcher" | "journal";
 export function NodeStatusCards({ node, sections, label }: { node: string; sections: readonly NodeSection[]; label: string }) {
   const { entry, error, isLoading, hasData } = useNodeStatus(node);
   return (
-    <section className="status-node" aria-label={label}>
+    <section className="status-node" aria-label={`${label} on ${node}`}>
       {isLoading && <p role="status">Loading {label.toLowerCase()}…</p>}
       {error && <Message kind="error">{error.message}{hasData && " Showing the last available data."}</Message>}
       {hasData && !entry && <Message>No accessible nodes.</Message>}

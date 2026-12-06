@@ -7,7 +7,7 @@ import useSWRImmutable from "swr/immutable";
 import { Group, Panel, Separator } from "react-resizable-panels";
 import { api, DOT_NODE_UNAVAILABLE, isDotNode, onJobStarted, supportsDotNodeRoutes, type Entry, type NodeInfo } from "./api";
 import { FilePanel } from "./FilePanel";
-import { DEFAULT_UI, decodeState, encodeState, folderLeaves, isSyncPreviewReady, leaves, maxId, withView, viewCloseTarget, viewHistoryAction, viewIdentity, type FolderState, type Leaf, type LeafView, type SyncState, type Tree, type TrashState } from "./urlState";
+import { DEFAULT_UI, decodeState, encodeState, splitWorkspacePath, workspaceUrl, folderLeaves, isSyncPreviewReady, leaves, maxId, withView, viewCloseTarget, viewHistoryAction, viewIdentity, type FolderState, type Leaf, type LeafView, type SyncState, type Tree, type TrashState } from "./urlState";
 import { comparePairs, isMultiPanel, panelsAfterClick, pruneMissing, togglePanelSelection, type ClickKind } from "./panelSelection";
 import { panelGhost } from "./panelGhost";
 import type { FileRef } from "./EditorViews";
@@ -20,7 +20,7 @@ import { JobsTray, type JobsInfo, type JobsSnapshot } from "./Jobs";
 import { FolderJobsProvider } from "./FolderJobs";
 import { useNodes } from "./data";
 import { SideTree, type How, type NodesState } from "./SidebarTree";
-import { ThemeMenu } from "./ThemeMenu";
+import { useTheme } from "./ThemeMenu";
 import { ShortcutHelp } from "./Shortcuts";
 import { TrashBrowser } from "./Trash";
 import { SettingsView } from "./SettingsView";
@@ -89,10 +89,11 @@ function DockSlot({ id, dragging, onDock, onDockTab, children }: { id: string; d
 }
 
 // Restored from the URL before first render so panel ids keep matching.
-const deployment = splitConnectionPath(window.location.pathname);
+const workspacePath = splitWorkspacePath(window.location.pathname);
+const deployment = splitConnectionPath(workspacePath?.basePath ?? window.location.pathname);
 const initialDevice = deviceFromPath(deployment.routePath);
 const needsDotRoute = initialDevice !== null && isDotNode(initialDevice);
-const urlState = decodeState(deployment.routePath === DISKS_ROUTE ? (history.state as HState | null)?.diskWorkspace ?? "" : window.location.search);
+const urlState = decodeState(deployment.routePath === DISKS_ROUTE ? (history.state as HState | null)?.diskWorkspace ?? "" : window.location.search, window.location.pathname);
 const initialState = initialDevice && urlState && !folderLeaves(urlState.tree).some((panel) => panel.node === initialDevice) ? null : urlState;
 let seq = initialState ? maxId(initialState.tree) + 1 : 1;
 const id = () => `p${seq++}`;
@@ -146,21 +147,21 @@ function useUrlHistory(tree: Tree | null, active: string, diff: { left: FileRef;
     // between Settings, Trash, a diff, and a sync plan creates a real entry.
     const panelPath = connectionPanel ? connectionPanelPath(connectionPanel) : disks ? DISKS_ROUTE : "";
     const routeKey = viewIdentity(route) + panelPath;
-    const device = initialDevice && (!tree || folderLeaves(tree).some((panel) => panel.node === initialDevice)) ? devicePath(initialDevice) : "/";
-    const search = tree ? encodeState({ tree, active, ...route, ...(panelSel.length ? { panelSel } : {}) }) : "";
-    const diskEntry = disks && !connectionPanel ? { diskWorkspace: search } : {};
-    const url = disks && !connectionPanel ? disksUrl(deployment.basePath, disks) : deployment.basePath + (panelPath || device) + search;
+    const device = initialDevice && (!tree || folderLeaves(tree).some((panel) => panel.node === initialDevice)) ? devicePath(initialDevice) : "";
+    const state = tree ? { tree, active, ...route, ...(panelSel.length ? { panelSel } : {}) } : null;
+    const diskEntry = disks && !connectionPanel ? { diskWorkspace: state ? encodeState(state) : "" } : {};
+    const url = (disks && !connectionPanel ? disksUrl(deployment.basePath, disks)
+      : panelPath ? deployment.basePath + panelPath + (state ? encodeState(state) : "")
+        : state ? workspaceUrl(state, deployment.basePath + device)
+          : deployment.basePath + (device || "/")) + window.location.hash;
     latest.current.url = url;
     latest.current.paths = paths;
     let changed: string | undefined;
     if (prev.current && !fromPop.current) changed = Object.keys(paths).find((k) => prev.current![k] && (prev.current![k]!.node !== paths[k]!.node || prev.current![k]!.path !== paths[k]!.path));
     prev.current = paths;
-    if (fromPop.current) {
-      fromPop.current = false;
-      prevRoute.current = routeKey;
-      return;
-    }
-    const routeAction = viewHistoryAction(prevRoute.current, routeKey, replaceOnClose.current);
+    const restoring = fromPop.current;
+    fromPop.current = false;
+    const routeAction = restoring ? "none" : viewHistoryAction(prevRoute.current, routeKey, replaceOnClose.current);
     const routeChanged = prevRoute.current !== null && routeAction !== "none";
     prevRoute.current = routeKey;
     try {
@@ -204,12 +205,12 @@ function useUrlHistory(tree: Tree | null, active: string, diff: { left: FileRef;
       if (close && arrival.idx === close.root) {
         closeAtRoot.current = null;
         replaceOnClose.current = true;
-        const rootState = decodeState(arrival.diskWorkspace ?? window.location.search);
+        const rootState = decodeState(arrival.diskWorkspace ?? window.location.search, window.location.pathname);
         if (rootState) restoreRoute(rootState);
         close.fallback();
         return;
       }
-      const restored = decodeState(arrival.diskWorkspace ?? window.location.search);
+      const restored = decodeState(arrival.diskWorkspace ?? window.location.search, window.location.pathname);
       const focused = latest.current.active;
       const back = arrival.idx < departed.idx;
       const owner = back ? departed.panel : arrival.panel;
@@ -229,10 +230,11 @@ function useUrlHistory(tree: Tree | null, active: string, diff: { left: FileRef;
       // A panel-navigation entry restores only that panel's own folder; layout, selection and the other panels stay as they are.
       const target = arrival.paths[focused];
       if (!target) return;
+      const saved = restored && folderLeaves(restored.tree).find((panel) => panel.id === focused && panel.node === target.node && panel.path === target.path);
       fromPop.current = true;
       setTree((t) => {
         if (!t) return t;
-        const go = (n: Tree): Tree => (n.kind === "leaf" ? (n.id === focused && !n.view ? { ...n, node: target.node, path: target.path, sel: undefined, closed: undefined, gitDiff: undefined } : n) : { ...n, children: n.children.map(go) });
+        const go = (n: Tree): Tree => (n.kind === "leaf" ? (n.id === focused && !n.view ? { ...n, node: target.node, path: target.path, sel: saved?.sel, ns: saved?.ns, sels: saved?.sels, closed: undefined, gitDiff: undefined } : n) : { ...n, children: n.children.map(go) });
         return go(t);
       });
       setStatus(`${back ? "Back" : "Forward"}: ${target.node}:${target.path}`);
@@ -475,6 +477,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
   const [feedback, setFeedback] = useState<{ text: string; kind: MessageKind }>({ text: "", kind: "status" });
   const setStatus: ReportMessage = useCallback((text, kind = "status") => setFeedback({ text, kind }), []);
   const [trash, setTrash] = useState<TrashState | null>(initial?.trash ?? null);
+  const theme = useTheme();
   const [settingsOpen, setSettingsOpen] = useState(initial?.settings ?? false);
   const [help, setHelp] = useState(initial?.help ?? false);
   // the Accounts view (administrators): not in the URL, so a shared link never opens it
@@ -693,6 +696,14 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
   };
   // "Compare panels" lives in the global toolbar and appears once more than one panel is selected: two selected panels compare
   // directly, more offer a menu of pairs.
+  const [utilitiesMenu, setUtilitiesMenu] = useState<DOMRect | null>(null);
+  const openHelp = () => { closeDrawer(); setHelp(true); };
+  const openSettings = () => { closeDrawer(); setSettingsOpen(true); };
+  const toggleSettings = () => {
+    closeDrawer();
+    if (settingsOpen) closeView(() => setSettingsOpen(false));
+    else setSettingsOpen(true);
+  };
   const [cmpMenu, setCmpMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
   const leafIds = tree ? folderLeaves(tree).map((l) => l.id) : [];
   // also offered whenever exactly two panels exist: there is only one possible pair
@@ -841,7 +852,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
   const popOut = (lid: string, at?: Point | null) => {
     const l = leafOf(lid);
     if (!l) return false;
-    const w = window.open(tearOffUrl(l, window.location.pathname), "_blank", popupFeatures(at ?? undefined));
+    const w = window.open(tearOffUrl(l, deployment.basePath), "_blank", popupFeatures(at ?? undefined));
     if (!w) {
       setStatus("The browser blocked the new window. Allow pop-ups for this site, or use Pop out to new window.", "error");
       return false;
@@ -984,7 +995,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
         }}
       >
         {t.children.flatMap((c, i) => [
-          i > 0 ? <Separator key={c.id + "s"} className={"sep " + t.dir} /> : null,
+          i > 0 ? <Separator key={c.id + "s"} className={"sep " + t.dir} aria-label={`Resize workspace panels ${i} and ${i + 1}`} /> : null,
           <Panel key={c.id} id={c.id} minSize="10%">
             {render(c, total)}
           </Panel>,
@@ -997,7 +1008,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
     <div className="app" ref={appRef}>
       <FolderJobsProvider lists={jobsSnapshot?.jobs}>
       <CompareCtx.Provider value={routedCompare}>
-      <Sidebar views={viewButtons} onView={openView} phone={phone} drawer={navOpen} onCloseDrawer={closeDrawer} nodesState={nodesState} current={folderTarget && { node: folderTarget.node, path: folderTarget.path }} onConnectionPanel={setConnectionPanel} onOpen={(n, p, h) => { closeDrawer(); openFromSide(n, p, h); }} onTrash={(node) => { closeDrawer(); setTrash({ node, volume: "" }); }} footer={<>{!phone && <CompareInfo />}<div className="side-foot"><ThemeMenu /><Tip label="Keyboard shortcuts"><button type="button" className="phone-only side-set" aria-label="Keyboard shortcuts" onClick={() => { closeDrawer(); setHelp(true); }}><Keyboard /></button></Tip><Tip label="Settings"><button type="button" className="side-set" aria-label="Settings" aria-pressed={settingsOpen} onClick={() => { closeDrawer(); if (settingsOpen) closeView(() => setSettingsOpen(false)); else setSettingsOpen(true); }}><Ic.Settings /></button></Tip></div></>} />
+      <Sidebar views={viewButtons} onView={openView} phone={phone} drawer={navOpen} onCloseDrawer={closeDrawer} nodesState={nodesState} current={folderTarget && { node: folderTarget.node, path: folderTarget.path }} onConnectionPanel={setConnectionPanel} onOpen={(n, p, h) => { closeDrawer(); openFromSide(n, p, h); }} onTrash={(node) => { closeDrawer(); setTrash({ node, volume: "" }); }} footer={!phone && <CompareInfo />} />
       {connectionPanel && <Suspense fallback={null}><ConnectionPanel route={connectionPanel} base={window.location.origin + deployment.basePath} serverName={brand.name} canMint={!!account && !account.shared} onClose={() => {
         const entry = history.state as HState | null;
         if (entry?.routeStart !== undefined && entry.routeStart > 0) {
@@ -1011,7 +1022,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
       <div className="app-col">
       <header className="site-header" ref={headerRef}>
         <div className="site-header__inner">
-          <Tip label="Folders and settings"><button type="button" className="phone-only drawer-btn" data-drawer-toggle aria-label={navOpen ? "Close navigation" : "Open navigation"} aria-controls="side-drawer" aria-expanded={navOpen} onClick={() => setDrawer((d) => (d === "nav" ? null : "nav"))}><Ic.Menu /></button></Tip>
+          <Tip label="Folders"><button type="button" className="phone-only drawer-btn" data-drawer-toggle aria-label={navOpen ? "Close navigation" : "Open navigation"} aria-controls="side-drawer" aria-expanded={navOpen} onClick={() => setDrawer((d) => (d === "nav" ? null : "nav"))}><Ic.Menu /></button></Tip>
           <span className="hdr-brand phone-only" aria-hidden="true"><BrandMark /></span>
           {!disks && <SelectionBar
             refs={Object.values(sels).flat()}
@@ -1039,13 +1050,18 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
                 <button aria-label="Compare panels" aria-haspopup={panelSel.length > 2 ? "menu" : undefined} onClick={compareClick}><GitCompareArrows /> <span className="bl">Compare panels</span></button>
               </Tip>
             )}
-            <Tip label="Keyboard shortcuts" shortcut="?"><button className="hide-phone" onClick={() => setHelp(true)} aria-label="Keyboard shortcuts"><Keyboard /></button></Tip>
+            <Tip label="Keyboard shortcuts" shortcut="?"><button type="button" className="utility-direct" onClick={openHelp} aria-label="Keyboard shortcuts"><Keyboard /></button></Tip>
+            <Tip label="Settings"><button type="button" className="utility-direct" aria-label="Settings" aria-pressed={settingsOpen} onClick={toggleSettings}><Ic.Settings /></button></Tip>
+            <Tip label="Utilities">
+              <button type="button" className="utility-btn" aria-label="Utilities" aria-haspopup="menu" aria-expanded={false}
+                onClick={(event) => setUtilitiesMenu(event.currentTarget.getBoundingClientRect())}><Ic.Ellipsis aria-hidden="true" /></button>
+            </Tip>
             <button type="button" ref={disksButton} className="disks-btn" aria-pressed={!!disks}
               aria-controls={disks ? "disks-panel" : undefined} onClick={() => {
                 if (disks) closeDisks();
                 else { closeDrawer(); setDisks({ node: null, state: null }); }
               }}>
-              <Ic.HardDrive aria-hidden="true" /> Disks
+              <Ic.HardDrive aria-hidden="true" /> <span className="bl">Disks</span>
             </button>
             {account && <AccountMenu account={account} onAsRoot={asRoot.start} onAccounts={account.admin ? openAccounts : undefined} />}
             <Tip label="Live events">
@@ -1053,9 +1069,9 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
                 <Ic.Radio aria-hidden="true" /> <span className="bl">Live events</span>
               </button>
             </Tip>
-            <Tip label="Jobs">
+            <Tip label="Active jobs">
               <button type="button" className={"jobs-btn" + (jobsInfo.asking ? " attn" : "")} data-drawer-toggle aria-controls="jobs-panel" aria-expanded={jobsShown} onClick={toggleJobs}>
-                <Ic.Activity /> <span className="bl">Jobs</span>
+                <Ic.Activity aria-hidden="true" /> <span className="bl">Active jobs</span>
                 {(jobsInfo.asking || jobsInfo.running > 0) && <><span className="jobs-badge">{jobsInfo.asking ? "!" : jobsInfo.running}</span><span className="sr-only">{jobsInfo.asking ? " needs an answer" : " running"}</span></>}
               </button>
             </Tip>
@@ -1070,6 +1086,10 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
           setStatus("");
         }}><Ic.X aria-hidden="true" /></button>}
       </div>
+      {utilitiesMenu && <ContextMenu x={utilitiesMenu.left} y={utilitiesMenu.bottom + 2} onClose={() => setUtilitiesMenu(null)} items={[
+        { label: "Settings", icon: Ic.Settings, onSelect: openSettings },
+        { label: "Keyboard shortcuts", icon: Keyboard, onSelect: openHelp },
+      ]} />}
       {cmpMenu && <ContextMenu x={cmpMenu.x} y={cmpMenu.y} items={cmpMenu.items} onClose={() => setCmpMenu(null)} />}
       <div className="body">
         <main className="main" aria-label={disks ? "Disks workspace" : "File panels"}>
@@ -1104,7 +1124,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
               </Suspense>
             </ErrorBoundary>
           )}
-          {settingsOpen && <ErrorBoundary what="Settings" onClose={() => closeView(() => setSettingsOpen(false))}><SettingsView onClose={() => closeView(() => setSettingsOpen(false))} /></ErrorBoundary>}
+          {settingsOpen && <ErrorBoundary what="Settings" onClose={() => closeView(() => setSettingsOpen(false))}><SettingsView theme={theme} onClose={() => closeView(() => setSettingsOpen(false))} /></ErrorBoundary>}
           {accountsOpen && account?.admin && (
             <ErrorBoundary what="The Accounts view" onClose={closeAccounts}>
               <Suspense fallback={null}>

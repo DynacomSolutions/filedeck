@@ -290,7 +290,7 @@ export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, s
   const polled = useRef(new Set<string>());
   // Jobs seen finishing since the last announcement.
   const justEnded = useRef<HistoryEntry[]>([]);
-  const [announce, setAnnounce] = useState("");
+  const [announce, setAnnounce] = useState({ text: "", batch: 0 });
   const cleared = useRef(new Set<string>());
   const [history, setHistory] = useState<HistoryEntry[]>(loadHistory);
   const [showHistory, setShowHistory] = useState(false);
@@ -311,14 +311,14 @@ export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, s
     const detail = o.state === "failed" && o.error ? o.error : `${c.done} done${c.skipped ? `, ${c.skipped} skipped` : ""}${c.failed ? `, ${c.failed} failed` : ""}`;
     track("o:" + o.id, o.state, o.finishedAt, o.createdAt, o.title, undefined, c.failed > 0 || c.skipped > 0, detail, initial);
   }, [track]);
-  const flushHistory = useCallback(() => {
+  const flushHistory = useCallback((statusEnded: Pick<HistoryEntry, "title" | "outcome" | "detail">[] = []) => {
     const all = [...finished.current.values()].map((f) => f.entry).filter((e) => !cleared.current.has(e.key));
     setHistory((h) => addToHistory(h, all));
     const ended = justEnded.current.splice(0);
-    if (ended.length) {
-      setAnnounce(announceEnded(ended));
-      notifyJobsEnded(ended);
+    if (ended.length || statusEnded.length) {
+      setAnnounce((last) => ({ text: announceEnded([...ended, ...statusEnded]), batch: last.batch + 1 }));
     }
+    if (ended.length) notifyJobsEnded(ended);
   }, []);
 
   const poll = useCallback(async () => {
@@ -357,6 +357,19 @@ export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, s
       else if (k === "compares") compareList = [];
       else next[k.slice(6)] = [];
     }
+    const statusEnded = [];
+    if (fullStatus) {
+      const completed = (before: JobView[], after: JobView[]) => {
+        const active = new Set(before.filter(live).map((job) => job.id));
+        return after.filter((job) => active.has(job.id) && !live(job)).map((job) => ({
+          title: job.title, outcome: outcomeOf(job.state), detail: job.error,
+        }));
+      };
+      for (const [node, list] of Object.entries(next)) {
+        statusEnded.push(...completed(splitByOrigin(prev.current.jobs[node] ?? []).back, splitByOrigin(list).back));
+      }
+      statusEnded.push(...completed(compareRef.current, compareList));
+    }
     prev.current = { jobs: next, ops: opList };
     setStale(down);
     for (const [node, l] of Object.entries(next))
@@ -368,7 +381,7 @@ export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, s
     for (const k of Object.keys(next)) if (!down.has(`agent:${k}`)) polled.current.add(`agent:${k}`);
     if (!down.has("hub")) polled.current.add("hub");
     firstLoad.current = false;
-    flushHistory();
+    flushHistory(statusEnded);
     setJobs(next);
     setOps(opList);
     compareRef.current = compareList;
@@ -420,7 +433,7 @@ export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, s
     const f = u.files.filter((x) => x.state === "done").length;
     track("u:" + u.id, u.state, u.finishedAt, u.createdAt, u.title, `${u.node}:${u.dir}`, u.files.some((x) => x.state === "failed"), `${f} / ${u.files.length} files`);
   }
-  useEffect(flushHistory, [uploads, flushHistory]);
+  useEffect(() => flushHistory(), [uploads, flushHistory]);
   const lingers = (key: string) => {
     const f = finished.current.get(key);
     return !f || stillLingering(f.at, now, f.attention);
@@ -445,7 +458,7 @@ export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, s
     return () => clearTimeout(t);
   });
   // The announcement region stays mounted so a result that arrives as the tray appears is still read out.
-  const announcer = <span className="sr-only" role="status">{announce}</span>;
+  const announcer = <span className="sr-only" role="status">{announce.text && <span key={announce.batch}>{announce.text}</span>}</span>;
   useEffect(() => onInfo?.({ running, total, asking }), [running, total, asking, onInfo]);
   const clearHistory = () => {
     setHistory([]);
@@ -460,14 +473,14 @@ export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, s
   return (
     <>
     {announcer}
-    <aside ref={rootRef} id="jobs-panel" className={"jobs-panel" + (shown ? " open" : "")} {...(modal ? { role: "dialog", "aria-label": "Jobs", tabIndex: -1 } : { "aria-label": "Jobs" })}>
+    <aside ref={rootRef} id="jobs-panel" className={"jobs-panel" + (shown ? " open" : "")} {...(modal ? { role: "dialog", "aria-label": "Active jobs", tabIndex: -1 } : { "aria-label": "Active jobs" })}>
     <section className="jobs" aria-labelledby="jobs-title">
       <h2 id="jobs-title" className="jobs-title">
-        Jobs
+        Active jobs
         <span className="n">{asking ? "needs an answer" : running > 0 ? `${running} running` : total > 0 ? total : history.length > 0 ? `${history.length} past` : "idle"}</span>
       </h2>
       <div className="jobs-body">
-        <button type="button" className="jobs-status-nav" onClick={onOpenStatus}>Open jobs and status</button>
+        <button type="button" className="jobs-status-nav" onClick={onOpenStatus}>Open job status</button>
         {onOpenEvents && <button type="button" className="jobs-status-nav" onClick={onOpenEvents}>Open live events</button>}
         {total > 0 ? (
           <ul>

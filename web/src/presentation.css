@@ -1,17 +1,17 @@
 :root {
   --presentation-font: var(--user-reading-font, var(--font));
-  --presentation-size: var(--user-reading-size, 16px);
+  --presentation-size: var(--user-reading-size, var(--text-md));
   --presentation-line-height: var(--user-line-height, 1.6);
 }
 body { font-family: var(--presentation-font); font-size: var(--presentation-size); line-height: var(--presentation-line-height); }
 [data-user-presentation] body :where(p, dd, .pv-md, .props dd, .ed-body, .modal p, textarea, input, select) { max-width: var(--user-line-measure, 80ch); }
 [data-user-presentation] body :where(p, dd, .pv-md p) { margin-block-end: var(--user-paragraph-space, 2.4em); }
-[data-user-presentation] body :not(svg):not(svg *) { font-family: var(--presentation-font) !important; font-size: var(--user-reading-size, 16px) !important; line-height: var(--user-line-height, 1.6) !important; }
+[data-user-presentation] body :not(svg):not(svg *) { font-family: var(--presentation-font) !important; font-size: var(--user-reading-size, var(--text-md)) !important; line-height: var(--user-line-height, 1.6) !important; }
 [data-user-presentation] .site-header__inner { height: auto; min-height: 52px; flex-wrap: wrap; overflow: visible; padding-block: .35rem; }
 [data-user-presentation] .site-header__actions { flex-wrap: wrap; overflow: visible; }
 [data-user-presentation] .site-header .status { max-width: 100%; overflow: visible; white-space: normal; overflow-wrap: anywhere; }
 [data-user-presentation] .fp-bar { height: auto; min-height: 72px; justify-content: flex-start; gap: .5rem; padding-block: .55rem; overflow: visible; }
-[data-user-presentation] .fp-row { height: auto; min-height: max(44px, calc(var(--user-reading-size, 16px) * var(--user-line-height, 1.6) + .5rem)); flex-wrap: wrap; overflow: visible; padding-block: .25rem; }
+[data-user-presentation] .fp-row { height: auto; min-height: max(44px, calc(var(--user-reading-size, var(--text-md)) * var(--user-line-height, 1.6) + .5rem)); flex-wrap: wrap; overflow: visible; padding-block: .25rem; }
 [data-user-presentation] .fp-tools { height: auto; min-height: 44px; flex-wrap: wrap; overflow: visible; padding-block: .25rem; }
 [data-user-presentation] .addr { height: auto; min-height: 22px; flex-wrap: wrap; overflow: visible; }
 [data-user-presentation] .addr-in, [data-user-presentation] .addr-edit { height: auto; min-height: 44px; white-space: normal; overflow-wrap: anywhere; }
@@ -27,11 +27,11 @@ body { font-family: var(--presentation-font); font-size: var(--presentation-size
 [data-user-presentation] .modal-actions { flex-wrap: wrap; }
 .presentation-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr)); gap: .8rem 1.2rem; }
 .presentation-field { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: .35rem .65rem; min-width: 0; font-weight: 600; }
-.presentation-field input[type=color] { grid-column: 1 / -1; width: 100%; min-height: 44px; padding: .25rem; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--surface-2); }
+.presentation-field input[type=color] { grid-column: 1 / -1; width: 100%; min-height: 44px; padding: .25rem; border: 1px solid var(--border-strong); border-radius: var(--radius-small); background: var(--surface-2); }
 .presentation-field input[type=range], .presentation-field select { grid-column: 1 / -1; width: 100%; min-height: 44px; }
 .presentation-field output { color: var(--fg); font-variant-numeric: tabular-nums; }
 .presentation-field button { grid-column: 1 / -1; justify-self: start; min-height: 44px; color: var(--accent-text); text-decoration: none; }
-.presentation-reset { min-height: 44px; align-self: start; padding-inline: .8rem; border: 0; background: var(--surface-2); box-shadow: var(--shadow-1); border-radius: var(--radius-btn); }
+.presentation-reset { min-height: 44px; align-self: start; padding-inline: .8rem; border: 0; background: var(--surface-2); box-shadow: var(--shadow-1); border-radius: var(--radius-small); }
 
 /* Reflow the compact Properties controls and sidebar at narrow viewports. The
    breakpoint also catches desktop zoom when it reduces the CSS viewport. */
@@ -41,8 +41,6 @@ body { font-family: var(--presentation-font); font-size: var(--presentation-size
   .pv { min-width: 0; overflow: auto; }
   .pv-head { min-width: 0; }
   .pv-dockbtn { min-width: 44px; min-height: 44px; height: auto; }
-  .props-tabs { flex-wrap: wrap; overflow: visible; }
-  .props-tabs button { min-height: 44px; }
   .props>div,
   .pp .props>div { grid-template-columns: minmax(0, 1fr); gap: .2rem; }
   [data-user-presentation] .cmp-inner { min-width: 0; }

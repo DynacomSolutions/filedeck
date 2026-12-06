@@ -10,14 +10,14 @@
   padding: 1rem;
   overflow: auto;
   border: 1px solid var(--a11y-control-boundary);
-  border-radius: var(--radius);
+  border-radius: var(--radius-panel);
   background: var(--surface);
   color: var(--fg);
   box-shadow: var(--shadow-3);
 }
 
 .glossary-dialog::backdrop {
-  background: rgb(0 0 0 / 55%);
+  background: var(--dialog-scrim);
 }
 
 .glossary-dialog header {

@@ -45,13 +45,15 @@ test("insertLeaf adds a panel from another window beside the target; the centre 
 test("tear-off URL reproduces the panel: decoding it gives the same panel and nothing else", () => {
   const l: Leaf = { kind: "leaf", id: "p4", node: "hq0", path: "/srv/data", sel: "/srv/data/a.txt", sort: { key: "size", asc: false }, w: "g" };
   const url = tearOffUrl(l, "/");
-  assert.match(url, /^\/\?s=/);
-  const back = decodeState(url.slice(1));
+  assert.match(url, /^\/files\/~hq0\/srv\/data\?s=/);
+  const { pathname, search } = new URL(url, "https://files.test");
+  const back = decodeState(search, pathname);
   assert.deepEqual(back?.tree, l);
   assert.equal(back?.active, "p4");
-  assert.match(tearOffUrl(l, "/files/"), /^\/files\/\?s=/);
+  assert.match(tearOffUrl(l, "/mount/"), /^\/mount\/files\/~hq0\//);
   const view: Leaf = { kind: "leaf", id: "p2", node: "", path: "/", view: { kind: "jobs", node: null } };
-  assert.deepEqual(decodeState(tearOffUrl(view).slice(1))?.tree, view);
+  const status = new URL(tearOffUrl(view), "https://files.test");
+  assert.deepEqual(decodeState(status.search, status.pathname)?.tree, view);
 });
 
 test("sanitizeLeaf keeps what the address can hold and refuses anything else", () => {

@@ -1153,7 +1153,7 @@ export function SyncDialog({ ctl }: { ctl: CompareCtl }) {
               {exec.job && exec.job.progress.bytes > 0 ? ` - ${fmtSize(exec.job.progress.bytes)}${exec.job.speed > 0 ? ` at ${fmtSize(exec.job.speed)}/s` : ""}` : ""}
               {exec.job?.state === "paused" ? " - paused" : ""} {exec.job?.progress.current ? `- ${exec.job.progress.current}` : ""}
             </p>
-            <p className="muted">This runs on the server as a job (see Jobs in the sidebar): you can close this window and it keeps going.</p>
+            <p className="muted">This job runs on the server. You can close this window and check its progress in Active jobs in the header.</p>
             <div className="modal-actions">
               <button onClick={ctl.stopExec}><Ic.Square /> Stop</button>
               <button onClick={ctl.closeExec}><Ic.X /> Close, keep running</button>

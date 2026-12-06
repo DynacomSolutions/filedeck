@@ -56,16 +56,17 @@ const NODE_FORM = /^([^/:\s][^/:]*):(.*)$/;
 
 /**
  * Accepts `node:/path`, `/path` (current node), a bare name (a node, else a folder under the current one) and a
- * full app URL (its `?s=` state: the active panel's location and selection).
+ * full app URL with the active panel location and its selection.
  */
 export function parseAddress(text: string, cur: Where, nodes: string[]): Parsed {
   const t = text.trim();
   if (!t) return { error: "Type a location, for example node-a:/home" };
   if (/^https?:\/\//i.test(t)) {
     try {
-      const st = decodeState(new URL(t).search);
+      const { pathname, search } = new URL(t);
+      const st = decodeState(search, pathname);
       const l = st && leaves(st.tree).find((x) => x.id === st.active);
-      if (!st || !l) return { error: "That link has no panel location" };
+      if (!l || l.view) return { error: "That link has no panel location" };
       return { node: l.node, path: normPath(l.path), ...(l.sel ? { select: l.sel } : {}) };
     } catch {
       return { error: "Not a valid link" };

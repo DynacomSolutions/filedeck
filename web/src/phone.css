@@ -9,7 +9,7 @@
 }
 @media(max-height:500px) and (max-width:1000px){
   .site-header__inner{height:36px}
-  .site-header .drawer-btn,.site-header .jobs-btn,.site-header .disks-btn,.site-header .selbar-actions button{min-height:32px!important;height:32px!important}
+  .site-header .drawer-btn,.site-header .jobs-btn,.site-header .disks-btn,.site-header .utility-btn,.site-header .selbar-actions button{min-height:32px!important;height:32px!important}
   .main{padding:.15rem}
 }
 
