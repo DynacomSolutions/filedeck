@@ -1,8 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
-import { createHmac, hkdfSync } from "node:crypto";
+import crypto, { createHmac, hkdfSync } from "node:crypto";
+import { syncBuiltinESMExports } from "node:module";
 import { claimFor, signClaim, verifyClaim, USER_HEADER, type Identity, type UserClaim } from "../src/auth/identity.ts";
+import { matchesRunAs } from "../src/auth/run-as.ts";
 import { loadConfig } from "../src/config.ts";
 
 const T = "agent-token-one";
@@ -10,6 +12,24 @@ const claim: UserClaim = { kind: "virt", name: "alice", epoch: 3, runAs: "deploy
 
 test("round trip", () => {
   assert.deepEqual(verifyClaim(signClaim(claim, T), T, claim.iat), claim);
+  for (const runAsAttestation of [null, "a".repeat(64)]) {
+    const bindingClaim = { ...claim, runAsAttestation };
+    assert.deepEqual(verifyClaim(signClaim(bindingClaim, T), T, claim.iat), bindingClaim);
+  }
+});
+
+test("run-as attestation uses a constant-time digest comparison", (t) => {
+  const compare = t.mock.method(crypto, "timingSafeEqual");
+  syncBuiltinESMExports();
+  try {
+    const expected = Buffer.alloc(32, 0xab);
+    assert.equal(matchesRunAs("ab".repeat(32), expected), true);
+    assert.equal(matchesRunAs("cd".repeat(32), expected), false);
+    assert.equal(compare.mock.callCount(), 2);
+  } finally {
+    compare.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 
 test("wrong token", () => {
@@ -82,4 +102,6 @@ test("bad MAC and bad shape", () => {
   assert.equal(verifyClaim(forge({ ...claim, grants: "x" }), T, claim.iat), null);
   assert.equal(verifyClaim(forge({ ...claim, runAs: undefined }), T, claim.iat), null);
   assert.equal(verifyClaim(forge({ ...claim, admin: "true" }), T, claim.iat), null);
+  assert.equal(verifyClaim(forge({ ...claim, runAsAttestation: "invalid" }), T, claim.iat), null);
+  assert.equal(verifyClaim(forge({ ...claim, kind: "sys", runAsAttestation: null }), T, claim.iat), null);
 });

@@ -19,6 +19,7 @@ import * as trash from "./trash.ts";
 import { onTrashed } from "./fsops.ts";
 import { Deadline } from "./deadline.ts";
 import { agentAuth, agentUser } from "./agent-auth.ts";
+import { USER_HEADER, canReadWholeNode, type UserClaim } from "./auth/identity.ts";
 import { DISK_ACCESS_HEADER, MOUNT_SAMPLE_HEADER } from "./disk-history-types.ts";
 import { sandboxInfo, sandboxSummary } from "./sandbox.ts";
 import { audit, trustProxies, type AuditSink } from "./audit.ts";
@@ -49,6 +50,7 @@ import { journalLimit } from "./events/journal.ts";
 import { ownState } from "./events/own-state.ts";
 import { sizeGaugeLines } from "./size-gauges.ts";
 import { fillDirectory, fillMountPolicy, listPublicMounts, withWalkedMount, type Mount } from "./mounts.ts";
+import { CLEANUP_RECENT_PATH, cleanupRecent } from "./cleanup-recent.ts";
 import { PodWatch, inClusterOpener } from "./pod-watch.ts";
 import { eventMetrics } from "./events/metrics.ts";
 import { leaveBounded } from "./events/leave.ts";
@@ -61,6 +63,7 @@ import { iotracePath } from "./pressure/helper.ts";
 import { pressureMetricLines, registerPressureRoutes } from "./pressure/routes.ts";
 import { LoopHealth } from "./loop-health.ts";
 import { APP_VERSION } from "./version.ts";
+import { cleanupRunAsProof, RUN_AS_HEADER, runAsStore } from "./auth/run-as.ts";
 
 export interface AgentOptions {
   /** the account lookup (sign-in on); default: `makeResolver` */
@@ -120,7 +123,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
     // stopped, its account's thumbnail cache is emptied)
     pool = new WorkerPool({ max: cfg.maxWorkers, idleMs: cfg.workerIdleMs, start: opts.startWorker, rootHandler: rootRequests(cfg), onStopped: (s) => ws.stopped(s), beforeStart: (s) => ws.emptied(s.account.uid) });
     // (one set of account rules, epochs included, for the gate and for the root routes that reach a worker)
-    workers = accountWorkers({ pool, accounts, spec: specs.spec });
+    workers = accountWorkers({ pool, accounts, spec: specs.spec, bindingStore: runAsStore(cfg.indexDir || (cfg.jobsFile && path.dirname(cfg.jobsFile)), cfg.node) });
     void sandboxInfo().then((i) =>
       console.error(
         landlockForVirtual(i)
@@ -162,7 +165,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   app.use("*", readOnlyGuard(cfg.root, cfg.readOnly));
   app.use("/api/mounts", async (c, next) => {
     await next();
-    if (c.req.method !== "GET" || !c.res.ok) return;
+    if (c.req.method !== "GET" || c.res.status !== 200) return;
     // The worker still chooses which mounts the account can see. Add stored
     // totals only for directories it can list, as on the folder size route.
     const response = c.res;
@@ -179,6 +182,43 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   if (pool && accounts && specs) app.use("*", workerGate(cfg, { pool, accounts, spec: specs.spec, workers }));
   Object.assign(app, { pool, workerBase: specs?.base, workerSpecs: specs });
   const root = cfg.root;
+  app.get(CLEANUP_RECENT_PATH, async (c) => {
+    const claim = c.get("user") as UserClaim | undefined;
+    const denied = () => c.json({ error: "no access to this machine" }, 403);
+    const signedClaim = c.req.header(USER_HEADER);
+    const token = cfg.agentToken;
+    if (!claim || !signedClaim || !token || !canReadWholeNode(claim.admin, claim.kind === "virt" ? claim.grants : undefined)) return denied();
+    if (claim.kind === "virt" && claim.runAsAttestation === undefined) return denied();
+    // A virtual account needs the local account rules. An administrator claim needs none.
+    if (claim.kind === "virt" && !workers) return c.json({ error: "local account binding unavailable" }, 503);
+    const current = () => !workers || workers.isCurrent(claim);
+    if (!current()) return denied();
+    const read = workers?.startRootRead(claim) ?? { signal: new AbortController().signal, done() {} };
+    try {
+      const headers: Record<string, string> = { "cache-control": "no-store" };
+      if (claim.kind === "virt") {
+        if (claim.runAsAttestation === null) {
+          const binding = await workers!.bindRunAs(claim);
+          if (read.signal.aborted || !current()) return denied();
+          headers[RUN_AS_HEADER] = cleanupRunAsProof(token, cfg.node, signedClaim, binding);
+          return c.body(null, 204, headers);
+        }
+        await workers!.checkRunAs(claim);
+        headers[RUN_AS_HEADER] = cleanupRunAsProof(token, cfg.node, signedClaim, claim.runAsAttestation!);
+      } else {
+        headers[RUN_AS_HEADER] = cleanupRunAsProof(token, cfg.node, signedClaim, "");
+      }
+      const report = await cleanupRecent(root, cfg.node, new URL(c.req.url).searchParams, undefined, undefined, read.signal);
+      if (read.signal.aborted || !current()) return denied();
+      if ("error" in report) return c.json(report, 400);
+      return c.json(report, 200, headers);
+    } catch (error) {
+      if (read.signal.aborted || !current() || (error instanceof GateAnswer && error.res.status === 403)) return denied();
+      throw error;
+    } finally {
+      read.done();
+    }
+  });
 
   app.onError((e, c) => (e instanceof GateAnswer ? e.res : agentError(e, c))); // (a GateAnswer: the account rules refused, sign-in on)
 

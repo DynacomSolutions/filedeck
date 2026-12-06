@@ -95,8 +95,10 @@ const call = (h: Hub, p: string, cookie: string, init: RequestInit = {}) =>
 const postJson = (h: Hub, p: string, cookie: string, body: unknown) => call(h, p, cookie, { method: "POST", body: JSON.stringify(body) });
 
 const claimOf = (r: Rec): UserClaim | null => (r.user ? verifyClaim(r.user, T, Date.now()) : null);
-/** Requests other than the open probes, which carry no identity. */
-const real = (recs: Rec[]) => recs.filter((r) => r.path !== "/healthz" && r.path !== "/metrics");
+/** Requests other than probes. */
+const real = (recs: Rec[]) => recs.filter((r) =>
+  r.path !== "/healthz" && r.path !== "/metrics" && !(r.path === "/api/info" && claimOf(r)?.runAsAttestation === null),
+);
 
 async function until<T>(fn: () => Promise<T>, ok: (v: T) => boolean, ms = 10_000): Promise<T> {
   const t0 = Date.now();

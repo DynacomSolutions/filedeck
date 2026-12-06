@@ -9,6 +9,26 @@ import { keyFingerprint } from "../src/auth/sshkey.ts";
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "fd-authstore-"));
 
+test("run-as binding keeps the first commit for each node and account epoch", () => {
+  const db = new AuthDb(":memory:");
+  try {
+    const accounts = new Accounts(db);
+    accounts.create({ name: "guest", admin: false, nodes: {} });
+    assert.equal(accounts.runAsBinding("guest", "node-a", 0), null);
+    assert.equal(accounts.bindRunAs("guest", "node-a", 0, "a".repeat(64)), "a".repeat(64));
+    assert.equal(accounts.bindRunAs("guest", "node-a", 0, "b".repeat(64)), "a".repeat(64));
+    assert.equal(accounts.runAsBinding("guest", "node-b", 0), null);
+    accounts.bumpEpoch("virt", "guest");
+    assert.equal(accounts.bindRunAs("guest", "node-a", 0, "b".repeat(64)), undefined);
+    assert.equal(accounts.runAsBinding("guest", "node-a", 1), null);
+    assert.equal(accounts.bindRunAs("guest", "node-a", 1, "b".repeat(64)), "b".repeat(64));
+    accounts.remove("guest");
+    assert.equal(accounts.runAsBinding("guest", "node-a", 1), undefined);
+  } finally {
+    db.close();
+  }
+});
+
 test("hash and check", () => {
   const h = hashPassword("pw");
   assert.match(h, /^scrypt\$15\$8\$1\$[^$]+\$[^$]+$/);

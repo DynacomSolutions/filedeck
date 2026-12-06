@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import type { Context, MiddlewareHandler } from "hono";
 import { currentUser } from "./auth/context.ts";
 import { claimFor, signClaim, verifyClaim, USER_HEADER, type Identity, type UserClaim } from "./auth/identity.ts";
+import { CLEANUP_RECENT_PATH } from "./cleanup-recent.ts";
 import type { Config } from "./config.ts";
 import { auditRefusal, type AuditSink } from "./audit.ts";
 
@@ -67,18 +68,24 @@ declare module "hono" {
  * (`isAgentAuthRoute`, behind the agent token) must carry a
  * claim signed with the agent token and still fresh. A bad, missing or stale header gives 401 `no user`; neither the
  * header nor its MAC is ever logged or echoed. The verified claim is stored for the audit and the routes. Part 2 enforces
- * its `runAs` and `grants`; here it is only verified and kept. Mount it right after `agentAuth`. Off: nothing is checked.
+ * its `runAs` and `grants`; here it is only verified and kept. Mount it right after `agentAuth`.
+ * Cleanup requires a valid claim even when sign-in is off.
  */
 export function agentUser(cfg: Config, sink?: AuditSink, open?: (c: Context) => boolean): MiddlewareHandler {
-  if (!cfg.auth) return (_c, next) => next();
   const token = cfg.agentToken;
   return async (c, next) => {
-    if (isOpenProbe(c.req.path) || open?.(c)) return next(); // (`open`: a debug route called from the agent's own loopback, debug-heap.ts; it carries no claim)
+    const cleanup = c.req.path === CLEANUP_RECENT_PATH;
+    if (!cfg.auth && !cleanup) return next();
+    if (!cleanup && (isOpenProbe(c.req.path) || open?.(c))) return next(); // (`open`: a debug route called from the agent's own loopback, debug-heap.ts; it carries no claim)
     // (the sign-in routes name nobody yet; they are still behind `agentAuth`, so only a caller with the agent token reaches them)
     if (token && isAgentAuthRoute(c.req.path)) return next();
     const value = c.req.header(USER_HEADER);
     const claim = token && value ? verifyClaim(value, token, Date.now()) : null;
     if (!claim) {
+      if (cleanup) {
+        auditRefusal(`agent:${cfg.node}`, c, 403, sink);
+        return c.json({ error: "no access to this machine" }, 403);
+      }
       auditRefusal(`agent:${cfg.node}`, c, 401, sink); // the line holds no header value
       return c.json({ error: "no user" }, 401);
     }
@@ -120,6 +127,9 @@ export function withAgentToken(
   requireUser = false,
   asRootOk?: (id: Identity & { kind: "sys" }) => boolean,
   storageGroups: boolean | "view" = false,
+  runAsAttestation?: string | null,
+  cleanupNonce?: string,
+  accountChange = false,
 ): RequestInit | undefined {
   let id = currentUser();
   if (requireUser && !id) throw new Error("agent call without an identity");
@@ -131,6 +141,9 @@ export function withAgentToken(
     if (id.kind === "sys" && id.asRootUntil !== undefined && !asRootOk?.(id)) id = { kind: "sys", name: id.name, admin: id.admin, epoch: id.epoch };
     const claim = claimFor(id, node, Date.now());
     if (!claim) throw new NoAccessError();
+    if (claim.kind === "virt" && runAsAttestation !== undefined) claim.runAsAttestation = runAsAttestation;
+    if (cleanupNonce !== undefined) claim.cleanupNonce = cleanupNonce;
+    if (accountChange) claim.accountChange = true;
     if (storageGroups === "view") claim.storageView = true;
     else if (storageGroups) claim.storageGroups = true;
     headers.set(USER_HEADER, signClaim(claim, token));

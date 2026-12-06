@@ -123,6 +123,7 @@ async function fakeAgents(t: { after(fn: () => void): void }, nodes: Record<stri
     const s = serve({ port: 0, hostname: "127.0.0.1", fetch: async (req) => {
       const u = new URL(req.url);
       if (u.pathname.endsWith("/api/auth/lookup")) return Response.json({ exists: true });
+      if (u.pathname.endsWith("/api/info")) return Response.json({ node });
       if (!u.pathname.endsWith("/api/groups")) return new Response(null, { status: 404 });
       const header = req.headers.get(USER_HEADER);
       const claim = header ? verifyClaim(header, T, Date.now()) : null;
