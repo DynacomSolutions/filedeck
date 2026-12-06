@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { chromium, firefox } from 'playwright';
-import { composite, contrastRatio, isEnhancedContrastFailure } from './contrast.mjs';
+import { composite, contrastBetween, contrastRatio, isEnhancedContrastFailure } from './contrast.mjs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { mkdir, writeFile } from 'node:fs/promises';
@@ -3803,9 +3803,6 @@ async function verifyGroupedStorage(browser, width, scheme) {
     walk(state().t);
     return found.filter((leaf) => leaf.vw);
   };
-  // the ring colours: pressure bands are the headlamp hues mixed into the surface; the top band is the pure hue
-  // (a node keeps its own hue in the pressure views: the first node is the first hue of the palette, in each theme)
-  const hues = { light: ['#0072b2', '#e69f00'], dark: ['#56b4e9', '#f5b841'] }[scheme];
   try {
     // a signed-in account that is not an administrator sees the real button, with its text, in the sidebar (the drawer on a phone)
     await page.goto(new URL('/', baseURL).href);
@@ -3829,6 +3826,61 @@ async function verifyGroupedStorage(browser, width, scheme) {
     if (process.env.FILEDECK_STORAGE_SCREENSHOTS) {
       await page.screenshot({ path: resolve(evidenceDir, `storage-${width}-${scheme}-size.png`), animations: 'disabled' });
     }
+    const legend = panel.getByRole('list', { name: 'Legend' });
+    const arcs = chart.getByRole('button');
+    const keys = legend.getByRole('button');
+    const tableSwitch = panel.getByRole('switch', { name: 'Show as table' });
+    const arcLabels = await chart.locator('.storage-mark-label').evaluateAll((labels) => labels.map((label) => {
+      const { fill, stroke, paintOrder } = getComputedStyle(label);
+      return { fill, stroke, paintOrder };
+    }));
+    assert.ok(arcLabels.length > 0);
+    for (const { fill, stroke, paintOrder } of arcLabels) {
+      assert.ok(paintOrder.startsWith('stroke') && contrastBetween(fill, stroke, stroke) >= 7, 'the halo keeps arc labels legible');
+    }
+    const focused = (locator) => locator.evaluate((element) => element === document.activeElement);
+    assert.equal(await chart.locator('[tabindex="0"]').count(), 1);
+    assert.equal(await legend.locator('[tabindex="0"]').count(), 1);
+    assert.ok(await keys.evaluateAll((buttons) => buttons.every((button) => {
+      const { width, height } = button.getBoundingClientRect();
+      return width >= 44 && height >= 44;
+    })), 'every legend target measures at least 44 by 44 CSS pixels');
+    await tableSwitch.focus();
+    await page.keyboard.press('Tab');
+    assert.ok(await focused(arcs.first()), 'Tab enters the chart at its first slice');
+    await page.keyboard.press('ArrowRight');
+    assert.ok(await focused(arcs.nth(1)));
+    assert.equal(await arcs.nth(1).getAttribute('tabindex'), '0');
+    assert.equal(await arcs.first().getAttribute('tabindex'), '-1');
+    await page.keyboard.press('Tab');
+    assert.ok(await focused(keys.first()), 'Tab moves from the chart to the legend');
+    await page.keyboard.press('ArrowDown');
+    assert.ok(await focused(keys.nth(1)));
+    assert.equal(await keys.nth(1).getAttribute('tabindex'), '0');
+    await page.keyboard.press('End');
+    assert.ok(await focused(keys.last()));
+    await page.keyboard.press('Home');
+    assert.ok(await focused(keys.first()));
+    await page.keyboard.press('Tab');
+    assert.equal(await legend.locator(':focus').count(), 0, 'Tab leaves the legend after one stop');
+    const arcCount = await arcs.count();
+    await tableSwitch.press('Space');
+    const table = panel.getByRole('table', { name: 'Grouped storage data' });
+    const tableFits = () => panel.locator('.view-body').evaluate((element) => element.scrollWidth <= element.clientWidth + 1);
+    await table.waitFor();
+    assert.ok(await tableSwitch.isChecked());
+    assert.ok(await focused(tableSwitch));
+    assert.equal(await chart.count(), 0);
+    assert.deepEqual(await table.getByRole('columnheader').allTextContents(), ['Name', 'Size', 'Share']);
+    assert.ok(await tableFits(), 'the table fits the panel without horizontal scrolling');
+    assert.equal(await table.getByRole('rowheader').count(), arcCount);
+    assert.deepEqual(await table.getByRole('row').filter({ has: page.getByRole('rowheader', { name: 'Studio / disk0 / Projects', exact: true }) })
+      .getByRole('cell').allTextContents(), ['414 GiB', '40%']);
+    if (process.env.FILEDECK_STORAGE_SCREENSHOTS) {
+      await page.screenshot({ path: resolve(evidenceDir, `storage-${width}-${scheme}-table.png`), animations: 'disabled' });
+    }
+    await tableSwitch.press('Space');
+    await chart.waitFor();
     if (process.env.FILEDECK_MATCH_SHOTS && width === 1440) {
       // the panel alone, to put beside the dashboard's fullscreen chart (the headlamp-match harness)
       await page.evaluate(() => document.activeElement instanceof HTMLElement && document.activeElement.blur());
@@ -3851,6 +3903,16 @@ async function verifyGroupedStorage(browser, width, scheme) {
       await mode(name).click();
       assert.equal(await mode(name).getAttribute('aria-checked'), 'true');
       assert.ok(await panel.locator('.view-body').evaluate((element) => element.scrollWidth <= element.clientWidth + 1), 'no sideways scroll');
+      const colours = await mode(name).evaluate((button) => {
+        const { color, backgroundColor } = getComputedStyle(button);
+        let panel = button.parentElement;
+        while (panel && getComputedStyle(panel).backgroundColor === 'rgba(0, 0, 0, 0)') panel = panel.parentElement;
+        const surface = getComputedStyle(panel).backgroundColor;
+        return [color, backgroundColor, surface];
+      });
+      const ratio = contrastBetween(...colours);
+      assert.ok(ratio >= 7, `the selected mode text has ${ratio.toFixed(2)}:1 contrast`);
+      if (process.env.FILEDECK_STORAGE_SCREENSHOTS) console.log(`selected storage mode ${width}px ${scheme} ${file}: ${ratio.toFixed(2)}:1`);
       const studio = chart.getByRole('button', { name: /^Studio,/ });
       assert.equal((await studio.locator('title').textContent()).includes('Partial IO samples'), file === 'write');
       assert.equal(await studio.locator('..').locator('path[fill$="-partial)"]').count(), file === 'write' ? 1 : 0);
@@ -3858,7 +3920,7 @@ async function verifyGroupedStorage(browser, width, scheme) {
       // (disk0, disk1 and disk2 are the first three hues), a group a shade of its drive's hue; the pressure views keep the hue in bands
       assert.equal(await studio.getAttribute('fill'), null, 'a node is a tone of the text colour');
       assert.ok(Number(await studio.evaluate((element) => getComputedStyle(element).fillOpacity)) > 0.19);
-      const huesAll = { light: ['#0072b2', '#e69f00', '#009e73'], dark: ['#56b4e9', '#f5b841', '#2fbf9b'] }[scheme];
+      const huesAll = { light: ['#0072b2', '#bf8400', '#009e73'], dark: ['#56b4e9', '#f5b841', '#2fbf9b'] }[scheme];
       const fillOf = async (name) => (await chart.getByRole('button', { name }).getAttribute('fill')).toLowerCase();
       if (file === 'size') {
         assert.equal(await fillOf(/^Studio \/ disk0,/), huesAll[0]);
@@ -3874,6 +3936,13 @@ async function verifyGroupedStorage(browser, width, scheme) {
         await page.screenshot({ path: resolve(evidenceDir, `storage-${width}-${scheme}-${file}.png`), animations: 'disabled' });
       }
     }
+    await tableSwitch.press('Space');
+    assert.deepEqual(await table.getByRole('columnheader').allTextContents(), ['Name', 'Size', 'Share', 'Write pressure']);
+    assert.ok(await tableFits(), 'the pressure table fits the panel without horizontal scrolling');
+    if (process.env.FILEDECK_STORAGE_SCREENSHOTS) {
+      await page.screenshot({ path: resolve(evidenceDir, `storage-${width}-${scheme}-pressure-table.png`), animations: 'disabled' });
+    }
+    await tableSwitch.press('Space');
     await selector.selectOption('Studio');
     await chart.getByRole('button', { name: /^Archive,/ }).waitFor({ state: 'hidden' });
     const projects = chart.getByRole('button', { name: /disk0 \/ Projects,/ });

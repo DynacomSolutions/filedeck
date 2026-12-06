@@ -12,6 +12,53 @@
 .storage-toggle { flex-wrap: nowrap; }
 .storage-toggle-short { display: none; }
 
+.storage-table-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: .5rem;
+  min-height: 44px;
+}
+
+.storage-table-switch > span {
+  display: inline-flex;
+  align-items: center;
+  width: 2rem;
+  height: 1.15rem;
+  padding: 2px;
+  border: 1px solid var(--a11y-control-boundary);
+  border-radius: var(--radius-round);
+}
+
+.storage-table-switch > span::before {
+  content: "";
+  width: .75rem;
+  height: .75rem;
+  border-radius: var(--radius-round);
+  background: currentColor;
+}
+
+.storage-table-switch[aria-checked="true"] > span::before {
+  margin-inline-start: auto;
+  background: var(--sel-mark);
+}
+
+.storage-data-table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+.storage-data-table caption { text-align: start; font-weight: 600; margin-block-end: .5rem; }
+.storage-data-table th, .storage-data-table td { padding: .45rem .25rem; border-block-end: 1px solid var(--border); vertical-align: top; }
+.storage-data-table th:first-child { width: 44%; text-align: start; }
+.storage-data-table thead th:first-child:nth-last-child(4) { width: 39%; }
+.storage-data-table thead th:nth-child(4) { width: 26%; }
+.storage-data-table th:not(:first-child), .storage-data-table td { text-align: end; font-variant-numeric: tabular-nums; }
+.storage-data-table tbody th { font-weight: 400; }
+.storage-data-table small { display: block; color: var(--muted); }
+
 .storage-layout {
   display: grid;
   grid-template-columns: minmax(0, 1.4fr) minmax(16rem, 1fr);
@@ -31,18 +78,27 @@
   overflow: visible;
 }
 
-.storage-mark { outline: none; cursor: pointer; stroke: var(--surface); stroke-linejoin: round; transition: opacity 120ms; }
+.storage-mark { outline: none; cursor: pointer; stroke: var(--surface); stroke-linejoin: round; }
 .storage-mark-tone { fill: var(--fg); }
 .storage-mark-hatch, .storage-mark-stripes { stroke: var(--fg-soft); stroke-opacity: .3; }
-.storage-mark:focus-visible { stroke: var(--focus-ring); stroke-width: 4px; }
+.storage-mark[data-highlighted], .storage-mark:focus-visible { stroke: var(--focus-ring); stroke-opacity: 1; stroke-width: 4px; }
 .storage-overlay, .storage-mark-label, .storage-centre { pointer-events: none; }
-.storage-hatch-line { stroke: var(--fg-soft); stroke-opacity: .42; }
+.storage-hatch-line { stroke: var(--fg); stroke-opacity: .45; }
 .storage-stripe-line { stroke: var(--fg-soft); stroke-opacity: .6; }
 .storage-partial-line { stroke: var(--fg); stroke-opacity: .7; stroke-width: 1.5px; }
 .storage-stale-mark { fill: var(--surface); fill-opacity: .8; }
 
 /* the name of a node on its arc, and the centre: NodeRing.tsx 432 to 456 */
-.storage-mark-label { fill: var(--fg); font-weight: 600; text-anchor: middle; dominant-baseline: central; }
+.storage-mark-label {
+  fill: var(--fg);
+  stroke: var(--surface);
+  stroke-width: 2px;
+  stroke-linejoin: round;
+  paint-order: stroke;
+  font-weight: 600;
+  text-anchor: middle;
+  dominant-baseline: central;
+}
 .storage-centre text { text-anchor: middle; }
 .storage-centre-label, .storage-centre-sub { fill: var(--muted); }
 .storage-centre-value { fill: var(--fg); font-weight: 600; font-variant-numeric: tabular-nums; }
@@ -81,11 +137,11 @@
 .storage-swatch-partial { background: repeating-linear-gradient(45deg, var(--fg) 0 1px, transparent 1px 5px); border: 1px solid var(--muted); }
 .storage-swatch-stale { background: radial-gradient(circle, var(--fg) 1px, transparent 1.5px) 0 0 / 5px 5px; border: 1px solid var(--muted); }
 /* the legend rows: LegendSwatch.tsx and the rows of NodeSunburstChart.tsx */
-.storage-key { display: block; width: 100%; list-style: none; margin: 0; padding: 0; }
-.storage-key li[data-dim="true"] .storage-swatch { opacity: .5; }
+.storage-key { display: block; width: 100%; max-block-size: 18rem; overflow: auto; list-style: none; margin: 0; padding: 3px; }
 .storage-key li { border: 0; padding: 0; margin: 0; background: transparent; box-shadow: none; }
-.storage-key button { box-shadow: none; display: grid; grid-template-columns: 8px minmax(0, 1fr) auto 3.4rem; align-items: center; gap: .5rem; width: 100%; min-height: 0 !important; height: auto; line-height: 15px; padding: 0 .25rem; background: transparent; border: 0; color: var(--fg); font-size: var(--text-xs); text-align: left; border-radius: var(--radius-small); }
-.storage-key button:hover { background: transparent; }
+.storage-key button { box-shadow: none; display: grid; grid-template-columns: 8px minmax(0, 1fr) auto auto; align-items: center; gap: .5rem; width: 100%; min-height: 44px; height: auto; line-height: 1.35; padding: .25rem; background: transparent; border: 0; color: var(--fg); font-size: var(--text-xs); text-align: left; border-radius: var(--radius-small); }
+.storage-key button:hover, .storage-key button[data-highlighted] { background: var(--surface-2); }
+.storage-key button[aria-pressed="true"] { box-shadow: inset 3px 0 var(--sel-mark); }
 .storage-key-drive button { padding-inline-start: 1rem; }
 .storage-key-group button { padding-inline-start: 1.75rem; font-size: var(--text-xs); color: var(--muted); }
 .storage-key-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

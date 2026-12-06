@@ -3,7 +3,7 @@
  * Colours of the storage sunburst. They are copied from the fullscreen dashboards of DynacomSolutions/headlamp-plugins, so the two
  * charts look alike (this repository does not import from that one):
  *   - plugins/dashboards/src/widgets/sunburst/palette.ts: the categorical hues (Okabe-Ito, lighter variants for dark mode), the golden
- *     angle hues after the eighth, and `childShade` (the same hue, 0, 14 and 26 percent towards black or white, in turn).
+ *     angle hues after the eighth, and the original shade steps of 0, 14 and 26 percent towards black or white.
  *   - plugins/dashboards/src/widgets/panels/tokens.ts: the surface mixes (tracks, lines) that follow the mode; the pressure bands mix a node's
  *     hue into the surface the same way.
  * The chart follows the node-first sunburst of that dashboard (widgets/sunburst/NodeRing.tsx, NodeSunburstChart.tsx): the node ring is
@@ -13,13 +13,16 @@
  */
 export type Mode = "light" | "dark";
 
-export const LIGHT = ["#0072B2", "#E69F00", "#009E73", "#CC79A7", "#56B4E9", "#D55E00", "#6A51A3", "#8A6D3B"] as const;
+const LIGHT_HUES = ["#0072B2", "#E69F00", "#009E73", "#CC79A7", "#56B4E9", "#D55E00", "#6A51A3", "#8A6D3B"] as const;
+const LIGHT_ADJUSTMENTS: Readonly<Record<string, string>> = { "#E69F00": "#BF8400", "#56B4E9": "#4999C6" };
 export const DARK = ["#56B4E9", "#F5B841", "#2FBF9B", "#E59BC4", "#8FD0F5", "#F07F3C", "#B39DDB", "#C9A66B"] as const;
 
 const GOLDEN_ANGLE = 137.508;
 const SHADES = [0, 14, 26] as const;
+const MIN_FILL_CONTRAST = 3;
+const MIN_STEP_CONTRAST = 1.15;
 /** the slice and track surface of each mode (the app's own --surface) */
-export const SURFACE = { light: "#ffffff", dark: "#1c1c1c" } as const;
+export const SURFACE = { light: "#ffffff", dark: "#151518" } as const;
 /** a slice with no sample, no size or no attribution: a flat grey that reads in both modes */
 export const NEUTRAL = { light: "#5f6b7a", dark: "#8794a3" } as const;
 
@@ -46,31 +49,71 @@ function hslToHex(h: number, s: number, l: number): string {
   return toHex([f(0) * 255, f(8) * 255, f(4) * 255]);
 }
 
-/** The opacity of a node arc: two tones in turn, so neighbours stay apart (NodeRing.tsx, `nodeTone`). */
-export const nodeTone = (index: number): number => (index % 2 === 0 ? 0.2 : 0.34);
+/** Alternate the node tones so adjacent nodes stay distinct. */
+export const nodeTone = (index: number, mode: Mode): number =>
+  index % 2 === 0 ? 0.42 : mode === "dark" ? 0.34 : 0.54;
 
-/** The hue of the n-th key (sorted keys, as the dashboard numbers its categories). */
-export function nodeColour(index: number, mode: Mode): string {
-  const base = mode === "dark" ? DARK : LIGHT;
-  if (index < base.length) return base[index]!;
+/** Move a fill away from the surface by the smallest whole percentage that meets the contrast target. */
+function ensureContrast(fill: string, mode: Mode, minimum: number): string {
+  const surface = SURFACE[mode];
+  if (contrast(fill, surface) >= minimum) return fill;
+  const endpoint = mode === "light" ? "#000000" : "#ffffff";
+  let low = 0;
+  let high = 100;
+  while (high - low > 1) {
+    const middle = Math.floor((low + high) / 2);
+    if (contrast(mix(fill, endpoint, middle), surface) >= minimum) high = middle;
+    else low = middle;
+  }
+  return mix(fill, endpoint, high);
+}
+
+function visibleColour(colour: string, mode: Mode): string {
+  const surface = SURFACE[mode];
+  const adjusted = mode === "light" ? LIGHT_ADJUSTMENTS[colour] : undefined;
+  let fill = ensureContrast(adjusted ?? colour, mode, MIN_FILL_CONTRAST);
+  // Reserve room for two sibling steps and for rounding to whole sRGB values.
+  const endpoint = mode === "light" ? "#000000" : "#ffffff";
+  const ceiling = contrast(endpoint, surface) / (MIN_STEP_CONTRAST + 0.03) ** (SHADES.length - 1);
+  for (let amount = 1; contrast(fill, surface) > ceiling; amount++) {
+    fill = mix(colour, surface, amount);
+  }
+  return fill;
+}
+
+/** Keep the original steps where they meet the surface and adjacent contrast targets. */
+function rampColour(candidates: readonly number[], index: number, mode: Mode, from: string, to: string): string {
+  let minimum = MIN_FILL_CONTRAST;
+  let fill = from;
+  for (let step = 0; step <= index; step++) {
+    fill = ensureContrast(mix(from, to, candidates[step]!), mode, minimum);
+    minimum = contrast(fill, SURFACE[mode]) * MIN_STEP_CONTRAST;
+  }
+  return fill;
+}
+
+export function nodeColour(index: number, mode: Mode, sibling = 0): string {
+  const base = mode === "dark" ? DARK : LIGHT_HUES;
+  if (index < base.length) return childShade(base[index]!, sibling, mode);
   const n = index - base.length;
   const hue = (n * GOLDEN_ANGLE + 20) % 360;
   const lightness = mode === "dark" ? [66, 78, 56][n % 3]! : [42, 56, 34][n % 3]!;
-  return hslToHex(hue, 0.62, lightness / 100);
+  return childShade(hslToHex(hue, 0.62, lightness / 100), sibling, mode);
 }
 
-/** A shade of a node's hue for the n-th child: it moves away from the surface (darker in light mode, lighter in dark mode). */
+/** Shade all siblings from the same contrast-adjusted hue. */
 export function childShade(base: string, index: number, mode: Mode): string {
-  const amount = SHADES[index % SHADES.length]!;
-  return amount === 0 ? base : mix(base, mode === "dark" ? "#ffffff" : "#000000", amount);
+  const fill = visibleColour(base, mode);
+  const step = index % SHADES.length;
+  if (step === 0) return fill;
+  const endpoint = mode === "light" ? "#000000" : "#ffffff";
+  return rampColour(SHADES, step, mode, fill, endpoint);
 }
 
-/**
- * Pressure bands, from the least to the most: the node's own hue mixed 35, 55, 78 and 100 percent into the surface, so a node keeps its
- * hue in the read and write views and a paler part has less throughput.
- */
+const PRESSURE_STRENGTHS = [35, 55, 78, 100] as const;
 export function pressureColour(hue: string, band: number, mode: Mode): string {
-  return mix(SURFACE[mode], hue, [35, 55, 78, 100][Math.max(0, Math.min(3, band))]!);
+  const index = Math.max(0, Math.min(PRESSURE_STRENGTHS.length - 1, band));
+  return rampColour(PRESSURE_STRENGTHS, index, mode, SURFACE[mode], hue);
 }
 
 const channel = (v: number) => {
@@ -86,6 +129,8 @@ export function contrast(a: string, b: string): number {
   const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x) as [number, number];
   return (hi + 0.05) / (lo + 0.05);
 }
+
+export const LIGHT = LIGHT_HUES.map((hue) => visibleColour(hue, "light"));
 
 const INK = { dark: "#000000", light: "#ffffff" } as const;
 /** The label ink on a fill (the one with the higher contrast), and the halo around it: the other ink. */
