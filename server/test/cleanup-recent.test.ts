@@ -417,14 +417,14 @@ test("agent cleanup keeps the bound UID across cache eviction and agent restart"
   const reader = (epoch: number, runAsAttestation: string | null, route?: string) => request({
     kind: "virt", name: "reader", runAs: "alice", grants: [{ path: "/", write: false }], epoch, iat: now, runAsAttestation,
   }, route);
-  const bind = async (epoch: number) => {
-    const response = await reader(epoch, null, RUN_AS_PROBE);
+  const bind = async (epoch: number, route?: string) => {
+    const response = await reader(epoch, null, route);
     assert.equal(response.status, 204);
+    assert.equal(await response.text(), "", "a probe claim cannot read cleanup");
     const binding = response.headers.get(RUN_AS_HEADER);
     assert.ok(binding);
     return binding;
   };
-  assert.equal((await reader(1, null)).status, 401, "a probe claim cannot read cleanup");
   const binding = await bind(1);
   const keyDir = path.join(state, "run-as");
   const files = await fs.readdir(keyDir);
@@ -450,7 +450,7 @@ test("agent cleanup keeps the bound UID across cache eviction and agent restart"
   app = start();
   assert.equal((await reader(1, binding)).status, 403, "losing the key cannot rebind the same epoch");
   local.alice.uid = 1002;
-  assert.equal((await reader(2, await bind(2))).status, 200, "the next epoch can bind the new UID and key");
+  assert.equal((await reader(2, await bind(2, RUN_AS_PROBE))).status, 200, "the next epoch can bind the new UID and key");
 });
 
 test("agent cleanup stops a read when a newer claim epoch arrives", { timeout: 5000 }, async (t) => {

@@ -57,7 +57,7 @@ test("hub resolves escaped node segments before it checks grants", async (t) => 
       const result = await f.hub.request(`/api/${segment}${route}?path=/srv/share`, { headers: { cookie } });
       assert.equal(result.status, name === permitted ? 200 : 403, `${segment} with grant for ${permitted}`);
       assert.deepEqual(f.calls.slice(start).filter(({ path }) => !path.startsWith("/api/auth/")),
-        name === permitted ? [{ node: name, path: "/api/info" }, { node: name, path: route }] : [], segment);
+        name === permitted ? [{ node: name, path: route }] : [], segment);
     }
   }
 });
