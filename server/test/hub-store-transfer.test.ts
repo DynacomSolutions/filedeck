@@ -94,7 +94,7 @@ function fixture(): Fixture {
   hdb.exec(`
     INSERT INTO disk_cycle (id, time) VALUES (1, 1700000300000);
     INSERT INTO disk_fs (id, node, mountpoint, device, seen, aliases, time, total, used, free, high) VALUES
-      (1, 'node-a', '/data', '/dev/sda1', 1700000300000, '["/mnt/data"]', 1700000300000, 1000, 400, 600, 0),
+      (1, 'node-a', '/data', '/dev/sda1', 1700000300000, '[{"mountpoint":"/mnt/data","device":"/dev/sda1"}]', 1700000300000, 1000, 400, 600, 0),
       (2, 'node-a', '/bulk', '/dev/sdb1', 1700000300000, '[]', NULL, NULL, NULL, NULL, NULL),
       (5, 'node-b', '/', '/dev/"disk"', 1700000300000, '[]', 1700000300000, 9007199254740991, 9007199254740990, 1, 1);
     INSERT INTO disk_sample (fs, time, total, used, free, high) VALUES (1, 1700000000000, 1000, 390, 610, 0), (1, 1700000300000, 1000, 400, 600, 0), (5, 1700000300000, 100, 99, 1, 1);
@@ -564,14 +564,152 @@ test("an interrupted import resumes from the ledger without duplicates", { skip:
   });
 });
 
-test("an existing conflicting row is never overwritten and shows as a mismatch", { skip: postgresReason }, async () => {
+test("an existing conflicting row stops the import before any write and is never overwritten", { skip: postgresReason }, async () => {
   await withDatabase(async (pg, f) => {
     const io = { ...pg.io, env: { ...pg.io.env, FILEDECK_VAULT_KEY: VAULT_KEY } };
     await pg.admin.query("INSERT INTO filedeck.hub_flags (name, value) VALUES ('bootstrap_used', 'different')");
+    const manifest = path.join(f.dir, "out", "source.json");
     const r = await transfer(importArgs(f), io);
     assert.equal(r.code, 1, r.text);
-    assert.match(r.text, /table auth\.hub_flags expected=1 actual=1 checksum=[0-9a-f]{16} missing=0 extra=0 changed=1 MISMATCH/);
+    assert.match(r.text, /table auth\.hub_flags would import rows=0 existing=0 conflicts=1 unexpected=0/);
+    assert.match(r.text, /import refused: the target holds conflicting or unexpected rows. Nothing was written/);
+    assert.equal(await count(pg, "vault_entries"), 0, "no table was written");
+    assert.equal(await count(pg, "accounts"), 0);
+    assert.equal(fs.existsSync(manifest), false, "no manifest");
+    assert.equal(fs.existsSync(`${manifest}.ledger`), false, "no ledger");
     assert.equal((await pg.admin.query<{ value: string }>("SELECT value FROM filedeck.hub_flags")).rows[0]!.value, "different");
-    assertNoSecrets(r.text);
+    // An unexpected extra row refuses too.
+    await pg.admin.query("DELETE FROM filedeck.hub_flags");
+    await pg.admin.query("INSERT INTO filedeck.push_sent (key, at) VALUES ('evt:extra', 5)");
+    const extra = await transfer(importArgs(f), io);
+    assert.equal(extra.code, 1, extra.text);
+    assert.match(extra.text, /table push\.sent would import rows=2 existing=0 conflicts=0 unexpected=1/);
+    assert.equal(await count(pg, "vault_entries"), 0);
+    assertNoSecrets(r.text, extra.text);
+  });
+});
+
+test("a sequence is never lowered by an import", { skip: postgresReason }, async () => {
+  await withDatabase(async (pg, f) => {
+    const io = { ...pg.io, env: { ...pg.io.env, FILEDECK_VAULT_KEY: VAULT_KEY } };
+    assert.equal((await transfer(importArgs(f), io)).code, 0);
+    await pg.admin.query("SELECT setval('filedeck.disk_fs_id_seq', 1000, true)");
+    // Replay without the ledger: every row exists, so only the sequence step runs again.
+    fs.rmSync(path.join(f.dir, "out", "source.json.ledger"));
+    const again = await transfer(importArgs(f), io);
+    assert.equal(again.code, 0, again.text);
+    const next = await pg.admin.query<{ id: string }>("SELECT nextval('filedeck.disk_fs_id_seq')::text AS id");
+    assert.equal(next.rows[0]!.id, "1001", "a runtime advance past the imported maximum stays");
+  });
+});
+
+test("an import fails with exit 2 when the fence, a sidecar or a source file changes during the run", { skip: postgresReason }, async () => {
+  for (const [name, change, pattern] of [
+    ["a sidecar appears", (f: Fixture) => fs.writeFileSync(`${f.files.vault}-wal`, ""), /fence or a source file changed/],
+    ["a sidecar appears and changes", (f: Fixture) => fs.writeFileSync(`${f.files.auth}-shm`, "x"), /fence or a source file changed/],
+    ["the fence opens", (f: Fixture) => fs.writeFileSync(f.fence, "sqlite-writable\n"), /fence or a source file changed/],
+    ["a source file changes", (f: Fixture) => fs.appendFileSync(f.files.jobs!, Buffer.alloc(16)), /fence or a source file changed/],
+  ] as const) {
+    await withDatabase(async (pg, f) => {
+      const io = { ...pg.io, env: { ...pg.io.env, FILEDECK_VAULT_KEY: VAULT_KEY } };
+      let changed = false;
+      const r = await transfer(importArgs(f), { ...io, hooks: { afterBatch: (table) => {
+        if (table === "push.sent" && !changed) { changed = true; change(f); }
+      } } });
+      assert.equal(r.code, 2, `${name}: ${r.text}`);
+      assert.match(r.text, pattern, name);
+      assert.ok(!/result: verified/.test(r.text), name);
+    });
+  }
+});
+
+test("a manifest records sidecar presence and a sidecar at fence time is refused or recorded", async () => {
+  const f = fixture();
+  try {
+    const manifest = path.join(f.dir, "out", "source.json");
+    // An empty WAL holds no frames, so the fence accepts it. The manifest must record it.
+    fs.writeFileSync(`${f.files.vault}-wal`, "");
+    const r = await transfer(["manifest", "--source-dir", f.dir, "--fence-file", f.fence, "--manifest", manifest], { env: { FILEDECK_VAULT_KEY: VAULT_KEY } });
+    assert.equal(r.code, 0, r.text);
+    const files = JSON.parse(fs.readFileSync(manifest, "utf8")).files;
+    assert.deepEqual(Object.keys(files.vault.sidecars), ["-wal", "-shm", "-journal"]);
+    assert.equal(files.vault.sidecars["-wal"].bytes, 0);
+    assert.equal(files.vault.sidecars["-shm"], null);
+    assert.equal(files.vault.sidecars["-journal"], null);
+    assert.equal(files.auth.sidecars["-wal"], null);
+    assert.match(files.vault.sha256, /^[0-9a-f]{64}$/);
+  } finally {
+    fs.rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("a legacy source with absent columns reads the default and a missing required column fails", async () => {
+  const f = fixture();
+  try {
+    const db = new DatabaseSync(f.files.auth!);
+    for (const column of ["as_root_until", "address", "method", "tailnet_subject", "tailnet_login", "tailnet_node", "tailnet_source", "tailnet_device"]) {
+      db.exec(`ALTER TABLE sessions DROP COLUMN ${column}`);
+    }
+    db.close();
+    const manifest = path.join(f.dir, "out", "legacy.json");
+    const args = ["manifest", "--source-dir", f.dir, "--fence-file", f.fence, "--manifest", manifest];
+    const r = await transfer(args, { env: { FILEDECK_VAULT_KEY: VAULT_KEY } });
+    assert.equal(r.code, 0, r.text);
+    assert.match(r.text, /table auth\.sessions rows=2/);
+
+    const broken = new DatabaseSync(f.files.auth!);
+    broken.exec("ALTER TABLE sessions DROP COLUMN last_used");
+    broken.close();
+    const bad = await transfer(["manifest", "--source-dir", f.dir, "--fence-file", f.fence, "--manifest", path.join(f.dir, "out", "bad.json")], { env: { FILEDECK_VAULT_KEY: VAULT_KEY } });
+    assert.equal(bad.code, 2, bad.text);
+    assert.match(bad.text, /SQLite column sessions\.last_used is missing/);
+  } finally {
+    fs.rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("export files, the manifest and the ledger are never wider than 0600, and a new directory is 0700", { skip: postgresReason }, async () => {
+  await withDatabase(async (pg, f) => {
+    const io = { ...pg.io, env: { ...pg.io.env, FILEDECK_VAULT_KEY: VAULT_KEY } };
+    const previous = process.umask(0);
+    const parent = temp();
+    try {
+      const manifest = path.join(f.dir, "fresh", "source.json");
+      assert.equal((await transfer(importArgs(f, manifest), io)).code, 0);
+      const exportDir = path.join(parent, "export");
+      const exported = await transfer(["export", "--out-dir", exportDir, "--manifest-out", path.join(exportDir, "export.json")], io);
+      assert.equal(exported.code, 0, exported.text);
+      const mode = (file: string) => fs.statSync(file).mode & 0o777;
+      assert.equal(mode(exportDir), 0o700);
+      for (const name of fs.readdirSync(exportDir)) assert.equal(mode(path.join(exportDir, name)), 0o600, name);
+      assert.equal(mode(manifest), 0o600);
+      assert.equal(mode(`${manifest}.ledger`), 0o600);
+      assert.equal(mode(path.dirname(manifest)), 0o700);
+    } finally {
+      process.umask(previous);
+      fs.rmSync(parent, { recursive: true, force: true });
+    }
+  });
+});
+
+test("export checks every target first: a different file leaves no other store in place", { skip: postgresReason }, async () => {
+  await withDatabase(async (pg, f) => {
+    const io = { ...pg.io, env: { ...pg.io.env, FILEDECK_VAULT_KEY: VAULT_KEY } };
+    assert.equal((await transfer(importArgs(f), io)).code, 0);
+    const first = temp();
+    const second = temp();
+    try {
+      assert.equal((await transfer(["export", "--out-dir", first, "--manifest-out", path.join(first, "m.json")], io)).code, 0);
+      // The last store in the mapping order already exists with other content.
+      fs.copyFileSync(path.join(first, "push.sqlite"), path.join(second, "push.sqlite"));
+      await pg.admin.query("INSERT INTO filedeck.push_sent (key, at) VALUES ('evt:new', 9)");
+      const r = await transfer(["export", "--out-dir", second, "--manifest-out", path.join(second, "m.json")], io);
+      assert.equal(r.code, 2, r.text);
+      assert.match(r.text, /Refusing to replace the different file for store push/);
+      assert.deepEqual(fs.readdirSync(second), ["push.sqlite"], "no earlier store, partial file or manifest remains");
+    } finally {
+      fs.rmSync(first, { recursive: true, force: true });
+      fs.rmSync(second, { recursive: true, force: true });
+    }
   });
 });

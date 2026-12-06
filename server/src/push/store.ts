@@ -146,6 +146,8 @@ export class PushStore implements HubPushStore {
     this.db.prepare("DELETE FROM sent WHERE at < ?").run(this.now() - CLAIM_KEEP_MS);
   }
 
+  fenceWrites(): void { this.db.exec("PRAGMA query_only = ON"); }
+
   close(): void {
     this.db.close();
   }

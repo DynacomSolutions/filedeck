@@ -157,7 +157,9 @@ export class CompareSession {
   private held: [boolean, boolean] = [false, false];
   /** the handling of change answers, one at a time (the two sides follow their feeds side by side) */
   private liveLock: Promise<unknown> = Promise.resolve();
-  private liveAbort = new AbortController();
+  private readonly liveAbort = new AbortController();
+  private readonly livePolls = new Set<Promise<number>>();
+  private liveRun?: Promise<void>;
   /** change-feed positions per side; -1 until the first poll sets the baseline */
   private seq: [number, number] = [-1, -1];
   /** folders that changed while they were being listed: re-listed on the next poll */
@@ -490,24 +492,29 @@ export class CompareSession {
    */
   startLive(intervalMs = 2000, holdMs = 25_000) {
     const sides = ([this.left, this.right] as DirSource[]).flatMap((src, i) => (src.changes ? [i as 0 | 1] : []));
-    if (this.liveStarted || this.closed || !sides.length) return;
+    if (this.liveStarted || this.liveAbort.signal.aborted || !sides.length) return;
     this.liveStarted = true;
     this.stats.live = true;
     // One loop per side. A source that holds its answer (an agent) wakes the loop when something changed, with no timer here; one that cannot is
     // asked every `intervalMs`, as is a side that failed (a short retry).
     for (const i of sides) {
       const again = (ms: number) => {
-        if (this.closed) return;
+        if (this.liveAbort.signal.aborted) return;
         if (ms <= 0) return void setImmediate(() => void step());
         this.liveTimers[i] = setTimeout(() => void step(), ms);
         this.liveTimers[i]!.unref?.();
       };
       const step = async () => {
+        if (this.liveAbort.signal.aborted) return;
+        const poll = this.pollChanges(holdMs, i);
+        this.livePolls.add(poll);
         let failed = false;
         try {
-          await this.pollChanges(holdMs, i);
+          await poll;
         } catch {
           failed = true; // agent briefly unreachable: try again shortly
+        } finally {
+          this.livePolls.delete(poll);
         }
         again(!failed && this.held[i] ? 0 : intervalMs);
       };
@@ -515,6 +522,13 @@ export class CompareSession {
     }
   }
   private liveStarted = false;
+
+  /** Stop change feeds and wait for any active listings and hashes. */
+  async stopLive(): Promise<void> {
+    for (const timer of this.liveTimers) clearTimeout(timer);
+    this.liveAbort.abort();
+    await Promise.allSettled([...this.livePolls, this.liveRun]);
+  }
 
   /** One round of the change feeds (exposed for tests). */
   async pollChanges(holdMs = 0, only?: 0 | 1): Promise<number> {
@@ -535,6 +549,7 @@ export class CompareSession {
   }
 
   private async applyChanges(got: { i: 0 | 1; since: number; ch: { seq: number; dirs: string[]; reset: boolean } }[], signal: AbortSignal): Promise<number> {
+    if (signal.aborted) return 0;
     const targets = new Set<number>();
     const want = (side: 0 | 1, rel: string) => {
       const r = (side === 1 ? (this.q.byRp!.get(rel) ?? this.q.byP!.get(rel)) : this.q.byP!.get(rel)) as unknown as DbRow | undefined;
@@ -572,8 +587,9 @@ export class CompareSession {
     } catch {
       return; // gone or unreadable now: its parent's change event will drop it
     }
+    if (signal.aborted || this.closed) return;
     const cur = this.q.byId!.get(id) as unknown as DbRow | undefined;
-    if (this.closed || !cur || cur.job !== J.DONE) return;
+    if (!cur || cur.job !== J.DONE) return;
     const kids = await this.children(cur, L, R); // may yield: the rows are read afterwards, in one go with the transaction
     if (signal.aborted || this.closed) return;
     const cur2 = this.q.byId!.get(id) as unknown as DbRow | undefined;
@@ -612,7 +628,7 @@ export class CompareSession {
     for (const x of this.q.queuedBy!.all() as { job: number; n: number }[]) x.job === J.LIST ? (this.stats.dirsQueued = x.n) : (this.stats.hashQueued = x.n);
     this.bump(cur.p);
     this.refreshUp(id);
-    if (!this.running && !this.closed) void this.run(signal).catch(() => undefined);
+    if (!this.running && !this.closed) this.liveRun = this.run(signal).catch(() => undefined);
     else this.kick();
   }
 
@@ -720,8 +736,7 @@ export class CompareSession {
   close() {
     if (this.closed) return;
     this.closed = true;
-    for (const t of this.liveTimers) clearTimeout(t);
-    this.liveAbort.abort();
+    void this.stopLive();
     this.kick();
     try {
       this.db.close();

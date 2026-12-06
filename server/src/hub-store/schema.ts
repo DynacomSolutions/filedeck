@@ -4,6 +4,8 @@ export const HUB_SCHEMA = "filedeck";
 export const MIGRATION_LOCK = 1480874001;
 export const AUTH_CHANGE_LOCK = 1480874002;
 export const DISK_CYCLE_LOCK = 1480874003;
+// Serialises challenge bounds. Held only through the issue transaction.
+export const CHALLENGE_LOCK = 1480874004;
 
 export const migrations = [{
   version: 1,
@@ -134,6 +136,19 @@ export const migrations = [{
     );
     CREATE INDEX sharing_tokens_owner ON filedeck.sharing_tokens (kind, name, epoch, expires_at);
     CREATE INDEX sharing_tokens_expiry ON filedeck.sharing_tokens (expires_at);
+  `,
+}, {
+  // Auth item 3: keep every failure time, so the shared limiter is the sliding window of the SQLite hub.
+  // window_start is the time of the last failure for a sign-in key, or the window start for a fixed-window rule.
+  version: 3,
+  sql: `
+    ALTER TABLE filedeck.rate_limits ADD COLUMN times bigint[] NOT NULL DEFAULT '{}';
+    CREATE INDEX rate_limits_rule_start ON filedeck.rate_limits (rule, window_start);
+    ALTER TABLE filedeck.rate_reservations
+      ADD COLUMN attempt_at bigint NOT NULL DEFAULT 0,
+      ADD COLUMN address_raised boolean NOT NULL DEFAULT false,
+      ADD COLUMN address_until bigint NOT NULL DEFAULT 0,
+      ADD COLUMN address_previous_until bigint NOT NULL DEFAULT 0;
   `,
 }];
 
