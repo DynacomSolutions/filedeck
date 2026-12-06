@@ -96,7 +96,9 @@ const postJson = (h: Hub, p: string, cookie: string, body: unknown) => call(h, p
 
 const claimOf = (r: Rec): UserClaim | null => (r.user ? verifyClaim(r.user, T, Date.now()) : null);
 /** Requests other than probes. */
-const real = (recs: Rec[]) => recs.filter((r) => r.path !== "/healthz" && r.path !== "/metrics" && claimOf(r)?.runAsAttestation !== null);
+const real = (recs: Rec[]) => recs.filter((r) =>
+  r.path !== "/healthz" && r.path !== "/metrics" && !(r.path === "/api/info" && claimOf(r)?.runAsAttestation === null),
+);
 
 async function until<T>(fn: () => Promise<T>, ok: (v: T) => boolean, ms = 10_000): Promise<T> {
   const t0 = Date.now();

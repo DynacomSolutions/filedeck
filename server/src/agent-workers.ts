@@ -5,7 +5,7 @@ import path from "node:path";
 import type { MiddlewareHandler } from "hono";
 import { AccountCalls, type AccountCall } from "./auth/account-calls.ts";
 import { USER_HEADER, type UserClaim } from "./auth/identity.ts";
-import { attestRunAs, matchesRunAs, RUN_AS_HEADER, RUN_AS_PROBE, runAsKey } from "./auth/run-as.ts";
+import { attestRunAs, matchesRunAs, RUN_AS_HEADER, runAsKey } from "./auth/run-as.ts";
 import { CLEANUP_RECENT_PATH } from "./cleanup-recent.ts";
 import { workerConfig, type Config } from "./config.ts";
 import { type AccountResolver, type LocalAccount } from "./local-accounts.ts";
@@ -172,7 +172,7 @@ export function workerGate(
     const claim = c.get("user") as UserClaim | undefined;
     const valid = !!claim && (claim.kind === "sys" || claim.kind === "virt") && typeof claim.epoch === "number";
     if (claim?.runAsAttestation === null) {
-      if (c.req.method !== "GET" || c.req.path !== RUN_AS_PROBE) return json("no user", 401);
+      if (c.req.method !== "GET") return json("no user", 401);
       const no = await aw.epoch(claim);
       if (no) return no;
       const attestation = await aw.bindRunAs(claim);

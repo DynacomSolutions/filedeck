@@ -7,7 +7,8 @@ Use the HTTP status to show the access denied state.
 Sharing tokens and scoped API tokens cannot read this route. If the agent is unreachable, the hub returns HTTP 502 with an error in JSON.
 
 With an updated hub and TypeScript agent, the first request for a virtual account binds its local UID for that node and account epoch.
-The agent signs the binding with HMAC-SHA256. The hub saves it in the account store before it forwards the request.
+The agent signs the binding with HMAC-SHA256. The hub saves it in the account store before the agent handles the request.
+The hub negotiates on the requested GET route. For other methods it uses a separate GET before forwarding the request.
 The agent compares the binding with the current UID in constant time. A different UID gives HTTP 403.
 A hub with read-only access to the store returns HTTP 503 for first use. Requests with saved bindings continue.
 

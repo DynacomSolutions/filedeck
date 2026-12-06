@@ -9,7 +9,7 @@ import { performance } from "node:perf_hooks";
 import { test, type TestContext } from "node:test";
 import { serve } from "@hono/node-server";
 import { createAgent } from "../src/agent.ts";
-import { signClaim, USER_HEADER } from "../src/auth/identity.ts";
+import { signClaim, USER_HEADER, verifyClaim } from "../src/auth/identity.ts";
 import { RUN_AS_HEADER, RUN_AS_PROBE } from "../src/auth/run-as.ts";
 import { CLEANUP_RECENT_PATH, cleanupRecent, openCheckedCleanupFile, openCleanupFile } from "../src/cleanup-recent.ts";
 import { loadConfig } from "../src/config.ts";
@@ -510,8 +510,9 @@ test("the hub keeps the first run-as binding across restarts and only needs writ
   const server = await new Promise<ReturnType<typeof serve>>((resolve) => {
     const listening = serve({ hostname: "127.0.0.1", port: 0, fetch: (req) => {
       const { pathname } = new URL(req.url);
-      if (pathname === RUN_AS_PROBE) probes++;
-      if (pathname === CLEANUP_RECENT_PATH) reads++;
+      const claim = verifyClaim(req.headers.get(USER_HEADER) ?? "", AGENT_TOKEN, Date.now());
+      if (claim?.runAsAttestation === null) probes++;
+      else if (pathname === CLEANUP_RECENT_PATH) reads++;
       if (pathname === "/api/jobs") jobLists++;
       return app.fetch(req);
     } }, () => resolve(listening));
@@ -583,7 +584,6 @@ test("the hub forwards only cleanup options, excludes scoped tokens and isolates
     const server = serve({
       hostname: "127.0.0.1", port: 0,
       fetch: (req) => {
-        if (new URL(req.url).pathname === RUN_AS_PROBE) return Response.json({ node: "fixture" });
         if (new URL(req.url).pathname !== CLEANUP_RECENT_PATH) return new Response(null, { status: 404 });
         seen.push(new URL(req.url).search);
         assert.equal(req.headers.get("authorization"), `Bearer ${AGENT_TOKEN}`);

@@ -429,19 +429,23 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
         }
         if (binding === undefined) return accountChanged();
         if (binding !== null) return send(binding);
-        // A first request can have a streamed body. Resolve and save its binding before sending any of it.
-        const probe = await agentFetch(n.url + RUN_AS_PROBE, withAgentToken({ signal: init?.signal }, cfg.agentToken, n.name, true, asRootOk, false, null));
-        if (!probe.ok) {
-          if (probe.status === 403 && normaliseAgentPath(rest) === CLEANUP_RECENT_PATH) {
-            void probe.body?.cancel();
+        // Older agents can answer a GET directly. Resolve the binding before sending a request with a body.
+        const inline = (init?.method ?? "GET") === "GET";
+        const response = await (inline
+          ? agentFetch(n.url + rest, withAgentToken(init, cfg.agentToken, n.name, true, asRootOk, storageGroups, null))
+          : agentFetch(n.url + RUN_AS_PROBE, withAgentToken({ signal: init?.signal }, cfg.agentToken, n.name, true, asRootOk, false, null)));
+        if (!response.ok) {
+          if (response.status === 403 && normaliseAgentPath(rest) === CLEANUP_RECENT_PATH) {
+            void response.body?.cancel();
             return Response.json({ error: "no access to this machine" }, { status: 403 });
           }
-          return probe;
+          return response;
         }
-        const offered = probe.headers.get(RUN_AS_HEADER);
-        void probe.body?.cancel();
-        if (probe.status === 200 && offered === null) return send(); // older agents answer with their usual node info
-        if (probe.status !== 204 || offered === null || !RUN_AS_ATTESTATION.test(offered)) return bindingUnavailable();
+        const offered = response.headers.get(RUN_AS_HEADER);
+        if (inline && offered === null) return response;
+        void response.body?.cancel();
+        if (response.status === 200 && offered === null) return send(); // older agents answer with their usual node info
+        if (response.status !== 204 || offered === null || !RUN_AS_ATTESTATION.test(offered)) return bindingUnavailable();
         try {
           binding = accounts.bindRunAs(id.name, n.name, id.epoch, offered);
         } catch {
