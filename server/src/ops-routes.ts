@@ -108,9 +108,24 @@ export function registerOps(app: Hono, agents: Map<string, Target>, isSource: (n
       return fail(e);
     }
   });
-  app.get("/api/ops/jobs", (c) => c.json({ jobs: queue.list(currentUser()) }));
+  const storeBusy = (c: import("hono").Context) => {
+    c.header("retry-after", "2");
+    return c.json({ error: "The shared job store does not answer yet; try again in a few seconds." }, 503);
+  };
+  app.get("/api/ops/jobs", async (c) => {
+    // the store answers within a limit; a late database leaves the copy that this hub holds
+    if (!(await queue.fresh(250)) && !queue.hasCopy()) return storeBusy(c);
+    return c.json({ jobs: queue.list(currentUser()) });
+  });
   // every route on one job: a job the caller may not see is not found
-  const own = async (c: import("hono").Context, next: () => Promise<void>) => (queue.visible(c.req.param("id") ?? "", currentUser()) ? next() : c.json({ error: "not found" }, 404));
+  const own = async (c: import("hono").Context, next: () => Promise<void>) => {
+    const id = c.req.param("id") ?? "";
+    // a job that another hub made a moment ago is not in the shared copy yet: an unknown id reads the store at once
+    const known = queue.has(id);
+    // an id that the copy does not know cannot be called missing while the store does not answer
+    if (!(await queue.fresh(known ? 250 : 0)) && !known) return storeBusy(c);
+    return queue.visible(id, currentUser()) ? next() : c.json({ error: "not found" }, 404);
+  };
   app.use("/api/ops/jobs/:id", own);
   app.use("/api/ops/jobs/:id/*", own);
   const one = (fn: (id: string) => unknown) => (c: import("hono").Context) => {
@@ -124,7 +139,7 @@ export function registerOps(app: Hono, agents: Map<string, Target>, isSource: (n
   app.post("/api/ops/jobs/:id/resolve", async (c) => {
     const b = (await c.req.json().catch(() => null)) as { action?: string; all?: boolean } | null;
     if (!b || !["skip", "overwrite", "rename"].includes(b.action ?? "")) return c.json({ error: "action must be skip, overwrite or rename" }, 400);
-    if (access && (access.readOnly || !access.admission.allowsWrites())) return sqliteWriteUnavailable();
+    if (!queue.writable()) return sqliteWriteUnavailable();
     const r = queue.resolve(c.req.param("id"), b.action as Choice, b.all === true);
     if (r === undefined) return c.json({ error: "not found" }, 404);
     if (r === "moving") return c.json({ error: "The job is moving to a new server; answer again in a few seconds." }, 409);
