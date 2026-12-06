@@ -3747,6 +3747,14 @@ async function verifyGroupedStorage(browser, width, scheme) {
     const arcs = chart.getByRole('button');
     const keys = legend.getByRole('button');
     const tableSwitch = panel.getByRole('switch', { name: 'Show as table' });
+    const arcLabels = await chart.locator('.storage-mark-label').evaluateAll((labels) => labels.map((label) => {
+      const { fill, stroke, paintOrder } = getComputedStyle(label);
+      return { fill, stroke, paintOrder };
+    }));
+    assert.ok(arcLabels.length > 0);
+    for (const { fill, stroke, paintOrder } of arcLabels) {
+      assert.ok(paintOrder.startsWith('stroke') && contrastBetween(fill, stroke, stroke) >= 7, 'the halo keeps arc labels legible');
+    }
     const focused = (locator) => locator.evaluate((element) => element === document.activeElement);
     assert.equal(await chart.locator('[tabindex="0"]').count(), 1);
     assert.equal(await legend.locator('[tabindex="0"]').count(), 1);

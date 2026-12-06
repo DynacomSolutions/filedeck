@@ -121,7 +121,16 @@
 .storage-stale-mark { fill: var(--hl-page); fill-opacity: .8; }
 
 /* the name of a node on its arc, and the centre: NodeRing.tsx 432 to 456 */
-.storage-mark-label { fill: var(--hl-text); font-weight: 600; text-anchor: middle; dominant-baseline: central; }
+.storage-mark-label {
+  fill: var(--hl-text);
+  stroke: var(--hl-paper);
+  stroke-width: 2px;
+  stroke-linejoin: round;
+  paint-order: stroke;
+  font-weight: 600;
+  text-anchor: middle;
+  dominant-baseline: central;
+}
 .storage-centre text { text-anchor: middle; }
 .storage-centre-label, .storage-centre-sub { fill: var(--hl-text-secondary); }
 .storage-centre-value { fill: var(--hl-text); font-weight: 600; font-variant-numeric: tabular-nums; }
