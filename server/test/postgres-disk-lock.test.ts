@@ -80,14 +80,14 @@ test("a hub that holds the lock pings every retry interval, whatever the count o
 });
 
 test("after a class 25 or 42 write failure the hub replaces its pending ping with a backoff, so it does not retake the lock at full speed", async (t) => {
-  const timers: Array<{ ms: number; fn: () => void; cleared: boolean }> = [];
+  const timers: Array<{ ms: number; fn: () => void; cleared: boolean; fired: boolean }> = [];
   const realSetTimeout = globalThis.setTimeout;
   const realClearTimeout = globalThis.clearTimeout;
   // Tick delays here are 0 and multiples of 7 ms. Anything else is a bounded-query timer and stays real.
   const isTick = (ms?: number) => ms === 0 || (ms !== undefined && ms % 7 === 0);
   t.mock.method(globalThis, "setTimeout", ((fn: () => void, ms?: number, ...rest: unknown[]) => {
     if (!isTick(ms)) return realSetTimeout(fn, ms, ...rest);
-    const entry = { ms: ms ?? 0, fn, cleared: false };
+    const entry = { ms: ms ?? 0, fn: () => { entry.fired = true; fn(); }, cleared: false, fired: false };
     timers.push(entry);
     return Object.assign(entry, { unref() { return entry; } }) as unknown as ReturnType<typeof setTimeout>;
   }) as typeof setTimeout);
@@ -123,9 +123,9 @@ test("after a class 25 or 42 write failure the hub replaces its pending ping wit
   await assert.rejects(lock.run(async () => { throw Object.assign(new Error("read-only"), { code: "25006" }); }));
   assert.equal(lock.held, false, "the failing hub dropped the lock");
   assert.equal(ping.cleared, true, "the short ping set while the hub held the lock is cleared");
-  const pending = timers.filter((x) => !x.cleared).at(-1)!;
+  const pending = timers.filter((x) => !x.cleared && !x.fired).at(-1)!;
   assert.equal(pending.ms, lockBackoffMs(7, 1), "the next try waits for the backoff, not the retry interval");
-  assert.equal(timers.filter((x) => !x.cleared && x !== first).length, 1, "exactly one timer is pending");
+  assert.equal(timers.filter((x) => !x.cleared && !x.fired && x !== first).length, 1, "exactly one timer is pending");
   assert.equal(logs.length, 1);
   assert.match(logs[0]!, /\(25006\)/);
 });
@@ -163,13 +163,13 @@ test("the fault log line names only a five-character code", async (t) => {
 });
 
 test("a ping that fires during a failing write does not retake the lock or start a second timer chain", async (t) => {
-  const timers: Array<{ ms: number; fn: () => void; cleared: boolean }> = [];
+  const timers: Array<{ ms: number; fn: () => void; cleared: boolean; fired: boolean }> = [];
   const realSetTimeout = globalThis.setTimeout;
   const realClearTimeout = globalThis.clearTimeout;
   const isTick = (ms?: number) => ms === 0 || (ms !== undefined && ms % 7 === 0);
   t.mock.method(globalThis, "setTimeout", ((fn: () => void, ms?: number, ...rest: unknown[]) => {
     if (!isTick(ms)) return realSetTimeout(fn, ms, ...rest);
-    const entry = { ms: ms ?? 0, fn, cleared: false };
+    const entry = { ms: ms ?? 0, fn: () => { entry.fired = true; fn(); }, cleared: false, fired: false };
     timers.push(entry);
     return Object.assign(entry, { unref() { return entry; } }) as unknown as ReturnType<typeof setTimeout>;
   }) as typeof setTimeout);
@@ -194,7 +194,7 @@ test("a ping that fires during a failing write does not retake the lock or start
   });
   t.after(() => lock.stop());
   const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve)); };
-  const pending = () => timers.filter((x) => !x.cleared);
+  const pending = () => timers.filter((x) => !x.cleared && !x.fired);
   lock.start();
   timers.at(-1)!.fn();
   await settle();
@@ -217,4 +217,67 @@ test("a ping that fires during a failing write does not retake the lock or start
   assert.equal(lockQueries, lockQueriesBefore, "and it did not ask for the lock again");
   assert.equal(pending().length, 1, "exactly one tick timer is pending");
   assert.equal(pending()[0]!.ms, lockBackoffMs(7, 1), "and it waits for the backoff");
+});
+
+test("a committed write between a fault and a waiting ping does not hide the fault, so the ping does not retake the lock", async (t) => {
+  const timers: Array<{ ms: number; fn: () => void; cleared: boolean; fired: boolean }> = [];
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const isTick = (ms?: number) => ms === 0 || (ms !== undefined && ms % 7 === 0);
+  t.mock.method(globalThis, "setTimeout", ((fn: () => void, ms?: number, ...rest: unknown[]) => {
+    if (!isTick(ms)) return realSetTimeout(fn, ms, ...rest);
+    const entry = { ms: ms ?? 0, fn: () => { entry.fired = true; fn(); }, cleared: false, fired: false };
+    timers.push(entry);
+    return Object.assign(entry, { unref() { return entry; } }) as unknown as ReturnType<typeof setTimeout>;
+  }) as typeof setTimeout);
+  t.mock.method(globalThis, "clearTimeout", ((handle?: { cleared?: boolean }) => {
+    if (handle && "fn" in handle) handle.cleared = true;
+    else realClearTimeout(handle as never);
+  }) as typeof clearTimeout);
+  let lockQueries = 0;
+  class FakeClient {
+    on() { return this; }
+    async connect() {}
+    async end() {}
+    async query(sql: string) {
+      if (/pg_try_advisory_lock/.test(sql)) { lockQueries++; return { rows: [{ ok: true, pid: 7 }] }; }
+      if (/pg_locks/.test(sql)) return { rows: [{ held: true }] };
+      return { rows: [] };
+    }
+  }
+  t.mock.method(pg, "Client", function () { return new FakeClient(); });
+  const lock = new PostgresSessionLock({ poolOptions: () => ({}) } as unknown as PostgresConnection, 1, {
+    retryMs: 7, idleTimeoutMs: 21, writeTimeoutMs: 123_457, log: () => undefined,
+  });
+  t.after(() => lock.stop());
+  const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve)); };
+  const pending = () => timers.filter((x) => !x.cleared && !x.fired);
+  lock.start();
+  timers.at(-1)!.fn();
+  await settle();
+  assert.equal(lock.held, true);
+  // First fault: the backoff counter is 1. The hub retakes the lock when the backoff timer fires.
+  await assert.rejects(lock.run(async () => { throw Object.assign(new Error("read-only"), { code: "25006" }); }));
+  assert.equal(lock.held, false);
+  assert.equal(pending()[0]!.ms, lockBackoffMs(7, 1));
+  pending()[0]!.fn();
+  await settle();
+  assert.equal(lock.held, true, "the hub holds the lock again");
+  const ping = pending()[0]!;
+  assert.equal(ping.ms, 7);
+  // A write commits (this resets the backoff counter), and then a second write fails. The ping fires before both and waits behind them.
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const committed = lock.run(async () => { await gate; });
+  const failed = assert.rejects(lock.run(async () => { throw Object.assign(new Error("read-only"), { code: "25006" }); }));
+  ping.fn();
+  await settle();
+  const lockQueriesBefore = lockQueries;
+  release();
+  await committed;
+  await failed;
+  await settle();
+  assert.equal(lock.held, false, "the ping saw the fault and did not retake the lock");
+  assert.equal(lockQueries, lockQueriesBefore, "and it did not ask for the lock again");
+  assert.equal(pending().length, 1, "exactly one tick timer is pending");
 });
