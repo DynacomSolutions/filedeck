@@ -671,6 +671,7 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
     Treat adjacent periods for the same address as one period.
     Use a schedule boundary inside the drain to measure the gap to the nearest request in the scheduled period.
     Require at least one real request for each check in a period that starts and ends inside the drain.
+    A request at the end of a pinned period cannot count for that period.
 
     ```bash
     check_drain() (
@@ -703,7 +704,7 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
               continue
             }
             if (point < from) continue
-            if (point > until && !need_after) break
+            if (point >= until && !need_after) break
             if (!last) fail("missing request at or before drain start for " target " " check)
             if (last && point - last > max_gap) fail("request gap for " target " " check)
             last = point
