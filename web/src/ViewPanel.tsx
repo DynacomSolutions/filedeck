@@ -88,7 +88,7 @@ export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFold
       const shown: StorageView = { mode: view.mode, node: view.node, selected: view.slice };
       return (
         <>
-          <ViewLede>Storage, read and write pressure{view.node ? ` on ${view.node}` : ""}. Sizes use units such as <Abbreviation term="GiB" /> and <Abbreviation term="TiB" />.</ViewLede>
+          <ViewLede>Storage, read and write pressure{view.node ? ` on ${view.node}` : ""}. Your account sees only the nodes and folders it may open. Sizes use units such as <Abbreviation term="GiB" /> and <Abbreviation term="TiB" />.</ViewLede>
           <Suspense fallback={<p className="storage-message" role="status">Loading storage data…</p>}>
             <StorageSunburst view={shown} openFolder={onOpenFolder}
               update={(patch) => onPatch({ ...view, ...(patch.mode ? { mode: patch.mode } : {}), ...("selected" in patch ? { slice: patch.selected ?? null } : {}) })} />
