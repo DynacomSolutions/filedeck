@@ -30,7 +30,7 @@
 .disks-node { margin-block: 1rem; }
 .disks-node h3 { margin: 0 0 .5rem; font-size: 1rem; }
 .disks-node h4 { margin: .65rem 0 .25rem; font-size: .85rem; }
-.disks-node p { margin-block: .35rem; font-size: .84rem; }
+.disks-node p, .disks-note { margin-block: .35rem; font-size: .84rem; }
 .disks-error { color: var(--danger-text); }
 .disks-mounts, .disks-trends {
   display: grid;
@@ -77,14 +77,13 @@
 .disks-trend svg { height: 2rem; }
 .disks-node h5 { margin: .65rem 0 .25rem; font-size: .85rem; }
 .disks-folders, .disks-records { padding-inline-start: 1.3rem; margin-block: .35rem 0; }
-.disks-folders li { padding: .35rem 0; border-top: 1px solid var(--border); font-size: .84rem; }
+.disks-folders li, .disks-records li { padding: .35rem 0; border-top: 1px solid var(--border); font-size: .84rem; }
 .disks-folder-meta { margin-block-start: .15rem; }
-.disks-panel pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .82rem; }
 .site-header .disks-btn[aria-pressed="true"] { color: var(--accent-text); background: var(--accent-tint); }
 .disks-panel .view-bar .fp-row { height: 44px; }
 .disks-folders { list-style: decimal; }
 
 @media (max-width: 700px), (max-height: 500px) and (max-width: 1000px) {
-  .site-header .hdr-brand { position: static; transform: none; flex: none; }
-  .site-header .site-header__actions { margin-inline-start: auto; }
+  .site-header:has(.disks-btn[aria-pressed="true"]) .hdr-brand { position: static; transform: none; flex: none; }
+  .site-header:has(.disks-btn[aria-pressed="true"]) .site-header__actions { margin-inline-start: auto; }
 }
