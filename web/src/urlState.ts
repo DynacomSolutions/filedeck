@@ -38,12 +38,10 @@ export const JOB_FILTERS = ["active", "recent", "failed"] as const;
  * and its `path` is "/", never read. The view's own options are filters: they replace the history entry, as every other panel option does.
  */
 export type LeafView =
-  | { kind: "storage"; node: string | null; mode: typeof STORAGE_MODES[number]; slice: string | null }
+  | { kind: "storage"; node: string | null; mode: typeof STORAGE_MODES[number]; slice: string | null; tab?: "disk"; disk?: string; top?: number; consumer?: typeof CONSUMER_KINDS[number] }
   | { kind: "jobs"; node: string | null; filter?: typeof JOB_FILTERS[number]; job?: string }
-  | { kind: "nodes"; node: string | null }
-  | { kind: "events"; node: string | null; prefix?: string; glob?: string; change?: typeof CHANGE_KINDS[number]; entry?: "file" | "dir" }
-  | { kind: "disk"; node: string | null; disk?: string; top?: number; consumer?: typeof CONSUMER_KINDS[number] };
-export const VIEW_KINDS = ["storage", "jobs", "nodes", "events", "disk"] as const;
+  | { kind: "events"; node: string | null; prefix?: string; glob?: string; change?: typeof CHANGE_KINDS[number]; entry?: "file" | "dir" };
+export const VIEW_KINDS = ["storage", "jobs", "events"] as const;
 
 /** One file-browser panel. Everything here is mirrored into the URL. */
 export interface Leaf {
@@ -64,7 +62,7 @@ export interface Leaf {
   /** preview sub-panel placement and size (percent of the panel) */
   pv?: { dock: Dock; size: number; /** "props": the sub-panel shows Properties instead of the Preview */ tab?: "props" };
   /** active section within this panel's Properties view; details is the default */
-  pt?: "details" | "git" | "permissions";
+  pt?: "details" | "git" | "permissions" | "health";
   /** folder named for the Properties side panel (from a breadcrumb menu) instead of the selected item; kept in the URL as wp */
   wtPath?: string;
   /** path whose preview the user closed */
@@ -174,9 +172,13 @@ export function viewCloseTarget(index: number, routeStart: number): number | nul
 }
 
 // Compact wire format (short keys keep shared links readable).
-/** compact keys of a view panel: k kind, n node; storage m mode s slice; jobs f filter j job; events p prefix g glob c change e entry; disk d disk t top x consumer */
-type WView = { k: LeafView["kind"]; n?: string; m?: string; s?: string; f?: string; j?: string; p?: string; g?: string; c?: string; e?: string; d?: string; t?: number; x?: string };
-type WLeaf = { i: string; n: string; p: string; vw?: WView; s?: string; m?: string[]; o?: string; h?: 0 | 1; v?: [string, number] | [string, number, "p" | "w"]; pt?: "details" | "git" | "permissions"; wp?: string; c?: string; pe?: 1; e?: [string, string]; gd?: [string, string]; q?: string; z?: WSearch; w?: "g" | "l"; x?: 1 };
+/**
+ * compact keys of a view panel: k kind, n node; storage m mode s slice b tab ("disk": Disk pressure) d disk t top x consumer; jobs f filter j job;
+ * events p prefix g glob c change e entry. The kind "disk" (the old Disk pressure panel) reads as Storage on its Disk pressure tab, and the
+ * kind "nodes" (the old Node health panel) as the node's folder panel with its info panel on the Health tab.
+ */
+type WView = { k: LeafView["kind"] | "disk" | "nodes"; n?: string; m?: string; s?: string; b?: string; f?: string; j?: string; p?: string; g?: string; c?: string; e?: string; d?: string; t?: number; x?: string };
+type WLeaf = { i: string; n: string; p: string; vw?: WView; s?: string; m?: string[]; o?: string; h?: 0 | 1; v?: [string, number] | [string, number, "p" | "w"]; pt?: "details" | "git" | "permissions" | "health"; wp?: string; c?: string; pe?: 1; e?: [string, string]; gd?: [string, string]; q?: string; z?: WSearch; w?: "g" | "l"; x?: 1 };
 type WSearch = { q?: string; m?: string; s?: 1; c?: string; r?: 1; k?: 1; t?: string };
 type WSplit = { i: string; d: "h" | "v"; k: WTree[]; z?: number[] };
 type WTree = WLeaf | WSplit;
@@ -208,6 +210,10 @@ const toWire = (t: Tree, withSels = true): WTree => {
     if (view.kind === "storage") {
       if (view.mode !== "size") v.m = view.mode;
       if (view.slice) v.s = view.slice;
+      if (view.tab) v.b = view.tab;
+      if (view.disk) v.d = view.disk;
+      if (view.top) v.t = view.top;
+      if (view.consumer) v.x = view.consumer;
     } else if (view.kind === "jobs") {
       if (view.filter) v.f = view.filter;
       if (view.job) v.j = view.job;
@@ -216,10 +222,6 @@ const toWire = (t: Tree, withSels = true): WTree => {
       if (view.glob) v.g = view.glob;
       if (view.change) v.c = view.change;
       if (view.entry) v.e = view.entry;
-    } else if (view.kind === "disk") {
-      if (view.disk) v.d = view.disk;
-      if (view.top) v.t = view.top;
-      if (view.consumer) v.x = view.consumer;
     }
     w.vw = v;
     return w;
@@ -309,28 +311,29 @@ const str = (x: unknown): x is string => typeof x === "string";
 const DOCKS = ["left", "right", "top", "bottom"];
 
 const clip = (x: unknown, n: number) => (str(x) && x ? x.slice(0, n) : undefined);
+const diskOptions = (v: WView) => {
+  const disk = clip(v.d, 200);
+  const consumer = CONSUMER_KINDS.find((k) => k === v.x);
+  const top = typeof v.t === "number" && Number.isInteger(v.t) && v.t >= 1 && v.t <= 100 ? v.t : undefined;
+  return { ...(disk ? { disk } : {}), ...(top ? { top } : {}), ...(consumer ? { consumer } : {}) };
+};
 function viewFromWire(v: WView): LeafView | null {
   const node = clip(v.n, 200) ?? null;
   switch (v.k) {
-    case "storage": return { kind: "storage", node, mode: STORAGE_MODES.find((m) => m === v.m) ?? "size", slice: clip(v.s, 1000) ?? null };
+    case "storage": return { kind: "storage", node, mode: STORAGE_MODES.find((m) => m === v.m) ?? "size", slice: clip(v.s, 1000) ?? null, ...(v.b === "disk" ? { tab: "disk" as const, ...diskOptions(v) } : {}) };
+    case "disk": return { kind: "storage", node, mode: "size", slice: null, tab: "disk", ...diskOptions(v) };
+    case "nodes": return { kind: "storage", node, mode: "size", slice: null };
     case "jobs": {
       const filter = JOB_FILTERS.find((f) => f === v.f);
       const job = clip(v.j, 512);
       return { kind: "jobs", node, ...(filter ? { filter } : {}), ...(job ? { job } : {}) };
     }
-    case "nodes": return { kind: "nodes", node };
     case "events": {
       const prefix = clip(v.p, 4096);
       const glob = clip(v.g, 4096);
       const change = CHANGE_KINDS.find((k) => k === v.c);
       const entry = v.e === "file" || v.e === "dir" ? v.e : undefined;
       return { kind: "events", node, ...(prefix ? { prefix } : {}), ...(glob ? { glob } : {}), ...(change ? { change } : {}), ...(entry ? { entry } : {}) };
-    }
-    case "disk": {
-      const disk = clip(v.d, 200);
-      const consumer = CONSUMER_KINDS.find((k) => k === v.x);
-      const top = typeof v.t === "number" && Number.isInteger(v.t) && v.t >= 1 && v.t <= 100 ? v.t : undefined;
-      return { kind: "disk", node, ...(disk ? { disk } : {}), ...(top ? { top } : {}), ...(consumer ? { consumer } : {}) };
     }
     default: return null;
   }
@@ -347,7 +350,11 @@ const fromWire = (w: unknown, depth = 0): Tree | null => {
     return { kind: "split", id: o.i, dir: o.d === "v" ? "vertical" : "horizontal", children: children as Tree[], ...(sizes ? { sizes } : {}) };
   }
   if (o.vw && typeof o.vw === "object") {
-    const view = viewFromWire(o.vw as WView);
+    const wv = o.vw as WView;
+    const nodeName = clip(wv.n, 200);
+    // the old Node health panel of one node: that node's folder panel, with its info panel open on the Health tab
+    if (wv.k === "nodes" && nodeName) return { kind: "leaf", id: o.i, node: nodeName, path: "/", pv: { dock: "right", size: 40, tab: "props" }, pt: "health" };
+    const view = viewFromWire(wv);
     return view ? { kind: "leaf", id: o.i, node: "", path: "/", view } : null;
   }
   if (!str(o.n) || !str(o.p)) return null;
@@ -362,7 +369,7 @@ const fromWire = (w: unknown, depth = 0): Tree | null => {
   if (o.h === 0 || o.h === 1) leaf.hidden = o.h === 1;
   const legacyWorktreesSidePane = Array.isArray(o.v) && o.v[2] === "w";
   if (Array.isArray(o.v) && DOCKS.includes(o.v[0] as string) && typeof o.v[1] === "number" && o.v[1] >= 10 && o.v[1] <= 90) leaf.pv = { dock: o.v[0] as Dock, size: o.v[1], ...(o.v[2] === "p" || legacyWorktreesSidePane ? { tab: "props" as const } : {}) };
-  if (o.pt === "details" || o.pt === "git" || o.pt === "permissions") leaf.pt = o.pt;
+  if (o.pt === "details" || o.pt === "git" || o.pt === "permissions" || o.pt === "health") leaf.pt = o.pt;
   if (legacyWorktreesSidePane && o.pt === undefined) leaf.pt = "git";
   if (str(o.wp) && o.wp.startsWith("/")) leaf.wtPath = o.wp;
   if (str(o.c)) leaf.closed = o.c;
@@ -439,13 +446,24 @@ function folderFromWire(g: unknown, ids: string[]): FolderState | null {
  * One panel of each view kind: a second Job status (or Storage, ...) in an address is dropped. The app opens a view once (`withView`), and the
  * Job status panel reads the app's one jobs tray, so two of them would only fight over the job that is open.
  */
-export function dedupeViews(t: Tree | null, seen: Set<string> = new Set()): Tree | null {
+export function dedupeViews(t: Tree | null, seen: Map<string, Leaf & { view: LeafView }> = new Map()): Tree | null {
   if (!t) return null;
   if (t.kind === "leaf") {
     if (!t.view) return t;
-    if (seen.has(t.view.kind)) return null;
-    seen.add(t.view.kind);
-    return t;
+    const kept = seen.get(t.view.kind);
+    if (kept) {
+      // an old address with Storage and Disk pressure holds two Storage leaves: the dropped one gives the options the kept one does not set
+      const extra: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(t.view)) {
+        const have = (kept.view as Record<string, unknown>)[key];
+        if (value !== undefined && value !== null && value !== "size" && (have === undefined || have === null || have === "size")) extra[key] = value;
+      }
+      kept.view = { ...kept.view, ...extra } as LeafView;
+      return null;
+    }
+    const copy = { ...t, view: t.view };
+    seen.set(t.view.kind, copy);
+    return copy;
   }
   const children = t.children.map((c) => dedupeViews(c, seen)).filter((c): c is Tree => c !== null);
   if (children.length === 0) return null;

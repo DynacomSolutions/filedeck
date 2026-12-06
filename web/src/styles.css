@@ -1040,6 +1040,7 @@ kbd{background:var(--surface-3);box-shadow:var(--shadow-1)}
   .site-header__inner{height:44px}
   .selbar b.selbar-none{display:none}
   .hide-phone{display:none!important}
+  .site-header__actions .tip:has(>.hide-phone){display:none}
   /* the bar is the space between the menu and Jobs buttons: the count, the actions that fit (SelectionBar measures; the rest are in More) and Clear, each action a 44px target, nothing clipped */
   .selbar{overflow:hidden;gap:0 .3rem}
   .selbar>.tip{flex:0 1 auto;min-width:0;max-width:5.5rem;overflow:hidden}.selbar b{overflow:hidden;text-overflow:ellipsis}
@@ -1099,3 +1100,6 @@ kbd{background:var(--surface-3);box-shadow:var(--shadow-1)}
 .side-views{flex:none;display:flex;flex-direction:column;gap:.25rem;margin:.35rem .7rem 0}
 .side-view-btn{display:flex;align-items:center;justify-content:flex-start;gap:.55rem;width:100%;min-height:36px;padding:0 .7rem;text-align:left}
 .side-view-btn[data-open]{background:var(--accent-tint);border-color:var(--accent-line)}
+.jobs-btn[aria-pressed=true]{background:var(--accent-tint);color:var(--accent-text)}
+/* a narrow window (a tablet): the header keeps room for the selection actions beside Disks, Live events and Jobs, so no button sits under another */
+@media(max-width:900px) and (min-width:701px){.site-header__actions .tip:has(>.hide-phone[aria-label="Keyboard shortcuts"]){display:none}}

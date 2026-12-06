@@ -6,7 +6,7 @@ import { changesUrl, statusHistoryAction, statusRoute, statusUrl } from "../src/
 import { jobDuration, statusJobs } from "../src/statusJobs.ts";
 import type { JobsSnapshot } from "../src/Jobs.tsx";
 import type { DiffJobView, JobView, OpJob } from "../src/api.ts";
-import { coveredMountCount } from "../src/StatusNodes.tsx";
+import { coveredMountCount } from "../src/NodeHealth.tsx";
 
 test("mixed-version node payloads derive the covered numerator when the field is absent", () => {
   assert.equal(coveredMountCount({ coverage: [{ state: "watched" }, { state: "unknown" }] }), 1);

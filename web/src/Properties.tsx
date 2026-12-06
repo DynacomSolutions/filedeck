@@ -9,12 +9,14 @@ import * as Ic from "lucide-react";
 import { GitSection } from "./GitUi";
 import { Dropdown } from "./Dropdown";
 import { PrDiffSection } from "./PrDiff";
+import { NodeHealth } from "./NodeHealth";
 
-type PropsTab = "details" | "git" | "permissions";
+type PropsTab = "details" | "git" | "permissions" | "health";
 const PROP_TABS: { id: PropsTab; label: string }[] = [
   { id: "details", label: "Details" },
   { id: "git", label: "Git" },
   { id: "permissions", label: "Permissions" },
+  { id: "health", label: "Health" },
 ];
 
 const TYPE: Record<Entry["type"], string> = { file: "File", dir: "Folder", symlink: "Symbolic link", other: "Special file" };
@@ -239,12 +241,16 @@ export function PropertiesPanel({ node, path, entry, onChanged, onStatus, gitTic
   const sj = sizeJob.job;
   const size = sizeJob.starting ? undefined : sizeResult(sj);
   const permissionsAvailable = p ? p.type !== "other" : err ? false : null;
+  /** the node itself (its root folder): its info panel also shows the node's health */
+  const nodeRoot = path === "/";
   const activeTab: PropsTab = selectedTab === "git" && gitAvailable === true
     ? "git"
     : selectedTab === "permissions" && permissionsAvailable === true
       ? "permissions"
-      : "details";
-  const tabs = PROP_TABS.filter(({ id }) => id === "details" || (id === "git" && gitAvailable === true) || (id === "permissions" && permissionsAvailable === true));
+      : selectedTab === "health" && nodeRoot
+        ? "health"
+        : "details";
+  const tabs = PROP_TABS.filter(({ id }) => id === "details" || (id === "git" && gitAvailable === true) || (id === "permissions" && permissionsAvailable === true) || (id === "health" && nodeRoot));
   const tabKey = (e: React.KeyboardEvent<HTMLButtonElement>, current: PropsTab) => {
     const at = tabs.findIndex((tab) => tab.id === current);
     const next = e.key === "ArrowRight" ? (at + 1) % tabs.length
@@ -326,6 +332,11 @@ export function PropertiesPanel({ node, path, entry, onChanged, onStatus, gitTic
       {p && onReveal && onDiffHead && (
         <section id={`${tabBase}-git-panel`} className="props-tabpanel" role="tabpanel" aria-labelledby={`${tabBase}-git-tab`} tabIndex={0} hidden={activeTab !== "git"}>
           <GitSection node={node} path={path} tick={gitTick} onReveal={onReveal} onOpenWorktree={onOpenWorktree} worktreeHref={worktreeHref} onApplicability={setGitAvailable} extra={(root) => <PrDiffSection key={`${node}\0${root}`} node={node} root={root} />} />
+        </section>
+      )}
+      {nodeRoot && (
+        <section id={`${tabBase}-health-panel`} className="props-tabpanel" role="tabpanel" aria-labelledby={`${tabBase}-health-tab`} tabIndex={0} hidden={activeTab !== "health"}>
+          {activeTab === "health" && <NodeHealth node={node} />}
         </section>
       )}
       {p && p.type !== "other" && (

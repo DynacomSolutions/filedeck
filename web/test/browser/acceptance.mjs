@@ -4006,10 +4006,21 @@ async function verifyJobsStatus(browser) {
     // button of the view is pressed (in the drawer on a phone).
     const openView = async (kind, name) => {
       while (await page.locator('[data-view]').count()) await page.locator('[data-view] button[aria-label^="Close the"]').first().click();
-      if (size === 'narrow') await page.getByRole('button', { name: 'Open navigation' }).click();
-      const button = page.getByRole('button', { name, exact: true });
-      if (stamp && kind === 'nodes') await page.screenshot({ path: resolve(evidenceDir, `status-sidebar-buttons-${size}-${stamp}.png`), animations: 'disabled' });
-      assert.equal((await button.innerText()).trim(), name, 'the button has its name as text');
+      // Storage opens from the left rail; Live events and Job status from the buttons at the top right (the Jobs button, then its link)
+      let button;
+      if (kind === 'events' && size === 'narrow') {
+        // on a phone the header has no room: Live events opens from the Jobs drawer
+        await page.locator('button[aria-controls="jobs-panel"]').click();
+        button = page.getByRole('button', { name: 'Open live events' });
+      } else if (kind === 'events') button = page.locator('.site-header .events-btn');
+      else if (kind === 'jobs') {
+        await page.locator('button[aria-controls="jobs-panel"]').click();
+        button = page.getByRole('button', { name: 'Open jobs and status' });
+      } else {
+        if (size === 'narrow') await page.getByRole('button', { name: 'Open navigation' }).click();
+        button = page.getByRole('button', { name, exact: true });
+      }
+      if (stamp && kind === 'storage') await page.screenshot({ path: resolve(evidenceDir, `status-sidebar-buttons-${size}-${stamp}.png`), animations: 'disabled' });
       await button.click();
       await panel(kind).waitFor();
       assert.equal(await panel(kind).evaluate((element) => element.contains(document.activeElement)), true, name + ': keyboard focus moves into the panel');
@@ -4041,19 +4052,22 @@ async function verifyJobsStatus(browser) {
       // the status view does not announce or notify a second time: the app's own tray does
       assert.equal(await panel('jobs').locator('[role=status].sr-only').count(), 0);
 
-      await openView('nodes', 'Node health');
-      await expectText(page, 'The agent returned HTTP 401.');
-      await page.getByText('Dropped readers').scrollIntoViewIfNeeded();
-      await audit('nodes', 'nodes');
+      // Node health is the Health tab of a node's info panel (the old link opens it), and its items are split: scans in Storage, watcher and journal in Live events
       const entries = await page.evaluate(() => history.length);
-      await select('nodes').selectOption(nodeName);
+      await page.goto(new URL('/status/' + nodeName + '?section=nodes', baseURL).href);
+      const healthTab = page.getByRole('tab', { name: 'Health', exact: true });
+      await healthTab.waitFor();
+      assert.equal(await healthTab.getAttribute('aria-selected'), 'true');
+      assert.equal(await page.locator('[data-view]').count(), 0, 'no Node health panel');
       await expectText(page, 'Not stored yet');
-      // the node is an option of the panel: it is in the address, and it replaces the history entry
-      assert.equal(viewLeaf('nodes').n, nodeName);
-      assert.equal(await page.evaluate(() => history.length), entries);
+      await page.getByText('Dropped readers').scrollIntoViewIfNeeded();
+      await runAxe(page, 'node health tab ' + size, failures);
+      if (stamp) await page.screenshot({ path: resolve(evidenceDir, `status-node-info-health-${size}-${stamp}.png`), animations: 'disabled' });
+      await page.getByRole('tab', { name: 'Details', exact: true }).click();
+      await page.getByRole('tab', { name: 'Health', exact: true }).click();
       await page.reload();
       await expectText(page, 'Not stored yet');
-      assert.equal(await select('nodes').inputValue(), nodeName);
+      await page.goto(new URL('/', baseURL).href);
 
       await openEvents();
       await page.getByLabel('Path prefix').fill('/work');
@@ -4106,17 +4120,23 @@ async function verifyJobsStatus(browser) {
       assert.equal(await page.getByRole('link', { name: 'Storage', exact: true }).count(), 0, 'Storage is a panel of the app, not a status page');
 
       // disk pressure is a panel too, with its own button
-      await openView('disk', 'Disk pressure');
-      await panel('disk').getByRole('heading', { name: 'Disk pressure' }).first().waitFor();
-      await audit('disk', 'disk');
+      await openView('storage', 'Storage');
+      await panel('storage').getByRole('tab', { name: 'Disk pressure' }).click();
+      assert.equal(await panel('storage').getByRole('tab', { name: 'Disk pressure' }).getAttribute('aria-selected'), 'true');
+      assert.equal(viewLeaf('storage').b, 'disk', 'the tab is in the address');
+      await panel('storage').getByRole('heading', { name: 'Disk pressure' }).first().waitFor();
+      await audit('storage', 'disk');
+      await page.reload();
+      await panel('storage').getByRole('tab', { name: 'Disk pressure', selected: true }).waitFor();
+      assert.equal(await page.locator('.side-views button').count(), 1, 'Storage is the only view in the left rail');
 
       // the old status addresses go into the app, with the panel open and the node and filters kept
       const landings = [
         ['/status', 'jobs', {}],
         ['/status?section=jobs&jobs=failed', 'jobs', { f: 'failed' }],
-        ['/status/' + nodeName + '?section=nodes', 'nodes', { n: nodeName }],
         ['/status/' + nodeName + '?section=events&prefix=%2Fwork&glob=*.log&kind=modify&type=file', 'events', { n: nodeName, p: '/work', g: '*.log', c: 'modify', e: 'file' }],
-        ['/status/' + nodeName + '/disk/nvme0n1?top=5&consumer=process', 'disk', { n: nodeName, d: 'nvme0n1', t: 5, x: 'process' }],
+        ['/status/' + nodeName + '/disk/nvme0n1?top=5&consumer=process', 'storage', { n: nodeName, b: 'disk', d: 'nvme0n1', t: 5, x: 'process' }],
+        ['/status?section=disk', 'storage', { b: 'disk' }],
       ];
       for (const [href, kind, options] of landings) {
         await page.goto(new URL(href, baseURL).href);
@@ -4140,7 +4160,7 @@ async function verifyJobsStatus(browser) {
         await row.dispose();
 
         await page.clock.install();
-        await openView('nodes', 'Node health');
+        await openView('storage', 'Storage');
         const before = await page.evaluate(() => {
           window.statusReplies.push(
             { line: '{bad}\n' },
@@ -4174,24 +4194,26 @@ async function verifyJobsStatus(browser) {
   const plain = await openPage(browser, { viewport: { width: 1365, height: 900 }, colorScheme: 'light', fixture: { status, nodesBody: { nodes: [{ name: nodeName, online: true }] }, requests: [], account: 'ann' } });
   try {
     const names = await plain.page.locator('.side-views button').allInnerTexts();
-    assert.deepEqual(names.map((name) => name.trim()), ['Storage', 'Job status', 'Disk pressure', 'Node health', 'Live events']);
+    assert.deepEqual(names.map((name) => name.trim()), ['Storage']);
+    assert.equal(await plain.page.locator('.site-header .events-btn').count(), 1, 'Live events is at the top right');
+    assert.equal(await plain.page.getByRole('button', { name: 'Jobs' }).count(), 1, 'Jobs is at the top right');
     // an old link to a view that was for administrators opens the panel with data, and no message about administrators
-    await plain.page.goto(new URL('/status?section=nodes', baseURL).href);
-    await plain.page.locator('[data-view="nodes"]').getByText('The agent returned HTTP 401.').waitFor();
+    await plain.page.goto(new URL('/status/fixture-offline?section=nodes', baseURL).href);
+    await plain.page.getByRole('tabpanel', { name: 'Health' }).getByText('The agent returned HTTP 401.').waitFor();
     assert.equal(await plain.page.getByText('administrator account').count(), 0);
     if (stamp) await plain.page.screenshot({ path: resolve(evidenceDir, `status-nodes-plain-account-${stamp}.png`), animations: 'disabled' });
     await plain.page.goto(new URL('/status?section=disk', baseURL).href);
-    await plain.page.locator('[data-view="disk"]').getByText('Select a node to open its live disk view.').waitFor();
+    await plain.page.locator('[data-view="storage"]').getByText('Select a node to open its live disk view.').waitFor();
     if (stamp) await plain.page.screenshot({ path: resolve(evidenceDir, `status-disk-plain-account-${stamp}.png`), animations: 'disabled' });
     // one node: the account's own disk and folder, and the rest as one part that names no device, mount, folder or workload
     await plain.page.goto(new URL('/status/' + nodeName + '/disk', baseURL).href);
-    const folded = plain.page.locator('[data-view="disk"] section.disk-card').filter({ has: plain.page.getByRole('heading', { name: 'No access', exact: true }) });
+    const folded = plain.page.locator('[data-view="storage"] section.disk-card').filter({ has: plain.page.getByRole('heading', { name: 'No access', exact: true }) });
     await folded.waitFor();
     assert.equal(await folded.getByText('Top consumers').count(), 0, 'the folded part names no workload or folder');
     assert.equal(await folded.getByRole('link').count(), 0, 'the folded part cannot be opened');
-    await plain.page.locator('[data-view="disk"]').getByText('/srv/share/projects').first().waitFor();
+    await plain.page.locator('[data-view="storage"]').getByText('/srv/share/projects').first().waitFor();
     // the consumers: its own folder and its own process by name, and the rest as one No access row that keeps the load
-    const consumers = plain.page.locator('[data-view="disk"] table.disk-table');
+    const consumers = plain.page.locator('[data-view="storage"] table.disk-table');
     await consumers.getByText('my-sync').waitFor();
     assert.equal(await consumers.locator('tr.disk-restricted').count(), 1, 'one No access row');
     assert.match(await consumers.locator('tr.disk-restricted').innerText(), /No access[\s\S]*You do not have access to this/);
@@ -4351,8 +4373,8 @@ async function verifyConnectionQr(browser, colorScheme) {
       return;
     }
 
-    await page.getByRole('button', { name: 'Node health' }).click();
-    await page.getByRole('button', { name: `Share ${nodeName}` }).click();
+    await page.getByRole('treeitem', { name: new RegExp(nodeName) }).first().click({ button: 'right' });
+    await page.getByRole('menuitem', { name: 'Share device' }).click();
     const deviceShare = page.getByRole('dialog', { name: 'Share device' });
     const deviceQr = deviceShare.getByRole('img', { name: `QR code for ${nodeName}` });
     const data = await deviceQr.getAttribute('src');
@@ -4412,8 +4434,8 @@ async function verifyConnectionQr(browser, colorScheme) {
     assert.equal(await share.getByRole('textbox', { name: 'URL' }).inputValue(), new URL('/filedeck/', baseURL).href);
     assert.equal(new URL(page.url()).pathname, '/filedeck/connections/share/server');
     await share.getByRole('button', { name: 'Close' }).click();
-    await page.getByRole('button', { name: 'Node health' }).click();
-    await page.getByRole('button', { name: `Share ${nodeName}` }).click();
+    await page.getByRole('treeitem', { name: new RegExp(nodeName) }).first().click({ button: 'right' });
+    await page.getByRole('menuitem', { name: 'Share device' }).click();
     assert.equal(await deviceShare.getByRole('textbox', { name: 'URL' }).inputValue(), mountedDevice.href);
     const mountedQr = await deviceQr.getAttribute('src');
     await deviceShare.getByRole('button', { name: 'Close' }).click();

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { BACKGROUND_HEADER } from "./api";
 import { checkSignedIn, streamRetryDelay } from "./eventStream";
 import { StatusTime } from "./StatusJobsPanel";
+import { NodeStatusCards } from "./NodeHealth";
 import { appendChanges, CHANGE_ROW_LIMIT, nextChangeStreamFailureCount, readChanges, type StatusChange } from "./statusChanges";
 import { CHANGE_KINDS, changesUrl, type StatusRoute } from "./statusRoute";
 
@@ -166,6 +167,8 @@ export function StatusEvents({ route, navigate }: { route: StatusRoute; navigate
           <button type="submit">Apply paths</button>
         </form>
         <ChangeFeed key={url} url={url} />
+        {/* the watcher and the journal feed this stream: their health is shown here */}
+        <NodeStatusCards node={route.node!} sections={["watcher", "journal"]} label="Watcher and journal health" />
       </>}
     </section>
   );

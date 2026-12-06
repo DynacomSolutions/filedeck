@@ -1,5 +1,6 @@
 import { legacyViewUrl, statusRoute, statusUrl } from "../src/statusRoute";
-import { decodeState, leaves } from "../src/urlState";
+import { viewAfterRoute } from "../src/statusRoute";
+import { decodeState, encodeState, leaves, type Leaf, type LeafView } from "../src/urlState";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { existsSync, readFileSync } from "node:fs";
@@ -110,6 +111,7 @@ test("node throughput is partial only when some drives have samples for the sele
 
 test("the app exposes every view as a real button that opens a panel, for every account", () => {
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  // outcome 3: the left rail has Storage only; Job status opens from the Jobs button at the top right, Live events from a button next to it
   assert.match(app, /<button key=\{kind\} type="button" className="side-view-btn"[^>]*onClick=\{\(\) => onView\(kind\)\}>\s*<Icon size=\{16\} aria-hidden="true" \/> <span>\{title\}<\/span>/);
   assert.doesNotMatch(app, /showStorage|href="\/status/);
   assert.match(app, /<Sidebar views=\{viewButtons\} onView=\{openView\}/);
@@ -117,8 +119,60 @@ test("the app exposes every view as a real button that opens a panel, for every 
   assert.match(app, /const viewButtons = VIEW_ORDER\.map\(\(kind\) => \(\{ kind, open: openKinds\.has\(kind\) \}\)\);/);
   assert.doesNotMatch(app, /mayAdmin|VIEWS\[kind\]\.admin/);
   const panel = readFileSync(new URL("../src/ViewPanel.tsx", import.meta.url), "utf8");
-  assert.deepEqual([...panel.matchAll(/^  (\w+): \{ title: "([^"]+)", Icon: \w+ \},$/gm)].map((m) => m[1]), ["storage", "jobs", "nodes", "events", "disk"]);
+  assert.deepEqual([...panel.matchAll(/^  (\w+): \{ title: "([^"]+)", Icon: \w+ \},$/gm)].map((m) => m[1]), ["storage", "jobs", "events"]);
   assert.doesNotMatch(panel, /admin/i);
+});
+
+test("the left rail holds Storage only; Disk pressure is a tab of Storage; Jobs and Live events are buttons at the top right; Node health is gone", () => {
+  const source = readFileSync(new URL("../src/ViewPanel.tsx", import.meta.url), "utf8");
+  assert.match(source, /export const VIEW_ORDER = \["storage"\] as const/, "no Job status, Disk pressure, Node health or Live events entry in the left rail");
+  assert.doesNotMatch(source, /^  (disk|nodes): \{ title/m, "no separate Disk pressure or Node health view");
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const header = app.slice(app.indexOf('className="site-header__actions"'), app.indexOf("</header>"));
+  assert.match(header, /className="jobs-btn events-btn hide-phone"[^>]*aria-pressed=\{!!eventsLeaf\}[\s\S]*Live events/);
+  assert.match(header, /className=\{"jobs-btn"[\s\S]*Jobs/);
+  assert.ok(header.indexOf("events-btn") < header.indexOf('"jobs-btn" +'), "Live events sits next to Jobs, in the same style");
+  const panel = readFileSync(new URL("../src/ViewPanel.tsx", import.meta.url), "utf8");
+  assert.match(panel, /role="tablist" aria-label="Storage sections"/);
+  assert.match(panel, /className="props-tabs view-tabs"/, "the tab bar of Properties");
+  assert.doesNotMatch(panel, /HeartPulse|Node health/);
+});
+
+test("the view panels carry no kiosk chrome: the app tokens only,", () => {
+  const css = readFileSync(new URL("../src/viewPanel.css", import.meta.url), "utf8");
+  assert.doesNotMatch(css, /\.fp\.view-panel\s*\{/, "no separate frame for the panel");
+  assert.doesNotMatch(css, /#000|rgba\(255,255,255|:root:not\(\[data-theme="light"\]\) \.view-panel/, "no pure black kiosk background");
+  assert.doesNotMatch(css, /--bg: var\(--hl-page\)/, "the panel does not override the app tokens");
+});
+
+test("Node health is a tab of a node's info panel; the old links and addresses open it", () => {
+  const node = (path: string, search = "") => {
+    const url = new URL(legacyViewUrl(path, search, "")!, "https://filemanager.example");
+    const tree = decodeState(url.search)!.tree;
+    return tree.kind === "leaf" ? tree : undefined;
+  };
+  const health = node("/status/studio", "?section=nodes")!;
+  assert.equal(health.view, undefined, "no view panel: a folder panel of the node");
+  assert.deepEqual([health.node, health.path, health.pv?.tab, health.pt], ["studio", "/", "props", "health"]);
+  // an old panel address of the Node health view reads the same way
+  const wire = (vw: unknown) => "?s=" + encodeURIComponent(JSON.stringify({ t: { i: "p1", n: "", p: "/", vw }, a: "p1" }));
+  const old = decodeState(wire({ k: "nodes", n: "studio" }))!.tree as Leaf;
+  assert.deepEqual([old.view, old.node, old.pt], [undefined, "studio", "health"]);
+  // the Health tab is kept in the address and read back
+  const back = decodeState(encodeState({ tree: health, active: health.id }))!.tree as Leaf;
+  assert.equal(back.pt, "health");
+});
+
+test("Disk pressure is the Disk pressure tab of Storage in the address, with its disk, top and consumer kept", () => {
+  const tab: LeafView = { kind: "storage", node: "a", mode: "size", slice: null, tab: "disk", disk: "nvme0n1", top: 10, consumer: "cgroup" };
+  const leaf: Leaf = { kind: "leaf", id: "p1", node: "", path: "/", view: tab };
+  assert.deepEqual((decodeState(encodeState({ tree: leaf, active: "p1" }))!.tree as Leaf).view, tab);
+  // an old panel address of the Disk pressure view opens the same tab
+  const wire = "?s=" + encodeURIComponent(JSON.stringify({ t: { i: "p1", n: "", p: "/", vw: { k: "disk", n: "a", d: "nvme0n1", t: 10, x: "cgroup" } }, a: "p1" }));
+  assert.deepEqual((decodeState(wire)!.tree as Leaf).view, tab);
+  // Storage without the tab keeps no disk options
+  const plain: Leaf = { kind: "leaf", id: "p1", node: "", path: "/", view: { kind: "storage", node: null, mode: "size", slice: null } };
+  assert.equal(encodeState({ tree: plain, active: "p1" }).includes('"b"'), false);
 });test("the chart and server use the same storage response types", () => {
   const chart = readFileSync(new URL("../src/StorageSunburst.tsx", import.meta.url), "utf8");
   assert.match(chart, /from "\.\.\/\.\.\/server\/src\/group-types"/);
@@ -161,12 +215,12 @@ test("every old status page redirects into the app with its view, node and filte
   };
   assert.deepEqual(to("/status"), { kind: "jobs", node: null });
   assert.deepEqual(to("/status", "?section=jobs&jobs=failed&job=agent:a:7"), { kind: "jobs", node: null, filter: "failed", job: "agent:a:7" });
-  assert.deepEqual(to("/status/studio", "?section=nodes"), { kind: "nodes", node: "studio" });
+  assert.deepEqual(to("/status", "?section=nodes"), { kind: "storage", node: null, mode: "size", slice: null });
   assert.deepEqual(to("/status/studio", "?section=events&prefix=/work&glob=*.log&kind=modify&type=file"),
     { kind: "events", node: "studio", prefix: "/work", glob: "*.log", change: "modify", entry: "file" });
-  assert.deepEqual(to("/status", "?section=disk&top=5&consumer=process"), { kind: "disk", node: null, top: 5, consumer: "process" });
-  assert.deepEqual(to("/status/studio/disk/nvme0n1", "?top=20"), { kind: "disk", node: "studio", disk: "nvme0n1", top: 20 });
-  assert.deepEqual(to("/status/Blue%20Room/disk"), { kind: "disk", node: "Blue Room" });
+  assert.deepEqual(to("/status", "?section=disk&top=5&consumer=process"), { kind: "storage", node: null, mode: "size", slice: null, tab: "disk", top: 5, consumer: "process" });
+  assert.deepEqual(to("/status/studio/disk/nvme0n1", "?top=20"), { kind: "storage", node: "studio", mode: "size", slice: null, tab: "disk", disk: "nvme0n1", top: 20 });
+  assert.deepEqual(to("/status/Blue%20Room/disk"), { kind: "storage", node: "Blue Room", mode: "size", slice: null, tab: "disk" });
   // a filter the panel does not know is dropped, never trusted
   assert.deepEqual(to("/status", "?section=events&kind=explode&type=socket"), { kind: "events", node: null });
 });
@@ -174,7 +228,7 @@ test("every old status page redirects into the app with its view, node and filte
 test("the panel of every view is restored from the address with only the filters it knows", () => {
   const wire = (vw: unknown) => "?s=" + encodeURIComponent(JSON.stringify({ t: { i: "p1", n: "", p: "/", vw }, a: "p1" }));
   const view = (vw: unknown) => { const t = decodeState(wire(vw))!.tree; return t.kind === "leaf" ? t.view : undefined; };
-  assert.deepEqual(view({ k: "disk", n: "a", d: "sda", t: 500, x: "bogus" }), { kind: "disk", node: "a", disk: "sda" });
+  assert.deepEqual(view({ k: "disk", n: "a", d: "sda", t: 500, x: "bogus" }), { kind: "storage", node: "a", mode: "size", slice: null, tab: "disk", disk: "sda" });
   assert.deepEqual(view({ k: "events", e: "socket", c: "move", p: "/x" }), { kind: "events", node: null, prefix: "/x", change: "move" });
   assert.deepEqual(view({ k: "jobs", f: "recent" }), { kind: "jobs", node: null, filter: "recent" });
   assert.equal(decodeState(wire({ k: "nodes" }))!.tree.kind, "leaf");
@@ -197,4 +251,29 @@ test("a group whose folders are being sized shows its progress, and the panel as
   assert.equal(storage.storageRefreshMs(result([running, failed])), 10_000);
   assert.equal(storage.storageRefreshMs(result([failed])), 60_000);
   assert.equal(storage.storageRefreshMs(null), 60_000);
+});
+
+test("the Disk pressure tab keeps the map's colour mode and slice", () => {
+  const view: LeafView = { kind: "storage", node: "a", mode: "read", slice: "s1" };
+  const disk = viewAfterRoute(view, { node: "a", section: "disk", disk: "nvme0n1" });
+  assert.deepEqual(disk, { kind: "storage", node: "a", mode: "read", slice: "s1", tab: "disk", disk: "nvme0n1" });
+});
+
+test("closing Job status or Live events returns focus to its button at the top right; Storage with no node shows every node's health", () => {
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const close = app.slice(app.indexOf("const closePanelView"), app.indexOf("// the sidebar gives the folder"));
+  assert.match(close, /kind === "jobs" \? 'button\[aria-controls="jobs-panel"\]'/);
+  assert.match(close, /kind === "events" \? "\.site-header \.events-btn"/);
+  const panel = readFileSync(new URL("../src/ViewPanel.tsx", import.meta.url), "utf8");
+  assert.match(panel, /: devices\?\.map\(\(device\) => \([\s\S]*<NodeHealth node=\{device\.name\} \/>/, "no node chosen: the health of every node");
+});
+
+test("an old address with Storage and Disk pressure keeps the options of both in the one Storage panel", () => {
+  const wire = "?s=" + encodeURIComponent(JSON.stringify({ t: { i: "p3", d: "h", k: [
+    { i: "p1", n: "", p: "/", vw: { k: "storage", n: "a", m: "read", s: "s1" } },
+    { i: "p2", n: "", p: "/", vw: { k: "disk", n: "a", d: "nvme0n1", t: 10, x: "cgroup" } },
+  ] }, a: "p1" }));
+  const tree = decodeState(wire)!.tree as Leaf;
+  assert.equal(tree.kind, "leaf");
+  assert.deepEqual(tree.view, { kind: "storage", node: "a", mode: "read", slice: "s1", tab: "disk", disk: "nvme0n1", top: 10, consumer: "cgroup" });
 });

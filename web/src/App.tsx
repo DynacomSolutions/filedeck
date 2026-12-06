@@ -627,6 +627,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
   const jobsView = tree ? leaves(tree).find((l) => l.view?.kind === "jobs")?.view : undefined;
   const [jobsSnapshot, setJobsSnapshot] = useState<JobsSnapshot | undefined>(undefined);
   const jobsOp = jobsView?.kind === "jobs" && jobsView.job?.startsWith("op:") ? jobsView.job.slice(3) : undefined;
+  const eventsLeaf = tree ? leaves(tree).find((l) => l.view?.kind === "events") : undefined;
   const openKinds = new Set(tree ? leaves(tree).flatMap((l) => (l.view ? [l.view.kind] : [])) : []);
   // every account has every view: each shows only the nodes, drives and folders that account may open
   const viewButtons = VIEW_ORDER.map((kind) => ({ kind, open: openKinds.has(kind) }));
@@ -763,7 +764,8 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
     update((l) => (l.id === lid ? null : l));
     if (activeId === lid) setActiveId(rest ?? "");
     // keyboard focus goes back to what opened the view (its sidebar button; on a phone the sidebar is shut, so its menu button), so it is never lost
-    setTimeout(() => document.querySelector<HTMLElement>(phoneRef.current ? ".drawer-btn" : `.side-view-btn[data-view-kind="${kind}"]`)?.focus(), 0);
+    // Job status and Live events open from the buttons at the top right, so focus goes to those
+    setTimeout(() => document.querySelector<HTMLElement>(phoneRef.current && kind !== "jobs" ? ".drawer-btn" : kind === "jobs" ? 'button[aria-controls="jobs-panel"]' : kind === "events" ? ".site-header .events-btn" : `.side-view-btn[data-view-kind="${kind}"]`)?.focus(), 0);
   };
   // the sidebar gives the folder to open: a machine's own row already opens the machine's home (rowOpens in nodeHome.ts)
   const openFromSide = (node: string, path: string, how: How) => {
@@ -915,7 +917,6 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
             onFocus={() => setActiveId(t.id)}
             onPatch={(next) => patchLeaf(t.id, { view: next })}
             onOpenFolder={openFromStorage(t.id)}
-            onShare={(node) => setConnectionPanel({ kind: "share", node })}
             onClose={() => closePanelView(t.id)}
             jobsSnapshot={jobsSnapshot}
             onSwitch={(d) => switchPanel(t.id, d)}
@@ -1042,7 +1043,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
                 <button aria-label="Compare panels" aria-haspopup={panelSel.length > 2 ? "menu" : undefined} onClick={compareClick}><GitCompareArrows /> <span className="bl">Compare panels</span></button>
               </Tip>
             )}
-                        <Tip label="Keyboard shortcuts" shortcut="?"><button className="hide-phone" onClick={() => setHelp(true)} aria-label="Keyboard shortcuts"><Keyboard /></button></Tip>
+            <Tip label="Keyboard shortcuts" shortcut="?"><button className="hide-phone" onClick={() => setHelp(true)} aria-label="Keyboard shortcuts"><Keyboard /></button></Tip>
             <button type="button" ref={disksButton} className="disks-btn" aria-pressed={!!disks}
               aria-controls={disks ? "disks-panel" : undefined} onClick={() => {
                 if (disks) closeDisks();
@@ -1051,6 +1052,11 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
               <Ic.HardDrive aria-hidden="true" /> Disks
             </button>
             {account && <AccountMenu account={account} onAsRoot={asRoot.start} onAccounts={account.admin ? openAccounts : undefined} />}
+            <Tip label="Live events">
+              <button type="button" className="jobs-btn events-btn hide-phone" data-view-kind="events" aria-pressed={!!eventsLeaf} onClick={() => { if (eventsLeaf) closePanelView(eventsLeaf.id); else openView("events"); }}>
+                <Ic.Radio aria-hidden="true" /> <span className="bl">Live events</span>
+              </button>
+            </Tip>
             <Tip label="Jobs">
               <button type="button" className={"jobs-btn" + (jobsInfo.asking ? " attn" : "")} data-drawer-toggle aria-controls="jobs-panel" aria-expanded={jobsShown} onClick={toggleJobs}>
                 <Ic.Activity /> <span className="bl">Jobs</span>
@@ -1110,7 +1116,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
             </ErrorBoundary>
           )}
         </main>
-        <JobsTray nodes={nodes} statusMode={!!jobsView} statusOp={jobsOp} onSnapshot={setJobsSnapshot} onOpenStatus={() => { if (phoneRef.current) closeDrawer(); openView("jobs"); }} shown={jobsShown} modal={phone && jobsShown} rootRef={jobsRoot} onInfo={onJobsInfo} />
+        <JobsTray nodes={nodes} statusMode={!!jobsView} statusOp={jobsOp} onSnapshot={setJobsSnapshot} onOpenStatus={() => { if (phoneRef.current) closeDrawer(); openView("jobs"); }} onOpenEvents={() => { if (phoneRef.current) closeDrawer(); openView("events"); }} shown={jobsShown} modal={phone && jobsShown} rootRef={jobsRoot} onInfo={onJobsInfo} />
         {phone && drawer === "jobs" && <DrawerGuard root={jobsRoot} onClose={closeDrawer} />}
       </div>
       </div>
