@@ -9,39 +9,7 @@
 
 .storage-controls { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: .65rem; }
 
-/* the colour buttons: the kiosk toggle group of the dashboard (Kiosk.tsx 66 to 72): no border, a filled button, the picked one in the primary colour */
-.storage-toggle {
-  display: inline-flex;
-  flex-wrap: nowrap;
-  max-width: 100%;
-  width: fit-content;
-  padding: 0;
-  gap: 4px;
-  background: transparent;
-  border: 0;
-}
-
-.storage-toggle button {
-  flex: 0 1 auto;
-  min-width: 0;
-  background: var(--hl-selected);
-  color: var(--hl-text);
-  border: 0;
-  border-radius: 4px;
-  min-height: 2.2rem;
-  padding-inline: .8rem;
-  font-size: .82rem;
-  white-space: nowrap;
-  transition: background-color 150ms, color 150ms;
-}
-
-.storage-toggle button[aria-pressed="true"],
-.storage-toggle button[aria-pressed="true"]:hover {
-  background: var(--hl-primary);
-  color: var(--hl-primary-text);
-  font-weight: 600;
-}
-
+.storage-toggle { flex-wrap: nowrap; }
 .storage-toggle-short { display: none; }
 
 .storage-layout {

@@ -669,6 +669,9 @@ async function verifyProperties(browser) {
     await page.getByRole('tab', { name: 'Git', exact: true }).focus();
     await page.keyboard.press('ArrowRight');
     assert.equal(await page.getByRole('tab', { name: 'Permissions', exact: true }).getAttribute('aria-selected'), 'true', 'ArrowRight must move between tabs');
+    assert.equal(await tabs.locator('button[tabindex="0"]').count(), 1);
+    assert.equal(await page.getByRole('tab', { name: 'Permissions', exact: true }).evaluate((tab) => tab === document.activeElement), true);
+    assert.equal(await tabs.evaluate((list) => list.classList.contains('segmented-control')), true);
     await page.getByRole('tab', { name: 'Permissions', exact: true }).click();
     const octal = page.getByRole('textbox', { name: 'Octal mode' });
     await octal.waitFor({ state: 'visible' });
@@ -3718,7 +3721,8 @@ async function verifyGroupedStorage(browser, width, scheme) {
       : { nodes: node ? nodes.filter((entry) => entry.node === node) : nodes, unavailable: [], io: { status: 'available' } },
   });
   const panel = page.locator('[data-view="storage"]');
-  const mode = (name) => panel.getByRole('button', { name, exact: true });
+  const modes = panel.getByRole('radiogroup', { name: 'Colour by' });
+  const mode = (name) => modes.getByRole('radio', { name, exact: true });
   const chart = panel.getByRole('group', { name: 'Grouped storage sunburst' });
   const details = panel.getByRole('complementary', { name: 'Selected storage slice' });
   const selector = panel.getByLabel('Node', { exact: true });
@@ -3769,9 +3773,16 @@ async function verifyGroupedStorage(browser, width, scheme) {
     // the restricted part is named, not hidden, and holds no path
     await chart.getByRole('button', { name: /No access, .*You do not have access to this/ }).waitFor();
     const entries = await page.evaluate(() => history.length);
+    await mode('Storage size').focus();
+    await page.keyboard.press('ArrowLeft');
+    assert.equal(await mode('Write pressure').getAttribute('aria-checked'), 'true');
+    assert.equal(await mode('Write pressure').evaluate((radio) => document.activeElement === radio), true);
+    await page.keyboard.press('ArrowDown');
+    assert.equal(await mode('Storage size').getAttribute('aria-checked'), 'true');
+    assert.equal(await modes.locator('button[tabindex="0"]').count(), 1);
     for (const [name, file] of [['Storage size', 'size'], ['Read pressure', 'read'], ['Write pressure', 'write']]) {
       await mode(name).click();
-      assert.equal(await mode(name).getAttribute('aria-pressed'), 'true');
+      assert.equal(await mode(name).getAttribute('aria-checked'), 'true');
       assert.ok(await panel.locator('.view-body').evaluate((element) => element.scrollWidth <= element.clientWidth + 1), 'no sideways scroll');
       const studio = chart.getByRole('button', { name: /^Studio,/ });
       assert.equal((await studio.locator('title').textContent()).includes('Partial IO samples'), file === 'write');
@@ -3838,7 +3849,7 @@ async function verifyGroupedStorage(browser, width, scheme) {
     if (width === 390) await page.getByRole('navigation', { name: 'Panels' }).getByRole('button', { name: /Storage/ }).click();
     await details.getByRole('heading', { name: 'Projects' }).waitFor();
     assert.equal(await selector.inputValue(), 'Studio');
-    assert.equal(await mode('Write pressure').getAttribute('aria-pressed'), 'true');
+    assert.equal(await mode('Write pressure').getAttribute('aria-checked'), 'true');
     assert.equal(await panelCount(), 3);
     if (process.env.FILEDECK_STORAGE_SCREENSHOTS) {
       await page.screenshot({ path: resolve(evidenceDir, `storage-${width}-${scheme}-beside-files.png`), animations: 'disabled' });
@@ -3889,7 +3900,7 @@ async function verifyGroupedStorage(browser, width, scheme) {
       assert.equal(redirected.pathname, '/');
       assert.equal(await panelCount(), 1, 'the view opens alone: no file panel is added');
       assert.equal(await selector.inputValue(), 'Studio');
-      assert.equal(await mode('Write pressure').getAttribute('aria-pressed'), 'true');
+      assert.equal(await mode('Write pressure').getAttribute('aria-checked'), 'true');
       if (process.env.FILEDECK_STORAGE_SCREENSHOTS && href === old[0]) {
         await page.screenshot({ path: resolve(evidenceDir, `storage-${width}-${scheme}-after-old-link.png`), animations: 'disabled' });
       }
