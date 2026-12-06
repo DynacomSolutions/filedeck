@@ -9,7 +9,6 @@
 //!
 //! The agent does not apply the rules of the caller on its other routes, so `/api/info` still has no `accessHeader` flag.
 
-use std::ffi::CString;
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -67,20 +66,25 @@ fn classify(found: Found) -> Answer {
     }
 }
 
+/// The account and every group id of it, from the machine. An error is a failed lookup (the route answers 503), never a "no".
 #[cfg(unix)]
 fn system_account(name: &str) -> Result<Found, String> {
-    use nix::unistd::{User, getgrouplist};
+    system_account_with(name, fd_accounts::group_ids)
+}
+
+#[cfg(unix)]
+fn system_account_with(
+    name: &str,
+    groups_of: impl Fn(&str, u32) -> Result<Vec<u32>, String>,
+) -> Result<Found, String> {
+    use nix::unistd::User;
     let Some(user) = User::from_name(name).map_err(|e| e.to_string())? else {
         return Ok(None);
     };
-    let c = CString::new(name).map_err(|e| e.to_string())?;
-    let mut groups: Vec<u32> = getgrouplist(&c, user.gid)
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .map(|g| g.as_raw())
-        .collect();
-    groups.push(user.gid.as_raw());
-    Ok(Some((user.uid.as_raw(), user.gid.as_raw(), groups)))
+    let (uid, gid) = (user.uid.as_raw(), user.gid.as_raw());
+    let mut groups = groups_of(name, gid)?;
+    groups.push(gid);
+    Ok(Some((uid, gid, groups)))
 }
 
 pub(crate) async fn lookup(body: Bytes) -> Response {
@@ -155,5 +159,16 @@ mod tests {
         assert_eq!(classify(Some((0, 20, vec![20]))), Answer::Refused);
         assert_eq!(classify(Some((501, 0, vec![0]))), Answer::Refused);
         assert_eq!(classify(Some((501, 20, vec![20, 0]))), Answer::Refused);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_supplementary_group_zero_is_refused_and_a_failed_groups_call_is_an_error() {
+        // root exists on every system; the fake groups call decides what the account is
+        let found = system_account_with("root", |_, _| Ok(vec![20, 0])).unwrap();
+        assert_eq!(classify(found), Answer::Refused);
+        assert!(system_account_with("root", |_, _| Err("boom".into())).is_err());
+        let none = system_account_with("no-such-user-zq7", |_, _| unreachable!()).unwrap();
+        assert_eq!(classify(none), Answer::Missing);
     }
 }

@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 axum.workspace = true
+fd-accounts.workspace = true
 fd-core.workspace = true
 fd-events.workspace = true
 fd-fs.workspace = true
