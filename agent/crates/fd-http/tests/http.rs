@@ -329,3 +329,70 @@ async fn cleanup_attests_only_after_resolving_the_current_virtual_uid() {
     }
     assert_eq!(send(bound, true).await.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cleanup_refuses_every_claim_without_whole_node_access_and_a_verified_account() {
+    use serde_json::json;
+
+    let host = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(host.path()).unwrap();
+    std::fs::create_dir(root.join("etc")).unwrap();
+    std::fs::write(root.join("etc/passwd"), "alice:x:1001:1001::/:/bin/sh\n").unwrap();
+    let dir = root.join("state");
+    let (app, _) = app(&[
+        ("FILEDECK_ROOT", root.to_str().unwrap()),
+        ("FILEDECK_INDEX_DIR", dir.to_str().unwrap()),
+    ]);
+    let iat = fd_store::now_ms();
+    let send = |claim| signed_cleanup(&app, "/api/cleanup/recent", cleanup_claim(claim, true));
+    let virt = |grants: serde_json::Value, run_as: &str, attestation: serde_json::Value| {
+        let mut claim = json!({
+            "kind": "virt", "name": "reader", "epoch": 1, "iat": iat,
+            "runAs": run_as, "grants": grants
+        });
+        if !attestation.is_null() || run_as == "probe" {
+            claim["runAsAttestation"] = attestation;
+        }
+        claim
+    };
+    let whole = json!([{"path": "/", "write": false}]);
+    for claim in [
+        // a system account that is not an administrator (pending or unknown)
+        json!({"kind": "sys", "name": "guest", "epoch": 1, "iat": iat}),
+        // an administrator that sends a binding field
+        json!({"kind": "sys", "name": "admin", "admin": true, "epoch": 1, "iat": iat, "runAsAttestation": null}),
+        // a folder-only grant, a claim with no grant, and a claim with no binding field
+        virt(
+            json!([{"path": "/team", "write": false}]),
+            "alice",
+            json!(null),
+        ),
+        virt(json!([]), "alice", json!(null)),
+        virt(whole.clone(), "alice", json!(null)),
+        // an unknown, a root and an invalid local account
+        virt(whole.clone(), "nobody", json!("a".repeat(64))),
+        virt(whole.clone(), "root", json!("a".repeat(64))),
+        virt(whole.clone(), "../alice", json!("a".repeat(64))),
+    ] {
+        let status = send(claim.clone()).await.status();
+        assert_eq!(status, StatusCode::FORBIDDEN, "{claim}");
+    }
+    // a verified account binds, reads, and loses access when its key is lost
+    let mut probe = virt(whole.clone(), "alice", json!(null));
+    probe["runAsAttestation"] = json!(null);
+    let offered = send(probe).await;
+    assert_eq!(offered.status(), StatusCode::NO_CONTENT);
+    let proof = offered.headers()["x-filedeck-run-as"].to_str().unwrap();
+    let binding = proof.split_once('.').unwrap().0.to_owned();
+    let bound = virt(whole, "alice", json!(binding));
+    assert_eq!(send(bound.clone()).await.status(), StatusCode::OK);
+    let keys: Vec<_> = std::fs::read_dir(dir.join("run-as"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(keys.len(), 1);
+    std::fs::remove_file(&keys[0]).unwrap();
+    assert_eq!(send(bound).await.status(), StatusCode::FORBIDDEN);
+    assert!(!keys[0].exists(), "a bound claim cannot recreate the key");
+}
