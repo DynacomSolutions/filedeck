@@ -4,6 +4,17 @@ import type { Leaf, Tree } from "./urlState.ts";
 export type DropZone = "top" | "bottom" | "left" | "right" | "center";
 export const PANEL_MIME = "application/x-filedeck-panel";
 
+const MIN_PANEL_WIDTH = 288;
+
+/** Horizontal splits add their gutters. Vertical splits share the widest child's width. */
+export function minWorkspaceWidth(tree: Tree, panelGap: number): number {
+  if (tree.kind === "leaf") return MIN_PANEL_WIDTH;
+  const widths = tree.children.map((child) => minWorkspaceWidth(child, panelGap));
+  return tree.dir === "horizontal"
+    ? widths.reduce((sum, width) => sum + width, panelGap * (widths.length - 1))
+    : Math.max(...widths);
+}
+
 /** Cursor position inside a panel (0..1 on each axis) to a drop zone: the outer 25% of each edge, the middle swaps places. */
 export function pickZone(xFrac: number, yFrac: number): DropZone {
   const d = { top: yFrac, bottom: 1 - yFrac, left: xFrac, right: 1 - xFrac };

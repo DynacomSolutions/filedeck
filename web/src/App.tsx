@@ -28,7 +28,7 @@ import { GitCompareArrows, Keyboard, X } from "lucide-react";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { Tip } from "./Tooltip";
 import { PHONE_QUERY, usePhone } from "./viewport";
-import { PANEL_MIME, dockPanel, insertLeaf, keyDock, pickZone, type DropZone } from "./dock";
+import { PANEL_MIME, dockPanel, insertLeaf, keyDock, minWorkspaceWidth, pickZone, type DropZone } from "./dock";
 import { PendingTabs, WINDOW_ID, dragEndPoint, isTabDrag, openTabChannel, popupFeatures, readTab, releasedOutside, sourceRemoval, tearOffUrl, writeTab, type Point, type TabPayload } from "./windowTabs";
 import * as Ic from "lucide-react";
 import { AccountMenu } from "./AccountMenu";
@@ -453,6 +453,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
     else setJobsOpenSaved(!jobsOpen);
   };
   const jobsRoot = useRef<HTMLElement>(null);
+  const [panelGap] = useState(() => Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--panel-gap")) || 0);
   // The phone drawers sit under the header, whatever height it has (a wrapped banner makes it taller).
   const appRef = useRef<HTMLDivElement>(null);
   const headerRef = useRef<HTMLElement>(null);
@@ -985,6 +986,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
         key={t.id + ":" + t.children.map((c) => c.id).join(",")}
         orientation={t.dir}
         id={t.id}
+        style={{ minWidth: minWorkspaceWidth(t, panelGap) }}
         defaultLayout={t.sizes && t.sizes.length === t.children.length ? Object.fromEntries(t.children.map((c, i) => [c.id, t.sizes![i]!])) : undefined}
         onLayoutChanged={(l) => {
           const sizes = t.children.map((c) => l[c.id] ?? 0);
@@ -993,7 +995,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
       >
         {t.children.flatMap((c, i) => [
           i > 0 ? <Separator key={c.id + "s"} className={"sep " + t.dir} aria-label={`Resize workspace panels ${i} and ${i + 1}`} /> : null,
-          <Panel key={c.id} id={c.id} minSize="10%">
+          <Panel key={c.id} id={c.id} minSize={t.dir === "horizontal" ? minWorkspaceWidth(c, panelGap) : "10%"}>
             {render(c, total)}
           </Panel>,
         ])}
@@ -1090,6 +1092,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
       <div className="body">
         <main className="main" aria-label={disks ? "Disks workspace" : "File panels"}>
           <h1 className="visually-hidden">{disks ? "FileDeck" : "Files"}</h1>
+          <div className="workspace" inert={settingsOpen || (accountsOpen && account?.admin)}>
           {disks ? (
             <DisksPanel route={disks} base={deployment.basePath} access={asRoot.view.stopping ? "stopping" : asRoot.view.endsAt !== undefined ? "root" : "account"} onFilter={setDisks} onClose={closeDisks}
               onOpen={(node, path) => {
@@ -1113,6 +1116,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
             ? "This device is unavailable to your account."
             : nodesState.error ? "The node list is unavailable." : "Loading nodes…"}</div>}
           {phone && <div className="phone-foot">{notices}</div>}
+          </div>
           {trash && (
             <ErrorBoundary what="The trash view" onClose={() => closeView(() => setTrash(null))}>
               <Suspense fallback={null}>
