@@ -6,17 +6,29 @@ When the hub or agent refuses access to the node, the body is `{"error":"no acce
 Use the HTTP status to show the access denied state.
 Sharing tokens and scoped API tokens cannot read this route. If the agent is unreachable, the hub returns HTTP 502 with an error in JSON.
 
-With an updated hub and TypeScript agent, the first request for a virtual account binds its local UID for that node and account epoch.
-The agent signs the binding with HMAC-SHA256. The hub saves it in the account store before the agent handles the request.
-The hub negotiates on the requested GET route. For other methods it uses a separate GET before forwarding the request.
-The agent compares the binding with the current UID in constant time. A different UID gives HTTP 403.
-A hub with read-only access to the store returns HTTP 503 for first use. Requests with saved bindings continue.
+With sign-in on, the hub verifies a signed response from the agent before it returns cleanup data.
+The signature covers the node, the signed claim and a fresh value for each request.
+For a virtual account, the first cleanup request asks for a binding. The agent resolves the local user and returns HTTP 204 with the signed binding.
+The hub saves the binding for that account, node and epoch before it asks for the cleanup data.
+The agent checks the binding against the current local UID every time. The Rust agent resolves accounts from `/etc/passwd` under the configured host root.
 
-The agent keeps its node key in `run-as/` under `FILEDECK_INDEX_DIR`, with mode `0600`.
-Without an index directory, it uses the job store directory or `~/.local/state/filedeck`.
-Keep that directory on persistent storage. The key must stay private.
+| Account type | Agent type | Hub type | Expected answer |
+| --- | --- | --- | --- |
+| System administrator | Updated TypeScript with sign-in on, or updated Rust | Updated with sign-in on | HTTP 200 after the hub verifies the response. |
+| Virtual administrator or virtual account with a grant for `/` | Updated TypeScript with sign-in on, or updated Rust | Updated with sign-in on | HTTP 200 after the hub verifies the response and saves or finds the binding. |
+| Virtual account with cleanup access and a changed UID, unknown local user or invalid binding | Updated TypeScript with sign-in on, or updated Rust | Updated with sign-in on | HTTP 403. |
+| Virtual account with cleanup access and no saved binding | Updated TypeScript with sign-in on, or updated Rust | Updated with sign-in on and a read-only account store | HTTP 503. A saved binding still permits HTTP 200. |
+| Signed-in account without cleanup access | Any | Updated with sign-in on | HTTP 403. |
+| Signed-in account with cleanup access | Older agent without signed cleanup responses, or TypeScript with sign-in off | Updated with sign-in on | HTTP 503 if the agent returns data without a valid proof or has no cleanup route. |
+| Caller with agent-token access | Updated Rust, or TypeScript with sign-in off and a cleanup route | Updated with sign-in off | HTTP 200 for a valid request. No account binding applies. |
+| Caller with agent-token access | Older agent without a cleanup route | Updated with sign-in off | HTTP 404. |
+| Any | Any | Older hub | The hub has no dedicated cleanup route and does not request cleanup data. |
+
+A virtual claim that omits its binding gets HTTP 403 at an updated agent. A first-use claim requests only a binding and gets no cleanup data.
+The node key is stored in `run-as/` under `FILEDECK_INDEX_DIR`, with mode `0600`.
+Without an index directory, the TypeScript agent uses the job store directory if set. Both agents can use `~/.local/state/filedeck`.
+Keep the key directory on persistent storage and keep the key private.
 If the key is lost or rotated, saved bindings fail with HTTP 403. Advance the account epoch to allow a new binding.
-Older agents ignore the added claim field. For older hubs, the TypeScript agent keeps a limited set of recent bindings in memory.
 
 On an agent, use `GET /api/cleanup/recent` with the usual agent credentials.
 Both routes accept `sinceMs` (inclusive Unix time in milliseconds) and `limit` (a positive integer).
