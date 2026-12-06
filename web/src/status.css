@@ -215,7 +215,7 @@
 
 .status-page select {
   padding-inline: .55rem;
-  border: 1px solid var(--border);
+  border: 1px solid var(--a11y-control-boundary);
   border-radius: var(--radius-btn);
   background: var(--surface);
   color: var(--fg);

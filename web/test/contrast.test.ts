@@ -11,6 +11,9 @@ const columns = read("../src/columns.css");
 const sidebar = read("../src/sidebar.css");
 const theme = read("../public/assets/theme.css");
 const bars = read("../src/bars.css");
+const viewPanel = read("../src/viewPanel.css");
+const status = read("../src/status.css");
+const sunburst = read("../src/storageSunburst.css");
 
 type Mode = "dark" | "light";
 const DARK = ':root:not([data-theme="light"])';
@@ -45,6 +48,44 @@ for (const mode of ["dark", "light"] as Mode[]) {
     }
   });
 
+  test(`${mode}: view text reaches 7:1 and select boundaries reach 3:1`, () => {
+    const themeSelector = mode === "dark" ? ":root" : LIGHT;
+    const surface = token(theme, themeSelector, "--surface");
+    const toolbar = token(theme, themeSelector, "--surface-2");
+    const fg = token(theme, themeSelector, "--fg");
+    const muted = token(accessibility, sel[mode], "--muted");
+    const soft = token(accessibility, sel[mode], "--fg-soft");
+    const link = token(accessibility, sel[mode], "--accent-text");
+    const boundary = token(accessibility, sel[mode], "--a11y-control-boundary");
+
+    for (const [label, colour, background, minimum] of [
+      ["node label", muted, toolbar, 7],
+      ["chart and view text", muted, surface, 7],
+      ["status text", soft, surface, 7],
+      ["disk pressure link", link, surface, 7],
+      ["select text", fg, surface, 7],
+      ["select border against fill", boundary, surface, 3],
+      ["select border against toolbar", boundary, toolbar, 3],
+    ] as const) {
+      const ratio = contrastRatio(colour, background);
+      assert.ok(ratio >= minimum, `${label}: ${ratio.toFixed(2)}:1, required ${minimum}:1`);
+    }
+  });
+
+  test(`${mode}: completed job text reaches 7:1 on its tint`, () => {
+    const rule = block(styles, ".job-pill.green");
+    const tint = rule.match(/background:color-mix\(in srgb,var\((--[^)]+)\) (\d+)%,transparent\)/);
+    const ink = rule.match(/;color:var\((--[^,)]+)(?:,var\((--[^)]+)\))?\)/);
+    assert.ok(tint);
+    assert.ok(ink);
+    const tintColour = fd(mode, tint[1]!);
+    const colour = mode === "light" && ink[2] ? token(accessibility, LIGHT, ink[1]!) : fd(mode, ink[2] ?? ink[1]!);
+    const rgb = [1, 3, 5].map((i) => parseInt(tintColour.slice(i, i + 2), 16));
+    const fill = `rgba(${rgb.join(",")},${Number(tint[2]) / 100})`;
+    const ratio = contrastBetween(colour, fill, surfaces[mode][0]!);
+    assert.ok(ratio >= 7, `completed job text: ${ratio.toFixed(2)}:1, required 7:1`);
+  });
+
   test(`${mode}: the selection mark reaches 3:1 against the selection fill on every surface`, () => {
     const mark = token(accessibility, sel[mode], "--sel-mark");
     const fill = token(accessibility, sel[mode], "--sel-bg");
@@ -68,6 +109,17 @@ for (const mode of ["dark", "light"] as Mode[]) {
     }
   });
 }
+
+test("view links, select borders and chart text use the app styles", () => {
+  assert.match(block(viewPanel, ".view-panel a[data-nav]"), /text-decoration-line:\s*underline/);
+  for (const rule of [block(viewPanel, ".view-node select"), block(status, ".status-page select")]) {
+    assert.match(rule, /border:\s*1px solid var\(--a11y-control-boundary\)/);
+  }
+  assert.match(block(sunburst, ".storage-centre-label, .storage-centre-sub"), /fill:\s*var\(--muted\)/);
+  assert.match(block(sunburst, ".storage-key-value, .storage-key-share"), /color:\s*var\(--muted\)/);
+  assert.doesNotMatch(viewPanel + sunburst, /--hl-/);
+  assert.doesNotMatch(read("../src/storagePalette.ts"), /textSecondary|textDisabled/);
+});
 
 test("the light usage bar fill is drawn with the text accent, not the 2.6:1 brand blue", () => {
   assert.match(accessibility, /:root\[data-theme="light"\] \.side \.bar i\s*\{\s*background:\s*var\(--accent-text\)/);
