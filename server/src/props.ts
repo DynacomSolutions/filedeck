@@ -459,7 +459,7 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
           } : undefined);
         } catch (e) {
           // (sign-in on: the text may name what the walk met, which is the machine's, not the person's)
-          if (!o.canList || ctl.signal.aborted || e instanceof ops.FsError && e.status === 504) throw e;
+          if (!o.canList || ctl.signal.aborted || e instanceof ops.FsError && (e.status === 409 || e.status === 504)) throw e;
           (o.log ?? ((t) => console.error(t)))(JSON.stringify({ sizeScan: virtual, failed: e instanceof Error ? e.message : String(e) }));
           throw new ops.FsError(500, "size scan failed");
         }

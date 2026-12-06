@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { loadConfig } from "../src/config.ts";
 import type { Jobs } from "../src/jobs.ts";
 import { mountFill } from "../src/mount-fill.ts";
-import { fillMountPolicy, mountDevice } from "../src/mounts.ts";
+import { fillMountPolicy, mountDevice, type FillMountPolicy } from "../src/mounts.ts";
 import { resolveRead } from "../src/paths.ts";
 import type { SizeStore } from "../src/size-store.ts";
 import { createAgent, SizeStore as TestSizeStore, tmp } from "./size-store-support.ts";
@@ -381,15 +381,15 @@ test("automatic scans accept a stat device change inside a data mount", async (t
   const { entries } = await response.json() as { entries: { path: string; bytes: number }[] };
   assert.deepEqual(entries.map(({ path, bytes }) => [path, bytes]), [["/data", 9], ["/data/sub", 9]]);
 
-  // A foreground scan can include a same-device bind in its result.
+  // A bind is a separate mount even when its device matches the parent.
   const bind = path.join(root, "data", "bind");
   fs.mkdirSync(bind);
   fs.writeFileSync(path.join(bind, "file"), "bind");
   fs.appendFileSync(path.join(dir, "mountinfo"), "\n3 1 8:1 /alias /data/bind rw - btrfs /dev/data rw\n");
-  await app.sizes.scan("/data", undefined, true);
+  assert.equal((await app.sizes.scan("/data", undefined, true)).bytes, 9);
   const foreground = await app.request("/api/du?path=/data&depth=1&cachedOnly=1&oneFileSystem=1");
   const answer = await foreground.json() as { entries: { path: string; bytes: number }[] };
-  assert.ok(answer.entries.some((entry) => entry.path === "/data/bind" && entry.bytes === 4));
+  assert.ok(answer.entries.every((entry) => entry.path !== "/data/bind"));
 
 });
 
@@ -421,11 +421,14 @@ for (const tableAvailable of [true, false]) {
       assert.ok(!String(args[0]).startsWith(nested), "the walker opened the mount");
       return opendir(...args);
     });
-    const result = await app.sizes.scanRead("/ordinary", undefined, false, undefined, undefined, undefined, {
+    const scan = app.sizes.scanRead("/ordinary", undefined, false, undefined, undefined, undefined, {
       policy, needed: async () => true, denied: () => false, skipCurrent: true, foregroundRunning: () => false,
     });
-    assert.equal(result.res.bytes, 4);
-    assert.equal(app.sizes.markedSince("/ordinary/new", (await app.sizes.treeTop("/ordinary"))!.scanned_at), !tableAvailable);
+    if (tableAvailable) assert.equal((await scan).res.bytes, 4);
+    else {
+      await assert.rejects(scan, { status: 409 });
+      assert.equal(await app.sizes.treeTop("/ordinary"), undefined);
+    }
   });
 }
 
@@ -450,13 +453,14 @@ for (const when of ["during", "at the end of"] as const) {
     let clock = 0;
     let opened = 0;
     let refreshes = 0;
-    let beforeRetry: Awaited<ReturnType<SizeStore["treeTop"]>> = undefined;
+    let published = false;
     t.mock.method(performance, "now", () => clock);
     const policy = {
       ...initial,
       refresh: async () => {
         refreshes++;
-        beforeRetry = await sizes.treeTop("/tree");
+        const row = await sizes.treeTop("/tree");
+        published ||= !!row && !row.partial;
         return current;
       },
     };
@@ -469,13 +473,21 @@ for (const when of ["during", "at the end of"] as const) {
       if (when === "during") assert.ok(!String(args[0]).startsWith(path.join(tree, "bind")));
       return opendir(...args);
     });
-    const result = await sizes.scanRead("/tree", undefined, false, undefined, undefined, undefined, {
+    const options = {
       policy, needed: async () => true, denied: () => false, skipCurrent: true, foregroundRunning: () => false,
+      run: { resume: { stamps: [] as number[], mountRetry: false } },
+    };
+    const scan = (snapshot: FillMountPolicy) => sizes.scanRead("/tree", undefined, false, undefined, undefined, undefined, {
+      ...options, policy: snapshot,
     });
+    await assert.rejects(scan(policy), { status: 409 });
+    assert.equal(options.run.resume.mountRetry, true);
+    assert.equal(await sizes.treeTop("/tree/bind"), undefined);
+    const result = await scan(current);
     assert.equal(result.res.bytes, 4);
     assert.equal(result.res.mountsSkipped, 1);
     assert.equal(opened, 2);
-    assert.equal(beforeRetry?.partial ?? true, true, "the attempted aggregate must not be final");
+    assert.equal(published, false, "the attempted aggregate must not be final");
     assert.equal(await sizes.treeTop("/tree/bind"), undefined);
     assert.equal(refreshes, 1);
     assert.equal((await sizes.treeTop("/tree"))?.tot.bytes, 4);

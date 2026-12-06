@@ -24,7 +24,7 @@ const PAUSE_RECHECK_MS = 30_000;
 export type FillOutcome = "done" | "failed" | "canceled" | "timedOut";
 
 export interface FillRun {
-  resume: { stamps: number[]; layout?: string };
+  resume: { stamps: number[]; layout?: string; mountRetry?: boolean };
   budgetMs?: number;
 }
 

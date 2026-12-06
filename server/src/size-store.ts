@@ -145,7 +145,7 @@ interface WalkHook {
 }
 
 class MountLayoutChanged extends FsError {
-  constructor(readonly policy: FillMountPolicy, readonly affected: string[]) {
+  constructor(readonly policy: FillMountPolicy | undefined, readonly affected: string[]) {
     super(409, "the mount layout changed during the size scan. Try again.");
   }
 }
@@ -1700,9 +1700,12 @@ export class SizeStore {
     const initialMounts = mode.policy ?? mode.automatic?.policy;
     const resume = mode.automatic?.run?.resume;
     const layout = initialMounts?.layout(virtual);
-    if (resume && resume.layout !== layout) {
-      resume.stamps = [];
-      resume.layout = layout;
+    if (resume) {
+      resume.mountRetry = false;
+      if (resume.layout !== layout) {
+        resume.stamps = [];
+        resume.layout = layout;
+      }
     }
     const sw = this.switches;
     await this.reopen();
@@ -1786,22 +1789,23 @@ export class SizeStore {
     let mountPolicy = initialMounts;
     let mountRefreshAt = -Infinity;
     const mountCheckStarted = performance.now();
-    let mountChanged = false;
-    let mountSnapshotCurrent = true;
     const knownDevices = new Map<string | undefined, Set<number>>([[initialMounts?.identity(virtual), new Set([dev])]]);
     const refreshMounts = async (reason: "periodic" | "device" | "finish") => {
-      if (!initialMounts) return false;
+      if (!initialMounts) return;
       const at = performance.now();
       if (reason !== "finish" && (at - mountRefreshAt < 1000
-        || (reason === "periodic" && at - mountCheckStarted < 1000))) return mountSnapshotCurrent;
+        || (reason === "periodic" && at - mountCheckStarted < 1000))) return;
       const current = await initialMounts.refresh().catch(() => undefined);
       mountRefreshAt = performance.now();
-      mountSnapshotCurrent = !!current;
-      if (!current) return false;
+      if (!current) {
+        if (initialMounts.mountpoint(virtual) || [...initialMounts.points].some((p) => atOrBelow(p, virtual))) {
+          throw new MountLayoutChanged(undefined, [virtual]);
+        }
+        return;
+      }
       if (current.layout(virtual) !== layout) {
         // The layout can affect completed folders as well as cursors and entries still in the queue.
         // Restart the walk at its root so no aggregate from the previous layout reaches the store.
-        mountChanged = true;
         const changed = new Set([...initialMounts.points, ...current.points]);
         const affected = current.identity(virtual) !== initialMounts.identity(virtual)
           ? [virtual]
@@ -1809,24 +1813,19 @@ export class SizeStore {
         throw new MountLayoutChanged(current, affected);
       }
       mountPolicy = current;
-      return true;
     };
-    const boundary = (p: string) => mode.automatic &&
-      (mode.automatic.denied(p) || mountPolicy!.boundary(p));
+    const boundary = (p: string) => mountPolicy?.points.has(p) || (mode.automatic &&
+      (mode.automatic.denied(p) || mountPolicy!.boundary(p)));
     const sameSubvolumeMount = (parent: string, child: string) =>
       !!mountPolicy?.sameSubvolumeMount(parent, child);
     const confirmDevice = async (child: string, device: number) => {
       const id = mountPolicy!.identity(child);
       const devices = knownDevices.get(id);
       if (!devices?.has(device) && mountPolicy!.device(child) !== device) {
-        if (!(await refreshMounts("device"))) {
-          dirty = true;
-          return false;
-        }
+        await refreshMounts("device");
         if (devices) devices.add(device);
         else knownDevices.set(id, new Set([device]));
       }
-      return true;
     };
 
     let lastFlush = Date.now();
@@ -1909,7 +1908,7 @@ export class SizeStore {
           kids = await p;
         }
         const names = kids?.length ? kids.map((k) => path.posix.basename(k.path)) : await firstNames(r, AHEAD_NAMES);
-        await Promise.all(names.map((n) => fs.lstat(path.join(r, n)).catch(() => undefined)));
+        await Promise.all(names.filter((n) => !boundary(virtualJoin(v, n))).map((n) => fs.lstat(path.join(r, n)).catch(() => undefined)));
       }).catch(() => undefined);
     };
 
@@ -2157,14 +2156,14 @@ export class SizeStore {
               if (!page.length) return end();
               after = page[page.length - 1]!.path;
               // the whole page at once: one lstat after the other would make the walk wait for the disk once per child
-              stats = await Promise.all(page.map((k) => fs.lstat(path.join(rpath, path.posix.basename(k.path))).catch(() => null)));
+              stats = await Promise.all(page.map((k) => boundary(k.path) ? null : fs.lstat(path.join(rpath, path.posix.basename(k.path))).catch(() => null)));
               page.forEach((k, j) => stats![j] && ahead(k.path, path.join(rpath, path.posix.basename(k.path)), k));
             }
             const k = page[at++]!;
             handed++;
             const real = path.join(rpath, path.posix.basename(k.path));
             const s = stats![at - 1];
-            if (s?.isDirectory() && Number(s.dev) === node.dev) return { virtual: k.path, real, s, stored: k };
+            if (s?.isDirectory() && Number(s.dev) === node.dev && !boundary(k.path)) return { virtual: k.path, real, s, stored: k };
             skip(k.path);
             // gone since the check: counted as an unreadable folder, and the next scan re-reads this one
             node.own.errors++;
@@ -2217,7 +2216,7 @@ export class SizeStore {
       // (a plain du stays cheap), but a walk that reused one cannot vouch for the tree when it ends.
       const watchedTrust = !!stored && stored.ver > 0 && stored.scanned_at >= this.ready() && this.covers(t.virtual);
       if (stored?.dirty !== undefined && seenDirty.length < DIRTY_SEEN_MAX) seenDirty.push([t.virtual, stored.dirty]);
-      if (!t.root && stored && resume?.stamps.includes(stored.scanned_at) && !mountChanged
+      if (!t.root && stored && resume?.stamps.includes(stored.scanned_at)
         && stored.ver === epoch && stored.dirty === undefined && stored.tot.errors === 0 && stored.tot.mounts === 0
         && stored.ino === ino && stored.dev === Number(s.dev) && stored.mtime_ms === s.mtimeMs
         && !this.markedSince(t.virtual, stored.scanned_at)) {
@@ -2232,17 +2231,7 @@ export class SizeStore {
           return null;
         }
       }
-      if (t.up && Number(s.dev) !== t.up.dev && !(await confirmDevice(t.virtual, Number(s.dev)))) {
-        skip(t.virtual);
-        const disk = Number(s.blocks) * 512;
-        t.up.own.disk -= disk;
-        if (t.up.ownIn) t.up.tot.disk -= disk;
-        t.up.own.mounts++;
-        if (t.up.ownIn) t.up.tot.mounts++;
-        if ((t.up.mnts ??= []).length < MOUNTS_PER_DIR) t.up.mnts.push([t.virtual, Number(s.dev)]);
-        buf.push({ ...t.up, path: t.virtual, seen_at: stamp, reused: true, touch: true });
-        return null;
-      }
+      if (t.up && Number(s.dev) !== t.up.dev) await confirmDevice(t.virtual, Number(s.dev));
       let reusable = !mode.automatic && (!mode.fresh || (!!stored && stored.scanned_at >= (since ?? Infinity))) && !(t.root && mode.force) && !!stored && stored.ino === ino && stored.dev === Number(s.dev) && stored.mtime_ms === s.mtimeMs && (!whole || (stored.own.mounts === 0 && stored.own.errors === 0)) && stored.scanned_at > 0 && stored.dirty === undefined && stored.scanned_at > marked && (watchedTrust || now - stored.scanned_at < this.o.ttlMs || stored.scanned_at >= (since ?? Infinity)) && storedKids === stored.own.dirs - stored.own.mounts;
       let first: { page: Row[]; ks: (Stats | null)[]; complete: boolean } | undefined;
       if (reusable) {
@@ -2259,8 +2248,8 @@ export class SizeStore {
           }
           more = page.length === PAGE;
           if (page.length) after = page[page.length - 1]!.path;
-          const ks = await Promise.all(page.map((k) => fs.lstat(path.join(t.real, path.posix.basename(k.path))).catch(() => null)));
-          reusable = ks.every((k) => k && k.isDirectory() && Number(k.dev) === Number(s.dev));
+          const ks = await Promise.all(page.map((k) => boundary(k.path) ? null : fs.lstat(path.join(t.real, path.posix.basename(k.path))).catch(() => null)));
+          reusable = ks.every((k, i) => k && k.isDirectory() && Number(k.dev) === Number(s.dev) && !boundary(page[i]!.path));
           if (reusable) page.forEach((k) => ahead(k.path, path.join(t.real, path.posix.basename(k.path)), k));
           first ??= { page: [], ks: [], complete: false };
           if (first.page.length < CACHED) {
@@ -2387,25 +2376,41 @@ export class SizeStore {
         }
       }
     } catch (e) {
-      const resumable = resume && e instanceof FsError && e.status === 504 && !mountChanged && !dirty && !fenced;
-      if (resumable && !root && buf.length) await flush(null, true).catch(() => undefined);
+      const mountFailure = e instanceof MountLayoutChanged ? e : undefined;
+      const resumable = resume && !dirty && !fenced && (mountFailure?.policy
+        || (e instanceof FsError && e.status === 504));
+      if (resumable && !mountFailure && !root && buf.length) await flush(null, true).catch(() => undefined);
       await drain();
-      if (written && !fenced && e instanceof MountLayoutChanged && e.affected.length) {
-        // These checkpoints belong to the old layout. Remove them before the new mount can become a scan target.
-        const at = e.affected.map((p) => [p, ...below(p), now]);
-        await this.txn([{ sql: "DELETE FROM sizes WHERE (path = ? OR (path > ? AND path < ?)) AND scanned_at = ?", rows: at }]);
+      if ((written || resume?.stamps.length) && !fenced && mountFailure?.affected.length) {
+        const stamps = JSON.stringify([now, ...(resume?.stamps ?? [])]);
+        const affected = mountFailure.affected.map((p) => {
+          const ancestors = [p];
+          for (let a = p; a !== virtual; ) {
+            a = parentOf(a);
+            ancestors.push(a);
+          }
+          return [...below(p), JSON.stringify(ancestors), stamps];
+        });
+        const where = "(path > ? AND path < ? OR path IN (SELECT value FROM json_each(?))) AND scanned_at IN (SELECT value FROM json_each(?))";
+        // Drop checkpoints and mount records from the previous layout, including totals above the new mount.
+        if (!(await this.txn([
+          { sql: `DELETE FROM mountpoints WHERE parent IN (SELECT path FROM sizes WHERE ${where})`, rows: affected },
+          { sql: `DELETE FROM sizes WHERE ${where}`, rows: affected },
+        ]))) dirty = true;
       }
-      // Mark older totals stale while keeping rows from this fill eligible for the next attempt.
       if (written) {
         const keep = resumable && !dirty && !fenced ? (resume.stamps[0] ?? now) : since;
         this.markStale(virtual, keep !== undefined ? keep - 1 : Math.max(Date.now(), now));
       }
       if (resume) {
-        if (resumable && written && !dirty && !fenced) {
-          if (resume.stamps.length === 32) resume.stamps.shift();
-          resume.stamps.push(now);
-        }
-        else resume.stamps = [];
+        resume.mountRetry = !!mountFailure;
+        if (resumable && !dirty && !fenced) {
+          if (mountFailure?.policy) resume.layout = mountFailure.policy.layout(virtual);
+          if (written) {
+            if (resume.stamps.length === 32) resume.stamps.shift();
+            resume.stamps.push(now);
+          }
+        } else resume.stamps = [];
       }
       if (walkStarted && !fenced) void this.write("DELETE FROM walking WHERE path = ?", [virtual]); // marked stale above
       if (written && !fenced) void this.write("DELETE FROM partial WHERE path = ? OR (path > ? AND path < ?)", [virtual, ...below(virtual)]); // counts of a walk that stopped
@@ -2558,7 +2563,7 @@ export class SizeStore {
         if (!(await automatic.needed()) || automatic.denied(virtual)) return unchanged();
         autoStat = await fillDirectory(this.o.root, virtual, automatic.policy);
         if (!autoStat) return unchanged();
-        if (automatic.skipCurrent && prev && prev.scanned_at && prev.scanned_at >= (automatic.coverageStart ?? 0) && prev.dirty === undefined
+        if (automatic.skipCurrent && !automatic.run?.resume.mountRetry && prev && prev.scanned_at && prev.scanned_at >= (automatic.coverageStart ?? 0) && prev.dirty === undefined
           && prev.dev === autoStat.dev && prev.ino === autoStat.ino && prev.mtime_ms === autoStat.mtimeMs
           && !this.missedCoverage(virtual, prev.scanned_at) && !this.markedSince(virtual, prev.scanned_at)) return unchanged();
       }
@@ -2599,7 +2604,7 @@ export class SizeStore {
         try {
           w = await this.walk(r.virtual, r.real, st, ctl, { fresh: !!fresh || attempt > 0, since: attempt ? undefined : typeof fresh === "number" ? fresh : since, held, automatic, policy });
         } catch (e) {
-          if (!(e instanceof MountLayoutChanged) || attempt > 0) throw e;
+          if (!(e instanceof MountLayoutChanged) || !e.policy || automatic?.run || attempt > 0) throw e;
           policy = e.policy;
           if (automatic && (!policy.eligible(r.virtual) || policy.identity(r.virtual) !== automatic.policy.identity(r.virtual))) throw e;
           const current = automatic ? await fillDirectory(this.o.root, r.virtual, policy) : await fs.stat(r.real);

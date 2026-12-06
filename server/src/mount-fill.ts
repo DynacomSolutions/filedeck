@@ -153,7 +153,9 @@ export function mountFill(cfg: Config, jobs: Jobs, sizes: SizeStore, host: FillH
       if (outcome === "canceled") queue.set(p, candidate);
       if (outcome === "failed" || outcome === "timedOut") {
         if (candidate.retries < MAX_RETRIES) {
-          const delay = retryMs * 2 ** candidate.retries;
+          const mountRetry = candidate.run.resume.mountRetry;
+          if (mountRetry && !candidate.scan.repair) reload = true;
+          const delay = mountRetry ? 0 : retryMs * 2 ** candidate.retries;
           queue.set(p, { ...candidate, retries: candidate.retries + 1, readyAt: performance.now() + delay });
         } else if (candidate.scan.repair) {
           if (exhausted.size >= MAX_REPAIRS) exhausted.delete(exhausted.keys().next().value!);
