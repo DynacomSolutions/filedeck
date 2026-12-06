@@ -96,7 +96,26 @@ const start = (cmd: string, args: string[], cwd = work): ChildProcess => {
   children.push(c);
   return c;
 };
-const holdersOf = async (h: Holders, p: string): Promise<HoldersAnswer> => h.query(p, p);
+/** the process group of a process (each child of this test leads its own, and what it starts stays in it); undefined where the process is gone */
+const groupOf = (pid: number): number | undefined => {
+  try {
+    return Number(/^\d+ \(.*\) \S (?:-?\d+) (-?\d+)/s.exec(fs.readFileSync(`/proc/${pid}/stat`, "utf8"))?.[1]);
+  } catch {
+    return undefined;
+  }
+};
+/**
+ * The helper sees the entire host, and the runner is busy with other test files. A file that is opened while any rename runs anywhere gets a cut chain
+ * (HF_CUT), and the table then reports its holder on every folder of the same device as "uncertain" (this is sound, and a guess by design). So a process
+ * of another test file, such as a `filedeck-id` helper, may show up as an uncertain holder of this test's tree. This suite asks what its own processes
+ * hold: an uncertain holder that is not in the process group of a child of this test is not one of them. Certain holders are never dropped.
+ */
+const holdersOf = async (h: Holders, p: string): Promise<HoldersAnswer> => {
+  const a = await h.query(p, p);
+  const own = new Set(children.map((c) => c.pid));
+  const holders = a.holders.filter((x) => !x.uncertain || own.has(groupOf(x.pid) ?? -1));
+  return { ...a, holders, held: holders.length > 0 || a.mounts.length > 0 };
+};
 
 async function afterSharingClears(h: Holders, p: string, first?: HoldersAnswer): Promise<HoldersAnswer> {
   const deadline = Date.now() + 15_000;
@@ -368,7 +387,10 @@ test("holders helper: a child that shares the file table makes the answer unprov
     assert.ok(a.reasons.some((r) => /share a file table/.test(r)), a.reasons.join("; "));
     assert.ok(h.table.gaps().shared.includes(p.pid!), "the probe is in the sharing group");
     process.kill(-p.pid!, "SIGKILL");
-    await until(async () => (await holdersOf(h, tree)).proven, 20_000, "the answer is a proof again when both ended");
+    // other processes of the host may share a file table too (a process that is starting): only the probe has to be gone from the sharing groups
+    await until(async () => !h.table.gaps().shared.includes(p.pid!), 20_000, "the probe and its child are not in a sharing group");
+    const proof = await afterSharingClears(h, tree);
+    assert.equal(proof.proven, true, proof.reasons.join("; "));
   } finally {
     h.close();
     killAll();
