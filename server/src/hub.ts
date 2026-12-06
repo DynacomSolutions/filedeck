@@ -580,8 +580,8 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
     await stopped;
   };
 
-  const diskUpgradePending = (c: import("hono").Context) =>
-    c.json({ error: DISK_ACCESS_PENDING }, 503, { "Retry-After": "10", "Cache-Control": "no-store" });
+  const diskAccessUnavailable = (c: import("hono").Context, error = DISK_ACCESS_PENDING) =>
+    c.json({ error }, 503, { "Retry-After": "10", "Cache-Control": "no-store" });
   const restrictedSystemDiskAccess = (id: Identity | undefined) =>
     id?.kind === "sys" && !!auth && !isAdmin(cfg, auth.accounts, id);
 
@@ -598,8 +598,9 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
         const signal = AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(8000)]);
         const res = await callNode(node, "/api/fs/stat?" + new URLSearchParams({ path: mount }), { signal });
         void res.body?.cancel().catch(() => undefined);
+        if (res.status >= 500) return diskAccessUnavailable(c, "agent unavailable");
         if (!res.ok) return noAccess(c);
-        if (res.headers.get(DISK_ACCESS_HEADER) !== "1") return diskUpgradePending(c);
+        if (res.headers.get(DISK_ACCESS_HEADER) !== "1") return diskAccessUnavailable(c);
       } catch {
         return c.json({ error: "agent unreachable" }, 502);
       }
@@ -1312,7 +1313,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
         const signal = AbortSignal.any([init.signal!, ...(call ? [call.signal] : []), AbortSignal.timeout(8000)]);
         if (!await diskAccessSupported(callNode, node, signal)) {
           done();
-          return diskUpgradePending(c);
+          return diskAccessUnavailable(c);
         }
       }
       if (isPasswordRoute(c.req.method, rest)) {
@@ -1324,7 +1325,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
       if (checkDiskAccess && r.ok && r.headers.get(DISK_ACCESS_HEADER) !== "1") {
         void r.body?.cancel().catch(() => undefined);
         done();
-        return diskUpgradePending(c);
+        return diskAccessUnavailable(c);
       }
       const type = (r.headers.get("content-type") ?? "").toLowerCase();
       if (c.req.method === "GET" && agentPath === "/api/mounts" && nodeNames.has(node) && r.ok && type.startsWith("application/json")) {

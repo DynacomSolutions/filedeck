@@ -242,6 +242,7 @@ test("mixed-version agents must confirm disk access for system accounts with Act
       assert.equal(c.req.query("path"), "/team");
       assert.equal(c.req.header(DISK_ACCESS_HEADER), undefined);
       if (statStatus === 403) return c.json({ error: "permission denied" }, 403);
+      if (statStatus === 503) return c.json({ error: "worker unavailable" }, 503);
       const header = statHeader ?? (attested ? "1" : undefined);
       if (header !== undefined) c.header(DISK_ACCESS_HEADER, header);
       return c.json({ size: 42 });
@@ -288,6 +289,13 @@ test("mixed-version agents must confirm disk access for system accounts with Act
   const oldNode = await overview();
   assert.equal(oldNode.error, "agent upgrade pending");
   assert.deepEqual(oldNode.mounts, []);
+
+  statStatus = 503;
+  const unavailableTrend = await request(trend, admin);
+  assert.equal(unavailableTrend.status, 503);
+  assert.equal(unavailableTrend.headers.get("retry-after"), "10");
+  assert.deepEqual(await unavailableTrend.json(), { error: "agent unavailable" });
+  statStatus = 200;
 
   h.auth!.sessions.setAsRoot(admin, Date.now() + 60_000);
   assert.equal((await request(stat, admin)).status, 200);

@@ -10,8 +10,9 @@ Upgrade the agents first, then the hub. The hub uses the agent's response header
 
 | Agent version | Account type | Expected result |
 |---|---|---|
-| Bearer-only or older agent without the response header | System account with Act as root off, including an administrator | History and top consumers return HTTP 503 with `agent upgrade pending` and `Retry-After`. The overview shows this error for the node and omits its mounts. |
-| Previous agent with the response header and no `accessHeader` flag in `/api/info` | System account with Act as root off, including an administrator | History, overview and top consumers return data for paths the agent confirms the account can access. |
+| Bearer-only or older agent returns success without the response header | System account with Act as root off, including an administrator | Direct stat, history and top consumers return HTTP 503 with `agent upgrade pending` and `Retry-After`. The overview shows this error for the node and omits its mounts. |
+| Any agent returns HTTP 5xx for the history stat check | System account with Act as root off, including an administrator | History returns HTTP 503 with `agent unavailable` and `Retry-After`. |
+| Previous agent with the response header and no `accessHeader` flag in `/api/info` | System account with Act as root off, including an administrator | Direct stat, history, overview and top consumers return data for paths the agent confirms the account can access. |
 | Current agent with the response header and the `/api/info` flag | System account with Act as root off, including an administrator | The same Unix permission checks apply. |
 | Any supported agent | Administrator with Act as root on | The hub returns history, overview and top consumers without a Unix permission check for the account. |
 | Bearer-only agent | Virtual account with node grants | History and overview show permitted mounts. Top consumer data still requires a permission check by the agent. |
