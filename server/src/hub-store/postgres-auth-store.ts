@@ -694,23 +694,33 @@ export function createPostgresAuthStore(db: PostgresDatabase, options: PostgresA
 
   /* ------------------------------------------------------------------ limits */
 
-  type LimitRow = { rule: string; subject: string; times: string[]; streak: number; blocked_until: string | null; generation: string };
+  type LimitRow = {
+    rule: string; subject: string; times: string[]; streak: number; blocked_until: string | null; generation: string; window_start?: string; count?: number;
+  };
   const limitKey = (rule: string, subject: string) => `${rule}\u0000${subject}`;
   const entryOf = (row: LimitRow): Entry => ({
     times: row.times.map(Number), streak: row.streak, until: row.blocked_until === null ? 0 : Number(row.blocked_until), gen: Number(row.generation),
   });
+
+  /**
+   * Create the row if it is missing and lock it, in one statement. A second step could find the row deleted by a concurrent `succeed`.
+   * ON CONFLICT DO UPDATE waits for the lock holder, and then it updates the row or inserts it again. It always returns one locked row.
+   */
+  const lockLimit = async (tx: Tx, rule: string, subject: string, now: number): Promise<LimitRow> => {
+    const { rows } = await tx.query<LimitRow>(`
+      INSERT INTO filedeck.rate_limits (rule, subject, window_start, count) VALUES ($1, $2, $3, 0)
+      ON CONFLICT (rule, subject) DO UPDATE SET rule = excluded.rule
+      RETURNING rule, subject, times, streak, blocked_until, generation, window_start, count
+    `, [rule, subject, now]);
+    return rows[0]!;
+  };
 
   /** Create the empty rows and lock them in one fixed order, so two hubs that touch the same keys cannot deadlock. */
   const lockLimits = async (tx: Tx, now: number, keys: [string, string][]): Promise<Map<string, LimitRow>> => {
     const sorted = [...new Map(keys.map(([rule, subject]) => [limitKey(rule, subject), [rule, subject] as const])).values()]
       .sort((a, b) => (limitKey(...a) < limitKey(...b) ? -1 : 1));
     const out = new Map<string, LimitRow>();
-    for (const [rule, subject] of sorted) {
-      await tx.query("INSERT INTO filedeck.rate_limits (rule, subject, window_start, count) VALUES ($1, $2, $3, 0) ON CONFLICT DO NOTHING", [rule, subject, now]);
-      const { rows } = await tx.query<LimitRow>(
-        "SELECT rule, subject, times, streak, blocked_until, generation FROM filedeck.rate_limits WHERE rule = $1 AND subject = $2 FOR UPDATE", [rule, subject]);
-      out.set(limitKey(rule, subject), rows[0]!);
-    }
+    for (const [rule, subject] of sorted) out.set(limitKey(rule, subject), await lockLimit(tx, rule, subject, now));
     return out;
   };
   const saveLimit = async (tx: Tx, rule: string, subject: string, e: Entry | undefined) => {
@@ -808,13 +818,9 @@ export function createPostgresAuthStore(db: PostgresDatabase, options: PostgresA
       const fixed = FIXED_RULES[rule];
       if (!fixed) throw new Error("Unknown rate rule");
       return limitTransaction(async (tx, now) => {
-        const { rows: [row] } = await (async () => {
-          await tx.query("INSERT INTO filedeck.rate_limits (rule, subject, window_start, count) VALUES ($1, $2, $3, 0) ON CONFLICT DO NOTHING", [rule, subject, now]);
-          return tx.query<{ window_start: string; count: number }>(
-            "SELECT window_start, count FROM filedeck.rate_limits WHERE rule = $1 AND subject = $2 FOR UPDATE", [rule, subject]);
-        })();
-        let start = Number(row!.window_start);
-        let count = row!.count;
+        const row = await lockLimit(tx, rule, subject, now);
+        let start = Number(row.window_start);
+        let count = row.count!;
         if (now - start >= fixed.windowMs) {
           start = now;
           count = 0;

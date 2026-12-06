@@ -729,6 +729,20 @@ test("Postgres auth store: accounts, sessions, challenges and rate limits", {
       await clean();
     });
 
+    await t.test("L2: reserve on one hub races succeed on the other for one name, and no call throws", async () => {
+      // Hub B finds the row of the name while hub A deletes it. A step that inserted and then selected would find no row.
+      for (let round = 0; round < 25; round++) {
+        const name = `ha3-race-${round % 3}`;
+        const results = await Promise.allSettled(Array.from({ length: 8 }, async (_, i) => {
+          const hub = i % 2 ? a : b;
+          const reservation = await hub.limits.reserve(name, `203.0.113.${100 + i}`, "name");
+          if (reservation.ok) await (i % 2 ? b : a).limits.succeed(reservation.id);
+        }));
+        assert.deepEqual(results.filter((r) => r.status === "rejected"), []);
+      }
+      await clean();
+    });
+
     await t.test("API token failures are limited per address on both hubs", async () => {
       for (let i = 0; i < 5; i++) assert.deepEqual(await (i % 2 ? a : b).limits.failToken("203.0.113.80"), { ok: true });
       const blocked = await a.limits.failToken("203.0.113.80");
