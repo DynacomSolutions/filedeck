@@ -32,6 +32,9 @@ pub(crate) fn tab_body(c: &Tcx, kind: Tab, p: &Palette) -> El {
         Tab::Sizes => with_storage_banner(c, p, sizes(c, p)),
         Tab::Pressure => pressure(c, p),
         Tab::Cleanup => with_storage_banner(c, p, cleanup(c, p)),
+        Tab::Jobs => jobs_view(c, p),
+        Tab::Nodes => nodes_view(c, p),
+        Tab::Events => events_view(c, p),
         Tab::Settings => settings(c, p),
     };
     let scroller = col()
@@ -1521,4 +1524,72 @@ fn sharing(c: &Tcx, p: &Palette) -> El {
         }
     }
     card
+}
+
+// ---- the status views of the web app ---------------------------------------------
+
+/// Job status: the same words as the web panel. The desktop runs one kind of job, the fetches
+/// of its own panels, so the list is those.
+fn jobs_view(c: &Tcx, p: &Palette) -> El {
+    let running = c.s.running_jobs();
+    let note = if running > 0 {
+        format!("{running} running: reading files and sizes…")
+    } else {
+        "No jobs running.".to_owned()
+    };
+    col()
+        .key(c.k("view-jobs"))
+        .w_full()
+        .gap(8.0)
+        .child(para(note, BODY, p.muted))
+}
+
+/// Node health: every node of every saved server, with its state.
+fn nodes_view(c: &Tcx, p: &Palette) -> El {
+    let mut list = col().key(c.k("view-nodes")).w_full().gap(8.0);
+    let mut any = false;
+    for server in &c.s.config.servers {
+        let Some(live) = c.s.servers_live.get(&server.id) else {
+            continue;
+        };
+        for n in &live.nodes {
+            any = true;
+            let state = if n.online { "online" } else { "offline" };
+            let detail = [n.os.as_deref(), n.version.as_deref()]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ");
+            list = list.child(
+                card(p)
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(10.0)
+                            .items_center()
+                            .child(dot(if n.online { p.ok } else { p.muted }))
+                            .child(line(&n.name, CELL_BOLD, p.fg).grow(1.0))
+                            .child(line(state, CELL, p.muted)),
+                    )
+                    .child(line(format!("{} · {detail}", server.name), SMALL, p.muted)),
+            );
+        }
+    }
+    if !any {
+        list = list.child(para(
+            "Your account may not open any node, so there is nothing to show.",
+            BODY,
+            p.muted,
+        ));
+    }
+    list
+}
+
+/// Live events. The desktop client has no event stream yet.
+fn events_view(c: &Tcx, p: &Palette) -> El {
+    col().key(c.k("view-events")).w_full().child(para(
+        "The live event stream is not connected in this app yet.",
+        BODY,
+        p.muted,
+    ))
 }

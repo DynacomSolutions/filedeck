@@ -537,7 +537,7 @@ fn views(s: &AppState, p: &Palette, h: f32, two_columns: bool) -> El {
             )
             .hover_fill(if active { p.accent_tint } else { p.surface3 })
             .motion(motion::SNAPPY)
-            .on_press(move |s: &mut AppState| s.set_tab(tab))
+            .on_press(move |s: &mut AppState| s.open_view(tab))
             .child(glyph(
                 mark,
                 15.0,
@@ -546,16 +546,17 @@ fn views(s: &AppState, p: &Palette, h: f32, two_columns: bool) -> El {
             .child(line(label, CELL, p.fg).grow(1.0))
     };
     let mut c = col().key("side-views").w_full().gap(6.0).px(10.0).py(8.0);
-    let all = [
-        pill(Tab::Sizes, "Storage", &icons::DISK),
-        pill(Tab::Pressure, "Disk pressure", &icons::ACTIVITY),
-        pill(Tab::Cleanup, "Cleanup", &icons::TRASH),
-        pill(Tab::Devices, "Devices", &icons::SERVER),
-    ];
+    // the five view buttons, in the order of the web `VIEW_ORDER`
+    let all = Tab::VIEW_ORDER.map(|tab| pill(tab, tab.label(), crate::ui::nav_icon(tab)));
     if two_columns {
         let mut it = all.into_iter();
-        while let (Some(a), Some(b)) = (it.next(), it.next()) {
-            c = c.child(row().w_full().gap(6.0).child(a).child(b));
+        while let Some(a) = it.next() {
+            let mut r = row().w_full().gap(6.0).child(a);
+            // an odd last button takes the whole row
+            if let Some(b) = it.next() {
+                r = r.child(b);
+            }
+            c = c.child(r);
         }
         c
     } else {

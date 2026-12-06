@@ -143,6 +143,8 @@ pub(crate) fn nav_icon(tab: Tab) -> &'static Icon {
         Tab::Sizes => &icons::SIZES,
         Tab::Pressure => &icons::DISK,
         Tab::Cleanup => &icons::TRASH,
+        Tab::Jobs | Tab::Events => &icons::ACTIVITY,
+        Tab::Nodes => &icons::SERVER,
         Tab::Settings => &icons::SETTINGS,
     }
 }
@@ -350,22 +352,37 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     }
 
     if wide {
+        // the file panels take what the sidebar and the Jobs panel leave
+        let jobs_w = if s.jobs_open {
+            theme::JOBS_PANEL_WIDTH + 1.0
+        } else {
+            0.0
+        };
+        let files_w = (window_width - sidebar::width(s, window_width) - jobs_w).max(0.0);
         let work = col()
             .grow(1.0)
             .min_w(0.0)
             .h_full()
             .pb(bottom.max(keyboard))
             .child(header(s, &p, top));
-        let work = with_update_banner(work, s, &p)
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .w_full()
+        let work = with_update_banner(work, s, &p).child(
+            row()
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+                .child(
+                    if window_width > 0.0 {
+                        col().w(files_w).max_w(files_w).shrink()
+                    } else {
+                        col().grow(1.0)
+                    }
+                    .min_w(0.0)
+                    .h_full()
                     .padding(theme::GUTTER)
                     .child(workspace(s, &p, &s.ws.root, &suffix, false)),
-            )
-            .child(jobs_card(s, &p));
+                )
+                .child(jobs_panel(s, &p)),
+        );
         let mut root = row()
             .key("app-root")
             .w_full()
@@ -402,7 +419,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         if let Some(note) = phone_note(s, &p) {
             page = page.child(note);
         }
-        page = page.child(jobs_card(s, &p)).pb(bottom.max(keyboard));
+        page = page.child(jobs_panel(s, &p)).pb(bottom.max(keyboard));
         let mut root = row()
             .key("app-root")
             .w_full()
@@ -615,43 +632,90 @@ fn header(s: &AppState, p: &Palette, top: f32) -> El {
 
 /// The Jobs button. It shows the activity of the fetches that run.
 fn jobs_btn(s: &AppState, p: &Palette) -> El {
-    let busy = s.any_busy();
-    pill_btn("hdr-jobs", "Jobs", &icons::ACTIVITY, s.jobs_open || busy, p)
+    let running = s.running_jobs();
+    let label = if running > 0 {
+        format!("Jobs {running}")
+    } else {
+        "Jobs".to_owned()
+    };
+    pill_btn("hdr-jobs", &label, &icons::ACTIVITY, s.jobs_open, p)
         .on_press(|s: &mut AppState| s.jobs_open = !s.jobs_open)
 }
 
-/// The card that the Jobs button opens, at the bottom of the page.
-fn jobs_card(s: &AppState, p: &Palette) -> El {
+/// The panel that the Jobs button opens: the web `aside.jobs-panel`, 20 rem wide on the right
+/// beside the file panels, under the header. On a phone it fills the width under the top bar.
+fn jobs_panel(s: &AppState, p: &Palette) -> El {
     if !s.jobs_open {
         return el();
     }
-    let line_text = if s.any_busy() {
-        "Reading files and sizes…".to_owned()
+    let running = s.running_jobs();
+    let count = if running > 0 {
+        format!("{running} running")
     } else {
-        "No jobs are running.".to_owned()
+        "idle".to_owned()
     };
-    row()
+    let body = if running > 0 {
+        "Reading files and sizes…"
+    } else {
+        "No jobs running."
+    };
+    let panel = col()
         .key("jobs-card")
-        .w_full()
-        .px(16.0)
-        .py(10.0)
-        .gap(10.0)
-        .items_center()
-        .fill(p.surface2)
-        .child(glyph(&icons::ACTIVITY, 16.0, p.muted))
-        .child(para(line_text, CELL, p.fg).grow(1.0).shrink())
+        .h_full()
+        .min_h(0.0)
+        .fill(p.surface)
         .child(
-            tool(
-                "btn-jobs-close",
-                "Close",
-                Some(&icons::CLOSE),
-                false,
-                28.0,
-                false,
-                p,
-            )
-            .on_press(|s: &mut AppState| s.jobs_open = false),
+            row()
+                .w_full()
+                .px(16.0)
+                .py(10.0)
+                .gap(10.0)
+                .items_center()
+                .fill(p.surface2)
+                .child(text("Jobs").font(CELL_BOLD).color(p.fg))
+                .child(para(count, CELL, p.muted).grow(1.0).shrink())
+                .child(
+                    tool(
+                        "btn-jobs-close",
+                        "Close",
+                        Some(&icons::CLOSE),
+                        false,
+                        28.0,
+                        false,
+                        p,
+                    )
+                    .on_press(|s: &mut AppState| s.jobs_open = false),
+                ),
         )
+        .child(
+            col()
+                .w_full()
+                .px(16.0)
+                .py(10.0)
+                .gap(8.0)
+                .child(
+                    button(
+                        "btn-jobs-status",
+                        "Open jobs and status",
+                        Kind::Secondary,
+                        p,
+                    )
+                    .on_press(|s: &mut AppState| {
+                        s.jobs_open = false;
+                        s.open_view(Tab::Jobs);
+                    }),
+                )
+                .child(para(body, CELL, p.muted)),
+        );
+    if s.is_mobile() || cfg!(any(target_os = "android", target_os = "ios")) {
+        panel.w_full()
+    } else {
+        row()
+            .h_full()
+            .min_h(0.0)
+            .child(el().w(1.0).h_full().fill(p.border))
+            .child(panel.w(theme::JOBS_PANEL_WIDTH))
+    }
 }
 
 // ---- the phone chrome --------------------------------------------------------

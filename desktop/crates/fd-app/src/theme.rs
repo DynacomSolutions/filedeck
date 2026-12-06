@@ -119,6 +119,8 @@ pub const RADIUS_BTN: f32 = 6.0;
 pub const WIDE_BREAKPOINT: f32 = 720.0;
 /// Sidebar width. The web sidebar is 15 rem.
 pub const SIDEBAR_WIDTH: f32 = 240.0;
+/// Width of the Jobs panel: 20 rem (`.jobs-panel` flex-basis in web/src/styles.css).
+pub const JOBS_PANEL_WIDTH: f32 = 320.0;
 /// The fixed header above the panels (`.site-header__inner`).
 pub const HEADER_H: f32 = 52.0;
 /// The gutter around the panels (`.main` padding).

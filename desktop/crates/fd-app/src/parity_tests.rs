@@ -314,8 +314,11 @@ fn the_sidebar_lists_this_device_and_every_server_with_its_nodes() {
         "tree-node-server-1-node-b",
         "btn-add-server-side",
         "tab-sizes",
+        "tab-jobs",
         "tab-pressure",
-        "tab-cleanup",
+        "tab-nodes",
+        "tab-events",
+        "tree-trash",
         "tab-settings",
     ] {
         assert!(rt.find(key).is_some(), "{key} missing");
@@ -638,7 +641,10 @@ fn a_phone_has_a_top_bar_a_drawer_and_no_bottom_bar() {
         [
             "Browse",
             "Storage",
+            "Job status",
             "Disk pressure",
+            "Node health",
+            "Live events",
             "Cleanup",
             "Devices",
             "Settings"
@@ -650,9 +656,10 @@ fn a_phone_has_a_top_bar_a_drawer_and_no_bottom_bar() {
     assert!(rt.find("drawer").is_some());
     for key in [
         "tab-sizes",
+        "tab-jobs",
         "tab-pressure",
-        "tab-cleanup",
-        "tab-devices",
+        "tab-nodes",
+        "tab-events",
         "tab-settings",
         "theme-dark",
     ] {
@@ -1828,4 +1835,136 @@ fn the_empty_folder_notes_are_short_and_honest() {
         all.iter().any(|t| t.starts_with("No visible items")),
         "{all:?}"
     );
+}
+
+// ---- views and the Jobs panel match the web app --------------------------------------------
+
+fn web_file(name: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../web/src")
+        .join(name);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// The kinds of the web `VIEW_ORDER` and the title of each, read from web/src/ViewPanel.tsx.
+fn web_views() -> Vec<(String, String)> {
+    let src = web_file("ViewPanel.tsx");
+    let order = src
+        .split("export const VIEW_ORDER = [")
+        .nth(1)
+        .and_then(|t| t.split(']').next())
+        .expect("VIEW_ORDER in ViewPanel.tsx");
+    order
+        .split(',')
+        .map(|k| k.trim().trim_matches('"').to_owned())
+        .filter(|k| !k.is_empty())
+        .map(|kind| {
+            let after = src
+                .split(&format!("  {kind}: {{ title: \""))
+                .nth(1)
+                .unwrap_or_else(|| panic!("title of {kind}"));
+            let title = after.split('"').next().unwrap_or_default().to_owned();
+            (kind, title)
+        })
+        .collect()
+}
+
+#[test]
+fn the_view_buttons_have_the_order_and_names_of_the_web_app() {
+    let web = web_views();
+    assert_eq!(web.len(), 5, "{web:?}");
+    let desktop: Vec<(String, String)> = Tab::VIEW_ORDER
+        .iter()
+        .map(|t| {
+            (
+                t.key().trim_start_matches("tab-").to_owned(),
+                t.label().to_owned(),
+            )
+        })
+        .collect();
+    let web_kind = |k: &str| -> String {
+        match k {
+            "storage" => "sizes",
+            "disk" => "pressure",
+            other => other,
+        }
+        .to_owned()
+    };
+    let web: Vec<(String, String)> = web.into_iter().map(|(k, t)| (web_kind(&k), t)).collect();
+    assert_eq!(desktop, web);
+}
+
+#[test]
+fn the_jobs_panel_is_as_wide_as_the_web_one() {
+    let css = web_file("styles.css");
+    let rem: f32 = css
+        .split(".jobs-panel{display:none;flex:0 0 ")
+        .nth(1)
+        .and_then(|t| t.split("rem").next())
+        .and_then(|n| n.parse().ok())
+        .expect("the .jobs-panel width");
+    assert_eq!(crate::theme::JOBS_PANEL_WIDTH, rem * 16.0);
+}
+
+#[test]
+fn jobs_open_in_a_right_panel_under_the_header_and_not_at_the_bottom() {
+    let home = scratch("jobs-panel");
+    let mut rt = run(state(&home), (1280.0, 800.0));
+    assert!(
+        rt.find("jobs-card").is_none(),
+        "closed at the start, as on the web"
+    );
+    tap(&mut rt, "hdr-jobs");
+    for _ in 0..90 {
+        rt.frame(1.0 / 60.0);
+    }
+    let r = rect(&rt, "jobs-card");
+    assert_eq!(r[0] + r[2], 1280.0, "against the right edge: {r:?}");
+    assert_eq!(r[2], crate::theme::JOBS_PANEL_WIDTH);
+    assert!(r[1] >= HEADER_H, "under the header: {r:?}");
+    assert!(
+        r[3] > 400.0,
+        "the full height, not a strip at the bottom: {r:?}"
+    );
+    assert!(
+        rect(&rt, "side-views")[0] < r[0],
+        "the sidebar stays on the left"
+    );
+    tap(&mut rt, "btn-jobs-close");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("jobs-card").is_none());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_view_button_opens_a_panel_beside_the_active_one_and_a_second_press_focuses_it() {
+    let home = scratch("open-view");
+    let mut s = state(&home);
+    s.set_tab(Tab::Browse);
+    let mut rt = run(s, (1280.0, 800.0));
+    let first = rt.state.ws.focus;
+    tap(&mut rt, "tab-jobs");
+    assert_eq!(
+        rt.state.ws.panels.len(),
+        2,
+        "a new panel, not a replaced tab"
+    );
+    assert_eq!(
+        rt.state
+            .ws
+            .panel(first)
+            .and_then(|p| p.active_tab())
+            .map(|t| t.kind),
+        Some(Tab::Browse)
+    );
+    assert_eq!(rt.state.tab(), Tab::Jobs);
+    rt.frame(1.0 / 60.0);
+    let files = rect(&rt, "side-views");
+    assert!(files[0] < 400.0);
+    // press Browse's panel then the button again: no third panel
+    rt.state.ws.focus_panel(first);
+    tap(&mut rt, "tab-jobs");
+    assert_eq!(rt.state.ws.panels.len(), 2);
+    assert_eq!(rt.state.tab(), Tab::Jobs);
+    let _ = std::fs::remove_dir_all(&home);
 }
