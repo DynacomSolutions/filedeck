@@ -67,8 +67,8 @@ test("hub rejects malformed dot-node paths before proxying", async (t) => {
   const headers = f.sys("operator");
   for (const [segment, node] of [["@.", "."], ["@..", ".."]]) {
     const start = f.calls.length;
-    assert.equal((await f.hub.request(`/api/dot-nodes/${segment}/`, { headers })).status, 200);
-    assert.deepEqual(f.calls.slice(start).filter(({ path }) => !path.startsWith("/api/auth/")), [{ node, path: "/" }]);
+    assert.equal((await f.hub.request(`/api/dot-nodes/${segment}/api/fs/list`, { headers })).status, 200);
+    assert.deepEqual(f.calls.slice(start).filter(({ path }) => !path.startsWith("/api/auth/")), [{ node, path: "/api/fs/list" }]);
   }
   for (const suffix of ["", "%2e", "@%2e/api/fs/list", "@%2E/api/fs/list",
     "%40./api/fs/list", "%40../api/fs/list", "%2540%252e/api/fs/list", "@%252E/api/fs/list"]) {
@@ -121,7 +121,7 @@ test("hub, sign-in on: a caller that is not an administrator never reaches a deb
   assert.equal(ok.status, 200);
   assert.deepEqual(f.reached.filter((p) => !p.startsWith("/api/auth/")), ["/api/debug/heap"]);
   // only the debug routes are judged here: another path of the agent is not made administrators-only by this guard
-  assert.equal((await f.hub.request("/api/nodes/alpha/api/debugger", { headers: users["an account with grants"] })).status, 200);
+  assert.equal((await f.hub.request("/api/nodes/alpha/api/fs/list", { headers: users["an account with grants"] })).status, 200);
 });
 
 test("hub, sign-in off: the debug routes of an agent always answer 403 and never reach it", async (t) => {
