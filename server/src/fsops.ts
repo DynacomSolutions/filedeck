@@ -96,12 +96,12 @@ export function tempName(name: string, suffix: string): string {
   return `.${clipName(name, NAME_MAX - 1 - Buffer.byteLength(suffix))}${suffix}`;
 }
 
-async function toEntry(root: string, parentVirtual: string, parentReal: string, name: string): Promise<Entry | null> {
+async function toEntry(root: string, parentVirtual: string, parentReal: string, name: string, virtualPath?: string): Promise<Entry | null> {
   try {
     const st = await fs.lstat(path.join(parentReal, name));
     const e: Entry = {
       name,
-      path: virtualJoin(parentVirtual, name),
+      path: virtualPath ?? virtualJoin(parentVirtual, name),
       type: kind(st),
       size: st.size,
       mtime: st.mtimeMs,
@@ -328,7 +328,10 @@ export async function stat(root: string, p: string) {
   const r = resolveWrite(root, p); // lstat semantics for the final component
   assertNotReserved(r.virtual);
   const parent = path.posix.dirname(r.virtual);
-  const e = await toEntry(root, parent, path.dirname(r.real), path.basename(r.real));
+  const name = path.basename(r.real);
+  const e = name
+    ? await toEntry(root, parent, path.dirname(r.real), name)
+    : await toEntry(root, parent, r.real, r.virtual, r.virtual);
   if (!e) throw new FsError(404, "not found");
   if (r.virtual === "/") e.path = "/";
   return e;
