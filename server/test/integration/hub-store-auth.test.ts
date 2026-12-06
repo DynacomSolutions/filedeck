@@ -8,6 +8,8 @@ import { keyFingerprint } from "../../src/auth/sshkey.ts";
 import { loadPostgresConnection } from "../../src/config.ts";
 import type { AccountMutation, AuthChange, HubAuthStore, SignInProof } from "../../src/hub-store/auth.ts";
 import { AuthChangeReader } from "../../src/hub-store/auth-changes.ts";
+import { AUTH_LOCK_TIMEOUT_MS } from "../../src/hub-store/postgres-auth.ts";
+import { AUTH_CHANGE_LOCK } from "../../src/hub-store/schema.ts";
 import { migrateHubStore } from "../../src/hub-store/migrate.ts";
 import { createPostgresAuthStore, type PostgresAuthOptions } from "../../src/hub-store/postgres-auth-store.ts";
 import { createPostgresDatabase, openPostgresRuntime, type PostgresDatabase } from "../../src/hub-store/postgres.ts";
@@ -291,6 +293,33 @@ test("Postgres auth store: accounts, sessions, challenges and rate limits", {
       await clean();
     });
 
+    await t.test("L4: a lookup whose touch loses to a concurrent revoke does not return the old row", async () => {
+      const caller = await admin();
+      await create(a, caller, "ha3-race");
+      const raw = (await a.sessions.issue({ kind: "virt", name: "ha3-race", epoch: 0, method: "password", passwordHash: hash("one") }))!;
+      const key = sessionKey(raw);
+      // The touch is due. Another transaction deletes the row and holds the lock while the lookup has its snapshot.
+      await migrator.query("UPDATE filedeck.sessions SET last_used = last_used - 90000, created = created - 90000 WHERE id = $1", [key]);
+      let lookup!: Promise<unknown>;
+      await migrator.transaction(async (tx) => {
+        await tx.query("DELETE FROM filedeck.sessions WHERE id = $1", [key]);
+        lookup = b.sessions.lookup(raw, { touch: true });
+        await delay(500);
+      });
+      assert.equal(await lookup, undefined);
+      // The same for touch().
+      const again = (await a.sessions.issue({ kind: "virt", name: "ha3-race", epoch: 0, method: "password", passwordHash: hash("one") }))!;
+      await migrator.query("UPDATE filedeck.sessions SET last_used = last_used - 90000, created = created - 90000 WHERE id = $1", [sessionKey(again)]);
+      let touch!: Promise<boolean>;
+      await migrator.transaction(async (tx) => {
+        await tx.query("DELETE FROM filedeck.sessions WHERE id = $1", [sessionKey(again)]);
+        touch = b.sessions.touch(again);
+        await delay(500);
+      });
+      assert.equal(await touch, false);
+      await clean();
+    });
+
     await t.test("sessions report their sign-in method, list, count and end by public ID", async () => {
       const caller = await admin();
       await create(a, caller, "ha3-info");
@@ -546,6 +575,26 @@ test("Postgres auth store: accounts, sessions, challenges and rate limits", {
       await clean();
     });
 
+    await t.test("L6: a held change lock makes an auth write fail closed after the lock timeout and does not issue a session", async () => {
+      const caller = await admin();
+      await create(a, caller, "ha3-lock");
+      let issue!: Promise<unknown>;
+      let waited = 0;
+      await migrator.transaction(async (tx) => {
+        await tx.query("SELECT pg_advisory_xact_lock($1::bigint)", [AUTH_CHANGE_LOCK]);
+        const started = Date.now();
+        issue = assert.rejects(async () => b.sessions.issue({ kind: "virt", name: "ha3-lock", epoch: 0, method: "password", passwordHash: hash("one") }, "203.0.113.90"))
+          .then(() => { waited = Date.now() - started; });
+        await delay(AUTH_LOCK_TIMEOUT_MS + 1500);
+      });
+      await issue;
+      assert.ok(waited >= AUTH_LOCK_TIMEOUT_MS - 200 && waited < AUTH_LOCK_TIMEOUT_MS + 1400, `waited ${waited} ms`);
+      assert.equal(Number((await migrator.query("SELECT count(*) AS n FROM filedeck.sessions WHERE name = 'ha3-lock'")).rows[0]!.n), 0);
+      // The lock is free again, so the write works.
+      assert.ok(await b.sessions.issue({ kind: "virt", name: "ha3-lock", epoch: 0, method: "password", passwordHash: hash("one") }, "203.0.113.90"));
+      await clean();
+    });
+
     await t.test("requirement 9: a challenge is consumed once across hubs, before the signature is checked", async () => {
       const challenge = await a.challenges.issue("ha3-chal", "ha3-addr");
       assert.equal(challenge.length, 32);
@@ -699,6 +748,35 @@ test("Postgres auth store: accounts, sessions, challenges and rate limits", {
       assert.ok(Number(rows[0]!.n) <= 10_000);
       const kept = await migrator.query("SELECT 1 FROM filedeck.rate_limits WHERE rule = 'name' AND subject = 'ha3-cap-trigger'");
       assert.equal(kept.rowCount, 1, "the newest key stays");
+      await clean();
+    });
+
+    await t.test("L2: reserve on one hub races succeed on the other for one name, and no call throws", async () => {
+      // Hub B finds the row of the name while hub A deletes it. A step that inserted and then selected would find no row.
+      for (let round = 0; round < 25; round++) {
+        const name = `ha3-race-${round % 3}`;
+        const results = await Promise.allSettled(Array.from({ length: 8 }, async (_, i) => {
+          const hub = i % 2 ? a : b;
+          const reservation = await hub.limits.reserve(name, `203.0.113.${100 + i}`, "name");
+          if (reservation.ok) await (i % 2 ? b : a).limits.succeed(reservation.id);
+        }));
+        assert.deepEqual(results.filter((r) => r.status === "rejected"), []);
+      }
+      await clean();
+    });
+
+    await t.test("L7: two hubs reserve with more than 10,000 keys and the pruning never deadlocks", async () => {
+      await migrator.query(`
+        INSERT INTO filedeck.rate_limits (rule, subject, window_start, count)
+        SELECT 'name', 'ha3-bulk-' || g, 1, 0 FROM generate_series(1, 10200) g ON CONFLICT DO NOTHING
+      `);
+      for (let round = 0; round < 5; round++) {
+        const results = await Promise.allSettled(Array.from({ length: 10 }, (_, i) =>
+          (i % 2 ? a : b).limits.reserve(`ha3-prune-${round}-${i}`, `203.0.113.${120 + i}`, "name")));
+        assert.deepEqual(results.filter((r) => r.status === "rejected"), []);
+      }
+      const { rows } = await migrator.query("SELECT count(*) AS n FROM filedeck.rate_limits WHERE rule = ANY($1::text[])", [["name", "tailnet", "address", "token"]]);
+      assert.ok(Number(rows[0]!.n) <= 10_000, "the pruning kept the key count under the cap");
       await clean();
     });
 
