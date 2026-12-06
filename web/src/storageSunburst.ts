@@ -161,7 +161,7 @@ export type Paint = { kind: "tone"; opacity: number } | { kind: "fill"; fill: st
  * throughput. What is not attributed (or has no IO sample in a pressure view) is a crosshatch, and what the account has no access to is stripes.
  */
 export function slicePaint(slice: Slice, mode: StorageMode, maximums: RingMaximums, theme: Mode): Paint {
-  if (slice.level === "node") return { kind: "tone", opacity: nodeTone(slice.nodeIndex) };
+  if (slice.level === "node") return { kind: "tone", opacity: nodeTone(slice.nodeIndex, theme) };
   if (slice.group?.restricted || slice.drive?.restricted) return { kind: "stripes" };
   if (slice.group?.unattributed) return { kind: "hatch" };
   const base = nodeColour(slice.colourIndex, theme);

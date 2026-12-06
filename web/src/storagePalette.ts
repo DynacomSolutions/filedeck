@@ -13,7 +13,7 @@
  */
 export type Mode = "light" | "dark";
 
-export const LIGHT = ["#0072B2", "#E69F00", "#009E73", "#CC79A7", "#56B4E9", "#D55E00", "#6A51A3", "#8A6D3B"] as const;
+export const LIGHT = ["#0072B2", "#BF8400", "#009E73", "#CC79A7", "#4999C6", "#D55E00", "#6A51A3", "#8A6D3B"] as const;
 export const DARK = ["#56B4E9", "#F5B841", "#2FBF9B", "#E59BC4", "#8FD0F5", "#F07F3C", "#B39DDB", "#C9A66B"] as const;
 
 const GOLDEN_ANGLE = 137.508;
@@ -57,8 +57,19 @@ export const HEADLAMP = {
   light: { page: "#ffffff", paper: "#ffffff", text: "rgba(0,0,0,0.87)", textSecondary: "rgba(0,0,0,0.6)", textDisabled: "rgba(0,0,0,0.38)", border: "rgba(0,0,0,0.24)", divider: "rgba(0,0,0,0.12)", track: "rgba(0,0,0,0.08)", selected: "rgba(0,0,0,0.08)" },
 } as const;
 
-/** The opacity of a node arc: two tones in turn, so neighbours stay apart (NodeRing.tsx, `nodeTone`). */
-export const nodeTone = (index: number): number => (index % 2 === 0 ? 0.2 : 0.34);
+/** Alternate the node tones so adjacent nodes stay distinct. */
+export const nodeTone = (index: number, mode: Mode): number =>
+  index % 2 === 0 ? 0.42 : mode === "dark" ? 0.34 : 0.54;
+
+/** Find the first integer mix with 3:1 contrast. The upper bound must pass. */
+function visibleMix(from: string, to: string, surface: string, low: number, high: number): number {
+  while (high - low > 1) {
+    const middle = Math.floor((low + high) / 2);
+    if (contrast(mix(from, to, middle), surface) >= 3) high = middle;
+    else low = middle;
+  }
+  return high;
+}
 
 /** The hue of the n-th key (sorted keys, as the dashboard numbers its categories). */
 export function nodeColour(index: number, mode: Mode): string {
@@ -67,7 +78,11 @@ export function nodeColour(index: number, mode: Mode): string {
   const n = index - base.length;
   const hue = (n * GOLDEN_ANGLE + 20) % 360;
   const lightness = mode === "dark" ? [66, 78, 56][n % 3]! : [42, 56, 34][n % 3]!;
-  return hslToHex(hue, 0.62, lightness / 100);
+  const colour = hslToHex(hue, 0.62, lightness / 100);
+  const surface = SURFACE[mode];
+  if (contrast(colour, surface) >= 3) return colour;
+  const ink = mode === "light" ? "#000000" : "#ffffff";
+  return mix(colour, ink, visibleMix(colour, ink, surface, 0, 100));
 }
 
 /** A shade of a node's hue for the n-th child: it moves away from the surface (darker in light mode, lighter in dark mode). */
@@ -77,11 +92,20 @@ export function childShade(base: string, index: number, mode: Mode): string {
 }
 
 /**
- * Pressure bands, from the least to the most: the node's own hue mixed 35, 55, 78 and 100 percent into the surface, so a node keeps its
- * hue in the read and write views and a paler part has less throughput.
+ * Keep the original pressure bands where they reach 3:1. Space weaker bands between the contrast floor and the first passing band.
  */
+const PRESSURE_STRENGTHS = [35, 55, 78, 100] as const;
 export function pressureColour(hue: string, band: number, mode: Mode): string {
-  return mix(SURFACE[mode], hue, [35, 55, 78, 100][Math.max(0, Math.min(3, band))]!);
+  const surface = SURFACE[mode];
+  const index = Math.max(0, Math.min(PRESSURE_STRENGTHS.length - 1, band));
+  const strength = PRESSURE_STRENGTHS[index]!;
+  const fill = mix(surface, hue, strength);
+  if (contrast(fill, surface) >= 3) return fill;
+  const firstVisible = PRESSURE_STRENGTHS.findIndex((step) => contrast(mix(surface, hue, step), surface) >= 3);
+  if (firstVisible < 0) return fill;
+  const limit = PRESSURE_STRENGTHS[firstVisible]!;
+  const floor = visibleMix(surface, hue, surface, strength, limit);
+  return mix(surface, hue, floor + (limit - floor) * index / firstVisible);
 }
 
 const channel = (v: number) => {

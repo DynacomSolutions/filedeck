@@ -1,9 +1,9 @@
-import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
+import { useId, useRef, useState, useSyncExternalStore, type KeyboardEvent } from "react";
 import useSWR from "swr";
 import { ArrowLeft, FolderOpen, HardDrive } from "lucide-react";
 import { BACKGROUND_HEADER, fmtDate, fmtSize } from "./api";
 import { RADIUS, ringMaximums, ringScale, scanningLabel, scanningWord, sliceHasPartialIO, sliceLabel, slicePaint, slicePath, sliceValue, storageModes, storageRefreshMs, storageRings, storageSlices, type Paint, type Slice, type StorageMode, type StorageView } from "./storageSunburst";
-import { nodeTone, type Mode } from "./storagePalette";
+import type { Mode } from "./storagePalette";
 import type { GroupsResult, IOPressure, Statistics } from "../../server/src/group-types";
 import "./storageSunburst.css";
 
@@ -64,20 +64,6 @@ async function fetchStorage(url: string): Promise<GroupsResult | null> {
   return value;
 }
 
-/** The width of an element in pixels (the chart draws its labels larger when the panel is narrow). */
-function useWidth() {
-  const ref = useRef<HTMLDivElement>(null);
-  const [width, setWidth] = useState(0);
-  useEffect(() => {
-    const element = ref.current;
-    if (!element) return;
-    const watch = new ResizeObserver(() => setWidth(element.clientWidth));
-    watch.observe(element);
-    return () => watch.disconnect();
-  }, []);
-  return [ref, width] as const;
-}
-
 const clipText = (text: string, max: number): string => (text.length > max ? `${text.slice(0, max - 1)}\u2026` : text);
 
 /** The font size that keeps a centre text inside the hole (geometry.ts: `fitCentreText`, simplified): at most `size`, narrower for a long text. */
@@ -95,9 +81,54 @@ const percent = (share: number): string => {
 };
 
 /** The mark of a legend row: it matches the arc it names (LegendSwatch.tsx of the dashboard). */
-function Swatch({ paint, tone }: { paint: Paint; tone?: number }) {
+function Swatch({ paint }: { paint: Paint }) {
   return <i aria-hidden="true" className={`storage-swatch storage-swatch-${paint.kind}`}
-    style={paint.kind === "fill" ? { background: paint.fill } : paint.kind === "tone" ? { ["--tone" as string]: tone ?? paint.opacity } : undefined} />;
+    style={paint.kind === "fill" ? { background: paint.fill } : paint.kind === "tone" ? { ["--tone" as string]: paint.opacity } : undefined} />;
+}
+
+function moveStorageFocus(event: KeyboardEvent<SVGPathElement | HTMLButtonElement>) {
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  const { currentTarget, key } = event;
+  const items = Array.from(currentTarget.closest(".storage-wheel, .storage-key")!
+    .querySelectorAll<SVGPathElement | HTMLButtonElement>(".storage-mark, .storage-key button"));
+  const index = items.indexOf(currentTarget);
+  let next: number;
+  switch (key) {
+    case "ArrowRight": case "ArrowDown": next = (index + 1) % items.length; break;
+    case "ArrowLeft": case "ArrowUp": next = (index + items.length - 1) % items.length; break;
+    case "Home": next = 0; break;
+    case "End": next = items.length - 1; break;
+    default: return;
+  }
+  event.preventDefault();
+  event.stopPropagation();
+  items[next]?.focus();
+}
+
+function StorageTable({ slices, total, mode }: { slices: Slice[]; total: number; mode: StorageMode }) {
+  return <table className="storage-data-table">
+    <caption>Grouped storage data</caption>
+    <thead>
+      <tr>
+        <th scope="col">Name</th>
+        <th scope="col">Size</th>
+        <th scope="col">Share</th>
+        {mode !== "size" && <th scope="col">{labels[mode]}</th>}
+      </tr>
+    </thead>
+    <tbody>
+      {slices.map((slice) => {
+        const flags = dataState(slice, mode);
+        const value = sliceValue(slice, mode);
+        return <tr key={slice.id}>
+          <th scope="row">{slice.description}{flags.length > 0 && <small>{flags.join(" · ")}</small>}</th>
+          <td>{fmtSize(slice.bytes)}</td>
+          <td>{percent(slice.bytes / total)}</td>
+          {mode !== "size" && <td>{value === null ? "Unavailable" : format(value, mode)}</td>}
+        </tr>;
+      })}
+    </tbody>
+  </table>;
 }
 
 function PressureStats({ pressure }: { pressure: IOPressure }) {
@@ -179,28 +210,27 @@ export function StorageSunburst({ view, update, openFolder }: {
 }) {
   const { mode, selected, node } = view;
   const theme = useTheme();
-  const [plot] = useWidth();
+  const [showTable, setShowTable] = useState(false);
   const [hover, setHover] = useState<string | null>(null);
+  const [chartFocus, setChartFocus] = useState<string | null>(null);
+  const [legendFocus, setLegendFocus] = useState<string | null>(null);
   const setSelected = (selected: string) => update({ selected });
   const id = useId();
   const url = node ? `/api/groups?${new URLSearchParams({ node })}` : "/api/groups";
   const { data, error, isLoading } = useSWR<GroupsResult | null, Error>(url, fetchStorage, { refreshInterval: storageRefreshMs, shouldRetryOnError: false });
   const { slices, total } = storageSlices(data?.nodes ?? []);
   const marked = slices.filter((slice) => slice.bytes > 0);
+  const visibleFocus = (id: string | null) =>
+    marked.find((slice) => slice.id === id)?.id ?? marked.find((slice) => slice.id === selected)?.id ?? marked[0]?.id;
+  const chartTabStop = visibleFocus(chartFocus);
+  const legendTabStop = visibleFocus(legendFocus);
   const emptyNodes = slices.filter((slice) => slice.level === "node" && !slice.bytes);
   const focus = slices.find((slice) => slice.id === selected) ?? slices.find((s) => s.level === "drive") ?? slices[0];
   const maximums = ringMaximums(marked, mode);
   const current = data && ioMessage(data.io);
 
   const byId = new Map(slices.map((slice) => [slice.id, slice]));
-  const driveOf = (slice: Slice) => (slice.level === "drive" ? slice.id : slice.parent);
-  // What the centre shows and what stays bright: the arc under the pointer, else the picked one (NodeRing.tsx: `shown`, `related`)
   const shownSlice = (hover ? byId.get(hover) : undefined) ?? (selected ? byId.get(selected) : undefined);
-  const related = (slice: Slice): boolean => {
-    if (!shownSlice) return true;
-    if (slice.node !== shownSlice.node) return false;
-    return slice.level === "node" || shownSlice.level === "node" || driveOf(slice) === driveOf(shownSlice);
-  };
   const S = ringScale;
   const hatchStep = 3.4 * S;
   const centreLabel = shownSlice ? clipText(shownSlice.label, 22) : "Storage";
@@ -219,6 +249,10 @@ export function StorageSunburst({ view, update, openFolder }: {
           <span className="storage-toggle-short" aria-hidden="true">{shortLabels[choice]}</span>
         </button>)}
       </div>
+      {marked.length > 0 && <button type="button" className="storage-table-switch" role="switch" aria-checked={showTable} onClick={() => setShowTable(!showTable)}>
+        <span aria-hidden="true" />
+        Show as table
+      </button>}
       {mode !== "size" && current && <p className="storage-warning" role="status">{current}</p>}
     </div>
     {isLoading && <p className="storage-message" role="status">Loading storage data…</p>}
@@ -226,11 +260,11 @@ export function StorageSunburst({ view, update, openFolder }: {
     {error && <p className="storage-message" role="status">{error.message}</p>}
     {!!data?.unavailable.length && <p className="storage-warning" role="status">Unavailable nodes: {data.unavailable.join(", ")}</p>}
     {data && <div className="storage-layout">
-      <div className="storage-plot" ref={plot}>
-        {marked.length > 0 ? <>
+      <div className="storage-plot">
+        {marked.length > 0 ? showTable ? <StorageTable slices={marked} total={total} mode={mode} /> : <>
           <svg className="storage-wheel" viewBox="-200 -200 400 400" role="group" aria-labelledby={`${id}-title`} aria-describedby={`${id}-desc`}>
             <title id={`${id}-title`}>Grouped storage sunburst</title>
-            <desc id={`${id}-desc`}>Rings show nodes, drives and groups from inside out. Segment length represents allocated bytes. Node throughput is the sum for drives with samples.</desc>
+            <desc id={`${id}-desc`}>Rings show nodes, drives and groups from inside out. Segment length represents allocated bytes. Node throughput is the sum for drives with samples. Use the arrow keys to move between slices.</desc>
             <defs>
               {/* the crosshatch of what is not attributed (NodeRing.tsx 37 to 38 and 239 to 240): two sets of thin lines at right angles, turned by 45 degrees */}
               <pattern id={`${id}-hatch`} patternUnits="userSpaceOnUse" width={hatchStep} height={hatchStep} patternTransform="rotate(45)">
@@ -255,18 +289,20 @@ export function StorageSunburst({ view, update, openFolder }: {
               const flags = dataState(slice, mode);
               const name = `${slice.description}, ${fmtSize(slice.bytes)}${mode !== "size" ? `, ${value === null ? "pressure unavailable" : format(value, mode)}` : ""}${flags.length ? `, ${flags.join(", ")}` : ""}`;
               const empty = paint.kind === "hatch" || paint.kind === "stripes";
-              const dim = shownSlice !== undefined && !related(slice);
               return <g key={slice.id}>
-                <path d={d} className={`storage-mark storage-mark-${paint.kind}`} role="button" tabIndex={0}
+                <path d={d} className={`storage-mark storage-mark-${paint.kind}`} role="button" tabIndex={chartTabStop === slice.id ? 0 : -1}
                   {...(paint.kind === "fill" ? { fill: paint.fill } : paint.kind === "tone" ? {} : { fill: `url(#${id}-${paint.kind})` })}
-                  style={{ opacity: dim ? 0.4 : 1, ...(paint.kind === "tone" ? { fillOpacity: paint.opacity } : {}) }}
+                  style={paint.kind === "tone" ? { fillOpacity: paint.opacity } : undefined}
                   strokeWidth={empty ? 0.4 * S : 0.75 * S}
-                  aria-label={name} aria-pressed={selected === slice.id} onClick={() => setSelected(slice.id)}
+                  aria-label={name} aria-pressed={selected === slice.id} data-highlighted={shownSlice?.id === slice.id || undefined}
+                  onClick={() => { setChartFocus(slice.id); setSelected(slice.id); }}
                   onMouseEnter={() => setHover(slice.id)} onMouseLeave={() => setHover(null)}
-                  onFocus={() => setHover(slice.id)} onBlur={() => setHover(null)}
+                  onFocus={() => { setChartFocus(slice.id); setHover(slice.id); }} onBlur={() => setHover(null)}
                   onKeyDown={(event) => {
+                    moveStorageFocus(event);
                     if (event.key === "Enter" || event.key === " ") {
                       event.preventDefault();
+                      event.stopPropagation();
                       setSelected(slice.id);
                     }
                   }}><title>{slice.group?.restricted || slice.drive?.restricted ? `${name}. ${accessNote}` : name}</title></path>
@@ -284,13 +320,16 @@ export function StorageSunburst({ view, update, openFolder }: {
           </svg>
           <div className="storage-legend">
             <ul className="storage-key" aria-label="Legend">
-              {slices.filter((slice) => slice.bytes > 0).map((slice) => {
+              {marked.map((slice) => {
                 const paint = paintOf(slice);
                 const restricted = slice.group?.restricted || slice.drive?.restricted;
-                return <li key={slice.id} className={`storage-key-${slice.level}`} data-dim={shownSlice !== undefined && !related(slice) ? "true" : undefined}>
-                  <button type="button" onClick={() => setSelected(slice.id)} onMouseEnter={() => setHover(slice.id)} onMouseLeave={() => setHover(null)}
-                    onFocus={() => setHover(slice.id)} onBlur={() => setHover(null)} title={restricted ? accessNote : slice.description}>
-                    <Swatch paint={paint} tone={slice.level === "node" ? nodeTone(slice.nodeIndex) : undefined} />
+                return <li key={slice.id} className={`storage-key-${slice.level}`}>
+                  <button type="button" tabIndex={legendTabStop === slice.id ? 0 : -1}
+                    aria-pressed={selected === slice.id} data-highlighted={shownSlice?.id === slice.id || undefined}
+                    onClick={() => setSelected(slice.id)} onMouseEnter={() => setHover(slice.id)} onMouseLeave={() => setHover(null)}
+                    onFocus={() => { setLegendFocus(slice.id); setHover(slice.id); }} onBlur={() => setHover(null)}
+                    onKeyDown={moveStorageFocus} title={restricted ? accessNote : slice.description}>
+                    <Swatch paint={paint} />
                     <span className="storage-key-label">{slice.label}</span>
                     <span className="storage-key-value">{fmtSize(slice.bytes)}</span>
                     <span className="storage-key-share">{percent(total ? slice.bytes / total : 0)}</span>

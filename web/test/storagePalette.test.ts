@@ -1,13 +1,37 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { DARK, LIGHT, NEUTRAL, SURFACE, childShade, contrast, labelInk, mix, nodeColour, pressureColour } from "../src/storagePalette";
+import { DARK, LIGHT, NEUTRAL, SURFACE, childShade, contrast, labelInk, mix, nodeColour, nodeTone, pressureColour } from "../src/storagePalette";
 import { ringMaximums, slicePaint, storageSlices } from "../src/storageSunburst";
 import type { StorageNode } from "../../server/src/group-types";
 
 const modes = ["light", "dark"] as const;
 
-test("the colours are the ones of the headlamp fullscreen dashboards", () => {
-  assert.deepEqual([...LIGHT], ["#0072B2", "#E69F00", "#009E73", "#CC79A7", "#56B4E9", "#D55E00", "#6A51A3", "#8A6D3B"]);
+test("the storage series and node tones reach 3:1 against the chart surface", () => {
+  const theme = readFileSync(new URL("../public/assets/theme.css", import.meta.url), "utf8");
+  const surfaces = [...theme.matchAll(/--surface:\s*(#[0-9a-f]{6});/gi)].map((match) => match[1]!);
+  assert.equal(surfaces.length, 2);
+  for (const mode of modes) {
+    const surface = surfaces[mode === "dark" ? 0 : 1]!;
+    const ink = mode === "dark" ? "#ffffff" : "#000000";
+    const check = (fill: string, context: string) => {
+      const ratio = contrast(fill, surface);
+      assert.ok(ratio >= 3, `${mode} ${context}: ${fill} on ${surface} is ${ratio.toFixed(2)}:1`);
+    };
+    check(NEUTRAL[mode], "neutral");
+    for (let i = 0; i < 2; i++) check(mix(surface, ink, 100 * nodeTone(i, mode)), `node tone ${i}`);
+    // Sample the generated hues at each lightness after the fixed series.
+    for (let index = 0; index < 3 * 360 + LIGHT.length; index++) {
+      const hue = nodeColour(index, mode);
+      check(hue, `series ${index}`);
+      for (let shade = 0; shade < 3; shade++) check(childShade(hue, shade, mode), `series ${index}, shade ${shade}`);
+      for (let band = 0; band < 4; band++) check(pressureColour(hue, band, mode), `series ${index}, band ${band}`);
+    }
+  }
+});
+
+test("the colours retain the headlamp dashboard hues", () => {
+  assert.deepEqual([...LIGHT], ["#0072B2", "#BF8400", "#009E73", "#CC79A7", "#4999C6", "#D55E00", "#6A51A3", "#8A6D3B"]);
   assert.deepEqual([...DARK], ["#56B4E9", "#F5B841", "#2FBF9B", "#E59BC4", "#8FD0F5", "#F07F3C", "#B39DDB", "#C9A66B"]);
   // childShade: the same hue, 0, 14 and 26 percent towards black (light) or white (dark)
   assert.equal(childShade("#0072B2", 0, "light"), "#0072B2");
@@ -60,8 +84,8 @@ test("the paint follows the dashboard's node-first sunburst: node tones, hues by
   const maximums = ringMaximums(slices, "size");
   const paint = (label: string, theme: "light" | "dark" = "light", node = "a") => slicePaint(slices.find((s) => s.label === label && s.node === node)!, "size", maximums, theme);
   // nodes: the text colour at two tones in turn
-  assert.deepEqual(paint("a"), { kind: "tone", opacity: 0.2 });
-  assert.deepEqual(paint("b", "light", "b"), { kind: "tone", opacity: 0.34 });
+  assert.deepEqual(paint("a"), { kind: "tone", opacity: nodeTone(0, "light") });
+  assert.deepEqual(paint("b", "light", "b"), { kind: "tone", opacity: nodeTone(1, "light") });
   // drives: the hue of the sorted key, the same on every node (nvme0 is the first key, nvme1 the second)
   assert.deepEqual(paint("nvme0"), { kind: "fill", fill: LIGHT[0] });
   assert.deepEqual(paint("nvme1"), { kind: "fill", fill: LIGHT[1] });
