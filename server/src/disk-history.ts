@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
+import { openHubSqlite, type SqliteStoreAccess } from "./hub-store/sqlite-fence.ts";
 import { inTransaction } from "./auth/tx.ts";
 import { Deadline } from "./deadline.ts";
 import { DAY, MAX_HISTORY_POINTS, type DiskHistoryConfig } from "./disk-history-types.ts";
@@ -13,10 +14,83 @@ const RUNTIME_PSEUDO_FILESYSTEMS = new Set([
   "tmpfs", "overlay", "nsfs", "shm", "ramfs", "proc", "sysfs", "cgroup", "cgroup2", "devtmpfs", "squashfs",
 ]);
 
-type Capacity = Pick<Mount, "mountpoint" | "device" | "total" | "used" | "free" | "unreachable" | "aliases">;
+type Capacity = Pick<Mount, "mountpoint" | "device" | "total" | "used" | "free" | "unreachable" | "aliases"> &
+  Partial<Pick<Mount, "network" | "fstype" | "runtime">>;
 type Reading = Pick<Capacity, "total" | "used" | "free"> & { time: number; high: number };
 type GaugeReading = Pick<Capacity, "mountpoint" | "device" | "total" | "used"> & { node: string; high: number };
 type NodeSample = { node: string; mounts: Capacity[] };
+
+type Identity = Pick<Mount, "mountpoint" | "device">;
+
+export function overviewHistoryQuery(node: string, mounts: readonly Identity[], since: number, until: number) {
+  const values = mounts.map((_, i) => `(${i}, CAST($${2 * i + 2} AS TEXT), CAST($${2 * i + 3} AS TEXT))`);
+  const first = `$${values.length * 2 + 2}`;
+  const last = `$${values.length * 2 + 3}`;
+  const args = [node, ...mounts.flatMap(({ mountpoint, device }) => [mountpoint, device]), since, until];
+  // The PostgreSQL integration test in PR 458 will check the plan when it lands.
+  const sql = `
+    WITH mounts(idx, mountpoint, device) AS (VALUES ${values.join(", ")}),
+    selected AS MATERIALIZED (
+      SELECT m.idx, (
+        SELECT fs FROM disk_fs_lookup WHERE node = $1 AND mountpoint = m.mountpoint AND device = m.device
+        ORDER BY seen DESC, canonical DESC, fs DESC LIMIT 1
+      ) AS fs FROM mounts AS m
+    )
+    SELECT f.idx, d.time, d.total, d.used, d.free, d.high
+    FROM selected AS f CROSS JOIN disk_hour AS d
+    WHERE d.fs = f.fs AND d.hour = (
+      SELECT hour FROM disk_hour WHERE fs = f.fs AND time < ${first} ORDER BY time DESC LIMIT 1
+    )
+    UNION ALL
+    SELECT f.idx, d.time, d.total, d.used, d.free, d.high
+    FROM selected AS f CROSS JOIN disk_hour AS d
+    WHERE d.fs = f.fs AND d.time BETWEEN ${first} AND ${last}
+    ORDER BY idx, time
+  `;
+  return { sql, bindings: Object.fromEntries(args.map((value, i) => [`$${i + 1}`, value])) };
+}
+
+function lookupRows(source: string) {
+  return `
+    SELECT f.node, f.mountpoint, f.device, f.seen, 1, f.id FROM ${source} AS f
+    UNION
+    SELECT f.node, a.value ->> 'mountpoint', a.value ->> 'device', f.seen, 0, f.id
+    FROM ${source} AS f, json_each(f.aliases) AS a
+  `;
+}
+
+function migrateOverviewLookup(db: DatabaseSync) {
+  const exists = () => db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'disk_fs_lookup'").get();
+  if (exists()) return;
+  inTransaction(db, () => {
+    if (exists()) return;
+    // Triggers keep the lookup current when an older hub writes during a rollout.
+    const updated = lookupRows(`(
+      SELECT new.node AS node, new.mountpoint AS mountpoint, new.device AS device,
+        new.seen AS seen, new.id AS id, new.aliases AS aliases
+    )`);
+    db.exec(`
+      CREATE TABLE disk_fs_lookup (
+        node TEXT NOT NULL, mountpoint TEXT NOT NULL, device TEXT NOT NULL,
+        seen INTEGER NOT NULL, canonical INTEGER NOT NULL, fs INTEGER NOT NULL,
+        PRIMARY KEY (node, mountpoint, device, seen DESC, canonical DESC, fs DESC)
+      ) WITHOUT ROWID;
+      CREATE INDEX disk_fs_lookup_fs ON disk_fs_lookup(fs);
+      INSERT INTO disk_fs_lookup ${lookupRows("disk_fs")};
+      CREATE TRIGGER disk_fs_lookup_insert AFTER INSERT ON disk_fs BEGIN
+        INSERT INTO disk_fs_lookup ${updated};
+      END;
+      CREATE TRIGGER disk_fs_lookup_update AFTER UPDATE OF seen, aliases ON disk_fs
+      WHEN old.seen != new.seen OR old.aliases != new.aliases BEGIN
+        DELETE FROM disk_fs_lookup WHERE fs = old.id;
+        INSERT INTO disk_fs_lookup ${updated};
+      END;
+      CREATE TRIGGER disk_fs_lookup_delete AFTER DELETE ON disk_fs BEGIN
+        DELETE FROM disk_fs_lookup WHERE fs = old.id;
+      END;
+    `);
+  });
+}
 
 export function readCapacities(input: unknown): Capacity[] {
   if (!input || typeof input !== "object" || !("mounts" in input) || !Array.isArray(input.mounts)) throw new Error("invalid mounts answer");
@@ -55,14 +129,34 @@ export function historyRange(q: Record<string, string>, defaultStep: number) {
   return { since, until, step };
 }
 
+function overviewWindows(rows: Reading[], until: number) {
+  const day = until - DAY;
+  const week = until - 7 * DAY;
+  const window = (since: number, step: number, limit: number) => {
+    const points = new Map<number, { time: number; total: number; used: number; free: number }>();
+    let start: Reading | undefined;
+    for (const { time, total, used, free, high } of rows) {
+      if (time <= since) start = { time, total, used, free, high };
+      if (time >= since) points.set(Math.min(limit - 1, Math.floor((time - since) / step)), { time, total, used, free });
+    }
+    const last = rows.at(-1);
+    return { points: [...points.values()], changeBytes: points.size && start && last ? last.used - start.used : null };
+  };
+  return {
+    day: window(day, HOUR, 48),
+    week: window(week, 3 * HOUR, 56),
+    alert: rows.at(-1)?.high === 1 ? "high" as const : null,
+  };
+}
+
 export class DiskHistoryStore {
   private readonly db: DatabaseSync;
 
-  constructor(file: string, private readonly cfg: DiskHistoryConfig) {
-    if (file !== ":memory:") fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    this.db = new DatabaseSync(file);
-    if (file !== ":memory:") fs.chmodSync(file, 0o600);
-    this.db.exec(`
+  constructor(file: string, private readonly cfg: DiskHistoryConfig, access?: SqliteStoreAccess) {
+    if (!access?.readOnly && file !== ":memory:") fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    this.db = openHubSqlite(file, access);
+    if (!access?.readOnly && file !== ":memory:") fs.chmodSync(file, 0o600);
+    if (!access?.readOnly) this.db.exec(`
       PRAGMA busy_timeout = 1000;
       PRAGMA journal_mode = WAL;
       CREATE TABLE IF NOT EXISTS disk_cycle (id INTEGER PRIMARY KEY CHECK (id = 1), time INTEGER NOT NULL);
@@ -84,7 +178,9 @@ export class DiskHistoryStore {
         PRIMARY KEY (fs, hour)
       ) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS disk_hour_time ON disk_hour(time);
+      CREATE INDEX IF NOT EXISTS disk_hour_fs_time ON disk_hour(fs, time);
     `);
+    migrateOverviewLookup(this.db);
   }
 
   close() { this.db.close(); }
@@ -147,6 +243,19 @@ export class DiskHistoryStore {
       ) ORDER BY time DESC LIMIT 1
     `).get(node, m.mountpoint, m.device, m.mountpoint, m.device);
     return row?.high === 1 ? "high" : undefined;
+  }
+
+  overviewHistory(node: string, mount: Identity, until: number) {
+    return this.overviewHistories(node, [mount], until)[0]!;
+  }
+
+  overviewHistories(node: string, mounts: readonly Identity[], until: number) {
+    if (!mounts.length) return [];
+    const { sql, bindings } = overviewHistoryQuery(node, mounts, until - 7 * DAY, until);
+    const rows = this.db.prepare(sql).all(bindings) as unknown as (Reading & { idx: number })[];
+    const grouped = mounts.map((): Reading[] => []);
+    for (const { idx, ...row } of rows) grouped[idx]!.push(row);
+    return grouped.map((group) => overviewWindows(group, until));
   }
 
   history(node: string, mount: string, range: NonNullable<ReturnType<typeof historyRange>>) {

@@ -5,6 +5,7 @@ import path from "node:path";
 import type { MiddlewareHandler } from "hono";
 import { USER_HEADER, type UserClaim } from "./auth/identity.ts";
 import { workerConfig, type Config } from "./config.ts";
+import { DISK_ACCESS_HEADER } from "./disk-history-types.ts";
 import { type AccountResolver, type LocalAccount } from "./local-accounts.ts";
 import { Epochs, MAX_ACCOUNTS, PoolFull, StaleEpoch, type WorkerPool, type WorkerSpec } from "./worker-pool.ts";
 import { WorkerGone } from "./worker-proto.ts";
@@ -67,8 +68,8 @@ export function workerKey(claim: UserClaim): string {
   return `virt:${claim.name}:${hash}`;
 }
 
-/** Request headers the worker never gets: the agent token, the browser's cookies and the signed claim (the gate has used them). */
-const DROP_REQUEST = ["authorization", "cookie", USER_HEADER];
+/** Remove credentials and client copies of the access confirmation before forwarding. */
+const DROP_REQUEST = ["authorization", "cookie", USER_HEADER, DISK_ACCESS_HEADER];
 
 /** Response headers a worker may not set: cookies, the hop-by-hop headers (they are for this connection only) and the pool's job count. */
 const DROP_RESPONSE = new Set(["set-cookie", "connection", "keep-alive", "transfer-encoding", "upgrade", "te", "trailer", JOBS_HEADER]);

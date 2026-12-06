@@ -206,3 +206,13 @@ No view is for administrators only. Every account sees every chart and list: nod
 - The view routes are new paths, so an agent older than the hub answers 404 (or 403) and never an unfiltered answer. The hub shows such a node as unavailable. Roll the agents first, then the hub.
 - An agent with sign-in off has no account whose folders it could check: it refuses a `storageView` claim (403). In a mixed setup (a hub with sign-in on over such agents) administrators are served by the full routes and other accounts see those nodes as unavailable.
 - Any other way to the full routes (a method other than `GET`, a path the hub cannot name) stays refused for an account that is not an administrator. A node that does not exist and a node the account may not use get the same answer (403 no access to this machine) on every status route.
+
+### Sharing tokens
+
+From a signed-in FileDeck tab, open **Share server** or **Share device** and select **Create sharing token**. Use HTTPS. The default lifetime is 24 hours. You can also select one hour or seven days. The share name labels the token. Select **Revoke** next to the token, or use **Manage sharing tokens** on either share page. The hub shows the secret only when it creates it. A scan or copy of the token gives its holder read access until expiry or revocation.
+
+Add the QR code on the receiving device with **Add by QR**. Check the name, URL and expiry. Save the connection. In the web app, select the saved connection to open it. The receiving browser exchanges the token for a protected, read-only cookie. On desktop and mobile, FileDeck sends the token in the `X-Filedeck-Token` header. The web and native apps encrypt saved sharing tokens on the receiving device.
+
+A server token uses the account's current file read access. A device token limits access to the named device. The hub uses the existing `fs-read` scope. It allows node and mount lists, file lists, metadata, file reads and downloads. Sharing tokens permit only these reads, hub information and the web sign-in check. The hub stores only a hash and never forwards the token or browser cookie to the agent. Expiry and revocation prevent new requests. Changing the account's sign-in epoch also ends its sharing tokens.
+
+The token-aware QR format is `filedeck://add?v=2&name=<encoded-name>&url=<encoded-url>&token=<token>&expires=<unix-ms>`. The token field is part of the FileDeck payload. The web URL contains no credential. The web browser uses a fragment for the hand-off and clears it before it redeems the token. Receivers also read version 1 codes with a name and URL, and plain HTTPS QR codes. These older codes need the usual sign-in.

@@ -281,8 +281,12 @@ test("binding: the same login is admitted; another login ends the session; no id
     c = await r.signIn();
     r.pastCache();
     r.api!.state.down = true;
-    for (let i = 0; i < 3; i++) {
-      const down = await r.req("/api/nodes", { cookie: c });
+    for (const route of [
+      "/api/nodes", "/api/disks", "/api/v1/disk-history",
+      "/api/nodes/node/api/mounts", "/api/nodes/node/api/fs/stat",
+      "/api/nodes/node/api/du?cachedOnly=1&topConsumers=1",
+    ]) {
+      const down = await r.req(route, { cookie: c });
       assert.equal(down.status, 503);
       assert.equal(down.headers.get("x-filedeck-auth"), "tailnet-unavailable", "the gate's 503 is marked, so the page shows its banner");
       assert.deepEqual(await down.json(), { error: "tailnet identity unavailable" });

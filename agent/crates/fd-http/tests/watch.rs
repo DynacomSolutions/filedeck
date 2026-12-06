@@ -10,7 +10,7 @@ use axum::http::{Request, StatusCode, header};
 use fd_core::Config;
 use fd_fs::MountEntry;
 use fd_http::{AppState, Ready, router};
-use fd_watch::{Core, RawEvent, StreamSpec, VolumeCtx, WatchConfig, flag};
+use fd_watch::{Core, Delivery, RawEvent, Stale, StreamSpec, VolumeCtx, WatchConfig, flag};
 use http_body_util::BodyExt;
 use serde_json::Value;
 use tower::ServiceExt;
@@ -126,6 +126,59 @@ fn bytes_of(v: &Value) -> i64 {
 
 fn jobs(v: &Value) -> usize {
     v["jobs"].as_array().unwrap().len()
+}
+
+#[tokio::test]
+async fn top_consumers_read_stored_sizes_without_a_job() {
+    let f = fx().await;
+    std::fs::create_dir(f.root.join("t/b/nested")).unwrap();
+    std::fs::write(f.root.join("t/b/nested/large"), vec![1; 32_768]).unwrap();
+    let query = "/api/du?path=/t&cachedOnly=1&topConsumers=1";
+    let (status, empty) = get(&f.app, query).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(empty["state"], "not stored yet");
+    let (_, initial_jobs) = get(&f.app, "/api/jobs").await;
+    assert_eq!(jobs(&initial_jobs), 0);
+
+    let (status, _) = get(&f.app, "/api/du?path=/t&depth=0").await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, before) = get(&f.app, "/api/jobs").await;
+    let (status, report) = get(&f.app, query).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(report["state"], "stored");
+    assert_eq!(report["children"][0]["path"], "/t/b");
+    assert_eq!(report["children"][1]["path"], "/t/a");
+    assert!(report["children"][0]["owner"]["uid"].is_number());
+    assert!(report["children"][0]["mtime"].is_number());
+    assert_eq!(report["largestChildChildren"][0]["path"], "/t/b/nested");
+    assert_eq!(report["children"][0]["stale"], false);
+    f.state.watching().sink().deliver(Delivery {
+        stale: vec![Stale {
+            path: "/t/b/nested".into(),
+            reason: "test".into(),
+        }],
+        ..Delivery::default()
+    });
+    let (_, stale) = get(&f.app, query).await;
+    assert_eq!(stale["children"][0]["stale"], true);
+    let uid = report["children"][0]["owner"]["uid"].as_u64().unwrap();
+    let account = format!("reader:x:{uid}:0::/:/bin/sh\n");
+    let passwd = f.root.join("etc/passwd");
+    std::fs::create_dir(passwd.parent().unwrap()).unwrap();
+    std::fs::write(&passwd, &account).unwrap();
+    let (_, named) = get(&f.app, query).await;
+    assert_eq!(named["children"][0]["owner"]["name"], "reader");
+    std::fs::write(&passwd, account + &"#".repeat(1024 * 1024)).unwrap();
+    let (_, oversized) = get(&f.app, query).await;
+    assert_eq!(oversized["children"][0]["owner"]["uid"], uid);
+    assert!(oversized["children"][0]["owner"]["name"].is_null());
+    std::fs::remove_dir_all(f.root.join("t/b")).unwrap();
+    let (_, deleted) = get(&f.app, query).await;
+    assert_eq!(deleted["children"][0]["path"], "/t/b");
+    assert!(deleted["children"][0]["owner"].is_null());
+    assert_eq!(deleted["children"][0]["stale"], true);
+    let (_, after) = get(&f.app, "/api/jobs").await;
+    assert_eq!(jobs(&before), jobs(&after));
 }
 
 fn ev(path: &std::path::Path, flags: u32, id: u64) -> RawEvent {

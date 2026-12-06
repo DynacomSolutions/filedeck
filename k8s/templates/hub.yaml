@@ -1,6 +1,47 @@
 {{- include "filedeck.tailscaleChecks" . }}
 {{- $ts := .Values.auth.tailscale }}
 {{- $sc := $ts.sidecar }}
+{{- $replicas := include "filedeck.hubReplicas" . | int }}
+{{- $ha := ge $replicas 2 }}
+{{- $store := .Values.hub.store }}
+{{- $postgres := eq $store.type "postgres" }}
+{{- if not (or $postgres (eq $store.type "sqlite")) }}
+{{- fail "hub.store.type must be sqlite or postgres" }}
+{{- end }}
+{{- if $postgres }}
+{{- include "filedeck.postgresVersionCheck" . }}
+{{- end }}
+{{- if and $ha (not $postgres) }}
+{{- fail "hub.replicas >= 2 requires hub.store.type=postgres" }}
+{{- end }}
+{{- if and $ha (eq .Values.vault.persistence.enabled true) }}
+{{- fail "vault.persistence.enabled must be false or unset when hub.replicas >= 2" }}
+{{- end }}
+{{- if and $ha $sc.enabled }}
+{{- fail "auth.tailscale.sidecar.enabled must be false when hub.replicas >= 2" }}
+{{- end }}
+{{- if and $postgres (not (and $store.postgres.urlSecret.name $store.postgres.urlSecret.key $store.postgres.caSecret.name $store.postgres.caSecret.key)) }}
+{{- fail "Postgres requires a name and key in both hub.store.postgres.urlSecret and hub.store.postgres.caSecret" }}
+{{- end }}
+{{- $hostname := "kubernetes.io/hostname" }}
+{{- $hubSelector := dict "matchLabels" (dict "app.kubernetes.io/name" (include "filedeck.name" .) "app.kubernetes.io/component" "hub") }}
+{{- if $ha }}
+{{- if or .Values.hub.nodeSelector (dig "nodeAffinity" "requiredDuringSchedulingIgnoredDuringExecution" dict .Values.hub.affinity) }}
+{{- fail "hub.replicas >= 2 requires hub.homeNodes for node placement. Clear hub.nodeSelector and required hub node affinity." }}
+{{- end }}
+{{- include "filedeck.hubPodAffinityCheck" (dict "root" . "hubSelector" $hubSelector) }}
+{{- if not (kindIs "slice" .Values.hub.homeNodes) }}
+{{- fail "hub.homeNodes must be a list of hostnames" }}
+{{- end }}
+{{- range .Values.hub.homeNodes }}
+{{- if not (and (kindIs "string" .) (regexMatch "^[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$" .)) }}
+{{- fail "hub.homeNodes must contain valid kubernetes.io/hostname label values" }}
+{{- end }}
+{{- end }}
+{{- if lt (len (uniq .Values.hub.homeNodes)) (add $replicas 1) }}
+{{- fail (printf "hub.homeNodes must contain at least %d distinct hostnames for %d replicas and one surge pod" (add $replicas 1) $replicas) }}
+{{- end }}
+{{- end }}
 {{- $tsOn := and .Values.auth.enabled (or $sc.enabled $ts.headers $ts.socket) }}
 {{- $k8sAuth := .Values.k8sAuth }}
 {{- $k8sOn := gt (len $k8sAuth.allow) 0 }}
@@ -30,9 +71,14 @@ metadata:
     {{- include "filedeck.labels" . | nindent 4 }}
     app.kubernetes.io/component: hub
 spec:
-  replicas: 1
+  replicas: {{ $replicas }}
   strategy:
+    {{- if $ha }}
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
+    {{- else }}
     {{- toYaml .Values.hub.strategy | nindent 4 }}
+    {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: {{ include "filedeck.name" . }}
@@ -65,17 +111,46 @@ spec:
       {{- end }}
       nodeSelector:
         {{- toYaml .Values.hub.nodeSelector | nindent 8 }}
+      {{- $aff := deepCopy (.Values.hub.affinity | default dict) }}
+      {{- $hubTerm := dict "topologyKey" $hostname "labelSelector" $hubSelector }}
+      {{- if $ha }}
+      {{- $node := $aff.nodeAffinity | default dict }}
+      {{- $home := dict "key" $hostname "operator" "In" "values" (uniq .Values.hub.homeNodes) }}
+      {{- $term := dict "matchExpressions" (list $home) }}
+      {{- $_ := set $node "requiredDuringSchedulingIgnoredDuringExecution" (dict "nodeSelectorTerms" (list $term)) }}
+      {{- $_ := set $aff "nodeAffinity" $node }}
+      {{- $anti := $aff.podAntiAffinity | default dict }}
+      {{- $_ := set $anti "requiredDuringSchedulingIgnoredDuringExecution" (append ($anti.requiredDuringSchedulingIgnoredDuringExecution | default list) $hubTerm) }}
+      {{- $_ := set $aff "podAntiAffinity" $anti }}
+      affinity:
+        {{- toYaml $aff | nindent 8 }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: {{ $hostname }}
+          whenUnsatisfiable: DoNotSchedule
+          nodeAffinityPolicy: Honor
+          nodeTaintsPolicy: Honor
+          # Spread each revision. Required pod anti-affinity applies across all revisions.
+          matchLabelKeys: [pod-template-hash]
+          labelSelector:
+            {{- toYaml $hubSelector | nindent 12 }}
+      {{- else if $postgres }}
+      {{- with $aff }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- else }}
       # A surging hub must run on the old hub's node: the vault is SQLite on a ReadWriteOnce volume that only one node
       # may mount, and its WAL locking only works between processes on the same host. A first pod matches itself.
       # The two pods never write the vault at the same time: one holds the writer role and hands it over (docs/vault-switchover.md).
       affinity:
-        {{- $aff := deepCopy (.Values.hub.affinity | default dict) }}
-        {{- $pa := deepCopy ($aff.podAffinity | default dict) }}
+        {{- $pa := $aff.podAffinity | default dict }}
         {{- $req := $pa.requiredDuringSchedulingIgnoredDuringExecution | default list }}
-        {{- $req = append $req (dict "topologyKey" "kubernetes.io/hostname" "labelSelector" (dict "matchLabels" (dict "app.kubernetes.io/name" (include "filedeck.name" .) "app.kubernetes.io/component" "hub"))) }}
+        {{- $req = append $req $hubTerm }}
         {{- $_ := set $pa "requiredDuringSchedulingIgnoredDuringExecution" $req }}
         {{- $_ := set $aff "podAffinity" $pa }}
         {{- toYaml $aff | nindent 8 }}
+      {{- end }}
       {{- with .Values.hub.tolerations }}
       tolerations:
         {{- toYaml . | nindent 8 }}
@@ -95,12 +170,21 @@ spec:
               value: {{ .Values.port | quote }}
             - name: FILEDECK_HUB_METRICS_PORT
               value: {{ $metricsPort | quote }}
+            {{- if $postgres }}
+            - name: FILEDECK_HUB_STORE
+              value: postgres
+            - name: FILEDECK_POSTGRES_URL_FILE
+              value: /var/run/filedeck/postgres/url
+            - name: FILEDECK_POSTGRES_CA_FILE
+              value: /var/run/filedeck/postgres/ca.crt
+            {{- else }}
             # Vault writer switch (docs/vault-switchover.md): the address at which the other hub pod of a rollout reaches this one, on the metrics port.
             - name: POD_IP
               valueFrom:
                 fieldRef: {fieldPath: status.podIP}
             - name: FILEDECK_VAULT_PEER_URL
               value: http://$(POD_IP):{{ $metricsPort }}
+            {{- end }}
             {{- if $mcp.enabled }}
             # MCP server (docs/mcp.md): its own HTTPS listener, never in the public route.
             - name: FILEDECK_MCP_PORT
@@ -218,10 +302,12 @@ spec:
             - name: FILEDECK_K8S_AUDIENCE
               value: {{ $k8sAuth.audience | quote }}
             {{- end }}
+            {{- if not $postgres }}
             # Saved-password vault: the AES key comes from a Secret created out of band (never in Git); the sqlite file
             # lives on its own small volume, not in user data. A missing Secret leaves the vault memory-only.
             - name: FILEDECK_VAULT_FILE
               value: /var/lib/filedeck-vault/vault.sqlite
+            {{- end }}
             {{- if .Values.vault.keySecret }}
             - name: FILEDECK_VAULT_KEY
               valueFrom:
@@ -259,12 +345,16 @@ spec:
             - name: FILEDECK_SOURCES
               value: {{ $sources | toJson | quote }}
             {{- end }}
+          {{- if not $postgres }}
           lifecycle:
             # Let the endpoints controller drop this pod before the process stops listening. On SIGTERM the hub drains by work (shutdown.ts, untimed):
             # readiness fails first, the vault writer role goes to the new pod (docs/vault-switchover.md), the listeners stop accepting, the event streams
             # end, the requests in flight finish, and the process exits when it is drained. The grace period above is only the ceiling at which it is killed.
             preStop:
               exec: {command: ["sleep", "5"]}
+          {{- else }}
+          # Kubelet sends SIGTERM directly. The hub fails readiness and drains within the grace period.
+          {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.port }}
@@ -278,17 +368,27 @@ spec:
           # so one probe covers both listeners, and /mcp/readyz fails from the first moment of a drain.
           # Readiness is a real warm check (/readyz): the page shell renders and the vault answers a read; it is 503 from the start of a drain. Liveness
           # stays on the real listener (/healthz, the path the clients use) with generous limits: a busy hub is not killed, a hung listener is within a few minutes.
+          {{- if $postgres }}
+          # Items 2 to 5 in docs/hub-ha.md require warm readiness.
+          # /readyz must verify the writable Postgres pooler and the required schema.
+          {{- end }}
           readinessProbe:
             {{- if $mcp.enabled }}
             httpGet: {path: /mcp/readyz, port: mcp, scheme: HTTPS}
             {{- else }}
+            {{- if not $postgres }}
             # a real warm check (the page shell renders, the vault answers a read); the first 200 lets the pod ask the old one for the vault writer role
+            {{- end }}
             httpGet: {path: /readyz, port: http}
             {{- end }}
             periodSeconds: 5
             timeoutSeconds: 5
           startupProbe:
+            {{- if and $postgres $mcp.enabled }}
+            httpGet: {path: /mcp/healthz, port: mcp, scheme: HTTPS}
+            {{- else }}
             httpGet: {path: /healthz, port: http}
+            {{- end }}
             periodSeconds: 10
             failureThreshold: 30
           livenessProbe:
@@ -337,8 +437,14 @@ spec:
               readOnly: true
             {{- end }}
             {{- end }}
+            {{- if $postgres }}
+            - name: postgres
+              mountPath: /var/run/filedeck/postgres
+              readOnly: true
+            {{- else }}
             - name: vault
               mountPath: /var/lib/filedeck-vault
+            {{- end }}
             - name: cache
               mountPath: /var/cache/filedeck
             {{- if and .Values.auth.enabled $sc.enabled }}
@@ -499,9 +605,26 @@ spec:
                 path: token
         {{- end }}
         {{- end }}
+        {{- if $postgres }}
+        - name: postgres
+          projected:
+            defaultMode: 0440
+            sources:
+              - secret:
+                  name: {{ $store.postgres.urlSecret.name | quote }}
+                  items:
+                    - key: {{ $store.postgres.urlSecret.key | quote }}
+                      path: url
+              - secret:
+                  name: {{ $store.postgres.caSecret.name | quote }}
+                  items:
+                    - key: {{ $store.postgres.caSecret.key | quote }}
+                      path: ca.crt
+        {{- else }}
         - name: vault
           persistentVolumeClaim:
             claimName: {{ include "filedeck.name" . }}-vault
+        {{- end }}
         # Compare rows spill here instead of the heap, so a compare of any size stays inside the memory limit.
         - name: cache
           emptyDir:

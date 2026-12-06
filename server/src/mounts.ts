@@ -55,6 +55,11 @@ const PSEUDO = new Set([
   "configfs", "fusectl", "pstore", "bpf", "autofs", "mqueue", "hugetlbfs", "binfmt_misc", "efivarfs",
   "overlay", "squashfs", "nsfs", "ramfs", "rpc_pipefs", "selinuxfs",
 ]);
+
+export function isDataMount({ fstype, network, runtime }: Partial<Pick<Mount, "fstype" | "network" | "runtime">>): boolean {
+  return !network && (typeof fstype !== "string" ||
+    (!networkKind(fstype) && !PSEUDO.has(fstype) && !(runtime && (fstype === "tmpfs" || fstype === "shm"))));
+}
 const HIDDEN_PREFIXES = [
   "/proc", "/sys", "/dev", "/run/user", "/run/k3s", "/run/netns", "/var/lib/kubelet", "/var/lib/rancher",
   "/var/lib/containerd", "/var/lib/docker", "/snap",

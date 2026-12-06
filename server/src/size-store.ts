@@ -280,6 +280,16 @@ const SQL = {
   mountsOf: "SELECT m.path, s.scanned_at, s.tot_bytes, s.tot_disk, s.tot_files, s.tot_dirs FROM mountpoints m LEFT JOIN sizes s ON s.path = m.path AND s.dev = m.dev WHERE m.parent = ? ORDER BY m.path LIMIT ?",
   getMany: (n: number) => `SELECT s.*, ${KIDS}, ${DIRTY} FROM sizes s WHERE s.path IN (${Array(n).fill("?").join(",")})`,
 };
+const RANK_INDEX = "CREATE INDEX IF NOT EXISTS sizes_rank ON sizes(parent, dev, tot_disk DESC, path) WHERE scanned_at > 0";
+const rankSQL = (where: string) => `
+  SELECT path, tot_disk, scanned_at, mtime_ms, ino
+  FROM sizes INDEXED BY sizes_rank
+  WHERE parent = ? AND path <> ? AND dev = ? AND scanned_at > 0 ${where}
+  ORDER BY tot_disk DESC, path LIMIT ?
+`;
+export const RANK_FIRST = rankSQL("");
+export const RANK_TIES = rankSQL("AND tot_disk = ? AND path > ?");
+export const RANK_SMALLER = rankSQL("AND tot_disk < ?");
 const LINK_METRICS = ["links", "link_checked"] as const;
 const metricColumn = (prefix: string, metric: Metric) =>
   `${prefix}_${metric} INTEGER NOT NULL${LINK_METRICS.some((m) => m === metric) ? " DEFAULT 0" : ""}`;
@@ -1599,7 +1609,7 @@ export class SizeStore {
     if (!this.db) return dflt;
     const t0 = performance.now();
     try {
-      return this.file === ":memory:" ? this.inline(q, sql, params) : ((await this.post({ op: "read", sql, params }, true)) ?? []);
+      return this.file === ":memory:" ? this.inline(q, sql, params) : ((await this.post({ op: "read", sql, params }, true)) ?? dflt);
     } catch (e) {
       this.failed(e);
       return dflt;
@@ -3162,6 +3172,76 @@ export class SizeStore {
       if (rows.length < take) return { entries, truncated: false };
       remaining -= rows.length;
       after = String(rows.at(-1)!.path);
+    }
+    return { entries, truncated: true };
+  }
+
+  /** Read the completed row for a consumer query. Null means the store did not answer. */
+  async consumerRoot(virtual: string) {
+    await this.reopen();
+    const result = await this.getKnown(virtual);
+    return result === null ? null : result.row;
+  }
+
+  private rankingIndex?: { generation: number; ready: Promise<boolean> };
+
+  private rankIndex(): Promise<boolean> {
+    const generation = this.switches;
+    if (this.rankingIndex?.generation === generation) return this.rankingIndex.ready;
+    // The writer builds the index on first use. A large existing store never builds it on the request thread.
+    const build = async () => {
+      try {
+        if (this.file === ":memory:") this.db!.exec(RANK_INDEX);
+        else await this.post({ op: "meta", sql: RANK_INDEX, params: [] }, false);
+        return this.switches === generation;
+      } catch {
+        if (this.rankingIndex?.generation === generation) this.rankingIndex = undefined;
+        return false;
+      }
+    };
+    const ready = Promise.resolve().then(build);
+    this.rankingIndex = { generation, ready };
+    return ready;
+  }
+
+  /** Rank completed directory rows on the mount's device. The permission check runs before any row is returned. */
+  async largestStoredChildren(virtual: string, dev: number, canList?: (paths: string[]) => Promise<boolean[]>) {
+    await this.reopen();
+    if (!this.db || !(await this.rankIndex())) return null;
+    const entries: { path: string; bytes: number; scannedAt: number; mtime: number; ino: number }[] = [];
+    const pageSize = canList ? 512 : 15;
+    const limit = 20_000;
+    const deadline = performance.now() + 2000;
+    const scope = [virtual, virtual, dev];
+    let cursor: { bytes: number; path: string } | undefined;
+    for (let seen = 0; seen < limit && performance.now() < deadline;) {
+      const take = Math.min(pageSize, limit - seen);
+      let rows;
+      if (!cursor) {
+        rows = await this.read("rankFirst", RANK_FIRST, [...scope, take], null);
+      } else {
+        // Equal sizes use a path seek. The second seek starts below that size.
+        rows = await this.read("rankTies", RANK_TIES, [...scope, cursor.bytes, cursor.path, take], null);
+        if (rows && rows.length < take) {
+          const smaller = await this.read("rankSmaller", RANK_SMALLER, [...scope, cursor.bytes, take - rows.length], null);
+          rows = smaller && [...rows, ...smaller];
+        }
+      }
+      if (!rows) return null;
+      if (!rows.length) return { entries, truncated: false };
+      const last = rows.at(-1)!;
+      cursor = { bytes: Number(last.tot_disk), path: String(last.path) };
+      seen += rows.length;
+      const allowed = await canList?.(rows.map((r) => String(r.path)));
+      for (const [i, row] of rows.entries()) {
+        if (allowed && !allowed[i]) continue;
+        entries.push({
+          path: String(row.path), bytes: Number(row.tot_disk), scannedAt: Number(row.scanned_at),
+          mtime: Number(row.mtime_ms), ino: Number(row.ino),
+        });
+        if (entries.length === 15) break;
+      }
+      if (entries.length === 15 || rows.length < take) return { entries, truncated: false };
     }
     return { entries, truncated: true };
   }

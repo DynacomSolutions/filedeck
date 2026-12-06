@@ -972,13 +972,16 @@ name = "fd-app"
 version = "0.10.0"
 dependencies = [
  "fd-client",
+ "hex",
  "image",
  "qrcode",
  "quircs",
+ "ring",
  "rune",
  "serde",
  "serde_json",
  "sha2",
+ "time",
  "ureq",
 ]
 

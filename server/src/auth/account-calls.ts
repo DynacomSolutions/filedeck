@@ -129,7 +129,7 @@ function cuttable(body: ReadableStream<Uint8Array>, signal: AbortSignal, onEnd?:
     }
     void closeInner(e);
   };
-  const cut = () => fail(new CallCut());
+  const cut = () => fail(signal.reason instanceof Error ? signal.reason : new CallCut());
   const stream = new ReadableStream<Uint8Array>({
     start: (c) => {
       ctl = c;

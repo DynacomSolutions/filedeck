@@ -50,6 +50,14 @@ test("forged or stale header refused", async () => {
   assert.equal((await get(app, "/healthz/x")).status, 401);
 });
 
+test("the authenticated agent advertises the disk access header", async () => {
+  const app = agent({ FILEDECK_AUTH: "on" });
+  const signed = signClaim(claim(Date.now()), T);
+  const info = await get(app, "/api/info", signed);
+  assert.equal(info.status, 200);
+  assert.equal((await info.json()).accessHeader, true);
+});
+
 test("auth off unchanged", async () => {
   const app = agent({});
   assert.equal((await get(app, "/api/fs/stat?path=/")).status, 200);

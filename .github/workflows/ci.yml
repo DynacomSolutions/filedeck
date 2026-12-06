@@ -87,6 +87,22 @@ jobs:
     runs-on: ubuntu-latest
     # each leg takes about 6 minutes (p99 6.4 on 23 Nov); the rest is room for three tries of "Install test tools" on a slow Ubuntu mirror
     timeout-minutes: 18
+    services:
+      postgres:
+        image: docker.io/library/postgres:17-bookworm@sha256:1eff563f6c868b9b433566e9f3cf6e5c79fbd3b95bf70ec7277d376cdbfc50d7
+        env:
+          POSTGRES_PASSWORD: filedeck_bootstrap_test
+          POSTGRES_DB: filedeck_test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d filedeck_test"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    env:
+      FILEDECK_TEST_POSTGRES: '1'
+      FILEDECK_POSTGRES_RUNTIME_ROLE: filedeck_runtime
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -131,6 +147,66 @@ jobs:
           test -x /usr/sbin/apache2
       - run: npm ci --no-audit --no-fund
         timeout-minutes: 5
+      - name: Configure the Postgres test database
+        shell: bash
+        env:
+          POSTGRES_SERVICE: ${{ job.services.postgres.id }}
+          POSTGRES_PORT: ${{ job.services.postgres.ports['5432'] }}
+          POSTGRES_MIGRATOR_PASSWORD: filedeck_migrator_test
+          POSTGRES_RUNTIME_PASSWORD: filedeck_runtime_test
+        run: |
+          set -euo pipefail
+          tls_dir=$(mktemp -d "$RUNNER_TEMP/filedeck-postgres.XXXXXX")
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=FileDeck CI' \
+            -addext 'subjectAltName=IP:127.0.0.1' -keyout "$tls_dir/server.key" -out "$tls_dir/server.crt"
+          tar -C "$tls_dir" -cf - server.key server.crt | \
+            docker exec -i -u postgres "$POSTGRES_SERVICE" sh -c 'cd "$PGDATA" && tar -xf -'
+          rm "$tls_dir/server.key"
+          sudo chown root:root "$tls_dir/server.crt"
+
+          docker exec -i -u postgres "$POSTGRES_SERVICE" psql -X -v ON_ERROR_STOP=1 -d filedeck_test \
+            -v migrator_password="$POSTGRES_MIGRATOR_PASSWORD" -v runtime_password="$POSTGRES_RUNTIME_PASSWORD" \
+            -v runtime_role="$FILEDECK_POSTGRES_RUNTIME_ROLE" <<'SQL'
+          CREATE ROLE filedeck_migrator LOGIN PASSWORD :'migrator_password';
+          CREATE ROLE :"runtime_role" LOGIN PASSWORD :'runtime_password';
+          ALTER DATABASE filedeck_test OWNER TO filedeck_migrator;
+          ALTER SYSTEM SET ssl = on;
+          SELECT pg_reload_conf();
+          SQL
+
+          docker exec -i -u postgres "$POSTGRES_SERVICE" bash -se <<'SH'
+          export PGPASSWORD="$POSTGRES_PASSWORD"
+          for replica in 1 2; do
+            standby="/var/lib/postgresql/filedeck-standby-$replica"
+            pg_basebackup -d "host=127.0.0.1 user=postgres application_name=filedeck-standby-$replica" -D "$standby" -R -w -c fast
+            pg_ctl -D "$standby" -l "$standby/startup.log" -o "-p $((5432 + replica))" -w start
+          done
+          psql -X -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET synchronous_standby_names = 'ANY 1 (\"filedeck-standby-1\", \"filedeck-standby-2\")'"
+          psql -X -v ON_ERROR_STOP=1 -c 'SELECT pg_reload_conf()'
+          for attempt in {1..10}; do
+            if [[ $(psql -XAtc "SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming' AND sync_state = 'quorum'") == 2 ]]; then
+              exit 0
+            fi
+            sleep 1
+          done
+          exit 1
+          SH
+
+          for attempt in {1..10}; do
+            if docker exec -u postgres -e "PGPASSWORD=$POSTGRES_MIGRATOR_PASSWORD" "$POSTGRES_SERVICE" sh -c \
+              'psql -Xw "host=127.0.0.1 dbname=filedeck_test user=filedeck_migrator sslmode=verify-full sslrootcert=$PGDATA/server.crt connect_timeout=2" -tAc "SELECT 1"'; then
+              break
+            fi
+            if [[ "$attempt" == 10 ]]; then exit 1; fi
+            sleep 1
+          done
+          {
+            echo "FILEDECK_POSTGRES_CA_FILE=$tls_dir/server.crt"
+            echo "FILEDECK_POSTGRES_TEST_ADMIN_URL=postgresql://postgres:filedeck_bootstrap_test@127.0.0.1:$POSTGRES_PORT/filedeck_test?sslmode=verify-full"
+            echo "FILEDECK_POSTGRES_MIGRATOR_URL=postgresql://filedeck_migrator:$POSTGRES_MIGRATOR_PASSWORD@127.0.0.1:$POSTGRES_PORT/filedeck_test?sslmode=verify-full"
+            echo "FILEDECK_POSTGRES_URL=postgresql://$FILEDECK_POSTGRES_RUNTIME_ROLE:$POSTGRES_RUNTIME_PASSWORD@127.0.0.1:$POSTGRES_PORT/filedeck_test?sslmode=verify-full"
+          } >> "$GITHUB_ENV"
+        timeout-minutes: 2
       # typecheck and build give the same result in both legs, so only the user leg runs them (no server test reads server/dist)
       - run: npm run typecheck -w server
         if: matrix.suite == 'user'
@@ -143,7 +219,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          (cd server && FILEDECK_REQUIRE_SANDBOX=1 FILEDECK_REQUIRE_SSHD=1 FILEDECK_REQUIRE_APACHE=1 node --import tsx --test --test-timeout=600000 --test-reporter=tap test/*.test.ts test/contract/*.test.ts) | node scripts/check-test-skips.mjs
+          (cd server && FILEDECK_REQUIRE_SANDBOX=1 FILEDECK_REQUIRE_SSHD=1 FILEDECK_REQUIRE_APACHE=1 node --import tsx --test --test-timeout=600000 --test-reporter=tap test/*.test.ts test/contract/*.test.ts test/integration/hub-store.test.ts) | node scripts/check-test-skips.mjs
         timeout-minutes: 15
       # The image build runs the whole suite as root (Dockerfile), so run it that way here too; a skip of the fanotify helper test is a failure,
       # and so is a skip of the live host helper tests (this runner has glibc; the image's Alpine build stage does not).
@@ -152,6 +228,23 @@ jobs:
       - name: Let worker accounts reach the checkout
         if: matrix.suite == 'root'
         run: chmod o+x "$HOME" "$HOME/work" "$GITHUB_WORKSPACE/.."
+      - name: Run the Postgres integration test as root
+        if: matrix.suite == 'root'
+        shell: bash
+        env:
+          POSTGRES_SERVICE: ${{ job.services.postgres.id }}
+        run: |
+          set -o pipefail
+          sudo --preserve-env=FILEDECK_TEST_POSTGRES,FILEDECK_POSTGRES_RUNTIME_ROLE,FILEDECK_POSTGRES_CA_FILE,FILEDECK_POSTGRES_MIGRATOR_URL,FILEDECK_POSTGRES_URL,FILEDECK_POSTGRES_TEST_ADMIN_URL \
+            env "PATH=$PATH" node --import tsx --test --test-reporter=tap server/test/integration/hub-store.test.ts | node scripts/check-test-skips.mjs
+        timeout-minutes: 2
+      - name: Stop Postgres before the root server suite
+        if: matrix.suite == 'root'
+        env:
+          POSTGRES_SERVICE: ${{ job.services.postgres.id }}
+        # File-holder tests inspect the host mount table and require the service's overlay mount to be gone.
+        run: docker stop "$POSTGRES_SERVICE"
+        timeout-minutes: 1
       - name: Run the server tests as root, as the image build does
         if: matrix.suite == 'root'
         run: sudo env "PATH=$PATH" FILEDECK_REQUIRE_FANWATCH=1 FILEDECK_REQUIRE_SANDBOX=1 FILEDECK_REQUIRE_HOST_HELPERS=1 FILEDECK_REQUIRE_MOUNT=1 FILEDECK_REQUIRE_HOLDERS=1 FILEDECK_REQUIRE_HOLDERS_LIVE=1 npm test
@@ -310,7 +403,23 @@ jobs:
         timeout-minutes: 5
       - run: helm lint k8s
         timeout-minutes: 5
-      - run: scripts/check-chart-render.sh
+      - name: Check chart renders
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          baseline=()
+          if [[ -n "$BASE_SHA" ]]; then
+            git fetch --no-tags --depth=1 origin "$BASE_SHA"
+            # Verify SQLite compatibility when the chart first introduces HA.
+            if ! git cat-file -e "$BASE_SHA:k8s/templates/hub-pdb.yaml"; then
+              chart_dir=$(mktemp -d)
+              trap 'rm -rf -- "$chart_dir"' EXIT
+              git archive "$BASE_SHA" k8s | tar -x -C "$chart_dir"
+              baseline=("$chart_dir/k8s")
+            fi
+          fi
+          scripts/check-chart-render.sh "${baseline[@]}"
         timeout-minutes: 2
       - run: python3 scripts/check-release-retry.py
         timeout-minutes: 2

@@ -1,3 +1,4 @@
+import { SqliteWriteUnavailable, sqliteWriteUnavailable } from "./hub-store/sqlite-fence.ts";
 import { DatabaseSync } from "node:sqlite";
 import { createHash, hkdfSync, randomUUID, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
@@ -149,11 +150,14 @@ export class VaultSwitch implements VaultStore {
   private failedWrites = 0;
   private forwardedWrites = 0;
 
+  private readonly access: SwitchOptions["access"];
+
   constructor(o: SwitchOptions = {}) {
+    this.access = o.access;
     this.clock = o.clock ?? (() => performance.now());
     this.log = o.log ?? ((m) => console.log(m));
     const persistent = !!(o.secret !== undefined && o.file && o.file !== ":memory:");
-    this.managed = persistent && !!o.peerUrl;
+    this.managed = persistent && !!o.peerUrl && !o.access?.readOnly;
     this.selfUrl = o.peerUrl?.replace(/\/+$/, "");
     this.roleFile = `${o.file}.writer.json`;
     this.nextFile = `${o.file}.next.json`;
@@ -163,8 +167,8 @@ export class VaultSwitch implements VaultStore {
       // the peer token comes from the vault secret both pods share: no new secret, and nothing without the key can ask a pod to let go
       this.token = Buffer.from(hkdfSync("sha256", Buffer.from(o.secret!), "filedeck-vault", "peer auth v1", 32)).toString("hex");
       this.writer = this.lock.tryTake();
-    } else this.writer = true;
-    this.vault = new Vault({ ...o, canWrite: () => this.writer });
+    } else this.writer = !o.access?.readOnly;
+    this.vault = new Vault({ ...o, canWrite: () => this.writer && this.cutoverWritable() });
     this.persistent = this.vault.persistent;
     this.ttlMs = this.vault.ttlMs;
     this.maxMs = this.vault.maxMs;
@@ -174,15 +178,25 @@ export class VaultSwitch implements VaultStore {
     }
   }
 
+  private cutoverWritable(): boolean {
+    return !this.access || (!this.access.readOnly && this.access.admission.allowsWrites());
+  }
+
   get isWriter(): boolean {
-    return this.writer;
+    return this.writer && this.cutoverWritable();
   }
 
   /* ----------------------------------------------------------------- the role */
 
   /** Takes the role if the lock is free. Safe to call at any time; true when this pod is the writer. */
   tryAcquire(): boolean {
+    if (!this.cutoverWritable()) return false;
     if (this.writer) return true;
+    if (this.access) return this.access.admission.optional(() => this.takeWriterRole()) ?? false;
+    return this.takeWriterRole();
+  }
+
+  private takeWriterRole(): boolean {
     if (!this.lock || this.closed || Date.now() < this.yieldUntil || !this.lock.tryTake()) return false;
     this.writer = true;
     this.successor = undefined;
@@ -212,7 +226,7 @@ export class VaultSwitch implements VaultStore {
 
   /** The holder's answer to a pod that asks for the role (`/internal/vault/handoff`). */
   handoff(url: string): boolean {
-    if (!this.writer || !this.managed) return false;
+    if (!this.cutoverWritable() || !this.writer || !this.managed) return false;
     this.release();
     this.successor = url;
     this.log(`vault: writer role handed to ${url}`);
@@ -221,7 +235,7 @@ export class VaultSwitch implements VaultStore {
 
   /** Asks for the role (after the readiness probe was answered, or when told to). Several calls make one attempt. */
   startTakeover(): Promise<void> {
-    if (this.writer || !this.managed || this.closed) return Promise.resolve();
+    if (!this.cutoverWritable() || this.writer || !this.managed || this.closed) return Promise.resolve();
     return (this.taking ??= this.takeover().finally(() => (this.taking = undefined)));
   }
 
@@ -230,7 +244,7 @@ export class VaultSwitch implements VaultStore {
     const started = Date.now();
     this.writeNext();
     let result: HandoffResult = "lock_free";
-    for (let attempt = 0; !this.closed && Date.now() - started < TAKEOVER_WAIT_MS; attempt++) {
+    for (let attempt = 0; this.cutoverWritable() && !this.closed && Date.now() - started < TAKEOVER_WAIT_MS; attempt++) {
       if (this.tryAcquire()) {
         this.observe(result, (this.clock() - t0) / 1000);
         return;
@@ -317,11 +331,13 @@ export class VaultSwitch implements VaultStore {
 
   /** The write of a peer that forwarded it here. 409 when this pod cannot take the role either, so the caller looks again. */
   applyForwarded(m: WriteMethod, args: unknown[]): { ok: true; result: unknown } | { ok: false } {
+    if (!this.cutoverWritable()) throw new SqliteWriteUnavailable();
     if (!this.writer && !this.tryAcquire()) return { ok: false };
     return { ok: true, result: this.local(m, args.map((a) => (a === null ? undefined : a))) };
   }
 
   private run<T>(m: WriteMethod, args: unknown[]): Maybe<T> {
+    if (!this.cutoverWritable()) throw new SqliteWriteUnavailable();
     if (this.writer) return this.guarded(() => this.local(m, args) as T);
     return this.forward<T>(m, args);
   }
@@ -330,6 +346,7 @@ export class VaultSwitch implements VaultStore {
     let why = "no writer";
     const until = Date.now() + WRITE_WAIT_MS;
     for (let i = 0; Date.now() < until; i++) {
+      if (!this.cutoverWritable()) throw new SqliteWriteUnavailable();
       if (this.writer) return this.guarded(() => this.local(m, args) as T);
       if (this.tryAcquire()) continue;
       const role = this.readRole();
@@ -398,7 +415,7 @@ export class VaultSwitch implements VaultStore {
   get(node: string, p: string, fid?: string, touch = true, owner?: Owner) {
     if (this.writer) return this.vault.get(node, p, fid, touch, owner);
     const r = this.vault.get(node, p, fid, false, owner);
-    if (r && touch) void Promise.resolve(this.touch(r.id)).catch(() => undefined); // counted in the failed writes
+    if (r && touch && this.cutoverWritable()) void Promise.resolve().then(() => this.touch(r.id)).catch(() => undefined); // counted in the failed writes
     return r;
   }
   hasNode(node: string, owner?: Owner) {
@@ -539,6 +556,7 @@ export function registerPeerRoutes(app: Hono, sw: VaultSwitch) {
       const r = sw.applyForwarded(b.m, b.args);
       return r.ok ? c.json({ result: r.result ?? null }) : c.json({ error: "not the writer" }, 409);
     } catch (e) {
+      if (e instanceof SqliteWriteUnavailable) return sqliteWriteUnavailable();
       return c.json({ error: (e as Error).message }, 500);
     }
   });

@@ -179,6 +179,15 @@ fn open_connection(file: &Path, read_only: bool) -> rusqlite::Result<Connection>
     Ok(c)
 }
 
+fn rank_sql(where_clause: &str) -> String {
+    format!(
+        "SELECT {}, NULL, NULL FROM sizes s INDEXED BY sizes_rank
+         WHERE s.parent = ?1 AND s.path <> ?1 AND s.dev = ?2 AND s.scanned_at > 0 {where_clause}
+         ORDER BY s.tot_disk DESC, s.path LIMIT ?3",
+        *crate::rows::COLS
+    )
+}
+
 impl Store {
     /// Open the store in `file` (generation 0 is made when there is none). Without a file the store lives in a private
     /// temporary file that goes with the process. A file that cannot be used leaves an in-memory store that says so
@@ -458,6 +467,64 @@ impl Store {
             entries,
             truncated: true,
         })
+    }
+
+    /// Rank completed children on one device. The caller filters each row before it enters the answer.
+    pub fn largest_stored_children<T>(
+        &self,
+        parent: &str,
+        dev: f64,
+        mut visible: impl FnMut(Row) -> Option<T>,
+    ) -> Result<(Vec<T>, bool), StoreError> {
+        const PAGE: usize = 512;
+        const LIMIT: usize = 20_000;
+        let started = Instant::now();
+        let first = rank_sql("");
+        let ties = rank_sql("AND s.tot_disk = ?4 AND s.path > ?5");
+        let smaller = rank_sql("AND s.tot_disk < ?4");
+        let mut entries = Vec::new();
+        let mut cursor: Option<(i64, String)> = None;
+        let mut seen = 0;
+        while seen < LIMIT && started.elapsed() < Duration::from_secs(2) {
+            let take = PAGE.min(LIMIT - seen);
+            let page: Vec<Row> = self.read(|c| {
+                let Some((bytes, path)) = &cursor else {
+                    let mut st = c.prepare_cached(&first)?;
+                    return st
+                        .query_map(params![parent, dev, take as i64], from_sql)?
+                        .collect();
+                };
+                // Equal sizes use a path seek. The second seek starts below that size.
+                let mut st = c.prepare_cached(&ties)?;
+                let mut page: Vec<Row> = st
+                    .query_map(params![parent, dev, take as i64, bytes, path], from_sql)?
+                    .collect::<rusqlite::Result<_>>()?;
+                if page.len() < take {
+                    let mut st = c.prepare_cached(&smaller)?;
+                    let rest = st.query_map(
+                        params![parent, dev, (take - page.len()) as i64, bytes],
+                        from_sql,
+                    )?;
+                    for row in rest {
+                        page.push(row?);
+                    }
+                }
+                Ok(page)
+            })?;
+            let at_end = page.len() < take;
+            seen += page.len();
+            cursor = page.last().map(|row| (row.tot.disk, row.path.clone()));
+            for entry in page.into_iter().filter_map(&mut visible) {
+                entries.push(entry);
+                if entries.len() == 15 {
+                    return Ok((entries, false));
+                }
+            }
+            if at_end {
+                return Ok((entries, false));
+            }
+        }
+        Ok((entries, true))
     }
 
     // ---- stale marks ----
@@ -875,6 +942,60 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn ranking_seeks_across_ties_and_smaller_sizes_without_sorting() {
+        let s = Store::in_memory(Options::new("/"), false).unwrap();
+        let metrics = ", 0".repeat(METRICS.len() * 2);
+        s.writer_conn()
+            .execute_batch(&format!(
+                "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 24999)
+                 INSERT INTO sizes SELECT printf('/wide/%05d', i), '/wide', 1, 1, 1, 1, 0, 0{metrics}
+                 FROM n;
+                 UPDATE sizes SET tot_disk = CASE WHEN path < '/wide/00520' THEN 1024 ELSE 512 END"
+            ))
+            .unwrap();
+        let (entries, truncated) = s
+            .largest_stored_children("/wide", 1.0, |row| {
+                (row.path.as_str() > "/wide/00514").then_some((row.path, row.tot.disk))
+            })
+            .unwrap();
+        assert!(!truncated);
+        assert_eq!(
+            entries,
+            (515..530)
+                .map(|i| (format!("/wide/{i:05}"), if i < 520 { 1024 } else { 512 }))
+                .collect::<Vec<_>>(),
+        );
+        let (_, capped) = s
+            .largest_stored_children::<()>("/wide", 1.0, |_| None)
+            .unwrap();
+        assert!(capped);
+
+        let c = s.writer_conn();
+        for (clause, params) in [
+            ("", params!["/wide", 1, 15]),
+            (
+                "AND s.tot_disk = ?4 AND s.path > ?5",
+                params!["/wide", 1, 15, 1024, "/wide/00519"],
+            ),
+            ("AND s.tot_disk < ?4", params!["/wide", 1, 15, 1024]),
+        ] {
+            let sql = format!("EXPLAIN QUERY PLAN {}", rank_sql(clause));
+            let mut query = c.prepare(&sql).unwrap();
+            let plan = query
+                .query_map(params, |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+                .join("\n");
+            assert!(
+                plan.contains("SEARCH") && plan.contains("sizes_rank"),
+                "{plan}"
+            );
+            assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+        }
     }
 
     #[test]

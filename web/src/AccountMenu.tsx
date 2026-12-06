@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { CircleUser, KeyRound, LogOut, ShieldAlert, Users } from "lucide-react";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { Tip } from "./Tooltip";
-import { logout, type Account } from "./auth";
+import { endSharedConnection, logout, type Account } from "./auth";
 
 const AsRootDialog = lazy(() => import("./AsRootDialog").then((m) => ({ default: m.AsRootDialog })));
 
@@ -30,7 +30,8 @@ export function AccountMenu({ account, onAsRoot, onAccounts }: { account: Accoun
   items.push({ label: "Sign out", icon: LogOut, onSelect: () => void signOut() });
   const signOut = async () => {
     try {
-      await logout();
+      if (account.shared) await endSharedConnection();
+      else await logout();
     } finally {
       location.reload();
     }

@@ -933,3 +933,17 @@ test("an explicit non-fresh du queues its scan while an automatic ancestor scan 
     release();
   }
 });
+
+test("cached rows of a missing folder answer topConsumers requests like cachedOnly requests", async (t) => {
+  const { root, app } = setup();
+  t.after(() => app.close());
+  fs.mkdirSync(path.join(root, "gone/sub"), { recursive: true });
+  fs.writeFileSync(path.join(root, "gone/sub/file"), "abc");
+  await app.sizes.scan("/gone");
+  fs.rmSync(path.join(root, "gone"), { recursive: true });
+  const response = await app.request("/api/du?path=/gone&depth=2&cachedOnly=1&topConsumers=1");
+  assert.equal(response.status, 200);
+  const { entries, stale } = await response.json() as { entries: { path: string }[]; stale?: boolean };
+  assert.deepEqual(entries.map((e) => e.path), ["/gone", "/gone/sub"]);
+  assert.equal(stale, true);
+});
