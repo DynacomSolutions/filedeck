@@ -1,8 +1,9 @@
 import type { DiskHistoryStore } from "./disk-history.ts";
 import { readCapacities } from "./disk-history.ts";
-import { DAY, DISK_ACCESS_HEADER, type DiskHistoryConfig } from "./disk-history-types.ts";
+import { DISK_ACCESS_HEADER, type DiskHistoryConfig } from "./disk-history-types.ts";
 import { isDataMount } from "./mounts.ts";
 import { cleanVirtual } from "./paths.ts";
+import type { DiskOverviewSources } from "./disk-overview-sources.ts";
 import { mountInGrants, type Grant } from "./grant-guard.ts";
 
 export interface DiskConsumer {
@@ -43,6 +44,8 @@ export function diskAccess(systemNeedsCheck = false, grants?: Grant[], restrictG
   return {
     allowsPath,
     folderOnly,
+    // Cleanup events and Mac metrics cover the whole node: only a caller who may read all of it sees them.
+    canReadWholeNode: !systemNeedsCheck && !folderOnly,
     checkHistoryPath: systemNeedsCheck,
     checkGroupView,
     accepts(read: DiskRead, response: Response): boolean {
@@ -182,8 +185,6 @@ const emptyHistory: History = {
 const unavailable: DiskConsumers = { state: "unavailable", children: [], largestChildChildren: [], truncated: false };
 
 // Later sources can supply these fields without changing the overview route.
-function cleanupEvents(_node: string, _sinceMs: number): unknown[] { return []; }
-function macMetrics(): null { return null; }
 
 export function diskState(percent: number | null, hasHistory: boolean, cfg: DiskHistoryConfig) {
   if (percent === null || !hasHistory) return "no data";
@@ -248,13 +249,26 @@ async function readConsumers(
 
 async function readNode(
   node: string, at: number, cfg: DiskHistoryConfig, store: DiskHistoryStore, call: AgentCall, signal: AbortSignal,
+  access: DiskAccess, rowBudget: number, historyBudget: { remaining: number }, sources?: DiskOverviewSources,
+) {
+  // Only a whole-node caller gets sources. Others get no events and no mac field, with no error.
+  // The source reads start now and run beside the agent reads.
+  const whole = access.canReadWholeNode;
+  const isMac = node === "macbook-m3-max";
+  const extras = Promise.all([
+    whole && isMac ? sources?.macMetrics(at, signal) : undefined,
+    whole ? sources?.cleanupEvents(node, at, signal, call) : undefined,
+  ]);
+  const storage = await readStorage(node, at, cfg, store, call, signal, access, rowBudget, historyBudget);
+  const [mac, cleanup] = await extras;
+  return { node, cleanup: cleanup ?? [], ...(whole && isMac ? { mac: mac ?? null } : {}), ...storage };
+}
+
+async function readStorage(
+  node: string, at: number, cfg: DiskHistoryConfig, store: DiskHistoryStore, call: AgentCall, signal: AbortSignal,
   access: DiskAccess, rowBudget: number, historyBudget: { remaining: number },
 ) {
-  const base = {
-    node, cleanup: cleanupEvents(node, at - DAY),
-    ...(node === "macbook-m3-max" ? { mac: macMetrics() } : {}),
-  };
-  const missing = { ...base, state: "no data" as const, mounts: [] };
+  const missing = { state: "no data" as const, mounts: [] };
   let mounts: Mount[];
   try {
     const result = await agentRequest(signal, async () => {
@@ -337,7 +351,7 @@ async function readNode(
     rowBudget -= bytes;
   }
   return {
-    ...base, mounts: overview,
+    mounts: overview,
     state: overview.some((m) => m.state !== "no data") ? "ok" as const : "no data" as const,
     ...(errors.size ? { error: [...errors].join(", ") } : {}),
     ...(omittedMounts ? { omittedMounts } : {}),
@@ -345,7 +359,7 @@ async function readNode(
 }
 
 export async function diskOverview(
-  nodes: readonly string[], at: number, cfg: DiskHistoryConfig, store: DiskHistoryStore, call: AgentCall, signal: AbortSignal, accessOf: (node: string) => DiskAccess = () => diskAccess(),
+  nodes: readonly string[], at: number, cfg: DiskHistoryConfig, store: DiskHistoryStore, call: AgentCall, signal: AbortSignal, accessOf: (node: string) => DiskAccess = () => diskAccess(), sources?: DiskOverviewSources,
 ) {
   // Reserve space for the envelope and each node's status, errors and omission count.
   const selected: string[] = [];
@@ -371,7 +385,7 @@ export async function diskOverview(
         const timer = setTimeout(() => timeout.abort(), NODE_TIMEOUT_MS);
         try {
           results[i] = await readNode(selected[i]!, at, cfg, store, call,
-            AbortSignal.any([signal, timeout.signal]), accessOf(selected[i]!), rowBudget, historyBudget);
+            AbortSignal.any([signal, timeout.signal]), accessOf(selected[i]!), rowBudget, historyBudget, sources);
         } finally {
           clearTimeout(timer);
         }

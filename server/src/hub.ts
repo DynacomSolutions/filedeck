@@ -2,6 +2,7 @@ import { GroupIO } from "./group-io.ts";
 import { LoopHealth } from "./loop-health.ts";
 import { DiskHistoryStore, DiskSampler, historyRange, readCapacities } from "./disk-history.ts";
 import { DISK_ACCESS_HEADER, DISK_HISTORY_PATH, DISKS_PATH, MOUNT_SAMPLE_HEADER } from "./disk-history-types.ts";
+import { DiskOverviewSources } from "./disk-overview-sources.ts";
 import { AgentReplyTooLarge, canonicalDiskPath, DISK_ACCESS_PENDING, diskAccess, readLimitedJson, restrictDuRows, diskOverview } from "./disk-overview.ts";
 import type { Mount } from "./mounts.ts";
 import { APP_VERSION } from "./version.ts";
@@ -749,6 +750,8 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   };
   // Only sign-in off can share an answer. Signed-in requests check current access on every read.
   let diskCache: { expires: number; json: Promise<string> } | undefined;
+  let tokenDiskCache: typeof diskCache;
+  const diskSources = new DiskOverviewSources(cfg, nodeNames);
   app.get(DISKS_PATH, async (c) => {
     const id = currentUser();
     if (auth && !id) return noAccess(c);
@@ -761,21 +764,29 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
       const read = () => diskOverview(nodes, at, cfg.diskHistory, diskHistory, callNode,
         call ? AbortSignal.any([call.signal, c.req.raw.signal]) : new AbortController().signal,
         (node) => diskAccessFor(id, node),
+        // A scoped API token never gets cleanup events or Mac metrics.
+        c.get("disksToken") ? undefined : diskSources,
       );
       let answer;
       if (auth) {
         answer = JSON.stringify(await read());
       } else {
-        if (!diskCache || diskCache.expires <= at) {
+        // A scoped token and a plain read never share an answer, as only the plain read holds events.
+        const token = c.get("disksToken") === true;
+        let cached = token ? tokenDiskCache : diskCache;
+        if (!cached || cached.expires <= at) {
           const entry = { expires: Infinity, json: read().then((data) => JSON.stringify(data)) };
-          diskCache = entry;
+          cached = entry;
+          if (token) tokenDiskCache = entry; else diskCache = entry;
           void entry.json.then(() => {
             entry.expires = now() + 10_000;
           }, () => {
-            if (diskCache === entry) diskCache = undefined;
+            if (token ? tokenDiskCache === entry : diskCache === entry) {
+              if (token) tokenDiskCache = undefined; else diskCache = undefined;
+            }
           });
         }
-        answer = await diskCache.json;
+        answer = await cached.json;
       }
       if (call?.signal.aborted || (id && auth && auth.accounts.epochOf(id.kind, id.name) !== id.epoch) ||
           (asRoot && id?.kind === "sys" && !asRootOk(id))) return noAccess(c);
