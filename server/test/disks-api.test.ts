@@ -875,3 +875,92 @@ test("a folder-only size reply over the limit is refused and the agent body is c
   // bounded: the limit is 8 chunks of 1 MiB, plus what the stream queued ahead of the reader
   assert.ok(sent <= 16, `agent produced ${sent} chunks`);
 });
+
+test("the hub serves metrics during an agent outage and limits cleanup to signed-in requests", async (t) => {
+  const upstream = new Hono()
+    .get("/api/mounts", (c) => c.text("offline", 503))
+    .get("/api/v1/query", (c) => c.json({ status: "success", data: { resultType: "vector", result: [] } }))
+    .get("/api/v1/query_range", (c) => c.json({ status: "success", data: { resultType: "matrix", result: [] } }))
+    .get("/select/logsql/query", (c) => c.text(JSON.stringify({
+      node: "macbook-m3-max", unit: "kubelet", _time: new Date(when - hour).toISOString(),
+      _msg: "Removing image to free bytes",
+    }) + "\n"));
+  const server = await new Promise<ReturnType<typeof serve>>((resolve) => {
+    const server = serve({ fetch: upstream.fetch, hostname: "127.0.0.1", port: 0 }, () => resolve(server));
+    t.after(() => server.close());
+  });
+  const url = "http://127.0.0.1:" + (server.address() as { port: number }).port;
+  const hub = createHub(loadConfig({
+    FILEDECK_MODE: "hub", FILEDECK_PUSH: "off",
+    NODES: `macbook-m3-max=${url}`, FILEDECK_VM_QUERY_URL: url, FILEDECK_VLOGS_QUERY_URL: url,
+    FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: "agent-test-token",
+    FILEDECK_API_TOKEN: "test-read-token", FILEDECK_API_TOKEN_SCOPES: "fs-read", FILEDECK_API_TOKEN_ACCOUNT: "owner",
+  }), undefined, () => {}, { now: () => when });
+  t.after(() => hub.close());
+  hub.auth!.accounts.create({
+    name: "owner", admin: false,
+    nodes: { "macbook-m3-max": { runAs: "owner", grants: [{ path: "/", write: false }] } },
+  });
+  const cookie = "__Host-filedeck=" + hub.auth!.sessions.create("virt", "owner");
+  const signedIn = await hub.request(DISKS_PATH, { headers: { cookie } });
+  assert.equal(signedIn.status, 200);
+  const { nodes } = await signedIn.json() as Awaited<ReturnType<typeof diskOverview>>;
+  assert.equal(nodes[0]?.state, "no data");
+  assert.deepEqual(nodes[0]?.mac, { current: [], day: [], week: [] });
+  assert.equal(nodes[0]?.cleanup[0]?.source, "image-gc");
+
+  const scoped = await hub.request(DISKS_PATH, { headers: { "x-filedeck-token": "test-read-token" } });
+  assert.equal(scoped.status, 200);
+  const result = await scoped.json() as Awaited<ReturnType<typeof diskOverview>>;
+  assert.equal(result.nodes[0]?.node, "macbook-m3-max");
+  assert.deepEqual(result.nodes[0]?.cleanup, []);
+});
+
+test("cleanup events and Mac metrics reach only callers who may read the whole node", async (t) => {
+  const upstream = new Hono()
+    .get("/api/mounts", (c) => c.text("offline", 503))
+    .get("/api/v1/query", (c) => c.json({ status: "success", data: { resultType: "vector", result: [] } }))
+    .get("/api/v1/query_range", (c) => c.json({ status: "success", data: { resultType: "matrix", result: [] } }))
+    .get("/select/logsql/query", (c) => c.text(JSON.stringify({
+      node: "macbook-m3-max", unit: "kubelet", _time: new Date(when - hour).toISOString(),
+      _msg: "Removing image to free bytes",
+    }) + "\n"));
+  const server = await new Promise<ReturnType<typeof serve>>((resolve) => {
+    const server = serve({ fetch: upstream.fetch, hostname: "127.0.0.1", port: 0 }, () => resolve(server));
+    t.after(() => server.close());
+  });
+  const url = "http://127.0.0.1:" + (server.address() as { port: number }).port;
+  const hub = createHub(loadConfig({
+    FILEDECK_MODE: "hub", FILEDECK_PUSH: "off", FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: "agent-test-token",
+    FILEDECK_ADMINS: "admin", NODES: `macbook-m3-max=${url}`, FILEDECK_VM_QUERY_URL: url, FILEDECK_VLOGS_QUERY_URL: url,
+  }), undefined, () => {}, { now: () => when });
+  t.after(() => hub.close());
+  const grant = (path: string) => ({ "macbook-m3-max": { runAs: "reader", grants: [{ path, write: false }] } });
+  hub.auth!.accounts.create({ name: "folder", admin: false, nodes: grant("/team") });
+  hub.auth!.accounts.create({ name: "wide", admin: false, nodes: grant("/") });
+  const root = hub.auth!.sessions.create("sys", "admin");
+  hub.auth!.sessions.setAsRoot(root, Date.now() + 60_000);
+  const sessions = {
+    folder: hub.auth!.sessions.create("virt", "folder"),
+    systemOff: hub.auth!.sessions.create("sys", "reader"),
+    adminOff: hub.auth!.sessions.create("sys", "admin"),
+    wide: hub.auth!.sessions.create("virt", "wide"),
+    adminRoot: root,
+  };
+  const read = async (session: string) => {
+    const res = await hub.request(DISKS_PATH, { headers: { cookie: "__Host-filedeck=" + session } });
+    assert.equal(res.status, 200);
+    return (await res.json() as Awaited<ReturnType<typeof diskOverview>>).nodes[0]!;
+  };
+  for (const name of ["folder", "systemOff", "adminOff"] as const) {
+    const node = await read(sessions[name]);
+    assert.deepEqual(node.cleanup, [], name);
+    assert.equal("mac" in node, false, name);
+    assert.equal("error" in node && /cleanup|metrics/.test(String(node.error)), false, name);
+  }
+  for (const name of ["wide", "adminRoot"] as const) {
+    const node = await read(sessions[name]);
+    assert.equal(node.cleanup[0]?.source, "image-gc", name);
+    assert.deepEqual(node.mac, { current: [], day: [], week: [] }, name);
+  }
+});

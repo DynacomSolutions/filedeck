@@ -13,6 +13,7 @@ import { loadConfig } from "../src/config.ts";
 import { createHub } from "../src/hub.ts";
 import { serve } from "@hono/node-server";
 import type { AddressInfo } from "node:net";
+import { setImmediate } from "node:timers/promises";
 
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-cmp-")));
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
@@ -147,6 +148,38 @@ test("session: rows stay pending while their subtree is still open", async () =>
   sess.close();
 });
 
+test("live: stopping waits for a change poll that has not settled after cancellation", { timeout: 5_000 }, async (t) => {
+  let start!: (signal: AbortSignal) => void;
+  let release!: () => void;
+  const started = new Promise<AbortSignal>((resolve) => { start = resolve; });
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  const local = localSource(tmp, "/");
+  const source: DirSource = {
+    ...local,
+    changes: async (_since, signal) => {
+      start(signal);
+      await released;
+      return { seq: 1, dirs: [], reset: false };
+    },
+  };
+  const compare = new CompareSession(source, local, DEFAULT_OPTIONS);
+  t.after(() => {
+    release();
+    compare.close();
+  });
+  compare.startLive(0);
+  const signal = await started;
+  let finished = false;
+  const stopped = compare.stopLive().then(() => { finished = true; });
+  assert.equal(signal.aborted, true);
+  await setImmediate();
+  assert.equal(finished, false);
+  assert.doesNotThrow(() => compare.folder(""));
+  release();
+  await stopped;
+  assert.equal(finished, true);
+});
+
 test("live: a change on one side re-lists that folder, updates its rows, counts and every ancestor", async () => {
   write("live/L/a/b/f.txt", "same");
   write("live/R/a/b/f.txt", "same");
@@ -204,7 +237,14 @@ test("hub: an open compare follows inotify on the agents and updates the changed
   const b = ag("B");
   const sa = await open(a as never);
   const sb = await open(b as never);
-  const sh = await open(createHub(loadConfig({ FILEDECK_MODE: "hub", FILEDECK_STATIC: tmp, FILEDECK_DIFF_DIR: path.join(tmp, "hublive-diff"), NODES: `A=http://127.0.0.1:${port(sa)},B=http://127.0.0.1:${port(sb)}` } as never)) as never);
+  const hub = createHub(loadConfig({
+    FILEDECK_MODE: "hub",
+    FILEDECK_HUB_HA_DRAIN: "1",
+    FILEDECK_STATIC: tmp,
+    FILEDECK_DIFF_DIR: path.join(tmp, "hublive-diff"),
+    NODES: `A=http://127.0.0.1:${port(sa)},B=http://127.0.0.1:${port(sb)}`,
+  }));
+  const sh = await open(hub as never);
   const H = `http://127.0.0.1:${port(sh)}`;
   try {
     const r = await fetch(H + "/api/diff/jobs", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ left: { node: "A", path: "/" }, right: { node: "B", path: "/" }, options: { mode: "content" } }) });
@@ -222,6 +262,9 @@ test("hub: an open compare follows inotify on the agents and updates the changed
     assert.equal(st, "different");
     assert.equal((await rowsOf(""))[0]?.status, "different"); // the folder above follows
   } finally {
+    await hub.leave();
+    await hub.drainStreams(new Promise(() => {}));
+    await hub.close();
     for (const s of [sh, sa, sb]) s.close();
     await (a as unknown as { close: () => Promise<void> }).close();
     await (b as unknown as { close: () => Promise<void> }).close();

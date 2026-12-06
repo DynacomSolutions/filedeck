@@ -1,0 +1,11 @@
+{
+  "status": "success",
+  "data": {
+    "resultType": "vector",
+    "result": [
+      {"metric":{"__name__":"mac_node_vm_admission_free_bytes","node":"macbook-m3-max","job":"node-exporter-mac"},"value":[1796515200,"1.073741824e+09"]},
+      {"metric":{"__name__":"mac_node_vm_disk_grown_bytes","node":"macbook-m3-max","pod":"runner-one"},"value":[1796515200,"16777216"]},
+      {"metric":{"__name__":"mac_node_vm_disk_grown_bytes","node":"macbook-m3-max","pod":"runner-two"},"value":[1796515200,"8388608"]}
+    ]
+  }
+}
