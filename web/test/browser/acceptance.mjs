@@ -4221,10 +4221,15 @@ async function verifyJobsStatus(browser) {
       assert.equal((await streamState()).aborted, true);
       assert.equal(await page.getByRole('link', { name: 'Storage', exact: true }).count(), 0, 'Storage is a panel of the app, not a status page');
 
-      // disk pressure is a panel too, with its own button
+      // Disk pressure shares the Storage panel and supports arrow navigation.
       await openView('storage', 'Storage');
-      await panel('storage').getByRole('tab', { name: 'Disk pressure' }).click();
-      assert.equal(await panel('storage').getByRole('tab', { name: 'Disk pressure' }).getAttribute('aria-selected'), 'true');
+      const storageTabs = panel('storage').getByRole('tablist', { name: 'Storage sections' });
+      const diskTab = storageTabs.getByRole('tab', { name: 'Disk pressure' });
+      await storageTabs.getByRole('tab', { name: 'Storage map', selected: true }).press('ArrowRight');
+      assert.equal(await diskTab.getAttribute('aria-selected'), 'true');
+      assert.equal(await diskTab.evaluate((tab) => tab === document.activeElement), true);
+      const diskPanel = panel('storage').getByRole('tabpanel', { name: 'Disk pressure' });
+      assert.equal(await diskPanel.getAttribute('id'), await diskTab.getAttribute('aria-controls'));
       assert.equal(viewLeaf('storage').b, 'disk', 'the tab is in the address');
       await page.waitForFunction(() => document.title.startsWith('Disk pressure · '));
       await panel('storage').getByRole('status').filter({ hasText: 'Select a node to open its live disk view.' }).waitFor();

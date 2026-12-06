@@ -102,6 +102,7 @@ export function PropertiesPanel({ node, path, entry, onChanged, onStatus, gitTic
   const [ownerDraft, setOwnerDraft] = useState(false);
   const [groupDraft, setGroupDraft] = useState(false);
   const tabBase = useId().replace(/:/g, "");
+  const tabIds = (id: PropsTab) => ({ tab: `${tabBase}-${id}-tab`, panel: `${tabBase}-${id}-panel` });
   const sizeJob = useFolderJob(node, path, p?.path);
   const permJob = useJob(node);
   const running = useRef({ node, perm: permJob.job });
@@ -255,9 +256,9 @@ export function PropertiesPanel({ node, path, entry, onChanged, onStatus, gitTic
     <div className="pp" aria-busy={!p && !basic && !err}>
       {err && <div className="fp-err" role="alert">{err}</div>}
       {!p && !basic && !err && <SkeletonLines lines={7} />}
-      <SegmentedControl kind="tabs" idPrefix={tabBase} label="Properties sections"
+      <SegmentedControl kind="tabs" tabIds={tabIds} label="Properties sections"
         options={tabs} value={activeTab} onChange={onTabChange} />
-      <section id={`${tabBase}-details-panel`} className="props-tabpanel" role="tabpanel" aria-labelledby={`${tabBase}-details-tab`} tabIndex={0} hidden={activeTab !== "details"}>
+      <section id={tabIds("details").panel} className="props-tabpanel" role="tabpanel" aria-labelledby={tabIds("details").tab} tabIndex={0} hidden={activeTab !== "details"}>
       <dl className="props">
         {rows.map(([k, v]) => (
           <div key={k}>
@@ -302,17 +303,17 @@ export function PropertiesPanel({ node, path, entry, onChanged, onStatus, gitTic
       {!p && (basic || err) && !err && <SkeletonLines lines={5} />}
       </section>
       {p && onReveal && onDiffHead && (
-        <section id={`${tabBase}-git-panel`} className="props-tabpanel" role="tabpanel" aria-labelledby={`${tabBase}-git-tab`} tabIndex={0} hidden={activeTab !== "git"}>
+        <section id={tabIds("git").panel} className="props-tabpanel" role="tabpanel" aria-labelledby={tabIds("git").tab} tabIndex={0} hidden={activeTab !== "git"}>
           <GitSection node={node} path={path} tick={gitTick} onReveal={onReveal} onOpenWorktree={onOpenWorktree} worktreeHref={worktreeHref} onApplicability={setGitAvailable} extra={(root) => <PrDiffSection key={`${node}\0${root}`} node={node} root={root} />} />
         </section>
       )}
       {nodeRoot && (
-        <section id={`${tabBase}-health-panel`} className="props-tabpanel" role="tabpanel" aria-labelledby={`${tabBase}-health-tab`} tabIndex={0} hidden={activeTab !== "health"}>
+        <section id={tabIds("health").panel} className="props-tabpanel" role="tabpanel" aria-labelledby={tabIds("health").tab} tabIndex={0} hidden={activeTab !== "health"}>
           {activeTab === "health" && <NodeHealth node={node} />}
         </section>
       )}
       {p && p.type !== "other" && (
-        <section id={`${tabBase}-permissions-panel`} className="props-tabpanel" role="tabpanel" aria-labelledby={`${tabBase}-permissions-tab`} tabIndex={0} hidden={activeTab !== "permissions"}>
+        <section id={tabIds("permissions").panel} className="props-tabpanel" role="tabpanel" aria-labelledby={tabIds("permissions").tab} tabIndex={0} hidden={activeTab !== "permissions"}>
         <fieldset className="perm" aria-busy={busy !== null}>
           <legend>Permissions</legend>
           <table className="perm-grid">

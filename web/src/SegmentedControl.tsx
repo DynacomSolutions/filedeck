@@ -7,7 +7,7 @@ type Props<T extends string> = {
   options: readonly Option<T>[];
   value: T;
   onChange: (value: T) => void;
-} & ({ kind: "radio" } | { kind: "tabs"; idPrefix: string });
+} & ({ kind: "radio" } | { kind: "tabs"; tabIds: (id: T) => { tab: string; panel: string } });
 
 export function SegmentedControl<T extends string>(props: Props<T>) {
   const { label, className, options, value, onChange } = props;
@@ -50,8 +50,9 @@ export function SegmentedControl<T extends string>(props: Props<T>) {
     <div className={className ? `segmented-control ${className}` : "segmented-control"} role={props.kind === "tabs" ? "tablist" : "radiogroup"} aria-label={label}>
       {options.map((option, index) => {
         const selected = value === option.id;
-        const semantics = props.kind === "tabs"
-          ? { role: "tab", id: `${props.idPrefix}-${option.id}-tab`, "aria-controls": `${props.idPrefix}-${option.id}-panel`, "aria-selected": selected }
+        const ids = props.kind === "tabs" ? props.tabIds(option.id) : undefined;
+        const semantics = ids
+          ? { role: "tab", id: ids.tab, "aria-controls": ids.panel, "aria-selected": selected }
           : { role: "radio", "aria-checked": selected };
         return (
           <button key={option.id} type="button" {...semantics} aria-label={option.label} tabIndex={selected ? 0 : -1}

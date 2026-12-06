@@ -1,6 +1,6 @@
 /*
  * A view panel (Storage, Job status, Live events) uses the chrome of every other panel: `.fp`, `.fp-bar`, the app tokens in light and dark, and
- * the same tab bar as Properties (`.props-tabs`). Only the chart data keeps its own palette (headlamp-plugins, owner order of 30 Nov): the
+ * the same segmented control as Properties. Only the chart data keeps its own palette (headlamp-plugins, owner order of 30 Nov): the
  * sunburst reads its text, line and fill tones below from the app tokens, and its series colours from storagePalette.ts.
  */
 .storage-sunburst {

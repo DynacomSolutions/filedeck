@@ -43,8 +43,6 @@ body { font-family: var(--presentation-font); font-size: var(--presentation-size
   .pv { min-width: 0; overflow: auto; }
   .pv-head { min-width: 0; }
   .pv-dockbtn { min-width: 44px; min-height: 44px; height: auto; }
-  .props-tabs { flex-wrap: wrap; overflow: visible; }
-  .props-tabs button { min-height: 44px; }
   .props>div,
   .pp .props>div { grid-template-columns: minmax(0, 1fr); gap: .2rem; }
   [data-user-presentation] .cmp-inner { min-width: 0; }
