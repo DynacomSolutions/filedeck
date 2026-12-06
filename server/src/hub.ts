@@ -1322,7 +1322,7 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
         return cut(new Response(r.body, { status: r.status, headers: clean(r.headers, true) }));
       }
       const r = await target.fetch((viewRest ?? rest) + url.search, init);
-      if (checkDiskAccess && r.ok && r.headers.get(DISK_ACCESS_HEADER) !== "1") {
+      if (checkDiskAccess && (isStat || r.ok) && r.headers.get(DISK_ACCESS_HEADER) !== "1") {
         void r.body?.cancel().catch(() => undefined);
         done();
         return diskAccessUnavailable(c);

@@ -241,10 +241,11 @@ test("mixed-version agents must confirm disk access for system accounts with Act
       statCalls++;
       assert.equal(c.req.query("path"), "/team");
       assert.equal(c.req.header(DISK_ACCESS_HEADER), undefined);
-      if (statStatus === 403) return c.json({ error: "permission denied" }, 403);
-      if (statStatus === 503) return c.json({ error: "worker unavailable" }, 503);
       const header = statHeader ?? (attested ? "1" : undefined);
       if (header !== undefined) c.header(DISK_ACCESS_HEADER, header);
+      if (statStatus === 403) return c.json({ error: "permission denied" }, 403);
+      if (statStatus === 404) return c.json({ error: "path missing" }, 404);
+      if (statStatus === 503) return c.json({ error: "worker unavailable" }, 503);
       return c.json({ size: 42 });
     });
   const server = await new Promise<ReturnType<typeof serve>>((resolve) => {
@@ -283,6 +284,13 @@ test("mixed-version agents must confirm disk access for system accounts with Act
   await pending(await request(stat, virtual));
   assert.equal((await request("/api/nodes/hq/api/fs/stat?path=/private", virtual)).status, 403);
   assert.equal(statCalls, 3, "the proxy refuses paths outside the grant before calling the agent");
+  for (const status of [403, 404, 503]) {
+    statStatus = status;
+    for (const session of [reader, admin, virtual]) {
+      await pending(await request(stat, session, { [DISK_ACCESS_HEADER]: "1" }));
+    }
+  }
+  statStatus = 200;
   await pending(await request(trend, reader));
   await pending(await request(trend, admin));
   await pending(await request(consumers, admin));
