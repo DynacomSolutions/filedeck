@@ -347,6 +347,7 @@ ETA: 2026-12-18 18:00 ICT
 | 315 | Desktop poll_storage: return true only when a request went out | todo | | | | | From https://github.com/DynacomSolutions/filedeck/pull/490. Low.<br>desktop/crates/fd-app/src/state.rs about line 1401 returns true on every poll when a Storage tab is open and the last server is removed. This keeps the draw loop awake on phones. |
 | 316 | Desktop Storage: show the web text when a 200 answer is not JSON | todo | | | | | From https://github.com/DynacomSolutions/filedeck/pull/490. Low.<br>storage_view.rs ~336: ClientError::Json never runs for a saved server (AuthenticatedDecode). Test without MockBackend.<br>Nits: old chart stays until new answer; no request id for A, B, A; two wrong doc comments; key test misses bare format!; 60 s timer may not fire on idle phones. |
 
+| 318 | Web view panels match the app: Disk pressure in Storage, Jobs and Live events at the top right, Node health in the node info panel | in_review | claude-20261207-web-panels | thomas/fix/web-view-panels-consistent | 26.240 | 2026-12-07 22:00 ICT | Owner report 2026-12-07: panels looked unlike the rest, Disk pressure and Node health were separate views.<br>Old /status and /storage links redirect. Desktop follows in 37.271 and 39.272 (row 308). |
 ## 27. Change event service
 
 Track every file and folder change with one fanotify mark per filesystem, and give filtered events to other services. Owner request 27 Nov 2026; design approved by owner the same day.
