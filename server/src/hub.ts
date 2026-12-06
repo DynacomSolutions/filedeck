@@ -704,7 +704,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     return Promise.all([diffs.finishWork(signal), backgroundStopped]);
   });
   // more metric lines, added by parts of the hub that start later (the MCP server)
-  const extraMetrics: (() => string[])[] = [() => diskHistory.metricLines(nodeNames)];
+  const extraMetrics: (() => string[])[] = [() => diskHistory.metricLines(nodeNames), () => diskSampler.metricLines()];
   const metrics = new Hono().get("/metrics", async (c) => c.text([...(await health.lines()), ...groupIO.metricLines(), ...extraMetrics.flatMap((f) => f()), ""].join("\n")));
   if (cfg.hubMetricsPort) app.get("/metrics", (c) => c.notFound());
   else app.route("/", metrics);
