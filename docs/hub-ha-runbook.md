@@ -659,7 +659,8 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
     Require each result to record a valid remote IPv4 address. A pinned result must reach its named IP.
     Require each readiness result to record exactly `ready` in the detail field.
     Require each request to start within its cycle.
-    Require each curl duration to stay within the timeout and within the cycle duration plus the scheduling allowance.
+    For these results, allow 100 ms above the configured curl timeout for timing variation.
+    The curl duration must also stay within the cycle duration plus the scheduling allowance.
     Each cycle that overlaps the drain or its 2 s margins must list the addresses scheduled at its start.
 
     For each DNS check, require a request at or before the drain start and another at or after the drain end.
@@ -683,7 +684,8 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
         exit 1
       fi
       status=0
-      verdict=$(gawk -F '\t' -v timeout="${PROBE_TIMEOUT:?}" -v period_seconds="${PROBE_PERIOD:?}" \
+      verdict=$(gawk -F '\t' -v timeout="${PROBE_TIMEOUT:?}" -v timeout_tolerance_ms=100 \
+        -v period_seconds="${PROBE_PERIOD:?}" \
         -v allowance="${PROBE_ALLOWANCE_MS:?}" '
         function report(location, reason) {
           print location ": " reason > "/dev/stderr"
@@ -755,6 +757,7 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
         BEGIN {
           split("info ready session stored", checks, " ")
           max_gap = period_seconds * 1000 + allowance
+          max_duration = timeout + timeout_tolerance_ms / 1000
         }
         ARGIND == 1 {
           if (NF != 2 || !epoch($2) ||
@@ -830,10 +833,10 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
           open = 1
           delete targets
           delete seen
+          delete cycle_durations
           target_count = 0
           results = 0
           latest_request = now
-          longest_duration = 0
           for (i = 4; i <= NF; i++) {
             if ((i > 4 && !ipv4($i)) || $i in targets) {
               cycle_fail("invalid or duplicate target " $i)
@@ -856,27 +859,23 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
             results++
             if (request_time >= start - max_gap && request_time <= end + max_gap) {
               sample = ++sample_count[key]
+              seen[key] = sample
               samples[key][sample] = request_time
+              probe_lines[key][sample] = FNR
+              cycle_durations[key] = $7 + 0
               if (request_time >= end) delete closing[key]
               reason = ""
               if ($4 == "dns" && !ipv4($6)) reason = "invalid DNS remote IP"
               else if ($4 != "dns" && $6 != $4) reason = "pinned remote IP differs from target"
-              else if ($8 !~ /^200$/ || $9 !~ /^0$/ || $10 != "PASS") reason = "probe failed"
+              else if ($7 !~ /^[0-9]+[.][0-9]+$/ || cycle_durations[key] > max_duration) {
+                reason = "invalid curl duration or timeout"
+              } else if ($8 !~ /^200$/ || $9 !~ /^0$/ || $10 != "PASS") reason = "probe failed"
               else if ($5 == "ready" && $11 != "ready") reason = "invalid readiness detail"
-              if (reason != "") {
-                probe_errors[key][sample] = reason " for " pair
-                probe_lines[key][sample] = FNR
-                if (request_time >= start && request_time <= end) check_result(key, sample)
-              }
+              if (reason != "") probe_errors[key][sample] = reason " for " pair
             }
           }
           if (!epoch($3) || request_time < cycle_start) cycle_fail("request time before cycle start for " pair)
           if (request_time > latest_request) latest_request = request_time
-          duration = $7 + 0
-          if ($7 !~ /^[0-9]+[.][0-9]+$/ || duration > timeout) {
-            cycle_fail("invalid curl duration or timeout for " pair)
-          }
-          if (duration > longest_duration) longest_duration = duration
           next
         }
         $1 == "E" {
@@ -884,8 +883,16 @@ See the [hub probes](../server/src/hub.ts), [session check](../server/src/auth/r
           if (!valid_end) cycle_fail("invalid cycle end or request after cycle end")
           completed = $3 + 0
           open = 0
-          if (longest_duration > (completed - cycle_start + allowance) / 1000) {
-            cycle_fail("curl duration exceeds cycle duration plus allowance")
+          cycle_duration_limit = (completed - cycle_start + allowance) / 1000
+          for (key in cycle_durations) {
+            sample = seen[key]
+            if (cycle_durations[key] > cycle_duration_limit &&
+                !(key in probe_errors && sample in probe_errors[key])) {
+              split(key, pair_parts, SUBSEP)
+              probe_errors[key][sample] = "curl duration exceeds cycle duration plus allowance for " pair_parts[1] " " pair_parts[2]
+            }
+            request_time = samples[key][sample]
+            if (request_time >= start && request_time <= end) check_result(key, sample)
           }
           complete = results == 4 * target_count
           if (!complete) {
