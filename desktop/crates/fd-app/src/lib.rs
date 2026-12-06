@@ -26,6 +26,8 @@ pub mod sharing;
 mod side_panel;
 pub mod sidebar;
 pub mod state;
+pub mod storage;
+mod storage_view;
 pub mod theme;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod tray;
@@ -120,6 +122,8 @@ mod share_qr_tests;
 mod sharing_tests;
 #[cfg(test)]
 mod shots_tests;
+#[cfg(test)]
+mod storage_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]

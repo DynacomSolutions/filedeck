@@ -322,7 +322,6 @@ fn title(c: &Tcx, kind: Tab, p: &Palette) -> El {
         .child(line(
             match kind {
                 Tab::AddServer => "Add Server",
-                Tab::Sizes => "Storage",
                 Tab::Pressure => "Disk pressure",
                 other => other.label(),
             },
@@ -730,7 +729,6 @@ pub(crate) fn menu_overlay(
                         format!("add-{panel}-{}", k.key()),
                         match k {
                             Tab::Browse => "Files",
-                            Tab::Sizes => "Storage",
                             Tab::Pressure => "Disk pressure",
                             other => other.label(),
                         },

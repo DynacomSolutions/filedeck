@@ -1,0 +1,214 @@
+//! The Storage view matches the web Storage view: same data, rings, colours and numbers.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use fd_client::MockBackend;
+use fd_client::groups::GroupsResult;
+use rune::{Env, Runtime};
+
+use crate::config::{ConfigStore, ServerConfig};
+use crate::layout_tests::rasterise;
+use crate::local::DeviceInfo;
+use crate::sharing::fake::FakeHost;
+use crate::storage::{self, Level, Mode};
+use crate::worker::Jobs;
+use crate::{AppState, Tab, view};
+
+const FIXTURE: &str = include_str!("../../fd-client/tests/fixtures/groups-macbook.json");
+const USED: u64 = 372_116_357_120;
+
+fn web(name: &str) -> String {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../web/src")
+        .join(name);
+    std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+fn fixture() -> GroupsResult {
+    serde_json::from_str(FIXTURE).unwrap_or_default()
+}
+
+fn state(dark: bool) -> AppState {
+    let mut mock = MockBackend::sample();
+    mock.groups = fixture();
+    let mut s = AppState::new(
+        Arc::new(move |_| Arc::new(mock.clone())),
+        ConfigStore::memory(),
+        Jobs::inline(),
+        Arc::new(FakeHost::default()),
+        DeviceInfo {
+            name: "dev".to_owned(),
+            platform: "Linux".to_owned(),
+        },
+    );
+    s.mac_titlebar = false;
+    s.dark_override = Some(dark);
+    s.config.servers.push(ServerConfig {
+        id: "server-1".to_owned(),
+        name: "Office".to_owned(),
+        address: "https://files.example.com".to_owned(),
+        token: "t".to_owned(),
+        agent_token: None,
+        share_local: false,
+        share_port: None,
+    });
+    s.fetch_server_nodes("server-1");
+    s
+}
+
+fn hexes(src: &str, name: &str) -> Vec<String> {
+    let line = src
+        .lines()
+        .find(|l| l.starts_with(&format!("export const {name} = [")))
+        .unwrap_or_else(|| panic!("{name} in storagePalette.ts"));
+    line.split('"')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn the_palette_and_the_rings_are_the_ones_of_the_web_app() {
+    let pal = web("storagePalette.ts");
+    assert_eq!(hexes(&pal, "LIGHT"), storage::LIGHT);
+    assert_eq!(hexes(&pal, "DARK"), storage::DARK);
+    assert!(pal.contains("{ light: \"#5f6b7a\", dark: \"#8794a3\" }"));
+    assert!(pal.contains("{ light: \"#ffffff\", dark: \"#1c1c1c\" }"));
+    assert!(pal.contains("index % 2 === 0 ? 0.2 : 0.34"));
+    assert!(pal.contains("const SHADES = [0, 14, 26]"));
+    assert!(pal.contains("[35, 55, 78, 100]"));
+    let sun = web("storageSunburst.ts");
+    assert!(sun.contains("export const RADIUS = 190;"));
+    assert!(sun.contains("RADIUS * 0.5, RADIUS * 0.66 - RING_GAP / 2"));
+    assert!(sun.contains("RADIUS * 0.66 + RING_GAP / 2, RADIUS * 0.83 - RING_GAP / 2"));
+    assert!(sun.contains("RADIUS * 0.83 + RING_GAP / 2, RADIUS"));
+    assert!(sun.contains("export const RING_GAP = 2 * SCALE;"));
+    assert_eq!(storage::NODE_RING, [0.5, 0.66]);
+    assert_eq!(storage::DRIVE_RING, [0.66, 0.83]);
+    assert_eq!(storage::GROUP_RING, [0.83, 1.0]);
+}
+
+#[test]
+fn the_fifteen_groups_fill_the_ring_and_sum_to_the_used_bytes() {
+    let g = fixture();
+    let (total, slices) = storage::slices(&g.nodes);
+    assert_eq!(total, USED, "not the 82.6 GB of a partial walk");
+    let groups: Vec<_> = slices.iter().filter(|s| s.level == Level::Group).collect();
+    assert_eq!(groups.len(), 15);
+    assert_eq!(groups.iter().map(|s| s.bytes).sum::<u64>(), USED);
+    let first = slices[0].start;
+    let last = groups.last().map_or(0.0, |s| s.end);
+    assert!(
+        (last - first - std::f32::consts::TAU).abs() < 1e-3,
+        "{first} {last}"
+    );
+    assert!(slices.iter().any(|s| s.label == "Mac CI node"));
+    assert_eq!(storage::percent(75.6e9 / USED as f64), "20%");
+}
+
+#[test]
+fn colours_follow_the_web_rules() {
+    assert_eq!(storage::node_colour(0, true), "#56B4E9");
+    // the expected values are what `storagePalette.ts` returns for the same calls
+    assert_eq!(storage::child_shade("#56B4E9", 1, true), "#6ebfec");
+    assert_eq!(storage::pressure_colour("#56B4E9", 3, true), "#56b4e9");
+    assert_eq!(storage::pressure_colour("#0072B2", 1, false), "#73b1d5");
+    assert_eq!(
+        storage::node_colour(8, false),
+        "#ae5529",
+        "the golden angle hue"
+    );
+}
+
+fn run(s: AppState) -> Runtime<AppState> {
+    let mut rt = Runtime::new(s, view, (1280.0, 900.0), Env::new(true, 1.0));
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    rt
+}
+
+fn texts(rt: &Runtime<AppState>) -> Vec<String> {
+    rt.elements().into_iter().filter_map(|e| e.text).collect()
+}
+
+#[test]
+fn the_storage_view_reads_the_hub_groups_and_shows_the_legend_and_the_used_line() {
+    let mut s = state(true);
+    s.open_view(Tab::Storage);
+    assert_eq!(
+        s.storage.result.as_ref().map(|r| r.nodes.len()),
+        Some(1),
+        "the groups came from the backend"
+    );
+    let mut rt = run(s);
+    for key in [
+        "storage-modes",
+        "storage-node",
+        "storage-sunburst",
+        "storage-legend",
+        "storage-used",
+    ] {
+        assert!(rt.find(key).is_some(), "{key} missing");
+    }
+    for mode in ["size", "read", "write"] {
+        assert!(rt.find(&format!("storage-mode-{mode}")).is_some(), "{mode}");
+    }
+    let t = texts(&rt);
+    assert!(
+        t.iter().any(|x| x == "346.6 GiB"),
+        "the total is the hub total: {t:?}"
+    );
+    assert!(
+        t.iter().any(|x| x == "346.6 GiB used of 460.4 GiB"),
+        "{t:?}"
+    );
+    for name in ["Mac CI node", "Unreal Engine share", "macOS system"] {
+        assert!(t.iter().any(|x| x == name), "{name} missing");
+    }
+    // the node selector and the mode toggle work
+    let Some((x, y)) = rt.find("storage-mode-read") else {
+        panic!("read toggle")
+    };
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.storage.mode, Mode::Read);
+}
+
+#[test]
+fn the_sunburst_draws_arcs_in_the_three_rings() {
+    let mut s = state(true);
+    s.open_view(Tab::Storage);
+    let mut rt = run(s);
+    let (w, h) = (1280u32, 900u32);
+    let px = rasterise(&mut rt, w, h);
+    let [x, y, ww, hh] = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("storage-sunburst"))
+        .map(|e| e.rect)
+        .unwrap_or_default();
+    let (cx, cy) = (x + ww / 2.0, y + hh / 2.0);
+    // the pixels along a ray through the group ring, the drive ring and the node ring all differ from the card
+    let at = |r: f32| {
+        let i = (((cy - r) as u32 * w + cx as u32) * 4) as usize;
+        [px[i], px[i + 1], px[i + 2]]
+    };
+    let scale = ww / (2.0 * storage::RADIUS);
+    let page = at(storage::RADIUS * scale + 20.0);
+    for (name, r) in [("group", 0.91), ("drive", 0.745), ("node", 0.58)] {
+        assert_ne!(
+            at(storage::RADIUS * scale * r),
+            page,
+            "{name} ring is empty"
+        );
+    }
+    assert_eq!(
+        page,
+        at(storage::RADIUS * scale + 30.0),
+        "nothing outside the wheel"
+    );
+}

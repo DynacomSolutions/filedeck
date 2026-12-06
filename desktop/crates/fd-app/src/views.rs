@@ -29,6 +29,7 @@ pub(crate) fn tab_body(c: &Tcx, kind: Tab, p: &Palette) -> El {
             None => devices(c, p),
         },
         Tab::AddServer => add_server(c, p),
+        Tab::Storage => return crate::storage_view::storage_scroll(c, p),
         Tab::Sizes => with_storage_banner(c, p, sizes(c, p)),
         Tab::Pressure => pressure(c, p),
         Tab::Cleanup => with_storage_banner(c, p, cleanup(c, p)),

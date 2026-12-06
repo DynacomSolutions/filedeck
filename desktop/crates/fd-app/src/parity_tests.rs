@@ -313,7 +313,7 @@ fn the_sidebar_lists_this_device_and_every_server_with_its_nodes() {
         "tree-node-server-1-node-a",
         "tree-node-server-1-node-b",
         "btn-add-server-side",
-        "tab-sizes",
+        "tab-storage",
         "tab-jobs",
         "tab-pressure",
         "tab-nodes",
@@ -641,6 +641,7 @@ fn a_phone_has_a_top_bar_a_drawer_and_no_bottom_bar() {
         [
             "Browse",
             "Storage",
+            "Folder sizes",
             "Job status",
             "Disk pressure",
             "Node health",
@@ -655,7 +656,7 @@ fn a_phone_has_a_top_bar_a_drawer_and_no_bottom_bar() {
     assert!(rt.state.drawer_open);
     assert!(rt.find("drawer").is_some());
     for key in [
-        "tab-sizes",
+        "tab-storage",
         "tab-jobs",
         "tab-pressure",
         "tab-nodes",
@@ -689,7 +690,7 @@ fn a_phone_with_two_panels_shows_the_panel_strip() {
     let mut rt = run(s, (390.0, 844.0));
     assert!(rt.find("panel-strip").is_some());
     let all = texts(&rt);
-    assert!(all.iter().any(|t| t == "2. Storage"), "{all:?}");
+    assert!(all.iter().any(|t| t == "2. Folder sizes"), "{all:?}");
     let first = rt.state.ws.panel_order()[0];
     tap(&mut rt, &format!("pstrip-{first}"));
     assert_eq!(rt.state.ws.focus, first);
@@ -1725,7 +1726,7 @@ fn a_press_on_the_sidebar_closes_a_desktop_menu() {
     let (mut rt, _dir) = desktop_runtime("desk-menu-sidebar", false);
     tap(&mut rt, "btn-view");
     assert!(rt.state.panel_menu.is_some());
-    let key = Tab::Sizes.key();
+    let key = Tab::Storage.key();
     let Some((x, y)) = rt.find(key) else {
         panic!("{key} missing");
     };
@@ -1884,7 +1885,7 @@ fn the_view_buttons_have_the_order_and_names_of_the_web_app() {
         .collect();
     let web_kind = |k: &str| -> String {
         match k {
-            "storage" => "sizes",
+            "storage" => "storage",
             "disk" => "pressure",
             other => other,
         }

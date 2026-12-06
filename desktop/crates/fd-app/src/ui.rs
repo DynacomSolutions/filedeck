@@ -141,6 +141,7 @@ pub(crate) fn nav_icon(tab: Tab) -> &'static Icon {
         Tab::Devices | Tab::AddServer => &icons::DEVICES,
         Tab::Browse => &icons::FOLDER,
         Tab::Sizes => &icons::SIZES,
+        Tab::Storage => &icons::DISK,
         Tab::Pressure => &icons::DISK,
         Tab::Cleanup => &icons::TRASH,
         Tab::Jobs | Tab::Events => &icons::ACTIVITY,
@@ -785,7 +786,6 @@ fn top_bar(s: &AppState, p: &Palette, top: f32) -> El {
 /// The label of a panel in the strip of a phone: its number and what it shows.
 fn panel_label(s: &AppState, n: usize, tab: &TabEntry) -> String {
     let name = match tab.kind {
-        Tab::Sizes => "Storage".to_owned(),
         Tab::Pressure => "Disk pressure".to_owned(),
         Tab::Browse | Tab::Cleanup => tab_title(s, tab.id, Tab::Browse),
         other => other.label().to_owned(),
