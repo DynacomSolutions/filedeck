@@ -772,7 +772,8 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
     update((l) => (l.id === lid ? null : l));
     if (activeId === lid) setActiveId(rest ?? "");
     // keyboard focus goes back to what opened the view (its sidebar button; on a phone the sidebar is shut, so its menu button), so it is never lost
-    setTimeout(() => document.querySelector<HTMLElement>(phoneRef.current ? ".drawer-btn" : `.side-view-btn[data-view-kind="${kind}"]`)?.focus(), 0);
+    // Job status and Live events open from the buttons at the top right, so focus goes to those
+    setTimeout(() => document.querySelector<HTMLElement>(phoneRef.current && kind !== "jobs" ? ".drawer-btn" : kind === "jobs" ? 'button[aria-controls="jobs-panel"]' : kind === "events" ? ".site-header .events-btn" : `.side-view-btn[data-view-kind="${kind}"]`)?.focus(), 0);
   };
   // the sidebar gives the folder to open: a machine's own row already opens the machine's home (rowOpens in nodeHome.ts)
   const openFromSide = (node: string, path: string, how: How) => {
@@ -1050,10 +1051,10 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
                 <button aria-label="Compare panels" aria-haspopup={panelSel.length > 2 ? "menu" : undefined} onClick={compareClick}><GitCompareArrows /> <span className="bl">Compare panels</span></button>
               </Tip>
             )}
-            <Tip label="Keyboard shortcuts" shortcut="?"><button type="button" className="hide-phone" onClick={openHelp} aria-label="Keyboard shortcuts"><Keyboard /></button></Tip>
-            <Tip label="Settings"><button type="button" className="hide-phone" aria-label="Settings" aria-pressed={settingsOpen} onClick={toggleSettings}><Ic.Settings /></button></Tip>
+            <Tip label="Keyboard shortcuts" shortcut="?"><button type="button" className="utility-direct" onClick={openHelp} aria-label="Keyboard shortcuts"><Keyboard /></button></Tip>
+            <Tip label="Settings"><button type="button" className="utility-direct" aria-label="Settings" aria-pressed={settingsOpen} onClick={toggleSettings}><Ic.Settings /></button></Tip>
             <Tip label="Utilities">
-              <button type="button" className="phone-only utility-btn" aria-label="Utilities" aria-haspopup="menu" aria-expanded={!!utilitiesMenu}
+              <button type="button" className="utility-btn" aria-label="Utilities" aria-haspopup="menu" aria-expanded={!!utilitiesMenu}
                 onClick={(event) => setUtilitiesMenu(event.currentTarget.getBoundingClientRect())}><Ic.Ellipsis aria-hidden="true" /></button>
             </Tip>
             <button type="button" ref={disksButton} className="disks-btn" aria-pressed={!!disks}

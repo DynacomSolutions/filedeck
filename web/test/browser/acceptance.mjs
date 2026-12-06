@@ -1827,6 +1827,14 @@ async function verifyNoHorizontalOverflow(browser) {
         await page.waitForTimeout(150);
         const o = await page.evaluate(() => ({ scroll: document.documentElement.scrollWidth, client: document.documentElement.clientWidth, body: document.body.scrollWidth }));
         if (o.scroll > o.client + 1 || o.body > o.client + 1) failures.push({ width, height, name, ...o });
+        if (width === 768 && name === 'folder list') {
+          const rows = page.locator('.fp.active .fp-scroll [data-path]');
+          await rows.nth(0).click({ modifiers: ['Control'] });
+          await rows.nth(1).click({ modifiers: ['Control'] });
+          await page.getByRole('button', { name: 'Utilities', exact: true }).click();
+          await page.getByRole('menuitem', { name: 'Keyboard shortcuts', exact: true }).click();
+          await page.getByRole('dialog', { name: 'Keyboard shortcuts', exact: true }).waitFor();
+        }
       } finally {
         await context.close();
       }
