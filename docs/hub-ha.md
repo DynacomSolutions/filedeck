@@ -61,7 +61,13 @@ Import vault, auth, disk history, jobs and Web Push. Record each absent source f
 
    The Postgres vault store has no drain of its own. The wiring item must add a drain for this requirement: it must stop vault writes at the fence and let in-flight writes finish.
 
-   A hub never deletes a vault row it cannot decrypt (a wrong or new `FILEDECK_VAULT_KEY`). It hides the row and logs one line when more than three rows fail. No table holds a key check value, so a wrong key is found by that log line until a later migration adds one.
+   A hub never deletes a vault row it cannot decrypt (a wrong or new `FILEDECK_VAULT_KEY`). Both vault stores (SQLite and Postgres) behave the same way. A lookup skips the row. Each store logs one line, once per process, when more than three rows fail. No table holds a key check value, so a wrong key is found by that log line until a later migration adds one.
+
+   A hidden row is skipped in a lookup. A hidden file row does not block the file-ID match or the folder entry above it. The list still shows the row, marked `undecryptable`, and Settings says "Cannot decrypt, forget it". The list never decrypts it and never shows plaintext. A forget by ID, path or "forget all" removes it. The file menu action "Forget saved password" removes it too.
+
+   A save refuses to replace a row the hub cannot decrypt. It fails with a clear error (`VaultKeyMismatch`) and keeps the old row. The proxy still serves the response, but it does not save the typed password. It logs one line per row, once per process (the row ID only, no path, key or password). On a follower pod the writer returns status 422 with the code `VaultKeyMismatch`. The follower maps it back to the same error, so the proxy behaves the same on every pod. Forget the entry first to save a new one. The Postgres upsert also changes a row only when the ciphertext is still the one it read, so a save from another hub is never lost.
+
+   Rolling-update caveat: a hub from before this change deletes a row it cannot decrypt in SQLite mode. It also ignores `ifCreated` on a forget, so a late 401 can remove a password that another hub saved again. During a rolling update, keep the same `FILEDECK_VAULT_KEY` on all pods. Mixed-version pods then do not meet an undecryptable row.
 
 ## Postgres storage and migration
 

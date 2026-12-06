@@ -40,9 +40,23 @@ export interface VaultOptions {
    */
   canWrite?: () => boolean;
   access?: SqliteStoreAccess;
+  /** Receives the one-line warning about rows this hub cannot decrypt (no secret in it). Default: the console. */
+  warn?: (line: string) => void;
 }
 
 /** A write was asked of a process that does not hold the writer role: the caller goes through the switch, which forwards it. */
+/**
+ * A save found a row for the same file or folder that this hub cannot decrypt (a wrong or new `FILEDECK_VAULT_KEY`). The save
+ * is refused so that the good row is not overwritten. Fix the key, or forget the entry, then save again.
+ */
+export class VaultKeyMismatch extends Error {
+  /** The id of the row that could not be decrypted (never the path, the key or the password). Absent when the error came from a peer. */
+  constructor(readonly rowId?: string) {
+    super("vault: a saved password for this path exists that this hub cannot decrypt (check FILEDECK_VAULT_KEY); it was not replaced");
+    this.name = "VaultKeyMismatch";
+  }
+}
+
 export class NotWriter extends Error {
   constructor(what: string) {
     super(`vault: ${what} needs the writer role`);
@@ -63,6 +77,8 @@ export interface VaultEntryView {
   lastUsed: number;
   /** null when remembered */
   expiresAt: number | null;
+  /** Present and true for a row this hub cannot decrypt (a wrong or new vault key). The row is kept; forget it to save a new one. */
+  undecryptable?: true;
 }
 
 export interface PutOptions {
@@ -91,6 +107,22 @@ interface Row {
   created: number;
   last_used: number;
   blob: Uint8Array;
+}
+
+/** How many different rows may fail to decrypt before the hub says so: a wrong key fails every row, a damaged row only one. */
+export const UNREADABLE_WARN_AFTER = 3;
+
+/** Counts the rows a hub cannot decrypt, by id, and says once (per process) when many fail. Both vault backends use it. */
+export class UnreadableRows {
+  private readonly ids = new Set<string>();
+  constructor(private readonly warn: (line: string) => void) {}
+  note(id: string): void {
+    if (this.ids.size > UNREADABLE_WARN_AFTER) return;
+    this.ids.add(id);
+    if (this.ids.size > UNREADABLE_WARN_AFTER) {
+      this.warn(`vault: more than ${UNREADABLE_WARN_AFTER} saved passwords cannot be decrypted with this hub's vault key. Check that every hub of the database uses the same FILEDECK_VAULT_KEY. The rows are kept.`);
+    }
+  }
 }
 
 const HOUR = 3600_000;
@@ -164,6 +196,7 @@ export class Vault {
   private now: () => number;
   private canWrite: () => boolean;
   private readonly access?: SqliteStoreAccess;
+  private readonly unreadable: UnreadableRows;
   /** false while the table is missing or too old and this process may not fix it: reads then see an empty vault */
   private schemaOk = false;
 
@@ -173,6 +206,7 @@ export class Vault {
     this.maxMs = o.maxMs ?? DEFAULT_MAX_MS;
     this.now = o.now ?? Date.now;
     this.canWrite = o.canWrite ?? (() => true);
+    this.unreadable = new UnreadableRows(o.warn ?? ((line) => console.warn(line)));
     const secret = o.secret === undefined ? undefined : Buffer.from(o.secret);
     if (secret && secret.length < 16) throw new Error("vault key must be at least 16 bytes");
     this.persistent = !!(secret && o.file && o.file !== ":memory:");
@@ -347,7 +381,12 @@ export class Vault {
     const pth = normPath(p);
     const t = this.now();
     const owner = o.owner ?? null;
-    const prev = this.db.prepare("SELECT id FROM entries WHERE node = ? AND scope = ? AND path = ? AND owner IS ?").get(node, scope, pth, owner) as Pick<Row, "id"> | undefined;
+    const prev = this.db.prepare("SELECT id, blob FROM entries WHERE node = ? AND scope = ? AND path = ? AND owner IS ?").get(node, scope, pth, owner) as Pick<Row, "id" | "blob"> | undefined;
+    // A row this hub cannot decrypt may be a good row under another key: never replace it. Forget it first to start again.
+    if (prev && this.open(prev.id, prev.blob) === undefined) {
+      this.unreadable.note(prev.id);
+      throw new VaultKeyMismatch(prev.id);
+    }
     const id = prev?.id ?? randomUUID();
     const remembered = o.remember ? 1 : 0;
     const created = t; // typing a password again starts a fresh lifetime (and replaces a remembered one when Remember is off)
@@ -375,22 +414,27 @@ export class Vault {
     if (!this.tableReady()) return undefined;
     const pth = normPath(p);
     const [w, a] = this.mine(owner);
-    let row = this.db.prepare(`SELECT * FROM entries WHERE node = ? AND scope = 'file' AND path = ?${w} ORDER BY last_used DESC LIMIT 1`).get(node, pth, ...a) as Row | undefined;
-    if (!row && fid) row = this.db.prepare(`SELECT * FROM entries WHERE node = ? AND scope = 'file' AND fid = ?${w} ORDER BY last_used DESC LIMIT 1`).get(node, fid, ...a) as Row | undefined;
-    for (let dir = parentOf(pth); !row; dir = parentOf(dir)) {
-      row = this.db.prepare(`SELECT * FROM entries WHERE node = ? AND scope = 'folder' AND path = ?${w} ORDER BY last_used DESC LIMIT 1`).get(node, dir, ...a) as Row | undefined;
-      if (dir === "/") break;
-    }
-    if (!row || !this.alive(row)) return undefined;
-    const password = this.open(row.id, row.blob);
-    if (password === undefined) {
-      const id = row.id;
-      if (this.canWrite()) {
-        if (this.access) this.access.admission.optional(() => this.forget(id));
-        else this.forget(id);
+    // Rows that expired or do not decrypt are skipped, so a hidden row never blocks the next candidate (the fid match or a folder entry).
+    let found: { row: Row; password: string } | undefined;
+    const usable = (row: Row | undefined) => {
+      if (!row || !this.alive(row)) return false;
+      const password = this.open(row.id, row.blob);
+      if (password === undefined) {
+        this.unreadable.note(row.id);
+        return false; // hidden, never deleted: the key may be the wrong one, and a row that fails here may be good
       }
-      return undefined;
+      found = { row, password };
+      return true;
+    };
+    const one = (where: string, arg: string) => this.db.prepare(`SELECT * FROM entries WHERE node = ? AND ${where}${w} ORDER BY last_used DESC`).all(node, arg, ...a) as unknown as Row[];
+    const first = (rows: Row[]) => rows.some((r) => usable(r));
+    if (!first(one("scope = 'file' AND path = ?", pth)) && !(fid && first(one("scope = 'file' AND fid = ?", fid)))) {
+      for (let dir = parentOf(pth); ; dir = parentOf(dir)) {
+        if (first(one("scope = 'folder' AND path = ?", dir)) || dir === "/") break;
+      }
     }
+    if (!found) return undefined;
+    const { row, password } = found as { row: Row; password: string };
     if (touch) {
       const id = row.id;
       if (this.access) {
@@ -452,7 +496,13 @@ export class Vault {
     this.purge();
     if (!this.tableReady()) return [];
     const [w, a] = this.mine(owner);
-    return (this.db.prepare(`SELECT * FROM entries WHERE 1${w} ORDER BY last_used DESC`).all(...a) as unknown as Row[]).filter((r) => this.alive(r)).map((r) => this.view(r));
+    // A row this hub cannot decrypt is listed with `undecryptable`, so it can be seen and forgotten. It is never decrypted for the list.
+    return (this.db.prepare(`SELECT * FROM entries WHERE 1${w} ORDER BY last_used DESC`).all(...a) as unknown as Row[]).filter((r) => this.alive(r)).map((r) => {
+      const v = this.view(r);
+      if (this.open(r.id, r.blob) !== undefined) return v;
+      this.unreadable.note(r.id);
+      return { ...v, undecryptable: true as const };
+    });
   }
 
   /** `ifCreated` limits the delete to the row saved at that time: a password saved again since (same id) stays. */

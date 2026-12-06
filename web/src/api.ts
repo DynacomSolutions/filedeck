@@ -138,6 +138,8 @@ export interface VaultEntry {
   createdAt: number;
   lastUsed: number;
   expiresAt: number | null;
+  /** The server holds the row but cannot decrypt it (a wrong or new vault key). Forget it to save a new password. */
+  undecryptable?: boolean;
 }
 
 async function j<T>(r: Response): Promise<T> {
