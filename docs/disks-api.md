@@ -6,16 +6,46 @@ A signed-in account or a configured API token with the `fs-read` scope can use t
 
 ## Rollout
 
-Upgrade the agents first, then the hub. The hub uses the agent's response header to confirm that it checked Unix permissions.
+Upgrade the agents first, then the hub. Only the agent's response header `x-filedeck-disk-access: 1` confirms a Unix permission check.
+The hub removes any copy from the client request. Agents can supply the header even if their `/api/info` response lacks the `accessHeader` flag.
 
-| Agent version | Account type | Expected result |
-|---|---|---|
-| Bearer-only or older agent returns success without the response header | System account with Act as root off, including an administrator | Direct stat, history and top consumers return HTTP 503 with `agent upgrade pending` and `Retry-After`. The overview shows this error for the node and omits its mounts. |
-| Any agent returns HTTP 5xx for the history stat check | System account with Act as root off, including an administrator | History returns HTTP 503 with `agent unavailable` and `Retry-After`. |
-| Previous agent with the response header and no `accessHeader` flag in `/api/info` | System account with Act as root off, including an administrator | Direct stat, history, overview and top consumers return data for paths the agent confirms the account can access. |
-| Current agent with the response header and the `/api/info` flag | System account with Act as root off, including an administrator | The same Unix permission checks apply. |
-| Any supported agent | Administrator with Act as root on | The hub returns history, overview and top consumers without a Unix permission check for the account. |
-| Bearer-only agent | Virtual account with node grants | History and overview show permitted mounts. Top consumer data still requires a permission check by the agent. |
+| Account | Success with header `1` | Bearer-only reply, any status | Reply with another header value | Error with header `1` |
+|---|---|---|---|---|
+| Act as root on, or sign-in off | Routes return data. History reads the hub store. | Same. Direct routes preserve the agent status. | Same as bearer-only. | Direct routes preserve the agent status. History reads the hub store. |
+| System account, Act as root off | Routes use results checked by the agent. | Direct reads and history return the same retryable 503 for 200, 403, 404 and 5xx. The overview omits that node's mounts. | Same as bearer-only. | Direct routes preserve the status. History returns 403 for refusals and retryable 503 for 5xx. The overview omits data where a check fails. |
+| Administrator, Act as root off | Same as other system accounts. | Same as other system accounts. | Same as other system accounts. | Same as other system accounts. |
+| Folder-only virtual account | Mounts, overview and history use the folder grant. Stat and consumer reads also require the header. | Mounts and history use the grant. Stat and consumer reads return retryable 503. The overview keeps mount totals and omits consumer rows. | Same as bearer-only. | Stat and consumer reads preserve the status. Mount list errors return 502. History uses the grant. |
+| Identity pending or unknown | The sign-in gate returns 503 when Tailscale cannot verify the session, or 401 for an unknown session. | Same. | Same. | Same. |
+
+Direct reads and history return `agent upgrade pending` with `Retry-After: 10` when they need the header and the agent does not confirm the check.
+The overview returns HTTP 200 with a per-node error. A checked mount list error leaves the node's list empty.
+A checked stat error omits that mount. A checked consumer error leaves its consumer data unavailable.
+The hub returns 403 before contacting the agent for a path outside a folder grant or a node hidden from the account.
+
+## Route audit
+
+| Hub route or caller | Agent answer and access rule |
+|---|---|
+| `GET /api/disks` | Reads `/api/mounts?all=1`, checks each mount with `/api/fs/stat` for system accounts with Act as root off, and reads cached consumers from `/api/du`. |
+| `GET /api/v1/disk-history` | For system accounts with Act as root off, checks the mount with `/api/fs/stat` before it reads the hub store. |
+| Node proxy `GET /api/mounts`, with or without `all=1` | Checks the response header for system accounts with Act as root off. Filters paths and aliases by grant for folder-only accounts. |
+| Node proxy `GET /api/fs/stat` | Checks folder grants before the request. Requires the header for system accounts with Act as root off and folder-only accounts. |
+| Node proxy `GET /api/du?cachedOnly=1&topConsumers=1` | Checks folder grants before the request. Requires the header for system accounts with Act as root off and all virtual accounts. |
+| Overview cleanup and Mac metrics | The hub returns an empty cleanup list and a null Mac metrics field where applicable. These fields make no agent calls. |
+| Background capacity sampler | Reads the mount list with its internal sampling credential. The hub applies the caller's access rules when serving stored samples or alerts. |
+
+The node proxy also serves the `/api/dot-nodes` forms through the same handler.
+A virtual account with a grant for `/` can read mount lists and stat across that node. Consumer reads still require the header.
+A mount response with an error gives a folder-only account a generic 502. The overview reports the mount list as unavailable.
+
+| Other disk routes | Access rule |
+|---|---|
+| `GET /api/v1/disk-pressure`, `GET /api/v1/disk-pressure/stream`, `GET /api/v1/disk-pressure/nodes` and the node proxy forms | Sign-in off and administrators use the full diagnostics routes. Other signed-in accounts use the agent's view routes. |
+| Node proxy `GET /api/v1/pressure` | Uses the same full or limited diagnostics view. |
+| `GET /api/groups` | The hub sends a signed full or limited view claim. |
+| Node proxy `GET /api/groups` | With sign-in on, the agent requires a group view claim. The generic proxy does not send one. |
+
+The disk access header does not select the diagnostics or group views. See [Disk pressure](disk-pressure.md).
 
 ## Response
 

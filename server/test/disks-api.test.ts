@@ -369,6 +369,136 @@ test("mixed-version agents must confirm disk access for system accounts with Act
   assert.equal((await request(trend, reader)).status, 403);
 });
 
+test("disk routes apply the account and agent response matrix", async (t) => {
+  const file = path.join(fixtures(t), "disks.sqlite");
+  const store = new DiskHistoryStore(file, config);
+  store.record(when - hour, [{ node: "hq", mounts: [mount("/team", 460)] }]);
+  store.close();
+  const agentData = {
+    "/api/mounts": { mounts: [mount("/team", 500), mount("/private", 900, "/dev/private")] },
+    "/api/fs/stat": { size: 42 },
+    "/api/du": { state: "stored", children: [consumer("/team/member")], largestChildChildren: [], truncated: false },
+  };
+  type AgentRoute = keyof typeof agentData;
+  let replyRoute: AgentRoute | undefined;
+  let replyStatus: 200 | 403 | 404 | 500 = 200;
+  let replyHeader: string | undefined;
+  let calls = 0;
+  const agent = new Hono();
+  for (const route of Object.keys(agentData) as AgentRoute[]) {
+    agent.get(route, (c) => {
+      calls++;
+      assert.equal(c.req.header(DISK_ACCESS_HEADER), undefined);
+      const header = replyRoute === route || !replyRoute ? replyHeader : "1";
+      if (header !== undefined) c.header(DISK_ACCESS_HEADER, header);
+      const status = replyRoute === route || !replyRoute ? replyStatus : 200;
+      return c.json(status === 200 ? agentData[route] : { error: "agent error" }, status);
+    });
+  }
+  const server = await new Promise<ReturnType<typeof serve>>((resolve) => {
+    const server = serve({ fetch: agent.fetch, hostname: "127.0.0.1", port: 0 }, () => resolve(server));
+  });
+  t.after(() => server.close());
+  const hub = createHub(loadConfig({
+    FILEDECK_MODE: "hub", FILEDECK_AUTH: "on", FILEDECK_AGENT_TOKEN: "agent-test-token", FILEDECK_PUSH: "off",
+    FILEDECK_ADMINS: "admin", FILEDECK_DISK_HISTORY_FILE: file,
+    NODES: "hq=http://127.0.0.1:" + (server.address() as { port: number }).port,
+  }), undefined, () => {}, { now: () => when });
+  t.after(() => hub.close());
+  hub.auth!.accounts.create({ name: "virtual", admin: false, nodes: { hq: { runAs: "reader", grants: [{ path: "/team", write: false }] } } });
+  const root = hub.auth!.sessions.create("sys", "admin");
+  hub.auth!.sessions.setAsRoot(root, Date.now() + 60_000);
+  const accounts = {
+    root,
+    system: hub.auth!.sessions.create("sys", "reader"),
+    admin: hub.auth!.sessions.create("sys", "admin"),
+    folder: hub.auth!.sessions.create("virt", "virtual"),
+    unknown: hub.auth!.sessions.create("virt", "missing"),
+  };
+  const prefix = "/api/nodes/hq";
+  const mounts = prefix + "/api/mounts";
+  const stat = prefix + "/api/fs/stat?path=/team";
+  const consumers = prefix + "/api/du?path=/team&cachedOnly=1&topConsumers=1";
+  const history = DISK_HISTORY_PATH + "?" + new URLSearchParams({
+    node: "hq", mount: "/team", since: String(when - hour), until: String(when),
+  });
+  const request = (route: string, session: string) => hub.request(route, {
+    headers: { cookie: "__Host-filedeck=" + session, [DISK_ACCESS_HEADER]: "1" },
+  });
+  const assertPending = async (res: Response, label: string) => {
+    assert.equal(res.status, 503, label);
+    assert.equal(res.headers.get("retry-after"), "10", label);
+    assert.equal(res.headers.get("cache-control"), "no-store", label);
+    assert.deepEqual(await res.json(), { error: "agent upgrade pending" }, label);
+  };
+  for (const [account, session] of Object.entries(accounts)) {
+    const system = account === "system" || account === "admin";
+    const folder = account === "folder";
+    for (const header of ["1", undefined, "0", "1, 1"]) {
+      replyHeader = header;
+      for (const status of [200, 403, 404, 500] as const) {
+        replyStatus = status;
+        const label = `${account}, agent ${status}, header ${header}`;
+        const before = calls;
+        for (const route of [mounts, mounts + "?all=1", stat, consumers, history]) {
+          const res = await request(route, session);
+          const routeLabel = `${label}: ${route}`;
+          const needsHeader = system || (folder && (route === stat || route === consumers));
+          if (account === "unknown") {
+            assert.equal(res.status, 401, routeLabel);
+          } else if (needsHeader && header !== "1") {
+            await assertPending(res, routeLabel);
+          } else if (route === history) {
+            const expected = !system || status === 200 ? 200 : status === 500 ? 503 : 403;
+            assert.equal(res.status, expected, routeLabel);
+          } else if (folder && route.startsWith(mounts)) {
+            assert.equal(res.status, status === 200 ? 200 : 502, routeLabel);
+            if (status === 200) assert.deepEqual(await res.json(), { mounts: [mount("/team", 500)] }, routeLabel);
+          } else {
+            assert.equal(res.status, status, routeLabel);
+          }
+        }
+        const res = await request(DISKS_PATH, session);
+        if (account === "unknown") {
+          assert.equal(res.status, 401, label);
+          assert.equal(calls, before, label);
+          continue;
+        }
+        assert.equal(res.status, 200, label);
+        const { nodes: [node] } = await res.json() as Awaited<ReturnType<typeof diskOverview>>;
+        assert.ok(node, label);
+        assert.deepEqual(node.cleanup, [], label);
+        if (system && header !== "1") {
+          assert.equal(node.error, "agent upgrade pending", label);
+          assert.deepEqual(node.mounts, [], label);
+        } else if (status !== 200) {
+          assert.equal(node.error, status === 500 ? "agent unavailable" : "mounts unavailable", label);
+          assert.deepEqual(node.mounts, [], label);
+        } else {
+          assert.deepEqual(node.mounts.map((row) => row.path), folder ? ["/team"] : ["/team", "/private"], label);
+          assert.equal(node.mounts[0]?.consumers.state, folder && header !== "1" ? "unavailable" : "stored", label);
+        }
+      }
+    }
+  }
+  for (const route of [stat, consumers, history]) {
+    const before = calls;
+    assert.equal((await request(route.replace("%2Fteam", "%2Fprivate").replace("/team", "/private"), accounts.folder)).status, 403);
+    assert.equal(calls, before);
+  }
+  for (const route of ["/api/fs/stat", "/api/du"] as const) {
+    replyRoute = route;
+    replyHeader = undefined;
+    for (const status of [200, 403, 404, 500] as const) {
+      replyStatus = status;
+      const { nodes: [node] } = await (await request(DISKS_PATH, accounts.admin)).json() as Awaited<ReturnType<typeof diskOverview>>;
+      assert.ok(node);
+      assert.equal(node.error, "agent upgrade pending", `${route}: ${status}`);
+      assert.deepEqual(node.mounts, []);
+    }
+  }
+});
+
 test("history access is independent of consumer reads and SQLite errors stay on their node", async (t) => {
   const store = new DiskHistoryStore(":memory:", config);
   t.after(() => store.close());
