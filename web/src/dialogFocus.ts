@@ -25,8 +25,8 @@ export function backdropClose(onClose: () => void, isDirty: () => boolean = () =
   };
 }
 
-/** Focus a dialog on open, keep Tab inside its active layer, and return focus on close. */
-export function useDialogFocus<T extends HTMLElement>(root: RefObject<T | null>, fallbackSelector?: string) {
+/** Focus a dialog on open and return focus on close. Trap Tab only for a modal dialog. */
+export function useDialogFocus<T extends HTMLElement>(root: RefObject<T | null>, fallbackSelector?: string, { modal = true } = {}) {
   // Capture during render, before children with autoFocus move focus during commit.
   const opener = useRef<HTMLElement | null>(typeof document !== "undefined" && document.activeElement instanceof HTMLElement ? document.activeElement : null);
   useEffect(() => {
@@ -67,7 +67,7 @@ export function useDialogFocus<T extends HTMLElement>(root: RefObject<T | null>,
         first.focus();
       }
     };
-    document.addEventListener("keydown", trap, true);
+    if (modal) document.addEventListener("keydown", trap, true);
     return () => {
       cancelAnimationFrame(frame);
       observer.disconnect();
@@ -79,5 +79,5 @@ export function useDialogFocus<T extends HTMLElement>(root: RefObject<T | null>,
       }
       if (fallbackSelector) document.querySelector<HTMLElement>(fallbackSelector)?.focus({ preventScroll: true });
     };
-  }, [root, fallbackSelector]);
+  }, [root, fallbackSelector, modal]);
 }

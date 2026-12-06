@@ -27,7 +27,7 @@ export const UP_ROWS: { value: UpRow; label: string; help: string }[] = [
 ];
 export const TREE_FOLDS: { value: TreeFold; label: string; help: string }[] = [
   { value: 0, label: "Off", help: "Show every parent folder in the sidebar" },
-  { value: 2, label: "Keep last 2", help: "A long path of open folders folds its middle into a ... row; the last 2 folders stay visible" },
+  { value: 2, label: "Keep last 2", help: "Use a … row for the middle of a long path. Keep the last 2 folders visible." },
   { value: 3, label: "Keep last 3", help: "The same, with the last 3 folders visible" },
   { value: 4, label: "Keep last 4", help: "The same, with the last 4 folders visible" },
   { value: 5, label: "Keep last 5", help: "The same, with the last 5 folders visible" },

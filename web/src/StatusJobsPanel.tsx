@@ -67,7 +67,7 @@ export function StatusJobsPanel({ snapshot, route, navigate }: {
       {snapshot.loading && <p role="status">Loading jobs…</p>}
       {!snapshot.loading && !rows.length && <Message>No jobs for this view.</Message>}
       {route.job && !snapshot.loading && !rows.some((row) => row.key === route.job) && <Message>This job is no longer available.</Message>}
-      <ul className="status-rows" aria-label="Jobs">
+      <ul className="status-rows status-job-rows" aria-label="Jobs">
         {rows.map((row) => {
           const { job, key, nodes, source } = row;
           const selected = key === route.job;
