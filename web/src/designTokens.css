@@ -21,6 +21,7 @@
 :root[data-theme="light"] {
   --muted: #4a4a4a;
   --fg-soft: #3d3d3d;
+  --job-done-text: #044d3a;
   --accent-text: #16346c;
   --a11y-action-fill: #143b80;
   --a11y-action-fill-hover: #0e2b60;
