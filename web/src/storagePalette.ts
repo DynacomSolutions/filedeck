@@ -22,7 +22,7 @@ const SHADES = [0, 14, 26] as const;
 const MIN_FILL_CONTRAST = 3;
 const MIN_STEP_CONTRAST = 1.15;
 /** the slice and track surface of each mode (the app's own --surface) */
-export const SURFACE = { light: "#ffffff", dark: "#1c1c1c" } as const;
+export const SURFACE = { light: "#ffffff", dark: "#151518" } as const;
 /** a slice with no sample, no size or no attribution: a flat grey that reads in both modes */
 export const NEUTRAL = { light: "#5f6b7a", dark: "#8794a3" } as const;
 

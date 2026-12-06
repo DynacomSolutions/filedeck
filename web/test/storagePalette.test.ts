@@ -11,8 +11,8 @@ const paletteLength = 3 * 360 + LIGHT.length;
 test("the storage series and node tones reach 3:1 against the chart surface", () => {
   const theme = readFileSync(new URL("../public/assets/theme.css", import.meta.url), "utf8");
   for (const mode of modes) {
-    const selector = mode === "light" ? /^:root\[data-theme="light"\]\s*\{([^}]+)\}/m : /^:root\s*\{([^}]+)\}/m;
-    const block = theme.match(selector)?.[1];
+    const selector = mode === "light" ? /^:root\[data-theme="light"\]\s*\{([^}]+)\}/gm : /^:root\s*\{([^}]+)\}/gm;
+    const block = [...theme.matchAll(selector)].map(([, declarations]) => declarations).find((declarations) => declarations?.includes("--surface:"));
     assert.ok(block, `missing ${mode} theme`);
     const surface = block.match(/--surface:\s*(#[0-9a-f]{6});/i)?.[1];
     const ink = block.match(/--fg:\s*(#[0-9a-f]{6});/i)?.[1];
