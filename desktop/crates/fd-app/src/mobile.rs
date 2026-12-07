@@ -240,8 +240,8 @@ impl AppState {
         if before == now {
             return false;
         }
-        if now == StorageAccess::Granted && self.is_local_view() {
-            self.refresh();
+        if now == StorageAccess::Granted {
+            self.reload_local_views();
         }
         true
     }

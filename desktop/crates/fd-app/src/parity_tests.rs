@@ -1366,6 +1366,96 @@ fn the_storage_banner_shows_only_while_all_files_access_is_off() {
 }
 
 #[test]
+fn a_denied_size_scan_shows_a_plain_note_and_one_allow_button() {
+    use crate::mobile::StorageAccess;
+    let home = scratch("sizes-denied");
+    let raw = "/: Permission denied (os error 13)";
+    for (access, banner) in [
+        (StorageAccess::Denied, true),
+        (StorageAccess::Unknown, false),
+    ] {
+        let mut s = state(&home);
+        s.set_tab(Tab::Sizes);
+        s.set_storage_access(access);
+        s.cur_mut_for_test().du_error = Some(crate::local_fs::STORAGE_DENIED.to_owned());
+        let rt = run(s, (390.0, 800.0));
+        let all = texts(&rt);
+        assert!(
+            all.iter().any(|t| t == crate::views::ALLOW_ALL_FILES),
+            "{access:?}"
+        );
+        assert!(!all.iter().any(|t| t.contains("os error")), "{all:?}");
+        assert!(!all.iter().any(|t| t.contains(raw)));
+        assert_eq!(rt.find("banner-storage-access").is_some(), banner);
+        // one button only: the banner has it, or the note has it
+        let buttons = rt
+            .elements()
+            .into_iter()
+            .filter(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|k| k.ends_with("btn-grant-storage-access"))
+            })
+            .count();
+        assert_eq!(buttons, 1, "{access:?}");
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_denied_size_scan_gives_no_raw_footer_error() {
+    let home = scratch("sizes-footer");
+    let mut s = state(&home);
+    s.set_tab(Tab::Sizes);
+    let tab = s.cur_id();
+    let ticket = Ticket {
+        generation: s.view_of(tab).generation,
+        node: s.view_of(tab).selected_node.clone().unwrap_or_default(),
+        path: s.view_of(tab).current_path.clone(),
+    };
+    let denied = fd_client::ClientError::Local(format!(
+        "{} Allow \"All files access\" for FileDeck in Android Settings.",
+        crate::local_fs::STORAGE_DENIED
+    ));
+    s.apply(Response {
+        generation: ticket.generation,
+        view: tab,
+        payload: Payload::Du(ticket, Err(denied)),
+    });
+    assert!(s.last_error.is_none(), "{:?}", s.last_error);
+    assert!(s.view_of(tab).du_error.is_some());
+    assert!(s.view_of(tab).du_entries.is_empty());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn the_permission_state_machine_reloads_this_device_when_access_is_granted() {
+    use crate::mobile::StorageAccess;
+    let home = scratch("access-machine");
+    let mut s = state(&home);
+    s.set_tab(Tab::Sizes);
+    // unknown -> denied: nothing reloads, the banner shows
+    assert!(s.set_storage_access(StorageAccess::Denied));
+    assert!(s.storage_banner());
+    s.cur_mut_for_test().du_error = Some(crate::local_fs::STORAGE_DENIED.to_owned());
+    let before = s.cur().generation;
+    // the same state again changes nothing
+    assert!(!s.set_storage_access(StorageAccess::Denied));
+    assert_eq!(s.cur().generation, before);
+    // denied -> granted: the error clears, the view loads again and the banner goes
+    assert!(s.set_storage_access(StorageAccess::Granted));
+    assert!(s.cur().du_error.is_none());
+    assert!(s.cur().generation > before);
+    assert!(!s.storage_banner());
+    // granted -> denied (the user turned it off): no reload, the banner returns
+    let again = s.cur().generation;
+    assert!(s.set_storage_access(StorageAccess::Denied));
+    assert_eq!(s.cur().generation, again);
+    assert!(s.storage_banner());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
 fn a_protected_folder_is_not_blamed_on_the_permission_when_it_is_granted() {
     use crate::mobile::StorageAccess;
     let home = scratch("protected");

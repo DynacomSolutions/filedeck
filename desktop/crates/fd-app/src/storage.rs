@@ -52,7 +52,7 @@ pub const DARK: [&str; 8] = [
 /// A neutral grey for a slice with no sample (web `NEUTRAL`).
 pub const NEUTRAL: [&str; 2] = ["#5f6b7a", "#8794a3"];
 /// The surface that the pressure bands mix into (web `SURFACE`).
-pub const SURFACE: [&str; 2] = ["#ffffff", "#1c1c1c"];
+pub const SURFACE: [&str; 2] = ["#ffffff", "#151518"];
 
 #[derive(Debug, Clone)]
 pub struct Slice {
@@ -297,8 +297,14 @@ pub fn pressure_colour(hue: &str, band: usize, dark: bool) -> String {
 }
 
 /// The tone of a node arc: two tones in turn (web `nodeTone`).
-pub fn node_tone(index: usize) -> f32 {
-    if index.is_multiple_of(2) { 0.2 } else { 0.34 }
+pub fn node_tone(index: usize, dark: bool) -> f32 {
+    if index.is_multiple_of(2) {
+        0.42
+    } else if dark {
+        0.34
+    } else {
+        0.54
+    }
 }
 
 /// How a slice is painted.
@@ -312,7 +318,7 @@ pub enum Paint {
 
 pub fn paint(slice: &Slice, mode: Mode, maximums: &[Option<f64>; 3], dark: bool) -> Paint {
     if slice.level == Level::Node {
-        return Paint::Tone(node_tone(slice.node_index));
+        return Paint::Tone(node_tone(slice.node_index, dark));
     }
     if slice.group.as_ref().is_some_and(|g| g.restricted)
         || slice.drive.as_ref().is_some_and(|d| d.restricted)

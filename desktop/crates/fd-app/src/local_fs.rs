@@ -64,6 +64,80 @@ pub fn is_storage_denied(error: &str) -> bool {
     error.contains(STORAGE_DENIED)
 }
 
+/// The folder where Android lists its storage volumes.
+pub const ANDROID_STORAGE: &str = "/storage";
+
+/// Folders that an app can never scan on Android, with or without "All files access". A size
+/// scan that starts at one of them looks at the shared storage volumes instead.
+const SYSTEM_ONLY: &[&str] = &["/proc", "/sys", "/dev", "/system", "/storage"];
+
+/// True when `path` is the top of the file system or a system folder that Android keeps from
+/// apps. `/storage` itself only lists the volumes, so it counts too.
+pub fn is_system_only(path: &Path) -> bool {
+    let text = path_text(path);
+    let text = text.trim_end_matches('/');
+    text.is_empty()
+        || text == "/storage/emulated"
+        || SYSTEM_ONLY
+            .iter()
+            .any(|s| text == *s || text.starts_with(&format!("{s}/")) && *s != "/storage")
+}
+
+/// True when a name below `/storage` is a volume that people can use: the id of an SD card or a
+/// USB drive such as `1234-ABCD`. `emulated` (the primary volume, added on its own) and `self`
+/// (a link to it) are not.
+fn is_volume_name(name: &str) -> bool {
+    !matches!(name, "" | "self" | "emulated")
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// The storage volumes that a size scan covers on Android: the primary volume first, then each
+/// other volume found in the names below `/storage` or in the text of `/proc/mounts`. It never
+/// returns `/` or a system folder.
+pub fn android_volume_roots(storage_names: &[String], mounts: &str) -> Vec<PathBuf> {
+    let mut extra: Vec<String> = storage_names
+        .iter()
+        .filter(|n| is_volume_name(n))
+        .cloned()
+        .collect();
+    for line in mounts.lines() {
+        let Some(point) = line.split_whitespace().nth(1) else {
+            continue;
+        };
+        if let Some(name) = point
+            .strip_prefix("/storage/")
+            .filter(|n| !n.contains('/') && is_volume_name(n))
+        {
+            extra.push(name.to_owned());
+        }
+    }
+    extra.sort();
+    extra.dedup();
+    let mut roots = vec![PathBuf::from(ANDROID_SHARED)];
+    roots.extend(
+        extra
+            .into_iter()
+            .map(|n| Path::new(ANDROID_STORAGE).join(n)),
+    );
+    roots
+}
+
+/// The storage volumes of this phone that exist now, from `/storage` and `/proc/mounts`.
+pub fn android_shared_roots() -> Vec<PathBuf> {
+    let names: Vec<String> = fs::read_dir(ANDROID_STORAGE)
+        .map(|r| {
+            r.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
+    android_volume_roots(&names, &mounts)
+}
+
 /// The private folder of the app on Android (`filesDir`): `/data/user/0/<package>/files`. The
 /// package is the name of the process. Other systems have no such folder.
 pub fn android_app_dir(cmdline: &str) -> Option<PathBuf> {
@@ -93,6 +167,8 @@ pub struct LocalBackend {
     home: PathBuf,
     /// Counts the size walks of this backend. A walk that sees a newer number stops.
     walks: Arc<AtomicU64>,
+    /// True on a phone: size scans start at the storage volumes, never at `/`.
+    android: bool,
 }
 
 impl LocalBackend {
@@ -106,7 +182,41 @@ impl LocalBackend {
             name: name.into(),
             home,
             walks: Arc::new(AtomicU64::new(0)),
+            android: cfg!(target_os = "android"),
         }
+    }
+
+    /// Makes the backend scan like an Android phone does, for a test on another system.
+    #[cfg(test)]
+    fn on_android(mut self) -> Self {
+        self.android = true;
+        self
+    }
+
+    /// The folders that a size scan of `dir` counts, one row each.
+    fn scan_children(&self, dir: &Path) -> Result<Vec<PathBuf>, ClientError> {
+        let denied = || ClientError::Local(storage_denied_text());
+        if self.android && is_system_only(dir) {
+            // an app cannot read `/`: the volumes of the phone are the top of its storage
+            let roots = android_shared_roots();
+            if let Err(e) = fs::read_dir(&roots[0])
+                && e.kind() == std::io::ErrorKind::PermissionDenied
+            {
+                return Err(denied());
+            }
+            return Ok(roots.into_iter().filter(|r| r.is_dir()).collect());
+        }
+        let read = fs::read_dir(dir).map_err(|e| {
+            if self.android
+                && e.kind() == std::io::ErrorKind::PermissionDenied
+                && dir.starts_with(ANDROID_STORAGE)
+            {
+                denied()
+            } else {
+                err(dir, &e)
+            }
+        })?;
+        Ok(read.flatten().map(|i| i.path()).collect())
     }
 }
 
@@ -142,6 +252,9 @@ struct Counts {
     dirs: u64,
     entries: u64,
     partial: bool,
+    /// A folder below refused the read. Android keeps `Android/data` and `Android/obb` of
+    /// other apps from every app, so their size is not counted.
+    denied: bool,
 }
 
 /// What stops a walk: a newer walk, the clock or the entry cap.
@@ -196,8 +309,12 @@ fn walk(root: &Path, c: &mut Counts, lim: &Limits, tick: &mut dyn FnMut(&Counts)
         }
         c.dirs += 1;
         c.disk += disk_bytes(&meta);
-        let Ok(read) = fs::read_dir(&dir) else {
-            continue;
+        let read = match fs::read_dir(&dir) {
+            Ok(read) => read,
+            Err(e) => {
+                c.denied |= e.kind() == std::io::ErrorKind::PermissionDenied;
+                continue;
+            }
         };
         for item in read.flatten() {
             let Ok(ft) = item.file_type() else {
@@ -237,7 +354,7 @@ fn row_of(path: &Path, c: &Counts, partial: bool) -> DuEntry {
         disk_bytes: c.disk,
         files: c.files,
         dirs: c.dirs,
-        stale: partial || c.partial,
+        stale: partial || c.partial || c.denied,
     }
 }
 
@@ -327,11 +444,7 @@ impl Backend for LocalBackend {
             start: Instant::now(),
             budget: MAX_WALK_TIME,
         };
-        let children: Vec<PathBuf> = fs::read_dir(dir)
-            .map_err(|e| err(dir, &e))?
-            .flatten()
-            .map(|i| i.path())
-            .collect();
+        let children = self.scan_children(dir)?;
         let mut done: Vec<DuEntry> = Vec::new();
         let mut last_emit = Instant::now();
         let mut total = Counts::default();
@@ -1111,6 +1224,113 @@ mod tests {
             ))
         );
         assert_eq!(android_app_dir("zygote"), None);
+    }
+
+    #[test]
+    fn storage_denied_matches_only_the_android_text() {
+        let full = format!("Sizes: {}", storage_denied_text());
+        assert!(
+            is_storage_denied(&full),
+            "the footer prefix does not hide it"
+        );
+        assert!(is_storage_denied(STORAGE_DENIED));
+        assert!(!is_storage_denied(""));
+        assert!(!is_storage_denied("/: Permission denied (os error 13)"));
+        assert!(!is_storage_denied("storage access is not granted."));
+    }
+
+    #[test]
+    fn android_roots_are_the_primary_volume_then_the_other_volumes() {
+        let names = ["emulated", "self", "1234-ABCD", ".hidden", "0A1B-2C3D"]
+            .map(String::from)
+            .to_vec();
+        let mounts = "/dev/fuse /storage/emulated rw 0 0\n\
+                      /dev/block/vold/public:179,1 /storage/1234-ABCD rw 0 0\n\
+                      /dev/block/vold/public:8,1 /storage/FFFF-0000 rw 0 0\n\
+                      /dev/x /storage/FFFF-0000/Android rw 0 0\n\
+                      proc /proc proc rw 0 0\n";
+        let roots = android_volume_roots(&names, mounts);
+        let text: Vec<String> = roots.iter().map(|r| path_text(r)).collect();
+        assert_eq!(
+            text,
+            [
+                "/storage/emulated/0",
+                "/storage/0A1B-2C3D",
+                "/storage/1234-ABCD",
+                "/storage/FFFF-0000"
+            ]
+        );
+        assert!(!text.iter().any(|t| t == "/" || t.starts_with("/proc")));
+        // with nothing else mounted, the primary volume is the only root
+        assert_eq!(
+            android_volume_roots(&[], ""),
+            vec![PathBuf::from(ANDROID_SHARED)]
+        );
+    }
+
+    #[test]
+    fn system_folders_are_never_scan_roots() {
+        for p in [
+            "/",
+            "",
+            "/proc",
+            "/proc/1",
+            "/sys",
+            "/dev",
+            "/system/bin",
+            "/storage",
+            "/storage/emulated",
+        ] {
+            assert!(is_system_only(Path::new(p)), "{p}");
+        }
+        for p in [
+            "/storage/emulated/0",
+            "/storage/1234-ABCD/DCIM",
+            "/sdcard",
+            "/data/user/0/app",
+        ] {
+            assert!(!is_system_only(Path::new(p)), "{p}");
+        }
+    }
+
+    #[test]
+    fn an_android_scan_never_starts_at_the_root_of_the_file_system() {
+        let b = LocalBackend::with_home("phone", PathBuf::from("/nowhere")).on_android();
+        let rows = ok(b.du("phone", "/"));
+        assert!(
+            rows.iter().all(|r| r.path.starts_with("/storage/")),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn a_denied_folder_marks_its_row_partial_and_the_scan_goes_on() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = scratch("restricted");
+        write(&home.join("open/a.bin"), 100);
+        write(&home.join("Android/data/b.bin"), 100);
+        write(&home.join("Android/visible.bin"), 100);
+        let locked = home.join("Android/data");
+        ok(fs::set_permissions(
+            &locked,
+            fs::Permissions::from_mode(0o000),
+        ));
+        let blocked = fs::read_dir(&locked).is_err();
+        let b = LocalBackend::with_home("phone", home.clone()).on_android();
+        let rows = ok(b.du("phone", &path_text(&home)));
+        ok(fs::set_permissions(
+            &locked,
+            fs::Permissions::from_mode(0o755),
+        ));
+        let open = rows.iter().find(|r| r.path.ends_with("open"));
+        assert!(open.is_some_and(|r| !r.stale && r.bytes == 100), "{rows:?}");
+        let android = rows.iter().find(|r| r.path.ends_with("Android"));
+        assert!(android.is_some_and(|r| r.bytes >= 100), "{rows:?}");
+        if blocked {
+            // a user that is not root cannot read the folder: the row says so and stays
+            assert!(android.is_some_and(|r| r.stale), "{rows:?}");
+        }
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
