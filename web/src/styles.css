@@ -1039,17 +1039,20 @@ kbd{background:var(--surface-3);box-shadow:var(--shadow-1)}
   .site-header__actions :is(.disks-btn,.jobs-btn) .bl{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
   .selbar>.tip:has(.selbar-none){display:none}
   /* both drawers fill the width under the header (--hdr-h is its measured height): navigation slides in from the left, jobs from the right */
-  .side,.jobs-panel{position:fixed;top:calc(var(--vv-top,0px) + var(--hdr-h,44px));z-index:70;height:calc(var(--vvh,100dvh) - var(--hdr-h,44px));max-height:none;width:100%;box-sizing:border-box;visibility:hidden;transition:transform .18s ease,visibility 0s linear .18s;border:0;box-shadow:var(--shadow-3)}
-  .side{left:0;transform:translateX(-102%)}
-  .jobs-panel{display:flex;right:0;transform:translateX(102%);background:var(--surface)}
-  .side.open,.jobs-panel.open{transform:none;visibility:visible;transition:transform .18s ease}
-  .drawer-back{display:block;position:fixed;left:0;right:0;bottom:0;top:calc(var(--vv-top,0px) + var(--hdr-h,44px));z-index:65;background:var(--overlay-scrim)}
-  .hdr-brand{display:flex;align-items:center;min-width:0;overflow:hidden;pointer-events:none}
+  .side,.jobs-panel{position:fixed;top:calc(var(--vv-top,0px) + var(--hdr-h,44px));z-index:70;height:calc(var(--vvh,100dvh) - var(--hdr-h,44px));max-height:none;width:100%;box-sizing:border-box;visibility:hidden;transition:transform var(--dur) var(--ease),visibility 0s linear var(--dur);border:0;box-shadow:var(--shadow-3)}
+  .side{left:0;transform:translateX(-100%)}
+  .jobs-panel{display:flex;right:0;transform:translateX(100%);background:var(--surface)}
+  .side.open,.jobs-panel.open{transform:none;visibility:visible;transition:transform var(--dur) var(--ease)}
+  .drawer-back{display:block;position:fixed;left:0;right:0;bottom:0;top:calc(var(--vv-top,0px) + var(--hdr-h,44px));z-index:65;background:var(--overlay-scrim);animation:drawer-fade var(--dur) var(--ease)}
+  @keyframes drawer-fade{from{opacity:0}}
+  /* the mark is centred on the full bar (inset 0 + auto margins, the bar padding does not shift it); it hides only if the side buttons would touch it */
+  .hdr-brand{display:flex;align-items:center;justify-content:center;position:absolute;inset-block:0;inset-inline:0;margin:auto;width:20px;height:20px;pointer-events:none}
   .site-header__inner{position:relative}
+  @container hdr (max-width:215px){.hdr-brand{display:none}}
   /* a selection brings its actions into the middle of the bar: the mark gives way */
   .site-header__inner:has(.selbar-actions) .hdr-brand{display:none}
 }
-@media(prefers-reduced-motion:reduce) and (max-width:700px),(prefers-reduced-motion:reduce) and (max-height:500px) and (max-width:1000px){.side,.side.open,.jobs-panel,.jobs-panel.open{transition:none}}
+@media(prefers-reduced-motion:reduce) and (max-width:700px),(prefers-reduced-motion:reduce) and (max-height:500px) and (max-width:1000px){.side,.side.open,.jobs-panel,.jobs-panel.open{transition:none}.drawer-back{animation:none}}
 /* sign-in screen: the dialog look on the page background; the page scrolls itself because body does not */
 .signin{box-sizing:border-box;height:100%;overflow:auto;display:flex;align-items:center;justify-content:center;padding:16px}
 .signin-form{max-width:100%;box-sizing:border-box}
