@@ -276,7 +276,12 @@ pub(crate) fn storage_body(c: &Tcx, p: &Palette) -> El {
                 .gap(8.0)
                 .items_center()
                 .on_press(move |s: &mut AppState| s.storage.selected = Some(id.clone()))
-                .child(swatch(&paint, storage::node_tone(x.node_index), p, dark))
+                .child(swatch(
+                    &paint,
+                    storage::node_tone(x.node_index, dark),
+                    p,
+                    dark,
+                ))
                 .child(line(x.label.clone(), CELL, p.fg).grow(1.0).shrink())
                 .child(line(format_bytes(x.bytes), CELL, p.fg))
                 .child(line(share, CELL, p.muted)),

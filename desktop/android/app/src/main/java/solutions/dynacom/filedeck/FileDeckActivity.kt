@@ -1,6 +1,8 @@
 package solutions.dynacom.filedeck
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
@@ -59,9 +61,17 @@ class FileDeckActivity : RuneActivity() {
         watchAppearance()
     }
 
-    /** True when the app may read the shared storage: below Android 11 the runtime grant rules. */
+    /**
+     * True when the app may read the shared storage. From Android 11 (API 30) the "All files
+     * access" setting rules. Below it the runtime READ and WRITE grants rule.
+     */
     private fun hasAllFilesAccess(): Boolean =
-        Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager()
+        if (Build.VERSION.SDK_INT >= 30) {
+            Environment.isExternalStorageManager()
+        } else {
+            checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) ==
+                PackageManager.PERMISSION_GRANTED
+        }
 
     /** Writes `granted` or `denied` for the Rust side, with a rename so a reader never sees half. */
     private fun publishStorageAccess() {
@@ -83,6 +93,14 @@ class FileDeckActivity : RuneActivity() {
     /** Opens the system page where the user allows All files access for FileDeck. */
     private fun openStorageAccessSettings() {
         if (Build.VERSION.SDK_INT < 30) {
+            // below Android 11 the app asks with the system dialog
+            requestPermissions(
+                arrayOf(
+                    Manifest.permission.READ_EXTERNAL_STORAGE,
+                    Manifest.permission.WRITE_EXTERNAL_STORAGE,
+                ),
+                STORAGE_REQUEST_CODE,
+            )
             return
         }
         try {
@@ -107,6 +125,17 @@ class FileDeckActivity : RuneActivity() {
         if (file.exists()) {
             file.delete()
             openStorageAccessSettings()
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == STORAGE_REQUEST_CODE) {
+            publishStorageAccess()
         }
     }
 
@@ -221,5 +250,6 @@ class FileDeckActivity : RuneActivity() {
         const val APPEARANCE_FILE = "appearance"
         const val STORAGE_ACCESS_FILE = "storage_access"
         const val REQUEST_STORAGE_ACCESS_FILE = "request_storage_access"
+        const val STORAGE_REQUEST_CODE = 4301
     }
 }

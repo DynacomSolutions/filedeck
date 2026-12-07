@@ -70,7 +70,10 @@ fn state_with(dark: bool) -> (AppState, Arc<std::sync::Mutex<MockBackend>>) {
 fn hexes(src: &str, name: &str) -> Vec<String> {
     let line = src
         .lines()
-        .find(|l| l.starts_with(&format!("export const {name} = [")))
+        .find(|l| {
+            l.starts_with(&format!("export const {name} = ["))
+                || l.starts_with(&format!("const {name} = ["))
+        })
         .unwrap_or_else(|| panic!("{name} in storagePalette.ts"));
     line.split('"')
         .skip(1)
@@ -82,11 +85,11 @@ fn hexes(src: &str, name: &str) -> Vec<String> {
 #[test]
 fn the_palette_and_the_rings_are_the_ones_of_the_web_app() {
     let pal = web("storagePalette.ts");
-    assert_eq!(hexes(&pal, "LIGHT"), storage::LIGHT);
+    assert_eq!(hexes(&pal, "LIGHT_HUES"), storage::LIGHT);
     assert_eq!(hexes(&pal, "DARK"), storage::DARK);
     assert!(pal.contains("{ light: \"#5f6b7a\", dark: \"#8794a3\" }"));
-    assert!(pal.contains("{ light: \"#ffffff\", dark: \"#1c1c1c\" }"));
-    assert!(pal.contains("index % 2 === 0 ? 0.2 : 0.34"));
+    assert!(pal.contains("{ light: \"#ffffff\", dark: \"#151518\" }"));
+    assert!(pal.contains("index % 2 === 0 ? 0.42 : mode === \"dark\" ? 0.34 : 0.54"));
     assert!(pal.contains("const SHADES = [0, 14, 26]"));
     assert!(pal.contains("[35, 55, 78, 100]"));
     let sun = web("storageSunburst.ts");

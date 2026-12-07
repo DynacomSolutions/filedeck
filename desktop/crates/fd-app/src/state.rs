@@ -196,7 +196,7 @@ pub struct ViewData {
     pub source: Option<Source>,
     pub conn: Conn,
     backend: Option<Arc<dyn Backend>>,
-    generation: u64,
+    pub(crate) generation: u64,
     pub nodes: Vec<NodeInfo>,
     pub selected_node: Option<String>,
     pub current_path: String,
@@ -218,6 +218,9 @@ pub struct ViewData {
     pub editing_address: bool,
     /// Why the folder could not be read, when it could not.
     pub list_error: Option<String>,
+    /// Why the size scan could not start, when Android refused the storage. Other failures
+    /// go to the footer.
+    pub du_error: Option<String>,
     pub loaded: Flags,
     pub loading: Flags,
     pub loading_nodes: bool,
@@ -292,6 +295,7 @@ impl Default for ViewData {
             address: TextEdit::new(""),
             editing_address: false,
             list_error: None,
+            du_error: None,
             loaded: Flags::default(),
             loading: Flags::default(),
             loading_nodes: false,
@@ -334,6 +338,7 @@ impl ViewData {
         self.preview_closed_for = None;
         self.editing_address = false;
         self.list_error = None;
+        self.du_error = None;
         self.loaded = Flags::default();
         self.loading = Flags::default();
         self.back.clear();
@@ -1058,7 +1063,13 @@ impl AppState {
                 match r {
                     Ok(du) => {
                         v.du_entries = du;
+                        v.du_error = None;
                         v.loaded.du = true;
+                    }
+                    Err(e) if local_fs::is_storage_denied(&e.to_string()) => {
+                        // the panel explains this and offers the permission: no raw footer
+                        v.du_entries.clear();
+                        v.du_error = Some(e.to_string());
                     }
                     Err(e) => self.last_error = Some(fail_text("Sizes", &e)),
                 }
@@ -1596,6 +1607,29 @@ impl AppState {
         self.select_endpoint(Source::Server(server), Some(node), "/".to_owned(), true);
     }
 
+    /// Reads again every view of this device that is on screen, and starts its scan. The user
+    /// comes back from Settings with the permission on: nothing needs a restart or a press.
+    pub fn reload_local_views(&mut self) {
+        let ids: Vec<TabId> = self
+            .views
+            .iter()
+            .filter(|(_, v)| v.source == Some(Source::Local))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            if let Some(v) = self.views.get_mut(&id) {
+                v.cancel_walk();
+                v.loaded = Default::default();
+                v.loading = Default::default();
+                v.list_error = None;
+                v.du_error = None;
+                v.generation += 1;
+            }
+        }
+        self.last_error = None;
+        self.ensure_visible();
+    }
+
     /// Opens the private storage of the app, for when the shared storage is not allowed.
     pub fn open_app_storage(&mut self) {
         let Some(dir) = local_fs::app_storage_dir() else {
@@ -1675,6 +1709,7 @@ impl AppState {
         v.preview_closed_for = None;
         v.editing_address = false;
         v.list_error = None;
+        v.du_error = None;
         v.loaded.list = false;
         v.loaded.du = false;
         v.loading.list = false;
