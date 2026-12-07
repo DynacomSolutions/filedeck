@@ -5295,6 +5295,31 @@ async function verifyDisksError(browser, width, colorScheme) {
   }
 }
 
+// The splitter keeps a 10px visible gap. Its invisible ::before reaches 34px into the FOLLOWING panel only (44px in all), so the
+// previous panel's scrollbar stays clear. Self-contained: it runs in the page through locator.evaluate.
+function splitterGeometry(el) {
+  const issues = [];
+  const box = el.getBoundingClientRect();
+  const x = el.getAttribute('aria-orientation') === 'vertical';
+  const start = x ? box.left : box.top;
+  const gap = x ? box.width : box.height;
+  const mid = x ? box.top + box.height / 2 : box.left + box.width / 2;
+  // A header control of the following panel stays above the hit area, so a point it covers still counts as the splitter's.
+  const control = (node) => !!node?.closest('button,a,input,select,textarea,[role="button"]');
+  const top = (d, along = mid) => {
+    const hit = document.elementsFromPoint(x ? start + d : along, x ? along : start + d)[0];
+    return d > 0 && d <= 43 && hit !== el && control(hit) ? el : hit;
+  };
+  if (Math.abs(gap - 10) > 0.5) issues.push(`the visible gap is ${gap}px, not 10px`);
+  for (const d of [1, 9, 11, 43]) if (top(d) !== el) issues.push(`the hit area stops short ${d}px from the previous panel edge`);
+  if (top(45) === el) issues.push('the hit area reaches past 44px');
+  for (const d of [-1, -8, -17]) if (top(d) === el) issues.push(`the splitter covers the previous panel ${-d}px inside its edge, where its scrollbar sits`);
+  const length = x ? [box.top + 2, box.bottom - 2] : [box.left + 2, box.right - 2];
+  // at a corner another splitter may sit on top (the sidebar's hit area reaches over the first panel's edge)
+  if (length.some((along) => top(30, along) !== el && !top(30, along)?.classList.contains('sep'))) issues.push('the hit area does not cover the gap length');
+  return issues;
+}
+
 async function verifyReflow(browser) {
   const failures = [];
   const file = { i: 'p1', n: nodeName, p: '/work' };
@@ -5365,22 +5390,18 @@ async function verifyReflow(browser) {
         const handle = page.getByRole('separator', { name: 'Resize workspace panels 1 and 2' });
         await handle.waitFor();
         await page.locator('.fp-bar').first().waitFor();
-        return handle.evaluate((el) => {
+        const geometry = await handle.evaluate(splitterGeometry);
+        const covered = await handle.evaluate((el) => {
           const issues = [];
-          const box = el.getBoundingClientRect();
-          if (Math.abs(box.width - 10) > 0.5) issues.push(`the panel gap is ${box.width}px, not 10px`);
-          const cx = box.left + box.width / 2;
-          const cy = box.top + box.height / 2;
-          for (const dx of [-21, 21]) if (document.elementsFromPoint(cx + dx, cy)[0] !== el) issues.push(`the hit area stops short at ${dx}px from the gap centre`);
-          if (document.elementsFromPoint(cx, box.top + 2)[0] !== el || document.elementsFromPoint(cx, box.bottom - 2)[0] !== el) issues.push('the hit area does not cover the gap length');
           for (const button of document.querySelectorAll('.fp-bar button')) {
             const r = button.getBoundingClientRect();
             if (!r.width || r.right > document.documentElement.clientWidth) continue;
             const covered = [r.left + 2, r.right - 2].some((x) => document.elementsFromPoint(x, r.top + r.height / 2)[0] === el);
-            if (covered) issues.push(`the splitter covers the header button ${button.getAttribute('aria-label') || button.textContent} (top: ${top.tagName}.${top.className}; stack: ${getComputedStyle(button.closest('[data-panel]')).position}/${getComputedStyle(button.closest('[data-panel]')).zIndex}/${getComputedStyle(button).zIndex})`);
+            if (covered) issues.push(`the splitter covers the header button ${button.getAttribute('aria-label') || button.textContent}`);
           }
           return issues;
         });
+        return [...geometry, ...covered];
       });
     }
     for (const viewport of [desktop, tablet]) {
@@ -5463,18 +5484,9 @@ async function verifyFocusTargets(browser, width, colorScheme) {
     const background = sample.fills.reduce((under, fill) => `rgb(${composite(fill, under).join(',')})`, 'rgb(255,255,255)');
     return { ratio: contrastRatio(sample.ink, background), width: sample.markerWidth };
   };
-  // The splitter keeps a 10px visible gap. Its 44px hit area is an invisible ::before, so measure it with elementFromPoint.
   const splitHit = async (selector) => {
-    const result = await page.locator(selector).first().evaluate((el) => {
-      const box = el.getBoundingClientRect();
-      const across = el.getAttribute('aria-orientation') === 'vertical' ? 'x' : 'y';
-      const centre = { x: box.left + box.width / 2, y: box.top + box.height / 2 };
-      const hits = (dx, dy) => document.elementsFromPoint(centre.x + dx, centre.y + dy)[0] === el;
-      const reach = across === 'x' ? [[-21, 0], [21, 0], [0, box.height / 2 - 2], [0, 2 - box.height / 2]] : [[0, -21], [0, 21], [box.width / 2 - 2, 0], [2 - box.width / 2, 0]];
-      return { gap: across === 'x' ? box.width : box.height, hit: reach.map(([dx, dy]) => hits(dx, dy)) };
-    });
-    check(Math.abs(result.gap - 10) < 0.5, `${selector} visible gap is ${result.gap}px, not 10px`);
-    check(result.hit.every(Boolean), `${selector} hit area is under 44px or short of its length: ${result.hit}`);
+    const issues = await page.locator(selector).first().evaluate(splitterGeometry);
+    check(issues.length === 0, `${selector}: ${issues.join('; ')}`);
   };
   const targets = async (selector, edge) => {
     const controls = await page.locator(selector).all();
@@ -5616,15 +5628,7 @@ async function verifyTabletFocusTargets(browser) {
     for (const selector of ['.sep.side-resize', '.workspace > [data-group] > .sep', '[data-fp="p1"] .sep']) {
       const separator = page.locator(selector);
       await separator.waitFor();
-      const probe = await separator.evaluate((el) => {
-        const box = el.getBoundingClientRect();
-        const vertical = el.getAttribute('aria-orientation') === 'vertical';
-        const centre = [box.left + box.width / 2, box.top + box.height / 2];
-        const at = (d) => document.elementsFromPoint(centre[0] + (vertical ? d : 0), centre[1] + (vertical ? 0 : d))[0] === el;
-        return { gap: vertical ? box.width : box.height, hit: at(-21) && at(21) };
-      });
-      assert.ok(Math.abs(probe.gap - 10) < 0.5, `${selector} visible gap is ${probe.gap}px at 768px`);
-      assert.ok(probe.hit, `${selector} hit area is under 44px at 768px`);
+      assert.deepEqual(await separator.evaluate(splitterGeometry), [], `${selector} geometry at 768px`);
       await separator.click({ trial: true });
     }
     const files = page.locator('[data-fp="p1"]');

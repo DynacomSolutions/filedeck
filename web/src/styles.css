@@ -62,16 +62,16 @@ input[type=checkbox]{accent-color:var(--accent)}
 .net-badge{margin-left:.4rem;padding:0 .35rem;border:1px solid var(--border);border-radius:var(--radius-panel);font-size:var(--text-xs);font-weight:600;letter-spacing:.03em;color:var(--muted);vertical-align:middle}.net-badge.bad{color:var(--fg);border-style:dashed}
 .dot{display:inline-block;width:7px;height:7px;border-radius:var(--radius-round)}.dot.on{background:var(--fg)}.dot.off{background:var(--muted)}
 /* gutter between panels: one token; the resize handle is the gutter itself (a thin grip shows on hover) */
-:root{--panel-gap:10px;--sep-hit:44px;--sep-reach:calc((var(--sep-hit) - var(--panel-gap)) / -2)}
+:root{--panel-gap:10px;--sep-hit:44px;--sep-reach:calc(var(--panel-gap) - var(--sep-hit))}
 .sep{position:relative;z-index:2;background:transparent;flex:0 0 var(--panel-gap);transition:background var(--fast) var(--ease)}
 .sep::after{content:"";position:absolute;inset:0;margin:auto;border-radius:var(--radius-small);background:var(--border-strong);opacity:0;transition:opacity var(--fast) var(--ease)}
 .sep.horizontal::after,.sep[aria-orientation="vertical"]::after{width:3px;height:36px}
 .sep.vertical::after,.sep[aria-orientation="horizontal"]::after{height:3px;width:36px}
 .sep:hover::after,.sep[data-separator="active"]::after,.sep:focus-visible::after{opacity:1;background:var(--accent)}
 .sep.horizontal{width:var(--panel-gap)}.sep.vertical{height:var(--panel-gap)}
-/* the hit area is invisible: it is centred on the gap and reaches over the neighbouring panels (44px across, full length along) */
-.sep::before{content:"";position:absolute;inset:0 var(--sep-reach)}
-.sep.vertical::before,.sep[aria-orientation="horizontal"]::before{inset:var(--sep-reach) 0}
+/* the hit area is invisible: it starts at the gap and reaches 34px into the FOLLOWING panel only (44px across, full length along), so the previous panel's scrollbar stays clear */
+.sep::before{content:"";position:absolute;inset:0;inset-inline-end:var(--sep-reach)}
+.sep.vertical::before,.sep[aria-orientation="horizontal"]::before{inset:0;inset-block-end:var(--sep-reach)}
 /* header controls stay above the hit area, so the splitter never blocks a button that sits near the gap */
 .fp-bar :is(button,a,input,select,textarea),.pv-head :is(button,a,input,select,textarea){position:relative;z-index:3}
 .sep.side-resize{z-index:5;flex:0 0 var(--panel-gap);cursor:col-resize;touch-action:none;user-select:none}

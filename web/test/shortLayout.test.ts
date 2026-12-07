@@ -21,7 +21,8 @@ test("narrow split layouts reserve room for the configured gutters", () => {
   assert.equal(minWorkspaceWidth(stack, gutter), 586);
   assert.equal(minWorkspaceWidth(split, gutter), 884);
   assert.match(workspace, /--sep-hit:44px/);
-  assert.match(workspace, /\.sep::before\{content:"";position:absolute;inset:0 var\(--sep-reach\)\}/);
+  assert.match(workspace, /\.sep::before\{content:"";position:absolute;inset:0;inset-inline-end:var\(--sep-reach\)\}/);
+  assert.match(workspace, /\.sep\.vertical::before,[^{]*\{inset:0;inset-block-end:var\(--sep-reach\)\}/);
   assert.match(workspace, /\.workspace:has\(>\[data-group\]\)\{overflow-x:auto\}/);
 });
 
