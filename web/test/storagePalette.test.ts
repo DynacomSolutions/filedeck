@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { DARK, LIGHT, NEUTRAL, SURFACE, childShade, contrast, labelInk, mix, nodeColour, nodeTone, pressureColour } from "../src/storagePalette";
-import { ringMaximums, slicePaint, storageSlices } from "../src/storageSunburst";
+import { nearestRemaining, ringMaximums, slicePaint, storageSlices } from "../src/storageSunburst";
 import type { StorageNode } from "../../server/src/group-types";
 
 const modes = ["light", "dark"] as const;
@@ -126,4 +126,32 @@ test("the paint follows the dashboard's node-first sunburst: node tones, hues by
   // pressure views: the same hue in bands; no sample is the crosshatch; no access stays stripes
   assert.deepEqual(slicePaint(slices.find((s) => s.label === "No access")!, "read", ringMaximums(slices, "read"), "light"), { kind: "stripes" });
   assert.deepEqual(slicePaint(slices.find((s) => s.label === "Projects")!, "read", ringMaximums(slices, "read"), "light"), { kind: "hatch" });
+});
+
+test("focus moves to the nearest slice that remains after a refresh drops the focused one", () => {
+  const before = ["a", "b", "c", "d"];
+  assert.equal(nearestRemaining(before, "b", ["a", "c", "d"]), "c");
+  assert.equal(nearestRemaining(before, "d", ["a", "b", "c"]), "c");
+  assert.equal(nearestRemaining(before, "b", ["a", "d"]), "a");
+  assert.equal(nearestRemaining(before, "b", []), null);
+  assert.equal(nearestRemaining(before, "z", ["c"]), "c");
+});
+
+test("the selected or hovered outline differs from the keyboard focus ring and both reach 3:1 on the chart surface", () => {
+  const css = readFileSync(new URL("../src/storageSunburst.css", import.meta.url), "utf8");
+  const rule = (selector: string) => css.split("\n").find((line) => line.startsWith(selector)) ?? "";
+  const highlight = rule(".storage-mark[data-highlighted] {");
+  const focus = rule(".storage-mark:focus-visible");
+  assert.ok(highlight && focus, "both rules exist");
+  assert.match(highlight, /stroke: var\(--fg\)/);
+  assert.match(focus, /stroke: var\(--focus-ring\)/);
+  assert.notEqual(highlight.match(/stroke-width: ([\d.]+)px/)?.[1], focus.match(/stroke-width: ([\d.]+)px/)?.[1], "the widths differ");
+  assert.match(highlight, /stroke-dasharray: \d/);
+  const tokens = readFileSync(new URL("../src/designTokens.css", import.meta.url), "utf8");
+  for (const mode of modes) {
+    const ring = tokens.match(mode === "light" ? /data-theme="light"\]\s*\{[^}]*--focus-ring:\s*(#[0-9a-f]{6})/i : /:not\(\[data-theme="light"\]\)\s*\{[^}]*--focus-ring:\s*(#[0-9a-f]{6})/i)?.[1];
+    assert.ok(ring, `${mode} focus ring`);
+    assert.ok(contrast(ring, SURFACE[mode]) >= 3, `${mode} focus ring`);
+    assert.ok(contrast(mode === "light" ? "#000000" : "#ffffff", SURFACE[mode]) >= 3, `${mode} text-colour outline`);
+  }
 });

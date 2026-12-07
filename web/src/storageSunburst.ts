@@ -215,3 +215,17 @@ export function scanningLabel(group: Pick<StorageGroup, "scanning"> | undefined,
   if (scan.state === "scanning" && scan.entries > 0) parts.push(`${scan.entries.toLocaleString("en-GB")} entries`, size(scan.bytes));
   return parts.join(" · ");
 }
+
+/** The slice that takes keyboard focus when `id` leaves a refreshed list: the nearest one that remains (the next, else the one before). */
+export function nearestRemaining(before: string[], id: string, remaining: string[]): string | null {
+  const keep = new Set(remaining);
+  const at = before.indexOf(id);
+  if (at < 0) return remaining[0] ?? null;
+  for (let step = 1; step < before.length; step++) {
+    for (const index of [at + step, at - step]) {
+      const near = before[index];
+      if (near !== undefined && keep.has(near)) return near;
+    }
+  }
+  return null;
+}
