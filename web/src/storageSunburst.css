@@ -81,7 +81,11 @@
 .storage-mark { outline: none; cursor: pointer; stroke: var(--surface); stroke-linejoin: round; }
 .storage-mark-tone { fill: var(--fg); }
 .storage-mark-hatch, .storage-mark-stripes { stroke: var(--fg-soft); stroke-opacity: .3; }
-.storage-mark[data-highlighted], .storage-mark:focus-visible { stroke: var(--focus-ring); stroke-opacity: 1; stroke-width: 4px; }
+/* a selected or hovered slice: a thinner, dashed outline in the text colour. Keyboard focus keeps the heavy solid ring in the focus colour. */
+.storage-mark[data-highlighted] { stroke: var(--fg); stroke-opacity: 1; stroke-width: 2.25px; stroke-dasharray: 5 3; }
+.storage-mark:focus-visible, .storage-mark[data-highlighted]:focus-visible { stroke: var(--focus-ring); stroke-opacity: 1; stroke-width: 4px; stroke-dasharray: none; }
+.storage-plot:focus { outline: none; }
+.storage-plot:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 .storage-overlay, .storage-mark-label, .storage-centre { pointer-events: none; }
 .storage-hatch-line { stroke: var(--fg); stroke-opacity: .45; }
 .storage-stripe-line { stroke: var(--fg-soft); stroke-opacity: .6; }
@@ -137,15 +141,16 @@
 .storage-swatch-partial { background: repeating-linear-gradient(45deg, var(--fg) 0 1px, transparent 1px 5px); border: 1px solid var(--muted); }
 .storage-swatch-stale { background: radial-gradient(circle, var(--fg) 1px, transparent 1.5px) 0 0 / 5px 5px; border: 1px solid var(--muted); }
 /* the legend rows: LegendSwatch.tsx and the rows of NodeSunburstChart.tsx */
-.storage-key { display: block; width: 100%; max-block-size: 18rem; overflow: auto; list-style: none; margin: 0; padding: 3px; }
+/* the legend flows in the panel scroll: no nested scroll area of its own */
+.storage-key { display: block; width: 100%; list-style: none; margin: 0; padding: 3px; }
 .storage-key li { border: 0; padding: 0; margin: 0; background: transparent; box-shadow: none; }
-.storage-key button { box-shadow: none; display: grid; grid-template-columns: 8px minmax(0, 1fr) auto auto; align-items: center; gap: .5rem; width: 100%; min-height: 44px; height: auto; line-height: 1.35; padding: .25rem; background: transparent; border: 0; color: var(--fg); font-size: var(--text-xs); text-align: left; border-radius: var(--radius-small); }
+.storage-key button { box-shadow: none; display: grid; grid-template-columns: 8px minmax(0, 1fr) 4.75rem 3.4rem; align-items: center; gap: .5rem; width: 100%; min-height: 44px; height: auto; line-height: 1.35; padding: .25rem; background: transparent; border: 0; color: var(--fg); font-size: var(--text-xs); text-align: left; border-radius: var(--radius-small); }
 .storage-key button:hover, .storage-key button[data-highlighted] { background: var(--surface-2); }
 .storage-key button[aria-pressed="true"] { box-shadow: inset 3px 0 var(--sel-mark); }
 .storage-key-drive button { padding-inline-start: 1rem; }
 .storage-key-group button { padding-inline-start: 1.75rem; font-size: var(--text-xs); color: var(--muted); }
 .storage-key-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.storage-key-value, .storage-key-share { color: var(--muted); font-variant-numeric: tabular-nums; text-align: right; }
+.storage-key-value, .storage-key-share { white-space: nowrap; color: var(--muted); font-variant-numeric: tabular-nums; text-align: right; }
 .storage-swatch { display: inline-block; width: 8px; height: 8px; border-radius: 1px; flex: none; }
 .storage-swatch-tone { background: color-mix(in srgb, var(--fg) calc(var(--tone) * 100%), transparent); border: 1px solid var(--muted); }
 .storage-swatch-hatch { border: 1px solid var(--muted); background-image: repeating-linear-gradient(45deg, transparent 0 1.5px, var(--fg-soft) 1.5px 2.2px); }
