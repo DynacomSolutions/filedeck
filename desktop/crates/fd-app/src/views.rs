@@ -61,7 +61,16 @@ pub(crate) fn tab_body(c: &Tcx, kind: Tab, p: &Palette) -> El {
 // ---- The banner for the missing "All files access" ----------------------------
 
 /// The text of the banner for a phone that has not allowed "All files access".
-pub const STORAGE_BANNER: &str = "All files access is off. Grant access to see every folder.";
+pub const STORAGE_BANNER: &str =
+    "FileDeck cannot read all of your files yet. Allow access to all files to see every folder.";
+/// The label of the button that opens the Android page for "All files access".
+pub const ALLOW_ALL_FILES: &str = "Allow access to all files";
+/// What the sizes say when Android has not let the app read the storage.
+pub const SIZES_DENIED: &str =
+    "Android has not let FileDeck read your files yet, so there is nothing to count.";
+/// The note under the sizes when Android keeps some folders private or the scan stopped early.
+pub const PARTIAL_SIZES: &str =
+    "Some sizes are partial. Android keeps some folders private, and a long scan can stop early.";
 /// What a protected folder says when the permission is already granted.
 pub const PROTECTED_FOLDER: &str = "Android protects this system folder";
 
@@ -88,7 +97,7 @@ fn storage_banner(c: &Tcx, p: &Palette) -> Option<El> {
                     .child(
                         button(
                             &c.k("btn-grant-storage-access"),
-                            "Grant access",
+                            ALLOW_ALL_FILES,
                             Kind::Primary,
                             p,
                         )
@@ -1031,8 +1040,14 @@ fn sizes(c: &Tcx, p: &Palette) -> El {
         )
     };
     list = list.child(para(summary, SMALL, p.muted).key(c.k("sizes-summary")));
+    if v.du_error.is_some() {
+        return list.child(sizes_denied(c, p));
+    }
     if v.du_entries.is_empty() {
         return list;
+    }
+    if v.source == Some(Source::Local) && v.du_entries.iter().any(|d| d.stale) {
+        list = list.child(para(PARTIAL_SIZES, SMALL, p.muted).key(c.k("note-partial-sizes")));
     }
     for item in &v.du_entries {
         let size = item.disk_bytes.max(item.bytes);
@@ -1076,6 +1091,34 @@ fn sizes(c: &Tcx, p: &Palette) -> El {
         list = list.child(r);
     }
     list
+}
+
+/// What the sizes say when Android refused the storage: a plain note, and the button for the
+/// permission unless the banner above already has it.
+fn sizes_denied(c: &Tcx, p: &Palette) -> El {
+    if c.s.storage_access == StorageAccess::Granted {
+        // the permission is on: Android itself closes this folder
+        return col()
+            .w_full()
+            .child(para(PROTECTED_FOLDER, BODY, p.muted).key(c.k("note-protected-folder")));
+    }
+    let mut note = col()
+        .w_full()
+        .gap(8.0)
+        .key(c.k("note-sizes-denied"))
+        .child(para(SIZES_DENIED, BODY, p.fg));
+    if !c.s.storage_banner() {
+        note = note.child(
+            button(
+                &c.k("btn-grant-storage-access"),
+                ALLOW_ALL_FILES,
+                Kind::Primary,
+                p,
+            )
+            .on_press(act(c.tid, |s: &mut AppState| s.grant_storage_access())),
+        );
+    }
+    note
 }
 
 fn unaccounted_space(m: &MountInfo) -> Option<String> {
