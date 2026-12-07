@@ -155,7 +155,10 @@ test("Breadcrumbs, grips and splitters have 44 px resize or click targets", () =
   assert.match(styles, /\.crumbs button\{min-height:44px!important;height:44px!important;min-width:44px/);
   assert.match(styles, /\.fp-grip\{[^}]*width:44px/);
   assert.match(columns, /\.colh-handle\{[^}]*width:44px/);
-  assert.match(styles, /--panel-gap:44px/);
+  // a 10px visible gap, with an invisible 44px hit area centred on it
+  assert.match(styles, /--panel-gap:10px;--sep-hit:44px/);
+  assert.match(styles, /\.sep::before\{content:"";position:absolute;inset:0;inset-inline-end:var\(--sep-reach\)\}/);
+  assert.match(styles, /\.sep\.vertical::before,[^{]*\{inset:0;inset-block-end:var\(--sep-reach\)\}/);
   assert.match(styles, /\.fp \.sep\.horizontal\{width:var\(--panel-gap\)/);
   assert.match(styles, /\.fp \.sep\.vertical\{height:var\(--panel-gap\)/);
 });

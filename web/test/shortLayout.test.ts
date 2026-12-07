@@ -15,11 +15,14 @@ test("narrow split layouts reserve room for the configured gutters", () => {
   const stack: Tree = { kind: "split", id: "stack", dir: "vertical", children: [pair, leaf("three")] };
   const split: Tree = { kind: "split", id: "split", dir: "horizontal", children: [stack, leaf("four")] };
   const gutter = Number(workspace.match(/--panel-gap:\s*(\d+)px/)?.[1]);
-  assert.equal(gutter, 44);
+  assert.equal(gutter, 10);
   assert.equal(minWorkspaceWidth(leaf("one"), gutter), 288);
   assert.equal(minWorkspaceWidth(split, 10), 884);
-  assert.equal(minWorkspaceWidth(stack, gutter), 620);
-  assert.equal(minWorkspaceWidth(split, gutter), 952);
+  assert.equal(minWorkspaceWidth(stack, gutter), 586);
+  assert.equal(minWorkspaceWidth(split, gutter), 884);
+  assert.match(workspace, /--sep-hit:44px/);
+  assert.match(workspace, /\.sep::before\{content:"";position:absolute;inset:0;inset-inline-end:var\(--sep-reach\)\}/);
+  assert.match(workspace, /\.sep\.vertical::before,[^{]*\{inset:0;inset-block-end:var\(--sep-reach\)\}/);
   assert.match(workspace, /\.workspace:has\(>\[data-group\]\)\{overflow-x:auto\}/);
 });
 

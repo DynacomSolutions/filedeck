@@ -5295,6 +5295,31 @@ async function verifyDisksError(browser, width, colorScheme) {
   }
 }
 
+// The splitter keeps a 10px visible gap. Its invisible ::before reaches 34px into the FOLLOWING panel only (44px in all), so the
+// previous panel's scrollbar stays clear. Self-contained: it runs in the page through locator.evaluate.
+function splitterGeometry(el) {
+  const issues = [];
+  const box = el.getBoundingClientRect();
+  const x = el.getAttribute('aria-orientation') === 'vertical';
+  const start = x ? box.left : box.top;
+  const gap = x ? box.width : box.height;
+  const mid = x ? box.top + box.height / 2 : box.left + box.width / 2;
+  // A header control of the following panel stays above the hit area, so a point it covers still counts as the splitter's.
+  const control = (node) => !!node?.closest('button,a,input,select,textarea,[role="button"]');
+  const top = (d, along = mid) => {
+    const hit = document.elementsFromPoint(x ? start + d : along, x ? along : start + d)[0];
+    return d > 0 && d <= 43 && hit !== el && control(hit) ? el : hit;
+  };
+  if (Math.abs(gap - 10) > 0.5) issues.push(`the visible gap is ${gap}px, not 10px`);
+  for (const d of [1, 9, 11, 43]) if (top(d) !== el) issues.push(`the hit area stops short ${d}px from the previous panel edge`);
+  if (top(45) === el) issues.push('the hit area reaches past 44px');
+  for (const d of [-1, -8, -17]) if (top(d) === el) issues.push(`the splitter covers the previous panel ${-d}px inside its edge, where its scrollbar sits`);
+  const length = x ? [box.top + 2, box.bottom - 2] : [box.left + 2, box.right - 2];
+  // at a corner another splitter may sit on top (the sidebar's hit area reaches over the first panel's edge)
+  if (length.some((along) => top(30, along) !== el && !top(30, along)?.classList.contains('sep'))) issues.push('the hit area does not cover the gap length');
+  return issues;
+}
+
 async function verifyReflow(browser) {
   const failures = [];
   const file = { i: 'p1', n: nodeName, p: '/work' };
@@ -5357,6 +5382,27 @@ async function verifyReflow(browser) {
           }, { body, height: viewport.height });
         });
       }
+    }
+    // Two panels: a 10px visible gap, a 44px invisible hit area, and no header button sits under the splitter.
+    for (const viewport of [desktop, tablet]) {
+      const pair = { i: 'p6', d: 'h', k: [file, { ...file, i: 'p7' }], z: [50, 50] };
+      await screen('pair', viewport, stateOf(pair, { a: file.i }), async (page) => {
+        const handle = page.getByRole('separator', { name: 'Resize workspace panels 1 and 2' });
+        await handle.waitFor();
+        await page.locator('.fp-bar').first().waitFor();
+        const geometry = await handle.evaluate(splitterGeometry);
+        const covered = await handle.evaluate((el) => {
+          const issues = [];
+          for (const button of document.querySelectorAll('.fp-bar button')) {
+            const r = button.getBoundingClientRect();
+            if (!r.width || r.right > document.documentElement.clientWidth) continue;
+            const covered = [r.left + 2, r.right - 2].some((x) => document.elementsFromPoint(x, r.top + r.height / 2)[0] === el);
+            if (covered) issues.push(`the splitter covers the header button ${button.getAttribute('aria-label') || button.textContent}`);
+          }
+          return issues;
+        });
+        return [...geometry, ...covered];
+      });
     }
     for (const viewport of [desktop, tablet]) {
       await screen('split', viewport, stateOf(split, { a: jobs.i }), async (page) => {
@@ -5438,6 +5484,10 @@ async function verifyFocusTargets(browser, width, colorScheme) {
     const background = sample.fills.reduce((under, fill) => `rgb(${composite(fill, under).join(',')})`, 'rgb(255,255,255)');
     return { ratio: contrastRatio(sample.ink, background), width: sample.markerWidth };
   };
+  const splitHit = async (selector) => {
+    const issues = await page.locator(selector).first().evaluate(splitterGeometry);
+    check(issues.length === 0, `${selector}: ${issues.join('; ')}`);
+  };
   const targets = async (selector, edge) => {
     const controls = await page.locator(selector).all();
     check(controls.length > 0, `missing ${selector}`);
@@ -5471,8 +5521,8 @@ async function verifyFocusTargets(browser, width, colorScheme) {
     await ring(panel.getByRole('button', { name: 'New', exact: true }), 'file toolbar');
     if (!phone) {
       await targets('.pv-head button', '.pv-head');
-      await targets('.sep.side-resize');
-      await targets('.fp .sep');
+      await splitHit('.sep.side-resize');
+      await splitHit('.fp .sep');
       await ring(page.getByRole('button', { name: 'Keyboard shortcuts' }).first(), 'site header');
     }
     await shot('files');
@@ -5494,8 +5544,8 @@ async function verifyFocusTargets(browser, width, colorScheme) {
     await shot('storage');
     if (phone) await page.getByRole('button', { name: 'Close navigation' }).click();
     if (!phone) {
+      await splitHit('.workspace > [data-group] > .sep');
       const splitter = page.locator('.workspace > [data-group] > .sep');
-      await targets('.workspace > [data-group] > .sep');
       check(!!await splitter.getAttribute('aria-label'), 'the panel splitter has no accessible name');
       const modified = list.getByRole('button', { name: 'Modified' });
       const up = list.getByRole('button', { name: /Up one folder/ });
@@ -5578,8 +5628,7 @@ async function verifyTabletFocusTargets(browser) {
     for (const selector of ['.sep.side-resize', '.workspace > [data-group] > .sep', '[data-fp="p1"] .sep']) {
       const separator = page.locator(selector);
       await separator.waitFor();
-      const { width, height } = await separator.boundingBox();
-      assert.ok(width >= 43.5 && height >= 43.5, `${selector} is ${width} × ${height} at 768px`);
+      assert.deepEqual(await separator.evaluate(splitterGeometry), [], `${selector} geometry at 768px`);
       await separator.click({ trial: true });
     }
     const files = page.locator('[data-fp="p1"]');
