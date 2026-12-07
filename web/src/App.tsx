@@ -1064,7 +1064,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
               <button type="button" className="utility-btn" aria-label="Utilities" aria-haspopup="menu" aria-expanded={false}
                 onClick={(event) => setUtilitiesMenu(event.currentTarget.getBoundingClientRect())}><Ic.Ellipsis aria-hidden="true" /></button>
             </Tip>
-            <button type="button" ref={disksButton} className="disks-btn" aria-pressed={!!disks}
+            <button type="button" ref={disksButton} className="disks-btn hide-phone" aria-pressed={!!disks}
               aria-controls={disks ? "disks-panel" : undefined} onClick={() => {
                 if (disks) closeDisks();
                 else { closeDrawer(); setDisks({ node: null, state: null }); }
@@ -1135,7 +1135,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
               </Suspense>
             </ErrorBoundary>
           )}
-          {settingsOpen && <ErrorBoundary what="Settings" onClose={() => closeView(() => setSettingsOpen(false))}><SettingsView theme={theme} onClose={() => closeView(() => setSettingsOpen(false))} /></ErrorBoundary>}
+          {settingsOpen && <ErrorBoundary what="Settings" onClose={() => closeView(() => setSettingsOpen(false))}><SettingsView theme={theme} onOpenDisks={() => { setSettingsOpen(false); closeDrawer(); setDisks({ node: null, state: null }); }} onClose={() => closeView(() => setSettingsOpen(false))} /></ErrorBoundary>}
           {accountsOpen && account?.admin && (
             <ErrorBoundary what="The Accounts view" onClose={closeAccounts}>
               <Suspense fallback={null}>

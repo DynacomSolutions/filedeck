@@ -1789,6 +1789,86 @@ async function verifyCompareToolbar(browser) {
 
 // A phone header with a selection: the count, the actions that fit and Clear never overflow, clip or overlap, the menu button stays at the
 // left and Jobs at the right, every button is at least 44 px wide, and every action that is not shown is in the More menu.
+// The phone top bar centres the brand mark on the whole window, clear of the buttons, and the menu drawer slides in from the left.
+async function verifyPhoneBrandAndDrawer(browser) {
+  const failures = [];
+  for (const [width, height] of [[320, 568], [360, 640], [390, 844], [412, 915], [449, 900], [844, 390]]) {
+    const { context, page } = await openPage(browser, { viewport: { width, height }, state: directState(), fixture: { disks: diskOverviewFixture() } });
+    const tag = `${width}x${height}`;
+    try {
+      await page.locator('.hdr-brand').waitFor({ state: 'visible' });
+      const centre = async (label) => {
+        const m = await page.evaluate(() => {
+          const r = document.querySelector('.hdr-brand').getBoundingClientRect();
+          const btns = [...document.querySelectorAll('.site-header__inner button')].filter((b) => b.offsetParent !== null).map((b) => { const q = b.getBoundingClientRect(); return { l: q.left, r: q.right, t: q.top, b: q.bottom }; });
+          return { x: (r.left + r.right) / 2, l: r.left, r: r.right, t: r.top, b: r.bottom, w: window.innerWidth, btns };
+        });
+        if (Math.abs(m.x - m.w / 2) > 1) failures.push(`${tag} ${label}: brand centre ${m.x} is not ${m.w / 2}`);
+        for (const b of m.btns) if (m.l < b.r && m.r > b.l && m.t < b.b && m.b > b.t) failures.push(`${tag} ${label}: brand overlaps a button`);
+      };
+      await centre('bar');
+      if (width === 390 || width === 449) await page.screenshot({ path: resolve(evidenceDir, `phone-header-${width}.png`), animations: 'disabled' });
+      if (width === 390) {
+        // the Disks button left the top bar: Settings opens the same panel
+        if (await page.locator('.site-header .disks-btn').isVisible()) failures.push(`${tag}: the Disks button is in the phone top bar`);
+        const names = await page.locator('.site-header__inner button').evaluateAll((bs) => bs.filter((b) => b.offsetParent !== null).map((b) => b.getAttribute('aria-label') || b.textContent.trim()));
+        if (names.some((n) => /disks/i.test(n)) || names[0] !== 'Open navigation' || names.at(-1) !== 'Active jobs') failures.push(`${tag}: the top bar buttons are ${names.join(', ')}`);
+        await page.getByRole('button', { name: 'Settings', exact: true }).click({ trial: true }).catch(() => undefined);
+        await page.evaluate(() => document.querySelector('button.utility-btn')?.click());
+        await page.getByRole('menuitem', { name: 'Settings', exact: true }).click();
+        const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
+        const open = settings.getByRole('button', { name: 'Open Disks' });
+        await open.waitFor();
+        const ob = await open.boundingBox();
+        if (ob.height < 43.5) failures.push(`${tag}: Open Disks is ${ob.height}px tall`);
+        await open.focus();
+        await page.keyboard.press('Enter');
+        const region = page.getByRole('region', { name: 'Disks', exact: true });
+        await region.waitFor();
+        if (!new URL(page.url()).pathname.endsWith('/disks')) failures.push(`${tag}: the address is ${page.url()} after Open Disks`);
+        if (await settings.count()) failures.push(`${tag}: Settings stays open after Open Disks`);
+        await centre('disks open');
+        await page.screenshot({ path: resolve(evidenceDir, 'phone-header-disks-open.png'), animations: 'disabled' });
+        await region.getByRole('button', { name: 'Close Disks' }).click();
+        await region.waitFor({ state: 'hidden' });
+        // Back from Disks returns to Settings, where it was opened
+        await settings.waitFor();
+        await settings.getByRole('button', { name: 'Close Settings' }).click();
+        await settings.waitFor({ state: 'detached' });
+        const side = page.locator('#side-drawer');
+        const closed = await side.evaluate((e) => { const c = getComputedStyle(e); return { t: c.transform, v: c.visibility, r: e.getBoundingClientRect().right }; });
+        if (closed.v !== 'hidden' || closed.r > 0.5 || closed.t === 'none') failures.push(`${tag}: closed drawer is not translated off-screen and hidden (${JSON.stringify(closed)})`);
+        await page.keyboard.press('Tab');
+        for (let i = 0; i < 12; i++) {
+          if (await page.evaluate(() => !!document.activeElement?.closest('#side-drawer'))) { failures.push(`${tag}: Tab entered the closed drawer`); break; }
+          await page.keyboard.press('Tab');
+        }
+        await page.locator('.drawer-btn').click();
+        await page.waitForTimeout(90);
+        await page.screenshot({ path: resolve(evidenceDir, 'phone-drawer-mid.png'), animations: 'allow' });
+        await side.waitFor({ state: 'visible' });
+        await page.waitForFunction(() => document.querySelector('#side-drawer').getBoundingClientRect().left === 0);
+        const box = await side.boundingBox();
+        if (Math.abs(box.width - width) > 0.5 || Math.abs(box.x) > 0.5) failures.push(`${tag}: open drawer is ${box.width} wide at x ${box.x}`);
+        await page.screenshot({ path: resolve(evidenceDir, 'phone-drawer-open.png'), animations: 'disabled' });
+        if (await page.locator('.drawer-btn').getAttribute('aria-expanded') !== 'true') failures.push(`${tag}: aria-expanded is not true`);
+        await page.keyboard.press('Escape');
+        await page.waitForFunction(() => document.querySelector('#side-drawer').getBoundingClientRect().right <= 0.5 && getComputedStyle(document.querySelector('#side-drawer')).visibility === 'hidden');
+        if (await page.locator('.drawer-btn').getAttribute('aria-expanded') !== 'false') failures.push(`${tag}: aria-expanded is not false`);
+        if (await side.evaluate((e) => getComputedStyle(e).visibility) !== 'hidden') failures.push(`${tag}: drawer stays visible after it closes`);
+        // a selection brings the actions into the bar and the mark gives way
+        const rows = page.locator('.fp.active .fp-scroll [data-path]');
+        await rows.nth(0).click({ modifiers: ['Control'] });
+        await page.locator('.selbar-actions').waitFor({ state: 'visible' });
+        if (await page.locator('.hdr-brand').isVisible()) failures.push(`${tag}: brand stays visible with the selection bar`);
+      }
+    } finally {
+      await context.close();
+    }
+  }
+  assert.deepEqual(failures, [], 'the phone brand is centred and the menu drawer slides');
+}
+
 async function verifyPhoneSelectionHeader(browser) {
   const failures = [];
   for (const scheme of ['light', 'dark']) {
@@ -5099,7 +5179,7 @@ function diskOverviewFixture() {
 async function verifyDisksPanel(browser) {
   const disks = diskOverviewFixture();
   const fixture = { disks, lists: { '/data/projects': [entry('/data/projects/report.txt')] } };
-  const { context, page, diagnostics } = await openPage(browser, { viewport: { width: 360, height: 900 }, fixture });
+  const { context, page, diagnostics } = await openPage(browser, { viewport: { width: 1280, height: 900 }, fixture });
   const opener = page.getByRole('button', { name: 'Disks', exact: true });
   const panel = page.getByRole('region', { name: 'Disks', exact: true });
   const node = panel.getByRole('combobox', { name: 'Node' });
@@ -5642,6 +5722,7 @@ async function verifyTabletFocusTargets(browser) {
 }
 
 const allChecks = [
+  ['phone brand centred and menu drawer slides', verifyPhoneBrandAndDrawer],
   ['toolbar, view panel, shortcuts and Settings reflow', verifyReflow],
   ...['light', 'dark'].flatMap((scheme) => [1280, 390].map((width) => [
     `accessibility focus targets ${width}px ${scheme}`, (browser) => verifyFocusTargets(browser, width, scheme),

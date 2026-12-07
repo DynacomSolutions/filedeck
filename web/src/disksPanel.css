@@ -83,8 +83,3 @@
 .disks-panel .view-bar .fp-row { height: 44px; }
 .disks-folders { list-style: decimal; }
 .disks-mac-ranges { list-style: none; padding-inline-start: 0; }
-
-@media (max-width: 700px), (max-height: 500px) and (max-width: 1000px) {
-  .site-header:has(.disks-btn[aria-pressed="true"]) .hdr-brand { position: static; transform: none; flex: none; }
-  .site-header:has(.disks-btn[aria-pressed="true"]) .site-header__actions { margin-inline-start: auto; }
-}

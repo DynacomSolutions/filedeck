@@ -13,7 +13,7 @@ const ICON: Record<UpRow, Ic.LucideIcon> = { dots: Ic.CornerLeftUp, up: Ic.Arrow
 const FOLD_ICON: Record<TreeFold, Ic.LucideIcon> = { 0: Ic.ListTree, 2: Ic.Ellipsis, 3: Ic.Ellipsis, 4: Ic.Ellipsis, 5: Ic.Ellipsis };
 
 /** Settings view (overlay like the trash browser). Choices are kept in this browser. */
-export function SettingsView({ onClose, theme }: { onClose: () => void; theme: React.ComponentProps<typeof ThemeMenu> }) {
+export function SettingsView({ onClose, onOpenDisks, theme }: { onClose: () => void; onOpenDisks: () => void; theme: React.ComponentProps<typeof ThemeMenu> }) {
   const s = useSettings();
   const root = useRef<HTMLDivElement>(null);
   useDialogFocus(root, ".drawer-btn", { modal: false });
@@ -72,6 +72,11 @@ export function SettingsView({ onClose, theme }: { onClose: () => void; theme: R
           </div>
         </section>
         <PresentationSettings />
+        <section className="set-sec phone-only set-disks" aria-labelledby="set-disks">
+          <h2 id="set-disks">Disks and mounts</h2>
+          <p className="muted">Shows the disks and mounts of each machine, with their free space.</p>
+          <button type="button" className="set-disks-btn" onClick={onOpenDisks}><Ic.HardDrive aria-hidden="true" /> Open Disks</button>
+        </section>
         <AppSettings />
         <SavedPasswords />
       </div>

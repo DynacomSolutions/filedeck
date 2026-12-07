@@ -108,7 +108,7 @@ test("phone drawers sit under the header, close on Escape or a tap outside, and 
   assert.match(app, /aria-label=\{navOpen \? "Close navigation" : "Open navigation"\}/);
   assert.match(app, /onOpen=\{\(n, p, h\) => \{ closeDrawer\(\); openFromSide/);
   const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
-  assert.match(css, /@media\(max-width:700px\),\(max-height:500px\) and \(max-width:1000px\)\{\s*\.phone-only\{display:inline-flex\}[\s\S]*?\.side,\.jobs-panel\{position:fixed;top:calc\(var\(--vv-top,0px\) \+ var\(--hdr-h,44px\)\)[\s\S]*?\.side\{left:0;transform:translateX\(-102%\)\}[\s\S]*?\.jobs-panel\{[^}]*translateX\(102%\)/);
+  assert.match(css, /@media\(max-width:700px\),\(max-height:500px\) and \(max-width:1000px\)\{\s*\.phone-only\{display:inline-flex\}[\s\S]*?\.side,\.jobs-panel\{position:fixed;top:calc\(var\(--vv-top,0px\) \+ var\(--hdr-h,44px\)\)[\s\S]*?\.side\{left:0;transform:translateX\(-100%\)\}[\s\S]*?\.jobs-panel\{[^}]*translateX\(100%\)/);
 });
 
 test("Settings, Trash, Accounts and diff overlays cover the active panel outline", () => {
