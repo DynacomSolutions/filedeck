@@ -5274,6 +5274,31 @@ async function verifyReflow(browser) {
         });
       }
     }
+    // Two panels: a 10px visible gap, a 44px invisible hit area, and no header button sits under the splitter.
+    for (const viewport of [desktop, tablet]) {
+      const pair = { i: 'p6', d: 'h', k: [file, { ...file, i: 'p7' }], z: [50, 50] };
+      await screen('pair', viewport, stateOf(pair, { a: file.i }), async (page) => {
+        const handle = page.getByRole('separator', { name: 'Resize workspace panels 1 and 2' });
+        await handle.waitFor();
+        await page.locator('.fp-bar').first().waitFor();
+        return handle.evaluate((el) => {
+          const issues = [];
+          const box = el.getBoundingClientRect();
+          if (Math.abs(box.width - 10) > 0.5) issues.push(`the panel gap is ${box.width}px, not 10px`);
+          const cx = box.left + box.width / 2;
+          const cy = box.top + box.height / 2;
+          for (const dx of [-21, 21]) if (document.elementsFromPoint(cx + dx, cy)[0] !== el) issues.push(`the hit area stops short at ${dx}px from the gap centre`);
+          if (document.elementsFromPoint(cx, box.top + 2)[0] !== el || document.elementsFromPoint(cx, box.bottom - 2)[0] !== el) issues.push('the hit area does not cover the gap length');
+          for (const button of document.querySelectorAll('.fp-bar button')) {
+            const r = button.getBoundingClientRect();
+            if (!r.width || r.right > document.documentElement.clientWidth) continue;
+            const covered = [r.left + 2, r.right - 2].some((x) => document.elementsFromPoint(x, r.top + r.height / 2)[0] === el);
+            if (covered) issues.push(`the splitter covers the header button ${button.getAttribute('aria-label') || button.textContent} (top: ${top.tagName}.${top.className}; stack: ${getComputedStyle(button.closest('[data-panel]')).position}/${getComputedStyle(button.closest('[data-panel]')).zIndex}/${getComputedStyle(button).zIndex})`);
+          }
+          return issues;
+        });
+      });
+    }
     for (const viewport of [desktop, tablet]) {
       await screen('split', viewport, stateOf(split, { a: jobs.i }), async (page) => {
         const summary = page.locator('.status-job-summary').first();
@@ -5354,6 +5379,19 @@ async function verifyFocusTargets(browser, width, colorScheme) {
     const background = sample.fills.reduce((under, fill) => `rgb(${composite(fill, under).join(',')})`, 'rgb(255,255,255)');
     return { ratio: contrastRatio(sample.ink, background), width: sample.markerWidth };
   };
+  // The splitter keeps a 10px visible gap. Its 44px hit area is an invisible ::before, so measure it with elementFromPoint.
+  const splitHit = async (selector) => {
+    const result = await page.locator(selector).first().evaluate((el) => {
+      const box = el.getBoundingClientRect();
+      const across = el.getAttribute('aria-orientation') === 'vertical' ? 'x' : 'y';
+      const centre = { x: box.left + box.width / 2, y: box.top + box.height / 2 };
+      const hits = (dx, dy) => document.elementsFromPoint(centre.x + dx, centre.y + dy)[0] === el;
+      const reach = across === 'x' ? [[-21, 0], [21, 0], [0, box.height / 2 - 2], [0, 2 - box.height / 2]] : [[0, -21], [0, 21], [box.width / 2 - 2, 0], [2 - box.width / 2, 0]];
+      return { gap: across === 'x' ? box.width : box.height, hit: reach.map(([dx, dy]) => hits(dx, dy)) };
+    });
+    check(Math.abs(result.gap - 10) < 0.5, `${selector} visible gap is ${result.gap}px, not 10px`);
+    check(result.hit.every(Boolean), `${selector} hit area is under 44px or short of its length: ${result.hit}`);
+  };
   const targets = async (selector, edge) => {
     const controls = await page.locator(selector).all();
     check(controls.length > 0, `missing ${selector}`);
@@ -5387,8 +5425,8 @@ async function verifyFocusTargets(browser, width, colorScheme) {
     await ring(panel.getByRole('button', { name: 'New', exact: true }), 'file toolbar');
     if (!phone) {
       await targets('.pv-head button', '.pv-head');
-      await targets('.sep.side-resize');
-      await targets('.fp .sep');
+      await splitHit('.sep.side-resize');
+      await splitHit('.fp .sep');
       await ring(page.getByRole('button', { name: 'Keyboard shortcuts' }).first(), 'site header');
     }
     await shot('files');
@@ -5410,8 +5448,8 @@ async function verifyFocusTargets(browser, width, colorScheme) {
     await shot('storage');
     if (phone) await page.getByRole('button', { name: 'Close navigation' }).click();
     if (!phone) {
+      await splitHit('.workspace > [data-group] > .sep');
       const splitter = page.locator('.workspace > [data-group] > .sep');
-      await targets('.workspace > [data-group] > .sep');
       check(!!await splitter.getAttribute('aria-label'), 'the panel splitter has no accessible name');
       const modified = list.getByRole('button', { name: 'Modified' });
       const up = list.getByRole('button', { name: /Up one folder/ });
@@ -5494,8 +5532,15 @@ async function verifyTabletFocusTargets(browser) {
     for (const selector of ['.sep.side-resize', '.workspace > [data-group] > .sep', '[data-fp="p1"] .sep']) {
       const separator = page.locator(selector);
       await separator.waitFor();
-      const { width, height } = await separator.boundingBox();
-      assert.ok(width >= 43.5 && height >= 43.5, `${selector} is ${width} × ${height} at 768px`);
+      const probe = await separator.evaluate((el) => {
+        const box = el.getBoundingClientRect();
+        const vertical = el.getAttribute('aria-orientation') === 'vertical';
+        const centre = [box.left + box.width / 2, box.top + box.height / 2];
+        const at = (d) => document.elementsFromPoint(centre[0] + (vertical ? d : 0), centre[1] + (vertical ? 0 : d))[0] === el;
+        return { gap: vertical ? box.width : box.height, hit: at(-21) && at(21) };
+      });
+      assert.ok(Math.abs(probe.gap - 10) < 0.5, `${selector} visible gap is ${probe.gap}px at 768px`);
+      assert.ok(probe.hit, `${selector} hit area is under 44px at 768px`);
       await separator.click({ trial: true });
     }
     const files = page.locator('[data-fp="p1"]');
