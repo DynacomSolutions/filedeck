@@ -589,3 +589,12 @@ ETA: 2026-12-09 12:00 ICT
 | 310 | Fix the du-queue test flake: forgotten CLI du job gives 200, not 202 | todo | | | | | server du-queue.test.ts:36 (a queued CLI du job nobody asks about is forgotten) got 200, not 202, in https://github.com/DynacomSolutions/filedeck/pull/492. It passed on rerun.<br>PR 492 does not touch the du queue.<br>Find the timing race. |
 | 311 | Add a reverify test with a stored folder after the PR 491 change | todo | | | | | After https://github.com/DynacomSolutions/filedeck/pull/491 no test runs reverify with a stored folder (agent/crates/fd-http/tests/watch.rs about line 158).<br>Add one: send a stale mark on a stored folder, wait until the repair ends, assert stale is false.<br>Related flake: 42.300. |
 | 313 | PR 494 follow-ups: prove the 42.301 race fix and assess the reserve prune | todo | | | | | From https://github.com/DynacomSolutions/filedeck/pull/494.<br>(a) Test L12 in server hub-store-auth.test.ts passes on old code too. Nothing proves the 42.301 fix.<br>(b) Pre-existing: the reserve prune in postgres-auth-store.ts can pick rows the same reserve wrote (SKIP LOCKED ignores own locks). Needs about 9000 later-ranked keys. Fix or document. |
+
+## 43. Tailscale sign-in on a public host
+Make the Tailscale sign-in work when filedeck is reached on a public host. The server must do it itself. No extra pod.
+
+ETA: 2026-12-20 18:00 ICT
+
+| ID | Task | Status | Owner | Branch | Depends | ETA | Notes |
+|---|---|---|---|---|---|---|---|
+| 319 | Tailscale sign-in on a public filedeck host, built into the server | todo | | | | | Fix needed: the Tailscale method matches the client IP, so it fails on a public host or tunnel.<br>Reuse the native tailnet handoff designed in HoardDB 36.771: tailnet-only host, then a signed single-use token to the public host.<br>No new pod or split DNS. Owner request 13 Dec 2026. |
