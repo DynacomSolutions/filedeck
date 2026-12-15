@@ -5,7 +5,7 @@ import promises from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { loadConfig } from "../src/config.ts";
-import { listPublicMounts, parseMounts, rebaseMountTable, readMountTable, readMountRoots, withWalkedMount } from "../src/mounts.ts";
+import { countMountExclusions, listPublicMounts, parseMounts, rebaseMountTable, readMountTable, readMountRoots, withWalkedMount } from "../src/mounts.ts";
 
 const hostTable = "/dev/nvme0n1p2 / ext4 rw 0 0\n/dev/nvme0n1p3 /home ext4 rw 0 0\nproc /proc proc rw 0 0\n";
 const containerTable = [
@@ -105,6 +105,31 @@ test("mounts stacked on one mount point: the last one is the visible one, for th
     assert.deepEqual(parseMounts("/dev/a /x ext4 rw 0 0\nproc /x proc rw 0 0\n"), []);
     // no mountinfo beside the table: no roots
     assert.equal((await readMountRoots("/", path.join(dir, "nowhere", "mounts"))).size, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("transient containerd, kubelet and overlayfs runtime mounts are excluded while real storage mounts stay visible", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-runtime-"));
+  try {
+    const table = [
+      "/dev/nvme0n1p2 / ext4 rw 0 0",
+      "/dev/nvme0n1p3 /srv ext4 rw 0 0",
+      "/dev/nvme0n1p4 /srv/k3s/rancher/k3s/storage ext4 rw 0 0",
+      "overlay /srv/k3s/rancher/k3s/agent/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/42/fs overlay rw 0 0",
+      "overlayfs /var/lib/rancher/k3s/agent/containerd/tmpmounts/containerd-mount123 overlayfs rw 0 0",
+      "/dev/nvme0n1p3 /srv/k3s/rancher/k3s/agent/containerd/tmpmounts/containerd-mount456 ext4 rw 0 0",
+      "/dev/nvme0n1p3 /srv/k3s/rancher/k3s/agent/kubelet/pods/abc/volumes/kubernetes.io~projected/kube-api ext4 rw 0 0",
+      "/dev/nvme0n1p2 /run/containerd/io.containerd.runtime.v2.task/k8s.io/pod1/rootfs ext4 rw 0 0",
+      "/dev/nvme0n1p2 /custom/kubelet/pods/p1/etc-hosts ext4 rw 0 0",
+      "shm /srv/k3s/rancher/k3s/agent/containerd/io.containerd.grpc.v1.cri/sandboxes/s1/shm shm rw 0 0",
+    ].join("\n") + "\n";
+    const mountsPath = path.join(dir, "mounts");
+    fs.writeFileSync(mountsPath, table);
+    const parsed = parseMounts(table, { kubeletPodsDir: "/custom/kubelet/pods" });
+    assert.deepEqual(parsed.map((m) => m.mountpoint), ["/", "/srv", "/srv/k3s/rancher/k3s/storage"]);
+    assert.equal(await countMountExclusions("/", mountsPath, "/custom/kubelet/pods"), 7);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

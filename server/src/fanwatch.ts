@@ -33,6 +33,7 @@ export interface FanWatchOptions {
   helper: string;
   root: string;
   procMounts: string;
+  kubeletPodsDir?: string;
   settleMs?: number;
   modifyMs?: number;
   spawn?: SpawnHelper;
@@ -130,6 +131,7 @@ export function mapPath(root: string, hostPath: string): string | null {
 /** Inverse of the helper's escaping: `\\` and `\xHH`. Lines are split on "\n" only, which the helper never leaves unescaped inside a path. */
 export const unescapeLine = (s: string) => (s.includes("\\") ? unescapeText(s) : s);
 const unescapeText = (s: string) => s.replace(/\\(?:(\\)|x([0-9a-f]{2}))/g, (_, b?: string, h?: string) => (b ? "\\" : String.fromCharCode(parseInt(h!, 16))));
+export const escapeLine = (s: string) => s.replace(/[\\\x00-\x1f\x7f]/g, (c) => (c === "\\" ? "\\\\" : `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`));
 
 export class FanWatch {
   private proc: HelperProc | null = null;
@@ -180,6 +182,8 @@ export class FanWatch {
   private reconcileAgain = false;
   private sessionTimer: NodeJS.Timeout | null = null;
   private mountSignature = "";
+  private mountEntries = new Map<string, string>();
+  private supportsUpdate = false;
   private mountCount = 0;
   private watchedCount = 0;
   /** Local mount paths for which the helper reported a failed mark. */
@@ -237,9 +241,9 @@ export class FanWatch {
     if (!this.o.helper || this.proc || this.stopped) return;
     this.ensureTimer(); // also drains folders a previous run left pending
     try {
-      const all = await listMounts(this.o.root, this.o.procMounts);
+      const all = await listMounts(this.o.root, this.o.procMounts, this.o.kubeletPodsDir);
       this.unsupportedMounts = [];
-      this.excludedMounts = await countMountExclusions(this.o.root, this.o.procMounts);
+      this.excludedMounts = await countMountExclusions(this.o.root, this.o.procMounts, this.o.kubeletPodsDir);
       const mounts = await this.localMounts(all);
       this.coverageMounts = mounts.map((m) => m.mountpoint);
       this.unwatched = all.filter((m) => m.network || m.unreachable).map((m) => m.mountpoint);
@@ -248,13 +252,15 @@ export class FanWatch {
       // is passed, aliases too (an absolute path each, nothing else). When there are more than the helper takes, one mount of every
       // filesystem comes first, and the rest of the aliases are reported as unwatched.
       const unique = this.limit(mounts);
-      const hostPaths = unique.map((m) => (this.o.root === "/" ? m.mountpoint : this.o.root + (m.mountpoint === "/" ? "" : m.mountpoint)));
+      const hostPaths = unique.map((m) => this.hostPath(m.mountpoint));
       this.marks = unique.map((m) => m.mountpoint);
       const kept = new Set(this.marks);
       this.unwatched.push(...mounts.filter((m) => !kept.has(m.mountpoint)).map((m) => m.mountpoint));
       this.mountCount = all.length;
       this.watchedCount = unique.length;
-      this.mountSignature = await this.signature(mounts);
+      this.mountEntries = await this.entries(mounts);
+      this.mountSignature = this.formatSignature(this.mountEntries);
+      this.supportsUpdate = false;
       if (!hostPaths.length) return this.warn("no local filesystem under the root");
       if (this.stopped) return;
       // the helper polls this file for mount changes (a change wakes it, so nothing here asks on a timer)
@@ -324,13 +330,22 @@ export class FanWatch {
     return [...lead, ...mounts.filter((m) => !lead.has(m))].slice(0, MAXFS);
   }
 
+  private hostPath(mountpoint: string): string {
+    return this.o.root === "/" ? mountpoint : this.o.root + (mountpoint === "/" ? "" : mountpoint);
+  }
+
   /**
-   * What the helper's view depends on: each mount, its filesystem and the folder of it that the mount shows (mountinfo "root"). The helper reads the
-   * roots itself when it starts, so a change of any of them (a bind mount that is replaced by one of another folder) restarts it, and its table is made again.
+   * What the helper's view depends on: each mount, its filesystem and the folder of it that the mount shows (mountinfo "root").
    */
-  private async signature(mounts: Mount[]): Promise<string> {
+  private async entries(mounts: Mount[]): Promise<Map<string, string>> {
     const roots = await readMountRoots(this.o.root, this.o.procMounts);
-    return mounts.map((m) => `${m.mountpoint}\0${m.device}\0${m.fstype}\0${roots.get(m.mountpoint) ?? ""}`).sort().join("\n");
+    const out = new Map<string, string>();
+    for (const m of mounts) out.set(m.mountpoint, `${m.device}\0${m.fstype}\0${roots.get(m.mountpoint) ?? ""}`);
+    return out;
+  }
+
+  private formatSignature(entries: Map<string, string>): string {
+    return [...entries].map(([mp, sig]) => `${mp}\0${sig}`).sort().join("\n");
   }
 
   /**
@@ -360,16 +375,72 @@ export class FanWatch {
   private async reconcileOnce() {
     if (this.stopped || this.handingOver || !this.proc) return;
     try {
-      const all = await listMounts(this.o.root, this.o.procMounts);
-      this.excludedMounts = await countMountExclusions(this.o.root, this.o.procMounts);
+      const all = await listMounts(this.o.root, this.o.procMounts, this.o.kubeletPodsDir);
+      this.excludedMounts = await countMountExclusions(this.o.root, this.o.procMounts, this.o.kubeletPodsDir);
       const mounts = await this.localMounts(all);
-      const signature = await this.signature(mounts);
+      const nextEntries = await this.entries(mounts);
+      const signature = this.formatSignature(nextEntries);
       this.mountCount = all.length;
       this.coverageMounts = mounts.map((m) => m.mountpoint);
-      if (signature === this.mountSignature) return;
-      const affected = new Set([...this.marks, ...mounts.map((m) => m.mountpoint)]);
+      const unique = this.limit(mounts);
+      const nextMarks = unique.map((m) => m.mountpoint);
+      const kept = new Set(nextMarks);
+      if (signature === this.mountSignature) {
+        this.unwatched = [...new Set([
+          ...all.filter((m) => m.network || m.unreachable).map((m) => m.mountpoint),
+          ...mounts.filter((m) => !kept.has(m.mountpoint)).map((m) => m.mountpoint),
+          ...this.unsupportedMounts,
+        ])];
+        this.o.bus?.setUnwatched(this.unwatched);
+        return;
+      }
+      const prevMarks = new Set(this.marks);
+      const added: string[] = [];
+      const removed: string[] = [];
+      const changed: string[] = [];
+      for (const [mp, sig] of nextEntries) {
+        const prev = this.mountEntries.get(mp);
+        if (prev === undefined) added.push(mp);
+        else if (prev !== sig) changed.push(mp);
+        else if (!prevMarks.has(mp) && kept.has(mp)) added.push(mp);
+      }
+      for (const mp of this.mountEntries.keys()) {
+        if (!nextEntries.has(mp)) removed.push(mp);
+      }
+      for (const mp of this.marks) {
+        if (nextEntries.has(mp) && !kept.has(mp) && !removed.includes(mp)) removed.push(mp);
+      }
+      const affected = [...new Set([...added, ...removed, ...changed])];
+      const toRemove = [...new Set([...removed, ...changed])].filter((mp) => prevMarks.has(mp));
+      const toAdd = [...new Set([...added, ...changed])].filter((mp) => kept.has(mp));
+      if (this.supportsUpdate && this.proc.stdin && (toRemove.length || toAdd.length || affected.length)) {
+        let updated = true;
+        try {
+          for (const mp of toRemove) this.proc.stdin.write(`del ${escapeLine(this.hostPath(mp))}\n`);
+          for (const mp of toAdd) this.proc.stdin.write(`add ${escapeLine(this.hostPath(mp))}\n`);
+        } catch {
+          updated = false;
+        }
+        if (updated) {
+          this.mountEntries = nextEntries;
+          this.mountSignature = signature;
+          this.marks = nextMarks;
+          this.watchedCount = unique.length;
+          this.unsupportedMounts = this.unsupportedMounts.filter((mp) => !toAdd.includes(mp) && !toRemove.includes(mp));
+          this.unwatched = [...new Set([
+            ...all.filter((m) => m.network || m.unreachable).map((m) => m.mountpoint),
+            ...mounts.filter((m) => !kept.has(m.mountpoint)).map((m) => m.mountpoint),
+            ...this.unsupportedMounts,
+          ])];
+          this.o.bus?.setUnwatched(this.unwatched);
+          for (const m of affected) this.store.markStale(m);
+          this.o.onMountChange?.();
+          return;
+        }
+      }
       for (const m of affected) this.store.markStale(m);
-      this.note(`mount table changed, restarting coverage for ${affected.size} mount roots`);
+      this.note(`mount table changed, restarting coverage for ${affected.length} mount roots`);
+      this.mountEntries = nextEntries;
       this.mountSignature = signature;
       this.o.onMountChange?.();
       this.proc.kill();
@@ -532,6 +603,7 @@ export class FanWatch {
     if (l === "#mounts") return void this.reconcileMounts();
     if (l.startsWith("#caps ")) {
       this.caps = l.slice(6);
+      this.supportsUpdate = /\bupdate=1\b/.test(this.caps);
       if (/\bmounts=0\b/.test(this.caps)) this.ensureReconcileTimer();
       return;
     }

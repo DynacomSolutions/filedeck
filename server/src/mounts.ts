@@ -53,7 +53,7 @@ export function networkKind(fstype: string): string | null {
 const PSEUDO = new Set([
   "proc", "sysfs", "devtmpfs", "devpts", "cgroup", "cgroup2", "securityfs", "debugfs", "tracefs",
   "configfs", "fusectl", "pstore", "bpf", "autofs", "mqueue", "hugetlbfs", "binfmt_misc", "efivarfs",
-  "overlay", "squashfs", "nsfs", "ramfs", "rpc_pipefs", "selinuxfs",
+  "overlay", "overlayfs", "squashfs", "nsfs", "ramfs", "rpc_pipefs", "selinuxfs",
 ]);
 
 export function isDataMount({ fstype, network, runtime }: Partial<Pick<Mount, "fstype" | "network" | "runtime">>): boolean {
@@ -72,14 +72,20 @@ export function unescapeMount(s: string): string {
 /** Mount points under these never hold user files, even when trash discovery looks at every real filesystem. */
 const RUNTIME_PREFIXES = ["/proc", "/sys", "/dev", "/run/user", "/run/k3s", "/run/netns", "/var/lib/kubelet", "/var/lib/rancher", "/var/lib/containerd", "/var/lib/docker"];
 
+function kubeletBase(kubeletPodsDir = ""): string {
+  const pods = kubeletPodsDir.replace(/\/+$/, "");
+  return pods.endsWith("/pods") ? pods.slice(0, -"/pods".length) || pods : pods;
+}
+
 /**
  * `all` keeps every real filesystem the trash can live on (a tmpfs outside /tmp, a snap or similar mount): the file
  * manager hides those from the drive list, but a trashed item there is stored on that volume and must still be found.
  */
-export function parseMounts(text: string, opts: { all?: boolean } = {}) {
+export function parseMounts(text: string, opts: { all?: boolean; kubeletPodsDir?: string } = {}) {
+  const kubeletDir = kubeletBase(opts.kubeletPodsDir);
   return parseMountTable(text).filter((m) => opts.all
-    ? !PSEUDO.has(m.fstype) && !RUNTIME_PREFIXES.some((p) => under(m.mountpoint, p))
-    : normallyVisible(m));
+    ? !PSEUDO.has(m.fstype) && !RUNTIME_PREFIXES.some((p) => under(m.mountpoint, p)) && !isRuntime(m.mountpoint, kubeletDir)
+    : normallyVisible(m, kubeletDir));
 }
 
 type RawMount = Pick<Mount, "device" | "mountpoint" | "fstype" | "runtime" | "aliases">;
@@ -141,10 +147,10 @@ export async function withWalkedMount(root: string, mount: Mount, read: (p: stri
   return { ...mount, walkedBytes: row.tot.disk, walkedAt: row.scanned_at, unaccountedBytes: Math.max(0, mount.used - row.tot.disk) };
 }
 
-function normallyVisible(m: RawMount): boolean {
+function normallyVisible(m: RawMount, kubeletDir = ""): boolean {
   if (PSEUDO.has(m.fstype)) return false;
-  if (m.fstype === "tmpfs" && !m.mountpoint.startsWith("/tmp") && m.mountpoint !== "/dev/shm") return false;
-  return !HIDDEN_PREFIXES.some((p) => under(m.mountpoint, p));
+  if ((m.fstype === "tmpfs" || m.fstype === "shm") && !m.mountpoint.startsWith("/tmp") && m.mountpoint !== "/dev/shm") return false;
+  return !HIDDEN_PREFIXES.some((p) => under(m.mountpoint, p)) && !isRuntime(m.mountpoint, kubeletDir);
 }
 
 function parseMountTable(text: string): RawMount[] {
@@ -440,8 +446,8 @@ function rebaseMountInfo(text: string, root: string): string {
   return out.join("\n");
 }
 
-export async function listMounts(root: string, procMounts: string): Promise<Mount[]> {
-  return mountSizes(root, parseMounts(await readMountTable(root, procMounts)));
+export async function listMounts(root: string, procMounts: string, kubeletPodsDir = ""): Promise<Mount[]> {
+  return mountSizes(root, parseMounts(await readMountTable(root, procMounts), { kubeletPodsDir }));
 }
 
 const PUBLIC_RUNTIME_PREFIXES = [
@@ -603,15 +609,16 @@ async function mountSize(root: string, m: RawMount, history = false): Promise<Mo
 }
 
 /** Count mount-table entries excluded because they are virtual or deliberately hidden runtime filesystems. */
-export async function countMountExclusions(root: string, procMounts: string): Promise<number> {
+export async function countMountExclusions(root: string, procMounts: string, kubeletPodsDir = ""): Promise<number> {
   const text = await readMountTable(root, procMounts);
+  const kubeletDir = kubeletBase(kubeletPodsDir);
   let count = 0;
   for (const line of text.split("\n")) {
     const fields = line.split(" ");
     if (fields.length < 3) continue;
     const mountPath = unescapeMount(fields[1] as string);
     const fsType = fields[2] as string;
-    if (PSEUDO.has(fsType) || HIDDEN_PREFIXES.some((p) => mountPath === p || mountPath.startsWith(p + "/"))) count++;
+    if (PSEUDO.has(fsType) || HIDDEN_PREFIXES.some((p) => mountPath === p || mountPath.startsWith(p + "/")) || isRuntime(mountPath, kubeletDir)) count++;
   }
   return count;
 }

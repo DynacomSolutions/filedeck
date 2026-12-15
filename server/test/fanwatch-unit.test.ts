@@ -141,3 +141,11 @@ test("helper mounts: an error that may pass (a handle that cannot be opened now)
   assert.equal(r.unresolved, 2);
   assert.equal(r.opens, 6, "every event asks every mount again");
 });
+
+test("helper mounts: removing one mount leaves unchanged mounts active and unescapes paths", { skip }, () => {
+  assert.deepEqual(created("remove-mount", "/repositories/.data/o/x"), [
+    "C f /srv/p/repositories/.data/o/x/before",
+    "C f /h/.data/o/x/before",
+    "C f /srv/p/repositories/.data/o/x/after",
+  ]);
+});

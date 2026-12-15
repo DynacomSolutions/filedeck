@@ -48,6 +48,7 @@ test("mapPath: strips the root, refuses outside paths and trash stores", () => {
 });
 
 class Fake extends EventEmitter implements HelperProc {
+  stdin?: HelperProc["stdin"];
   stdout = new PassThrough();
   stderr = new PassThrough();
   killed = false;
@@ -789,4 +790,126 @@ test("fanwatch: a helper that cannot watch the mount table (mounts=0) is asked o
   } finally {
     probe.restore();
   }
+});
+
+test("fanwatch: transient containerd and kubelet mount churn does not restart coverage, mark roots stale, or drop live size updates", async () => {
+  const stdinLines: string[] = [];
+  const mountChanges: number[] = [];
+  const s = setup({ onMountChange: () => void mountChanges.push(1) });
+  s.proc.stdin = { write: (line: string) => void stdinLines.push(line) };
+  fs.mkdirSync(path.join(s.root, "srv/k3s/rancher/k3s/storage/pvc1"), { recursive: true });
+  fs.mkdirSync(path.join(s.root, "srv/k3s/rancher/k3s/agent/containerd/tmpmounts/m1"), { recursive: true });
+  fs.mkdirSync(path.join(s.root, "srv/k3s/rancher/k3s/agent/kubelet/pods/p1/volumes"), { recursive: true });
+  const baseTable = [
+    "/dev/a / ext4 rw 0 0",
+    "/dev/b /data xfs rw 0 0",
+    "/dev/c /srv/k3s/rancher/k3s/storage ext4 rw 0 0",
+  ].join("\n") + "\n";
+  fs.writeFileSync(s.mounts, baseTable);
+  await s.w.start();
+  s.w.line("#caps rename=1 target=1 unlimited=1 cache=16384 mounts=1 update=1");
+  s.w.line("#ready 3");
+  await sleep(60);
+
+  // Simulate repeated pod start/stop mount-table churn under k3s containerd and kubelet.
+  for (let i = 0; i < 4; i++) {
+    const transient = [
+      `overlay /srv/k3s/rancher/k3s/agent/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/${i}/fs overlay rw 0 0`,
+      `overlayfs /var/lib/rancher/k3s/agent/containerd/tmpmounts/m${i} overlayfs rw 0 0`,
+      `/dev/a /srv/k3s/rancher/k3s/agent/containerd/tmpmounts/m1 ext4 rw 0 0`,
+      `/dev/a /srv/k3s/rancher/k3s/agent/kubelet/pods/p1/volumes ext4 rw 0 0`,
+    ].join("\n") + "\n";
+    fs.writeFileSync(s.mounts, baseTable + transient);
+    s.w.line("#mounts");
+    await sleep(40);
+    fs.writeFileSync(s.mounts, baseTable);
+    s.w.line("#mounts");
+    await sleep(40);
+  }
+
+  assert.equal(s.proc.killed, false, "containerd/kubelet mount churn must not restart the helper");
+  assert.deepEqual(stdinLines, [], "no incremental add/del for excluded runtime mounts");
+  assert.deepEqual(s.stale, [], "unchanged mount roots must not be marked stale");
+  assert.equal(mountChanges.length, 0, "no mount-change reload triggered by runtime churn");
+  assert.equal(s.w.covers("/data/sub"), true);
+  assert.equal(s.w.covers("/srv/k3s/rancher/k3s/storage/pvc1"), true);
+
+  // Live size updates continue uninterrupted on real data and persistent storage.
+  s.w.line(`w ${s.root}/data/sub`);
+  s.w.line(`w ${s.root}/srv/k3s/rancher/k3s/storage/pvc1`);
+  await until(() => s.calls.includes("/data/sub") && s.calls.includes("/srv/k3s/rancher/k3s/storage/pvc1"), 5000);
+  assert.ok(s.calls.includes("/data/sub"));
+  assert.ok(s.calls.includes("/srv/k3s/rancher/k3s/storage/pvc1"));
+  s.w.stop();
+  s.done();
+});
+
+test("fanwatch: incremental mount add, bind root change and remove update only the changed root without restarting unchanged roots", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fanwatch-inc-"));
+  cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const mounts = path.join(dir, "mounts");
+  const info = path.join(dir, "mountinfo");
+  const stdinLines: string[] = [];
+  const s = setup({ procMounts: mounts });
+  s.proc.stdin = { write: (line: string) => void stdinLines.push(line) };
+  fs.mkdirSync(path.join(s.root, "extra"), { recursive: true });
+  fs.writeFileSync(mounts, "/dev/a / ext4 rw 0 0\n/dev/b /data xfs rw 0 0\n");
+  fs.writeFileSync(info, "10 1 8:1 / / rw - ext4 /dev/a rw\n11 10 8:2 / /data rw - xfs /dev/b rw\n");
+
+  await s.w.start();
+  s.w.line("#caps rename=1 target=1 unlimited=1 cache=16384 mounts=1 update=1");
+  s.w.line("#ready 2");
+  await sleep(60);
+
+  // 1. Add a real mount: only /extra is added and marked stale; / and /data stay untouched.
+  fs.writeFileSync(mounts, "/dev/a / ext4 rw 0 0\n/dev/b /data xfs rw 0 0\n/dev/c /extra ext4 rw 0 0\n");
+  fs.writeFileSync(info, "10 1 8:1 / / rw - ext4 /dev/a rw\n11 10 8:2 / /data rw - xfs /dev/b rw\n12 10 8:3 /one /extra rw - ext4 /dev/c rw\n");
+  s.w.line("#mounts");
+  await until(() => stdinLines.length >= 1, 5000);
+  assert.equal(s.proc.killed, false, "helper stays running on incremental mount add");
+  assert.deepEqual(stdinLines, [`add ${path.join(s.root, "extra")}\n`]);
+  assert.deepEqual(s.stale, ["/extra"], "only the added mount is marked stale");
+  assert.equal(s.w.covers("/data/a"), true);
+  assert.equal(s.w.covers("/extra/a"), true);
+
+  // 2. Replace /extra bind root: del + add only /extra; / and /data stay untouched.
+  stdinLines.length = 0;
+  s.stale.length = 0;
+  fs.writeFileSync(info, "10 1 8:1 / / rw - ext4 /dev/a rw\n11 10 8:2 / /data rw - xfs /dev/b rw\n12 10 8:3 /two /extra rw - ext4 /dev/c rw\n");
+  s.w.line("#mounts");
+  await until(() => stdinLines.length >= 2, 5000);
+  assert.equal(s.proc.killed, false, "helper stays running on bind root change");
+  assert.deepEqual(stdinLines, [`del ${path.join(s.root, "extra")}\n`, `add ${path.join(s.root, "extra")}\n`]);
+  assert.deepEqual(s.stale, ["/extra"]);
+
+  // 3. Remove /extra: only /extra is deleted and marked stale; /data keeps receiving live events.
+  stdinLines.length = 0;
+  s.stale.length = 0;
+  fs.writeFileSync(mounts, "/dev/a / ext4 rw 0 0\n/dev/b /data xfs rw 0 0\n");
+  fs.writeFileSync(info, "10 1 8:1 / / rw - ext4 /dev/a rw\n11 10 8:2 / /data rw - xfs /dev/b rw\n");
+  s.w.line("#mounts");
+  await until(() => stdinLines.length >= 1, 5000);
+  assert.equal(s.proc.killed, false, "helper stays running on mount remove");
+  assert.deepEqual(stdinLines, [`del ${path.join(s.root, "extra")}\n`]);
+  assert.deepEqual(s.stale, ["/extra"]);
+  s.w.line(`w ${s.root}/data/live`);
+  await until(() => s.calls.includes("/data/live"), 5000);
+  assert.ok(s.calls.includes("/data/live"));
+  s.w.stop();
+  s.done();
+});
+
+test("fanwatch: fallback restart without update=1 only marks changed mount roots stale during reconciliation", async () => {
+  const s = setup();
+  fs.mkdirSync(path.join(s.root, "extra"));
+  await s.w.start();
+  s.w.line("#ready 2");
+  await sleep(50);
+  fs.appendFileSync(s.mounts, "/dev/c /extra ext4 rw 0 0\n");
+  s.w.line("#mounts");
+  await until(() => s.proc.killed, 5000);
+  assert.equal(s.proc.killed, true);
+  assert.deepEqual(s.stale, ["/extra"], "unchanged / and /data are not marked stale by reconcileOnce");
+  s.w.stop();
+  s.done();
 });

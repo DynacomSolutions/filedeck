@@ -55,7 +55,7 @@ function run(scenario: string): { lines: string[]; err: string } {
 
 test("fanwatch live: create, modify, close, attributes, rename, delete, one line per entry, with the folder flag and the old place of a move", { skip }, () => {
   const { lines, err } = run("basic");
-  assert.match(lines[0]!, /^#caps rename=1 target=1 unlimited=[01] cache=\d+ mounts=1$/, "the kernel features are reported");
+  assert.match(lines[0]!, /^#caps rename=1 target=1 unlimited=[01] cache=\d+ mounts=1(?: update=1)?$/, "the kernel features are reported");
   assert.equal(lines[1], "#ready 1");
   assert.equal(lines.at(-1), "#sync", "every event the kernel had queued comes before the answer to a sync");
   const has = (l: string) => assert.ok(lines.includes(l), `missing ${JSON.stringify(l)} in\n${lines.join("\n")}`);
