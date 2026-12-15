@@ -57,7 +57,7 @@ static void prime2(const char *path) { prime_h(path, DIRH2); }
 static void addm(const char *target, const char *root) {
 	struct fsrec *f = &fss[0];
 	f->m = realloc(f->m, (size_t)(f->nm + 1) * sizeof *f->m);
-	f->m[f->nm] = (struct mnt){strdup(target), strlen(target), strdup(root), strlen(root), 99, target, f->nm};
+	f->m[f->nm] = (struct mnt){strdup(target), strlen(target), strdup(root), strlen(root), 99, strdup(target), f->nm};
 	f->nm++;
 	qsort(f->m, (size_t)f->nm, sizeof *f->m, mnt_cmp);
 }
@@ -110,10 +110,10 @@ int main(int argc, char **argv) {
 	caps_rename = caps_target = 1;
 	cache_init(1024);
 	/* the mounts' fd is 99, not a descriptor: any lookup that is not in the cache fails */
-	if (!strncmp(sc, "binds", 5)) {
+	if (!strncmp(sc, "binds", 5) || !strcmp(sc, "remove-mount")) {
 		/* the mount of the whole filesystem, and two folders of it bound elsewhere, one of them in a folder that sorts before it */
-		if (!strcmp(sc, "binds") || !strcmp(sc, "binds-move")) addm("/srv/p", "/");
-		if (!strcmp(sc, "binds") || !strncmp(sc, "binds-move", 10)) {
+		if (!strcmp(sc, "binds") || !strcmp(sc, "binds-move") || !strcmp(sc, "remove-mount")) addm("/srv/p", "/");
+		if (!strcmp(sc, "binds") || !strncmp(sc, "binds-move", 10) || !strcmp(sc, "remove-mount")) {
 			addm("/h/.archives", "/repositories/.archives");
 			addm("/h/.data/o", "/repositories/.data/o");
 			addm("/h/.data/o2", "/repositories/.data/o2");
@@ -168,6 +168,14 @@ int main(int argc, char **argv) {
 		struct R r = {FAN_EVENT_INFO_TYPE_DFID_NAME, "unterminated", 8, 8, 1};
 		feed(FAN_CREATE, 1, &r);
 		ev1(FAN_CREATE, "ok");
+	} else if (!strcmp(sc, "remove-mount")) {
+		/* remove one bind mount and verify remaining mounts stay active and cache resets cleanly */
+		char unesc[PATH_MAX];
+		if (unescape_path(unesc, sizeof unesc, "/h/.data/o\\\\x\\x0a1") != 0 || strcmp(unesc, "/h/.data/o\\x\n1") != 0) return 3;
+		ev1(FAN_CREATE, "before");
+		mount_remove_live(-1, 0, "/h/.data/o");
+		prime(dir);
+		ev1(FAN_CREATE, "after");
 	} else if (!strncmp(sc, "binds", 5) && strcmp(sc, "binds-move") && strcmp(sc, "binds-move-only")) {
 		ev1(FAN_CREATE, "f");
 		stats_emit();

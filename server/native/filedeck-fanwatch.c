@@ -99,20 +99,21 @@
 #define PEND_POLL_MS 250
 #define STATS_MS 5000
 
-/* A mount that is given on the command line: where it is (target, as this process sees it) and which folder of the filesystem it shows (root). */
+/* A mount that is given on the command line or added live: where it is (target, as this process sees it) and which folder of the filesystem it shows (root). */
 struct mnt {
 	char *target;
 	size_t tlen;
 	char *root; /* "/" or a path without a trailing "/" */
 	size_t rlen;
 	int fd;
-	const char *arg; /* the command line path: used to mark the filesystem and to name it in a message */
+	char *arg; /* owned copy of the mount path: used to mark, remove, and name it in a message */
 	int id; /* mount id (name_to_handle_at, mountinfo field 1), -1 when unknown */
 };
 struct fsrec {
 	int fsid[2];
 	struct mnt *m; /* sorted: the root "/" first, then by the length of the root */
 	int nm;
+	int marked;
 };
 static struct fsrec fss[MAXFS];
 static int nfs;
@@ -330,10 +331,17 @@ static void mi_free(void) {
 	nmis = 0;
 }
 
+static void mnt_free(struct mnt *m) {
+	if (m->fd >= 0) close(m->fd);
+	free(m->target);
+	free(m->root);
+	free(m->arg);
+}
+
 /* Add a mount (an open directory of it) to a filesystem. 1 added, 0 that mount is in it already, -1 no memory or no usable path. */
 static int fs_add(struct fsrec *f, int fd, const char *arg, int id) {
-	for (int i = 0; id >= 0 && i < f->nm; i++)
-		if (f->m[i].id == id) return 0;
+	for (int i = 0; i < f->nm; i++)
+		if ((id >= 0 && f->m[i].id == id) || (f->m[i].arg && strcmp(f->m[i].arg, arg) == 0)) return 0;
 	const struct mi *mi = NULL;
 	for (size_t i = 0; id >= 0 && i < nmis && !mi; i++)
 		if (mis[i].id == id) mi = &mis[i];
@@ -353,12 +361,12 @@ static int fs_add(struct fsrec *f, int fd, const char *arg, int id) {
 		m->target = strdup(n > 0 ? (p[n] = 0, p) : arg);
 		m->root = strdup("/");
 	}
-	if (!m->target || !m->root) { free(m->target); free(m->root); return -1; }
+	m->arg = strdup(arg);
+	if (!m->target || !m->root || !m->arg) { free(m->target); free(m->root); free(m->arg); return -1; }
 	m->tlen = strlen(m->target);
 	m->rlen = strlen(m->root);
-	if (!m->tlen || !m->rlen) { free(m->target); free(m->root); return -1; }
+	if (!m->tlen || !m->rlen) { free(m->target); free(m->root); free(m->arg); return -1; }
 	m->fd = fd;
-	m->arg = arg;
 	m->id = id;
 	f->nm++;
 	return 1;
@@ -774,6 +782,165 @@ static int mark_pinned(int fan, const struct mnt *m, unsigned long long mask) {
 	return (int)syscall(SYS_fanotify_mark, fan, FAN_MARK_ADD | FAN_MARK_FILESYSTEM, mask, AT_FDCWD, link);
 }
 
+static int unmark_pinned(int fan, const struct mnt *m, unsigned long long mask) {
+	char link[64];
+	snprintf(link, sizeof link, "/proc/self/fd/%d", m->fd);
+	return (int)syscall(SYS_fanotify_mark, fan, FAN_MARK_REMOVE | FAN_MARK_FILESYSTEM, mask, AT_FDCWD, link);
+}
+
+static int hex_val(char c) {
+	if (c >= '0' && c <= '9') return c - '0';
+	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+	return -1;
+}
+
+static int unescape_path(char *dst, size_t cap, const char *src) {
+	size_t n = 0;
+	for (const char *p = src; *p; p++) {
+		if (n + 1 >= cap) return -1;
+		if (p[0] == '\\' && p[1] == '\\') {
+			dst[n++] = '\\';
+			p++;
+		} else if (p[0] == '\\' && p[1] == 'x' && p[2] && p[3]) {
+			int hi = hex_val(p[2]), lo = hex_val(p[3]);
+			if (hi < 0 || lo < 0) return -1;
+			dst[n++] = (char)((hi << 4) | lo);
+			p += 3;
+		} else {
+			dst[n++] = *p;
+		}
+	}
+	dst[n] = 0;
+	return 0;
+}
+
+static int open_mount_path(const char *path, struct statfs *sf, int *mid) {
+	int mfd = open(path, O_PATH | O_CLOEXEC);
+	struct stat path_stat;
+	int path_errno = 0;
+	if (mfd >= 0 && (fstat(mfd, &path_stat) != 0 || (!S_ISREG(path_stat.st_mode) && !S_ISDIR(path_stat.st_mode)))) {
+		fprintf(stderr, "filedeck-fanwatch: skipping special mount path %s\n", path);
+		close(mfd);
+		mfd = -1;
+	} else if (mfd >= 0) {
+		/* O_PATH never blocks, but open_by_handle_at needs a usable mount fd. */
+		int usable = reopen_pinned(mfd, S_ISDIR(path_stat.st_mode));
+		if (usable < 0) {
+			path_errno = errno;
+			close(mfd);
+			mfd = -1;
+		} else {
+			close(mfd);
+			mfd = usable;
+		}
+	}
+	if (mfd < 0 || fstatfs(mfd, sf) < 0) {
+		fprintf(stderr, "filedeck-fanwatch: skipping %s: %s\n", path, strerror(path_errno ? path_errno : errno));
+		if (mfd >= 0) close(mfd);
+		return -1;
+	}
+	*mid = -1;
+	union { struct file_handle fh; char b[sizeof(struct file_handle) + FHMAX]; } mprobe;
+	mprobe.fh.handle_bytes = FHMAX;
+	if (name_to_handle_at(mfd, "", &mprobe.fh, mid, AT_EMPTY_PATH) != 0 && errno != EOVERFLOW) *mid = -1;
+	return mfd;
+}
+
+static void mount_add_live(int fan, unsigned long long *mask, const char *path) {
+	mi_load();
+	struct statfs sf;
+	int mid = -1;
+	int mfd = open_mount_path(path, &sf, &mid);
+	if (mfd < 0) {
+		emit('c', 0, path, NULL);
+		mi_free();
+		return;
+	}
+	int fsid[2];
+	memcpy(fsid, &sf.f_fsid, sizeof fsid);
+	int fi = find_fs(fsid);
+	int is_new = 0;
+	if (fi < 0) {
+		if (nfs >= MAXFS) {
+			emit('c', 0, path, NULL);
+			close(mfd);
+			mi_free();
+			return;
+		}
+		fi = nfs++;
+		memset(&fss[fi], 0, sizeof fss[fi]);
+		memcpy(fss[fi].fsid, fsid, sizeof fsid);
+		is_new = 1;
+	}
+	int added = fs_add(&fss[fi], mfd, path, mid);
+	if (added <= 0) {
+		if (added < 0) emit('c', 0, path, NULL);
+		close(mfd);
+		if (is_new) { memset(&fss[fi], 0, sizeof fss[fi]); nfs--; }
+		mi_free();
+		return;
+	}
+	struct fsrec *f = &fss[fi];
+	qsort(f->m, (size_t)f->nm, sizeof *f->m, mnt_cmp);
+	if (!f->marked) {
+		int marked = 0;
+		for (int j = 0; j < f->nm && !marked; j++) {
+			long rc = mark_pinned(fan, &f->m[j], *mask);
+			if (rc < 0 && errno == EINVAL && caps_rename) {
+				caps_rename = 0;
+				*mask = (*mask & ~(unsigned long long)FAN_RENAME) | FAN_MOVED_FROM | FAN_MOVED_TO;
+				fprintf(stderr, "filedeck-fanwatch: no FAN_RENAME: a move is reported as a delete and a create\n");
+				rc = mark_pinned(fan, &f->m[j], *mask);
+			}
+			if (rc == 0) marked = 1;
+			else fprintf(stderr, "filedeck-fanwatch: cannot watch %s: %s\n", f->m[j].arg, strerror(errno));
+		}
+		if (!marked) {
+			for (int j = 0; j < f->nm; j++) {
+				emit('c', 0, f->m[j].arg, NULL);
+				mnt_free(&f->m[j]);
+			}
+			free(f->m);
+			if (fi < nfs - 1) fss[fi] = fss[nfs - 1];
+			memset(&fss[nfs - 1], 0, sizeof fss[nfs - 1]);
+			nfs--;
+			mi_free();
+			return;
+		}
+		f->marked = 1;
+	}
+	cache_clear();
+	mi_free();
+}
+
+static void mount_remove_live(int fan, unsigned long long mask, const char *path) {
+	int removed = 0;
+	for (int i = 0; i < nfs; ) {
+		struct fsrec *f = &fss[i];
+		for (int j = 0; j < f->nm; ) {
+			if (f->m[j].arg && strcmp(f->m[j].arg, path) == 0) {
+				if (f->nm == 1 && f->marked) (void)unmark_pinned(fan, &f->m[j], mask);
+				mnt_free(&f->m[j]);
+				for (int k = j + 1; k < f->nm; k++) f->m[k - 1] = f->m[k];
+				f->nm--;
+				removed = 1;
+			} else {
+				j++;
+			}
+		}
+		if (f->nm == 0) {
+			free(f->m);
+			if (i < nfs - 1) fss[i] = fss[nfs - 1];
+			memset(&fss[nfs - 1], 0, sizeof fss[nfs - 1]);
+			nfs--;
+		} else {
+			i++;
+		}
+	}
+	if (removed) cache_clear();
+}
+
 static int fan_init(unsigned flags, unsigned *used) {
 	*used = flags;
 	return (int)syscall(SYS_fanotify_init, flags | FAN_CLASS_NOTIF | FAN_CLOEXEC | FAN_NONBLOCK, O_RDONLY | O_LARGEFILE);
@@ -812,40 +979,18 @@ int main(int argc, char **argv) {
 	/* every path becomes one mount of its filesystem (a path given twice, or two paths of one mount, count once) */
 	for (int i = 1; i < argc; i++) {
 		struct statfs sf;
-		int mfd = open(argv[i], O_PATH | O_CLOEXEC);
-		struct stat path_stat;
-		int path_errno = 0;
-		if (mfd >= 0 && (fstat(mfd, &path_stat) != 0 || (!S_ISREG(path_stat.st_mode) && !S_ISDIR(path_stat.st_mode)))) {
-			fprintf(stderr, "filedeck-fanwatch: skipping special mount path %s\n", argv[i]);
-			close(mfd);
-			mfd = -1;
-		} else if (mfd >= 0) {
-			/* O_PATH never blocks, but open_by_handle_at needs a usable mount fd. */
-			int usable = reopen_pinned(mfd, S_ISDIR(path_stat.st_mode));
-			if (usable < 0) {
-				path_errno = errno;
-				close(mfd);
-				mfd = -1;
-			} else {
-				close(mfd);
-				mfd = usable;
-			}
-		}
-		if (mfd < 0 || fstatfs(mfd, &sf) < 0) {
-			fprintf(stderr, "filedeck-fanwatch: skipping %s: %s\n", argv[i], strerror(path_errno ? path_errno : errno));
+		int mid = -1;
+		int mfd = open_mount_path(argv[i], &sf, &mid);
+		if (mfd < 0) {
 			emit('c', 0, argv[i], NULL);
-			if (mfd >= 0) close(mfd);
 			continue;
 		}
 		int fsid[2];
 		memcpy(fsid, &sf.f_fsid, sizeof fsid);
-		int mid = -1;
-		union { struct file_handle fh; char b[sizeof(struct file_handle) + FHMAX]; } mprobe; /* (on the stack: nothing to allocate or free) */
-		mprobe.fh.handle_bytes = FHMAX;
-		if (name_to_handle_at(mfd, "", &mprobe.fh, &mid, AT_EMPTY_PATH) != 0 && errno != EOVERFLOW) mid = -1;
 		int fi = find_fs(fsid);
 		if (fi < 0 && nfs < MAXFS) {
 			fi = nfs++;
+			memset(&fss[fi], 0, sizeof fss[fi]);
 			memcpy(fss[fi].fsid, fsid, sizeof fsid);
 		}
 		int added = fi < 0 ? -1 : fs_add(&fss[fi], mfd, argv[i], mid);
@@ -886,10 +1031,14 @@ int main(int argc, char **argv) {
 		if (!marked) {
 			for (int j = 0; j < f->nm; j++) {
 				emit('c', 0, f->m[j].arg, NULL);
-				close(f->m[j].fd);
+				mnt_free(&f->m[j]);
 			}
+			free(f->m);
+			f->m = NULL;
+			f->nm = 0;
 			continue;
 		}
+		f->marked = 1;
 		if (kept != i) fss[kept] = *f;
 		kept++;
 	}
@@ -906,11 +1055,13 @@ int main(int argc, char **argv) {
 	const char *mpath = getenv("FILEDECK_FANWATCH_MOUNTINFO");
 	int mfd = open(mpath && *mpath ? mpath : "/proc/self/mountinfo", O_RDONLY | O_CLOEXEC);
 	if (mfd < 0) fprintf(stderr, "filedeck-fanwatch: cannot watch the mount table (%s): mount changes are not reported\n", strerror(errno));
-	emitf("#caps rename=%d target=%d unlimited=%d cache=%zu mounts=%d\n", caps_rename, caps_target, caps_unlimited, cache_sets * WAYS, mfd >= 0);
+	emitf("#caps rename=%d target=%d unlimited=%d cache=%zu mounts=%d update=1\n", caps_rename, caps_target, caps_unlimited, cache_sets * WAYS, mfd >= 0);
 	emitf("#ready %d\n", nfs);
 	out_flush();
 
 	static char buf[256 * 1024] __attribute__((aligned(8)));
+	static char inbuf[LINE_MAX_BYTES + 16];
+	size_t inlen = 0;
 	struct pollfd pfd[3] = {{.fd = fan, .events = POLLIN}, {.fd = 0, .events = POLLIN}, {.fd = mfd, .events = POLLPRI}};
 	long long last_stats = now_ms();
 	for (;;) {
@@ -932,11 +1083,34 @@ int main(int argc, char **argv) {
 		}
 		int want_sync = 0;
 		if (pfd[1].fd >= 0 && (pfd[1].revents & (POLLIN | POLLHUP | POLLERR))) {
-			/* a line from the parent asks for a sync; end of input (or no input at all) just stops listening to it */
-			char in[64];
-			ssize_t n = read(0, in, sizeof in);
-			if (n > 0) want_sync = 1;
-			else if (n == 0 || errno != EINTR) pfd[1].fd = -1;
+			/* commands from the parent: "add PATH", "del PATH", or "sync"; end of input just stops listening */
+			ssize_t n = read(0, inbuf + inlen, sizeof inbuf - 1 - inlen);
+			if (n > 0) {
+				inlen += (size_t)n;
+				inbuf[inlen] = 0;
+				char *start = inbuf, *nl;
+				while ((nl = memchr(start, '\n', (size_t)(inbuf + inlen - start))) != NULL) {
+					*nl = 0;
+					if (strncmp(start, "add ", 4) == 0) {
+						char path[PATH_MAX];
+						if (unescape_path(path, sizeof path, start + 4) == 0 && path[0])
+							mount_add_live(fan, &mask, path);
+					} else if (strncmp(start, "del ", 4) == 0) {
+						char path[PATH_MAX];
+						if (unescape_path(path, sizeof path, start + 4) == 0 && path[0])
+							mount_remove_live(fan, mask, path);
+					} else if (start[0]) {
+						want_sync = 1;
+					}
+					start = nl + 1;
+				}
+				size_t rem = (size_t)(inbuf + inlen - start);
+				if (rem && start != inbuf) memmove(inbuf, start, rem);
+				inlen = rem;
+				if (inlen >= sizeof inbuf - 1) inlen = 0;
+			} else if (n == 0 || (errno != EINTR && errno != EAGAIN)) {
+				pfd[1].fd = -1;
+			}
 		}
 		/* read what the kernel has queued (the descriptor does not block): for a sync, all of it, before answering */
 		for (;;) {
