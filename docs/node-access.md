@@ -27,7 +27,7 @@ The test `server/test/node-access-routes.test.ts` reads the TypeScript agent, it
 | `whole-node-view` (1) | `/api/groups` | Full for the callers above (from any agent, subject to the disk rules of `docs/disks-api.md`), a filtered view for other accounts (only from an agent that confirms). |
 | `folder-read` (39) | `/api/fs/*` reads, `/api/mounts`, `/api/du`, `/api/events`, `/api/git/*`, `/api/archive/list`, `/api/pdf/*`, `/api/trash/list`, `/api/v1/view/*` | Data of files and folders. |
 | `folder-write` (18) | `/api/fs/*` changes, uploads, trash changes, `/api/jobs/compress`, `/extract`, `/drive-test` | Changes to files. |
-| `own-jobs` (4) | `/api/jobs`, `/api/jobs/:id`, `/api/jobs/size`, `/api/jobs/:id/cancel` | The jobs of the caller. |
+| `own-jobs` (5) | `/api/jobs`, `/api/jobs/size`, `/api/jobs/:id` (read and dismiss), `/api/jobs/:id/cancel` | The jobs of the caller. |
 | `admin` (5) | `/api/v1/holders`, `/api/debug/*`, `/metrics` | Administrators only, and an agent that confirms. The hub proxies `/metrics` for administrators only. Scrapers use the pod address. |
 
 ## Outcome
