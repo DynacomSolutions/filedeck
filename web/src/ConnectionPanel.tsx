@@ -371,7 +371,7 @@ export function ConnectionPanel({ route, base, serverName, canMint = false, onCl
 
   const node = route.kind === "share" ? route.node : undefined;
   const shared = useMemo(() => shareConnection(base, serverName, node), [base, serverName, node]);
-  const title = route.kind === "add" ? <>Add by <Abbreviation term="QR" /></> : route.node === undefined ? "Share server" : "Share device";
+  const title = route.kind === "add" ? <>Add by <Abbreviation term="QR" /></> : "Invite a device";
 
   return (
     <dialog

@@ -399,7 +399,7 @@ export function SideTree({ nodesState, current, onOpen, onTrash, onShare }: { no
       { label: "Copy path", onSelect: () => void copyText(b.path).catch(() => undefined) },
     ];
     if (t.expandable && !t.offline) items.push({ label: "Refresh", onSelect: () => refresh(t) });
-    if (t.kind === "node") items.push({ label: "Share device", onSelect: () => onShare(b.node) });
+    if (t.kind === "node") items.push({ label: "Invite a device", onSelect: () => onShare(b.node) });
     // an object store has no trash: nothing in it is ever removed
     if (t.kind === "node" && !stores.some((x) => x.name === b.node)) items.push("sep", { label: "Open trash", onSelect: () => onTrash(b.node) });
     return items;

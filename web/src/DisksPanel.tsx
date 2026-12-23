@@ -8,9 +8,9 @@ import { Tip } from "./Tooltip";
 import "./disksPanel.css";
 
 const badges = {
-  green: { label: "Green", Icon: CircleCheck },
-  amber: { label: "Amber", Icon: TriangleAlert },
-  red: { label: "Red", Icon: CircleX },
+  green: { label: "OK", Icon: CircleCheck },
+  amber: { label: "Low space", Icon: TriangleAlert },
+  red: { label: "Critical", Icon: CircleX },
   "no data": { label: "No history", Icon: CircleHelp },
 } satisfies Record<DiskState, { label: string; Icon: typeof CircleCheck }>;
 

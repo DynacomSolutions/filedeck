@@ -14,7 +14,7 @@ import { CONSUMER_KINDS, viewAddress, type StatusRoute } from "./statusRoute";
 const RECONNECT_MS = 3000;
 const DEFAULT_TOP = 20;
 
-const levelLabel: Record<FsLevel, string> = { ok: "OK", reserve: "Reserve", critical: "Critical" };
+const levelLabel: Record<FsLevel, string> = { ok: "OK", reserve: "Low space", critical: "Critical" };
 const kindLabel: Record<Consumer["kind"], string> = { cgroup: "Workload", process: "Process", path: "Folder" };
 
 /**

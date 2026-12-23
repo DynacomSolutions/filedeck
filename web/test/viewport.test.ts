@@ -127,7 +127,7 @@ test("phone selection bar clips nothing: it measures what fits and puts the rest
   assert.match(css, /\.selbar\{overflow:hidden;gap:0 \.3rem\}/);
   assert.match(css, /\.selbar-actions button,\.selbar-actions button\.selbar-clear\{padding:0;width:44px;min-width:44px/);
   const bar = readFileSync(new URL("../src/Selection.tsx", import.meta.url), "utf8");
-  assert.match(bar, /phoneActionsFit\(/);
+  assert.match(bar, /selectionBarLayout\(/);
   assert.match(bar, /\.\.\.hidden\.map\(/);
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
   const header = app.slice(app.indexOf('<header className="site-header"'), app.indexOf("</header>"));
