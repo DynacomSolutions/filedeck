@@ -42,6 +42,15 @@ impl AppState {
             .map(|credential| credential.expires_at)
     }
 
+    pub(crate) fn has_active_qr_scan(&self) -> bool {
+        self.qr_scan.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn qr_scan_serial(&self) -> Option<u64> {
+        self.qr_scan.as_ref().map(|(_, serial, _)| *serial)
+    }
+
     pub(crate) fn qr_scan_active(&self, tab: TabId) -> bool {
         self.qr_scan
             .as_ref()
@@ -52,6 +61,15 @@ impl AppState {
         if let Some((_, _, cancel)) = self.qr_scan.take() {
             cancel.store(true, Ordering::Relaxed);
         }
+    }
+
+    pub(crate) fn open_qr_file_picker(&mut self, serial: u64, tx: &mut rune::Tx) {
+        tx.pick_file(
+            rune::FileDialogOptions::default().filter("Images", &["png", "jpg", "jpeg", "webp"]),
+            move |s: &mut Self, result, _| {
+                s.qr_file_selected(serial, result.map_err(|error| error.to_string()));
+            },
+        );
     }
 
     pub(crate) fn begin_qr_scan(&mut self, tx: &mut rune::Tx) {
@@ -69,13 +87,44 @@ impl AppState {
             let _ = tx;
             self.ios_qr_picker = Some(serial);
         }
-        #[cfg(not(target_os = "ios"))]
-        tx.pick_file(
-            rune::FileDialogOptions::default().filter("Images", &["png", "jpg", "jpeg", "webp"]),
-            move |s: &mut Self, result, _| {
-                s.qr_file_selected(serial, result.map_err(|error| error.to_string()));
-            },
-        );
+        #[cfg(target_os = "android")]
+        {
+            let launched = crate::config::config_dir(&crate::config::DirEnv::system())
+                .is_some_and(|dir| crate::mobile::request_qr_scan(&dir, serial).is_ok());
+            if !launched {
+                self.open_qr_file_picker(serial, tx);
+            }
+        }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        self.open_qr_file_picker(serial, tx);
+    }
+
+    pub(crate) fn apply_android_qr_reply(
+        &mut self,
+        reply: crate::mobile::QrScanReply,
+        tx: &mut rune::Tx,
+    ) {
+        let Some((tab, current, _)) = self.qr_scan.as_ref().cloned() else {
+            return;
+        };
+        if reply.serial() != current {
+            return;
+        }
+        match reply {
+            crate::mobile::QrScanReply::Code { serial, value } => {
+                let decoded = ShareLink::decode(&value).map_err(|error| error.to_string());
+                self.apply_qr_scan(tab, serial, decoded);
+            }
+            crate::mobile::QrScanReply::Photo { serial } => {
+                self.open_qr_file_picker(serial, tx);
+            }
+            crate::mobile::QrScanReply::Cancelled { .. } => {
+                self.qr_scan = None;
+            }
+            crate::mobile::QrScanReply::Error { serial, message } => {
+                self.apply_qr_scan(tab, serial, Err(message));
+            }
+        }
     }
 
     pub(crate) fn qr_file_selected(

@@ -270,6 +270,88 @@ pub fn sync_storage_access(s: &mut AppState, now: f64) -> bool {
     false
 }
 
+/// The file that the app creates to ask `FileDeckActivity` to open the live camera QR scanner.
+const REQUEST_QR_SCAN_FILE: &str = "request_qr_scan";
+/// The file where `FileDeckActivity` writes the live camera QR scanner outcome.
+const QR_SCAN_RESULT_FILE: &str = "qr_scan_result";
+
+/// Outcome written by `FileDeckActivity` after `QrScanActivity` finishes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QrScanReply {
+    Code { serial: u64, value: String },
+    Photo { serial: u64 },
+    Cancelled { serial: u64 },
+    Error { serial: u64, message: String },
+}
+
+impl QrScanReply {
+    pub fn serial(&self) -> u64 {
+        match self {
+            Self::Code { serial, .. }
+            | Self::Photo { serial }
+            | Self::Cancelled { serial }
+            | Self::Error { serial, .. } => *serial,
+        }
+    }
+}
+
+/// Requests the Android shell to launch the live camera QR scanner for `serial`.
+pub fn request_qr_scan(dir: &Path, serial: u64) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let _ = std::fs::remove_file(dir.join(QR_SCAN_RESULT_FILE));
+    let tmp = dir.join("request_qr_scan.tmp");
+    std::fs::write(&tmp, serial.to_string())?;
+    std::fs::rename(&tmp, dir.join(REQUEST_QR_SCAN_FILE))
+}
+
+/// Parses a `qr_scan_result` file written by `FileDeckActivity` (`<serial>\n<kind>\n<payload>`).
+pub fn parse_qr_scan_result(text: &str) -> Option<QrScanReply> {
+    let mut lines = text.splitn(3, '\n');
+    let serial = lines.next()?.trim().parse::<u64>().ok()?;
+    let kind = lines.next()?.trim();
+    let payload = lines.next().unwrap_or("").trim();
+    match kind {
+        "code" => Some(QrScanReply::Code {
+            serial,
+            value: payload.to_owned(),
+        }),
+        "photo" => Some(QrScanReply::Photo { serial }),
+        "cancel" => Some(QrScanReply::Cancelled { serial }),
+        "error" => Some(QrScanReply::Error {
+            serial,
+            message: if payload.is_empty() {
+                "Could not scan QR code.".to_owned()
+            } else {
+                payload.to_owned()
+            },
+        }),
+        _ => None,
+    }
+}
+
+/// Reads and removes `qr_scan_result` in `dir`, returning any completed reply.
+pub fn take_qr_scan_result(dir: &Path) -> Option<QrScanReply> {
+    let path = dir.join(QR_SCAN_RESULT_FILE);
+    let text = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    parse_qr_scan_result(&text)
+}
+
+/// Checks for a completed Android live QR scan reply while a scan is active.
+pub fn sync_qr_scan(s: &mut AppState, tx: &mut Tx) -> bool {
+    if !cfg!(target_os = "android") || !s.has_active_qr_scan() {
+        return false;
+    }
+    let Some(dir) = config_dir(&DirEnv::system()) else {
+        return false;
+    };
+    let Some(reply) = take_qr_scan_result(&dir) else {
+        return false;
+    };
+    s.apply_android_qr_reply(reply, tx);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,5 +540,102 @@ mod tests {
         s.control = Control::Process;
         assert!(!s.is_mobile());
         assert!(phone().is_mobile());
+    }
+
+    #[test]
+    fn qr_scan_request_and_reply_round_trip() {
+        let dir = std::env::temp_dir().join(format!("fd-qr-ipc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        request_qr_scan(&dir, 7).unwrap_or_else(|e| panic!("request: {e}"));
+        assert_eq!(
+            std::fs::read_to_string(dir.join(REQUEST_QR_SCAN_FILE)).unwrap_or_default(),
+            "7"
+        );
+        assert!(take_qr_scan_result(&dir).is_none());
+
+        std::fs::write(dir.join(QR_SCAN_RESULT_FILE), "7\ncode\nfiledeck://share\n")
+            .unwrap_or_else(|e| panic!("write: {e}"));
+        assert_eq!(
+            take_qr_scan_result(&dir),
+            Some(QrScanReply::Code {
+                serial: 7,
+                value: "filedeck://share".to_owned(),
+            })
+        );
+        assert!(
+            !dir.join(QR_SCAN_RESULT_FILE).exists(),
+            "reading consumes the reply file"
+        );
+
+        assert_eq!(
+            parse_qr_scan_result("8\nphoto\n"),
+            Some(QrScanReply::Photo { serial: 8 })
+        );
+        assert_eq!(
+            parse_qr_scan_result("9\ncancel\n"),
+            Some(QrScanReply::Cancelled { serial: 9 })
+        );
+        assert_eq!(
+            parse_qr_scan_result("10\nerror\nCamera busy\n"),
+            Some(QrScanReply::Error {
+                serial: 10,
+                message: "Camera busy".to_owned(),
+            })
+        );
+        assert_eq!(parse_qr_scan_result("bad"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn android_qr_reply_populates_add_server_form_and_handles_cancel() {
+        use fd_client::share_link::ShareLink;
+        use rune::{Env, Runtime};
+
+        let mut s = phone();
+        s.open_add_server();
+        let mut rt = Runtime::new(s, crate::view, (390.0, 844.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        let tab = rt.state.cur_id();
+        let mut tx = Tx::default();
+        rt.state.begin_qr_scan(&mut tx);
+        let serial = rt.state.qr_scan_serial().unwrap_or(0);
+        assert!(rt.state.qr_scan_active(tab));
+
+        let link = ShareLink::new("office", "https://files.example.com", Some("nas"))
+            .unwrap_or_else(|e| panic!("link: {e}"));
+        rt.state.apply_android_qr_reply(
+            QrScanReply::Code {
+                serial,
+                value: link.encode(),
+            },
+            &mut tx,
+        );
+        assert!(!rt.state.qr_scan_active(tab));
+        assert_eq!(rt.state.server_name.text, "office");
+        assert_eq!(
+            rt.state.server_address.text,
+            "https://files.example.com/devices/~nas"
+        );
+        assert!(rt.state.form_error.is_none());
+
+        rt.state.begin_qr_scan(&mut tx);
+        let serial2 = rt.state.qr_scan_serial().unwrap_or(0);
+        rt.state
+            .apply_android_qr_reply(QrScanReply::Cancelled { serial: serial2 }, &mut tx);
+        assert!(!rt.state.qr_scan_active(tab));
+        assert!(rt.state.form_error.is_none());
+
+        rt.state.begin_qr_scan(&mut tx);
+        let serial3 = rt.state.qr_scan_serial().unwrap_or(0);
+        rt.state.apply_android_qr_reply(
+            QrScanReply::Code {
+                serial: serial3,
+                value: "not-a-filedeck-qr".to_owned(),
+            },
+            &mut tx,
+        );
+        assert!(!rt.state.qr_scan_active(tab));
+        assert!(rt.state.form_error.is_some());
     }
 }
