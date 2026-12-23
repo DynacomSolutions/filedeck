@@ -733,9 +733,14 @@ pub(crate) fn menu_overlay(
                     .iter()
                     .flat_map(|q| q.tabs.iter().map(|t| t.kind))
                     .collect();
+            let view_as =
+                s.ws.panel(panel)
+                    .and_then(Panel::active_tab)
+                    .is_some_and(|t| s.is_source_view_as(&s.view_of(t.id).source));
             for k in Tab::ALL
                 .into_iter()
                 .filter(|k| *k != Tab::Settings)
+                .filter(|k| !(view_as && *k == Tab::Cleanup))
                 .filter(|k| {
                     !(matches!(k, Tab::Storage | Tab::Jobs | Tab::Nodes | Tab::Events)
                         && open.contains(k))

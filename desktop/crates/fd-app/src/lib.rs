@@ -64,6 +64,9 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     if let Some(after) = s.storage_wake_after() {
         tx.wake_after(after);
     }
+    if let Some(after) = s.cleanup_wake_after() {
+        tx.wake_after(after);
+    }
     mobile::sync_appearance(s);
     if s.should_quit() {
         // a torn-off window closes when its last tab has left
@@ -94,6 +97,7 @@ pub fn app_spec(size: (f32, f32)) -> AppSpec<AppState> {
 }
 
 pub fn start() {
+    fd_keystore::ensure_linked();
     let mut app = App::new(app_spec((960.0, 680.0))).on_quit(on_quit);
     // other windows read this window's place from the registry
     app = app.on_placement(placement);
@@ -118,6 +122,8 @@ pub fn start() {
 #[cfg(target_os = "android")]
 rune::android_main!(start);
 
+#[cfg(test)]
+mod audit_a5_tests;
 #[cfg(test)]
 mod audit_regression_tests;
 #[cfg(test)]

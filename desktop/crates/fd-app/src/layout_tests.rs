@@ -110,6 +110,7 @@ fn phone(servers: bool) -> AppState {
                 .to_owned(),
             token: String::new(),
             agent_token: None,
+            session_cookie: None,
             share_local: false,
             share_port: None,
         });

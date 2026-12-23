@@ -55,6 +55,12 @@ class FileDeckActivity : RuneActivity() {
     private var pendingQrSerial: Long? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        try {
+            System.loadLibrary("fd_app")
+        } catch (_: UnsatisfiedLinkError) {
+            // RuneActivity also loads the library; SecureStore falls back safely if unavailable.
+        }
+        SecureStore.init(applicationContext)
         super.onCreate(savedInstanceState)
         requestFile.delete()
         requestQrFile.delete()

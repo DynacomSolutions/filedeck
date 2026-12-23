@@ -400,8 +400,12 @@ fn servers(s: &AppState, p: &Palette, h: f32, focus: bool) -> El {
                             lead: Lead::Dot(conn_colour(&conn, p)),
                             label: &server.name,
                             here: false,
-                            badge: (server.share_local && s.share_port_of(&server.id).is_some())
-                                .then_some("Sharing"),
+                            badge: if s.server_view_as(&server.id).is_some() {
+                                Some("View as")
+                            } else {
+                                (server.share_local && s.share_port_of(&server.id).is_some())
+                                    .then_some("Sharing")
+                            },
                             bar: None,
                             dim: false,
                         },
@@ -495,6 +499,30 @@ fn servers(s: &AppState, p: &Palette, h: f32, focus: bool) -> El {
                     );
                 }
             }
+        }
+        if conn == Conn::Connected && s.server_view_as(&server.id).is_none() {
+            let sid = server.id.clone();
+            let here_cleanup = focus
+                && s.tab() == Tab::Cleanup
+                && cur.source == Some(Source::Server(server.id.clone()));
+            t = t.child(
+                tree_row(
+                    Leaf {
+                        key: format!("tree-cleanup-{}", server.id),
+                        level: 1,
+                        fold: None,
+                        lead: Lead::Icon(&icons::TRASH),
+                        label: "Cleanup",
+                        here: here_cleanup,
+                        badge: None,
+                        bar: None,
+                        dim: false,
+                    },
+                    h,
+                    p,
+                )
+                .on_press(move |s: &mut AppState| s.open_server_cleanup(&sid, None)),
+            );
         }
     }
     t

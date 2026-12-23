@@ -379,12 +379,14 @@ pub(crate) fn pane(
         );
     let mut details = col().w_full().min_w(0.0).gap(8.0).px(12.0).py(10.0);
     let sd = &c.v.side_data;
+    let view_as = c.s.is_source_view_as(&c.v.source);
     if mode == Pane::Preview {
         match entry {
             Some(e) => {
                 details = details.child(preview_actions(c, p, e));
                 details = details.child(preview_content_section(c, p, width));
-                if let LoadState::Ready(git) = &sd.git
+                if !view_as
+                    && let LoadState::Ready(git) = &sd.git
                     && let Some(repo) = &git.repo
                 {
                     details = details.child(section_divider(p));
@@ -402,7 +404,7 @@ pub(crate) fn pane(
             }
         }
     } else {
-        let has_git = matches!(&sd.git, LoadState::Ready(git) if git.repo.is_some());
+        let has_git = !view_as && matches!(&sd.git, LoadState::Ready(git) if git.repo.is_some());
         let has_perms = matches!(&sd.props, LoadState::Ready(props) if props.kind != "other");
         let active_tab = match sd.props_tab {
             PropsTab::Git if has_git => PropsTab::Git,
@@ -515,12 +517,14 @@ fn preview_actions(c: &Tcx, p: &Palette, entry: &fd_client::FsEntry) -> El {
     let tid = c.tid;
     let path = entry.path.clone();
     let is_local = c.v.source == Some(crate::state::Source::Local);
+    let view_as = c.s.is_source_view_as(&c.v.source);
     let mut actions = row()
         .key(c.k("preview-actions"))
         .w_full()
         .min_w(0.0)
         .gap(6.0);
-    if let LoadState::Ready(content) = &c.v.side_data.preview
+    if !view_as
+        && let LoadState::Ready(content) = &c.v.side_data.preview
         && !content.bytes.is_empty()
     {
         let label = if content.hex_mode {
@@ -543,7 +547,7 @@ fn preview_actions(c: &Tcx, p: &Palette, entry: &fd_client::FsEntry) -> El {
             },
         ),
     );
-    if is_local && !cfg!(any(target_os = "android", target_os = "ios")) {
+    if !view_as && is_local && !cfg!(any(target_os = "android", target_os = "ios")) {
         let open_path = path.clone();
         actions = actions.child(
             button(&c.k("preview-open"), "Open", Kind::Secondary, p)
@@ -551,7 +555,10 @@ fn preview_actions(c: &Tcx, p: &Palette, entry: &fd_client::FsEntry) -> El {
                     s.open_entry_externally(&open_path)
                 })),
         );
-    } else if !is_local && let Some(url) = c.s.file_download_url(&path) {
+    } else if !view_as
+        && !is_local
+        && let Some(url) = c.s.file_download_url(&path)
+    {
         actions = actions.child(
             button(&c.k("preview-copy-link"), "Copy link", Kind::Secondary, p).on_press_tx(
                 move |s: &mut AppState, tx: &mut Tx| {
@@ -576,6 +583,16 @@ fn preview_content_section(c: &Tcx, p: &Palette, width: f32) -> El {
         .radius(RADIUS)
         .fill(p.surface2)
         .border(1.0, p.border);
+    if c.s.is_source_view_as(&c.v.source) {
+        return box_el.child(
+            para(
+                "View-as is visibility only. File preview and downloads are disabled.",
+                SMALL,
+                p.muted,
+            )
+            .key(c.k("preview-view-as-blocked")),
+        );
+    }
     match &c.v.side_data.preview {
         LoadState::Idle | LoadState::Loading => {
             box_el = box_el.child(para("Loading preview…", SMALL, p.muted));
@@ -774,6 +791,13 @@ fn folder_size_section(c: &Tcx, p: &Palette, width: f32) -> El {
         .min_w(0.0)
         .gap(6.0)
         .pt(6.0);
+    if c.s.is_source_view_as(&c.v.source) {
+        return section.child(para(
+            "Folder size scans are disabled in View-as mode.",
+            SMALL,
+            p.muted,
+        ));
+    }
 
     let live = sd.size_job.as_ref().is_some_and(|job| job.is_live());
     if sd.size_job_starting || live {
@@ -967,6 +991,16 @@ fn permissions_section(c: &Tcx, p: &Palette, props: &EntryProps, width: f32) -> 
         width,
         p,
     ));
+    if c.s.is_source_view_as(&c.v.source) {
+        return block.child(
+            para(
+                "Editing permissions is disabled in View-as mode (visibility only).",
+                SMALL,
+                p.muted,
+            )
+            .key(c.k("perms-view-as-readonly")),
+        );
+    }
 
     let is_local = c.v.source == Some(Source::Local);
     for (who, bits) in [

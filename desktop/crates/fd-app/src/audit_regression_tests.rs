@@ -188,6 +188,7 @@ fn server(token: &str) -> ServerConfig {
         address: "https://hub.example".to_owned(),
         token: token.to_owned(),
         agent_token: Some("agent-secret-0123456789".to_owned()),
+        session_cookie: None,
         share_local: false,
         share_port: None,
     }

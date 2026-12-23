@@ -14,7 +14,7 @@ use rune::{Align, Color, Cx, El, Icon, Key, col, el, row, text, text_input};
 use crate::icons::{self, glyph};
 use crate::panelbar;
 use crate::sidebar;
-use crate::state::{AppState, Pane, Tab, ViewData};
+use crate::state::{AppState, AuthStatus, Pane, Source, Tab, ViewData};
 use crate::theme::{
     self, BODY, CELL, CELL_BOLD, H2, HEADER_BTN_H, HEADER_H, Palette, RADIUS, RADIUS_BTN, SECTION,
     SMALL, TABLET_SHORT_SIDE, TOUCH, WIDE_BREAKPOINT,
@@ -367,7 +367,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .h_full()
             .pb(bottom.max(keyboard))
             .child(header(s, &p, top, avail_w));
-        let work = with_update_banner(work, s, &p).child(
+        let work = with_update_banner(work, s, &p);
+        let work = with_view_as_banner(work, s, &p).child(
             row()
                 .grow(1.0)
                 .min_h(0.0)
@@ -398,7 +399,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         if let Some(g) = drag_ghost(s, &p) {
             root = root.child(g);
         }
-        root
+        with_modals(root, s, &p)
     } else {
         let body = match s.ws.focused_tab() {
             Some(t) => panel_of_tab(
@@ -416,7 +417,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .min_w(0.0)
             .h_full()
             .child(top_bar(s, &p, top));
-        let page = with_update_banner(page, s, &p).child(panel_strip(s, &p));
+        let page = with_update_banner(page, s, &p);
+        let page = with_view_as_banner(page, s, &p).child(panel_strip(s, &p));
         let mut page = page.child(col().grow(1.0).min_h(0.0).w_full().padding(6.0).child(body));
         if let Some(note) = phone_note(s, &p) {
             page = page.child(note);
@@ -436,7 +438,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         if s.drawer_open {
             root = root.child(sidebar::drawer(s, &p, top, bottom));
         }
-        root
+        with_modals(root, s, &p)
     }
 }
 
@@ -459,6 +461,165 @@ fn with_update_banner(parent: El, s: &AppState, p: &Palette) -> El {
 #[cfg(any(target_os = "android", target_os = "ios"))]
 fn with_update_banner(parent: El, _s: &AppState, _p: &Palette) -> El {
     parent
+}
+
+/// Active visibility-only View-as banner shown across desktop and mobile (W03).
+fn with_view_as_banner(parent: El, s: &AppState, p: &Palette) -> El {
+    let Some((server_id, server_name, target)) = s.active_view_as() else {
+        return parent;
+    };
+    let banner = row()
+        .key("view-as-banner")
+        .role("status")
+        .w_full()
+        .min_w(0.0)
+        .px(14.0)
+        .py(8.0)
+        .gap(10.0)
+        .items_center()
+        .flex_wrap()
+        .fill(p.accent_tint)
+        .border(1.0, p.accent_line)
+        .child(glyph(&icons::EYE, 16.0, p.accent_text))
+        .child(
+            para(
+                format!(
+                    "Viewing {server_name} as {} · Visibility only (file contents, edits, and cleanup disabled)",
+                    target.label()
+                ),
+                SMALL,
+                p.fg,
+            )
+            .grow(1.0)
+            .shrink(),
+        )
+        .child(
+            button("btn-exit-view-as", "Exit View-as", Kind::Secondary, p)
+                .on_press(move |s: &mut AppState| s.exit_view_as(&server_id)),
+        );
+    parent.child(banner)
+}
+
+/// Overlays account sign-in (D05) and non-localhost HTTP confirmation (D14) dialogs over `root`.
+fn with_modals(mut root: El, s: &AppState, p: &Palette) -> El {
+    if let Some(modal) = sign_in_modal(s, p) {
+        root = root.child(modal);
+    }
+    if let Some(modal) = http_warning_modal(s, p) {
+        root = root.child(modal);
+    }
+    root
+}
+
+fn sign_in_modal(s: &AppState, p: &Palette) -> Option<El> {
+    let server_id = s.sign_in_server.as_deref()?;
+    let server = s.config.server(server_id)?;
+    let mut box_el = card(p)
+        .key("signin-modal")
+        .role("dialog")
+        .label("Sign in")
+        .w_full()
+        .max_w(400.0)
+        .child(para(format!("Sign in to {}", server.name), H2, p.fg))
+        .child(muted(&server.address, p))
+        .child(muted("Username", p))
+        .child(
+            field(
+                "input-signin-username",
+                "Username",
+                "Account username",
+                &s.sign_in_user,
+                p,
+            )
+            .on_edit(|s: &mut AppState| &mut s.sign_in_user),
+        )
+        .child(muted("Password", p))
+        .child(
+            field(
+                "input-signin-password",
+                "Password",
+                "Account password",
+                &s.sign_in_pass,
+                p,
+            )
+            .secure()
+            .on_edit(|s: &mut AppState| &mut s.sign_in_pass)
+            .on_submit(|s: &mut AppState, _| s.submit_sign_in()),
+        );
+    if let Some(err) = &s.sign_in_error {
+        box_el = box_el.child(para(err.as_str(), SMALL, p.danger).key("signin-error"));
+    }
+    let mut actions = row().w_full().min_w(0.0).gap(8.0).flex_wrap().child(
+        button("btn-cancel-signin", "Cancel", Kind::Secondary, p)
+            .on_press(|s: &mut AppState| s.cancel_sign_in()),
+    );
+    let submit_label = if s.sign_in_busy {
+        "Signing in…"
+    } else {
+        "Sign in"
+    };
+    let mut submit_btn = button("btn-submit-signin", submit_label, Kind::Primary, p);
+    if !s.sign_in_busy {
+        submit_btn = submit_btn.on_press(|s: &mut AppState| s.submit_sign_in());
+    }
+    actions = actions.child(submit_btn);
+    box_el = box_el.child(actions);
+    Some(
+        col()
+            .key("signin-modal-backdrop")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .fill(theme::rgba(0, 0, 0, 0.55))
+            .items_center()
+            .justify_center()
+            .padding(16.0)
+            .child(box_el),
+    )
+}
+
+fn http_warning_modal(s: &AppState, p: &Palette) -> Option<El> {
+    let action = s.pending_http_confirm.as_ref()?;
+    let box_el = card(p)
+        .key("http-warning-modal")
+        .role("alertdialog")
+        .label("Insecure HTTP connection")
+        .w_full()
+        .max_w(440.0)
+        .child(para("Insecure HTTP connection", H2, p.danger))
+        .child(para(
+            format!(
+                "You are about to {} {} over unencrypted HTTP. Credentials sent over non-localhost \
+                 HTTP can be intercepted on the network. Use HTTPS whenever possible.",
+                action.summary(),
+                action.address()
+            ),
+            BODY,
+            p.fg,
+        ))
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .child(
+                    button("btn-http-warn-cancel", "Cancel", Kind::Secondary, p)
+                        .on_press(|s: &mut AppState| s.cancel_http_warning()),
+                )
+                .child(
+                    button("btn-http-warn-confirm", "Continue anyway", Kind::Danger, p)
+                        .on_press(|s: &mut AppState| s.confirm_http_warning()),
+                ),
+        );
+    Some(
+        col()
+            .key("http-warning-backdrop")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .fill(theme::rgba(0, 0, 0, 0.65))
+            .items_center()
+            .justify_center()
+            .padding(16.0)
+            .child(box_el),
+    )
 }
 
 /// The band beside a display cutout or a gesture area, filled with a surface colour so that
@@ -626,6 +787,27 @@ fn header(s: &AppState, p: &Palette, top: f32, avail_w: f32) -> El {
             )
             .on_press(|s: &mut AppState| s.toggle_compare()),
         );
+    }
+    if let Some(Source::Server(id)) = &s.cur().source
+        && let Some(auth) = s.server_auth(id)
+    {
+        match &auth.status {
+            AuthStatus::SignedIn(me) => {
+                let label = me.display_name().unwrap_or_else(|| "Signed in".to_owned());
+                bar = bar.child(
+                    pill_btn("hdr-account", &label, &icons::DEVICES, false, compact, p)
+                        .on_press(|s: &mut AppState| s.set_tab(Tab::Devices)),
+                );
+            }
+            AuthStatus::SignedOut => {
+                let sid = id.clone();
+                bar = bar.child(
+                    pill_btn("hdr-signin", "Sign in", &icons::DEVICES, true, compact, p)
+                        .on_press(move |s: &mut AppState| s.open_sign_in(&sid)),
+                );
+            }
+            _ => {}
+        }
     }
     bar = bar
         .child(
