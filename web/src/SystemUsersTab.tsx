@@ -9,6 +9,7 @@ import { TailnetLinks } from "./TailnetLinks";
 import { cleanLinks, linkKind, linksKey } from "./accountForm";
 import { AdminError, listAccounts, overview, setSystemSources, setSystemTailnet, systemUserProblem, type Overview, type SourceAccess, type SystemView } from "./admin";
 import type { Account } from "./auth";
+import type { ViewAsTarget } from "./viewAs";
 import "./archive.css";
 import "./accounts.css";
 import "./sessions.css";
@@ -28,7 +29,7 @@ export type SystemCtl = { editing: () => boolean; close: (then?: () => void) => 
  * System users the hub knows of: named in FILEDECK_ADMINS, given a source, or signed in now. Administrators can add a system user (to
  * give it network sources before it signs in) and change the sources of one. The hub checks every name and answers with its own text.
  */
-export function SystemUsersTab({ account, ctl }: { account: Account; ctl?: React.MutableRefObject<SystemCtl | null> }) {
+export function SystemUsersTab({ account, ctl, onViewAs }: { account: Account; ctl?: React.MutableRefObject<SystemCtl | null>; onViewAs?: (target: ViewAsTarget) => void }) {
   const uid = useId();
   const [data, setData] = useState<{ system: SystemView[]; overview: Overview } | null>(null);
   const [err, setErr] = useState("");
@@ -207,7 +208,12 @@ export function SystemUsersTab({ account, ctl }: { account: Account; ctl?: React
                 </td>
                 <td className="sys-c-num">{u.sessions}</td>
                 <td className="sys-c-act">
-                  <button type="button" aria-label={`Edit sources and Tailscale links of ${u.name}`} onClick={() => edit(u)}><Ic.Pencil aria-hidden="true" /> Edit</button>
+                  <span className="acc-acts">
+                    {onViewAs && u.name !== "root" && !(account.kind === "sys" && account.name === u.name) && (
+                      <button type="button" aria-label={`View as ${u.name}`} onClick={() => onViewAs({ kind: "sys", name: u.name })}><Ic.Eye aria-hidden="true" /> View as</button>
+                    )}
+                    <button type="button" aria-label={`Edit sources and Tailscale links of ${u.name}`} onClick={() => edit(u)}><Ic.Pencil aria-hidden="true" /> Edit</button>
+                  </span>
                 </td>
               </tr>
             ))}

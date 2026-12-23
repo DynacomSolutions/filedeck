@@ -4,6 +4,14 @@ export type DiskFilter = "red" | "amber";
 export type DiskState = DiskFilter | "green" | "no data";
 export type DisksRoute = { node: string | null; state: DiskFilter | null };
 
+/** Approved disk state labels (D2): shared by Disks, Disk pressure and the sidebar. */
+export const DISK_STATE_LABELS: Record<DiskState, string> = {
+  green: "OK",
+  amber: "Low space",
+  red: "Critical",
+  "no data": "No history",
+};
+
 export interface DiskOverview {
   at: number;
   nodes: DiskNode[];

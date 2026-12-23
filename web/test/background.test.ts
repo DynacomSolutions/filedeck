@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { BACKGROUND_HEADER, listStream } from "../src/api.ts";
+import { api, BACKGROUND_HEADER, listStream } from "../src/api.ts";
 import { gitApi } from "../src/git.ts";
 import { checkSignedIn, createChangeHub, type StreamSource } from "../src/eventStream.ts";
 
@@ -13,7 +13,7 @@ function capture() {
   const seen: { url: string; headers: Headers }[] = [];
   globalThis.fetch = (async (url: string, init?: RequestInit) => {
     seen.push({ url, headers: new Headers(init?.headers) });
-    return new Response(JSON.stringify({ entries: [], truncated: false, repo: false }), { status: 200, headers: { "content-type": "application/json" } });
+    return new Response(JSON.stringify({ entries: [], truncated: false, repo: false, nodes: [], jobs: [] }), { status: 200, headers: { "content-type": "application/json" } });
   }) as typeof fetch;
   return { seen, restore: () => (globalThis.fetch = real) };
 }
@@ -45,6 +45,35 @@ test("the sign-in check after a dropped feed is a background request", async () 
     await checkSignedIn();
     assert.equal(c.seen[0]?.url, "/api/auth/me");
     assert.equal(c.seen[0]?.headers.get("x-filedeck-background"), "1");
+  } finally {
+    c.restore();
+  }
+});
+
+test("node list and job polls carry the background header only when requested (W02)", async () => {
+  const c = capture();
+  try {
+    await api.nodes(true);
+    await api.nodes(false);
+    await api.opJobs(true);
+    await api.opJobs(false);
+    await api.opJob("op-1", true);
+    await api.opJob("op-1", false);
+    await api.jobs("hq0", true);
+    await api.jobs("hq0", false);
+    assert.deepEqual(
+      c.seen.map((s) => [s.url, s.headers.get("x-filedeck-background")]),
+      [
+        ["/api/nodes", "1"],
+        ["/api/nodes", null],
+        ["/api/ops/jobs", "1"],
+        ["/api/ops/jobs", null],
+        ["/api/ops/jobs/op-1", "1"],
+        ["/api/ops/jobs/op-1", null],
+        ["/api/nodes/hq0/api/jobs?followedSizes=1", "1"],
+        ["/api/nodes/hq0/api/jobs?followedSizes=1", null],
+      ],
+    );
   } finally {
     c.restore();
   }

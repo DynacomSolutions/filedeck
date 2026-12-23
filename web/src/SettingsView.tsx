@@ -42,7 +42,10 @@ export function SettingsView({ onClose, onOpenDisks, theme }: { onClose: () => v
       aria-label="Settings"
       tabIndex={-1}
       onKeyDown={(e) => {
-        if (e.key === "Escape") onClose();
+        if (e.key !== "Escape") return;
+        // A confirmation dialog opened from inside Settings handles its own Escape.
+        if ((e.target as Element | null)?.closest('[role="dialog"]') !== root.current) return;
+        onClose();
       }}
     >
       <div className="ed-head" role="group" aria-label="Toolbar">

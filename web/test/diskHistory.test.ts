@@ -6,7 +6,7 @@ import { DiskAlert, DiskHistoryTable } from "../src/DiskHistory";
 
 test("drives render the high usage marker and the last day's usage and change", () => {
   const marker = renderToStaticMarkup(createElement(DiskAlert));
-  assert.match(marker, /aria-label="High disk usage"/);
+  assert.match(marker, /aria-label="Critical"/);
   const history = { points: [{ time: Date.UTC(2026, 11, 5, 22, 15), total: 100, used: 80, free: 20 }], delta: 12 * 1024 ** 3 };
   const table = renderToStaticMarkup(createElement(DiskHistoryTable, { history }));
   for (const text of ["Used over time", "+12 GiB in 24 hours", "Time (UTC)", "22:15", "80 B"]) assert.ok(table.includes(text));

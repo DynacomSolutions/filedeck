@@ -4,8 +4,10 @@ import type { ReportMessage } from "./Message";
 // The diff itself is the existing hub job (/api/diff/jobs); sync actions are one hub op job.
 import { useSettings } from "./settings";
 import { ArrowLeft, ArrowRight, ArrowUp, ChevronDown, ChevronRight, CircleAlert, Equal, EqualNot, LoaderCircle, TriangleAlert, type LucideIcon } from "lucide-react";
-import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { api, fmtDate, fmtSize, opLive, type DiffApiOptions, type DiffCounts, type DiffJobView, type DiffMode, type DiffRow, type DiffStats, type Loc, type OpJob, type SyncStepSpec } from "./api";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { api, fmtDate, fmtSize, opLive, type DiffApiOptions, type DiffCounts, type DiffJobView, type DiffMode, type DiffRow, type SyncStepSpec } from "./api";
+import { CompareCtx, ROW_H, useCompareCtl, type CompareCtl, type CompareExec, type CompareHookArgs, type ComparePresets, type CompareSummary, type Side } from "./compareCtx";
+export { CompareCtx, ROW_H, useCompareCtl, type CompareCtl, type CompareSummary, type Side };
 import { flattenFolders, joinRoot, rangeBetween, relUnder, singleFlight, type CNode, type FolderData } from "./compareModel";
 import { parsePresets, sanitizeOpts } from "./comparePresets";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
@@ -39,7 +41,7 @@ const toApi = (o: UiOpts): DiffApiOptions => ({
   depth: o.depth,
 });
 const PRESET_KEY = "filedeck-folderdiff-presets";
-type Presets = Record<string, UiOpts>;
+type Presets = ComparePresets;
 function loadPresets(): Presets {
   try {
     return parsePresets(localStorage.getItem(PRESET_KEY));
@@ -68,96 +70,18 @@ const ACTION_LABEL: Record<SyncAction, string> = {
   "delete-left": "Delete from left",
   "delete-right": "Delete from right",
 };
-/** Same height as a normal file-list row (22 px line plus 2 x .5rem padding and the 1 px separator). */
-export const ROW_H = 39;
 /** Height of the column header row inside each scroller (same on both sides, so row 0 lines up). */
 export const HEAD_H = 28;
 
-interface Exec {
-  action: SyncAction;
-  plan: Plan;
-  state: "plan" | "running" | "done";
-  /** the sync job is being created: Run is disabled until the hub answers */
-  starting?: boolean;
-  done: number;
-  errors: string[];
-  canceled: boolean;
-  jobId?: string;
-  job?: OpJob;
-}
+type Exec = CompareExec;
 
 /* ------------------------------------------------------------------ controller */
 
-export type Side = "left" | "right";
-export interface CompareCtl {
-  st: FolderState;
-  sideOf: (panelId: string) => Side | null;
-  /** live totals of the running or finished compare (null before the first status) */
-  summary: CompareSummary | null;
-  job: DiffJobView | null;
-  running: boolean;
-  err: string;
-  rows: CNode[];
-  /** nesting depth of a visible row (expanded sub-folders), same list on both sides */
-  depthOf: (p: string) => number;
-  expanded: ReadonlySet<string>;
-  toggleOpen: (p: string) => void;
-  hide: ReadonlySet<DiffStatus>;
-  selected: ReadonlySet<string>;
-  cursor: string | null;
-  setCursor: (p: string | null) => void;
-  setSelected: (s: Set<string>) => void;
-  click: (e: { shiftKey: boolean; ctrlKey: boolean; metaKey: boolean }, n: CNode) => void;
-  open: (n: CNode) => void;
-  go: (rel: string) => void;
-  up: () => void;
-  exit: () => void;
-  start: (opts?: UiOpts) => void;
-  cancel: () => void;
-  selectDiffering: () => void;
-  /** a row plus every loaded row below it */
-  descend: (n: CNode) => string[];
-  setOpts: (o: UiOpts) => void;
-  setPreset: (p: string) => void;
-  toggleStatus: (s: DiffStatus) => void;
-  preview: (a: SyncAction, paths?: string[]) => void;
-  exec: Exec | null;
-  runExec: () => void;
-  stopExec: () => void;
-  closeExec: () => void;
-  presets: Presets;
-  savePreset: (name: string) => void;
-  deletePreset: () => void;
-  scrollers: React.MutableRefObject<{ left: HTMLElement | null; right: HTMLElement | null }>;
-  syncScroll: (from: Side, top: number) => void;
-  onStatus: ReportMessage;
-  filtersActive: boolean;
-}
-export interface CompareSummary {
-  files: DiffCounts;
-  dirs: DiffCounts;
-  stats: DiffStats;
-  done: boolean;
-  /** folders scanned per second (recent) */
-  rate: number;
-}
 const EMPTY: DiffCounts = { identical: 0, different: 0, leftOnly: 0, rightOnly: 0, error: 0 };
 const nameOfRel = (p: string) => p.slice(p.lastIndexOf("/") + 1);
 const parentOf = (p: string) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
-export const CompareCtx = createContext<CompareCtl | null>(null);
-export const useCompareCtl = () => useContext(CompareCtx);
 
-interface HookArgs {
-  state: FolderState | null;
-  setState: (fn: (s: FolderState | null) => FolderState | null) => void;
-  leafOf: (id: string) => Leaf | undefined;
-  patchLeaf: (id: string, p: Partial<Leaf>) => void;
-  activeId: string;
-  onFileDiff: (l: Loc, r: Loc) => void;
-  onStatus: ReportMessage;
-}
-
-export function useCompare({ state, setState, leafOf, patchLeaf, activeId, onFileDiff, onStatus }: HookArgs): CompareCtl | null {
+export function useCompare({ state, setState, leafOf, patchLeaf, activeId, onFileDiff, onStatus }: CompareHookArgs): CompareCtl | null {
   const st = state;
   const stRef = useRef(st);
   stRef.current = st;
@@ -550,49 +474,85 @@ export function useCompare({ state, setState, leafOf, patchLeaf, activeId, onFil
     if (ran) void start();
   };
 
-  if (!st) return null;
-  const summary: CompareSummary | null = job?.stats ? { files: job.files ?? EMPTY, dirs: job.dirs ?? EMPTY, stats: job.stats, done: job.state === "done", rate } : null;
-  return {
-    st,
-    sideOf: (id) => (id === st.lp ? "left" : id === st.rp ? "right" : null),
-    summary,
-    job,
-    running,
-    err,
-    rows,
-    depthOf: (p) => depths.get(p) ?? 0,
-    expanded,
-    toggleOpen,
-    hide,
-    selected,
-    cursor,
-    setCursor,
-    setSelected,
-    click,
-    open,
-    go,
-    up,
-    exit,
-    start: (o?: UiOpts) => void start(o),
-    cancel: () => jobId && void api.cancelDiff(jobId).catch(() => undefined),
-    selectDiffering: () => void selectDiffering(),
-    descend: (n: CNode) => withLoaded(n),
-    setOpts,
-    setPreset,
-    toggleStatus,
-    preview: (a: SyncAction, paths?: string[]) => void preview(a, paths),
-    exec,
-    runExec,
-    stopExec: () => exec?.jobId && void api.opAction(exec.jobId, "cancel"),
-    closeExec,
-    presets,
-    savePreset,
-    deletePreset,
-    scrollers,
-    syncScroll,
-    onStatus,
-    filtersActive,
-  };
+  const summary: CompareSummary | null = useMemo(
+    () => (job?.stats ? { files: job.files ?? EMPTY, dirs: job.dirs ?? EMPTY, stats: job.stats, done: job.state === "done", rate } : null),
+    [job, rate],
+  );
+  // Memoise ctl so CompareSession only notifies App when compare state actually changes
+  // (preventing a render loop when App stores ctl in state).
+  const ctl = useMemo<CompareCtl | null>(() => {
+    if (!st) return null;
+    const next: CompareCtl = {
+      st,
+      sideOf: (id) => (id === st.lp ? "left" : id === st.rp ? "right" : null),
+      summary,
+      job,
+      running,
+      err,
+      rows,
+      depthOf: (p) => depths.get(p) ?? 0,
+      expanded,
+      toggleOpen,
+      hide,
+      selected,
+      cursor,
+      setCursor,
+      setSelected,
+      click,
+      open,
+      go,
+      up,
+      exit,
+      start: (o?: UiOpts) => void start(o),
+      cancel: () => jobId && void api.cancelDiff(jobId).catch(() => undefined),
+      selectDiffering: () => void selectDiffering(),
+      descend: (n: CNode) => withLoaded(n),
+      setOpts,
+      setPreset,
+      toggleStatus,
+      preview: (a: SyncAction, paths?: string[]) => void preview(a, paths),
+      exec,
+      runExec,
+      stopExec: () => exec?.jobId && void api.opAction(exec.jobId, "cancel"),
+      closeExec,
+      presets,
+      savePreset,
+      deletePreset,
+      scrollers,
+      syncScroll,
+      onStatus,
+      filtersActive,
+      onKey: (side, e) => compareKey(next, side, e),
+    };
+    return next;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [st, activeId, job, jobId, err, folders, rate, selected, cursor, expanded, exec, presets, rows, depths, hide, summary, filtersActive, setState, leafOf, patchLeaf, onFileDiff, onStatus]);
+  return ctl;
+}
+
+/** Lazy-loaded host that runs `useCompare` only while a folder compare is active. */
+export function CompareSession({ onCtl, state, setState, leafOf, patchLeaf, activeId, onFileDiff, onStatus }: CompareHookArgs & { onCtl: (ctl: CompareCtl | null) => void }) {
+  const cbRef = useRef({ setState, leafOf, patchLeaf, onFileDiff, onStatus });
+  cbRef.current = { setState, leafOf, patchLeaf, onFileDiff, onStatus };
+  const stableSetState = useCallback<CompareHookArgs["setState"]>((u) => cbRef.current.setState(u), []);
+  const stableLeafOf = useCallback<CompareHookArgs["leafOf"]>((id) => cbRef.current.leafOf(id), []);
+  const stablePatchLeaf = useCallback<CompareHookArgs["patchLeaf"]>((id, loc) => cbRef.current.patchLeaf(id, loc), []);
+  const stableOnFileDiff = useCallback<CompareHookArgs["onFileDiff"]>((l, r) => cbRef.current.onFileDiff(l, r), []);
+  const stableOnStatus = useCallback<CompareHookArgs["onStatus"]>((m) => cbRef.current.onStatus(m), []);
+  const ctl = useCompare({
+    state,
+    setState: stableSetState,
+    leafOf: stableLeafOf,
+    patchLeaf: stablePatchLeaf,
+    activeId,
+    onFileDiff: stableOnFileDiff,
+    onStatus: stableOnStatus,
+  });
+  useLayoutEffect(() => {
+    onCtl(ctl);
+  }, [ctl, onCtl]);
+  useEffect(() => () => onCtl(null), [onCtl]);
+  return null;
 }
 
 /* ------------------------------------------------------------------ view: one panel's side */

@@ -1,9 +1,10 @@
 import { lazy, Suspense, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { CircleUser, KeyRound, LogOut, ShieldAlert, Users } from "lucide-react";
+import { CircleUser, EyeOff, KeyRound, LogOut, ShieldAlert, Users } from "lucide-react";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { Tip } from "./Tooltip";
 import { endSharedConnection, logout, type Account } from "./auth";
+import { setViewAs, useViewAs } from "./viewAs";
 
 const AsRootDialog = lazy(() => import("./AsRootDialog").then((m) => ({ default: m.AsRootDialog })));
 
@@ -15,6 +16,7 @@ const AsRootDialog = lazy(() => import("./AsRootDialog").then((m) => ({ default:
  */
 export function AccountMenu({ account, onAsRoot, onAccounts }: { account: Account; onAsRoot: (endsAt: number) => void; onAccounts?: () => void }) {
   const { name } = account;
+  const viewAs = useViewAs();
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const [asking, setAsking] = useState(false);
   const button = useRef<HTMLButtonElement>(null);
@@ -25,10 +27,12 @@ export function AccountMenu({ account, onAsRoot, onAccounts }: { account: Accoun
   }
   items.push("sep");
   if (account.admin && onAccounts) items.push({ label: "Accounts…", icon: Users, onSelect: onAccounts });
+  if (account.admin && viewAs) items.push({ label: `Stop viewing as ${viewAs.name}`, icon: EyeOff, onSelect: () => setViewAs(null) });
   // never for a virtual account or a system account that is not an administrator
   if (account.kind === "sys" && account.admin) items.push({ label: "Act as root…", icon: ShieldAlert, onSelect: () => setAsking(true) });
   items.push({ label: "Sign out", icon: LogOut, onSelect: () => void signOut() });
   const signOut = async () => {
+    setViewAs(null);
     try {
       if (account.shared) await endSharedConnection();
       else await logout();

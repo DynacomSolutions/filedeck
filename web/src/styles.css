@@ -181,7 +181,7 @@ input[type=checkbox]{accent-color:var(--accent)}
 /* dialogs */
 .modal-back{position:fixed;inset:var(--vv-top,0) 0 auto 0;height:var(--vvh,100dvh);display:flex;align-items:center;justify-content:center;z-index:60}
 .modal{background:var(--surface);border:1px solid var(--border-strong);border-radius:var(--radius-panel);box-shadow:var(--shadow);padding:1.25rem;width:min(420px,calc(100vw - 32px));display:flex;flex-direction:column;gap:.8rem}
-.modal h2,.modal h3{margin:0;font-size:var(--text-md);font-weight:700;letter-spacing:-.01em}.modal label{display:flex;flex-direction:column;gap:.35rem;font-size:var(--text-xs);font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:var(--muted)}.modal label.chk{flex-direction:row;gap:.5rem;align-items:center;text-transform:none;letter-spacing:0;font-size:var(--text-sm)}
+.modal h2,.modal h3{margin:0;min-width:0;overflow-wrap:anywhere;font-size:var(--text-md);font-weight:700;letter-spacing:-.01em}.modal label{display:flex;flex-direction:column;gap:.35rem;font-size:var(--text-xs);font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:var(--muted)}.modal label.chk{flex-direction:row;gap:.5rem;align-items:center;text-transform:none;letter-spacing:0;font-size:var(--text-sm)}
 .modal input[type=text],.modal input:not([type]){width:100%;background:transparent;color:var(--fg);border:1px solid var(--border-strong);border-radius:var(--radius-small);padding:.4rem .6rem;font:inherit;font-size:var(--text-sm);text-transform:none;letter-spacing:0}
 .modal-actions{display:flex;justify-content:flex-end;gap:.5rem}
 .av{width:100%;align-self:stretch;display:flex;flex-direction:column}
@@ -1085,14 +1085,16 @@ kbd{background:var(--surface-3);box-shadow:var(--shadow-1)}
 .signin-or{display:flex;align-items:center;gap:.6rem;margin:0;font-size:var(--text-xs);color:var(--muted)}
 .signin-or::before,.signin-or::after{content:"";flex:1;border-top:1px solid var(--border-strong)}
 /* act as root: the editor banner look, as a pill in the header, kept to one line */
-.site-header .asroot-banner{flex:0 1 auto;min-width:0;flex-wrap:nowrap;gap:.5rem;padding:.15rem .2rem .15rem .6rem;border:1px solid var(--accent-line);border-radius:var(--radius-small);white-space:nowrap}
-.asroot-banner button{gap:var(--btn-gap)}
+.site-header .asroot-banner,.site-header .viewas-banner{flex:0 1 auto;min-width:0;flex-wrap:nowrap;gap:.5rem;padding:.15rem .2rem .15rem .6rem;border:1px solid var(--accent-line);border-radius:var(--radius-small);white-space:nowrap}
+.asroot-banner button,.viewas-banner button{gap:var(--btn-gap)}
+.viewas-banner .viewas-text{min-width:0;overflow:hidden;text-overflow:ellipsis}
 .asroot-err{white-space:normal;min-width:10rem;max-width:16rem;font-size:var(--text-xs);line-height:1.2;font-weight:600;color:var(--accent-text)}
 /* a phone header has no room beside the actions: the banner takes a row of its own under them */
 @media(max-width:700px),(max-height:500px) and (max-width:1000px){
-  .site-header__inner:has(>.asroot-banner){height:auto;flex-wrap:wrap;row-gap:.3rem;padding-block:.2rem .4rem}
-  .site-header__inner:has(>.asroot-banner)>:not(.asroot-banner){min-height:36px}
-  .site-header .asroot-banner{order:1;flex:1 1 100%;flex-wrap:wrap;justify-content:space-between;min-width:0}
+  .site-header__inner:has(>.asroot-banner),.site-header__inner:has(>.viewas-banner){height:auto;flex-wrap:wrap;row-gap:.3rem;padding-block:.2rem .4rem}
+  .site-header__inner:has(>.asroot-banner)>:not(.asroot-banner),.site-header__inner:has(>.viewas-banner)>:not(.viewas-banner){min-height:36px}
+  .site-header .asroot-banner,.site-header .viewas-banner{order:1;flex:1 1 100%;flex-wrap:wrap;justify-content:space-between;min-width:0}
+  .viewas-banner .viewas-text{white-space:normal;overflow-wrap:anywhere}
   .asroot-err{flex:1 1 100%;max-width:none}
 }
 

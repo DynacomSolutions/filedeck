@@ -6,6 +6,7 @@ import { useNodes } from "./data";
 import type { JobsSnapshot } from "./Jobs";
 import { StatusDisk } from "./StatusDisk";
 import { StatusEvents } from "./StatusEvents";
+import { useJobsSnapshot } from "./jobsStore";
 import { StatusJobsPanel } from "./StatusJobsPanel";
 import { NodeHealth, NodeStatusCards } from "./NodeHealth";
 import { routeOfView, viewAfterRoute } from "./statusRoute";
@@ -29,6 +30,11 @@ export const VIEWS = {
 } as const satisfies Record<LeafView["kind"], { title: string; Icon: typeof HardDrive }>;
 
 const NO_JOBS_YET: JobsSnapshot = { jobs: {}, ops: [], compares: [], uploads: [], stale: new Set(), loading: true };
+
+function JobsViewPanel({ explicitSnapshot, route, navigate }: { explicitSnapshot?: JobsSnapshot; route: ReturnType<typeof routeOfView>; navigate: (next: ReturnType<typeof routeOfView>) => void }) {
+  const storeSnapshot = useJobsSnapshot();
+  return <StatusJobsPanel snapshot={explicitSnapshot ?? storeSnapshot ?? NO_JOBS_YET} route={route} navigate={navigate} />;
+}
 
 /** the sidebar button: Storage only (Disk pressure is a tab of it). Job status and Live events open from the buttons at the top right. */
 export const VIEW_ORDER = ["storage"] as const satisfies readonly LeafView["kind"][];
@@ -115,7 +121,7 @@ export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFold
     if (waitingForNode) return <Message>Loading node…</Message>;
     const route = routeOfView(view);
     const navigate = (next: typeof route) => onPatch(viewAfterRoute(view, next));
-    if (view.kind === "jobs") return <StatusJobsPanel snapshot={jobsSnapshot ?? NO_JOBS_YET} route={route} navigate={navigate} />;
+    if (view.kind === "jobs") return <JobsViewPanel explicitSnapshot={jobsSnapshot} route={route} navigate={navigate} />;
     if (view.kind === "events") return <StatusEvents key={view.node ?? ""} route={route} navigate={navigate} />;
     return <StatusDisk route={route} navigate={navigate} />;
   };

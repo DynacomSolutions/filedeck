@@ -1,6 +1,7 @@
 import { Message } from "./Message";
 import { useEffect, useId, useState } from "react";
 import * as Ic from "lucide-react";
+import { isComposing } from "./ime";
 import { Modal } from "./ArchiveDialog";
 import { api, type Entry } from "./api";
 import "./archive.css";
@@ -55,7 +56,7 @@ export function GrantPicker({ node, onPick, onClose }: { node: string; onPick: (
             autoComplete="off"
             onChange={(e) => setPath(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter") {
+              if (e.key === "Enter" && !isComposing(e)) {
                 e.preventDefault();
                 if (typed.startsWith("/")) list(typed, false);
               }

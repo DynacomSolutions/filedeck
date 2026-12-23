@@ -1,3 +1,4 @@
+import { Message } from "./Message";
 import { SkeletonLines } from "./Skeleton";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { PlainOrCode } from "./PlainOrCode";
@@ -28,6 +29,16 @@ function hook() {
   if (hooked) return;
   hooked = true;
   DOMPurify.addHook("afterSanitizeAttributes", (el) => {
+    // Prevent untrusted Markdown from using FileDeck's own CSS classes (e.g. modal-back, modal) or dialog roles to imitate UI chrome.
+    el.removeAttribute("id");
+    el.removeAttribute("role");
+    if (el.tagName === "CODE") {
+      const langs = (el.getAttribute("class") ?? "").split(/\s+/).filter((c) => /^language-[a-z0-9_+-]+$/i.test(c));
+      if (langs.length) el.setAttribute("class", langs.join(" "));
+      else el.removeAttribute("class");
+    } else {
+      el.removeAttribute("class");
+    }
     // GFM task lists render disabled checkboxes; any other input (an image button) can load an address
     if (el.tagName === "INPUT" && (el.getAttribute("type") ?? "").toLowerCase() !== "checkbox") return el.remove();
     // a task-list checkbox has no label of its own: name it by its item's text
@@ -72,7 +83,7 @@ function hook() {
 
 /** Markup that can make the browser fetch something by itself, other than the images the hook below rewrites. */
 export const MD_FORBID_TAGS = ["style", "form", "iframe", "object", "embed", "button", "textarea", "select", "video", "audio", "source", "track", "picture", "link", "meta", "base", "svg", "math"];
-export const MD_FORBID_ATTR = ["style", "srcset", "background", "poster", "ping", "formaction", "xlink:href"];
+export const MD_FORBID_ATTR = ["style", "id", "role", "srcset", "background", "poster", "ping", "formaction", "xlink:href"];
 
 /** Whether an attribute value points off the page (or inlines data): such an attribute is dropped from everything except links and images. */
 export const isRemoteRef = (v: string) => /^\s*((https?:)?\/\/|data:|javascript:)/i.test(v);
@@ -87,18 +98,26 @@ export function renderMarkdown(src: string, node: string, dir: string): string {
 /** Markdown rendered with GFM tables, task lists and code blocks; "Source" shows the raw text. */
 export function MarkdownView({ node, path }: { node: string; path: string }) {
   const [text, setText] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
   const [trunc, setTrunc] = useState(false);
   const [raw, setRaw] = useState(false);
   useEffect(() => {
     const ctl = new AbortController();
     setText(null);
+    setErr(null);
     fetch(fileUrl(node, path), { headers: { range: `bytes=0-${MAX - 1}` }, signal: ctl.signal })
       .then(async (r) => {
+        if (!r.ok) {
+          const b = (await r.json().catch(() => null)) as { error?: string } | null;
+          throw new Error(b?.error || `HTTP ${r.status}`);
+        }
         const b = await r.arrayBuffer();
         setTrunc(b.byteLength >= MAX);
         setText(new TextDecoder().decode(b));
       })
-      .catch(() => setText("(could not load)"));
+      .catch((e: Error) => {
+        if (e.name !== "AbortError") setErr(e.message || "Could not load file.");
+      });
     return () => ctl.abort();
   }, [node, path]);
   const html = useMemo(() => (text === null ? "" : renderMarkdown(text, node, path.slice(0, path.lastIndexOf("/")) || "/")), [text, node, path]);
@@ -125,6 +144,7 @@ export function MarkdownView({ node, path }: { node: string; path: string }) {
       live = false;
     };
   }, [html, raw]);
+  if (err) return <div className="pad"><Message kind="error">{err}</Message></div>;
   if (text === null) return <SkeletonLines lines={10} />;
   return (
     <div className="pv-mdwrap">

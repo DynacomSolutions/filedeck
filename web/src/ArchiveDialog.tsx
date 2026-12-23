@@ -28,7 +28,12 @@ export function Modal({ title, onClose, wide, describedBy, children }: { title: 
         tabIndex={-1}
         className={"modal" + (wide ? " wide" : "")}
         onInput={() => { dirty.current = true; }}
-        onKeyDown={(e) => e.key === "Escape" && onClose()}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") {
+            e.stopPropagation();
+            onClose();
+          }
+        }}
         onSubmit={(e) => e.preventDefault()}
       >
         <h2>{title}</h2>
@@ -67,9 +72,9 @@ const UNITS = [
 /** Compress the selection; items from several folders (or nodes) become one archive per folder. */
 export function CompressDialog({ groups, onClose, onStatus }: { groups: CompressGroup[]; onClose: () => void; onStatus: (m: string) => void }) {
   const total = groups.reduce((n, g) => n + g.names.length, 0);
-  const first = groups[0]!;
+  const first = groups[0] ?? { node: "", dir: "/", names: [] };
   const [format, setFormat] = useState<ArchiveFormat>("zip");
-  const [name, setName] = useState(total === 1 ? first.names[0]! : first.dir.split("/").filter(Boolean).pop() || "archive");
+  const [name, setName] = useState(total === 1 && first.names[0] ? first.names[0] : first.dir.split("/").filter(Boolean).pop() || "archive");
   const [level, setLevel] = useState(5);
   const [dest, setDest] = useState("");
   const [pw, setPw] = useState("");
@@ -128,7 +133,7 @@ export function CompressDialog({ groups, onClose, onStatus }: { groups: Compress
     }
   };
   return (
-    <Modal title={`Compress ${total} item(s)`} onClose={onClose} wide>
+    <Modal title={total === 1 && first.names[0] ? `Compress ${first.names[0]}` : `Compress ${total} item(s)`} onClose={onClose} wide>
       <div className="ad-grid">
         <label>
           Archive name
@@ -176,7 +181,7 @@ export function CompressDialog({ groups, onClose, onStatus }: { groups: Compress
       <Message kind="error" id={errId}>{err}</Message>
       <div className="modal-actions">
         <button type="button" onClick={onClose}><Ic.X /> Cancel</button>
-        <button type="submit" disabled={busy} onClick={() => void go()}><Ic.Archive /> Compress</button>
+        <button type="submit" disabled={busy || total === 0} onClick={() => void go()}><Ic.Archive /> Compress</button>
       </div>
     </Modal>
   );

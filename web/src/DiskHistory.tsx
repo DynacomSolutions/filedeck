@@ -1,8 +1,10 @@
 import useSWR from "swr";
 import { api, fmtSize, type DiskHistory } from "./api";
+import { DISK_STATE_LABELS } from "./disks";
+import { useViewAs, viewAsParam } from "./viewAs";
 
 export function DiskAlert() {
-  return <span className="st-disk-alert" role="img" aria-label="High disk usage">!</span>;
+  return <span className="st-disk-alert" role="img" aria-label={DISK_STATE_LABELS.red}>!</span>;
 }
 
 export function DiskHistoryTable({ history }: { history: DiskHistory }) {
@@ -22,7 +24,8 @@ export function DiskHistoryTable({ history }: { history: DiskHistory }) {
 }
 
 export function DriveHistory({ node, mount }: { node: string; mount: string }) {
-  const { data, error } = useSWR(["disk-history", node, mount] as const, ([, n, m]) => api.diskHistory(n, m), {
+  const viewAs = viewAsParam(useViewAs());
+  const { data, error } = useSWR(["disk-history", node, mount, viewAs ?? ""] as const, ([, n, m]) => api.diskHistory(n, m), {
     shouldRetryOnError: false,
   });
   if (Array.isArray(data?.points)) return <DiskHistoryTable history={data} />;

@@ -174,6 +174,16 @@ export const noteSources = (nodes: { name: string; kind?: string }[]) => {
   sourceNames.clear();
   for (const n of nodes) if (n.kind === "source") sourceNames.add(n.name);
 };
+const accessListeners = new Set<() => void>();
+/** Fires when the effective access level changes (act-as-root toggled or View-as switched). */
+export const onAccessChanged = (fn: () => void) => {
+  accessListeners.add(fn);
+  return () => void accessListeners.delete(fn);
+};
+export function emitAccessChanged() {
+  accessListeners.forEach((f) => f());
+}
+
 const fsListeners = new Set<(node?: string) => void>();
 /** Fires after a change this tab made to a folder tree (create, rename, delete, upload, job end); `node` is absent when unknown. */
 export const onFsChanged = (fn: (node?: string) => void) => {
@@ -625,8 +635,8 @@ export const api = {
     return out;
   },
   /** Cluster nodes first, then the network sources (marked kind: "source"). */
-  nodes: () =>
-    fetch("/api/nodes")
+  nodes: (background = false) =>
+    fetch("/api/nodes", { headers: background ? BACKGROUND_HEADER : undefined })
       .then((r) => j<{ nodes: NodeInfo[]; sources?: NodeInfo[] }>(r))
       .then((r) => ({ nodes: [...r.nodes.map((n) => ({ ...n, kind: "node" as const })), ...(r.sources ?? []).map((s) => ({ ...s, kind: "source" as const }))] }))
       .then(async ({ nodes }) => {

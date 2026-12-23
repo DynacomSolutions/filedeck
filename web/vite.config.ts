@@ -23,6 +23,7 @@ function serviceWorker(): Plugin {
   return {
     name: "filedeck-service-worker",
     apply: "build",
+    enforce: "post",
     configResolved(c) {
       publicDir = c.publicDir;
     },

@@ -2,6 +2,7 @@ import { Message } from "./Message";
 import { useId, useRef, useState, type RefObject } from "react";
 import * as Ic from "lucide-react";
 import type { Overview } from "./admin";
+import { isComposing } from "./ime";
 import { cleanLink, cleanLinks, linkKind, MAX_LINKS } from "./accountForm";
 
 export { linkCounts } from "./accountForm";
@@ -101,7 +102,7 @@ export function TailnetLinks({ links, onChange, mode, disabled, start, pending, 
             aria-describedby={`${uid}-help ${typing ? `${uid}-risk ` : ""}${uid}-err`}
             onChange={(e) => (setValue(e.target.value), setErr(""))}
             onKeyDown={(e) => {
-              if (e.key !== "Enter") return;
+              if (e.key !== "Enter" || isComposing(e)) return;
               e.preventDefault();
               add();
             }}

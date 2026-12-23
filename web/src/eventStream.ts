@@ -9,6 +9,7 @@
 // `BACKGROUND_HEADER`, so the hub does not count it as use of the session.
 
 import { BACKGROUND_HEADER, nodeBase } from "./api";
+import { appendViewAsQuery, subscribeViewAs } from "./viewAs";
 
 /** What a listener hears: a notification of the change hub is always automatic. */
 export type ChangeNote = { background: true };
@@ -185,9 +186,14 @@ export function changeHub() {
     pollMs: 15000,
     setInterval: (fn, ms) => window.setInterval(fn, ms),
     clearInterval: (id) => window.clearInterval(id as number),
-    url: (node, path) => `${nodeBase(node)}/api/events?path=${encodeURIComponent(path)}`,
+    url: (node, path) => appendViewAsQuery(`${nodeBase(node)}/api/events?path=${encodeURIComponent(path)}`),
     // asks the hub who is signed in: when the session has ended, the signed-out watch (auth.ts) sees the 401 and shows the sign-in screen
     onDrop: () => void checkSignedIn(),
+  });
+  // Re-evaluate streams when View-as changes (panels also re-subscribe via viewAs dependency).
+  subscribeViewAs(() => {
+    shared?.setVisible(false);
+    shared?.setVisible(document.visibilityState !== "hidden");
   });
   document.addEventListener("visibilitychange", () => shared!.setVisible(document.visibilityState !== "hidden"));
   return shared;

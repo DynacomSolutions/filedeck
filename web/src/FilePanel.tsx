@@ -4,10 +4,11 @@ import { usePhone } from "./viewport";
 import { Dropdown } from "./Dropdown";
 import { Suspense, lazy, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Group, Panel, Separator } from "react-resizable-panels";
-import { api, listStream, canEdit, fmtSize, onOpFinished, type OpSpec, createFile, fileUrl, isArchive, join, parent, zipUrl, type Entry } from "./api";
+import { api, listStream, canEdit, fmtSize, onAccessChanged, onOpFinished, type OpSpec, createFile, fileUrl, isArchive, join, parent, zipUrl, type Entry } from "./api";
 import { useNodes } from "./data";
 import { dragCopies, folderSummary, isFrozen, isObjectStore, keyChanges, opChangesFrozen, readOnlyText, withoutChanges } from "./objectStore";
 import { dropEntries, enqueueUpload, gatherDrop, pickedFromInput } from "./uploads";
+import { isComposing } from "./ime";
 import { CompressDialog, ExtractDialog } from "./ArchiveDialog";
 import { getDrag, hasFiles, setDrag } from "./DragData";
 import { Preview } from "./Preview";
@@ -24,7 +25,9 @@ import type { FileRef } from "./EditorViews";
 import { SearchView } from "./Search";
 import { wheelX } from "./scrollx";
 import { AddressBar } from "./AddressBar";
-import { CompareBar, CompareBody, ROW_H, compareKey, useCompareCtl } from "./Compare";
+import { ROW_H, useCompareCtl } from "./compareCtx";
+const CompareBar = lazy(() => import("./Compare").then((m) => ({ default: m.CompareBar })));
+const CompareBody = lazy(() => import("./Compare").then((m) => ({ default: m.CompareBody })));
 import { Thumb } from "./Thumb";
 import { ColGroup, FillCell, HeaderRow, cellCount, columnMenu, dataCell, tableStyle, useColumns } from "./Columns";
 import { useListingSizes } from "./FolderJobs";
@@ -42,6 +45,7 @@ import { SkeletonRows, SkeletonTiles } from "./Skeleton";
 import { TransferDestination, type TransferKind } from "./TransferDestination";
 import { usePresentation } from "./presentation";
 import { changeHub } from "./eventStream";
+import { useViewAs } from "./viewAs";
 import { plainNameError } from "./editDrafts";
 import { entryKind, focusPanelList, listAnnouncement, revealRow, rowId } from "./listFocus";
 import { CHUNK_ROWS, CHUNK_TILE_ROWS, OVERSCAN_ROWS, OVERSCAN_TILE_ROWS, scrollTopFor, spacerHeight, windowFor, type Geometry, type Win } from "./listWindow";
@@ -151,11 +155,12 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
   const { node, path } = leaf;
   // An object store (or a source the account only reads) is browsed, never changed: its change actions are hidden and every route to one says so.
   const { nodes: nodeList } = useNodes();
+  const viewAs = useViewAs();
   const nodeInfo = nodeList?.find((n) => n.name === node);
-  const frozen = isFrozen(nodeInfo);
+  const frozen = !!viewAs || isFrozen(nodeInfo);
   const isStore = isObjectStore(nodeInfo);
-  const frozenNode = (name: string) => isFrozen(nodeList?.find((n) => n.name === name));
-  const refuse = () => onStatus(readOnlyText(nodeInfo));
+  const frozenNode = (name: string) => !!viewAs || isFrozen(nodeList?.find((n) => n.name === name));
+  const refuse = () => onStatus(viewAs ? "Changes, downloads and previews are disabled while viewing as another account." : readOnlyText(nodeInfo));
   const presentation = usePresentation();
   const estimatedFileRowHeight = Math.max(ROW_H, Math.ceil(presentation.fontSize * presentation.lineHeight + 17));
   const [entries, setEntries] = useState<Entry[]>([]);
@@ -288,7 +293,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
   const [renaming, setRenaming] = useState<string | null>(null);
   /** New file/folder typed straight into a row at the top of the listing (no dialog). */
   const [creating, setCreating] = useState<"file" | "folder" | null>(null);
-  const [dialog, setDialog] = useState<"compress" | "extract" | { k: "compress"; extra: SelRef[] } | null>(null);
+  const [dialog, setDialog] = useState<{ k: "compress"; groups: ReturnType<typeof groupRefs> } | { k: "extract"; node: string; archive: string; defaultDest: string } | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
   const [modal, setModal] = useState<Modal | null>(null);
   const clip = useClip();
@@ -351,8 +356,10 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
     setTab("props");
   };
   /** Preview mode of the side pane. With nothing previewable selected it opens on the empty state (leaf.pe) instead of staying shut. */
-  const showPreview = () =>
+  const showPreview = () => {
+    if (viewAs) return refuse();
     onPatch({ closed: undefined, wtPath: undefined, pe: isPreviewableEntry(only) ? undefined : true, pv: { dock: leaf.pv?.dock ?? "right", size: pvSize } });
+  };
 
   useEffect(() => {
     let live = true;
@@ -443,7 +450,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
       t = window.setTimeout(refreshInBackground, 700);
     });
     return () => (window.clearTimeout(t), off());
-  }, [node, path, refreshInBackground]);
+  }, [node, path, refreshInBackground, viewAs?.kind, viewAs?.name]);
 
   // Git status for the folder, asked for once its listing is on screen. A change event (tick) asks for a fresh read; a repository too big to
   // read within the agent's time budget answers "pending" and is asked again shortly, while the listing stays as it is.
@@ -508,8 +515,8 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
   const activeEntry = cursor ? entries.find((e) => e.path === cursor) : undefined;
   /** the item the side panel shows: the active one, unless several items are selected here */
   const only = sel.size <= 1 ? activeEntry : undefined;
-  const previewEntry = isPreviewableEntry(only) && closedFor !== only!.path ? only! : null; // a broken link has nothing to preview
-  const emptyOpen = !!leaf.pe;
+  const previewEntry = !viewAs && isPreviewableEntry(only) && closedFor !== only!.path ? only! : null; // a broken link has nothing to preview
+  const emptyOpen = !viewAs && !!leaf.pe;
   useEffect(() => {
     if (closedFor && closedFor !== cursor) setClosedFor(null);
   }, [cursor, closedFor]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -547,18 +554,32 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
 
   // A finished hub job (copy, move, delete...) changes what this folder holds.
   useEffect(() => onOpFinished(() => refresh()), [refresh]);
+  // Effective access changed (act-as-root or View-as): refresh immediately and drop admin-only interactive state.
+  useEffect(() => onAccessChanged(() => {
+    setMenu(null);
+    setModal(null);
+    setDialog(null);
+    setRenaming(null);
+    setCreating(null);
+    setEntries([]);
+    setGit(null);
+    refresh();
+  }), [refresh]);
   /** Hand a bulk operation to the hub job queue; progress shows in the jobs drawer and it survives closing the browser. */
-  const queueOp = async (label: string, spec: OpSpec) => {
+  const queueOp = async (label: string, spec: OpSpec): Promise<boolean> => {
     // a copy out of a read-only node is a read; anything that writes into one or removes from one is refused
     if (spec.op !== "sync" && opChangesFrozen(spec, frozenNode)) {
       const names = [...(spec.op === "copy" || spec.op === "move" ? [spec.dst.node] : []), ...spec.items.map((i) => i.node)];
-      return onStatus(readOnlyText(names.map((nm) => nodeList?.find((n) => n.name === nm)).find((n) => isFrozen(n))));
+      onStatus(readOnlyText(names.map((nm) => nodeList?.find((n) => n.name === nm)).find((n) => isFrozen(n))));
+      return false;
     }
     try {
       await api.startOp(spec);
       onStatus(`${label} queued (see Active jobs)`);
+      return true;
     } catch (e) {
       onStatus(`${label} failed: ${(e as Error).message}`, "error");
+      return false;
     }
   };
   const transferOp = (op: "copy" | "move", items: { node: string; path: string }[], to: string, dir: string) =>
@@ -641,6 +662,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
   /** this panel's picked entries plus whatever is selected in the other panels */
   const combine = (picked: Entry[], extra: SelRef[] = others): SelRef[] => [...myRefs(picked), ...extra];
   const download = (picked: Entry[], extra: SelRef[] = others) => {
+    if (viewAs) return refuse();
     const refs = combine(picked, extra);
     const prompt = downloadConfirmPrompt(refs);
     if (prompt) setModal({ k: "download", refs, prompt });
@@ -648,6 +670,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
   };
   const setClipboard = (mode: "copy" | "cut", picked: Entry[], extra: SelRef[] = others) => {
     if (frozen && mode === "cut") return refuse();
+    if (viewAs) return refuse();
     const refs = combine(picked, extra);
     setClip({ mode, items: refs.map((r) => ({ node: r.node, path: r.path })) });
     onStatus(`${mode === "cut" ? "Cut" : "Copied"} ${refs.length} item(s) to the file clipboard`);
@@ -658,8 +681,13 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
     if (!c) return;
     const cut = c.mode === "cut";
     if (cut && c.items.every((i) => i.node === node && parent(i.path) === dir)) return onStatus("Already in this folder");
-    await transferOp(cut ? "move" : "copy", c.items, node, dir);
-    if (cut) setClip(null);
+    const ok = await transferOp(cut ? "move" : "copy", c.items, node, dir);
+    if (ok && cut) {
+      const cur = getClip();
+      if (cur && cur.mode === "cut" && cur.items.length === c.items.length && cur.items.every((x, i) => x.node === c.items[i]!.node && x.path === c.items[i]!.path)) {
+        setClip(null);
+      }
+    }
   };
   const copyPaths = (paths: string[]) =>
     copyText(paths.join("\n")).then(
@@ -670,6 +698,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
   const trashEntries = (picked: Entry[], extra: SelRef[] = others) => queueOp("Trash", trashSpec(combine(picked, extra)));
   const peerLabel = (pr: { node: string; path: string }) => `${pr.node}:${pr.path}`;
   const diffItems = (picked: Entry[], extra: SelRef[] = others): MenuItem[] => {
+    if (viewAs) return [];
     const refs = combine(picked, extra);
     if (refs.length === 2 && refs.every((r) => r.editable)) return [{ label: "Diff the two selected files", onSelect: () => onDiff(refs.map((r) => ({ node: r.node, path: r.path }))) }];
     const files = picked.filter(canEdit);
@@ -698,6 +727,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
   };
   const openFile = (en: Entry) => {
     if (isDirEntry(en)) navigate(node, en.path);
+    else if (viewAs) refuse();
     else if (isModelName(en.name)) viewModel(en);
     else window.open(fileUrl(node, en.path), "_blank", "noopener");
   };
@@ -717,7 +747,22 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
   const startCreate = (dir: string, type: "file" | "folder") => (frozen ? refuse() : dir === path && !cside && !leaf.sr ? setCreating(type) : setModal({ k: "new", dir, type }));
   const rowItemsAll = (picked: Entry[], extra: SelRef[] = others): MenuItem[] => {
     const one = picked.length === 1 ? picked[0]! : undefined;
-        const pasteDir = one && isDirEntry(one) ? one.path : path;
+    const pasteDir = one && isDirEntry(one) ? one.path : path;
+    if (viewAs) {
+      return [
+        ...(one && isDirEntry(one)
+          ? ([
+              { label: "Open folder", hint: "Enter", onSelect: () => openFile(one) },
+              { label: "Open in new panel", onSelect: () => onOpenPanel(node, one.path) },
+            ] as MenuItem[])
+          : one
+            ? ([{ label: "Show in new panel", onSelect: () => onOpenPanel(node, parent(one.path), one.path) }] as MenuItem[])
+            : []),
+        { label: picked.length + extra.length > 1 ? "Copy paths" : "Copy path", onSelect: () => void copyPaths(combine(picked, extra).map((x) => x.path)) },
+        "sep",
+        { label: "Properties", hint: "Alt+Enter", onSelect: () => openProps() },
+      ];
+    }
     return [
       { label: one && isDirEntry(one) ? "Open folder" : "Open", disabled: !one || extra.length > 0, hint: "Enter", onSelect: () => one && openFile(one) },
       ...(one && isDirEntry(one)
@@ -742,8 +787,8 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
       ...(one && one.type === "symlink" ? ([{ label: "Edit link target...", onSelect: () => setModal({ k: "link", dir: path, existing: one }) }] as MenuItem[]) : []),
       { label: "Rename", hint: "F2", disabled: !one || extra.length > 0, onSelect: () => one && setRenaming(one.path) },
       { label: "Duplicate", disabled: extra.length > 0, onSelect: () => void duplicate(picked) },
-      { label: "Compress...", onSelect: () => setDialog(extra.length ? { k: "compress", extra } : "compress") },
-      { label: "Extract...", disabled: !(one && one.type === "file" && isArchive(one.name)), onSelect: () => setDialog("extract") },
+      { label: "Compress...", onSelect: () => { const groups = groupRefs(combine(picked, extra)); if (groups.length) setDialog({ k: "compress", groups }); } },
+      { label: "Extract...", disabled: !(one && one.type === "file" && isArchive(one.name)), onSelect: () => one && setDialog({ k: "extract", node, archive: one.path, defaultDest: path }) },
       { label: "Forget saved password", disabled: !picked.some((x) => isDirEntry(x) || isArchive(x.name) || /\.pdf$/i.test(x.name)), onSelect: () => forgetPasswords(picked.map((x) => x.path)) },
       { label: downloadMenuLabel(combine(picked, extra)), onSelect: () => download(picked, extra) },
       "sep",
@@ -755,14 +800,26 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
     ];
   };
   /** Menu for a folder itself: empty space in the listing, or a breadcrumb. */
-  const folderItemsAll = (dir: string, here: boolean): MenuItem[] => [
+  const folderItemsAll = (dir: string, here: boolean): MenuItem[] => {
+    const selectAllItem: MenuItem = { label: "Select all", hint: "Ctrl+A", onSelect: () => setSel(new Set(selectAllPaths(visible))) };
+    if (viewAs) {
+      return [
+        ...(here ? [] : ([{ label: "Open", onSelect: () => navigate(node, dir) }, { label: "Open in new panel", onSelect: () => onOpenPanel(node, dir) }] as MenuItem[])),
+        ...(here ? ([selectAllItem, { label: "Refresh", onSelect: refresh }] as MenuItem[]) : []),
+        "sep",
+        { label: "Copy path", onSelect: () => void copyPaths([dir]) },
+        "sep",
+        { label: "Properties", hint: here ? "Alt+Enter" : undefined, onSelect: () => openProps(dir) },
+      ];
+    }
+    return [
     ...(here ? [] : ([{ label: "Open", onSelect: () => navigate(node, dir) }, { label: "Open in new panel", onSelect: () => onOpenPanel(node, dir) }] as MenuItem[])),
     { label: isBookmarked(marks, { node, path: dir }) ? "Remove bookmark" : "Add to bookmarks", onSelect: () => toggleMark({ node, path: dir }) },
     { label: "New file...", onSelect: () => startCreate(dir, "file") },
     { label: "New folder...", onSelect: () => startCreate(dir, "folder") },
     { label: "New symbolic link...", onSelect: () => setModal({ k: "link", dir }) },
     { label: pasteLabel, hint: here ? "Ctrl+V" : undefined, disabled: !clip, onSelect: () => void paste(dir) },
-    ...(here ? ([{ label: "Select all", hint: "Ctrl+A", onSelect: () => setSel(new Set(selectAllPaths(visible))) }, { label: "Upload...", onSelect: () => fileInput.current?.click() }, { label: "Upload folder...", onSelect: () => folderInput.current?.click() }, { label: "Refresh", onSelect: refresh }] as MenuItem[]) : []),
+    ...(here ? ([selectAllItem, { label: "Upload...", onSelect: () => fileInput.current?.click() }, { label: "Upload folder...", onSelect: () => folderInput.current?.click() }, { label: "Refresh", onSelect: refresh }] as MenuItem[]) : []),
     "sep",
     ...compareItems(),
     { label: "Copy path", onSelect: () => void copyPaths([dir]) },
@@ -771,6 +828,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
     "sep",
     { label: "Properties", hint: here ? "Alt+Enter" : undefined, onSelect: () => openProps(dir) },
   ];
+  };
 
   /** Menu for the picked items / for a folder: without the entries that change things on a read-only node. */
   const rowItems = (picked: Entry[], extra: SelRef[] = others) => withoutChanges(rowItemsAll(picked, extra), frozen);
@@ -993,6 +1051,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
         }}
         onBlur={() => setRenaming(null)}
         onKeyDown={(e) => {
+          if (isComposing(e)) return;
           if (e.key === "Escape") (setRenaming(null), focusList());
           if (e.key === "Enter") {
             e.preventDefault();
@@ -1022,6 +1081,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
       onBlur={() => setCreating(null)}
       onKeyDown={(e) => {
         e.stopPropagation();
+        if (isComposing(e)) return;
         if (e.key === "Escape") return (setCreating(null), focusList());
         if (e.key !== "Enter") return;
         const v = e.currentTarget.value.trim();
@@ -1143,7 +1203,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
   const searchView = leaf.sr ? (
     <SearchView node={node} dir={path} hidden={hidden} form={leaf.sr} onForm={setSearch} onClose={() => (setSearch(undefined), setTimeout(() => secRef.current?.focus(), 0))} onReveal={revealHit} onOpen={openHit} onStatus={onStatus} />
   ) : null;
-  const listing = cside && cmpCtl ? <CompareBody ctl={cmpCtl} side={cside} /> : searchView ?? (
+  const listing = cside && cmpCtl ? <Suspense fallback={null}><CompareBody ctl={cmpCtl} side={cside} /></Suspense> : searchView ?? (
       <div
         ref={listRef}
         className="fp-scroll"
@@ -1350,7 +1410,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
     if (t.closest('input,textarea,select,[contenteditable=true],.monaco-editor,dialog,[role="dialog"]')) return;
     if (t.closest("button") && (e.key === "Enter" || e.key === " ")) return;
     if (cside && cmpCtl && e.key !== "Tab" && !(e.altKey && e.key !== "ArrowUp")) {
-      if (compareKey(cmpCtl, cside, e)) (e.preventDefault(), e.stopPropagation());
+      if (cmpCtl.onKey(cside, e)) (e.preventDefault(), e.stopPropagation());
       return;
     }
     // File-selection and row actions belong to the file viewport. Let tabs,
@@ -1538,9 +1598,17 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
     { label: "Split right", icon: Columns2, onSelect: () => split("horizontal") },
     { label: "Split down", icon: Rows2, onSelect: () => split("vertical") },
   ];
-  const moreItems = (): MenuItem[] => [
+  const moreItems = (): MenuItem[] => {
+    const selectAllItem: MenuItem = { label: "Select all", hint: "Ctrl+A", icon: ListChecks, disabled: !visible.length, onSelect: () => setSel(new Set(selectAllPaths(visible))) };
+    if (viewAs) {
+      return [
+        selectAllItem,
+        { label: selEntries.length > 1 ? "Copy paths" : "Copy path", hint: "Alt+C", icon: Copy, onSelect: () => void copyPaths(selEntries.length ? selEntries.map((x) => x.path) : [path]) },
+      ];
+    }
+    return [
     { label: pasteLabel, hint: "Ctrl+V", icon: ClipboardPaste, disabled: !clip, onSelect: () => void paste(path) },
-    { label: "Select all", hint: "Ctrl+A", icon: ListChecks, disabled: !visible.length, onSelect: () => setSel(new Set(selectAllPaths(visible))) },
+    selectAllItem,
     { label: selEntries.length > 1 ? "Copy paths" : "Copy path", hint: "Alt+C", icon: Copy, onSelect: () => void copyPaths(selEntries.length ? selEntries.map((x) => x.path) : [path]) },
     "sep",
     { label: "Rename", hint: "F2", icon: Pencil, disabled: sel.size !== 1 || others.length > 0, onSelect: () => setRenaming([...sel][0] ?? null) },
@@ -1555,8 +1623,8 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
     },
     "sep",
     { label: "Download", icon: Download, disabled: !anySel, onSelect: () => download(selEntries) },
-    { label: "Compress selection", icon: Archive, disabled: !anySel, onSelect: () => setDialog("compress") },
-    { label: "Extract archive", icon: PackageOpen, disabled: !(sel.size === 1 && !!sole && sole.type === "file" && isArchive(sole.name)), onSelect: () => setDialog("extract") },
+    { label: "Compress selection", icon: Archive, disabled: !anySel, onSelect: () => { const groups = groupRefs(combine(selEntries)); if (groups.length) setDialog({ k: "compress", groups }); } },
+    { label: "Extract archive", icon: PackageOpen, disabled: !(sel.size === 1 && !!sole && sole.type === "file" && isArchive(sole.name)), onSelect: () => sole && setDialog({ k: "extract", node, archive: sole.path, defaultDest: path }) },
     "sep",
     { label: "Move to trash", hint: "Del", icon: Trash2, danger: true, disabled: !anySel, onSelect: () => void trashEntries(selEntries) },
     { label: "Delete permanently", hint: "Shift+Del", icon: CircleX, danger: true, disabled: !anySel, onSelect: () => setModal({ k: "del", refs: combine(selEntries) }) },
@@ -1565,6 +1633,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
     ...(git?.repo ? ([{ label: "Git worktrees", icon: GitBranch, onSelect: () => showGit() }] as MenuItem[]) : []),
     { label: panelPicked ? "Remove this panel from the selection" : "Add this panel to the selection", hint: "Alt+P", icon: panelPicked ? Ic.SquareMinus : SquareCheck, onSelect: onTogglePanel },
   ];
+  };
   /** Properties in the side panel, on its Git tab. */
   const showGit = () => {
     onPatch({ pt: "git" });
@@ -1640,13 +1709,15 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
           {!frozen && <Tip label="New: file, folder, link or upload"><button type="button" className="fp-menubtn" aria-label="New" aria-haspopup="menu" onClick={(e) => menuAt(e, newItems())}><FilePlus />{!narrow && <span className="fp-menubtn-l">New</span>}<ChevronDown className="fp-caret" /></button></Tip>}
           <Tip label="View: list or grid, sort order, hidden files"><button type="button" className="fp-menubtn" aria-label="View" aria-haspopup="menu" onClick={(e) => menuAt(e, viewItems())}>{view === "grid" ? <LayoutGrid /> : <List />}{!narrow && <span className="fp-menubtn-l">View</span>}<ChevronDown className="fp-caret" /></button></Tip>
           <Tip label="Search under this folder" shortcut="Ctrl+Shift+F"><button type="button" aria-label="Search under this folder" aria-pressed={!!leaf.sr} className={leaf.sr ? "marked" : ""} onClick={() => setSearch(leaf.sr ? undefined : EMPTY_SEARCH)}><Search /></button></Tip>
-          <Tip label={marked ? "Remove this folder from the bookmarks" : "Bookmark this folder"}><button type="button" aria-label={marked ? "Remove this folder from the bookmarks" : "Bookmark this folder"} aria-pressed={marked} className={marked ? "marked" : ""} onClick={() => toggleMark(here)}><Star fill={marked ? "currentColor" : "none"} /></button></Tip>
+          {!viewAs && <Tip label={marked ? "Remove this folder from the bookmarks" : "Bookmark this folder"}><button type="button" aria-label={marked ? "Remove this folder from the bookmarks" : "Bookmark this folder"} aria-pressed={marked} className={marked ? "marked" : ""} onClick={() => toggleMark(here)}><Star fill={marked ? "currentColor" : "none"} /></button></Tip>}
           <Tip label="More actions"><button type="button" aria-label="More actions" aria-haspopup="menu" onClick={(e) => menuAt(e, withoutChanges(moreItems(), frozen))}><Ellipsis /></button></Tip>
         </div>
         <div className="fp-tools-side" role="group" aria-label="Side panel">
-          <Tip label={canPreview ? "Preview the selected file" : "Preview panel (select a file to fill it)"}>
-            <button type="button" aria-label="Preview in the side panel" aria-pressed={toggles.preview} className={toggles.preview ? "tab-on" : ""} onClick={() => (toggles.preview ? closeSide() : showPreview())}><Eye /></button>
-          </Tip>
+          {!viewAs && (
+            <Tip label={canPreview ? "Preview the selected file" : "Preview panel (select a file to fill it)"}>
+              <button type="button" aria-label="Preview in the side panel" aria-pressed={toggles.preview} className={toggles.preview ? "tab-on" : ""} onClick={() => (toggles.preview ? closeSide() : showPreview())}><Eye /></button>
+            </Tip>
+          )}
           <Tip label="Properties in the side panel" shortcut="Alt+Enter">
             <button type="button" aria-label="Properties in the side panel" aria-pressed={toggles.props} className={toggles.props && leaf.pt !== "git" ? "tab-on" : ""} onClick={() => (toggles.props ? closeSide() : openProps())}><Ic.Info /></button>
           </Tip>
@@ -1672,7 +1743,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
           }} />
       </div>
       </header>
-      {cside && cmpCtl && <CompareBar ctl={cmpCtl} side={cside} otherLabel={cside === "left" ? `${cmpCtl.st.right.node}:${cmpCtl.st.right.path}` : `${cmpCtl.st.left.node}:${cmpCtl.st.left.path}`} />}
+      {cside && cmpCtl && <Suspense fallback={null}><CompareBar ctl={cmpCtl} side={cside} otherLabel={cside === "left" ? `${cmpCtl.st.right.node}:${cmpCtl.st.right.path}` : `${cmpCtl.st.left.node}:${cmpCtl.st.left.path}`} /></Suspense>}
       {filterShown && !cside && (
         <div className="fp-filter">
           <input
@@ -1684,6 +1755,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
             value={filter}
             onChange={(e) => onPatch({ q: e.target.value || undefined })}
             onKeyDown={(e) => {
+              if (isComposing(e)) return;
               if (e.key === "Escape" || (e.key === "Enter" && !filter)) {
                 e.stopPropagation();
                 onPatch({ q: undefined });
@@ -1785,11 +1857,11 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
           onConfirm={() => downloadRefs(modal.refs, onStatus)}
         />
       )}
-      {(dialog === "compress" || (typeof dialog === "object" && dialog?.k === "compress")) && (
-        <CompressDialog groups={groupRefs(combine(selEntries, typeof dialog === "object" && dialog ? dialog.extra : others))} onClose={() => setDialog(null)} onStatus={onStatus} />
+      {dialog?.k === "compress" && (
+        <CompressDialog groups={dialog.groups} onClose={() => setDialog(null)} onStatus={onStatus} />
       )}
-      {dialog === "extract" && [...sel][0] && (
-        <ExtractDialog node={node} archive={[...sel][0]!} defaultDest={path} onClose={() => setDialog(null)} onStatus={onStatus} />
+      {dialog?.k === "extract" && (
+        <ExtractDialog node={dialog.node} archive={dialog.archive} defaultDest={dialog.defaultDest} onClose={() => setDialog(null)} onStatus={onStatus} />
       )}
     </section>
   );

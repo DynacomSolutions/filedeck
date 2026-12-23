@@ -1,11 +1,11 @@
 import { lazy, Suspense, useEffect, useId, useState, type ReactNode } from "react";
+import { Message } from "./Message";
 import { SkeletonLines } from "./Skeleton";
 import { canEdit, fileUrl, fmtDate, fmtSize, type Entry } from "./api";
 import { ArchiveView } from "./ArchiveView";
 import { OfficeView } from "./OfficeView";
 import { PdfView } from "./PdfView";
 import { HexView } from "./HexView";
-import { MarkdownView } from "./MarkdownView";
 import { MediaPlayer } from "./MediaPlayers";
 import { extOf, looksLikeText, previewKind, SNIFF_BYTES, type PreviewKind } from "./previewKind";
 import { PlainOrCode } from "./PlainOrCode";
@@ -13,21 +13,34 @@ import { Tip } from "./Tooltip";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { ConfirmDialog } from "./Dialogs";
 import { downloadConfirmPrompt, type DownloadConfirm } from "./download";
+import { useViewAs } from "./viewAs";
 import * as Ic from "lucide-react";
 
 const ModelView = lazy(() => import("./ModelView").then((m) => ({ default: m.ModelView })));
+const MarkdownView = lazy(() => import("./MarkdownView").then((m) => ({ default: m.MarkdownView })));
 
 function Text({ url, path }: { url: string; path: string }) {
   const [t, setT] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
   useEffect(() => {
     setT(null);
+    setErr(null);
     const ctl = new AbortController();
     fetch(url, { headers: { range: "bytes=0-262143" }, signal: ctl.signal })
-      .then((r) => r.text())
+      .then(async (r) => {
+        if (!r.ok) {
+          const b = (await r.json().catch(() => null)) as { error?: string } | null;
+          throw new Error(b?.error || `HTTP ${r.status}`);
+        }
+        return r.text();
+      })
       .then(setT)
-      .catch(() => setT("(could not load)"));
+      .catch((e: Error) => {
+        if (e.name !== "AbortError") setErr(e.message || "Could not load file.");
+      });
     return () => ctl.abort();
   }, [url]);
+  if (err) return <div className="pad"><Message kind="error">{err}</Message></div>;
   if (t === null) return <SkeletonLines lines={10} />;
   if (t.length === 0) return <pre className="pv-text" />;
   return <PlainOrCode id={url} name={path.slice(path.lastIndexOf("/") + 1)} text={t} />;
@@ -65,16 +78,33 @@ function Img({ url, alt }: { url: string; alt: string }) {
 }
 
 export function Preview({ node, entry, onEdit, extra }: { node: string; entry: Entry; onEdit?: (node: string, path: string) => void; extra?: ReactNode }) {
+  const viewAs = useViewAs();
   const url = fileUrl(node, entry.path);
   const e = extOf(entry.name);
   const [hex, setHex] = useState(false);
   const [downloadConfirm, setDownloadConfirm] = useState<DownloadConfirm | null>(null);
   useEffect(() => (setHex(false), setDownloadConfirm(null)), [node, entry.path]);
   const byName = previewKind(entry.name, entry.size);
-  const sniffed = useSniff(url, entry.size, byName === "unknown");
+  const sniffed = useSniff(url, entry.size, !viewAs && byName === "unknown");
   const kind: PreviewKind | "sniffing" = byName !== "unknown" ? byName : sniffed === null ? "sniffing" : sniffed === "text" ? "text" : "unknown";
   const [menu, setMenu] = useState<{ x: number; y: number; opener: HTMLElement } | null>(null);
   const known = kind !== "unknown" && kind !== "sniffing";
+  const heading = useId();
+  if (viewAs) {
+    return (
+      <div className="pv" role="region" aria-labelledby={heading}>
+        <div className="pv-head">
+          <h2 id={heading} className="pv-title">
+            <span className="sr-only">Preview of </span>
+            <Tip label={entry.path} fill><span>{entry.name}</span></Tip>
+          </h2>
+          <span className="muted pv-meta">{fmtSize(entry.size)} · {fmtDate(entry.mtime)}</span>
+          {extra}
+        </div>
+        <div className="pv-body pad muted">File previews and downloads are disabled while viewing as another account.</div>
+      </div>
+    );
+  }
   const startDownload = () => {
     const a = document.createElement("a");
     a.href = fileUrl(node, entry.path, "download");
@@ -89,7 +119,6 @@ export function Preview({ node, entry, onEdit, extra }: { node: string; entry: E
       else startDownload();
     } },
   ];
-  const heading = useId();
   return (
     <div className="pv" role="region" aria-labelledby={heading}>
       <div className="pv-head">
@@ -145,7 +174,9 @@ export function Preview({ node, entry, onEdit, extra }: { node: string; entry: E
             <ModelView node={node} path={entry.path} name={entry.name} size={entry.size} mtime={entry.mtime} />
           </Suspense>
         ) : kind === "markdown" ? (
-          <MarkdownView node={node} path={entry.path} />
+          <Suspense fallback={<SkeletonLines lines={10} />}>
+            <MarkdownView node={node} path={entry.path} />
+          </Suspense>
         ) : (
           <Text url={url} path={entry.path} />
         )}

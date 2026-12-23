@@ -14,6 +14,7 @@ import { downloadConfirmPrompt, groupDownloadRefs, type DownloadConfirm, type Do
 import { Tip } from "./Tooltip";
 import { usePhone } from "./viewport";
 import { selectionBarLayout } from "./phoneBar";
+import { useViewAs } from "./viewAs";
 import * as Ic from "lucide-react";
 
 export interface SelRef {
@@ -88,11 +89,12 @@ export interface BarProps {
 export function SelectionBar({ refs, panelCount, picked, dests, onClear, onDiff, onStatus }: BarProps) {
   // An object store (or a source the account only reads) is never changed: a selection in one keeps Download, and nothing is copied into one.
   const { nodes: nodeList } = useNodes();
-  const frozenNode = (node: string) => isFrozen(nodeList?.find((n) => n.name === node));
-  const anyFrozen = refs.some((r) => frozenNode(r.node));
+  const viewAs = useViewAs();
+  const frozenNode = (node: string) => !!viewAs || isFrozen(nodeList?.find((n) => n.name === node));
+  const anyFrozen = !!viewAs || refs.some((r) => frozenNode(r.node));
   const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
-  const [compress, setCompress] = useState(false);
-  const [confirm, setConfirm] = useState(false);
+  const [compress, setCompress] = useState<Group[] | null>(null);
+  const [confirm, setConfirm] = useState<SelRef[] | null>(null);
   const [downloadConfirm, setDownloadConfirm] = useState<{ refs: SelRef[]; prompt: DownloadConfirm } | null>(null);
   const phone = usePhone();
   const barRef = useRef<HTMLDivElement>(null);
@@ -167,11 +169,11 @@ export function SelectionBar({ refs, panelCount, picked, dests, onClear, onDiff,
         ...(hidden.length ? ["sep" as const] : []),
         { label: "Copy to...", icon: Ic.CopyPlus, sub: destItems("copy") },
         { label: "Move to...", icon: Ic.FolderInput, sub: destItems("move") },
-        { label: "Compress...", icon: Ic.Archive, onSelect: () => setCompress(true) },
+        { label: "Compress...", icon: Ic.Archive, onSelect: () => { const g = groupRefs(refs); if (g.length) setCompress(g); } },
         "sep",
         diffItem,
         "sep",
-        { label: "Delete permanently...", icon: Ic.CircleX, danger: true, hint: "Shift+Del", onSelect: () => setConfirm(true) },
+        { label: "Delete permanently...", icon: Ic.CircleX, danger: true, hint: "Shift+Del", onSelect: () => { if (refs.length) setConfirm([...refs]); } },
       ],
     });
   };
@@ -181,12 +183,12 @@ export function SelectionBar({ refs, panelCount, picked, dests, onClear, onDiff,
       <Tip label={detail}><b role="status" className={refs.length || nPick ? undefined : "selbar-none"}>{text}</b></Tip>
       {(refs.length > 0 || nPick > 0) && (
         <span className="selbar-actions">
-          {refs.length > 0 && shown.map((a) => (
+          {!viewAs && refs.length > 0 && shown.map((a) => (
             <Tip key={a.id} label={a.tip}>
               <button aria-label={a.label} onClick={a.run}>{a.icon} <span className="bl">{a.label}</span></button>
             </Tip>
           ))}
-          {refs.length > 0 && (
+          {!viewAs && refs.length > 0 && (
             <Tip label="More selection actions">
               <button aria-label="More selection actions" aria-haspopup="menu" onClick={openMore}><Ic.Ellipsis /></button>
             </Tip>
@@ -198,15 +200,19 @@ export function SelectionBar({ refs, panelCount, picked, dests, onClear, onDiff,
       )}
       {createPortal(<>
       {menu && <ContextMenu x={menu.x} y={menu.y} items={menu.items} onClose={() => setMenu(null)} />}
-      {compress && <CompressDialog groups={groupRefs(refs)} onClose={() => setCompress(false)} onStatus={onStatus} />}
+      {compress && <CompressDialog groups={compress} onClose={() => setCompress(null)} onStatus={onStatus} />}
       {confirm && (
         <ConfirmDialog
           title="Delete permanently"
-          message={`Permanently delete ${refs.length} item(s) from ${new Set(refs.map((r) => r.panel)).size} panel(s)? This cannot be undone.`}
+          message={
+            confirm.length === 1
+              ? `Permanently delete ${confirm[0]!.name}? This cannot be undone.`
+              : `Permanently delete ${confirm.length} items from ${new Set(confirm.map((r) => r.panel)).size} panel(s)? This cannot be undone.`
+          }
           action="Delete permanently"
           danger
-          onClose={() => setConfirm(false)}
-          onConfirm={() => void queue("Delete", deleteSpec(refs))}
+          onClose={() => setConfirm(null)}
+          onConfirm={() => void queue("Delete", deleteSpec(confirm))}
         />
       )}
       {downloadConfirm && (

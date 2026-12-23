@@ -7,8 +7,8 @@ test("markdown: addresses that make the browser fetch on render are recognised",
   for (const v of ["a.png", "./a.png", "../a/b.png", "/docs/a.png", "#top", "", "http-notes.md"]) assert.equal(isRemoteRef(v), false, v);
 });
 
-test("markdown: media tags and background attributes are forbidden", () => {
+test("markdown: media tags and background/impersonation attributes are forbidden (W06)", () => {
   for (const t of ["video", "audio", "source", "track", "picture", "link", "svg"]) assert.ok(MD_FORBID_TAGS.includes(t), t);
-  for (const a of ["background", "poster", "srcset", "style"]) assert.ok(MD_FORBID_ATTR.includes(a), a);
+  for (const a of ["background", "poster", "srcset", "style", "id", "role"]) assert.ok(MD_FORBID_ATTR.includes(a), a);
   assert.ok(!MD_FORBID_TAGS.includes("input"), "task list checkboxes stay");
 });

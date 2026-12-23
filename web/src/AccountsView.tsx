@@ -10,6 +10,7 @@ import { SystemUsersTab, type SystemCtl } from "./SystemUsersTab";
 import { anyLinkCounts } from "./accountForm";
 import { deleteAccount, forgetUnownedPasswords, listAccounts, overview, type AccountView, type Overview } from "./admin";
 import type { Account } from "./auth";
+import type { ViewAsTarget } from "./viewAs";
 import "./archive.css";
 import "./accounts.css";
 import "./sessions.css";
@@ -26,7 +27,7 @@ const TABS: { id: Tab; label: string; Icon: Ic.LucideIcon }[] = [
  * knows of. Every name, path and address is shown as text in <bdi>, never as HTML. The tabs are a tablist: arrow keys, Home and End move
  * between them. The Accounts tab stays mounted (hidden) while another is shown, so an open editor keeps what was typed.
  */
-export function AccountsView({ account, onClose }: { account: Account; onClose: () => void }) {
+export function AccountsView({ account, onClose, onViewAs }: { account: Account; onClose: () => void; onViewAs?: (target: ViewAsTarget) => void }) {
   const root = useRef<HTMLDivElement>(null);
   useDialogFocus(root);
   // preventScroll: focusing the overlay must not scroll the page under it
@@ -140,7 +141,7 @@ export function AccountsView({ account, onClose }: { account: Account; onClose: 
       </div>
       <div className="ed-body set-body acc-body" id={`${uid}-panel`} ref={panel} role="tabpanel" aria-labelledby={`${uid}-tab-${tab}`}>
         {tab === "sessions" && <SessionsTab account={account} />}
-        {tab === "system" && <SystemUsersTab account={account} ctl={sysCtl} />}
+        {tab === "system" && <SystemUsersTab account={account} ctl={sysCtl} onViewAs={onViewAs} />}
         <div hidden={tab !== "accounts"}>
         {/* above the list and the editor alike: "created" shows while the new account's editor is open */}
         <div className="acc-status" role="status">{status}</div>
@@ -154,6 +155,7 @@ export function AccountsView({ account, onClose }: { account: Account; onClose: 
             closeRef={editorClose}
             dirtyRef={editorDirty}
             onClose={closeEditor}
+            onViewAs={onViewAs}
             onSaved={(v, created) => {
               if (created) {
                 // open the new account's editor, where keys can be added
@@ -220,6 +222,9 @@ export function AccountsView({ account, onClose }: { account: Account; onClose: 
                       <td className="num">{a.sessions}</td>
                       <td className="acc-c-act">
                         <span className="acc-acts">
+                          {onViewAs && !self(a.name) && (
+                            <button type="button" aria-label={`View as ${a.name}`} onClick={() => onViewAs({ kind: "virt", name: a.name })}><Ic.Eye aria-hidden="true" /> View as</button>
+                          )}
                           <button type="button" aria-label={`Edit ${a.name}`} onClick={() => (setStatus(""), setEditing({ v: a }))}><Ic.Pencil aria-hidden="true" /> Edit</button>
                           <button type="button" className="danger" aria-label={`Delete ${a.name}`} onClick={() => (setStatus(""), setDeleting(a))}><Ic.Trash2 aria-hidden="true" /> Delete</button>
                         </span>

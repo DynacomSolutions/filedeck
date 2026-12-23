@@ -3,16 +3,18 @@ import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useSta
 import useSWR, { useSWRConfig } from "swr";
 import { ChevronRight, Database, Ellipsis, FolderClosed, HardDrive, Network, Server, Star, Trash2 } from "lucide-react";
 import { isObjectStore } from "./objectStore";
-import { fmtSize, onFsChanged, type Entry, type Mount, type NodeInfo } from "./api";
+import { ApiError, fmtSize, onAccessChanged, onFsChanged, type Entry, type Mount, type NodeInfo } from "./api";
 import { duFetcher, duKey, listFetcher, listKey as swrListKey, mountsFetcher, mountsKey } from "./data";
 import { listState } from "./sidebarState";
 import { insideRoots, rowOpens } from "./nodeHome";
 import { SkeletonTreeRows } from "./Skeleton";
 import { addBookmark, bookmarkLabel, isBookmarked, removeBookmark, useBookmarks, type Bookmark } from "./bookmarks";
+import { useViewAs, viewAsParam } from "./viewAs";
 import { copyText } from "./clipboard";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { Tip } from "./Tooltip";
 import { DiskAlert, DriveHistory } from "./DiskHistory";
+import { DISK_STATE_LABELS } from "./disks";
 import { useSettings } from "./settings";
 import { EXPANDED_KEY, ancestorPaths, elide, flatten, folderSizes, heldIds, hold, isOpen, navigate, parseExpanded, rovingId, serverUsage, setOpen, shownOpen, usagePct, type ExpandState, type Held, type FolderSize, type TreeNodeBase, type Usage } from "./sidebarTree";
 
@@ -60,6 +62,8 @@ type Dus = Record<string, { path: string; diskBytes: number }[] | null>;
  * Fetches one lazily scanned folder (or a node's mounts) through SWR and reports it to the tree. A re-expanded row
  * therefore shows its cached listing at once while a background request refreshes it. Renders nothing.
  */
+const isAccessDenied = (e: unknown) => e instanceof ApiError && (e.status === 401 || e.status === 403);
+
 function Feed({ want, onDirs, onMounts, onDu }: { want: Want; onDirs: (k: string, l: Listing) => void; onMounts: (node: string, m: MountsState) => void; onDu: (k: string, e: Dus[string]) => void }) {
   // Stored sizes only (never a scan); once per expansion, so no revalidation on focus, reconnect or remount.
   const du = useSWR(want.kind === "du" ? duKey(want.node, want.path) : null, duFetcher, { revalidateOnFocus: false, revalidateOnReconnect: false, revalidateIfStale: false, shouldRetryOnError: false });
@@ -70,11 +74,11 @@ function Feed({ want, onDirs, onMounts, onDu }: { want: Want; onDirs: (k: string
   const mts = useSWR(want.kind === "mounts" ? mountsKey(want.node) : null, mountsFetcher, { revalidateOnFocus: true });
   useEffect(() => {
     if (want.kind !== "dir") return;
-    onDirs(want.k, dirs.data ? { status: "ready", dirs: dirs.data.dirs, truncated: dirs.data.truncated } : dirs.isLoading || !dirs.error ? { status: "loading" } : { status: "error", error: msg(dirs.error) });
+    onDirs(want.k, isAccessDenied(dirs.error) ? { status: "error", error: msg(dirs.error) } : dirs.data ? { status: "ready", dirs: dirs.data.dirs, truncated: dirs.data.truncated } : dirs.isLoading || !dirs.error ? { status: "loading" } : { status: "error", error: msg(dirs.error) });
   }, [want, dirs.data, dirs.error, dirs.isLoading, onDirs]);
   useEffect(() => {
     if (want.kind !== "mounts") return;
-    onMounts(want.node, mts.data ? { status: "ready", mounts: mts.data } : mts.isLoading || !mts.error ? { status: "loading" } : { status: "error", error: msg(mts.error) });
+    onMounts(want.node, isAccessDenied(mts.error) ? { status: "error", error: msg(mts.error) } : mts.data ? { status: "ready", mounts: mts.data } : mts.isLoading || !mts.error ? { status: "loading" } : { status: "error", error: msg(mts.error) });
   }, [want, mts.data, mts.error, mts.isLoading, onMounts]);
   return null;
 }
@@ -124,7 +128,7 @@ export function Popover({ t }: { t: TNode }) {
         <>
           <span>{fmtSize(t.usage.used)} of {fmtSize(t.usage.total)} used ({usagePct(t.usage)}%){t.mount && ` · ${fmtSize(t.mount.free)} free`}</span>
           <UsageBar usage={t.usage} />
-          {t.mount?.alert === "high" && <span>High disk usage</span>}
+          {t.mount?.alert === "high" && <span>{DISK_STATE_LABELS.red}</span>}
           {t.mount && <UnaccountedSpace mount={t.mount} />}
         </>
       )}
@@ -149,6 +153,8 @@ export interface NodesState {
 
 export function SideTree({ nodesState, current, onOpen, onTrash, onShare }: { nodesState: NodesState; current?: { node: string; path: string }; onOpen: (node: string, path: string, how: How) => void; onTrash: (node: string) => void; onShare: (node: string) => void }) {
   const { treeFold } = useSettings();
+  const viewAs = useViewAs();
+  const viewAsTarget = viewAsParam(viewAs);
   const [expanded, setExpanded] = useState<ExpandState>(loadStored);
   const [listings, setListings] = useState<Record<string, Listing>>({});
   const [mounts, setMounts] = useState<Record<string, MountsState>>({});
@@ -157,9 +163,16 @@ export function SideTree({ nodesState, current, onOpen, onTrash, onShare }: { no
   const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
   const [held, setHeld] = useState<Held>({ loc: "", ids: [] });
   const [revealed, setRevealed] = useState<ReadonlySet<string>>(new Set()); // session only
-  const marks = useBookmarks();
+  const rawMarks = useBookmarks();
+  const marks = viewAs ? [] : rawMarks;
   const root = useRef<HTMLUListElement>(null);
   const { mutate } = useSWRConfig();
+  // Clear cached tree listings, mounts and folder sizes whenever effective access changes (act-as-root or View-as).
+  useEffect(() => onAccessChanged(() => {
+    setListings({});
+    setMounts({});
+    setDus({});
+  }), []);
   // A change made here (create, rename, delete, upload, job end) re-reads the open folders of the tree, so it does not wait for a refocus.
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -250,7 +263,7 @@ export function SideTree({ nodesState, current, onOpen, onTrash, onShare }: { no
       const rootRow = dirNode(id, n.name, "/", { name: "/ (root)" } as Entry);
       const rootMount = ms.find((x) => x.mountpoint === "/");
       if (rootMount) asMount(rootRow, rootMount);
-      const kids: TNode[] = [rootRow, trashRow];
+      const kids: TNode[] = viewAs ? [rootRow] : [rootRow, trashRow];
       for (const x of ms) if (x !== rootMount) kids.push(asMount(dirNode(id + ":m", n.name, x.mountpoint, { name: x.mountpoint } as Entry), x));
       t.children = kids;
       t.load = "mounts";
@@ -291,7 +304,7 @@ export function SideTree({ nodesState, current, onOpen, onTrash, onShare }: { no
       section("sec:bookmarks", "Bookmarks", <Star />, marks.map(bookmarkRow), "Star a folder to keep it here.", false),
     ];
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [nodes, nodesView, nodesState.error, expanded, listings, mounts, dus, marks, current?.node, current?.path, heldNow]);
+  }, [nodes, nodesView, nodesState.error, expanded, listings, mounts, dus, marks, current?.node, current?.path, heldNow, viewAs]);
 
   const shown = useMemo(
     () => elide(tree, openNow, revealed, (head, hidden, tail): TNode => ({ id: head.id + "…", kind: "elided", of: head.id, label: "...", icon: <Ellipsis />, expandable: true, defaultOpen: true, tip: hidden.map((h) => h.label).join(" / "), children: [tail] }), treeFold),
@@ -395,13 +408,13 @@ export function SideTree({ nodesState, current, onOpen, onTrash, onShare }: { no
       { label: "Open here", disabled: t.offline, onSelect: () => onOpen(b.node, b.path, "here") },
       { label: "Open in new panel", hint: "Middle-click", disabled: t.offline, onSelect: () => onOpen(b.node, b.path, "panel") },
       "sep",
-      isBookmarked(marks, b) ? { label: "Remove bookmark", onSelect: () => removeBookmark(b) } : { label: "Bookmark", onSelect: () => addBookmark(b) },
+      ...(!viewAs ? [isBookmarked(marks, b) ? { label: "Remove bookmark", onSelect: () => removeBookmark(b) } : { label: "Bookmark", onSelect: () => addBookmark(b) }] : []),
       { label: "Copy path", onSelect: () => void copyText(b.path).catch(() => undefined) },
     ];
     if (t.expandable && !t.offline) items.push({ label: "Refresh", onSelect: () => refresh(t) });
-    if (t.kind === "node") items.push({ label: "Invite a device", onSelect: () => onShare(b.node) });
+    if (!viewAs && t.kind === "node") items.push({ label: "Invite a device", onSelect: () => onShare(b.node) });
     // an object store has no trash: nothing in it is ever removed
-    if (t.kind === "node" && !stores.some((x) => x.name === b.node)) items.push("sep", { label: "Open trash", onSelect: () => onTrash(b.node) });
+    if (!viewAs && t.kind === "node" && !stores.some((x) => x.name === b.node)) items.push("sep", { label: "Open trash", onSelect: () => onTrash(b.node) });
     return items;
   };
   const showMenu = (t: TNode, el: HTMLElement) => {

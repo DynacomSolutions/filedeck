@@ -1,4 +1,6 @@
 import { SHARE_EXPIRED } from "./connectionShare";
+import { ownerFromMe, setStorageOwner } from "./accountStorage";
+import { withViewAsInit } from "./viewAs";
 
 /**
  * Sign-in calls to the hub (server/src/auth/routes.ts) and the signed-out signal. With auth off the hub answers
@@ -56,6 +58,7 @@ export async function me(): Promise<Me | "signed-out"> {
   if (!r.ok) throw r.headers.get(SIGNED_OUT) === "share-inactive" ? new ShareInactiveError(SHARE_EXPIRED) : new HubAnswerError(r.status);
   const b = (await r.json()) as Partial<Account>;
   const m = whoFrom(b);
+  setStorageOwner(ownerFromMe(m));
   for (const f of accountListeners) f(m);
   return m;
 }
@@ -225,8 +228,8 @@ export function installSignedOutWatch(onSignedOut: () => void, onTailnetDown?: (
   const inner = globalThis.fetch;
   signedOutHandler = onSignedOut;
   tailnetDownHandler = onTailnetDown ?? null;
-  const watched: typeof fetch = async (...args) => {
-    const r = await inner(...args);
+  const watched: typeof fetch = async (input, init) => {
+    const r = await inner(input, withViewAsInit(input, init));
     if (isSignedOut(r)) onSignedOut();
     else if (isTailnetDown(r)) onTailnetDown?.();
     else if (onShareInactive && r.status === 401 && r.headers.get(SIGNED_OUT) === "share-inactive" &&

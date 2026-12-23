@@ -2310,7 +2310,7 @@ async function verifyMountRows(browser) {
     }
     assert.ok(requests.some((r) => r.endsWith('/api/mounts')));
     assert.ok(requests.every((r) => !r.includes('/api/mounts?')));
-    assert.equal(await tree.getByRole('img', { name: 'High disk usage' }).count(), 1);
+    assert.equal(await tree.getByRole('img', { name: 'Critical' }).count(), 1);
     await tree.screenshot({ path: resolve(evidenceDir, 'mount-sidebar.png'), animations: 'disabled' });
     await tree.locator('.st-label').getByText('/ (root)', { exact: true }).hover();
     const tip = page.locator('.tip-bubble').filter({ hasText: 'Not accounted for by folders' });
@@ -2371,7 +2371,7 @@ async function verifySidebarResize(browser, colorScheme) {
       assert.deepEqual(overflow, [], 'each sidebar row and button fits its width');
       assert.ok(await folderRow.locator('.st-label').evaluate((label) => label.scrollWidth > label.clientWidth && getComputedStyle(label).textOverflow === 'ellipsis'));
       assert.deepEqual(await driveRow.locator('.net-badge').allTextContents(), ['smb', 'read-only']);
-      const alert = driveRow.getByRole('img', { name: 'High disk usage' });
+      const alert = driveRow.getByRole('img', { name: 'Critical' });
       await alert.waitFor({ state: 'visible' });
       assert.ok(await alert.evaluate((el) => {
         const marker = el.getBoundingClientRect();
@@ -5613,7 +5613,7 @@ async function verifyFocusTargets(browser, width, colorScheme) {
     }
     await shot('files');
     if (phone) await drawer.click();
-    const badge = page.getByRole('img', { name: 'High disk usage' });
+    const badge = page.getByRole('img', { name: 'Critical' });
     await badge.waitFor();
     const badgeContrast = await contrast(badge);
     check(badgeContrast.ratio >= 7, `rail alert contrast is ${badgeContrast.ratio.toFixed(2)}:1`);
