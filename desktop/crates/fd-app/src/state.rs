@@ -139,6 +139,25 @@ pub enum Source {
     Server(String),
 }
 
+/// Which section of Settings is shown on a phone viewport (mo-3wghse).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SettingsSection {
+    #[default]
+    Appearance,
+    ShareDevice,
+    About,
+}
+
+impl SettingsSection {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance",
+            Self::ShareDevice => "Share this device",
+            Self::About => "About",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Conn {
     Idle,
@@ -485,6 +504,10 @@ pub struct AppState {
     pub mac_titlebar: bool,
     /// The phone drawer that holds the device and server tree.
     pub drawer_open: bool,
+    /// Active section in phone Settings dropdown (mo-3wghse).
+    pub(crate) settings_section: SettingsSection,
+    /// True when the phone Settings section dropdown is open.
+    pub(crate) settings_menu_open: bool,
     /// The in-app update of the desktop app.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub update: UpdateModel,
@@ -627,6 +650,8 @@ impl AppState {
             quick_roots: Vec::new(),
             mac_titlebar: cfg!(target_os = "macos"),
             drawer_open: false,
+            settings_section: SettingsSection::Appearance,
+            settings_menu_open: false,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             update: UpdateModel::default(),
         };
@@ -1971,6 +1996,30 @@ impl AppState {
     /// True when this device can run the sharing services. A phone cannot run a background one.
     pub fn can_share(&self) -> bool {
         !cfg!(any(target_os = "android", target_os = "ios")) && !self.is_mobile()
+    }
+
+    /// Settings sections applicable on this platform (mo-ikbf2c, mo-3wghse).
+    pub fn settings_sections(&self) -> Vec<SettingsSection> {
+        let mut out = vec![SettingsSection::Appearance];
+        if self.can_share() {
+            out.push(SettingsSection::ShareDevice);
+        }
+        out.push(SettingsSection::About);
+        out
+    }
+
+    /// Active settings section, falling back to Appearance if ShareDevice is not applicable.
+    pub fn active_settings_section(&self) -> SettingsSection {
+        if self.settings_section == SettingsSection::ShareDevice && !self.can_share() {
+            SettingsSection::Appearance
+        } else {
+            self.settings_section
+        }
+    }
+
+    pub fn set_settings_section(&mut self, section: SettingsSection) {
+        self.settings_section = section;
+        self.settings_menu_open = false;
     }
 
     /// What the pill of this device shows. It follows the services that really run.

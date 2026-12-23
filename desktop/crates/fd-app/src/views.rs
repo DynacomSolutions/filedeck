@@ -7,10 +7,11 @@ use rune::{Align, El, ScrollSpec, col, edit_access, el, row, text};
 use crate::config::SidePanelPosition;
 use crate::format::fmt_date;
 use crate::icons::{self, glyph};
-use crate::local::Control;
 use crate::mobile::StorageAccess;
 use crate::side_panel::{MIN_WIDE_PANEL_WIDTH, narrow_side_panel, pane, pane_separator};
-use crate::state::{AppState, Conn, PHONE_SHARE_NOTE, Pane, SharingState, SortKey, Source, Tab};
+use crate::state::{
+    AppState, Conn, Pane, SettingsSection, SharingState, SortKey, Source, Tab,
+};
 use crate::theme;
 use crate::theme::{
     BODY, CELL, CELL_BOLD, COLUMN, H2, Palette, RADIUS_BTN, ROW_H, SMALL, TABLE_HEAD_H, TOUCH,
@@ -443,7 +444,7 @@ fn share_panel(c: &Tcx, p: &Palette, panel: &Result<crate::share_qr::SharePanel,
         card(p)
             .key(c.k("share-panel"))
             .max_w(520.0)
-            .child(para("Share connection", H2, p.fg));
+            .child(para("Invite a device", H2, p.fg));
     match panel {
         Ok(panel) => {
             let details = format!("{}\n{}", panel.link.name(), panel.link.url());
@@ -482,7 +483,7 @@ fn share_button(c: &Tcx, p: &Palette, server: &str, node: Option<&str>) -> El {
     let key = c.k(&format!("share-link-{server}-{}", node.unwrap_or_default()));
     let server = server.to_owned();
     let node = node.map(str::to_owned);
-    button(&key, "Share", Kind::Secondary, p).on_press(act(c.tid, move |s| {
+    button(&key, "Invite a device", Kind::Secondary, p).on_press(act(c.tid, move |s| {
         s.open_share_panel(&server, node.as_deref())
     }))
 }
@@ -608,8 +609,7 @@ const SHARE_HINT: &str = "Off by default. Starts a sharing service for this serv
      this server's agent token. It stops when you turn this off. Add this device to the \
      server's node list to connect.";
 
-/// The switch that shares this device with a server. A phone cannot run the sharing service,
-/// so it gets a note and no switch.
+/// The switch that shares this device with a server (desktop only, mo-ndwqed).
 fn share_control(
     c: &Tcx,
     p: &Palette,
@@ -617,22 +617,7 @@ fn share_control(
     on: bool,
     flip: impl Fn(&mut AppState) + 'static,
 ) -> El {
-    if !c.s.can_share() {
-        return col()
-            .key(c.k(&format!("{key}-off")))
-            .w_full()
-            .gap(2.0)
-            .child(para("Share this device with this server", BODY, p.fg))
-            .child(muted(PHONE_SHARE_NOTE, p));
-    }
-    switch_row(
-        &c.k(key),
-        "Share this device with this server",
-        SHARE_HINT,
-        on,
-        p,
-    )
-    .on_press(act(c.tid, flip))
+    switch_row(&c.k(key), "Share this device", SHARE_HINT, on, p).on_press(act(c.tid, flip))
 }
 
 /// The agent token of one server: the token that the sharing daemon of this device uses. It
@@ -740,20 +725,19 @@ fn server_card(c: &Tcx, p: &Palette, server: &crate::config::ServerConfig) -> El
         card = card.child(para(e, SMALL, p.danger));
     }
     if s.can_share() {
-        card = card.child(agent_token_block(c, p, server));
-    }
-    card = card.child(share_control(
-        c,
-        p,
-        &format!("share-{}", server.id),
-        share,
-        move |s| {
-            let on = s.config.server(&id_share).is_some_and(|x| x.share_local);
-            s.set_share_local(&id_share, !on);
-        },
-    ));
-    if s.can_share() {
-        card = card.child(share_status(c, p, server));
+        card = card
+            .child(agent_token_block(c, p, server))
+            .child(share_control(
+                c,
+                p,
+                &format!("share-{}", server.id),
+                share,
+                move |s| {
+                    let on = s.config.server(&id_share).is_some_and(|x| x.share_local);
+                    s.set_share_local(&id_share, !on);
+                },
+            ))
+            .child(share_status(c, p, server));
     }
     card = card.child(share_button(c, p, &server.id, None));
     card = card.child(
@@ -938,15 +922,15 @@ fn add_server(c: &Tcx, p: &Palette) -> El {
                 .secure()
                 .on_edit(|s: &mut AppState| &mut s.server_agent_token),
             )
-            .child(muted(AGENT_TOKEN_HINT, p));
+            .child(muted(AGENT_TOKEN_HINT, p))
+            .child(share_control(
+                c,
+                p,
+                "toggle-share-local",
+                s.server_share_local,
+                |s| s.server_share_local = !s.server_share_local,
+            ));
     }
-    form = form.child(share_control(
-        c,
-        p,
-        "toggle-share-local",
-        s.server_share_local,
-        |s| s.server_share_local = !s.server_share_local,
-    ));
     if s.qr_credentials_cleared {
         form = form.child(muted(
             "The QR code changed the server address. The form cleared both tokens and turned off sharing.",
@@ -1493,12 +1477,16 @@ fn settings(c: &Tcx, p: &Palette) -> El {
         p,
     )
     .on_press(act(c.tid, move |s: &mut AppState| s.set_dark(!dark)));
+    let appearance = card(p)
+        .key(c.k("card-appearance"))
+        .child(para("Appearance", H2, p.fg))
+        .child(toggle);
     let mut about = card(p)
         .key(c.k("card-about"))
         .child(para("About", H2, p.fg))
         .child(muted(format!("FileDeck {}", version()), p));
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
+    if !s.is_mobile() {
         about = crate::update_ui::about(c, p, about);
     }
     // the path of the settings file means nothing on a phone, where no user can open it
@@ -1528,16 +1516,58 @@ fn settings(c: &Tcx, p: &Palette) -> El {
     if show_licences {
         about = about.child(muted(include_str!("../../../THIRD_PARTY_NOTICES"), p));
     }
-    col()
-        .w_full()
-        .gap(12.0)
-        .child(card(p).child(para("Appearance", H2, p.fg)).child(toggle))
-        .child(sharing(c, p))
-        .child(about)
+    if c.phone {
+        let active = s.active_settings_section();
+        let mut out = col().w_full().gap(12.0).child(
+            button(
+                &c.k("settings-section-picker"),
+                &format!("Settings > {} ▾", active.label()),
+                Kind::Secondary,
+                p,
+            )
+            .w_full()
+            .on_press(act(c.tid, |s: &mut AppState| {
+                s.settings_menu_open = !s.settings_menu_open;
+            })),
+        );
+        if s.settings_menu_open {
+            let mut menu = card(p).key(c.k("settings-section-menu")).gap(6.0);
+            for sec in s.settings_sections() {
+                let kind = if sec == active {
+                    Kind::Primary
+                } else {
+                    Kind::Secondary
+                };
+                menu = menu.child(
+                    button(
+                        &c.k(&format!("settings-section-{sec:?}")),
+                        sec.label(),
+                        kind,
+                        p,
+                    )
+                    .w_full()
+                    .on_press(act(c.tid, move |s: &mut AppState| {
+                        s.set_settings_section(sec)
+                    })),
+                );
+            }
+            out = out.child(menu);
+        }
+        return match active {
+            SettingsSection::Appearance => out.child(appearance),
+            SettingsSection::ShareDevice if s.can_share() => out.child(sharing(c, p)),
+            SettingsSection::ShareDevice | SettingsSection::About => out.child(about),
+        };
+    }
+    let mut out = col().w_full().gap(12.0).child(appearance);
+    if s.can_share() {
+        out = out.child(sharing(c, p));
+    }
+    out.child(about)
 }
 
 /// Sharing is automatic: a service runs for each server that has sharing on. This card shows the
-/// state and sets the folder. It has no Start or Stop button.
+/// state and sets the folder. It has no Start or Stop button (desktop only, mo-ndwqed, mo-ikbf2c).
 fn sharing(c: &Tcx, p: &Palette) -> El {
     let s = c.s;
     let shared = s.shared_with();
@@ -1555,7 +1585,7 @@ fn sharing(c: &Tcx, p: &Palette) -> El {
     };
     let mut card = card(p)
         .key(c.k("card-sharing"))
-        .child(para("Sharing", H2, p.fg))
+        .child(para("Share this device", H2, p.fg))
         .child(muted(summary, p).key(c.k("sharing-summary")));
     for server in shared {
         card = card.child(
@@ -1567,40 +1597,29 @@ fn sharing(c: &Tcx, p: &Palette) -> El {
                 .child(share_button(c, p, &server.id, Some(&s.device.name))),
         );
     }
-    if s.can_share() {
-        for (i, (name, e)) in s.share_errors().into_iter().enumerate() {
-            card = card.child(
-                para(format!("{name}: {e}"), SMALL, p.danger)
-                    .key(c.k(&format!("sharing-error-{i}"))),
-            );
-        }
+    for (i, (name, e)) in s.share_errors().into_iter().enumerate() {
+        card = card.child(
+            para(format!("{name}: {e}"), SMALL, p.danger)
+                .key(c.k(&format!("sharing-error-{i}"))),
+        );
     }
-    match s.control {
-        Control::None => {
-            card = card.child(muted(PHONE_SHARE_NOTE, p));
-        }
-        Control::Process => {
-            card = card
-                .child(muted("Shared folder", p).key(c.k("label-shared-path")))
-                .child(
-                    field(
-                        &c.k("input-shared-path"),
-                        "Shared folder",
-                        "/path/to/share",
-                        &s.shared_path,
-                        p,
-                    )
-                    .on_edit(|s: &mut AppState| &mut s.shared_path),
-                )
-                .child(
-                    row().w_full().gap(8.0).child(
-                        button(&c.k("btn-save-path"), "Save folder", Kind::Secondary, p)
-                            .on_press(act(c.tid, |s: &mut AppState| s.save_shared_path())),
-                    ),
-                );
-        }
-    }
-    card
+    card.child(muted("Shared folder", p).key(c.k("label-shared-path")))
+        .child(
+            field(
+                &c.k("input-shared-path"),
+                "Shared folder",
+                "/path/to/share",
+                &s.shared_path,
+                p,
+            )
+            .on_edit(|s: &mut AppState| &mut s.shared_path),
+        )
+        .child(
+            row().w_full().gap(8.0).child(
+                button(&c.k("btn-save-path"), "Save folder", Kind::Secondary, p)
+                    .on_press(act(c.tid, |s: &mut AppState| s.save_shared_path())),
+            ),
+        )
 }
 
 // ---- the status views of the web app ---------------------------------------------

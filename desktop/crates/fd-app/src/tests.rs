@@ -502,7 +502,7 @@ fn cleanup_item_is_ticked_and_approved_through_the_worker() {
 fn the_sharing_card_has_no_start_or_stop_and_keeps_the_folder_and_status() {
     let mut state = AppState::empty_demo();
     state.set_tab(Tab::Settings);
-    let rt = runtime(state, (700.0, 900.0));
+    let rt = runtime(state, (900.0, 900.0));
     for key in [
         "card-sharing",
         "sharing-summary",

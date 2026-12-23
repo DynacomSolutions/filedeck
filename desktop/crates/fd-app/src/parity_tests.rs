@@ -287,11 +287,7 @@ fn the_add_server_form_has_the_share_switch_off_by_default() {
     assert!(!s.server_share_local, "a new form starts with sharing off");
     let rt = run(s, (1100.0, 700.0));
     assert!(rt.find("toggle-share-local").is_some());
-    assert!(
-        texts(&rt)
-            .iter()
-            .any(|t| t == "Share this device with this server")
-    );
+    assert!(texts(&rt).iter().any(|t| t == "Share this device"));
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -2179,6 +2175,71 @@ fn on_a_phone_open_jobs_and_status_closes_the_jobs_drawer() {
     tap(&mut rt, "btn-jobs-status");
     assert!(!rt.state.jobs_open, "the drawer closed");
     assert_eq!(rt.state.tab(), Tab::Jobs);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn sharing_labels_use_share_this_device_and_invite_a_device() {
+    let home = scratch("sharing-labels");
+    let mut s = state(&home);
+    s.control = Control::Process;
+    tokened_server(&mut s, false);
+    s.set_tab(Tab::Devices);
+    let rt = run(s, (1100.0, 700.0));
+    let all = texts(&rt);
+    assert!(all.iter().any(|t| t == "Share this device"), "{all:?}");
+    assert!(all.iter().any(|t| t == "Invite a device"), "{all:?}");
+    assert!(
+        !all.iter().any(|t| t == "Share this device with this server"),
+        "{all:?}"
+    );
+    let mut s = rt.state;
+    s.open_share_panel("server-1", None);
+    let rt = run(s, (1100.0, 700.0));
+    let all = texts(&rt);
+    assert!(all.iter().any(|t| t == "Invite a device"), "{all:?}");
+    assert!(!all.iter().any(|t| t == "Share connection"), "{all:?}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn settings_platform_matrix_hides_desktop_only_items_on_mobile() {
+    let home = scratch("settings-matrix");
+    let mut desktop = state(&home);
+    desktop.control = Control::Process;
+    desktop.set_tab(Tab::Settings);
+    let rt_desktop = run(desktop, (1100.0, 700.0));
+    assert!(rt_desktop.find("card-sharing").is_some());
+    assert!(rt_desktop.find("card-about").is_some());
+    assert!(texts(&rt_desktop).iter().any(|t| t == "Share this device"));
+
+    let mut mobile = state(&home);
+    mobile.control = Control::None;
+    mobile.set_tab(Tab::Settings);
+    let rt_mobile = run(mobile, (900.0, 700.0));
+    assert!(rt_mobile.find("card-sharing").is_none());
+    assert!(rt_mobile.find("card-about").is_some());
+    assert!(!texts(&rt_mobile).iter().any(|t| t == "Share this device"));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn phone_settings_keeps_only_top_dropdown_selector() {
+    let home = scratch("phone-settings-dropdown");
+    let mut s = state(&home);
+    s.control = Control::None;
+    s.set_tab(Tab::Settings);
+    let mut rt = run(s, (390.0, 844.0));
+    assert!(rt.find("settings-section-picker").is_some());
+    assert!(rt.find("card-appearance").is_some());
+    assert!(rt.find("card-about").is_none(), "only active section renders");
+    tap(&mut rt, "settings-section-picker");
+    assert!(rt.find("settings-section-menu").is_some());
+    assert!(rt.find("settings-section-ShareDevice").is_none());
+    tap(&mut rt, "settings-section-About");
+    assert!(rt.find("settings-section-menu").is_none());
+    assert!(rt.find("card-about").is_some());
+    assert!(rt.find("card-appearance").is_none());
     let _ = std::fs::remove_dir_all(&home);
 }
 

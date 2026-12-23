@@ -64,6 +64,10 @@ impl AppState {
         if self.panel_menu.take().is_some() {
             return true;
         }
+        if self.settings_menu_open {
+            self.settings_menu_open = false;
+            return true;
+        }
         if self.confirm_remove.take().is_some() {
             return true;
         }
