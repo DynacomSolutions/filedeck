@@ -5,15 +5,56 @@
 use fd_client::format_bytes;
 use rune::{El, ScrollSpec, canvas, col, el, row, text};
 
-use crate::state::AppState;
+use crate::state::{AppState, StorageTab};
 use crate::storage::{self, Level, MODES, Mode, Paint, Slice};
 use crate::theme::{BODY, CELL, CELL_BOLD, Palette, RADIUS_BTN, SMALL};
-use crate::ui::{Kind, Tcx, button, line, para};
+use crate::ui::{Kind, Tcx, button, card, dot, line, para, pill, section_label};
+use crate::views::{disk_state_color, disk_state_label};
 
 const WHEEL: f32 = 300.0;
 
+fn storage_tabs(c: &Tcx, p: &Palette) -> El {
+    let s = c.s;
+    let h = if c.phone { 44.0 } else { 36.0 };
+    let mut r = row().key(c.k("storage-tabs")).w_full().gap(6.0);
+    for (tab, id, label) in [
+        (StorageTab::Map, "map", "Storage map"),
+        (StorageTab::Disk, "disk", "Disk pressure"),
+    ] {
+        let on = s.storage.tab == tab;
+        r = r.child(
+            row()
+                .key(c.k(&format!("storage-tab-{id}")))
+                .role("tab")
+                .label(label)
+                .grow(1.0)
+                .h(h)
+                .items_center()
+                .justify_center()
+                .radius(RADIUS_BTN)
+                .fill(if on { p.accent_tint } else { p.surface2 })
+                .border(
+                    1.0,
+                    if on {
+                        p.accent_line
+                    } else {
+                        rune::Color::TRANSPARENT
+                    },
+                )
+                .on_press(move |s: &mut AppState| s.set_storage_tab(tab))
+                .child(
+                    text(label)
+                        .font(CELL_BOLD)
+                        .color(if on { p.accent_text } else { p.fg }),
+                ),
+        );
+    }
+    r
+}
+
 fn toggle(c: &Tcx, p: &Palette) -> El {
     let s = c.s;
+    let h = if c.phone { 44.0 } else { 36.0 };
     let mut r = row().key(c.k("storage-modes")).w_full().gap(6.0);
     for mode in MODES {
         let on = s.storage.mode == mode;
@@ -23,7 +64,7 @@ fn toggle(c: &Tcx, p: &Palette) -> El {
                 .role("button")
                 .label(mode.label())
                 .grow(1.0)
-                .h(36.0)
+                .h(h)
                 .items_center()
                 .justify_center()
                 .radius(RADIUS_BTN)
@@ -59,13 +100,14 @@ fn node_selector(c: &Tcx, p: &Palette) -> El {
     {
         names.push(n.clone());
     }
+    let chip_h = if c.phone { 44.0 } else { 30.0 };
     let chip = |key: String, label: String, node: Option<String>| {
         let on = s.storage.node == node;
         row()
             .key(key)
             .role("button")
             .label(label.clone())
-            .h(30.0)
+            .h(chip_h)
             .px(10.0)
             .items_center()
             .radius(RADIUS_BTN)
@@ -161,10 +203,122 @@ pub(crate) fn centre(total: u64, shown: Option<&Slice>) -> (String, String, Stri
     }
 }
 
+fn fleet_disk_pressure(c: &Tcx, p: &Palette, result: &fd_client::groups::GroupsResult) -> El {
+    let mut list = col().key(c.k("storage-disk-pressure")).w_full().gap(8.0);
+    let mut any = false;
+    for node in &result.nodes {
+        for drive in &node.drives {
+            any = true;
+            let (pct, state_raw) = match (drive.used_bytes, drive.capacity_bytes) {
+                (Some(used), Some(cap)) if cap > 0 => {
+                    let ratio = used as f64 / cap as f64;
+                    let raw = if ratio >= 0.90 {
+                        Some("critical")
+                    } else if ratio >= 0.80 {
+                        Some("high")
+                    } else {
+                        Some("ok")
+                    };
+                    (Some(ratio * 100.0), raw)
+                }
+                _ => (None, Some("no_history")),
+            };
+            let label = disk_state_label(state_raw);
+            let color = disk_state_color(state_raw, p);
+            let title = if drive.mounts.is_empty() {
+                format!("{} · {}", node.node, drive.label())
+            } else {
+                format!("{} · {}", node.node, drive.mounts.join(", "))
+            };
+            list = list.child(
+                card(p)
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(8.0)
+                            .items_center()
+                            .child(para(title, CELL_BOLD, p.fg).grow(1.0).shrink())
+                            .child(pill(label, color, p)),
+                    )
+                    .child(para(
+                        match pct {
+                            Some(pct) => format!(
+                                "{:.0}% used · {}",
+                                pct,
+                                used_line(drive.used_bytes, drive.capacity_bytes)
+                            ),
+                            None => used_line(drive.used_bytes, drive.capacity_bytes),
+                        },
+                        SMALL,
+                        p.muted,
+                    )),
+            );
+        }
+    }
+    if !any {
+        list = list.child(para(
+            "No fleet disk pressure data reported for this view.",
+            BODY,
+            p.muted,
+        ));
+    }
+    list
+}
+
+fn storage_node_health(c: &Tcx, p: &Palette) -> Option<El> {
+    let s = c.s;
+    let id = s.storage_server()?;
+    let live = s.servers_live.get(&id)?;
+    let nodes: Vec<_> = live
+        .nodes
+        .iter()
+        .filter(|n| s.storage.node.as_deref().is_none_or(|want| want == n.name))
+        .collect();
+    if nodes.is_empty() {
+        return None;
+    }
+    let mut section = col()
+        .key(c.k("storage-node-health"))
+        .w_full()
+        .gap(8.0)
+        .child(section_label("Node health", p));
+    for n in nodes {
+        let state = if n.online { "online" } else { "offline" };
+        let detail = [n.os.as_deref(), n.version.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ");
+        section = section.child(
+            card(p).child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .items_center()
+                    .child(dot(if n.online { p.ok } else { p.danger }))
+                    .child(para(&n.name, CELL_BOLD, p.fg).grow(1.0).shrink())
+                    .child(para(
+                        if detail.is_empty() {
+                            state.to_owned()
+                        } else {
+                            format!("{state} · {detail}")
+                        },
+                        SMALL,
+                        p.muted,
+                    )),
+            ),
+        );
+    }
+    Some(section)
+}
+
 pub(crate) fn storage_body(c: &Tcx, p: &Palette) -> El {
     let s = c.s;
     let dark = p.dark;
     let mut body = col().key(c.k("view-storage")).w_full().gap(12.0);
+    body = body.child(storage_tabs(c, p));
     body = body.child(para(
         format!(
             "Storage, read and write pressure{}. Your account sees only the nodes and folders it may open.",
@@ -184,7 +338,10 @@ pub(crate) fn storage_body(c: &Tcx, p: &Palette) -> El {
                 .on_press(|s: &mut AppState| s.open_add_server()),
         );
     }
-    body = body.child(toggle(c, p)).child(node_selector(c, p));
+    if s.storage.tab == StorageTab::Map {
+        body = body.child(toggle(c, p));
+    }
+    body = body.child(node_selector(c, p));
     if s.storage.loading && s.storage.result.is_none() {
         body = body.child(para("Loading storage data…", BODY, p.muted));
     }
@@ -192,6 +349,9 @@ pub(crate) fn storage_body(c: &Tcx, p: &Palette) -> El {
         body = body.child(para(e.clone(), BODY, p.muted).key(c.k("storage-message")));
     }
     let Some(result) = &s.storage.result else {
+        if let Some(health) = storage_node_health(c, p) {
+            body = body.child(health);
+        }
         return body;
     };
     if !result.unavailable.is_empty() {
@@ -200,6 +360,13 @@ pub(crate) fn storage_body(c: &Tcx, p: &Palette) -> El {
             CELL,
             p.muted,
         ));
+    }
+    if s.storage.tab == StorageTab::Disk {
+        body = body.child(fleet_disk_pressure(c, p, result));
+        if let Some(health) = storage_node_health(c, p) {
+            body = body.child(health);
+        }
+        return body;
     }
     let (total, slices) = storage::slices(&result.nodes);
     let marked: Vec<&Slice> = slices.iter().filter(|x| x.bytes > 0).collect();
@@ -271,7 +438,7 @@ pub(crate) fn storage_body(c: &Tcx, p: &Palette) -> El {
                 .role("button")
                 .label(x.description.clone())
                 .w_full()
-                .h(28.0)
+                .min_h(if c.phone { 44.0 } else { 28.0 })
                 .pl(indent)
                 .gap(8.0)
                 .items_center()
@@ -290,6 +457,9 @@ pub(crate) fn storage_body(c: &Tcx, p: &Palette) -> El {
     body = body.child(legend);
     if let Some(f) = focus {
         body = body.child(detail(c, f, p));
+    }
+    if let Some(health) = storage_node_health(c, p) {
+        body = body.child(health);
     }
     body
 }
@@ -339,8 +509,10 @@ pub(crate) fn groups_failure_text(e: &fd_client::ClientError) -> String {
         ClientError::Status { status: 403, .. } => {
             "Your account may not read storage totals on this hub.".to_owned()
         }
-        // an older hub: no route, or a page that is not JSON
-        ClientError::Status { status: 404, .. } | ClientError::Json(_) => {
+        // an older hub: no route, or a page that is not JSON (even with an auth token)
+        ClientError::Status { status: 404, .. }
+        | ClientError::Json(_)
+        | ClientError::AuthenticatedDecode => {
             "This hub does not provide grouped storage data yet.".to_owned()
         }
         _ => "This hub could not provide grouped storage data.".to_owned(),

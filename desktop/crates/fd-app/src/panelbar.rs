@@ -5,7 +5,9 @@
 //! on the right. The menus that these buttons open also live here.
 
 use rune::tok::motion;
-use rune::{Align, Color, Cx, Drag, El, Phase, Tx, col, edit_access, el, row, text, text_input};
+use rune::{
+    Align, Color, Cx, Drag, El, Phase, ScrollSpec, Tx, col, edit_access, el, row, text, text_input,
+};
 
 use crate::icons::{self, glyph};
 use crate::local_fs;
@@ -322,7 +324,7 @@ fn title(c: &Tcx, kind: Tab, p: &Palette) -> El {
         .child(line(
             match kind {
                 Tab::AddServer => "Add Server",
-                Tab::Pressure => "Disk pressure",
+                Tab::Pressure => "Live disks",
                 other => other.label(),
             },
             H2,
@@ -691,6 +693,7 @@ pub(crate) fn menu_overlay(
         0.0
     };
     let size = if phone { TOUCH - 4.0 } else { TOOL_H };
+    let item_h = if phone { 44.0 } else { 36.0 };
     let card_w = (rect[2] - 16.0).clamp(MENU_MIN_W, MENU_W);
     let mut menu = col()
         .key(format!("menu-{panel}"))
@@ -699,7 +702,8 @@ pub(crate) fn menu_overlay(
         .padding(4.0)
         .radius(RADIUS)
         .fill(p.surface2)
-        .border(1.0, p.border_strong);
+        .border(1.0, p.border_strong)
+        .scroll(ScrollSpec::default());
     let x = match kind {
         PanelMenu::New => 8.0,
         PanelMenu::View => 8.0 + size + 18.0,
@@ -732,20 +736,24 @@ pub(crate) fn menu_overlay(
             for k in Tab::ALL
                 .into_iter()
                 .filter(|k| *k != Tab::Settings)
-                .filter(|k| !(Tab::VIEW_ORDER.contains(k) && open.contains(k)))
+                .filter(|k| {
+                    !(matches!(k, Tab::Storage | Tab::Jobs | Tab::Nodes | Tab::Events)
+                        && open.contains(k))
+                })
             {
                 menu = menu.child(
                     item(
                         format!("add-{panel}-{}", k.key()),
                         match k {
                             Tab::Browse => "Files",
-                            Tab::Pressure => "Disk pressure",
+                            Tab::Pressure => "Live disks",
                             other => other.label(),
                         },
                         nav_icon(k),
                         false,
                         p,
                     )
+                    .h(item_h)
                     .on_press(move |s: &mut AppState| s.open_panel(panel, k)),
                 );
             }
@@ -757,13 +765,12 @@ pub(crate) fn menu_overlay(
                 ("view-sort-modified", "Sort by modified", SortKey::Modified),
             ] {
                 menu = menu.child(
-                    item(key.to_owned(), label, &icons::LIST, v.sort == to, p).on_press(act(
-                        tid,
-                        move |s: &mut AppState| {
+                    item(key.to_owned(), label, &icons::LIST, v.sort == to, p)
+                        .h(item_h)
+                        .on_press(act(tid, move |s: &mut AppState| {
                             s.sort_by(to);
                             s.panel_menu = None;
-                        },
-                    )),
+                        })),
                 );
             }
             menu = menu.child(
@@ -774,6 +781,7 @@ pub(crate) fn menu_overlay(
                     v.show_hidden,
                     p,
                 )
+                .h(item_h)
                 .on_press(act(tid, |s: &mut AppState| {
                     s.toggle_hidden();
                     s.panel_menu = None;
@@ -790,6 +798,7 @@ pub(crate) fn menu_overlay(
                         false,
                         p,
                     )
+                    .h(item_h)
                     .on_press(move |s: &mut AppState| {
                         s.panel_menu = None;
                         s.pop_out(tid);
@@ -805,6 +814,7 @@ pub(crate) fn menu_overlay(
                         false,
                         p,
                     )
+                    .h(item_h)
                     .on_press(act(tid, |s: &mut AppState| {
                         s.panel_menu = None;
                         s.refresh();
@@ -818,6 +828,7 @@ pub(crate) fn menu_overlay(
                         false,
                         p,
                     )
+                    .h(item_h)
                     .on_press(move |s: &mut AppState| {
                         s.panel_menu = None;
                         s.split_panel(panel);
@@ -834,6 +845,7 @@ pub(crate) fn menu_overlay(
                     *here.0 == Some(Source::Local),
                     p,
                 )
+                .h(item_h)
                 .on_press(act(tid, |s: &mut AppState| {
                     s.panel_menu = None;
                     let home = s.local_home.clone();
@@ -856,6 +868,7 @@ pub(crate) fn menu_overlay(
                             on,
                             p,
                         )
+                        .h(item_h)
                         .on_press(act(tid, move |s: &mut AppState| {
                             s.panel_menu = None;
                             s.open_node(&sid, &name);
@@ -865,7 +878,22 @@ pub(crate) fn menu_overlay(
             }
         }
     }
-    // the card stays inside its panel, also on a phone and in a narrow split panel
+    // Keep the menu card inside its panel and window bounds on resize, scrolling only the list
+    // when taller than available space (mo-phk571).
+    let win_h = s.geometry().window[3];
     let x = x.min(rect[2] - card_w - MENU_EDGE).max(MENU_EDGE);
-    Some(menu.absolute(rect[0] + x, rect[1] + top))
+    let abs_y = rect[1] + top;
+    let (y, max_h) = if win_h > 0.0 {
+        let below = (win_h - abs_y - MENU_EDGE).max(0.0);
+        if below < 160.0 && abs_y > below {
+            let max_h = (abs_y - MENU_EDGE).max(120.0);
+            let y = (win_h - max_h - MENU_EDGE).max(MENU_EDGE);
+            (y, max_h)
+        } else {
+            (abs_y, below.max(120.0))
+        }
+    } else {
+        (abs_y, 360.0)
+    };
+    Some(menu.max_h(max_h).absolute(rect[0] + x, y))
 }

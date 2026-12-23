@@ -360,12 +360,13 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             0.0
         };
         let files_w = (window_width - sidebar::width(s, window_width) - jobs_w).max(0.0);
+        let avail_w = (window_width - sidebar::width(s, window_width)).max(0.0);
         let work = col()
             .grow(1.0)
             .min_w(0.0)
             .h_full()
             .pb(bottom.max(keyboard))
-            .child(header(s, &p, top));
+            .child(header(s, &p, top, avail_w));
         let work = with_update_banner(work, s, &p).child(
             row()
                 .grow(1.0)
@@ -530,21 +531,33 @@ pub(crate) fn tab_title(s: &AppState, tab: TabId, kind: Tab) -> String {
 // ---- the header --------------------------------------------------------------
 
 /// A raised `--surface-2` pill of the header: an icon and a bold label.
-fn pill_btn(key: &str, label: &str, mark: &'static Icon, on: bool, p: &Palette) -> El {
-    row()
+/// At narrower desktop widths (`compact`, mo-ek2sys), hides the label so every command stays in reach.
+fn pill_btn(
+    key: &str,
+    label: &str,
+    mark: &'static Icon,
+    on: bool,
+    compact: bool,
+    p: &Palette,
+) -> El {
+    let mut b = row()
         .key(key)
         .role("button")
         .label(label)
         .h(HEADER_BTN_H)
-        .px(12.0)
+        .px(if compact { 10.0 } else { 12.0 })
         .gap(8.0)
         .items_center()
+        .justify_center()
         .radius(RADIUS_BTN)
         .fill(if on { p.accent_tint } else { p.surface2 })
         .hover_fill(if on { p.accent_tint } else { p.surface3 })
         .motion(motion::SNAPPY)
-        .child(glyph(mark, 16.0, if on { p.accent_text } else { p.fg }))
-        .child(text(label).font(CELL_BOLD).color(p.fg))
+        .child(glyph(mark, 16.0, if on { p.accent_text } else { p.fg }));
+    if !compact {
+        b = b.child(text(label).font(CELL_BOLD).color(p.fg));
+    }
+    b
 }
 
 /// The selection part of the header: "No selection", or the selected name with a way to clear.
@@ -590,12 +603,12 @@ fn selection(s: &AppState, p: &Palette) -> El {
     }
 }
 
-fn header(s: &AppState, p: &Palette, top: f32) -> El {
+fn header(s: &AppState, p: &Palette, top: f32, avail_w: f32) -> El {
     let kind = s.tab();
+    let compact = avail_w > 0.0 && avail_w < 680.0;
     let mut bar = row()
-        .key("header")
         .w_full()
-        .h(HEADER_H)
+        .h(HEADER_H - 1.0)
         .px(16.0)
         .pl(44.0)
         .gap(8.0)
@@ -608,6 +621,7 @@ fn header(s: &AppState, p: &Palette, top: f32) -> El {
                 "Compare panels",
                 &icons::COMPARE,
                 s.compare,
+                compact,
                 p,
             )
             .on_press(|s: &mut AppState| s.toggle_compare()),
@@ -620,29 +634,38 @@ fn header(s: &AppState, p: &Palette, top: f32) -> El {
                 "Servers",
                 &icons::SERVER,
                 matches!(kind, Tab::Devices | Tab::AddServer),
+                compact,
                 p,
             )
             .on_press(|s: &mut AppState| s.set_tab(Tab::Devices)),
         )
-        .child(jobs_btn(s, p));
-    col()
-        .w_full()
-        .fill(p.surface)
-        .pt(top)
-        .child(bar)
-        .child(el().w_full().h(1.0).fill(p.border))
+        .child(jobs_btn(s, p, compact));
+    col().w_full().fill(p.surface).pt(top).child(
+        col()
+            .key("header")
+            .w_full()
+            .child(bar)
+            .child(el().w_full().h(1.0).fill(p.border)),
+    )
 }
 
 /// The Jobs button. It shows the activity of the fetches that run.
-fn jobs_btn(s: &AppState, p: &Palette) -> El {
+fn jobs_btn(s: &AppState, p: &Palette, compact: bool) -> El {
     let running = s.running_jobs();
     let label = if running > 0 {
         format!("Jobs {running}")
     } else {
         "Jobs".to_owned()
     };
-    pill_btn("hdr-jobs", &label, &icons::ACTIVITY, s.jobs_open, p)
-        .on_press(|s: &mut AppState| s.jobs_open = !s.jobs_open)
+    pill_btn(
+        "hdr-jobs",
+        &label,
+        &icons::ACTIVITY,
+        s.jobs_open,
+        compact,
+        p,
+    )
+    .on_press(|s: &mut AppState| s.jobs_open = !s.jobs_open)
 }
 
 /// The panel that the Jobs button opens: the web `aside.jobs-panel`, 20 rem wide on the right
@@ -700,7 +723,24 @@ fn jobs_panel(s: &AppState, p: &Palette, wide: bool) -> El {
                         s.open_view(Tab::Jobs);
                     }),
                 )
-                .child(para(body, CELL, p.muted)),
+                .child(para(body, CELL, p.muted))
+                .child(el().w_full().h(1.0).fill(p.border))
+                .child(section_label("Live events", p))
+                .child(
+                    button("btn-jobs-events", "Open live events", Kind::Secondary, p).on_press(
+                        move |s: &mut AppState| {
+                            if !wide {
+                                s.jobs_open = false;
+                            }
+                            s.open_view(Tab::Events);
+                        },
+                    ),
+                )
+                .child(para(
+                    "The live event stream is not connected in this app yet.",
+                    SMALL,
+                    p.muted,
+                )),
         );
     if !wide {
         panel.w_full()
@@ -792,7 +832,7 @@ fn top_bar(s: &AppState, p: &Palette, top: f32) -> El {
 /// The label of a panel in the strip of a phone: its number and what it shows.
 fn panel_label(s: &AppState, n: usize, tab: &TabEntry) -> String {
     let name = match tab.kind {
-        Tab::Pressure => "Disk pressure".to_owned(),
+        Tab::Pressure => "Live disks".to_owned(),
         Tab::Browse | Tab::Cleanup => tab_title(s, tab.id, Tab::Browse),
         other => other.label().to_owned(),
     };

@@ -77,10 +77,12 @@ pub(crate) fn banner(s: &AppState, p: &Palette) -> Option<El> {
     let mut strip = row()
         .key("update-banner")
         .w_full()
+        .min_w(0.0)
         .min_h(TOOL_H + 12.0)
         .px(12.0)
         .py(6.0)
         .gap(10.0)
+        .wrap()
         .items_center()
         .radius(RADIUS_BTN)
         .fill(fill)
@@ -91,8 +93,12 @@ pub(crate) fn banner(s: &AppState, p: &Palette) -> Option<El> {
             glyph(&icons::DOWNLOAD, 16.0, tint)
         })
         .child(para(message, CELL, p.fg).grow(1.0).shrink());
-    for b in buttons {
-        strip = strip.child(b);
+    if !buttons.is_empty() {
+        let mut actions = row().gap(8.0).wrap().items_center();
+        for b in buttons {
+            actions = actions.child(b);
+        }
+        strip = strip.child(actions);
     }
     Some(
         col()

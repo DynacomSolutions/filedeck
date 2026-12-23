@@ -287,11 +287,7 @@ fn the_add_server_form_has_the_share_switch_off_by_default() {
     assert!(!s.server_share_local, "a new form starts with sharing off");
     let rt = run(s, (1100.0, 700.0));
     assert!(rt.find("toggle-share-local").is_some());
-    assert!(
-        texts(&rt)
-            .iter()
-            .any(|t| t == "Share this device with this server")
-    );
+    assert!(texts(&rt).iter().any(|t| t == "Share this device"));
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -314,10 +310,6 @@ fn the_sidebar_lists_this_device_and_every_server_with_its_nodes() {
         "tree-node-server-1-node-b",
         "btn-add-server-side",
         "tab-storage",
-        "tab-jobs",
-        "tab-pressure",
-        "tab-nodes",
-        "tab-events",
         "tree-trash",
         "tab-settings",
     ] {
@@ -643,7 +635,7 @@ fn a_phone_has_a_top_bar_a_drawer_and_no_bottom_bar() {
             "Storage",
             "Folder sizes",
             "Job status",
-            "Disk pressure",
+            "Live disks",
             "Node health",
             "Live events",
             "Cleanup",
@@ -655,15 +647,7 @@ fn a_phone_has_a_top_bar_a_drawer_and_no_bottom_bar() {
     tap(&mut rt, "btn-drawer");
     assert!(rt.state.drawer_open);
     assert!(rt.find("drawer").is_some());
-    for key in [
-        "tab-storage",
-        "tab-jobs",
-        "tab-pressure",
-        "tab-nodes",
-        "tab-events",
-        "tab-settings",
-        "theme-dark",
-    ] {
+    for key in ["tab-storage", "tab-settings", "theme-dark"] {
         assert!(rt.find(key).is_some(), "{key} missing from the drawer");
     }
     // a press on the dimmed page, right of the drawer, closes it
@@ -1967,9 +1951,6 @@ fn web_views() -> Vec<(String, String)> {
 #[test]
 fn the_view_buttons_have_the_order_and_names_of_the_web_app() {
     let web = web_views();
-    // The web app now has the Storage button only (Disk pressure is a tab of it; Jobs and Live events open from the header). The desktop
-    // follows in another task: until then its first button must match the web one. This check is weaker on purpose: board row 308 owns
-    // making it strict again (an exact match of the desktop and web buttons).
     assert_eq!(web.len(), 1, "{web:?}");
     let desktop: Vec<(String, String)> = Tab::VIEW_ORDER
         .iter()
@@ -1989,7 +1970,32 @@ fn the_view_buttons_have_the_order_and_names_of_the_web_app() {
         .to_owned()
     };
     let web: Vec<(String, String)> = web.into_iter().map(|(k, t)| (web_kind(&k), t)).collect();
-    assert_eq!(desktop.get(..web.len()), Some(web.as_slice()));
+    assert_eq!(desktop, web);
+}
+
+#[test]
+fn sidebar_brand_and_main_header_join_seamlessly() {
+    let home = scratch("seam-join");
+    let rt = run(state(&home), (1280.0, 800.0));
+    let brand = rect(&rt, "brand");
+    let hdr = rect(&rt, "header");
+    assert_eq!(
+        brand[1] + brand[3] + 1.0,
+        hdr[1] + hdr[3],
+        "brand ({brand:?}) + 1px rule and header ({hdr:?}) bottom borders must align"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn disk_state_labels_use_critical_low_space_ok_and_no_history() {
+    use crate::views::disk_state_label;
+    assert_eq!(disk_state_label(Some("critical")), "Critical");
+    assert_eq!(disk_state_label(Some("high")), "Low space");
+    assert_eq!(disk_state_label(Some("reserve")), "Low space");
+    assert_eq!(disk_state_label(Some("ok")), "OK");
+    assert_eq!(disk_state_label(None), "OK");
+    assert_eq!(disk_state_label(Some("no_history")), "No history");
 }
 
 #[test]
@@ -2041,7 +2047,7 @@ fn a_view_button_opens_a_panel_beside_the_active_one_and_a_second_press_focuses_
     s.set_tab(Tab::Browse);
     let mut rt = run(s, (1280.0, 800.0));
     let first = rt.state.ws.focus;
-    tap(&mut rt, "tab-jobs");
+    tap(&mut rt, "tab-storage");
     assert_eq!(
         rt.state.ws.panels.len(),
         2,
@@ -2055,7 +2061,7 @@ fn a_view_button_opens_a_panel_beside_the_active_one_and_a_second_press_focuses_
             .map(|t| t.kind),
         Some(Tab::Browse)
     );
-    assert_eq!(rt.state.tab(), Tab::Jobs);
+    assert_eq!(rt.state.tab(), Tab::Storage);
     rt.frame(1.0 / 60.0);
     let new_panel = rt.state.ws.focus;
     let old = rect(&rt, &format!("panel-{first}"));
@@ -2067,9 +2073,9 @@ fn a_view_button_opens_a_panel_beside_the_active_one_and_a_second_press_focuses_
     );
     // press Browse's panel then the button again: no third panel
     rt.state.ws.focus_panel(first);
-    tap(&mut rt, "tab-jobs");
+    tap(&mut rt, "tab-storage");
     assert_eq!(rt.state.ws.panels.len(), 2);
-    assert_eq!(rt.state.tab(), Tab::Jobs);
+    assert_eq!(rt.state.tab(), Tab::Storage);
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -2165,6 +2171,138 @@ fn on_a_phone_open_jobs_and_status_closes_the_jobs_drawer() {
     tap(&mut rt, "btn-jobs-status");
     assert!(!rt.state.jobs_open, "the drawer closed");
     assert_eq!(rt.state.tab(), Tab::Jobs);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn sharing_labels_use_share_this_device_and_invite_a_device() {
+    let home = scratch("sharing-labels");
+    let mut s = state(&home);
+    s.control = Control::Process;
+    tokened_server(&mut s, false);
+    s.set_tab(Tab::Devices);
+    let rt = run(s, (1100.0, 700.0));
+    let all = texts(&rt);
+    assert!(all.iter().any(|t| t == "Share this device"), "{all:?}");
+    assert!(all.iter().any(|t| t == "Invite a device"), "{all:?}");
+    assert!(
+        !all.iter()
+            .any(|t| t == "Share this device with this server"),
+        "{all:?}"
+    );
+    let mut s = rt.state;
+    s.open_share_panel("server-1", None);
+    let rt = run(s, (1100.0, 700.0));
+    let all = texts(&rt);
+    assert!(all.iter().any(|t| t == "Invite a device"), "{all:?}");
+    assert!(!all.iter().any(|t| t == "Share connection"), "{all:?}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn settings_platform_matrix_hides_desktop_only_items_on_mobile() {
+    let home = scratch("settings-matrix");
+    let mut desktop = state(&home);
+    desktop.control = Control::Process;
+    desktop.set_tab(Tab::Settings);
+    let rt_desktop = run(desktop, (1100.0, 700.0));
+    assert!(rt_desktop.find("card-sharing").is_some());
+    assert!(rt_desktop.find("card-about").is_some());
+    assert!(texts(&rt_desktop).iter().any(|t| t == "Share this device"));
+
+    let mut mobile = state(&home);
+    mobile.control = Control::None;
+    mobile.set_tab(Tab::Settings);
+    let rt_mobile = run(mobile, (900.0, 700.0));
+    assert!(rt_mobile.find("card-sharing").is_none());
+    assert!(rt_mobile.find("card-about").is_some());
+    assert!(!texts(&rt_mobile).iter().any(|t| t == "Share this device"));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn phone_settings_keeps_only_top_dropdown_selector() {
+    let home = scratch("phone-settings-dropdown");
+    let mut s = state(&home);
+    s.control = Control::None;
+    s.set_tab(Tab::Settings);
+    let mut rt = run(s, (390.0, 844.0));
+    assert!(rt.find("settings-section-picker").is_some());
+    assert!(rt.find("card-appearance").is_some());
+    assert!(
+        rt.find("card-about").is_none(),
+        "only active section renders"
+    );
+    tap(&mut rt, "settings-section-picker");
+    assert!(rt.find("settings-section-menu").is_some());
+    assert!(rt.find("settings-section-ShareDevice").is_none());
+    tap(&mut rt, "settings-section-About");
+    assert!(rt.find("settings-section-menu").is_none());
+    assert!(rt.find("card-about").is_some());
+    assert!(rt.find("card-appearance").is_none());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn narrow_desktop_header_hides_button_words_so_commands_stay_in_reach() {
+    let home = scratch("narrow-hdr");
+    let s = state(&home);
+    let rt = run(s, (820.0, 700.0));
+    let hdr = rect(&rt, "header");
+    let srv = rect(&rt, "hdr-servers");
+    let jobs = rect(&rt, "hdr-jobs");
+    assert!(srv[0] + srv[2] <= hdr[0] + hdr[2] + 1.0);
+    assert!(jobs[0] + jobs[2] <= hdr[0] + hdr[2] + 1.0);
+    assert!(srv[2] < 60.0, "compact servers button hides word: {srv:?}");
+    assert!(jobs[2] < 60.0, "compact jobs button hides word: {jobs:?}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn phone_dropdown_menu_uses_44px_rows_and_stays_inside_window() {
+    let home = scratch("menu-phone-bounds");
+    let mut s = state(&home);
+    s.control = Control::None;
+    let first = s.ws.panel_order()[0];
+    s.panel_menu = Some((first, crate::state::PanelMenu::New));
+    let rt = run(s, (390.0, 500.0));
+    let menu = rect(&rt, &format!("menu-{first}"));
+    assert!(menu[1] >= 0.0 && menu[1] + menu[3] <= 500.0, "{menu:?}");
+    let item = rect(&rt, &format!("add-{first}-tab-jobs"));
+    assert!(item[3] >= 44.0, "phone dropdown row >= 44px: {item:?}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn tab_body_scroller_is_keyed_per_tab_kind() {
+    let home = scratch("tab-scroll-key");
+    let mut s = state(&home);
+    s.set_tab(Tab::Jobs);
+    let rt_jobs = run(s, (1100.0, 700.0));
+    assert!(rt_jobs.find("tab-scroll-Jobs").is_some());
+    let mut s = rt_jobs.state;
+    s.set_tab(Tab::Settings);
+    let rt_settings = run(s, (1100.0, 700.0));
+    assert!(rt_settings.find("tab-scroll-Settings").is_some());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn phone_compare_wraps_long_file_names_without_clipping() {
+    let home = scratch("phone-compare-wrap");
+    let long_name =
+        "very-long-backup-archive-filename-that-should-wrap-cleanly-on-a-phone-screen.tar.zst";
+    let _ = std::fs::write(home.join(long_name), "x");
+    let mut s = state(&home);
+    s.control = Control::None;
+    s.compare = true;
+    let rt = run(s, (360.0, 740.0));
+    let key = format!("entry-{}", home.join(long_name).display());
+    let row = rect(&rt, &key);
+    assert!(
+        row[3] > crate::theme::TOUCH,
+        "wrapped compare row grows taller than single line: {row:?}"
+    );
     let _ = std::fs::remove_dir_all(&home);
 }
 

@@ -74,6 +74,7 @@ pub enum Job {
         backend: Arc<dyn Backend>,
         server: String,
         node: Option<String>,
+        request_id: u64,
     },
     Cleanup {
         backend: Arc<dyn Backend>,
@@ -117,10 +118,11 @@ pub enum Payload {
     List(Ticket, Result<Vec<FsEntry>, ClientError>),
     Du(Ticket, Result<Vec<DuEntry>, ClientError>),
     Pressure(Ticket, Result<DiskPressureSnapshot, ClientError>),
-    /// The groups of a hub: the server id, the node asked for, the answer.
+    /// The groups of a hub: the server id, the node asked for, the request id, the answer.
     Groups(
         String,
         Option<String>,
+        u64,
         Result<fd_client::groups::GroupsResult, ClientError>,
     ),
     Cleanup(Ticket, Result<Vec<CleanupGroup>, ClientError>),
@@ -213,9 +215,10 @@ pub fn execute_into(req: Request, sink: &mut dyn FnMut(Response)) {
             backend,
             server,
             node,
+            request_id,
         } => {
             let r = backend.groups(node.as_deref());
-            give(Payload::Groups(server, node, r));
+            give(Payload::Groups(server, node, request_id, r));
         }
         Job::Cleanup { backend, ticket } => {
             let r = backend.cleanup_candidates(&ticket.node);

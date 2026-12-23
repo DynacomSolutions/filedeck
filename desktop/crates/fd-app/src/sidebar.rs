@@ -504,7 +504,8 @@ fn side_share(p: &Palette, h: f32, server: &str, node: Option<&str>) -> El {
     let key = format!("side-share-{server}-{}", node.unwrap_or_default());
     let server = server.to_owned();
     let node = node.map(str::to_owned);
-    button(&key, "Share", Kind::Secondary, p)
+    button(&key, "Invite", Kind::Secondary, p)
+        .label("Invite a device")
         .h(h)
         .px(10.0)
         .on_press(move |s: &mut AppState| s.open_share_panel(&server, node.as_deref()))

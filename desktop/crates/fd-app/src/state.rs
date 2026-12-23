@@ -81,13 +81,7 @@ impl Tab {
 
     /// The view buttons of the sidebar, in the order of the web `VIEW_ORDER`
     /// (web/src/ViewPanel.tsx). A test reads that constant and compares.
-    pub const VIEW_ORDER: [Tab; 5] = [
-        Tab::Storage,
-        Tab::Jobs,
-        Tab::Pressure,
-        Tab::Nodes,
-        Tab::Events,
-    ];
+    pub const VIEW_ORDER: [Tab; 1] = [Tab::Storage];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -95,7 +89,7 @@ impl Tab {
             Tab::Browse => "Browse",
             Tab::Sizes => "Folder sizes",
             Tab::Storage => "Storage",
-            Tab::Pressure => "Disk pressure",
+            Tab::Pressure => "Live disks",
             Tab::Cleanup => "Cleanup",
             Tab::Jobs => "Job status",
             Tab::Nodes => "Node health",
@@ -143,6 +137,25 @@ pub enum Source {
     Local,
     /// A saved remote server, by id.
     Server(String),
+}
+
+/// Which section of Settings is shown on a phone viewport (mo-3wghse).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SettingsSection {
+    #[default]
+    Appearance,
+    ShareDevice,
+    About,
+}
+
+impl SettingsSection {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance",
+            Self::ShareDevice => "Share this device",
+            Self::About => "About",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -245,10 +258,19 @@ pub struct ViewData {
     walk_cancel: Option<Arc<AtomicBool>>,
 }
 
+/// The two sub-tabs of the Storage view, matching the web `STORAGE_TABS`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StorageTab {
+    #[default]
+    Map,
+    Disk,
+}
+
 /// The Storage view of the web app: the mode, the node and the slice that are picked, and the
 /// answer of the server (web `StorageView` and `useSWR` of `/api/groups`).
 #[derive(Debug, Clone, Default)]
 pub struct StorageState {
+    pub tab: StorageTab,
     pub mode: crate::storage::Mode,
     /// The node of the selector. `None` is "All nodes".
     pub node: Option<String>,
@@ -263,6 +285,8 @@ pub struct StorageState {
     pub loaded_for: Option<Option<String>>,
     /// When the last request went out.
     pub fetched_at: Option<Instant>,
+    /// Monotonic id for the latest `/api/groups` request so late replies are dropped.
+    pub request_id: u64,
 }
 
 /// What the sidebar knows of one saved server: its connection and its nodes.
@@ -480,6 +504,10 @@ pub struct AppState {
     pub mac_titlebar: bool,
     /// The phone drawer that holds the device and server tree.
     pub drawer_open: bool,
+    /// Active section in phone Settings dropdown (mo-3wghse).
+    pub(crate) settings_section: SettingsSection,
+    /// True when the phone Settings section dropdown is open.
+    pub(crate) settings_menu_open: bool,
     /// The in-app update of the desktop app.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub update: UpdateModel,
@@ -622,6 +650,8 @@ impl AppState {
             quick_roots: Vec::new(),
             mac_titlebar: cfg!(target_os = "macos"),
             drawer_open: false,
+            settings_section: SettingsSection::Appearance,
+            settings_menu_open: false,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             update: UpdateModel::default(),
         };
@@ -921,9 +951,12 @@ impl AppState {
                 self.apply_server_nodes(&id, r);
                 return;
             }
-            Payload::Groups(server, node, r) => {
+            Payload::Groups(server, node, request_id, r) => {
                 let st = &mut self.storage;
-                if st.server.as_deref() != Some(server.as_str()) || st.node != node {
+                if request_id != st.request_id
+                    || st.server.as_deref() != Some(server.as_str())
+                    || st.node != node
+                {
                     return;
                 }
                 st.loading = false;
@@ -1364,16 +1397,16 @@ impl AppState {
         self.send(tab, Job::Nodes { backend });
     }
 
-    /// Asks a saved server for its nodes, for the sidebar. No tab is involved.
     /// The server that the Storage view reads: the first saved server.
     pub fn storage_server(&self) -> Option<String> {
         self.config.servers.first().map(|s| s.id.clone())
     }
 
     /// Asks the server for the groups of the picked node, when the Storage view has not got them.
-    pub fn ensure_storage(&mut self) {
+    /// Returns `true` only when a request actually went out.
+    pub fn ensure_storage(&mut self) -> bool {
         let Some(id) = self.storage_server() else {
-            return;
+            return false;
         };
         let want = self.storage.node.clone();
         let st = &self.storage;
@@ -1382,15 +1415,23 @@ impl AppState {
                 && st.loaded_for.as_ref() == Some(&want)
                 && st.error.is_none())
         {
-            return;
+            return false;
         }
         let Some(endpoint) = self.endpoint_of(&Source::Server(id.clone())) else {
-            return;
+            return false;
         };
         let backend = (self.connector)(&endpoint);
+        if self.storage.server.as_deref() != Some(id.as_str()) {
+            self.storage.result = None;
+            self.storage.selected = None;
+            self.storage.error = None;
+            self.storage.loaded_for = None;
+        }
         self.storage.server = Some(id.clone());
         self.storage.loading = true;
         self.storage.fetched_at = Some(Instant::now());
+        self.storage.request_id = self.storage.request_id.wrapping_add(1);
+        let request_id = self.storage.request_id;
         let tab = self.cur_id();
         self.send(
             tab,
@@ -1398,31 +1439,44 @@ impl AppState {
                 backend,
                 server: id,
                 node: want,
+                request_id,
             },
         );
+        true
     }
 
     /// Asks the server again. The old answer stays on screen until the new one comes.
-    pub fn refresh_storage(&mut self) {
+    /// Returns `true` only when a request actually went out.
+    pub fn refresh_storage(&mut self) -> bool {
         self.storage.loaded_for = None;
-        self.ensure_storage();
+        self.ensure_storage()
     }
 
-    /// The web asks again every 60 s. The 10 s step while a group is first sized waits for the third PR.
-    pub fn poll_storage(&mut self) -> bool {
-        let shown = self
-            .ws
+    fn storage_tab_shown(&self) -> bool {
+        self.ws
             .panels
             .iter()
-            .any(|p| p.active_tab().is_some_and(|t| t.kind == Tab::Storage));
+            .any(|p| p.active_tab().is_some_and(|t| t.kind == Tab::Storage))
+    }
+
+    /// When to wake an idle window so the 60 s Storage refresh fires on mobile too.
+    pub(crate) fn storage_wake_after(&self) -> Option<Duration> {
+        if !self.storage_tab_shown() || self.storage.loading || self.storage_server().is_none() {
+            return None;
+        }
+        let at = self.storage.fetched_at?;
+        Some(STORAGE_EVERY.saturating_sub(at.elapsed()))
+    }
+
+    /// The web asks again every 60 s. Returns `true` only when a request actually went out.
+    pub fn poll_storage(&mut self) -> bool {
         let Some(at) = self.storage.fetched_at else {
             return false;
         };
-        if !shown || self.storage.loading || at.elapsed() < STORAGE_EVERY {
+        if !self.storage_tab_shown() || self.storage.loading || at.elapsed() < STORAGE_EVERY {
             return false;
         }
-        self.refresh_storage();
-        true
+        self.refresh_storage()
     }
 
     /// Picks the node of the Storage selector, and asks the server again.
@@ -1434,6 +1488,7 @@ impl AppState {
         // the data of the old node must not show under the new node
         self.storage.result = None;
         self.storage.loaded_for = None;
+        self.storage.request_id = self.storage.request_id.wrapping_add(1);
         self.ensure_storage();
     }
 
@@ -1441,6 +1496,11 @@ impl AppState {
         self.storage.mode = mode;
     }
 
+    pub fn set_storage_tab(&mut self, tab: StorageTab) {
+        self.storage.tab = tab;
+    }
+
+    /// Asks a saved server for its nodes, for the sidebar. No tab is involved.
     pub fn fetch_server_nodes(&mut self, id: &str) {
         let Some(endpoint) = self.endpoint_of(&Source::Server(id.to_owned())) else {
             return;
@@ -1938,6 +1998,30 @@ impl AppState {
         !cfg!(any(target_os = "android", target_os = "ios")) && !self.is_mobile()
     }
 
+    /// Settings sections applicable on this platform (mo-ikbf2c, mo-3wghse).
+    pub fn settings_sections(&self) -> Vec<SettingsSection> {
+        let mut out = vec![SettingsSection::Appearance];
+        if self.can_share() {
+            out.push(SettingsSection::ShareDevice);
+        }
+        out.push(SettingsSection::About);
+        out
+    }
+
+    /// Active settings section, falling back to Appearance if ShareDevice is not applicable.
+    pub fn active_settings_section(&self) -> SettingsSection {
+        if self.settings_section == SettingsSection::ShareDevice && !self.can_share() {
+            SettingsSection::Appearance
+        } else {
+            self.settings_section
+        }
+    }
+
+    pub fn set_settings_section(&mut self, section: SettingsSection) {
+        self.settings_section = section;
+        self.settings_menu_open = false;
+    }
+
     /// What the pill of this device shows. It follows the services that really run.
     pub fn sharing_state(&self) -> SharingState {
         if self.can_share() && !self.shared_with().is_empty() {
@@ -2399,6 +2483,16 @@ impl AppState {
         self.agent_edits.remove(id);
         if self.config.active_server.as_deref() == Some(id) {
             self.config.active_server = None;
+        }
+        if self.storage.server.as_deref() == Some(id) {
+            self.storage.server = None;
+            self.storage.result = None;
+            self.storage.selected = None;
+            self.storage.error = None;
+            self.storage.loading = false;
+            self.storage.loaded_for = None;
+            self.storage.fetched_at = None;
+            self.storage.request_id = self.storage.request_id.wrapping_add(1);
         }
         // every tab that looks at this server goes back to this device
         let gone = Some(Source::Server(id.to_owned()));

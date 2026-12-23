@@ -7,10 +7,9 @@ use rune::{Align, El, ScrollSpec, col, edit_access, el, row, text};
 use crate::config::SidePanelPosition;
 use crate::format::fmt_date;
 use crate::icons::{self, glyph};
-use crate::local::Control;
 use crate::mobile::StorageAccess;
 use crate::side_panel::{MIN_WIDE_PANEL_WIDTH, narrow_side_panel, pane, pane_separator};
-use crate::state::{AppState, Conn, PHONE_SHARE_NOTE, Pane, SharingState, SortKey, Source, Tab};
+use crate::state::{AppState, Conn, Pane, SettingsSection, SharingState, SortKey, Source, Tab};
 use crate::theme;
 use crate::theme::{
     BODY, CELL, CELL_BOLD, COLUMN, H2, Palette, RADIUS_BTN, ROW_H, SMALL, TABLE_HEAD_H, TOUCH,
@@ -38,7 +37,13 @@ pub(crate) fn tab_body(c: &Tcx, kind: Tab, p: &Palette) -> El {
         Tab::Events => events_view(c, p),
         Tab::Settings => settings(c, p),
     };
+    let scroll_key = if kind == Tab::Devices && c.v.share_panel.is_some() {
+        c.k("tab-scroll-share-panel")
+    } else {
+        c.k(&format!("tab-scroll-{kind:?}"))
+    };
     let scroller = col()
+        .key(scroll_key)
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -93,7 +98,9 @@ fn storage_banner(c: &Tcx, p: &Palette) -> Option<El> {
             .child(
                 row()
                     .w_full()
+                    .min_w(0.0)
                     .gap(8.0)
+                    .wrap()
                     .child(
                         button(
                             &c.k("btn-grant-storage-access"),
@@ -249,24 +256,34 @@ fn entry_row(c: &Tcx, p: &Palette, e: &FsEntry, compact: bool) -> El {
     } else {
         rune::Color::TRANSPARENT
     };
+    let wrap_name = compact && c.s.compare;
     let mut line_row = row()
         .w_full()
         .min_w(0.0)
-        .h(if phone { TOUCH } else { ROW_H })
         .px(14.0)
         .gap(10.0)
         .items_center()
         .fill(fill)
         .hover_fill(if selected { p.accent_tint } else { p.surface2 })
         .child(mark);
+    line_row = if wrap_name {
+        line_row.min_h(if phone { TOUCH } else { ROW_H }).py(6.0)
+    } else {
+        line_row.h(if phone { TOUCH } else { ROW_H })
+    };
     if compact {
+        let name_el = if wrap_name {
+            para(&e.name, CELL_BOLD, p.fg)
+        } else {
+            line(&e.name, CELL_BOLD, p.fg)
+        };
         line_row = line_row.child(
             col()
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
                 .gap(1.0)
-                .child(line(&e.name, CELL_BOLD, p.fg))
+                .child(name_el)
                 .child(line(
                     if e.display_size().is_none() {
                         fmt_date(e.mtime_ms)
@@ -443,7 +460,7 @@ fn share_panel(c: &Tcx, p: &Palette, panel: &Result<crate::share_qr::SharePanel,
         card(p)
             .key(c.k("share-panel"))
             .max_w(520.0)
-            .child(para("Share connection", H2, p.fg));
+            .child(para("Invite a device", H2, p.fg));
     match panel {
         Ok(panel) => {
             let details = format!("{}\n{}", panel.link.name(), panel.link.url());
@@ -482,7 +499,7 @@ fn share_button(c: &Tcx, p: &Palette, server: &str, node: Option<&str>) -> El {
     let key = c.k(&format!("share-link-{server}-{}", node.unwrap_or_default()));
     let server = server.to_owned();
     let node = node.map(str::to_owned);
-    button(&key, "Share", Kind::Secondary, p).on_press(act(c.tid, move |s| {
+    button(&key, "Invite a device", Kind::Secondary, p).on_press(act(c.tid, move |s| {
         s.open_share_panel(&server, node.as_deref())
     }))
 }
@@ -608,8 +625,7 @@ const SHARE_HINT: &str = "Off by default. Starts a sharing service for this serv
      this server's agent token. It stops when you turn this off. Add this device to the \
      server's node list to connect.";
 
-/// The switch that shares this device with a server. A phone cannot run the sharing service,
-/// so it gets a note and no switch.
+/// The switch that shares this device with a server (desktop only, mo-ndwqed).
 fn share_control(
     c: &Tcx,
     p: &Palette,
@@ -617,22 +633,7 @@ fn share_control(
     on: bool,
     flip: impl Fn(&mut AppState) + 'static,
 ) -> El {
-    if !c.s.can_share() {
-        return col()
-            .key(c.k(&format!("{key}-off")))
-            .w_full()
-            .gap(2.0)
-            .child(para("Share this device with this server", BODY, p.fg))
-            .child(muted(PHONE_SHARE_NOTE, p));
-    }
-    switch_row(
-        &c.k(key),
-        "Share this device with this server",
-        SHARE_HINT,
-        on,
-        p,
-    )
-    .on_press(act(c.tid, flip))
+    switch_row(&c.k(key), "Share this device", SHARE_HINT, on, p).on_press(act(c.tid, flip))
 }
 
 /// The agent token of one server: the token that the sharing daemon of this device uses. It
@@ -740,26 +741,27 @@ fn server_card(c: &Tcx, p: &Palette, server: &crate::config::ServerConfig) -> El
         card = card.child(para(e, SMALL, p.danger));
     }
     if s.can_share() {
-        card = card.child(agent_token_block(c, p, server));
-    }
-    card = card.child(share_control(
-        c,
-        p,
-        &format!("share-{}", server.id),
-        share,
-        move |s| {
-            let on = s.config.server(&id_share).is_some_and(|x| x.share_local);
-            s.set_share_local(&id_share, !on);
-        },
-    ));
-    if s.can_share() {
-        card = card.child(share_status(c, p, server));
+        card = card
+            .child(agent_token_block(c, p, server))
+            .child(share_control(
+                c,
+                p,
+                &format!("share-{}", server.id),
+                share,
+                move |s| {
+                    let on = s.config.server(&id_share).is_some_and(|x| x.share_local);
+                    s.set_share_local(&id_share, !on);
+                },
+            ))
+            .child(share_status(c, p, server));
     }
     card = card.child(share_button(c, p, &server.id, None));
     card = card.child(
         row()
             .w_full()
+            .min_w(0.0)
             .gap(8.0)
+            .wrap()
             .child(
                 icon_button(
                     &c.k(&format!("btn-open-{}", server.id)),
@@ -938,15 +940,15 @@ fn add_server(c: &Tcx, p: &Palette) -> El {
                 .secure()
                 .on_edit(|s: &mut AppState| &mut s.server_agent_token),
             )
-            .child(muted(AGENT_TOKEN_HINT, p));
+            .child(muted(AGENT_TOKEN_HINT, p))
+            .child(share_control(
+                c,
+                p,
+                "toggle-share-local",
+                s.server_share_local,
+                |s| s.server_share_local = !s.server_share_local,
+            ));
     }
-    form = form.child(share_control(
-        c,
-        p,
-        "toggle-share-local",
-        s.server_share_local,
-        |s| s.server_share_local = !s.server_share_local,
-    ));
     if s.qr_credentials_cleared {
         form = form.child(muted(
             "The QR code changed the server address. The form cleared both tokens and turned off sharing.",
@@ -1168,6 +1170,39 @@ fn disk_history_table(history: &DiskHistory, p: &Palette) -> El {
     list
 }
 
+/// Display label for a disk state from the server API (mo-v2d4w2).
+/// Keeps existing API values, "No history" state, and server-configured thresholds.
+pub(crate) fn disk_state_label(raw: Option<&str>) -> &'static str {
+    match raw.map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("critical") => "Critical",
+        Some(s)
+            if s.eq_ignore_ascii_case("high")
+                || s.eq_ignore_ascii_case("reserve")
+                || s.eq_ignore_ascii_case("low")
+                || s.eq_ignore_ascii_case("warn")
+                || s.eq_ignore_ascii_case("warning") =>
+        {
+            "Low space"
+        }
+        Some(s)
+            if s.eq_ignore_ascii_case("no_history")
+                || s.eq_ignore_ascii_case("no history")
+                || s.eq_ignore_ascii_case("unknown") =>
+        {
+            "No history"
+        }
+        _ => "OK",
+    }
+}
+
+pub(crate) fn disk_state_color(raw: Option<&str>, p: &Palette) -> rune::Color {
+    match disk_state_label(raw) {
+        "Critical" | "Low space" => p.danger,
+        "No history" => p.muted,
+        _ => p.ok,
+    }
+}
+
 fn pressure(c: &Tcx, p: &Palette) -> El {
     let v = c.v;
     let mut list = col().w_full().gap(8.0);
@@ -1185,20 +1220,16 @@ fn pressure(c: &Tcx, p: &Palette) -> El {
     for m in &v.mounts {
         let used = m.used();
         let frac = used as f32 / m.total_bytes.max(1) as f32;
-        let mut heading = row()
+        let state_label = disk_state_label(m.alert.as_deref());
+        let state_color = disk_state_color(m.alert.as_deref(), p);
+        let heading = row()
             .w_full()
+            .min_w(0.0)
             .gap(10.0)
             .items_center()
             .child(glyph(&icons::DISK, 18.0, p.accent_text))
-            .child(line(&m.path, CELL_BOLD, p.fg).grow(1.0));
-        if m.high() {
-            heading = heading.child(
-                text("!")
-                    .font(CELL_BOLD)
-                    .color(p.danger)
-                    .label("High disk usage"),
-            );
-        }
+            .child(line(&m.path, CELL_BOLD, p.fg).grow(1.0).shrink())
+            .child(pill(state_label, state_color, p));
         let mut drive = col()
             .key(c.k(&format!("disk-{}", m.path)))
             .w_full()
@@ -1270,15 +1301,19 @@ fn pressure(c: &Tcx, p: &Palette) -> El {
         return list.child(para(note, BODY, p.muted));
     };
     list = list.child(muted(
-        format!("Node {} | state: {}", snap.node, snap.state),
+        format!(
+            "Node {} | state: {}",
+            snap.node,
+            disk_state_label(Some(&snap.state))
+        ),
         p,
     ));
     for disk in &snap.disks {
         let stats = [
             format!("Util {:.1}%", disk.util),
             format!("PSI10 {:.2}%", disk.psi_full_10),
-            format!("Read {:.1} MB/s", disk.read_mb_s),
-            format!("Write {:.1} MB/s", disk.write_mb_s),
+            format!("Read {:.1} MiB/s", disk.read_mb_s),
+            format!("Write {:.1} MiB/s", disk.write_mb_s),
         ];
         let mut body = col()
             .grow(1.0)
@@ -1460,12 +1495,16 @@ fn settings(c: &Tcx, p: &Palette) -> El {
         p,
     )
     .on_press(act(c.tid, move |s: &mut AppState| s.set_dark(!dark)));
+    let appearance = card(p)
+        .key(c.k("card-appearance"))
+        .child(para("Appearance", H2, p.fg))
+        .child(toggle);
     let mut about = card(p)
         .key(c.k("card-about"))
         .child(para("About", H2, p.fg))
         .child(muted(format!("FileDeck {}", version()), p));
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
+    if !s.is_mobile() {
         about = crate::update_ui::about(c, p, about);
     }
     // the path of the settings file means nothing on a phone, where no user can open it
@@ -1495,16 +1534,58 @@ fn settings(c: &Tcx, p: &Palette) -> El {
     if show_licences {
         about = about.child(muted(include_str!("../../../THIRD_PARTY_NOTICES"), p));
     }
-    col()
-        .w_full()
-        .gap(12.0)
-        .child(card(p).child(para("Appearance", H2, p.fg)).child(toggle))
-        .child(sharing(c, p))
-        .child(about)
+    if c.phone {
+        let active = s.active_settings_section();
+        let mut out = col().w_full().gap(12.0).child(
+            button(
+                &c.k("settings-section-picker"),
+                &format!("Settings > {} ▾", active.label()),
+                Kind::Secondary,
+                p,
+            )
+            .w_full()
+            .on_press(act(c.tid, |s: &mut AppState| {
+                s.settings_menu_open = !s.settings_menu_open;
+            })),
+        );
+        if s.settings_menu_open {
+            let mut menu = card(p).key(c.k("settings-section-menu")).gap(6.0);
+            for sec in s.settings_sections() {
+                let kind = if sec == active {
+                    Kind::Primary
+                } else {
+                    Kind::Secondary
+                };
+                menu = menu.child(
+                    button(
+                        &c.k(&format!("settings-section-{sec:?}")),
+                        sec.label(),
+                        kind,
+                        p,
+                    )
+                    .w_full()
+                    .on_press(act(c.tid, move |s: &mut AppState| {
+                        s.set_settings_section(sec)
+                    })),
+                );
+            }
+            out = out.child(menu);
+        }
+        return match active {
+            SettingsSection::Appearance => out.child(appearance),
+            SettingsSection::ShareDevice if s.can_share() => out.child(sharing(c, p)),
+            SettingsSection::ShareDevice | SettingsSection::About => out.child(about),
+        };
+    }
+    let mut out = col().w_full().gap(12.0).child(appearance);
+    if s.can_share() {
+        out = out.child(sharing(c, p));
+    }
+    out.child(about)
 }
 
 /// Sharing is automatic: a service runs for each server that has sharing on. This card shows the
-/// state and sets the folder. It has no Start or Stop button.
+/// state and sets the folder. It has no Start or Stop button (desktop only, mo-ndwqed, mo-ikbf2c).
 fn sharing(c: &Tcx, p: &Palette) -> El {
     let s = c.s;
     let shared = s.shared_with();
@@ -1522,7 +1603,7 @@ fn sharing(c: &Tcx, p: &Palette) -> El {
     };
     let mut card = card(p)
         .key(c.k("card-sharing"))
-        .child(para("Sharing", H2, p.fg))
+        .child(para("Share this device", H2, p.fg))
         .child(muted(summary, p).key(c.k("sharing-summary")));
     for server in shared {
         card = card.child(
@@ -1534,46 +1615,33 @@ fn sharing(c: &Tcx, p: &Palette) -> El {
                 .child(share_button(c, p, &server.id, Some(&s.device.name))),
         );
     }
-    if s.can_share() {
-        for (i, (name, e)) in s.share_errors().into_iter().enumerate() {
-            card = card.child(
-                para(format!("{name}: {e}"), SMALL, p.danger)
-                    .key(c.k(&format!("sharing-error-{i}"))),
-            );
-        }
+    for (i, (name, e)) in s.share_errors().into_iter().enumerate() {
+        card = card.child(
+            para(format!("{name}: {e}"), SMALL, p.danger).key(c.k(&format!("sharing-error-{i}"))),
+        );
     }
-    match s.control {
-        Control::None => {
-            card = card.child(muted(PHONE_SHARE_NOTE, p));
-        }
-        Control::Process => {
-            card = card
-                .child(muted("Shared folder", p).key(c.k("label-shared-path")))
-                .child(
-                    field(
-                        &c.k("input-shared-path"),
-                        "Shared folder",
-                        "/path/to/share",
-                        &s.shared_path,
-                        p,
-                    )
-                    .on_edit(|s: &mut AppState| &mut s.shared_path),
-                )
-                .child(
-                    row().w_full().gap(8.0).child(
-                        button(&c.k("btn-save-path"), "Save folder", Kind::Secondary, p)
-                            .on_press(act(c.tid, |s: &mut AppState| s.save_shared_path())),
-                    ),
-                );
-        }
-    }
-    card
+    card.child(muted("Shared folder", p).key(c.k("label-shared-path")))
+        .child(
+            field(
+                &c.k("input-shared-path"),
+                "Shared folder",
+                "/path/to/share",
+                &s.shared_path,
+                p,
+            )
+            .on_edit(|s: &mut AppState| &mut s.shared_path),
+        )
+        .child(
+            row().w_full().gap(8.0).child(
+                button(&c.k("btn-save-path"), "Save folder", Kind::Secondary, p)
+                    .on_press(act(c.tid, |s: &mut AppState| s.save_shared_path())),
+            ),
+        )
 }
 
 // ---- the status views of the web app ---------------------------------------------
 
-/// Job status: the same words as the web panel. The desktop runs one kind of job, the fetches
-/// of its own panels, so the list is those.
+/// Job status: the same words as the web panel, with Live events inside Jobs.
 fn jobs_view(c: &Tcx, p: &Palette) -> El {
     let running = c.s.running_jobs();
     let note = if running > 0 {
@@ -1584,8 +1652,11 @@ fn jobs_view(c: &Tcx, p: &Palette) -> El {
     col()
         .key(c.k("view-jobs"))
         .w_full()
-        .gap(8.0)
+        .gap(12.0)
         .child(para(note, BODY, p.muted))
+        .child(el().w_full().h(1.0).fill(p.border))
+        .child(section_label("Live events", p))
+        .child(events_view(c, p))
 }
 
 /// Node health: every node of every saved server, with its state.
@@ -1609,13 +1680,14 @@ fn nodes_view(c: &Tcx, p: &Palette) -> El {
                     .child(
                         row()
                             .w_full()
+                            .min_w(0.0)
                             .gap(10.0)
                             .items_center()
                             .child(dot(if n.online { p.ok } else { p.muted }))
-                            .child(line(&n.name, CELL_BOLD, p.fg).grow(1.0))
+                            .child(para(&n.name, CELL_BOLD, p.fg).grow(1.0).shrink())
                             .child(line(state, CELL, p.muted)),
                     )
-                    .child(line(format!("{} · {detail}", server.name), SMALL, p.muted)),
+                    .child(para(format!("{} · {detail}", server.name), SMALL, p.muted)),
             );
         }
     }

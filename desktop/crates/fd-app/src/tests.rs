@@ -414,15 +414,15 @@ fn navigation_is_a_drawer_on_phones_and_a_sidebar_on_desktops() {
     narrow.rt_frames();
     assert!(narrow.find("btn-drawer").is_some(), "the drawer button");
     assert!(narrow.find("sidebar").is_none());
-    assert!(narrow.find("tab-nodes").is_none(), "no bottom bar");
+    assert!(narrow.find("tab-storage").is_none(), "no bottom bar");
     tap(&mut narrow, "btn-drawer");
     let (_, y0) = pos(&narrow, "tab-storage");
-    let (_, y1) = pos(&narrow, "tab-nodes");
+    let (_, y1) = pos(&narrow, "tab-settings");
     assert!(y1 > y0, "the view buttons stack in the drawer");
 
     let mut wide = runtime(AppState::demo(), (1100.0, 700.0));
     wide.rt_frames();
-    let (x, y0) = pos(&wide, "tab-nodes");
+    let (x, y0) = pos(&wide, "tab-settings");
     let (_, y1) = pos(&wide, "tab-storage");
     assert!(
         x < crate::sidebar::width(&wide.state, 1100.0),
@@ -502,7 +502,7 @@ fn cleanup_item_is_ticked_and_approved_through_the_worker() {
 fn the_sharing_card_has_no_start_or_stop_and_keeps_the_folder_and_status() {
     let mut state = AppState::empty_demo();
     state.set_tab(Tab::Settings);
-    let rt = runtime(state, (700.0, 900.0));
+    let rt = runtime(state, (900.0, 900.0));
     for key in [
         "card-sharing",
         "sharing-summary",

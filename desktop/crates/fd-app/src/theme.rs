@@ -206,6 +206,27 @@ mod tests {
     }
 
     #[test]
+    fn light_muted_and_accent_text_pass_wcag_aa_on_every_light_surface() {
+        let p = palette(false);
+        for (name, bg) in [
+            ("bg", p.bg),
+            ("surface", p.surface),
+            ("surface2", p.surface2),
+        ] {
+            let muted_ratio = contrast(p.muted, bg);
+            assert!(
+                muted_ratio >= 4.5,
+                "light muted on {name} is {muted_ratio:.2}:1"
+            );
+            let accent_ratio = contrast(p.accent_text, bg);
+            assert!(
+                accent_ratio >= 4.5,
+                "light accent_text on {name} is {accent_ratio:.2}:1"
+            );
+        }
+    }
+
+    #[test]
     fn a_macos_window_keeps_28_points_free_for_the_system_buttons() {
         assert!(titlebar_inset(0.0, true) >= 28.0);
         assert!(titlebar_inset(10.0, true) >= 28.0);
