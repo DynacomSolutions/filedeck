@@ -1,5 +1,5 @@
 import { Message } from "./Message";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, fileUrl, passwordState, pdfDecryptedUrl, type Pw } from "./api";
 import { PasswordInput, RememberOptions, type LockState } from "./ArchiveDialog";
 import * as Ic from "lucide-react";
@@ -18,16 +18,25 @@ export function PdfView({ node, path, name }: { node: string; path: string; name
   const [folder, setFolder] = useState(false);
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
+  const seq = useRef(0);
+  const current = useRef({ node, path });
+  current.current = { node, path };
 
-  const check = (pw?: Pw) =>
-    api
-      .pdfStatus(node, path, pw)
+  const check = (pw?: Pw) => {
+    const id = ++seq.current;
+    const reqNode = node;
+    const reqPath = path;
+    const isStale = () => seq.current !== id || current.current.node !== reqNode || current.current.path !== reqPath;
+    return api
+      .pdfStatus(reqNode, reqPath, pw)
       .then((r) => {
+        if (isStale()) return;
         setErr("");
         // encrypted but open (empty user password) renders natively; a password that was needed goes through the server copy
         setState(r.locked ? "locked" : r.encrypted && (r.usedSaved || pw) ? "decrypted" : "open");
       })
       .catch((e: Error) => {
+        if (isStale()) return;
         const st = passwordState(e);
         if (!st) {
           // not a PDF qpdf can read (or tools missing): fall back to the plain viewer
@@ -38,13 +47,19 @@ export function PdfView({ node, path, name }: { node: string; path: string; name
         setErr(st === "incorrect" ? "Wrong password." : "");
         setState("locked");
       });
+  };
 
   useEffect(() => {
     setState("loading");
     setDraft("");
     setErr("");
+    setBusy(false);
     setLock("required");
     void check();
+    return () => {
+      // Invalidate any in-flight status or unlock request for the previous file.
+      seq.current += 1;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [node, path]);
 
@@ -61,8 +76,11 @@ export function PdfView({ node, path, name }: { node: string; path: string; name
         onSubmit={(e) => {
           e.preventDefault();
           if (!draft) return;
+          const idBefore = seq.current;
           setBusy(true);
-          void check({ password: draft, remember, folder }).finally(() => setBusy(false));
+          void check({ password: draft, remember, folder }).finally(() => {
+            if (seq.current === idBefore + 1) setBusy(false);
+          });
         }}
       >
         <PasswordInput value={draft} onChange={setDraft} state={lock} targetKind="pdf" targetName={name} errorId={err ? "pdf-pw-err" : undefined} />

@@ -5,6 +5,7 @@ import { File as FileIcon, Folder, History, Server, Star, TriangleAlert, type Lu
 import { api, parent, stat, type NodeInfo } from "./api";
 import { fetchNodes, NODES_KEY, swrCache } from "./data";
 import { addressBase, baseRemainder, crumbsOverflow, fmtAddr, fuzzy, itemUri, parseAddress, resolveBasePath, splitTyped, type AddressBase, type Where } from "./address";
+import { isComposing } from "./ime";
 import { useBookmarks } from "./bookmarks";
 import { getRecents, pushRecent } from "./recents";
 import { firstCrumb, homeOf, noAccessHome } from "./nodeHome";
@@ -428,7 +429,7 @@ export function AddressBar({ node, path, active, hidden, onGo, onCrumbMenu, labe
       const next = cur < 0 ? (d > 0 ? 0 : n - 1) : (cur + d + n) % n;
       setCur(next);
       document.getElementById(`${listId}-${next}`)?.scrollIntoView({ block: "nearest" });
-    } else if (e.key === "Enter") {
+    } else if (e.key === "Enter" && !isComposing(e)) {
       e.preventDefault();
       const it = items[cur];
       void submit(it ? it.uri : text, it);

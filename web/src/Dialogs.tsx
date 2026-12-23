@@ -1,5 +1,6 @@
 import { Message } from "./Message";
 import { useId, useState } from "react";
+import { isComposing } from "./ime";
 import { Modal } from "./ArchiveDialog";
 import * as Ic from "lucide-react";
 
@@ -66,7 +67,7 @@ export function LinkDialog({ existing, onSubmit, onClose }: { existing?: { name:
       </label>
       <label>
         Points to (relative to the link's folder, or an absolute path)
-        <input autoFocus={!!existing} value={target} aria-invalid={!!err && errorField === "target" || undefined} aria-describedby={err && errorField === "target" ? errorId : undefined} onChange={(e) => (setTarget(e.target.value), setErr(""))} onKeyDown={(e) => e.key === "Enter" && void go()} />
+        <input autoFocus={!!existing} value={target} aria-invalid={!!err && errorField === "target" || undefined} aria-describedby={err && errorField === "target" ? errorId : undefined} onChange={(e) => (setTarget(e.target.value), setErr(""))} onKeyDown={(e) => !isComposing(e) && e.key === "Enter" && void go()} />
       </label>
       {err && <Message kind="error" id={errorId}>{err}</Message>}
       <div className="modal-actions">
