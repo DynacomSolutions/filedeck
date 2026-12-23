@@ -99,7 +99,7 @@ function GitBranchDiff({ node, root, branch, headSha, tick }: { node: string; ro
     void api.gitRefs(node, root).then(async (refs) => {
       const baseRef = refs.refs.includes("main") ? "main" : refs.refs.includes("origin/main") ? "origin/main" : null;
       if (!baseRef) {
-        if (live) setState({ kind: "unavailable", message: "Branch comparison unavailable: neither main nor origin/main exists in this repository." });
+        if (live) setState({ kind: "unavailable", message: "Branch diff unavailable: neither main nor origin/main exists in this repository." });
         return;
       }
       try {
@@ -112,18 +112,18 @@ function GitBranchDiff({ node, root, branch, headSha, tick }: { node: string; ro
           }
         }
       } catch (error) {
-        if (live) setState({ kind: "error", message: `Branch comparison unavailable: ${(error as Error).message}` });
+        if (live) setState({ kind: "error", message: `Branch diff unavailable: ${(error as Error).message}` });
       }
-    }, (error: Error) => live && setState({ kind: "error", message: `Branch comparison unavailable: ${error.message}` }));
+    }, (error: Error) => live && setState({ kind: "error", message: `Branch diff unavailable: ${error.message}` }));
     return () => { live = false; };
   }, [node, root, branch, headSha, tick]);
 
-  if (state.kind === "loading") return <section className="git-branch-diff" data-testid="git-branch-diff" aria-label="Branch comparison"><h4>Branch diff</h4><Message>Loading comparison with main...</Message></section>;
-  if (state.kind === "unavailable" || state.kind === "error") return <section className="git-branch-diff" data-testid="git-branch-diff" aria-label="Branch comparison"><h4>Branch diff</h4><Message kind={state.kind === "error" ? "error" : "status"}>{state.message}</Message></section>;
+  if (state.kind === "loading") return <section className="git-branch-diff" data-testid="git-branch-diff" aria-label="Branch diff"><h4>Branch diff</h4><Message>Loading branch diff with main...</Message></section>;
+  if (state.kind === "unavailable" || state.kind === "error") return <section className="git-branch-diff" data-testid="git-branch-diff" aria-label="Branch diff"><h4>Branch diff</h4><Message kind={state.kind === "error" ? "error" : "status"}>{state.message}</Message></section>;
   const { data, baseRef } = state;
   const branchName = branch ?? `detached at ${shortHash(data.head.sha)}`;
   return (
-    <section className="git-branch-diff" data-testid="git-branch-diff" data-base-ref={baseRef} data-head-sha={data.head.sha} aria-label="Branch comparison">
+    <section className="git-branch-diff" data-testid="git-branch-diff" data-base-ref={baseRef} data-head-sha={data.head.sha} aria-label="Branch diff">
       <h4>Branch diff: {branchName} against {baseRef} ({data.mergeBase.slice(0, 8)} merge base)</h4>
       {data.note && <Message>{data.note}</Message>}
       {data.files.length === 0 ? <Message>No committed branch changes compared with {baseRef}.</Message> : (

@@ -6,6 +6,8 @@ import "./archive.css";
 import * as Ic from "lucide-react";
 import { backdropClose, useDialogFocus } from "./dialogFocus";
 import { Dropdown } from "./Dropdown";
+import { passwordPromptText, type LockState, type PasswordTargetKind } from "./passwordPrompt";
+export { passwordPromptText, type LockState, type PasswordTargetKind };
 
 export function Modal({ title, onClose, wide, describedBy, children }: { title: string; onClose: () => void; wide?: boolean; /** id of the element holding the dialog's message */ describedBy?: string; children: React.ReactNode }) {
   const form = useRef<HTMLFormElement>(null);
@@ -58,8 +60,8 @@ const LEVELS: { v: number; label: string }[] = [
   { v: 9, label: "Ultra" },
 ];
 const UNITS = [
-  { u: "MB", n: 1024 ** 2 },
-  { u: "GB", n: 1024 ** 3 },
+  { u: "MiB", n: 1024 ** 2 },
+  { u: "GiB", n: 1024 ** 3 },
 ];
 
 /** Compress the selection; items from several folders (or nodes) become one archive per folder. */
@@ -97,7 +99,7 @@ export function CompressDialog({ groups, onClose, onStatus }: { groups: Compress
     if (spec.encrypt && pw !== pw2) return bad("pw2", "The two passwords do not match.");
     if (/[\r\n]/.test(pw)) return bad("pw", "A password cannot contain a line break.");
     if (format === "zip" && /[^\x20-\x7e]/.test(pw)) return bad("pw", "Zip passwords can only use plain ASCII characters. Use 7z for any characters.");
-    if (volBytes !== undefined && (!Number.isFinite(volBytes) || volBytes < 64 * 1024)) return bad("vol", "Volume size must be at least 64 KB.");
+    if (volBytes !== undefined && (!Number.isFinite(volBytes) || volBytes < 64 * 1024)) return bad("vol", "Volume size must be at least 64 KiB.");
     const exclude = excl.split("\n").map((x) => x.trim()).filter(Boolean);
     setBusy(true);
     try {
@@ -180,14 +182,14 @@ export function CompressDialog({ groups, onClose, onStatus }: { groups: Compress
   );
 }
 
-/** Password row for a locked archive; `state` says why it is shown. */
-export type LockState = "none" | "required" | "incorrect" | "saved";
-export function PasswordInput({ value, onChange, state, disabled, label = "Password", errorId }: { value: string; onChange: (v: string) => void; state: LockState; disabled?: boolean; label?: string; /** id of an error message about this password; sets aria-invalid and aria-describedby */ errorId?: string }) {
+/** Password row for a locked archive, PDF, or network source; `state` says why it is shown. */
+export function PasswordInput({ value, onChange, state, disabled, label, targetKind = "archive", targetName, errorId }: { value: string; onChange: (v: string) => void; state: LockState; disabled?: boolean; label?: string; targetKind?: PasswordTargetKind; targetName?: string; /** id of an error message about this password; sets aria-invalid and aria-describedby */ errorId?: string }) {
+  const copy = passwordPromptText(state, targetKind, targetName, label);
   return (
     <label className="ad-pw">
-      {label}
+      <span className="ad-pw-label">{copy.label}</span>
       <span className="ad-pw-in">
-        {state === "none" ? <Ic.LockOpen /> : state === "saved" ? <Ic.KeyRound /> : <Ic.Lock />}
+        {state === "none" ? <Ic.LockOpen aria-hidden="true" /> : state === "saved" ? <Ic.KeyRound aria-hidden="true" /> : <Ic.Lock aria-hidden="true" />}
         <input
           type="password"
           autoComplete="off"
@@ -195,7 +197,7 @@ export function PasswordInput({ value, onChange, state, disabled, label = "Passw
           aria-describedby={errorId}
           value={value}
           disabled={disabled ?? (state === "none" || state === "saved")}
-          placeholder={state === "none" ? "Not password protected" : state === "saved" ? "Using the saved password" : state === "incorrect" ? "Wrong password, try again" : "This archive is password protected"}
+          placeholder={copy.placeholder}
           onChange={(e) => onChange(e.target.value)}
         />
       </span>
@@ -294,7 +296,7 @@ export function ExtractDialog({
           { value: "skip", label: "Skip, keep the existing file" },
         ]} />
       </label>
-      <PasswordInput value={pw} onChange={setPw} state={lock} errorId={err && errAbout === "pw" ? errId : undefined} />
+      <PasswordInput value={pw} onChange={setPw} state={lock} targetKind="archive" targetName={archive.split("/").pop()} errorId={err && errAbout === "pw" ? errId : undefined} />
       <div className="ad-saved">
         {lock === "saved" ? (
           <button type="button" onClick={() => setLock("required")}><Ic.KeyRound /> Use a different password</button>

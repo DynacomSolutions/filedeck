@@ -82,7 +82,7 @@ export function ArchiveView({ node, entry }: { node: string; entry: Entry }) {
               if (draft) setPw({ password: draft, remember, folder });
             }}
           >
-            <PasswordInput value={draft} onChange={setDraft} state={lock} errorId={lock === "incorrect" ? "av-pw-err" : undefined} />
+            <PasswordInput value={draft} onChange={setDraft} state={lock} targetKind="archive" targetName={entry.name} errorId={lock === "incorrect" ? "av-pw-err" : undefined} />
             <RememberOptions remember={remember} setRemember={setRemember} folder={folder} setFolder={setFolder} />
             <Message kind="error" id="av-pw-err">{lock === "incorrect" ? "Wrong password." : ""}</Message>
             <button type="submit" disabled={!draft}><Ic.LockOpen /> Unlock</button>

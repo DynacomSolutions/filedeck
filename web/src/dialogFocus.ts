@@ -2,6 +2,15 @@ import { useEffect, useRef, type RefObject } from "react";
 
 const FOCUSABLE = "input:not([disabled]),select:not([disabled]),textarea:not([disabled]),button:not([disabled]),a[href],[tabindex]:not([tabindex='-1'])";
 const DIALOG = 'dialog[open],[role="dialog"]';
+const DIALOG_SCROLLER = ".ed-body,.set-body,.acc-body,.view-body,.modal";
+
+/** Pure: reset a dialog and its inner scroll panes to the top so the title is always visible on open. */
+export function resetDialogScroll(el: HTMLElement): void {
+  el.scrollTop = 0;
+  for (const scroller of el.querySelectorAll<HTMLElement>(DIALOG_SCROLLER)) {
+    scroller.scrollTop = 0;
+  }
+}
 
 /** First visible control of a dialog, or the dialog itself. */
 function firstControl(el: HTMLElement): HTMLElement {
@@ -33,6 +42,7 @@ export function useDialogFocus<T extends HTMLElement>(root: RefObject<T | null>,
     const frame = requestAnimationFrame(() => {
       const el = root.current;
       if (!el) return;
+      resetDialogScroll(el);
       const active = document.activeElement;
       if (active instanceof HTMLElement && el.contains(active) && active.getClientRects().length) return;
       firstControl(el).focus({ preventScroll: true });

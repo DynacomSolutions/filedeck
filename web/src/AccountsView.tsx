@@ -42,8 +42,6 @@ export function AccountsView({ account, onClose }: { account: Account; onClose: 
   /** the "Forget them" confirm for the saved passwords from before sign-in was on */
   const [forgetting, setForgetting] = useState(false);
   const panel = useRef<HTMLDivElement>(null);
-  /** a tab was opened by click or Enter (not an arrow key): focus then goes to the panel's heading */
-  const opened = useRef(false);
   /** a change is with the hub: the editor is disabled, and Close and Escape wait */
   const [busy, setBusy] = useState(false);
   /** the editor's own close, which asks first when there are unsaved changes */
@@ -67,12 +65,6 @@ export function AccountsView({ account, onClose }: { account: Account; onClose: 
     if (wasEditing.current && !editing) listHeading.current?.focus({ preventScroll: true });
     wasEditing.current = editing !== null;
   }, [editing]);
-  useEffect(() => {
-    if (!opened.current) return;
-    opened.current = false;
-    // the visible heading: the Accounts panel is hidden while another tab shows
-    [...(panel.current?.querySelectorAll<HTMLElement>("h2") ?? [])].find((h) => h.getClientRects().length > 0)?.focus({ preventScroll: true });
-  }, [tab]);
   /** Back to the list from the editor; the list is read again, since keys may have changed meanwhile. */
   const closeEditor = () => {
     setEditing(null);
@@ -140,7 +132,7 @@ export function AccountsView({ account, onClose }: { account: Account; onClose: 
             aria-controls={`${uid}-panel`}
             tabIndex={tab === t.id ? 0 : -1}
             className={tab === t.id ? "on" : ""}
-            onClick={() => ((opened.current = true), setTab(t.id))}
+            onClick={() => setTab(t.id)}
           >
             <t.Icon aria-hidden="true" /> {t.label}
           </button>
