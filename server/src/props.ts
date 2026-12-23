@@ -457,6 +457,8 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
   jobs.abandonMs = cfg.duAbandonMs;
   const sizes = new SizeStore(cfg.indexDir ? path.join(cfg.indexDir, `sizes-${cfg.node}.db`) : spillPath("sizes"), { root: cfg.root, ttlMs: cfg.indexRevalidateMs, maxEntries: cfg.walkMaxEntries, cpuShare: cfg.walkCpuShare, mountPolicy: () => fillMountPolicy(cfg.root, cfg.procMounts, cfg.kubeletPodsDir) });
 
+  // Creation-order gate chain so a later scan cannot overtake an earlier one while awaiting async setup before sizes.lock().
+  let gateTail: Promise<void> = Promise.resolve();
   // The job exists at once; it waits for the lock of its subtree (overlapping scans run one after the other) without a job slot.
   // A scan of a folder below a walk that runs does not wait for that walk (see SizeStore.lock with `nest`): its job then starts at once, outside the job limit,
   // because the walk may hold the free slots while it waits for this scan.
@@ -464,6 +466,18 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
   const scanParts = <T,>(kind: "size" | "du", virtual: string, fresh: boolean | number, since: number | undefined, after?: () => Promise<T>, done?: (x: { res: SizeResult; read: number; untrusted: boolean; extra?: T }) => void, origin?: JobOrigin, fill?: FillScan, fillRun?: FillRun) => {
     let release: (() => void) | undefined;
     let policy: FillMountPolicy | undefined;
+    const prevGate = gateTail;
+    let releaseTurn!: () => void;
+    gateTail = new Promise<void>((r) => {
+      releaseTurn = r;
+    });
+    let turnReleased = false;
+    const doneTurn = () => {
+      if (!turnReleased) {
+        turnReleased = true;
+        releaseTurn();
+      }
+    };
     return {
       run: async (ctl: JobCtl) => {
         let x: Awaited<ReturnType<typeof sizes.scanRead<T>>>;
@@ -489,13 +503,27 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
         // (`untrusted` also in a size job's result: a du that joins it answers from it)
         return kind === "size" ? { ...x.res, untrusted: x.untrusted } : { res: x.res, read: x.read, untrusted: x.untrusted };
       },
-      onDrop: () => release?.(),
+      onDrop: () => {
+        doneTurn();
+        release?.();
+      },
       gate: async (signal: AbortSignal, self: { id: string; createdAt: number }): Promise<{ urgent?: boolean }> => {
-        // an adopted job waits here while another process holds the store's writer lease (a rolling deploy): only the writer walks
-        await sizes.whenWriter(signal);
-        const aliases = await scanAliases(cfg.root, cfg.procMounts);
-        if (origin === "ui" || origin === "cli") yieldFill(virtual, !!fresh, aliases);
-        release = await sizes.lock(virtual, signal, false, { nest: true, aliases: aliases(virtual) });
+        try {
+          // S11: enter the lock queue in creation order so a later scan cannot overtake an earlier one while awaiting async setup.
+          await prevGate;
+          if (signal.aborted) throw new ops.FsError(400, "canceled");
+          // an adopted job waits here while another process holds the store's writer lease (a rolling deploy): only the writer walks
+          await sizes.whenWriter(signal);
+          const aliases = await scanAliases(cfg.root, cfg.procMounts);
+          if (origin === "ui" || origin === "cli") yieldFill(virtual, !!fresh, aliases);
+          const lockPromise = sizes.lock(virtual, signal, false, { nest: true, aliases: aliases(virtual) });
+          // The place in sizes.lock is now reserved synchronously; release the creation-order gate for the next scan.
+          doneTurn();
+          release = await lockPromise;
+        } catch (e) {
+          doneTurn();
+          throw e;
+        }
         // Compatibility with 0.3.31 (removable once no such process can share the store file, together with Jobs.foreignAhead): its lock is per process, and it walks without the
         // writer lease, so during a rollout wait for its overlapping walks too.
         const overlaps = (p: { path: string }) => p.path === virtual || p.path === "/" || virtual === "/" || p.path.startsWith(virtual + "/") || virtual.startsWith(p.path + "/");

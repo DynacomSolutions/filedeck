@@ -107,6 +107,51 @@ export function resolveRead(root: string, input: string): Resolved {
 }
 
 /**
+ * Resolve a symlink entry inside an already-resolved parent directory for reading.
+ * Starts from `parent.virtual` instead of re-stating every parent path component from `root`.
+ */
+export function resolveReadLinkFromParent(root: string, parentVirtual: string, linkTarget: string): Resolved {
+  if (linkTarget.includes("\0")) throw new PathError(400, "invalid link");
+  const stack = path.isAbsolute(linkTarget) || parentVirtual === "/" ? [] : parentVirtual.slice(1).split("/");
+  const pending = linkTarget.split("/").filter((s) => s !== "" && s !== ".").reverse();
+  let links = 1;
+  let escaped = false;
+  while (pending.length) {
+    const seg = pending.pop() as string;
+    if (seg === "." || seg === "") continue;
+    if (seg === "..") {
+      if (stack.length === 0) escaped = true;
+      else stack.pop();
+      continue;
+    }
+    const candidate = path.join(root, ...stack, seg);
+    let isLink = false;
+    try {
+      isLink = lstatSync(candidate).isSymbolicLink();
+    } catch {
+      isLink = false;
+    }
+    if (isLink) {
+      if (++links > MAX_LINKS) throw new PathError(400, "too many symbolic links");
+      const target = readlinkSync(candidate);
+      if (target.includes("\0")) throw new PathError(400, "invalid link");
+      if (path.isAbsolute(target)) stack.length = 0;
+      const segs = target.split("/").filter((s) => s !== "" && s !== ".");
+      for (let i = segs.length - 1; i >= 0; i--) pending.push(segs[i] as string);
+    } else {
+      stack.push(seg);
+    }
+  }
+  const real = path.join(root, ...stack);
+  if (real !== root && !real.startsWith(root === "/" ? "/" : root + path.sep)) {
+    throw new PathError(403, "path escapes root");
+  }
+  const virtual = "/" + stack.join("/");
+  assertNotReserved(virtual);
+  return { virtual, real, escaped };
+}
+
+/**
  * Resolve for mutation: the final component is NOT followed, and any escape via
  * a symlink's ".." is refused.
  */

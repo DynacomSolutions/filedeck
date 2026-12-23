@@ -3372,21 +3372,28 @@ export class SizeStore {
         from = undefined;
         for (const x of rows) {
           const p = x.path as string;
+          if (jump !== undefined) {
+            if (p < jump) {
+              after = p;
+              continue;
+            }
+            // jump target reached inside this page: skip unfinished folders inside the jumped subtree without re-querying
+            while (u < unfinished.length && unfinished[u]!.path < jump) u++;
+            jump = undefined;
+          }
           for (; u < unfinished.length && unfinished[u]!.path <= p; u++) if (unfinished[u]!.path < p) await take(unfinished[u]!);
           while (skips.length && p >= skips[skips.length - 1]! + "0") skips.pop();
-          if (jump === undefined && skips.length && p.startsWith(skips[skips.length - 1]! + "/")) jump = skips.pop()! + "0";
-          else if (jump === undefined || !p.startsWith(jump.slice(0, -1) + "/")) await take(this.toRow(x));
+          if (skips.length && p.startsWith(skips[skips.length - 1]! + "/")) jump = skips.pop()! + "0";
+          else await take(this.toRow(x));
           after = p;
-          if (jump !== undefined) {
-            const j = jump;
-            jump = undefined;
-            if (j > after) {
-              // everything up to the target is inside the subtree jumped over: the unfinished folders there too
-              while (u < unfinished.length && unfinished[u]!.path < j) u++;
-              from = j;
-              more = true;
-              break;
-            }
+        }
+        if (jump !== undefined) {
+          const j = jump;
+          jump = undefined;
+          if (j > after) {
+            // everything up to the target is inside the subtree jumped over: the unfinished folders there too
+            while (u < unfinished.length && unfinished[u]!.path < j) u++;
+            if (more) from = j;
           }
         }
       }

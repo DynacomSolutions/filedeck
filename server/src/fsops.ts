@@ -13,6 +13,7 @@ import {
   assertNotTrash,
   openChecked,
   pinParent,
+  resolveReadLinkFromParent,
   resolveRead,
   resolveWrite,
   virtualJoin,
@@ -96,7 +97,30 @@ export function tempName(name: string, suffix: string): string {
   return `.${clipName(name, NAME_MAX - 1 - Buffer.byteLength(suffix))}${suffix}`;
 }
 
-async function toEntry(root: string, parentVirtual: string, parentReal: string, name: string, virtualPath?: string): Promise<Entry | null> {
+interface LinkInfo {
+  target?: string;
+  linkDir: boolean;
+  broken?: boolean;
+}
+
+async function resolveLinkInfo(root: string, parentVirtual: string, parentReal: string, name: string): Promise<LinkInfo> {
+  const target = await fs.readlink(path.join(parentReal, name)).catch(() => undefined);
+  if (target === undefined) return { linkDir: false, broken: true };
+  try {
+    const resolved = resolveReadLinkFromParent(root, parentVirtual, target); // confined, never the container fs
+    const t = await fs.stat(resolved.real);
+    return { target, linkDir: t.isDirectory() };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    return {
+      target,
+      linkDir: false,
+      broken: code === "ENOENT" || code === "ELOOP" || code === "ENOTDIR",
+    };
+  }
+}
+
+async function toEntry(root: string, parentVirtual: string, parentReal: string, name: string, virtualPath?: string, prefetchedLink?: LinkInfo): Promise<Entry | null> {
   try {
     const st = await fs.lstat(path.join(parentReal, name));
     const e: Entry = {
@@ -108,14 +132,10 @@ async function toEntry(root: string, parentVirtual: string, parentReal: string, 
       mode: st.mode & 0o7777,
     };
     if (e.type === "symlink") {
-      e.target = await fs.readlink(path.join(parentReal, name)).catch(() => undefined);
-      try {
-        const t = await fs.stat(resolveRead(root, e.path).real); // confined, never the container fs
-        e.linkDir = t.isDirectory();
-      } catch (err) {
-        e.linkDir = false;
-        e.broken = (err as NodeJS.ErrnoException).code === "ENOENT" || (err as NodeJS.ErrnoException).code === "ELOOP" || (err as NodeJS.ErrnoException).code === "ENOTDIR";
-      }
+      const info = prefetchedLink ?? await resolveLinkInfo(root, parentVirtual, parentReal, name);
+      if (info.target !== undefined) e.target = info.target;
+      e.linkDir = info.linkDir;
+      if (info.broken !== undefined) e.broken = info.broken;
     }
     return e;
   } catch {
@@ -277,20 +297,22 @@ export async function* listStream(root: string, p: string, hidden: boolean, batc
   // Streamed in chunks of 4096 names; only the best MAX_LIST rows are kept, so memory stays at the cap however large the folder is.
   let all: { name: string; dir: boolean }[] = [];
   let count = 0;
+  // Cache resolved symlink info from pass 1 so pass 2 (toEntry) does not re-readlink/re-resolve/re-stat each link.
+  const linkInfo = new Map<string, LinkInfo>();
   const flush = async (chunk: Dirent[]) => {
     count += chunk.length;
-    // A link only needs one stat to be ordered (is its target a folder?); its full entry is built with the rest of its batch.
-    const linkDir = new Set<string>();
     const isDir = async (n: string) => {
-      try {
-        if ((await fs.stat(resolveRead(root, virtualJoin(r.virtual, n)).real)).isDirectory()) linkDir.add(n); // confined, never the container fs
-      } catch {
-        /* broken or looping link: sorts with the files */
-      }
+      const info = await resolveLinkInfo(root, r.virtual, r.real, n);
+      linkInfo.set(n, info);
     };
     const linkNames = chunk.filter((d) => d.isSymbolicLink()).map((d) => d.name);
     for (let i = 0; i < linkNames.length; i += 256) await Promise.all(linkNames.slice(i, i + 256).map(isDir));
-    all = smallest([...all, ...chunk.map((d) => ({ name: d.name, dir: d.isDirectory() || linkDir.has(d.name) }))], MAX_LIST);
+    all = smallest([...all, ...chunk.map((d) => ({ name: d.name, dir: d.isDirectory() || (linkInfo.get(d.name)?.linkDir ?? false) }))], MAX_LIST);
+    // Prune cached linkInfo for entries evicted past MAX_LIST so memory stays bounded.
+    if (linkInfo.size > MAX_LIST) {
+      const kept = new Set(all.map((x) => x.name));
+      for (const k of linkInfo.keys()) if (!kept.has(k)) linkInfo.delete(k);
+    }
   };
   let chunk: Dirent[] = [];
   for await (const d of direntsOf(r.real)) {
@@ -306,7 +328,7 @@ export async function* listStream(root: string, p: string, hidden: boolean, batc
   const details = async (slice: { name: string }[]) => {
     const out: Entry[] = [];
     for (let k = 0; k < slice.length; k += 64) {
-      const got = await Promise.all(slice.slice(k, k + 64).map((x) => toEntry(root, r.virtual, r.real, x.name)));
+      const got = await Promise.all(slice.slice(k, k + 64).map((x) => toEntry(root, r.virtual, r.real, x.name, undefined, linkInfo.get(x.name))));
       for (const g of got) if (g) out.push(g);
     }
     return out;
