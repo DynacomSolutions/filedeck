@@ -112,6 +112,24 @@ async function makeAgent(nodeName: string, usersPresent: string[]): Promise<Fake
     if (u.pathname === "/api/events") {
       return new Response("data: ok\n\n", { status: 200, headers: { "content-type": "text/event-stream" } });
     }
+    if (u.pathname === "/api/du") {
+      return c.json({ path: u.searchParams.get("path") ?? "/", entries: [], cached: true }, 200, { "x-filedeck-disk-access": "1" });
+    }
+    if (u.pathname === "/api/fs/list" && u.searchParams.get("slow") === "1") {
+      const stream = new ReadableStream<Uint8Array>({
+        start(ctl) {
+          ctl.enqueue(new TextEncoder().encode(JSON.stringify({ entries: [] }) + "\n"));
+          c.req.raw.signal.addEventListener("abort", () => {
+            try {
+              ctl.close();
+            } catch {
+              /* already closed */
+            }
+          });
+        },
+      });
+      return new Response(stream, { status: 200, headers: { "content-type": "application/x-ndjson" } });
+    }
     return c.json({ ok: true, node: nodeName, entries: [] }, 200, { "x-filedeck-disk-access": "1" });
   });
   const srv = await new Promise<Server>((res) => {
@@ -354,4 +372,68 @@ test("hub: view-as refuses non-admins, API tokens, write methods, invalid target
   assert.equal((await go(alice, "/api/admin/view-as?kind=virt&name=vfolder")).status, 200);
   const newAudit = auditLines.slice(auditBefore).map((l) => JSON.parse(l) as Record<string, unknown>);
   assert.ok(newAudit.some((e) => e.route === "/api/admin/view-as" && e.user === "sys:alice" && e.status === 200));
+});
+
+test("hub: S02/S03/S12 view-as is visibility-only, blocks file reads/vault/fresh-du, and audits every request", async () => {
+  const alice = cookie("sys", "alice");
+  await hub.vault.put("n1", "/home/bob/a.pdf", "bob-secret-pw", { remember: true, scope: "file", owner: "sys:bob" });
+
+  // S02: vault routes and password-protected content routes are refused
+  const vaultRes = await go(alice, "/api/vault", { headers: { [VIEW_AS_HEADER]: "sys:bob" } });
+  assert.equal(vaultRes.status, 403);
+
+  const askedBefore = N1.asked.length;
+  const auditBefore = auditLines.length;
+
+  for (const blockedPath of [
+    "/api/nodes/n1/api/fs/read?path=/home/bob/.ssh/id_ed25519",
+    "/api/nodes/n1/api/fs/download?path=/home/bob/secret.txt",
+    "/api/nodes/n1/api/fs/text?path=/home/bob/notes.txt",
+    "/api/nodes/n1/api/pdf/decrypted?path=/home/bob/a.pdf",
+    "/api/nodes/n1/api/archive/list?path=/home/bob/a.zip",
+    "/api/nodes/n1/api/du?path=/home/bob&fresh=1",
+  ]) {
+    const res = await go(alice, blockedPath, { headers: { [VIEW_AS_HEADER]: "sys:bob" } });
+    assert.equal(res.status, 403, `expected 403 for ${blockedPath}`);
+  }
+  assert.equal(N1.asked.length, askedBefore, "blocked view-as routes must never reach the agent");
+
+  // S12: /api/du without fresh=1 is allowed and forces cachedOnly=1
+  const duRes = await go(alice, "/api/nodes/n1/api/du?path=/team", { headers: { [VIEW_AS_HEADER]: "virt:vfolder" } });
+  assert.equal(duRes.status, 200);
+  const lastDu = N1.asked.at(-1)!;
+  assert.equal(lastDu.path, "/api/du");
+  const duParams = new URLSearchParams(lastDu.search);
+  assert.equal(duParams.get("cachedOnly"), "1");
+  assert.equal(duParams.get("fresh"), null);
+
+  // S03: refused write also records viewAs target in audit log
+  const putRes = await go(alice, "/api/nodes/n1/api/fs/write?path=/team/x", {
+    method: "PUT",
+    headers: { [VIEW_AS_HEADER]: "virt:vfolder", "content-type": "text/plain" },
+    body: "nope",
+  });
+  assert.equal(putRes.status, 403);
+
+  // S03: every view-as request (GET allowed, GET refused, PUT refused) produced an audit line with admin + viewAs
+  const entries = auditLines.slice(auditBefore).map((l) => JSON.parse(l) as Record<string, unknown>);
+  assert.ok(entries.some((e) => e.user === "sys:alice" && e.viewAs === "sys:bob" && e.route === "/api/nodes/n1/api/fs/read" && e.status === 403 && (e.query as Record<string, string>)?.path === "/home/bob/.ssh/id_ed25519"));
+  assert.ok(entries.some((e) => e.user === "sys:alice" && e.viewAs === "virt:vfolder" && e.route === "/api/nodes/n1/api/du" && e.status === 200));
+  assert.ok(entries.some((e) => e.user === "sys:alice" && e.viewAs === "virt:vfolder" && e.route === "/api/nodes/n1/api/fs/write" && e.method === "PUT" && e.status === 403));
+});
+
+test("hub: S04 ending the administrator account cuts an in-flight view-as stream immediately", async () => {
+  const alice = cookie("sys", "alice");
+  const res = await go(alice, "/api/nodes/n1/api/fs/list?path=/team&slow=1", {
+    headers: { [VIEW_AS_HEADER]: "virt:vfolder" },
+  });
+  assert.equal(res.status, 200);
+  const reader = res.body!.getReader();
+  const first = await reader.read();
+  assert.equal(first.done, false);
+
+  // End the administrator's account: the view-as stream must be cut immediately
+  const rejected = assert.rejects(reader.read(), /the account changed|AbortError/i);
+  await hub.accountChanged({ kind: "sys", name: "alice", admin: true, epoch: hub.auth!.accounts.epochOf("sys", "alice") });
+  await rejected;
 });

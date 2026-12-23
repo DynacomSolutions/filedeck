@@ -58,9 +58,19 @@ export function registerOps(app: Hono, agents: Map<string, Target>, isSource: (n
     return l;
   };
 
+  function parseCleanupTrash(o: Record<string, unknown>): OpSpec {
+    if (o.items !== undefined) {
+      return { op: "trash", items: list(o.items, "items", (x) => changes(loc(x, "item"))) };
+    }
+    const n = node(o.node);
+    const items = list(o.paths, "paths", (p) => changes(loc({ node: n, path: p }, "path")));
+    return { op: "trash", items };
+  }
+
   function parse(b: unknown): OpSpec {
     const o = b as Record<string, unknown> | null;
     if (!o || typeof o !== "object") throw new OpError(400, "invalid JSON body");
+    if (o.op === undefined && o.kind === "trash") return parseCleanupTrash(o);
     switch (o.op) {
       case "copy":
       case "move": {
@@ -103,6 +113,16 @@ export function registerOps(app: Hono, agents: Map<string, Target>, isSource: (n
   app.post("/api/ops/jobs", async (c) => {
     try {
       const spec = parse(await c.req.json().catch(() => null));
+      return c.json(queue.create(spec, currentUser()), 202);
+    } catch (e) {
+      return fail(e);
+    }
+  });
+  app.post("/api/cleanup", async (c) => {
+    try {
+      const b = await c.req.json().catch(() => null);
+      if (!b || typeof b !== "object") throw new OpError(400, "invalid JSON body");
+      const spec = parseCleanupTrash(b as Record<string, unknown>);
       return c.json(queue.create(spec, currentUser()), 202);
     } catch (e) {
       return fail(e);

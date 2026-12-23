@@ -26,12 +26,21 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 type Job = { id: string; state: string };
 const post = (a: AgentUnderTest, p: string, body: unknown) => a.request(p, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
 const state = async (a: AgentUnderTest, id: string) => ((await (await a.request(`/api/jobs/${id}`)).json()) as Job).state;
+const waitRunning = async (a: AgentUnderTest, id: string) => {
+  let s = await state(a, id);
+  for (let i = 0; i < 400 && s === "queued"; i++) {
+    await sleep(5);
+    s = await state(a, id);
+  }
+  assert.equal(s, "running", `expected job ${id} to enter running, got ${s}`);
+};
 
 contractTest("a queued CLI du job nobody asks about is forgotten; a polled one is kept", async () => {
   // FILEDECK_DU_WAIT_MS=0 avoids a 20 ms timer stall on a loaded event loop where `busy` and `/small` can both finish before the timer fires.
   const app = await agentUnderTest({ root: tmp, env: { FILEDECK_JOB_CONCURRENCY: "1", FILEDECK_DU_ABANDON_MS: "60", FILEDECK_DU_WAIT_MS: "0" } });
   try {
     const busy = (await (await post(app, "/api/jobs/size", { path: "/big", fresh: true })).json()) as Job;
+    await waitRunning(app, busy.id);
     const idle = await app.request("/api/du?path=/small&depth=0");
     const polled = await app.request("/api/du?path=/big/a1&depth=0");
     assert.equal(idle.status, 202, "the slot is taken, so the du waits in the queue");
@@ -64,6 +73,7 @@ contractTest("without a grace period nothing is dropped", async () => {
   const app = await agentUnderTest({ root: tmp, env: { FILEDECK_JOB_CONCURRENCY: "1", FILEDECK_DU_ABANDON_MS: "0", FILEDECK_DU_WAIT_MS: "0" } });
   try {
     const busy = (await (await post(app, "/api/jobs/size", { path: "/big", fresh: true })).json()) as Job;
+    await waitRunning(app, busy.id);
     const r = await app.request("/api/du?path=/small&depth=0");
     assert.equal(r.status, 202);
     const id = ((await r.json()) as { jobId: string }).jobId;

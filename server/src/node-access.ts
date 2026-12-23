@@ -143,6 +143,7 @@ export const AGENT_ROUTES: readonly Entry[] = [
   r("/api/git/blob", "repository content"),
   r("/api/git/worktrees", "repository content"),
   r("/api/trash/list", "trash items with original paths"),
+  r("/api/v1/mac/cleanup-candidates", "cleanup candidates in the caller's accessible folders"),
   r("/api/upload/status", "state of an upload"),
   w("/api/fs/zip-ticket", "a ticket for an archive download", "folder-read"),
   // folder-write

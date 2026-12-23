@@ -1,9 +1,9 @@
 import type { Context, MiddlewareHandler } from "hono";
-import { canUseNode } from "../agent-auth.ts";
+import { canUseNode, normaliseAgentPath } from "../agent-auth.ts";
 import type { Config } from "../config.ts";
 import { cleanVirtual, PathError } from "../paths.ts";
 import { isAdmin } from "./admin-routes.ts";
-import { currentUser, runAs } from "./context.ts";
+import { currentUser, runAsView } from "./context.ts";
 import type { Grant, Identity } from "./identity.ts";
 import { sessionKeyOf } from "./routes.ts";
 import type { SourceAccess } from "./source-grants.ts";
@@ -86,13 +86,77 @@ function isAuthOrAdminPath(p: string): boolean {
   return p === "/api/auth" || p.startsWith("/api/auth/") || p === "/api/admin" || p.startsWith("/api/admin/");
 }
 
+function isVaultPath(p: string): boolean {
+  return p === "/api/vault" || p.startsWith("/api/vault/");
+}
+
+/** Hub-level visibility-only GET/HEAD routes allowed in "View as" mode. */
+const VIEW_AS_HUB_ROUTES = new Set([
+  "/api/nodes",
+  "/api/groups",
+  "/api/disks",
+  "/api/v1/changes",
+  "/api/v1/disk-pressure",
+  "/api/v1/disk-history",
+]);
+
 /**
- * Middleware enforcing server-side "View as this account" on read routes.
+ * Node-relative visibility-only GET/HEAD routes allowed in "View as" mode.
+ * Blocks ALL file content reads/downloads (/api/fs/read, /api/fs/download, /api/fs/text, /api/fs/zip,
+ * /api/fs/thumb, /api/archive/*, /api/pdf/*, /api/media/*, /api/search, /api/git/*, etc.).
+ */
+const VIEW_AS_NODE_ROUTES = new Set([
+  "/api/info",
+  "/api/mounts",
+  "/api/fs/list",
+  "/api/fs/list/stream",
+  "/api/fs/stat",
+  "/api/fs/props",
+  "/api/events",
+  "/api/v1/changes",
+  "/api/v1/pressure",
+  "/api/v1/disk-pressure",
+  "/api/v1/disk-pressure/stream",
+  "/api/v1/node/status",
+  "/api/groups",
+  "/api/du",
+]);
+
+/**
+ * Check whether a GET/HEAD path is permitted in visibility-only "View as" mode.
+ * Returns null if allowed, or an error string describing why it was refused.
+ */
+function checkViewAsRoute(c: Context): string | null {
+  const rawPath = c.req.path;
+  if (isVaultPath(rawPath)) return "vault is not available in view-as mode";
+  const norm = normaliseAgentPath(rawPath)?.replace(/\/+$/, "");
+  if (!norm) return "view-as mode is visibility-only";
+  if (VIEW_AS_HUB_ROUTES.has(norm)) return null;
+  const m = /^\/api\/(?:nodes|dot-nodes)\/[^/]+(\/.*)$/.exec(rawPath);
+  if (m) {
+    const agentPath = normaliseAgentPath(m[1]!)?.replace(/\/+$/, "");
+    if (!agentPath || !VIEW_AS_NODE_ROUTES.has(agentPath)) {
+      return "view-as mode is visibility-only";
+    }
+    if (agentPath === "/api/du") {
+      const fresh = c.req.query("fresh");
+      if (fresh !== undefined && fresh !== "" && fresh !== "0" && fresh !== "false") {
+        return "view-as mode cannot start fresh size scans";
+      }
+    }
+    return null;
+  }
+  return "view-as mode is visibility-only";
+}
+
+/**
+ * Middleware enforcing server-side visibility-only "View as this account".
  * - Refuses non-administrators, API tokens, share links, and unauthenticated requests (403).
- * - Refuses state-changing methods (non-GET/HEAD) while viewing as another account (403).
- * - Runs the downstream request inside `runAs(targetId, next)` so every hub check (`canUseNode`,
- *   `sourceAccessOf`, events, node proxy, status, groups, disks) enforces the target account's access.
- * - Keeps the real administrator in `c.get("user")` with `viewAs` recorded for audit logging.
+ * - Sets `viewAs` audit metadata before method and route checks so refused attempts name the target.
+ * - Refuses state-changing methods (non-GET/HEAD) and any route outside the visibility-only allowlist (403),
+ *   blocking all file content reads/downloads, vault access, and GET-triggered scans (`fresh=1`).
+ * - Runs the downstream request inside `runAsView(caller, targetId, next)` so hub checks enforce the target's
+ *   access while live revocation cuts the call if either the administrator or the target changes.
  */
 export function viewAsMiddleware(cfg: Config, accounts: Accounts | undefined): MiddlewareHandler {
   return async (c: Context, next) => {
@@ -103,11 +167,8 @@ export function viewAsMiddleware(cfg: Config, accounts: Accounts | undefined): M
     if (isAuthOrAdminPath(c.req.path)) return next();
 
     const caller = currentUser();
-    if (sessionKeyOf(c) === undefined || !isAdmin(cfg, accounts, caller)) {
+    if (!caller || sessionKeyOf(c) === undefined || !isAdmin(cfg, accounts, caller)) {
       return c.json({ error: "administrators only" }, 403);
-    }
-    if (c.req.method !== "GET" && c.req.method !== "HEAD") {
-      return c.json({ error: "view-as mode is read-only" }, 403);
     }
     if (rawHeader !== undefined && rawQuery !== undefined && rawHeader !== rawQuery) {
       return c.json({ error: "conflicting view-as targets" }, 400);
@@ -116,15 +177,24 @@ export function viewAsMiddleware(cfg: Config, accounts: Accounts | undefined): M
     if (!target) {
       return c.json({ error: "invalid view-as target; use sys:<name> or virt:<name>" }, 400);
     }
-    const targetId = resolveViewAsIdentity(target, cfg, accounts);
-    if (!targetId) {
-      return c.json({ error: "account not found" }, 404);
-    }
+    // Set viewAs audit metadata before method and route checks so refused writes/reads record the target.
     const existing = c.get("user" as never) as Record<string, unknown> | undefined;
     if (existing) {
       c.set("user" as never, { ...existing, viewAs: `${target.kind}:${target.name}` } as never);
     }
     c.set("viewAs" as never, target as never);
-    return runAs(targetId, next);
+
+    if (c.req.method !== "GET" && c.req.method !== "HEAD") {
+      return c.json({ error: "view-as mode is read-only" }, 403);
+    }
+    const routeErr = checkViewAsRoute(c);
+    if (routeErr) {
+      return c.json({ error: routeErr }, 403);
+    }
+    const targetId = resolveViewAsIdentity(target, cfg, accounts);
+    if (!targetId) {
+      return c.json({ error: "account not found" }, 404);
+    }
+    return runAsView(caller, targetId, next);
   };
 }

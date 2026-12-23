@@ -242,12 +242,35 @@ export function audit(who: string, sink: AuditSink = (l) => console.log(l)): Mid
     const admin = isAdminPath(p);
     const unlogged = !admin && (m === "GET" || m === "HEAD" || m === "OPTIONS" || !p.startsWith("/api/"));
     if (unlogged) {
-      // A read is not written, except one that ended a Tailscale session (its binding no longer holds): that is an event, whatever the method.
+      // A read is not written, except one that ended a Tailscale session (its binding no longer holds)
+      // or any request made in "View as" mode (every view-as request is audited with admin, target, route, query and status).
       const t = Date.now();
       await next();
+      const u = userOf(c);
+      if (u.viewAs !== undefined) {
+        const q: Record<string, string> = {};
+        for (const k of QUERY_KEYS) {
+          const v = c.req.query(k);
+          if (v !== undefined) q[k] = clip(v);
+        }
+        sink(JSON.stringify({
+          audit: true,
+          ts: new Date(t).toISOString(),
+          who,
+          ...u,
+          ...clientOf(c),
+          method: m,
+          route: clip(p),
+          query: Object.keys(q).length ? q : undefined,
+          ...tailnetPart(c),
+          status: c.res.status,
+          ms: Date.now() - t,
+        }));
+        return;
+      }
       const ended = (c.get("auditTailnet" as never) as AuditTailnet | undefined)?.reason;
       if (ended === undefined || !c.get("auditSessionEnded" as never)) return;
-      sink(JSON.stringify({ audit: true, ts: new Date(t).toISOString(), who, event: "session-ended", ...userOf(c), ...clientOf(c), method: m, route: clip(p), ...tailnetPart(c), status: c.res.status, ms: Date.now() - t }));
+      sink(JSON.stringify({ audit: true, ts: new Date(t).toISOString(), who, event: "session-ended", ...u, ...clientOf(c), method: m, route: clip(p), ...tailnetPart(c), status: c.res.status, ms: Date.now() - t }));
       return;
     }
     const t0 = Date.now();

@@ -241,20 +241,26 @@ if grep -q 'delete' "$log"; then
   exit 1
 fi
 
-# 7. a pod that is Running but not Ready is not accepted
+# 7. a pod that is Running but not Ready keeps the node in NODES (no hub restart) and marks the endpoint ready: false
 : >"$log"
+joined_hash=$(printf '%s' "$joined" | sha256sum | cut -d ' ' -f 1)
+printf '%s' "$joined_hash" >"$hub_state"
 start POD_READY=0
 until_ok pass_done
-until_ok state_is "$static"
-if grep -q '10.42.0.77' "$log"; then
-  echo 'Ready=False with ContainersReady=True was accepted' >&2
+state_is "$joined"
+test "$(grep -c 'hub patch observed' "$log")" -eq 0
+grep -q 'conditions: {ready: false}' "$log"
+if grep -q 'conditions: {ready: true}' "$log"; then
+  echo 'Ready=False with ContainersReady=True was marked ready: true' >&2
   exit 1
 fi
 stop
+: >"$log"
 start
-until_ok state_is "$joined"
 until_ok pass_done
-test "$(grep -c 'hub patch observed' "$log")" -eq 2
+state_is "$joined"
+test "$(grep -c 'hub patch observed' "$log")" -eq 0
+grep -q 'conditions: {ready: true}' "$log"
 stop
 
 # 8. a failed hub patch ends the process, and the next start patches again

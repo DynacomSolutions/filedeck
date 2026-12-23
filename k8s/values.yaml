@@ -188,16 +188,20 @@ hub:
     affinityCookieTTL: 86400s
     healthCheckInterval: 3s
     healthCheckTimeout: 1s
-  # Optional NetworkPolicy for the hub pods. Off by default so a plain install keeps working behind any ingress. Anything
-  # that can reach the hub has root-level access to every node's files, so for a shared cluster turn it on and list the
-  # peers that may connect (your ingress controller, for example). `from` takes standard NetworkPolicy peers; with
-  # `enabled: true`, only these peers can reach the file API. The scraper can reach the metrics port.
+  # NetworkPolicy for the hub pods. On by default so arbitrary cluster pods cannot reach the hub file API. Anything
+  # that can reach the hub without sign-in has root-level access to every node's files, so list only the peers that may
+  # connect: your edge/ingress gateway in `from`, and any in-cluster `filedeck du` callers in `duFrom`. Disabling this
+  # policy requires `auth.enabled: true`. The scraper can reach the metrics port.
   networkPolicy:
-    enabled: false
+    enabled: true
     from: []
+    # Optional NetworkPolicy peers allowed to call the hub file API (for example pods running `filedeck du`).
+    duFrom: []
     # for example:
     # from:
     #   - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ingress}}
+    # duFrom:
+    #   - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: agents}}
   # Pin the SQLite hub to a node. Clear this selector and required node affinity for two or more replicas.
   nodeSelector: {}
   # Rollout: the new hub starts beside the old one on the same node (see the pod affinity in templates/hub.yaml).

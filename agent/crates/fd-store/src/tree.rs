@@ -546,6 +546,17 @@ fn run(rd: &mut Reader<'_>, virtual_path: &str) -> Result<(), Stop> {
         from = None;
         for x in rows {
             let p = x.path.clone();
+            if let Some(ref j) = rd.jump {
+                if p < *j {
+                    after.clone_from(&p);
+                    continue;
+                }
+                // jump target reached inside this page: skip unfinished folders inside the jumped subtree without re-querying
+                while u < unfinished.len() && unfinished[u].path < *j {
+                    u += 1;
+                }
+                rd.jump = None;
+            }
             while u < unfinished.len() && unfinished[u].path <= p {
                 if unfinished[u].path < p {
                     rd.take(unfinished[u].clone())?;
@@ -571,16 +582,16 @@ fn run(rd: &mut Reader<'_>, virtual_path: &str) -> Result<(), Stop> {
                 rd.take(x)?;
             }
             after.clone_from(&p);
-            if let Some(j) = rd.jump.take()
-                && j > after
-            {
-                // everything up to the target is inside the subtree jumped over: the unfinished folders there too
-                while u < unfinished.len() && unfinished[u].path < j {
-                    u += 1;
-                }
+        }
+        if let Some(j) = rd.jump.take()
+            && j > after
+        {
+            // everything up to the target is inside the subtree jumped over: the unfinished folders there too
+            while u < unfinished.len() && unfinished[u].path < j {
+                u += 1;
+            }
+            if more {
                 from = Some(j);
-                more = true;
-                break;
             }
         }
     }
@@ -590,4 +601,39 @@ fn run(rd: &mut Reader<'_>, virtual_path: &str) -> Result<(), Stop> {
     }
     let _ = base_name;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Ctl, Options};
+
+    #[test]
+    fn tree_each_skips_descendants_in_memory_across_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big");
+        fs::create_dir(&big).unwrap();
+        let n = 600usize;
+        for i in 0..n {
+            let sub = big.join(format!("d{i:04}")).join("sub");
+            fs::create_dir_all(&sub).unwrap();
+            fs::write(sub.join("f.txt"), b"hello").unwrap();
+        }
+        let store = Store::open(None, Options::new(dir.path().to_str().unwrap())).unwrap();
+        store.scan_read("/big", &Ctl::default(), false, 0).unwrap();
+        let mut entries = Vec::new();
+        let end = store
+            .tree_each("/big", 1, false, true, &mut |e| {
+                entries.push(e);
+                Ok(())
+            })
+            .unwrap();
+        assert!(end.found);
+        assert!(!end.truncated);
+        assert_eq!(entries.len(), n + 1);
+        assert_eq!(entries[0].path, "/big");
+        assert_eq!(entries[1].path, "/big/d0000");
+        assert_eq!(entries[n].path, format!("/big/d{:04}", n - 1));
+        assert_eq!(entries[1].bytes, 5);
+    }
 }

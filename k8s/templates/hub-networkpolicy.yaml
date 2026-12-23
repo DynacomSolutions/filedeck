@@ -1,5 +1,8 @@
+{{- if and (not .Values.hub.networkPolicy.enabled) (not .Values.auth.enabled) }}
+{{- fail "hub.networkPolicy.enabled must be true when auth.enabled is false; list edge and du callers in hub.networkPolicy.from / hub.networkPolicy.duFrom or enable auth.enabled" }}
+{{- end }}
 {{- if .Values.hub.networkPolicy.enabled }}
-{{- $peers := .Values.hub.networkPolicy.from }}
+{{- $peers := concat (default (list) .Values.hub.networkPolicy.from) (default (list) .Values.hub.networkPolicy.duFrom) }}
 {{- $scraper := .Values.metrics.scrapeFrom.namespaceSelector }}
 # The scraper can reach only the metrics port.
 apiVersion: networking.k8s.io/v1

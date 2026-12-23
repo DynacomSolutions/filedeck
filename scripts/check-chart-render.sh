@@ -60,7 +60,7 @@ if mode == "sqlite":
     assert mounts["vault"]["mountPath"] == "/var/lib/filedeck-vault"
     assert "preStop" in container["lifecycle"]
     assert "podAffinity" in pod["affinity"] and not pdbs
-    assert policy is None
+    assert policy is not None
 else:
     assert not pvcs and "vault" not in mounts and "vault" not in volumes
     assert not any("persistentVolumeClaim" in v for v in volumes.values())
@@ -79,7 +79,7 @@ else:
         assert "lifecycle" not in container
         assert "FILEDECK_HUB_HA_DRAIN" not in env
         assert not pdbs and "topologySpreadConstraints" not in pod
-        assert policy is None
+        assert policy is not None
     else:
         assert env["FILEDECK_HUB_HA_DRAIN"] == "1"
         selector = spec["selector"]
@@ -138,6 +138,7 @@ sed 's/\$postgresServerSupported := false/\$postgresServerSupported := true/' \
 
 helm template t "$future_chart" "${postgres[@]}" | check_hub_store postgres 1
 helm template t "$future_chart" "${postgres[@]}" --set hub.replicas=2 --set hub.networkPolicy.enabled=true \
+  --set agentToken.secretName=tok \
   --set-string metrics.scrapeFrom.namespaceSelector.matchLabels.role=collector \
   --set vaultCheck.existingClaim=filedeck-vault | check_hub_store postgres 2
 expect_hub_error 'Postgres requires a name and key' "$future_chart" --set hub.store.type=postgres
@@ -440,15 +441,31 @@ test "$(printf '%s\n' "$global" | grep -c 'key: x')" = 0 || { echo "node tolerat
 managedtol=$(helm template t k8s --set managedNodes.enabled=true --set 'agent.tolerations[0].key=x' --set 'agent.tolerations[0].operator=Exists')
 case "$managedtol" in *"key: x"*) ;; *) echo "managed agent must render agent.tolerations" >&2; exit 1 ;; esac
 
+# S01: hub NetworkPolicy is enabled by default, supports duFrom, and refuses disabled policy without auth.enabled
+default_hub_np=$(helm template t k8s -s templates/hub-networkpolicy.yaml)
+grep -q 'kind: NetworkPolicy' <<<"$default_hub_np"
+if helm template t k8s -s templates/hub-networkpolicy.yaml --set hub.networkPolicy.enabled=false >/dev/null 2>&1; then
+  echo "hub.networkPolicy.enabled=false must fail when auth.enabled=false" >&2; exit 1
+fi
+helm template t k8s --set hub.networkPolicy.enabled=false --set auth.enabled=true --set agentToken.secretName=tok >/dev/null
+du_np=$(helm template t k8s -s templates/hub-networkpolicy.yaml --set-string 'hub.networkPolicy.duFrom[0].podSelector.matchLabels.role=du-caller')
+printf '%s\n' "$du_np" | awk '/role: du-caller/{f=1} END {exit !f}'
+
+# S05: metrics.scrapeFrom requires an agent token so the agent file API is not exposed to the scraper namespace
+if helm template t k8s -s templates/networkpolicy.yaml --set-string metrics.scrapeFrom.namespaceSelector.matchLabels.role=collector >/dev/null 2>&1; then
+  echo "metrics.scrapeFrom without agentToken must fail" >&2; exit 1
+fi
+helm template t k8s -s templates/networkpolicy.yaml --set-string metrics.scrapeFrom.namespaceSelector.matchLabels.role=collector --set agentToken.secretName=tok >/dev/null
+
 policy=(helm template t k8s -s templates/hub-networkpolicy.yaml --set hub.networkPolicy.enabled=true)
 # The hub pods of a rollout always reach each other's metrics port (vault writer hand-over, docs/vault-switchover.md); nothing else without a peer or scraper.
 closed=$("${policy[@]}")
 test "$(printf '%s\n' "$closed" | awk '/- from:/{n++} END {print n+0}')" = 1
 printf '%s\n' "$closed" | awk '/- podSelector:/{p=1} /app.kubernetes.io\/component: hub/{h=1} /- port: metrics/{m=1} END {exit !(p && h && m)}'
-scraped=$("${policy[@]}" --set-string metrics.scrapeFrom.namespaceSelector.matchLabels.role=collector)
+scraped=$("${policy[@]}" --set agentToken.secretName=tok --set-string metrics.scrapeFrom.namespaceSelector.matchLabels.role=collector)
 test "$(printf '%s\n' "$scraped" | awk '/- port:/{print $3}')" = $'metrics\nmetrics'
 printf '%s\n' "$scraped" | awk '/role: collector/{found=1} END {exit !found}'
-both=$("${policy[@]}" --set-string metrics.scrapeFrom.namespaceSelector.matchLabels.role=collector \
+both=$("${policy[@]}" --set agentToken.secretName=tok --set-string metrics.scrapeFrom.namespaceSelector.matchLabels.role=collector \
   --set-string 'hub.networkPolicy.from[0].podSelector.matchLabels.role=proxy')
 test "$(printf '%s\n' "$both" | awk '/- from:/{n++} END {print n+0}')" = 3
 
@@ -679,11 +696,16 @@ grep -q 'filedeck://nodes/web1/' <<<"$grants"
 grep -q '/var/run/filedeck/mcp/ops/token' <<<"$grants"
 # The public route points at the http port only
 test -z "$("${mcp[@]}" --set 'route.enabled=true' -s templates/httproute.yaml 2>/dev/null | grep -E 'mcp|9092' || true)"
-# The MCP policy is made with hub.networkPolicy.enabled false. It keeps the other hub ports open, and no peer reaches the MCP port by default.
-open=$("${mcp[@]}" -s templates/hub-mcp-networkpolicy.yaml)
+# With hub.networkPolicy.enabled true (the default), the MCP policy must not open http/metrics; only the MCP port for listed peers.
+default_mcp_np=$("${mcp[@]}" -s templates/hub-mcp-networkpolicy.yaml)
+! grep -q 'port: http' <<<"$default_mcp_np"
+! grep -q 'port: metrics' <<<"$default_mcp_np"
+! grep -q 'port: mcp' <<<"$default_mcp_np"
+# When hub.networkPolicy.enabled is explicitly false (with auth.enabled=true), the MCP policy keeps the other hub ports open.
+open=$("${mcp[@]}" --set hub.networkPolicy.enabled=false --set auth.enabled=true --set agentToken.secretName=agent-tok --set hub.mcp.account=svc -s templates/hub-mcp-networkpolicy.yaml)
 test "$(printf '%s\n' "$open" | awk '/- port:/{print $3}' | tr '\n' ' ')" = 'http metrics '
 printf '%s\n' "$open" | awk '/port: mcp/{found=1} END {exit found}'
-peers=$("${mcp[@]}" -s templates/hub-mcp-networkpolicy.yaml --set-string 'hub.mcp.allowFrom[0].podSelector.matchLabels.role=client')
+peers=$("${mcp[@]}" --set hub.networkPolicy.enabled=false --set auth.enabled=true --set agentToken.secretName=agent-tok --set hub.mcp.account=svc -s templates/hub-mcp-networkpolicy.yaml --set-string 'hub.mcp.allowFrom[0].podSelector.matchLabels.role=client')
 test "$(printf '%s\n' "$peers" | awk '/- port:/{print $3}' | tr '\n' ' ')" = 'http metrics mcp '
 printf '%s\n' "$peers" | awk '/role: client/{found=1} END {exit !found}'
 # With the hub policy on, the MCP policy must not widen it: only the MCP port, only the listed peers
@@ -697,7 +719,7 @@ test "$(printf '%s\n' "$mcphub" | awk '/name: FILEDECK_MCP_SESSIONS_PER_GRANT/{g
 hosts=$("${mcp[@]}" -s templates/hub.yaml --set 'hub.mcp.allowedHosts[0]=filedeck-hub.apps.svc:9092' --set 'hub.mcp.allowedHosts[1]=filedeck-hub.apps.svc')
 test "$(printf '%s\n' "$hosts" | awk '/name: FILEDECK_MCP_ALLOWED_HOSTS/{getline; gsub(/"/, "", $2); print $2}')" = 'filedeck-hub.apps.svc:9092,filedeck-hub.apps.svc'
 # With the Tailscale sidecar on and no other hub policy, the MCP policy isolates the pod, so it must allow the UDP port of tailscaled
-sidecar=("${mcp[@]}" --set auth.enabled=true --set agentToken.secretName=agent-tok --set hub.mcp.account=svc --set hub.trustedProxies=1
+sidecar=("${mcp[@]}" --set hub.networkPolicy.enabled=false --set auth.enabled=true --set agentToken.secretName=agent-tok --set hub.mcp.account=svc --set hub.trustedProxies=1
   --set auth.tailscale.sidecar.enabled=true --set auth.tailscale.sidecar.authKey.secretName=ts-key --set auth.tailscale.sidecar.image.repository=ts --set auth.tailscale.sidecar.image.tag=v1)
 udp=$("${sidecar[@]}" -s templates/hub-mcp-networkpolicy.yaml)
 printf '%s\n' "$udp" | awk '/- port: 41641/{getline; if ($2 == "UDP") ok=1} END {exit !ok}'
