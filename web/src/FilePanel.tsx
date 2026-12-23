@@ -19,6 +19,7 @@ import { ConfirmDialog, LinkDialog, NameDialog } from "./Dialogs";
 import { PropertiesMulti, PropertiesPanel } from "./Properties";
 import { copyText, getClip, setClip, useClip } from "./clipboard";
 import { deleteSpec, downloadRefs, groupRefs, refOf, trashSpec, type SelRef } from "./Selection";
+import { downloadConfirmPrompt, downloadMenuLabel, type DownloadConfirm } from "./download";
 import type { FileRef } from "./EditorViews";
 import { SearchView } from "./Search";
 import { wheelX } from "./scrollx";
@@ -125,6 +126,7 @@ type Modal =
   | { k: "new"; dir: string; type: "file" | "folder" }
   | { k: "transfer"; kind: TransferKind; refs: SelRef[] }
   | { k: "del"; refs: SelRef[] }
+  | { k: "download"; refs: SelRef[]; prompt: DownloadConfirm };
 const natural = new Intl.Collator(undefined, { numeric: true }); // shared: localeCompare with options builds a collator per call
 const UP_DROP = "\0up";
 const isDirEntry = (e: Entry) => e.type === "dir" || !!e.linkDir;
@@ -638,7 +640,12 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
   const myRefs = (picked: Entry[]) => picked.map((e) => refOf(leaf.id, node, e));
   /** this panel's picked entries plus whatever is selected in the other panels */
   const combine = (picked: Entry[], extra: SelRef[] = others): SelRef[] => [...myRefs(picked), ...extra];
-  const download = (picked: Entry[], extra: SelRef[] = others) => downloadRefs(combine(picked, extra));
+  const download = (picked: Entry[], extra: SelRef[] = others) => {
+    const refs = combine(picked, extra);
+    const prompt = downloadConfirmPrompt(refs);
+    if (prompt) setModal({ k: "download", refs, prompt });
+    else downloadRefs(refs, onStatus);
+  };
   const setClipboard = (mode: "copy" | "cut", picked: Entry[], extra: SelRef[] = others) => {
     if (frozen && mode === "cut") return refuse();
     const refs = combine(picked, extra);
@@ -738,7 +745,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
       { label: "Compress...", onSelect: () => setDialog(extra.length ? { k: "compress", extra } : "compress") },
       { label: "Extract...", disabled: !(one && one.type === "file" && isArchive(one.name)), onSelect: () => setDialog("extract") },
       { label: "Forget saved password", disabled: !picked.some((x) => isDirEntry(x) || isArchive(x.name) || /\.pdf$/i.test(x.name)), onSelect: () => forgetPasswords(picked.map((x) => x.path)) },
-      { label: picked.length + extra.length === 1 && one!.type === "file" ? "Download" : "Download as zip", onSelect: () => download(picked, extra) },
+      { label: downloadMenuLabel(combine(picked, extra)), onSelect: () => download(picked, extra) },
       "sep",
       { label: picked.length + extra.length > 1 ? "Copy paths" : "Copy path", onSelect: () => void copyPaths(combine(picked, extra).map((x) => x.path)) },
       { label: "Move to trash", hint: "Del", danger: true, onSelect: () => void trashEntries(picked, extra) },
@@ -1767,6 +1774,15 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
           danger
           onClose={() => setModal(null)}
           onConfirm={() => void queueOp("Delete", deleteSpec(modal.refs))}
+        />
+      )}
+      {modal?.k === "download" && (
+        <ConfirmDialog
+          title={modal.prompt.title}
+          message={modal.prompt.message}
+          action={modal.prompt.action}
+          onClose={() => setModal(null)}
+          onConfirm={() => downloadRefs(modal.refs, onStatus)}
         />
       )}
       {(dialog === "compress" || (typeof dialog === "object" && dialog?.k === "compress")) && (

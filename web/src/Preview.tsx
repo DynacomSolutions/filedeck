@@ -11,6 +11,8 @@ import { extOf, looksLikeText, previewKind, SNIFF_BYTES, type PreviewKind } from
 import { PlainOrCode } from "./PlainOrCode";
 import { Tip } from "./Tooltip";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
+import { ConfirmDialog } from "./Dialogs";
+import { downloadConfirmPrompt, type DownloadConfirm } from "./download";
 import * as Ic from "lucide-react";
 
 const ModelView = lazy(() => import("./ModelView").then((m) => ({ default: m.ModelView })));
@@ -66,19 +68,25 @@ export function Preview({ node, entry, onEdit, extra }: { node: string; entry: E
   const url = fileUrl(node, entry.path);
   const e = extOf(entry.name);
   const [hex, setHex] = useState(false);
-  useEffect(() => setHex(false), [node, entry.path]);
+  const [downloadConfirm, setDownloadConfirm] = useState<DownloadConfirm | null>(null);
+  useEffect(() => (setHex(false), setDownloadConfirm(null)), [node, entry.path]);
   const byName = previewKind(entry.name, entry.size);
   const sniffed = useSniff(url, entry.size, byName === "unknown");
   const kind: PreviewKind | "sniffing" = byName !== "unknown" ? byName : sniffed === null ? "sniffing" : sniffed === "text" ? "text" : "unknown";
   const [menu, setMenu] = useState<{ x: number; y: number; opener: HTMLElement } | null>(null);
   const known = kind !== "unknown" && kind !== "sniffing";
+  const startDownload = () => {
+    const a = document.createElement("a");
+    a.href = fileUrl(node, entry.path, "download");
+    a.download = entry.name;
+    a.click();
+  };
   const items: MenuItem[] = [
     ...(entry.size > 0 && known ? [{ label: hex ? "Back to preview" : "Hex dump", icon: hex ? Ic.Eye : Ic.Binary, onSelect: () => setHex(!hex) } satisfies MenuItem] : []),
     { label: "Download", onSelect: () => {
-      const a = document.createElement("a");
-      a.href = fileUrl(node, entry.path, "download");
-      a.download = entry.name;
-      a.click();
+      const prompt = downloadConfirmPrompt([{ name: entry.name, type: entry.type, dir: entry.type === "dir" || !!entry.linkDir }]);
+      if (prompt) setDownloadConfirm(prompt);
+      else startDownload();
     } },
   ];
   const heading = useId();
@@ -103,6 +111,15 @@ export function Preview({ node, entry, onEdit, extra }: { node: string; entry: E
         </span>
         {extra}
         {menu && <ContextMenu x={menu.x} y={menu.y} opener={menu.opener} items={items} onClose={() => setMenu(null)} />}
+        {downloadConfirm && (
+          <ConfirmDialog
+            title={downloadConfirm.title}
+            message={downloadConfirm.message}
+            action={downloadConfirm.action}
+            onClose={() => setDownloadConfirm(null)}
+            onConfirm={startDownload}
+          />
+        )}
       </div>
       <div className="pv-body">
         {kind === "sniffing" ? (

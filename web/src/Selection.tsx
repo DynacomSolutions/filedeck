@@ -10,6 +10,7 @@ import { isFrozen, selectionActions } from "./objectStore";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { CompressDialog } from "./ArchiveDialog";
 import { ConfirmDialog } from "./Dialogs";
+import { downloadConfirmPrompt, groupDownloadRefs, type DownloadConfirm, type DownloadGroup } from "./download";
 import { Tip } from "./Tooltip";
 import { usePhone } from "./viewport";
 import { phoneActionsFit } from "./phoneBar";
@@ -29,32 +30,9 @@ export interface SelRef {
 }
 export const refOf = (panel: string, node: string, e: Entry): SelRef => ({ node, path: e.path, name: e.name, type: e.type, dir: e.type === "dir" || !!e.linkDir, panel, editable: canEdit(e) });
 
-const dirOf = (p: string) => p.replace(/\/[^/]+\/?$/, "") || "/";
-export interface Group {
-  node: string;
-  dir: string;
-  names: string[];
-  /** a lone regular file downloads as itself, everything else as a zip */
-  single?: SelRef;
-}
+export type Group = DownloadGroup<SelRef>;
 /** Items grouped by node and parent folder: the archive and zip endpoints take direct children of one folder. */
-export function groupRefs(refs: SelRef[]): Group[] {
-  const m = new Map<string, Group>();
-  for (const r of refs) {
-    const dir = dirOf(r.path);
-    const k = r.node + "\0" + dir;
-    const g = m.get(k) ?? { node: r.node, dir, names: [] };
-    g.names.push(r.name);
-    m.set(k, g);
-  }
-  for (const g of m.values()) {
-    if (g.names.length === 1) {
-      const r = refs.find((x) => x.node === g.node && dirOf(x.path) === g.dir && x.name === g.names[0])!;
-      if (r.type === "file") g.single = r;
-    }
-  }
-  return [...m.values()];
-}
+export const groupRefs = (refs: SelRef[]): Group[] => groupDownloadRefs(refs);
 
 const clickDownload = (href: string, name = "") => {
   const a = document.createElement("a");
@@ -69,7 +47,7 @@ const clickDownload = (href: string, name = "") => {
 export function downloadRefs(refs: SelRef[], onStatus?: ReportMessage) {
   groupRefs(refs).forEach((g, i) => {
     setTimeout(() => {
-      if (g.single) return clickDownload(fileUrl(g.node, g.single.path, "download"));
+      if (g.single) return clickDownload(fileUrl(g.node, g.single.path, "download"), g.single.name);
       if (zipFitsInUrl(g.node, g.dir, g.names)) return clickDownload(zipUrl(g.node, g.dir, g.names));
       zipTicketUrl(g.node, g.dir, g.names)
         .then((url) => clickDownload(url))
@@ -115,6 +93,7 @@ export function SelectionBar({ refs, panelCount, picked, dests, onClear, onDiff,
   const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
   const [compress, setCompress] = useState(false);
   const [confirm, setConfirm] = useState(false);
+  const [downloadConfirm, setDownloadConfirm] = useState<{ refs: SelRef[]; prompt: DownloadConfirm } | null>(null);
   const phone = usePhone();
   const barRef = useRef<HTMLDivElement>(null);
   const [fit, setFit] = useState(Infinity);
@@ -142,10 +121,15 @@ export function SelectionBar({ refs, panelCount, picked, dests, onClear, onDiff,
   const detail = `${refs.length ? summary(refs, nPanels) : text}${refs.length && nPick ? `; ${nPick} panel${nPick === 1 ? "" : "s"} picked` : ""}`;
   const clip = (mode: "copy" | "cut") => () => (setClip({ mode, items: refs.map((r) => ({ node: r.node, path: r.path })) }), onStatus(`${mode === "copy" ? "Copied" : "Cut"} ${refs.length} item(s) to the file clipboard`));
   const doTrash = () => void queue("Trash", trashSpec(refs));
+  const requestDownload = () => {
+    const prompt = downloadConfirmPrompt(refs);
+    if (prompt) setDownloadConfirm({ refs, prompt });
+    else downloadRefs(refs, onStatus);
+  };
   const primary = [
     { id: "copy", label: "Copy", tip: "Copy the selection to the file clipboard", icon: <Ic.Copy />, mIcon: Ic.Copy, run: clip("copy") },
     { id: "cut", label: "Cut", tip: "Cut the selection to the file clipboard", icon: <Ic.Scissors />, mIcon: Ic.Scissors, run: clip("cut") },
-    { id: "download", label: "Download", tip: "Download the selection (several items or folders as a zip)", icon: <Ic.Download />, mIcon: Ic.Download, run: () => downloadRefs(refs, onStatus) },
+    { id: "download", label: "Download", tip: "Download the selection (several items or folders as a zip)", icon: <Ic.Download />, mIcon: Ic.Download, run: requestDownload },
     { id: "trash", label: "Trash", tip: "Move the selection to the trash", icon: <Ic.Trash2 />, mIcon: Ic.Trash2, run: doTrash },
   ];
   // on a read-only node a selection can be copied out and downloaded; cut and trash would change it
@@ -224,6 +208,15 @@ export function SelectionBar({ refs, panelCount, picked, dests, onClear, onDiff,
           danger
           onClose={() => setConfirm(false)}
           onConfirm={() => void queue("Delete", deleteSpec(refs))}
+        />
+      )}
+      {downloadConfirm && (
+        <ConfirmDialog
+          title={downloadConfirm.prompt.title}
+          message={downloadConfirm.prompt.message}
+          action={downloadConfirm.prompt.action}
+          onClose={() => setDownloadConfirm(null)}
+          onConfirm={() => downloadRefs(downloadConfirm.refs, onStatus)}
         />
       )}
       </>, document.body)}
