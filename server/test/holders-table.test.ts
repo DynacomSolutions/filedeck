@@ -372,6 +372,38 @@ test("holders table: a ghost file whose chain was cut is marked truncated, also 
   assert.equal(u.files.get(`${DEV}:41`)!.truncated, true, "a cut chain from an event is truncated too");
 });
 
+test("holders table: a cut snapshot record marks the pid dirty so a re-read clears uncertain holders, bounded to 3 tries", () => {
+  const t = seeded();
+  t.apply(rec(HT.SNAPBEG, 100, 0, []));
+  t.apply(rec(HT.SFD, 100, 40, [30], { flags: HF_TRUNCATED | HF_CUT }));
+  t.apply(rec(HT.SNAPEND, 100, 0, []));
+  assert.deepEqual(t.gaps().dirtyPids, [100], "cut snapshot marks pid dirty for re-read");
+  assert.equal(t.find([root(99)]).get(100)?.uncertain, true);
+
+  // Re-read without HF_CUT clears dirty and uncertain holders.
+  t.apply(rec(HT.SNAPBEG, 100, 0, []));
+  t.apply(rec(HT.SFD, 100, 40, [30, 20, 10, 2]));
+  t.apply(rec(HT.SNAPEND, 100, 0, []));
+  assert.deepEqual(t.gaps().dirtyPids, []);
+  assert.deepEqual(t.gaps().unreadable, []);
+  assert.equal(t.find([root(99)]).get(100), undefined, "uncertain holder cleared");
+  assert.equal(t.find([root(20)]).get(100)?.uncertain, false);
+
+  // Three consecutive cut snapshots stop retrying and move the pid to unreadable.
+  for (let i = 1; i <= 3; i++) {
+    t.apply(rec(HT.SNAPBEG, 200, 0, []));
+    t.apply(rec(HT.SFD, 200, 41, [30], { flags: HF_TRUNCATED | HF_CUT }));
+    t.apply(rec(HT.SNAPEND, 200, 0, []));
+    if (i < 3) {
+      assert.deepEqual(t.gaps().dirtyPids, [200]);
+      assert.deepEqual(t.gaps().unreadable, []);
+    } else {
+      assert.deepEqual(t.gaps().dirtyPids, []);
+      assert.deepEqual(t.gaps().unreadable, [200]);
+    }
+  }
+});
+
 test("holders table: a replayed window event never writes an old chain over a file record that a move has changed (X1)", () => {
   const t = seeded();
   t.apply(fd(200, 900, [700, 600, 2])); // R holds f = /a/d/f

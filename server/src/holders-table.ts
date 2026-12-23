@@ -117,6 +117,8 @@ interface Window {
   recs: Map<string, HolderRec>;
   /** a lost-event mark or a move came while the window was open: the snapshot may be older than that, so the installed state is read again */
   dirty: boolean;
+  /** a snapshot record had HF_CUT (read while a rename ran): re-read up to the failure limit so uncertain holders clear */
+  cut: boolean;
 }
 
 /** A change to a state (the table's own, or a snapshot's that is not yet in the table). */
@@ -487,7 +489,7 @@ export class HoldersTable {
     const win = this.windows.get(rec.pid);
     switch (rec.type) {
       case HT.SNAPBEG: {
-        this.windows.set(rec.pid, { events: [], fresh: HoldersTable.newState(), overflow: false, recs: new Map(), dirty: false });
+        this.windows.set(rec.pid, { events: [], fresh: HoldersTable.newState(), overflow: false, recs: new Map(), dirty: false, cut: false });
         return;
       }
       case HT.SNAPEND:
@@ -521,6 +523,7 @@ export class HoldersTable {
         const w = this.windows.get(rec.pid);
         if (!w) return; // a snapshot record without its start: nothing to attach it to
         if (rec.comm) w.fresh.comm = rec.comm;
+        if (rec.flags & HF_CUT) w.cut = true;
         // the chain of a file in a snapshot is as new as any: the file record is updated, and the state is built apart
         this.#apply({ pid: rec.pid, st: w.fresh, indexed: false, recs: w.recs }, rec);
         return;
@@ -669,8 +672,8 @@ export class HoldersTable {
       }
       this.#apply(t, ev); // (an event can mark the state: an exec of a process with several folder tables)
     }
-    if (win.dirty || closedSeen) fresh.dirty = true;
-    fresh.failures = 0;
+    if (win.dirty || closedSeen || win.cut) fresh.dirty = true;
+    fresh.failures = win.cut ? (old?.failures ?? 0) + 1 : 0;
     fresh.readAt = Date.now();
     if (!fresh.comm) fresh.comm = old?.comm ?? "";
     this.#install(rec.pid, fresh, win.recs);
