@@ -4,6 +4,7 @@ import { ErrorBoundary } from "./ErrorBoundary";
 import { brand } from "./brand";
 import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import useSWRImmutable from "swr/immutable";
+import { useSWRConfig } from "swr";
 import { Group, Panel, Separator } from "react-resizable-panels";
 import { api, DOT_NODE_UNAVAILABLE, isDotNode, onJobStarted, supportsDotNodeRoutes, type Entry, type NodeInfo } from "./api";
 import { FilePanel } from "./FilePanel";
@@ -24,7 +25,10 @@ import { useTheme } from "./ThemeMenu";
 import { ShortcutHelp } from "./Shortcuts";
 import { TrashBrowser } from "./Trash";
 import { SettingsView } from "./SettingsView";
-import { CompareCtx, CompareInfo, SyncDialog, useCompare } from "./Compare";
+import { CompareCtx, type CompareCtl } from "./compareCtx";
+const CompareSession = lazy(() => import("./Compare").then((m) => ({ default: m.CompareSession })));
+const CompareInfo = lazy(() => import("./Compare").then((m) => ({ default: m.CompareInfo })));
+const SyncDialog = lazy(() => import("./Compare").then((m) => ({ default: m.SyncDialog })));
 import { SelectionBar, type SelRef } from "./Selection";
 import { GitCompareArrows, Keyboard, X } from "lucide-react";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
@@ -35,6 +39,8 @@ import { PendingTabs, WINDOW_ID, dragEndPoint, isTabDrag, openTabChannel, popupF
 import * as Ic from "lucide-react";
 import { AccountMenu } from "./AccountMenu";
 import { AsRootBanner, useAsRoot } from "./AsRootBanner";
+import { ViewAsBanner } from "./ViewAsBanner";
+import { setViewAs, useViewAs, type ViewAsTarget } from "./viewAs";
 import type { Account } from "./auth";
 import { openPath } from "./nodeHome";
 import { connectionPanelFromPath, connectionPanelPath, deviceFromPath, devicePath, splitConnectionPath, type ConnectionPanelRoute } from "./connectionShare";
@@ -425,6 +431,8 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
   const initial = unsupportedDevice ? null : initialState;
   const nodesState = useNodes();
   const asRoot = useAsRoot(account);
+  const viewAs = useViewAs();
+  const { mutate } = useSWRConfig();
   const phone = usePhone();
   // Phone: one drawer at a time, the folders from the left or the jobs from the right.
   const [drawer, setDrawer] = useState<"nav" | "jobs" | null>(null);
@@ -498,6 +506,28 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
     setTrash(null);
     setAccountsOpen(true);
   }, []);
+  const switchViewAs = useCallback((target: ViewAsTarget | null) => {
+    setAccountsOpen(false);
+    setSettingsOpen(false);
+    setTrash(null);
+    setDiff(null);
+    setDiffMark(null);
+    setCompare(null);
+    setSyncRoute(null);
+    setConnectionPanel(null);
+    setDisks(null);
+    setSels({});
+    setPanelSel([]);
+    setTree(null);
+    setActiveId("");
+    setViewAs(target);
+    void mutate(
+      (key) => Array.isArray(key) && (key[0] === "dirs" || key[0] === "mounts" || key[0] === "du" || key[0] === "folder-sizes" || key[0] === "disk-history"),
+      undefined,
+      { revalidate: true },
+    );
+    void mutate((key) => Array.isArray(key) && key[0] === "nodes");
+  }, [mutate]);
   const [syncRoute, setSyncRoute] = useState<SyncState | null>(initial?.sync ?? null);
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
@@ -635,9 +665,8 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
   const activeLeaf = leafOf(activeId);
   /** the panel the sidebar and the address bar act on: the active folder panel, else the first one */
   const folderTarget = activeLeaf && !activeLeaf.view ? activeLeaf : tree ? folderLeaves(tree)[0] : undefined;
-  // the Job status panel reads the app's one jobs tray: while it is open the tray polls the full lists, and its job detail (`op:` in the address) too
+  // the Job status panel reads the app's one jobs tray via jobsStore: while it is open the tray polls the full lists, and its job detail (`op:` in the address) too
   const jobsView = tree ? leaves(tree).find((l) => l.view?.kind === "jobs")?.view : undefined;
-  const [jobsSnapshot, setJobsSnapshot] = useState<JobsSnapshot | undefined>(undefined);
   const jobsOp = jobsView?.kind === "jobs" && jobsView.job?.startsWith("op:") ? jobsView.job.slice(3) : undefined;
   const eventsLeaf = tree ? leaves(tree).find((l) => l.view?.kind === "events") : undefined;
   const openKinds = new Set(tree ? leaves(tree).flatMap((l) => (l.view ? [l.view.kind] : [])) : []);
@@ -646,7 +675,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
   const [focusReq, setFocusReq] = useState<{ id: string; n: number } | null>(null);
   const folderFromStorage = useRef<string | null>(null);
   const openViewRef = useRef<(kind: LeafView["kind"]) => void>(() => {});
-  const cmp = useCompare({ state: compare, setState: setCompare, leafOf, patchLeaf, activeId, onFileDiff: (l, r) => setDiff({ left: l, right: r }), onStatus: setStatus });
+  const [cmp, setCmp] = useState<CompareCtl | null>(null);
   const restoredSync = useRef<string | null>(null);
   const syncKey = syncRoute ? JSON.stringify(syncRoute) : null;
   const compareRef = useRef(cmp);
@@ -939,7 +968,6 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
             onPatch={(next) => patchLeaf(t.id, { view: next })}
             onOpenFolder={openFromStorage(t.id)}
             onClose={() => closePanelView(t.id)}
-            jobsSnapshot={jobsSnapshot}
             onSwitch={(d) => switchPanel(t.id, d)}
             onDock={onKeyDock(t.id)}
             dragProps={dragProps(t.id)}
@@ -1014,9 +1042,14 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
 
   return (
     <div className="app" ref={appRef}>
-      <FolderJobsProvider lists={jobsSnapshot?.jobs}>
+      <FolderJobsProvider>
       <CompareCtx.Provider value={routedCompare}>
-      <Sidebar views={viewButtons} onView={openView} phone={phone} drawer={navOpen} onCloseDrawer={closeDrawer} nodesState={nodesState} current={folderTarget && { node: folderTarget.node, path: folderTarget.path }} onConnectionPanel={setConnectionPanel} onOpen={(n, p, h) => { closeDrawer(); openFromSide(n, p, h); }} onTrash={(node) => { closeDrawer(); setTrash({ node, volume: "" }); }} footer={!phone && <CompareInfo />} />
+      {compare && (
+        <Suspense fallback={null}>
+          <CompareSession state={compare} setState={setCompare} leafOf={leafOf} patchLeaf={patchLeaf} activeId={activeId} onFileDiff={(l, r) => setDiff({ left: l, right: r })} onStatus={setStatus} onCtl={setCmp} />
+        </Suspense>
+      )}
+      <Sidebar views={viewButtons} onView={openView} phone={phone} drawer={navOpen} onCloseDrawer={closeDrawer} nodesState={nodesState} current={folderTarget && { node: folderTarget.node, path: folderTarget.path }} onConnectionPanel={setConnectionPanel} onOpen={(n, p, h) => { closeDrawer(); openFromSide(n, p, h); }} onTrash={(node) => { closeDrawer(); setTrash({ node, volume: "" }); }} footer={!phone && cmp && <Suspense fallback={null}><CompareInfo /></Suspense>} />
       {connectionPanel && <Suspense fallback={null}><ConnectionPanel route={connectionPanel} base={window.location.origin + deployment.basePath} serverName={brand.name} canMint={!!account && !account.shared} onClose={() => {
         const entry = history.state as HState | null;
         if (entry?.routeStart !== undefined && entry.routeStart > 0) {
@@ -1045,15 +1078,16 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
             onStatus={setStatus}
           />}
           {asRoot.view.endsAt !== undefined && <AsRootBanner endsAt={asRoot.view.endsAt} stopping={asRoot.view.stopping} stopFailed={asRoot.view.stopFailed} onStop={() => void asRoot.stop()} />}
+          {account?.admin && viewAs && <ViewAsBanner target={viewAs} adminName={account.name} onExit={() => switchViewAs(null)} />}
           <div className="site-header__actions">
-            {!disks && diffMark && (
+            {!disks && !viewAs && diffMark && (
               <Tip label="Clear diff mark">
                 <button onClick={() => setDiffMark(null)}>
                   <Ic.Diff /> <span className="bl diffmark-label">Diff mark: {diffMark.path.slice(diffMark.path.lastIndexOf("/") + 1)}</span> <X />
                 </button>
               </Tip>
             )}
-            {!disks && multiPanel && (
+            {!disks && !viewAs && multiPanel && (
               <Tip label={isMultiPanel(panelSel) ? `Compare two of the ${panelSel.length} selected panels in place` : "Compare the two panels in place"}>
                 <button aria-label="Compare panels" aria-haspopup={panelSel.length > 2 ? "menu" : undefined} onClick={compareClick}><GitCompareArrows /> <span className="bl">Compare panels</span></button>
               </Tip>
@@ -1126,7 +1160,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
           ) : tree ? render(tree, count(tree)) : <div className="pad muted" role="status">{unsupportedDevice ? DOT_NODE_UNAVAILABLE : initialDevice && nodesState.nodes
             ? "This device is unavailable to your account."
             : nodesState.error ? "The node list is unavailable." : "Loading nodes…"}</div>}
-          {phone && <div className="phone-foot"><CompareInfo /></div>}
+          {phone && cmp && <div className="phone-foot"><Suspense fallback={null}><CompareInfo /></Suspense></div>}
           </div>
           {trash && (
             <ErrorBoundary what="The trash view" onClose={() => closeView(() => setTrash(null))}>
@@ -1139,7 +1173,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
           {accountsOpen && account?.admin && (
             <ErrorBoundary what="The Accounts view" onClose={closeAccounts}>
               <Suspense fallback={null}>
-                <AccountsView account={account} onClose={closeAccounts} />
+                <AccountsView account={account} onClose={closeAccounts} onViewAs={switchViewAs} />
               </Suspense>
             </ErrorBoundary>
           )}
@@ -1151,11 +1185,11 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
             </ErrorBoundary>
           )}
         </main>
-        <JobsTray nodes={nodes} statusMode={!!jobsView} statusOp={jobsOp} onSnapshot={setJobsSnapshot} onOpenStatus={() => { if (phoneRef.current) closeDrawer(); openView("jobs"); }} onOpenEvents={() => { if (phoneRef.current) closeDrawer(); openView("events"); }} shown={jobsShown} modal={phone && jobsShown} rootRef={jobsRoot} onInfo={onJobsInfo} />
+        <JobsTray nodes={nodes} statusMode={!!jobsView} statusOp={jobsOp} onOpenStatus={() => { if (phoneRef.current) closeDrawer(); openView("jobs"); }} onOpenEvents={() => { if (phoneRef.current) closeDrawer(); openView("events"); }} shown={jobsShown} modal={phone && jobsShown} rootRef={jobsRoot} onInfo={onJobsInfo} />
         {phone && drawer === "jobs" && <DrawerGuard root={jobsRoot} onClose={closeDrawer} />}
       </div>
       </div>
-      {cmp && <SyncDialog ctl={{ ...cmp, closeExec: () => closeView(() => { suppressSyncCapture.current = true; cmp.closeExec(); setSyncRoute(null); }) }} />}
+      {cmp && <Suspense fallback={null}><SyncDialog ctl={{ ...cmp, closeExec: () => closeView(() => { suppressSyncCapture.current = true; cmp.closeExec(); setSyncRoute(null); }) }} /></Suspense>}
       </CompareCtx.Provider>
       {help && <ShortcutHelp onClose={() => closeView(() => setHelp(false))} />}
       </FolderJobsProvider>

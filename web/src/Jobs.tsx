@@ -10,6 +10,8 @@ import { gaveUp, JOBS_IDLE_POLL_MS } from "./jobPoll";
 import { etaText, jobLines, progressPercent, statusPill } from "./jobRow";
 import { notifyJobsEnded } from "./pwa";
 import { HISTORY_KEY, addToHistory, announceEnded, endTime, nextExpiry, parseHistory, stillLingering, type HistoryEntry, type Outcome } from "./jobHistory";
+import { onStorageOwnerChange, scopedStorageKey } from "./accountStorage";
+import { publishJobsSnapshot } from "./jobsStore";
 
 const live = (j: JobView) => j.state === "queued" || j.state === "running";
 
@@ -209,12 +211,16 @@ function UploadRow({ b, expanded, onToggle }: { b: UpBatch; expanded: boolean; o
 
 const outcomeOf = (state: string): Outcome => (state === "failed" ? "failed" : state === "canceled" ? "canceled" : "done");
 const loadHistory = (): HistoryEntry[] => {
+  const k = scopedStorageKey(HISTORY_KEY);
+  if (!k) return [];
   try {
-    return parseHistory(localStorage.getItem(HISTORY_KEY));
+    return parseHistory(localStorage.getItem(k));
   } catch {
     return [];
   }
 };
+const sameJson = (a: unknown, b: unknown) => a === b || JSON.stringify(a) === JSON.stringify(b);
+const sameSet = (a: ReadonlySet<string>, b: ReadonlySet<string>) => a.size === b.size && [...a].every((x) => b.has(x));
 const fmtAt = (at: number) => new Date(at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 
 /** A finished job as the tray tracks it: when it ended, whether it needs reading, and its history line. */
@@ -267,6 +273,8 @@ export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, s
   const [compares, setCompares] = useState<DiffJobView[]>([]);
   const compareRef = useRef<DiffJobView[]>([]);
   const fullStatus = !!renderStatus || !!statusMode;
+  const fullStatusRef = useRef(fullStatus);
+  fullStatusRef.current = fullStatus;
   // Nodes (and the hub) whose last poll failed: their previous list stays, marked stale, until the outage is five minutes old.
   const [stale, setStale] = useState<Set<string>>(new Set());
   const downSince = useRef(new Map<string, number>());
@@ -321,23 +329,26 @@ export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, s
     if (ended.length) notifyJobsEnded(ended);
   }, []);
 
-  const poll = useCallback(async () => {
+  const pollRef = useRef<(background?: boolean) => Promise<void>>(async () => {});
+  const poll = useCallback(async (background = true) => {
+    if (typeof document !== "undefined" && document.hidden && background) return;
     if (busy.current) {
       again.current = true; // a poll is in flight with the old selection: run once more when it ends
       return;
     }
     busy.current = true;
+    const isFull = fullStatusRef.current;
     const next: Record<string, JobView[]> = {};
     const down = new Set<string>();
-    const opsP = api.opJobs(fullStatus).then((r) => r.jobs, () => (down.add("hub"), prev.current.ops));
-    const detailP = openRef.current ? api.opJob(openRef.current, fullStatus).catch(() => undefined) : Promise.resolve(undefined);
-    const comparesP = fullStatus ? api.diffJobs().then((r) => r.jobs, () => (down.add("compares"), compareRef.current)) : Promise.resolve([]);
+    const opsP = api.opJobs(background).then((r) => r.jobs, () => (down.add("hub"), prev.current.ops));
+    const detailP = openRef.current ? api.opJob(openRef.current, background).catch(() => undefined) : Promise.resolve(undefined);
+    const comparesP = isFull ? api.diffJobs().then((r) => r.jobs, () => (down.add("compares"), compareRef.current)) : Promise.resolve([]);
     await Promise.all(
       nodesRef.current
         .filter((n) => n.online || prev.current.jobs[n.name]?.some(live)) // an offline node with live jobs may just be restarting
         .map(async (n) => {
           try {
-            next[n.name] = (await api.jobs(n.name, fullStatus)).jobs;
+            next[n.name] = (await api.jobs(n.name, background)).jobs;
           } catch {
             down.add(`agent:${n.name}`);
             next[n.name] = prev.current.jobs[n.name] ?? [];
@@ -358,7 +369,7 @@ export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, s
       else next[k.slice(6)] = [];
     }
     const statusEnded = [];
-    if (fullStatus) {
+    if (isFull) {
       const completed = (before: JobView[], after: JobView[]) => {
         const active = new Set(before.filter(live).map((job) => job.id));
         return after.filter((job) => active.has(job.id) && !live(job)).map((job) => ({
@@ -370,58 +381,94 @@ export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, s
       }
       statusEnded.push(...completed(compareRef.current, compareList));
     }
-    prev.current = { jobs: next, ops: opList };
-    setStale(down);
-    for (const [node, l] of Object.entries(next))
+    // Reuse unchanged per-node arrays so downstream readers do not re-render when nothing changed.
+    const mergedNext: Record<string, JobView[]> = {};
+    let jobsChanged = Object.keys(next).length !== Object.keys(prev.current.jobs).length;
+    for (const [node, list] of Object.entries(next)) {
+      const oldList = prev.current.jobs[node];
+      if (oldList && sameJson(oldList, list)) {
+        mergedNext[node] = oldList;
+      } else {
+        mergedNext[node] = list;
+        jobsChanged = true;
+      }
+    }
+    const nextJobs = jobsChanged ? mergedNext : prev.current.jobs;
+    const nextOps = sameJson(prev.current.ops, opList) ? prev.current.ops : opList;
+    prev.current = { jobs: nextJobs, ops: nextOps };
+    setStale((cur) => (sameSet(cur, down) ? cur : down));
+    for (const [node, l] of Object.entries(nextJobs))
       for (const j of splitByOrigin(l).fore) {
         const sk = j.result?.skipped;
         track(`j:${node}:${j.id}`, j.state, j.finishedAt, j.createdAt, j.title, node, !!sk && sk.symlinks + sk.hardlinks + sk.special > 0, j.state === "failed" ? j.error : j.result?.path, !polled.current.has(`agent:${node}`));
       }
-    for (const o of opList) trackOp(o, !polled.current.has("hub"));
-    for (const k of Object.keys(next)) if (!down.has(`agent:${k}`)) polled.current.add(`agent:${k}`);
+    for (const o of nextOps) trackOp(o, !polled.current.has("hub"));
+    for (const k of Object.keys(nextJobs)) if (!down.has(`agent:${k}`)) polled.current.add(`agent:${k}`);
     if (!down.has("hub")) polled.current.add("hub");
     firstLoad.current = false;
     flushHistory(statusEnded);
-    setJobs(next);
-    setOps(opList);
-    compareRef.current = compareList;
-    if (fullStatus) setCompares(compareList);
-    setDetail(det);
+    setJobs((cur) => (cur === nextJobs ? cur : nextJobs));
+    setOps((cur) => (cur === nextOps ? cur : nextOps));
+    const nextCompares = sameJson(compareRef.current, compareList) ? compareRef.current : compareList;
+    compareRef.current = nextCompares;
+    if (isFull) setCompares((cur) => (cur === nextCompares ? cur : nextCompares));
+    setDetail((cur) => (sameJson(cur, det) ? cur : det));
     // Tell panels when a hub job ends (not on the first sight of an already-finished job).
-    for (const o of opList) {
+    for (const o of nextOps) {
       const prev = seen.current.get(o.id) ?? (startedOps.has(o.id) ? "queued" : undefined);
       if (!opLive(o)) startedOps.delete(o.id);
       if (prev !== undefined && opLive({ state: prev as OpJob["state"] }) && !opLive(o)) emitOpFinished(o);
       seen.current.set(o.id, o.state);
     }
-    const active = opList.some(opLive) || compareList.some(live) || Object.values(next).some((l) => l.some(live));
+    const active = nextOps.some(opLive) || nextCompares.some(live) || Object.values(nextJobs).some((l) => l.some(live));
     clearTimeout(timer.current);
-    timer.current = setTimeout(() => void poll(), down.size ? 2000 : active ? 700 : JOBS_IDLE_POLL_MS);
+    if (typeof document === "undefined" || !document.hidden) {
+      timer.current = setTimeout(() => void pollRef.current(true), down.size ? 2000 : active ? 700 : JOBS_IDLE_POLL_MS);
+    }
     if (again.current) {
       again.current = false;
-      void poll();
+      void pollRef.current(true);
     }
-  }, [track, trackOp, flushHistory, fullStatus]);
+  }, [track, trackOp, flushHistory]);
+  pollRef.current = poll;
 
-  // Expanding a job's items fetches them at once; without live jobs the regular poll is 10 s apart.
+  // Expanding a job's items or opening the Job status panel fetches them at once; without live jobs the regular poll is 10 s apart.
   useEffect(() => {
-    if (open || statusOp) void poll();
-  }, [open, statusOp, poll]);
+    if (open || statusOp || fullStatus) void poll(true);
+  }, [open, statusOp, fullStatus, poll]);
 
   useEffect(() => {
     mounted.current = true;
-    void poll();
-    const off = onJobStarted(() => void poll());
+    void poll(true);
+    const off = onJobStarted(() => void poll(true));
+    const onVis = () => {
+      if (document.hidden) {
+        clearTimeout(timer.current);
+      } else {
+        void pollRef.current(true);
+      }
+    };
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVis);
     return () => {
       mounted.current = false;
       off();
       clearTimeout(timer.current);
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVis);
     };
   }, [poll, nodes.length]);
 
+  // Reload/switch job history when the signed-in account changes.
+  useEffect(() => onStorageOwnerChange(() => {
+    finished.current.clear();
+    cleared.current.clear();
+    setHistory(loadHistory());
+  }), []);
+
   useEffect(() => {
+    const k = scopedStorageKey(HISTORY_KEY);
+    if (!k) return;
     try {
-      localStorage.setItem(HISTORY_KEY, JSON.stringify(history));
+      localStorage.setItem(k, JSON.stringify(history));
     } catch {
       /* storage unavailable: history lasts for this page view */
     }
@@ -467,7 +514,9 @@ export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, s
     cleared.current = new Set(finished.current.keys());
   };
   useEffect(() => {
-    onSnapshot?.({ jobs, ops, compares, uploads, stale, opDetail: detail, loading: firstLoad.current });
+    const snap: JobsSnapshot = { jobs, ops, compares, uploads, stale, opDetail: detail, loading: firstLoad.current };
+    publishJobsSnapshot(snap);
+    onSnapshot?.(snap);
   }, [jobs, ops, compares, uploads, stale, detail, onSnapshot]);
   if (renderStatus) return <>{announcer}{renderStatus({ jobs, ops, compares, uploads, stale, opDetail: detail, loading: firstLoad.current })}</>;
   return (
