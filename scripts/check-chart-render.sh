@@ -462,10 +462,10 @@ policy=(helm template t k8s -s templates/hub-networkpolicy.yaml --set hub.networ
 closed=$("${policy[@]}")
 test "$(printf '%s\n' "$closed" | awk '/- from:/{n++} END {print n+0}')" = 1
 printf '%s\n' "$closed" | awk '/- podSelector:/{p=1} /app.kubernetes.io\/component: hub/{h=1} /- port: metrics/{m=1} END {exit !(p && h && m)}'
-scraped=$("${policy[@]}" --set-string metrics.scrapeFrom.namespaceSelector.matchLabels.role=collector)
+scraped=$("${policy[@]}" --set agentToken.secretName=tok --set-string metrics.scrapeFrom.namespaceSelector.matchLabels.role=collector)
 test "$(printf '%s\n' "$scraped" | awk '/- port:/{print $3}')" = $'metrics\nmetrics'
 printf '%s\n' "$scraped" | awk '/role: collector/{found=1} END {exit !found}'
-both=$("${policy[@]}" --set-string metrics.scrapeFrom.namespaceSelector.matchLabels.role=collector \
+both=$("${policy[@]}" --set agentToken.secretName=tok --set-string metrics.scrapeFrom.namespaceSelector.matchLabels.role=collector \
   --set-string 'hub.networkPolicy.from[0].podSelector.matchLabels.role=proxy')
 test "$(printf '%s\n' "$both" | awk '/- from:/{n++} END {print n+0}')" = 3
 
