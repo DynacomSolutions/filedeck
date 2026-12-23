@@ -593,9 +593,8 @@ fn selection(s: &AppState, p: &Palette) -> El {
 fn header(s: &AppState, p: &Palette, top: f32) -> El {
     let kind = s.tab();
     let mut bar = row()
-        .key("header")
         .w_full()
-        .h(HEADER_H)
+        .h(HEADER_H - 1.0)
         .px(16.0)
         .pl(44.0)
         .gap(8.0)
@@ -629,8 +628,13 @@ fn header(s: &AppState, p: &Palette, top: f32) -> El {
         .w_full()
         .fill(p.surface)
         .pt(top)
-        .child(bar)
-        .child(el().w_full().h(1.0).fill(p.border))
+        .child(
+            col()
+                .key("header")
+                .w_full()
+                .child(bar)
+                .child(el().w_full().h(1.0).fill(p.border)),
+        )
 }
 
 /// The Jobs button. It shows the activity of the fetches that run.
@@ -700,7 +704,24 @@ fn jobs_panel(s: &AppState, p: &Palette, wide: bool) -> El {
                         s.open_view(Tab::Jobs);
                     }),
                 )
-                .child(para(body, CELL, p.muted)),
+                .child(para(body, CELL, p.muted))
+                .child(el().w_full().h(1.0).fill(p.border))
+                .child(section_label("Live events", p))
+                .child(
+                    button("btn-jobs-events", "Open live events", Kind::Secondary, p).on_press(
+                        move |s: &mut AppState| {
+                            if !wide {
+                                s.jobs_open = false;
+                            }
+                            s.open_view(Tab::Events);
+                        },
+                    ),
+                )
+                .child(para(
+                    "The live event stream is not connected in this app yet.",
+                    SMALL,
+                    p.muted,
+                )),
         );
     if !wide {
         panel.w_full()
@@ -792,7 +813,7 @@ fn top_bar(s: &AppState, p: &Palette, top: f32) -> El {
 /// The label of a panel in the strip of a phone: its number and what it shows.
 fn panel_label(s: &AppState, n: usize, tab: &TabEntry) -> String {
     let name = match tab.kind {
-        Tab::Pressure => "Disk pressure".to_owned(),
+        Tab::Pressure => "Live disks".to_owned(),
         Tab::Browse | Tab::Cleanup => tab_title(s, tab.id, Tab::Browse),
         other => other.label().to_owned(),
     };

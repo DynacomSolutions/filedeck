@@ -322,7 +322,7 @@ fn title(c: &Tcx, kind: Tab, p: &Palette) -> El {
         .child(line(
             match kind {
                 Tab::AddServer => "Add Server",
-                Tab::Pressure => "Disk pressure",
+                Tab::Pressure => "Live disks",
                 other => other.label(),
             },
             H2,
@@ -732,14 +732,17 @@ pub(crate) fn menu_overlay(
             for k in Tab::ALL
                 .into_iter()
                 .filter(|k| *k != Tab::Settings)
-                .filter(|k| !(Tab::VIEW_ORDER.contains(k) && open.contains(k)))
+                .filter(|k| {
+                    !(matches!(k, Tab::Storage | Tab::Jobs | Tab::Nodes | Tab::Events)
+                        && open.contains(k))
+                })
             {
                 menu = menu.child(
                     item(
                         format!("add-{panel}-{}", k.key()),
                         match k {
                             Tab::Browse => "Files",
-                            Tab::Pressure => "Disk pressure",
+                            Tab::Pressure => "Live disks",
                             other => other.label(),
                         },
                         nav_icon(k),

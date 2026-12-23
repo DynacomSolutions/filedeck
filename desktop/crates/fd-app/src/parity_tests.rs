@@ -314,10 +314,6 @@ fn the_sidebar_lists_this_device_and_every_server_with_its_nodes() {
         "tree-node-server-1-node-b",
         "btn-add-server-side",
         "tab-storage",
-        "tab-jobs",
-        "tab-pressure",
-        "tab-nodes",
-        "tab-events",
         "tree-trash",
         "tab-settings",
     ] {
@@ -643,7 +639,7 @@ fn a_phone_has_a_top_bar_a_drawer_and_no_bottom_bar() {
             "Storage",
             "Folder sizes",
             "Job status",
-            "Disk pressure",
+            "Live disks",
             "Node health",
             "Live events",
             "Cleanup",
@@ -657,10 +653,6 @@ fn a_phone_has_a_top_bar_a_drawer_and_no_bottom_bar() {
     assert!(rt.find("drawer").is_some());
     for key in [
         "tab-storage",
-        "tab-jobs",
-        "tab-pressure",
-        "tab-nodes",
-        "tab-events",
         "tab-settings",
         "theme-dark",
     ] {
@@ -1967,9 +1959,6 @@ fn web_views() -> Vec<(String, String)> {
 #[test]
 fn the_view_buttons_have_the_order_and_names_of_the_web_app() {
     let web = web_views();
-    // The web app now has the Storage button only (Disk pressure is a tab of it; Jobs and Live events open from the header). The desktop
-    // follows in another task: until then its first button must match the web one. This check is weaker on purpose: board row 308 owns
-    // making it strict again (an exact match of the desktop and web buttons).
     assert_eq!(web.len(), 1, "{web:?}");
     let desktop: Vec<(String, String)> = Tab::VIEW_ORDER
         .iter()
@@ -1989,7 +1978,32 @@ fn the_view_buttons_have_the_order_and_names_of_the_web_app() {
         .to_owned()
     };
     let web: Vec<(String, String)> = web.into_iter().map(|(k, t)| (web_kind(&k), t)).collect();
-    assert_eq!(desktop.get(..web.len()), Some(web.as_slice()));
+    assert_eq!(desktop, web);
+}
+
+#[test]
+fn sidebar_brand_and_main_header_join_seamlessly() {
+    let home = scratch("seam-join");
+    let rt = run(state(&home), (1280.0, 800.0));
+    let brand = rect(&rt, "brand");
+    let hdr = rect(&rt, "header");
+    assert_eq!(
+        brand[1] + brand[3] + 1.0,
+        hdr[1] + hdr[3],
+        "brand ({brand:?}) + 1px rule and header ({hdr:?}) bottom borders must align"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn disk_state_labels_use_critical_low_space_ok_and_no_history() {
+    use crate::views::disk_state_label;
+    assert_eq!(disk_state_label(Some("critical")), "Critical");
+    assert_eq!(disk_state_label(Some("high")), "Low space");
+    assert_eq!(disk_state_label(Some("reserve")), "Low space");
+    assert_eq!(disk_state_label(Some("ok")), "OK");
+    assert_eq!(disk_state_label(None), "OK");
+    assert_eq!(disk_state_label(Some("no_history")), "No history");
 }
 
 #[test]
@@ -2041,7 +2055,7 @@ fn a_view_button_opens_a_panel_beside_the_active_one_and_a_second_press_focuses_
     s.set_tab(Tab::Browse);
     let mut rt = run(s, (1280.0, 800.0));
     let first = rt.state.ws.focus;
-    tap(&mut rt, "tab-jobs");
+    tap(&mut rt, "tab-storage");
     assert_eq!(
         rt.state.ws.panels.len(),
         2,
@@ -2055,7 +2069,7 @@ fn a_view_button_opens_a_panel_beside_the_active_one_and_a_second_press_focuses_
             .map(|t| t.kind),
         Some(Tab::Browse)
     );
-    assert_eq!(rt.state.tab(), Tab::Jobs);
+    assert_eq!(rt.state.tab(), Tab::Storage);
     rt.frame(1.0 / 60.0);
     let new_panel = rt.state.ws.focus;
     let old = rect(&rt, &format!("panel-{first}"));
@@ -2067,9 +2081,9 @@ fn a_view_button_opens_a_panel_beside_the_active_one_and_a_second_press_focuses_
     );
     // press Browse's panel then the button again: no third panel
     rt.state.ws.focus_panel(first);
-    tap(&mut rt, "tab-jobs");
+    tap(&mut rt, "tab-storage");
     assert_eq!(rt.state.ws.panels.len(), 2);
-    assert_eq!(rt.state.tab(), Tab::Jobs);
+    assert_eq!(rt.state.tab(), Tab::Storage);
     let _ = std::fs::remove_dir_all(&home);
 }
 

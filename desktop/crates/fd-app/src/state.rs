@@ -81,13 +81,7 @@ impl Tab {
 
     /// The view buttons of the sidebar, in the order of the web `VIEW_ORDER`
     /// (web/src/ViewPanel.tsx). A test reads that constant and compares.
-    pub const VIEW_ORDER: [Tab; 5] = [
-        Tab::Storage,
-        Tab::Jobs,
-        Tab::Pressure,
-        Tab::Nodes,
-        Tab::Events,
-    ];
+    pub const VIEW_ORDER: [Tab; 1] = [Tab::Storage];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -95,7 +89,7 @@ impl Tab {
             Tab::Browse => "Browse",
             Tab::Sizes => "Folder sizes",
             Tab::Storage => "Storage",
-            Tab::Pressure => "Disk pressure",
+            Tab::Pressure => "Live disks",
             Tab::Cleanup => "Cleanup",
             Tab::Jobs => "Job status",
             Tab::Nodes => "Node health",
@@ -245,10 +239,19 @@ pub struct ViewData {
     walk_cancel: Option<Arc<AtomicBool>>,
 }
 
+/// The two sub-tabs of the Storage view, matching the web `STORAGE_TABS`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StorageTab {
+    #[default]
+    Map,
+    Disk,
+}
+
 /// The Storage view of the web app: the mode, the node and the slice that are picked, and the
 /// answer of the server (web `StorageView` and `useSWR` of `/api/groups`).
 #[derive(Debug, Clone, Default)]
 pub struct StorageState {
+    pub tab: StorageTab,
     pub mode: crate::storage::Mode,
     /// The node of the selector. `None` is "All nodes".
     pub node: Option<String>,
@@ -1466,6 +1469,10 @@ impl AppState {
 
     pub fn set_storage_mode(&mut self, mode: crate::storage::Mode) {
         self.storage.mode = mode;
+    }
+
+    pub fn set_storage_tab(&mut self, tab: StorageTab) {
+        self.storage.tab = tab;
     }
 
     /// Asks a saved server for its nodes, for the sidebar. No tab is involved.

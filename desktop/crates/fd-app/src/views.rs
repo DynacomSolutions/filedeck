@@ -1168,6 +1168,39 @@ fn disk_history_table(history: &DiskHistory, p: &Palette) -> El {
     list
 }
 
+/// Display label for a disk state from the server API (mo-v2d4w2).
+/// Keeps existing API values, "No history" state, and server-configured thresholds.
+pub(crate) fn disk_state_label(raw: Option<&str>) -> &'static str {
+    match raw.map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("critical") => "Critical",
+        Some(s)
+            if s.eq_ignore_ascii_case("high")
+                || s.eq_ignore_ascii_case("reserve")
+                || s.eq_ignore_ascii_case("low")
+                || s.eq_ignore_ascii_case("warn")
+                || s.eq_ignore_ascii_case("warning") =>
+        {
+            "Low space"
+        }
+        Some(s)
+            if s.eq_ignore_ascii_case("no_history")
+                || s.eq_ignore_ascii_case("no history")
+                || s.eq_ignore_ascii_case("unknown") =>
+        {
+            "No history"
+        }
+        _ => "OK",
+    }
+}
+
+pub(crate) fn disk_state_color(raw: Option<&str>, p: &Palette) -> rune::Color {
+    match disk_state_label(raw) {
+        "Critical" | "Low space" => p.danger,
+        "No history" => p.muted,
+        _ => p.ok,
+    }
+}
+
 fn pressure(c: &Tcx, p: &Palette) -> El {
     let v = c.v;
     let mut list = col().w_full().gap(8.0);
@@ -1185,20 +1218,16 @@ fn pressure(c: &Tcx, p: &Palette) -> El {
     for m in &v.mounts {
         let used = m.used();
         let frac = used as f32 / m.total_bytes.max(1) as f32;
-        let mut heading = row()
+        let state_label = disk_state_label(m.alert.as_deref());
+        let state_color = disk_state_color(m.alert.as_deref(), p);
+        let heading = row()
             .w_full()
+            .min_w(0.0)
             .gap(10.0)
             .items_center()
             .child(glyph(&icons::DISK, 18.0, p.accent_text))
-            .child(line(&m.path, CELL_BOLD, p.fg).grow(1.0));
-        if m.high() {
-            heading = heading.child(
-                text("!")
-                    .font(CELL_BOLD)
-                    .color(p.danger)
-                    .label("High disk usage"),
-            );
-        }
+            .child(line(&m.path, CELL_BOLD, p.fg).grow(1.0).shrink())
+            .child(pill(state_label, state_color, p));
         let mut drive = col()
             .key(c.k(&format!("disk-{}", m.path)))
             .w_full()
@@ -1270,7 +1299,11 @@ fn pressure(c: &Tcx, p: &Palette) -> El {
         return list.child(para(note, BODY, p.muted));
     };
     list = list.child(muted(
-        format!("Node {} | state: {}", snap.node, snap.state),
+        format!(
+            "Node {} | state: {}",
+            snap.node,
+            disk_state_label(Some(&snap.state))
+        ),
         p,
     ));
     for disk in &snap.disks {
@@ -1572,8 +1605,7 @@ fn sharing(c: &Tcx, p: &Palette) -> El {
 
 // ---- the status views of the web app ---------------------------------------------
 
-/// Job status: the same words as the web panel. The desktop runs one kind of job, the fetches
-/// of its own panels, so the list is those.
+/// Job status: the same words as the web panel, with Live events inside Jobs.
 fn jobs_view(c: &Tcx, p: &Palette) -> El {
     let running = c.s.running_jobs();
     let note = if running > 0 {
@@ -1584,8 +1616,11 @@ fn jobs_view(c: &Tcx, p: &Palette) -> El {
     col()
         .key(c.k("view-jobs"))
         .w_full()
-        .gap(8.0)
+        .gap(12.0)
         .child(para(note, BODY, p.muted))
+        .child(el().w_full().h(1.0).fill(p.border))
+        .child(section_label("Live events", p))
+        .child(events_view(c, p))
 }
 
 /// Node health: every node of every saved server, with its state.
