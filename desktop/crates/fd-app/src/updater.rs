@@ -868,8 +868,93 @@ pub fn swap_exe(exe: &Path, new: &Path) -> Result<PathBuf, String> {
     Ok(old)
 }
 
+/// Parsed Authenticode signature state for a Windows executable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsSignature {
+    pub status: String,
+    pub thumbprint: String,
+}
+
+/// Parses `STATUS|THUMBPRINT` output from PowerShell `Get-AuthenticodeSignature`.
+pub fn parse_authenticode_output(output: &str) -> Result<WindowsSignature, String> {
+    let line = output
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .ok_or_else(|| "Windows signature check produced no output.".to_owned())?;
+    let (status, thumbprint) = line.split_once('|').unwrap_or((line, ""));
+    Ok(WindowsSignature {
+        status: status.trim().to_owned(),
+        thumbprint: thumbprint.trim().to_ascii_uppercase(),
+    })
+}
+
+/// Verifies that a downloaded Windows update carries a valid Authenticode signature and,
+/// when the running executable is itself signed, matches the same publisher certificate.
+pub fn check_windows_signature(
+    running: Option<&WindowsSignature>,
+    candidate: &WindowsSignature,
+    allow_unsigned: bool,
+) -> Result<(), String> {
+    if candidate.status.eq_ignore_ascii_case("Valid") && !candidate.thumbprint.is_empty() {
+        if let Some(cur) = running
+            && cur.status.eq_ignore_ascii_case("Valid")
+            && !cur.thumbprint.is_empty()
+            && cur.thumbprint != candidate.thumbprint
+        {
+            return Err(
+                "The update is signed by a different publisher than the running app.".to_owned(),
+            );
+        }
+        return Ok(());
+    }
+    if allow_unsigned {
+        return Ok(());
+    }
+    Err(format!(
+        "Update publisher signature check failed (status: {}). Install manually or set FILEDECK_ALLOW_UNSIGNED_UPDATE=1 for unsigned builds.",
+        if candidate.status.is_empty() {
+            "NotSigned"
+        } else {
+            &candidate.status
+        }
+    ))
+}
+
+fn read_windows_signature(path: &Path) -> Result<WindowsSignature, String> {
+    let out = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$s = Get-AuthenticodeSignature -LiteralPath $env:FILEDECK_VERIFY_PATH; \
+             $t = if ($s.SignerCertificate) { $s.SignerCertificate.Thumbprint } else { '' }; \
+             Write-Output \"$($s.Status)|$t\"",
+        ])
+        .env("FILEDECK_VERIFY_PATH", path)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Cannot run Windows signature check: {e}"))?;
+    if !out.status.success() {
+        return Err("Windows signature check failed to run.".to_owned());
+    }
+    parse_authenticode_output(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn allow_unsigned_windows_update() -> bool {
+    cfg!(debug_assertions)
+        || std::env::var("FILEDECK_ALLOW_UNSIGNED_UPDATE")
+            .ok()
+            .as_deref()
+            == Some("1")
+}
+
 fn install_windows(new: &Path) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("Cannot find this app: {e}"))?;
+    let allow_unsigned = allow_unsigned_windows_update();
+    let candidate = read_windows_signature(new)?;
+    let running = read_windows_signature(&exe).ok();
+    check_windows_signature(running.as_ref(), &candidate, allow_unsigned)?;
     let old = swap_exe(&exe, new)?;
     if let Err(e) = Command::new(&exe)
         .stdin(Stdio::null())

@@ -36,6 +36,7 @@ import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeReader
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Full-screen live camera QR scanner for adding a FileDeck server or device.
@@ -61,6 +62,9 @@ class QrScanActivity : Activity(), SurfaceHolder.Callback {
     private var captureSession: CameraCaptureSession? = null
     private var imageReader: ImageReader? = null
     private var surfaceReady = false
+    private var resumed = false
+    private var cameraOpening = false
+    private val cameraSessionSeq = AtomicLong(0L)
     private var lastDecodeMs = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -171,6 +175,7 @@ class QrScanActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onResume() {
         super.onResume()
+        resumed = true
         startCameraThread()
         if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
             if (surfaceReady) {
@@ -182,6 +187,7 @@ class QrScanActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun onPause() {
+        resumed = false
         closeCamera()
         stopCameraThread()
         super.onPause()
@@ -195,7 +201,8 @@ class QrScanActivity : Activity(), SurfaceHolder.Callback {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode != CAMERA_PERMISSION_CODE) return
         if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
-            if (surfaceReady) {
+            if (resumed && surfaceReady) {
+                startCameraThread()
                 openCamera()
             }
         } else {
@@ -205,7 +212,8 @@ class QrScanActivity : Activity(), SurfaceHolder.Callback {
 
     override fun surfaceCreated(holder: SurfaceHolder) {
         surfaceReady = true
-        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+        if (resumed && checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            startCameraThread()
             openCamera()
         }
     }
@@ -260,16 +268,22 @@ class QrScanActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun openCamera() {
-        if (cameraDevice != null || finished.get()) return
+        if (!resumed || !surfaceReady || cameraDevice != null || cameraOpening || finished.get()) return
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             return
         }
+        val handler = cameraHandler ?: run {
+            startCameraThread()
+            cameraHandler
+        } ?: return
         val manager = getSystemService(Context.CAMERA_SERVICE) as? CameraManager
         val cameraId = manager?.let { pickCameraId(it) }
         if (manager == null || cameraId == null) {
             statusLabel.text = "No camera available. Tap Choose photo to scan an image."
             return
         }
+        val seq = cameraSessionSeq.incrementAndGet()
+        cameraOpening = true
         val size = chooseSize(manager, cameraId)
         val reader = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 2)
         reader.setOnImageAvailableListener({ ir ->
@@ -279,7 +293,7 @@ class QrScanActivity : Activity(), SurfaceHolder.Callback {
             } finally {
                 image.close()
             }
-        }, cameraHandler)
+        }, handler)
         imageReader = reader
 
         try {
@@ -287,39 +301,62 @@ class QrScanActivity : Activity(), SurfaceHolder.Callback {
                 cameraId,
                 object : CameraDevice.StateCallback() {
                     override fun onOpened(camera: CameraDevice) {
-                        if (finished.get()) {
+                        if (finished.get() || !resumed || seq != cameraSessionSeq.get()) {
                             camera.close()
+                            reader.close()
                             return
                         }
+                        cameraOpening = false
                         cameraDevice = camera
-                        startPreview(camera, reader)
+                        startPreview(camera, reader, seq)
                     }
 
                     override fun onDisconnected(camera: CameraDevice) {
                         camera.close()
-                        cameraDevice = null
+                        if (seq == cameraSessionSeq.get()) {
+                            cameraOpening = false
+                            cameraDevice = null
+                        }
                     }
 
                     override fun onError(camera: CameraDevice, error: Int) {
                         camera.close()
-                        cameraDevice = null
-                        main.post {
-                            statusLabel.text = "Could not start the camera. Tap Choose photo instead."
+                        if (seq == cameraSessionSeq.get()) {
+                            cameraOpening = false
+                            cameraDevice = null
+                            reader.close()
+                            if (imageReader === reader) {
+                                imageReader = null
+                            }
+                            main.post {
+                                statusLabel.text = "Could not start the camera. Tap Choose photo instead."
+                            }
                         }
                     }
                 },
-                cameraHandler,
+                handler,
             )
         } catch (_: SecurityException) {
+            cameraOpening = false
+            reader.close()
+            if (imageReader === reader) imageReader = null
             statusLabel.text = "Camera access denied. Tap Choose photo instead."
         } catch (_: Exception) {
+            cameraOpening = false
+            reader.close()
+            if (imageReader === reader) imageReader = null
             statusLabel.text = "Camera unavailable. Tap Choose photo instead."
         }
     }
 
-    private fun startPreview(camera: CameraDevice, reader: ImageReader) {
+    private fun startPreview(camera: CameraDevice, reader: ImageReader, seq: Long) {
+        if (finished.get() || !resumed || seq != cameraSessionSeq.get()) {
+            camera.close()
+            return
+        }
         val previewSurface = surfaceView.holder.surface
         if (!previewSurface.isValid) return
+        val handler = cameraHandler ?: return
         try {
             val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                 addTarget(previewSurface)
@@ -334,13 +371,13 @@ class QrScanActivity : Activity(), SurfaceHolder.Callback {
                 listOf(previewSurface, reader.surface),
                 object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(session: CameraCaptureSession) {
-                        if (finished.get() || cameraDevice == null) {
+                        if (finished.get() || !resumed || seq != cameraSessionSeq.get() || cameraDevice == null) {
                             session.close()
                             return
                         }
                         captureSession = session
                         try {
-                            session.setRepeatingRequest(request.build(), null, cameraHandler)
+                            session.setRepeatingRequest(request.build(), null, handler)
                         } catch (_: Exception) {
                         }
                     }
@@ -351,7 +388,7 @@ class QrScanActivity : Activity(), SurfaceHolder.Callback {
                         }
                     }
                 },
-                cameraHandler,
+                handler,
             )
         } catch (_: Exception) {
             main.post {
@@ -412,6 +449,8 @@ class QrScanActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun closeCamera() {
+        cameraSessionSeq.incrementAndGet()
+        cameraOpening = false
         try {
             captureSession?.close()
         } catch (_: Exception) {

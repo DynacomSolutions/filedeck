@@ -618,12 +618,14 @@ struct ListEntry {
     entry: FsEntry,
     #[serde(rename = "type")]
     kind: Option<String>,
+    #[serde(rename = "linkDir", default)]
+    link_dir: bool,
     mtime: Option<f64>,
 }
 
 impl From<ListEntry> for FsEntry {
     fn from(mut row: ListEntry) -> Self {
-        row.entry.is_dir |= row.kind.as_deref() == Some("dir");
+        row.entry.is_dir |= row.kind.as_deref() == Some("dir") || row.link_dir;
         if let Some(mtime) = row.mtime {
             row.entry.mtime_ms = mtime as i64;
         }
@@ -811,8 +813,8 @@ impl Backend for ServerClient {
         #[derive(Deserialize)]
         #[serde(untagged)]
         enum PermsReply {
-            Immediate(PermsResult),
             Job(Box<SizeJobView>),
+            Immediate(PermsResult),
         }
         match self.post_node_json::<_, PermsReply>(node, "/api/fs/perms", change)? {
             PermsReply::Immediate(result) => Ok(result),
@@ -824,9 +826,10 @@ impl Backend for ServerClient {
                     ))
                 } else {
                     Ok(PermsResult {
-                        changed: 1,
+                        changed: 0,
                         skipped: 0,
                         errors: 0,
+                        queued: true,
                     })
                 }
             }
@@ -1205,6 +1208,7 @@ impl Backend for MockBackend {
             changed: 1,
             skipped: 0,
             errors: 0,
+            queued: false,
         })
     }
 
@@ -1832,6 +1836,41 @@ mod tests {
             "{}",
             requests[1]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn d17_symlink_to_directory_is_marked_as_dir() -> Result<(), Box<dyn std::error::Error>> {
+        let json = r#"{"entries":[{"name":"docs-link","path":"/srv/docs-link","type":"symlink","linkDir":true,"size":0,"mtime":1700000000000},{"name":"file-link","path":"/srv/file-link","type":"symlink","linkDir":false,"size":12,"mtime":1700000000000}]}"#;
+        let env: ListEnvelope = serde_json::from_str(json)?;
+        let entries: Vec<FsEntry> = env.entries.into_iter().map(FsEntry::from).collect();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].is_dir, "symlink with linkDir=true must be a dir");
+        assert!(!entries[1].is_dir, "symlink with linkDir=false is a file");
+        Ok(())
+    }
+
+    #[test]
+    fn d21_recursive_perms_job_sets_queued_flag() -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let body = r#"{"id":"job-1","kind":"perms","state":"running","path":"/srv/app","cancelable":true,"progress":{}}"#;
+        let server = mock_json(listener, vec![body]);
+        let client = ServerClient::new(base, Some("test-credential".to_owned()));
+        let res = client.set_perms(
+            "hq0",
+            &PermsChange {
+                path: "/srv/app".to_owned(),
+                mode: Some(0o755),
+                owner: None,
+                group: None,
+                recursive: true,
+                scope: None,
+            },
+        )?;
+        let _ = server.join().map_err(|_| "server thread")??;
+        assert!(res.queued);
+        assert_eq!(res.changed, 0);
         Ok(())
     }
 }

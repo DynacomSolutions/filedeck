@@ -12,10 +12,12 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use fd_client::{
     Backend, CleanupGroup, ClientError, DiskHistory, DiskPressureSnapshot, DuEntry, EntryProps,
-    FileRead, FsEntry, GitInfo, MountInfo, NodeInfo, PermsChange, PermsResult, SizeJobProgress,
+    FsEntry, GitInfo, MountInfo, NodeInfo, PermsChange, PermsResult, SizeJobProgress,
     SizeJobResult, SizeJobView, TrashJobResponse,
 };
 use rune::Waker;
+
+use crate::state::DecodedPreview;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::updater::{Stage, UpdateInfo, Updater};
@@ -170,7 +172,7 @@ pub enum Payload {
     ),
     Cleanup(Ticket, Result<Vec<CleanupGroup>, ClientError>),
     Approve(Ticket, Vec<String>, Result<TrashJobResponse, ClientError>),
-    PreviewRead(Ticket, Result<FileRead, ClientError>),
+    PreviewRead(Ticket, Box<Result<DecodedPreview, ClientError>>),
     EntryProps(Ticket, Result<EntryProps, ClientError>),
     GitInfo(Ticket, Box<Result<GitInfo, ClientError>>),
     SetPerms(Ticket, Result<PermsResult, ClientError>),
@@ -286,8 +288,11 @@ pub fn execute_into(req: Request, sink: &mut dyn FnMut(Response)) {
             ticket,
             max_bytes,
         } => {
-            let r = backend.read_file_range(&ticket.node, &ticket.path, max_bytes);
-            give(Payload::PreviewRead(ticket, r));
+            let name = ticket.path.rsplit('/').next().unwrap_or(&ticket.path);
+            let r = backend
+                .read_file_range(&ticket.node, &ticket.path, max_bytes)
+                .map(|read| DecodedPreview::decode(name, read));
+            give(Payload::PreviewRead(ticket, Box::new(r)));
         }
         Job::EntryProps { backend, ticket } => {
             let r = backend.entry_props(&ticket.node, &ticket.path);
@@ -390,7 +395,11 @@ pub fn execute_into(req: Request, sink: &mut dyn FnMut(Response)) {
 
 enum Lane {
     Net,
+    /// Remote side-panel and size-job polling calls, kept off the browsing lane.
+    NetJobs,
     Local,
+    /// Local preview decoding, Git inspection and metadata calls, kept off local folder listing.
+    LocalMeta,
     /// A download of an app update can run for minutes, so it has a lane of its own.
     #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     Update,
@@ -400,11 +409,19 @@ enum Lane {
 
 fn lane_of(job: &Job) -> Lane {
     match job {
-        Job::ScanQr { .. } => Lane::Local,
+        Job::ScanQr { .. } => Lane::LocalMeta,
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         Job::UpdateCheck { .. } | Job::UpdateInstall { .. } => Lane::Update,
         Job::Du { backend, .. } | Job::LocalSizeCalc { backend, .. } if backend.is_local() => {
             Lane::Scan
+        }
+        Job::PreviewRead { backend, .. }
+        | Job::EntryProps { backend, .. }
+        | Job::GitInfo { backend, .. }
+        | Job::SetPerms { backend, .. }
+            if backend.is_local() =>
+        {
+            Lane::LocalMeta
         }
         Job::List { backend, .. }
         | Job::Mounts { backend, .. }
@@ -412,15 +429,19 @@ fn lane_of(job: &Job) -> Lane {
         | Job::Cleanup { backend, .. }
         | Job::Approve { backend, .. }
         | Job::Pressure { backend, .. }
-        | Job::PreviewRead { backend, .. }
-        | Job::EntryProps { backend, .. }
-        | Job::GitInfo { backend, .. }
-        | Job::SetPerms { backend, .. }
         | Job::Nodes { backend }
             if backend.is_local() =>
         {
             Lane::Local
         }
+        Job::SizeJobStart { .. }
+        | Job::SizeJobRestore { .. }
+        | Job::SizeJobPoll { .. }
+        | Job::SizeJobCancel { .. }
+        | Job::PreviewRead { .. }
+        | Job::EntryProps { .. }
+        | Job::GitInfo { .. }
+        | Job::SetPerms { .. } => Lane::NetJobs,
         _ => Lane::Net,
     }
 }
@@ -429,7 +450,9 @@ enum Mode {
     Inline,
     Threaded {
         net: Sender<Request>,
+        net_jobs: Sender<Request>,
         local: Sender<Request>,
+        local_meta: Sender<Request>,
         scan: Sender<Request>,
         /// Only a desktop starts it.
         update: Option<Sender<Request>>,
@@ -491,20 +514,26 @@ impl Jobs {
         let (results_tx, results) = channel();
         let waker: Arc<std::sync::Mutex<Option<Waker>>> = Arc::new(std::sync::Mutex::new(None));
         let net = spawn_lane("net", results_tx.clone(), waker.clone());
+        let net_jobs = spawn_lane("net-jobs", results_tx.clone(), waker.clone());
         let local = spawn_lane("local", results_tx.clone(), waker.clone());
+        let local_meta = spawn_lane("local-meta", results_tx.clone(), waker.clone());
         let scan = spawn_lane("scan", results_tx.clone(), waker.clone());
         let update = if cfg!(any(target_os = "android", target_os = "ios")) {
             None
         } else {
             spawn_lane("update", results_tx.clone(), waker.clone())
         };
-        let mode = match (net, local, scan) {
-            (Some(net), Some(local), Some(scan)) => Mode::Threaded {
-                net,
-                local,
-                scan,
-                update,
-            },
+        let mode = match (net, net_jobs, local, local_meta, scan) {
+            (Some(net), Some(net_jobs), Some(local), Some(local_meta), Some(scan)) => {
+                Mode::Threaded {
+                    net,
+                    net_jobs,
+                    local,
+                    local_meta,
+                    scan,
+                    update,
+                }
+            }
             // no thread could start: stay usable and run in the caller
             _ => Mode::Inline,
         };
@@ -533,13 +562,17 @@ impl Jobs {
             }
             Mode::Threaded {
                 net,
+                net_jobs,
                 local,
+                local_meta,
                 scan,
                 update,
             } => {
                 let lane = match lane_of(&req.job) {
                     Lane::Net => net,
+                    Lane::NetJobs => net_jobs,
                     Lane::Local => local,
+                    Lane::LocalMeta => local_meta,
                     Lane::Scan => scan,
                     Lane::Update => update.as_ref().unwrap_or(net),
                 };

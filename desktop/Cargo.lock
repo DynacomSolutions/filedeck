@@ -974,6 +974,7 @@ dependencies = [
  "fd-client",
  "hex",
  "image",
+ "libc",
  "qrcode",
  "quircs",
  "ring",

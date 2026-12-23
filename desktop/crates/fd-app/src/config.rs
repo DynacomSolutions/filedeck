@@ -58,10 +58,9 @@ fn credential_key(config: &Path, create: bool) -> Result<LessSafeKey, String> {
         Err(e) if create && e.kind() == std::io::ErrorKind::NotFound => {
             let random = SystemRandom::new();
             let mut key = [0; 32];
-            let mut suffix = [0; 12];
             random.fill(&mut key).map_err(|_| problem)?;
-            random.fill(&mut suffix).map_err(|_| problem)?;
-            let pending = file.with_extension(hex::encode(suffix));
+            // Create the final key file directly with `create_new(true)` and mode 0600 so
+            // Android SELinux (which forbids `hard_link` for apps) can save sharing tokens.
             let mut options = std::fs::OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(unix)]
@@ -69,15 +68,21 @@ fn credential_key(config: &Path, create: bool) -> Result<LessSafeKey, String> {
                 use std::os::unix::fs::OpenOptionsExt;
                 options.mode(0o600);
             }
-            let mut output = options.open(&pending).map_err(|_| problem)?;
-            let write = output.write_all(&key).and_then(|()| output.sync_all());
-            drop(output);
-            let link = write.and_then(|()| std::fs::hard_link(&pending, &file));
-            let _ = std::fs::remove_file(pending);
-            match link {
-                Ok(()) => key.to_vec(),
+            match options.open(&file) {
+                Ok(mut output) => {
+                    if output
+                        .write_all(&key)
+                        .and_then(|()| output.sync_all())
+                        .is_err()
+                    {
+                        drop(output);
+                        let _ = std::fs::remove_file(&file);
+                        return Err(problem.to_owned());
+                    }
+                    key.to_vec()
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    std::fs::read(file).map_err(|_| problem)?
+                    std::fs::read(&file).map_err(|_| problem)?
                 }
                 Err(_) => return Err(problem.to_owned()),
             }
@@ -384,6 +389,16 @@ pub struct ConfigStore {
     path: Option<PathBuf>,
 }
 
+/// Outcome of loading [`AppConfig`] at startup.
+pub struct LoadedConfig {
+    pub config: AppConfig,
+    /// Non-fatal or fatal load message to display to the user.
+    pub error: Option<String>,
+    /// True when `config.json` existed but could not be read or parsed, so saves must be
+    /// blocked to avoid wiping the user's file.
+    pub block_saves: bool,
+}
+
 impl ConfigStore {
     pub fn memory() -> Self {
         Self { path: None }
@@ -408,7 +423,92 @@ impl ConfigStore {
 
     /// The saved config, or the default when the file is missing or damaged.
     pub fn load(&self) -> AppConfig {
-        self.try_load().unwrap_or_default()
+        self.load_startup().config
+    }
+
+    /// Reads the saved config for startup without wiping servers on key or parse errors.
+    pub fn load_startup(&self) -> LoadedConfig {
+        let Some(path) = &self.path else {
+            return LoadedConfig {
+                config: AppConfig::default(),
+                error: None,
+                block_saves: false,
+            };
+        };
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return LoadedConfig {
+                    config: AppConfig::default(),
+                    error: None,
+                    block_saves: false,
+                };
+            }
+            Err(error) => {
+                return LoadedConfig {
+                    config: AppConfig::default(),
+                    error: Some(format!("Cannot read {}: {error}", path.display())),
+                    block_saves: true,
+                };
+            }
+        };
+        let mut config: AppConfig = match serde_json::from_str(&text) {
+            Ok(config) => config,
+            Err(error) => {
+                return LoadedConfig {
+                    config: AppConfig::default(),
+                    error: Some(format!(
+                        "Invalid settings in {} at line {}, column {}",
+                        path.display(),
+                        error.line(),
+                        error.column()
+                    )),
+                    block_saves: true,
+                };
+            }
+        };
+        let mut token_error = None;
+        if config
+            .servers
+            .iter()
+            .any(|s| s.token.starts_with(SEALED_SHARE))
+        {
+            match credential_key(path, false) {
+                Ok(key) => {
+                    for server in &mut config.servers {
+                        if let Some(sealed) = server.token.strip_prefix(SEALED_SHARE) {
+                            match open_token(&key, &server.address, sealed) {
+                                Ok(token) => server.token = token,
+                                Err(err) => {
+                                    server.token.clear();
+                                    if token_error.is_none() {
+                                        token_error = Some(err);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    for server in &mut config.servers {
+                        if server.token.starts_with(SEALED_SHARE) {
+                            server.token.clear();
+                        }
+                    }
+                    token_error = Some(err);
+                }
+            }
+        }
+        LoadedConfig {
+            config,
+            error: token_error,
+            block_saves: false,
+        }
     }
 
     /// Reads the saved config and reports failures to callers that hold a usable copy.

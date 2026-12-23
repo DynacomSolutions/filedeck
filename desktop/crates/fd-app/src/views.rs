@@ -393,14 +393,14 @@ fn browse(c: &Tcx, p: &Palette) -> El {
         return body.child(pane(c, p, panel, position, width, true));
     }
 
-    let shown = v.shown_entries();
+    let (shown_indices, shown_version) = v.shown_entry_indices();
     let mut list = col().w_full();
     if !c.s.view_at_top(v) {
         list = list.child(parent_row(c, p));
     }
     if let Some(note) = list_failure(c, p) {
         list = list.child(note);
-    } else if shown.is_empty() {
+    } else if shown_indices.is_empty() {
         let note = if v.loading.list || v.loading_nodes {
             "Loading…"
         } else if v.entries.is_empty() {
@@ -414,9 +414,52 @@ fn browse(c: &Tcx, p: &Palette) -> El {
             "No name matches the filter"
         };
         list = list.child(row().padding(16.0).child(para(note, BODY, p.muted)));
-    }
-    for e in shown {
-        list = list.child(entry_row(c, p, e, compact));
+    } else {
+        let tid = c.tid;
+        let phone = c.phone;
+        let sfx = c.sfx.clone();
+        let sfx_key = sfx.clone();
+        let palette = *p;
+        let row_h = (if phone { TOUCH } else { ROW_H }) + 1.0;
+        let indices_key = std::rc::Rc::clone(&shown_indices);
+        let indices_build = std::rc::Rc::clone(&shown_indices);
+        let rows = col()
+            .key(c.k("entries-list"))
+            .w_full()
+            .growth(rune::GrowthSpec::default())
+            .virtual_rows_version(shown_version)
+            .virtual_rows(
+                shown_indices.len(),
+                row_h,
+                move |s: &AppState, i: usize| {
+                    let v = s.view_of(tid);
+                    let Some(&idx) = indices_key.get(i) else {
+                        return std::borrow::Cow::Borrowed("");
+                    };
+                    let Some(e) = v.entries.get(idx) else {
+                        return std::borrow::Cow::Borrowed("");
+                    };
+                    std::borrow::Cow::Owned(format!("entry-{}{sfx_key}", e.path))
+                },
+                move |s: &AppState, i: usize| {
+                    let v = s.view_of(tid);
+                    let Some(&idx) = indices_build.get(i) else {
+                        return el();
+                    };
+                    let Some(e) = v.entries.get(idx) else {
+                        return el();
+                    };
+                    let tcx = Tcx {
+                        s,
+                        v,
+                        tid,
+                        sfx: sfx.clone(),
+                        phone,
+                    };
+                    entry_row(&tcx, &palette, e, compact)
+                },
+            );
+        list = list.child(rows);
     }
     let mut listing = col().key(c.k("pane-list")).min_w(0.0).min_h(0.0);
     if let Some(b) = storage_banner(c, p) {

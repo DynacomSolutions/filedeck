@@ -39,8 +39,9 @@ mod shell;
 mod side_panel;
 pub use shell::{Pane, PanelMenu, SortKey, ThemeMode};
 pub use side_panel::{
-    HEX_DUMP_MAX_BYTES, LoadState, PREVIEW_IMAGE_MAX_BYTES, PREVIEW_TEXT_MAX_BYTES, PreviewBody,
-    PreviewContent, PreviewImage, PropsTab, SidePanelData, format_hex_dump, looks_like_text,
+    DecodedPreview, HEX_DUMP_MAX_BYTES, LoadState, PREVIEW_IMAGE_MAX_BYTES, PREVIEW_TEXT_MAX_BYTES,
+    PreviewBody, PreviewContent, PreviewImage, PropsTab, SidePanelData, format_hex_dump,
+    looks_like_text,
 };
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -263,6 +264,8 @@ pub struct ViewData {
     walk_cancel: Option<Arc<AtomicBool>>,
     /// Loaded preview content, properties, permissions, git info and size jobs.
     pub side_data: SidePanelData,
+    /// Cached filtered and sorted row indices for the Browse table.
+    pub(crate) shown_cache: std::cell::RefCell<Option<shell::ShownCache>>,
 }
 
 /// The two sub-tabs of the Storage view, matching the web `STORAGE_TABS`.
@@ -344,6 +347,7 @@ impl Default for ViewData {
             required_node: None,
             walk_cancel: None,
             side_data: SidePanelData::default(),
+            shown_cache: std::cell::RefCell::new(None),
         }
     }
 }
@@ -375,6 +379,7 @@ impl ViewData {
         self.loading = Flags::default();
         self.back.clear();
         self.forward.clear();
+        self.side_data.reset_for(None, false, None, self.generation);
     }
 
     /// True while any fetch of this tab is out.
@@ -456,8 +461,12 @@ pub struct AppState {
 
     pub status_message: String,
     pub last_error: Option<String>,
-    /// Set when the settings file cannot be written. Network results never clear it.
+    /// Set when the settings file cannot be written or could not be loaded at startup.
+    /// Network results never clear it.
     pub config_error: Option<String>,
+    /// True when `config.json` existed at startup but could not be read or parsed.
+    /// While set, `save_config` refuses to overwrite the file on disk.
+    config_save_blocked: bool,
 
     pub device: DeviceInfo,
     /// Starts and stops the sharing services, one for each shared server.
@@ -582,7 +591,10 @@ impl AppState {
         shares: Arc<dyn ShareHost>,
         device: DeviceInfo,
     ) -> Self {
-        let config = store.load();
+        let loaded_cfg = store.load_startup();
+        let config = loaded_cfg.config;
+        let startup_config_error = loaded_cfg.error;
+        let config_save_blocked = loaded_cfg.block_saves;
         let shared = local::effective_path(&config.local);
         let store_dir = store
             .path()
@@ -624,7 +636,8 @@ impl AppState {
             origin: None,
             status_message: "Ready".to_owned(),
             last_error: None,
-            config_error: None,
+            config_error: startup_config_error,
+            config_save_blocked,
             device,
             shares,
             share_runs: BTreeMap::new(),
@@ -961,7 +974,7 @@ impl AppState {
                 return;
             }
             Payload::PreviewRead(ticket, result) => {
-                self.apply_preview_read(view, ticket, result);
+                self.apply_preview_read(view, ticket, *result);
                 return;
             }
             Payload::EntryProps(ticket, result) => {
@@ -1398,7 +1411,10 @@ impl AppState {
                 v.generation += 1;
                 v.disk_history_mount = None;
                 v.disk_history = None;
+                let generation = v.generation;
+                v.side_data.reset_for(None, false, None, generation);
                 self.ensure_loaded();
+                self.sync_side_panel();
             }
         }
     }
@@ -1657,6 +1673,7 @@ impl AppState {
             v.reset_node_data();
             self.last_error = None;
             self.ensure_loaded();
+            self.sync_side_panel();
             return;
         }
         let Some(endpoint) = self.endpoint_of(&source) else {
@@ -1681,6 +1698,7 @@ impl AppState {
             self.save_config();
         }
         self.fetch_nodes();
+        self.sync_side_panel();
     }
 
     pub fn select_server(&mut self, id: &str) {
@@ -1719,7 +1737,7 @@ impl AppState {
             .filter(|(_, v)| v.source == Some(Source::Local))
             .map(|(id, _)| *id)
             .collect();
-        for id in ids {
+        for &id in &ids {
             if let Some(v) = self.views.get_mut(&id) {
                 v.cancel_walk();
                 v.loaded = Default::default();
@@ -1727,10 +1745,15 @@ impl AppState {
                 v.list_error = None;
                 v.du_error = None;
                 v.generation += 1;
+                let generation = v.generation;
+                v.side_data.reset_for(None, false, None, generation);
             }
         }
         self.last_error = None;
         self.ensure_visible();
+        for id in ids {
+            self.sync_side_panel_tab(id);
+        }
     }
 
     /// Opens the private storage of the app, for when the shared storage is not allowed.
@@ -1757,6 +1780,7 @@ impl AppState {
         v.current_path = "/".to_owned();
         v.reset_node_data();
         self.set_tab(Tab::Browse);
+        self.sync_side_panel();
     }
 
     pub(crate) fn open_mount(&mut self, path: String) {
@@ -1818,7 +1842,8 @@ impl AppState {
         v.loading.list = false;
         v.loading.du = false;
         v.loading.mounts = false;
-        v.side_data.reset_for(None, false);
+        let generation = v.generation;
+        v.side_data.reset_for(None, false, None, generation);
         self.ensure_loaded();
         self.sync_side_panel();
     }
@@ -2602,6 +2627,9 @@ impl AppState {
     }
 
     pub fn save_config(&mut self) {
+        if self.config_save_blocked {
+            return;
+        }
         self.config_error = self
             .store
             .save(&self.config)

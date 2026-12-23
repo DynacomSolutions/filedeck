@@ -561,8 +561,27 @@ impl Backend for LocalBackend {
 
         let target = Path::new(path);
         let meta = fs::metadata(target).map_err(|e| err(target, &e))?;
-        let total_size = meta.len();
-        let file = fs::File::open(target).map_err(|e| err(target, &e))?;
+        if !meta.is_file() {
+            return Err(ClientError::Local(
+                "Only regular files can be previewed.".to_owned(),
+            ));
+        }
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NONBLOCK);
+        }
+        let file = opts.open(target).map_err(|e| err(target, &e))?;
+        // Re-check the opened file descriptor to prevent TOCTOU swaps to a FIFO or device.
+        let open_meta = file.metadata().map_err(|e| err(target, &e))?;
+        if !open_meta.is_file() {
+            return Err(ClientError::Local(
+                "Only regular files can be previewed.".to_owned(),
+            ));
+        }
+        let total_size = open_meta.len();
         let mut bytes = Vec::with_capacity((total_size as usize).min(max_bytes));
         file.take(max_bytes as u64)
             .read_to_end(&mut bytes)
@@ -678,6 +697,7 @@ fn local_set_perms(change: &PermsChange) -> Result<PermsResult, ClientError> {
                 changed: 1,
                 skipped: 0,
                 errors: 0,
+                queued: false,
             });
         }
         Err(ClientError::Local(
@@ -693,6 +713,352 @@ fn local_set_perms(change: &PermsChange) -> Result<PermsResult, ClientError> {
     }
 }
 
+/// Strips any userinfo (`user:pass@`) from a URL with a scheme so credentials never display.
+pub(crate) fn strip_url_user_info(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_owned();
+    };
+    let scheme = &url[..scheme_end];
+    if scheme.is_empty()
+        || !scheme.as_bytes()[0].is_ascii_alphabetic()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
+    {
+        return url.to_owned();
+    }
+    let after_scheme = &url[scheme_end + 3..];
+    let authority_end = after_scheme
+        .find(['/', '?', '#', ' ', '\t', '\r', '\n'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    if let Some(at) = authority.rfind('@') {
+        format!(
+            "{scheme}://{}{}",
+            &authority[at + 1..],
+            &after_scheme[authority_end..]
+        )
+    } else {
+        url.to_owned()
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod safe_git {
+    use std::io::Read;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const GIT_TIMEOUT: Duration = Duration::from_secs(5);
+    const GIT_MAX_BYTES: usize = 4 * 1024 * 1024;
+    const PROBE_MAX_BYTES: usize = 1024 * 1024;
+
+    const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
+    const BASE_ARGS: &[&str] = &[
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.quotepath=off",
+        "-c",
+        "core.pager=cat",
+        "-c",
+        "color.ui=false",
+        "-c",
+        "gc.auto=0",
+        "-c",
+        "maintenance.auto=false",
+        "-c",
+        "core.untrackedCache=false",
+        "-c",
+        "diff.ignoreSubmodules=dirty",
+        "-c",
+        "status.submoduleSummary=false",
+        "-c",
+        "log.showSignature=false",
+        "-c",
+        "gpg.program=false",
+        "-c",
+        "gpg.openpgp.program=false",
+        "-c",
+        "gpg.x509.program=false",
+        "-c",
+        "gpg.ssh.program=false",
+        "-c",
+        "gpg.ssh.defaultKeyCommand=false",
+        "-c",
+        "core.sshCommand=false",
+        "-c",
+        "core.askPass=false",
+        "-c",
+        "core.editor=false",
+        "-c",
+        "sequence.editor=false",
+        "-c",
+        "core.alternateRefsCommand=false",
+        "-c",
+        "credential.helper=",
+        "-c",
+        "uploadpack.packObjectsHook=false",
+        "-c",
+        "web.browser=false",
+        "-c",
+        "protocol.allow=never",
+        "-c",
+        "submodule.recurse=false",
+        "-c",
+        "fetch.recurseSubmodules=false",
+    ];
+
+    fn is_object_only(subcommand: &str) -> bool {
+        matches!(
+            subcommand,
+            "rev-parse"
+                | "symbolic-ref"
+                | "check-ref-format"
+                | "cat-file"
+                | "for-each-ref"
+                | "rev-list"
+                | "merge-base"
+                | "log"
+                | "show"
+                | "stash"
+                | "remote"
+                | "config"
+        )
+    }
+
+    fn base_command(dir: &Path, extra_env: &[(String, String)], args: &[&str]) -> Command {
+        let mut cmd = Command::new("git");
+        cmd.arg("-C")
+            .arg(dir)
+            .args(BASE_ARGS)
+            .args(["-c", &format!("core.hooksPath={NULL_DEVICE}")])
+            .args(["-c", &format!("core.excludesFile={NULL_DEVICE}")])
+            .args(["-c", &format!("core.attributesFile={NULL_DEVICE}")])
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .env("LC_ALL", "C")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
+            .env("GIT_ASKPASS", "true")
+            .env("GIT_PAGER", "cat")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", "");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd
+    }
+
+    fn run_bounded(
+        mut cmd: Command,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> Option<(i32, Vec<u8>)> {
+        let mut child = cmd.spawn().ok()?;
+        let mut stdout = child.stdout.take()?;
+        let reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            let mut truncated = false;
+            loop {
+                match stdout.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let room = max_bytes.saturating_sub(buf.len());
+                        if room == 0 {
+                            truncated = true;
+                            break;
+                        }
+                        let take = n.min(room);
+                        buf.extend_from_slice(&chunk[..take]);
+                        if take < n {
+                            truncated = true;
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            (buf, truncated)
+        });
+        let start = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) => {
+                    if start.elapsed() >= timeout {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+        let (buf, truncated) = reader.join().ok()?;
+        if truncated {
+            return None;
+        }
+        let code = status?.code()?;
+        Some((code, buf))
+    }
+
+    /// Probes the repository's effective config for content filters and returns env overrides
+    /// that neutralise every filter driver. Returns `None` if the probe fails or times out,
+    /// in which case the caller must refuse to run the git command.
+    fn filter_neutralised_env(dir: &Path) -> Option<Vec<(String, String)>> {
+        let cmd = base_command(
+            dir,
+            &[],
+            &[
+                "config",
+                "-z",
+                "--get-regexp",
+                "^filter\\..*\\.(clean|smudge|process)$",
+            ],
+        );
+        let (code, out) = run_bounded(cmd, GIT_TIMEOUT, PROBE_MAX_BYTES)?;
+        if code != 0 {
+            // Exit 1 means no matching filter keys; other non-zero codes mean not a repo.
+            return Some(Vec::new());
+        }
+        let mut names = std::collections::BTreeSet::new();
+        for rec in out.split(|&b| b == 0) {
+            let key_bytes = rec.split(|&b| b == b'\n').next().unwrap_or(&[]);
+            let Ok(key) = std::str::from_utf8(key_bytes) else {
+                continue;
+            };
+            let Some(rest) = key.strip_prefix("filter.") else {
+                continue;
+            };
+            let name = rest
+                .strip_suffix(".clean")
+                .or_else(|| rest.strip_suffix(".smudge"))
+                .or_else(|| rest.strip_suffix(".process"));
+            if let Some(name) = name
+                && !name.is_empty()
+            {
+                names.insert(name.to_owned());
+            }
+        }
+        if names.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut env = Vec::with_capacity(names.len() * 8 + 1);
+        let mut idx = 0usize;
+        let mut push = |k: String, v: &str| {
+            env.push((format!("GIT_CONFIG_KEY_{idx}"), k));
+            env.push((format!("GIT_CONFIG_VALUE_{idx}"), v.to_owned()));
+            idx += 1;
+        };
+        for name in names {
+            push(format!("filter.{name}.clean"), "");
+            push(format!("filter.{name}.smudge"), "");
+            push(format!("filter.{name}.process"), "");
+            push(format!("filter.{name}.required"), "false");
+        }
+        env.push(("GIT_CONFIG_COUNT".to_owned(), idx.to_string()));
+        Some(env)
+    }
+
+    pub(super) fn run_raw(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
+        let sub = args.first().copied().unwrap_or("");
+        let extra_env = if is_object_only(sub) {
+            Vec::new()
+        } else {
+            filter_neutralised_env(dir)?
+        };
+        let cmd = base_command(dir, &extra_env, args);
+        let (code, out) = run_bounded(cmd, GIT_TIMEOUT, GIT_MAX_BYTES)?;
+        (code == 0).then_some(out)
+    }
+
+    pub(super) fn run_trimmed(dir: &Path, args: &[&str]) -> Option<String> {
+        let bytes = run_raw(dir, args)?;
+        Some(String::from_utf8_lossy(&bytes).trim().to_owned())
+    }
+}
+
+fn parse_porcelain_z_counts(raw: &[u8]) -> GitCounts {
+    let mut counts = GitCounts::default();
+    let mut iter = raw.split(|&b| b == 0);
+    while let Some(rec) = iter.next() {
+        if rec.len() < 2 {
+            continue;
+        }
+        let (x, y) = (rec[0], rec[1]);
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            // Rename/copy entries in `-z` porcelain v1 are followed by the original path.
+            let _ = iter.next();
+        }
+        if x == b'?' && y == b'?' {
+            counts.untracked += 1;
+        } else if x == b'!' && y == b'!' {
+            continue;
+        } else if x == b'U' || y == b'U' || (x == b'A' && y == b'A') || (x == b'D' && y == b'D') {
+            counts.conflicted += 1;
+        } else {
+            if x != b' ' {
+                counts.staged += 1;
+            }
+            if y != b' ' {
+                counts.modified += 1;
+            }
+        }
+    }
+    counts
+}
+
+fn parse_porcelain_z_file_letters(raw: &[u8]) -> String {
+    let mut letters = String::new();
+    let Some(first) = raw.split(|&b| b == 0).find(|rec| rec.len() >= 2) else {
+        return letters;
+    };
+    let (x, y) = (first[0], first[1]);
+    if x == b'?' && y == b'?' {
+        letters.push('U');
+    } else if x == b'!' && y == b'!' {
+        letters.push('I');
+    } else if x == b'U' || y == b'U' || (x == b'A' && y == b'A') || (x == b'D' && y == b'D') {
+        letters.push('C');
+    } else {
+        if x != b' ' {
+            letters.push('S');
+        }
+        if y != b' ' {
+            letters.push('M');
+        }
+    }
+    letters
+}
+
+fn parse_commit_line(line: &str) -> Option<GitCommit> {
+    if line.is_empty() {
+        return None;
+    }
+    let mut parts = line.split('\x1f');
+    Some(GitCommit {
+        hash: parts.next()?.to_owned(),
+        author: parts.next()?.to_owned(),
+        email: parts.next()?.to_owned(),
+        date: parts.next()?.to_owned(),
+        subject: parts.next()?.to_owned(),
+    })
+}
+
 fn local_git_info(path: &Path) -> GitInfo {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
@@ -706,59 +1072,37 @@ fn local_git_info(path: &Path) -> GitInfo {
         } else {
             path.parent().unwrap_or(path)
         };
-        let git_out = |args: &[&str]| -> Option<String> {
-            let output = Command::new("git")
-                .arg("-C")
-                .arg(dir)
-                .args(args)
-                .output()
-                .ok()?;
-            output
-                .status
-                .success()
-                .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        };
-        let Some(root) = git_out(&["rev-parse", "--show-toplevel"]).filter(|r| !r.is_empty())
+        let Some(root) =
+            safe_git::run_trimmed(dir, &["rev-parse", "--show-toplevel"]).filter(|r| !r.is_empty())
         else {
             return GitInfo::default();
         };
-        let branch = git_out(&["symbolic-ref", "--short", "HEAD"]);
-        let head = git_out(&["rev-parse", "--short", "HEAD"]);
+        let root_path = Path::new(&root);
+        let branch = safe_git::run_trimmed(root_path, &["symbolic-ref", "--short", "HEAD"]);
+        let head = safe_git::run_trimmed(root_path, &["rev-parse", "--short", "HEAD"]);
         let detached = branch.is_none();
-        let status_text = git_out(&["status", "--porcelain=v1"]).unwrap_or_default();
-        let mut counts = GitCounts::default();
-        for line in status_text.lines() {
-            let bytes = line.as_bytes();
-            if bytes.len() < 2 {
-                continue;
-            }
-            let (x, y) = (bytes[0], bytes[1]);
-            if x == b'?' && y == b'?' {
-                counts.untracked += 1;
-            } else if x == b'U' || y == b'U' || (x == b'A' && y == b'A') || (x == b'D' && y == b'D')
-            {
-                counts.conflicted += 1;
-            } else {
-                if x != b' ' {
-                    counts.staged += 1;
-                }
-                if y != b' ' {
-                    counts.modified += 1;
-                }
-            }
-        }
-        let last_commit = git_out(&["log", "-1", "--format=%H%x1f%an%x1f%ae%x1f%aI%x1f%s"])
-            .and_then(|line| {
-                let mut parts = line.split('\x1f');
-                Some(GitCommit {
-                    hash: parts.next()?.to_owned(),
-                    author: parts.next()?.to_owned(),
-                    email: parts.next()?.to_owned(),
-                    date: parts.next()?.to_owned(),
-                    subject: parts.next()?.to_owned(),
-                })
-            });
-        let remotes = git_out(&["remote", "-v"])
+        let status_raw = safe_git::run_raw(
+            root_path,
+            &[
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--ignore-submodules=dirty",
+            ],
+        )
+        .unwrap_or_default();
+        let counts = parse_porcelain_z_counts(&status_raw);
+        let last_commit = safe_git::run_trimmed(
+            root_path,
+            &[
+                "log",
+                "-1",
+                "--no-show-signature",
+                "--format=%H%x1f%an%x1f%ae%x1f%aI%x1f%s",
+            ],
+        )
+        .and_then(|line| parse_commit_line(&line));
+        let remotes = safe_git::run_trimmed(root_path, &["remote", "-v"])
             .unwrap_or_default()
             .lines()
             .filter_map(|line| {
@@ -768,40 +1112,44 @@ fn local_git_info(path: &Path) -> GitInfo {
                 let kind = cols.next().unwrap_or("");
                 (kind == "(fetch)").then(|| GitRemote {
                     name: name.to_owned(),
-                    url: url.to_owned(),
+                    url: strip_url_user_info(url),
                 })
             })
             .collect();
         let rel = path.strip_prefix(&root).map(path_text).unwrap_or_default();
         let file = (!path.is_dir() && !rel.is_empty()).then(|| {
-            let tracked = Command::new("git")
-                .arg("-C")
-                .arg(&root)
-                .args(["ls-files", "--error-unmatch", "--", &rel])
-                .output()
-                .is_ok_and(|o| o.status.success());
-            let file_status =
-                git_out(&["status", "--porcelain=v1", "--", &rel]).unwrap_or_default();
-            let mut letters = String::new();
-            if let Some(first) = file_status.lines().next() {
-                let bytes = first.as_bytes();
-                if bytes.len() >= 2 {
-                    if bytes[0] == b'?' {
-                        letters.push('U');
-                    } else {
-                        if bytes[0] != b' ' {
-                            letters.push('S');
-                        }
-                        if bytes[1] != b' ' {
-                            letters.push('M');
-                        }
-                    }
-                }
-            }
+            let tracked =
+                safe_git::run_raw(root_path, &["ls-files", "--error-unmatch", "--", &rel])
+                    .is_some();
+            let file_status_raw = safe_git::run_raw(
+                root_path,
+                &[
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    "--ignore-submodules=dirty",
+                    "--",
+                    &rel,
+                ],
+            )
+            .unwrap_or_default();
+            let letters = parse_porcelain_z_file_letters(&file_status_raw);
+            let file_commit = safe_git::run_trimmed(
+                root_path,
+                &[
+                    "log",
+                    "-1",
+                    "--no-show-signature",
+                    "--format=%H%x1f%an%x1f%ae%x1f%aI%x1f%s",
+                    "--",
+                    &rel,
+                ],
+            )
+            .and_then(|line| parse_commit_line(&line));
             GitFileInfo {
                 tracked,
                 letters,
-                last_commit: last_commit.clone(),
+                last_commit: file_commit,
             }
         });
         GitInfo {
