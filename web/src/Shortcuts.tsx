@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import * as Ic from "lucide-react";
 import { TechnicalGlossary } from "./TechnicalGlossary";
-import { backdropClose } from "./dialogFocus";
+import { backdropClose, resetDialogScroll } from "./dialogFocus";
 
 const GROUPS: { title: string; rows: [string, string][] }[] = [
   {
@@ -57,7 +57,12 @@ export function ShortcutHelp({ onClose }: { onClose: () => void }) {
     catch { return true; }
   });
   useEffect(() => {
-    const frame = requestAnimationFrame(() => ref.current?.focus());
+    const frame = requestAnimationFrame(() => {
+      const el = ref.current;
+      if (!el) return;
+      resetDialogScroll(el);
+      el.focus({ preventScroll: true });
+    });
     return () => {
       cancelAnimationFrame(frame);
       opener.current?.focus({ preventScroll: true });

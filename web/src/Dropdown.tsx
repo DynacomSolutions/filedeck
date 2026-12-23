@@ -29,6 +29,47 @@ interface Props {
 export const shouldCloseOnOutside = (target: Node | null, menu: Node | null, trigger: Node | null): boolean =>
   !!target && !(menu && menu.contains(target)) && !(trigger && trigger.contains(target));
 
+/** Pure: compute a menu's new `scrollTop` so `item` stays visible inside `container` without scrolling any ancestor dialog or page. */
+export function scrollItemIntoContainer(
+  container: { scrollTop: number; clientHeight: number },
+  item: { offsetTop: number; offsetHeight: number },
+): number {
+  if (item.offsetTop < container.scrollTop) return item.offsetTop;
+  const bottom = item.offsetTop + item.offsetHeight;
+  if (bottom > container.scrollTop + container.clientHeight) {
+    return Math.max(0, bottom - container.clientHeight);
+  }
+  return container.scrollTop;
+}
+
+/** Scroll a DOM item into view inside a specific scroll container using bounding rects, never scrolling ancestors. */
+export function scrollElementIntoContainer(container: HTMLElement, item: HTMLElement): void {
+  const cr = container.getBoundingClientRect();
+  const ir = item.getBoundingClientRect();
+  const nextTop = scrollItemIntoContainer(
+    container,
+    { offsetTop: ir.top - cr.top + container.scrollTop, offsetHeight: ir.height },
+  );
+  if (nextTop !== container.scrollTop) container.scrollTop = nextTop;
+}
+
+/** Pure: position a portalled dropdown relative to its trigger within the viewport. */
+export function computeDropdownPosition(
+  trigger: { left: number; top: number; bottom: number; width: number },
+  menuSize: { width: number; height: number },
+  viewport: { width: number; height: number },
+): { left: number; top: number; minWidth: number; maxH: number } {
+  const below = viewport.height - trigger.bottom - 8;
+  const up = menuSize.height > below && trigger.top > below;
+  const maxH = Math.max(120, up ? trigger.top - 8 : below);
+  return {
+    left: Math.max(4, Math.min(trigger.left, viewport.width - Math.max(menuSize.width, trigger.width) - 4)),
+    top: up ? Math.max(4, trigger.top - 4 - Math.min(menuSize.height, maxH)) : trigger.bottom + 4,
+    minWidth: trigger.width,
+    maxH,
+  };
+}
+
 /** Custom replacement for the native select: a trigger button plus a themed `menu` of `menuitemradio` rows (arrows, Home/End, Enter/Space, Esc, type-ahead off). */
 export function Dropdown({ value, options, onChange, label, iconOnly, disabled, autoFocus, id, className, triggerRef }: Props) {
   const [open, setOpen] = useState(false);
@@ -55,36 +96,63 @@ export function Dropdown({ value, options, onChange, label, iconOnly, disabled, 
     setOpen(true);
   };
 
+  const reposition = useCallback(() => {
+    const triggerEl = btn.current;
+    if (!triggerEl) return;
+    const r = triggerEl.getBoundingClientRect();
+    if (r.width === 0 && r.height === 0) {
+      setOpen(false);
+      return;
+    }
+    const next = computeDropdownPosition(
+      r,
+      { width: menu.current?.offsetWidth ?? 0, height: menu.current?.offsetHeight ?? 0 },
+      { width: document.documentElement.clientWidth, height: document.documentElement.clientHeight },
+    );
+    setPos((prev) =>
+      prev && prev.left === next.left && prev.top === next.top && prev.minWidth === next.minWidth && prev.maxH === next.maxH ? prev : next,
+    );
+  }, []);
+
   useLayoutEffect(() => {
-    if (!open || !btn.current) return;
-    const r = btn.current.getBoundingClientRect();
-    const vw = document.documentElement.clientWidth;
-    const vh = document.documentElement.clientHeight;
-    const h = menu.current?.offsetHeight ?? 0;
-    const w = menu.current?.offsetWidth ?? 0;
-    const below = vh - r.bottom - 8;
-    const up = h > below && r.top > below;
-    const maxH = Math.max(120, up ? r.top - 8 : below);
-    setPos({ left: Math.max(4, Math.min(r.left, vw - Math.max(w, r.width) - 4)), top: up ? Math.max(4, r.top - 4 - Math.min(h, maxH)) : r.bottom + 4, minWidth: r.width, maxH });
-  }, [open, options.length]);
+    if (!open) return;
+    reposition();
+  }, [open, options.length, reposition]);
 
   useEffect(() => {
     if (!open) return;
     const down = (e: Event) => shouldCloseOnOutside(e.target as Node, menu.current, btn.current) && setOpen(false);
     const away = () => setOpen(false);
+    const onScroll = (e: Event) => {
+      if (e.target instanceof Node && menu.current?.contains(e.target)) return;
+      reposition();
+    };
     window.addEventListener("pointerdown", down, true);
-    window.addEventListener("resize", away);
+    window.addEventListener("resize", reposition);
+    window.addEventListener("scroll", onScroll, true);
     window.addEventListener("blur", away);
+    const ro = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(reposition);
+    if (ro && btn.current) {
+      ro.observe(btn.current);
+      const pane = btn.current.closest<HTMLElement>(".modal, .ed-body, .set-body, .acc-body, .view-body, .fp, .side-scroll, dialog");
+      if (pane) ro.observe(pane);
+    }
     return () => {
       window.removeEventListener("pointerdown", down, true);
-      window.removeEventListener("resize", away);
+      window.removeEventListener("resize", reposition);
+      window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("blur", away);
+      ro?.disconnect();
     };
-  }, [open]);
+  }, [open, reposition]);
 
   useEffect(() => {
-    if (open) menu.current?.querySelector<HTMLElement>(`[data-i="${cur}"]`)?.focus({ preventScroll: true });
-    menu.current?.querySelector<HTMLElement>(`[data-i="${cur}"]`)?.scrollIntoView({ block: "nearest" });
+    if (!open || !menu.current) return;
+    const item = menu.current.querySelector<HTMLElement>(`[data-i="${cur}"]`);
+    if (!item) return;
+    item.focus({ preventScroll: true });
+    // Scroll only the dropdown list itself so parent dialogs and panes never jump.
+    scrollElementIntoContainer(menu.current, item);
   }, [open, cur, pos]);
 
   const choose = (o: DropdownOption) => {

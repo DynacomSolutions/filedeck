@@ -65,7 +65,7 @@ export function PdfView({ node, path, name }: { node: string; path: string; name
           void check({ password: draft, remember, folder }).finally(() => setBusy(false));
         }}
       >
-        <PasswordInput value={draft} onChange={setDraft} state={lock} errorId={err ? "pdf-pw-err" : undefined} />
+        <PasswordInput value={draft} onChange={setDraft} state={lock} targetKind="pdf" targetName={name} errorId={err ? "pdf-pw-err" : undefined} />
         <RememberOptions remember={remember} setRemember={setRemember} folder={folder} setFolder={setFolder} />
         <Message kind="error" id="pdf-pw-err">{err}</Message>
         <button type="submit" disabled={!draft || busy}><Ic.LockOpen /> Unlock</button>

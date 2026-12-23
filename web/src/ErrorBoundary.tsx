@@ -39,7 +39,7 @@ export class ErrorBoundary extends Component<Props, State> {
     const stale = isChunkError(this.state.error);
     return (
       <div className={"pad" + (scope === "root" ? " app-error" : "")} role="alert">
-        <p><b>{what} stopped working.</b> {stale ? "The page may be older than the server. Reload to get the current version." : "Your changes in other views are not affected."}</p>
+        <p><b>{what} stopped working.</b> {stale ? "The page may be older than the server. Reload to get the current version." : scope === "root" ? "Reload the page to open FileDeck again." : "Your changes in other views are not affected."}</p>
         <p className="muted">{errorText(this.state.error)}</p>
         <p>
           <button type="button" className="primary" onClick={() => window.location.reload()}>Reload</button>

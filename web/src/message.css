@@ -32,6 +32,8 @@
   flex: none;
   align-items: flex-start;
   gap: .5rem;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 
 .app-feedback:has(.app-message:not(:empty)) {
@@ -40,10 +42,14 @@
 
 .app-feedback .app-message:not(:empty) {
   min-width: 0;
-  flex: 1;
+  flex: 1 1 auto;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .app-feedback button {
+  flex: none;
+  flex-shrink: 0;
   min-width: 44px;
   min-height: 44px;
 }

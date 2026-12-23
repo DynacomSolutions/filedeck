@@ -12,7 +12,7 @@ import { CompressDialog } from "./ArchiveDialog";
 import { ConfirmDialog } from "./Dialogs";
 import { Tip } from "./Tooltip";
 import { usePhone } from "./viewport";
-import { phoneActionsFit } from "./phoneBar";
+import { selectionBarLayout } from "./phoneBar";
 import * as Ic from "lucide-react";
 
 export interface SelRef {
@@ -117,7 +117,7 @@ export function SelectionBar({ refs, panelCount, picked, dests, onClear, onDiff,
   const [confirm, setConfirm] = useState(false);
   const phone = usePhone();
   const barRef = useRef<HTMLDivElement>(null);
-  const [fit, setFit] = useState(Infinity);
+  const [layout, setLayout] = useState<{ hideLabels: boolean; fit: number }>({ hideLabels: false, fit: Infinity });
   const queue = async (label: string, spec: OpSpec) => {
     try {
       await api.startOp(spec);
@@ -150,28 +150,27 @@ export function SelectionBar({ refs, panelCount, picked, dests, onClear, onDiff,
   ];
   // on a read-only node a selection can be copied out and downloaded; cut and trash would change it
   const offered = selectionActions(primary, anyFrozen);
-  // Show the actions that fit in a narrow header. Put the rest in More.
+  // Hide button words first at narrower widths, then move overflow commands into More so every command stays in reach.
   const hasSel = refs.length > 0;
   useLayoutEffect(() => {
     const el = barRef.current;
-    if (!el || !hasSel) return setFit(Infinity);
-    const narrowHeader = window.matchMedia("(max-width: 900px)");
+    if (!el || !hasSel) return setLayout({ hideLabels: phone, fit: Infinity });
     const measure = () => {
-      if (!phone && !narrowHeader.matches) return setFit(Infinity);
       const count = el.querySelector("b");
-      const gap = parseFloat(getComputedStyle(el).columnGap);
-      setFit(phoneActionsFit(el.clientWidth - gap, count ? count.scrollWidth : 0, offered.length));
+      const gap = parseFloat(getComputedStyle(el).columnGap) || 0;
+      const next = selectionBarLayout(el.clientWidth - gap, count ? count.scrollWidth : 0, offered.length, phone);
+      setLayout((prev) => (prev.hideLabels === next.hideLabels && prev.fit === next.fit ? prev : next));
     };
     measure();
     const ro = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(measure);
     ro?.observe(el);
-    narrowHeader.addEventListener("change", measure);
+    window.addEventListener("resize", measure);
     return () => {
       ro?.disconnect();
-      narrowHeader.removeEventListener("change", measure);
+      window.removeEventListener("resize", measure);
     };
   }, [phone, hasSel, refs.length, offered.length]);
-  const shown = offered.slice(0, fit);
+  const shown = offered.slice(0, layout.fit);
   const hidden = offered.slice(shown.length);
   const openMore = (e: React.MouseEvent) => {
     const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
@@ -194,7 +193,7 @@ export function SelectionBar({ refs, panelCount, picked, dests, onClear, onDiff,
   };
   return (
     // Lives inside the page header (fixed height, always present): nothing moves when a selection starts or ends.
-    <div className="selbar" ref={barRef} role="region" aria-label="Selection across panels">
+    <div className={"selbar" + (layout.hideLabels ? " selbar-compact" : "")} ref={barRef} role="region" aria-label="Selection across panels">
       <Tip label={detail}><b role="status" className={refs.length || nPick ? undefined : "selbar-none"}>{text}</b></Tip>
       {(refs.length > 0 || nPick > 0) && (
         <span className="selbar-actions">

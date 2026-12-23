@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Tip } from "./Tooltip";
+import { scrollElementIntoContainer } from "./Dropdown";
 import { isOpenerPress, lastPress, liveReturnTarget, pressedFocusable, resolveOpener, resolveReturnFocus, swallowNextClick, trackPresses } from "./menuOpener";
 import { Check, Eraser, Archive, ChevronRight, CircleX, ClipboardPaste, Copy, CopyPlus, Diff, Download, FilePen, FilePlus, FolderInput, FolderOpen, FolderPlus, GitCompareArrows, GitPullRequest, Info, Link, LogOut, MousePointer2, PackageOpen, Pencil, Eye, RefreshCw, Scissors, SquareCheck, Star, StarOff, KeyRound, Trash2, Upload, X, ArrowLeft, ArrowRight, Columns2, type LucideIcon } from "lucide-react";
 
@@ -55,12 +56,14 @@ function Menu({ items, x, y, onClose, depth = 0, onLeft, onRestore, anchor, labe
     setPos({ x: Math.max(4, Math.min(left, window.innerWidth - r.width - 4)), y: Math.max(4, Math.min(top, window.innerHeight - r.height - 4)) });
   }, [x, y, items, anchor]);
   useLayoutEffect(() => {
-    if (cur < 0) return void ref.current?.focus();
-    const item = ref.current?.querySelector<HTMLElement>(`[data-menu-index="${cur}"]`);
-    item?.focus();
-    // focus() alone does not show the whole item in every browser: Firefox leaves an item that is partly below the
-    // edge of a scrolling menu where it is. The menu is position:fixed, so only the menu itself can scroll here.
-    item?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    const el = ref.current;
+    if (!el) return;
+    if (cur < 0) return void el.focus({ preventScroll: true });
+    const item = el.querySelector<HTMLElement>(`[data-menu-index="${cur}"]`);
+    if (!item) return;
+    item.focus({ preventScroll: true });
+    // Scroll only the menu container so parent dialogs and panes never jump.
+    scrollElementIntoContainer(el, item);
   }, [cur]);
 
   const run = (it: Item) => {
@@ -130,7 +133,7 @@ function Menu({ items, x, y, onClose, depth = 0, onLeft, onRestore, anchor, labe
               onClick={() => run(it)}
             >
               <span className="ctx-l">{(() => { if (it.checked !== undefined) return <Check aria-hidden="true" style={{ visibility: it.checked ? "visible" : "hidden" }} />; const I = it.icon ?? iconFor(it.label); return <I aria-hidden="true" />; })()}{it.content ?? it.label}</span>
-              {it.sub ? <span className="hint"><ChevronRight /></span> : it.hint ? <span className="hint">{it.hint}</span> : null}
+              {it.sub ? <span className="ctx-sub-arrow"><ChevronRight aria-hidden="true" /></span> : it.hint ? <span className="hint">{it.hint}</span> : null}
             </button>
             </Tip>
             {it.sub && openSub === i && (

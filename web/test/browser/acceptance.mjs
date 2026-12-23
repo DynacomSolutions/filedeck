@@ -1817,6 +1817,8 @@ async function verifyPhoneBrandAndDrawer(browser) {
         await page.evaluate(() => document.querySelector('button.utility-btn')?.click());
         await page.getByRole('menuitem', { name: 'Settings', exact: true }).click();
         const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
+        await settings.getByRole('button', { name: /^Settings section/ }).click();
+        await page.getByRole('menuitemradio', { name: 'Disks and mounts' }).click();
         const open = settings.getByRole('button', { name: 'Open Disks' });
         await open.waitFor();
         const ob = await open.boundingBox();
@@ -4646,9 +4648,9 @@ async function verifyConnectionQrFocus(browser) {
   const { context, page } = await openPage(browser);
   try {
     await page.emulateMedia({ reducedMotion: 'reduce' });
-    const opener = page.getByRole('button', { name: 'Share server' });
+    const opener = page.getByRole('button', { name: 'Invite a device' });
     await opener.click();
-    const share = page.getByRole('dialog', { name: 'Share server' });
+    const share = page.getByRole('dialog', { name: 'Invite a device' });
     await share.waitFor();
     await page.setViewportSize({ width: 390, height: 844 });
     const menu = page.locator('button[aria-controls="side-drawer"]');
@@ -4696,9 +4698,9 @@ async function verifyConnectionQr(browser, colorScheme) {
   try {
     await page.emulateMedia({ reducedMotion: 'reduce' });
     await openNav();
-    const opener = page.getByRole('button', { name: 'Share server' });
+    const opener = page.getByRole('button', { name: 'Invite a device' });
     await opener.click();
-    const share = page.getByRole('dialog', { name: 'Share server' });
+    const share = page.getByRole('dialog', { name: 'Invite a device' });
     const image = share.getByRole('img', { name: /^QR code for / });
     await image.evaluate((img) => img.decode());
     const bounds = await image.boundingBox();
@@ -4729,8 +4731,8 @@ async function verifyConnectionQr(browser, colorScheme) {
     }
 
     await page.getByRole('treeitem', { name: new RegExp(nodeName) }).first().click({ button: 'right' });
-    await page.getByRole('menuitem', { name: 'Share device' }).click();
-    const deviceShare = page.getByRole('dialog', { name: 'Share device' });
+    await page.getByRole('menuitem', { name: 'Invite a device' }).click();
+    const deviceShare = page.getByRole('dialog', { name: 'Invite a device' });
     const deviceQr = deviceShare.getByRole('img', { name: `QR code for ${nodeName}` });
     const data = await deviceQr.getAttribute('src');
     const deviceUrl = new URL('/devices/~' + nodeName, baseURL).href;
@@ -4782,12 +4784,12 @@ async function verifyConnectionQr(browser, colorScheme) {
     await page.goto(mountedDevice.href);
     await folderReply;
     await page.waitForURL((url) => url.pathname === `/filedeck/devices/~${nodeName}/files/~${nodeName}/work`);
-    await page.getByRole('button', { name: 'Share server' }).click();
+    await page.getByRole('button', { name: 'Invite a device' }).click();
     assert.equal(await share.getByRole('textbox', { name: 'URL' }).inputValue(), new URL('/filedeck/', baseURL).href);
     assert.equal(new URL(page.url()).pathname, '/filedeck/connections/share/server');
     await share.getByRole('button', { name: 'Close' }).click();
     await page.getByRole('treeitem', { name: new RegExp(nodeName) }).first().click({ button: 'right' });
-    await page.getByRole('menuitem', { name: 'Share device' }).click();
+    await page.getByRole('menuitem', { name: 'Invite a device' }).click();
     assert.equal(await deviceShare.getByRole('textbox', { name: 'URL' }).inputValue(), mountedDevice.href);
     const mountedQr = await deviceQr.getAttribute('src');
     await deviceShare.getByRole('button', { name: 'Close' }).click();
@@ -4910,8 +4912,8 @@ async function verifySharingToken(browser) {
           return route.fulfill({ json: { tokens: active ? [grant] : [] } });
       }
     });
-    await owner.page.getByRole('button', { name: 'Share server' }).click();
-    const share = owner.page.getByRole('dialog', { name: 'Share server' });
+    await owner.page.getByRole('button', { name: 'Invite a device' }).click();
+    const share = owner.page.getByRole('dialog', { name: 'Invite a device' });
     assert.equal(await share.getByLabel('Token lifetime').inputValue(), '24');
     await share.getByLabel('Token lifetime').selectOption('1');
     await share.getByRole('button', { name: 'Create sharing token' }).click();
@@ -5183,8 +5185,8 @@ async function verifyDisksPanel(browser) {
   const opener = page.getByRole('button', { name: 'Disks', exact: true });
   const panel = page.getByRole('region', { name: 'Disks', exact: true });
   const node = panel.getByRole('combobox', { name: 'Node' });
-  const red = panel.getByRole('link', { name: '1 red mount' });
-  const amber = panel.getByRole('link', { name: '1 amber mount' });
+  const red = panel.getByRole('link', { name: '1 critical mount' });
+  const amber = panel.getByRole('link', { name: '1 low space mount' });
   const assertUrl = (expected) => page.waitForURL(new URL(expected, baseURL).toString());
   const assertMounts = async (headings) => {
     await panel.getByRole('article').first().waitFor();
@@ -5508,6 +5510,10 @@ async function verifyReflow(browser) {
       });
       await screen('settings', viewport, directState({ se: 1 }), async (page) => {
         const settings = page.getByRole('dialog', { name: 'Settings' });
+        if (viewport.width === phone.width) {
+          await settings.getByRole('button', { name: /^Settings section/ }).click();
+          await page.getByRole('menuitemradio', { name: 'Saved passwords' }).click();
+        }
         const header = settings.getByRole('columnheader', { name: 'Location' });
         await settings.getByText('1 saved', { exact: true }).waitFor();
         if (viewport.width !== phone.width) {
@@ -5652,6 +5658,10 @@ async function verifyFocusTargets(browser, width, colorScheme) {
     const settings = page.getByRole('dialog', { name: 'Settings' });
     const closeSettings = settings.getByRole('button', { name: 'Close Settings', exact: true });
     await settings.waitFor();
+    if (phone) {
+      await settings.getByRole('button', { name: /^Settings section/ }).click();
+      await page.getByRole('menuitemradio', { name: 'Parent folder row' }).click();
+    }
     const helper = await contrast(settings.locator('.set-opt.on .muted').first());
     check(helper.ratio >= 7, `selected option helper contrast is ${helper.ratio.toFixed(2)}:1`);
     await ring(closeSettings, 'Settings header');

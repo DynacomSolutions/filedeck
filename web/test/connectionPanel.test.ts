@@ -12,7 +12,7 @@ const render = (route: ConnectionPanelRoute, canMint = false) => renderToStaticM
 test("the share panel shows the selected name, URL, copy control and QR image", () => {
   const html = render({ kind: "share", node: "Lab 1" });
   assert.match(html, /<dialog[^>]+aria-labelledby="connection-title"/);
-  assert.match(html, /Share device/);
+  assert.match(html, /Invite a device/);
   assert.match(html, /<bdi>Lab 1<\/bdi>/);
   assert.match(html, /value="https:\/\/example.test\/devices\/~Lab%201"/);
   assert.match(html, /<button[^>]*>Copy URL<\/button>/);

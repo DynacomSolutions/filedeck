@@ -12,6 +12,8 @@ import { routeOfView, viewAfterRoute } from "./statusRoute";
 import { Tip } from "./Tooltip";
 import { PanelCloseButton } from "./PanelCloseButton";
 import { SegmentedControl } from "./SegmentedControl";
+import { diskTabLabel } from "./passwordPrompt";
+export { diskTabLabel };
 import type { Leaf, LeafView } from "./urlState";
 import type { StorageView } from "./storageSunburst";
 import "./status.css";
@@ -32,10 +34,13 @@ const NO_JOBS_YET: JobsSnapshot = { jobs: {}, ops: [], compares: [], uploads: []
 export const VIEW_ORDER = ["storage"] as const satisfies readonly LeafView["kind"][];
 
 /** the tabs of the Storage view */
-const STORAGE_TABS = [
-  { id: "map", label: "Storage map", content: <><MapIcon size={15} aria-hidden="true" /> Storage map</> },
-  { id: "disk", label: "Disk pressure", content: <><Gauge size={15} aria-hidden="true" /> Disk pressure</> },
-] as const;
+function storageTabs(node: string | null | undefined) {
+  const diskLabel = diskTabLabel(node);
+  return [
+    { id: "map", label: "Storage map", content: <><MapIcon size={15} aria-hidden="true" /> Storage map</> },
+    { id: "disk", label: diskLabel, content: <><Gauge size={15} aria-hidden="true" /> {diskLabel}</> },
+  ] as const;
+}
 
 type Props = {
   leaf: Leaf & { view: LeafView };
@@ -119,7 +124,7 @@ export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFold
       ref={section}
       data-fp={leaf.id}
       data-view={view.kind}
-      data-document-title={tab === "disk" ? "Disk pressure" : title}
+      data-document-title={tab === "disk" ? diskTabLabel(view.node) : title}
       tabIndex={-1}
       aria-labelledby={`${leaf.id}-title`}
       className={"fp view-panel" + (active ? " active" : "")}
@@ -165,7 +170,7 @@ export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFold
       </header>
       {view.kind === "storage" && (
         <SegmentedControl kind="tabs" className="view-tabs" tabIds={tabIds} label="Storage sections"
-          options={STORAGE_TABS} value={tab} onChange={pickTab} />
+          options={storageTabs(view.node)} value={tab} onChange={pickTab} />
       )}
       <div className="view-body status-page" id={view.kind === "storage" ? tabIds(tab).panel : undefined} role={view.kind === "storage" ? "tabpanel" : undefined} aria-labelledby={view.kind === "storage" ? tabIds(tab).tab : undefined} tabIndex={0}>
         <div className="status-wrap">{body()}</div>
