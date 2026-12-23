@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useSWRConfig } from "swr";
 import { ShieldOff } from "lucide-react";
+import { emitAccessChanged } from "./api";
 import { me, stopAsRoot, type Account } from "./auth";
 import { AsRootState, STOP_FAILED } from "./asRoot";
 
@@ -39,7 +40,10 @@ export function useAsRoot(account: Account | undefined) {
   useEffect(() => {
     if (was.current === on) return;
     was.current = on;
-    void mutate(() => true);
+    // Clear cached folder listings, mounts and folder sizes immediately so root-only names cannot linger when root mode ends.
+    void mutate((k) => Array.isArray(k) && (k[0] === "dirs" || k[0] === "mounts" || k[0] === "du"), undefined, { revalidate: true });
+    void mutate((k) => !(Array.isArray(k) && (k[0] === "dirs" || k[0] === "mounts" || k[0] === "du")));
+    emitAccessChanged();
   }, [on, mutate]);
   useEffect(() => {
     if (!on) return;

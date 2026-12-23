@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from "react";
+import { onStorageOwnerChange, scopedStorageKey } from "./accountStorage";
 
-/** A favourite folder. Kept in this browser's localStorage, shared by every panel and tab of the app. */
+/** A favourite folder. Kept in this browser's localStorage per signed-in account, shared by every panel and tab of the app. */
 export interface Bookmark {
   node: string;
   path: string;
@@ -11,8 +12,10 @@ const MAX = 200;
 const valid = (x: unknown): x is Bookmark => !!x && typeof x === "object" && typeof (x as Bookmark).node === "string" && typeof (x as Bookmark).path === "string" && (x as Bookmark).path.startsWith("/");
 
 function load(): Bookmark[] {
+  const k = scopedStorageKey(KEY);
+  if (!k) return [];
   try {
-    const v = JSON.parse(localStorage.getItem(KEY) ?? "[]") as unknown;
+    const v = JSON.parse(localStorage.getItem(k) ?? "[]") as unknown;
     return Array.isArray(v) ? v.filter(valid).slice(0, MAX).map((b) => ({ node: b.node, path: b.path })) : [];
   } catch {
     return [];
@@ -25,24 +28,34 @@ const emit = () => subs.forEach((f) => f());
 
 function save(next: Bookmark[]) {
   current = next;
-  try {
-    localStorage.setItem(KEY, JSON.stringify(next));
-  } catch {
-    /* private mode or full: the list still works for this page view */
+  const k = scopedStorageKey(KEY);
+  if (k) {
+    try {
+      localStorage.setItem(k, JSON.stringify(next));
+    } catch {
+      /* private mode or full: the list still works for this page view */
+    }
   }
   emit();
 }
 
+export const getBookmarks = (): Bookmark[] => current;
 export const sameBookmark = (a: Bookmark, b: Bookmark) => a.node === b.node && a.path === b.path;
 export const isBookmarked = (list: Bookmark[], b: Bookmark) => list.some((x) => sameBookmark(x, b));
 export const addBookmark = (b: Bookmark) => isBookmarked(current, b) || save([...current, { node: b.node, path: b.path }].slice(-MAX));
 export const removeBookmark = (b: Bookmark) => save(current.filter((x) => !sameBookmark(x, b)));
 export const toggleBookmark = (b: Bookmark) => (isBookmarked(current, b) ? removeBookmark(b) : addBookmark(b));
 
+onStorageOwnerChange(() => {
+  current = load();
+  emit();
+});
+
 if (typeof window !== "undefined") {
   // Another browser tab changed the list.
   window.addEventListener("storage", (e) => {
-    if (e.key === KEY || e.key === null) {
+    const k = scopedStorageKey(KEY);
+    if ((k && e.key === k) || e.key === null) {
       current = load();
       emit();
     }

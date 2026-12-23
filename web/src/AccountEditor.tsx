@@ -6,6 +6,7 @@ import { Dropdown } from "./Dropdown";
 import { GrantPicker } from "./GrantPicker";
 import { TailnetLinks } from "./TailnetLinks";
 import { addKey, createAccount, removeKey, updateAccount, type AccountView, type Overview } from "./admin";
+import type { ViewAsTarget } from "./viewAs";
 import { anyLinkCounts, formChanged, formProblems, fromView, MAX_PASSWORD, MIN_PASSWORD, notConfigured, toInput, type AccountForm, type Configured, type SourceChoice } from "./accountForm";
 import "./archive.css";
 import "./accounts.css";
@@ -57,6 +58,7 @@ export function AccountEditor({
   onSaved,
   onClose,
   onBusy,
+  onViewAs,
   closeRef,
   dirtyRef,
 }: {
@@ -66,6 +68,7 @@ export function AccountEditor({
   onSaved: (v: AccountView, created: boolean) => void;
   onClose: () => void;
   onBusy?: (busy: boolean) => void;
+  onViewAs?: (target: ViewAsTarget) => void;
   /** the view's way to close the editor (or, given `then`, to leave the whole view): asks first when there are unsaved changes */
   closeRef?: MutableRefObject<((then?: () => void) => void) | null>;
   /** whether there are unsaved changes now */
@@ -384,6 +387,9 @@ export function AccountEditor({
             {err.length === 1 ? err[0] : err.length > 1 ? <ul>{err.map((x) => <li key={x}>{x}</li>)}</ul> : null}
           </Message>
           <button type="button" onClick={() => requestClose()}><Ic.X aria-hidden="true" /> Cancel</button>
+          {existing && onViewAs && !self && (
+            <button type="button" onClick={() => onViewAs({ kind: "virt", name: existing.name })}><Ic.Eye aria-hidden="true" /> View as this account</button>
+          )}
           <button type="button" className="primary" onClick={save} aria-busy={busy === "save" || undefined} aria-describedby={err.length ? ids.err : undefined}>
             <Ic.Check aria-hidden="true" /> {busy === "save" ? "Saving…" : existing ? "Save" : "Create account"}
           </button>
