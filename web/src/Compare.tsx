@@ -662,14 +662,15 @@ export function CompareBody({ ctl, side }: { ctl: CompareCtl; side: Side }) {
     };
   }, [side]); // eslint-disable-line react-hooks/exhaustive-deps
   // The parent row (setting: "..", "Up" or hidden) sits above the aligned rows on both sides, so row 0 still lines up. Only inside a sub-folder of the compare.
+  const phone = usePhone();
   const { upRow } = useSettings();
   const presentation = usePresentation();
   const rowHeight = Math.max(ROW_H, Math.ceil(presentation.fontSize * presentation.lineHeight + 5));
   const headHeight = Math.max(HEAD_H, Math.ceil(presentation.fontSize * presentation.lineHeight + 8));
   const showUp = upRow !== "hidden" && !!ctl.st.rel;
   const upH = showUp ? rowHeight : 0;
-  const first = Math.max(0, Math.floor(Math.max(0, top - headHeight - upH) / rowHeight) - 6);
-  const last = Math.min(ctl.rows.length, Math.ceil((top + h - upH) / rowHeight) + 6);
+  const first = phone ? 0 : Math.max(0, Math.floor(Math.max(0, top - headHeight - upH) / rowHeight) - 6);
+  const last = phone ? ctl.rows.length : Math.min(ctl.rows.length, Math.ceil((top + h - upH) / rowHeight) + 6);
   const sel = ctl.selected;
   const rowMenu = (e: React.MouseEvent, n: CNode) => {
     e.preventDefault();
@@ -685,7 +686,7 @@ export function CompareBody({ ctl, side }: { ctl: CompareCtl; side: Side }) {
     setMenu({ x: e.clientX, y: e.clientY, items });
   };
   return (
-    <div className={"cmp cmp-" + side} role="group" aria-label={`Compare, ${side} side`}>
+    <div className={"cmp cmp-" + side + (phone ? " cmp-phone" : "")} role="group" aria-label={`Compare, ${side} side`}>
       <div
         className="cmp-scroll"
         ref={ref}
@@ -721,7 +722,7 @@ export function CompareBody({ ctl, side }: { ctl: CompareCtl; side: Side }) {
             <span />
           </div>
         ))}
-        <div style={{ height: ctl.rows.length * rowHeight, position: "relative" }}>
+        <div style={phone ? undefined : { height: ctl.rows.length * rowHeight, position: "relative" }}>
           {ctl.rows.slice(first, last).map((n, k) => {
             const r = n.row;
             return (
@@ -734,7 +735,7 @@ export function CompareBody({ ctl, side }: { ctl: CompareCtl; side: Side }) {
                 data-status={r.status}
                 aria-busy={r.status === "pending" || undefined}
                 className={"cmp-row st-" + r.status + (n.skel ? " skel" : "") + (sel.has(r.p) ? " sel" : "") + (ctl.cursor === r.p ? " cur" : "") + (!n.skel && !(side === "left" ? r.l : r.r) ? " ph" : "")}
-                style={{ top: (first + k) * rowHeight, height: rowHeight }}
+                style={phone ? undefined : { top: (first + k) * rowHeight, height: rowHeight }}
                 onClick={(e) => ctl.click(e, n)}
                 onDoubleClick={() => ctl.open(n)}
                 onContextMenu={(e) => rowMenu(e, n)}

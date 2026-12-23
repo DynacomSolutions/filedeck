@@ -8,12 +8,15 @@
 
 .status-page {
   height: var(--vvh, 100dvh);
-  overflow: auto;
+  overflow-y: auto;
+  overflow-x: clip;
   color: var(--fg);
 }
 
 .status-wrap {
   width: min(100%, 76rem);
+  max-width: 100%;
+  min-width: 0;
   margin-inline: auto;
   padding: clamp(1rem, 3vw, 2.5rem);
   box-sizing: border-box;
@@ -44,6 +47,8 @@
 .status-page h1, .status-page h2, .status-page h3, .status-page h4 {
   margin: 0;
   line-height: 1.25;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .status-page h1 {
@@ -79,6 +84,8 @@
 
 .status-card, .status-row {
   box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
   padding: 1rem;
   background: var(--surface);
   border: 1px solid var(--border);
@@ -264,11 +271,11 @@
 .disk-graph svg { display: block; width: 100%; height: 3.5rem; margin-block-start: .35rem; }
 .disk-graph-axis { stroke: var(--border); stroke-width: 1; }
 .disk-graph-line { stroke: var(--accent-text); stroke-width: 2; }
-.disk-level { display: inline-block; margin-inline-start: .4rem; padding: .1rem .5rem; border-radius: var(--radius-round); font-size: var(--text-xs); font-weight: 700; background: var(--surface-3); color: var(--fg); box-shadow: inset 0 0 0 1px var(--border); }
+.disk-level { display: inline-block; flex: none; white-space: nowrap; margin-inline-start: .4rem; padding: .1rem .5rem; border-radius: var(--radius-round); font-size: var(--text-xs); font-weight: 700; background: var(--surface-3); color: var(--fg); box-shadow: inset 0 0 0 1px var(--border); }
 .disk-level-reserve { background: var(--accent-tint); color: var(--accent-text); box-shadow: inset 0 0 0 1px var(--accent-line); }
 .disk-level-critical { background: var(--danger-tint); color: var(--danger-text); box-shadow: inset 0 0 0 1px var(--danger-text); }
 .disk-fs .status-facts { margin-block: .5rem 0; }
-.disk-table-wrap { overflow-x: auto; }
+.disk-table-wrap { max-width: 100%; min-width: 0; overflow-x: auto; }
 .disk-table { width: 100%; border-collapse: collapse; font-size: var(--text-sm); }
 .disk-table th, .disk-table td { padding: .45rem .6rem; text-align: start; border-block-start: 1px solid var(--border); vertical-align: top; }
 .disk-table thead th { color: var(--fg-soft); font-weight: 600; font-size: var(--text-xs); border-block-start: 0; }
