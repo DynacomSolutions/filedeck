@@ -28,7 +28,8 @@ const post = (a: AgentUnderTest, p: string, body: unknown) => a.request(p, { met
 const state = async (a: AgentUnderTest, id: string) => ((await (await a.request(`/api/jobs/${id}`)).json()) as Job).state;
 
 contractTest("a queued CLI du job nobody asks about is forgotten; a polled one is kept", async () => {
-  const app = await agentUnderTest({ root: tmp, env: { FILEDECK_JOB_CONCURRENCY: "1", FILEDECK_DU_ABANDON_MS: "60", FILEDECK_DU_WAIT_MS: "20" } });
+  // FILEDECK_DU_WAIT_MS=0 avoids a 20 ms timer stall on a loaded event loop where `busy` and `/small` can both finish before the timer fires.
+  const app = await agentUnderTest({ root: tmp, env: { FILEDECK_JOB_CONCURRENCY: "1", FILEDECK_DU_ABANDON_MS: "60", FILEDECK_DU_WAIT_MS: "0" } });
   try {
     const busy = (await (await post(app, "/api/jobs/size", { path: "/big", fresh: true })).json()) as Job;
     const idle = await app.request("/api/du?path=/small&depth=0");
@@ -60,7 +61,7 @@ contractTest("a queued CLI du job nobody asks about is forgotten; a polled one i
 });
 
 contractTest("without a grace period nothing is dropped", async () => {
-  const app = await agentUnderTest({ root: tmp, env: { FILEDECK_JOB_CONCURRENCY: "1", FILEDECK_DU_ABANDON_MS: "0", FILEDECK_DU_WAIT_MS: "20" } });
+  const app = await agentUnderTest({ root: tmp, env: { FILEDECK_JOB_CONCURRENCY: "1", FILEDECK_DU_ABANDON_MS: "0", FILEDECK_DU_WAIT_MS: "0" } });
   try {
     const busy = (await (await post(app, "/api/jobs/size", { path: "/big", fresh: true })).json()) as Job;
     const r = await app.request("/api/du?path=/small&depth=0");
