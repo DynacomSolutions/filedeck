@@ -10,10 +10,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+pub mod auth;
 pub mod groups;
 pub mod inspect;
 pub mod share_link;
 
+pub use auth::{
+    AdminAccount, AdminAccountsResponse, AuthMe, LoginResult, OpsJobCounts, OpsJobProgress,
+    OpsJobStatus, SESSION_COOKIE_NAME, VIEW_AS_HEADER, ViewAsTarget, is_insecure_remote_http,
+};
 pub use inspect::{
     EntryProps, FileRead, GitCommit, GitCounts, GitFileInfo, GitInfo, GitRemote, GitRepoInfo,
     GitSummary, PermsChange, PermsResult, SizeJobProgress, SizeJobResult, SizeJobView,
@@ -36,6 +41,23 @@ pub enum ClientError {
     /// A read of this device's own files failed. The text names the path and the cause.
     #[error("{0}")]
     Local(String),
+}
+
+impl ClientError {
+    pub fn status_code(&self) -> Option<u16> {
+        match self {
+            Self::Status { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+
+    pub fn is_unauthorized(&self) -> bool {
+        self.status_code() == Some(401)
+    }
+
+    pub fn is_forbidden(&self) -> bool {
+        self.status_code() == Some(403)
+    }
 }
 
 fn transport_error(error: ureq::Error) -> ClientError {
@@ -335,6 +357,43 @@ pub trait Backend: Send + Sync {
             "Folder size jobs are not available on this backend.".to_owned(),
         ))
     }
+
+    /// Reads the current account/auth state of the hub (`GET /api/auth/me`).
+    fn auth_me(&self) -> Result<AuthMe, ClientError> {
+        Ok(AuthMe {
+            auth: false,
+            ..AuthMe::default()
+        })
+    }
+
+    /// Signs in with a FileDeck username and password (`POST /api/auth/login`).
+    fn login(&self, _username: &str, _password: &str) -> Result<LoginResult, ClientError> {
+        Err(ClientError::Local(
+            "Account sign-in is not available on this backend.".to_owned(),
+        ))
+    }
+
+    /// Signs out of the active account session (`POST /api/auth/logout`).
+    fn logout(&self) -> Result<(), ClientError> {
+        Ok(())
+    }
+
+    /// Lists virtual and system accounts for administrator View-as (`GET /api/admin/accounts`).
+    fn list_admin_accounts(&self) -> Result<AdminAccountsResponse, ClientError> {
+        Ok(AdminAccountsResponse::default())
+    }
+
+    /// Queues a server-side cleanup trash job via `POST /api/cleanup`.
+    fn cleanup_trash(&self, node: &str, paths: &[String]) -> Result<TrashJobResponse, ClientError> {
+        self.approve_trash(node, paths)
+    }
+
+    /// Reads the progress and state of a hub bulk operation job (`GET /api/ops/jobs/:id`).
+    fn get_ops_job(&self, _id: &str) -> Result<OpsJobStatus, ClientError> {
+        Err(ClientError::Local(
+            "Operation job status is not available on this backend.".to_owned(),
+        ))
+    }
 }
 
 /// How long one request may take. A hung server must not hold the worker thread for ever.
@@ -345,6 +404,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 pub struct ServerClient {
     base_url: String,
     token: Option<String>,
+    session_cookie: Option<String>,
+    view_as: Option<String>,
     agent: ureq::Agent,
 }
 
@@ -352,17 +413,40 @@ impl std::fmt::Debug for ServerClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ServerClient")
             .field("base_url", &self.base_url)
+            .field("view_as", &self.view_as)
             .finish_non_exhaustive()
     }
 }
 
+/// Maps known FileDeck JSON error strings onto safe user-facing messages so arbitrary untrusted
+/// response bodies (which could echo credentials) are never reflected into error text.
+fn safe_known_error(status: u16, body: &str) -> Option<&'static str> {
+    let json = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    if status == 401
+        && json.get("code").and_then(serde_json::Value::as_str) == Some("share_token_inactive")
+    {
+        return Some(share_link::SHARE_INACTIVE);
+    }
+    let err = json.get("error").and_then(serde_json::Value::as_str)?;
+    let lower = err.to_ascii_lowercase();
+    match (status, lower.as_str()) {
+        (401, "signed out") => Some("Sign in required for this server."),
+        (401, "sign-in failed") => Some("Incorrect username or password."),
+        (403, "sign-in needs https") => Some("Sign-in requires HTTPS (or localhost)."),
+        (403, "administrators only") => Some("Administrator account required."),
+        (403, "no access to this machine") => Some("This account has no access to this node."),
+        (429, "too many attempts") => Some("Too many sign-in attempts. Wait and try again."),
+        (403, s) if s.contains("view-as") || s.contains("visibility") => {
+            Some("Blocked in View-as mode (visibility only).")
+        }
+        (403, s) if s.contains("read-only") => Some("This source is read-only for your account."),
+        _ => None,
+    }
+}
+
 fn status_error(status: u16, body: String, authenticated: bool) -> ClientError {
-    let inactive = status == 401
-        && serde_json::from_str::<serde_json::Value>(&body).is_ok_and(|json| {
-            json.get("code").and_then(serde_json::Value::as_str) == Some("share_token_inactive")
-        });
-    let message = if inactive {
-        share_link::SHARE_INACTIVE.to_owned()
+    let message = if let Some(known) = safe_known_error(status, &body) {
+        known.to_owned()
     } else if authenticated {
         "The server refused the authenticated request.".to_owned()
     } else {
@@ -373,24 +457,59 @@ fn status_error(status: u16, body: String, authenticated: bool) -> ClientError {
 
 impl ServerClient {
     pub fn new(base_url: impl Into<String>, token: Option<String>) -> Self {
+        Self::with_auth(base_url, token, None, None)
+    }
+
+    pub fn with_auth(
+        base_url: impl Into<String>,
+        token: Option<String>,
+        session_cookie: Option<String>,
+        view_as: Option<String>,
+    ) -> Self {
         let trimmed = base_url.into().trim_end_matches('/').to_owned();
         let token = token.filter(|t| !t.trim().is_empty());
+        let session_cookie = session_cookie.filter(|c| !c.trim().is_empty());
+        let view_as = view_as.filter(|v| !v.trim().is_empty());
         let mut config = ureq::Agent::config_builder()
             .timeout_global(Some(REQUEST_TIMEOUT))
             .http_status_as_error(false);
-        if token.is_some() {
-            // The redirect policy for Authorization does not cover X-Filedeck-Token.
+        if token.is_some() || session_cookie.is_some() {
+            // The redirect policy for Authorization does not cover X-Filedeck-Token or cookies.
             config = config.max_redirects(0);
         }
         Self {
             base_url: trimmed,
             token,
+            session_cookie,
+            view_as,
             agent: config.build().into(),
         }
     }
 
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    fn is_authenticated(&self) -> bool {
+        self.session_cookie.is_some() || self.token.is_some()
+    }
+
+    fn apply_headers<B>(
+        &self,
+        mut req: ureq::RequestBuilder<B>,
+        include_view_as: bool,
+    ) -> ureq::RequestBuilder<B> {
+        // Session cookies take precedence over API tokens: sending both would cause the server's
+        // `apiTokenAuth` middleware to intercept the request and restrict it to the token allowlist.
+        if let Some(cookie) = &self.session_cookie {
+            req = req.header("Cookie", &format!("{SESSION_COOKIE_NAME}={cookie}"));
+            if include_view_as && let Some(target) = &self.view_as {
+                req = req.header(VIEW_AS_HEADER, target);
+            }
+        } else if let Some(tok) = &self.token {
+            req = req.header("X-Filedeck-Token", tok);
+        }
+        req
     }
 
     fn get_json<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T, ClientError> {
@@ -402,14 +521,21 @@ impl ServerClient {
         path: &str,
         allow_redirects: bool,
     ) -> Result<T, ClientError> {
+        self.get_json_opts(path, allow_redirects, true)
+    }
+
+    fn get_json_opts<T: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+        allow_redirects: bool,
+        include_view_as: bool,
+    ) -> Result<T, ClientError> {
         let url = format!("{}{path}", self.base_url);
         let mut req = self.agent.get(&url);
         if !allow_redirects {
             req = req.config().max_redirects(0).build();
         }
-        if let Some(tok) = &self.token {
-            req = req.header("X-Filedeck-Token", tok);
-        }
+        req = self.apply_headers(req, include_view_as);
         let resp = req.call().map_err(transport_error)?;
         self.decode_response(resp)
     }
@@ -455,10 +581,7 @@ impl ServerClient {
     ) -> Result<T, ClientError> {
         let (route, _) = self.node_route(node)?;
         let url = format!("{}{route}{rest}", self.base_url);
-        let mut req = self.agent.post(&url);
-        if let Some(tok) = &self.token {
-            req = req.header("X-Filedeck-Token", tok);
-        }
+        let req = self.apply_headers(self.agent.post(&url), true);
         let resp = req.send_empty().map_err(transport_error)?;
         self.decode_response(resp)
     }
@@ -477,9 +600,7 @@ impl ServerClient {
         if dot_node {
             req = req.config().max_redirects(0).build();
         }
-        if let Some(tok) = &self.token {
-            req = req.header("X-Filedeck-Token", tok);
-        }
+        req = self.apply_headers(req, true);
         if max_bytes > 0 {
             req = req.header("Range", &format!("bytes=0-{}", max_bytes - 1));
         }
@@ -492,7 +613,8 @@ impl ServerClient {
             });
         }
         if status >= 400 {
-            let body = if self.token.is_some() && status != 401 {
+            let auth = self.is_authenticated();
+            let body = if auth && !matches!(status, 401 | 403 | 429) {
                 String::new()
             } else {
                 resp.body_mut()
@@ -501,7 +623,7 @@ impl ServerClient {
                     .read_to_string()
                     .unwrap_or_default()
             };
-            return Err(status_error(status, body, self.token.is_some()));
+            return Err(status_error(status, body, auth));
         }
         let range_total = resp
             .headers()
@@ -540,13 +662,12 @@ impl ServerClient {
         payload: &B,
     ) -> Result<T, ClientError> {
         let url = format!("{}{path}", self.base_url);
-        let mut req = self
-            .agent
-            .post(&url)
-            .header("Content-Type", "application/json");
-        if let Some(tok) = &self.token {
-            req = req.header("X-Filedeck-Token", tok);
-        }
+        let req = self.apply_headers(
+            self.agent
+                .post(&url)
+                .header("Content-Type", "application/json"),
+            true,
+        );
         let resp = req.send_json(payload).map_err(transport_error)?;
         self.decode_response(resp)
     }
@@ -556,14 +677,15 @@ impl ServerClient {
         mut resp: ureq::http::Response<ureq::Body>,
     ) -> Result<T, ClientError> {
         let status = resp.status().as_u16();
+        let auth = self.is_authenticated();
         if resp.status().is_redirection() {
             return Err(ClientError::Status {
                 status,
                 message: "Unexpected redirect".to_owned(),
             });
         }
-        if status >= 400 && self.token.is_some() {
-            let body = if status == 401 {
+        if status >= 400 && auth {
+            let body = if matches!(status, 401 | 403 | 429) {
                 resp.body_mut()
                     .with_config()
                     .limit(4096)
@@ -575,7 +697,7 @@ impl ServerClient {
             return Err(status_error(status, body, true));
         }
         let body = resp.body_mut().read_to_string().map_err(|e| {
-            if self.token.is_some() {
+            if auth {
                 ClientError::AuthenticatedDecode
             } else {
                 transport_error(e)
@@ -585,7 +707,7 @@ impl ServerClient {
             return Err(status_error(status, body, false));
         }
         serde_json::from_str(&body).map_err(|e| {
-            if self.token.is_some() {
+            if auth {
                 ClientError::AuthenticatedDecode
             } else {
                 ClientError::Json(e)
@@ -876,6 +998,104 @@ impl Backend for ServerClient {
     fn cancel_size_job(&self, node: &str, id: &str) -> Result<SizeJobView, ClientError> {
         self.post_node_empty(node, &format!("/api/jobs/{}/cancel", encode_component(id)))
     }
+
+    fn auth_me(&self) -> Result<AuthMe, ClientError> {
+        self.get_json_opts("/api/auth/me", false, false)
+    }
+
+    fn login(&self, username: &str, password: &str) -> Result<LoginResult, ClientError> {
+        #[derive(Serialize)]
+        struct LoginBody<'a> {
+            name: &'a str,
+            password: &'a str,
+        }
+        let url = format!("{}/api/auth/login", self.base_url);
+        let req = self
+            .agent
+            .post(&url)
+            .config()
+            .max_redirects(0)
+            .build()
+            .header("Content-Type", "application/json");
+        let mut resp = req
+            .send_json(&LoginBody {
+                name: username,
+                password,
+            })
+            .map_err(transport_error)?;
+        let status = resp.status().as_u16();
+        if resp.status().is_redirection() {
+            return Err(ClientError::Status {
+                status,
+                message: "Unexpected redirect".to_owned(),
+            });
+        }
+        if status >= 400 {
+            let body = resp
+                .body_mut()
+                .with_config()
+                .limit(4096)
+                .read_to_string()
+                .unwrap_or_default();
+            return Err(status_error(status, body, true));
+        }
+        let cookie_values: Vec<String> = resp
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(str::to_owned))
+            .collect();
+        let session_cookie = auth::extract_session_cookie(cookie_values.iter().map(String::as_str))
+            .ok_or_else(|| {
+                ClientError::Local(
+                    "The server accepted sign-in but did not return a session cookie.".to_owned(),
+                )
+            })?;
+        let body = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|_| ClientError::AuthenticatedDecode)?;
+        let me: AuthMe =
+            serde_json::from_str(&body).map_err(|_| ClientError::AuthenticatedDecode)?;
+        Ok(LoginResult { me, session_cookie })
+    }
+
+    fn logout(&self) -> Result<(), ClientError> {
+        let url = format!("{}/api/auth/logout", self.base_url);
+        let mut req = self.agent.post(&url).config().max_redirects(0).build();
+        if let Some(cookie) = &self.session_cookie {
+            req = req.header("Cookie", &format!("{SESSION_COOKIE_NAME}={cookie}"));
+        }
+        let mut resp = req.send_empty().map_err(transport_error)?;
+        let status = resp.status().as_u16();
+        if status >= 400 && status != 401 {
+            let body = resp
+                .body_mut()
+                .with_config()
+                .limit(4096)
+                .read_to_string()
+                .unwrap_or_default();
+            return Err(status_error(status, body, self.is_authenticated()));
+        }
+        Ok(())
+    }
+
+    fn list_admin_accounts(&self) -> Result<AdminAccountsResponse, ClientError> {
+        self.get_json_opts("/api/admin/accounts", false, false)
+    }
+
+    fn cleanup_trash(&self, node: &str, paths: &[String]) -> Result<TrashJobResponse, ClientError> {
+        #[derive(Serialize)]
+        struct CleanupBody<'a> {
+            node: &'a str,
+            paths: &'a [String],
+        }
+        self.post_json("/api/cleanup", &CleanupBody { node, paths })
+    }
+
+    fn get_ops_job(&self, id: &str) -> Result<OpsJobStatus, ClientError> {
+        self.get_json(&format!("/api/ops/jobs/{}", encode_component(id)))
+    }
 }
 
 fn encode_component(input: &str) -> String {
@@ -934,6 +1154,9 @@ pub struct MockBackend {
     pub props: HashMap<String, EntryProps>,
     pub git: HashMap<String, GitInfo>,
     pub size_jobs: Vec<SizeJobView>,
+    pub auth_me: AuthMe,
+    pub admin_accounts: AdminAccountsResponse,
+    pub ops_jobs: HashMap<String, OpsJobStatus>,
 }
 
 impl MockBackend {
@@ -1065,6 +1288,12 @@ impl MockBackend {
             ]),
             git: HashMap::new(),
             size_jobs: Vec::new(),
+            auth_me: AuthMe {
+                auth: false,
+                ..AuthMe::default()
+            },
+            admin_accounts: AdminAccountsResponse::default(),
+            ops_jobs: HashMap::new(),
             cleanup: vec![CleanupGroup {
                 id: "derived-data".to_owned(),
                 category: "build-cache".to_owned(),
@@ -1299,6 +1528,57 @@ impl Backend for MockBackend {
             });
         job.state = "canceled".to_owned();
         Ok(job)
+    }
+
+    fn auth_me(&self) -> Result<AuthMe, ClientError> {
+        Ok(self.auth_me.clone())
+    }
+
+    fn login(&self, username: &str, password: &str) -> Result<LoginResult, ClientError> {
+        if username.trim().is_empty() || password.is_empty() {
+            return Err(ClientError::Status {
+                status: 401,
+                message: "Incorrect username or password.".to_owned(),
+            });
+        }
+        Ok(LoginResult {
+            me: AuthMe {
+                auth: true,
+                kind: Some("virt".to_owned()),
+                name: Some(username.trim().to_owned()),
+                admin: self.auth_me.admin,
+                shared: false,
+                method: Some("password".to_owned()),
+            },
+            session_cookie: format!("mock-session-{}", username.trim()),
+        })
+    }
+
+    fn logout(&self) -> Result<(), ClientError> {
+        Ok(())
+    }
+
+    fn list_admin_accounts(&self) -> Result<AdminAccountsResponse, ClientError> {
+        Ok(self.admin_accounts.clone())
+    }
+
+    fn get_ops_job(&self, id: &str) -> Result<OpsJobStatus, ClientError> {
+        if let Some(job) = self.ops_jobs.get(id) {
+            return Ok(job.clone());
+        }
+        Ok(OpsJobStatus {
+            id: id.to_owned(),
+            op: "trash".to_owned(),
+            state: "done".to_owned(),
+            counts: OpsJobCounts {
+                total: 1,
+                done: 1,
+                skipped: 0,
+                failed: 0,
+            },
+            progress: OpsJobProgress::default(),
+            error: None,
+        })
     }
 }
 
@@ -1871,6 +2151,136 @@ mod tests {
         let _ = server.join().map_err(|_| "server thread")??;
         assert!(res.queued);
         assert_eq!(res.changed, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn d05_login_logout_and_auth_me_use_session_cookie() -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let login_body = r#"{"auth":true,"kind":"virt","name":"alice","admin":true}"#;
+        let wire = mock_http(
+            listener,
+            format!(
+                "HTTP/1.1 200 OK\r\nSet-Cookie: __Host-filedeck=sess-secret-123; Path=/; HttpOnly; Secure\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{login_body}",
+                login_body.len()
+            ),
+        );
+        let client = ServerClient::new(base, None);
+        let res = client.login("alice", "correct-horse")?;
+        assert_eq!(res.session_cookie, "sess-secret-123");
+        assert!(res.me.auth);
+        assert!(res.me.admin);
+        assert_eq!(res.me.name.as_deref(), Some("alice"));
+        let req = wire.join().map_err(|_| "server thread")??;
+        assert!(req.starts_with("POST /api/auth/login HTTP/1.1"));
+
+        // Follow-up authenticated requests use Cookie (not X-Filedeck-Token) and omit View-as on auth/admin.
+        let listener2 = TcpListener::bind("127.0.0.1:0")?;
+        let base2 = format!("http://{}", listener2.local_addr()?);
+        let wire2 = mock_json(
+            listener2,
+            vec![
+                r#"{"auth":true,"kind":"virt","name":"alice","admin":true}"#,
+                r#"{"accounts":[{"name":"bob","admin":false}],"system":[{"name":"root","admin":true}]}"#,
+                r#"{"nodes":[{"name":"hq0","online":true}]}"#,
+                r#"{"ok":true}"#,
+            ],
+        );
+        let authed = ServerClient::with_auth(
+            base2,
+            Some("legacy-api-token".to_owned()),
+            Some("sess-secret-123".to_owned()),
+            Some("virt:bob".to_owned()),
+        );
+        let me = authed.auth_me()?;
+        assert!(me.can_view_as());
+        let accts = authed.list_admin_accounts()?;
+        assert_eq!(accts.view_as_targets().len(), 2);
+        let nodes = authed.list_nodes()?;
+        assert_eq!(nodes.len(), 1);
+        authed.logout()?;
+
+        let reqs = wire2.join().map_err(|_| "server thread")??;
+        let lower0 = reqs[0].to_ascii_lowercase();
+        assert!(lower0.contains("cookie: __host-filedeck=sess-secret-123\r\n"));
+        assert!(!lower0.contains("x-filedeck-token:"));
+        assert!(!lower0.contains("x-filedeck-view-as:"));
+
+        let lower1 = reqs[1].to_ascii_lowercase();
+        assert!(lower1.starts_with("get /api/admin/accounts"));
+        assert!(lower1.contains("cookie: __host-filedeck=sess-secret-123\r\n"));
+        assert!(!lower1.contains("x-filedeck-view-as:"));
+
+        let lower2 = reqs[2].to_ascii_lowercase();
+        assert!(lower2.starts_with("get /api/nodes"));
+        assert!(lower2.contains("cookie: __host-filedeck=sess-secret-123\r\n"));
+        assert!(lower2.contains("x-filedeck-view-as: virt:bob\r\n"));
+
+        let lower3 = reqs[3].to_ascii_lowercase();
+        assert!(lower3.starts_with("post /api/auth/logout"));
+        assert!(lower3.contains("cookie: __host-filedeck=sess-secret-123\r\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn d05_and_w03_known_auth_and_view_as_errors_are_mapped_safely()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (status, raw, expected) in [
+            (
+                403,
+                r#"{"error":"sign-in needs HTTPS"}"#,
+                "Sign-in requires HTTPS (or localhost).",
+            ),
+            (
+                401,
+                r#"{"error":"sign-in failed"}"#,
+                "Incorrect username or password.",
+            ),
+            (
+                403,
+                r#"{"error":"view-as cannot read file content"}"#,
+                "Blocked in View-as mode (visibility only).",
+            ),
+        ] {
+            let err = status_error(status, raw.to_owned(), true);
+            assert!(matches!(
+                err,
+                ClientError::Status {
+                    status: code,
+                    ref message
+                } if code == status && message == expected
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn d19_cleanup_trash_and_ops_job_status_hit_server_routes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let wire = mock_json(
+            listener,
+            vec![
+                r#"{"id":"op-1","state":"queued"}"#,
+                r#"{"id":"op-2","state":"queued"}"#,
+                r#"{"id":"op-2","op":"trash","state":"done","counts":{"total":1,"done":1,"skipped":0,"failed":0},"progress":{"bytes":100,"totalBytes":100,"entries":1,"totalEntries":1,"current":""}}"#,
+            ],
+        );
+        let client = ServerClient::with_auth(base, None, Some("sess-1".to_owned()), None);
+        let r1 = client.approve_trash("hq0", &["/var/cache/a".to_owned()])?;
+        assert_eq!(r1.id, "op-1");
+        let r2 = client.cleanup_trash("hq0", &["/var/cache/b".to_owned()])?;
+        assert_eq!(r2.id, "op-2");
+        let st = client.get_ops_job("op-2")?;
+        assert_eq!(st.state, "done");
+        assert_eq!(st.counts.done, 1);
+
+        let reqs = wire.join().map_err(|_| "server thread")??;
+        assert!(reqs[0].starts_with("POST /api/ops/jobs HTTP/1.1"));
+        assert!(reqs[1].starts_with("POST /api/cleanup HTTP/1.1"));
+        assert!(reqs[2].starts_with("GET /api/ops/jobs/op-2 HTTP/1.1"));
         Ok(())
     }
 }
