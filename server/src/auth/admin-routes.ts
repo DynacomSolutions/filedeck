@@ -10,6 +10,7 @@ import { sessionKeyOf } from "./routes.ts";
 import { keyFingerprint } from "./sshkey.ts";
 import { InputError, MAX_KEYS, accountName, newPassword, nodeAccess, publicKey, sourceAccess, systemName, tailnetLinks } from "./account-input.ts";
 import { LinkTaken, type Link, type TailnetLinks } from "./tailnet-links.ts";
+import { MAX_BOOKMARKS_FILTER, parseViewAs, resolveViewAsIdentity, type BookmarkEntry } from "./view-as.ts";
 
 /**
  * The admin routes (`/api/admin/*`, hub, sign-in on only). A gate in front of them lets through only a caller with a session (never the
@@ -41,6 +42,10 @@ export interface AdminDeps {
   onAsRootEnd?: (name: string, until: number) => Promise<void>;
   /** The hub's `accountChanged`: epoch raised, sessions and streams ended, hub and agent jobs cancelled. `before` is from before the change. */
   changed: (before: Identity) => Promise<void>;
+  /** Server-side "View as this account" preview of visible nodes and network sources. */
+  viewAs?: (target: Identity) => Promise<{ nodes: unknown[]; sources: unknown[] }>;
+  /** Server-side "View as this account" bookmark filter following `canUseNode`, grants and source access. */
+  filterBookmarks?: (target: Identity, bookmarks: BookmarkEntry[]) => Promise<BookmarkEntry[]>;
 }
 
 /** Whether `id` is an administrator now: read from FILEDECK_ADMINS and the store, never from the identity's own `admin`. */
@@ -522,6 +527,43 @@ export function registerAdmin(app: Hono, deps: AdminDeps): void {
       return c.json(systemView(name));
     }),
   );
+
+  if (deps.viewAs) {
+    const readViewAs = deps.viewAs;
+    app.get("/api/admin/view-as", async (c) => {
+      const raw = c.req.query("target") ?? (c.req.query("kind") && c.req.query("name") ? `${c.req.query("kind")}:${c.req.query("name")}` : undefined);
+      const target = raw ? parseViewAs(raw) : null;
+      if (!target) return c.json({ error: "invalid view-as target; use kind and name or target=sys:<name>|virt:<name>" }, 400);
+      const targetId = resolveViewAsIdentity(target, cfg, accounts);
+      if (!targetId) return c.json({ error: "account not found" }, 404);
+      const visible = await readViewAs(targetId);
+      return c.json({ account: { kind: targetId.kind, name: targetId.name, admin: targetId.admin }, ...visible }, 200, { "cache-control": "no-store" });
+    });
+  }
+  if (deps.filterBookmarks) {
+    const filterMarks = deps.filterBookmarks;
+    app.post("/api/admin/view-as/bookmarks", async (c) => {
+      const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+      if (!body || typeof body !== "object" || Array.isArray(body)) return c.json({ error: "the body must be a JSON object" }, 400);
+      const raw = typeof body.target === "string" ? body.target : typeof body.kind === "string" && typeof body.name === "string" ? `${body.kind}:${body.name}` : undefined;
+      const target = raw ? parseViewAs(raw) : null;
+      if (!target) return c.json({ error: "invalid view-as target; use kind and name or target=sys:<name>|virt:<name>" }, 400);
+      if (!Array.isArray(body.bookmarks) || body.bookmarks.length > MAX_BOOKMARKS_FILTER) {
+        return c.json({ error: `bookmarks must be a list of at most ${MAX_BOOKMARKS_FILTER} entries` }, 400);
+      }
+      const bookmarks: BookmarkEntry[] = [];
+      for (const item of body.bookmarks) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) return c.json({ error: "each bookmark must have node and path" }, 400);
+        const { node, path: p } = item as { node?: unknown; path?: unknown };
+        if (typeof node !== "string" || typeof p !== "string") return c.json({ error: "each bookmark must have node and path" }, 400);
+        bookmarks.push({ node, path: p });
+      }
+      const targetId = resolveViewAsIdentity(target, cfg, accounts);
+      if (!targetId) return c.json({ error: "account not found" }, 404);
+      const filtered = await filterMarks(targetId, bookmarks);
+      return c.json({ account: { kind: targetId.kind, name: targetId.name, admin: targetId.admin }, bookmarks: filtered }, 200, { "cache-control": "no-store" });
+    });
+  }
 
   // Any other admin path is 404, also for a GET (not the web app). Routes added later go above this line.
   app.all("/api/admin/*", notFound);

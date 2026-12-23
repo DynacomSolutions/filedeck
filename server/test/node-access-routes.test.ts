@@ -58,10 +58,20 @@ async function typescriptRoutes(): Promise<Found[]> {
  * The routes of the Rust agent, read from its router: every `.route("path", get(..).delete(..))` with the methods it names (also over several lines),
  * and its list of change routes, which answer every method with 403.
  */
+function rsFiles(dir: string): string[] {
+  const out: string[] = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...rsFiles(full));
+    else if (entry.isFile() && entry.name.endsWith(".rs")) out.push(full);
+  }
+  return out;
+}
+
 function rustRoutes(): Found[] {
   const out: Found[] = [];
-  for (const f of fs.readdirSync(rustSources).filter((n) => n.endsWith(".rs"))) {
-    const text = fs.readFileSync(path.join(rustSources, f), "utf8");
+  for (const file of rsFiles(rustSources)) {
+    const text = fs.readFileSync(file, "utf8");
     const calls = [...text.matchAll(/\.route\(\s*"([^"]+)"\s*,/g)];
     calls.forEach((m, i) => {
       const body = text.slice(m.index! + m[0].length, calls[i + 1]?.index ?? m.index! + m[0].length + 400).split(/\.merge\(|\.fallback\(|\.layer\(/)[0]!;
@@ -204,7 +214,7 @@ const expected: Record<string, Partial<Record<RouteClass, [Out, Out]>>> = {
     "folder-write": ["pending", "allow"], "own-jobs": ["pending", "allow"], admin: ["pending", "allow"],
   },
 };
-// a token or a share link is judged as the account behind it
+// in decideNodeAccess, a token or a share link is judged as the account behind it (after api-token.ts enforces its scope filter)
 expected["scoped API token of a system account"] = expected["system account"]!;
 expected["share link of a virtual account"] = expected["virtual account, folder grant"]!;
 
@@ -581,7 +591,7 @@ test("a share link is judged as the account behind it: a bearer-only agent gives
   assert.equal((await read(await mint("new"), "new")).status, 200);
 });
 
-test("an administrator's API token on a whole-node route of an agent that does not confirm: the machine-wide views are served, the admin-only route is 503", async () => {
+test("an administrator's API token (holders, changes scopes) on a non-confirming agent: holders is 503, changes is served", async () => {
   // a second hub, whose token acts as the administrator (alice) and may read holders and changes
   const adminHub = createHub(
     loadConfig({
@@ -603,19 +613,22 @@ test("an administrator's API token on a whole-node route of an agent that does n
   assert.deepEqual(await holders.json(), { error: AGENT_UPGRADE_PENDING });
   assert.equal(OLD.asked.length, asked, "the agent was not asked for data");
   assert.equal((await call("new", "/api/v1/holders")).status, 200, "an agent that confirms serves it");
-  // a machine-wide view is open to an administrator on every agent (the token is no root, so it is the account's class that decides)
+  // /api/v1/changes is a whole-node-view route: open to an administrator's changes-scoped token on every agent (non-root, decided by the account's class)
   assert.equal((await call("old", "/api/v1/changes")).status, 200);
 });
 
-test("a share link on a whole-node route of an agent that does not confirm is refused at the hub, and the agent is not asked", async () => {
+test("a share link is refused by the token scope filter on whole-node routes of confirming and non-confirming agents, and neither agent is asked", async () => {
   const owner = cookie("virt", "vfolder");
-  const res = await go(owner, "/api/connections/share-tokens", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ label: "x", node: "old" }) });
-  assert.equal(res.status, 201, await res.clone().text());
-  const { token } = (await res.json()) as { token: string };
-  const asked = OLD.asked.length;
-  for (const p of ["/api/v1/holders", "/api/v1/changes", "/api/node-status", "/api/cleanup/recent"]) {
-    const r = await hub.request(`http://localhost/api/nodes/old${p}`, { headers: { "x-filedeck-token": token } }, peer as never);
-    assert.equal(r.status, 403, p);
+  for (const [node, fakeAgent] of [["old", OLD], ["new", NEW]] as const) {
+    const res = await go(owner, "/api/connections/share-tokens", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ label: "x", node }) });
+    assert.equal(res.status, 201, await res.clone().text());
+    const { token } = (await res.json()) as { token: string };
+    const asked = fakeAgent.asked.length;
+    for (const p of ["/api/v1/holders", "/api/v1/changes", "/api/node-status", "/api/cleanup/recent"]) {
+      const r = await hub.request(`http://localhost/api/nodes/${node}${p}`, { headers: { "x-filedeck-token": token } }, peer as never);
+      assert.equal(r.status, 403, `${node} ${p}`);
+      assert.deepEqual(await r.json(), { error: "forbidden: this token may only read file reads" }, `${node} ${p}`);
+    }
+    assert.equal(fakeAgent.asked.length, asked, `${node}: the agent was not asked`);
   }
-  assert.equal(OLD.asked.length, asked, "the agent was not asked");
 });

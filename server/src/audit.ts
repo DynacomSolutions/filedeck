@@ -194,10 +194,15 @@ export function auditRefusal(who: string, c: import("hono").Context, status: num
  * `sys:<name>` or `virt:<name>` of the account behind a request (set by the hub's gate or the agent's check), else nothing; and
  * `asRoot: true` for a request made under a system administrator's act-as-root switch (no such field otherwise).
  */
-function userOf(c: import("hono").Context): { user?: string; asRoot?: true } {
+function userOf(c: import("hono").Context): { user?: string; asRoot?: true; viewAs?: string } {
   const u = c.get("user");
   if (!u?.kind || !u.name) return {};
-  return { user: `${u.kind}:${u.name}`, ...(u.kind === "sys" && u.asRoot === true ? { asRoot: true as const } : {}) };
+  const viewAs = (u as { viewAs?: unknown }).viewAs;
+  return {
+    user: `${u.kind}:${u.name}`,
+    ...(u.kind === "sys" && u.asRoot === true ? { asRoot: true as const } : {}),
+    ...(typeof viewAs === "string" ? { viewAs } : {}),
+  };
 }
 
 /**
