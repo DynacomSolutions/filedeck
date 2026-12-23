@@ -42,6 +42,17 @@ export function scrollItemIntoContainer(
   return container.scrollTop;
 }
 
+/** Scroll a DOM item into view inside a specific scroll container using bounding rects, never scrolling ancestors. */
+export function scrollElementIntoContainer(container: HTMLElement, item: HTMLElement): void {
+  const cr = container.getBoundingClientRect();
+  const ir = item.getBoundingClientRect();
+  const nextTop = scrollItemIntoContainer(
+    container,
+    { offsetTop: ir.top - cr.top + container.scrollTop, offsetHeight: ir.height },
+  );
+  if (nextTop !== container.scrollTop) container.scrollTop = nextTop;
+}
+
 /** Pure: position a portalled dropdown relative to its trigger within the viewport. */
 export function computeDropdownPosition(
   trigger: { left: number; top: number; bottom: number; width: number },
@@ -141,8 +152,7 @@ export function Dropdown({ value, options, onChange, label, iconOnly, disabled, 
     if (!item) return;
     item.focus({ preventScroll: true });
     // Scroll only the dropdown list itself so parent dialogs and panes never jump.
-    const nextScrollTop = scrollItemIntoContainer(menu.current, item);
-    if (menu.current.scrollTop !== nextScrollTop) menu.current.scrollTop = nextScrollTop;
+    scrollElementIntoContainer(menu.current, item);
   }, [open, cur, pos]);
 
   const choose = (o: DropdownOption) => {

@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Tip } from "./Tooltip";
-import { scrollItemIntoContainer } from "./Dropdown";
+import { scrollElementIntoContainer } from "./Dropdown";
 import { isOpenerPress, lastPress, liveReturnTarget, pressedFocusable, resolveOpener, resolveReturnFocus, swallowNextClick, trackPresses } from "./menuOpener";
 import { Check, Eraser, Archive, ChevronRight, CircleX, ClipboardPaste, Copy, CopyPlus, Diff, Download, FilePen, FilePlus, FolderInput, FolderOpen, FolderPlus, GitCompareArrows, GitPullRequest, Info, Link, LogOut, MousePointer2, PackageOpen, Pencil, Eye, RefreshCw, Scissors, SquareCheck, Star, StarOff, KeyRound, Trash2, Upload, X, ArrowLeft, ArrowRight, Columns2, type LucideIcon } from "lucide-react";
 
@@ -63,8 +63,7 @@ function Menu({ items, x, y, onClose, depth = 0, onLeft, onRestore, anchor, labe
     if (!item) return;
     item.focus({ preventScroll: true });
     // Scroll only the menu container so parent dialogs and panes never jump.
-    const nextTop = scrollItemIntoContainer(el, item);
-    if (nextTop !== el.scrollTop) el.scrollTop = nextTop;
+    scrollElementIntoContainer(el, item);
   }, [cur]);
 
   const run = (it: Item) => {

@@ -1817,6 +1817,8 @@ async function verifyPhoneBrandAndDrawer(browser) {
         await page.evaluate(() => document.querySelector('button.utility-btn')?.click());
         await page.getByRole('menuitem', { name: 'Settings', exact: true }).click();
         const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
+        await settings.getByRole('button', { name: /^Settings section/ }).click();
+        await page.getByRole('menuitemradio', { name: 'Disks and mounts' }).click();
         const open = settings.getByRole('button', { name: 'Open Disks' });
         await open.waitFor();
         const ob = await open.boundingBox();
@@ -5508,6 +5510,10 @@ async function verifyReflow(browser) {
       });
       await screen('settings', viewport, directState({ se: 1 }), async (page) => {
         const settings = page.getByRole('dialog', { name: 'Settings' });
+        if (viewport.width === phone.width) {
+          await settings.getByRole('button', { name: /^Settings section/ }).click();
+          await page.getByRole('menuitemradio', { name: 'Saved passwords' }).click();
+        }
         const header = settings.getByRole('columnheader', { name: 'Location' });
         await settings.getByText('1 saved', { exact: true }).waitFor();
         if (viewport.width !== phone.width) {
@@ -5652,6 +5658,10 @@ async function verifyFocusTargets(browser, width, colorScheme) {
     const settings = page.getByRole('dialog', { name: 'Settings' });
     const closeSettings = settings.getByRole('button', { name: 'Close Settings', exact: true });
     await settings.waitFor();
+    if (phone) {
+      await settings.getByRole('button', { name: /^Settings section/ }).click();
+      await page.getByRole('menuitemradio', { name: 'Parent folder row' }).click();
+    }
     const helper = await contrast(settings.locator('.set-opt.on .muted').first());
     check(helper.ratio >= 7, `selected option helper contrast is ${helper.ratio.toFixed(2)}:1`);
     await ring(closeSettings, 'Settings header');

@@ -458,7 +458,7 @@ svg.lucide{width:16px;height:16px;stroke-width:1.75;flex:none;vertical-align:-3p
 .cmp-twisty{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;padding:0;margin:0 2px 0 0;vertical-align:middle;border:0;background:transparent;color:var(--muted);min-height:0}
 button.cmp-twisty:hover{color:var(--fg);background:var(--surface-3)}.cmp-twisty svg{width:14px;height:14px}
 @media(max-width:800px){.cmp-head,.cmp-row{grid-template-columns:minmax(100px,1fr) 26px}.cmp-head span:nth-child(2),.cmp-head span:nth-child(3),.cmp-row>span:nth-child(2),.cmp-row>span:nth-child(3){display:none}}
-.cmp-phone .cmp-row{position:relative;top:auto;height:auto;min-height:44px;padding-block:.45rem;white-space:normal;align-items:start}
+.cmp-phone .cmp-row{position:relative;top:auto;height:auto;min-height:var(--row-h,28px);padding-block:.2rem;white-space:normal;align-items:start}
 .cmp-phone .cmp-row>div{min-width:0}
 .cmp-phone .cmp-name{white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:anywhere;word-break:break-word;line-height:1.35}
 .cmp-phone .cmp-ph{grid-column:1 / 2}

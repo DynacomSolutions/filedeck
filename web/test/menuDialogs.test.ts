@@ -101,7 +101,7 @@ test("a list rebuilt while the menu was open is found again by its label and rol
 
 test("the context menu scrolls the item it focuses into view (focus alone does not show a partly hidden item in every browser)", () => {
   const menu = src("ContextMenu.tsx");
-  assert.match(menu, /item\.focus\(\{ preventScroll: true \}\);[\s\S]{0,400}scrollItemIntoContainer\(el, item\)/);
+  assert.match(menu, /item\.focus\(\{ preventScroll: true \}\);[\s\S]{0,400}scrollElementIntoContainer\(el, item\)/);
 });
 
 test("the address bar folds its path from fractional widths, not from the rounded scrollWidth", () => {
