@@ -31,6 +31,16 @@ jobs:
           fetch-depth: 1
           filter: blob:none
         timeout-minutes: 5
+      - name: Reject tracked target/ paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          tracked="$(git ls-files | grep -E '(^|/)target/' || true)"
+          if [[ -n "$tracked" ]]; then
+            echo "::error::Tracked files found under a target/ directory:"
+            printf '%s\n' "$tracked" | head -n 50
+            exit 1
+          fi
       - id: detect
         shell: bash
         run: |
