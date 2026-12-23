@@ -36,7 +36,12 @@ use crate::workspace::{DropTarget, Dropped, Geometry, PanelId, Side, TabId, Work
 
 mod share_links;
 mod shell;
+mod side_panel;
 pub use shell::{Pane, PanelMenu, SortKey, ThemeMode};
+pub use side_panel::{
+    HEX_DUMP_MAX_BYTES, LoadState, PREVIEW_IMAGE_MAX_BYTES, PREVIEW_TEXT_MAX_BYTES, PreviewBody,
+    PreviewContent, PreviewImage, PropsTab, SidePanelData, format_hex_dump, looks_like_text,
+};
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod update;
@@ -256,6 +261,8 @@ pub struct ViewData {
     required_node: Option<String>,
     /// Stops the size walk of this tab. Set when the tab moves on or closes.
     walk_cancel: Option<Arc<AtomicBool>>,
+    /// Loaded preview content, properties, permissions, git info and size jobs.
+    pub side_data: SidePanelData,
 }
 
 /// The two sub-tabs of the Storage view, matching the web `STORAGE_TABS`.
@@ -336,6 +343,7 @@ impl Default for ViewData {
             show_licences: false,
             required_node: None,
             walk_cancel: None,
+            side_data: SidePanelData::default(),
         }
     }
 }
@@ -858,6 +866,10 @@ impl AppState {
         self.vm()
     }
 
+    pub(crate) fn cur_mut(&mut self) -> &mut ViewData {
+        self.vm()
+    }
+
     fn vm(&mut self) -> &mut ViewData {
         self.view_mut(self.cur_id())
     }
@@ -894,6 +906,7 @@ impl AppState {
     pub fn pump(&mut self) -> bool {
         let mut changed = self.refresh_sharing();
         changed |= self.poll_others();
+        self.poll_size_jobs(Instant::now());
         while let Some(resp) = self.jobs.try_next() {
             self.apply(resp);
             changed = true;
@@ -947,6 +960,30 @@ impl AppState {
                 self.apply_qr_scan(view, serial, result);
                 return;
             }
+            Payload::PreviewRead(ticket, result) => {
+                self.apply_preview_read(view, ticket, result);
+                return;
+            }
+            Payload::EntryProps(ticket, result) => {
+                self.apply_entry_props(view, ticket, result);
+                return;
+            }
+            Payload::GitInfo(ticket, result) => {
+                self.apply_git_info(view, ticket, *result);
+                return;
+            }
+            Payload::SetPerms(ticket, result) => {
+                self.apply_set_perms(view, ticket, result);
+                return;
+            }
+            Payload::SizeJob(ticket, result) => {
+                self.apply_size_job(view, ticket, result);
+                return;
+            }
+            Payload::SizeJobRestored(ticket, result) => {
+                self.apply_size_job_restored(view, ticket, result);
+                return;
+            }
             Payload::ServerNodes(id, r) => {
                 self.apply_server_nodes(&id, r);
                 return;
@@ -994,7 +1031,13 @@ impl AppState {
             Payload::ServerNodes(..)
             | Payload::Groups(..)
             | Payload::DeviceMounts(_)
-            | Payload::ScanQr(..) => {}
+            | Payload::ScanQr(..)
+            | Payload::PreviewRead(..)
+            | Payload::EntryProps(..)
+            | Payload::GitInfo(..)
+            | Payload::SetPerms(..)
+            | Payload::SizeJob(..)
+            | Payload::SizeJobRestored(..) => {}
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             Payload::UpdateChecked(_) | Payload::UpdateStage(_) | Payload::UpdateDone(_) => {}
             Payload::DuPart(t, rows) => {
@@ -1775,7 +1818,9 @@ impl AppState {
         v.loading.list = false;
         v.loading.du = false;
         v.loading.mounts = false;
+        v.side_data.reset_for(None, false);
         self.ensure_loaded();
+        self.sync_side_panel();
     }
 
     /// True when the focused tab shows the files of this device.
@@ -1819,6 +1864,7 @@ impl AppState {
         if !was {
             v.preview_closed_for = None;
         }
+        self.sync_side_panel();
     }
 
     /// Opens the address bar of the focused tab for typing.

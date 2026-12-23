@@ -7,12 +7,13 @@
 //! result is ready at once, so headless tests stay deterministic.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use fd_client::{
-    Backend, CleanupGroup, ClientError, DiskHistory, DiskPressureSnapshot, DuEntry, FsEntry,
-    MountInfo, NodeInfo, TrashJobResponse,
+    Backend, CleanupGroup, ClientError, DiskHistory, DiskPressureSnapshot, DuEntry, EntryProps,
+    FileRead, FsEntry, GitInfo, MountInfo, NodeInfo, PermsChange, PermsResult, SizeJobProgress,
+    SizeJobResult, SizeJobView, TrashJobResponse,
 };
 use rune::Waker;
 
@@ -85,6 +86,48 @@ pub enum Job {
         ticket: Ticket,
         paths: Vec<String>,
     },
+    PreviewRead {
+        backend: Arc<dyn Backend>,
+        ticket: Ticket,
+        max_bytes: usize,
+    },
+    EntryProps {
+        backend: Arc<dyn Backend>,
+        ticket: Ticket,
+    },
+    GitInfo {
+        backend: Arc<dyn Backend>,
+        ticket: Ticket,
+    },
+    SetPerms {
+        backend: Arc<dyn Backend>,
+        ticket: Ticket,
+        change: PermsChange,
+    },
+    SizeJobStart {
+        backend: Arc<dyn Backend>,
+        ticket: Ticket,
+        fresh: bool,
+    },
+    SizeJobRestore {
+        backend: Arc<dyn Backend>,
+        ticket: Ticket,
+    },
+    SizeJobPoll {
+        backend: Arc<dyn Backend>,
+        ticket: Ticket,
+        id: String,
+    },
+    SizeJobCancel {
+        backend: Arc<dyn Backend>,
+        ticket: Ticket,
+        id: String,
+    },
+    LocalSizeCalc {
+        backend: Arc<dyn Backend>,
+        ticket: Ticket,
+        cancel: Arc<AtomicBool>,
+    },
     /// Asks the releases for a newer desktop app. It belongs to no tab.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     UpdateCheck {
@@ -127,6 +170,12 @@ pub enum Payload {
     ),
     Cleanup(Ticket, Result<Vec<CleanupGroup>, ClientError>),
     Approve(Ticket, Vec<String>, Result<TrashJobResponse, ClientError>),
+    PreviewRead(Ticket, Result<FileRead, ClientError>),
+    EntryProps(Ticket, Result<EntryProps, ClientError>),
+    GitInfo(Ticket, Box<Result<GitInfo, ClientError>>),
+    SetPerms(Ticket, Result<PermsResult, ClientError>),
+    SizeJob(Ticket, Result<SizeJobView, ClientError>),
+    SizeJobRestored(Ticket, Result<Option<SizeJobView>, ClientError>),
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     UpdateChecked(Result<Option<UpdateInfo>, String>),
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -232,6 +281,101 @@ pub fn execute_into(req: Request, sink: &mut dyn FnMut(Response)) {
             let r = backend.approve_trash(&ticket.node, &paths);
             give(Payload::Approve(ticket, paths, r));
         }
+        Job::PreviewRead {
+            backend,
+            ticket,
+            max_bytes,
+        } => {
+            let r = backend.read_file_range(&ticket.node, &ticket.path, max_bytes);
+            give(Payload::PreviewRead(ticket, r));
+        }
+        Job::EntryProps { backend, ticket } => {
+            let r = backend.entry_props(&ticket.node, &ticket.path);
+            give(Payload::EntryProps(ticket, r));
+        }
+        Job::GitInfo { backend, ticket } => {
+            let r = backend.git_info(&ticket.node, &ticket.path);
+            give(Payload::GitInfo(ticket, Box::new(r)));
+        }
+        Job::SetPerms {
+            backend,
+            ticket,
+            change,
+        } => {
+            let r = backend.set_perms(&ticket.node, &change);
+            give(Payload::SetPerms(ticket, r));
+        }
+        Job::SizeJobStart {
+            backend,
+            ticket,
+            fresh,
+        } => {
+            let r = backend.start_size_job(&ticket.node, &ticket.path, fresh);
+            give(Payload::SizeJob(ticket, r));
+        }
+        Job::SizeJobRestore { backend, ticket } => {
+            let r = backend.list_size_jobs(&ticket.node).map(|jobs| {
+                jobs.into_iter()
+                    .find(|job| job.matches_path(&ticket.path) && job.is_live())
+            });
+            give(Payload::SizeJobRestored(ticket, r));
+        }
+        Job::SizeJobPoll {
+            backend,
+            ticket,
+            id,
+        } => {
+            let r = backend.get_size_job(&ticket.node, &id);
+            give(Payload::SizeJob(ticket, r));
+        }
+        Job::SizeJobCancel {
+            backend,
+            ticket,
+            id,
+        } => {
+            let r = backend.cancel_size_job(&ticket.node, &id);
+            give(Payload::SizeJob(ticket, r));
+        }
+        Job::LocalSizeCalc {
+            backend,
+            ticket,
+            cancel,
+        } => {
+            let t = ticket.clone();
+            let id = format!("local-size-{}", ticket.generation);
+            let mut last_rows = Vec::new();
+            let r =
+                backend.du_stream_with(&ticket.node, &ticket.path, &cancel, &mut |rows, done| {
+                    last_rows = rows;
+                    let summary = summarise_du_rows(&ticket.path, &last_rows);
+                    let canceled = cancel.load(Ordering::SeqCst);
+                    let state = if canceled {
+                        "canceled"
+                    } else if done {
+                        "done"
+                    } else {
+                        "running"
+                    };
+                    let view = SizeJobView {
+                        id: id.clone(),
+                        kind: "size".to_owned(),
+                        state: state.to_owned(),
+                        path: Some(ticket.path.clone()),
+                        requested_path: Some(ticket.path.clone()),
+                        cancelable: true,
+                        progress: SizeJobProgress {
+                            bytes: summary.bytes,
+                            entries: summary.files + summary.dirs,
+                        },
+                        result: (done && !canceled).then_some(summary),
+                        error: None,
+                    };
+                    give(Payload::SizeJob(t.clone(), Ok(view)));
+                });
+            if let Err(e) = r {
+                give(Payload::SizeJob(ticket, Err(e)));
+            }
+        }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         Job::UpdateCheck { updater, running } => {
             give(Payload::UpdateChecked(updater.check(&running)));
@@ -259,13 +403,19 @@ fn lane_of(job: &Job) -> Lane {
         Job::ScanQr { .. } => Lane::Local,
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         Job::UpdateCheck { .. } | Job::UpdateInstall { .. } => Lane::Update,
-        Job::Du { backend, .. } if backend.is_local() => Lane::Scan,
+        Job::Du { backend, .. } | Job::LocalSizeCalc { backend, .. } if backend.is_local() => {
+            Lane::Scan
+        }
         Job::List { backend, .. }
         | Job::Mounts { backend, .. }
         | Job::DeviceMounts { backend }
         | Job::Cleanup { backend, .. }
         | Job::Approve { backend, .. }
         | Job::Pressure { backend, .. }
+        | Job::PreviewRead { backend, .. }
+        | Job::EntryProps { backend, .. }
+        | Job::GitInfo { backend, .. }
+        | Job::SetPerms { backend, .. }
         | Job::Nodes { backend }
             if backend.is_local() =>
         {
@@ -402,6 +552,31 @@ impl Jobs {
     pub fn try_next(&self) -> Option<Response> {
         self.results.try_recv().ok()
     }
+}
+
+fn summarise_du_rows(path: &str, rows: &[DuEntry]) -> SizeJobResult {
+    let norm = path.trim_end_matches('/');
+    if let Some(exact) = rows.iter().find(|r| r.path.trim_end_matches('/') == norm) {
+        return SizeJobResult {
+            bytes: exact.bytes,
+            disk_bytes: exact.disk_bytes,
+            files: exact.files,
+            dirs: exact.dirs,
+            symlinks: 0,
+            truncated: exact.stale,
+            mounts_skipped: 0,
+            errors: 0,
+        };
+    }
+    let mut out = SizeJobResult::default();
+    for row in rows {
+        out.bytes = out.bytes.saturating_add(row.bytes);
+        out.disk_bytes = out.disk_bytes.saturating_add(row.disk_bytes);
+        out.files = out.files.saturating_add(row.files);
+        out.dirs = out.dirs.saturating_add(row.dirs);
+        out.truncated |= row.stale;
+    }
+    out
 }
 
 #[cfg(test)]

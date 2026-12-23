@@ -2325,3 +2325,200 @@ fn the_new_menu_does_not_offer_a_view_that_is_open() {
     );
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[test]
+fn preview_shows_file_content_actions_git_and_permissions() {
+    let home = scratch("preview-parity");
+    let file_path = home.join("notes.txt");
+    let _ = std::fs::write(&file_path, "Hello FileDeck preview!\nLine 2\n");
+    let _ = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&home)
+        .status();
+    let _ = std::process::Command::new("git")
+        .args(["add", "notes.txt"])
+        .current_dir(&home)
+        .status();
+    let _ = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "initial commit",
+        ])
+        .current_dir(&home)
+        .status();
+    let mut s = state(&home);
+    let target = file_path.display().to_string();
+    s.press_entry(&target, false, false);
+    assert_eq!(s.cur().visible_pane(), crate::state::Pane::Preview);
+    s.pump();
+
+    let mut rt = run(s, (1280.0, 800.0));
+    let all_text = texts(&rt).join("\n");
+    assert!(
+        all_text.contains("Hello FileDeck preview!"),
+        "preview body should render text content, got:\n{all_text}"
+    );
+    assert!(rt.find("preview-toggle-hex").is_some(), "hex toggle action");
+    assert!(rt.find("preview-copy-path").is_some(), "copy path action");
+    assert!(rt.find("preview-open").is_some(), "open file action");
+    assert!(
+        rt.find("pane-git-section").is_some(),
+        "Git section in preview"
+    );
+    assert!(
+        rt.find("pane-permissions-section").is_some(),
+        "Permissions section in preview"
+    );
+
+    // Toggle hex dump view and verify hex bytes appear.
+    tap(&mut rt, "preview-toggle-hex");
+    let hex_text = texts(&rt).join("\n");
+    assert!(
+        hex_text.contains("00000000"),
+        "hex dump should show offset header, got:\n{hex_text}"
+    );
+
+    // Permissions edit: update octal mode and apply on the local file.
+    rt.state.toggle_perm_bit(0o001);
+    rt.state.apply_perm_mode();
+    rt.state.pump();
+    assert!(
+        rt.state.cur().side_data.perm_error.is_none(),
+        "applying permissions should succeed: {:?}",
+        rt.state.cur().side_data.perm_error
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn properties_calculates_folder_size_and_supports_cancel() {
+    use fd_client::{SizeJobProgress, SizeJobResult, SizeJobView};
+
+    let home = scratch("props-size-calc");
+    let folder = home.join("docs");
+    let _ = std::fs::create_dir_all(&folder);
+    let _ = std::fs::write(folder.join("a.txt"), "1234567890");
+    let _ = std::fs::write(folder.join("b.txt"), "abcde");
+    let folder_str = folder.display().to_string();
+
+    let mut s = state(&home);
+    s.press_entry(&folder_str, true, false);
+    s.toggle_pane(crate::state::Pane::Properties);
+    s.pump();
+
+    let mut rt = run(s, (1280.0, 800.0));
+    assert!(
+        rt.find("props-size-calc").is_some(),
+        "Calculate size button should be visible for a folder"
+    );
+
+    // Trigger Calculate size on the local folder; with inline jobs it completes immediately.
+    tap(&mut rt, "props-size-calc");
+    rt.state.pump();
+    rt.frame(1.0 / 60.0);
+    let done_text = texts(&rt).join("\n");
+    assert!(
+        rt.find("props-size-rescan").is_some(),
+        "Rescan button should appear after size calculation completes"
+    );
+    assert!(
+        done_text.contains("15 B"),
+        "Calculated folder size (15 B) should be shown, got:\n{done_text}"
+    );
+
+    // Simulate a live running size job to verify Cancel action is shown and works.
+    let tab = rt.state.cur_id();
+    let ticket = Ticket {
+        generation: rt.state.cur().generation,
+        node: rt
+            .state
+            .cur()
+            .selected_node
+            .clone()
+            .unwrap_or_else(|| "local".to_owned()),
+        path: folder_str.clone(),
+    };
+    rt.state.cur_mut().side_data.size_job = Some(SizeJobView {
+        id: "sz-live".to_owned(),
+        kind: "size".to_owned(),
+        state: "running".to_owned(),
+        path: Some(folder_str.clone()),
+        requested_path: Some(folder_str.clone()),
+        cancelable: true,
+        progress: SizeJobProgress {
+            bytes: 4096,
+            entries: 4,
+        },
+        result: None,
+        error: None,
+    });
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find("props-size-cancel").is_some(),
+        "Cancel button should appear while size job is live"
+    );
+
+    // Cancel the running job.
+    tap(&mut rt, "props-size-cancel");
+    rt.state.pump();
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state
+            .cur()
+            .side_data
+            .size_job
+            .as_ref()
+            .map(|j| j.state.as_str()),
+        Some("canceled")
+    );
+    assert!(
+        rt.find("props-size-calc").is_some(),
+        "Calculate again button should reappear after cancel"
+    );
+
+    // Verify restoring a finished size job payload updates the entry size.
+    let finished = SizeJobView {
+        id: "sz-restored".to_owned(),
+        kind: "size".to_owned(),
+        state: "done".to_owned(),
+        path: Some(folder_str.clone()),
+        requested_path: None,
+        cancelable: true,
+        progress: SizeJobProgress::default(),
+        result: Some(SizeJobResult {
+            bytes: 2048,
+            disk_bytes: 2048,
+            files: 4,
+            dirs: 1,
+            symlinks: 0,
+            errors: 0,
+            truncated: false,
+            mounts_skipped: 0,
+        }),
+        error: None,
+    };
+    let generation = ticket.generation;
+    rt.state.apply(Response {
+        view: tab,
+        generation,
+        payload: Payload::SizeJob(ticket, Ok(finished)),
+    });
+    assert_eq!(
+        rt.state
+            .cur()
+            .entries
+            .iter()
+            .find(|e| e.path == folder_str)
+            .map(|e| e.size),
+        Some(2048)
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}

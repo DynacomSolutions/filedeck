@@ -46,9 +46,19 @@ class FileDeckActivity : RuneActivity() {
     private val requestFile: File
         get() = File(appearanceDir, REQUEST_STORAGE_ACCESS_FILE)
 
+    private val requestQrFile: File
+        get() = File(appearanceDir, REQUEST_QR_SCAN_FILE)
+
+    private val qrResultFile: File
+        get() = File(appearanceDir, QR_SCAN_RESULT_FILE)
+
+    private var pendingQrSerial: Long? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestFile.delete()
+        requestQrFile.delete()
+        qrResultFile.delete()
         publishStorageAccess()
         scheduleBarSync()
     }
@@ -128,6 +138,71 @@ class FileDeckActivity : RuneActivity() {
         }
     }
 
+    /** Handles a live QR scan request from Rust: reads its serial and launches [QrScanActivity]. */
+    @Suppress("DEPRECATION")
+    private fun handleQrScanRequest() {
+        val file = requestQrFile
+        if (!file.exists()) return
+        val serial = try {
+            file.readText().trim().toLongOrNull()
+        } catch (_: Exception) {
+            null
+        }
+        file.delete()
+        if (serial == null) return
+        pendingQrSerial = serial
+        try {
+            startActivityForResult(
+                Intent(this, QrScanActivity::class.java),
+                QR_SCAN_REQUEST_CODE,
+            )
+        } catch (_: Exception) {
+            pendingQrSerial = null
+            publishQrScanResult(
+                serial,
+                "error",
+                "The camera is unavailable. Choose a photo or file to scan a QR code.",
+            )
+        }
+    }
+
+    /** Atomically writes the QR scan reply for Rust to pick up on its next poll. */
+    private fun publishQrScanResult(serial: Long, kind: String, payload: String) {
+        try {
+            val dir = appearanceDir
+            dir.mkdirs()
+            val text = "$serial\n$kind\n$payload"
+            val tmp = File(dir, "$QR_SCAN_RESULT_FILE.tmp")
+            tmp.writeText(text)
+            if (!tmp.renameTo(qrResultFile)) {
+                qrResultFile.writeText(text)
+                tmp.delete()
+            }
+        } catch (_: Exception) {
+            // If writing fails, Rust keeps the form usable and the user can retry.
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != QR_SCAN_REQUEST_CODE) return
+        val serial = pendingQrSerial ?: return
+        pendingQrSerial = null
+        if (resultCode == RESULT_OK) {
+            when (data?.getStringExtra(QrScanActivity.EXTRA_RESULT_KIND)) {
+                QrScanActivity.KIND_CODE -> {
+                    val value = data.getStringExtra(QrScanActivity.EXTRA_QR_VALUE) ?: ""
+                    publishQrScanResult(serial, "code", value)
+                }
+                QrScanActivity.KIND_PHOTO -> publishQrScanResult(serial, "photo", "")
+                else -> publishQrScanResult(serial, "cancel", "")
+            }
+        } else {
+            publishQrScanResult(serial, "cancel", "")
+        }
+    }
+
     override fun onRequestPermissionsResult(
         requestCode: Int,
         permissions: Array<out String>,
@@ -163,9 +238,13 @@ class FileDeckActivity : RuneActivity() {
         val handled = super.dispatchTouchEvent(ev)
         if (ev.actionMasked == MotionEvent.ACTION_UP) {
             scheduleBarSync()
-            // a tap on Grant access creates the request file: act on it at once
+            // a tap on Grant access or Scan QR creates a request file: act on it at once
             handleStorageRequest()
-            main.postDelayed({ handleStorageRequest() }, 200L)
+            handleQrScanRequest()
+            main.postDelayed({
+                handleStorageRequest()
+                handleQrScanRequest()
+            }, 200L)
         }
         return handled
     }
@@ -205,6 +284,7 @@ class FileDeckActivity : RuneActivity() {
             when (path) {
                 APPEARANCE_FILE -> main.post { applyBarIcons() }
                 REQUEST_STORAGE_ACCESS_FILE -> main.post { handleStorageRequest() }
+                REQUEST_QR_SCAN_FILE -> main.post { handleQrScanRequest() }
             }
         }
         val next = if (Build.VERSION.SDK_INT >= 29) {
@@ -250,6 +330,9 @@ class FileDeckActivity : RuneActivity() {
         const val APPEARANCE_FILE = "appearance"
         const val STORAGE_ACCESS_FILE = "storage_access"
         const val REQUEST_STORAGE_ACCESS_FILE = "request_storage_access"
+        const val REQUEST_QR_SCAN_FILE = "request_qr_scan"
+        const val QR_SCAN_RESULT_FILE = "qr_scan_result"
         const val STORAGE_REQUEST_CODE = 4301
+        const val QR_SCAN_REQUEST_CODE = 4302
     }
 }

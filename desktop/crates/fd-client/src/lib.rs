@@ -11,7 +11,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 pub mod groups;
+pub mod inspect;
 pub mod share_link;
+
+pub use inspect::{
+    EntryProps, FileRead, GitCommit, GitCounts, GitFileInfo, GitInfo, GitRemote, GitRepoInfo,
+    GitSummary, PermsChange, PermsResult, SizeJobProgress, SizeJobResult, SizeJobView,
+};
 
 #[derive(Debug, Error)]
 pub enum ClientError {
@@ -262,6 +268,73 @@ pub trait Backend: Send + Sync {
         }
         self.du_stream(node, path, emit)
     }
+
+    /// Reads up to `max_bytes` from the start of a file for previewing.
+    fn read_file_range(
+        &self,
+        _node: &str,
+        _path: &str,
+        _max_bytes: usize,
+    ) -> Result<FileRead, ClientError> {
+        Err(ClientError::Local(
+            "File preview is not available on this backend.".to_owned(),
+        ))
+    }
+
+    /// Direct download URL for a remote file, when backed by a server.
+    fn file_download_url(&self, _node: &str, _path: &str) -> Option<String> {
+        None
+    }
+
+    /// Detailed metadata and Unix permissions for a file or folder.
+    fn entry_props(&self, _node: &str, _path: &str) -> Result<EntryProps, ClientError> {
+        Err(ClientError::Local(
+            "Detailed properties are not available on this backend.".to_owned(),
+        ))
+    }
+
+    /// Applies mode, owner or group changes to a file or folder.
+    fn set_perms(&self, _node: &str, _change: &PermsChange) -> Result<PermsResult, ClientError> {
+        Err(ClientError::Local(
+            "Changing permissions is not available on this backend.".to_owned(),
+        ))
+    }
+
+    /// Read-only Git repository and file state for `path`.
+    fn git_info(&self, _node: &str, _path: &str) -> Result<GitInfo, ClientError> {
+        Ok(GitInfo::default())
+    }
+
+    /// Starts (or joins) a folder size calculation job on the node.
+    fn start_size_job(
+        &self,
+        _node: &str,
+        _path: &str,
+        _fresh: bool,
+    ) -> Result<SizeJobView, ClientError> {
+        Err(ClientError::Local(
+            "Folder size jobs are not available on this backend.".to_owned(),
+        ))
+    }
+
+    /// Lists active and recent folder size jobs on the node so the UI can restore running ones.
+    fn list_size_jobs(&self, _node: &str) -> Result<Vec<SizeJobView>, ClientError> {
+        Ok(Vec::new())
+    }
+
+    /// Fetches the current status of a folder size job by id.
+    fn get_size_job(&self, _node: &str, _id: &str) -> Result<SizeJobView, ClientError> {
+        Err(ClientError::Local(
+            "Folder size jobs are not available on this backend.".to_owned(),
+        ))
+    }
+
+    /// Requests cancellation of a running folder size job.
+    fn cancel_size_job(&self, _node: &str, _id: &str) -> Result<SizeJobView, ClientError> {
+        Err(ClientError::Local(
+            "Folder size jobs are not available on this backend.".to_owned(),
+        ))
+    }
 }
 
 /// How long one request may take. A hung server must not hold the worker thread for ever.
@@ -341,11 +414,7 @@ impl ServerClient {
         self.decode_response(resp)
     }
 
-    fn get_node_json<T: for<'de> Deserialize<'de>>(
-        &self,
-        node: &str,
-        rest: &str,
-    ) -> Result<T, ClientError> {
+    fn node_route(&self, node: &str) -> Result<(String, bool), ClientError> {
         let dot_node = matches!(node, "." | "..");
         let route = if dot_node {
             // An older hub can interpret the marker as a literal node name.
@@ -357,7 +426,112 @@ impl ServerClient {
         } else {
             format!("/api/nodes/{}", encode_component(node))
         };
+        Ok((route, dot_node))
+    }
+
+    fn get_node_json<T: for<'de> Deserialize<'de>>(
+        &self,
+        node: &str,
+        rest: &str,
+    ) -> Result<T, ClientError> {
+        let (route, dot_node) = self.node_route(node)?;
         self.get_json_with_policy(&format!("{route}{rest}"), !dot_node)
+    }
+
+    fn post_node_json<B: Serialize, T: for<'de> Deserialize<'de>>(
+        &self,
+        node: &str,
+        rest: &str,
+        payload: &B,
+    ) -> Result<T, ClientError> {
+        let (route, _) = self.node_route(node)?;
+        self.post_json(&format!("{route}{rest}"), payload)
+    }
+
+    fn post_node_empty<T: for<'de> Deserialize<'de>>(
+        &self,
+        node: &str,
+        rest: &str,
+    ) -> Result<T, ClientError> {
+        let (route, _) = self.node_route(node)?;
+        let url = format!("{}{route}{rest}", self.base_url);
+        let mut req = self.agent.post(&url);
+        if let Some(tok) = &self.token {
+            req = req.header("X-Filedeck-Token", tok);
+        }
+        let resp = req.send_empty().map_err(transport_error)?;
+        self.decode_response(resp)
+    }
+
+    fn get_node_bytes_range(
+        &self,
+        node: &str,
+        rest: &str,
+        max_bytes: usize,
+    ) -> Result<FileRead, ClientError> {
+        use std::io::Read;
+
+        let (route, dot_node) = self.node_route(node)?;
+        let url = format!("{}{route}{rest}", self.base_url);
+        let mut req = self.agent.get(&url);
+        if dot_node {
+            req = req.config().max_redirects(0).build();
+        }
+        if let Some(tok) = &self.token {
+            req = req.header("X-Filedeck-Token", tok);
+        }
+        if max_bytes > 0 {
+            req = req.header("Range", &format!("bytes=0-{}", max_bytes - 1));
+        }
+        let mut resp = req.call().map_err(transport_error)?;
+        let status = resp.status().as_u16();
+        if resp.status().is_redirection() {
+            return Err(ClientError::Status {
+                status,
+                message: "Unexpected redirect".to_owned(),
+            });
+        }
+        if status >= 400 {
+            let body = if self.token.is_some() && status != 401 {
+                String::new()
+            } else {
+                resp.body_mut()
+                    .with_config()
+                    .limit(4096)
+                    .read_to_string()
+                    .unwrap_or_default()
+            };
+            return Err(status_error(status, body, self.token.is_some()));
+        }
+        let range_total = resp
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.rsplit('/').next())
+            .and_then(|n| n.parse::<u64>().ok());
+        let content_len = resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|n| n.parse::<u64>().ok());
+        let limit = (max_bytes as u64).saturating_add(1);
+        let mut bytes = Vec::new();
+        resp.body_mut()
+            .as_reader()
+            .take(limit)
+            .read_to_end(&mut bytes)
+            .map_err(|e| ClientError::Http(e.to_string()))?;
+        let extra = bytes.len() > max_bytes;
+        if extra {
+            bytes.truncate(max_bytes);
+        }
+        let total_size = range_total.or(content_len).unwrap_or(bytes.len() as u64);
+        let truncated = extra || total_size > bytes.len() as u64;
+        Ok(FileRead {
+            bytes,
+            truncated,
+            total_size,
+        })
     }
 
     fn post_json<B: Serialize, T: for<'de> Deserialize<'de>>(
@@ -604,6 +778,101 @@ impl Backend for ServerClient {
         };
         self.post_json("/api/ops/jobs", &body)
     }
+
+    fn read_file_range(
+        &self,
+        node: &str,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<FileRead, ClientError> {
+        let encoded = percent_encode(path);
+        self.get_node_bytes_range(node, &format!("/api/fs/read?path={encoded}"), max_bytes)
+    }
+
+    fn file_download_url(&self, node: &str, path: &str) -> Option<String> {
+        let encoded = percent_encode(path);
+        let route = if matches!(node, "." | "..") {
+            format!("/api/dot-nodes/@{node}")
+        } else {
+            format!("/api/nodes/{}", encode_component(node))
+        };
+        Some(format!(
+            "{}{route}/api/fs/download?path={encoded}",
+            self.base_url
+        ))
+    }
+
+    fn entry_props(&self, node: &str, path: &str) -> Result<EntryProps, ClientError> {
+        let encoded = percent_encode(path);
+        self.get_node_json(node, &format!("/api/fs/props?path={encoded}"))
+    }
+
+    fn set_perms(&self, node: &str, change: &PermsChange) -> Result<PermsResult, ClientError> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum PermsReply {
+            Immediate(PermsResult),
+            Job(Box<SizeJobView>),
+        }
+        match self.post_node_json::<_, PermsReply>(node, "/api/fs/perms", change)? {
+            PermsReply::Immediate(result) => Ok(result),
+            PermsReply::Job(job) => {
+                if job.state == "failed" {
+                    Err(ClientError::Local(
+                        job.error
+                            .unwrap_or_else(|| "Permission change failed.".to_owned()),
+                    ))
+                } else {
+                    Ok(PermsResult {
+                        changed: 1,
+                        skipped: 0,
+                        errors: 0,
+                    })
+                }
+            }
+        }
+    }
+
+    fn git_info(&self, node: &str, path: &str) -> Result<GitInfo, ClientError> {
+        let encoded = percent_encode(path);
+        self.get_node_json(node, &format!("/api/git/info?path={encoded}"))
+    }
+
+    fn start_size_job(
+        &self,
+        node: &str,
+        path: &str,
+        fresh: bool,
+    ) -> Result<SizeJobView, ClientError> {
+        #[derive(Serialize)]
+        struct StartSizeBody<'a> {
+            path: &'a str,
+            fresh: bool,
+        }
+        self.post_node_json(node, "/api/jobs/size", &StartSizeBody { path, fresh })
+    }
+
+    fn list_size_jobs(&self, node: &str) -> Result<Vec<SizeJobView>, ClientError> {
+        #[derive(Deserialize)]
+        struct JobsEnvelope {
+            #[serde(default)]
+            jobs: Vec<SizeJobView>,
+        }
+        let env: JobsEnvelope = self.get_node_json(node, "/api/jobs?followedSizes=1")?;
+        Ok(env
+            .jobs
+            .into_iter()
+            .filter(|job| job.kind == "size")
+            .collect())
+    }
+
+    fn get_size_job(&self, node: &str, id: &str) -> Result<SizeJobView, ClientError> {
+        self.get_node_json(node, &format!("/api/jobs/{}", encode_component(id)))
+    }
+
+    fn cancel_size_job(&self, node: &str, id: &str) -> Result<SizeJobView, ClientError> {
+        self.post_node_empty(node, &format!("/api/jobs/{}/cancel", encode_component(id)))
+    }
 }
 
 fn encode_component(input: &str) -> String {
@@ -658,6 +927,10 @@ pub struct MockBackend {
     pub groups: groups::GroupsResult,
     /// When set, `groups` fails with this HTTP status.
     pub groups_status: Option<u16>,
+    pub file_contents: HashMap<String, Vec<u8>>,
+    pub props: HashMap<String, EntryProps>,
+    pub git: HashMap<String, GitInfo>,
+    pub size_jobs: Vec<SizeJobView>,
 }
 
 impl MockBackend {
@@ -737,6 +1010,58 @@ impl MockBackend {
             mounts: Vec::new(),
             groups: groups::GroupsResult::default(),
             groups_status: None,
+            file_contents: HashMap::from([(
+                "/notes.md".to_owned(),
+                b"# Notes\n\nSample file preview content.\n".to_vec(),
+            )]),
+            props: HashMap::from([
+                (
+                    "/notes.md".to_owned(),
+                    EntryProps {
+                        name: "notes.md".to_owned(),
+                        path: "/notes.md".to_owned(),
+                        kind: "file".to_owned(),
+                        size: 4096,
+                        disk_bytes: 4096,
+                        mtime: 1_733_000_000_000,
+                        atime: 1_733_000_000_000,
+                        ctime: 1_733_000_000_000,
+                        mode: 0o100644,
+                        uid: 1000,
+                        gid: 1000,
+                        owner: Some("thomas".to_owned()),
+                        group: Some("staff".to_owned()),
+                        nlink: 1,
+                        ino: 42,
+                        link_target: None,
+                        link_dir: false,
+                    },
+                ),
+                (
+                    "/Projects".to_owned(),
+                    EntryProps {
+                        name: "Projects".to_owned(),
+                        path: "/Projects".to_owned(),
+                        kind: "dir".to_owned(),
+                        size: 0,
+                        disk_bytes: 4096,
+                        mtime: 1_733_000_000_000,
+                        atime: 1_733_000_000_000,
+                        ctime: 1_733_000_000_000,
+                        mode: 0o040755,
+                        uid: 1000,
+                        gid: 1000,
+                        owner: Some("thomas".to_owned()),
+                        group: Some("staff".to_owned()),
+                        nlink: 2,
+                        ino: 41,
+                        link_target: None,
+                        link_dir: false,
+                    },
+                ),
+            ]),
+            git: HashMap::new(),
+            size_jobs: Vec::new(),
             cleanup: vec![CleanupGroup {
                 id: "derived-data".to_owned(),
                 category: "build-cache".to_owned(),
@@ -804,6 +1129,172 @@ impl Backend for MockBackend {
             id: format!("trash-{}", paths.len()),
             state: "queued".to_owned(),
         })
+    }
+
+    fn read_file_range(
+        &self,
+        _node: &str,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<FileRead, ClientError> {
+        let data = self.file_contents.get(path).cloned().unwrap_or_default();
+        let total_size = data.len() as u64;
+        let truncated = data.len() > max_bytes;
+        let bytes = if truncated {
+            data[..max_bytes].to_vec()
+        } else {
+            data
+        };
+        Ok(FileRead {
+            bytes,
+            truncated,
+            total_size,
+        })
+    }
+
+    fn file_download_url(&self, node: &str, path: &str) -> Option<String> {
+        Some(format!(
+            "https://mock.local/api/nodes/{}/api/fs/download?path={}",
+            encode_component(node),
+            percent_encode(path)
+        ))
+    }
+
+    fn entry_props(&self, _node: &str, path: &str) -> Result<EntryProps, ClientError> {
+        if let Some(props) = self.props.get(path) {
+            return Ok(props.clone());
+        }
+        let name = path
+            .rsplit('/')
+            .find(|part| !part.is_empty())
+            .unwrap_or("/")
+            .to_owned();
+        let entry = self.entries.iter().find(|e| e.path == path);
+        Ok(EntryProps {
+            name,
+            path: path.to_owned(),
+            kind: if entry.is_none_or(|e| e.is_dir) {
+                "dir"
+            } else {
+                "file"
+            }
+            .to_owned(),
+            size: entry.map_or(0, |e| e.size),
+            disk_bytes: entry.map_or(0, |e| e.size),
+            mtime: entry.map_or(0, |e| e.mtime_ms),
+            atime: 0,
+            ctime: 0,
+            mode: if entry.is_none_or(|e| e.is_dir) {
+                0o755
+            } else {
+                0o644
+            },
+            uid: 1000,
+            gid: 1000,
+            owner: Some("user".to_owned()),
+            group: Some("staff".to_owned()),
+            nlink: 1,
+            ino: 1,
+            link_target: None,
+            link_dir: false,
+        })
+    }
+
+    fn set_perms(&self, _node: &str, _change: &PermsChange) -> Result<PermsResult, ClientError> {
+        Ok(PermsResult {
+            changed: 1,
+            skipped: 0,
+            errors: 0,
+        })
+    }
+
+    fn git_info(&self, _node: &str, path: &str) -> Result<GitInfo, ClientError> {
+        Ok(self.git.get(path).cloned().unwrap_or_default())
+    }
+
+    fn start_size_job(
+        &self,
+        _node: &str,
+        path: &str,
+        _fresh: bool,
+    ) -> Result<SizeJobView, ClientError> {
+        if let Some(existing) = self.size_jobs.iter().find(|job| job.matches_path(path)) {
+            return Ok(existing.clone());
+        }
+        let bytes = self
+            .du_entries
+            .iter()
+            .find(|e| e.path == path)
+            .map_or(0, |e| e.bytes);
+        let files = self
+            .du_entries
+            .iter()
+            .find(|e| e.path == path)
+            .map_or(0, |e| e.files);
+        let dirs = self
+            .du_entries
+            .iter()
+            .find(|e| e.path == path)
+            .map_or(0, |e| e.dirs);
+        Ok(SizeJobView {
+            id: format!("size-{}", path.trim_matches('/')),
+            kind: "size".to_owned(),
+            state: "done".to_owned(),
+            path: Some(path.to_owned()),
+            requested_path: Some(path.to_owned()),
+            cancelable: true,
+            progress: SizeJobProgress {
+                bytes,
+                entries: files + dirs,
+            },
+            result: Some(SizeJobResult {
+                bytes,
+                disk_bytes: bytes,
+                files,
+                dirs,
+                symlinks: 0,
+                truncated: false,
+                mounts_skipped: 0,
+                errors: 0,
+            }),
+            error: None,
+        })
+    }
+
+    fn list_size_jobs(&self, _node: &str) -> Result<Vec<SizeJobView>, ClientError> {
+        Ok(self.size_jobs.clone())
+    }
+
+    fn get_size_job(&self, _node: &str, id: &str) -> Result<SizeJobView, ClientError> {
+        self.size_jobs
+            .iter()
+            .find(|job| job.id == id)
+            .cloned()
+            .ok_or_else(|| ClientError::Status {
+                status: 404,
+                message: "Job not found".to_owned(),
+            })
+    }
+
+    fn cancel_size_job(&self, _node: &str, id: &str) -> Result<SizeJobView, ClientError> {
+        let mut job = self
+            .size_jobs
+            .iter()
+            .find(|job| job.id == id)
+            .cloned()
+            .unwrap_or(SizeJobView {
+                id: id.to_owned(),
+                kind: "size".to_owned(),
+                state: "canceled".to_owned(),
+                path: None,
+                requested_path: None,
+                cancelable: true,
+                progress: SizeJobProgress::default(),
+                result: None,
+                error: None,
+            });
+        job.state = "canceled".to_owned();
+        Ok(job)
     }
 }
 
