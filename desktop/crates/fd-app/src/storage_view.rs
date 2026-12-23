@@ -42,11 +42,11 @@ fn storage_tabs(c: &Tcx, p: &Palette) -> El {
                     },
                 )
                 .on_press(move |s: &mut AppState| s.set_storage_tab(tab))
-                .child(text(label).font(CELL_BOLD).color(if on {
-                    p.accent_text
-                } else {
-                    p.fg
-                })),
+                .child(
+                    text(label)
+                        .font(CELL_BOLD)
+                        .color(if on { p.accent_text } else { p.fg }),
+                ),
         );
     }
     r

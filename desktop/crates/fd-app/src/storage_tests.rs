@@ -328,8 +328,12 @@ fn a_200_non_json_answer_from_a_saved_server_shows_the_web_text() {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock hub");
-    let addr = listener.local_addr().expect("local addr");
+    let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+        panic!("bind mock hub");
+    };
+    let Ok(addr) = listener.local_addr() else {
+        panic!("local addr");
+    };
     let server = std::thread::spawn(move || {
         if let Ok((mut stream, _)) = listener.accept() {
             let mut buf = [0u8; 1024];
@@ -347,8 +351,9 @@ fn a_200_non_json_answer_from_a_saved_server_shows_the_web_text() {
         format!("http://{addr}"),
         Some("saved-server-token".to_owned()),
     );
-    let err = fd_client::Backend::groups(&client, None)
-        .expect_err("200 HTML must fail JSON decode for saved server");
+    let Err(err) = fd_client::Backend::groups(&client, None) else {
+        panic!("200 HTML must fail JSON decode for saved server");
+    };
     assert!(
         matches!(err, fd_client::ClientError::AuthenticatedDecode),
         "expected AuthenticatedDecode, got {err:?}"

@@ -9,9 +9,7 @@ use crate::format::fmt_date;
 use crate::icons::{self, glyph};
 use crate::mobile::StorageAccess;
 use crate::side_panel::{MIN_WIDE_PANEL_WIDTH, narrow_side_panel, pane, pane_separator};
-use crate::state::{
-    AppState, Conn, Pane, SettingsSection, SharingState, SortKey, Source, Tab,
-};
+use crate::state::{AppState, Conn, Pane, SettingsSection, SharingState, SortKey, Source, Tab};
 use crate::theme;
 use crate::theme::{
     BODY, CELL, CELL_BOLD, COLUMN, H2, Palette, RADIUS_BTN, ROW_H, SMALL, TABLE_HEAD_H, TOUCH,
@@ -39,7 +37,13 @@ pub(crate) fn tab_body(c: &Tcx, kind: Tab, p: &Palette) -> El {
         Tab::Events => events_view(c, p),
         Tab::Settings => settings(c, p),
     };
+    let scroll_key = if kind == Tab::Devices && c.v.share_panel.is_some() {
+        c.k("tab-scroll-share-panel")
+    } else {
+        c.k(&format!("tab-scroll-{kind:?}"))
+    };
     let scroller = col()
+        .key(scroll_key)
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -94,7 +98,9 @@ fn storage_banner(c: &Tcx, p: &Palette) -> Option<El> {
             .child(
                 row()
                     .w_full()
+                    .min_w(0.0)
                     .gap(8.0)
+                    .wrap()
                     .child(
                         button(
                             &c.k("btn-grant-storage-access"),
@@ -250,24 +256,34 @@ fn entry_row(c: &Tcx, p: &Palette, e: &FsEntry, compact: bool) -> El {
     } else {
         rune::Color::TRANSPARENT
     };
+    let wrap_name = compact && c.s.compare;
     let mut line_row = row()
         .w_full()
         .min_w(0.0)
-        .h(if phone { TOUCH } else { ROW_H })
         .px(14.0)
         .gap(10.0)
         .items_center()
         .fill(fill)
         .hover_fill(if selected { p.accent_tint } else { p.surface2 })
         .child(mark);
+    line_row = if wrap_name {
+        line_row.min_h(if phone { TOUCH } else { ROW_H }).py(6.0)
+    } else {
+        line_row.h(if phone { TOUCH } else { ROW_H })
+    };
     if compact {
+        let name_el = if wrap_name {
+            para(&e.name, CELL_BOLD, p.fg)
+        } else {
+            line(&e.name, CELL_BOLD, p.fg)
+        };
         line_row = line_row.child(
             col()
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
                 .gap(1.0)
-                .child(line(&e.name, CELL_BOLD, p.fg))
+                .child(name_el)
                 .child(line(
                     if e.display_size().is_none() {
                         fmt_date(e.mtime_ms)
@@ -743,7 +759,9 @@ fn server_card(c: &Tcx, p: &Palette, server: &crate::config::ServerConfig) -> El
     card = card.child(
         row()
             .w_full()
+            .min_w(0.0)
             .gap(8.0)
+            .wrap()
             .child(
                 icon_button(
                     &c.k(&format!("btn-open-{}", server.id)),
@@ -1294,8 +1312,8 @@ fn pressure(c: &Tcx, p: &Palette) -> El {
         let stats = [
             format!("Util {:.1}%", disk.util),
             format!("PSI10 {:.2}%", disk.psi_full_10),
-            format!("Read {:.1} MB/s", disk.read_mb_s),
-            format!("Write {:.1} MB/s", disk.write_mb_s),
+            format!("Read {:.1} MiB/s", disk.read_mb_s),
+            format!("Write {:.1} MiB/s", disk.write_mb_s),
         ];
         let mut body = col()
             .grow(1.0)
@@ -1599,8 +1617,7 @@ fn sharing(c: &Tcx, p: &Palette) -> El {
     }
     for (i, (name, e)) in s.share_errors().into_iter().enumerate() {
         card = card.child(
-            para(format!("{name}: {e}"), SMALL, p.danger)
-                .key(c.k(&format!("sharing-error-{i}"))),
+            para(format!("{name}: {e}"), SMALL, p.danger).key(c.k(&format!("sharing-error-{i}"))),
         );
     }
     card.child(muted("Shared folder", p).key(c.k("label-shared-path")))
@@ -1663,13 +1680,14 @@ fn nodes_view(c: &Tcx, p: &Palette) -> El {
                     .child(
                         row()
                             .w_full()
+                            .min_w(0.0)
                             .gap(10.0)
                             .items_center()
                             .child(dot(if n.online { p.ok } else { p.muted }))
-                            .child(line(&n.name, CELL_BOLD, p.fg).grow(1.0))
+                            .child(para(&n.name, CELL_BOLD, p.fg).grow(1.0).shrink())
                             .child(line(state, CELL, p.muted)),
                     )
-                    .child(line(format!("{} · {detail}", server.name), SMALL, p.muted)),
+                    .child(para(format!("{} · {detail}", server.name), SMALL, p.muted)),
             );
         }
     }

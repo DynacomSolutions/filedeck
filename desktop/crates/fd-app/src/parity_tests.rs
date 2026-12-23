@@ -647,11 +647,7 @@ fn a_phone_has_a_top_bar_a_drawer_and_no_bottom_bar() {
     tap(&mut rt, "btn-drawer");
     assert!(rt.state.drawer_open);
     assert!(rt.find("drawer").is_some());
-    for key in [
-        "tab-storage",
-        "tab-settings",
-        "theme-dark",
-    ] {
+    for key in ["tab-storage", "tab-settings", "theme-dark"] {
         assert!(rt.find(key).is_some(), "{key} missing from the drawer");
     }
     // a press on the dimmed page, right of the drawer, closes it
@@ -2190,7 +2186,8 @@ fn sharing_labels_use_share_this_device_and_invite_a_device() {
     assert!(all.iter().any(|t| t == "Share this device"), "{all:?}");
     assert!(all.iter().any(|t| t == "Invite a device"), "{all:?}");
     assert!(
-        !all.iter().any(|t| t == "Share this device with this server"),
+        !all.iter()
+            .any(|t| t == "Share this device with this server"),
         "{all:?}"
     );
     let mut s = rt.state;
@@ -2232,7 +2229,10 @@ fn phone_settings_keeps_only_top_dropdown_selector() {
     let mut rt = run(s, (390.0, 844.0));
     assert!(rt.find("settings-section-picker").is_some());
     assert!(rt.find("card-appearance").is_some());
-    assert!(rt.find("card-about").is_none(), "only active section renders");
+    assert!(
+        rt.find("card-about").is_none(),
+        "only active section renders"
+    );
     tap(&mut rt, "settings-section-picker");
     assert!(rt.find("settings-section-menu").is_some());
     assert!(rt.find("settings-section-ShareDevice").is_none());
@@ -2240,6 +2240,69 @@ fn phone_settings_keeps_only_top_dropdown_selector() {
     assert!(rt.find("settings-section-menu").is_none());
     assert!(rt.find("card-about").is_some());
     assert!(rt.find("card-appearance").is_none());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn narrow_desktop_header_hides_button_words_so_commands_stay_in_reach() {
+    let home = scratch("narrow-hdr");
+    let s = state(&home);
+    let rt = run(s, (820.0, 700.0));
+    let hdr = rect(&rt, "header");
+    let srv = rect(&rt, "hdr-servers");
+    let jobs = rect(&rt, "hdr-jobs");
+    assert!(srv[0] + srv[2] <= hdr[0] + hdr[2] + 1.0);
+    assert!(jobs[0] + jobs[2] <= hdr[0] + hdr[2] + 1.0);
+    assert!(srv[2] < 60.0, "compact servers button hides word: {srv:?}");
+    assert!(jobs[2] < 60.0, "compact jobs button hides word: {jobs:?}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn phone_dropdown_menu_uses_44px_rows_and_stays_inside_window() {
+    let home = scratch("menu-phone-bounds");
+    let mut s = state(&home);
+    s.control = Control::None;
+    let first = s.ws.panel_order()[0];
+    s.panel_menu = Some((first, crate::state::PanelMenu::New));
+    let rt = run(s, (390.0, 500.0));
+    let menu = rect(&rt, &format!("menu-{first}"));
+    assert!(menu[1] >= 0.0 && menu[1] + menu[3] <= 500.0, "{menu:?}");
+    let item = rect(&rt, &format!("add-{first}-tab-jobs"));
+    assert!(item[3] >= 44.0, "phone dropdown row >= 44px: {item:?}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn tab_body_scroller_is_keyed_per_tab_kind() {
+    let home = scratch("tab-scroll-key");
+    let mut s = state(&home);
+    s.set_tab(Tab::Jobs);
+    let rt_jobs = run(s, (1100.0, 700.0));
+    assert!(rt_jobs.find("tab-scroll-Jobs").is_some());
+    let mut s = rt_jobs.state;
+    s.set_tab(Tab::Settings);
+    let rt_settings = run(s, (1100.0, 700.0));
+    assert!(rt_settings.find("tab-scroll-Settings").is_some());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn phone_compare_wraps_long_file_names_without_clipping() {
+    let home = scratch("phone-compare-wrap");
+    let long_name =
+        "very-long-backup-archive-filename-that-should-wrap-cleanly-on-a-phone-screen.tar.zst";
+    let _ = std::fs::write(home.join(long_name), "x");
+    let mut s = state(&home);
+    s.control = Control::None;
+    s.compare = true;
+    let rt = run(s, (360.0, 740.0));
+    let key = format!("entry-{}", home.join(long_name).display());
+    let row = rect(&rt, &key);
+    assert!(
+        row[3] > crate::theme::TOUCH,
+        "wrapped compare row grows taller than single line: {row:?}"
+    );
     let _ = std::fs::remove_dir_all(&home);
 }
 
