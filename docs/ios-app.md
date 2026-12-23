@@ -5,8 +5,8 @@ Bundle identifier: `solutions.dynacom.filedeck` (same as macOS and Android). App
 ## How it works
 
 - Rune has no windowing backend on iOS. UIKit owns the window and the frame loop.
-- `desktop/crates/fd-ios` builds a static library with a small C ABI (`fd_ios_create`, `fd_ios_frame`, `fd_ios_resize`, `fd_ios_touch`, `fd_ios_destroy`). It draws the shared `fd-app` view through `rune::embed::LayerHost`.
-- `desktop/ios` holds the Swift host: a `CAMetalLayer` view, a `CADisplayLink` and touch forwarding. XcodeGen builds the Xcode project from `desktop/ios/project.yml`.
+- `desktop/crates/fd-ios` builds a static library with a small C ABI (`fd_ios_create`, `fd_ios_frame`, `fd_ios_resize`, `fd_ios_touch`, `fd_ios_wants_keyboard`, `fd_ios_has_secure_focus`, `fd_ios_insert_text`, `fd_ios_key`, `fd_ios_paste`, `fd_ios_keyboard_inset`, `fd_ios_destroy`). It draws the shared `fd-app` view through `rune::embed::LayerHost`.
+- `desktop/ios` holds the Swift host: a `CAMetalLayer` view conforming to `UIKeyInput`, a `CADisplayLink`, touch forwarding, and software/hardware keyboard integration. XcodeGen builds the Xcode project from `desktop/ios/project.yml`.
 - `desktop/scripts/build-ios.sh` builds the library, generates the project and runs `xcodebuild`.
 
 ## CI (`.github/workflows/ios-app.yml`)
@@ -27,5 +27,4 @@ Create the app record once in App Store Connect (My Apps, New App) with bundle I
 
 ## Known limits
 
-- Text input (hub URL, token) is not verified on iOS yet. The hub URL comes from `FILEDECK_URL` or the default.
 - Rune draws on every display link tick. A later change can pause the link while the UI is idle.
