@@ -13,8 +13,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fd_client::{
-    Backend, CleanupGroup, CleanupItem, ClientError, DiskPressureSnapshot, DuEntry, FsEntry,
-    MountInfo, NodeInfo, TrashJobResponse,
+    Backend, CleanupGroup, CleanupItem, ClientError, DiskPressureSnapshot, DuEntry, EntryProps,
+    FileRead, FsEntry, GitCommit, GitCounts, GitFileInfo, GitInfo, GitRemote, GitRepoInfo,
+    GitSummary, MountInfo, NodeInfo, PermsChange, PermsResult, TrashJobResponse,
 };
 
 /// Name of the folder (in the home folder) that approved cleanup items move into. It is not the
@@ -548,6 +549,288 @@ impl Backend for LocalBackend {
             id: format!("local-{secs}"),
             state,
         })
+    }
+
+    fn read_file_range(
+        &self,
+        _node: &str,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<FileRead, ClientError> {
+        use std::io::Read;
+
+        let target = Path::new(path);
+        let meta = fs::metadata(target).map_err(|e| err(target, &e))?;
+        let total_size = meta.len();
+        let file = fs::File::open(target).map_err(|e| err(target, &e))?;
+        let mut bytes = Vec::with_capacity((total_size as usize).min(max_bytes));
+        file.take(max_bytes as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|e| err(target, &e))?;
+        let truncated = total_size > bytes.len() as u64;
+        Ok(FileRead {
+            bytes,
+            truncated,
+            total_size,
+        })
+    }
+
+    fn entry_props(&self, _node: &str, path: &str) -> Result<EntryProps, ClientError> {
+        local_entry_props(Path::new(path))
+    }
+
+    fn set_perms(&self, _node: &str, change: &PermsChange) -> Result<PermsResult, ClientError> {
+        local_set_perms(change)
+    }
+
+    fn git_info(&self, _node: &str, path: &str) -> Result<GitInfo, ClientError> {
+        Ok(local_git_info(Path::new(path)))
+    }
+}
+
+fn local_entry_props(path: &Path) -> Result<EntryProps, ClientError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| err(path, &e))?;
+    let file_type = meta.file_type();
+    let kind = if file_type.is_symlink() {
+        "symlink"
+    } else if file_type.is_dir() {
+        "dir"
+    } else if file_type.is_file() {
+        "file"
+    } else {
+        "other"
+    };
+    let link_target = if file_type.is_symlink() {
+        fs::read_link(path)
+            .ok()
+            .map(|target| target.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+    let link_dir = file_type.is_symlink() && fs::metadata(path).is_ok_and(|m| m.is_dir());
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "/".to_owned());
+    let mtime = to_millis(meta.modified());
+    let atime = to_millis(meta.accessed());
+    let ctime = to_millis(meta.created()).max(mtime);
+
+    #[cfg(unix)]
+    let (disk_bytes, mode, uid, gid, nlink, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (
+            meta.blocks().saturating_mul(512),
+            meta.mode(),
+            meta.uid(),
+            meta.gid(),
+            meta.nlink(),
+            meta.ino(),
+        )
+    };
+    #[cfg(not(unix))]
+    let (disk_bytes, mode, uid, gid, nlink, ino) = (
+        meta.len(),
+        if file_type.is_dir() { 0o755 } else { 0o644 },
+        0,
+        0,
+        1,
+        0,
+    );
+
+    Ok(EntryProps {
+        name,
+        path: path_text(path),
+        kind: kind.to_owned(),
+        size: meta.len(),
+        disk_bytes,
+        mtime,
+        atime,
+        ctime,
+        mode,
+        uid,
+        gid,
+        owner: None,
+        group: None,
+        nlink,
+        ino,
+        link_target,
+        link_dir,
+    })
+}
+
+fn to_millis(time: std::io::Result<SystemTime>) -> i64 {
+    time.ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn local_set_perms(change: &PermsChange) -> Result<PermsResult, ClientError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = Path::new(&change.path);
+        if let Some(mode) = change.mode {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o7777))
+                .map_err(|e| err(path, &e))?;
+            return Ok(PermsResult {
+                changed: 1,
+                skipped: 0,
+                errors: 0,
+            });
+        }
+        Err(ClientError::Local(
+            "Only mode changes are supported on local files.".to_owned(),
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = change;
+        Err(ClientError::Local(
+            "Changing permissions is not supported on this platform.".to_owned(),
+        ))
+    }
+}
+
+fn local_git_info(path: &Path) -> GitInfo {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = path;
+        GitInfo::default()
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let dir = if path.is_dir() {
+            path
+        } else {
+            path.parent().unwrap_or(path)
+        };
+        let git_out = |args: &[&str]| -> Option<String> {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .ok()?;
+            output
+                .status
+                .success()
+                .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        };
+        let Some(root) = git_out(&["rev-parse", "--show-toplevel"]).filter(|r| !r.is_empty())
+        else {
+            return GitInfo::default();
+        };
+        let branch = git_out(&["symbolic-ref", "--short", "HEAD"]);
+        let head = git_out(&["rev-parse", "--short", "HEAD"]);
+        let detached = branch.is_none();
+        let status_text = git_out(&["status", "--porcelain=v1"]).unwrap_or_default();
+        let mut counts = GitCounts::default();
+        for line in status_text.lines() {
+            let bytes = line.as_bytes();
+            if bytes.len() < 2 {
+                continue;
+            }
+            let (x, y) = (bytes[0], bytes[1]);
+            if x == b'?' && y == b'?' {
+                counts.untracked += 1;
+            } else if x == b'U' || y == b'U' || (x == b'A' && y == b'A') || (x == b'D' && y == b'D')
+            {
+                counts.conflicted += 1;
+            } else {
+                if x != b' ' {
+                    counts.staged += 1;
+                }
+                if y != b' ' {
+                    counts.modified += 1;
+                }
+            }
+        }
+        let last_commit = git_out(&["log", "-1", "--format=%H%x1f%an%x1f%ae%x1f%aI%x1f%s"])
+            .and_then(|line| {
+                let mut parts = line.split('\x1f');
+                Some(GitCommit {
+                    hash: parts.next()?.to_owned(),
+                    author: parts.next()?.to_owned(),
+                    email: parts.next()?.to_owned(),
+                    date: parts.next()?.to_owned(),
+                    subject: parts.next()?.to_owned(),
+                })
+            });
+        let remotes = git_out(&["remote", "-v"])
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| {
+                let mut cols = line.split_whitespace();
+                let name = cols.next()?;
+                let url = cols.next()?;
+                let kind = cols.next().unwrap_or("");
+                (kind == "(fetch)").then(|| GitRemote {
+                    name: name.to_owned(),
+                    url: url.to_owned(),
+                })
+            })
+            .collect();
+        let rel = path.strip_prefix(&root).map(path_text).unwrap_or_default();
+        let file = (!path.is_dir() && !rel.is_empty()).then(|| {
+            let tracked = Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(["ls-files", "--error-unmatch", "--", &rel])
+                .output()
+                .is_ok_and(|o| o.status.success());
+            let file_status =
+                git_out(&["status", "--porcelain=v1", "--", &rel]).unwrap_or_default();
+            let mut letters = String::new();
+            if let Some(first) = file_status.lines().next() {
+                let bytes = first.as_bytes();
+                if bytes.len() >= 2 {
+                    if bytes[0] == b'?' {
+                        letters.push('U');
+                    } else {
+                        if bytes[0] != b' ' {
+                            letters.push('S');
+                        }
+                        if bytes[1] != b' ' {
+                            letters.push('M');
+                        }
+                    }
+                }
+            }
+            GitFileInfo {
+                tracked,
+                letters,
+                last_commit: last_commit.clone(),
+            }
+        });
+        GitInfo {
+            repo: Some(GitRepoInfo {
+                root,
+                kind: "worktree".to_owned(),
+                rel,
+                summary: GitSummary {
+                    kind: "worktree".to_owned(),
+                    branch,
+                    detached,
+                    head,
+                    upstream: None,
+                    ahead: 0,
+                    behind: 0,
+                    staged: counts.staged,
+                    modified: counts.modified,
+                    untracked: counts.untracked,
+                    conflicted: counts.conflicted,
+                    pending: false,
+                    error: None,
+                },
+                last_commit,
+                stash: 0,
+                remotes,
+                counts,
+                file,
+            }),
+        }
     }
 }
 

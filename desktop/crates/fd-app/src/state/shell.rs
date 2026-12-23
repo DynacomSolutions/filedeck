@@ -176,6 +176,7 @@ impl AppState {
             let v = self.vm();
             v.pane = pane;
             v.preview_closed_for = None;
+            self.sync_side_panel();
         }
     }
 
@@ -183,6 +184,7 @@ impl AppState {
         let v = self.vm();
         v.pane = Pane::None;
         v.preview_closed_for = v.selected_entry.clone();
+        v.side_data.cancel_local_size();
     }
 
     pub(crate) fn set_side_panel_position(
@@ -212,6 +214,7 @@ impl AppState {
         let v = self.vm();
         v.selected_entry = None;
         v.preview_closed_for = None;
+        self.sync_side_panel();
     }
 
     // ---- bookmarks ---------------------------------------------------------
