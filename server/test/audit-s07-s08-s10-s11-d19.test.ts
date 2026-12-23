@@ -147,7 +147,9 @@ test("S11: queued size scans start in creation order when concurrency is 1", asy
       assert.equal(r.status, 202);
       return (await r.json()) as { id: string };
     };
-    const [j1, j2, j3] = await Promise.all([post("/a"), post("/b"), post("/c")]);
+    const j1 = await post("/a");
+    const j2 = await post("/b");
+    const j3 = await post("/c");
     // Poll until all three finish
     const deadline = Date.now() + 15_000;
     const finished: Record<string, { startedAt?: number; finishedAt?: number; state: string }> = {};
