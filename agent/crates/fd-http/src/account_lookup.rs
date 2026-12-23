@@ -77,6 +77,7 @@ struct Reads<U, G, Z> {
     root_members: Z,
 }
 
+#[cfg(unix)]
 type UserRow = Option<(String, u32, u32)>;
 
 #[cfg(unix)]
@@ -116,7 +117,10 @@ where
     };
     let mut groups = (reads.groups)(&real, gid)?;
     groups.push(gid);
-    if (reads.root_members)()?.contains(&real) {
+    if (reads.root_members)()?
+        .iter()
+        .any(|m| m.eq_ignore_ascii_case(&real))
+    {
         groups.push(0);
     }
     Ok(Some((uid, gid, groups)))
@@ -203,6 +207,7 @@ mod tests {
         assert_eq!(classify(Some((501, 20, vec![20, 0]))), Answer::Refused);
     }
 
+    #[cfg(unix)]
     fn user(real: &str, uid: u32) -> impl Fn(&str) -> Result<UserRow, String> + use<'_> {
         move |n| {
             Ok(n.eq_ignore_ascii_case(real)
@@ -210,6 +215,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_supplementary_group_zero_is_refused() {
         let r = Reads {
@@ -223,6 +229,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_groups_are_asked_for_the_real_name_not_the_given_one() {
         let seen = std::cell::RefCell::new(String::new());
@@ -240,6 +247,7 @@ mod tests {
         assert_eq!(classify(found), Answer::Refused);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_member_of_group_zero_by_its_list_is_refused_and_others_are_not() {
         let r = |members: Vec<String>| Reads {
@@ -249,10 +257,14 @@ mod tests {
         };
         let listed = account_with("ALICE", &r(vec!["bob".into(), "alice".into()])).unwrap();
         assert_eq!(classify(listed), Answer::Refused);
+        let listed_mixed_case =
+            account_with("alice", &r(vec!["bob".into(), "Alice".into()])).unwrap();
+        assert_eq!(classify(listed_mixed_case), Answer::Refused);
         let other = account_with("alice", &r(vec!["bob".into()])).unwrap();
         assert_eq!(classify(other), Answer::Exists);
     }
 
+    #[cfg(unix)]
     #[test]
     fn every_failed_read_is_an_error_and_an_unknown_name_reads_nothing_more() {
         let ok_user = user("alice", 501);
