@@ -117,6 +117,9 @@ pub struct PermsResult {
     pub skipped: u64,
     #[serde(default)]
     pub errors: u64,
+    /// True when the server accepted a background job rather than applying immediately.
+    #[serde(default)]
+    pub queued: bool,
 }
 
 /// Read-only Git repository summary (`GET /api/git/info`).

@@ -1,6 +1,9 @@
 //! State of the web-app shell: folder history, sort order, bookmarks, the folded parts of
 //! the sidebar, the open menu of a panel and the theme mode.
 
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+
 use fd_client::FsEntry;
 
 use super::{AppState, Source, Tab, ViewData};
@@ -50,7 +53,115 @@ pub enum ThemeMode {
     System,
 }
 
+/// Cached filtered and sorted row indices for [`ViewData::entries`].
+pub(crate) struct ShownCache {
+    signature: u64,
+    sort: SortKey,
+    sort_desc: bool,
+    show_hidden: bool,
+    filter: String,
+    version: u64,
+    indices: Rc<Vec<usize>>,
+}
+
 impl ViewData {
+    fn entries_signature(&self) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.generation.hash(&mut h);
+        self.entries.len().hash(&mut h);
+        (self.entries.as_ptr() as usize).hash(&mut h);
+        if let Some(first) = self.entries.first() {
+            first.path.hash(&mut h);
+            first.display_size().hash(&mut h);
+            first.mtime_ms.hash(&mut h);
+        }
+        if let Some(last) = self.entries.last() {
+            last.path.hash(&mut h);
+            last.display_size().hash(&mut h);
+            last.mtime_ms.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// Cached filtered and sorted indices into [`ViewData::entries`], plus a version number
+    /// that changes whenever the order or membership changes.
+    pub(crate) fn shown_entry_indices(&self) -> (Rc<Vec<usize>>, u64) {
+        let sig = self.entries_signature();
+        if let Some(cache) = self.shown_cache.borrow().as_ref()
+            && cache.signature == sig
+            && cache.sort == self.sort
+            && cache.sort_desc == self.sort_desc
+            && cache.show_hidden == self.show_hidden
+            && cache.filter == self.filter.text
+        {
+            return (Rc::clone(&cache.indices), cache.version);
+        }
+
+        let needle = self.filter.text.trim().to_lowercase();
+        let mut indices: Vec<usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| self.show_hidden || !e.name.starts_with('.'))
+            .filter(|(_, e)| needle.is_empty() || e.name.to_lowercase().contains(&needle))
+            .map(|(idx, _)| idx)
+            .collect();
+
+        if self.sort == SortKey::Name {
+            let mut keyed: Vec<(usize, String)> = indices
+                .into_iter()
+                .map(|idx| (idx, self.entries[idx].name.to_lowercase()))
+                .collect();
+            keyed.sort_by(|(ia, la), (ib, lb)| {
+                let a = &self.entries[*ia];
+                let b = &self.entries[*ib];
+                let by = la.cmp(lb);
+                let by = if self.sort_desc { by.reverse() } else { by };
+                b.is_dir.cmp(&a.is_dir).then(by)
+            });
+            indices = keyed.into_iter().map(|(idx, _)| idx).collect();
+        } else {
+            indices.sort_by(|&ia, &ib| {
+                let a = &self.entries[ia];
+                let b = &self.entries[ib];
+                if self.sort == SortKey::Size {
+                    let by_unknown = a.display_size().is_none().cmp(&b.display_size().is_none());
+                    if by_unknown != std::cmp::Ordering::Equal {
+                        return by_unknown;
+                    }
+                }
+                let by = match self.sort {
+                    SortKey::Size => a.display_size().cmp(&b.display_size()),
+                    SortKey::Modified => a.mtime_ms.cmp(&b.mtime_ms),
+                    SortKey::Name => std::cmp::Ordering::Equal,
+                };
+                let by = if self.sort_desc { by.reverse() } else { by };
+                if self.sort == SortKey::Size {
+                    by
+                } else {
+                    b.is_dir.cmp(&a.is_dir).then(by)
+                }
+            });
+        }
+
+        let next_version = self
+            .shown_cache
+            .borrow()
+            .as_ref()
+            .map_or(1, |prev| prev.version.wrapping_add(1));
+        let indices = Rc::new(indices);
+        *self.shown_cache.borrow_mut() = Some(ShownCache {
+            signature: sig,
+            sort: self.sort,
+            sort_desc: self.sort_desc,
+            show_hidden: self.show_hidden,
+            filter: self.filter.text.clone(),
+            version: next_version,
+            indices: Rc::clone(&indices),
+        });
+        (indices, next_version)
+    }
+
     pub(crate) fn active_entry(&self) -> Option<&FsEntry> {
         let path = self.selected_entry.as_deref()?;
         self.entries.iter().find(|entry| entry.path == path)
@@ -71,33 +182,11 @@ impl ViewData {
     /// The entries of the table in sort order, without the ones that a filter or the
     /// hidden-file switch removes. When sorting by size, unknown sizes come last.
     pub fn shown_entries(&self) -> Vec<&FsEntry> {
-        let needle = self.filter.text.trim().to_lowercase();
-        let mut out: Vec<&FsEntry> = self
-            .entries
+        let (indices, _) = self.shown_entry_indices();
+        indices
             .iter()
-            .filter(|e| self.show_hidden || !e.name.starts_with('.'))
-            .filter(|e| needle.is_empty() || e.name.to_lowercase().contains(&needle))
-            .collect();
-        out.sort_by(|a, b| {
-            if self.sort == SortKey::Size {
-                let by_unknown = a.display_size().is_none().cmp(&b.display_size().is_none());
-                if by_unknown != std::cmp::Ordering::Equal {
-                    return by_unknown;
-                }
-            }
-            let by = match self.sort {
-                SortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-                SortKey::Size => a.display_size().cmp(&b.display_size()),
-                SortKey::Modified => a.mtime_ms.cmp(&b.mtime_ms),
-            };
-            let by = if self.sort_desc { by.reverse() } else { by };
-            if self.sort == SortKey::Size {
-                by
-            } else {
-                b.is_dir.cmp(&a.is_dir).then(by)
-            }
-        });
-        out
+            .filter_map(|&idx| self.entries.get(idx))
+            .collect()
     }
 
     /// True when a folder above this one in the history exists.

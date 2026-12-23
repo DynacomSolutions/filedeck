@@ -9,7 +9,7 @@ use crate::config::{SidePanelLayout, SidePanelPosition};
 use crate::format::fmt_date;
 use crate::icons;
 use crate::panelbar::item;
-use crate::state::{AppState, LoadState, Pane, PanelMenu, PreviewBody, PropsTab, ViewData};
+use crate::state::{AppState, LoadState, Pane, PanelMenu, PreviewBody, PropsTab, Source, ViewData};
 use crate::theme::{CELL_BOLD, Palette, RADIUS, RADIUS_BTN, SECTION, SMALL, TABLE_HEAD_H};
 use crate::ui::{Kind, Tcx, act, button, field, line, para, tool};
 use crate::workspace::{PanelId, TabId};
@@ -543,7 +543,7 @@ fn preview_actions(c: &Tcx, p: &Palette, entry: &fd_client::FsEntry) -> El {
             },
         ),
     );
-    if is_local {
+    if is_local && !cfg!(any(target_os = "android", target_os = "ios")) {
         let open_path = path.clone();
         actions = actions.child(
             button(&c.k("preview-open"), "Open", Kind::Secondary, p)
@@ -551,7 +551,7 @@ fn preview_actions(c: &Tcx, p: &Palette, entry: &fd_client::FsEntry) -> El {
                     s.open_entry_externally(&open_path)
                 })),
         );
-    } else if let Some(url) = c.s.file_download_url(&path) {
+    } else if !is_local && let Some(url) = c.s.file_download_url(&path) {
         actions = actions.child(
             button(&c.k("preview-copy-link"), "Copy link", Kind::Secondary, p).on_press_tx(
                 move |s: &mut AppState, tx: &mut Tx| {
@@ -589,11 +589,11 @@ fn preview_content_section(c: &Tcx, p: &Palette, width: f32) -> El {
                 box_el = box_el.child(
                     para(
                         if dump.is_empty() {
-                            "(empty file)".to_owned()
+                            "(empty file)"
                         } else {
                             dump
                         },
-                        SMALL,
+                        SMALL.mono(),
                         p.fg,
                     )
                     .wrap_anywhere(),
@@ -656,6 +656,9 @@ fn preview_content_section(c: &Tcx, p: &Palette, width: f32) -> El {
                                 p.muted,
                             ));
                         }
+                    }
+                    PreviewBody::ImageTooLarge(reason) => {
+                        box_el = box_el.child(para(reason.clone(), SMALL, p.muted).wrap_anywhere());
                     }
                     PreviewBody::Binary => {
                         box_el = box_el.child(para(
@@ -923,7 +926,7 @@ fn git_section(c: &Tcx, p: &Palette, repo: &GitRepoInfo) -> El {
         .and_then(|f| f.last_commit.as_ref())
         .or(repo.last_commit.as_ref())
     {
-        let short = &commit.hash[..commit.hash.len().min(7)];
+        let short: String = commit.hash.chars().take(7).collect();
         let summary = if commit.author.is_empty() {
             format!("{short} · {}", commit.subject)
         } else {
@@ -965,10 +968,15 @@ fn permissions_section(c: &Tcx, p: &Palette, props: &EntryProps, width: f32) -> 
         p,
     ));
 
+    let is_local = c.v.source == Some(Source::Local);
     for (who, bits) in [
         ("Owner", [("R", 0o400u32), ("W", 0o200), ("X", 0o100)]),
         ("Group", [("R", 0o040), ("W", 0o020), ("X", 0o010)]),
         ("Others", [("R", 0o004), ("W", 0o002), ("X", 0o001)]),
+        (
+            "Special",
+            [("Setuid", 0o4000), ("Setgid", 0o2000), ("Sticky", 0o1000)],
+        ),
     ] {
         let mut perm_row = row().w_full().min_w(0.0).gap(6.0).items_center().child(
             text(who)
@@ -1004,6 +1012,37 @@ fn permissions_section(c: &Tcx, p: &Palette, props: &EntryProps, width: f32) -> 
             perm_row = perm_row.child(chip);
         }
         block = block.child(perm_row);
+    }
+
+    if !symlink && !is_local && props.kind == "dir" {
+        let recursive = sd.perm_recursive;
+        let mut rec_chip = row()
+            .key(c.k("perm-recursive"))
+            .px(8.0)
+            .h(26.0)
+            .items_center()
+            .radius(RADIUS_BTN)
+            .fill(if recursive { p.accent_tint } else { p.surface2 })
+            .border(1.0, if recursive { p.accent_line } else { p.border })
+            .role("checkbox")
+            .label("Apply recursively")
+            .checked(recursive)
+            .child(
+                text(if recursive {
+                    "Recursive: On"
+                } else {
+                    "Recursive: Off"
+                })
+                .font(SMALL)
+                .color(if recursive { p.accent_text } else { p.muted }),
+            );
+        if !sd.perm_busy {
+            rec_chip = rec_chip
+                .focusable(true)
+                .press_on_return()
+                .on_press(act(tid, |s: &mut AppState| s.toggle_perm_recursive()));
+        }
+        block = block.child(row().w_full().min_w(0.0).child(rec_chip));
     }
 
     if !symlink {
@@ -1042,6 +1081,57 @@ fn permissions_section(c: &Tcx, p: &Palette, props: &EntryProps, width: f32) -> 
         width,
         p,
     ));
+
+    if !symlink && !is_local {
+        block = block.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .items_center()
+                .child(
+                    field(
+                        &c.k("perm-owner-input"),
+                        "Owner",
+                        "owner",
+                        &sd.perm_owner,
+                        p,
+                    )
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .on_edit(move |s: &mut AppState| {
+                        s.focus_tab(tid);
+                        &mut s.cur_mut().side_data.perm_owner
+                    }),
+                )
+                .child(
+                    field(
+                        &c.k("perm-group-input"),
+                        "Group",
+                        "group",
+                        &sd.perm_group,
+                        p,
+                    )
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .on_edit(move |s: &mut AppState| {
+                        s.focus_tab(tid);
+                        &mut s.cur_mut().side_data.perm_group
+                    }),
+                ),
+        );
+        block = block.child(
+            row().w_full().min_w(0.0).child(
+                button(
+                    &c.k("perm-apply-owner-group"),
+                    "Apply owner / group",
+                    Kind::Secondary,
+                    p,
+                )
+                .on_press(act(tid, |s: &mut AppState| s.apply_perm_owner_group())),
+            ),
+        );
+    }
 
     if let Some(status) = &sd.perm_status {
         block = block.child(para(status.clone(), SMALL, p.ok).wrap_anywhere());
