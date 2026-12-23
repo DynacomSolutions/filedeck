@@ -270,9 +270,94 @@ fn a_new_node_never_shows_the_data_of_the_old_node() {
     s.apply(crate::worker::Response {
         generation: 0,
         view: 0,
-        payload: crate::worker::Payload::Groups("server-1".to_owned(), None, Ok(fixture())),
+        payload: crate::worker::Payload::Groups(
+            "server-1".to_owned(),
+            None,
+            s.storage.request_id,
+            Ok(fixture()),
+        ),
     });
     assert!(s.storage.result.is_none(), "late answer dropped");
+}
+
+#[test]
+fn a_b_a_late_reply_is_dropped_by_request_id() {
+    let (mut s, _) = state_with(true);
+    s.open_view(Tab::Storage);
+    let first_id = s.storage.request_id;
+    s.set_storage_node(Some("b".to_owned()));
+    s.set_storage_node(None);
+    assert!(s.storage.request_id > first_id);
+    // clear the latest result and inject a stale reply for the first request of None
+    s.storage.result = None;
+    s.apply(crate::worker::Response {
+        generation: 0,
+        view: 0,
+        payload: crate::worker::Payload::Groups(
+            "server-1".to_owned(),
+            None,
+            first_id,
+            Ok(fixture()),
+        ),
+    });
+    assert!(s.storage.result.is_none(), "stale A->B->A reply dropped");
+}
+
+#[test]
+fn poll_storage_returns_false_when_last_server_is_removed() {
+    let (mut s, _) = state_with(true);
+    s.open_view(Tab::Storage);
+    s.storage.fetched_at =
+        std::time::Instant::now().checked_sub(std::time::Duration::from_secs(61));
+    // remove the only saved server (two presses: confirm then remove)
+    s.remove_server("server-1");
+    s.remove_server("server-1");
+    assert!(s.config.servers.is_empty());
+    assert!(
+        !s.poll_storage(),
+        "poll_storage must return false when no server exists"
+    );
+    // even if fetched_at were still set, no request goes out so poll_storage returns false
+    s.storage.fetched_at =
+        std::time::Instant::now().checked_sub(std::time::Duration::from_secs(61));
+    assert!(!s.poll_storage());
+}
+
+#[test]
+fn a_200_non_json_answer_from_a_saved_server_shows_the_web_text() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock hub");
+    let addr = listener.local_addr().expect("local addr");
+    let server = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let body = "<!doctype html><html><body>FileDeck</body></html>";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    let client = fd_client::ServerClient::new(
+        format!("http://{addr}"),
+        Some("saved-server-token".to_owned()),
+    );
+    let err = fd_client::Backend::groups(&client, None)
+        .expect_err("200 HTML must fail JSON decode for saved server");
+    assert!(
+        matches!(err, fd_client::ClientError::AuthenticatedDecode),
+        "expected AuthenticatedDecode, got {err:?}"
+    );
+    assert_eq!(
+        crate::storage_view::groups_failure_text(&err),
+        "This hub does not provide grouped storage data yet."
+    );
+    let _ = server.join();
 }
 
 #[test]
@@ -302,9 +387,15 @@ fn a_failed_groups_call_gives_the_text_of_the_web_app() {
 #[test]
 fn the_storage_keys_carry_the_panel_suffix() {
     let src = include_str!("storage_view.rs");
-    let bare = src
+    let bare: Vec<&str> = src
         .lines()
-        .filter(|l| l.contains(".key(\"storage-") || l.contains(".key(\"legend-"))
-        .count();
-    assert_eq!(bare, 0, "every key goes through c.k()");
+        .map(str::trim)
+        .filter(|l| !l.starts_with("//"))
+        .filter(|l| l.contains(".key("))
+        .filter(|l| !l.contains(".key(c.k(") && !l.contains(".key(key)"))
+        .collect();
+    assert!(
+        bare.is_empty(),
+        "every key in storage_view.rs must go through c.k(): {bare:?}"
+    );
 }

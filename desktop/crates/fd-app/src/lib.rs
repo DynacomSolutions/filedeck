@@ -58,6 +58,9 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         // Wake idle windows so they can reconcile sharing with other processes.
         tx.wake_after(state::OTHERS_EVERY);
     }
+    if let Some(after) = s.storage_wake_after() {
+        tx.wake_after(after);
+    }
     mobile::sync_appearance(s);
     if s.should_quit() {
         // a torn-off window closes when its last tab has left

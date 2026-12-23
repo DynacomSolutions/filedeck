@@ -339,8 +339,10 @@ pub(crate) fn groups_failure_text(e: &fd_client::ClientError) -> String {
         ClientError::Status { status: 403, .. } => {
             "Your account may not read storage totals on this hub.".to_owned()
         }
-        // an older hub: no route, or a page that is not JSON
-        ClientError::Status { status: 404, .. } | ClientError::Json(_) => {
+        // an older hub: no route, or a page that is not JSON (even with an auth token)
+        ClientError::Status { status: 404, .. }
+        | ClientError::Json(_)
+        | ClientError::AuthenticatedDecode => {
             "This hub does not provide grouped storage data yet.".to_owned()
         }
         _ => "This hub could not provide grouped storage data.".to_owned(),
