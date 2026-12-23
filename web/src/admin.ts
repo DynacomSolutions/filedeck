@@ -137,18 +137,6 @@ export function viewAsSummary(target: { kind: "sys" | "virt"; name: string }): P
   return answer(() => fetch(`/api/admin/view-as?${q}`, { ...same }));
 }
 
-/** Filter a list of bookmarks down to those the target account may access. */
-export async function filterViewAsBookmarks<T extends { node: string; path: string }>(target: { kind: "sys" | "virt"; name: string }, bookmarks: readonly T[]): Promise<T[]> {
-  if (!bookmarks.length) return [];
-  const res = await answer<{ bookmarks: T[] }>(() =>
-    fetch("/api/admin/view-as/bookmarks", {
-      method: "POST",
-      ...jsonBody({ target: `${target.kind}:${target.name}`, bookmarks: bookmarks.map((b) => ({ node: b.node, path: b.path })) }),
-    }),
-  );
-  return res.bookmarks;
-}
-
 /** The client's twin of the hub's system user name check (never root); the hub checks again and its text is what is shown. "" when fine. */
 export function systemUserProblem(raw: string): string {
   const name = raw.trim();

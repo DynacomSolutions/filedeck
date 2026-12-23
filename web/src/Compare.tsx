@@ -474,56 +474,80 @@ export function useCompare({ state, setState, leafOf, patchLeaf, activeId, onFil
     if (ran) void start();
   };
 
-  if (!st) return null;
-  const summary: CompareSummary | null = job?.stats ? { files: job.files ?? EMPTY, dirs: job.dirs ?? EMPTY, stats: job.stats, done: job.state === "done", rate } : null;
-  const ctl: CompareCtl = {
-    st,
-    sideOf: (id) => (id === st.lp ? "left" : id === st.rp ? "right" : null),
-    summary,
-    job,
-    running,
-    err,
-    rows,
-    depthOf: (p) => depths.get(p) ?? 0,
-    expanded,
-    toggleOpen,
-    hide,
-    selected,
-    cursor,
-    setCursor,
-    setSelected,
-    click,
-    open,
-    go,
-    up,
-    exit,
-    start: (o?: UiOpts) => void start(o),
-    cancel: () => jobId && void api.cancelDiff(jobId).catch(() => undefined),
-    selectDiffering: () => void selectDiffering(),
-    descend: (n: CNode) => withLoaded(n),
-    setOpts,
-    setPreset,
-    toggleStatus,
-    preview: (a: SyncAction, paths?: string[]) => void preview(a, paths),
-    exec,
-    runExec,
-    stopExec: () => exec?.jobId && void api.opAction(exec.jobId, "cancel"),
-    closeExec,
-    presets,
-    savePreset,
-    deletePreset,
-    scrollers,
-    syncScroll,
-    onStatus,
-    filtersActive,
-    onKey: (side, e) => compareKey(ctl, side, e),
-  };
+  const summary: CompareSummary | null = useMemo(
+    () => (job?.stats ? { files: job.files ?? EMPTY, dirs: job.dirs ?? EMPTY, stats: job.stats, done: job.state === "done", rate } : null),
+    [job, rate],
+  );
+  // Memoise ctl so CompareSession only notifies App when compare state actually changes
+  // (preventing a render loop when App stores ctl in state).
+  const ctl = useMemo<CompareCtl | null>(() => {
+    if (!st) return null;
+    const next: CompareCtl = {
+      st,
+      sideOf: (id) => (id === st.lp ? "left" : id === st.rp ? "right" : null),
+      summary,
+      job,
+      running,
+      err,
+      rows,
+      depthOf: (p) => depths.get(p) ?? 0,
+      expanded,
+      toggleOpen,
+      hide,
+      selected,
+      cursor,
+      setCursor,
+      setSelected,
+      click,
+      open,
+      go,
+      up,
+      exit,
+      start: (o?: UiOpts) => void start(o),
+      cancel: () => jobId && void api.cancelDiff(jobId).catch(() => undefined),
+      selectDiffering: () => void selectDiffering(),
+      descend: (n: CNode) => withLoaded(n),
+      setOpts,
+      setPreset,
+      toggleStatus,
+      preview: (a: SyncAction, paths?: string[]) => void preview(a, paths),
+      exec,
+      runExec,
+      stopExec: () => exec?.jobId && void api.opAction(exec.jobId, "cancel"),
+      closeExec,
+      presets,
+      savePreset,
+      deletePreset,
+      scrollers,
+      syncScroll,
+      onStatus,
+      filtersActive,
+      onKey: (side, e) => compareKey(next, side, e),
+    };
+    return next;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [st, activeId, job, jobId, err, folders, rate, selected, cursor, expanded, exec, presets, rows, depths, hide, summary, filtersActive, setState, leafOf, patchLeaf, onFileDiff, onStatus]);
   return ctl;
 }
 
 /** Lazy-loaded host that runs `useCompare` only while a folder compare is active. */
-export function CompareSession({ onCtl, ...args }: CompareHookArgs & { onCtl: (ctl: CompareCtl | null) => void }) {
-  const ctl = useCompare(args);
+export function CompareSession({ onCtl, state, setState, leafOf, patchLeaf, activeId, onFileDiff, onStatus }: CompareHookArgs & { onCtl: (ctl: CompareCtl | null) => void }) {
+  const cbRef = useRef({ setState, leafOf, patchLeaf, onFileDiff, onStatus });
+  cbRef.current = { setState, leafOf, patchLeaf, onFileDiff, onStatus };
+  const stableSetState = useCallback<CompareHookArgs["setState"]>((u) => cbRef.current.setState(u), []);
+  const stableLeafOf = useCallback<CompareHookArgs["leafOf"]>((id) => cbRef.current.leafOf(id), []);
+  const stablePatchLeaf = useCallback<CompareHookArgs["patchLeaf"]>((id, loc) => cbRef.current.patchLeaf(id, loc), []);
+  const stableOnFileDiff = useCallback<CompareHookArgs["onFileDiff"]>((l, r) => cbRef.current.onFileDiff(l, r), []);
+  const stableOnStatus = useCallback<CompareHookArgs["onStatus"]>((m) => cbRef.current.onStatus(m), []);
+  const ctl = useCompare({
+    state,
+    setState: stableSetState,
+    leafOf: stableLeafOf,
+    patchLeaf: stablePatchLeaf,
+    activeId,
+    onFileDiff: stableOnFileDiff,
+    onStatus: stableOnStatus,
+  });
   useLayoutEffect(() => {
     onCtl(ctl);
   }, [ctl, onCtl]);

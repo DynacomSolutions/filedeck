@@ -9,7 +9,6 @@ import { listState } from "./sidebarState";
 import { insideRoots, rowOpens } from "./nodeHome";
 import { SkeletonTreeRows } from "./Skeleton";
 import { addBookmark, bookmarkLabel, isBookmarked, removeBookmark, useBookmarks, type Bookmark } from "./bookmarks";
-import { filterViewAsBookmarks } from "./admin";
 import { useViewAs, viewAsParam } from "./viewAs";
 import { copyText } from "./clipboard";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
@@ -165,24 +164,7 @@ export function SideTree({ nodesState, current, onOpen, onTrash, onShare }: { no
   const [held, setHeld] = useState<Held>({ loc: "", ids: [] });
   const [revealed, setRevealed] = useState<ReadonlySet<string>>(new Set()); // session only
   const rawMarks = useBookmarks();
-  const [viewAsMarks, setViewAsMarks] = useState<Bookmark[]>([]);
-  useEffect(() => {
-    if (!viewAs) {
-      setViewAsMarks([]);
-      return;
-    }
-    let live = true;
-    setViewAsMarks([]);
-    if (!rawMarks.length) return;
-    filterViewAsBookmarks(viewAs, rawMarks).then(
-      (visible) => live && setViewAsMarks(visible),
-      () => live && setViewAsMarks([]),
-    );
-    return () => {
-      live = false;
-    };
-  }, [viewAsTarget, viewAs, rawMarks]);
-  const marks = viewAs ? viewAsMarks : rawMarks;
+  const marks = viewAs ? [] : rawMarks;
   const root = useRef<HTMLUListElement>(null);
   const { mutate } = useSWRConfig();
   // Clear cached tree listings, mounts and folder sizes whenever effective access changes (act-as-root or View-as).
