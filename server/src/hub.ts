@@ -73,6 +73,7 @@ import { cancelAgentJobs, endAccountWork } from "./auth/account-work.ts";
 import { SysPresence } from "./auth/presence.ts";
 import { SOURCE_READ_ONLY, SourceGrants, type SourceAccess } from "./auth/source-grants.ts";
 import { isAdmin, registerAdmin, registerAdminOff } from "./auth/admin-routes.ts";
+import { filterBookmarks, VIEW_AS_HEADER, VIEW_AS_QUERY, viewAsMiddleware } from "./auth/view-as.ts";
 import { runAs } from "./auth/context.ts";
 import { PushStore } from "./push/store.ts";
 import { registerPush } from "./push/routes.ts";
@@ -422,6 +423,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   };
   if (auth) registerAuth(app, { cfg, ...auth, system: opts?.system ?? app.systemAuth ?? unavailableSystemAuth, now: opts?.now, onSignIn, onAsRootEnd: endRootJobs });
   else registerAuthOff(app);
+  app.use("*", viewAsMiddleware(cfg, auth?.accounts));
   // The vault file is shared with the other hub pod of a rollout through the writer switch (vault-switch.ts, docs/vault-switchover.md). The peer calls
   // go to the metrics listener, so the switch is on only where that listener exists.
   const vault = new VaultSwitch({ access, file: storePresent(cfg.vaultFile) ? cfg.vaultFile : undefined, secret: cfg.vaultKey, ttlMs: cfg.vaultTtlMs, maxMs: cfg.vaultMaxMs, peerUrl: cfg.hubMetricsPort ? cfg.vaultPeerUrl : undefined });
@@ -875,8 +877,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   if (shareTokens) registerShareTokens(app, shareTokens, sessionKeyOf, (node) =>
     (sources.has(node) || cfg.nodes.some((n) => n.name === node)) && mayUse(node));
 
-  app.get("/api/nodes", async (c) => {
-    const shared = c.get("sharedRead");
+  const listVisibleNodesAndSources = async (shared?: { node?: string | null }) => {
     const inShare = (node: string) => shared?.node == null || shared.node === node;
     // a system account sees only the machines where it exists: wait (at most 2 s) for answers that are missing or old
     const id = currentUser();
@@ -904,8 +905,10 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
           return { name: config.name, type: config.type, host: config.host, online: s.ok, ...(s.reason ? { offlineReason: s.reason } : {}), ...(readOnly ? { readOnly: true } : {}) };
         }),
     );
-    return c.json({ nodes, sources: srcs });
-  });
+    return { nodes, sources: srcs };
+  };
+
+  app.get("/api/nodes", async (c) => c.json(await listVisibleNodesAndSources(c.get("sharedRead"))));
 
   // Folder diff jobs run here: the hub reads both agents' listings and asks each agent to hash its own files.
   const diffs = registerHubDiff(app, agents, cfg.mode === "hub" ? cfg.diffDir : "", { mayUse });
@@ -1012,6 +1015,17 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
       // the account lookup the sign-in uses (2 s; no answer is undefined): a name a machine knows, or a run-as user it does not
       systemExists: sysAuth ? (node, name) => sysAuth.exists(node, name) : undefined,
       changed: (before) => app.accountChanged(before),
+      viewAs: (targetId) => runAs(targetId, () => listVisibleNodesAndSources()),
+      filterBookmarks: async (targetId, bookmarks) => {
+        if (presence && targetId.kind === "sys" && presence.due(targetId.name)) await presence.refresh(targetId.name, opts?.nodesWaitMs ?? 2000);
+        return runAs(targetId, () =>
+          filterBookmarks(targetId, bookmarks, {
+            isSource: (node) => sources.has(node),
+            sourceAccess: (id, source) => sourceAccessOf(id, source),
+            present,
+          }),
+        );
+      },
     });
   else registerAdminOff(app);
   // Job notifications by Web Push (push/): the hub keeps the browsers' subscriptions per account and session, and its watch lists each
@@ -1464,6 +1478,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   let folderDuReads = 0;
   const proxyNode = async (c: import("hono").Context, route: "node" | "dot" | "cleanup" = "node") => {
     const url = new URL(c.req.url);
+    if (cfg.auth) url.searchParams.delete(VIEW_AS_QUERY);
     const cleanup = route === "cleanup";
     const dotOnly = route === "dot";
     const [, family, segment, nodePath = "/"] = /^\/api\/(nodes|dot-nodes)\/([^/]+)(\/.*)$/.exec(url.pathname) ?? [];
@@ -1545,6 +1560,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     if (cleanupRead) init.signal = AbortSignal.any([init.signal!, AbortSignal.timeout(8000)]);
     if (agentPath === "/api/mounts" || (isDu && disk?.folderOnly)) (init.headers as Headers).set("accept-encoding", "identity");
     (init.headers as Headers).delete(DISK_ACCESS_HEADER);
+    (init.headers as Headers).delete(VIEW_AS_HEADER);
     stripBrowserContext(init.headers as Headers); // judged above; the agent sees a hub call
     if (cfg.auth) (init.headers as Headers).delete("cookie"); // the session stays with the hub (network sources too)
     // who is asking, as this hub saw it (the last hop of the forwarded chain behind a proxy, else the socket's peer: what the audit log records)
