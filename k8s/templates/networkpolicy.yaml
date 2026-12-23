@@ -25,6 +25,9 @@ spec:
         - port: http
           protocol: TCP
     {{- with .Values.metrics.scrapeFrom.namespaceSelector }}
+    {{- if not (include "filedeck.agentTokenSecret" $) }}
+    {{- fail "metrics.scrapeFrom requires agentToken.secretName or agentToken.generate so the agent file API is not exposed to the scraper namespace" }}
+    {{- end }}
     # the metrics scraper (pod IP and port, no credentials; the agent serves only /metrics and /healthz without the token)
     - from:
         - namespaceSelector:
