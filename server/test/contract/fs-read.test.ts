@@ -16,6 +16,7 @@ const setup = (root: string) => {
   fs.writeFileSync(path.join(root, 'd/qu"ote.txt'), "q");
   fs.writeFileSync(path.join(root, "d/é ü.txt"), "u");
   fs.writeFileSync(path.join(root, "d/noext"), "n");
+  fs.writeFileSync(path.join(root, "d/Demo.app"), "app-binary");
   // fixed mtime, so a header can be compared
   fs.utimesSync(path.join(root, "d/digits.txt"), new Date("2024-03-05T06:07:08.900Z"), new Date("2024-03-05T06:07:08.900Z"));
 };
@@ -51,6 +52,10 @@ contractTest("download: the name is sent in two forms", () =>
     assert.equal(await d("/d/digits.txt"), `attachment; filename="digits.txt"; filename*=UTF-8''digits.txt`);
     assert.equal(await d('/d/qu"ote.txt'), `attachment; filename="qu_ote.txt"; filename*=UTF-8''qu%22ote.txt`);
     assert.equal(await d("/d/é ü.txt"), `attachment; filename="_ _.txt"; filename*=UTF-8''%C3%A9%20%C3%BC.txt`);
+    assert.equal(await d("/d/Demo.app"), `attachment; filename="Demo.app"; filename*=UTF-8''Demo.app`);
+    const appRes = await app.request("/api/fs/download?path=/d/Demo.app");
+    assert.equal(appRes.headers.get("content-type"), "application/octet-stream");
+    assert.equal(await appRes.text(), "app-binary");
     const r = await app.request("/api/fs/download?path=/d/digits.txt");
     assert.equal(r.headers.get("content-type"), "text/plain");
     assert.equal((await r.text()).length, 100);
