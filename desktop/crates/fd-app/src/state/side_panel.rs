@@ -472,6 +472,7 @@ impl AppState {
             return;
         };
         let generation = v.generation;
+        let view_as = self.is_source_view_as(&v.source);
         let same_target = v.side_data.target_path.as_deref() == Some(path.as_str())
             && v.side_data.target_node.as_deref() == Some(node.as_str())
             && v.side_data.target_generation == generation
@@ -485,7 +486,11 @@ impl AppState {
             v.side_data
                 .reset_for(Some(path.clone()), is_dir, Some(node.clone()), generation);
             v.side_data.props = LoadState::Loading;
-            v.side_data.git = LoadState::Loading;
+            v.side_data.git = if view_as {
+                LoadState::Idle
+            } else {
+                LoadState::Loading
+            };
             let ticket = Ticket {
                 generation,
                 node: node.clone(),
@@ -498,25 +503,34 @@ impl AppState {
                     ticket: ticket.clone(),
                 },
             );
-            self.send(
-                tab,
-                Job::GitInfo {
-                    backend: backend.clone(),
-                    ticket: ticket.clone(),
-                },
-            );
-            if is_dir && !backend.is_local() {
+            if !view_as {
                 self.send(
                     tab,
-                    Job::SizeJobRestore {
+                    Job::GitInfo {
                         backend: backend.clone(),
-                        ticket,
+                        ticket: ticket.clone(),
                     },
                 );
+                if is_dir && !backend.is_local() {
+                    self.send(
+                        tab,
+                        Job::SizeJobRestore {
+                            backend: backend.clone(),
+                            ticket,
+                        },
+                    );
+                }
             }
         }
 
         if need_preview {
+            if view_as {
+                self.view_mut(tab).side_data.preview = LoadState::Error(
+                    "View-as is visibility only. File preview and downloads are disabled."
+                        .to_owned(),
+                );
+                return;
+            }
             let name = path.rsplit('/').next().unwrap_or(&path);
             let max_bytes = if is_image_name(name) {
                 PREVIEW_IMAGE_MAX_BYTES
@@ -550,6 +564,9 @@ impl AppState {
     }
 
     pub fn toggle_perm_bit(&mut self, bit: u32) {
+        if self.is_source_view_as(&self.cur().source) {
+            return;
+        }
         let sd = &mut self.vm().side_data;
         if sd.perm_busy {
             return;
@@ -560,6 +577,9 @@ impl AppState {
     }
 
     pub fn toggle_perm_recursive(&mut self) {
+        if self.is_source_view_as(&self.cur().source) {
+            return;
+        }
         let sd = &mut self.vm().side_data;
         if sd.perm_busy {
             return;
@@ -568,6 +588,9 @@ impl AppState {
     }
 
     pub fn apply_perm_mode(&mut self) {
+        if self.is_source_view_as(&self.cur().source) {
+            return;
+        }
         let tab = self.cur_id();
         let (backend, node, generation, path, octal_text, fallback_mode, recursive) = {
             let v = self.cur();
@@ -643,6 +666,9 @@ impl AppState {
     }
 
     pub fn apply_perm_owner_group(&mut self) {
+        if self.is_source_view_as(&self.cur().source) {
+            return;
+        }
         let tab = self.cur_id();
         let (backend, node, generation, path, owner, group, recursive) = {
             let v = self.cur();
@@ -702,6 +728,9 @@ impl AppState {
 
     /// Starts (or rescans) a folder size calculation for the current Properties folder.
     pub fn start_size_job(&mut self, fresh: bool) {
+        if self.is_source_view_as(&self.cur().source) {
+            return;
+        }
         let tab = self.cur_id();
         let (backend, node, generation, path) = {
             let v = self.cur();
@@ -864,6 +893,9 @@ impl AppState {
 
     pub fn file_download_url(&self, path: &str) -> Option<String> {
         let v = self.cur();
+        if self.is_source_view_as(&v.source) {
+            return None;
+        }
         let backend = v.backend.as_ref()?;
         let node = v.selected_node.as_deref()?;
         backend.file_download_url(node, path)

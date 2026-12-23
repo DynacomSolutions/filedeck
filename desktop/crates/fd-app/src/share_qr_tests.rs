@@ -252,7 +252,13 @@ fn scans_a_token_and_saves_it_for_the_confirmed_server() -> Result<(), Box<dyn s
     store.save(&rt.state.config)?;
     let raw = std::fs::read_to_string(store.path().ok_or("missing path")?)?;
     assert!(!raw.contains(&token));
-    assert!(raw.contains("sealed-share-v1:"));
+    assert!(!raw.contains("sealed-share-v1:"));
+    let secrets_blob = std::fs::read(dir.join(fd_keystore::SECRETS_FILE_NAME))?;
+    assert!(
+        !secrets_blob
+            .windows(token.len())
+            .any(|w| w == token.as_bytes())
+    );
     assert_eq!(store.load(), rt.state.config);
     std::fs::remove_dir_all(dir)?;
 

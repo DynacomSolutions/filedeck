@@ -4,13 +4,14 @@
 //! to any number of remote FileDeck servers. The list of servers lives in one
 //! JSON file in the app config folder. No server address is built in.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use fd_client::share_link::is_share_token;
+use fd_keystore::{SecretStore, server_agent_token_key, server_session_key, server_token_key};
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
-use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::io::Write;
 
 pub const CONFIG_FILE: &str = "config.json";
 pub const DEFAULT_PORT: u16 = 8080;
@@ -22,13 +23,19 @@ pub struct ServerConfig {
     pub id: String,
     pub name: String,
     pub address: String,
-    /// The hub API token. It goes to the server in `X-Filedeck-Token`, and nowhere else.
-    #[serde(default)]
+    /// The hub API token (`X-Filedeck-Token`). Stored in [`fd_keystore::SecretStore`], never
+    /// serialised into plaintext `config.json`. Deserialising still reads legacy configs so
+    /// startup can migrate them automatically.
+    #[serde(default, skip_serializing)]
     pub token: String,
-    /// The token of the sharing daemon of this device (`FILEDECK_AGENT_TOKEN`). It is not the
-    /// hub API token, and it is only needed when this device is shared with this server.
-    #[serde(default)]
+    /// The token of the sharing daemon of this device (`FILEDECK_AGENT_TOKEN`). Stored in
+    /// [`fd_keystore::SecretStore`], never serialised into plaintext `config.json`.
+    #[serde(default, skip_serializing)]
     pub agent_token: Option<String>,
+    /// Authenticated FileDeck session cookie (`__Host-filedeck`). Stored exclusively in
+    /// [`fd_keystore::SecretStore`].
+    #[serde(skip)]
+    pub session_cookie: Option<String>,
     /// Share this device with this server. Off until the user turns it on: a device is
     /// browsable on its own, and only a server that has this flag gets the local daemon.
     #[serde(default)]
@@ -50,69 +57,20 @@ impl std::fmt::Debug for ServerConfig {
     }
 }
 
-fn credential_key(config: &Path, create: bool) -> Result<LessSafeKey, String> {
+fn legacy_credential_key(config: &Path) -> Result<LessSafeKey, String> {
     let file = config.with_file_name("sharing-key");
     let problem = "Cannot open the sharing token key.";
-    let bytes = match std::fs::read(&file) {
-        Ok(bytes) => bytes,
-        Err(e) if create && e.kind() == std::io::ErrorKind::NotFound => {
-            let random = SystemRandom::new();
-            let mut key = [0; 32];
-            random.fill(&mut key).map_err(|_| problem)?;
-            // Create the final key file directly with `create_new(true)` and mode 0600 so
-            // Android SELinux (which forbids `hard_link` for apps) can save sharing tokens.
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            match options.open(&file) {
-                Ok(mut output) => {
-                    if output
-                        .write_all(&key)
-                        .and_then(|()| output.sync_all())
-                        .is_err()
-                    {
-                        drop(output);
-                        let _ = std::fs::remove_file(&file);
-                        return Err(problem.to_owned());
-                    }
-                    key.to_vec()
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    std::fs::read(&file).map_err(|_| problem)?
-                }
-                Err(_) => return Err(problem.to_owned()),
-            }
-        }
-        Err(_) => return Err(problem.to_owned()),
-    };
+    let bytes = std::fs::read(&file).map_err(|_| problem)?;
     UnboundKey::new(&AES_256_GCM, &bytes)
         .map(LessSafeKey::new)
         .map_err(|_| problem.to_owned())
 }
 
-fn seal_token(key: &LessSafeKey, address: &str, token: &str) -> Result<String, String> {
-    let problem = "Cannot encrypt the sharing token.";
-    let mut nonce = [0; NONCE_LEN];
-    SystemRandom::new().fill(&mut nonce).map_err(|_| problem)?;
-    let mut encrypted = token.as_bytes().to_vec();
-    key.seal_in_place_append_tag(
-        Nonce::assume_unique_for_key(nonce),
-        Aad::from(address),
-        &mut encrypted,
-    )
-    .map_err(|_| problem)?;
-    Ok(format!(
-        "{SEALED_SHARE}{}{}",
-        hex::encode(nonce),
-        hex::encode(encrypted)
-    ))
-}
-
-fn open_token(key: &LessSafeKey, address: &str, sealed: &str) -> Result<String, String> {
+fn open_legacy_sealed_token(
+    key: &LessSafeKey,
+    address: &str,
+    sealed: &str,
+) -> Result<String, String> {
     let problem = "Cannot decrypt the sharing token.";
     let mut bytes = hex::decode(sealed).map_err(|_| problem)?;
     let (nonce, encrypted) = bytes.split_at_mut_checked(NONCE_LEN).ok_or(problem)?;
@@ -384,9 +342,16 @@ pub fn config_dir(env: &DirEnv) -> Option<PathBuf> {
 }
 
 /// Reads and writes the config file. A store without a path keeps everything in memory.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ConfigStore {
     path: Option<PathBuf>,
+    secrets: Arc<dyn SecretStore>,
+}
+
+impl Default for ConfigStore {
+    fn default() -> Self {
+        Self::memory()
+    }
 }
 
 /// Outcome of loading [`AppConfig`] at startup.
@@ -399,20 +364,68 @@ pub struct LoadedConfig {
     pub block_saves: bool,
 }
 
+fn write_config_json(path: &Path, config: &AppConfig) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let json = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&tmp)
+        .map_err(|e| format!("Cannot write {}: {e}", tmp.display()))?;
+    file.write_all(json.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("Cannot write {}: {e}", tmp.display()))?;
+    drop(file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, path).map_err(|e| format!("Cannot save {}: {e}", path.display()))
+}
+
 impl ConfigStore {
     pub fn memory() -> Self {
-        Self { path: None }
+        Self {
+            path: None,
+            secrets: fd_keystore::memory_store(),
+        }
     }
 
     pub fn at(dir: &Path) -> Self {
         Self {
             path: Some(dir.join(CONFIG_FILE)),
+            secrets: fd_keystore::encrypted_file_store(dir.to_path_buf()),
+        }
+    }
+
+    pub fn at_with_secrets(dir: &Path, secrets: Arc<dyn SecretStore>) -> Self {
+        Self {
+            path: Some(dir.join(CONFIG_FILE)),
+            secrets,
         }
     }
 
     pub fn system() -> Self {
         match config_dir(&DirEnv::system()) {
-            Some(dir) => Self::at(&dir),
+            Some(dir) => Self {
+                path: Some(dir.join(CONFIG_FILE)),
+                secrets: fd_keystore::os_store(dir),
+            },
             None => Self::memory(),
         }
     }
@@ -421,12 +434,26 @@ impl ConfigStore {
         self.path.as_deref()
     }
 
+    pub fn secret_backend(&self) -> &'static str {
+        self.secrets.backend_name()
+    }
+
+    /// Removes all stored credentials for a server id from the secure store.
+    pub fn delete_server_secrets(&self, id: &str) {
+        let _ = self.secrets.delete(&server_token_key(id));
+        let _ = self.secrets.delete(&server_agent_token_key(id));
+        let _ = self.secrets.delete(&server_session_key(id));
+    }
+
     /// The saved config, or the default when the file is missing or damaged.
     pub fn load(&self) -> AppConfig {
         self.load_startup().config
     }
 
     /// Reads the saved config for startup without wiping servers on key or parse errors.
+    ///
+    /// Legacy plaintext or `sealed-share-v1:` tokens found in `config.json` are migrated into
+    /// [`SecretStore`] and scrubbed from `config.json` immediately.
     pub fn load_startup(&self) -> LoadedConfig {
         let Some(path) = &self.path else {
             return LoadedConfig {
@@ -472,20 +499,27 @@ impl ConfigStore {
                 };
             }
         };
+        let had_legacy_secrets = config.servers.iter().any(|s| {
+            !s.token.is_empty() || s.agent_token.as_deref().is_some_and(|tok| !tok.is_empty())
+        });
         let mut token_error = None;
+        let mut migration_failed = false;
+
+        // Step 1: decrypt any legacy `sealed-share-v1:` tokens still inside `config.json`.
         if config
             .servers
             .iter()
             .any(|s| s.token.starts_with(SEALED_SHARE))
         {
-            match credential_key(path, false) {
+            match legacy_credential_key(path) {
                 Ok(key) => {
                     for server in &mut config.servers {
                         if let Some(sealed) = server.token.strip_prefix(SEALED_SHARE) {
-                            match open_token(&key, &server.address, sealed) {
+                            match open_legacy_sealed_token(&key, &server.address, sealed) {
                                 Ok(token) => server.token = token,
                                 Err(err) => {
                                     server.token.clear();
+                                    migration_failed = true;
                                     if token_error.is_none() {
                                         token_error = Some(err);
                                     }
@@ -500,10 +534,76 @@ impl ConfigStore {
                             server.token.clear();
                         }
                     }
+                    migration_failed = true;
                     token_error = Some(err);
                 }
             }
         }
+
+        // Step 2: migrate legacy secrets to SecretStore and hydrate stored secrets.
+        for server in &mut config.servers {
+            let tok_key = server_token_key(&server.id);
+            if !server.token.is_empty() {
+                if let Err(err) = self.secrets.set(&tok_key, &server.token) {
+                    migration_failed = true;
+                    if token_error.is_none() {
+                        token_error = Some(err);
+                    }
+                }
+            } else {
+                match self.secrets.get(&tok_key) {
+                    Ok(Some(token)) => server.token = token,
+                    Ok(None) => {}
+                    Err(err) => {
+                        if token_error.is_none() {
+                            token_error = Some(err);
+                        }
+                    }
+                }
+            }
+
+            let agent_key = server_agent_token_key(&server.id);
+            let legacy_agent = server
+                .agent_token
+                .as_deref()
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned);
+            if let Some(agent_tok) = legacy_agent {
+                if let Err(err) = self.secrets.set(&agent_key, &agent_tok) {
+                    migration_failed = true;
+                    if token_error.is_none() {
+                        token_error = Some(err);
+                    }
+                }
+            } else {
+                match self.secrets.get(&agent_key) {
+                    Ok(Some(tok)) if !tok.is_empty() => server.agent_token = Some(tok),
+                    Ok(_) => server.agent_token = None,
+                    Err(err) => {
+                        if token_error.is_none() {
+                            token_error = Some(err);
+                        }
+                    }
+                }
+            }
+
+            let session_key = server_session_key(&server.id);
+            match self.secrets.get(&session_key) {
+                Ok(Some(cookie)) if !cookie.is_empty() => server.session_cookie = Some(cookie),
+                Ok(_) => server.session_cookie = None,
+                Err(err) => {
+                    if token_error.is_none() {
+                        token_error = Some(err);
+                    }
+                }
+            }
+        }
+
+        // Step 3: scrub legacy plaintext/sealed tokens from `config.json` once safely migrated.
+        if had_legacy_secrets && !migration_failed && token_error.is_none() {
+            let _ = write_config_json(path, &config);
+        }
+
         LoadedConfig {
             config,
             error: token_error,
@@ -531,12 +631,29 @@ impl ConfigStore {
             .iter()
             .any(|s| s.token.starts_with(SEALED_SHARE))
         {
-            let key = credential_key(path, false)?;
+            let key = legacy_credential_key(path)?;
             for server in &mut config.servers {
                 if let Some(sealed) = server.token.strip_prefix(SEALED_SHARE) {
-                    server.token = open_token(&key, &server.address, sealed)?;
+                    server.token = open_legacy_sealed_token(&key, &server.address, sealed)?;
                 }
             }
+        }
+        for server in &mut config.servers {
+            if server.token.is_empty()
+                && let Some(token) = self.secrets.get(&server_token_key(&server.id))?
+            {
+                server.token = token;
+            }
+            if server.agent_token.as_deref().is_none_or(str::is_empty) {
+                server.agent_token = self
+                    .secrets
+                    .get(&server_agent_token_key(&server.id))?
+                    .filter(|t| !t.is_empty());
+            }
+            server.session_cookie = self
+                .secrets
+                .get(&server_session_key(&server.id))?
+                .filter(|c| !c.is_empty());
         }
         Ok(config)
     }
@@ -546,23 +663,33 @@ impl ConfigStore {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)
-                .map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
-        }
-        let mut stored = config.clone();
-        if stored.servers.iter().any(|s| is_share_token(&s.token)) {
-            let key = credential_key(path, true)?;
-            for server in &mut stored.servers {
-                if is_share_token(&server.token) {
-                    server.token = seal_token(&key, &server.address, &server.token)?;
+        for server in &config.servers {
+            let tok_key = server_token_key(&server.id);
+            if server.token.is_empty() {
+                // Best-effort delete: do not wipe encrypted store or fail non-secret saves
+                // when the encryption key was deleted externally.
+                let _ = self.secrets.delete(&tok_key);
+            } else {
+                self.secrets.set(&tok_key, &server.token)?;
+            }
+
+            let agent_key = server_agent_token_key(&server.id);
+            match server.agent_token.as_deref().filter(|t| !t.is_empty()) {
+                Some(agent_tok) => self.secrets.set(&agent_key, agent_tok)?,
+                None => {
+                    let _ = self.secrets.delete(&agent_key);
+                }
+            }
+
+            let session_key = server_session_key(&server.id);
+            match server.session_cookie.as_deref().filter(|c| !c.is_empty()) {
+                Some(cookie) => self.secrets.set(&session_key, cookie)?,
+                None => {
+                    let _ = self.secrets.delete(&session_key);
                 }
             }
         }
-        let json = serde_json::to_string_pretty(&stored).map_err(|e| e.to_string())?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, json).map_err(|e| format!("Cannot write {}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, path).map_err(|e| format!("Cannot save {}: {e}", path.display()))
+        write_config_json(path, config)
     }
 }
 
@@ -638,6 +765,7 @@ mod tests {
                 address: "https://office.example.com:8080".into(),
                 token: "secret".into(),
                 agent_token: None,
+                session_cookie: None,
                 share_local: true,
                 share_port: None,
             }],

@@ -34,6 +34,7 @@ fn server(id: &str, token: Option<&str>, share: bool) -> ServerConfig {
         address: format!("https://{id}.example.com"),
         token: String::new(),
         agent_token: token.map(str::to_owned),
+        session_cookie: None,
         share_local: share,
         share_port: None,
     }

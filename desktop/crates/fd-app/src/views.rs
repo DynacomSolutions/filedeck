@@ -9,7 +9,9 @@ use crate::format::fmt_date;
 use crate::icons::{self, glyph};
 use crate::mobile::StorageAccess;
 use crate::side_panel::{MIN_WIDE_PANEL_WIDTH, narrow_side_panel, pane, pane_separator};
-use crate::state::{AppState, Conn, Pane, SettingsSection, SharingState, SortKey, Source, Tab};
+use crate::state::{
+    AppState, AuthStatus, Conn, Pane, SettingsSection, SharingState, SortKey, Source, Tab,
+};
 use crate::theme;
 use crate::theme::{
     BODY, CELL, CELL_BOLD, COLUMN, H2, Palette, RADIUS_BTN, ROW_H, SMALL, TABLE_HEAD_H, TOUCH,
@@ -359,6 +361,14 @@ fn list_failure(c: &Tcx, p: &Palette) -> Option<El> {
                 p,
             )
             .on_press(act(c.tid, |s: &mut AppState| s.open_app_storage())),
+        );
+    } else if let Some(Source::Server(sid)) = &v.source
+        && c.s.server_needs_sign_in(sid)
+    {
+        let sid = sid.clone();
+        note = note.child(
+            button(&c.k("btn-list-signin"), "Sign in", Kind::Primary, p)
+                .on_press(act(c.tid, move |s: &mut AppState| s.open_sign_in(&sid))),
         );
     } else if cfg!(target_os = "android") && v.source == Some(Source::Local) {
         note = note.child(muted(
@@ -762,8 +772,12 @@ fn server_card(c: &Tcx, p: &Palette, server: &crate::config::ServerConfig) -> El
     let id = server.id.clone();
     let id_remove = server.id.clone();
     let id_share = server.id.clone();
+    let id_auth = server.id.clone();
+    let id_cleanup = server.id.clone();
     let share = server.share_local;
     let confirming = s.confirm_remove.as_deref() == Some(server.id.as_str());
+    let auth = s.server_auth(&server.id);
+    let view_as = s.server_view_as(&server.id);
     let mut card = card(p).key(c.k(&format!("server-{}", server.id))).child(
         row()
             .w_full()
@@ -799,45 +813,201 @@ fn server_card(c: &Tcx, p: &Palette, server: &crate::config::ServerConfig) -> El
             .child(share_status(c, p, server));
     }
     card = card.child(share_button(c, p, &server.id, None));
-    card = card.child(
-        row()
+    // Account sign-in status & visibility-only View-as controls (D05, W03).
+    {
+        let mut auth_row = row()
+            .key(c.k(&format!("server-auth-{}", server.id)))
             .w_full()
             .min_w(0.0)
             .gap(8.0)
-            .wrap()
-            .child(
-                icon_button(
-                    &c.k(&format!("btn-open-{}", server.id)),
-                    if matches!(conn, Conn::Connected) {
-                        "Reconnect"
-                    } else {
-                        "Connect"
-                    },
-                    Some(&icons::REFRESH),
-                    Kind::Primary,
+            .items_center()
+            .flex_wrap();
+        match auth.map(|a| &a.status) {
+            Some(AuthStatus::SignedIn(me)) => {
+                let who = match me.display_name() {
+                    Some(u) if me.admin => format!("Signed in: {u} (admin)"),
+                    Some(u) => format!("Signed in: {u}"),
+                    None if me.admin => "Signed in (admin)".to_owned(),
+                    None => "Signed in".to_owned(),
+                };
+                let sid_out = id_auth.clone();
+                auth_row = auth_row.child(pill(&who, p.ok, p)).child(
+                    button(
+                        &c.k(&format!("btn-signout-{}", server.id)),
+                        "Sign out",
+                        Kind::Secondary,
+                        p,
+                    )
+                    .on_press(act(c.tid, move |s: &mut AppState| s.sign_out(&sid_out))),
+                );
+                if me.can_view_as() {
+                    let sid_pick = id_auth.clone();
+                    auth_row = auth_row.child(
+                        button(
+                            &c.k(&format!("btn-view-as-{}", server.id)),
+                            if view_as.is_some() {
+                                "Change View-as…"
+                            } else {
+                                "View as…"
+                            },
+                            Kind::Secondary,
+                            p,
+                        )
+                        .on_press(act(c.tid, move |s: &mut AppState| {
+                            s.toggle_view_as_picker(&sid_pick)
+                        })),
+                    );
+                    if let Some(target) = view_as {
+                        let sid_exit = id_auth.clone();
+                        auth_row = auth_row
+                            .child(pill(
+                                &format!("Viewing as {}", target.label()),
+                                p.accent_text,
+                                p,
+                            ))
+                            .child(
+                                button(
+                                    &c.k(&format!("btn-exit-view-as-{}", server.id)),
+                                    "Exit View-as",
+                                    Kind::Secondary,
+                                    p,
+                                )
+                                .on_press(act(c.tid, move |s: &mut AppState| {
+                                    s.exit_view_as(&sid_exit)
+                                })),
+                            );
+                    }
+                }
+            }
+            Some(AuthStatus::SignedOut) => {
+                let sid_in = id_auth.clone();
+                auth_row = auth_row.child(pill("Sign-in required", p.danger, p)).child(
+                    button(
+                        &c.k(&format!("btn-signin-{}", server.id)),
+                        "Sign in",
+                        Kind::Primary,
+                        p,
+                    )
+                    .on_press(act(c.tid, move |s: &mut AppState| s.open_sign_in(&sid_in))),
+                );
+            }
+            Some(AuthStatus::AuthOff) => {
+                auth_row = auth_row.child(muted("Account sign-in is disabled on this server.", p));
+            }
+            Some(AuthStatus::Unknown) | Some(AuthStatus::Error(_)) | None => {
+                let sid_in = id_auth.clone();
+                auth_row = auth_row.child(
+                    button(
+                        &c.k(&format!("btn-signin-{}", server.id)),
+                        "Sign in",
+                        Kind::Secondary,
+                        p,
+                    )
+                    .on_press(act(c.tid, move |s: &mut AppState| s.open_sign_in(&sid_in))),
+                );
+            }
+        }
+        card = card.child(auth_row);
+        if let Some(a) = auth.filter(|a| a.is_admin() && a.view_as_picker_open) {
+            let mut picker = col()
+                .key(c.k(&format!("view-as-picker-{}", server.id)))
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .padding(10.0)
+                .radius(RADIUS_BTN)
+                .fill(p.surface2)
+                .border(1.0, p.border)
+                .child(para(
+                    "View as another account (visibility only)",
+                    CELL_BOLD,
+                    p.fg,
+                ))
+                .child(muted(
+                    "See which nodes and folders an account can view. File content previews, \
+                     downloads, edits, and cleanup stay disabled.",
                     p,
-                )
-                .on_press(act(c.tid, move |s: &mut AppState| {
-                    s.fetch_server_nodes(&id)
-                })),
-            )
-            .child(
-                icon_button(
-                    &c.k(&format!("btn-remove-{}", server.id)),
-                    if confirming {
-                        "Confirm remove"
-                    } else {
-                        "Remove"
-                    },
-                    Some(&icons::TRASH),
-                    Kind::Danger,
-                    p,
-                )
-                .on_press(act(c.tid, move |s: &mut AppState| {
-                    s.remove_server(&id_remove)
-                })),
-            ),
+                ));
+            if a.loading_accounts {
+                picker = picker.child(muted("Loading accounts…", p));
+            } else if let Some(err) = &a.accounts_error {
+                picker = picker.child(para(err.as_str(), SMALL, p.danger));
+            } else if let Some(accounts) = &a.admin_accounts {
+                let mut opts = row().w_full().min_w(0.0).gap(6.0).flex_wrap();
+                let targets = accounts.view_as_targets();
+                for target in &targets {
+                    let sid = server.id.clone();
+                    let chosen = target.clone();
+                    let label = target.label();
+                    opts = opts.child(
+                        button(
+                            &c.k(&format!("view-as-opt-{}-{}", target.kind, target.name)),
+                            &label,
+                            Kind::Secondary,
+                            p,
+                        )
+                        .on_press(act(c.tid, move |s: &mut AppState| {
+                            s.start_view_as(&sid, chosen.clone())
+                        })),
+                    );
+                }
+                if !targets.is_empty() {
+                    picker = picker.child(opts);
+                } else {
+                    picker = picker.child(muted("No other accounts found on this server.", p));
+                }
+            }
+            card = card.child(picker);
+        }
+    }
+    let mut actions_row = row().w_full().min_w(0.0).gap(8.0).flex_wrap().child(
+        icon_button(
+            &c.k(&format!("btn-open-{}", server.id)),
+            if matches!(conn, Conn::Connected) {
+                "Reconnect"
+            } else {
+                "Connect"
+            },
+            Some(&icons::REFRESH),
+            Kind::Primary,
+            p,
+        )
+        .on_press(act(c.tid, move |s: &mut AppState| {
+            s.fetch_server_nodes(&id);
+            s.fetch_server_auth(&id);
+        })),
     );
+    if matches!(conn, Conn::Connected) && view_as.is_none() {
+        actions_row = actions_row.child(
+            icon_button(
+                &c.k(&format!("btn-server-cleanup-{}", server.id)),
+                "Cleanup",
+                Some(&icons::TRASH),
+                Kind::Secondary,
+                p,
+            )
+            .on_press(act(c.tid, move |s: &mut AppState| {
+                s.open_server_cleanup(&id_cleanup, None)
+            })),
+        );
+    }
+    actions_row = actions_row.child(
+        icon_button(
+            &c.k(&format!("btn-remove-{}", server.id)),
+            if confirming {
+                "Confirm remove"
+            } else {
+                "Remove"
+            },
+            Some(&icons::TRASH),
+            Kind::Danger,
+            p,
+        )
+        .on_press(act(c.tid, move |s: &mut AppState| {
+            s.remove_server(&id_remove)
+        })),
+    );
+    card = card.child(actions_row);
     if let Some(live) = live.filter(|l| l.conn == Conn::Connected) {
         card = card.child(section_label("Nodes", p));
         if live.nodes.is_empty() {
@@ -1379,23 +1549,188 @@ fn pressure(c: &Tcx, p: &Palette) -> El {
 fn cleanup(c: &Tcx, p: &Palette) -> El {
     let v = c.v;
     let local = v.source == Some(Source::Local);
-    let mut list = col().w_full().gap(8.0).child(muted(
+    if c.s.is_source_view_as(&v.source) {
+        let mut blocked = card(p)
+            .key(c.k("cleanup-view-as-blocked"))
+            .child(para("Cleanup is disabled in View-as mode", H2, p.fg))
+            .child(muted(
+                "View-as is visibility only. Exit View-as to inspect cleanup candidates or move \
+                 files to trash.",
+                p,
+            ));
+        if let Some(Source::Server(sid)) = &v.source {
+            let sid = sid.clone();
+            blocked = blocked.child(
+                button(
+                    &c.k("btn-cleanup-exit-view-as"),
+                    "Exit View-as",
+                    Kind::Secondary,
+                    p,
+                )
+                .on_press(act(c.tid, move |s: &mut AppState| s.exit_view_as(&sid))),
+            );
+        }
+        return blocked;
+    }
+    if let Some(Source::Server(sid)) = &v.source
+        && c.s.server_needs_sign_in(sid)
+    {
+        let sid = sid.clone();
+        return card(p)
+            .key(c.k("cleanup-signin-required"))
+            .child(para("Sign-in required", H2, p.fg))
+            .child(muted(
+                "Sign in to inspect server-side cleanup candidates and queue trash jobs.",
+                p,
+            ))
+            .child(
+                button(&c.k("btn-cleanup-signin"), "Sign in", Kind::Primary, p)
+                    .on_press(act(c.tid, move |s: &mut AppState| s.open_sign_in(&sid))),
+            );
+    }
+    let mut list = col().w_full().min_w(0.0).gap(8.0).child(muted(
         if local {
             "Nothing is deleted directly. Approved items move to the FileDeck trash on this \
              device, and they are deleted after 7 days. Empty the trash to free the space now."
         } else {
-            "Nothing is deleted directly. Approved items move to FileDeck trash."
+            "Nothing is deleted directly. Approved items move to FileDeck trash on the selected \
+             node via a reversible server trash job."
         },
         p,
     ));
+    if !local && !v.nodes.is_empty() {
+        let mut nodes_row = row()
+            .key(c.k("cleanup-nodes"))
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .items_center()
+            .flex_wrap()
+            .child(section_label("Node", p));
+        for node in &v.nodes {
+            let selected = v.selected_node.as_deref() == Some(node.name.as_str());
+            let name = node.name.clone();
+            nodes_row = nodes_row.child(
+                row()
+                    .key(c.k(&format!("cleanup-node-{}", node.name)))
+                    .role("button")
+                    .label(&node.name)
+                    .min_w(0.0)
+                    .shrink()
+                    .min_h(34.0)
+                    .px(12.0)
+                    .py(6.0)
+                    .gap(6.0)
+                    .items_center()
+                    .radius(RADIUS_BTN)
+                    .fill(if selected { p.accent_tint } else { p.surface2 })
+                    .border(1.0, if selected { p.accent_line } else { p.border })
+                    .on_press(act(c.tid, move |s: &mut AppState| {
+                        s.select_cleanup_node(name.clone())
+                    }))
+                    .child(dot(if node.online { p.ok } else { p.danger }))
+                    .child(
+                        para(
+                            &node.name,
+                            CELL_BOLD,
+                            if selected { p.accent_text } else { p.fg },
+                        )
+                        .shrink(),
+                    ),
+            );
+        }
+        list = list.child(nodes_row);
+    }
+    if let Some(err) = &v.cleanup_error {
+        list = list.child(card(p).key(c.k("cleanup-error")).child(para(
+            err.as_str(),
+            SMALL,
+            p.danger,
+        )));
+    }
+    if let Some(job) = &v.cleanup_job {
+        let state_color = match job.state.as_str() {
+            "completed" | "done" => p.ok,
+            "failed" | "error" => p.danger,
+            _ => p.accent_text,
+        };
+        let mut detail = format!("Job {} · {}", job.id, job.state);
+        if job.counts.total > 0 {
+            detail.push_str(&format!(
+                " · {}/{} items",
+                job.counts.done, job.counts.total
+            ));
+        }
+        if job.progress.bytes > 0 {
+            detail.push_str(&format!(" · {}", format_bytes(job.progress.bytes)));
+        }
+        if job.counts.failed > 0 {
+            detail.push_str(&format!(" · {} failed", job.counts.failed));
+        }
+        let mut job_card = card(p).key(c.k("cleanup-job-status")).child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .items_center()
+                .flex_wrap()
+                .child(para(detail, SMALL, p.fg).grow(1.0).shrink())
+                .child(pill(&job.state, state_color, p)),
+        );
+        if let Some(err) = &job.error {
+            job_card = job_card.child(para(err.as_str(), SMALL, p.danger));
+        }
+        list = list.child(job_card);
+    }
     let trash = v
         .cleanup
         .iter()
         .find(|g| g.id == crate::local_fs::TRASH_GROUP);
-    if v.cleanup
+    let candidate_groups: Vec<_> = v
+        .cleanup
         .iter()
-        .all(|g| g.id == crate::local_fs::TRASH_GROUP)
-    {
+        .filter(|g| g.id != crate::local_fs::TRASH_GROUP)
+        .collect();
+    let total_reclaimable: u64 = candidate_groups.iter().map(|g| g.total_bytes).sum();
+    let selected_bytes: u64 = candidate_groups
+        .iter()
+        .flat_map(|g| g.items.iter())
+        .filter(|i| v.selected_cleanup.contains(&i.path))
+        .map(|i| i.bytes)
+        .sum();
+    let picked = v.selected_cleanup.len();
+    if !candidate_groups.is_empty() {
+        let mut summary = row()
+            .key(c.k("cleanup-summary"))
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .items_center()
+            .flex_wrap()
+            .child(
+                para(
+                    format!(
+                        "{} categories · {} reclaimable · {} selected ({})",
+                        candidate_groups.len(),
+                        format_bytes(total_reclaimable),
+                        picked,
+                        format_bytes(selected_bytes),
+                    ),
+                    SMALL,
+                    p.muted,
+                )
+                .grow(1.0)
+                .shrink(),
+            );
+        if picked > 0 {
+            summary = summary.child(
+                button(&c.k("btn-cleanup-clear"), "Clear", Kind::Secondary, p)
+                    .on_press(act(c.tid, |s: &mut AppState| s.clear_cleanup_selection())),
+            );
+        }
+        list = list.child(summary);
+    }
+    if candidate_groups.is_empty() {
         list = list.child(para(
             if v.loading.cleanup {
                 "Loading…"
@@ -1406,21 +1741,50 @@ fn cleanup(c: &Tcx, p: &Palette) -> El {
             p.muted,
         ));
     }
-    for group in v
-        .cleanup
-        .iter()
-        .filter(|g| g.id != crate::local_fs::TRASH_GROUP)
-    {
-        list = list.child(para(
-            format!(
-                "{} ({}) - {}",
-                group.category,
-                format_bytes(group.total_bytes),
-                group.reason
-            ),
-            BODY,
-            p.fg,
-        ));
+    for group in candidate_groups {
+        let group_id = group.id.clone();
+        let all_in_group = !group.items.is_empty()
+            && group
+                .items
+                .iter()
+                .all(|i| v.selected_cleanup.contains(&i.path));
+        list = list.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .items_center()
+                .flex_wrap()
+                .child(
+                    para(
+                        format!(
+                            "{} ({}) - {}",
+                            group.category,
+                            format_bytes(group.total_bytes),
+                            group.reason
+                        ),
+                        BODY,
+                        p.fg,
+                    )
+                    .grow(1.0)
+                    .shrink(),
+                )
+                .child(
+                    button(
+                        &c.k(&format!("cleanup-group-{}", group.id)),
+                        if all_in_group {
+                            "Clear group"
+                        } else {
+                            "Select all"
+                        },
+                        Kind::Secondary,
+                        p,
+                    )
+                    .on_press(act(c.tid, move |s: &mut AppState| {
+                        s.toggle_cleanup_group(&group_id)
+                    })),
+                ),
+        );
         for item in &group.items {
             let checked = v.selected_cleanup.contains(&item.path);
             let path = item.path.clone();
@@ -1455,7 +1819,6 @@ fn cleanup(c: &Tcx, p: &Palette) -> El {
             );
         }
     }
-    let picked = v.selected_cleanup.len();
     let mut move_btn = el()
         .key(c.k("btn-approve-trash"))
         .role("button")
@@ -1491,9 +1854,46 @@ fn cleanup(c: &Tcx, p: &Palette) -> El {
                 ),
         );
     if picked > 0 {
-        move_btn = move_btn.on_press(act(c.tid, |s: &mut AppState| s.approve_selected_cleanup()));
+        move_btn = move_btn.on_press(act(c.tid, |s: &mut AppState| s.request_cleanup_confirm()));
     }
     list = list.child(move_btn);
+    if v.cleanup_confirm_open && picked > 0 {
+        list = list.child(
+            card(p)
+                .key(c.k("cleanup-confirm-box"))
+                .child(para(
+                    format!(
+                        "Move {picked} {} ({}) to FileDeck trash?",
+                        if picked == 1 { "item" } else { "items" },
+                        format_bytes(selected_bytes),
+                    ),
+                    BODY,
+                    p.fg,
+                ))
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .flex_wrap()
+                        .child(
+                            button(&c.k("btn-cancel-trash"), "Cancel", Kind::Secondary, p)
+                                .on_press(act(c.tid, |s: &mut AppState| {
+                                    s.cancel_cleanup_confirm()
+                                })),
+                        )
+                        .child(
+                            button(
+                                &c.k("btn-confirm-trash"),
+                                "Confirm move to trash",
+                                Kind::Danger,
+                                p,
+                            )
+                            .on_press(act(c.tid, |s: &mut AppState| s.confirm_cleanup_trash())),
+                        ),
+                ),
+        );
+    }
     if let Some(g) = trash.filter(|_| local) {
         let items: u64 = g.items.iter().map(|i| i.links).sum();
         list = list

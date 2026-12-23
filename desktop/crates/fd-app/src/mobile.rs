@@ -57,6 +57,18 @@ impl AppState {
     /// One press of the system Back button. Closes open panels before navigating.
     /// Returns false at the top of Browse so the system can leave the app.
     pub fn back(&mut self) -> bool {
+        if self.pending_http_confirm.is_some() {
+            self.cancel_http_warning();
+            return true;
+        }
+        if self.sign_in_server.is_some() {
+            self.cancel_sign_in();
+            return true;
+        }
+        if self.cur().cleanup_confirm_open {
+            self.cancel_cleanup_confirm();
+            return true;
+        }
         if self.drawer_open {
             self.drawer_open = false;
             return true;
@@ -116,6 +128,10 @@ impl AppState {
         self.panel_menu.hash(&mut h);
         self.compare.hash(&mut h);
         self.drag.is_some().hash(&mut h);
+        self.sign_in_server.is_some().hash(&mut h);
+        self.pending_http_confirm.is_some().hash(&mut h);
+        self.active_view_as().is_some().hash(&mut h);
+        self.cur().cleanup_confirm_open.hash(&mut h);
         self.cur().current_path.hash(&mut h);
         h.finish()
     }

@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 use fd_client::share_link::{SHARE_INACTIVE, ShareLink};
 use fd_client::{
     Backend, CleanupGroup, ClientError, DiskHistory, DiskPressureSnapshot, DuEntry, FsEntry,
-    MockBackend, MountInfo, NodeInfo, ServerClient,
+    MockBackend, MountInfo, NodeInfo, OpsJobCounts, OpsJobProgress, OpsJobStatus, ServerClient,
+    ViewAsTarget, is_insecure_remote_http,
 };
 use rune::{TextEdit, Waker};
 
@@ -34,9 +35,11 @@ use crate::sharing::{self, ShareHost, ShareRun, ShareSpec, SharingLock, SharingS
 use crate::worker::{Job, Jobs, Payload, Request, Response, Ticket};
 use crate::workspace::{DropTarget, Dropped, Geometry, PanelId, Side, TabId, Workspace};
 
+mod auth;
 mod share_links;
 mod shell;
 mod side_panel;
+pub use auth::{AuthStatus, PendingHttpAction, ServerAuthState};
 pub use shell::{Pane, PanelMenu, SortKey, ThemeMode};
 pub use side_panel::{
     DecodedPreview, HEX_DUMP_MAX_BYTES, LoadState, PREVIEW_IMAGE_MAX_BYTES, PREVIEW_TEXT_MAX_BYTES,
@@ -177,12 +180,15 @@ pub enum Conn {
 pub struct Endpoint {
     pub address: String,
     pub token: Option<String>,
+    pub session_cookie: Option<String>,
+    pub view_as: Option<String>,
 }
 
 impl std::fmt::Debug for Endpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Endpoint")
             .field("address", &self.address)
+            .field("view_as", &self.view_as)
             .finish_non_exhaustive()
     }
 }
@@ -191,7 +197,14 @@ impl std::fmt::Debug for Endpoint {
 pub type Connector = Arc<dyn Fn(&Endpoint) -> Arc<dyn Backend> + Send + Sync>;
 
 pub fn live_connector() -> Connector {
-    Arc::new(|e: &Endpoint| Arc::new(ServerClient::new(e.address.clone(), e.token.clone())))
+    Arc::new(|e: &Endpoint| {
+        Arc::new(ServerClient::with_auth(
+            e.address.clone(),
+            e.token.clone(),
+            e.session_cookie.clone(),
+            e.view_as.clone(),
+        ))
+    })
 }
 
 pub fn mock_connector() -> Connector {
@@ -224,6 +237,14 @@ pub struct ViewData {
     pub pressure: Option<DiskPressureSnapshot>,
     pub cleanup: Vec<CleanupGroup>,
     pub selected_cleanup: BTreeSet<String>,
+    /// Error shown inside the Cleanup view when loading or submitting fails.
+    pub cleanup_error: Option<String>,
+    /// Confirmation banner/dialog open before moving selected cleanup items to trash.
+    pub cleanup_confirm_open: bool,
+    /// Latest server-side cleanup trash job status, polled while live.
+    pub cleanup_job: Option<OpsJobStatus>,
+    pub(crate) cleanup_job_poll_at: Option<Instant>,
+    pub(crate) cleanup_job_poll_in_flight: bool,
     /// The disks of this device or the selected server node.
     pub mounts: Vec<MountInfo>,
     pub disk_history_mount: Option<String>,
@@ -321,6 +342,11 @@ impl Default for ViewData {
             pressure: None,
             cleanup: Vec::new(),
             selected_cleanup: BTreeSet::new(),
+            cleanup_error: None,
+            cleanup_confirm_open: false,
+            cleanup_job: None,
+            cleanup_job_poll_at: None,
+            cleanup_job_poll_in_flight: false,
             mounts: Vec::new(),
             disk_history_mount: None,
             disk_history: None,
@@ -367,6 +393,11 @@ impl ViewData {
         self.pressure = None;
         self.cleanup.clear();
         self.selected_cleanup.clear();
+        self.cleanup_error = None;
+        self.cleanup_confirm_open = false;
+        self.cleanup_job = None;
+        self.cleanup_job_poll_at = None;
+        self.cleanup_job_poll_in_flight = false;
         self.mounts.clear();
         self.disk_history_mount = None;
         self.disk_history = None;
@@ -510,6 +541,16 @@ pub struct AppState {
 
     /// The connection and the nodes of every saved server, for the sidebar.
     pub servers_live: BTreeMap<String, ServerLive>,
+    /// Per-server account auth and visibility-only View-as state.
+    pub servers_auth: BTreeMap<String, ServerAuthState>,
+    /// Server id currently open in the account sign-in dialog, if any.
+    pub sign_in_server: Option<String>,
+    pub sign_in_user: TextEdit,
+    pub sign_in_pass: TextEdit,
+    pub sign_in_busy: bool,
+    pub sign_in_error: Option<String>,
+    /// Credential action awaiting explicit user confirmation for non-localhost `http://`.
+    pub pending_http_confirm: Option<PendingHttpAction>,
     /// The folder where "This Device" opens: the home folder, or the shared storage on a phone.
     pub local_home: String,
     /// The disks of this device, read at start, for the usage bar of the sidebar.
@@ -569,6 +610,7 @@ enum SharingRole {
 /// How often the Storage view asks the server again, as the web `storageRefreshMs`.
 pub(crate) const STORAGE_EVERY: Duration = Duration::from_secs(60);
 pub(crate) const OTHERS_EVERY: Duration = Duration::from_millis(500);
+pub(crate) const CLEANUP_JOB_POLL_INTERVAL: Duration = Duration::from_millis(400);
 
 /// The state of the sharing pill of this device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -666,6 +708,13 @@ impl AppState {
             ios_share_copy: None,
             confirm_remove: None,
             servers_live: BTreeMap::new(),
+            servers_auth: BTreeMap::new(),
+            sign_in_server: None,
+            sign_in_user: TextEdit::new(""),
+            sign_in_pass: TextEdit::new(""),
+            sign_in_busy: false,
+            sign_in_error: None,
+            pending_http_confirm: None,
             local_home: local::default_shared_path(),
             device_mounts: Vec::new(),
             quick_roots: Vec::new(),
@@ -688,6 +737,7 @@ impl AppState {
             .collect::<Vec<_>>()
         {
             s.fetch_server_nodes(&id);
+            s.fetch_server_auth(&id);
         }
         s
     }
@@ -777,10 +827,12 @@ impl AppState {
             address: "https://demo.example.com:8080".to_owned(),
             token: String::new(),
             agent_token: None,
+            session_cookie: None,
             share_local: false,
             share_port: None,
         });
         s.fetch_server_nodes("server-1");
+        s.fetch_server_auth("server-1");
         s.select_server("server-1");
         s
     }
@@ -919,7 +971,9 @@ impl AppState {
     pub fn pump(&mut self) -> bool {
         let mut changed = self.refresh_sharing();
         changed |= self.poll_others();
-        self.poll_size_jobs(Instant::now());
+        let now = Instant::now();
+        self.poll_size_jobs(now);
+        self.poll_cleanup_jobs(now);
         while let Some(resp) = self.jobs.try_next() {
             self.apply(resp);
             changed = true;
@@ -1001,6 +1055,22 @@ impl AppState {
                 self.apply_server_nodes(&id, r);
                 return;
             }
+            Payload::AuthMe(id, r) => {
+                self.apply_auth_me(&id, r);
+                return;
+            }
+            Payload::Login(id, r) => {
+                self.apply_login(&id, r);
+                return;
+            }
+            Payload::Logout(id, r) => {
+                self.apply_logout(&id, r);
+                return;
+            }
+            Payload::AdminAccounts(id, r) => {
+                self.apply_admin_accounts(&id, r);
+                return;
+            }
             Payload::Groups(server, node, request_id, r) => {
                 let st = &mut self.storage;
                 if request_id != st.request_id
@@ -1010,13 +1080,20 @@ impl AppState {
                     return;
                 }
                 st.loading = false;
+                let mut unauthorized = false;
                 match r {
                     Ok(g) => {
                         st.result = Some(g);
                         st.error = None;
                         st.loaded_for = Some(node);
                     }
-                    Err(e) => st.error = Some(crate::storage_view::groups_failure_text(&e)),
+                    Err(e) => {
+                        unauthorized = e.is_unauthorized();
+                        st.error = Some(crate::storage_view::groups_failure_text(&e));
+                    }
+                }
+                if unauthorized {
+                    self.mark_server_unauthorized(&server);
                 }
                 return;
             }
@@ -1033,6 +1110,10 @@ impl AppState {
             }
             other => payload = other,
         }
+        let view_server_id = match self.views.get(&view).and_then(|v| v.source.as_ref()) {
+            Some(Source::Server(id)) => Some(id.clone()),
+            _ => None,
+        };
         let Some(v) = self.views.get_mut(&view) else {
             // the tab is gone: its answer has nowhere to go
             return;
@@ -1042,6 +1123,10 @@ impl AppState {
         }
         match payload {
             Payload::ServerNodes(..)
+            | Payload::AuthMe(..)
+            | Payload::Login(..)
+            | Payload::Logout(..)
+            | Payload::AdminAccounts(..)
             | Payload::Groups(..)
             | Payload::DeviceMounts(_)
             | Payload::ScanQr(..)
@@ -1120,9 +1205,17 @@ impl AppState {
                         self.ensure_loaded_in(view);
                     }
                     Err(e) => {
+                        let unauthorized = e.is_unauthorized();
                         v.conn = Conn::Failed(e.to_string());
-                        self.status_message = "Could not reach the server".to_owned();
+                        self.status_message = if unauthorized {
+                            "Sign-in required".to_owned()
+                        } else {
+                            "Could not reach the server".to_owned()
+                        };
                         self.last_error = Some(fail_text("Server", &e));
+                        if unauthorized && let Some(id) = view_server_id {
+                            self.mark_server_unauthorized(&id);
+                        }
                     }
                 }
             }
@@ -1138,9 +1231,13 @@ impl AppState {
                         v.loaded.list = true;
                     }
                     Err(e) => {
+                        let unauthorized = e.is_unauthorized();
                         v.entries.clear();
                         v.list_error = Some(e.to_string());
                         self.last_error = Some(fail_text("Folder", &e));
+                        if unauthorized && let Some(id) = view_server_id {
+                            self.mark_server_unauthorized(&id);
+                        }
                     }
                 }
             }
@@ -1188,19 +1285,46 @@ impl AppState {
                 match r {
                     Ok(c) => {
                         v.cleanup = c;
+                        v.cleanup_error = None;
                         v.loaded.cleanup = true;
                     }
-                    Err(e) => self.last_error = Some(fail_text("Cleanup", &e)),
+                    Err(e) => {
+                        let unauthorized = e.is_unauthorized();
+                        v.cleanup_error = Some(e.to_string());
+                        self.last_error = Some(fail_text("Cleanup", &e));
+                        if unauthorized && let Some(id) = view_server_id {
+                            self.mark_server_unauthorized(&id);
+                        }
+                    }
                 }
             }
-            Payload::Approve(_, paths, r) => {
+            Payload::Approve(_ticket, paths, r) => {
                 let local = v.backend.as_ref().is_some_and(|b| b.is_local());
                 // the list is read again after a failure too: items that did move are gone
                 v.selected_cleanup.clear();
+                v.cleanup_confirm_open = false;
                 v.loaded.cleanup = false;
                 v.loaded.pressure &= !local;
                 match r {
                     Ok(resp) => {
+                        v.cleanup_error = None;
+                        if !local {
+                            let live = matches!(resp.state.as_str(), "queued" | "running");
+                            v.cleanup_job = Some(OpsJobStatus {
+                                id: resp.id.clone(),
+                                op: "trash".to_owned(),
+                                state: resp.state.clone(),
+                                counts: OpsJobCounts {
+                                    total: paths.len() as u64,
+                                    ..OpsJobCounts::default()
+                                },
+                                progress: OpsJobProgress::default(),
+                                error: None,
+                            });
+                            v.cleanup_job_poll_in_flight = false;
+                            v.cleanup_job_poll_at =
+                                live.then(|| Instant::now() + CLEANUP_JOB_POLL_INTERVAL);
+                        }
                         self.status_message = format!(
                             "Queued trash job {} for {} items ({})",
                             resp.id,
@@ -1209,12 +1333,51 @@ impl AppState {
                         );
                         self.last_error = None;
                     }
-                    Err(e) => self.last_error = Some(fail_text("Trash job", &e)),
+                    Err(e) => {
+                        let unauthorized = e.is_unauthorized();
+                        v.cleanup_error = Some(e.to_string());
+                        self.last_error = Some(fail_text("Trash job", &e));
+                        if unauthorized && let Some(id) = view_server_id {
+                            self.mark_server_unauthorized(&id);
+                        }
+                    }
                 }
                 self.ensure_loaded_in(view);
                 if local {
                     // the disk now has more room
                     self.fetch_device_mounts();
+                }
+            }
+            Payload::CleanupJob(t, r) => {
+                if t.generation != v.generation
+                    || v.selected_node.as_deref() != Some(t.node.as_str())
+                {
+                    return;
+                }
+                v.cleanup_job_poll_in_flight = false;
+                match r {
+                    Ok(job) => {
+                        let live = job.is_live();
+                        let state = job.state.clone();
+                        let err_msg = job.error.clone();
+                        v.cleanup_job = Some(job);
+                        if live {
+                            v.cleanup_job_poll_at =
+                                Some(Instant::now() + CLEANUP_JOB_POLL_INTERVAL);
+                        } else {
+                            v.cleanup_job_poll_at = None;
+                            if let Some(err) = err_msg {
+                                v.cleanup_error = Some(err);
+                            }
+                            self.status_message = format!("Trash job {state}");
+                            v.loaded.cleanup = false;
+                            self.ensure_loaded_in(view);
+                        }
+                    }
+                    Err(e) => {
+                        v.cleanup_job_poll_at = None;
+                        v.cleanup_error = Some(e.to_string());
+                    }
                 }
             }
         }
@@ -1251,9 +1414,22 @@ impl AppState {
         let Some(ticket) = self.ticket(tab) else {
             return;
         };
+        let view_as = self
+            .views
+            .get(&tab)
+            .is_some_and(|v| self.is_source_view_as(&v.source));
         let Some(v) = self.views.get_mut(&tab) else {
             return;
         };
+        if kind == Tab::Cleanup && view_as {
+            v.cleanup.clear();
+            v.selected_cleanup.clear();
+            v.cleanup_error = None;
+            v.cleanup_confirm_open = false;
+            v.loaded.cleanup = true;
+            v.loading.cleanup = false;
+            return;
+        }
         let Some(backend) = v.backend.clone() else {
             return;
         };
@@ -1401,6 +1577,7 @@ impl AppState {
                     .collect::<Vec<_>>()
                 {
                     self.fetch_server_nodes(&id);
+                    self.fetch_server_auth(&id);
                 }
             }
             _ => {
@@ -1421,15 +1598,22 @@ impl AppState {
 
     // ---- servers and sources ------------------------------------------
 
-    fn endpoint_of(&self, source: &Source) -> Option<Endpoint> {
+    pub(super) fn endpoint_of(&self, source: &Source) -> Option<Endpoint> {
         match source {
             // This device has no endpoint: its files are read directly
             Source::Local => None,
             Source::Server(id) => {
                 let s = self.config.server(id)?;
+                let view_as = self
+                    .servers_auth
+                    .get(id)
+                    .and_then(|a| a.view_as.as_ref())
+                    .map(ViewAsTarget::header_value);
                 Some(Endpoint {
                     address: s.address.clone(),
                     token: Some(s.token.clone()).filter(|t| !t.is_empty()),
+                    session_cookie: s.session_cookie.clone().filter(|c| !c.is_empty()),
+                    view_as,
                 })
             }
         }
@@ -1601,9 +1785,13 @@ impl AppState {
                 live.nodes = nodes;
             }
             Err(e) => {
+                let unauthorized = e.is_unauthorized();
                 live.conn = Conn::Failed(e.to_string());
                 live.nodes.clear();
                 self.last_error = Some(fail_text("Server", &e));
+                if unauthorized {
+                    self.mark_server_unauthorized(id);
+                }
             }
         }
     }
@@ -1942,8 +2130,53 @@ impl AppState {
         self.set_tab(Tab::Devices);
     }
 
-    /// Validates the form and saves the server. The sidebar lists it and loads its nodes.
+    /// Validates the form and saves the server. If credentials are sent over non-localhost
+    /// `http://`, asks for explicit confirmation first (D14).
     pub fn submit_server(&mut self) {
+        if self.qr_scan_active(self.cur_id()) {
+            return;
+        }
+        let imported = self
+            .imported_link
+            .as_ref()
+            .filter(|link| self.server_address.text.trim() == link.url());
+        let scanned = self.imported_link.as_ref().and_then(ShareLink::credential);
+        if let Some(credential) = scanned {
+            if imported.is_none() && self.server_token.text.trim() == credential.token {
+                self.form_error = Some(
+                    "Scan a sharing token for this address or clear the access token.".to_owned(),
+                );
+                return;
+            }
+            if credential.expired() && self.server_token.text.trim() == credential.token {
+                self.form_error = Some(SHARE_INACTIVE.to_owned());
+                return;
+            }
+        }
+        let base = imported.map_or(self.server_address.text.as_str(), ShareLink::base_url);
+        let address = match normalise_address(base) {
+            Ok(a) => a,
+            Err(e) => {
+                self.form_error = Some(e);
+                return;
+            }
+        };
+        let share = self.server_share_local && self.can_share();
+        let agent_token = self.server_agent_token.text.trim();
+        if share && let Some(e) = agent_token_problem(Some(agent_token)) {
+            self.form_error = Some(e);
+            return;
+        }
+        let has_credentials = !self.server_token.text.trim().is_empty() || !agent_token.is_empty();
+        if has_credentials && is_insecure_remote_http(&address) {
+            self.form_error = None;
+            self.pending_http_confirm = Some(PendingHttpAction::AddServer { address });
+            return;
+        }
+        self.commit_submit_server();
+    }
+
+    pub(super) fn commit_submit_server(&mut self) {
         if self.qr_scan_active(self.cur_id()) {
             return;
         }
@@ -1989,6 +2222,7 @@ impl AppState {
                 self.save_config();
                 self.set_tab(Tab::Devices);
                 self.fetch_server_nodes(&id);
+                self.fetch_server_auth(&id);
                 if let Some(node) = node {
                     self.open_imported_node(id, node);
                 }
@@ -2031,6 +2265,7 @@ impl AppState {
             address,
             token: self.server_token.text.trim().to_owned(),
             agent_token,
+            session_cookie: None,
             share_local: share,
             share_port: None,
         });
@@ -2040,6 +2275,7 @@ impl AppState {
         let tab = self.cur_id();
         self.ws.set_kind(tab, Tab::Devices);
         self.fetch_server_nodes(&id);
+        self.fetch_server_auth(&id);
         self.sync_sharing();
         if let Some(node) = node {
             self.open_imported_node(id, node);
@@ -2163,8 +2399,23 @@ impl AppState {
     }
 
     /// Saves the agent token that is typed in a server card. A service that runs with the old
-    /// token restarts with the new one.
+    /// token restarts with the new one. Prompts before sending over non-localhost `http://` (D14).
     pub fn save_agent_token(&mut self, id: &str) {
+        let typed = self.agent_edit(id).text.trim().to_owned();
+        let Some(address) = self.config.server(id).map(|s| s.address.clone()) else {
+            return;
+        };
+        if !typed.is_empty() && is_insecure_remote_http(&address) {
+            self.pending_http_confirm = Some(PendingHttpAction::SaveAgentToken {
+                server_id: id.to_owned(),
+                address,
+            });
+            return;
+        }
+        self.commit_save_agent_token(id);
+    }
+
+    pub(super) fn commit_save_agent_token(&mut self, id: &str) {
         let typed = self.agent_edit(id).text.trim().to_owned();
         let Some(server) = self.config.servers.iter_mut().find(|s| s.id == id) else {
             return;
@@ -2551,7 +2802,19 @@ impl AppState {
     /// token edit, and every tab that looks at it goes back to this device.
     fn forget_server(&mut self, id: &str) {
         self.servers_live.remove(id);
+        self.servers_auth.remove(id);
         self.agent_edits.remove(id);
+        if self.sign_in_server.as_deref() == Some(id) {
+            self.cancel_sign_in();
+        }
+        if matches!(
+            &self.pending_http_confirm,
+            Some(PendingHttpAction::SignIn { server_id, .. })
+                | Some(PendingHttpAction::SaveAgentToken { server_id, .. })
+                if server_id == id
+        ) {
+            self.pending_http_confirm = None;
+        }
         if self.config.active_server.as_deref() == Some(id) {
             self.config.active_server = None;
         }
@@ -2603,6 +2866,7 @@ impl AppState {
         }
         self.confirm_remove = None;
         self.config.servers.retain(|s| s.id != id);
+        self.store.delete_server_secrets(id);
         self.forget_server(id);
         self.save_config();
         self.sync_sharing();
@@ -2999,14 +3263,128 @@ impl AppState {
 
     // ---- cleanup ------------------------------------------------------
 
+    /// Opens the Cleanup view for a saved server and optional node.
+    pub fn open_server_cleanup(&mut self, server: &str, node: Option<&str>) {
+        if self.server_view_as(server).is_some() {
+            self.status_message = "Cleanup is disabled in View-as mode.".to_owned();
+            return;
+        }
+        let target_node = node.map(str::to_owned).or_else(|| {
+            self.servers_live
+                .get(server)
+                .and_then(|live| {
+                    live.nodes
+                        .iter()
+                        .find(|n| n.online)
+                        .or_else(|| live.nodes.first())
+                })
+                .map(|n| n.name.clone())
+        });
+        let tab = self.cur_id();
+        self.ws.set_kind(tab, Tab::Cleanup);
+        let same = self.cur().source == Some(Source::Server(server.to_owned()))
+            && self.cur().conn == Conn::Connected;
+        if same {
+            if let Some(n) = target_node
+                && self.cur().selected_node.as_deref() != Some(n.as_str())
+            {
+                self.select_cleanup_node(n);
+            } else {
+                self.ensure_loaded();
+            }
+            return;
+        }
+        self.select_source_at(
+            Source::Server(server.to_owned()),
+            target_node,
+            "/".to_owned(),
+        );
+    }
+
+    /// Switches the target node while staying on the Cleanup tab (D19).
+    pub fn select_cleanup_node(&mut self, node: String) {
+        let v = self.vm();
+        if v.selected_node.as_deref() == Some(node.as_str()) && v.loaded.cleanup {
+            return;
+        }
+        v.generation += 1;
+        v.selected_node = Some(node);
+        v.reset_node_data();
+        self.ensure_loaded();
+    }
+
     pub fn toggle_cleanup_item(&mut self, path: &str) {
+        if self.is_source_view_as(&self.cur().source) {
+            return;
+        }
         let v = self.vm();
         if !v.selected_cleanup.remove(path) {
             v.selected_cleanup.insert(path.to_owned());
         }
+        v.cleanup_confirm_open = false;
+    }
+
+    /// Toggles all items in one cleanup group (selects all if any unselected, else clears them).
+    pub fn toggle_cleanup_group(&mut self, group_id: &str) {
+        if self.is_source_view_as(&self.cur().source) {
+            return;
+        }
+        let v = self.vm();
+        let paths: Vec<String> = v
+            .cleanup
+            .iter()
+            .find(|g| g.id == group_id)
+            .map(|g| g.items.iter().map(|i| i.path.clone()).collect())
+            .unwrap_or_default();
+        if paths.is_empty() {
+            return;
+        }
+        let all_selected = paths.iter().all(|p| v.selected_cleanup.contains(p));
+        if all_selected {
+            for p in &paths {
+                v.selected_cleanup.remove(p);
+            }
+        } else {
+            for p in paths {
+                v.selected_cleanup.insert(p);
+            }
+        }
+        v.cleanup_confirm_open = false;
+    }
+
+    pub fn clear_cleanup_selection(&mut self) {
+        let v = self.vm();
+        v.selected_cleanup.clear();
+        v.cleanup_confirm_open = false;
+    }
+
+    /// Opens the inline confirmation prompt before moving selected items to trash.
+    pub fn request_cleanup_confirm(&mut self) {
+        if self.is_source_view_as(&self.cur().source) {
+            self.status_message = "Cleanup is disabled in View-as mode.".to_owned();
+            return;
+        }
+        if self.cur().selected_cleanup.is_empty() {
+            self.status_message = "Select at least one item first".to_owned();
+            return;
+        }
+        self.vm().cleanup_confirm_open = true;
+    }
+
+    pub fn cancel_cleanup_confirm(&mut self) {
+        self.vm().cleanup_confirm_open = false;
+    }
+
+    pub fn confirm_cleanup_trash(&mut self) {
+        self.vm().cleanup_confirm_open = false;
+        self.approve_selected_cleanup();
     }
 
     pub fn approve_selected_cleanup(&mut self) {
+        if self.is_source_view_as(&self.cur().source) {
+            self.status_message = "Cleanup is disabled in View-as mode.".to_owned();
+            return;
+        }
         let tab = self.cur_id();
         let (Some(backend), Some(ticket)) = (self.cur().backend.clone(), self.ticket(tab)) else {
             return;
@@ -3017,6 +3395,71 @@ impl AppState {
         }
         let paths: Vec<String> = self.cur().selected_cleanup.iter().cloned().collect();
         self.send_approve(tab, backend, ticket, paths);
+    }
+
+    /// Polls any live server-side cleanup trash jobs whose poll interval has elapsed.
+    pub(crate) fn poll_cleanup_jobs(&mut self, now: Instant) {
+        let mut due = Vec::new();
+        for (&tab, v) in &self.views {
+            if v.cleanup_job_poll_in_flight {
+                continue;
+            }
+            let Some(job) = v.cleanup_job.as_ref().filter(|j| j.is_live()) else {
+                continue;
+            };
+            let Some(next_at) = v.cleanup_job_poll_at else {
+                continue;
+            };
+            if now < next_at {
+                continue;
+            }
+            let (Some(backend), Some(node)) = (v.backend.clone(), v.selected_node.clone()) else {
+                continue;
+            };
+            if backend.is_local() {
+                continue;
+            }
+            due.push((
+                tab,
+                backend,
+                Ticket {
+                    generation: v.generation,
+                    node,
+                    path: v.current_path.clone(),
+                },
+                job.id.clone(),
+            ));
+        }
+        for (tab, backend, ticket, job_id) in due {
+            if let Some(v) = self.views.get_mut(&tab) {
+                v.cleanup_job_poll_in_flight = true;
+                v.cleanup_job_poll_at = None;
+            }
+            self.send(
+                tab,
+                Job::CleanupJobPoll {
+                    backend,
+                    ticket,
+                    id: job_id,
+                },
+            );
+        }
+    }
+
+    /// Soonest remaining delay until a live cleanup trash job should be polled.
+    pub(crate) fn cleanup_wake_after(&self) -> Option<Duration> {
+        let now = Instant::now();
+        self.views
+            .values()
+            .filter_map(|v| {
+                if v.cleanup_job_poll_in_flight {
+                    return None;
+                }
+                v.cleanup_job.as_ref().filter(|j| j.is_live())?;
+                let at = v.cleanup_job_poll_at?;
+                Some(at.saturating_duration_since(now))
+            })
+            .min()
     }
 
     /// Deletes everything in the trash of this device for good, to free its disk space.

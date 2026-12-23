@@ -93,6 +93,7 @@ pub(crate) fn state(home: &Path, phone: bool, dark: bool) -> AppState {
         address: "https://files.office.example.com:8080".to_owned(),
         token: "demo-token".to_owned(),
         agent_token: Some("0123456789abcdef".to_owned()),
+        session_cookie: None,
         share_local: true,
         share_port: None,
     });

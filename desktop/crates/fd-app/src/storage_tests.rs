@@ -60,6 +60,7 @@ fn state_with(dark: bool) -> (AppState, Arc<std::sync::Mutex<MockBackend>>) {
         address: "https://files.example.com".to_owned(),
         token: "t".to_owned(),
         agent_token: None,
+        session_cookie: None,
         share_local: false,
         share_port: None,
     });

@@ -494,6 +494,15 @@ fn cleanup_item_is_ticked_and_approved_through_the_worker() {
     );
 
     tap(&mut rt, "btn-approve-trash");
+    assert!(rt.find("cleanup-confirm-box").is_some());
+    assert!(
+        rt.state
+            .cur()
+            .selected_cleanup
+            .contains("/Caches/DerivedData")
+    );
+
+    tap(&mut rt, "btn-confirm-trash");
     assert!(rt.state.cur().selected_cleanup.is_empty());
     assert!(rt.state.status_message.contains("Queued trash job"));
 }

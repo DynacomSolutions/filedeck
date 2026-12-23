@@ -1028,6 +1028,7 @@ fn the_app_starts_a_service_for_every_saved_shared_server_with_a_valid_token() {
             address: format!("https://{id}.example.com"),
             token: String::new(),
             agent_token: token.map(str::to_owned),
+            session_cookie: None,
             share_local: share,
             share_port: port,
         }

@@ -11,9 +11,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use fd_client::{
-    Backend, CleanupGroup, ClientError, DiskHistory, DiskPressureSnapshot, DuEntry, EntryProps,
-    FsEntry, GitInfo, MountInfo, NodeInfo, PermsChange, PermsResult, SizeJobProgress,
-    SizeJobResult, SizeJobView, TrashJobResponse,
+    AdminAccountsResponse, AuthMe, Backend, CleanupGroup, ClientError, DiskHistory,
+    DiskPressureSnapshot, DuEntry, EntryProps, FsEntry, GitInfo, LoginResult, MountInfo, NodeInfo,
+    OpsJobStatus, PermsChange, PermsResult, SizeJobProgress, SizeJobResult, SizeJobView,
+    TrashJobResponse,
 };
 use rune::Waker;
 
@@ -42,6 +43,28 @@ pub enum Job {
     },
     /// The nodes of a saved server, for the sidebar. They belong to no tab.
     ServerNodes {
+        server: String,
+        backend: Arc<dyn Backend>,
+    },
+    /// Current session / auth status for a saved server (`GET /api/auth/me`).
+    AuthMe {
+        server: String,
+        backend: Arc<dyn Backend>,
+    },
+    /// Sign in with a FileDeck username and password (`POST /api/auth/login`).
+    Login {
+        server: String,
+        backend: Arc<dyn Backend>,
+        username: String,
+        password: String,
+    },
+    /// Sign out the current session (`POST /api/auth/logout`).
+    Logout {
+        server: String,
+        backend: Arc<dyn Backend>,
+    },
+    /// List accounts available for admin View-as (`GET /api/admin/accounts`).
+    AdminAccounts {
         server: String,
         backend: Arc<dyn Backend>,
     },
@@ -87,6 +110,11 @@ pub enum Job {
         backend: Arc<dyn Backend>,
         ticket: Ticket,
         paths: Vec<String>,
+    },
+    CleanupJobPoll {
+        backend: Arc<dyn Backend>,
+        ticket: Ticket,
+        id: String,
     },
     PreviewRead {
         backend: Arc<dyn Backend>,
@@ -155,6 +183,10 @@ pub enum Payload {
     ScanQr(u64, Result<fd_client::share_link::ShareLink, String>),
     Nodes(Result<Vec<NodeInfo>, ClientError>),
     ServerNodes(String, Result<Vec<NodeInfo>, ClientError>),
+    AuthMe(String, Result<AuthMe, ClientError>),
+    Login(String, Result<LoginResult, ClientError>),
+    Logout(String, Result<(), ClientError>),
+    AdminAccounts(String, Result<AdminAccountsResponse, ClientError>),
     Mounts(Ticket, Result<Vec<MountInfo>, ClientError>),
     DiskHistory(Ticket, String, Result<DiskHistory, ClientError>),
     DeviceMounts(Result<Vec<MountInfo>, ClientError>),
@@ -172,6 +204,7 @@ pub enum Payload {
     ),
     Cleanup(Ticket, Result<Vec<CleanupGroup>, ClientError>),
     Approve(Ticket, Vec<String>, Result<TrashJobResponse, ClientError>),
+    CleanupJob(Ticket, Result<OpsJobStatus, ClientError>),
     PreviewRead(Ticket, Box<Result<DecodedPreview, ClientError>>),
     EntryProps(Ticket, Result<EntryProps, ClientError>),
     GitInfo(Ticket, Box<Result<GitInfo, ClientError>>),
@@ -222,6 +255,26 @@ pub fn execute_into(req: Request, sink: &mut dyn FnMut(Response)) {
         Job::Nodes { backend } => give(Payload::Nodes(backend.list_nodes())),
         Job::ServerNodes { server, backend } => {
             give(Payload::ServerNodes(server, backend.list_nodes()));
+        }
+        Job::AuthMe { server, backend } => {
+            give(Payload::AuthMe(server, backend.auth_me()));
+        }
+        Job::Login {
+            server,
+            backend,
+            username,
+            password,
+        } => {
+            give(Payload::Login(server, backend.login(&username, &password)));
+        }
+        Job::Logout { server, backend } => {
+            give(Payload::Logout(server, backend.logout()));
+        }
+        Job::AdminAccounts { server, backend } => {
+            give(Payload::AdminAccounts(
+                server,
+                backend.list_admin_accounts(),
+            ));
         }
         Job::DeviceMounts { backend } => give(Payload::DeviceMounts(backend.mounts(""))),
         Job::Mounts { backend, ticket } => {
@@ -282,6 +335,14 @@ pub fn execute_into(req: Request, sink: &mut dyn FnMut(Response)) {
         } => {
             let r = backend.approve_trash(&ticket.node, &paths);
             give(Payload::Approve(ticket, paths, r));
+        }
+        Job::CleanupJobPoll {
+            backend,
+            ticket,
+            id,
+        } => {
+            let r = backend.get_ops_job(&id);
+            give(Payload::CleanupJob(ticket, r));
         }
         Job::PreviewRead {
             backend,
@@ -438,6 +499,7 @@ fn lane_of(job: &Job) -> Lane {
         | Job::SizeJobRestore { .. }
         | Job::SizeJobPoll { .. }
         | Job::SizeJobCancel { .. }
+        | Job::CleanupJobPoll { .. }
         | Job::PreviewRead { .. }
         | Job::EntryProps { .. }
         | Job::GitInfo { .. }
