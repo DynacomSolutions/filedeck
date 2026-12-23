@@ -63,7 +63,7 @@ import { Challenges } from "./auth/sshkey.ts";
 import { LoginLimiter } from "./auth/limiter.ts";
 import { ProxyList, readTailnet, stripTailnetHeaders, tailnetInputOf, TailnetSource } from "./auth/tailnet.ts";
 import { TailnetLinks } from "./auth/tailnet-links.ts";
-import { currentUser, userContext } from "./auth/context.ts";
+import { currentActor, currentUser, userContext } from "./auth/context.ts";
 import { canReadWholeNode, signClaim, USER_HEADER } from "./auth/identity.ts";
 import { LiveStreams } from "./auth/streams.ts";
 import { markArrival, registerAuth, registerAuthOff, sessionKeyOf, sessionMethodOf, tailnetBinding, tokenIdentity, unavailableSystemAuth, type SystemAuth } from "./auth/routes.ts";
@@ -931,7 +931,18 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     const id = cfg.auth ? currentUser() : undefined;
     if (!id) return undefined;
     const root = !jobRoute && id.kind === "sys" && id.asRootUntil !== undefined && asRootOk(id) ? { key: RootCalls.key(id.name, id.asRootUntil), until: id.asRootUntil } : undefined;
-    return calls.start(id.kind, id.name, root, { jobStart: jobRoute });
+    const primary = calls.start(id.kind, id.name, root, { jobStart: jobRoute });
+    const actor = currentActor();
+    if (!actor || (actor.kind === id.kind && actor.name === id.name)) return primary;
+    // In "View as" mode, register the call under both the target and the real administrator so a change to either cuts it immediately.
+    const secondary = calls.start(actor.kind, actor.name, undefined, { jobStart: jobRoute });
+    return {
+      signal: AbortSignal.any([primary.signal, secondary.signal]),
+      done: () => {
+        primary.done();
+        secondary.done();
+      },
+    };
   };
   // Only sign-in off can share an answer. Signed-in requests check current access on every read.
   let diskCache: { expires: number; json: Promise<string> } | undefined;
@@ -973,7 +984,9 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
         }
         answer = await cached.json;
       }
+      const actor = currentActor();
       if (call?.signal.aborted || (id && auth && auth.accounts.epochOf(id.kind, id.name) !== id.epoch) ||
+          (actor && auth && auth.accounts.epochOf(actor.kind, actor.name) !== actor.epoch) ||
           (asRoot && id?.kind === "sys" && !asRootOk(id))) return noAccess(c);
       return c.body(answer, 200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
     } finally {
@@ -1590,9 +1603,14 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     };
     try {
       if (isPasswordRoute(c.req.method, rest)) {
-        // encrypted archives / PDFs: the vault supplies (and saves) the password
-        const r = await proxyWithVault({ vault, writable, owner: cfg.auth ? vaultOwner() : undefined, ownerHolds: ownerHoldsFor(currentUser()), node, target, method: c.req.method, rest, search: url.search, headers: init.headers as Headers, body: c.req.raw.body, signal: init.signal! });
+        // encrypted archives / PDFs: the vault supplies (and saves) the password (disabled in view-as mode)
+        const r = await proxyWithVault({ vault, writable, disabled: c.get("viewAs" as never) !== undefined, owner: cfg.auth ? vaultOwner() : undefined, ownerHolds: ownerHoldsFor(currentUser()), node, target, method: c.req.method, rest, search: url.search, headers: init.headers as Headers, body: c.req.raw.body, signal: init.signal! });
         return cut(new Response(r.body, { status: r.status, headers: clean(r.headers, true) }));
+      }
+      if (c.get("viewAs" as never) !== undefined && agentPath === "/api/du") {
+        // S12: in "View as" mode, never trigger background scans on the agent
+        url.searchParams.delete("fresh");
+        url.searchParams.set("cachedOnly", "1");
       }
       if (cleanupRead) {
         const query = new URLSearchParams();

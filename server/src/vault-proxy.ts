@@ -103,6 +103,8 @@ export interface VaultAccess {
 
 export function registerVaultRoutes(app: Hono, vault: VaultStore, nodeExists: (n: string) => boolean, access?: VaultAccess) {
   const owner = () => access?.owner();
+  app.use("/api/vault", async (c, next) => (c.get("viewAs" as never) ? c.json({ error: "vault is not available in view-as mode" }, 403) : next()));
+  app.use("/api/vault/*", async (c, next) => (c.get("viewAs" as never) ? c.json({ error: "vault is not available in view-as mode" }, 403) : next()));
   app.get("/api/vault", async (c) => {
     // an entry for a node the account can no longer use is not listed, so the node's name stays hidden
     const entries = (await vault.list(owner())).filter((e) => !access || access.mayUse(e.node));
@@ -153,6 +155,8 @@ export async function proxyWithVault(o: {
   headers: Headers;
   body: ReadableStream<Uint8Array> | null;
   signal?: AbortSignal;
+  /** When true (e.g. "View as" mode), skip all vault lookups, touches, forgets, and saves. */
+  disabled?: boolean;
   /** Receives the one-line notice about a refused save. Default: the console. */
   warn?: (line: string) => void;
 }): Promise<Response> {
@@ -203,7 +207,7 @@ export async function proxyWithVault(o: {
 
   let hit: { password: string; id: string; scope: Scope; created: number } | undefined;
   if (typed) headers.set("x-filedeck-password", b64(typed));
-  else if (file && file.startsWith("/")) {
+  else if (!o.disabled && file && file.startsWith("/")) {
     hit = await o.vault.get(o.node, file, undefined, false, o.owner);
     if (!hit && await o.vault.hasNode(o.node, o.owner)) hit = await o.vault.get(o.node, file, await fidOf(), false, o.owner);
     if (hit) headers.set("x-filedeck-password", b64(hit.password));
@@ -243,7 +247,7 @@ export async function proxyWithVault(o: {
     if (o.writable?.() !== false) await Promise.resolve().then(() => o.vault.touch(id)).catch(() => undefined); // best effort, as above
     out.set("x-filedeck-pw-source", "saved");
   }
-  if (used && typed && save !== "no" && file && file.startsWith("/")) {
+  if (!o.disabled && used && typed && save !== "no" && file && file.startsWith("/")) {
     const where = scope === "folder" ? path.posix.dirname(file) : file;
     const fid = scope === "file" ? await fidOf() : undefined;
     // checked after the last wait, with nothing between it and the save
