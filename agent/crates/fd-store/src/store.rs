@@ -73,8 +73,9 @@ const WAL_LIMIT: i64 = 64 << 20;
 struct Lease {
     epoch: i64,
     owner: String,
-    /// the file lock: it goes with the process
-    _lock: Option<File>,
+    /// the file lock: unlocked on release so a concurrent fork/exec in another thread
+    /// cannot keep the open file description locked after close
+    lock: Option<File>,
 }
 
 pub struct CachedChildren {
@@ -257,7 +258,7 @@ impl Store {
             lease: Some(Lease {
                 epoch: 1,
                 owner: random_uuid(),
-                _lock: None,
+                lock: None,
             }),
             marks: Mutex::new(Marks::default()),
             commits: AtomicU64::new(0),
@@ -274,8 +275,12 @@ impl Store {
             .truncate(false)
             .open(&lock_path)
             .map_err(StoreError::from)?;
-        if flock(&f, FlockOperation::NonBlockingLockExclusive).is_err() {
-            return Ok(None);
+        loop {
+            match flock(&f, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => break,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => return Ok(None),
+            }
         }
         let owner = random_uuid();
         w.execute_batch("BEGIN IMMEDIATE")?;
@@ -298,7 +303,7 @@ impl Store {
                 Ok(Some(Lease {
                     epoch,
                     owner,
-                    _lock: Some(f),
+                    lock: Some(f),
                 }))
             }
             Err(e) => {
@@ -834,6 +839,9 @@ impl Store {
                 "UPDATE writer SET released = 1 WHERE id = 1 AND owner = ?",
                 [&l.owner],
             );
+            if let Some(f) = &l.lock {
+                let _ = flock(f, FlockOperation::Unlock);
+            }
         }
     }
 

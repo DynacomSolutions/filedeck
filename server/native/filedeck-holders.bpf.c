@@ -45,6 +45,7 @@
 #define S_IFMT 0170000
 #define S_IFDIR 0040000
 #define S_IFREG 0100000
+#define PF_KTHREAD 0x00200000u
 #define DIRTY_ENTRIES 65536
 #define MT_ENTRIES 262144
 
@@ -315,9 +316,11 @@ static __always_inline void rsend(struct holders_rec *r, u16 type, u32 pid, u32 
 	u32 flags = r->flags;
 	bpf_ringbuf_submit(r, 0);
 	count(HS_EVENTS);
-	if ((flags & HF_CUT) && type < HT_SFD) {
-		/* the chain of this record was read while a rename ran: the file may be in another folder than it says */
-		mark_dirty(pid);
+	if (flags & HF_CUT) {
+		/* the chain of this record was read while a rename ran: the file may be in another folder than it says;
+		 * snapshot records (type >= HT_SFD) carry HF_CUT to the table, which schedules a bounded re-read */
+		if (type < HT_SFD)
+			mark_dirty(pid);
 		count(HS_CUT);
 	}
 }
@@ -826,6 +829,10 @@ static __always_inline void mt_mark(u32 pid)
 SEC("tp_btf/sched_process_fork")
 int BPF_PROG(h_fork, struct task_struct *parent, struct task_struct *child)
 {
+	/* Kernel threads hold no user files and start with CLONE_FS | CLONE_FILES and NULL mm;
+	 * skip them so kthreadd (pid 2) is never placed in a sharing group while a kthread lives. */
+	if ((BPF_CORE_READ(parent, flags) & PF_KTHREAD) || (BPF_CORE_READ(child, flags) & PF_KTHREAD))
+		return 0;
 	u32 ppid = BPF_CORE_READ(parent, tgid);
 	u32 cpid = BPF_CORE_READ(child, tgid);
 	if (ppid == cpid) {
@@ -840,14 +847,17 @@ int BPF_PROG(h_fork, struct task_struct *parent, struct task_struct *child)
 	/* a child of the agent is sent too (the agent is not in the table, and the child may hold what the agent held) */
 	if (ignored(ppid))
 		flags |= HF_AGENT;
-	if (BPF_CORE_READ(child, files) == BPF_CORE_READ(parent, files) || BPF_CORE_READ(child, fs) == BPF_CORE_READ(parent, fs))
+	struct files_struct *pfiles = BPF_CORE_READ(parent, files);
+	struct fs_struct *pfs = BPF_CORE_READ(parent, fs);
+	if ((pfiles && BPF_CORE_READ(child, files) == pfiles) || (pfs && BPF_CORE_READ(child, fs) == pfs))
 		flags |= HF_SHARED;
 	/* the child's file table is a copy that the kernel made before this event: a thread of the parent may have opened or closed a file since */
 	struct signal_struct *sig = BPF_CORE_READ(parent, signal);
 	if (bpf_map_lookup_elem(&mt_seen, &ppid) || (sig && BPF_CORE_READ(sig, live.counter) > 1))
 		flags |= HF_MT;
 	/* the address space is shared (a vfork, or CLONE_VM alone): mappings that either makes are the other's, until one execs */
-	if (BPF_CORE_READ(child, mm) == BPF_CORE_READ(parent, mm))
+	struct mm_struct *pmm = BPF_CORE_READ(parent, mm);
+	if (pmm && BPF_CORE_READ(child, mm) == pmm)
 		flags |= HF_VM;
 	return pid_event(HT_FORK, ppid, cpid, flags);
 }

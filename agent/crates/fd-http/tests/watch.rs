@@ -182,6 +182,47 @@ async fn top_consumers_read_stored_sizes_without_a_job() {
     assert_eq!(jobs(&before), jobs(&after));
 }
 
+#[tokio::test]
+async fn reverify_clears_a_stale_mark_on_a_stored_folder() {
+    let f = fx().await;
+    std::fs::create_dir(f.root.join("t/b/nested")).unwrap();
+    std::fs::write(f.root.join("t/b/nested/large"), vec![1; 32_768]).unwrap();
+    let (status, _) = get(&f.app, "/api/du?path=/t&depth=0").await;
+    assert_eq!(status, StatusCode::OK);
+    let query = "/api/du?path=/t&cachedOnly=1&topConsumers=1";
+    let (status, before) = get(&f.app, query).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(before["children"][0]["path"], "/t/b");
+    assert_eq!(before["children"][0]["stale"], false);
+
+    // Modify the stored folder and deliver a stale mark on it; the repair walk
+    // re-reads the stored folder, updates the stored size, and clears stale.
+    std::fs::write(f.root.join("t/b/nested/large"), vec![1; 65_536]).unwrap();
+    f.state.watching().sink().deliver(Delivery {
+        stale: vec![Stale {
+            path: "/t/b/nested".into(),
+            reason: "test".into(),
+        }],
+        ..Delivery::default()
+    });
+
+    let mut repaired = None;
+    for _ in 0..200 {
+        let (status, report) = get(&f.app, query).await;
+        assert_eq!(status, StatusCode::OK);
+        if report["children"][0]["stale"] == false
+            && report["children"][0]["bytes"].as_i64().unwrap_or(0) >= 65_536
+        {
+            repaired = Some(report);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let repaired = repaired.expect("reverify repaired the stored folder and cleared stale");
+    assert_eq!(repaired["children"][0]["path"], "/t/b");
+    assert_eq!(repaired["children"][0]["stale"], false);
+}
+
 fn ev(path: &std::path::Path, flags: u32, id: u64) -> RawEvent {
     RawEvent {
         path: path.to_str().unwrap().to_owned(),
