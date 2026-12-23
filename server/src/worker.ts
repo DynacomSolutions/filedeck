@@ -73,7 +73,7 @@ export function createWorkerApp(cfg: Config, grants?: Grant[]): Hono {
     return c.json({ mounts: mounts.map((m) => (isReadOnly(cfg.readOnly, m.mountpoint) ? { ...m, readOnly: true } : m)) });
   });
   registerWorkerRoutes(app, cfg, grants); // (for the root process only: its gate refuses /_ paths over HTTP)
-  const files = registerFileRoutes(app, cfg, jobs);
+  const files = registerFileRoutes(app, cfg, jobs, {}, grants);
   registerJobRoutes(app, jobs);
   (app as unknown as { close: () => Promise<void> }).close = async () => {
     await jobs.interrupt();

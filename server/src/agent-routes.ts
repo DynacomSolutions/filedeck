@@ -20,6 +20,7 @@ import { registerSearchRoutes } from "./search.ts";
 import { registerGitWorktreeRoutes } from "./git-worktrees.ts";
 import { registerThumbRoutes } from "./thumbs.ts";
 import { registerTranscodeRoutes } from "./transcode.ts";
+import { registerCleanupCandidateRoutes } from "./cleanup-candidates.ts";
 import { isReadOnly, hitsReadOnly, reachesReadOnly } from "./readonly.ts";
 import type { IndexCache } from "./index-cache.ts";
 import type { Jobs } from "./jobs.ts";
@@ -87,9 +88,11 @@ export function registerWorkerRoutes(app: Hono, cfg: Config, grants?: Grant[]): 
  * changes from it while the kernel watcher covers the folder. `watches` is the fallback where it does not (no watcher, a worker process): its count is in
  * `/api/info`. `close` releases the compare index.
  */
-export function registerFileRoutes(app: Hono, cfg: Config, jobs: Jobs, feedRef: FeedRef = {}): { index: IndexCache; watches: Watches; close(): void } {
+export function registerFileRoutes(app: Hono, cfg: Config, jobs: Jobs, feedRef: FeedRef = {}, grants?: readonly Grant[]): { index: IndexCache; watches: Watches; close(): void } {
   const watches = new Watches();
   const root = cfg.root;
+
+  registerCleanupCandidateRoutes(app, cfg, grants);
 
   app.get("/api/mounts", async (c) => c.json({ mounts: (await listPublicMounts(root, cfg.procMounts, { all: c.req.query("all") === "1", kubeletPodsDir: cfg.kubeletPodsDir })).map((m) => (isReadOnly(cfg.readOnly, m.mountpoint) ? { ...m, readOnly: true } : m)) }));
 
@@ -162,7 +165,11 @@ export function registerFileRoutes(app: Hono, cfg: Config, jobs: Jobs, feedRef: 
         },
       });
     }
-    const body = Readable.toWeb(ops.streamFile(f)) as ReadableStream;
+    if (f.size === 0) {
+      await f.fh.close();
+      return new Response(null, { status: 200, headers: { ...headers, "Content-Length": "0" } });
+    }
+    const body = Readable.toWeb(ops.streamFile(f, { start: 0, end: f.size - 1 })) as ReadableStream;
     return new Response(body, { status: 200, headers: { ...headers, "Content-Length": String(f.size) } });
   };
   app.on(["GET", "HEAD"], "/api/fs/read", (c) => serve(c, false));
