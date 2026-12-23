@@ -22,9 +22,13 @@ android {
 
     signingConfigs {
         val ksPath = System.getenv("FILEDECK_UPLOAD_KEYSTORE_PATH")
-        if (!ksPath.isNullOrBlank() && File(ksPath).exists()) {
+        if (!ksPath.isNullOrBlank()) {
+            val ksFile = File(ksPath)
+            if (!ksFile.exists()) {
+                throw GradleException("FILEDECK_UPLOAD_KEYSTORE_PATH does not exist: $ksPath")
+            }
             create("release") {
-                storeFile = File(ksPath)
+                storeFile = ksFile
                 storePassword = System.getenv("FILEDECK_UPLOAD_STORE_PASSWORD") ?: ""
                 keyAlias = System.getenv("FILEDECK_UPLOAD_KEY_ALIAS") ?: ""
                 keyPassword = System.getenv("FILEDECK_UPLOAD_KEY_PASSWORD") ?: ""
@@ -35,7 +39,14 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+            val releaseSigning = signingConfigs.findByName("release")
+            val isCi = System.getenv("CI").equals("true", ignoreCase = true)
+            if (releaseSigning == null && isCi) {
+                throw GradleException(
+                    "Release builds in CI require FILEDECK_UPLOAD_KEYSTORE_PATH; refusing debug-key fallback."
+                )
+            }
+            signingConfig = releaseSigning ?: signingConfigs.getByName("debug")
         }
     }
 
