@@ -119,6 +119,8 @@ pub fn start() {
 rune::android_main!(start);
 
 #[cfg(test)]
+mod audit_regression_tests;
+#[cfg(test)]
 mod layout_tests;
 #[cfg(test)]
 mod parity_tests;
