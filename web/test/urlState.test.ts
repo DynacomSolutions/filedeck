@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { DEFAULT_UI, MAX_URL_LENGTH, decodeState, encodeState, workspaceUrl, type AppState } from "../src/urlState.ts";
+import { DEFAULT_UI, MAX_URL_LENGTH, decodeState, encodeState, splitWorkspacePath, workspaceUrl, type AppState } from "../src/urlState.ts";
 
 test("Git HEAD diff is restored with the panel URL state", () => {
   const state: AppState = {
@@ -157,4 +157,47 @@ test("a folder link works by itself, including dot device names and escaped path
     tree: { kind: "leaf", id: "p1", node: "..", path: "/./../~" }, active: "p1",
   });
   assert.equal(decodeState("", "/files/~node/%C0"), null);
+});
+
+test("browse deep links and tilde-free files paths decode and normalise trailing slashes", () => {
+  const dmg = "/browse/hq0/home/Storage/Projects/repositories/.data/PsychoZone/aftermath/Aftermath-Mac-arm64.dmg";
+  assert.deepEqual(decodeState("", dmg), {
+    tree: { kind: "leaf", id: "p1", node: "hq0", path: "/home/Storage/Projects/repositories/.data/PsychoZone/aftermath/Aftermath-Mac-arm64.dmg" },
+    active: "p1",
+  });
+  assert.deepEqual(decodeState("", "/browse/hq0"), {
+    tree: { kind: "leaf", id: "p1", node: "hq0", path: "/" }, active: "p1",
+  });
+  assert.deepEqual(decodeState("", "/browse/hq0/"), {
+    tree: { kind: "leaf", id: "p1", node: "hq0", path: "/" }, active: "p1",
+  });
+  assert.deepEqual(decodeState("", "/browse/~hq0/work/dir/"), {
+    tree: { kind: "leaf", id: "p1", node: "hq0", path: "/work/dir" }, active: "p1",
+  });
+  assert.deepEqual(decodeState("", "/files/hq0/home/Storage/file.txt"), {
+    tree: { kind: "leaf", id: "p1", node: "hq0", path: "/home/Storage/file.txt" }, active: "p1",
+  });
+  assert.deepEqual(decodeState("", "/files/hq0/home/Storage/"), {
+    tree: { kind: "leaf", id: "p1", node: "hq0", path: "/home/Storage" }, active: "p1",
+  });
+});
+
+test("deployment mount paths under /files are not misparsed as workspace routes", () => {
+  assert.equal(splitWorkspacePath("/files/index.html"), null);
+  assert.equal(splitWorkspacePath("/files/disks"), null);
+  assert.equal(splitWorkspacePath("/files/connections/add"), null);
+  assert.equal(splitWorkspacePath("/files/connections/share/server"), null);
+  assert.equal(splitWorkspacePath("/files/devices/~Lab"), null);
+  assert.deepEqual(splitWorkspacePath("/files/views/storage/~hq0"), {
+    basePath: "/files",
+    routePath: "/views/storage/~hq0",
+  });
+  assert.deepEqual(splitWorkspacePath("/files/files/~hq0/work"), {
+    basePath: "/files",
+    routePath: "/files/~hq0/work",
+  });
+  assert.deepEqual(splitWorkspacePath("/files/browse/hq0/work/file.txt"), {
+    basePath: "/files",
+    routePath: "/browse/hq0/work/file.txt",
+  });
 });

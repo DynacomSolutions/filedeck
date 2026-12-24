@@ -4,7 +4,7 @@ import { usePhone } from "./viewport";
 import { Dropdown } from "./Dropdown";
 import { Suspense, lazy, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Group, Panel, Separator } from "react-resizable-panels";
-import { api, listStream, canEdit, fmtSize, onAccessChanged, onOpFinished, type OpSpec, createFile, fileUrl, isArchive, join, parent, zipUrl, type Entry } from "./api";
+import { ApiError, api, listStream, canEdit, fmtSize, onAccessChanged, onOpFinished, type OpSpec, createFile, fileUrl, isArchive, join, parent, zipUrl, type Entry } from "./api";
 import { useNodes } from "./data";
 import { dragCopies, folderSummary, isFrozen, isObjectStore, keyChanges, opChangesFrozen, readOnlyText, withoutChanges } from "./objectStore";
 import { dropEntries, enqueueUpload, gatherDrop, pickedFromInput } from "./uploads";
@@ -79,7 +79,7 @@ interface Props {
   leaf: Leaf;
   active: boolean;
   onFocus: () => void;
-  onNavigate: (node: string, path: string) => void;
+  onNavigate: (node: string, path: string, opts?: { replace?: boolean }) => void;
   /** open node:path in a new panel beside this one, optionally with a file selected */
   onOpenPanel: (node: string, path: string, select?: string) => void;
   /** the machine's granted folders (a virtual account's): "up" stops at them */
@@ -250,20 +250,22 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
   };
   const focusAfterNavigation = useRef<{ node: string; path: string } | null>(null);
   const locationRef = useRef({ node, path });
+  const fileFallback = useRef<Set<string>>(new Set());
+  const goToRef = useRef<(n: string, p: string, select?: string, opts?: { replace?: boolean }) => void>(() => {});
   const typeAhead = useRef<TypeAheadState | null>(null);
   useEffect(() => {
     typeAhead.current = null;
   }, [node, path]);
   const loadingRef = useRef(loading);
   loadingRef.current = loading;
-  const navigate = (n: string, p: string) => {
+  const navigate = (n: string, p: string, opts?: { replace?: boolean }) => {
     if (active && (n !== node || p !== path)) focusAfterNavigation.current = { node: n, path: p };
     // A name filter belongs to the folder it was typed in: another folder opens unfiltered.
     if (filter && (n !== node || p !== path)) {
       onPatch({ q: undefined });
       setFilterOpen(false);
     }
-    onNavigate(n, p);
+    onNavigate(n, p, opts);
   };
   // Browser history and parent-driven restores do not pass through a local click handler.
   // Treat a real location change as navigation, while refreshes (tick changes) leave focus alone.
@@ -402,6 +404,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
     )
       .then((r) => {
         if (!live) return;
+        fileFallback.current.clear();
         window.clearTimeout(flush);
         setEntries(got);
         setLoading(false);
@@ -431,7 +434,25 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
         }
         setSel((s) => (nextSel.size === s.size && [...nextSel].every((p) => s.has(p)) ? s : nextSel));
       })
-      .catch((e: Error) => live && (window.clearTimeout(flush), setErr(e.message), setListFail(e), setEntries([]), setLoading(false), setStreaming(false)));
+      .catch((e: Error) => {
+        if (!live) return;
+        window.clearTimeout(flush);
+        const notDir = e instanceof ApiError ? e.status === 400 && e.message === "not a directory" : e.message === "not a directory";
+        const fallbackKey = `${node}\0${path}`;
+        const target = parent(path);
+        if (notDir && path !== "/" && target !== path && !fileFallback.current.has(fallbackKey)) {
+          fileFallback.current.add(fallbackKey);
+          const base = path.replace(/\/+$/, "").split("/").pop() ?? "";
+          if (base.startsWith(".") && !hidden) onPatch({ hidden: true });
+          goToRef.current(node, target, path, { replace: true });
+          return;
+        }
+        setErr(e.message);
+        setListFail(e);
+        setEntries([]);
+        setLoading(false);
+        setStreaming(false);
+      });
     return () => {
       live = false;
       window.clearTimeout(flush);
@@ -638,7 +659,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
     setCursor(full);
   };
   /** Address bar: go to a folder, optionally selecting a file in it (also when it is already the open folder). */
-  const goTo = (n: string, p: string, select?: string) => {
+  const goTo = (n: string, p: string, select?: string, opts?: { replace?: boolean }) => {
     if (select) {
       scrollTo.current = select;
       onClearOthers();
@@ -646,8 +667,9 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
       setAnchor(select);
       setCursor(select);
     }
-    navigate(n, p);
+    navigate(n, p, opts);
   };
+  goToRef.current = goTo;
   const openHit = (rel: string, h: { t: Entry["type"] }) => {
     const full = hitPath(rel);
     if (h.t === "dir") navigate(node, full);

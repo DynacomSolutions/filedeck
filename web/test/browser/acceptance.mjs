@@ -817,6 +817,54 @@ async function verifyHistoryAndDirectLinks(browser) {
   await context.close();
 }
 
+async function verifyBrowseFileDeepLink(browser) {
+  const hiddenFile = '/work/.env';
+  const listLists = {
+    '/work': [
+      entry(tracked, fakeMode),
+      entry('/work/readme.md'),
+      entry(hiddenFile),
+      { name: 'subdir', path: '/work/subdir', type: 'dir', size: 0, mtime: 1791264000000, mode: 0o755 },
+    ],
+  };
+  const { context, page } = await openPage(browser, {
+    fixture: { lists: listLists },
+  });
+  try {
+    await page.route(`**/api/nodes/${nodeName}/api/fs/list?*`, async (route) => {
+      const url = new URL(route.request().url());
+      const p = url.searchParams.get('path') || '/';
+      if (p === '/work/readme.md' || p === hiddenFile) {
+        return route.fulfill({ status: 400, contentType: 'application/json', body: JSON.stringify({ error: 'not a directory' }) });
+      }
+      if (p === '/work') {
+        const showHidden = url.searchParams.get('hidden') === '1';
+        const entries = showHidden ? listLists['/work'] : listLists['/work'].filter((e) => !e.name.startsWith('.'));
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ path: p, entries, truncated: false }) });
+      }
+      return route.fallback();
+    });
+    await page.goto(new URL(`/browse/${nodeName}/work/readme.md`, baseURL).toString(), { waitUntil: 'domcontentloaded' });
+    await page.waitForURL((url) => url.pathname === `/files/~${nodeName}/work`);
+    const row = page.getByRole('row', { name: /readme\.md/ });
+    await row.waitFor({ state: 'visible' });
+    assert.equal(await row.getAttribute('aria-selected'), 'true', 'target file should be selected in its parent folder');
+    assert.equal(await page.getByText(/not a directory/i).count(), 0, 'not a directory error should not be shown');
+    const hist = await page.evaluate(() => ({ idx: history.state?.idx, path: history.state?.paths?.p1?.path }));
+    assert.equal(hist.idx, 0, 'file fallback should replace the initial history entry');
+    assert.equal(hist.path, '/work', 'history state should record the parent folder, not the file');
+
+    await page.goto(new URL(`/browse/${nodeName}${hiddenFile}`, baseURL).toString(), { waitUntil: 'domcontentloaded' });
+    await page.waitForURL((url) => url.pathname === `/files/~${nodeName}/work`);
+    const hiddenRow = page.getByRole('row', { name: /\.env/ });
+    await hiddenRow.waitFor({ state: 'visible' });
+    assert.equal(await hiddenRow.getAttribute('aria-selected'), 'true', 'hidden target file should be shown and selected');
+    assert.equal(await page.getByText(/not a directory/i).count(), 0, 'not a directory error should not be shown for hidden file');
+  } finally {
+    await context.close();
+  }
+}
+
 async function verifyFolderHistory(browser) {
   const tree = { i: 'p3', d: 'v', k: [
     { i: 'p1', n: nodeName, p: '/work', s: tracked, v: ['right', 40, 'p'] },
@@ -5771,6 +5819,7 @@ const allChecks = [
   ['Git worktrees', verifyGitWorktrees],
   ['pull request diff section', verifyPrDiffSection],
   ['history and direct links', verifyHistoryAndDirectLinks],
+  ['browse file deep link fallback', verifyBrowseFileDeepLink],
   ['folder history', verifyFolderHistory],
   ['archive and sync routes', verifyNestedViews],
   ['presentation settings', verifyPresentation],
