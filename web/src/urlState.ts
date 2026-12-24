@@ -287,7 +287,7 @@ function encodePathPart(part: string): string {
 }
 
 export function splitWorkspacePath(pathname: string): { basePath: string; routePath: string } | null {
-  const match = /\/(?:files\/~[^/]+(?:\/.*)?|views\/(?:storage|jobs|events)(?:\/~[^/]+)?\/?)$/.exec(pathname);
+  const match = /\/(?:files\/(?:~[^/]+(?:\/.*)?|(?!(?:connections|devices|disks|views|files|browse)(?:\/|$))[^/]+\/.+)|browse\/~?[^/]+(?:\/.*)?|views\/(?:storage|jobs|events)(?:\/~[^/]+)?\/?)$/.exec(pathname);
   return match ? { basePath: pathname.slice(0, match.index), routePath: match[0] } : null;
 }
 
@@ -299,7 +299,10 @@ function workspaceLocation(pathname: string): Loc | { kind: LeafView["kind"]; no
     const node = parts[0] ? decodeURIComponent(parts[0].slice(1)) : null;
     return { kind: name as LeafView["kind"], node };
   }
-  const node = decodeURIComponent(name!.slice(1));
+  if (section !== "files" && section !== "browse") return null;
+  const node = decodeURIComponent(name!.startsWith("~") ? name!.slice(1) : name!);
+  if (!node) return null;
+  while (parts.length > 0 && parts[parts.length - 1] === "") parts.pop();
   const path = "/" + parts.map((part) => decodeURIComponent(part.startsWith("~") ? part.slice(1) : part)).join("/");
   return { node, path };
 }

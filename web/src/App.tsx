@@ -137,7 +137,7 @@ const pathsOf = (t: Tree) => Object.fromEntries(leaves(t).map((l) => [l.id, { no
  * preview, editor) replaces the current entry. Back/forward only walks the entries
  * made by the focused panel and restores that panel's own folder.
  */
-function useUrlHistory(tree: Tree | null, active: string, diff: { left: FileRef; right: FileRef } | null, folder: FolderState | null, trash: TrashState | null, panelSel: string[], settings: boolean, help: boolean, sync: SyncState | null, setTree: React.Dispatch<React.SetStateAction<Tree | null>>, setRoutineStatus: (text: string) => void, restoreRoute: (state: NonNullable<ReturnType<typeof decodeState>>) => void, replaceOnClose: React.MutableRefObject<boolean>, closeAtRoot: React.MutableRefObject<{ root: number; fallback: () => void } | null>, connectionPanel: ConnectionPanelRoute | null, setConnectionPanel: (route: ConnectionPanelRoute | null) => void, disks: DisksRoute | null, setDisks: (route: DisksRoute | null) => void, disksButton: React.RefObject<HTMLButtonElement | null>) {
+function useUrlHistory(tree: Tree | null, active: string, diff: { left: FileRef; right: FileRef } | null, folder: FolderState | null, trash: TrashState | null, panelSel: string[], settings: boolean, help: boolean, sync: SyncState | null, setTree: React.Dispatch<React.SetStateAction<Tree | null>>, setRoutineStatus: (text: string) => void, restoreRoute: (state: NonNullable<ReturnType<typeof decodeState>>) => void, replaceOnClose: React.MutableRefObject<boolean>, replaceNav: React.MutableRefObject<boolean>, closeAtRoot: React.MutableRefObject<{ root: number; fallback: () => void } | null>, connectionPanel: ConnectionPanelRoute | null, setConnectionPanel: (route: ConnectionPanelRoute | null) => void, disks: DisksRoute | null, setDisks: (route: DisksRoute | null) => void, disksButton: React.RefObject<HTMLButtonElement | null>) {
   const cur = useRef<HState | null>((history.state as HState | null) && typeof (history.state as HState).idx === "number" ? (history.state as HState) : null);
   const prev = useRef<Record<string, { node: string; path: string }> | null>(null);
   const fromPop = useRef(false);
@@ -167,6 +167,8 @@ function useUrlHistory(tree: Tree | null, active: string, diff: { left: FileRef;
     prev.current = paths;
     const restoring = fromPop.current;
     fromPop.current = false;
+    const replaceThisNav = replaceNav.current;
+    replaceNav.current = false;
     const routeAction = restoring ? "none" : viewHistoryAction(prevRoute.current, routeKey, replaceOnClose.current);
     const routeChanged = prevRoute.current !== null && routeAction !== "none";
     prevRoute.current = routeKey;
@@ -179,14 +181,14 @@ function useUrlHistory(tree: Tree | null, active: string, diff: { left: FileRef;
         cur.current = st;
         return;
       }
-      if ((changed || (routeChanged && routeAction === "push")) && cur.current) {
+      if (((changed && !replaceThisNav) || (routeChanged && routeAction === "push")) && cur.current) {
         const idx = cur.current.idx + 1;
         const st: HState = { ...diskEntry, idx, panel: changed ?? active, paths, view: !!routeKey, route: routeKey, ...(routeKey ? { routeStart: routeChanged ? idx : cur.current.routeStart ?? cur.current.idx } : {}) };
         history.pushState(st, "", url);
         cur.current = st;
       } else {
         const old = cur.current;
-        const keep = old ? Object.fromEntries(Object.entries(old.paths).filter(([k]) => k in paths)) : {};
+        const keep = old && !replaceThisNav ? Object.fromEntries(Object.entries(old.paths).filter(([k]) => k in paths)) : {};
         const idx = old?.idx ?? 0;
         const st: HState = { ...diskEntry, idx, panel: old?.panel ?? "init", paths: { ...paths, ...keep }, view: !!routeKey, route: routeKey, ...(routeKey ? { routeStart: old?.routeStart ?? old?.idx ?? 0 } : {}) };
         history.replaceState(st, "", url);
@@ -566,6 +568,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
   const [compare, setCompare] = useState<FolderState | null>(initial?.folder ?? null);
   const suppressSyncCapture = useRef(false);
   const replaceOnClose = useRef(false);
+  const replaceNav = useRef(false);
   const closeAtRoot = useRef<{ root: number; fallback: () => void } | null>(null);
 
   // Selection across panels: each panel reports its own, plain clicks clear the others, header clicks pick whole panels.
@@ -633,7 +636,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
     suppressSyncCapture.current = !state.sync;
     setSyncRoute(state.sync ?? null);
   }, []);
-  useUrlHistory(tree, activeId, diff, compare, trash, panelSel, settingsOpen, help, syncRoute, setTree, setRoutineStatus, restoreRoute, replaceOnClose, closeAtRoot, connectionPanel, setConnectionPanel, disks, setDisks, disksButton);
+  useUrlHistory(tree, activeId, diff, compare, trash, panelSel, settingsOpen, help, syncRoute, setTree, setRoutineStatus, restoreRoute, replaceOnClose, replaceNav, closeAtRoot, connectionPanel, setConnectionPanel, disks, setDisks, disksButton);
   const closeView = (fallback: () => void) => {
     const entry = history.state as HState | null;
     if (entry?.view) {
@@ -780,7 +783,10 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
   }, []);
-  const navigate = (lid: string) => (node: string, path: string) => update((l) => (l.id === lid ? { ...l, node, path, sr: undefined, wtPath: undefined, gitDiff: undefined } : l));
+  const navigate = (lid: string) => (node: string, path: string, opts?: { replace?: boolean }) => {
+    if (opts?.replace) replaceNav.current = true;
+    update((l) => (l.id === lid ? { ...l, node, path, sr: undefined, wtPath: undefined, gitDiff: undefined } : l));
+  };
   const openInActive = (node: string, path: string) => update((l) => (l.id === folderTarget?.id ? { ...l, node, path, sr: undefined, wtPath: undefined, gitDiff: undefined } : l));
   /** A new panel split beside the given one (default: the active one) at node:path, optionally with a file selected there. */
   const openPanel = (node: string, path: string, select?: string, beside = activeId) => {
