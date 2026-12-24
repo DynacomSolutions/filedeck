@@ -2,7 +2,7 @@ apiVersion: v2
 name: filedeck
 description: Web file manager - per-node agents (hostPath /) plus a hub serving the SPA
 type: application
-version: 0.13.4
-appVersion: "0.13.4"
+version: 0.13.5
+appVersion: "0.13.5"
 annotations:
   org.opencontainers.image.source: https://github.com/DynacomSolutions/filedeck
