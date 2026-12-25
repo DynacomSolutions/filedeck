@@ -155,6 +155,22 @@ export const migrations = [{
       ADD COLUMN address_until bigint NOT NULL DEFAULT 0,
       ADD COLUMN address_previous_until bigint NOT NULL DEFAULT 0;
   `,
+}, {
+  version: 4,
+  sql: `
+    CREATE TABLE filedeck.account_run_as (
+      name text NOT NULL REFERENCES filedeck.accounts(name) ON DELETE CASCADE,
+      node text NOT NULL,
+      epoch bigint NOT NULL,
+      attestation text NOT NULL,
+      PRIMARY KEY (name, node)
+    );
+    CREATE TABLE filedeck.tailnet_handoff_nonces (
+      jti text PRIMARY KEY,
+      expires_at bigint NOT NULL
+    );
+    CREATE INDEX tailnet_handoff_nonces_exp ON filedeck.tailnet_handoff_nonces (expires_at);
+  `,
 }];
 
 const edit = ["SELECT", "INSERT", "UPDATE", "DELETE"];
@@ -166,11 +182,13 @@ export const runtimeTablePrivileges: Record<string, readonly string[]> = {
   hub_identity: append,
   accounts: edit,
   account_keys: ["SELECT", "INSERT", "DELETE"],
+  account_run_as: edit,
   sys_users: upsert,
   retired_accounts: edit,
   hub_flags: append,
   source_grants: edit,
   tailnet_links: edit,
+  tailnet_handoff_nonces: ["SELECT", "INSERT", "DELETE"],
   sessions: edit,
   sharing_tokens: ["SELECT", "INSERT", "DELETE"],
   auth_challenges: ["SELECT", "INSERT", "DELETE"],

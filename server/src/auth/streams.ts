@@ -12,10 +12,12 @@
  * of the session, and ends the stream when it says `end`.
  */
 
+import type { Awaitable } from "../hub-store/index.ts";
+
 /** A stream opened under the act-as-root switch: its end, and the hub's own check that the switch still holds for it. */
 export interface AsRootStream {
   until: number;
-  ok: () => boolean;
+  ok: () => Awaitable<boolean>;
 }
 
 interface Entry {
@@ -43,7 +45,7 @@ export class LiveStreams {
   private bindCheckMs: number;
   private now: () => number;
 
-  constructor(private o: { peek: (key: string) => boolean; checkMs?: number; bindCheckMs?: number; now?: () => number }) {
+  constructor(private o: { peek: (key: string) => Awaitable<boolean>; checkMs?: number; bindCheckMs?: number; now?: () => number }) {
     this.checkMs = o.checkMs ?? 60_000;
     this.bindCheckMs = o.bindCheckMs ?? 2_000;
     this.now = o.now ?? Date.now;
@@ -124,9 +126,13 @@ export class LiveStreams {
     this.live.add(entry);
     this.startTimer();
     // the session or the switch may have ended while the agent was asked (its end was told before the stream was here to hear it)
-    if (!this.valid(entry)) {
+    const okNow = this.valid(entry);
+    if (okNow === false) {
       entry.end();
       return new Response(body, { status: res.status, statusText: res.statusText, headers: res.headers });
+    }
+    if (okNow instanceof Promise) {
+      void okNow.then((ok) => { if (!ok) entry.end(); });
     }
     // the session's absolute end and the switch's end, in real time, so the stream does not outlive either by up to one check
     // (a time beyond what a timer can hold, about 24.8 days, is left to the check: a longer delay would fire at once)
@@ -157,6 +163,11 @@ export class LiveStreams {
     return this.live.size;
   }
 
+  /** Ends every currently open stream while keeping the tracker active for future streams. */
+  endAll(): void {
+    this.endWhere(() => true);
+  }
+
   /** Ends every stream and stops the timers (hub shutdown). */
   close(): void {
     this.endWhere(() => true);
@@ -167,11 +178,26 @@ export class LiveStreams {
     for (const e of [...this.live]) if (pick(e)) e.end();
   }
 
-  private valid(e: Entry): boolean {
+  private valid(e: Entry): Awaitable<boolean> {
     const t = this.now();
     if (e.endsAt !== undefined && t >= e.endsAt) return false;
     try {
-      return this.o.peek(e.key) && (e.asRoot === undefined || (t < e.asRoot.until && e.asRoot.ok()));
+      const peeked = this.o.peek(e.key);
+      if (peeked instanceof Promise) {
+        return peeked.then(
+          async (ok) => {
+            if (!ok) return false;
+            if (e.asRoot === undefined) return true;
+            if (t >= e.asRoot.until) return false;
+            return await e.asRoot.ok();
+          },
+          () => true,
+        );
+      }
+      if (!peeked) return false;
+      if (e.asRoot === undefined) return true;
+      if (t >= e.asRoot.until) return false;
+      return e.asRoot.ok();
     } catch {
       // On purpose: a store that cannot be read keeps the stream until the next tick. The gate then refuses every new request anyway
       // (it reads the same store), and sign-out, ending sessions and hub shutdown still end streams through their own paths.
@@ -180,7 +206,11 @@ export class LiveStreams {
   }
 
   private check(): void {
-    this.endWhere((e) => !this.valid(e));
+    for (const e of [...this.live]) {
+      const ok = this.valid(e);
+      if (ok === false) e.end();
+      else if (ok instanceof Promise) void ok.then((yes) => { if (!yes) e.end(); });
+    }
   }
 
   /** Runs the binding check of every stream that has one (one at a time per stream); a check that fails keeps the stream. */

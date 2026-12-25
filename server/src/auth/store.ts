@@ -354,13 +354,8 @@ export class Accounts {
  * used, so a first administrator deleted later is not made again at the next start. Never changes an existing account. `log` gets one
  * line when the file is set but was used already.
  */
-export function bootstrapAdmin(acc: Accounts, file: string | undefined, log: (s: string) => void = (s) => console.log(s)): void {
-  if (!file) return;
-  // used once: after that the file is not read again (it may be gone), and a first administrator deleted since is not made again
-  if (acc.bootstrapUsed()) {
-    log("FILEDECK_BOOTSTRAP_ADMIN_FILE is set but was already used; it is ignored and can be removed");
-    return;
-  }
+/** Reads and validates a bootstrap admin JSON file without logging its contents. */
+export function readBootstrapAdminFile(file: string): { name: string; passwordHash: string } {
   let j: { name?: unknown; passwordHash?: unknown };
   try {
     j = JSON.parse(fs.readFileSync(file, "utf8")) as typeof j;
@@ -372,8 +367,17 @@ export function bootstrapAdmin(acc: Accounts, file: string | undefined, log: (s:
   if (!j || typeof j !== "object") throw new Error("admin bootstrap file needs name and passwordHash");
   if (typeof j.name !== "string" || typeof j.passwordHash !== "string") throw new Error("admin bootstrap file needs name and passwordHash");
   if (!HASH_RE.test(j.passwordHash)) throw new Error("admin bootstrap passwordHash is not a scrypt hash");
-  const name = j.name;
-  const passwordHash = j.passwordHash;
+  return { name: j.name, passwordHash: j.passwordHash };
+}
+
+export function bootstrapAdmin(acc: Accounts, file: string | undefined, log: (s: string) => void = (s) => console.log(s)): void {
+  if (!file) return;
+  // used once: after that the file is not read again (it may be gone), and a first administrator deleted since is not made again
+  if (acc.bootstrapUsed()) {
+    log("FILEDECK_BOOTSTRAP_ADMIN_FILE is set but was already used; it is ignored and can be removed");
+    return;
+  }
+  const { name, passwordHash } = readBootstrapAdminFile(file);
   // the account and the marker in one transaction; an account that exists already (a store from a build without the marker) is
   // left as it is, and only the marker is written
   acc.tx(() => {

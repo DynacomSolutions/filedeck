@@ -2,7 +2,9 @@ import type { Context, Hono } from "hono";
 import type { Config } from "../config.ts";
 import type { VaultStore } from "../vault-switch.ts";
 import type { Identity, NodeAccess } from "./identity.ts";
-import { AccountError, hashPasswordAsync, type Accounts } from "./store.ts";
+import type { Awaitable } from "../hub-store/index.ts";
+import type { AccountChangeResult, AccountMutation } from "../hub-store/auth.ts";
+import { AccountError, hashPasswordAsync, type AccountRecord, type Accounts } from "./store.ts";
 import type { Sessions, SessionInfo } from "./sessions.ts";
 import type { SourceAccess, SourceGrants } from "./source-grants.ts";
 import { currentUser } from "./context.ts";
@@ -19,18 +21,59 @@ import { MAX_BOOKMARKS_FILTER, parseViewAs, resolveViewAsIdentity, type Bookmark
  * in again. Every call, GET too, gets an audit line (audit.ts, `adminBody`). Every change to an account goes through `changed`.
  */
 
+export interface AdminAccountsLookup {
+  get(name: string): Awaitable<AccountRecord | undefined>;
+}
+
+export interface AdminAccountsLike extends AdminAccountsLookup {
+  list(): Awaitable<AccountRecord[]>;
+  keys(name: string): Awaitable<string[]>;
+  identity(kind: "virt", name: string): Awaitable<Identity | undefined>;
+  epochOf(kind: "sys" | "virt", name: string): Awaitable<number>;
+  mutate?(callerSessionKey: string, change: AccountMutation): Promise<AccountChangeResult>;
+  tx?<T>(fn: () => T): T;
+  create?(a: Parameters<Accounts["create"]>[0]): void;
+  update?(name: string, patch: Parameters<Accounts["update"]>[1]): void;
+  addKey?(name: string, key: string): void;
+  removeKey?(name: string, fingerprint: string): void;
+  remove?(name: string): void;
+  bumpEpoch?(kind: "sys" | "virt", name: string): number;
+}
+
+export interface AdminSessionsLike {
+  peek(key: string): Awaitable<boolean>;
+  publicId(key: string): string;
+  list(): Awaitable<SessionInfo[]>;
+  endById(id: string): Awaitable<boolean>;
+}
+
+export interface AdminSourceGrantsLike {
+  forAccount(kind: "sys" | "virt", name: string): Awaitable<Record<string, SourceAccess>>;
+  accounts(kind: "sys" | "virt"): Awaitable<string[]>;
+  setForAccount?(kind: "sys" | "virt", name: string, grants: Record<string, SourceAccess>): void;
+  removeAccount?(kind: "sys" | "virt", name: string): void;
+}
+
+export interface AdminLinksLike {
+  forAccount(kind: "sys" | "virt", name: string): Awaitable<Link[]>;
+  accounts(kind: "sys" | "virt"): Awaitable<string[]>;
+  counts(kind: "sys" | "virt", name: string, mode: "socket" | "headers" | null): Awaitable<boolean>;
+  setForAccount?(kind: "sys" | "virt", name: string, links: Link[]): void;
+  removeAccount?(kind: "sys" | "virt", name: string): void;
+}
+
 export interface AdminDeps {
   cfg: Config;
-  accounts: Accounts;
-  sessions: Sessions;
-  sourceGrants: SourceGrants;
+  accounts: AdminAccountsLike;
+  sessions: AdminSessionsLike;
+  sourceGrants: AdminSourceGrantsLike;
   vault: Pick<VaultStore, "forgetAll" | "countUnowned" | "forgetUnowned">;
   /** the configured machines, by name */
   nodes: string[];
   /** the network sources */
   sources: { name: string; type: string }[];
   /** The tailnet links (logins and tags) of every account. */
-  links: TailnetLinks;
+  links: AdminLinksLike;
   /** The configured Tailscale source, or null when none is: decides whether a link counts for the last administrator (`lockOut`). */
   tailscale: "socket" | "headers" | null;
   /** Whether a system user exists on a machine: true, false, or undefined when the machine did not answer. */
@@ -49,10 +92,16 @@ export interface AdminDeps {
 }
 
 /** Whether `id` is an administrator now: read from FILEDECK_ADMINS and the store, never from the identity's own `admin`. */
-export function isAdmin(cfg: Config, accounts: Accounts, id: Identity | undefined): boolean {
+export function isAdmin(cfg: Config, accounts: Accounts, id: Identity | undefined): boolean;
+export function isAdmin(cfg: Config, accounts: AdminAccountsLookup, id: Identity | undefined): Awaitable<boolean>;
+export function isAdmin(cfg: Config, accounts: AdminAccountsLookup, id: Identity | undefined): Awaitable<boolean> {
   if (!id) return false;
   if (id.kind === "sys") return cfg.admins.includes(id.name);
-  return accounts.get(id.name)?.admin === true;
+  const res = accounts.get(id.name);
+  if (res && typeof (res as PromiseLike<unknown>).then === "function") {
+    return Promise.resolve(res).then((a) => a?.admin === true);
+  }
+  return (res as AccountRecord | undefined)?.admin === true;
 }
 
 const notFound = (c: Context) => c.json({ error: "not found" }, 404);
@@ -154,7 +203,7 @@ export function registerAdmin(app: Hono, deps: AdminDeps): void {
   const { cfg, accounts, sessions, vault } = deps;
 
   app.use("/api/admin/*", async (c, next) => {
-    if (sessionKeyOf(c) === undefined || !isAdmin(cfg, accounts, currentUser())) return c.json({ error: "administrators only" }, 403);
+    if (sessionKeyOf(c) === undefined || !(await isAdmin(cfg, accounts, currentUser()))) return c.json({ error: "administrators only" }, 403);
     await next();
   });
 
@@ -182,14 +231,22 @@ export function registerAdmin(app: Hono, deps: AdminDeps): void {
     }
   };
 
+  const refuseMutation = (result: AccountChangeResult, messages?: Partial<Record<"conflict" | "not-found", string>>): void => {
+    if (result.status === "committed") return;
+    if (result.status === "forbidden") throw new Refused(403, "administrators only");
+    if (result.status === "not-found") throw new Refused(404, messages?.["not-found"] ?? "not found");
+    if (result.status === "last-admin") throw new Refused(409, NO_ADMIN_LEFT);
+    throw new Refused(409, messages?.conflict ?? "exists");
+  };
+
   app.get("/api/admin/overview", async (c) =>
     c.json({ nodes: [...deps.nodes], sources: deps.sources.map((s) => ({ name: s.name, type: s.type })), systemAdmins: [...cfg.admins], unownedPasswords: await vault.countUnowned(), tailscale: deps.tailscale }),
   );
 
-  app.get("/api/admin/sessions", (c) => {
+  app.get("/api/admin/sessions", async (c) => {
     const key = sessionKeyOf(c);
     const mine = key === undefined ? undefined : sessions.publicId(key);
-    const list: (SessionInfo & { current?: true })[] = sessions.list().map((s) => (s.id === mine ? { ...s, current: true as const } : s));
+    const list: (SessionInfo & { current?: true })[] = (await sessions.list()).map((s) => (s.id === mine ? { ...s, current: true as const } : s));
     return c.json({ sessions: list });
   });
 
@@ -197,9 +254,9 @@ export function registerAdmin(app: Hono, deps: AdminDeps): void {
   // act-as-root switch ends with it exactly as at sign-out: read first, then the session goes, then the switch's root jobs are cancelled.
   app.delete("/api/admin/sessions/:id", async (c) => {
     const id = c.req.param("id");
-    const s = sessions.list().find((x) => x.id === id);
+    const s = (await sessions.list()).find((x) => x.id === id);
     const was = s?.kind === "sys" && s.asRootUntil !== undefined ? { name: s.name, until: s.asRootUntil } : undefined;
-    if (!sessions.endById(id)) return notFound(c);
+    if (!(await sessions.endById(id))) return notFound(c);
     if (was && deps.onAsRootEnd) await deps.onAsRootEnd(was.name, was.until).catch(() => undefined);
     return c.json({ ok: true });
   });
@@ -212,13 +269,18 @@ export function registerAdmin(app: Hono, deps: AdminDeps): void {
       let before: Identity;
       if (b.kind === "virt") {
         if (typeof b.name !== "string") throw new InputError("name must be text");
-        const id = accounts.identity("virt", b.name);
+        const id = await accounts.identity("virt", b.name);
         if (!id) return notFound(c);
         before = id;
       } else if (b.kind === "sys") {
         const name = systemName(b.name);
-        before = { kind: "sys", name, admin: cfg.admins.includes(name), epoch: accounts.epochOf("sys", name) };
+        before = { kind: "sys", name, admin: cfg.admins.includes(name), epoch: await accounts.epochOf("sys", name) };
       } else throw new InputError("kind must be sys or virt");
+      if (accounts.mutate) {
+        const key = sessionKeyOf(c);
+        if (key === undefined) throw new Refused(403, "administrators only");
+        refuseMutation(await accounts.mutate(key, { type: "revoke", kind: before.kind, name: before.name }));
+      }
       await deps.changed(before);
       return c.json({ ok: true });
     }),
@@ -232,36 +294,40 @@ export function registerAdmin(app: Hono, deps: AdminDeps): void {
   const knownNodes = () => new Set(deps.nodes);
   const knownSources = () => new Set(deps.sources.map((x) => x.name));
   /** How many valid sessions each `kind:name` has now. */
-  const sessionCounts = (): Map<string, number> => {
+  const sessionCounts = async (): Promise<Map<string, number>> => {
     const m = new Map<string, number>();
-    for (const s of sessions.list()) m.set(`${s.kind}:${s.name}`, (m.get(`${s.kind}:${s.name}`) ?? 0) + 1);
+    for (const s of await sessions.list()) m.set(`${s.kind}:${s.name}`, (m.get(`${s.kind}:${s.name}`) ?? 0) + 1);
     return m;
   };
-  const view = (name: string, counts = sessionCounts()): AccountView | undefined => {
-    const a = accounts.get(name);
+  const view = async (name: string, counts?: Map<string, number>): Promise<AccountView | undefined> => {
+    const a = await accounts.get(name);
     if (!a) return undefined;
+    const map = counts ?? await sessionCounts();
     return {
       name: a.name,
       admin: a.admin,
       hasPassword: a.passwordHash !== null,
-      keys: accounts.keys(a.name).flatMap((l) => keyView(l) ?? []),
+      keys: (await accounts.keys(a.name)).flatMap((l) => keyView(l) ?? []),
       nodes: a.nodes,
-      sources: deps.sourceGrants.forAccount("virt", a.name),
-      sessions: counts.get(`virt:${a.name}`) ?? 0,
-      tailnet: deps.links.forAccount("virt", a.name),
+      sources: await deps.sourceGrants.forAccount("virt", a.name),
+      sessions: map.get(`virt:${a.name}`) ?? 0,
+      tailnet: await deps.links.forAccount("virt", a.name),
     };
   };
   /** A system user as administrators see it. */
-  const systemView = (name: string, counts = sessionCounts()): SystemView => ({
-    name,
-    admin: cfg.admins.includes(name),
-    sources: deps.sourceGrants.forAccount("sys", name),
-    sessions: counts.get(`sys:${name}`) ?? 0,
-    tailnet: deps.links.forAccount("sys", name),
-  });
+  const systemView = async (name: string, counts?: Map<string, number>): Promise<SystemView> => {
+    const map = counts ?? await sessionCounts();
+    return {
+      name,
+      admin: cfg.admins.includes(name),
+      sources: await deps.sourceGrants.forAccount("sys", name),
+      sessions: map.get(`sys:${name}`) ?? 0,
+      tailnet: await deps.links.forAccount("sys", name),
+    };
+  };
   /** The view after a change, or 404 when the account went meanwhile (another administrator deleted it). */
-  const answer = (c: Context, name: string, status: 200 | 201 = 200) => {
-    const v = view(name);
+  const answer = async (c: Context, name: string, status: 200 | 201 = 200) => {
+    const v = await view(name);
     return v ? c.json(v, status) : notFound(c);
   };
   /**
@@ -270,11 +336,11 @@ export function registerAdmin(app: Hono, deps: AdminDeps): void {
    */
   const callerHolds = (c: Context): void => {
     const key = sessionKeyOf(c);
-    if (key === undefined || !sessions.peek(key) || !isAdmin(cfg, accounts, currentUser())) throw new Refused(403, "administrators only");
+    if (key === undefined || !(sessions as Sessions).peek(key) || !isAdmin(cfg, accounts as Accounts, currentUser())) throw new Refused(403, "administrators only");
   };
   /** The current virtual account `name`, or `Refused` 404. For use inside the store transaction. */
   const current = (name: string): Identity => {
-    const id = accounts.identity("virt", name);
+    const id = (accounts as Accounts).identity("virt", name);
     if (!id) throw new Refused(404, "not found");
     return id;
   };
@@ -312,12 +378,16 @@ export function registerAdmin(app: Hono, deps: AdminDeps): void {
     return lines;
   };
 
-  app.get("/api/admin/accounts", (c) => {
-    const counts = sessionCounts();
-    const list = accounts.list().flatMap((a) => view(a.name, counts) ?? []);
-    const names = new Set<string>([...cfg.admins, ...deps.sourceGrants.accounts("sys"), ...deps.links.accounts("sys")]);
-    for (const s of sessions.list()) if (s.kind === "sys") names.add(s.name);
-    const system: SystemView[] = [...names].sort().map((name) => systemView(name, counts));
+  app.get("/api/admin/accounts", async (c) => {
+    const counts = await sessionCounts();
+    const list: AccountView[] = [];
+    for (const a of await accounts.list()) {
+      const v = await view(a.name, counts);
+      if (v) list.push(v);
+    }
+    const names = new Set<string>([...cfg.admins, ...(await deps.sourceGrants.accounts("sys")), ...(await deps.links.accounts("sys"))]);
+    for (const s of await sessions.list()) if (s.kind === "sys") names.add(s.name);
+    const system: SystemView[] = await Promise.all([...names].sort().map((name) => systemView(name, counts)));
     return c.json({ accounts: list, system });
   });
 
@@ -333,24 +403,33 @@ export function registerAdmin(app: Hono, deps: AdminDeps): void {
       const sources = b.sources === undefined ? {} : sourceAccess(b.sources, knownSources());
       const keys = keyList(b.keys);
       const tailnet = b.tailnet === undefined ? [] : tailnetLinks(b.tailnet);
-      if (accounts.get(name)) throw new Refused(409, "exists");
+      if (await accounts.get(name)) throw new Refused(409, "exists");
       await askMachines(name, nodes);
       // hashed before the transaction, so the write lock is not held for it
       const passwordHash = password === undefined ? undefined : await hashPasswordAsync(password);
       // a new account has no sessions and no work, so nothing to end: no `changed`
-      accounts.tx(() => {
-        callerHolds(c);
-        accounts.create({ name, passwordHash, admin, nodes });
-        for (const k of keys) accounts.addKey(name, k);
-        deps.sourceGrants.setForAccount("virt", name, sources);
-        // always, `[]` too: links left under the name (as source grants) are never the new account's
-        deps.links.setForAccount("virt", name, tailnet);
-      });
+      if (accounts.mutate) {
+        const key = sessionKeyOf(c);
+        if (key === undefined) throw new Refused(403, "administrators only");
+        refuseMutation(await accounts.mutate(key, { type: "create", account: { name, passwordHash, admin, nodes, sources, links: tailnet, keys } }));
+      } else {
+        const sqliteAccounts = accounts as Accounts;
+        const sqliteGrants = deps.sourceGrants as SourceGrants;
+        const sqliteLinks = deps.links as TailnetLinks;
+        sqliteAccounts.tx(() => {
+          callerHolds(c);
+          sqliteAccounts.create({ name, passwordHash, admin, nodes });
+          for (const k of keys) sqliteAccounts.addKey(name, k);
+          sqliteGrants.setForAccount("virt", name, sources);
+          // always, `[]` too: links left under the name (as source grants) are never the new account's
+          sqliteLinks.setForAccount("virt", name, tailnet);
+        });
+      }
       // Saved passwords left under the name (one a late request saved for the deleted account of that name) are not this account's.
       // Only after `create` has passed: a create that loses with "exists" leaves the live account's entries alone. The vault may be written
       // by another pod, so this is a call that waits, and it stays out of the store transaction.
       await vault.forgetAll("virt:" + name);
-      return answer(c, name, 201);
+      return await answer(c, name, 201);
     }),
   );
 
@@ -358,7 +437,7 @@ export function registerAdmin(app: Hono, deps: AdminDeps): void {
     "/api/admin/accounts/:name",
     checked(async (c) => {
       const name = c.req.param("name") ?? "";
-      if (!accounts.get(name)) return notFound(c);
+      if (!(await accounts.get(name))) return notFound(c);
       const b = await objectBody(c);
       const patch: { password?: null; passwordHash?: string; admin?: boolean; nodes?: Record<string, NodeAccess> } = {};
       const password = b.password === null || b.password === undefined ? b.password : newPassword(b.password);
@@ -377,28 +456,45 @@ export function registerAdmin(app: Hono, deps: AdminDeps): void {
       // hashed before the transaction, so the write lock is not held for it
       if (typeof password === "string") patch.passwordHash = await hashPasswordAsync(password);
       // the check and every write in one transaction, no await between them; `changed` after the commit
-      const before = accounts.tx(() => {
-        callerHolds(c);
-        const id = current(name);
-        if (
-          (patch.admin === false || patch.password === null || tailnet !== undefined) &&
-          lockOut(cfg, accounts, deps.links, deps.tailscale, {
-            name,
-            ...(patch.admin === false ? { admin: false } : {}),
-            ...(patch.password === null ? { password: null } : {}),
-            ...(tailnet !== undefined ? { links: tailnet } : {}),
-          })
-        ) {
-          throw new Refused(409, NO_ADMIN_LEFT);
-        }
-        accounts.update(name, patch);
-        if (sources) deps.sourceGrants.setForAccount("virt", name, sources);
-        if (tailnet) deps.links.setForAccount("virt", name, tailnet);
-        accounts.bumpEpoch("virt", name);
-        return id;
-      });
+      let before: Identity;
+      if (accounts.mutate) {
+        const key = sessionKeyOf(c);
+        if (key === undefined) throw new Refused(403, "administrators only");
+        const id = await accounts.identity("virt", name);
+        if (!id) return notFound(c);
+        refuseMutation(await accounts.mutate(key, {
+          type: "update",
+          name,
+          patch: { ...patch, ...(sources ? { sources } : {}), ...(tailnet ? { links: tailnet } : {}) },
+        }), { conflict: "a tailnet link is already linked to another account" });
+        before = id;
+      } else {
+        const sqliteAccounts = accounts as Accounts;
+        const sqliteGrants = deps.sourceGrants as SourceGrants;
+        const sqliteLinks = deps.links as TailnetLinks;
+        before = sqliteAccounts.tx(() => {
+          callerHolds(c);
+          const id = current(name);
+          if (
+            (patch.admin === false || patch.password === null || tailnet !== undefined) &&
+            lockOut(cfg, sqliteAccounts, sqliteLinks, deps.tailscale, {
+              name,
+              ...(patch.admin === false ? { admin: false } : {}),
+              ...(patch.password === null ? { password: null } : {}),
+              ...(tailnet !== undefined ? { links: tailnet } : {}),
+            })
+          ) {
+            throw new Refused(409, NO_ADMIN_LEFT);
+          }
+          sqliteAccounts.update(name, patch);
+          if (sources) sqliteGrants.setForAccount("virt", name, sources);
+          if (tailnet) sqliteLinks.setForAccount("virt", name, tailnet);
+          sqliteAccounts.bumpEpoch("virt", name);
+          return id;
+        });
+      }
       await deps.changed(before);
-      return answer(c, name);
+      return await answer(c, name);
     }),
   );
 
@@ -406,23 +502,34 @@ export function registerAdmin(app: Hono, deps: AdminDeps): void {
     "/api/admin/accounts/:name/keys",
     checked(async (c) => {
       const name = c.req.param("name") ?? "";
-      if (!accounts.get(name)) return notFound(c);
+      if (!(await accounts.get(name))) return notFound(c);
       const b = await objectBody(c);
       const line = publicKey(b.publicKey);
       const fp = keyFingerprint(line);
-      const before = accounts.tx(() => {
-        callerHolds(c);
-        const id = current(name);
-        const have = accounts.keys(name);
-        // the store keys rows on the whole line, comment included: the same key with another comment would be a second row
-        if (have.some((l) => keyFingerprint(l) === fp)) throw new Refused(409, "key already added");
-        if (have.length >= MAX_KEYS) throw new Refused(409, `at most ${MAX_KEYS} keys per account`);
-        accounts.addKey(name, line);
-        accounts.bumpEpoch("virt", name);
-        return id;
-      });
+      let before: Identity;
+      if (accounts.mutate) {
+        const key = sessionKeyOf(c);
+        if (key === undefined) throw new Refused(403, "administrators only");
+        const id = await accounts.identity("virt", name);
+        if (!id) return notFound(c);
+        refuseMutation(await accounts.mutate(key, { type: "add-key", name, publicKey: line }), { conflict: "key already added" });
+        before = id;
+      } else {
+        const sqliteAccounts = accounts as Accounts;
+        before = sqliteAccounts.tx(() => {
+          callerHolds(c);
+          const id = current(name);
+          const have = sqliteAccounts.keys(name);
+          // the store keys rows on the whole line, comment included: the same key with another comment would be a second row
+          if (have.some((l) => keyFingerprint(l) === fp)) throw new Refused(409, "key already added");
+          if (have.length >= MAX_KEYS) throw new Refused(409, `at most ${MAX_KEYS} keys per account`);
+          sqliteAccounts.addKey(name, line);
+          sqliteAccounts.bumpEpoch("virt", name);
+          return id;
+        });
+      }
       await deps.changed(before);
-      return answer(c, name);
+      return await answer(c, name);
     }),
   );
 
@@ -431,19 +538,31 @@ export function registerAdmin(app: Hono, deps: AdminDeps): void {
     checked(async (c) => {
       const name = c.req.param("name") ?? "";
       const fp = c.req.param("fingerprint") ?? "";
-      const before = accounts.tx(() => {
-        callerHolds(c);
-        const id = current(name);
-        const have = accounts.keys(name);
-        const left = have.filter((l) => keyFingerprint(l) !== fp).length;
-        if (left === have.length) throw new Refused(404, "no such key");
-        if (lockOut(cfg, accounts, deps.links, deps.tailscale, { name, keysLeft: left })) throw new Refused(409, NO_ADMIN_LEFT);
-        accounts.removeKey(name, fp);
-        accounts.bumpEpoch("virt", name);
-        return id;
-      });
+      let before: Identity;
+      if (accounts.mutate) {
+        const key = sessionKeyOf(c);
+        if (key === undefined) throw new Refused(403, "administrators only");
+        const id = await accounts.identity("virt", name);
+        if (!id) return notFound(c);
+        refuseMutation(await accounts.mutate(key, { type: "remove-key", name, fingerprint: fp }), { "not-found": "no such key" });
+        before = id;
+      } else {
+        const sqliteAccounts = accounts as Accounts;
+        const sqliteLinks = deps.links as TailnetLinks;
+        before = sqliteAccounts.tx(() => {
+          callerHolds(c);
+          const id = current(name);
+          const have = sqliteAccounts.keys(name);
+          const left = have.filter((l) => keyFingerprint(l) !== fp).length;
+          if (left === have.length) throw new Refused(404, "no such key");
+          if (lockOut(cfg, sqliteAccounts, sqliteLinks, deps.tailscale, { name, keysLeft: left })) throw new Refused(409, NO_ADMIN_LEFT);
+          sqliteAccounts.removeKey(name, fp);
+          sqliteAccounts.bumpEpoch("virt", name);
+          return id;
+        });
+      }
       await deps.changed(before);
-      return answer(c, name);
+      return await answer(c, name);
     }),
   );
 
@@ -455,16 +574,29 @@ export function registerAdmin(app: Hono, deps: AdminDeps): void {
       // epoch, then the account and its keys. The old sessions end without the epoch (a session of a missing virtual account is invalid).
       // `remove` keeps the epoch in retired_accounts one above the live one, so the retired epoch (two above the epoch before the delete,
       // with the raise here) is above every epoch an agent or a running job saw, and a name made again starts above it.
-      const before = accounts.tx(() => {
-        callerHolds(c);
-        const id = current(name);
-        if (lockOut(cfg, accounts, deps.links, deps.tailscale, { name, deleted: true })) throw new Refused(409, NO_ADMIN_LEFT);
-        deps.sourceGrants.removeAccount("virt", name);
-        deps.links.removeAccount("virt", name);
-        accounts.bumpEpoch("virt", name);
-        accounts.remove(name);
-        return id;
-      });
+      let before: Identity;
+      if (accounts.mutate) {
+        const key = sessionKeyOf(c);
+        if (key === undefined) throw new Refused(403, "administrators only");
+        const id = await accounts.identity("virt", name);
+        if (!id) return notFound(c);
+        refuseMutation(await accounts.mutate(key, { type: "remove", name }));
+        before = id;
+      } else {
+        const sqliteAccounts = accounts as Accounts;
+        const sqliteGrants = deps.sourceGrants as SourceGrants;
+        const sqliteLinks = deps.links as TailnetLinks;
+        before = sqliteAccounts.tx(() => {
+          callerHolds(c);
+          const id = current(name);
+          if (lockOut(cfg, sqliteAccounts, sqliteLinks, deps.tailscale, { name, deleted: true })) throw new Refused(409, NO_ADMIN_LEFT);
+          sqliteGrants.removeAccount("virt", name);
+          sqliteLinks.removeAccount("virt", name);
+          sqliteAccounts.bumpEpoch("virt", name);
+          sqliteAccounts.remove(name);
+          return id;
+        });
+      }
       // The saved passwords live in another database, so they go after the commit. A failure there is logged and never skips `changed`
       // (a new account of this name forgets them when it is made).
       try {
@@ -489,15 +621,25 @@ export function registerAdmin(app: Hono, deps: AdminDeps): void {
       const b = await objectBody(c);
       const sources = sourceAccess(b.sources, knownSources());
       // the check and every write in one transaction, the epoch raised last; `changed` after the commit
-      const before = accounts.tx((): Identity => {
-        callerHolds(c);
-        const id: Identity = { kind: "sys", name, admin: cfg.admins.includes(name), epoch: accounts.epochOf("sys", name) };
-        deps.sourceGrants.setForAccount("sys", name, sources);
-        accounts.bumpEpoch("sys", name);
-        return id;
-      });
+      let before: Identity;
+      if (accounts.mutate) {
+        const key = sessionKeyOf(c);
+        if (key === undefined) throw new Refused(403, "administrators only");
+        before = { kind: "sys", name, admin: cfg.admins.includes(name), epoch: await accounts.epochOf("sys", name) };
+        refuseMutation(await accounts.mutate(key, { type: "system-access", name, access: { sources } }));
+      } else {
+        const sqliteAccounts = accounts as Accounts;
+        const sqliteGrants = deps.sourceGrants as SourceGrants;
+        before = sqliteAccounts.tx((): Identity => {
+          callerHolds(c);
+          const id: Identity = { kind: "sys", name, admin: cfg.admins.includes(name), epoch: sqliteAccounts.epochOf("sys", name) };
+          sqliteGrants.setForAccount("sys", name, sources);
+          sqliteAccounts.bumpEpoch("sys", name);
+          return id;
+        });
+      }
       await deps.changed(before);
-      return c.json(systemView(name));
+      return c.json(await systemView(name));
     }),
   );
 
@@ -516,15 +658,25 @@ export function registerAdmin(app: Hono, deps: AdminDeps): void {
         const answers = await Promise.all(deps.nodes.map((node) => ask(node, name).catch(() => undefined)));
         if (answers.some((v) => v !== undefined) && !answers.includes(true)) throw new InputError(`no machine has a system user ${name}`);
       }
-      const before = accounts.tx((): Identity => {
-        callerHolds(c);
-        const id: Identity = { kind: "sys", name, admin: cfg.admins.includes(name), epoch: accounts.epochOf("sys", name) };
-        deps.links.setForAccount("sys", name, list);
-        accounts.bumpEpoch("sys", name);
-        return id;
-      });
+      let before: Identity;
+      if (accounts.mutate) {
+        const key = sessionKeyOf(c);
+        if (key === undefined) throw new Refused(403, "administrators only");
+        before = { kind: "sys", name, admin: cfg.admins.includes(name), epoch: await accounts.epochOf("sys", name) };
+        refuseMutation(await accounts.mutate(key, { type: "system-access", name, access: { links: list } }), { conflict: "a tailnet link is already linked to another account" });
+      } else {
+        const sqliteAccounts = accounts as Accounts;
+        const sqliteLinks = deps.links as TailnetLinks;
+        before = sqliteAccounts.tx((): Identity => {
+          callerHolds(c);
+          const id: Identity = { kind: "sys", name, admin: cfg.admins.includes(name), epoch: sqliteAccounts.epochOf("sys", name) };
+          sqliteLinks.setForAccount("sys", name, list);
+          sqliteAccounts.bumpEpoch("sys", name);
+          return id;
+        });
+      }
       await deps.changed(before);
-      return c.json(systemView(name));
+      return c.json(await systemView(name));
     }),
   );
 
@@ -534,7 +686,7 @@ export function registerAdmin(app: Hono, deps: AdminDeps): void {
       const raw = c.req.query("target") ?? (c.req.query("kind") && c.req.query("name") ? `${c.req.query("kind")}:${c.req.query("name")}` : undefined);
       const target = raw ? parseViewAs(raw) : null;
       if (!target) return c.json({ error: "invalid view-as target; use kind and name or target=sys:<name>|virt:<name>" }, 400);
-      const targetId = resolveViewAsIdentity(target, cfg, accounts);
+      const targetId = await resolveViewAsIdentity(target, cfg, accounts);
       if (!targetId) return c.json({ error: "account not found" }, 404);
       const visible = await readViewAs(targetId);
       return c.json({ account: { kind: targetId.kind, name: targetId.name, admin: targetId.admin }, ...visible }, 200, { "cache-control": "no-store" });
@@ -558,7 +710,7 @@ export function registerAdmin(app: Hono, deps: AdminDeps): void {
         if (typeof node !== "string" || typeof p !== "string") return c.json({ error: "each bookmark must have node and path" }, 400);
         bookmarks.push({ node, path: p });
       }
-      const targetId = resolveViewAsIdentity(target, cfg, accounts);
+      const targetId = await resolveViewAsIdentity(target, cfg, accounts);
       if (!targetId) return c.json({ error: "account not found" }, 404);
       const filtered = await filterMarks(targetId, bookmarks);
       return c.json({ account: { kind: targetId.kind, name: targetId.name, admin: targetId.admin }, bookmarks: filtered }, 200, { "cache-control": "no-store" });

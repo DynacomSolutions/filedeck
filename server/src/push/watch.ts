@@ -1,3 +1,4 @@
+import type { Awaitable } from "../hub-store/index.ts";
 import type { Identity } from "../auth/identity.ts";
 import type { PushSub } from "./store.ts";
 import type { HubPushStore } from "../hub-store/push.ts";
@@ -67,14 +68,14 @@ export interface PushWatchDeps {
   subject: string;
   signIn: boolean;
   /** sign-in on: the session kept under a key (sessions.ts `state`) */
-  sessionState?: (session: string) => SessionState;
+  sessionState?: (session: string) => Awaitable<SessionState>;
   /**
    * sign-in on: a check made again before a push goes to a subscription of a session: `ok`, `wait` (cannot be checked now: no push this
    * pass, the subscription stays) or `drop` (the session's binding is lost: the subscription goes). Left out: every session is `ok`.
    */
   bound?: (session: string) => Promise<"ok" | "wait" | "drop">;
   /** sign-in on: the identity of `sys:<name>` / `virt:<name>` now, or undefined when the account is gone */
-  identityOf: (owner: string) => Identity | undefined;
+  identityOf: (owner: string) => Awaitable<Identity | undefined>;
   /** the account's jobs from every list, asked as `id` (undefined: sign-in off); `signal` ends the wait when the hub stops */
   listJobs: (id: Identity | undefined, signal?: AbortSignal) => Promise<SourcedJob[]>;
   send?: (o: Parameters<typeof sendPush>[0]) => Promise<number>;
@@ -164,7 +165,7 @@ export class PushWatch {
     }
     for (const s of await store.of(owner)) {
       if (s.session) {
-        const st = this.d.sessionState?.(s.session) ?? { state: "gone" };
+        const st = (await this.d.sessionState?.(s.session)) ?? { state: "gone" };
         if (st.state === "idle") await store.detach(s.session, st.until);
         else if (st.state === "gone") await store.removeSession(s.session);
       } else if (s.until === null || s.until <= now) await store.drop(s.endpoint);
@@ -192,7 +193,7 @@ export class PushWatch {
       if (!subs.length) return;
       let id: Identity | undefined;
       if (this.d.signIn) {
-        id = this.d.identityOf(owner);
+        id = await this.d.identityOf(owner);
         if (!id) return void (await store.removeOwner(owner));
       }
       const since = Math.min(...subs.map((s) => s.created));

@@ -1,3 +1,4 @@
+import type { Awaitable } from "./hub-store/index.ts";
 import { SqliteWriteUnavailable, sqliteWriteUnavailable } from "./hub-store/sqlite-fence.ts";
 import type { Hono } from "hono";
 import { OpQueue, OpError, type OpQueueDeps, type Choice, type ConflictPolicy, type Loc, type OpSpec, type SyncStep } from "./ops-queue.ts";
@@ -23,51 +24,53 @@ const POLICIES = new Set(["ask", "skip", "overwrite", "rename"]);
  * there (false for a network source it has read-only): a job that would remove from such a source (a move's items, trash, delete, a
  * sync's trash step) is refused with 403 before it starts, so a move out of it copies nothing.
  */
-export function registerOps(app: Hono, agents: Map<string, Target>, isSource: (node: string) => boolean, shared?: OpQueueDeps["shared"], mayUse: (node: string) => boolean = () => true, mayChange: (node: string) => boolean = () => true, access?: OpQueueDeps["access"]): OpQueue {
+export function registerOps(app: Hono, agents: Map<string, Target>, isSource: (node: string) => boolean, shared?: OpQueueDeps["shared"], mayUse: (node: string) => Awaitable<boolean> = () => true, mayChange: (node: string) => Awaitable<boolean> = () => true, access?: OpQueueDeps["access"]): OpQueue {
   const queue = new OpQueue({ agents, isSource, shared, access });
 
   const abs = (p: unknown, what: string): string => {
     if (typeof p !== "string" || !p.startsWith("/") || p.includes("\0")) throw new OpError(400, `${what} must be an absolute path`);
     return p;
   };
-  const node = (n: unknown): string => {
+  const node = async (n: unknown): Promise<string> => {
     // a node the caller may not use and one that does not exist look the same, so hidden node names stay hidden
-    if (typeof n === "string" && !mayUse(n)) throw new OpError(403, "no access to this machine");
+    if (typeof n === "string" && !(await mayUse(n))) throw new OpError(403, "no access to this machine");
     if (typeof n !== "string" || !agents.has(n)) throw new OpError(404, `unknown node ${String(n)}`);
     return n;
   };
-  const loc = (v: unknown, what: string): Loc => {
+  const loc = async (v: unknown, what: string): Promise<Loc> => {
     const o = v as Partial<Loc> | null;
     const p = abs(o?.path, what);
     if (p === "/") throw new OpError(400, `${what} cannot be the root`);
-    return { node: node(o?.node), path: p };
+    return { node: await node(o?.node), path: p };
   };
   /** A destination folder: a job that writes into a node the caller may only read (or an object store) is refused before it starts. */
-  const dest = (v: unknown) => {
+  const dest = async (v: unknown) => {
     const o = v as { node?: unknown; dir?: unknown } | null;
-    return changes({ node: node(o?.node), dir: abs(o?.dir, "dst.dir") });
+    return changes({ node: await node(o?.node), dir: abs(o?.dir, "dst.dir") });
   };
-  const list = <T,>(v: unknown, what: string, f: (x: unknown) => T): T[] => {
+  const list = async <T,>(v: unknown, what: string, f: (x: unknown) => Awaitable<T>): Promise<T[]> => {
     if (!Array.isArray(v) || v.length === 0 || v.length > MAX_ITEMS) throw new OpError(400, `${what} must be a list of 1 to ${MAX_ITEMS} entries`);
-    return v.map(f);
+    const out: T[] = [];
+    for (const item of v) out.push(await f(item));
+    return out;
   };
 
   /** A location the job removes from, renames on or writes into: refused when the caller has that network source read-only. */
-  const changes = <T extends { node: string }>(l: T): T => {
-    if (!mayChange(l.node)) throw new OpError(403, SOURCE_READ_ONLY);
+  const changes = async <T extends { node: string }>(l: T): Promise<T> => {
+    if (!(await mayChange(l.node))) throw new OpError(403, SOURCE_READ_ONLY);
     return l;
   };
 
-  function parseCleanupTrash(o: Record<string, unknown>): OpSpec {
+  async function parseCleanupTrash(o: Record<string, unknown>): Promise<OpSpec> {
     if (o.items !== undefined) {
-      return { op: "trash", items: list(o.items, "items", (x) => changes(loc(x, "item"))) };
+      return { op: "trash", items: await list(o.items, "items", async (x) => changes(await loc(x, "item"))) };
     }
-    const n = node(o.node);
-    const items = list(o.paths, "paths", (p) => changes(loc({ node: n, path: p }, "path")));
+    const n = await node(o.node);
+    const items = await list(o.paths, "paths", async (p) => changes(await loc({ node: n, path: p }, "path")));
     return { op: "trash", items };
   }
 
-  function parse(b: unknown): OpSpec {
+  async function parse(b: unknown): Promise<OpSpec> {
     const o = b as Record<string, unknown> | null;
     if (!o || typeof o !== "object") throw new OpError(400, "invalid JSON body");
     if (o.op === undefined && o.kind === "trash") return parseCleanupTrash(o);
@@ -76,25 +79,25 @@ export function registerOps(app: Hono, agents: Map<string, Target>, isSource: (n
       case "move": {
         const conflict = (o.conflict ?? "ask") as string;
         if (!POLICIES.has(conflict)) throw new OpError(400, "conflict must be ask, skip, overwrite or rename");
-        const items = list(o.items, "items", (x) => loc(x, "item"));
+        const items = await list(o.items, "items", (x) => loc(x, "item"));
         // a move removes its items at the end
-        if (o.op === "move") items.forEach(changes);
-        return { op: o.op, items, dst: dest(o.dst), conflict: conflict as ConflictPolicy, preserveTimes: o.preserveTimes === true };
+        if (o.op === "move") for (const item of items) await changes(item);
+        return { op: o.op, items, dst: await dest(o.dst), conflict: conflict as ConflictPolicy, preserveTimes: o.preserveTimes === true };
       }
       case "trash":
       case "delete":
-        return { op: o.op, items: list(o.items, "items", (x) => changes(loc(x, "item"))) };
+        return { op: o.op, items: await list(o.items, "items", async (x) => changes(await loc(x, "item"))) };
       case "sync": {
-        const steps = list(o.steps, "steps", (x): SyncStep => {
+        const steps = await list(o.steps, "steps", async (x): Promise<SyncStep> => {
           const s = x as Record<string, unknown> | null;
           if (s?.kind === "mkdir" || s?.kind === "trash") {
-            const step: SyncStep & { node: string } = { kind: s.kind, node: node(s.node), path: abs(s.path, "path") };
+            const step: SyncStep & { node: string } = { kind: s.kind, node: await node(s.node), path: abs(s.path, "path") };
             // a trash step removes from its node, a mkdir step writes into it
             return changes(step);
           }
           if (s?.kind === "copy") {
             const bytes = typeof s.bytes === "number" && s.bytes >= 0 ? s.bytes : undefined;
-            return { kind: "copy", src: loc(s.src, "src"), dst: dest(s.dst), ...(bytes !== undefined ? { bytes } : {}) };
+            return { kind: "copy", src: await loc(s.src, "src"), dst: await dest(s.dst), ...(bytes !== undefined ? { bytes } : {}) };
           }
           throw new OpError(400, "unknown sync step");
         });
@@ -112,7 +115,7 @@ export function registerOps(app: Hono, agents: Map<string, Target>, isSource: (n
 
   app.post("/api/ops/jobs", async (c) => {
     try {
-      const spec = parse(await c.req.json().catch(() => null));
+      const spec = await parse(await c.req.json().catch(() => null));
       return c.json(queue.create(spec, currentUser()), 202);
     } catch (e) {
       return fail(e);
@@ -122,7 +125,7 @@ export function registerOps(app: Hono, agents: Map<string, Target>, isSource: (n
     try {
       const b = await c.req.json().catch(() => null);
       if (!b || typeof b !== "object") throw new OpError(400, "invalid JSON body");
-      const spec = parseCleanupTrash(b as Record<string, unknown>);
+      const spec = await parseCleanupTrash(b as Record<string, unknown>);
       return c.json(queue.create(spec, currentUser()), 202);
     } catch (e) {
       return fail(e);

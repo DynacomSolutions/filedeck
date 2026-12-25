@@ -223,12 +223,11 @@ helm.sh/chart: {{ printf "%s-%s" .root.Chart.Name .root.Chart.Version | replace 
 {{- end -}}
 
 {{- define "filedeck.postgresVersionCheck" -}}
-{{- /* Enable this only when the server completes HA items 2 to 5 in docs/hub-ha.md. */ -}}
-{{- $postgresServerSupported := false -}}
+{{- $postgresServerSupported := true -}}
 {{- if not $postgresServerSupported -}}
 {{- fail "Postgres mode is disabled until the server supports it." -}}
 {{- end -}}
-{{- $minVersion := "0.14.0" -}}
+{{- $minVersion := "0.14.1" -}}
 {{- if .Values.image.digest -}}
 {{- fail "Postgres mode requires a versioned image tag. Clear image.digest so the chart can verify the image version." -}}
 {{- end -}}

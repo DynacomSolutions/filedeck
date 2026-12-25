@@ -82,12 +82,14 @@ const SESSION_FROM = `FROM filedeck.sessions s
   LEFT JOIN filedeck.sys_users u ON s.kind = 'sys' AND u.name = s.name
   CROSS JOIN (SELECT ${NOW} AS now) t`;
 
-function howOf(r: Pick<SessionRow, "method" | "tailnet_subject" | "tailnet_login" | "tailnet_node">): Partial<SignInHow> {
+function howOf(r: Pick<SessionRow, "method" | "tailnet_subject" | "tailnet_login" | "tailnet_node" | "tailnet_source" | "tailnet_device">): Partial<SignInHow> {
   return {
     ...(r.method !== null && METHODS.has(r.method) ? { method: r.method as SignInMethod } : {}),
     ...(r.tailnet_subject !== null ? { tailnetSubject: r.tailnet_subject } : {}),
     ...(r.tailnet_login !== null ? { tailnetLogin: r.tailnet_login } : {}),
     ...(r.tailnet_node !== null ? { tailnetNode: r.tailnet_node } : {}),
+    ...(r.tailnet_source === "socket" || r.tailnet_source === "headers" || r.tailnet_source === "handoff" ? { tailnetSource: r.tailnet_source } : {}),
+    ...(r.tailnet_device !== null ? { tailnetDevice: r.tailnet_device } : {}),
   };
 }
 

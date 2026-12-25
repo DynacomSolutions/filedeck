@@ -147,3 +147,25 @@ export function resolve(id: TailnetIdentity, links: Pick<TailnetLinks, "owner">)
   if (found.size > 1) return { ok: false, reason: "tag-conflict", accounts: [...found].sort() };
   return { ok: true, kind: first.kind, name: first.name, subject: first.subject, match: "tag" };
 }
+
+/** Async counterpart to `resolve` for stores whose `owner` lookup returns a Promise (e.g. Postgres). */
+export async function resolveAsync(
+  id: TailnetIdentity,
+  links: { owner(subject: string): { kind: AccountKind; name: string } | undefined | Promise<{ kind: AccountKind; name: string } | undefined> },
+): Promise<Resolution> {
+  if (id.login !== undefined) {
+    const o = await links.owner(id.login);
+    if (o) return { ok: true, kind: o.kind, name: o.name, subject: id.login, match: "login" };
+  }
+  let first: { subject: string; kind: AccountKind; name: string } | undefined;
+  const found = new Set<string>();
+  for (const tag of [...id.tags].sort()) {
+    const o = await links.owner(tag);
+    if (!o) continue;
+    first ??= { subject: tag, kind: o.kind, name: o.name };
+    found.add(`${o.kind}:${o.name}`);
+  }
+  if (!first) return { ok: false, reason: "unlinked" };
+  if (found.size > 1) return { ok: false, reason: "tag-conflict", accounts: [...found].sort() };
+  return { ok: true, kind: first.kind, name: first.name, subject: first.subject, match: "tag" };
+}

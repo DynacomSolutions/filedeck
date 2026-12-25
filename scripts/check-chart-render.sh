@@ -118,23 +118,21 @@ done
 
 gate_error='Postgres mode is disabled until the server supports it.'
 old_override=hub.store.postgres.allowUnsupportedImageForRenderTests
-expect_hub_error "$gate_error" k8s --set hub.store.type=postgres
-expect_hub_error "$gate_error" k8s "${postgres[@]}"
-for tag in 0.13.0 latest "" 0.14.0; do
-  expect_hub_error "$gate_error" k8s "${postgres[@]}" --set hub.replicas=2 \
-    --set "image.tag=$tag" --set "$old_override=true"
-done
-expect_hub_error "$gate_error" k8s "${postgres[@]}" --set-string "$old_override=true"
+# Current chart appVersion (0.14.0) is below the Postgres minimum (0.14.1).
+expect_hub_error 'Postgres mode requires both chart appVersion and image tag to be stable versions >= 0.14.1' k8s "${postgres[@]}"
+expect_hub_error 'Postgres mode requires both chart appVersion and image tag to be stable versions >= 0.14.1' k8s "${postgres[@]}" \
+  --set hub.replicas=2 --set image.tag=0.14.0 --set "$old_override=true"
 
-# Check that a metadata-only release cannot open the gate. Then enable it in this copy for HA tests.
+# Check the disabled gate still fails closed if toggled off, then use a 0.14.1 chart copy for HA tests.
 future_chart="$work/future-chart"
 cp -R k8s "$future_chart"
-sed 's/^version:.*/version: 0.14.0/; s/^appVersion:.*/appVersion: "0.14.0"/' \
+sed 's/^version:.*/version: 0.14.1/; s/^appVersion:.*/appVersion: "0.14.1"/' \
   k8s/Chart.yaml > "$future_chart/Chart.yaml"
+sed 's/\$postgresServerSupported := true/\$postgresServerSupported := false/' \
+  k8s/templates/_helpers.tpl > "$future_chart/templates/_helpers.tpl"
 expect_hub_error "$gate_error" "$future_chart" "${postgres[@]}" --set image.tag=
 expect_hub_error "$gate_error" "$future_chart" "${postgres[@]}" --set image.tag= --set "$old_override=true"
-sed 's/\$postgresServerSupported := false/\$postgresServerSupported := true/' \
-  k8s/templates/_helpers.tpl > "$future_chart/templates/_helpers.tpl"
+cp k8s/templates/_helpers.tpl "$future_chart/templates/_helpers.tpl"
 
 helm template t "$future_chart" "${postgres[@]}" | check_hub_store postgres 1
 helm template t "$future_chart" "${postgres[@]}" --set hub.replicas=2 --set hub.networkPolicy.enabled=true \
@@ -143,7 +141,7 @@ helm template t "$future_chart" "${postgres[@]}" --set hub.replicas=2 --set hub.
   --set vaultCheck.existingClaim=filedeck-vault | check_hub_store postgres 2
 expect_hub_error 'Postgres requires a name and key' "$future_chart" --set hub.store.type=postgres
 expect_hub_error 'Postgres requires a name and key' "$future_chart" "${postgres[@]}" --set hub.store.postgres.caSecret.key=
-for tag in 0.13.0 latest 0.14.0-rc.1; do
+for tag in 0.13.0 0.14.0 latest 0.14.1-rc.1; do
   expect_hub_error 'Postgres mode requires both chart appVersion and image tag' "$future_chart" "${postgres[@]}" \
     --set "image.tag=$tag" --set "$old_override=true"
 done

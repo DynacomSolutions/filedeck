@@ -1,3 +1,4 @@
+import type { Awaitable } from "./hub-store/index.ts";
 import { Deadline } from "./deadline.ts";
 import type { Hono } from "hono";
 import { FsError } from "./fsops.ts";
@@ -88,7 +89,7 @@ export interface HubDiffOptions {
   bigAfterMs?: number;
   bigEntries?: number;
   /** whether the caller may use a node (auth on); a compare naming one it may not is refused with 403 */
-  mayUse?: (node: string) => boolean;
+  mayUse?: (node: string) => Awaitable<boolean>;
 }
 
 /**
@@ -166,13 +167,13 @@ export function registerHubDiff(app: Hono, agents: Map<string, Target>, diffDir 
     sweepAt.set(next);
   };
 
-  const loc = (v: unknown, what: string): Loc => {
+  const loc = async (v: unknown, what: string): Promise<Loc> => {
     const o = v as Partial<Loc> | null;
     if (!o || typeof o.node !== "string" || typeof o.path !== "string" || !o.path.startsWith("/")) {
       throw new FsError(400, `${what} must be {node, path} with an absolute path`);
     }
     // a node the caller may not use and one that does not exist look the same, so hidden node names stay hidden
-    if (!mayUse(o.node)) throw new FsError(403, "no access to this machine");
+    if (!(await mayUse(o.node))) throw new FsError(403, "no access to this machine");
     if (!agents.has(o.node)) throw new FsError(404, `unknown node ${o.node}`);
     return { node: o.node, path: o.path };
   };
@@ -205,8 +206,8 @@ export function registerHubDiff(app: Hono, agents: Map<string, Target>, diffDir 
       const b = (await c.req.json().catch(() => null)) as { left?: unknown; right?: unknown; options?: unknown } | null;
       c.get("hubDrainSignal")?.throwIfAborted();
       if (!b) throw new FsError(400, "invalid JSON body");
-      const left = loc(b.left, "left");
-      const right = loc(b.right, "right");
+      const left = await loc(b.left, "left");
+      const right = await loc(b.right, "right");
       const options = normalizeOptions(b.options);
       const owner = currentUser();
       const ls = agentSource(boundTo(agents.get(left.node) as Target, owner), left.path, "left");

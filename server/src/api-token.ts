@@ -225,7 +225,7 @@ export class ShareTokens {
   }
 }
 
-export function registerShareTokens(app: Hono, tokens: ShareTokens, sessionKey: (c: Context) => string | undefined, mayUse: (node: string) => boolean) {
+export function registerShareTokens(app: Hono, tokens: ShareTokens, sessionKey: (c: Context) => string | undefined, mayUse: (node: string) => Awaitable<boolean>) {
   const path = "/api/connections/share-tokens" as const;
   const owner = (c: Context) => sessionKey(c) ? currentUser() : undefined;
   const needsSession = (c: Context) => c.json({ error: "Sign in to manage sharing tokens." }, 403);
@@ -242,7 +242,7 @@ export function registerShareTokens(app: Hono, tokens: ShareTokens, sessionKey: 
         (node !== null && (typeof node !== "string" || !node)) || ![1, 24, 168].includes(hours)) {
       return c.json({ error: "Invalid share details." }, 400);
     }
-    if (node !== null && !mayUse(node)) return c.json({ error: "No access to this device." }, 403);
+    if (node !== null && !(await mayUse(node))) return c.json({ error: "No access to this device." }, 403);
     const minted = await tokens.mint(id, label.trim(), node, hours);
     return minted ? c.json(minted, 201) : c.json({ error: "Revoke a sharing token before you create another." }, 409);
   });
@@ -272,7 +272,12 @@ export function inactiveShare(c: Context) {
   return c.json({ error: "This sharing token has expired or been revoked.", code: "share_token_inactive" }, 401, { "x-filedeck-auth": "share-inactive" });
 }
 
-export function apiTokenAuth(token: string | undefined, account?: () => Identity | { error: string }, scopes: readonly string[] = ["du"], k8s?: { review: Reviewer; sink: (line: string) => void }, shares?: ShareTokens, limiter = new LoginLimiter()): MiddlewareHandler {
+export interface TokenLimiterLike {
+  checkToken(ip: string): Awaitable<{ ok: true } | { ok: false; retryAfterMs: number }>;
+  failToken(ip: string): Awaitable<{ ok: true } | { ok: false; retryAfterMs: number }>;
+}
+
+export function apiTokenAuth(token: string | undefined, account?: () => Awaitable<Identity | { error: string }>, scopes: readonly string[] = ["du"], k8s?: { review: Reviewer; sink: (line: string) => void }, shares?: ShareTokens, limiter: TokenLimiterLike = new LoginLimiter()): MiddlewareHandler {
   const want = token ? digest(token) : undefined;
   return async (c, next) => {
     // Headers.get joins repeated headers with ", ", which can never equal the token.
@@ -291,8 +296,8 @@ export function apiTokenAuth(token: string | undefined, account?: () => Identity
     const client = clientOf(c).ip ?? "";
     const tooMany = (retryAfterMs: number) =>
       c.json({ error: "Too many failed token attempts." }, 429, { "retry-after": String(Math.ceil(retryAfterMs / 1000)) });
-    const limitFailure = () => {
-      const attempt = limiter.failToken(client);
+    const limitFailure = async () => {
+      const attempt = await limiter.failToken(client);
       if (!attempt.ok) return tooMany(attempt.retryAfterMs);
     };
     if (shared && shareSession && header !== null && c.req.method === "POST") {
@@ -302,17 +307,17 @@ export function apiTokenAuth(token: string | undefined, account?: () => Identity
     let granted = shared ? ["fs-read"] : scopes;
     if (!shared && !configured) {
       if ((cookie !== undefined && header === null) || SHARE_TOKEN.test(got)) {
-        return limitFailure() ?? inactiveShare(c);
+        return (await limitFailure()) ?? inactiveShare(c);
       }
-      if (!k8s || !looksLikeJwt(got)) return limitFailure() ?? c.json({ error: "unauthorized" }, 401);
-      const r = await k8s.review(got, client, () => {
-        const block = limiter.checkToken(client);
+      if (!k8s || !looksLikeJwt(got)) return (await limitFailure()) ?? c.json({ error: "unauthorized" }, 401);
+      const r = await k8s.review(got, client, async () => {
+        const block = await limiter.checkToken(client);
         return block.ok ? undefined : block.retryAfterMs;
       });
       const line = (extra: object) => k8s.sink(JSON.stringify({ audit: true, who: "hub", auth: "k8s", method: c.req.method, route: c.req.path, ...extra }));
       if (!r.ok) {
         const limited = r.retryAfterMs !== undefined ? tooMany(r.retryAfterMs)
-          : r.status === 401 || r.status === 403 ? limitFailure() : undefined;
+          : r.status === 401 || r.status === 403 ? await limitFailure() : undefined;
         line({ status: limited?.status ?? r.status, caller: r.who ?? null, reason: r.reason });
         if (limited) return limited;
         if (r.status === 429 || r.status === 503) return c.json({ error: "Kubernetes token review is busy." }, r.status);
@@ -361,7 +366,7 @@ export function apiTokenAuth(token: string | undefined, account?: () => Identity
       c.set("sharedRead", { id, node, expiresAt });
     }
     if (account || shared) {
-      const id = shared?.id ?? account!();
+      const id = shared?.id ?? (await account!());
       if ("error" in id) {
         const res = c.json({ error: id.error }, 403);
         after?.(403);
