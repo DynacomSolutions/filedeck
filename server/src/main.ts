@@ -10,7 +10,7 @@ import { loadConfig, tailscaleStartup } from "./config.ts";
 import { initSandbox } from "./sandbox.ts";
 import { noReplaceWarning } from "./noreplace.ts";
 import { selfCheckTools } from "./archive.ts";
-import { createHub, tailnetListener } from "./hub.ts";
+import { createHub, edgeMtlsListener, tailnetListener } from "./hub.ts";
 import { SERVER_KEEP_ALIVE_MS } from "./agent-fetch.ts";
 import { installShutdown, runCleanupSteps } from "./shutdown.ts";
 import { startMcp } from "./mcp/index.ts";
@@ -88,6 +88,20 @@ if (identity) {
     process.exit(2);
   });
 }
+const edgeMtls = cfg.mode === "hub" && cfg.edgeMtlsPort ? edgeMtlsListener(hub!, cfg) : undefined;
+if (edgeMtls) {
+  edgeMtls.server.requestTimeout = 0;
+  edgeMtls.server.keepAliveTimeout = SERVER_KEEP_ALIVE_MS;
+  edgeMtls.server.headersTimeout = SERVER_KEEP_ALIVE_MS + 5_000;
+  edgeMtls.server.on("error", (e) => {
+    console.error(`FILEDECK_EDGE_MTLS_PORT: ${e.message}`);
+    process.exit(2);
+  });
+  process.on("SIGHUP", () => {
+    void edgeMtls.reload();
+  });
+  console.log(`filedeck hub edge-mtls listening on ${(cfg.edgeMtlsHost ?? cfg.host) || ""}:${cfg.edgeMtlsPort}`);
+}
 const metrics = cfg.hubMetricsPort && hub
   ? serve({ fetch: hub.metrics.fetch, hostname: cfg.host, port: cfg.hubMetricsPort }) as Server
   : undefined;
@@ -96,6 +110,7 @@ metrics?.on("error", (e) => {
   process.exit(2);
 });
 const servers = [server];
+if (edgeMtls) servers.push(edgeMtls.server);
 if (identity) servers.push(identity);
 if (metrics) servers.push(metrics);
 // Reserve time after the HA drain deadline to send the final stream frames and close resources.

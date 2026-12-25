@@ -28,7 +28,7 @@ spec:
         request: 0s
       backendRefs:
         - name: {{ include "filedeck.name" . }}
-          port: {{ .Values.service.port }}
+          port: {{ if and .Values.hub.edgeMtls .Values.hub.edgeMtls.enabled }}{{ .Values.hub.edgeMtls.port }}{{ else }}{{ .Values.service.port }}{{ end }}
 ---
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: BackendTrafficPolicy

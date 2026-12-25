@@ -311,7 +311,8 @@ export function registerAuth(app: Hono, deps: AuthDeps): void {
   const secure = (c: Context): boolean => {
     const socket = (c.env as { incoming?: { socket?: { encrypted?: boolean } } } | undefined)?.incoming?.socket;
     if (socket ? socket.encrypted === true : new URL(c.req.url).protocol === "https:") return true;
-    if (cfg.trustedProxies > 0) {
+    const hops = (c.get("trustedProxies" as never) as number | undefined) ?? cfg.trustedProxies;
+    if (hops > 0) {
       const last = c.req.header("x-forwarded-proto")?.split(",").pop()?.trim().toLowerCase();
       return last === "https";
     }

@@ -2,7 +2,10 @@
 {{- fail "hub.networkPolicy.enabled must be true when auth.enabled is false; list edge and du callers in hub.networkPolicy.from / hub.networkPolicy.duFrom or enable auth.enabled" }}
 {{- end }}
 {{- if .Values.hub.networkPolicy.enabled }}
-{{- $peers := concat (default (list) .Values.hub.networkPolicy.from) (default (list) .Values.hub.networkPolicy.duFrom) }}
+{{- $edgeMtls := default dict .Values.hub.edgeMtls }}
+{{- $edgePeers := default (default (list) .Values.hub.networkPolicy.from) $edgeMtls.allowFrom }}
+{{- $duPeers := default (list) .Values.hub.networkPolicy.duFrom }}
+{{- $peers := concat (default (list) .Values.hub.networkPolicy.from) $duPeers }}
 {{- $scraper := .Values.metrics.scrapeFrom.namespaceSelector }}
 # The scraper can reach only the metrics port.
 apiVersion: networking.k8s.io/v1
@@ -20,12 +23,29 @@ spec:
   policyTypes:
     - Ingress
   ingress:
+    {{- if $edgeMtls.enabled }}
+    {{- with $edgePeers }}
+    - from:
+        {{- toYaml . | nindent 8 }}
+      ports:
+        - port: edge-mtls
+          protocol: TCP
+    {{- end }}
+    {{- with $duPeers }}
+    - from:
+        {{- toYaml . | nindent 8 }}
+      ports:
+        - port: http
+          protocol: TCP
+    {{- end }}
+    {{- else }}
     {{- with $peers }}
     - from:
         {{- toYaml . | nindent 8 }}
       ports:
         - port: http
           protocol: TCP
+    {{- end }}
     {{- end }}
     {{- if eq .Values.hub.store.type "sqlite" }}
     # The two hub pods of a rollout hand the vault writer role over on the metrics port (docs/vault-switchover.md).

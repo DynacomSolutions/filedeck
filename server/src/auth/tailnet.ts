@@ -224,10 +224,14 @@ export class TailnetSource {
   inputOf(c: Context): TailnetInput {
     const h = c.req.raw.headers;
     const socket = (c.env as { incoming?: { socket?: unknown } } | undefined)?.incoming?.socket;
+    const listener = typeof socket === "object" && socket !== null && this.accepted.has(socket);
+    const untrustedEdge = (c as { get?: (k: string) => unknown }).get?.("untrustedEdgeSocket") === true;
+    // When the mTLS edge listener is enabled, plain non-tailnet sockets ignore X-Forwarded-For.
+    const forwardedFor = untrustedEdge && !listener ? null : h.get("x-forwarded-for");
     return {
       peer: peerOf(c),
-      listener: typeof socket === "object" && socket !== null && this.accepted.has(socket),
-      forwardedFor: h.get("x-forwarded-for"),
+      listener,
+      forwardedFor,
       login: { count: occurrences(c, "tailscale-user-login"), value: h.get("tailscale-user-login") },
       name: { count: occurrences(c, "tailscale-user-name"), value: h.get("tailscale-user-name") },
     };
