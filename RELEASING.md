@@ -19,6 +19,10 @@ Administrators with Act as root off keep the machine-wide views and the whole-no
 The hub refuses node access on an unknown route until its agent is upgraded.
 The hub never serves `/metrics` on the hub port. A hub without Helm and without `FILEDECK_HUB_METRICS_PORT` serves no `/metrics`.
 
+### Desktop
+
+Windows and macOS desktop builds show a FileDeck tray or menu bar entry while the local sharing daemon runs. Choose **Quit** from that menu to stop the daemon cleanly.
+
 ## Automatic deployment
 
 Argo CD follows a stable semver range and uses the chart's `appVersion` as the image tag. Each stable release rolls the chart and image in one sync without a deployment pull request. This removes the git tag refresh that caused two rolls on 30 November 2026.
