@@ -210,6 +210,18 @@ test("tailnet: tags come back as tags; 503 is unavailable; {} and every other fa
   assert.equal(await tailnet(), null);
 });
 
+test("tailnet: returns handoffUrl when no direct identity is present", async (t) => {
+  const { tailnet, tailscaleHandoffStartUrl } = await import("../src/auth.ts");
+  t.mock.method(globalThis, "fetch", async () => json({ handoffUrl: "https://tailnet.example.com" }));
+  assert.deepEqual(await tailnet(), { handoffUrl: "https://tailnet.example.com" });
+  assert.equal(
+    tailscaleHandoffStartUrl("/nodes/hq0/var/log?sort=size#top"),
+    "/api/auth/tailscale/start?return=%2Fnodes%2Fhq0%2Fvar%2Flog%3Fsort%3Dsize%23top",
+  );
+  assert.equal(tailscaleHandoffStartUrl("https://evil.example/"), "/api/auth/tailscale/start?return=%2F");
+  assert.equal(tailscaleHandoffStartUrl("//evil.example/"), "/api/auth/tailscale/start?return=%2F");
+});
+
 test("loginTailscale posts {} as JSON to /api/auth/login-tailscale and gives back the account", async (t) => {
   const calls = fakeFetch(t, () => json({ auth: true, kind: "virt", name: "alice", admin: false }));
   assert.deepEqual(await loginTailscale(), { auth: true, kind: "virt", name: "alice", admin: false });

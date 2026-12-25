@@ -260,6 +260,19 @@ spec:
               value: {{ . | quote }}
             {{- end }}
             {{- end }}
+            {{- if and .Values.auth.enabled $ts.handoffUrl }}
+            # Public host Tailscale handoff (mo-j0uyku).
+            - name: FILEDECK_TAILSCALE_HANDOFF_URL
+              value: {{ $ts.handoffUrl | quote }}
+            {{- with $ts.publicOrigins }}
+            - name: FILEDECK_TAILSCALE_PUBLIC_ORIGINS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- if and $ts.handoffSecret $ts.handoffSecret.secretName }}
+            - name: FILEDECK_TAILSCALE_HANDOFF_SECRET_FILE
+              value: /var/run/filedeck/tailscale-handoff/{{ $ts.handoffSecret.key | default "secret" }}
+            {{- end }}
+            {{- end }}
             {{- if .Values.groups }}
             - name: FILEDECK_GROUPS_FILE
               value: /etc/filedeck/groups/rules.json
@@ -477,6 +490,11 @@ spec:
               mountPath: /var/run/filedeck/bootstrap
               readOnly: true
             {{- end }}
+            {{- if and .Values.auth.enabled $ts.handoffUrl $ts.handoffSecret $ts.handoffSecret.secretName }}
+            - name: tailscale-handoff
+              mountPath: /var/run/filedeck/tailscale-handoff
+              readOnly: true
+            {{- end }}
             {{- if .Values.brand.cssContent }}
             - name: brand-css
               mountPath: /app/web/assets/brand/theme.css
@@ -654,6 +672,12 @@ spec:
         - name: bootstrap-admin
           secret:
             secretName: {{ .Values.auth.bootstrapAdmin.secretName }}
+            defaultMode: 0440
+        {{- end }}
+        {{- if and .Values.auth.enabled $ts.handoffUrl $ts.handoffSecret $ts.handoffSecret.secretName }}
+        - name: tailscale-handoff
+          secret:
+            secretName: {{ $ts.handoffSecret.secretName }}
             defaultMode: 0440
         {{- end }}
         {{- if .Values.brand.cssContent }}

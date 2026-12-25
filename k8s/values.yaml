@@ -81,6 +81,13 @@ auth:
     # FILEDECK_TAILSCALE_LISTEN: `<IP>:<port>` of the identity listener, for a setup without the sidecar whose listed proxy is on loopback.
     # The hub reads an identity only on connections to it. The sidecar sets it for you. Never 127.0.0.1, ::1 or an unspecified address.
     listen: ""
+    # FILEDECK_TAILSCALE_HANDOFF_URL: tailnet-only HTTPS origin used for Tailscale sign-in handoff on a public host.
+    handoffUrl: ""
+    # FILEDECK_TAILSCALE_PUBLIC_ORIGINS: public HTTPS origins allowed as handoff callback targets (falls back to hub.allowedHosts).
+    publicOrigins: []
+    # Optional Secret holding the HMAC signing key for handoff tokens (FILEDECK_TAILSCALE_HANDOFF_SECRET_FILE).
+    # Empty = derived from FILEDECK_AGENT_TOKEN with domain separation.
+    handoffSecret: {secretName: "", key: secret}
     # An optional tailscaled container in the hub pod, in userspace mode (no added capability, no tun device).
     sidecar:
       enabled: false

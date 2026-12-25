@@ -9,6 +9,15 @@ import { checkPassword, type Accounts, type AuthDb } from "./store.ts";
 import { sessionKey, type SessionRecord, type Sessions, type SignInHow } from "./sessions.ts";
 import { tailnetOf, type TailnetAnswer, type TailnetSource } from "./tailnet.ts";
 import { resolve, type TailnetLinks } from "./tailnet-links.ts";
+import {
+  deriveHandoffKey,
+  HandoffNonces,
+  isAllowedCallbackOrigin,
+  parseCallbackUrl,
+  safeReturnPath,
+  signHandoffToken,
+  verifyHandoffToken,
+} from "./tailnet-handoff.ts";
 import { loginMessage, parsePublicKey, verifyLogin, type Challenges } from "./sshkey.ts";
 import { RateWindow, addressKey, plainAddress, type LoginLimiter } from "./limiter.ts";
 import { currentUser, runAs } from "./context.ts";
@@ -52,7 +61,18 @@ const MAX_NAME = 256;
 /** How long the act-as-root switch lasts once turned on. */
 export const AS_ROOT_MS = 15 * 60_000;
 
-const AUTH_ROUTES = new Set(["/api/auth/me", "/api/auth/login", "/api/auth/challenge", "/api/auth/login-key", "/api/auth/logout", "/api/auth/tailnet", "/api/auth/login-tailscale"]);
+const AUTH_ROUTES = new Set([
+  "/api/auth/me",
+  "/api/auth/login",
+  "/api/auth/challenge",
+  "/api/auth/login-key",
+  "/api/auth/logout",
+  "/api/auth/tailnet",
+  "/api/auth/login-tailscale",
+  "/api/auth/tailscale/start",
+  "/api/auth/tailscale/handoff",
+  "/api/auth/tailscale/callback",
+]);
 
 const NO_IDENTITY: TailnetAnswer = { none: true };
 
@@ -177,6 +197,21 @@ export function registerAuth(app: Hono, deps: AuthDeps): void {
 
   const challengeLimit = new RateWindow(CHALLENGES_PER_MINUTE, 60_000, deps.now);
   const now = deps.now ?? Date.now;
+  const handoffNonces = new HandoffNonces(deps.db, now);
+  const handoffKey = () => {
+    const secret = cfg.tailscaleHandoffSecret || cfg.agentToken;
+    return secret ? deriveHandoffKey(secret) : undefined;
+  };
+  const requestOriginOf = (c: Context): string | undefined => {
+    const host = c.req.header("host")?.trim();
+    if (!host) return undefined;
+    try {
+      const u = new URL(`https://${host}`);
+      return u.origin;
+    } catch {
+      return undefined;
+    }
+  };
 
   const signedOut = (c: Context) => c.json({ error: "signed out" }, 401, { "x-filedeck-auth": "signed-out" });
   // (the header lets the page tell this 503 from any other: it keeps the session and asks again)
@@ -197,19 +232,35 @@ export function registerAuth(app: Hono, deps: AuthDeps): void {
     const s = sessions.lookup(raw, { touch: false });
     if (!s) return undefined;
     if (s.method === "tailscale") {
-      const b = await binding(c, s);
-      const part: AuditTailnet = { ...(s.tailnetSubject !== undefined ? { subject: s.tailnetSubject } : {}), ...sourcePart() };
-      if (b === "unavailable" || b === "none") {
+      if (s.tailnetSource === "handoff") {
+        // A session started via the tailnet handoff on a public host does not carry a live tailnet IP/header on every request.
+        // Still verify that the linked subject remains bound to this account so revoking the link ends the session immediately.
+        const part: AuditTailnet = { ...(s.tailnetSubject !== undefined ? { subject: s.tailnetSubject } : {}), source: "handoff" };
+        if (s.tailnetSubject !== undefined) {
+          const owner = deps.links?.owner(s.tailnetSubject);
+          if (!owner || owner.kind !== s.kind || owner.name !== s.name) {
+            deps.db.optionalWrite(() => sessions.destroy(raw));
+            setAuditTailnet(c, { ...part, reason: "unlinked" });
+            markSessionEnded(c);
+            return undefined;
+          }
+        }
         setAuditTailnet(c, part);
-        return b === "unavailable" ? "unavailable" : undefined;
+      } else {
+        const b = await binding(c, s);
+        const part: AuditTailnet = { ...(s.tailnetSubject !== undefined ? { subject: s.tailnetSubject } : {}), ...sourcePart() };
+        if (b === "unavailable" || b === "none") {
+          setAuditTailnet(c, part);
+          return b === "unavailable" ? "unavailable" : undefined;
+        }
+        if (b !== "ok") {
+          deps.db.optionalWrite(() => sessions.destroy(raw));
+          setAuditTailnet(c, { ...part, reason: b.reason });
+          markSessionEnded(c); // a read is not audited otherwise
+          return undefined;
+        }
+        setAuditTailnet(c, part);
       }
-      if (b !== "ok") {
-        deps.db.optionalWrite(() => sessions.destroy(raw));
-        setAuditTailnet(c, { ...part, reason: b.reason });
-        markSessionEnded(c); // a read is not audited otherwise
-        return undefined;
-      }
-      setAuditTailnet(c, part);
     }
     const id0 = s.kind === "virt" ? accounts.identity("virt", s.name) : undefined;
     if (s.kind === "virt" && !id0) return undefined;
@@ -383,13 +434,172 @@ export function registerAuth(app: Hono, deps: AuthDeps): void {
     const a = (await tailnetOf(c)) ?? NO_IDENTITY;
     c.header("cache-control", "no-store");
     if ("unavailable" in a) return unavailable(c);
-    if ("none" in a) return c.json({});
+    if ("none" in a) {
+      if (cfg.tailscaleHandoffUrl && handoffKey()) return c.json({ handoffUrl: cfg.tailscaleHandoffUrl });
+      return c.json({});
+    }
     return c.json({
       ...(a.login !== undefined ? { login: a.login } : {}),
       ...(a.displayName !== undefined ? { displayName: a.displayName } : {}),
       ...(a.tags.length > 0 ? { tags: a.tags } : {}),
       ...(a.node ? { node: { name: a.node.name } } : {}),
     });
+  });
+
+  /**
+   * Public host entry point for Tailscale handoff (mo-j0uyku): validates the relative return path and redirects to
+   * the configured tailnet-only origin with the callback URL on this host.
+   */
+  app.get("/api/auth/tailscale/start", (c) => {
+    c.header("cache-control", "no-store");
+    c.header("referrer-policy", "no-referrer");
+    if (!cfg.tailscaleHandoffUrl || !handoffKey()) return c.json({ error: "tailscale handoff is not configured" }, 404);
+    if (!secure(c)) return needsHttps(c);
+    const rawReturn = c.req.query("return");
+    const returnPath = rawReturn === undefined || rawReturn === "" ? "/" : safeReturnPath(rawReturn);
+    if (!returnPath) return c.json({ error: "invalid return path" }, 400);
+    const origin = requestOriginOf(c);
+    if (!origin) return c.json({ error: "missing host" }, 400);
+    const target = new URL("/api/auth/tailscale/handoff", cfg.tailscaleHandoffUrl);
+    target.searchParams.set("callback", `${origin}/api/auth/tailscale/callback`);
+    target.searchParams.set("return", returnPath);
+    return c.redirect(target.toString(), 302);
+  });
+
+  /**
+   * Tailnet-only handoff endpoint (mo-j0uyku): authenticates the caller via Tailscale (socket or headers source),
+   * validates the callback origin and relative return path, mints a short-lived signed single-use token, and redirects
+   * back to the public host callback endpoint.
+   */
+  app.get("/api/auth/tailscale/handoff", async (c) => {
+    c.header("cache-control", "no-store");
+    c.header("referrer-policy", "no-referrer");
+    const key = handoffKey();
+    if (!key) return c.json({ error: "tailscale handoff is not configured" }, 404);
+    if (!secure(c)) return needsHttps(c);
+    const a = (await tailnetOf(c)) ?? NO_IDENTITY;
+    if ("unavailable" in a) {
+      setAuditTailnet(c, sourcePart());
+      return unavailable(c);
+    }
+    const id = "none" in a ? undefined : a;
+    if (!id) {
+      setAuditTailnet(c, { ...sourcePart(), reason: "unlinked" });
+      return failed(c);
+    }
+    const rawCallback = c.req.query("callback");
+    const callbackUrl = parseCallbackUrl(rawCallback);
+    if (
+      !callbackUrl ||
+      !isAllowedCallbackOrigin(callbackUrl.origin, {
+        publicOrigins: cfg.tailscalePublicOrigins ?? [],
+        allowedHosts: cfg.allowedHosts,
+        requestOrigin: requestOriginOf(c),
+      })
+    ) {
+      return c.json({ error: "invalid callback origin" }, 400);
+    }
+    const rawReturn = c.req.query("return");
+    const returnPath = rawReturn === undefined || rawReturn === "" ? "/" : safeReturnPath(rawReturn);
+    if (!returnPath) return c.json({ error: "invalid return path" }, 400);
+
+    const seen: AuditTailnet = {
+      ...(id.login !== undefined ? { login: id.login } : {}),
+      ...(id.tags.length > 0 ? { tags: id.tags } : {}),
+      source: id.source,
+      ...(id.node ? { node: id.node.name } : {}),
+      ...(id.address !== undefined ? { address: id.address } : {}),
+    };
+    setAuditTailnet(c, seen);
+
+    const limKey = id.login ?? id.tags.join(",");
+    const ip = clientOf(c).ip ?? "";
+    const lim = limiter.check(limKey, ip, "tailnet");
+    if (!lim.ok) return tooMany(c, lim.retryAfterMs);
+    const attempt = limiter.reserve(limKey, ip, "tailnet");
+    const refuse = (reason: string, accounts?: string[]) => {
+      setAuditTailnet(c, { ...seen, reason, ...(accounts ? { accounts } : {}) });
+      return failed(c);
+    };
+    const r = deps.links ? resolve(id, deps.links) : ({ ok: false, reason: "unlinked" } as const);
+    if (!r.ok) return refuse(r.reason, "accounts" in r ? r.accounts : undefined);
+    if (r.kind === "sys") {
+      if (r.name === "root") return refuse("refused");
+      const v = system.vouch ? await system.vouch(r.name) : "no";
+      if (v === "refused") return refuse("refused");
+      if (v !== "yes") return refuse("not-vouched");
+    } else if (!accounts.get(r.name)) return refuse("no-account");
+
+    attempt.succeed();
+    setAuditTailnet(c, { ...seen, subject: r.subject });
+    const { token } = signHandoffToken(key, {
+      iat: now(),
+      aud: callbackUrl.origin,
+      next: returnPath,
+      kind: r.kind,
+      name: r.name,
+      subject: r.subject,
+      ...(id.login !== undefined ? { login: id.login } : {}),
+      ...(id.node ? { node: id.node.stableId, device: id.node.name } : {}),
+      source: id.source,
+    });
+    const dest = new URL(callbackUrl.toString());
+    dest.searchParams.set("token", token);
+    return c.redirect(dest.toString(), 302);
+  });
+
+  /**
+   * Public host callback endpoint (mo-j0uyku): verifies signature, single-use nonce, expiry, audience and return path,
+   * creates the normal `__Host-filedeck` session cookie, and redirects to the validated relative return path.
+   */
+  app.get("/api/auth/tailscale/callback", async (c) => {
+    c.header("cache-control", "no-store");
+    c.header("referrer-policy", "no-referrer");
+    const key = handoffKey();
+    if (!key) return c.json({ error: "tailscale handoff is not configured" }, 404);
+    if (!secure(c)) return needsHttps(c);
+    const token = c.req.query("token");
+    if (!token) return c.json({ error: "missing token" }, 400);
+    const origin = requestOriginOf(c);
+    if (!origin) return c.json({ error: "missing host" }, 400);
+    const verified = verifyHandoffToken(key, token, { expectedAudience: origin, now: now() });
+    if (!verified.ok) {
+      setAuditTailnet(c, { source: "handoff", reason: verified.reason });
+      return failed(c);
+    }
+    const p = verified.payload;
+    if (p.kind === "virt" && !accounts.get(p.name)) {
+      setAuditTailnet(c, { source: "handoff", subject: p.subject, reason: "no-account" });
+      return failed(c);
+    }
+    if (!handoffNonces.consume(p.jti, p.exp)) {
+      setAuditTailnet(c, { source: "handoff", subject: p.subject, reason: "replayed" });
+      return failed(c);
+    }
+    const old = getCookie(c, COOKIE);
+    if (old) sessions.destroy(old);
+    const raw = sessions.create(p.kind, p.name, clientOf(c).ip, {
+      method: "tailscale",
+      tailnetSubject: p.subject,
+      ...(p.login !== undefined ? { tailnetLogin: p.login } : {}),
+      ...(p.node !== undefined ? { tailnetNode: p.node, tailnetDevice: p.device } : {}),
+      tailnetSource: "handoff",
+    });
+    try {
+      deps.onSignIn?.(p.kind, p.name);
+    } catch {
+      /* the sign-in stands */
+    }
+    setAuditTailnet(c, {
+      ...(p.login !== undefined ? { login: p.login } : {}),
+      subject: p.subject,
+      source: "handoff",
+      ...(p.device !== undefined ? { node: p.device } : {}),
+    });
+    c.set("user" as never, { kind: p.kind, name: p.name } as never);
+    const maxAge = Math.floor(cfg.sessionMaxMs / 1000);
+    c.header("set-cookie", `${COOKIE}=${raw}; Max-Age=${maxAge}; ${COOKIE_ATTRS}`);
+    return c.redirect(p.next, 302);
   });
 
   /**

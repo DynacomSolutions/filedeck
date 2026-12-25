@@ -16,7 +16,7 @@ import type { AuthDb, Accounts } from "./store.ts";
 
 export type SignInMethod = "password" | "key" | "tailscale";
 /** How a session was started, as `create` takes it. */
-export type SignInHow = { method: SignInMethod; tailnetSubject?: string; tailnetLogin?: string; tailnetNode?: string; tailnetSource?: "socket" | "headers"; tailnetDevice?: string };
+export type SignInHow = { method: SignInMethod; tailnetSubject?: string; tailnetLogin?: string; tailnetNode?: string; tailnetSource?: "socket" | "headers" | "handoff"; tailnetDevice?: string };
 /** A session as `lookup` gives it. */
 export type SessionRecord = { kind: "sys" | "virt"; name: string; asRootUntil?: number } & Partial<SignInHow>;
 
@@ -47,12 +47,13 @@ interface SessionRow {
 }
 
 /** The sign-in fields of a row, only those that are set. */
-function howOf(r: Pick<SessionRow, "method" | "tailnet_subject" | "tailnet_login" | "tailnet_node">): Partial<SignInHow> {
+function howOf(r: Pick<SessionRow, "method" | "tailnet_subject" | "tailnet_login" | "tailnet_node" | "tailnet_source">): Partial<SignInHow> {
   return {
     ...(r.method !== null && METHODS.has(r.method) ? { method: r.method as SignInMethod } : {}),
     ...(r.tailnet_subject !== null ? { tailnetSubject: r.tailnet_subject } : {}),
     ...(r.tailnet_login !== null ? { tailnetLogin: r.tailnet_login } : {}),
     ...(r.tailnet_node !== null ? { tailnetNode: r.tailnet_node } : {}),
+    ...(r.tailnet_source === "socket" || r.tailnet_source === "headers" || r.tailnet_source === "handoff" ? { tailnetSource: r.tailnet_source } : {}),
   };
 }
 
@@ -70,7 +71,7 @@ export type SessionInfo = {
   /** a Tailscale session's link subject (the login or the tag that matched) */
   tailnet?: string;
   /** a Tailscale session's source: where the identity came from */
-  tailnetSource?: "socket" | "headers";
+  tailnetSource?: "socket" | "headers" | "handoff";
   /** a Tailscale session's device name, when the source knew it */
   tailnetDevice?: string;
 };
@@ -241,7 +242,7 @@ export class Sessions {
         ...(typeof r.as_root_until === "number" && r.as_root_until > t ? { asRootUntil: r.as_root_until } : {}),
         ...(r.method !== null && METHODS.has(r.method) ? { method: r.method as SignInMethod } : {}),
         ...(r.method === "tailscale" && r.tailnet_subject !== null ? { tailnet: r.tailnet_subject } : {}),
-        ...(r.method === "tailscale" && (r.tailnet_source === "socket" || r.tailnet_source === "headers") ? { tailnetSource: r.tailnet_source } : {}),
+        ...(r.method === "tailscale" && (r.tailnet_source === "socket" || r.tailnet_source === "headers" || r.tailnet_source === "handoff") ? { tailnetSource: r.tailnet_source } : {}),
         ...(r.method === "tailscale" && r.tailnet_device !== null ? { tailnetDevice: r.tailnet_device } : {}),
       }));
   }
@@ -271,7 +272,7 @@ export class Sessions {
   lookup(raw: string, o: { touch?: boolean } = {}): SessionRecord | undefined {
     const id = sha(raw);
     const r = this.db
-      .prepare("SELECT kind, name, created, last_used, epoch, as_root_until, method, tailnet_subject, tailnet_login, tailnet_node FROM sessions WHERE id = ?")
+      .prepare("SELECT kind, name, created, last_used, epoch, as_root_until, method, tailnet_subject, tailnet_login, tailnet_node, tailnet_source FROM sessions WHERE id = ?")
       .get(id) as Omit<SessionRow, "address"> | undefined;
     if (!r) return undefined;
     const t = this.now();
@@ -296,7 +297,7 @@ export class Sessions {
    */
   recordOf(key: string): SessionRecord | undefined {
     const r = this.db
-      .prepare("SELECT kind, name, created, last_used, epoch, as_root_until, method, tailnet_subject, tailnet_login, tailnet_node FROM sessions WHERE id = ?")
+      .prepare("SELECT kind, name, created, last_used, epoch, as_root_until, method, tailnet_subject, tailnet_login, tailnet_node, tailnet_source FROM sessions WHERE id = ?")
       .get(key) as Omit<SessionRow, "address"> | undefined;
     if (!r || !this.holds(r, this.now())) return undefined;
     return { kind: r.kind, name: r.name, ...(typeof r.as_root_until === "number" ? { asRootUntil: r.as_root_until } : {}), ...howOf(r) };
@@ -309,7 +310,7 @@ export class Sessions {
   tailnetOf(key: string): { record: SessionRecord; address?: string } | undefined {
     if (this.state(key).state === "gone") return undefined;
     const r = this.db
-      .prepare("SELECT kind, name, created, last_used, epoch, as_root_until, address, method, tailnet_subject, tailnet_login, tailnet_node FROM sessions WHERE id = ?")
+      .prepare("SELECT kind, name, created, last_used, epoch, as_root_until, address, method, tailnet_subject, tailnet_login, tailnet_node, tailnet_source FROM sessions WHERE id = ?")
       .get(key) as SessionRow | undefined;
     if (!r || r.method !== "tailscale") return undefined;
     return { record: { kind: r.kind, name: r.name, ...howOf(r) }, ...(r.address !== null ? { address: r.address } : {}) };

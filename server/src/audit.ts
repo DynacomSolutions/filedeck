@@ -216,7 +216,7 @@ export type AuditTailnet = {
   login?: string;
   tags?: string[];
   subject?: string;
-  source?: "socket" | "headers";
+  source?: "socket" | "headers" | "handoff";
   node?: string;
   address?: string;
   reason?: string;
