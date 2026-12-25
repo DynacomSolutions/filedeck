@@ -272,7 +272,8 @@ test("callback rejects expired and tampered tokens", async () => {
     source: "headers",
   });
 
-  const tampered = `${token.slice(0, -1)}${token.endsWith("A") ? "B" : "A"}`;
+  const dot = token.indexOf(".");
+  const tampered = `${token.slice(0, dot + 1)}${token[dot + 1] === "A" ? "B" : "A"}${token.slice(dot + 2)}`;
   assert.equal((await r.req(`/api/auth/tailscale/callback?token=${encodeURIComponent(tampered)}`)).status, 401);
 
   r.setClock(r.getClock() + 10_001);
