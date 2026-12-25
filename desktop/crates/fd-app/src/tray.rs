@@ -16,17 +16,36 @@ pub(crate) struct SharingTray {
     state: TrayState<Tray>,
 }
 
+fn default_refresh_interval() -> Option<Duration> {
+    // Rune's Windows tray window does not receive Explorer's restart broadcast.
+    #[cfg(windows)]
+    {
+        Some(WINDOWS_REFRESH_INTERVAL)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+fn build_tray_spec(menu: &[TrayItem]) -> Result<TraySpec, TrayError> {
+    let mark =
+        include_str!("../../../../web/public/logo-mark.svg").replace("currentColor", "#3974c8");
+    let (width, height, pixels) = rune::image::svg_rgba(mark.as_bytes(), 44)
+        .map_err(|e| TrayError::Backend(e.to_string()))?;
+    let icon = TrayIcon::rgba(width, height, pixels).template(true);
+    Ok(
+        TraySpec::new("solutions.dynacom.filedeck", "FileDeck", icon)
+            .tooltip("FileDeck daemon running")
+            .menu(menu.to_vec()),
+    )
+}
+
 impl SharingTray {
     pub(crate) fn new(app: AppHandle<AppState>) -> Self {
-        // Rune's Windows tray window does not receive Explorer's restart broadcast.
-        #[cfg(windows)]
-        let refresh_interval = Some(WINDOWS_REFRESH_INTERVAL);
-        #[cfg(not(windows))]
-        let refresh_interval = None;
-
         Self {
             app,
-            state: TrayState::new(refresh_interval),
+            state: TrayState::new(default_refresh_interval()),
         }
     }
 
@@ -43,14 +62,7 @@ impl SharingTray {
     }
 
     fn create_tray(app: &AppHandle<AppState>, menu: &[TrayItem]) -> Result<Tray, TrayError> {
-        let mark =
-            include_str!("../../../../web/public/logo-mark.svg").replace("currentColor", "#3974c8");
-        let (width, height, pixels) = rune::image::svg_rgba(mark.as_bytes(), 44)
-            .map_err(|e| TrayError::Backend(e.to_string()))?;
-        let icon = TrayIcon::rgba(width, height, pixels).template(true);
-        let spec = TraySpec::new("solutions.dynacom.filedeck", "FileDeck", icon)
-            .tooltip("FileDeck daemon running")
-            .menu(menu.to_vec());
+        let spec = build_tray_spec(menu)?;
         let app = app.clone();
         Tray::new(spec, move |event| match event {
             TrayEvent::Activate { token: Some(token) } => app.activate(token),
@@ -291,5 +303,55 @@ mod tests {
         sync(start + WINDOWS_REFRESH_INTERVAL);
         assert_eq!(factory.attempts.get(), 2);
         assert!(factory.live.get());
+    }
+
+    #[test]
+    fn tray_spec_builds_with_icon_and_expected_menu_actions() {
+        let menu = sharing_menu(&[], &BTreeMap::new());
+        assert_eq!(
+            menu,
+            vec![
+                TrayItem::action("status", "FileDeck daemon running").enabled(false),
+                TrayItem::Separator,
+                TrayItem::action("open", "Open FileDeck"),
+                TrayItem::action("quit", "Quit"),
+            ]
+        );
+        assert!(build_tray_spec(&menu).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_default_refresh_interval_is_enabled() {
+        assert_eq!(default_refresh_interval(), Some(WINDOWS_REFRESH_INTERVAL));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_tray_construction_and_drop_do_not_panic() {
+        let menu = sharing_menu(&[], &BTreeMap::new());
+        let spec = build_tray_spec(&menu).expect("tray spec builds on Windows");
+        match Tray::new(spec, |_| {}) {
+            Ok(tray) => {
+                tray.set_menu(menu);
+                drop(tray);
+            }
+            Err(err) => {
+                eprintln!("filedeck test: Windows tray backend unavailable: {err}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_default_refresh_interval_is_none() {
+        assert_eq!(default_refresh_interval(), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_tray_spec_builds_without_panic() {
+        let menu = sharing_menu(&[], &BTreeMap::new());
+        assert!(build_tray_spec(&menu).is_ok());
     }
 }
