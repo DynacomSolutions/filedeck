@@ -17,7 +17,7 @@ pub use error::StoreError;
 pub use rows::Row;
 pub use store::{CachedChildren, Options, Store, now_ms, random_uuid};
 pub use sums::{METRICS, Sums};
-pub use tree::{DuEntry, EntryType, PartialView, TreeEnd};
+pub use tree::{DuCursor, DuEntry, EntryType, PartialView, TreeEnd, TreePageOptions};
 pub use vpath::{
     Resolved, above, at_or_below, base_name, below, clean_virtual, is_reserved_name, overlaps,
     parent_of, resolve_read, virtual_join,

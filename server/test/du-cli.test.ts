@@ -108,6 +108,38 @@ test("-d N is sent as depth", async () => {
   const h = harness(() => j({ path: "/", entries: [E("/", 1)], cached: false, truncated: false, watched: false }));
   await run(["-d", "2", "n:/"], env, h.io);
   assert.match(h.calls[0]!, /depth=2/);
+  assert.match(h.calls[0]!, /limit=500/);
+});
+
+test("-d 1 and -d 2 follow nextCursor across pages using cachedOnly=1 and merge results", async () => {
+  const h = harness((u) => {
+    const parsed = new URL(u);
+    const cursor = parsed.searchParams.get("cursor");
+    if (!cursor) {
+      assert.equal(parsed.searchParams.get("limit"), "500");
+      assert.equal(parsed.searchParams.get("refresh"), "auto");
+      return j({ path: "/d", entries: [E("/d", 4096), E("/d/a", 2048)], cached: true, truncated: false, watched: true, nextCursor: "c1" });
+    }
+    assert.equal(parsed.searchParams.get("cachedOnly"), "1");
+    assert.equal(parsed.searchParams.get("refresh"), null);
+    assert.equal(parsed.searchParams.get("fresh"), null);
+    if (cursor === "c1") {
+      return j({ path: "/d", entries: [E("/d/b", 1024)], cached: true, truncated: false, watched: true, nextCursor: "c2" });
+    }
+    assert.equal(cursor, "c2");
+    return j({ path: "/d", entries: [E("/d/c", 1024)], cached: true, truncated: false, watched: true });
+  });
+  assert.equal(await run(["-d", "1", "--json", "n:/d"], env, h.io), 0);
+  assert.equal(h.calls.length, 3);
+  const parsed = JSON.parse(h.out[0]!);
+  assert.equal(parsed.nextCursor, undefined);
+  assert.deepEqual(parsed.entries.map((e: { path: string }) => e.path), ["/d", "/d/a", "/d/b", "/d/c"]);
+});
+
+test("repeated pagination cursor fails cleanly instead of looping", async () => {
+  const h = harness(() => j({ path: "/d", entries: [E("/d", 4096)], cached: true, truncated: false, watched: true, nextCursor: "loop" }));
+  assert.equal(await run(["-d", "1", "n:/d"], env, h.io), 1);
+  assert.match(h.err.join(""), /repeated pagination cursor/);
 });
 
 test("202 polls the job with progress on stderr, then repeats the request without a cache note", async () => {

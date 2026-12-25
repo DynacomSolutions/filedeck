@@ -194,6 +194,42 @@ export interface DuEntry {
   partial?: boolean;
 }
 
+export interface DuCursor {
+  v: string;
+  d: number;
+  p: string;
+  t: DuEntry["type"];
+}
+
+export function encodeDuCursor(c: DuCursor): string {
+  return Buffer.from(JSON.stringify(c), "utf8").toString("base64url");
+}
+
+export function decodeDuCursor(raw: string, virtual: string, depth: number): DuCursor | undefined {
+  if (!raw || raw.length > 4096) return undefined;
+  try {
+    const v = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as Partial<DuCursor>;
+    if (typeof v?.v !== "string" || typeof v?.d !== "number" || typeof v?.p !== "string" || typeof v?.t !== "string") return undefined;
+    if (v.v !== virtual || v.d !== depth) return undefined;
+    if (!["dir", "file", "symlink", "other", "mount"].includes(v.t)) return undefined;
+    return { v: v.v, d: v.d, p: v.p, t: v.t as DuEntry["type"] };
+  } catch {
+    return undefined;
+  }
+}
+
+export interface TreePageOptions {
+  limit?: number;
+  cursor?: DuCursor;
+}
+
+export interface TreeResult {
+  found: boolean;
+  truncated: boolean;
+  partial: boolean;
+  nextCursor?: string;
+}
+
 /** folders written per transaction when a scan is stored */
 /** rows kept in memory in total (all remembered walks) while the database is unusable, whatever `maxEntries` says: a big scan must not fill the heap */
 const FALLBACK_ROWS = 20_000;
@@ -276,6 +312,9 @@ const SQL = {
   /** a page of rows of a subtree in path order for a streamed tree (no counts: nothing is decided on them): after a path, or from one (a jump) */
   treeAfter: "SELECT * FROM sizes WHERE path > ? AND path < ? ORDER BY path LIMIT ?",
   treeFrom: "SELECT * FROM sizes WHERE path >= ? AND path < ? ORDER BY path LIMIT ?",
+  /** direct child folders in path order via the `sizes_parent` index (fast path for depth 1 and depth 2 reads) */
+  treeChildrenAfter: "SELECT * FROM sizes INDEXED BY sizes_parent WHERE parent = ? AND path > ? ORDER BY path LIMIT ?",
+  treeChildrenOf: (n: number) => `SELECT * FROM sizes INDEXED BY sizes_parent WHERE parent IN (${Array(n).fill("?").join(",")}) LIMIT ?`,
   /** the mount points below a folder, with the totals of their own scan when there is one */
   mountsOf: "SELECT m.path, s.scanned_at, s.tot_bytes, s.tot_disk, s.tot_files, s.tot_dirs FROM mountpoints m LEFT JOIN sizes s ON s.path = m.path AND s.dev = m.dev WHERE m.parent = ? ORDER BY m.path LIMIT ?",
   getMany: (n: number) => `SELECT s.*, ${KIDS}, ${DIRTY} FROM sizes s WHERE s.path IN (${Array(n).fill("?").join(",")})`,
@@ -3085,14 +3124,34 @@ export class SizeStore {
   /** A cold ancestor has no totals of its own. Read the known parts without taking a walk lock. */
   async partialTreeEach(
     virtual: string, dev: number, depth: number, all: boolean, oneFileSystem: boolean,
-    walks: ReadonlyMap<string, string>, emit: (entry: DuEntry) => Promise<void>,
-  ): Promise<{ truncated: boolean; partial: true }> {
+    walks: ReadonlyMap<string, string>, emit: (entry: DuEntry) => Promise<void>, page?: TreePageOptions,
+  ): Promise<{ truncated: boolean; partial: true; nextCursor?: string }> {
+    const limit = page?.limit;
+    const cursor = page?.cursor;
     let remaining = this.o.maxEntries;
+    let pageRemaining = limit;
+    let skipping = cursor !== undefined;
+    let lastEmitted: DuEntry | undefined;
+    let hasMore = false;
     let readBudget = Math.max(1, Math.min(this.o.maxEntries, 20_000));
     let truncated = false;
+    const PAGE_DONE = Symbol("page_done");
     const send = async (e: DuEntry) => {
-      if (remaining-- > 0) await emit(e);
-      else truncated = true;
+      if (skipping) {
+        if (e.path === cursor!.p && e.type === cursor!.t) skipping = false;
+        return;
+      }
+      if (pageRemaining !== undefined && pageRemaining <= 0) {
+        hasMore = true;
+        throw PAGE_DONE;
+      }
+      if (remaining-- > 0) {
+        lastEmitted = e;
+        if (pageRemaining !== undefined) pageRemaining--;
+        await emit(e);
+      } else {
+        truncated = true;
+      }
     };
     const make = async (p: string, d: number, parentDev: number): Promise<{ top: DuEntry; read: () => Promise<void> }> => {
       const source = walks.get(p);
@@ -3144,8 +3203,16 @@ export class SizeStore {
       } };
     };
     await this.reopen();
-    await (await make(virtual, depth, dev)).read();
-    return { truncated, partial: true };
+    try {
+      await (await make(virtual, depth, dev)).read();
+    } catch (e) {
+      if (e !== PAGE_DONE) throw e;
+    }
+    return {
+      truncated,
+      partial: true,
+      ...(hasMore && lastEmitted ? { nextCursor: encodeDuCursor({ v: virtual, d: depth, p: lastEmitted.path, t: lastEmitted.type }) } : {}),
+    };
   }
 
   /** Completed direct children, including independently scanned folders and mounts. */
@@ -3271,21 +3338,265 @@ export class SizeStore {
    * what it counted so far stands in for them (`partial: true` on the entry and in the result). Mount points are entries of type "mount" with the size of their own
    * scan when there is one; they are never part of a folder's totals.
    */
-  async treeEach(virtual: string, depth: number, all: boolean, emit: (e: DuEntry) => void | Promise<void>, oneFileSystem = false, policy?: FillMountPolicy): Promise<{ found: boolean; truncated: boolean; partial: boolean }> {
+  async treeEach(virtual: string, depth: number, all: boolean, emit: (e: DuEntry) => void | Promise<void>, oneFileSystem = false, policy?: FillMountPolicy, page?: TreePageOptions): Promise<TreeResult> {
     const top = await this.treeTop(virtual);
     if (!top) return { found: false, truncated: false, partial: false };
+    const limit = page?.limit;
+    const cursor = page?.cursor;
     let budget = this.o.maxEntries;
+    let remaining = limit;
+    let lastEmitted: DuEntry | undefined;
     let partial = false;
+    let skipping = cursor !== undefined;
     const FULL = Symbol("full");
+    const PAGE_DONE = Symbol("page_done");
     const out = async (e: DuEntry) => {
+      if (skipping) {
+        if (e.path === cursor!.p && e.type === cursor!.t) skipping = false;
+        return;
+      }
+      if (remaining !== undefined && remaining <= 0) throw PAGE_DONE;
       if (budget-- <= 0) throw FULL;
       if (e.partial) partial = true;
+      lastEmitted = e;
+      if (remaining !== undefined) remaining--;
       await emit(e);
     };
     const sameMount = (parent: Row, child: Row) =>
       parent.dev === child.dev || policy?.sameSubvolumeMount(parent.path, child.path);
     const asEntry = (r: Row & { partial?: boolean }): DuEntry => ({ path: r.path, type: "dir", bytes: r.tot.bytes, diskBytes: r.tot.disk, files: r.tot.files, dirs: r.tot.dirs, scannedAt: r.scanned_at, ...(r.partial ? { partial: true } : {}) });
+    const isIncluded = async (up: Row & { partial?: boolean }, r: Row & { partial?: boolean }): Promise<boolean> => {
+      let included = !!sameMount(up, r);
+      if (included && (up.own.mounts || up.partial) && (up.dev !== r.dev || policy?.points.has(r.path))) {
+        const mount = await this.read("treeMount", "SELECT 1 FROM mountpoints WHERE path = ?", [r.path], null);
+        if (!mount) throw new FsError(503, "the size store is busy; try again");
+        included = mount.length === 0;
+      }
+      return included;
+    };
+    const finish = (truncated: boolean, more: boolean): TreeResult => ({
+      found: true,
+      truncated,
+      partial,
+      ...(more && lastEmitted ? { nextCursor: encodeDuCursor({ v: virtual, d: depth, p: lastEmitted.path, t: lastEmitted.type }) } : {}),
+    });
     try {
+      const base = virtual === "/" ? 0 : virtual.split("/").length - 1;
+      const levels = (p: string) => p.split("/").length - 1 - base;
+      const extras = async (r: Row & { partial?: boolean }) => {
+        if (all) await this.filesEach(r.path, out);
+        if (!oneFileSystem && (r.partial || r.own.mounts > 0)) {
+          const ms = (await this.read("mountsOf", SQL.mountsOf, [r.path, MOUNTS_PER_DIR], [])) ?? [];
+          for (const m of ms)
+            await out({
+              path: m.path as string,
+              type: "mount",
+              bytes: Number(m.tot_bytes ?? 0),
+              diskBytes: Number(m.tot_disk ?? 0),
+              files: Number(m.tot_files ?? 0),
+              dirs: Number(m.tot_dirs ?? 0),
+              ...(m.scanned_at != null ? { scannedAt: Number(m.scanned_at) } : {}),
+            });
+        }
+      };
+      if (this.db && (depth === 1 || depth === 2)) {
+        // Fast path for depth 1 and depth 2 using the `sizes_parent` index.
+        // Avoids scanning/jumping over deep subtrees (2,418 depth-1 children = ~10 queries instead of ~2,418).
+        const [lo, hi] = below(virtual);
+        const unfinished = ((await this.read("partialBelow", "SELECT * FROM partial WHERE path > ? AND path < ? ORDER BY path LIMIT 4096", [lo, hi], [])) ?? []).map((r) => this.partialRow(r));
+        const unfinishedByParent = new Map<string, (Row & { partial?: boolean })[]>();
+        for (const row of unfinished) {
+          const list = unfinishedByParent.get(row.parent);
+          if (list) list.push(row);
+          else unfinishedByParent.set(row.parent, [row]);
+        }
+        const mergeUnfinished = (parent: string, stored: (Row & { partial?: boolean })[], afterPath = ""): (Row & { partial?: boolean })[] => {
+          const part = unfinishedByParent.get(parent);
+          if (!part?.length) return stored;
+          const seen = new Set(stored.map((x) => x.path));
+          const extra = part.filter((x) => !seen.has(x.path) && x.path !== parent && x.path > afterPath);
+          if (!extra.length) return stored;
+          return [...stored, ...extra].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+        };
+        const readAllChildren = async (parent: string, afterPath = ""): Promise<(Row & { partial?: boolean })[]> => {
+          const outRows: (Row & { partial?: boolean })[] = [];
+          let cur = afterPath;
+          for (;;) {
+            const rows = await this.read("treeChildrenAfter", SQL.treeChildrenAfter, [parent, cur, PAGE], null);
+            if (!rows) throw new FsError(503, "the size store is busy; try again");
+            for (const x of rows) {
+              const p = x.path as string;
+              if (p !== parent) outRows.push(this.toRow(x));
+              cur = p;
+            }
+            if (rows.length < PAGE) break;
+          }
+          return mergeUnfinished(parent, outRows, afterPath);
+        };
+        const BATCH_PARENTS = 32;
+        const BATCH_LIMIT = 4096;
+        const batchChildren = async (parents: (Row & { partial?: boolean })[]): Promise<Map<string, (Row & { partial?: boolean })[]>> => {
+          const result = new Map<string, (Row & { partial?: boolean })[]>();
+          if (!parents.length) return result;
+          const paths = parents.map((p) => p.path);
+          const rows = await this.read("treeChildrenOf", SQL.treeChildrenOf(paths.length), [...paths, BATCH_LIMIT], null);
+          if (!rows) throw new FsError(503, "the size store is busy; try again");
+          if (rows.length < BATCH_LIMIT) {
+            for (const p of paths) result.set(p, []);
+            for (const x of rows) {
+              const row = this.toRow(x);
+              if (row.path === row.parent) continue;
+              const list = result.get(row.parent);
+              if (list) list.push(row);
+            }
+            for (const p of paths) {
+              const list = result.get(p)!;
+              list.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+              result.set(p, mergeUnfinished(p, list));
+            }
+            return result;
+          }
+          // Fallback: at least one parent in this batch is very wide; stream per parent.
+          return result;
+        };
+
+        // Determine if cursor allows jumping directly into top's children or a specific depth-1 branch.
+        let topAfter = "";
+        let startFromTop = true;
+        let startTopExtras = true;
+        if (cursor) {
+          if (cursor.p === virtual && cursor.t === "dir") {
+            skipping = false;
+            startFromTop = false;
+          } else {
+            const cLevel = levels(cursor.p);
+            if (cLevel === 1) {
+              if (cursor.t === "dir") {
+                if (depth === 1) {
+                  skipping = false;
+                  startFromTop = false;
+                  startTopExtras = false;
+                  topAfter = cursor.p;
+                } else {
+                  // depth === 2: we must resume inside cursor.p's extras/grandchildren
+                  const parentRow = await this.treeTop(cursor.p);
+                  startFromTop = false;
+                  startTopExtras = false;
+                  if (parentRow && (await isIncluded(top, parentRow))) {
+                    skipping = false;
+                    await extras(parentRow);
+                    const kids = await readAllChildren(parentRow.path);
+                    for (const kid of kids) {
+                      if (await isIncluded(parentRow, kid)) await out(asEntry(kid));
+                    }
+                  } else {
+                    skipping = false;
+                  }
+                  topAfter = cursor.p;
+                }
+              }
+              // If cursor.t !== "dir", it's an extra of top (file/symlink/other/mount): walk top extras and skip until matched.
+            } else if (cLevel === 2 && depth === 2) {
+              const parentPath = path.posix.dirname(cursor.p);
+              const parentRow = await this.treeTop(parentPath);
+              startFromTop = false;
+              startTopExtras = false;
+              if (parentRow && (await isIncluded(top, parentRow))) {
+                if (cursor.t === "dir") {
+                  skipping = false;
+                  const kids = await readAllChildren(parentPath, cursor.p);
+                  for (const kid of kids) {
+                    if (await isIncluded(parentRow, kid)) await out(asEntry(kid));
+                  }
+                } else {
+                  await extras(parentRow);
+                  const kids = await readAllChildren(parentPath);
+                  for (const kid of kids) {
+                    if (await isIncluded(parentRow, kid)) await out(asEntry(kid));
+                  }
+                }
+              } else {
+                skipping = false;
+              }
+              topAfter = parentPath;
+            }
+          }
+        }
+
+        if (startFromTop) await out(asEntry(top));
+        if (startTopExtras) await extras(top);
+
+        // Emit depth-1 children (and for depth=2, each child's extras + depth-2 children) in path order.
+        let pendingUnfinished = (unfinishedByParent.get(top.path) ?? []).filter((x) => x.path !== top.path && x.path > topAfter);
+        let uIdx = 0;
+        const emitChild = async (c: Row & { partial?: boolean }, preloaded?: (Row & { partial?: boolean })[]) => {
+          await out(asEntry(c));
+          if (depth === 2) {
+            await extras(c);
+            if (preloaded) {
+              for (const g of preloaded) {
+                if (await isIncluded(c, g)) await out(asEntry(g));
+              }
+            } else {
+              let gCur = "";
+              let gUnf = (unfinishedByParent.get(c.path) ?? []).filter((x) => x.path !== c.path);
+              let gu = 0;
+              for (;;) {
+                const gRows = await this.read("treeChildrenAfter", SQL.treeChildrenAfter, [c.path, gCur, PAGE], null);
+                if (!gRows) throw new FsError(503, "the size store is busy; try again");
+                for (const gx of gRows) {
+                  const gp = gx.path as string;
+                  for (; gu < gUnf.length && gUnf[gu]!.path <= gp; gu++) {
+                    if (gUnf[gu]!.path < gp && (await isIncluded(c, gUnf[gu]!))) await out(asEntry(gUnf[gu]!));
+                  }
+                  if (gp !== c.path) {
+                    const gRow = this.toRow(gx);
+                    if (await isIncluded(c, gRow)) await out(asEntry(gRow));
+                  }
+                  gCur = gp;
+                }
+                if (gRows.length < PAGE) break;
+              }
+              for (; gu < gUnf.length; gu++) {
+                if (await isIncluded(c, gUnf[gu]!)) await out(asEntry(gUnf[gu]!));
+              }
+            }
+          }
+        };
+
+        let cur = topAfter;
+        for (;;) {
+          const rows = await this.read("treeChildrenAfter", SQL.treeChildrenAfter, [top.path, cur, PAGE], null);
+          if (!rows) throw new FsError(503, "the size store is busy; try again");
+          const pageRows: (Row & { partial?: boolean })[] = [];
+          for (const x of rows) {
+            const p = x.path as string;
+            for (; uIdx < pendingUnfinished.length && pendingUnfinished[uIdx]!.path <= p; uIdx++) {
+              if (pendingUnfinished[uIdx]!.path < p) pageRows.push(pendingUnfinished[uIdx]!);
+            }
+            if (p !== top.path) pageRows.push(this.toRow(x));
+            cur = p;
+          }
+          if (rows.length < PAGE) {
+            for (; uIdx < pendingUnfinished.length; uIdx++) pageRows.push(pendingUnfinished[uIdx]!);
+          }
+          const included: (Row & { partial?: boolean })[] = [];
+          for (const r of pageRows) {
+            if (await isIncluded(top, r)) included.push(r);
+          }
+          if (depth === 1) {
+            for (const c of included) await out(asEntry(c));
+          } else {
+            for (let i = 0; i < included.length; i += BATCH_PARENTS) {
+              const chunk = included.slice(i, i + BATCH_PARENTS);
+              const preloaded = await batchChildren(chunk);
+              for (const c of chunk) await emitChild(c, preloaded.get(c.path));
+            }
+          }
+          if (rows.length < PAGE) break;
+        }
+        return finish(false, false);
+      }
       await out(asEntry(top));
       if (!this.db) {
         // the store is unusable: the rows remembered from the latest walks (bounded, see FALLBACK_ROWS)
@@ -3300,15 +3611,13 @@ export class SizeStore {
           for (const k of next) await out(asEntry(k));
           level = next;
         }
-        return { found: true, truncated: false, partial };
+        return finish(false, false);
       }
       // One range scan of the subtree in path order (the table's key), a page at a time: a folder comes before everything below it, but not always right before
       // it (names such as "x-1" sort between "x" and "x/..."). A row is part of the answer when its parent was taken, it belongs to the same mount, and it is no deeper than `depth`. `open` holds the folders taken whose subtree, [p + "/", p + "0"), is
       // still ahead of the scan: a few per level.
       const [lo, hi] = below(virtual);
       const open = new Map<string, Row & { partial?: boolean }>([[top.path, top]]);
-      const base = virtual === "/" ? 0 : virtual.split("/").length - 1;
-      const levels = (p: string) => p.split("/").length - 1 - base;
       // unfinished folders of running walks (at most one per level of each walk) take part in the same order; a stored row of the same path wins
       const unfinished = ((await this.read("partialBelow", "SELECT * FROM partial WHERE path > ? AND path < ? ORDER BY path LIMIT 4096", [lo, hi], [])) ?? []).map((r) => this.partialRow(r));
       let u = 0;
@@ -3330,13 +3639,7 @@ export class SizeStore {
           return;
         }
         const up = open.get(r.parent);
-        let included = up && sameMount(up, r);
-        if (included && up && (up.own.mounts || up.partial)
-          && (up.dev !== r.dev || policy?.points.has(r.path))) {
-          const mount = await this.read("treeMount", "SELECT 1 FROM mountpoints WHERE path = ?", [r.path], null);
-          if (!mount) throw new FsError(503, "the size store is busy; try again");
-          included = mount.length === 0;
-        }
+        const included = up ? await isIncluded(up, r) : false;
         if (!included) {
           if (skips.length < 64) skips.push(r.path);
           return;
@@ -3344,22 +3647,6 @@ export class SizeStore {
         open.set(r.path, r); // (one at the deepest level is kept too: the rows below it are jumped over)
         await out(asEntry(r));
         if (d < depth) await extras(r);
-      };
-      const extras = async (r: Row & { partial?: boolean }) => {
-        if (all) await this.filesEach(r.path, out);
-        if (!oneFileSystem && (r.partial || r.own.mounts > 0)) {
-          const ms = (await this.read("mountsOf", SQL.mountsOf, [r.path, MOUNTS_PER_DIR], [])) ?? [];
-          for (const m of ms)
-            await out({
-              path: m.path as string,
-              type: "mount",
-              bytes: Number(m.tot_bytes ?? 0),
-              diskBytes: Number(m.tot_disk ?? 0),
-              files: Number(m.tot_files ?? 0),
-              dirs: Number(m.tot_dirs ?? 0),
-              ...(m.scanned_at != null ? { scannedAt: Number(m.scanned_at) } : {}),
-            });
-        }
       };
       if (depth > 0) await extras(top);
       /** where the next page starts: after the last row read, or from a jump target */
@@ -3398,9 +3685,10 @@ export class SizeStore {
         }
       }
       for (; u < unfinished.length; u++) await take(unfinished[u]!);
-      return { found: true, truncated: false, partial };
+      return finish(false, false);
     } catch (e) {
-      if (e === FULL) return { found: true, truncated: true, partial };
+      if (e === PAGE_DONE) return finish(false, true);
+      if (e === FULL) return finish(true, false);
       throw e;
     }
   }
