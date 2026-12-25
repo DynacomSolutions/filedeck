@@ -32,6 +32,8 @@ export interface PostgresVaultOptions {
   canWrite?: () => boolean;
   /** Receives the one-line warning about rows this hub cannot decrypt (no secret in it). Default: the console. */
   warn?: (line: string) => void;
+  /** Whether close() also closes the database pool. Default true; pass false when the hub owns the shared pool. */
+  closeDb?: boolean;
 }
 
 export { UNREADABLE_WARN_AFTER };
@@ -70,6 +72,9 @@ export class PostgresVault implements HubVaultStore {
   private readonly now: () => number;
   private readonly canWrite: () => boolean;
   private readonly unreadable: UnreadableRows;
+  private readonly closeDb: boolean;
+  private readonly inFlight = new Set<Promise<unknown>>();
+  private fenced = false;
 
   constructor(private readonly db: PostgresDatabase, o: PostgresVaultOptions) {
     const secret = Buffer.from(o.secret);
@@ -79,6 +84,7 @@ export class PostgresVault implements HubVaultStore {
     this.maxMs = o.maxMs ?? DEFAULT_MAX_MS;
     this.now = o.now ?? Date.now;
     this.canWrite = o.canWrite ?? (() => true);
+    this.closeDb = o.closeDb ?? true;
     this.unreadable = new UnreadableRows(o.warn ?? ((line) => console.warn(line)));
   }
 
@@ -90,8 +96,33 @@ export class PostgresVault implements HubVaultStore {
     this.unreadable.note(id);
   }
 
+  private writable(): boolean {
+    return !this.fenced && this.canWrite();
+  }
+
   private writing(what: string) {
-    if (!this.canWrite()) throw new NotWriter(what);
+    if (!this.writable()) throw new NotWriter(what);
+  }
+
+  private trackWrite<T>(what: string, run: () => Promise<T>): Promise<T> {
+    if (!this.writable()) return Promise.reject(new NotWriter(what));
+    const work = run();
+    this.inFlight.add(work);
+    const cleanup = () => { this.inFlight.delete(work); };
+    work.then(cleanup, cleanup);
+    return work;
+  }
+
+  fenceWrites(): void {
+    this.fenced = true;
+  }
+
+  /** Stop new vault writes and wait for in-flight writes to settle (requirement 10). */
+  async drain(): Promise<void> {
+    this.fenced = true;
+    while (this.inFlight.size) {
+      await Promise.allSettled([...this.inFlight]);
+    }
   }
 
   private mine(owner: Owner, from: number): [string, unknown[]] {
@@ -113,7 +144,8 @@ export class PostgresVault implements HubVaultStore {
   }
 
   async close(): Promise<void> {
-    await this.db.close();
+    await this.drain();
+    if (this.closeDb) await this.db.close();
   }
 
   /** The vault answers a read. It writes and purges nothing (the readiness check calls it), and it throws when the database cannot be read. */
@@ -123,58 +155,61 @@ export class PostgresVault implements HubVaultStore {
 
   /** Deletes every expired entry; returns how many. A fenced process deletes nothing: it hides expired entries instead. */
   async purge(): Promise<number> {
-    if (!this.canWrite()) return 0;
-    const { rowCount } = await this.db.query(
-      "DELETE FROM filedeck.vault_entries WHERE NOT remembered AND least(last_used + $1::bigint, created + $2::bigint) <= $3::bigint",
-      [this.ttlMs, this.maxMs, this.now()],
-    );
-    return rowCount ?? 0;
+    if (!this.writable()) return 0;
+    return this.trackWrite("purge", async () => {
+      const { rowCount } = await this.db.query(
+        "DELETE FROM filedeck.vault_entries WHERE NOT remembered AND least(last_used + $1::bigint, created + $2::bigint) <= $3::bigint",
+        [this.ttlMs, this.maxMs, this.now()],
+      );
+      return rowCount ?? 0;
+    });
   }
 
-  async put(node: string, p: string, password: string, o: PutOptions = {}): Promise<VaultEntryView> {
-    this.writing("put");
-    await this.purge();
-    const scope: Scope = o.scope === "folder" ? "folder" : "file";
-    const pth = normPath(p);
-    const t = this.now();
-    const owner = o.owner ?? null;
-    const remembered = !!o.remember;
-    // Only a file entry keeps the file id (device, inode and size). It lets a renamed or moved file find its entry; a folder entry has none.
-    const fid = scope === "file" ? o.fid ?? null : null;
-    // A row another hub adds between the read of the old id and the insert is replaced by the upsert, not a unique error. The id
-    // goes with the blob (it is the blob's associated data) and changes only when such a row came in between. Another hub
-    // can also delete the row and add a row with the same id again; one retry then settles it.
-    for (let attempt = 0; ; attempt++) {
-      try {
-        return await this.db.transaction(async (tx) => {
-          const { rows: [prev] } = await tx.query<{ id: string; blob: Buffer }>(
-            "SELECT id, blob FROM filedeck.vault_entries WHERE node = $1 AND scope = $2 AND path = $3 AND owner IS NOT DISTINCT FROM $4 FOR UPDATE",
-            [node, scope, pth, owner],
-          );
-          // A row this hub cannot decrypt may be a good row under another hub's key: never replace it. Forget it first to start again.
-          if (prev && openVault(this.key, prev.id, prev.blob) === undefined) {
-            this.noteUnreadable(prev.id);
-            throw new VaultKeyMismatch(prev.id);
-          }
-          const id = prev?.id ?? randomUUID();
-          const blob = sealVault(this.key, id, password);
-          // The update applies only to the ciphertext read above. When another hub saved a row for this key in between, nothing is
-          // written and the next attempt reads that row (and refuses to replace it if this hub cannot decrypt it).
-          const { rowCount } = await tx.query(`
-            INSERT INTO filedeck.vault_entries (${COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-            ON CONFLICT ((coalesce(owner, '')), node, scope, path) DO UPDATE SET id = excluded.id, fid = excluded.fid,
-              remembered = excluded.remembered, created = excluded.created, last_used = excluded.last_used, blob = excluded.blob
-              WHERE filedeck.vault_entries.blob = $11::bytea
-          `, [id, node, scope, pth, fid, owner, remembered, t, t, blob, prev?.blob ?? null]);
-          if (!rowCount) throw new RaceRetry();
-          return { id, node, scope, path: pth, remembered, createdAt: t, lastUsed: t, expiresAt: vaultExpiry({ remembered, created: t, last_used: t }, this.ttlMs, this.maxMs) };
-        });
-      } catch (e) {
-        if (attempt < 2 && (e instanceof RaceRetry || (e as { code?: unknown }).code === UNIQUE_VIOLATION)) continue;
-        if (e instanceof RaceRetry) throw new Error("vault: the saved password changed on another hub while saving; try again");
-        throw e;
+  put(node: string, p: string, password: string, o: PutOptions = {}): Promise<VaultEntryView> {
+    return this.trackWrite("put", async () => {
+      await this.purge();
+      const scope: Scope = o.scope === "folder" ? "folder" : "file";
+      const pth = normPath(p);
+      const t = this.now();
+      const owner = o.owner ?? null;
+      const remembered = !!o.remember;
+      // Only a file entry keeps the file id (device, inode and size). It lets a renamed or moved file find its entry; a folder entry has none.
+      const fid = scope === "file" ? o.fid ?? null : null;
+      // A row another hub adds between the read of the old id and the insert is replaced by the upsert, not a unique error. The id
+      // goes with the blob (it is the blob's associated data) and changes only when such a row came in between. Another hub
+      // can also delete the row and add a row with the same id again; one retry then settles it.
+      for (let attempt = 0; ; attempt++) {
+        try {
+          return await this.db.transaction(async (tx) => {
+            const { rows: [prev] } = await tx.query<{ id: string; blob: Buffer }>(
+              "SELECT id, blob FROM filedeck.vault_entries WHERE node = $1 AND scope = $2 AND path = $3 AND owner IS NOT DISTINCT FROM $4 FOR UPDATE",
+              [node, scope, pth, owner],
+            );
+            // A row this hub cannot decrypt may be a good row under another hub's key: never replace it. Forget it first to start again.
+            if (prev && openVault(this.key, prev.id, prev.blob) === undefined) {
+              this.noteUnreadable(prev.id);
+              throw new VaultKeyMismatch(prev.id);
+            }
+            const id = prev?.id ?? randomUUID();
+            const blob = sealVault(this.key, id, password);
+            // The update applies only to the ciphertext read above. When another hub saved a row for this key in between, nothing is
+            // written and the next attempt reads that row (and refuses to replace it if this hub cannot decrypt it).
+            const { rowCount } = await tx.query(`
+              INSERT INTO filedeck.vault_entries (${COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+              ON CONFLICT ((coalesce(owner, '')), node, scope, path) DO UPDATE SET id = excluded.id, fid = excluded.fid,
+                remembered = excluded.remembered, created = excluded.created, last_used = excluded.last_used, blob = excluded.blob
+                WHERE filedeck.vault_entries.blob = $11::bytea
+            `, [id, node, scope, pth, fid, owner, remembered, t, t, blob, prev?.blob ?? null]);
+            if (!rowCount) throw new RaceRetry();
+            return { id, node, scope, path: pth, remembered, createdAt: t, lastUsed: t, expiresAt: vaultExpiry({ remembered, created: t, last_used: t }, this.ttlMs, this.maxMs) };
+          });
+        } catch (e) {
+          if (attempt < 2 && (e instanceof RaceRetry || (e as { code?: unknown }).code === UNIQUE_VIOLATION)) continue;
+          if (e instanceof RaceRetry) throw new Error("vault: the saved password changed on another hub while saving; try again");
+          throw e;
+        }
       }
-    }
+    });
   }
 
   async get(node: string, p: string, fid?: string, touch = true, owner?: Owner) {
@@ -207,33 +242,35 @@ export class PostgresVault implements HubVaultStore {
     }
     if (!found) return undefined;
     const { row, password } = found as { row: Row; password: string };
-    if (touch && this.canWrite()) await this.touch(row.id).catch(() => undefined);
+    if (touch && this.writable()) await this.touch(row.id).catch(() => undefined);
     return { password, id: row.id, remembered: row.remembered, scope: row.scope, created: Number(row.created) };
   }
 
-  async touch(id: string): Promise<void> {
-    this.writing("touch");
-    // Never move a use backwards: two hubs with a small clock difference keep the later one. An entry that expired meanwhile
-    // (a long proxied request) is not revived.
-    await this.db.query(
-      `UPDATE filedeck.vault_entries SET last_used = greatest(last_used, $1::bigint)
-       WHERE id = $2 AND (remembered OR (last_used + $3::bigint > $1::bigint AND created + $4::bigint > $1::bigint))`,
-      [this.now(), id, this.ttlMs, this.maxMs],
-    );
+  touch(id: string): Promise<void> {
+    return this.trackWrite("touch", async () => {
+      // Never move a use backwards: two hubs with a small clock difference keep the later one. An entry that expired meanwhile
+      // (a long proxied request) is not revived.
+      await this.db.query(
+        `UPDATE filedeck.vault_entries SET last_used = greatest(last_used, $1::bigint)
+         WHERE id = $2 AND (remembered OR (last_used + $3::bigint > $1::bigint AND created + $4::bigint > $1::bigint))`,
+        [this.now(), id, this.ttlMs, this.maxMs],
+      );
+    });
   }
 
-  async extend(id: string, owner?: Owner): Promise<VaultEntryView | undefined> {
-    this.writing("extend");
-    await this.purge();
-    const [w, a] = this.mine(owner, 2);
-    return this.db.transaction(async (tx) => {
-      const { rows: [row] } = await tx.query<Row>(`SELECT ${COLUMNS} FROM filedeck.vault_entries WHERE id = $1${w} FOR UPDATE`, [id, ...a]);
-      if (!row || !this.alive(row)) return undefined;
-      const { rows: [updated] } = await tx.query<Row>(
-        `UPDATE filedeck.vault_entries SET last_used = greatest(last_used, $1::bigint) WHERE id = $2 RETURNING ${COLUMNS}`,
-        [this.now(), id],
-      );
-      return updated && this.view(updated);
+  extend(id: string, owner?: Owner): Promise<VaultEntryView | undefined> {
+    return this.trackWrite("extend", async () => {
+      await this.purge();
+      const [w, a] = this.mine(owner, 2);
+      return this.db.transaction(async (tx) => {
+        const { rows: [row] } = await tx.query<Row>(`SELECT ${COLUMNS} FROM filedeck.vault_entries WHERE id = $1${w} FOR UPDATE`, [id, ...a]);
+        if (!row || !this.alive(row)) return undefined;
+        const { rows: [updated] } = await tx.query<Row>(
+          `UPDATE filedeck.vault_entries SET last_used = greatest(last_used, $1::bigint) WHERE id = $2 RETURNING ${COLUMNS}`,
+          [this.now(), id],
+        );
+        return updated && this.view(updated);
+      });
     });
   }
 
@@ -257,34 +294,37 @@ export class PostgresVault implements HubVaultStore {
   }
 
   /** `ifCreated` limits the removal to the row saved at that time: a password saved again since (same id) stays. */
-  async forget(id: string, owner?: Owner, ifCreated?: number): Promise<boolean> {
-    this.writing("forget");
-    const [w, a] = this.mine(owner, 2);
-    const c = ifCreated === undefined ? "" : ` AND created = $${a.length + 2}::bigint`;
-    const { rowCount } = await this.db.query(`DELETE FROM filedeck.vault_entries WHERE id = $1${w}${c}`, [id, ...a, ...(ifCreated === undefined ? [] : [ifCreated])]);
-    return (rowCount ?? 0) > 0;
+  forget(id: string, owner?: Owner, ifCreated?: number): Promise<boolean> {
+    return this.trackWrite("forget", async () => {
+      const [w, a] = this.mine(owner, 2);
+      const c = ifCreated === undefined ? "" : ` AND created = $${a.length + 2}::bigint`;
+      const { rowCount } = await this.db.query(`DELETE FROM filedeck.vault_entries WHERE id = $1${w}${c}`, [id, ...a, ...(ifCreated === undefined ? [] : [ifCreated])]);
+      return (rowCount ?? 0) > 0;
+    });
   }
 
   /** "Forget saved password" for a file or folder: its own entry, every entry below it, and any folder entry above it that would still unlock it. */
-  async forgetPath(node: string, p: string, owner?: Owner): Promise<number> {
-    this.writing("forgetPath");
-    const pth = normPath(p);
-    const below = pth === "/" ? "/" : pth + "/";
-    const [w, a] = this.mine(owner, 4);
-    const { rowCount } = await this.db.query(`
-      DELETE FROM filedeck.vault_entries WHERE node = $1${w} AND (
-        path = $2 OR starts_with(path, $3)
-        OR (scope = 'folder' AND (path = '/' OR starts_with($2, path || '/')))
-      )
-    `, [node, pth, below, ...a]);
-    return rowCount ?? 0;
+  forgetPath(node: string, p: string, owner?: Owner): Promise<number> {
+    return this.trackWrite("forgetPath", async () => {
+      const pth = normPath(p);
+      const below = pth === "/" ? "/" : pth + "/";
+      const [w, a] = this.mine(owner, 4);
+      const { rowCount } = await this.db.query(`
+        DELETE FROM filedeck.vault_entries WHERE node = $1${w} AND (
+          path = $2 OR starts_with(path, $3)
+          OR (scope = 'folder' AND (path = '/' OR starts_with($2, path || '/')))
+        )
+      `, [node, pth, below, ...a]);
+      return rowCount ?? 0;
+    });
   }
 
-  async forgetAll(owner?: Owner): Promise<number> {
-    this.writing("forgetAll");
-    const [w, a] = this.mine(owner, 1);
-    const { rowCount } = await this.db.query(`DELETE FROM filedeck.vault_entries WHERE true${w}`, a);
-    return rowCount ?? 0;
+  forgetAll(owner?: Owner): Promise<number> {
+    return this.trackWrite("forgetAll", async () => {
+      const [w, a] = this.mine(owner, 1);
+      const { rowCount } = await this.db.query(`DELETE FROM filedeck.vault_entries WHERE true${w}`, a);
+      return rowCount ?? 0;
+    });
   }
 
   /** How many live entries have no owner: saved with sign-in off. */
@@ -294,10 +334,11 @@ export class PostgresVault implements HubVaultStore {
     return rows.filter((r) => this.alive(r)).length;
   }
 
-  async forgetUnowned(): Promise<number> {
-    this.writing("forgetUnowned");
-    const { rowCount } = await this.db.query("DELETE FROM filedeck.vault_entries WHERE owner IS NULL");
-    return rowCount ?? 0;
+  forgetUnowned(): Promise<number> {
+    return this.trackWrite("forgetUnowned", async () => {
+      const { rowCount } = await this.db.query("DELETE FROM filedeck.vault_entries WHERE owner IS NULL");
+      return rowCount ?? 0;
+    });
   }
 
   /** Every stored row with its ciphertext, in id order. For the transfer tool and the tests; it neither purges nor writes. */

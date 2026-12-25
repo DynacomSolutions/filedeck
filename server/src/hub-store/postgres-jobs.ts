@@ -430,6 +430,7 @@ export class PostgresJobStore implements HubJobStore {
       if (!permanent(error)) return this.failed(error);
       // one bad statement must not hold the rest: write them one at a time and drop the ones that fail for good
       for (const [id, { row, version }] of puts) {
+        if (!this.canWrite()) return false;
         const began = performance.now();
         try {
           const result = await this.bounded((signal) => this.db.transaction((tx) => this.upsert(tx, row), signal, this.limits()));
@@ -444,6 +445,7 @@ export class PostgresJobStore implements HubJobStore {
         if (this.puts.get(id)?.version === version) this.puts.delete(id);
       }
       for (const op of ops) {
+        if (!this.canWrite()) return false;
         try {
           await this.bounded(() => this.db.query(op.sql, op.values, this.limits()));
         } catch (e) {
@@ -540,11 +542,12 @@ export class PostgresJobStore implements HubJobStore {
     return false;
   }
 
-  /** Write what is queued and stop. The database pool belongs to the hub. */
+  /** Write what is queued and stop. Wait for any in-flight flush to drain. The database pool belongs to the hub. */
   async close(): Promise<void> {
     clearTimeout(this.timer);
     this.timer = undefined;
     if (this.canWrite()) await this.flush().catch(() => false);
     this.closed = true;
+    await this.flushing?.catch(() => false);
   }
 }

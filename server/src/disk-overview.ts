@@ -1,4 +1,4 @@
-import type { DiskHistoryStore } from "./disk-history.ts";
+import type { HubDiskHistoryStore } from "./hub-store/disk-history.ts";
 import { readCapacities } from "./disk-history.ts";
 import { DISK_ACCESS_HEADER, type DiskHistoryConfig } from "./disk-history-types.ts";
 import { isDataMount } from "./mounts.ts";
@@ -25,7 +25,8 @@ export interface DiskConsumers {
 
 type CleanupEvent = NonNullable<Awaited<ReturnType<DiskOverviewSources["cleanupEvents"]>>["events"]>[number];
 type Mount = ReturnType<typeof readCapacities>[number];
-type History = ReturnType<DiskHistoryStore["overviewHistory"]>;
+type HistoryStore = Pick<HubDiskHistoryStore, "overviewHistories">;
+type History = Awaited<ReturnType<HistoryStore["overviewHistories"]>>[number];
 type AgentCall = (node: string, rest: string, init: RequestInit) => Promise<Response>;
 
 export const DISK_OVERVIEW_BYTES = 2 * 1024 * 1024;
@@ -252,7 +253,7 @@ async function readConsumers(
 }
 
 async function readNode(
-  node: string, at: number, cfg: DiskHistoryConfig, store: DiskHistoryStore, call: AgentCall, signal: AbortSignal,
+  node: string, at: number, cfg: DiskHistoryConfig, store: HistoryStore, call: AgentCall, signal: AbortSignal,
   access: DiskAccess, rowBudget: number, historyBudget: { remaining: number }, sources?: DiskOverviewSources,
 ) {
   // Only a whole-node caller gets sources. Others get no events and no mac field, with no error.
@@ -282,7 +283,7 @@ async function readNode(
 }
 
 async function readStorage(
-  node: string, at: number, cfg: DiskHistoryConfig, store: DiskHistoryStore, call: AgentCall, signal: AbortSignal,
+  node: string, at: number, cfg: DiskHistoryConfig, store: HistoryStore, call: AgentCall, signal: AbortSignal,
   access: DiskAccess, rowBudget: number, historyBudget: { remaining: number },
 ) {
   const missing = { state: "no data" as const, mounts: [] };
@@ -317,7 +318,7 @@ async function readStorage(
   historyBudget.remaining -= historyMounts.length;
   const histories = new Map<string, History>();
   try {
-    const values = store.overviewHistories(node, historyMounts, at);
+    const values = await store.overviewHistories(node, historyMounts, at);
     historyMounts.forEach((mount, i) => histories.set(mount.mountpoint, values[i]!));
     if (historyMounts.length < withCapacity.length) errors.add("disk history limit reached");
   } catch {
@@ -376,7 +377,7 @@ async function readStorage(
 }
 
 export async function diskOverview(
-  nodes: readonly string[], at: number, cfg: DiskHistoryConfig, store: DiskHistoryStore, call: AgentCall, signal: AbortSignal, accessOf: (node: string) => DiskAccess = () => diskAccess(), sources?: DiskOverviewSources,
+  nodes: readonly string[], at: number, cfg: DiskHistoryConfig, store: HistoryStore, call: AgentCall, signal: AbortSignal, accessOf: (node: string) => DiskAccess = () => diskAccess(), sources?: DiskOverviewSources,
 ) {
   // Reserve space for the envelope and each node's status, errors and omission count.
   // Add the allowance for cleanup events and Mac metrics for a node that may get them.

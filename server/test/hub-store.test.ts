@@ -76,7 +76,7 @@ test("Postgres accepts verified TLS from a URL file and rejects weaker settings"
   assert.throws(() => loadConfig({ ...env, FILEDECK_POSTGRES_URL_FILE: undefined }), /requires a host/);
   assert.throws(() => loadConfig({ ...env, FILEDECK_POSTGRES_URL: postgresUrl }), /Set only one/);
   assert.throws(() => loadConfig({ ...env, FILEDECK_POSTGRES_CA_FILE: file("url") }), /PEM CA certificate/);
-  assert.throws(() => createHub(config), /Postgres hub stores are not installed/);
+  assert.throws(() => createHub(config), /FILEDECK_HUB_STORE=postgres needs FILEDECK_VAULT_KEY/);
 });
 
 test("Postgres startup reports an unsupported major version before checking grants", async (t) => {
