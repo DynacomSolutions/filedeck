@@ -1934,6 +1934,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_denied_folder_marks_its_row_partial_and_the_scan_goes_on() {
         use std::os::unix::fs::PermissionsExt;

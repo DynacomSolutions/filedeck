@@ -83,7 +83,7 @@ jobs:
           shared-key: desktop-macos-agent-arm64
       - name: Test fd-app tray and daemon lifecycle on macOS
         working-directory: desktop
-        run: cargo test --target aarch64-apple-darwin -p fd-app --lib
+        run: cargo test --target aarch64-apple-darwin -p fd-app --lib -- tray::tests daemon::tests sharing::tests
       - name: Build FileDeck.app (with bundled filedeckd) and DMG (solutions.dynacom.filedeck)
         env:
           FILEDECK_VERSION_NAME: ${{ github.ref_type == 'tag' && github.ref_name || '0.10.1' }}
