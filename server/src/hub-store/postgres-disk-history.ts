@@ -1,6 +1,6 @@
 import pg from "pg";
-import { MAX_HISTORY_POINTS, type DiskHistoryConfig } from "../disk-history-types.ts";
-import { gaugeLines, highUsage, rawCutoff, type GaugeReading, type historyRange, type NodeSample } from "../disk-history.ts";
+import { DAY, MAX_HISTORY_POINTS, type DiskHistoryConfig } from "../disk-history-types.ts";
+import { gaugeLines, highUsage, overviewWindows, rawCutoff, type GaugeReading, type historyRange, type NodeSample, type Reading } from "../disk-history.ts";
 import type { Mount } from "../mounts.ts";
 import type { HubDiskHistoryStore } from "./disk-history.ts";
 import type { PostgresDatabase, PostgresSession } from "./postgres.ts";
@@ -411,6 +411,54 @@ export class PostgresDiskHistoryStore implements HubDiskHistoryStore {
         )
       ) ORDER BY time DESC LIMIT 1`, [node, m.mountpoint, m.device]);
     return rows[0]?.high === true ? "high" : undefined;
+  }
+
+  async overviewHistory(node: string, mount: Pick<Mount, "mountpoint" | "device">, until: number) {
+    return (await this.overviewHistories(node, [mount], until))[0]!;
+  }
+
+  async overviewHistories(node: string, mounts: readonly Pick<Mount, "mountpoint" | "device">[], until: number) {
+    if (!mounts.length) return [];
+    const since = until - 7 * DAY;
+    const values = mounts.map((_, i) => `(${i}, $${2 * i + 2}::text, $${2 * i + 3}::text)`);
+    const first = `$${values.length * 2 + 2}::bigint`;
+    const last = `$${values.length * 2 + 3}::bigint`;
+    const args: unknown[] = [node, ...mounts.flatMap(({ mountpoint, device }) => [mountpoint, device]), since, until];
+    const { rows } = await this.#db.query<{ idx: number; time: string; total: string; used: string; free: string; high: boolean }>(`
+      WITH mounts(idx, mountpoint, device) AS (VALUES ${values.join(", ")}),
+      selected AS MATERIALIZED (
+        SELECT m.idx, (
+          SELECT f.id FROM filedeck.disk_fs AS f
+          WHERE f.node = $1 AND (
+            (f.mountpoint = m.mountpoint AND f.device = m.device) OR EXISTS (
+              SELECT FROM jsonb_array_elements(f.aliases::jsonb) AS a(value)
+              WHERE a.value ->> 'mountpoint' = m.mountpoint AND a.value ->> 'device' = m.device
+            )
+          )
+          ORDER BY f.seen DESC, (f.mountpoint = m.mountpoint AND f.device = m.device) DESC, f.id DESC LIMIT 1
+        ) AS fs FROM mounts AS m
+      )
+      SELECT f.idx, d.time, d.total, d.used, d.free, d.high
+      FROM selected AS f JOIN filedeck.disk_hour AS d ON d.fs = f.fs
+      WHERE d.hour = (
+        SELECT hour FROM filedeck.disk_hour WHERE fs = f.fs AND time < ${first} ORDER BY time DESC LIMIT 1
+      )
+      UNION ALL
+      SELECT f.idx, d.time, d.total, d.used, d.free, d.high
+      FROM selected AS f JOIN filedeck.disk_hour AS d ON d.fs = f.fs
+      WHERE d.time BETWEEN ${first} AND ${last}
+      ORDER BY idx, time`, args);
+    const grouped = mounts.map((): Reading[] => []);
+    for (const r of rows) {
+      grouped[Number(r.idx)]!.push({
+        time: Number(r.time),
+        total: Number(r.total),
+        used: Number(r.used),
+        free: Number(r.free),
+        high: r.high === true ? 1 : 0,
+      });
+    }
+    return grouped.map((group) => overviewWindows(group, until));
   }
 
   history(node: string, mount: string, range: Range) {

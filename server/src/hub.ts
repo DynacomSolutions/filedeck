@@ -33,6 +33,15 @@ import { JobStore } from "./job-store.ts";
 import { sqliteWriteFence } from "./readonly.ts";
 import { SqliteWriteUnavailable, sqliteWriteUnavailable, type SqliteStoreAccess } from "./hub-store/sqlite-fence.ts";
 import { createHubStore } from "./hub-store/index.ts";
+import type { HubDiskHistoryStore } from "./hub-store/disk-history.ts";
+import type { HubJobStore, WriteGate } from "./hub-store/jobs.ts";
+import type { HubPushStore } from "./hub-store/push.ts";
+import { checkPostgresSchema, createPostgresDatabase, type PostgresDatabase } from "./hub-store/postgres.ts";
+import { PostgresDiskHistoryStore } from "./hub-store/postgres-disk-history.ts";
+import { HUB_QUERY_MS, PostgresJobStore } from "./hub-store/postgres-jobs.ts";
+import { PostgresPushStore } from "./hub-store/postgres-push.ts";
+import type { PostgresConnection } from "./hub-store/settings.ts";
+import { PostgresVault } from "./hub-store/vault.ts";
 import type { Config } from "./config.ts";
 import { makeThumbnailer } from "./thumbs.ts";
 import { createSourceApp } from "./sources/source-app.ts";
@@ -53,8 +62,8 @@ import { shellCsp, staticCacheControl, textCompression, webHeaders } from "./hub
 import { isBodyTooLarge, matchesHostList, requestGuard, stripBrowserContext } from "./request-guard.ts";
 import { audit, auditRefusal, clientOf, isAdminPath, trustProxies, type AuditSink } from "./audit.ts";
 import type { Vault } from "./vault.ts";
-import { VaultSwitch, registerPeerRoutes, registerReadyz } from "./vault-switch.ts";
-import { StreamDrain } from "./hub-ready.ts";
+import { VaultSwitch, registerPeerRoutes, registerReadyz, type VaultStore } from "./vault-switch.ts";
+import { HubReadiness, StreamDrain } from "./hub-ready.ts";
 import { isPasswordRoute, proxyWithVault, registerVaultRoutes } from "./vault-proxy.ts";
 import { Accounts, AuthDb, bootstrapAdmin } from "./auth/store.ts";
 import { RUN_AS_ATTESTATION, RUN_AS_HEADER, RUN_AS_PROBE, verifyCleanupRunAsProof } from "./auth/run-as.ts";
@@ -236,17 +245,25 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
         release?.();
       }
     },
-    postgres: () => { throw new Error("Postgres hub stores are not installed"); },
+    postgres: (connection) => {
+      if (cfg.auth) throw new Error("FILEDECK_AUTH=on is not yet supported with FILEDECK_HUB_STORE=postgres");
+      if (!cfg.vaultKey) throw new Error("FILEDECK_HUB_STORE=postgres needs FILEDECK_VAULT_KEY");
+      return createSqliteHub(cfg, injected, auditSink, opts, undefined, connection);
+    },
   });
 }
 
-function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, auditSink?: AuditSink, opts?: HubOptions, access?: SqliteStoreAccess) {
-  const app = new Hono() as Hono & { close(): Promise<void>; fenceWrites(): void; vault: Vault; vaultSwitch: VaultSwitch; leave(): Promise<void>; endStreams(): void; drainStreams(deadline: Promise<void>): Promise<DrainResult>; auth?: HubAuth; streams?: LiveStreams; systemAuth?: AgentSystemAuth; presence?: SysPresence; nodeTargets: ReadonlyMap<string, Target>; accountChanged(before: Identity): Promise<void>; accountCalls: AccountCalls };
+function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, auditSink?: AuditSink, opts?: HubOptions, access?: SqliteStoreAccess, pgConnection?: PostgresConnection) {
+  const pgDb: PostgresDatabase | undefined = pgConnection ? createPostgresDatabase(pgConnection, { queryTimeoutMs: HUB_QUERY_MS }) : undefined;
+  let pgFenced = false;
+  const pgGate: WriteGate = { allowsWrites: () => !pgFenced };
+  const app = new Hono() as Hono & { close(): Promise<void>; fenceWrites(): void; vault: Vault; vaultSwitch?: VaultSwitch; leave(): Promise<void>; endStreams(): void; drainStreams(deadline: Promise<void>): Promise<DrainResult>; auth?: HubAuth; streams?: LiveStreams; systemAuth?: AgentSystemAuth; presence?: SysPresence; nodeTargets: ReadonlyMap<string, Target>; accountChanged(before: Identity): Promise<void>; accountCalls: AccountCalls; hubStoreKind: "sqlite" | "postgres" };
+  app.hubStoreKind = pgDb ? "postgres" : "sqlite";
   const longStreams = new StreamDrain(cfg.hubHaDrain);
   if (cfg.hubHaDrain) app.use("*", longStreams.admit);
-  const writable = () => !access || (!access.readOnly && access.admission.allowsWrites());
+  const writable = () => pgDb ? pgGate.allowsWrites() : (!access || (!access.readOnly && access.admission.allowsWrites()));
   const storePresent = (file: string | undefined) => !access?.readOnly || !file || file === ":memory:" || fs.existsSync(file);
-  if (access) {
+  if (access || pgDb) {
     app.onError((error, c) => {
       if (error instanceof SqliteWriteUnavailable) return sqliteWriteUnavailable();
       if ("getResponse" in error && typeof error.getResponse === "function") return error.getResponse() as Response;
@@ -310,7 +327,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   // editor saves are limited by the agent that takes them (its own maxEdit), not here
   app.use("*", requestGuard({ forward: true, allowedHosts: cfg.allowedHosts, audit: { who: "hub", sink: auditSink } }));
   app.use("*", audit("hub", auditSink));
-  if (access) {
+  if (access || pgDb) {
     app.use("*", async (c, next) => {
       if (!writable() && !["GET", "HEAD", "OPTIONS"].includes(c.req.method)) return sqliteWriteUnavailable();
       return next();
@@ -425,27 +442,40 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   else registerAuthOff(app);
   app.use("*", viewAsMiddleware(cfg, auth?.accounts));
   // The vault file is shared with the other hub pod of a rollout through the writer switch (vault-switch.ts, docs/vault-switchover.md). The peer calls
-  // go to the metrics listener, so the switch is on only where that listener exists.
-  const vault = new VaultSwitch({ access, file: storePresent(cfg.vaultFile) ? cfg.vaultFile : undefined, secret: cfg.vaultKey, ttlMs: cfg.vaultTtlMs, maxMs: cfg.vaultMaxMs, peerUrl: cfg.hubMetricsPort ? cfg.vaultPeerUrl : undefined });
-  app.vault = vault.vault;
-  app.vaultSwitch = vault;
+  // go to the metrics listener, so the switch is on only where that listener exists. In Postgres mode, transactions replace the writer switch.
+  const pgVault = pgDb ? new PostgresVault(pgDb, { secret: cfg.vaultKey!, ttlMs: cfg.vaultTtlMs, maxMs: cfg.vaultMaxMs, canWrite: () => pgGate.allowsWrites(), closeDb: false }) : undefined;
+  const vaultSwitch = pgDb ? undefined : new VaultSwitch({ access, file: storePresent(cfg.vaultFile) ? cfg.vaultFile : undefined, secret: cfg.vaultKey, ttlMs: cfg.vaultTtlMs, maxMs: cfg.vaultMaxMs, peerUrl: cfg.hubMetricsPort ? cfg.vaultPeerUrl : undefined });
+  const vault: VaultStore = pgVault ?? vaultSwitch!;
+  const readiness = pgVault ? new HubReadiness(() => undefined) : vaultSwitch!;
+  app.vault = (pgVault ?? vaultSwitch!.vault) as Vault;
+  if (vaultSwitch) app.vaultSwitch = vaultSwitch;
   // with sign-in on, passwords saved while it was off (no owner) serve nobody: said once at start, while there are any
-  if (auth) {
-    const unowned = vault.countUnowned();
+  if (auth && vaultSwitch) {
+    const unowned = vaultSwitch.countUnowned();
     if (unowned > 0) console.log(`vault: ${unowned} saved passwords from before sign-in was on are kept but not used; an administrator can forget them in Accounts`);
   }
   let opq: OpQueue | undefined;
-  const jobStore = cfg.jobsFile && storePresent(cfg.jobsFile) ? new JobStore(cfg.jobsFile, access) : undefined;
+  const jobStore: HubJobStore | undefined = pgDb
+    ? new PostgresJobStore(pgDb, { gate: pgGate, leaseMs: 30_000 })
+    : cfg.jobsFile && storePresent(cfg.jobsFile) ? new JobStore(cfg.jobsFile, access) : undefined;
   let closed = false;
-  let push: { store: PushStore; watch: PushWatch; listJobs: (who: Identity | undefined) => Promise<SourcedJob[]> } | undefined;
+  let push: { store: HubPushStore; watch: PushWatch; listJobs: (who: Identity | undefined) => Promise<SourcedJob[]> } | undefined;
   const health = new LoopHealth();
   const diskFile = storePresent(cfg.diskHistoryFile) ? cfg.diskHistoryFile : undefined;
-  const diskHistory = new DiskHistoryStore(diskFile ?? ":memory:", cfg.diskHistory, !diskFile && access?.readOnly ? undefined : access);
+  const diskHistory: HubDiskHistoryStore = pgDb
+    ? new PostgresDiskHistoryStore({ database: pgDb, connection: pgConnection!, cfg: cfg.diskHistory, writable: () => pgGate.allowsWrites() })
+    : new DiskHistoryStore(diskFile ?? ":memory:", cfg.diskHistory, !diskFile && access?.readOnly ? undefined : access);
   app.fenceWrites = () => {
+    if (pgDb) {
+      pgFenced = true;
+      pgVault?.fenceWrites();
+      diskHistory.fenceWrites?.();
+      return;
+    }
     // SQLite applies query_only to every write, including cached statements and reads that touch a row.
-    for (const store of [vault, auth?.db, diskHistory, jobStore, push?.store]) {
+    for (const store of [vaultSwitch, auth?.db, diskHistory, jobStore, push?.store]) {
       try {
-        store?.fenceWrites();
+        (store as { fenceWrites?: () => void } | undefined)?.fenceWrites?.();
       } catch (error) {
         console.error("hub: could not fence a store", error);
       }
@@ -467,9 +497,10 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
       { name: "streams", run: () => app.streams?.close() },
       { name: "background jobs", run: () => backgroundStopped ?? opq?.interrupt() }, // stop at an item boundary and hand the running jobs over
       { name: "job store", run: () => jobStore?.close() },
-      { name: "vault", run: () => vault.close() }, // lets go of the writer role and tells the waiting pod to take it
+      { name: "vault", run: () => (pgVault ?? vaultSwitch!).close() }, // lets go of the writer role and tells the waiting pod to take it
       { name: "auth store", run: () => auth?.db.close() },
       { name: "source backends", run: () => Promise.all([...sources.values()].map((s) => s.backend.close().catch(() => undefined))) },
+      { name: "postgres db", run: () => pgDb?.close() },
     ]);
   };
   /**
@@ -700,7 +731,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     store: diskHistory,
     intervalMs: cfg.diskHistory.intervalMs,
     nodes: [...nodeNames],
-    writer: () => writable() && vault.tryAcquire(),
+    writer: () => writable() && (pgDb ? true : vaultSwitch!.tryAcquire()),
     now: opts?.now,
     read: async (name, signal) => {
       const node = cfg.nodes.find((n) => n.name === name)!;
@@ -788,8 +819,8 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     return Promise.all([diffs.finishWork(signal), backgroundStopped]);
   });
   // more metric lines, added by parts of the hub that start later (the MCP server)
-  const extraMetrics: (() => string[])[] = [() => diskHistory.metricLines(nodeNames), () => diskSampler.metricLines()];
-  const metrics = new Hono().get("/metrics", async (c) => c.text([...(await health.lines()), ...groupIO.metricLines(), ...extraMetrics.flatMap((f) => f()), ""].join("\n")));
+  const extraMetrics: (() => string[] | Promise<string[]>)[] = [() => diskHistory.metricLines(nodeNames), () => diskSampler.metricLines()];
+  const metrics = new Hono().get("/metrics", async (c) => c.text([...(await health.lines()), ...groupIO.metricLines(), ...(await Promise.all(extraMetrics.map((f) => f()))).flat(), ""].join("\n")));
   // The hub port never serves /metrics (it is public and the metrics name nodes). They are served only by the metrics app, on FILEDECK_HUB_METRICS_PORT.
   app.get("/metrics", (c) => c.notFound());
   app.get("/api/info", (c) => {
@@ -798,13 +829,18 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   });
   // Readiness is a real warm check, and liveness (/healthz) is not: ready means the page shell renders and the vault answers a read. The first 200 lets this
   // pod ask the old one for the vault writer role; from the start of a drain it is 503 (see `leave`).
-  registerReadyz(app, vault, async () => {
+  registerReadyz(app, readiness, async () => {
     await renderShell();
+    if (pgDb) {
+      await checkPostgresSchema(pgDb);
+      await pgVault!.probe();
+    }
   }, () => userContext.exit(() => diskSampler.start()));
-  if (cfg.hubMetricsPort) registerPeerRoutes(metrics, vault);
-  extraMetrics.push(() => vault.metricLines());
+  if (!pgDb && cfg.hubMetricsPort && vaultSwitch) registerPeerRoutes(metrics, vaultSwitch);
+  if (vaultSwitch) extraMetrics.push(() => vaultSwitch.metricLines());
   app.leave = async () => {
-    vault.drain();
+    readiness.drain();
+    await pgVault?.drain();
     longStreams.begin();
     await diskSampler.stop();
   };
@@ -838,7 +874,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
         return c.json({ error: "agent unreachable" }, 502);
       }
     }
-    return c.json(diskHistory.history(node, mount, range), 200, { "Cache-Control": "no-store" });
+    return c.json(await diskHistory.history(node, mount, range), 200, { "Cache-Control": "no-store" });
   });
 
   app.get("/api/groups", async (c) => {
@@ -1043,8 +1079,8 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   else registerAdminOff(app);
   // Job notifications by Web Push (push/): the hub keeps the browsers' subscriptions per account and session, and its watch lists each
   // subscribed account's jobs as that account (hub operations, compares, each machine's jobs) and sends one push per job that ended.
-  if (cfg.push && storePresent(cfg.pushFile) && (!access?.readOnly || cfg.pushFile !== ":memory:")) {
-    const store = new PushStore(cfg.pushFile, undefined, access);
+  if (cfg.push && (pgDb || (storePresent(cfg.pushFile) && (!access?.readOnly || cfg.pushFile !== ":memory:")))) {
+    const store: HubPushStore = pgDb ? new PostgresPushStore(pgDb, pgGate) : new PushStore(cfg.pushFile, undefined, access);
     const toId = (owner: string): Identity | undefined => {
       if (!auth) return undefined;
       const i = owner.indexOf(":");
@@ -1113,7 +1149,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     if (!closed && !access?.readOnly) watch.start();
   }
   registerPush(app, { store: push?.store, signIn: !!auth, hosts: cfg.pushHosts });
-  if (!access?.readOnly && cfg.pushFile && cfg.pushFile !== ":memory:")
+  if (!pgDb && !access?.readOnly && cfg.pushFile && cfg.pushFile !== ":memory:")
     for (const f of [cfg.pushFile, cfg.pushFile + "-wal", cfg.pushFile + "-shm"]) {
       try {
         fs.chmodSync(f, 0o600);
@@ -1680,12 +1716,12 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
       if (c.req.method === "GET" && diskRead === "mounts" && r.ok && type.startsWith("application/json")) {
         const body = await readLimitedJson(r) as { mounts: Mount[] };
         const rows = disk?.folderOnly ? body.mounts.filter((m) => disk.allowsPath(m.mountpoint)) : body.mounts;
-        const mounts = rows.map((m) => {
+        const mounts = await Promise.all(rows.map(async (m) => {
           if (disk?.folderOnly && m.aliases) m = { ...m, aliases: m.aliases.filter((alias) => disk.allowsPath(alias.mountpoint)) };
           if (m.group) return m;
-          const alert = diskHistory.alert(node, m);
+          const alert = await diskHistory.alert(node, m);
           return alert ? { ...m, alert } : m;
-        });
+        }));
         const headers = clean(r.headers, false);
         headers.delete("content-encoding");
         headers.delete("etag");
@@ -1751,5 +1787,5 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   // a missing build file is a 404, never the app shell (an old tab asking for a chunk of a previous build must see the failure)
   app.all("/assets/*", (c) => c.text("not found", 404));
   app.get("*", page);
-  return Object.assign(app, { metrics, addMetrics: (lines: () => string[]) => void extraMetrics.push(lines) });
+  return Object.assign(app, { metrics, addMetrics: (lines: () => string[] | Promise<string[]>) => void extraMetrics.push(lines) });
 }

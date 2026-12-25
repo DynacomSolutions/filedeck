@@ -16,7 +16,7 @@ const RUNTIME_PSEUDO_FILESYSTEMS = new Set([
 
 export type Capacity = Pick<Mount, "mountpoint" | "device" | "total" | "used" | "free" | "unreachable" | "aliases"> &
   Partial<Pick<Mount, "network" | "fstype" | "runtime">>;
-type Reading = Pick<Capacity, "total" | "used" | "free"> & { time: number; high: number };
+export type Reading = Pick<Capacity, "total" | "used" | "free"> & { time: number; high: number };
 export type NodeSample = { node: string; mounts: Capacity[] };
 
 type Identity = Pick<Mount, "mountpoint" | "device">;
@@ -132,7 +132,7 @@ export function historyRange(q: Record<string, string>, defaultStep: number) {
   return { since, until, step };
 }
 
-function overviewWindows(rows: Reading[], until: number) {
+export function overviewWindows(rows: Reading[], until: number) {
   const day = until - DAY;
   const week = until - 7 * DAY;
   const window = (since: number, step: number, limit: number) => {
