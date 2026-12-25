@@ -118,8 +118,14 @@ done
 
 gate_error='Postgres mode is disabled until the server supports it.'
 old_override=hub.store.postgres.allowUnsupportedImageForRenderTests
-# Current chart appVersion (0.14.0) is below the Postgres minimum (0.14.1).
-expect_hub_error 'Postgres mode requires both chart appVersion and image tag to be stable versions >= 0.14.1' k8s "${postgres[@]}"
+# A chart appVersion (0.14.0) below the Postgres minimum (0.14.1) is rejected.
+old_chart="$work/old-chart"
+cp -R k8s "$old_chart"
+sed 's/^version:.*/version: 0.14.0/; s/^appVersion:.*/appVersion: "0.14.0"/' \
+  k8s/Chart.yaml > "$old_chart/Chart.yaml"
+expect_hub_error 'Postgres mode requires both chart appVersion and image tag to be stable versions >= 0.14.1' "$old_chart" "${postgres[@]}"
+expect_hub_error 'Postgres mode requires both chart appVersion and image tag to be stable versions >= 0.14.1' "$old_chart" "${postgres[@]}" \
+  --set hub.replicas=2 --set image.tag=0.14.0 --set "$old_override=true"
 expect_hub_error 'Postgres mode requires both chart appVersion and image tag to be stable versions >= 0.14.1' k8s "${postgres[@]}" \
   --set hub.replicas=2 --set image.tag=0.14.0 --set "$old_override=true"
 
