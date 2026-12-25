@@ -3,6 +3,7 @@ import { BlockList, isIP } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { ProxyList } from "./auth/tailnet.ts";
+import { normalizeOriginUrl, parsePublicOrigins } from "./auth/tailnet-handoff.ts";
 import { parseBrand, type Brand } from "./brand.ts";
 import { parsePathList, parseReadOnly } from "./readonly.ts";
 import { parseSources } from "./sources/registry.ts";
@@ -242,6 +243,12 @@ export interface Config {
    * on connections this listener accepted (still from a listed proxy); the ordinary listener never gives one.
    */
   tailscaleListen?: { host: string; port: number };
+  /** hub, sign-in on: tailnet-only HTTPS origin for Tailscale sign-in handoff on a public host (FILEDECK_TAILSCALE_HANDOFF_URL). */
+  tailscaleHandoffUrl?: string;
+  /** hub, sign-in on: allowed public HTTPS origins for Tailscale handoff callbacks (FILEDECK_TAILSCALE_PUBLIC_ORIGINS). */
+  tailscalePublicOrigins?: string[];
+  /** hub, sign-in on: optional HMAC secret for Tailscale handoff tokens (FILEDECK_TAILSCALE_HANDOFF_SECRET or _FILE). Never logged. */
+  tailscaleHandoffSecret?: string;
 }
 
 /** NODES="node-a=http://filedeck-agent-node-a:8080,node-b=http://..." */
@@ -351,13 +358,28 @@ export function nonNegativeSetting(env: NodeJS.ProcessEnv, name: string, fallbac
   return fallback;
 }
 
-/** The Tailscale settings: read only by a hub with sign-in on; a bad proxy entry or listen address stops the start. */
-function tailscaleSettings(env: NodeJS.ProcessEnv, read: boolean, port: number): Pick<Config, "tailscaleSocket" | "tailscaleHeaders" | "tailscaleProxies" | "tailscaleListen"> {
+/** The Tailscale settings: read only by a hub with sign-in on; a bad proxy entry, listen address or handoff URL stops the start. */
+function tailscaleSettings(
+  env: NodeJS.ProcessEnv,
+  read: boolean,
+  port: number,
+): Pick<Config, "tailscaleSocket" | "tailscaleHeaders" | "tailscaleProxies" | "tailscaleListen" | "tailscaleHandoffUrl" | "tailscalePublicOrigins" | "tailscaleHandoffSecret"> {
   if (!read) return { tailscaleSocket: undefined, tailscaleHeaders: false, tailscaleProxies: [] };
   const tailscaleProxies = (env.FILEDECK_TAILSCALE_PROXIES ?? "").split(",").map((p) => p.trim()).filter(Boolean);
   new ProxyList(tailscaleProxies); // throws `FILEDECK_TAILSCALE_PROXIES: "<entry>" is not an IP address or range`
   const tailscaleListen = listenSetting(env.FILEDECK_TAILSCALE_LISTEN, port);
-  return { tailscaleSocket: env.FILEDECK_TAILSCALE_SOCKET || undefined, tailscaleHeaders: env.FILEDECK_TAILSCALE_HEADERS === "on", tailscaleProxies, ...(tailscaleListen ? { tailscaleListen } : {}) };
+  const tailscaleHandoffUrl = normalizeOriginUrl(env.FILEDECK_TAILSCALE_HANDOFF_URL, "FILEDECK_TAILSCALE_HANDOFF_URL");
+  const tailscalePublicOrigins = parsePublicOrigins(env.FILEDECK_TAILSCALE_PUBLIC_ORIGINS);
+  const tailscaleHandoffSecret = readSecret(env, "FILEDECK_TAILSCALE_HANDOFF_SECRET");
+  return {
+    tailscaleSocket: env.FILEDECK_TAILSCALE_SOCKET || undefined,
+    tailscaleHeaders: env.FILEDECK_TAILSCALE_HEADERS === "on",
+    tailscaleProxies,
+    ...(tailscaleListen ? { tailscaleListen } : {}),
+    ...(tailscaleHandoffUrl ? { tailscaleHandoffUrl } : {}),
+    ...(tailscalePublicOrigins.length ? { tailscalePublicOrigins } : {}),
+    ...(tailscaleHandoffSecret ? { tailscaleHandoffSecret } : {}),
+  };
 }
 
 /**
@@ -395,11 +417,25 @@ function listenSetting(raw: string | undefined, port: number): { host: string; p
 export function tailscaleStartup(cfg: Config, env: NodeJS.ProcessEnv = process.env): { lines: string[]; stop?: string } {
   if (cfg.mode !== "hub") return { lines: [] };
   if (!cfg.auth) {
-    const set = ["FILEDECK_TAILSCALE_SOCKET", "FILEDECK_TAILSCALE_HEADERS", "FILEDECK_TAILSCALE_PROXIES", "FILEDECK_TAILSCALE_LISTEN"].some((k) => !!env[k]);
+    const set = [
+      "FILEDECK_TAILSCALE_SOCKET",
+      "FILEDECK_TAILSCALE_HEADERS",
+      "FILEDECK_TAILSCALE_PROXIES",
+      "FILEDECK_TAILSCALE_LISTEN",
+      "FILEDECK_TAILSCALE_HANDOFF_URL",
+      "FILEDECK_TAILSCALE_PUBLIC_ORIGINS",
+      "FILEDECK_TAILSCALE_HANDOFF_SECRET",
+      "FILEDECK_TAILSCALE_HANDOFF_SECRET_FILE",
+    ].some((k) => !!env[k]);
     return { lines: set ? ["tailscale: sign-in is off, so FILEDECK_TAILSCALE_* is ignored"] : [] };
   }
   const source = cfg.tailscaleSocket ? "socket" : cfg.tailscaleHeaders ? "headers" : null;
-  if (!source) return { lines: cfg.tailscaleListen ? ["tailscale: no source is set, so FILEDECK_TAILSCALE_LISTEN is ignored"] : [] };
+  if (!source) {
+    const lines: string[] = [];
+    if (cfg.tailscaleListen) lines.push("tailscale: no source is set, so FILEDECK_TAILSCALE_LISTEN is ignored");
+    if (cfg.tailscaleHandoffUrl) lines.push(`tailscale: public handoff enabled via ${cfg.tailscaleHandoffUrl}`);
+    return { lines };
+  }
   if (cfg.tailscaleProxies.length === 0) return { lines: [], stop: "FILEDECK_TAILSCALE_PROXIES is needed when FILEDECK_TAILSCALE_SOCKET or FILEDECK_TAILSCALE_HEADERS is set" };
   // A listed loopback proxy is reached by more than the proxy: tailscaled in userspace mode forwards a tailnet connection to a port Serve
   // does not take to 127.0.0.1, and any local process can connect too. Each of them could write the X-Forwarded-For the socket source
@@ -412,6 +448,7 @@ export function tailscaleStartup(cfg: Config, env: NodeJS.ProcessEnv = process.e
     };
   const lines = [`tailscale: sign-in with Tailscale through the ${source} source, from ${cfg.tailscaleProxies.join(",")}`];
   if (cfg.tailscaleListen) lines.push(`tailscale: identities are read only on connections to ${listenLabel(cfg.tailscaleListen)}`);
+  if (cfg.tailscaleHandoffUrl) lines.push(`tailscale: public handoff enabled via ${cfg.tailscaleHandoffUrl}`);
   if (cfg.tailscaleSocket && cfg.tailscaleHeaders) lines.push("tailscale: FILEDECK_TAILSCALE_SOCKET is set, so FILEDECK_TAILSCALE_HEADERS is ignored");
   return { lines };
 }
@@ -648,6 +685,9 @@ export function workerConfig(cfg: Config, dirs: { thumbs: string; index: string 
     tailscaleHeaders: false,
     tailscaleProxies: [],
     tailscaleListen: undefined,
+    tailscaleHandoffUrl: undefined,
+    tailscalePublicOrigins: undefined,
+    tailscaleHandoffSecret: undefined,
     sources: [],
     sourceSecretDir: "",
     jobsFile: "",

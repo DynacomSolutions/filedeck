@@ -70,7 +70,7 @@ helm.sh/chart: {{ printf "%s-%s" .root.Chart.Name .root.Chart.Version | replace 
 {{- define "filedeck.tailscaleChecks" -}}
 {{- $t := .Values.auth.tailscale -}}
 {{- $sc := $t.sidecar -}}
-{{- if and (or $sc.enabled $t.headers $t.socket) (not .Values.auth.enabled) -}}
+{{- if and (or $sc.enabled $t.headers $t.socket $t.handoffUrl) (not .Values.auth.enabled) -}}
 {{- fail "auth.tailscale needs auth.enabled" -}}
 {{- end -}}
 {{- if $sc.enabled -}}

@@ -639,7 +639,7 @@ export function createPostgresAuthStore(db: PostgresDatabase, options: PostgresA
           ...(r.as_root_until !== null && Number(r.as_root_until) > Number(r.now) ? { asRootUntil: Number(r.as_root_until) } : {}),
           ...(r.method !== null && METHODS.has(r.method) ? { method: r.method as SignInMethod } : {}),
           ...(r.method === "tailscale" && r.tailnet_subject !== null ? { tailnet: r.tailnet_subject } : {}),
-          ...(r.method === "tailscale" && (r.tailnet_source === "socket" || r.tailnet_source === "headers") ? { tailnetSource: r.tailnet_source } : {}),
+          ...(r.method === "tailscale" && (r.tailnet_source === "socket" || r.tailnet_source === "headers" || r.tailnet_source === "handoff") ? { tailnetSource: r.tailnet_source } : {}),
           ...(r.method === "tailscale" && r.tailnet_device !== null ? { tailnetDevice: r.tailnet_device } : {}),
         }));
       });

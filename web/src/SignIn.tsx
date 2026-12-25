@@ -2,7 +2,7 @@ import { Abbreviation } from "./TechnicalGlossary";
 import { lazy, Suspense, useEffect, useId, useRef, useState } from "react";
 import { LogIn, ScanLine } from "lucide-react";
 import { brand } from "./brand";
-import { login, loginKey, loginTailscale, tailnet, type Tailnet } from "./auth";
+import { login, loginKey, loginTailscale, tailnet, tailscaleHandoffStartUrl, type Tailnet } from "./auth";
 import { ProofFields, useProofFields } from "./ProofFields";
 import "./archive.css";
 import { connectionPanelFromPath, splitConnectionPath } from "./connectionShare";
@@ -42,6 +42,10 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
 
   const withTailscale = async () => {
     if (f.busy) return;
+    if (tn && "handoffUrl" in tn) {
+      location.assign(tailscaleHandoffStartUrl(location.pathname + location.search + location.hash));
+      return;
+    }
     const ok = await f.runWithoutProof(() => loginTailscale().then(() => undefined));
     if (ok) onSignedIn();
   };
@@ -70,6 +74,16 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
           </div>
         ) : tn && "unavailable" in tn ? (
           <p className="signin-note">Tailscale sign-in is not available now.</p>
+        ) : tn && "handoffUrl" in tn ? (
+          <div className="signin-tailnet-wrap">
+            <div className="signin-tailnet">
+              <button type="button" className="signin-tailnet-btn" aria-disabled={f.busy || undefined} onClick={() => void withTailscale()}>
+                <LogIn aria-hidden="true" /> Sign in with Tailscale
+              </button>
+              <p className="signin-note">Continues through your tailnet host.</p>
+            </div>
+            <p className="signin-or">or</p>
+          </div>
         ) : tn ? (
           <div className="signin-tailnet-wrap">
             <div className="signin-tailnet">
@@ -98,7 +112,7 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
 }
 
 /** "as alice@github" (with the display name when it says more), or "as this device: tag:ci, tag:web" for a tagged device. */
-function TailnetAs({ t }: { t: Exclude<Tailnet, null | { unavailable: true }> }) {
+function TailnetAs({ t }: { t: Exclude<Tailnet, null | { unavailable: true } | { handoffUrl: string }> }) {
   if (t.login !== undefined) {
     const shown = t.displayName && t.displayName !== t.login ? t.displayName : undefined;
     return (

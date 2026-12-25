@@ -77,7 +77,11 @@ function whoFrom(b: Partial<Account>): Me {
  * or a tagged device's tags, and the device name when known. `{unavailable:true}` when the hub's source does not
  * answer (503). Null when there is no identity (`{}`), and for every other failure: the button is then not shown.
  */
-export type Tailnet = { login?: string; displayName?: string; tags?: string[]; node?: string } | { unavailable: true } | null;
+export type Tailnet =
+  | { login?: string; displayName?: string; tags?: string[]; node?: string }
+  | { handoffUrl: string }
+  | { unavailable: true }
+  | null;
 
 export async function tailnet(): Promise<Tailnet> {
   try {
@@ -89,11 +93,14 @@ export async function tailnet(): Promise<Tailnet> {
       return e?.error === "tailnet identity unavailable" ? { unavailable: true } : null;
     }
     if (!r.ok) return null;
-    const b = (await r.json()) as { login?: unknown; displayName?: unknown; tags?: unknown; node?: { name?: unknown } | null } | null;
+    const b = (await r.json()) as { login?: unknown; displayName?: unknown; tags?: unknown; node?: { name?: unknown } | null; handoffUrl?: unknown } | null;
     if (!b || typeof b !== "object") return null;
     const tags = Array.isArray(b.tags) ? b.tags.filter((x): x is string => typeof x === "string") : [];
     const login = typeof b.login === "string" ? b.login : undefined;
-    if (login === undefined && tags.length === 0) return null;
+    if (login === undefined && tags.length === 0) {
+      if (typeof b.handoffUrl === "string" && b.handoffUrl.startsWith("https://")) return { handoffUrl: b.handoffUrl };
+      return null;
+    }
     const node = b.node && typeof b.node === "object" && typeof b.node.name === "string" ? b.node.name : undefined;
     return {
       ...(login !== undefined ? { login } : {}),
@@ -104,6 +111,12 @@ export async function tailnet(): Promise<Tailnet> {
   } catch {
     return null;
   }
+}
+
+/** Builds the same-origin handoff start URL, preserving pathname, search and hash. */
+export function tailscaleHandoffStartUrl(returnPath: string): string {
+  const safe = returnPath.startsWith("/") && !returnPath.startsWith("//") && !returnPath.includes("\\") ? returnPath : "/";
+  return `/api/auth/tailscale/start?return=${encodeURIComponent(safe)}`;
 }
 
 /** The line to show for a failed sign-in answer. */

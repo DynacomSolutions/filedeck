@@ -209,6 +209,11 @@ export function tailnetListener(app: { fetch: (req: Request, env?: unknown) => R
 export async function pushBound(auth: HubAuth, key: string): Promise<"ok" | "wait" | "drop"> {
   const t = auth.sessions.tailnetOf(key);
   if (!t) return "ok";
+  if (t.record.tailnetSource === "handoff") {
+    if (t.record.tailnetSubject === undefined) return "ok";
+    const owner = auth.links.owner(t.record.tailnetSubject);
+    return owner && owner.kind === t.record.kind && owner.name === t.record.name ? "ok" : "drop";
+  }
   if (auth.tailnet.mode === null) return "drop"; // no source is on any more: nothing can vouch for the session
   if (auth.tailnet.mode === "headers") return "ok"; // nothing to ask without a request: the idle rule in `sessionState` ends it
   if (!t.address) return "drop";

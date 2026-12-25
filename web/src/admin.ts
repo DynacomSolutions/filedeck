@@ -30,7 +30,7 @@ export type AccountView = {
 export type SystemView = { name: string; admin: boolean; sources: Record<string, SourceAccess>; sessions: number; tailnet: TailnetLink[] };
 
 /** One signed-in session. `method` is how it signed in and `tailnet` the login or tag that matched for a Tailscale session; `tailnetSource` and `tailnetDevice` are shown when the hub gives them. `id` is derived from the session key and leads back to neither it nor the cookie. `current` marks the caller's. */
-export type SessionInfo = { id: string; kind: "sys" | "virt"; name: string; created: number; lastUsed: number; address?: string; asRootUntil?: number; current?: true; method?: "password" | "key" | "tailscale"; tailnet?: string; tailnetSource?: "socket" | "headers"; tailnetDevice?: string };
+export type SessionInfo = { id: string; kind: "sys" | "virt"; name: string; created: number; lastUsed: number; address?: string; asRootUntil?: number; current?: true; method?: "password" | "key" | "tailscale"; tailnet?: string; tailnetSource?: "socket" | "headers" | "handoff"; tailnetDevice?: string };
 
 /** `tailscale` is the configured Tailscale source, or null when Tailscale sign-in is off on this hub. */
 export type Overview = { nodes: string[]; sources: { name: string; type: string }[]; systemAdmins: string[]; unownedPasswords: number; tailscale: "socket" | "headers" | null };
