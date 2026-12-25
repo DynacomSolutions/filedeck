@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { HubVaultStore } from "../src/hub-store/vault.ts";
-import { NotWriter, VaultKeyMismatch, openVault, sealVault, vaultKey } from "../src/vault.ts";
+import {
+  NotWriter, VaultKeyMismatch, openVault, openVaultV1, openVaultV2, sealVault, sealVaultV1, sealVaultV2, vaultBlobVersion, vaultKey,
+  type VaultAuthMeta,
+} from "../src/vault.ts";
 
 export const MIN = 60_000;
 export const HOUR = 60 * MIN;
@@ -136,7 +139,7 @@ export function vaultStoreCases(backend: Backend) {
     await v.close();
   });
 
-  t("ciphertext is unchanged by reads, uses and extensions, and the row id is its only bound data", async (s, { c, now }) => {
+  t("ciphertext is unchanged by reads, uses and extensions, and v2 binds id, owner, node, scope and path", async (s, { c, now }) => {
     const v = await open(s, { c, now });
     const e = await v.put("n", "/f.zip", SECRET, { owner: "virt:a" });
     const before = await s.rawBlobs();
@@ -151,9 +154,17 @@ export function vaultStoreCases(backend: Backend) {
     const [row] = await v.rows();
     assert.equal(row!.id, e.id);
     assert.ok(row!.blob.equals(before.get(e.id)!));
+    assert.equal(vaultBlobVersion(row!.blob), 2, "new rows use v2 format");
     const key = vaultKey(Buffer.from(KEY));
-    assert.equal(openVault(key, e.id, row!.blob), SECRET, "decrypts under the id alone");
-    assert.equal(openVault(key, "another-id", row!.blob), undefined, "another id is refused");
+    const meta: VaultAuthMeta = { id: e.id, owner: "virt:a", node: "n", scope: "file", path: "/f.zip" };
+    assert.equal(openVault(key, e.id, row!.blob, meta), SECRET, "decrypts with matching metadata");
+    assert.equal(openVault(key, e.id, row!.blob), undefined, "v2 row fails closed without metadata");
+    assert.equal(openVault(key, "another-id", row!.blob, { ...meta, id: "another-id" }), undefined, "mutated id is refused");
+    assert.equal(openVault(key, e.id, row!.blob, { ...meta, owner: "virt:b" }), undefined, "mutated owner is refused");
+    assert.equal(openVault(key, e.id, row!.blob, { ...meta, owner: null }), undefined, "null owner is refused");
+    assert.equal(openVault(key, e.id, row!.blob, { ...meta, node: "m" }), undefined, "mutated node is refused");
+    assert.equal(openVault(key, e.id, row!.blob, { ...meta, scope: "folder" }), undefined, "mutated scope is refused");
+    assert.equal(openVault(key, e.id, row!.blob, { ...meta, path: "/g.zip" }), undefined, "mutated path is refused");
     await v.close();
   });
 
@@ -292,17 +303,31 @@ export function vaultStoreCases(backend: Backend) {
     await v.close();
   });
 
-  t("a short or damaged ciphertext never opens", async () => {
+  t("a short or damaged ciphertext never opens (v1 and v2)", async () => {
     const key = vaultKey(Buffer.from(KEY));
-    const sealed = sealVault(key, "id-1", "pw");
-    assert.equal(openVault(key, "id-1", sealed), "pw");
-    assert.equal(openVault(key, "id-1", sealed.subarray(0, 27)), undefined, "shorter than IV and tag");
-    assert.equal(openVault(key, "id-1", sealed.subarray(0, 12)), undefined);
+    const sealedV1 = sealVault(key, "id-1", "pw");
+    assert.equal(openVault(key, "id-1", sealedV1), "pw");
+    assert.equal(openVault(key, "id-1", sealedV1.subarray(0, 27)), undefined, "v1 shorter than IV and tag");
+    assert.equal(openVault(key, "id-1", sealedV1.subarray(0, 12)), undefined);
     // an empty password is valid: IV and a 16 byte tag only
-    assert.equal(openVault(key, "id-1", sealVault(key, "id-1", "")), "");
-    const bad = Buffer.from(sealed);
-    bad.writeUInt8(bad.readUInt8(bad.length - 1) ^ 1, bad.length - 1);
-    assert.equal(openVault(key, "id-1", bad), undefined);
+    assert.equal(openVault(key, "id-1", sealVaultV1(key, "id-1", "")), "");
+    const badV1 = Buffer.from(sealedV1);
+    badV1.writeUInt8(badV1.readUInt8(badV1.length - 1) ^ 1, badV1.length - 1);
+    assert.equal(openVault(key, "id-1", badV1), undefined);
+
+    const meta: VaultAuthMeta = { id: "id-2", owner: "virt:a", node: "n1", scope: "file", path: "/a.zip" };
+    const sealedV2 = sealVaultV2(key, meta, "pw-v2");
+    assert.equal(vaultBlobVersion(sealedV2), 2);
+    assert.equal(openVaultV2(key, meta, sealedV2), "pw-v2");
+    assert.equal(openVault(key, meta.id, sealedV2, meta), "pw-v2");
+    assert.equal(openVault(key, meta.id, sealedV2), undefined, "missing metadata fails closed");
+    assert.equal(openVaultV2(key, meta, sealedV2.subarray(0, 35)), undefined, "v2 shorter than magic + IV + tag");
+    assert.equal(openVaultV2(key, meta, sealedV2.subarray(8)), undefined, "stripped magic fails closed");
+    assert.equal(openVaultV1(key, meta.id, sealedV2.subarray(8)), undefined, "downgrade by stripping magic fails");
+    assert.equal(openVaultV2(key, meta, sealVaultV2(key, meta, "")), "");
+    const badV2 = Buffer.from(sealedV2);
+    badV2.writeUInt8(badV2.readUInt8(badV2.length - 1) ^ 1, badV2.length - 1);
+    assert.equal(openVaultV2(key, meta, badV2), undefined);
   });
 
   t("a hub under the write fence refuses writes and deletes and records nothing", async (s, { c, now }) => {

@@ -8,7 +8,7 @@ import { loadPostgresConnection } from "../../src/config.ts";
 import { migrateHubStore } from "../../src/hub-store/migrate.ts";
 import { createPostgresDatabase, openPostgresRuntime, type PostgresDatabase } from "../../src/hub-store/postgres.ts";
 import { PostgresVault } from "../../src/hub-store/vault.ts";
-import { Vault, type VaultRawRow } from "../../src/vault.ts";
+import { Vault, exportVaultToV1Sqlite, openVaultV1, sealVaultV1, vaultFormatStats, vaultKey, type VaultRawRow } from "../../src/vault.ts";
 import { clock, KEY, SECRET, vaultStoreCases, type Backend } from "../vault-store-cases.ts";
 
 const skip = process.env.FILEDECK_TEST_POSTGRES !== "1" && "Set FILEDECK_TEST_POSTGRES=1 and supply dedicated test database credentials";
@@ -109,18 +109,69 @@ test("a row copied from SQLite to Postgres and back keeps its id and ciphertext 
   }
 });
 
-test("a row whose id changed no longer decrypts (the id is the associated data)", { skip }, async () => {
+test("a row whose id or metadata changed no longer decrypts (v2 AAD binds id, owner, node, scope and path)", { skip }, async () => {
   const { now } = clock();
   const store = new PostgresVault(await openPostgresRuntime(loadPostgresConnection(env)), { secret: KEY, now });
   try {
-    await admin.query("DELETE FROM filedeck.vault_entries");
-    const e = await store.put("n", "/a.zip", SECRET);
-    await admin.query("UPDATE filedeck.vault_entries SET id = 'other-id' WHERE id = $1", [e.id]);
-    assert.equal(await store.get("n", "/a.zip", undefined, false), undefined);
-    assert.equal((await store.rows()).length, 1, "the damaged row is kept, only hidden");
+    const cases: { label: string; sql: string; node: string; path: string; owner?: string }[] = [
+      { label: "id", sql: "UPDATE filedeck.vault_entries SET id = 'other-id' WHERE id = $1", node: "n", path: "/a.zip", owner: "virt:a" },
+      { label: "owner", sql: "UPDATE filedeck.vault_entries SET owner = 'virt:other' WHERE id = $1", node: "n", path: "/a.zip", owner: "virt:other" },
+      { label: "node", sql: "UPDATE filedeck.vault_entries SET node = 'other-node' WHERE id = $1", node: "other-node", path: "/a.zip", owner: "virt:a" },
+      { label: "scope", sql: "UPDATE filedeck.vault_entries SET scope = 'folder' WHERE id = $1", node: "n", path: "/a.zip/child", owner: "virt:a" },
+      { label: "path", sql: "UPDATE filedeck.vault_entries SET path = '/moved.zip' WHERE id = $1", node: "n", path: "/moved.zip", owner: "virt:a" },
+    ];
+    for (const tc of cases) {
+      await admin.query("DELETE FROM filedeck.vault_entries");
+      const e = await store.put("n", "/a.zip", SECRET, { owner: "virt:a" });
+      await admin.query(tc.sql, [e.id]);
+      assert.equal(await store.get(tc.node, tc.path, undefined, false, tc.owner), undefined, `tampered ${tc.label} must not decrypt`);
+      assert.equal((await store.rows()).length, 1, `the damaged ${tc.label} row is kept, only hidden`);
+    }
   } finally {
     await store.close();
     await admin.query("DELETE FROM filedeck.vault_entries");
+  }
+});
+
+test("postgres v1 backward compat, upgradeToV2, downgradeToV1, and verified reverse export to SQLite v1", { skip }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-vault-pg-mig-"));
+  const { now } = clock();
+  const key = vaultKey(Buffer.from(KEY));
+  const store = new PostgresVault(await openPostgresRuntime(loadPostgresConnection(env)), { secret: KEY, now });
+  try {
+    await admin.query("DELETE FROM filedeck.vault_entries");
+    await store.put("n", "/v2.zip", "pw-v2", { owner: "virt:a", remember: true });
+    await admin.query(
+      "INSERT INTO filedeck.vault_entries (id, node, scope, path, fid, owner, remembered, created, last_used, blob) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+      ["pg-v1-id", "n", "file", "/v1.zip", null, "virt:a", true, now(), now(), sealVaultV1(key, "pg-v1-id", "pw-v1")],
+    );
+    assert.deepEqual(vaultFormatStats(await store.rows()), { total: 2, v1: 1, v2: 1 });
+    assert.equal((await store.get("n", "/v1.zip", undefined, false, "virt:a"))?.password, "pw-v1");
+    assert.equal((await store.get("n", "/v2.zip", undefined, false, "virt:a"))?.password, "pw-v2");
+
+    assert.deepEqual(await store.upgradeToV2(), { upgraded: 1, alreadyV2: 1, skipped: 0 });
+    assert.deepEqual(vaultFormatStats(await store.rows()), { total: 2, v1: 0, v2: 2 });
+
+    // Verified reverse migration from Postgres v2 to a fresh SQLite v1 file
+    const dest = path.join(dir, "pg-back-to-v1.sqlite");
+    const summary = exportVaultToV1Sqlite(await store.rows(), dest, KEY);
+    assert.deepEqual(summary, { exported: 2, downgradedFromV2: 2, keptV1: 0 });
+    const sqlite = new Vault({ file: dest, secret: KEY, now });
+    assert.deepEqual(vaultFormatStats(sqlite.rows()), { total: 2, v1: 2, v2: 0 });
+    assert.equal(sqlite.get("n", "/v1.zip", undefined, false, "virt:a")?.password, "pw-v1");
+    assert.equal(sqlite.get("n", "/v2.zip", undefined, false, "virt:a")?.password, "pw-v2");
+    sqlite.close();
+
+    // In-place Postgres downgrade back to v1
+    assert.deepEqual(await store.downgradeToV1(), { downgraded: 2, alreadyV1: 0, skipped: 0 });
+    assert.deepEqual(vaultFormatStats(await store.rows()), { total: 2, v1: 2, v2: 0 });
+    for (const r of await store.rows()) {
+      assert.ok(openVaultV1(key, r.id, r.blob) !== undefined);
+    }
+  } finally {
+    await store.close();
+    await admin.query("DELETE FROM filedeck.vault_entries");
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 

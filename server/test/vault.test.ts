@@ -10,7 +10,12 @@ import { createAgent } from "../src/agent.ts";
 import { createHub } from "./hub-fixture.ts";
 import { loadConfig } from "../src/config.ts";
 import { haveSevenZip } from "../src/sevenzip.ts";
-import { Vault, normPath } from "../src/vault.ts";
+import {
+  Vault, VaultKeyMismatch, exportVaultToV1Sqlite, normPath, openVault, openVaultV1, openVaultV2,
+  sealVaultV1, sealVaultV2, vaultBlobVersion, vaultFormatStats, vaultKey, vaultV2Aad,
+  type VaultAuthMeta,
+} from "../src/vault.ts";
+import { vaultRowDecrypts } from "../src/hub-store-transfer-mappings.ts";
 import { SqliteWriteUnavailable } from "../src/hub-store/sqlite-fence.ts";
 
 const MIN = 60_000;
@@ -401,4 +406,190 @@ test("the follower hand-over logs a checkpoint or recovery wait, and stays silen
     "vault: the hand-over to read-only left the table unchecked (SQLite WAL requires a checkpoint)",
     "vault: the hand-over to read-only left the table unchecked (SQLite rollback journal requires recovery)",
   ]);
+});
+
+/* ------------------------------------------------ v2 authenticated metadata */
+
+test("v2 canonical AAD prevents null/empty and field-boundary collisions", () => {
+  const base: VaultAuthMeta = { id: "r1", owner: "virt:a", node: "n1", scope: "file", path: "/a.zip" };
+  // null owner vs empty string owner
+  const nullOwner = vaultV2Aad({ ...base, owner: null });
+  const emptyOwner = vaultV2Aad({ ...base, owner: "" });
+  assert.ok(!nullOwner.equals(emptyOwner), "null owner and empty string owner must produce distinct AAD");
+
+  // field boundary collision: ("a", "bc") vs ("ab", "c")
+  const split1 = vaultV2Aad({ ...base, owner: "a", node: "bc" });
+  const split2 = vaultV2Aad({ ...base, owner: "ab", node: "c" });
+  assert.ok(!split1.equals(split2), "field boundaries must be unambiguous");
+
+  // embedded NUL bytes and unicode
+  const key = vaultKey(Buffer.from(KEY));
+  const tricky: VaultAuthMeta = { id: "id-\0-1", owner: "virt:ünï\0", node: "node/1", scope: "folder", path: "/dir/with\0nul" };
+  const blob = sealVaultV2(key, tricky, "s3cr3t-pw");
+  assert.equal(openVaultV2(key, tricky, blob), "s3cr3t-pw");
+  assert.equal(openVaultV2(key, { ...tricky, owner: "virt:ünï" }, blob), undefined);
+});
+
+test("v2 tamper/swap: mutating id, owner, node, scope or path in SQLite causes decryption to fail cleanly", () => {
+  const file = path.join(dir, "v2-tamper", "vault.sqlite");
+  const { DatabaseSync } = require_sqlite();
+  const a = new Vault({ file, secret: KEY });
+  const e = a.put("node-a", "/dir/secret.zip", "pw-secret", { owner: "virt:alice", remember: true });
+  a.put("node-a", "/dir/other.zip", "pw-other", { owner: "virt:bob", remember: true });
+  a.close();
+
+  const cases: { label: string; sql: string; args: (string | number)[]; lookup: { node: string; path: string; owner?: string } }[] = [
+    { label: "owner", sql: "UPDATE entries SET owner = 'virt:mallory' WHERE id = ?", args: [e.id], lookup: { node: "node-a", path: "/dir/secret.zip", owner: "virt:mallory" } },
+    { label: "owner null", sql: "UPDATE entries SET owner = NULL WHERE id = ?", args: [e.id], lookup: { node: "node-a", path: "/dir/secret.zip" } },
+    { label: "node", sql: "UPDATE entries SET node = 'node-b' WHERE id = ?", args: [e.id], lookup: { node: "node-b", path: "/dir/secret.zip", owner: "virt:alice" } },
+    { label: "scope", sql: "UPDATE entries SET scope = 'folder' WHERE id = ?", args: [e.id], lookup: { node: "node-a", path: "/dir/secret.zip/child", owner: "virt:alice" } },
+    { label: "path", sql: "UPDATE entries SET path = '/dir/tampered.zip' WHERE id = ?", args: [e.id], lookup: { node: "node-a", path: "/dir/tampered.zip", owner: "virt:alice" } },
+    { label: "id", sql: "UPDATE entries SET id = 'tampered-id' WHERE id = ?", args: [e.id], lookup: { node: "node-a", path: "/dir/secret.zip", owner: "virt:alice" } },
+  ];
+
+  for (const tc of cases) {
+    const copy = path.join(dir, "v2-tamper", `copy-${tc.label.replace(/\s+/g, "-")}.sqlite`);
+    fs.copyFileSync(file, copy);
+    const db = new DatabaseSync(copy);
+    db.prepare(tc.sql).run(...tc.args);
+    db.close();
+    const v = new Vault({ file: copy, secret: KEY });
+    assert.equal(v.get(tc.lookup.node, tc.lookup.path, undefined, false, tc.lookup.owner), undefined, `tampered ${tc.label} must not decrypt`);
+    assert.ok(v.list().some((r) => r.undecryptable === true), `tampered ${tc.label} is marked undecryptable`);
+    if (tc.label !== "id" && tc.label !== "scope") {
+      assert.throws(() => v.put(tc.lookup.node, tc.lookup.path, "overwrite", { owner: tc.lookup.owner }), VaultKeyMismatch, `tampered ${tc.label} refuses overwrite`);
+    }
+    v.close();
+  }
+
+  // Transfer mapping check also rejects tampered metadata
+  const v = new Vault({ file, secret: KEY });
+  const [row] = v.rows();
+  v.close();
+  const secretBuf = Buffer.from(KEY);
+  const meta: VaultAuthMeta = { id: row!.id, owner: row!.owner, node: row!.node, scope: row!.scope, path: row!.path };
+  assert.equal(vaultRowDecrypts(row!.id, row!.blob, secretBuf, meta), true);
+  assert.equal(vaultRowDecrypts(row!.id, row!.blob, secretBuf, { ...meta, owner: "virt:eve" }), false);
+  assert.equal(vaultRowDecrypts(row!.id, row!.blob, secretBuf, { ...meta, node: "other" }), false);
+  assert.equal(vaultRowDecrypts(row!.id, row!.blob, secretBuf, { ...meta, scope: "folder" }), false);
+  assert.equal(vaultRowDecrypts(row!.id, row!.blob, secretBuf, { ...meta, path: "/other.zip" }), false);
+  assert.equal(vaultRowDecrypts("wrong-id", row!.blob, secretBuf, { ...meta, id: "wrong-id" }), false);
+});
+
+test("v1 rows remain readable alongside v2 rows, upgrade cleanly to v2, and downgrade cleanly back to v1", () => {
+  const file = path.join(dir, "v1-v2-mixed", "vault.sqlite");
+  const { DatabaseSync } = require_sqlite();
+  const key = vaultKey(Buffer.from(KEY));
+  const otherKey = vaultKey(Buffer.from(KEY + "-other-key"));
+
+  const v = new Vault({ file, secret: KEY });
+  const v2Entry = v.put("n", "/v2.zip", "pw-v2", { owner: "virt:a", remember: true });
+  v.close();
+
+  // Insert a legacy v1 row and an unreadable v1 row (encrypted under another key) directly via SQL
+  const db = new DatabaseSync(file);
+  const now = Date.now();
+  const v1Blob = sealVaultV1(key, "legacy-v1-id", "pw-v1");
+  const v1NullOwnerBlob = sealVaultV1(key, "legacy-v1-null", "pw-v1-null");
+  const badKeyBlob = sealVaultV1(otherKey, "unreadable-id", "other-pw");
+  const insert = db.prepare("INSERT INTO entries (id, node, scope, path, fid, owner, remembered, created, last_used, blob) VALUES (?,?,?,?,?,?,?,?,?,?)");
+  insert.run("legacy-v1-id", "n", "file", "/v1.zip", "1:2:3", "virt:a", 1, now, now, v1Blob);
+  insert.run("legacy-v1-null", "n", "folder", "/shared", null, null, 1, now, now, v1NullOwnerBlob);
+  insert.run("unreadable-id", "n", "file", "/other-key.zip", null, "virt:a", 1, now, now, badKeyBlob);
+  db.close();
+
+  const mixed = new Vault({ file, secret: KEY });
+  assert.deepEqual(vaultFormatStats(mixed.rows()), { total: 4, v1: 3, v2: 1 });
+  assert.equal(mixed.get("n", "/v2.zip", undefined, false, "virt:a")?.password, "pw-v2");
+  assert.equal(mixed.get("n", "/v1.zip", undefined, false, "virt:a")?.password, "pw-v1");
+  assert.equal(mixed.get("n", "/shared/doc.zip", undefined, false)?.password, "pw-v1-null");
+  assert.equal(mixed.get("n", "/other-key.zip", undefined, false, "virt:a"), undefined);
+
+  // Forward migration: v1 -> v2 (idempotent, skips unreadable)
+  assert.deepEqual(mixed.upgradeToV2(), { upgraded: 2, alreadyV2: 1, skipped: 1 });
+  assert.deepEqual(mixed.upgradeToV2(), { upgraded: 0, alreadyV2: 3, skipped: 1 });
+  assert.deepEqual(vaultFormatStats(mixed.rows()), { total: 4, v1: 1, v2: 3 });
+  assert.equal(mixed.get("n", "/v1.zip", undefined, false, "virt:a")?.password, "pw-v1");
+  assert.equal(mixed.get("n", "/shared/doc.zip", undefined, false)?.password, "pw-v1-null");
+  assert.equal(mixed.get("n", "/v2.zip", undefined, false, "virt:a")?.password, "pw-v2");
+  // Confirm upgraded row now rejects tampered metadata
+  const upgradedRow = mixed.rows().find((r) => r.id === "legacy-v1-id")!;
+  assert.equal(vaultBlobVersion(upgradedRow.blob), 2);
+  assert.equal(openVault(key, upgradedRow.id, upgradedRow.blob, {
+    id: upgradedRow.id, owner: "virt:evil", node: upgradedRow.node, scope: upgradedRow.scope, path: upgradedRow.path,
+  }), undefined);
+
+  // In-place reverse migration: v2 -> v1 (idempotent, skips unreadable)
+  assert.deepEqual(mixed.downgradeToV1(), { downgraded: 3, alreadyV1: 1, skipped: 0 });
+  assert.deepEqual(mixed.downgradeToV1(), { downgraded: 0, alreadyV1: 4, skipped: 0 });
+  assert.deepEqual(vaultFormatStats(mixed.rows()), { total: 4, v1: 4, v2: 0 });
+  assert.equal(mixed.get("n", "/v1.zip", undefined, false, "virt:a")?.password, "pw-v1");
+  assert.equal(mixed.get("n", "/shared/doc.zip", undefined, false)?.password, "pw-v1-null");
+  assert.equal(mixed.get("n", "/v2.zip", undefined, false, "virt:a")?.password, "pw-v2");
+  const revertedV2 = mixed.rows().find((r) => r.id === v2Entry.id)!;
+  assert.equal(openVaultV1(key, revertedV2.id, revertedV2.blob), "pw-v2");
+  // Unreadable row kept untouched and still readable with other key
+  const keptBad = mixed.rows().find((r) => r.id === "unreadable-id")!;
+  assert.equal(openVaultV1(otherKey, keptBad.id, keptBad.blob), "other-pw");
+  mixed.close();
+});
+
+test("verified reverse migration exports mixed v1/v2 rows to a fresh current-schema SQLite v1 file", () => {
+  const srcFile = path.join(dir, "reverse-export", "src.sqlite");
+  const destFile = path.join(dir, "reverse-export", "dest-v1.sqlite");
+  const { DatabaseSync } = require_sqlite();
+  const key = vaultKey(Buffer.from(KEY));
+
+  const src = new Vault({ file: srcFile, secret: KEY });
+  src.put("node-1", "/docs/a.pdf", "pw-a", { owner: "virt:alice", remember: true, fid: "1:2:3" });
+  src.put("node-1", "/shared", "pw-folder", { scope: "folder", remember: true });
+  src.put("node-2", "/ünï/b.zip", "pw-ü-secret", { owner: "sys:bob", remember: false });
+  src.close();
+
+  // Mix in a v1 row directly
+  const srcDb = new DatabaseSync(srcFile);
+  const now = Date.now();
+  srcDb.prepare("INSERT INTO entries (id, node, scope, path, fid, owner, remembered, created, last_used, blob) VALUES (?,?,?,?,?,?,?,?,?,?)")
+    .run("v1-keep-id", "node-2", "file", "/old.zip", null, null, 1, now, now, sealVaultV1(key, "v1-keep-id", "pw-old"));
+  srcDb.close();
+
+  const srcVault = new Vault({ file: srcFile, secret: KEY });
+  const sourceRows = srcVault.rows();
+  assert.deepEqual(vaultFormatStats(sourceRows), { total: 4, v1: 1, v2: 3 });
+
+  // Wrong key fails closed without claiming success
+  assert.throws(
+    () => exportVaultToV1Sqlite(sourceRows, path.join(dir, "reverse-export", "bad.sqlite"), "wrong-key-of-sufficient-length"),
+    /cannot be decrypted/,
+  );
+
+  const summary = exportVaultToV1Sqlite(sourceRows, destFile, KEY);
+  assert.deepEqual(summary, { exported: 4, downgradedFromV2: 3, keptV1: 1 });
+
+  // Verify the exported SQLite file directly as v1 rows
+  const destVault = new Vault({ file: destFile, secret: KEY });
+  const destRows = destVault.rows();
+  assert.deepEqual(vaultFormatStats(destRows), { total: 4, v1: 4, v2: 0 });
+  assert.equal(destVault.get("node-1", "/docs/a.pdf", undefined, false, "virt:alice")?.password, "pw-a");
+  assert.equal(destVault.get("node-1", "/shared/sub.zip", undefined, false)?.password, "pw-folder");
+  assert.equal(destVault.get("node-2", "/ünï/b.zip", undefined, false, "sys:bob")?.password, "pw-ü-secret");
+  assert.equal(destVault.get("node-2", "/old.zip", undefined, false)?.password, "pw-old");
+
+  // Every row matches source metadata 1:1 and decrypts strictly with openVaultV1
+  const byId = new Map(sourceRows.map((r) => [r.id, r]));
+  for (const r of destRows) {
+    const s = byId.get(r.id)!;
+    assert.equal(r.node, s.node);
+    assert.equal(r.scope, s.scope);
+    assert.equal(r.path, s.path);
+    assert.equal(r.fid, s.fid);
+    assert.equal(r.owner, s.owner);
+    assert.equal(r.remembered, s.remembered);
+    assert.equal(r.created, s.created);
+    assert.equal(r.lastUsed, s.lastUsed);
+    const meta: VaultAuthMeta = { id: s.id, owner: s.owner, node: s.node, scope: s.scope, path: s.path };
+    assert.equal(openVaultV1(key, r.id, r.blob), openVault(key, s.id, s.blob, meta));
+  }
+  destVault.close();
+  srcVault.close();
 });

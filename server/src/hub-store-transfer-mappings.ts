@@ -1,4 +1,4 @@
-import { createDecipheriv, hkdfSync } from "node:crypto";
+import { openVault, vaultKey as deriveVaultKey, type Scope, type VaultAuthMeta } from "./vault.ts";
 
 /**
  * Table mappings for the SQLite to Postgres transfer tool (`hub-store-transfer.ts`).
@@ -63,32 +63,17 @@ export interface StoreMapping {
 
 /* ------------------------------------------------------------------ vault */
 
-// Keep these constants in step with `Vault` in vault.ts (HKDF-SHA256, AES-256-GCM, row id as AAD).
-// The test suite seals rows with the real Vault class, so drift fails there.
-const VAULT_SALT = "filedeck-vault";
-const VAULT_INFO = "aes-256-gcm key v1";
-
 let derived: { secret: Buffer; key: Buffer } | undefined;
 function vaultKey(secret: Buffer): Buffer {
   if (derived?.secret !== secret) {
-    derived = { secret, key: Buffer.from(hkdfSync("sha256", secret, VAULT_SALT, VAULT_INFO, 32)) };
+    derived = { secret, key: deriveVaultKey(secret) };
   }
   return derived.key;
 }
 
-/** Decrypt in memory and discard the plaintext. Return only whether the tag verifies. */
-export function vaultRowDecrypts(id: string, blob: Uint8Array, secret: Buffer): boolean {
-  try {
-    const b = Buffer.from(blob);
-    const decipher = createDecipheriv("aes-256-gcm", vaultKey(secret), b.subarray(0, 12), { authTagLength: 16 });
-    decipher.setAAD(Buffer.from(id));
-    decipher.setAuthTag(b.subarray(12, 28));
-    decipher.update(b.subarray(28));
-    decipher.final();
-    return b.length >= 28;
-  } catch {
-    return false;
-  }
+/** Decrypt in memory and discard the plaintext. Return only whether the tag verifies (supports both v1 and v2 AAD). */
+export function vaultRowDecrypts(id: string, blob: Uint8Array, secret: Buffer, meta?: VaultAuthMeta): boolean {
+  return openVault(vaultKey(secret), id, blob, meta) !== undefined;
 }
 
 const vault: StoreMapping = {
@@ -115,7 +100,14 @@ const vault: StoreMapping = {
     key: ["id"],
     check: (row, { vaultSecret }) => {
       if (!vaultSecret) throw new Error("vault key missing");
-      return vaultRowDecrypts(row.id as string, row.blob as Uint8Array, vaultSecret);
+      const meta: VaultAuthMeta = {
+        id: row.id as string,
+        owner: (row.owner as string | null) ?? null,
+        node: row.node as string,
+        scope: row.scope as Scope,
+        path: row.path as string,
+      };
+      return vaultRowDecrypts(meta.id, row.blob as Uint8Array, vaultSecret, meta);
     },
   }],
 };

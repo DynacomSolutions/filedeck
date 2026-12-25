@@ -2,8 +2,10 @@ import { randomUUID } from "node:crypto";
 import type { StoreMethods } from "./index.ts";
 import type { PostgresDatabase } from "./postgres.ts";
 import {
-  DEFAULT_MAX_MS, DEFAULT_TTL_MS, NotWriter, UNREADABLE_WARN_AFTER, UnreadableRows, VaultKeyMismatch, normPath, openVault, sealVault, vaultExpiry, vaultKey,
-  type Owner, type PutOptions, type Scope, type Vault, type VaultEntryView, type VaultRawRow,
+  DEFAULT_MAX_MS, DEFAULT_TTL_MS, NotWriter, UNREADABLE_WARN_AFTER, UnreadableRows, VaultKeyMismatch, normPath,
+  openVault, openVaultV1, openVaultV2, sealVaultV1, sealVaultV2, vaultBlobVersion, vaultExpiry, vaultKey,
+  type Owner, type PutOptions, type Scope, type Vault, type VaultAuthMeta, type VaultDowngradeResult,
+  type VaultEntryView, type VaultRawRow, type VaultUpgradeResult,
 } from "../vault.ts";
 
 export interface HubVaultStore extends StoreMethods<Pick<Vault,
@@ -59,7 +61,7 @@ class RaceRetry extends Error {}
 
 /**
  * The vault on the shared Postgres schema (`filedeck.vault_entries`). The row ids, the unique key and the ciphertext are those
- * of the SQLite vault, so a row copied between the two stays valid: the AES-GCM associated data is the row id alone.
+ * of the SQLite vault (format v2 binds row id, owner, node, scope and path as AES-GCM AAD; format v1 rows remain readable).
  *
  * Two hubs use it at once. No state is local to a process: a put is one upsert on the unique key, a use is one update, a
  * delete of a bad row compares the ciphertext it read, and an extension locks its row.
@@ -181,17 +183,26 @@ export class PostgresVault implements HubVaultStore {
       for (let attempt = 0; ; attempt++) {
         try {
           return await this.db.transaction(async (tx) => {
-            const { rows: [prev] } = await tx.query<{ id: string; blob: Buffer }>(
-              "SELECT id, blob FROM filedeck.vault_entries WHERE node = $1 AND scope = $2 AND path = $3 AND owner IS NOT DISTINCT FROM $4 FOR UPDATE",
+            const { rows: [prev] } = await tx.query<{ id: string; node: string; scope: Scope; path: string; owner: string | null; blob: Buffer }>(
+              "SELECT id, node, scope, path, owner, blob FROM filedeck.vault_entries WHERE node = $1 AND scope = $2 AND path = $3 AND owner IS NOT DISTINCT FROM $4 FOR UPDATE",
               [node, scope, pth, owner],
             );
             // A row this hub cannot decrypt may be a good row under another hub's key: never replace it. Forget it first to start again.
-            if (prev && openVault(this.key, prev.id, prev.blob) === undefined) {
-              this.noteUnreadable(prev.id);
-              throw new VaultKeyMismatch(prev.id);
+            if (prev) {
+              const prevMeta: VaultAuthMeta = {
+                id: prev.id,
+                owner: prev.owner ?? owner,
+                node: prev.node ?? node,
+                scope: prev.scope ?? scope,
+                path: prev.path ?? pth,
+              };
+              if (openVault(this.key, prev.id, prev.blob, prevMeta) === undefined) {
+                this.noteUnreadable(prev.id);
+                throw new VaultKeyMismatch(prev.id);
+              }
             }
             const id = prev?.id ?? randomUUID();
-            const blob = sealVault(this.key, id, password);
+            const blob = sealVaultV2(this.key, { id, owner, node, scope, path: pth }, password);
             // The update applies only to the ciphertext read above. When another hub saved a row for this key in between, nothing is
             // written and the next attempt reads that row (and refuses to replace it if this hub cannot decrypt it).
             const { rowCount } = await tx.query(`
@@ -227,7 +238,7 @@ export class PostgresVault implements HubVaultStore {
     let found: { row: Row; password: string } | undefined;
     const first = (rows: Row[]) => rows.some((r) => {
       if (!this.alive(r)) return false;
-      const pw = openVault(this.key, r.id, r.blob);
+      const pw = openVault(this.key, r.id, r.blob, { id: r.id, owner: r.owner, node: r.node, scope: r.scope, path: r.path });
       if (pw === undefined) {
         this.noteUnreadable(r.id);
         return false;
@@ -287,7 +298,7 @@ export class PostgresVault implements HubVaultStore {
     const { rows } = await this.db.query<Row>(`SELECT ${COLUMNS} FROM filedeck.vault_entries WHERE true${w} ORDER BY last_used DESC`, a);
     return rows.filter((r) => this.alive(r)).map((r) => {
       const v = this.view(r);
-      if (openVault(this.key, r.id, r.blob) !== undefined) return v;
+      if (openVault(this.key, r.id, r.blob, { id: r.id, owner: r.owner, node: r.node, scope: r.scope, path: r.path }) !== undefined) return v;
       this.noteUnreadable(r.id);
       return { ...v, undecryptable: true as const };
     });
@@ -348,6 +359,80 @@ export class PostgresVault implements HubVaultStore {
       id: r.id, node: r.node, scope: r.scope, path: r.path, fid: r.fid, owner: r.owner, remembered: r.remembered,
       created: Number(r.created), lastUsed: Number(r.last_used), blob: Buffer.from(r.blob),
     }));
+  }
+
+  /**
+   * Re-seals every readable v1 row to v2 (authenticated metadata AAD) using compare-and-swap on the previous blob.
+   * Rows already at v2 are left untouched. Unreadable rows are kept and counted as `skipped`.
+   */
+  upgradeToV2(): Promise<VaultUpgradeResult> {
+    return this.trackWrite("upgradeToV2", async () => {
+      let upgraded = 0;
+      let alreadyV2 = 0;
+      let skipped = 0;
+      await this.db.transaction(async (tx) => {
+        const { rows } = await tx.query<Pick<Row, "id" | "node" | "scope" | "path" | "owner" | "blob">>(
+          "SELECT id, node, scope, path, owner, blob FROM filedeck.vault_entries FOR UPDATE",
+        );
+        for (const r of rows) {
+          if (vaultBlobVersion(r.blob) === 2) {
+            alreadyV2++;
+            continue;
+          }
+          const meta: VaultAuthMeta = { id: r.id, owner: r.owner, node: r.node, scope: r.scope, path: r.path };
+          const pw = openVaultV1(this.key, r.id, r.blob);
+          if (pw === undefined) {
+            skipped++;
+            continue;
+          }
+          const v2Blob = sealVaultV2(this.key, meta, pw);
+          const { rowCount } = await tx.query(
+            "UPDATE filedeck.vault_entries SET blob = $1 WHERE id = $2 AND blob = $3::bytea",
+            [v2Blob, r.id, r.blob],
+          );
+          if (rowCount) upgraded++;
+          else skipped++;
+        }
+      });
+      return { upgraded, alreadyV2, skipped };
+    });
+  }
+
+  /**
+   * Re-seals every readable v2 row back to v1 (row id only as AAD) using compare-and-swap on the previous blob.
+   * Rows already at v1 are left untouched. Unreadable rows are kept and counted as `skipped`.
+   */
+  downgradeToV1(): Promise<VaultDowngradeResult> {
+    return this.trackWrite("downgradeToV1", async () => {
+      let downgraded = 0;
+      let alreadyV1 = 0;
+      let skipped = 0;
+      await this.db.transaction(async (tx) => {
+        const { rows } = await tx.query<Pick<Row, "id" | "node" | "scope" | "path" | "owner" | "blob">>(
+          "SELECT id, node, scope, path, owner, blob FROM filedeck.vault_entries FOR UPDATE",
+        );
+        for (const r of rows) {
+          if (vaultBlobVersion(r.blob) === 1) {
+            alreadyV1++;
+            continue;
+          }
+          const meta: VaultAuthMeta = { id: r.id, owner: r.owner, node: r.node, scope: r.scope, path: r.path };
+          const pw = openVaultV2(this.key, meta, r.blob);
+          if (pw === undefined) {
+            skipped++;
+            continue;
+          }
+          const v1Blob = sealVaultV1(this.key, r.id, pw);
+          const { rowCount } = await tx.query(
+            "UPDATE filedeck.vault_entries SET blob = $1 WHERE id = $2 AND blob = $3::bytea",
+            [v1Blob, r.id, r.blob],
+          );
+          if (rowCount) downgraded++;
+          else skipped++;
+        }
+      });
+      return { downgraded, alreadyV1, skipped };
+    });
   }
 }
 
