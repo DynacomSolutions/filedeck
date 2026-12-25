@@ -116,7 +116,8 @@ export function createReviewer(cfg: K8sAuthConfig, post: PostReview = defaultPos
       hit = undefined;
     }
     if (hit?.result.ok) return hit.result;
-    const retryAfterMs = await blockedFor?.();
+    const blocked = blockedFor?.();
+    const retryAfterMs = blocked instanceof Promise ? await blocked : blocked;
     if (retryAfterMs !== undefined) return { ok: false, status: 429, reason: "Too many failed token attempts.", retryAfterMs };
     if (hit) return hit.result;
 

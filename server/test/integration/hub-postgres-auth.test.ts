@@ -19,6 +19,8 @@ function cookieFrom(res: Response): string {
   return line.split(";")[0]!;
 }
 
+const localPeer = { incoming: { socket: { remoteAddress: "127.0.0.1" } } } as never;
+
 test("createHub with FILEDECK_HUB_STORE=postgres and FILEDECK_AUTH=on", {
   skip: process.env.FILEDECK_TEST_POSTGRES !== "1" && "Set FILEDECK_TEST_POSTGRES=1 and supply dedicated test database credentials",
 }, async () => {
@@ -82,7 +84,7 @@ test("createHub with FILEDECK_HUB_STORE=postgres and FILEDECK_AUTH=on", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ name: adminName, password: adminPassword }),
-    }));
+    }), localPeer);
     assert.equal(loginRes.status, 200);
     const adminCookie = cookieFrom(loginRes);
     assert.ok(adminCookie.startsWith("__Host-filedeck="));
@@ -90,7 +92,7 @@ test("createHub with FILEDECK_HUB_STORE=postgres and FILEDECK_AUTH=on", {
     // 3. Admin routes work against Postgres.
     const listRes = await hub.fetch(new Request("http://hub.local/api/admin/accounts", {
       headers: { cookie: adminCookie },
-    }));
+    }), localPeer);
     assert.equal(listRes.status, 200);
     const listBody = await listRes.json() as { accounts: { name: string }[] };
     assert.ok(listBody.accounts.some((a) => a.name === adminName));
@@ -100,27 +102,27 @@ test("createHub with FILEDECK_HUB_STORE=postgres and FILEDECK_AUTH=on", {
       method: "POST",
       headers: { "content-type": "application/json", cookie: adminCookie },
       body: JSON.stringify({ name: guestName, password: guestPassword, admin: false, nodes: {} }),
-    }));
+    }), localPeer);
     assert.equal(createRes.status, 201);
 
     const guestLogin = await hub.fetch(new Request("http://hub.local/api/auth/login", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ name: guestName, password: guestPassword }),
-    }));
+    }), localPeer);
     assert.equal(guestLogin.status, 200);
     const guestCookie = cookieFrom(guestLogin);
 
     const meBefore = await hub.fetch(new Request("http://hub.local/api/auth/me", {
       headers: { cookie: guestCookie },
-    }));
+    }), localPeer);
     assert.equal(meBefore.status, 200);
 
     const revokeRes = await hub.fetch(new Request("http://hub.local/api/admin/end-sessions", {
       method: "POST",
       headers: { "content-type": "application/json", cookie: adminCookie },
       body: JSON.stringify({ kind: "virt", name: guestName }),
-    }));
+    }), localPeer);
     assert.equal(revokeRes.status, 200);
 
     await hub.authChangeReader.pollNow();
@@ -128,7 +130,7 @@ test("createHub with FILEDECK_HUB_STORE=postgres and FILEDECK_AUTH=on", {
 
     const meAfter = await hub.fetch(new Request("http://hub.local/api/auth/me", {
       headers: { cookie: guestCookie },
-    }));
+    }), localPeer);
     assert.equal(meAfter.status, 401);
   } finally {
     await hub.close();

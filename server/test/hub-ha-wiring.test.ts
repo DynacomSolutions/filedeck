@@ -216,10 +216,15 @@ test("createHub selects SQLite by default and Postgres when configured, with asy
     ...baseCfg,
     hubStore: { kind: "postgres" as const, connection: conn },
   };
-  assert.throws(
-    () => createHub({ ...pgCfg, auth: true, agentToken: "tok" }),
-    /FILEDECK_AUTH=on is not yet supported with FILEDECK_HUB_STORE=postgres/,
-  );
+  const pgAuthHub = createHub({ ...pgCfg, auth: true, agentToken: "tok" });
+  try {
+    assert.equal(pgAuthHub.hubStoreKind, "postgres");
+    assert.ok(pgAuthHub.pgAuth, "Postgres hub with auth enabled must wire pgAuth");
+    assert.ok(pgAuthHub.authChangeReader, "Postgres hub with auth enabled must wire authChangeReader");
+  } finally {
+    await pgAuthHub.leave();
+    await pgAuthHub.close();
+  }
 
   const pgHub = createHub(pgCfg);
   try {
