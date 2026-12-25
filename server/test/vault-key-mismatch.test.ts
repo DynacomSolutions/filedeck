@@ -106,9 +106,9 @@ interface Script { select: Buffer[]; insert: number[]; selects: number; inserts:
 function scripted(s: Script, id: string): PostgresDatabase {
   const tx = {
     async query(sql: string) {
-      if (sql.includes("SELECT id, blob")) {
+      if (sql.includes("SELECT id, node, scope, path, owner, blob")) {
         const blob = s.select[Math.min(s.selects++, s.select.length - 1)]!;
-        return { rows: [{ id, blob }], rowCount: 1 };
+        return { rows: [{ id, node: "n", scope: "file", path: "/f.zip", owner: null, blob }], rowCount: 1 };
       }
       if (sql.includes("INSERT INTO")) return { rows: [], rowCount: s.insert[Math.min(s.inserts++, s.insert.length - 1)]! };
       return { rows: [], rowCount: 0 };

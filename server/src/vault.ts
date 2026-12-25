@@ -20,10 +20,14 @@ import path from "node:path";
  * out by `ttlMs`) capped at `maxMs` after it was created, then it must be
  * typed again. A "remembered" entry never expires until forgotten.
  *
- * At rest: AES-256-GCM, a fresh 96-bit IV per row, the row id as additional
- * authenticated data (a ciphertext cannot be moved to another row). The key is
- * derived (HKDF-SHA256) from a secret supplied out of band; with no secret the
- * vault is memory only under a throw-away key and says so (`persistent: false`).
+ * At rest: AES-256-GCM with a fresh 96-bit IV per row. Format v2 prefixes each
+ * blob with `VAULT_V2_MAGIC` and binds the row id, owner, node, scope and path
+ * as canonical length-prefixed additional authenticated data (tampering with or
+ * swapping any metadata field or moving ciphertext between rows fails GCM auth).
+ * Format v1 rows (no prefix, row id only as AAD) remain readable for backward
+ * compatibility and can be upgraded to v2 or reverted to v1. The key is derived
+ * (HKDF-SHA256) from a secret supplied out of band; with no secret the vault is
+ * memory only under a throw-away key and says so (`persistent: false`).
  */
 
 export interface VaultOptions {
@@ -142,8 +146,70 @@ export function vaultKey(secret: Buffer | undefined): Buffer {
   return Buffer.from(hkdfSync("sha256", secret ?? randomBytes(32), "filedeck-vault", "aes-256-gcm key v1", 32));
 }
 
-/** Seals a password: IV, tag and ciphertext. The row id is the only associated data, so a copied row stays valid under its id. */
-export function sealVault(key: Buffer, id: string, password: string): Buffer {
+/** Authenticated metadata fields bound by vault format v2 AES-GCM AAD. */
+export interface VaultAuthMeta {
+  id: string;
+  owner: string | null;
+  node: string;
+  scope: Scope;
+  path: string;
+}
+
+/** Magic header identifying a v2 vault blob (8 bytes: collision probability with random IV is 2^-64). */
+export const VAULT_V2_MAGIC = Buffer.from("FDVLT\0\x02\0", "binary");
+/** The shortest sealed v1 row: a 12 byte IV, a 16 byte tag and no text. */
+export const VAULT_MIN_BLOB = 28;
+/** The shortest sealed v2 row: 8 byte magic, 12 byte IV, 16 byte tag and no text. */
+export const VAULT_V2_MIN_BLOB = VAULT_V2_MAGIC.length + VAULT_MIN_BLOB;
+
+function encodeField(value: string): Buffer {
+  const data = Buffer.from(value, "utf8");
+  const header = Buffer.allocUnsafe(4);
+  header.writeUInt32BE(data.length, 0);
+  return Buffer.concat([header, data]);
+}
+
+function encodeNullableField(value: string | null): Buffer {
+  if (value === null) {
+    const tag = Buffer.allocUnsafe(5);
+    tag.writeUInt8(0, 0);
+    tag.writeUInt32BE(0, 1);
+    return tag;
+  }
+  const data = Buffer.from(value, "utf8");
+  const header = Buffer.allocUnsafe(5);
+  header.writeUInt8(1, 0);
+  header.writeUInt32BE(data.length, 1);
+  return Buffer.concat([header, data]);
+}
+
+/**
+ * Deterministic canonical AAD for vault format v2.
+ * Binds format version, row id, owner (distinguishing null from ""), node, scope and path.
+ * Uses length-prefixed UTF-8 so no field boundary or delimiter collision is possible.
+ */
+export function vaultV2Aad(meta: VaultAuthMeta): Buffer {
+  return Buffer.concat([
+    VAULT_V2_MAGIC,
+    encodeField(meta.id),
+    encodeNullableField(meta.owner),
+    encodeField(meta.node),
+    encodeField(meta.scope),
+    encodeField(meta.path),
+  ]);
+}
+
+/** Returns 2 when the blob begins with the v2 magic prefix, otherwise 1. */
+export function vaultBlobVersion(blob: Uint8Array): 1 | 2 {
+  const b = Buffer.from(blob);
+  if (b.length >= VAULT_V2_MAGIC.length && b.subarray(0, VAULT_V2_MAGIC.length).equals(VAULT_V2_MAGIC)) {
+    return 2;
+  }
+  return 1;
+}
+
+/** Seals a password in legacy v1 format: IV, tag and ciphertext. The row id is the only associated data. */
+export function sealVaultV1(key: Buffer, id: string, password: string): Buffer {
   const iv = randomBytes(12);
   const c = createCipheriv("aes-256-gcm", key, iv);
   c.setAAD(Buffer.from(id));
@@ -151,11 +217,22 @@ export function sealVault(key: Buffer, id: string, password: string): Buffer {
   return Buffer.concat([iv, c.getAuthTag(), ct]);
 }
 
-/** The shortest sealed row: a 12 byte IV, a 16 byte tag and no text. */
-export const VAULT_MIN_BLOB = 28;
+/** Seals a password in v2 format: magic prefix, IV, tag and ciphertext with canonical metadata AAD. */
+export function sealVaultV2(key: Buffer, meta: VaultAuthMeta, password: string): Buffer {
+  const iv = randomBytes(12);
+  const c = createCipheriv("aes-256-gcm", key, iv);
+  c.setAAD(vaultV2Aad(meta));
+  const ct = Buffer.concat([c.update(password, "utf8"), c.final()]);
+  return Buffer.concat([VAULT_V2_MAGIC, iv, c.getAuthTag(), ct]);
+}
 
-/** The password of a sealed row, or undefined for a wrong key (rotated secret), a short row or a tampered row. */
-export function openVault(key: Buffer, id: string, blob: Uint8Array): string | undefined {
+/** Seals a password in legacy v1 format (kept for compatibility with v1 callers and tests). */
+export function sealVault(key: Buffer, id: string, password: string): Buffer {
+  return sealVaultV1(key, id, password);
+}
+
+/** Opens a v1 sealed row using only the row id as AAD. */
+export function openVaultV1(key: Buffer, id: string, blob: Uint8Array): string | undefined {
   try {
     const b = Buffer.from(blob);
     if (b.length < VAULT_MIN_BLOB) return undefined;
@@ -165,6 +242,138 @@ export function openVault(key: Buffer, id: string, blob: Uint8Array): string | u
     return Buffer.concat([d.update(b.subarray(28)), d.final()]).toString("utf8");
   } catch {
     return undefined;
+  }
+}
+
+/** Opens a v2 sealed row using canonical metadata AAD. Fails closed if the magic header is missing. */
+export function openVaultV2(key: Buffer, meta: VaultAuthMeta, blob: Uint8Array): string | undefined {
+  try {
+    const b = Buffer.from(blob);
+    if (b.length < VAULT_V2_MIN_BLOB || vaultBlobVersion(b) !== 2) return undefined;
+    const offset = VAULT_V2_MAGIC.length;
+    const d = createDecipheriv("aes-256-gcm", key, b.subarray(offset, offset + 12), { authTagLength: 16 });
+    d.setAAD(vaultV2Aad(meta));
+    d.setAuthTag(b.subarray(offset + 12, offset + 28));
+    return Buffer.concat([d.update(b.subarray(offset + 28)), d.final()]).toString("utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The password of a sealed row (v1 or v2), or undefined for a wrong key, a short row,
+ * missing metadata for a v2 row, or tampered metadata/ciphertext.
+ * v2 rows never fall back to v1 decryption.
+ */
+export function openVault(key: Buffer, id: string, blob: Uint8Array, meta?: VaultAuthMeta): string | undefined {
+  if (vaultBlobVersion(blob) === 2) {
+    if (!meta || meta.id !== id) return undefined;
+    return openVaultV2(key, meta, blob);
+  }
+  return openVaultV1(key, id, blob);
+}
+
+/** Counts v1 and v2 rows in a snapshot. */
+export function vaultFormatStats(rows: Pick<VaultRawRow, "blob">[]): { total: number; v1: number; v2: number } {
+  let v1 = 0;
+  let v2 = 0;
+  for (const r of rows) {
+    if (vaultBlobVersion(r.blob) === 2) v2++;
+    else v1++;
+  }
+  return { total: rows.length, v1, v2 };
+}
+
+/** Result of upgrading v1 rows to v2 in place. */
+export interface VaultUpgradeResult {
+  upgraded: number;
+  alreadyV2: number;
+  skipped: number;
+}
+
+/** Result of downgrading v2 rows to v1 in place. */
+export interface VaultDowngradeResult {
+  downgraded: number;
+  alreadyV1: number;
+  skipped: number;
+}
+
+/**
+ * Verified reverse migration: writes `sourceRows` (from SQLite or Postgres, v1 or v2)
+ * into a fresh SQLite vault file using the current schema and v1 ciphertext format
+ * (row id as the only AAD). Every migrated row is immediately re-read from the written
+ * SQLite file and verified with `openVaultV1` against its original plaintext.
+ * Throws if any row fails to decrypt under `secret` or fails post-write verification.
+ */
+export function exportVaultToV1Sqlite(
+  sourceRows: VaultRawRow[],
+  destFile: string,
+  secret: string | Buffer,
+): { exported: number; downgradedFromV2: number; keptV1: number } {
+  const secretBuf = Buffer.from(secret);
+  if (secretBuf.length < 16) throw new Error("vault key must be at least 16 bytes");
+  const key = vaultKey(secretBuf);
+  const prepared: { row: VaultRawRow; v1Blob: Buffer; plaintext: string; wasV2: boolean }[] = [];
+  for (const row of sourceRows) {
+    const meta: VaultAuthMeta = { id: row.id, owner: row.owner, node: row.node, scope: row.scope, path: row.path };
+    const plaintext = openVault(key, row.id, row.blob, meta);
+    if (plaintext === undefined) {
+      throw new Error(`vault reverse migration: row ${row.id} cannot be decrypted with the supplied vault key`);
+    }
+    const wasV2 = vaultBlobVersion(row.blob) === 2;
+    const v1Blob = wasV2 ? sealVaultV1(key, row.id, plaintext) : Buffer.from(row.blob);
+    prepared.push({ row, v1Blob, plaintext, wasV2 });
+  }
+  const dest = new Vault({ file: destFile, secret: secretBuf });
+  let downgradedFromV2 = 0;
+  let keptV1 = 0;
+  try {
+    const db = (dest as unknown as { db: DatabaseSync }).db;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const insert = db.prepare(
+        "INSERT INTO entries (id, node, scope, path, fid, owner, remembered, created, last_used, blob) VALUES (?,?,?,?,?,?,?,?,?,?)",
+      );
+      for (const { row, v1Blob, wasV2 } of prepared) {
+        insert.run(row.id, row.node, row.scope, row.path, row.fid, row.owner, row.remembered ? 1 : 0, row.created, row.lastUsed, v1Blob);
+        if (wasV2) downgradedFromV2++;
+        else keptV1++;
+      }
+      db.exec("COMMIT");
+    } catch (e) {
+      db.exec("ROLLBACK");
+      throw e;
+    }
+    const written = dest.rows();
+    if (written.length !== prepared.length) {
+      throw new Error(`vault reverse migration: expected ${prepared.length} rows in output, found ${written.length}`);
+    }
+    const writtenById = new Map(written.map((r) => [r.id, r]));
+    for (const { row, plaintext } of prepared) {
+      const got = writtenById.get(row.id);
+      if (!got) throw new Error(`vault reverse migration: row ${row.id} missing from output`);
+      if (vaultBlobVersion(got.blob) !== 1) {
+        throw new Error(`vault reverse migration: row ${row.id} is not in v1 format`);
+      }
+      if (
+        got.node !== row.node ||
+        got.scope !== row.scope ||
+        got.path !== row.path ||
+        got.fid !== row.fid ||
+        got.owner !== row.owner ||
+        got.remembered !== row.remembered ||
+        got.created !== row.created ||
+        got.lastUsed !== row.lastUsed
+      ) {
+        throw new Error(`vault reverse migration: metadata mismatch for row ${row.id}`);
+      }
+      if (openVaultV1(key, got.id, got.blob) !== plaintext) {
+        throw new Error(`vault reverse migration: post-write v1 verification failed for row ${row.id}`);
+      }
+    }
+    return { exported: prepared.length, downgradedFromV2, keptV1 };
+  } finally {
+    dest.close();
   }
 }
 
@@ -349,11 +558,11 @@ export class Vault {
 
   /* ---------------------------------------------------------------- crypto */
 
-  private seal(id: string, password: string): Buffer {
-    return sealVault(this.key, id, password);
+  private seal(meta: VaultAuthMeta, password: string): Buffer {
+    return sealVaultV2(this.key, meta, password);
   }
-  private open(id: string, blob: Uint8Array): string | undefined {
-    return openVault(this.key, id, blob); // wrong key (rotated secret) or tampered row: treated as absent
+  private open(row: Pick<Row, "id" | "owner" | "node" | "scope" | "path">, blob: Uint8Array): string | undefined {
+    return openVault(this.key, row.id, blob, { id: row.id, owner: row.owner, node: row.node, scope: row.scope, path: row.path });
   }
 
   /* ---------------------------------------------------------------- expiry */
@@ -391,16 +600,16 @@ export class Vault {
     const pth = normPath(p);
     const t = this.now();
     const owner = o.owner ?? null;
-    const prev = this.db.prepare("SELECT id, blob FROM entries WHERE node = ? AND scope = ? AND path = ? AND owner IS ?").get(node, scope, pth, owner) as Pick<Row, "id" | "blob"> | undefined;
+    const prev = this.db.prepare("SELECT id, node, scope, path, owner, blob FROM entries WHERE node = ? AND scope = ? AND path = ? AND owner IS ?").get(node, scope, pth, owner) as Pick<Row, "id" | "node" | "scope" | "path" | "owner" | "blob"> | undefined;
     // A row this hub cannot decrypt may be a good row under another key: never replace it. Forget it first to start again.
-    if (prev && this.open(prev.id, prev.blob) === undefined) {
+    if (prev && this.open(prev, prev.blob) === undefined) {
       this.unreadable.note(prev.id);
       throw new VaultKeyMismatch(prev.id);
     }
     const id = prev?.id ?? randomUUID();
     const remembered = o.remember ? 1 : 0;
     const created = t; // typing a password again starts a fresh lifetime (and replaces a remembered one when Remember is off)
-    const blob = this.seal(id, password);
+    const blob = this.seal({ id, owner, node, scope, path: pth }, password);
     const fid = scope === "file" ? o.fid ?? null : null;
     // One statement, so a row another process added meanwhile is replaced, not a UNIQUE error. The id goes with the
     // blob (it is the blob's authenticated data); it changes only when such a row came in between.
@@ -428,7 +637,7 @@ export class Vault {
     let found: { row: Row; password: string } | undefined;
     const usable = (row: Row | undefined) => {
       if (!row || !this.alive(row)) return false;
-      const password = this.open(row.id, row.blob);
+      const password = this.open(row, row.blob);
       if (password === undefined) {
         this.unreadable.note(row.id);
         return false; // hidden, never deleted: the key may be the wrong one, and a row that fails here may be good
@@ -509,7 +718,7 @@ export class Vault {
     // A row this hub cannot decrypt is listed with `undecryptable`, so it can be seen and forgotten. The list never returns the plaintext.
     return (this.db.prepare(`SELECT * FROM entries WHERE 1${w} ORDER BY last_used DESC`).all(...a) as unknown as Row[]).filter((r) => this.alive(r)).map((r) => {
       const v = this.view(r);
-      if (this.open(r.id, r.blob) !== undefined) return v;
+      if (this.open(r, r.blob) !== undefined) return v;
       this.unreadable.note(r.id);
       return { ...v, undecryptable: true as const };
     });
@@ -562,5 +771,77 @@ export class Vault {
   forgetUnowned(): number {
     this.writing("forgetUnowned");
     return Number(this.db.prepare("DELETE FROM entries WHERE owner IS NULL").run().changes);
+  }
+
+  /**
+   * Re-seals every readable v1 row to v2 (authenticated metadata AAD) inside one transaction.
+   * Rows already at v2 are left untouched. Unreadable rows (e.g. encrypted under another key) are kept and counted as `skipped`.
+   */
+  upgradeToV2(): VaultUpgradeResult {
+    this.writing("upgradeToV2");
+    let upgraded = 0;
+    let alreadyV2 = 0;
+    let skipped = 0;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const rows = this.db.prepare("SELECT id, node, scope, path, owner, blob FROM entries").all() as unknown as Pick<Row, "id" | "node" | "scope" | "path" | "owner" | "blob">[];
+      const update = this.db.prepare("UPDATE entries SET blob = ? WHERE id = ? AND blob = ?");
+      for (const r of rows) {
+        if (vaultBlobVersion(r.blob) === 2) {
+          alreadyV2++;
+          continue;
+        }
+        const meta: VaultAuthMeta = { id: r.id, owner: r.owner, node: r.node, scope: r.scope, path: r.path };
+        const pw = openVaultV1(this.key, r.id, r.blob);
+        if (pw === undefined) {
+          skipped++;
+          continue;
+        }
+        const v2Blob = sealVaultV2(this.key, meta, pw);
+        update.run(v2Blob, r.id, r.blob);
+        upgraded++;
+      }
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+    return { upgraded, alreadyV2, skipped };
+  }
+
+  /**
+   * Re-seals every readable v2 row back to v1 (row id only as AAD) inside one transaction.
+   * Rows already at v1 are left untouched. Unreadable rows are kept and counted as `skipped`.
+   */
+  downgradeToV1(): VaultDowngradeResult {
+    this.writing("downgradeToV1");
+    let downgraded = 0;
+    let alreadyV1 = 0;
+    let skipped = 0;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const rows = this.db.prepare("SELECT id, node, scope, path, owner, blob FROM entries").all() as unknown as Pick<Row, "id" | "node" | "scope" | "path" | "owner" | "blob">[];
+      const update = this.db.prepare("UPDATE entries SET blob = ? WHERE id = ? AND blob = ?");
+      for (const r of rows) {
+        if (vaultBlobVersion(r.blob) === 1) {
+          alreadyV1++;
+          continue;
+        }
+        const meta: VaultAuthMeta = { id: r.id, owner: r.owner, node: r.node, scope: r.scope, path: r.path };
+        const pw = openVaultV2(this.key, meta, r.blob);
+        if (pw === undefined) {
+          skipped++;
+          continue;
+        }
+        const v1Blob = sealVaultV1(this.key, r.id, pw);
+        update.run(v1Blob, r.id, r.blob);
+        downgraded++;
+      }
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+    return { downgraded, alreadyV1, skipped };
   }
 }
