@@ -169,6 +169,18 @@ fn compare_returns_0_for_equal_and_2_with_exact_diffs() {
         .and_then(|()| fs::write(right_root.join("changed.txt"), b"longer-new"));
     assert!(setup.is_ok());
 
+    // Normalize mtime on same.txt so high-resolution filesystems (e.g. APFS) treat them as equal.
+    let fixed_mtime = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    for p in [left_root.join("same.txt"), right_root.join("same.txt")] {
+        let f = match fs::File::options().write(true).open(&p) {
+            Ok(f) => f,
+            Err(e) => panic!("open {}: {e}", p.display()),
+        };
+        if let Err(e) = f.set_modified(fixed_mtime) {
+            panic!("set_modified {}: {e}", p.display());
+        }
+    }
+
     let left_json = dir.path().join("left.json");
     let right_json = dir.path().join("right.json");
 
