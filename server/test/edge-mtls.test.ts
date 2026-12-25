@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { generateKeyPairSync, randomBytes, sign as cryptoSign, createPublicKey, type KeyObject } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
@@ -22,43 +22,155 @@ interface TestCertPair {
   key: string;
   certPem: Buffer;
   keyPem: Buffer;
+  keyObject: KeyObject;
+  subjectDer: Buffer;
+}
+
+// Minimal pure-Node ASN.1 DER helpers so tests run without an external `openssl` binary (e.g. Docker build stage).
+function derLen(len: number): Buffer {
+  if (len < 0x80) return Buffer.from([len]);
+  const bytes: number[] = [];
+  for (let n = len; n > 0; n >>= 8) bytes.unshift(n & 0xff);
+  return Buffer.from([0x80 | bytes.length, ...bytes]);
+}
+function derTag(tag: number, ...parts: Buffer[]): Buffer {
+  const body = Buffer.concat(parts);
+  return Buffer.concat([Buffer.from([tag]), derLen(body.length), body]);
+}
+const derSeq = (...p: Buffer[]) => derTag(0x30, ...p);
+const derSet = (...p: Buffer[]) => derTag(0x31, ...p);
+const derCtx = (n: number, ...p: Buffer[]) => derTag(0xa0 + n, ...p);
+const derOid = (oid: readonly number[]) => {
+  const out: number[] = [(oid[0] ?? 0) * 40 + (oid[1] ?? 0)];
+  for (let i = 2; i < oid.length; i++) {
+    let v = oid[i] ?? 0;
+    const tmp = [v & 0x7f];
+    while ((v >>= 7) > 0) tmp.unshift(0x80 | (v & 0x7f));
+    out.push(...tmp);
+  }
+  return derTag(0x06, Buffer.from(out));
+};
+const derBool = (v: boolean) => derTag(0x01, Buffer.from([v ? 0xff : 0x00]));
+const derInt = (bytes: Buffer) => {
+  const b = (bytes[0] ?? 0) & 0x80 ? Buffer.concat([Buffer.from([0]), bytes]) : bytes;
+  return derTag(0x02, b);
+};
+const derBitString = (bytes: Buffer) => derTag(0x03, Buffer.concat([Buffer.from([0]), bytes]));
+const derOctet = (bytes: Buffer) => derTag(0x04, bytes);
+const derUtf8 = (s: string) => derTag(0x0c, Buffer.from(s, "utf8"));
+const derGeneralizedTime = (d: Date) => {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const s = `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}Z`;
+  return derTag(0x18, Buffer.from(s, "ascii"));
+};
+const derCn = (cn: string) => derSeq(derSet(derSeq(derOid([2, 5, 4, 3]), derUtf8(cn))));
+const derExt = (oid: number[], value: Buffer, critical = false) =>
+  derSeq(derOid(oid), ...(critical ? [derBool(true)] : []), derOctet(value));
+const derPem = (label: string, der: Buffer) => {
+  const b64 = der.toString("base64").replace(/.{1,64}/g, "$&\n");
+  return Buffer.from(`-----BEGIN ${label}-----\n${b64}-----END ${label}-----\n`);
+};
+
+const OID_ECDSA_SHA256 = [1, 2, 840, 10045, 4, 3, 2];
+const OID_BASIC_CONSTRAINTS = [2, 5, 29, 19];
+const OID_KEY_USAGE = [2, 5, 29, 15];
+const OID_EXT_KEY_USAGE = [2, 5, 29, 37];
+const OID_SUBJECT_ALT_NAME = [2, 5, 29, 17];
+const OID_EKU_SERVER_AUTH = [1, 3, 6, 1, 5, 5, 7, 3, 1];
+const OID_EKU_CLIENT_AUTH = [1, 3, 6, 1, 5, 5, 7, 3, 2];
+
+function buildX509(
+  subjectCn: string,
+  issuerDer: Buffer,
+  issuerKey: KeyObject,
+  subjectKey: KeyObject,
+  extensions: Buffer[],
+): Buffer {
+  const serial = randomBytes(16);
+  serial[0] = (serial[0] ?? 0) & 0x7f;
+  if (serial[0] === 0) serial[0] = 1;
+  const now = Date.now();
+  const notBefore = new Date(now - 60 * 60 * 1000);
+  const notAfter = new Date(now + 2 * 24 * 60 * 60 * 1000);
+  const algId = derSeq(derOid(OID_ECDSA_SHA256));
+  const spki = createPublicKey(subjectKey).export({ type: "spki", format: "der" }) as Buffer;
+  const subjectDer = derCn(subjectCn);
+  const tbs = derSeq(
+    derCtx(0, derInt(Buffer.from([2]))), // v3
+    derInt(serial),
+    algId,
+    issuerDer,
+    derSeq(derGeneralizedTime(notBefore), derGeneralizedTime(notAfter)),
+    subjectDer,
+    spki,
+    derCtx(3, derSeq(...extensions)),
+  );
+  const sig = cryptoSign("sha256", tbs, issuerKey);
+  return derSeq(tbs, algId, derBitString(sig));
+}
+
+function encodeKeyUsage(bits: number[]): Buffer {
+  // DER BIT STRING with bit 0 at MSB of byte 0.
+  let val = 0;
+  let maxBit = 0;
+  for (const b of bits) {
+    val |= 1 << (7 - b);
+    if (b > maxBit) maxBit = b;
+  }
+  const unused = 7 - maxBit;
+  return derTag(0x03, Buffer.from([unused, val]));
+}
+
+function encodeSan(san: string): Buffer {
+  const entries: Buffer[] = [];
+  for (const raw of san.split(",")) {
+    const part = raw.trim();
+    if (part.startsWith("DNS:")) {
+      entries.push(derTag(0x82, Buffer.from(part.slice(4), "ascii")));
+    } else if (part.startsWith("IP:")) {
+      const octets = part.slice(3).split(".").map((x) => Number(x));
+      entries.push(derTag(0x87, Buffer.from(octets)));
+    } else if (part.startsWith("URI:")) {
+      entries.push(derTag(0x86, Buffer.from(part.slice(4), "ascii")));
+    }
+  }
+  return derSeq(...entries);
+}
+
+function writePair(dir: string, name: string, keyObject: KeyObject, certDer: Buffer, subjectDer: Buffer): TestCertPair {
+  const key = path.join(dir, `${name}.key`);
+  const cert = path.join(dir, `${name}.crt`);
+  const keyPem = Buffer.from(keyObject.export({ type: "pkcs8", format: "pem" }));
+  const certPem = derPem("CERTIFICATE", certDer);
+  fs.writeFileSync(key, keyPem);
+  fs.writeFileSync(cert, certPem);
+  return { cert, key, certPem, keyPem, keyObject, subjectDer };
 }
 
 function makeCa(dir: string, name: string): TestCertPair {
-  const key = path.join(dir, `${name}.key`);
-  const cert = path.join(dir, `${name}.crt`);
-  execFileSync("openssl", [
-    "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-    "-nodes", "-keyout", key, "-out", cert, "-days", "2",
-    "-subj", `/CN=${name}`,
-    "-addext", "basicConstraints=critical,CA:TRUE",
-    "-addext", "keyUsage=critical,keyCertSign,cRLSign",
-  ], { stdio: "ignore" });
-  return { cert, key, certPem: fs.readFileSync(cert), keyPem: fs.readFileSync(key) };
+  const { privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const subjectDer = derCn(name);
+  const certDer = buildX509(name, subjectDer, privateKey, privateKey, [
+    derExt(OID_BASIC_CONSTRAINTS, derSeq(derBool(true)), true),
+    derExt(OID_KEY_USAGE, encodeKeyUsage([5, 6]), true), // keyCertSign, cRLSign
+  ]);
+  return writePair(dir, name, privateKey, certDer, subjectDer);
 }
 
 function issueCert(dir: string, name: string, ca: TestCertPair, opts: { cn?: string; san?: string; eku?: string } = {}): TestCertPair {
-  const key = path.join(dir, `${name}.key`);
-  const csr = path.join(dir, `${name}.csr`);
-  const cert = path.join(dir, `${name}.crt`);
-  const ext = path.join(dir, `${name}.ext`);
   const cn = opts.cn ?? name;
-  const lines = [
-    "basicConstraints=CA:FALSE",
-    "keyUsage=critical,digitalSignature,keyEncipherment",
-    `extendedKeyUsage=${opts.eku ?? "serverAuth,clientAuth"}`,
+  const { privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const ekuNames = (opts.eku ?? "serverAuth,clientAuth").split(",").map((s) => s.trim());
+  const ekuOids = ekuNames.map((n) => (n === "serverAuth" ? derOid(OID_EKU_SERVER_AUTH) : derOid(OID_EKU_CLIENT_AUTH)));
+  const exts: Buffer[] = [
+    derExt(OID_BASIC_CONSTRAINTS, derSeq()),
+    derExt(OID_KEY_USAGE, encodeKeyUsage([0, 2]), true), // digitalSignature, keyEncipherment
+    derExt(OID_EXT_KEY_USAGE, derSeq(...ekuOids)),
   ];
-  if (opts.san) lines.push(`subjectAltName=${opts.san}`);
-  fs.writeFileSync(ext, lines.join("\n") + "\n");
-  execFileSync("openssl", [
-    "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-    "-nodes", "-keyout", key, "-out", csr, "-subj", `/CN=${cn}`,
-  ], { stdio: "ignore" });
-  execFileSync("openssl", [
-    "x509", "-req", "-in", csr, "-CA", ca.cert, "-CAkey", ca.key,
-    "-CAcreateserial", "-out", cert, "-days", "2", "-extfile", ext,
-  ], { stdio: "ignore" });
-  return { cert, key, certPem: fs.readFileSync(cert), keyPem: fs.readFileSync(key) };
+  if (opts.san) exts.push(derExt(OID_SUBJECT_ALT_NAME, encodeSan(opts.san)));
+  const subjectDer = derCn(cn);
+  const certDer = buildX509(cn, ca.subjectDer, ca.keyObject, privateKey, exts);
+  return writePair(dir, name, privateKey, certDer, subjectDer);
 }
 
 function makeTempDir(prefix: string): string {
