@@ -63,6 +63,19 @@
 {{- end }}
 {{- include "filedeck.mcpGrantChecks" . }}
 {{- end }}
+{{- $edgeMtls := default dict .Values.hub.edgeMtls }}
+{{- if $edgeMtls.enabled }}
+{{- $edgeMtlsPort := int $edgeMtls.port }}
+{{- if or (lt $edgeMtlsPort 1024) (gt $edgeMtlsPort 65535) (eq $edgeMtlsPort (int .Values.port)) (eq $edgeMtlsPort $metricsPort) (and $mcp.enabled (eq $edgeMtlsPort (int $mcp.port))) }}
+{{- fail "hub.edgeMtls.port must be between 1024 and 65535 and differ from port, hub.metricsPort and hub.mcp.port" }}
+{{- end }}
+{{- if not (and $edgeMtls.tls $edgeMtls.tls.secretName) }}
+{{- fail "hub.edgeMtls.tls.secretName is required when hub.edgeMtls.enabled is true" }}
+{{- end }}
+{{- if not (and $edgeMtls.clientCa $edgeMtls.clientCa.secretName) }}
+{{- fail "hub.edgeMtls.clientCa.secretName is required when hub.edgeMtls.enabled is true" }}
+{{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -212,6 +225,25 @@ spec:
             {{- with $mcp.account }}
             - name: FILEDECK_MCP_ACCOUNT
               value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if $edgeMtls.enabled }}
+            # Mutual TLS edge listener: forwarded client headers are trusted only on this listener.
+            - name: FILEDECK_EDGE_MTLS_PORT
+              value: {{ $edgeMtls.port | quote }}
+            - name: FILEDECK_EDGE_MTLS_TLS_CERT
+              value: /var/run/filedeck/edge-mtls-tls/tls.crt
+            - name: FILEDECK_EDGE_MTLS_TLS_KEY
+              value: /var/run/filedeck/edge-mtls-tls/tls.key
+            - name: FILEDECK_EDGE_MTLS_CLIENT_CA
+              value: /var/run/filedeck/edge-mtls-ca/{{ $edgeMtls.clientCa.key | default "ca.crt" }}
+            - name: FILEDECK_EDGE_MTLS_TRUSTED_PROXIES
+              value: {{ $edgeMtls.trustedProxies | default 1 | quote }}
+            - name: FILEDECK_EDGE_MTLS_POLL_MS
+              value: {{ $edgeMtls.pollMs | default 30000 | quote }}
+            {{- with $edgeMtls.allowedClients }}
+            - name: FILEDECK_EDGE_MTLS_ALLOWED_CLIENTS
+              value: {{ join "," . | quote }}
             {{- end }}
             {{- end }}
             {{- if .Values.auth.enabled }}
@@ -398,6 +430,10 @@ spec:
             - name: mcp
               containerPort: {{ $mcp.port }}
             {{- end }}
+            {{- if $edgeMtls.enabled }}
+            - name: edge-mtls
+              containerPort: {{ $edgeMtls.port }}
+            {{- end }}
           # With the MCP server on, readiness and liveness use its listener. /mcp/readyz asks the hub's own /readyz on loopback and /mcp/healthz its /healthz,
           # so one probe covers both listeners, and /mcp/readyz fails from the first moment of a drain.
           # Readiness is a real warm check (/readyz): the page shell renders and the vault answers a read; it is 503 from the start of a drain. Liveness
@@ -470,6 +506,14 @@ spec:
               mountPath: /var/run/filedeck/mcp/{{ .id }}
               readOnly: true
             {{- end }}
+            {{- end }}
+            {{- if $edgeMtls.enabled }}
+            - name: edge-mtls-tls
+              mountPath: /var/run/filedeck/edge-mtls-tls
+              readOnly: true
+            - name: edge-mtls-ca
+              mountPath: /var/run/filedeck/edge-mtls-ca
+              readOnly: true
             {{- end }}
             {{- if $postgres }}
             - name: postgres
@@ -644,6 +688,19 @@ spec:
                 path: token
         {{- end }}
         {{- end }}
+        {{- if $edgeMtls.enabled }}
+        - name: edge-mtls-tls
+          secret:
+            secretName: {{ $edgeMtls.tls.secretName }}
+            defaultMode: 0440
+        - name: edge-mtls-ca
+          secret:
+            secretName: {{ $edgeMtls.clientCa.secretName }}
+            defaultMode: 0440
+            items:
+              - key: {{ $edgeMtls.clientCa.key | default "ca.crt" }}
+                path: {{ $edgeMtls.clientCa.key | default "ca.crt" }}
+        {{- end }}
         {{- if $postgres }}
         - name: postgres
           projected:
@@ -722,4 +779,10 @@ spec:
     - name: mcp
       port: {{ $mcp.port }}
       targetPort: mcp
+    {{- end }}
+    {{- if $edgeMtls.enabled }}
+    # Mutual TLS edge listener for Envoy Gateway ingress (forwarded headers trusted only on this port).
+    - name: edge-mtls
+      port: {{ $edgeMtls.port }}
+      targetPort: edge-mtls
     {{- end }}

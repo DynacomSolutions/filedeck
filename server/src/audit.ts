@@ -119,9 +119,10 @@ export function adminBody(v: unknown): Record<string, unknown> | undefined {
  * is believed only to that depth; with none, a client that talks to the process directly cannot choose the address that is
  * recorded (or used as a key) by sending a header of its own. The count reaches `clientOf` through the context (`trustProxies`).
  */
-export const trustProxies = (hops: number): MiddlewareHandler => {
+export const trustProxies = (hops: number | ((c: import("hono").Context) => number)): MiddlewareHandler => {
   const mw: MiddlewareHandler = async (c, next) => {
-    c.set("trustedProxies" as never, hops as never);
+    const resolved = typeof hops === "function" ? hops(c) : hops;
+    c.set("trustedProxies" as never, resolved as never);
     await next();
   };
   Object.defineProperty(mw, "name", { value: "trustProxies" }); // (a stable name: a test checks the hub's mount order)

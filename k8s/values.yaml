@@ -189,6 +189,28 @@ hub:
   # means the hub uses the connection's own address and ignores the header, so a client talking to the hub directly cannot
   # choose the address recorded in the audit log or used for the per-client search limit. Set it to the real number.
   trustedProxies: 0
+  # Optional mutual TLS (mTLS) HTTPS listener for edge ingress (Envoy Gateway).
+  # When enabled, forwarded client headers (X-Forwarded-For, X-Forwarded-Proto, X-Forwarded-Host)
+  # are trusted ONLY on connections that present a verified client certificate on this listener.
+  # Plain HTTP port 8080 ignores forwarded headers and remains available for in-cluster probes and `filedeck du`.
+  edgeMtls:
+    enabled: false
+    port: 8443
+    # Secret containing server tls.crt and tls.key (kubernetes.io/tls).
+    tls:
+      secretName: ""
+    # Secret holding the edge client CA bundle used to verify client certificates.
+    clientCa:
+      secretName: ""
+      key: ca.crt
+    # Optional allowlist of client certificate Common Names (CN) or SAN entries (DNS:/URI:/IP: or bare name).
+    allowedClients: []
+    # Number of trusted reverse proxies behind the mTLS edge listener for X-Forwarded-For.
+    trustedProxies: 1
+    # Periodic poll interval (ms) for cert/key/CA reload fallback (0 disables polling; fs.watch + SIGHUP stay active).
+    pollMs: 30000
+    # Optional NetworkPolicy peers allowed to reach the edge-mtls port. When empty, hub.networkPolicy.from is used.
+    allowFrom: []
   # Envoy Gateway policy for two or more hub replicas.
   gateway:
     affinityCookieName: __Host-filedeck-affinity

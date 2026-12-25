@@ -72,14 +72,21 @@ export function matchesHostList(host: string, list: readonly string[]): boolean 
  * known (X-Forwarded-Proto, the ports in Host and X-Forwarded-Host); a listed entry that names a port accepts that
  * port only; an entry without one accepts only the request's own port, or the default ports when none is known.
  */
+function trustsForwarded(c: import("hono").Context): boolean {
+  const hops = (c as { get(k: string): unknown }).get("trustedProxies");
+  // Undefined means the middleware was not mounted (unit tests calling requestGuard directly).
+  return hops === undefined ? true : Number(hops) > 0;
+}
+
 function originListed(c: import("hono").Context, u: URL, allowed: readonly string[]): boolean {
   const scheme = u.protocol.slice(0, -1);
   const port = u.port || DEFAULT_PORT[scheme] || "";
-  const xfp = c.req.header("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase();
+  const trust = trustsForwarded(c);
+  const xfp = trust ? c.req.header("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase() : undefined;
   if (xfp && xfp !== scheme) return false;
   const own = new Set<string>();
   const hostPort = splitHost(c.req.header("host") ?? "").port;
-  const fwdPort = splitHost(c.req.header("x-forwarded-host")?.split(",")[0] ?? "").port;
+  const fwdPort = trust ? splitHost(c.req.header("x-forwarded-host")?.split(",")[0] ?? "").port : undefined;
   for (const p of [hostPort, fwdPort, xfp ? DEFAULT_PORT[xfp] : undefined]) if (p) own.add(p);
   if (own.size === 0) own.add("80").add("443");
   const name = u.hostname.toLowerCase();
@@ -108,7 +115,7 @@ function crossSite(c: import("hono").Context, allowed: readonly string[]): boole
   const oh = u.host.toLowerCase();
   const host = (c.req.header("host") ?? new URL(c.req.url).host).toLowerCase();
   if (oh === host) return false;
-  const fwd = c.req.header("x-forwarded-host")?.split(",")[0]?.trim().toLowerCase();
+  const fwd = trustsForwarded(c) ? c.req.header("x-forwarded-host")?.split(",")[0]?.trim().toLowerCase() : undefined;
   if (fwd && oh === fwd) return false;
   return !originListed(c, u, allowed);
 }

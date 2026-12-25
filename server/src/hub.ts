@@ -88,6 +88,7 @@ import { PushStore } from "./push/store.ts";
 import { registerPush } from "./push/routes.ts";
 import { PushWatch, type SourcedJob } from "./push/watch.ts";
 import { AccountCalls, closableBody, cuttableResponse, cuttableTarget, type AccountCall } from "./auth/account-calls.ts";
+import { startEdgeMtlsListener, type EdgeMtlsConfig, type EdgeMtlsHandle, type EdgeMtlsTracker } from "./edge-mtls.ts";
 
 /** The sign-in state of a hub with auth on (tests reach it as `app.auth`). */
 export interface HubAuth {
@@ -210,6 +211,29 @@ export function tailnetListener(app: { fetch: (req: Request, env?: unknown) => R
 }
 
 /**
+ * The mTLS edge listener (FILEDECK_EDGE_MTLS_PORT): a separate HTTPS listener for edge ingress (Envoy Gateway) that requires and verifies
+ * a client certificate signed by `cfg.edgeMtlsClientCa`, and marks each authorized socket so forwarded client headers are trusted ONLY there.
+ */
+export function edgeMtlsListener(
+  app: { fetch: (req: Request, env?: unknown) => Response | Promise<Response>; edgeMtls?: EdgeMtlsTracker },
+  cfg: Config,
+  opts?: { log?: (msg: string) => void; bind?: boolean },
+): EdgeMtlsHandle | undefined {
+  if (cfg.edgeMtlsPort === undefined || !cfg.edgeMtlsTlsCert || !cfg.edgeMtlsTlsKey || !cfg.edgeMtlsClientCa || !app.edgeMtls) return undefined;
+  const edgeCfg: EdgeMtlsConfig = {
+    host: cfg.edgeMtlsHost ?? cfg.host,
+    port: cfg.edgeMtlsPort,
+    cert: cfg.edgeMtlsTlsCert,
+    key: cfg.edgeMtlsTlsKey,
+    clientCa: cfg.edgeMtlsClientCa,
+    allowedClients: cfg.edgeMtlsAllowedClients,
+    trustedProxies: cfg.edgeMtlsTrustedProxies,
+    pollMs: cfg.edgeMtlsPollMs,
+  };
+  return startEdgeMtlsListener(app, edgeCfg, app.edgeMtls, opts);
+}
+
+/**
  * The binding of a Tailscale session, asked again before a push goes to one of its subscriptions (the app may be closed, so no request
  * checks it). Socket source: whois for the address the session signed in from, through the cache of `TailnetSource`, with the gate's own
  * `tailnetBinding`. A session that does not hold (another login or device, a tag or link removed) or an address the tailnet no longer
@@ -262,8 +286,12 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   const pgDb: PostgresDatabase | undefined = pgConnection ? createPostgresDatabase(pgConnection, { queryTimeoutMs: HUB_QUERY_MS }) : undefined;
   let pgFenced = false;
   const pgGate: WriteGate = { allowsWrites: () => !pgFenced };
-  const app = new Hono() as Hono & { close(): Promise<void>; fenceWrites(): void; vault: Vault; vaultSwitch?: VaultSwitch; leave(): Promise<void>; endStreams(): void; drainStreams(deadline: Promise<void>): Promise<DrainResult>; auth?: HubAuth; streams?: LiveStreams; systemAuth?: AgentSystemAuth; presence?: SysPresence; nodeTargets: ReadonlyMap<string, Target>; accountChanged(before: Identity): Promise<void>; accountCalls: AccountCalls; hubStoreKind: "sqlite" | "postgres" };
+  const app = new Hono() as Hono & { close(): Promise<void>; fenceWrites(): void; vault: Vault; vaultSwitch?: VaultSwitch; leave(): Promise<void>; endStreams(): void; drainStreams(deadline: Promise<void>): Promise<DrainResult>; auth?: HubAuth; edgeMtls?: EdgeMtlsTracker; streams?: LiveStreams; systemAuth?: AgentSystemAuth; presence?: SysPresence; nodeTargets: ReadonlyMap<string, Target>; accountChanged(before: Identity): Promise<void>; accountCalls: AccountCalls; hubStoreKind: "sqlite" | "postgres" };
   app.hubStoreKind = pgDb ? "postgres" : "sqlite";
+  const edgeMtls: EdgeMtlsTracker | undefined = cfg.edgeMtlsPort !== undefined
+    ? { sockets: new WeakSet<object>(), trustedProxies: cfg.edgeMtlsTrustedProxies }
+    : undefined;
+  app.edgeMtls = edgeMtls;
   const longStreams = new StreamDrain(cfg.hubHaDrain);
   if (cfg.hubHaDrain) app.use("*", longStreams.admit);
   const writable = () => pgDb ? pgGate.allowsWrites() : (!access || (!access.readOnly && access.admission.allowsWrites()));
@@ -319,7 +347,14 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
       return c.json({ error: "unknown host" }, 421);
     });
   }
-  app.use("*", trustProxies(cfg.trustedProxies));
+  app.use("*", trustProxies(edgeMtls
+    ? (c) => {
+        const socket = (c.env as { incoming?: { socket?: object } } | undefined)?.incoming?.socket;
+        const trusted = Boolean(socket && edgeMtls.sockets.has(socket));
+        if (!trusted) c.set("untrustedEdgeSocket" as never, true as never);
+        return trusted ? edgeMtls.trustedProxies : 0;
+      }
+    : cfg.trustedProxies));
   // Sign-in on: the tailnet identity is read once (auth/tailnet.ts), and then the Tailscale Serve headers are removed, so no route, agent
   // or network source ever sees one. Both come before anything that reads the body or the signal: either makes the node server build its
   // full Request, which would keep a copy of the headers.

@@ -39,6 +39,20 @@ export interface Config {
   mcpAllowedHosts: string[];
   /** hub: most open MCP sessions of one grant (FILEDECK_MCP_SESSIONS_PER_GRANT); at the limit the session of the grant with the oldest last request ends */
   mcpSessionsPerGrant: number;
+  /** hub: port of the mutual TLS edge listener (FILEDECK_EDGE_MTLS_PORT); unset = disabled */
+  edgeMtlsPort?: number;
+  /** hub: bind address of the mutual TLS edge listener (FILEDECK_EDGE_MTLS_HOST); defaults to `host` */
+  edgeMtlsHost?: string;
+  /** hub: server certificate, private key and client CA bundle (PEM files) for the mTLS edge listener */
+  edgeMtlsTlsCert?: string;
+  edgeMtlsTlsKey?: string;
+  edgeMtlsClientCa?: string;
+  /** hub: optional allowlist of client certificate CN or SAN entries for the mTLS edge listener (FILEDECK_EDGE_MTLS_ALLOWED_CLIENTS) */
+  edgeMtlsAllowedClients: string[];
+  /** hub: trusted reverse proxy hops for X-Forwarded-For on the mTLS edge listener (FILEDECK_EDGE_MTLS_TRUSTED_PROXIES, default 1) */
+  edgeMtlsTrustedProxies: number;
+  /** hub: optional periodic poll interval (ms) for reloading mTLS cert/key/CA (FILEDECK_EDGE_MTLS_POLL_MS, 0 = disabled, default 30000) */
+  edgeMtlsPollMs: number;
   root: string;
   node: string;
   procMounts: string;
@@ -494,6 +508,24 @@ export function loadConfig(env = process.env): Config {
   if (!Number.isInteger(mcpPollMs) || mcpPollMs < 1000 || mcpPollMs > 600_000) throw new Error("FILEDECK_MCP_POLL_MS must be between 1000 and 600000");
   const mcpSessionsPerGrant = Number(env.FILEDECK_MCP_SESSIONS_PER_GRANT ?? 32);
   if (!Number.isInteger(mcpSessionsPerGrant) || mcpSessionsPerGrant < 1 || mcpSessionsPerGrant > 256) throw new Error("FILEDECK_MCP_SESSIONS_PER_GRANT must be between 1 and 256");
+  const edgeMtlsPort = mode === "hub" && env.FILEDECK_EDGE_MTLS_PORT ? Number(env.FILEDECK_EDGE_MTLS_PORT) : undefined;
+  if (edgeMtlsPort !== undefined && (!Number.isInteger(edgeMtlsPort) || edgeMtlsPort < 1024 || edgeMtlsPort > 65535 || edgeMtlsPort === port || edgeMtlsPort === hubMetricsPort || edgeMtlsPort === mcpPort)) {
+    throw new Error("FILEDECK_EDGE_MTLS_PORT must be between 1024 and 65535 and differ from PORT, FILEDECK_HUB_METRICS_PORT and FILEDECK_MCP_PORT");
+  }
+  const edgeMtlsTlsCert = mode === "hub" ? env.FILEDECK_EDGE_MTLS_TLS_CERT || undefined : undefined;
+  const edgeMtlsTlsKey = mode === "hub" ? env.FILEDECK_EDGE_MTLS_TLS_KEY || undefined : undefined;
+  const edgeMtlsClientCa = mode === "hub" ? env.FILEDECK_EDGE_MTLS_CLIENT_CA || undefined : undefined;
+  if (edgeMtlsPort !== undefined && (!edgeMtlsTlsCert || !edgeMtlsTlsKey || !edgeMtlsClientCa)) {
+    throw new Error("FILEDECK_EDGE_MTLS_PORT requires FILEDECK_EDGE_MTLS_TLS_CERT, FILEDECK_EDGE_MTLS_TLS_KEY and FILEDECK_EDGE_MTLS_CLIENT_CA");
+  }
+  const edgeMtlsPollMs = env.FILEDECK_EDGE_MTLS_POLL_MS !== undefined && env.FILEDECK_EDGE_MTLS_POLL_MS !== "" ? Number(env.FILEDECK_EDGE_MTLS_POLL_MS) : 30_000;
+  if (!Number.isInteger(edgeMtlsPollMs) || edgeMtlsPollMs < 0 || edgeMtlsPollMs > 600_000) {
+    throw new Error("FILEDECK_EDGE_MTLS_POLL_MS must be an integer between 0 and 600000");
+  }
+  const trustedProxies = Math.max(0, Math.min(8, Math.floor(Number(env.FILEDECK_TRUSTED_PROXIES ?? 0)) || 0));
+  const edgeMtlsTrustedProxies = env.FILEDECK_EDGE_MTLS_TRUSTED_PROXIES !== undefined && env.FILEDECK_EDGE_MTLS_TRUSTED_PROXIES !== ""
+    ? Math.max(1, Math.min(8, Math.floor(Number(env.FILEDECK_EDGE_MTLS_TRUSTED_PROXIES)) || 1))
+    : (trustedProxies > 0 ? trustedProxies : 1);
   return {
     mode,
     hubHaDrain: mode === "hub" && env.FILEDECK_HUB_HA_DRAIN === "1",
@@ -508,6 +540,14 @@ export function loadConfig(env = process.env): Config {
     mcpTlsKey: mode === "hub" ? env.FILEDECK_MCP_TLS_KEY || undefined : undefined,
     mcpAllowPlaintext: mode === "hub" && env.FILEDECK_MCP_ALLOW_PLAINTEXT === "1",
     mcpAccount: env.FILEDECK_MCP_ACCOUNT || undefined,
+    edgeMtlsPort,
+    edgeMtlsHost: mode === "hub" ? env.FILEDECK_EDGE_MTLS_HOST || undefined : undefined,
+    edgeMtlsTlsCert,
+    edgeMtlsTlsKey,
+    edgeMtlsClientCa,
+    edgeMtlsAllowedClients: mode === "hub" ? (env.FILEDECK_EDGE_MTLS_ALLOWED_CLIENTS ?? "").split(",").map((s) => s.trim()).filter(Boolean) : [],
+    edgeMtlsTrustedProxies,
+    edgeMtlsPollMs,
     mcpPollMs,
     mcpAllowedHosts: (env.FILEDECK_MCP_ALLOWED_HOSTS ?? "").split(",").map((h) => h.trim().toLowerCase()).filter(Boolean),
     mcpSessionsPerGrant,
@@ -667,6 +707,14 @@ export function workerConfig(cfg: Config, dirs: { thumbs: string; index: string 
     mcpAllowPlaintext: false,
     mcpAccount: undefined,
     mcpAllowedHosts: [],
+    edgeMtlsPort: undefined,
+    edgeMtlsHost: undefined,
+    edgeMtlsTlsCert: undefined,
+    edgeMtlsTlsKey: undefined,
+    edgeMtlsClientCa: undefined,
+    edgeMtlsAllowedClients: [],
+    edgeMtlsTrustedProxies: 1,
+    edgeMtlsPollMs: 0,
     eventsSocket: "",
     vaultKey: undefined,
     bootstrapAdminFile: undefined,
