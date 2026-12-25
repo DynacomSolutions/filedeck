@@ -39,7 +39,7 @@ export function makeHubCaller(o: HubCallerOptions): HubCaller {
     const name = o.account;
     if (!name) return { error: "sign-in is on: name an account on the grant, or set FILEDECK_MCP_ACCOUNT" };
     if (name === "root") return { error: "the account may not be root" };
-    return identityFor(o.cfg, o.accounts, name);
+    return identityFor(o.cfg, o.accounts, name) as Identity;
   };
   const send = async (path: string, accept: string, signal: AbortSignal | undefined): Promise<Response> => {
     const id = identity();

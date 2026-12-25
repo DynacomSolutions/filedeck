@@ -5,10 +5,12 @@ import { getConnInfo } from "@hono/node-server/conninfo";
 import type { Config } from "../config.ts";
 import { clientOf, markSessionEnded, setAuditTailnet, type AuditTailnet } from "../audit.ts";
 import type { Identity } from "./identity.ts";
-import { checkPassword, type Accounts, type AuthDb } from "./store.ts";
+import { checkPassword, type AccountRecord, type Accounts } from "./store.ts";
 import { sessionKey, type SessionRecord, type Sessions, type SignInHow } from "./sessions.ts";
 import { tailnetOf, type TailnetAnswer, type TailnetSource } from "./tailnet.ts";
-import { resolve, type TailnetLinks } from "./tailnet-links.ts";
+import { resolve, resolveAsync, type AccountKind, type TailnetLinks } from "./tailnet-links.ts";
+import type { Awaitable } from "../hub-store/index.ts";
+import type { SignInProof } from "../hub-store/auth.ts";
 import {
   deriveHandoffKey,
   HandoffNonces,
@@ -19,7 +21,7 @@ import {
   verifyHandoffToken,
 } from "./tailnet-handoff.ts";
 import { loginMessage, parsePublicKey, verifyLogin, type Challenges } from "./sshkey.ts";
-import { RateWindow, addressKey, plainAddress, type LoginLimiter } from "./limiter.ts";
+import { RateWindow, addressKey, plainAddress, type LoginLimiter, type NameFamily } from "./limiter.ts";
 import { currentUser, runAs } from "./context.ts";
 
 /**
@@ -78,16 +80,39 @@ const NO_IDENTITY: TailnetAnswer = { none: true };
 
 export interface AuthDeps {
   cfg: Config;
-  db: AuthDb;
-  accounts: Accounts;
-  sessions: Sessions;
-  challenges: Challenges;
-  limiter: LoginLimiter;
+  db: { hubId: string | (() => Awaitable<string>); optionalWrite(run: () => void | Promise<void>): void };
+  accounts: {
+    get(name: string): Awaitable<AccountRecord | undefined>;
+    keys(name: string): Awaitable<string[]>;
+    identity(kind: "virt", name: string): Awaitable<Identity | undefined>;
+    epochOf(kind: AccountKind, name: string): Awaitable<number>;
+  };
+  sessions: {
+    create?(kind: AccountKind, name: string, address?: string, how?: SignInHow): string;
+    issue?(proof: SignInProof, address?: string, how?: SignInHow): Promise<string | undefined>;
+    lookup(raw: string, opts?: { touch?: boolean }): Awaitable<SessionRecord | undefined>;
+    touch(raw: string): Awaitable<boolean | void>;
+    destroy(raw: string): Awaitable<void>;
+    keyOf(raw: string): string;
+    lastAsRootUntil?(name: string): Awaitable<number | undefined>;
+    setAsRoot(raw: string, until: number | null): Awaitable<boolean | void>;
+  };
+  challenges: {
+    issue(name: string, address: string): Awaitable<Buffer>;
+    take(name: string, challenge: Buffer): Awaitable<boolean>;
+  };
+  limiter: {
+    check(name: string, ip: string, family?: "name" | "tailnet"): Awaitable<{ ok: true } | { ok: false; retryAfterMs: number }>;
+    reserve(name: string, ip: string, family?: "name" | "tailnet"): Awaitable<{ succeed(): Awaitable<void> } | { ok: true; succeed(): Awaitable<void> } | { ok: false; retryAfterMs: number }>;
+    takeChallenge?(subject: string): Awaitable<{ ok: true } | { ok: false; retryAfterMs: number }>;
+  };
   system: SystemAuth;
   /** The tailnet identity source (auth/tailnet.ts); the hub reads each request's identity with `readTailnet` before the gate. */
   tailnet?: TailnetSource;
   /** The tailnet links (auth/tailnet-links.ts). Without them nobody signs in with Tailscale. */
-  links?: TailnetLinks;
+  links?: { owner(subject: string): Awaitable<{ kind: AccountKind; name: string } | undefined> };
+  /** Single-use handoff nonce store override (Postgres mode). */
+  handoffNonces?: { consume(jti: string, expiresAt: number): Awaitable<boolean> };
   /** clock for the challenge limit (tests) */
   now?: () => number;
   /**
@@ -120,7 +145,10 @@ export const markArrival = (): MiddlewareHandler => async (c, next) => {
 };
 
 /** The identity the API token acts as (FILEDECK_API_TOKEN_ACCOUNT), or why there is none. */
-export function tokenIdentity(cfg: Config, accounts: Accounts): Identity | { error: string } {
+export function tokenIdentity(
+  cfg: Config,
+  accounts: { identity(kind: "virt", name: string): Awaitable<Identity | undefined>; epochOf(kind: AccountKind, name: string): Awaitable<number> },
+): Awaitable<Identity | { error: string }> {
   const name = cfg.apiTokenAccount;
   if (!name) return { error: "FILEDECK_API_TOKEN_ACCOUNT is not set" };
   if (name === "root") return { error: "FILEDECK_API_TOKEN_ACCOUNT may not be root" };
@@ -128,12 +156,24 @@ export function tokenIdentity(cfg: Config, accounts: Accounts): Identity | { err
 }
 
 /** The identity of an account: a virtual account if one has the name, else the system user. */
-export function identityFor(cfg: Config, accounts: Accounts, name: string): Identity {
-  return accounts.identity("virt", name) ?? sysIdentity(cfg, accounts, name);
+export function identityFor(
+  cfg: Config,
+  accounts: { identity(kind: "virt", name: string): Awaitable<Identity | undefined>; epochOf(kind: AccountKind, name: string): Awaitable<number> },
+  name: string,
+): Awaitable<Identity> {
+  const virt = accounts.identity("virt", name);
+  if (virt instanceof Promise) return virt.then(async (v) => v ?? (await sysIdentity(cfg, accounts, name)));
+  return virt ?? sysIdentity(cfg, accounts, name);
 }
 
-function sysIdentity(cfg: Config, accounts: Accounts, name: string): Identity {
-  return { kind: "sys", name, admin: cfg.admins.includes(name), epoch: accounts.epochOf("sys", name) };
+function sysIdentity(
+  cfg: Config,
+  accounts: { epochOf(kind: AccountKind, name: string): Awaitable<number> },
+  name: string,
+): Awaitable<Identity> {
+  const epoch = accounts.epochOf("sys", name);
+  if (epoch instanceof Promise) return epoch.then((e) => ({ kind: "sys", name, admin: cfg.admins.includes(name), epoch: e }));
+  return { kind: "sys", name, admin: cfg.admins.includes(name), epoch };
 }
 
 const str = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
@@ -183,6 +223,24 @@ export function tailnetBinding(a: TailnetAnswer, s: SessionRecord, links: Pick<T
   return same ? "ok" : { reason: "changed" };
 }
 
+export async function tailnetBindingAsync(
+  a: TailnetAnswer,
+  s: SessionRecord,
+  links: { owner(subject: string): Awaitable<{ kind: AccountKind; name: string } | undefined> } | undefined,
+): Promise<"ok" | "unavailable" | "none" | { reason: string }> {
+  if ("unavailable" in a) return "unavailable";
+  if ("none" in a) return a.node !== undefined && s.tailnetNode !== undefined && a.node.stableId === s.tailnetNode ? { reason: "unlinked" } : "none";
+  const r = links ? await resolveAsync(a, links) : ({ ok: false, reason: "unlinked" } as const);
+  if (!r.ok) return { reason: r.reason };
+  const same =
+    r.kind === s.kind &&
+    r.name === s.name &&
+    r.subject === s.tailnetSubject &&
+    a.login === s.tailnetLogin &&
+    (s.tailnetNode === undefined || a.node?.stableId === s.tailnetNode);
+  return same ? "ok" : { reason: "changed" };
+}
+
 /** A change feed opened through the hub (`GET /api/nodes/<node>/api/events`): opening one is not counted as use of the session. */
 const isFeedOpen = (m: string, p: string) => m === "GET" && /^\/api\/(?:nodes\/[^/]+|dot-nodes\/@\.{1,2})\/api\/events$/.test(p);
 
@@ -197,7 +255,8 @@ export function registerAuth(app: Hono, deps: AuthDeps): void {
 
   const challengeLimit = new RateWindow(CHALLENGES_PER_MINUTE, 60_000, deps.now);
   const now = deps.now ?? Date.now;
-  const handoffNonces = new HandoffNonces(deps.db, now);
+  const hubIdOf = async () => (typeof deps.db.hubId === "function" ? await deps.db.hubId() : deps.db.hubId);
+  const handoffNonces = deps.handoffNonces ?? new HandoffNonces(deps.db as unknown as import("./store.ts").AuthDb, now);
   const handoffKey = () => {
     const secret = cfg.tailscaleHandoffSecret || cfg.agentToken;
     return secret ? deriveHandoffKey(secret) : undefined;
@@ -219,7 +278,7 @@ export function registerAuth(app: Hono, deps: AuthDeps): void {
   const tailnetMode = deps.tailnet?.mode ?? null;
   const sourcePart = (): Pick<AuditTailnet, "source"> => (tailnetMode ? { source: tailnetMode } : {});
 
-  const binding = async (c: Context, s: SessionRecord) => tailnetBinding((await tailnetOf(c)) ?? NO_IDENTITY, s, deps.links);
+  const binding = async (c: Context, s: SessionRecord) => tailnetBindingAsync((await tailnetOf(c)) ?? NO_IDENTITY, s, deps.links);
 
   /**
    * The identity of the session cookie; `unavailable` for a Tailscale session whose identity source cannot answer now (the session is
@@ -229,7 +288,7 @@ export function registerAuth(app: Hono, deps: AuthDeps): void {
     const raw = getCookie(c, COOKIE);
     if (!raw) return undefined;
     // (last_used is written only once the request is admitted below)
-    const s = sessions.lookup(raw, { touch: false });
+    const s = await sessions.lookup(raw, { touch: false });
     if (!s) return undefined;
     if (s.method === "tailscale") {
       if (s.tailnetSource === "handoff") {
@@ -237,7 +296,7 @@ export function registerAuth(app: Hono, deps: AuthDeps): void {
         // Still verify that the linked subject remains bound to this account so revoking the link ends the session immediately.
         const part: AuditTailnet = { ...(s.tailnetSubject !== undefined ? { subject: s.tailnetSubject } : {}), source: "handoff" };
         if (s.tailnetSubject !== undefined) {
-          const owner = deps.links?.owner(s.tailnetSubject);
+          const owner = await deps.links?.owner(s.tailnetSubject);
           if (!owner || owner.kind !== s.kind || owner.name !== s.name) {
             deps.db.optionalWrite(() => sessions.destroy(raw));
             setAuditTailnet(c, { ...part, reason: "unlinked" });
@@ -262,15 +321,15 @@ export function registerAuth(app: Hono, deps: AuthDeps): void {
         setAuditTailnet(c, part);
       }
     }
-    const id0 = s.kind === "virt" ? accounts.identity("virt", s.name) : undefined;
+    const id0 = s.kind === "virt" ? await accounts.identity("virt", s.name) : undefined;
     if (s.kind === "virt" && !id0) return undefined;
     // Only what a person does counts as use. Opening a change feed is not (a browser reconnects one by itself), nor is a request the
     // web app marks as its own (`x-filedeck-background: 1`: a refresh after a feed event or a poll, the sign-in check after a drop).
-    if (!isFeedOpen(c.req.method, c.req.path) && c.req.header("x-filedeck-background") !== "1") sessions.touch(raw);
+    if (!isFeedOpen(c.req.method, c.req.path) && c.req.header("x-filedeck-background") !== "1") await sessions.touch(raw);
     c.set("authSession" as never, sessions.keyOf(raw) as never);
     c.set("authHow" as never, { method: s.method, tailnet: s.method === "tailscale" ? s.tailnetSubject : undefined } as never);
     if (id0) return id0;
-    const id = sysIdentity(cfg, accounts, s.name);
+    const id = await sysIdentity(cfg, accounts, s.name);
     // act as root: only while the switch is still on and the name is still in FILEDECK_ADMINS (checked on every request)
     if (id.kind === "sys" && s.asRootUntil !== undefined && s.asRootUntil > now() && cfg.admins.includes(s.name)) {
       return { ...id, asRootUntil: s.asRootUntil, asRootSession: sessionKey(raw) };
@@ -335,16 +394,19 @@ export function registerAuth(app: Hono, deps: AuthDeps): void {
 
   const body = async (c: Context) => (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
 
-  const signIn = (c: Context, kind: "sys" | "virt", name: string, how: SignInHow) => {
+  const signIn = async (c: Context, kind: "sys" | "virt", name: string, how: SignInHow, proof?: SignInProof) => {
     const old = getCookie(c, COOKIE);
-    if (old) sessions.destroy(old);
-    const raw = sessions.create(kind, name, clientOf(c).ip, how);
+    if (old) await sessions.destroy(old);
+    const raw = sessions.issue && proof
+      ? await sessions.issue(proof, clientOf(c).ip, how)
+      : sessions.create!(kind, name, clientOf(c).ip, how);
+    if (!raw) return failed(c);
     try {
       deps.onSignIn?.(kind, name);
     } catch {
       /* the sign-in stands */
     }
-    const id = kind === "virt" ? accounts.identity("virt", name) : sysIdentity(cfg, accounts, name);
+    const id = kind === "virt" ? await accounts.identity("virt", name) : await sysIdentity(cfg, accounts, name);
     const maxAge = Math.floor(cfg.sessionMaxMs / 1000);
     return c.json({ auth: true, kind, name, admin: id?.admin ?? false }, 200, { "set-cookie": `${COOKIE}=${raw}; Max-Age=${maxAge}; ${COOKIE_ATTRS}` });
   };
@@ -360,37 +422,58 @@ export function registerAuth(app: Hono, deps: AuthDeps): void {
     return c.json({ auth: true, kind: id.kind, name: id.name, admin: id.admin, ...asRoot, ...method });
   });
 
+  const checkAndReserve = async (name: string, ip: string, family?: NameFamily): Promise<{ ok: false; retryAfterMs: number } | { ok: true; succeed(): Awaitable<void> }> => {
+    const lim = limiter.check(name, ip, family);
+    if (lim instanceof Promise) {
+      const checked = await lim;
+      if (!checked.ok) return checked;
+    } else if (!lim.ok) {
+      return lim;
+    }
+    const attempt = limiter.reserve(name, ip, family);
+    const resolved = attempt instanceof Promise ? await attempt : attempt;
+    if (!("succeed" in resolved)) return resolved;
+    return { ok: true, succeed: () => resolved.succeed() };
+  };
+
   app.post("/api/auth/login", async (c) => {
     if (!secure(c)) return needsHttps(c);
     const b = await body(c);
     const name = str(b?.name);
     const pw = str(b?.password);
     const ip = clientOf(c).ip ?? "";
-    const lim = limiter.check(name ?? "", ip);
-    if (!lim.ok) return tooMany(c, lim.retryAfterMs);
     // counted before any wait, so parallel guesses cannot all pass the check; given back on success
-    const attempt = limiter.reserve(name ?? "", ip);
+    const attempt = await checkAndReserve(name ?? "", ip);
+    if (!attempt.ok) return tooMany(c, attempt.retryAfterMs);
     let kind: "sys" | "virt" | undefined;
+    let proof: SignInProof | undefined;
     // root never signs in, and never reaches the system check
     if (name !== undefined && pw !== undefined && name !== "root") {
-      const acc = accounts.get(name);
-      if (acc) kind = checkPassword(pw, acc.passwordHash) ? "virt" : undefined;
-      else kind = (await system.password(name, pw, pamAddress(c))) ? "sys" : undefined;
+      const acc = await accounts.get(name);
+      if (acc) {
+        if (checkPassword(pw, acc.passwordHash)) {
+          kind = "virt";
+          if (acc.passwordHash !== null) proof = { kind: "virt", name, epoch: acc.epoch, method: "password", passwordHash: acc.passwordHash };
+        }
+      } else if (await system.password(name, pw, pamAddress(c))) {
+        kind = "sys";
+        proof = { kind: "sys", name, epoch: await accounts.epochOf("sys", name), method: "password" };
+      }
     }
     if (!kind || name === undefined) return failed(c);
-    attempt.succeed();
-    return signIn(c, kind, name, { method: "password" });
+    await attempt.succeed();
+    return signIn(c, kind, name, { method: "password" }, proof);
   });
 
   app.post("/api/auth/challenge", async (c) => {
     if (!secure(c)) return needsHttps(c);
     const addr = addressKey(clientOf(c).ip ?? "");
-    const lim = challengeLimit.take(addr);
+    const lim = limiter.takeChallenge ? await limiter.takeChallenge(addr) : challengeLimit.take(addr);
     if (!lim.ok) return tooMany(c, lim.retryAfterMs, false);
     const name = str((await body(c))?.name);
     // Always an answer of the same shape, so it does not show whether the name exists.
-    const ch = name !== undefined && name.length <= MAX_NAME ? challenges.issue(name, addr) : randomBytes(32);
-    return c.json({ challenge: ch.toString("base64"), hubId: deps.db.hubId });
+    const ch = name !== undefined && name.length <= MAX_NAME ? await challenges.issue(name, addr) : randomBytes(32);
+    return c.json({ challenge: ch.toString("base64"), hubId: await hubIdOf() });
   });
 
   app.post("/api/auth/login-key", async (c) => {
@@ -401,29 +484,36 @@ export function registerAuth(app: Hono, deps: AuthDeps): void {
     const ch = str(b?.challenge);
     const sig = str(b?.signature);
     const ip = clientOf(c).ip ?? "";
-    const lim = limiter.check(name ?? "", ip);
-    if (!lim.ok) return tooMany(c, lim.retryAfterMs);
-    const attempt = limiter.reserve(name ?? "", ip);
+    const attempt = await checkAndReserve(name ?? "", ip);
+    if (!attempt.ok) return tooMany(c, attempt.retryAfterMs);
     let kind: "sys" | "virt" | undefined;
+    let proof: SignInProof | undefined;
     // The challenge is taken (used up) before any other check, so every attempt that names it ends it.
     const cb = ch === undefined ? undefined : Buffer.from(ch, "base64");
-    const taken = name !== undefined && cb !== undefined && challenges.take(name, cb);
+    const taken = name !== undefined && cb !== undefined && (await challenges.take(name, cb));
     if (taken && cb && pub !== undefined && sig !== undefined && name !== "root") {
-      const msg = loginMessage(deps.db.hubId, name, cb);
+      const msg = loginMessage(await hubIdOf(), name, cb);
       const sb = Buffer.from(sig, "base64");
-      if (accounts.get(name)) {
+      const acc = await accounts.get(name);
+      if (acc) {
         const given = parsePublicKey(pub);
-        const listed = given !== null && accounts.keys(name).some((k) => parsePublicKey(k)?.blob.equals(given.blob));
-        kind = listed && verifyLogin(given, msg, sb) ? "virt" : undefined;
+        const matchKey = given !== null ? (await accounts.keys(name)).find((k) => parsePublicKey(k)?.blob.equals(given.blob)) : undefined;
+        if (matchKey && verifyLogin(given!, msg, sb)) {
+          kind = "virt";
+          proof = { kind: "virt", name, epoch: acc.epoch, method: "key", publicKey: matchKey };
+        }
       } else {
         // the signature is checked here first, so a bad one costs no agent call; the agent checks it again with the key it finds listed
         const given = parsePublicKey(pub);
-        kind = given !== null && verifyLogin(given, msg, sb) && (await system.key(name, pub, msg, sb)) ? "sys" : undefined;
+        if (given !== null && verifyLogin(given, msg, sb) && (await system.key(name, pub, msg, sb))) {
+          kind = "sys";
+          proof = { kind: "sys", name, epoch: await accounts.epochOf("sys", name), method: "key", publicKey: pub };
+        }
       }
     }
     if (!kind || name === undefined) return failed(c);
-    attempt.succeed();
-    return signIn(c, kind, name, { method: "key" });
+    await attempt.succeed();
+    return signIn(c, kind, name, { method: "key" }, proof);
   });
 
   /**
@@ -515,23 +605,22 @@ export function registerAuth(app: Hono, deps: AuthDeps): void {
 
     const limKey = id.login ?? id.tags.join(",");
     const ip = clientOf(c).ip ?? "";
-    const lim = limiter.check(limKey, ip, "tailnet");
-    if (!lim.ok) return tooMany(c, lim.retryAfterMs);
-    const attempt = limiter.reserve(limKey, ip, "tailnet");
+    const attempt = await checkAndReserve(limKey, ip, "tailnet");
+    if (!attempt.ok) return tooMany(c, attempt.retryAfterMs);
     const refuse = (reason: string, accounts?: string[]) => {
       setAuditTailnet(c, { ...seen, reason, ...(accounts ? { accounts } : {}) });
       return failed(c);
     };
-    const r = deps.links ? resolve(id, deps.links) : ({ ok: false, reason: "unlinked" } as const);
+    const r = deps.links ? await resolveAsync(id, deps.links) : ({ ok: false, reason: "unlinked" } as const);
     if (!r.ok) return refuse(r.reason, "accounts" in r ? r.accounts : undefined);
     if (r.kind === "sys") {
       if (r.name === "root") return refuse("refused");
       const v = system.vouch ? await system.vouch(r.name) : "no";
       if (v === "refused") return refuse("refused");
       if (v !== "yes") return refuse("not-vouched");
-    } else if (!accounts.get(r.name)) return refuse("no-account");
+    } else if (!(await accounts.get(r.name))) return refuse("no-account");
 
-    attempt.succeed();
+    await attempt.succeed();
     setAuditTailnet(c, { ...seen, subject: r.subject });
     const { token } = signHandoffToken(key, {
       iat: now(),
@@ -569,23 +658,34 @@ export function registerAuth(app: Hono, deps: AuthDeps): void {
       return failed(c);
     }
     const p = verified.payload;
-    if (p.kind === "virt" && !accounts.get(p.name)) {
+    if (p.kind === "virt" && !(await accounts.get(p.name))) {
       setAuditTailnet(c, { source: "handoff", subject: p.subject, reason: "no-account" });
       return failed(c);
     }
-    if (!handoffNonces.consume(p.jti, p.exp)) {
+    if (!(await handoffNonces.consume(p.jti, p.exp))) {
       setAuditTailnet(c, { source: "handoff", subject: p.subject, reason: "replayed" });
       return failed(c);
     }
     const old = getCookie(c, COOKIE);
-    if (old) sessions.destroy(old);
-    const raw = sessions.create(p.kind, p.name, clientOf(c).ip, {
+    if (old) await sessions.destroy(old);
+    const how: SignInHow = {
       method: "tailscale",
       tailnetSubject: p.subject,
       ...(p.login !== undefined ? { tailnetLogin: p.login } : {}),
       ...(p.node !== undefined ? { tailnetNode: p.node, tailnetDevice: p.device } : {}),
       tailnetSource: "handoff",
-    });
+    };
+    const raw = sessions.issue
+      ? await sessions.issue(
+          { kind: p.kind, name: p.name, epoch: await accounts.epochOf(p.kind, p.name), method: "tailscale", subject: p.subject },
+          clientOf(c).ip,
+          how,
+        )
+      : sessions.create!(p.kind, p.name, clientOf(c).ip, how);
+    if (!raw) {
+      setAuditTailnet(c, { source: "handoff", subject: p.subject, reason: "no-account" });
+      return failed(c);
+    }
     try {
       deps.onSignIn?.(p.kind, p.name);
     } catch {
@@ -629,34 +729,45 @@ export function registerAuth(app: Hono, deps: AuthDeps): void {
     // (the login, else the sorted tags, in the limiter's tailnet family: a name typed at the password sign-in cannot reach these keys)
     const key = id ? (id.login ?? id.tags.join(",")) : "";
     const ip = clientOf(c).ip ?? "";
-    const lim = limiter.check(key, ip, "tailnet");
-    if (!lim.ok) return tooMany(c, lim.retryAfterMs);
-    const attempt = limiter.reserve(key, ip, "tailnet");
+    const attempt = await checkAndReserve(key, ip, "tailnet");
+    if (!attempt.ok) return tooMany(c, attempt.retryAfterMs);
     const refuse = (reason: string, accounts?: string[]) => {
       setAuditTailnet(c, { ...seen, reason, ...(accounts ? { accounts } : {}) });
       return failed(c);
     };
     if (!id) return refuse("unlinked");
-    const r = deps.links ? resolve(id, deps.links) : ({ ok: false, reason: "unlinked" } as const);
+    const r = deps.links ? await resolveAsync(id, deps.links) : ({ ok: false, reason: "unlinked" } as const);
     if (!r.ok) return refuse(r.reason, "accounts" in r ? r.accounts : undefined);
+    let epoch: number | undefined;
     if (r.kind === "sys") {
       // root never signs in, and is never even asked for
       if (r.name === "root") return refuse("refused");
       const v = system.vouch ? await system.vouch(r.name) : "no";
       if (v === "refused") return refuse("refused");
       if (v !== "yes") return refuse("not-vouched");
-    } else if (!accounts.get(r.name)) return refuse("no-account");
-    attempt.succeed();
+      epoch = await accounts.epochOf("sys", r.name);
+    } else {
+      const acc = await accounts.get(r.name);
+      if (!acc) return refuse("no-account");
+      epoch = acc.epoch;
+    }
+    await attempt.succeed();
     setAuditTailnet(c, { ...seen, subject: r.subject });
     // the sign-in line names the account the link gave (the request has no account body, and a tag names a device, not a person)
     c.set("user" as never, { kind: r.kind, name: r.name } as never);
-    return signIn(c, r.kind, r.name, {
-      method: "tailscale",
-      tailnetSubject: r.subject,
-      ...(id.login !== undefined ? { tailnetLogin: id.login } : {}),
-      ...(id.node ? { tailnetNode: id.node.stableId, tailnetDevice: id.node.name } : {}),
-      tailnetSource: id.source,
-    });
+    return signIn(
+      c,
+      r.kind,
+      r.name,
+      {
+        method: "tailscale",
+        tailnetSubject: r.subject,
+        ...(id.login !== undefined ? { tailnetLogin: id.login } : {}),
+        ...(id.node ? { tailnetNode: id.node.stableId, tailnetDevice: id.node.name } : {}),
+        tailnetSource: id.source,
+      },
+      { kind: r.kind, name: r.name, epoch, method: "tailscale", subject: r.subject },
+    );
   });
 
   /**
@@ -677,9 +788,8 @@ export function registerAuth(app: Hono, deps: AuthDeps): void {
     if (!secure(c)) return needsHttps(c);
     const name = id.name;
     const ip = clientOf(c).ip ?? "";
-    const lim = limiter.check(name, ip);
-    if (!lim.ok) return tooMany(c, lim.retryAfterMs);
-    const attempt = limiter.reserve(name, ip);
+    const attempt = await checkAndReserve(name, ip);
+    if (!attempt.ok) return tooMany(c, attempt.retryAfterMs);
     const b = await body(c);
     const pw = str(b?.password);
     let ok = false;
@@ -691,39 +801,39 @@ export function registerAuth(app: Hono, deps: AuthDeps): void {
       const sig = str(b?.signature);
       // the challenge is taken (used up) before any other check, as at sign-in
       const cb = ch === undefined ? undefined : Buffer.from(ch, "base64");
-      const taken = cb !== undefined && challenges.take(name, cb);
+      const taken = cb !== undefined && (await challenges.take(name, cb));
       if (taken && cb && pub !== undefined && sig !== undefined) {
         // (the same message as a key sign-in, on purpose: the challenge is used up once taken and is bound to this name, so a
         // signature made for one use cannot serve for the other)
-        const msg = loginMessage(deps.db.hubId, name, cb);
+        const msg = loginMessage(await hubIdOf(), name, cb);
         const sb = Buffer.from(sig, "base64");
         const given = parsePublicKey(pub);
         ok = given !== null && verifyLogin(given, msg, sb) && (await system.key(name, pub, msg, sb));
       }
     }
     if (!ok) return failed(c);
-    attempt.succeed();
+    await attempt.succeed();
     // each switch of an account has an end of its own (it names the switch, also on the agents' jobs): never one already given out
     let until = now() + AS_ROOT_MS;
     // (seeded from the sessions: after a restart the map is empty, and the clock may have stepped back)
-    const stored = sessions.lastAsRootUntil(name);
+    const stored = sessions.lastAsRootUntil ? await sessions.lastAsRootUntil(name) : undefined;
     const known = lastUntil.get(name);
     const last = known === undefined ? stored : stored === undefined ? known : Math.max(known, stored);
     if (last !== undefined && until <= last) until = last + 1;
     lastUntil.set(name, until);
     // on again while it is on: the old switch ends here exactly as Stop would end it, with its jobs on the agents
-    const was = asRootOf(raw);
-    sessions.setAsRoot(raw, until);
+    const was = await asRootOf(raw);
+    await sessions.setAsRoot(raw, until);
     if (was !== undefined && was.until !== until) await rootEnded(was);
     // (read again: that wait can take seconds, and the switch may have been stopped or replaced meanwhile; off, it answers as Stop does)
-    const cur = asRootOf(raw);
+    const cur = await asRootOf(raw);
     if (cur === undefined) return c.json({ ok: true });
     return c.json({ asRootUntil: cur.until, asRootLeftMs: cur.until - now() });
   });
 
   /** The system account whose act-as-root switch the session of `raw` holds now, and that switch's end; or undefined. */
-  const asRootOf = (raw: string): { name: string; until: number } | undefined => {
-    const s = sessions.lookup(raw);
+  const asRootOf = async (raw: string): Promise<{ name: string; until: number } | undefined> => {
+    const s = await sessions.lookup(raw);
     return s?.kind === "sys" && s.asRootUntil !== undefined && s.asRootUntil > now() ? { name: s.name, until: s.asRootUntil } : undefined;
   };
   /** The switch was turned off early: its root jobs on the agents are cancelled (a failure is only logged by the hub). */
@@ -734,8 +844,8 @@ export function registerAuth(app: Hono, deps: AuthDeps): void {
   app.delete("/api/auth/as-root", async (c) => {
     const raw = getCookie(c, COOKIE);
     if (!currentUser() || !raw) return signedOut(c);
-    const was = asRootOf(raw);
-    sessions.setAsRoot(raw, null);
+    const was = await asRootOf(raw);
+    await sessions.setAsRoot(raw, null);
     await rootEnded(was);
     return c.json({ ok: true });
   });
@@ -744,8 +854,8 @@ export function registerAuth(app: Hono, deps: AuthDeps): void {
     const raw = getCookie(c, COOKIE);
     let was: { name: string; until: number } | undefined;
     if (raw) {
-      was = asRootOf(raw);
-      sessions.destroy(raw);
+      was = await asRootOf(raw);
+      await sessions.destroy(raw);
     }
     await rootEnded(was);
     return c.json({ ok: true }, 200, { "set-cookie": `${COOKIE}=; Max-Age=0; ${COOKIE_ATTRS}` });

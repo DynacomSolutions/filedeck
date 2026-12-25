@@ -36,6 +36,8 @@ import { createHubStore } from "./hub-store/index.ts";
 import type { HubDiskHistoryStore } from "./hub-store/disk-history.ts";
 import type { HubJobStore, WriteGate } from "./hub-store/jobs.ts";
 import type { HubPushStore } from "./hub-store/push.ts";
+import { AuthChangeReader } from "./hub-store/auth-changes.ts";
+import { createPostgresAuthAdapter, type PostgresAuthAdapter } from "./hub-store/postgres-auth-adapter.ts";
 import { checkPostgresSchema, createPostgresDatabase, type PostgresDatabase } from "./hub-store/postgres.ts";
 import { PostgresDiskHistoryStore } from "./hub-store/postgres-disk-history.ts";
 import { HUB_QUERY_MS, PostgresJobStore } from "./hub-store/postgres-jobs.ts";
@@ -53,7 +55,7 @@ import { AGENT_UPGRADE_PENDING, decideNodeAccess, needsConfirmation, routeClass,
 import { canUseNode, isAgentAuthPath, isOpenProbe, NoAccessError, normaliseAgentPath, withAgentToken } from "./agent-auth.ts";
 import { agentFetch, type AgentFetchInit } from "./agent-fetch.ts";
 import { ChildListError, listChildren } from "./child-list.ts";
-import { sqliteShareTokens } from "./hub-store/sharing.ts";
+import { postgresShareTokens, sqliteShareTokens } from "./hub-store/sharing.ts";
 import { apiTokenAuth, inactiveShare, registerShareTokens, ShareTokens } from "./api-token.ts";
 import { createReviewer, type PostReview } from "./k8s-auth.ts";
 import { renderIndex, renderManifest } from "./brand.ts";
@@ -65,7 +67,7 @@ import type { Vault } from "./vault.ts";
 import { VaultSwitch, registerPeerRoutes, registerReadyz, type VaultStore } from "./vault-switch.ts";
 import { HubReadiness, StreamDrain } from "./hub-ready.ts";
 import { isPasswordRoute, proxyWithVault, registerVaultRoutes } from "./vault-proxy.ts";
-import { Accounts, AuthDb, bootstrapAdmin } from "./auth/store.ts";
+import { Accounts, AuthDb, bootstrapAdmin, readBootstrapAdminFile } from "./auth/store.ts";
 import { RUN_AS_ATTESTATION, RUN_AS_HEADER, RUN_AS_PROBE, verifyCleanupRunAsProof } from "./auth/run-as.ts";
 import { Sessions } from "./auth/sessions.ts";
 import { Challenges } from "./auth/sshkey.ts";
@@ -75,14 +77,14 @@ import { TailnetLinks } from "./auth/tailnet-links.ts";
 import { currentActor, currentUser, userContext } from "./auth/context.ts";
 import { canReadWholeNode, signClaim, USER_HEADER } from "./auth/identity.ts";
 import { LiveStreams } from "./auth/streams.ts";
-import { markArrival, registerAuth, registerAuthOff, sessionKeyOf, sessionMethodOf, tailnetBinding, tokenIdentity, unavailableSystemAuth, type SystemAuth } from "./auth/routes.ts";
+import { AS_ROOT_MS, markArrival, registerAuth, registerAuthOff, sessionKeyOf, sessionMethodOf, tailnetBindingAsync, tokenIdentity, unavailableSystemAuth, type SystemAuth } from "./auth/routes.ts";
 import type { Identity } from "./auth/identity.ts";
 import { AgentSystemAuth } from "./auth/system.ts";
 import { cancelAgentJobs, endAccountWork } from "./auth/account-work.ts";
 import { SysPresence } from "./auth/presence.ts";
 import { SOURCE_READ_ONLY, SourceGrants, type SourceAccess } from "./auth/source-grants.ts";
 import { isAdmin, registerAdmin, registerAdminOff } from "./auth/admin-routes.ts";
-import { filterBookmarks, VIEW_AS_HEADER, VIEW_AS_QUERY, viewAsMiddleware } from "./auth/view-as.ts";
+import { filterBookmarksAsync, VIEW_AS_HEADER, VIEW_AS_QUERY, viewAsMiddleware } from "./auth/view-as.ts";
 import { runAs } from "./auth/context.ts";
 import { PushStore } from "./push/store.ts";
 import { registerPush } from "./push/routes.ts";
@@ -196,13 +198,16 @@ class RootCalls {
   }
 }
 
+export type HubPgAuth = PostgresAuthAdapter & { tailnet: TailnetSource };
+type AnyHubAuth = HubAuth | HubPgAuth;
+
 /**
  * The identity listener (FILEDECK_TAILSCALE_LISTEN): a second HTTP server for the same hub on `listen`, whose accepted connections are the
  * only ones a tailnet identity is read for (`TailnetSource.acceptOn`, marked before it listens). Undefined when the hub has no Tailscale
  * source. The caller sets its timeouts and closes it.
  */
-export function tailnetListener(app: { fetch: (req: Request, env?: unknown) => Response | Promise<Response>; auth?: HubAuth }, listen: { host: string; port: number }): Server | undefined {
-  const src = app.auth?.tailnet;
+export function tailnetListener(app: { fetch: (req: Request, env?: unknown) => Response | Promise<Response>; auth?: HubAuth; pgAuth?: HubPgAuth }, listen: { host: string; port: number }): Server | undefined {
+  const src = (app.auth ?? app.pgAuth)?.tailnet;
   if (!src || src.mode === null || !src.listenerOnly) return undefined;
   const server = createAdaptorServer({ fetch: app.fetch }) as Server;
   src.acceptOn(server);
@@ -239,18 +244,18 @@ export function edgeMtlsListener(
  * `tailnetBinding`. A session that does not hold (another login or device, a tag or link removed) or an address the tailnet no longer
  * knows is dropped; a source that does not answer waits. Not a Tailscale session: nothing to ask. Headers source: see `sessionState`.
  */
-export async function pushBound(auth: HubAuth, key: string): Promise<"ok" | "wait" | "drop"> {
-  const t = auth.sessions.tailnetOf(key);
+export async function pushBound(auth: AnyHubAuth, key: string): Promise<"ok" | "wait" | "drop"> {
+  const t = await auth.sessions.tailnetOf(key);
   if (!t) return "ok";
   if (t.record.tailnetSource === "handoff") {
     if (t.record.tailnetSubject === undefined) return "ok";
-    const owner = auth.links.owner(t.record.tailnetSubject);
+    const owner = await auth.links.owner(t.record.tailnetSubject);
     return owner && owner.kind === t.record.kind && owner.name === t.record.name ? "ok" : "drop";
   }
   if (auth.tailnet.mode === null) return "drop"; // no source is on any more: nothing can vouch for the session
   if (auth.tailnet.mode === "headers") return "ok"; // nothing to ask without a request: the idle rule in `sessionState` ends it
   if (!t.address) return "drop";
-  const b = tailnetBinding(await auth.tailnet.identifyAddress(t.address), t.record, auth.links);
+  const b = await tailnetBindingAsync(await auth.tailnet.identifyAddress(t.address), t.record, auth.links);
   return b === "ok" ? "ok" : b === "unavailable" ? "wait" : "drop";
 }
 
@@ -275,7 +280,6 @@ export function createHub(cfg: Config, injected?: Record<string, SourceBackend>,
       }
     },
     postgres: (connection) => {
-      if (cfg.auth) throw new Error("FILEDECK_AUTH=on is not yet supported with FILEDECK_HUB_STORE=postgres");
       if (!cfg.vaultKey) throw new Error("FILEDECK_HUB_STORE=postgres needs FILEDECK_VAULT_KEY");
       return createSqliteHub(cfg, injected, auditSink, opts, undefined, connection);
     },
@@ -286,7 +290,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   const pgDb: PostgresDatabase | undefined = pgConnection ? createPostgresDatabase(pgConnection, { queryTimeoutMs: HUB_QUERY_MS }) : undefined;
   let pgFenced = false;
   const pgGate: WriteGate = { allowsWrites: () => !pgFenced };
-  const app = new Hono() as Hono & { close(): Promise<void>; fenceWrites(): void; vault: Vault; vaultSwitch?: VaultSwitch; leave(): Promise<void>; endStreams(): void; drainStreams(deadline: Promise<void>): Promise<DrainResult>; auth?: HubAuth; edgeMtls?: EdgeMtlsTracker; streams?: LiveStreams; systemAuth?: AgentSystemAuth; presence?: SysPresence; nodeTargets: ReadonlyMap<string, Target>; accountChanged(before: Identity): Promise<void>; accountCalls: AccountCalls; hubStoreKind: "sqlite" | "postgres" };
+  const app = new Hono() as Hono & { close(): Promise<void>; fenceWrites(): void; vault: Vault; vaultSwitch?: VaultSwitch; leave(): Promise<void>; endStreams(): void; drainStreams(deadline: Promise<void>): Promise<DrainResult>; auth?: HubAuth; pgAuth?: HubPgAuth; authChangeReader?: AuthChangeReader; edgeMtls?: EdgeMtlsTracker; streams?: LiveStreams; systemAuth?: AgentSystemAuth; presence?: SysPresence; nodeTargets: ReadonlyMap<string, Target>; accountChanged(before: Identity): Promise<void>; accountCalls: AccountCalls; hubStoreKind: "sqlite" | "postgres" };
   app.hubStoreKind = pgDb ? "postgres" : "sqlite";
   const edgeMtls: EdgeMtlsTracker | undefined = cfg.edgeMtlsPort !== undefined
     ? { sockets: new WeakSet<object>(), trustedProxies: cfg.edgeMtlsTrustedProxies }
@@ -305,24 +309,44 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     });
   }
   // Sign-in state, only with auth on (off, nothing is opened or created).
-  let auth: HubAuth | undefined;
+  let auth: AnyHubAuth | undefined;
+  let pgAuth: HubPgAuth | undefined;
+  let authChangeReader: AuthChangeReader | undefined;
+  let switchExpireTimer: NodeJS.Timeout | undefined;
+  let bootstrapPending: { name: string; passwordHash: string } | undefined;
+  let bootstrapDone = false;
+  let bootstrapPromise: Promise<void> | undefined;
   // the signed user header is keyed on the agent token, so there is no auth without one (main.ts says so first)
   if (cfg.auth && !cfg.agentToken) throw new Error("FILEDECK_AUTH=on needs FILEDECK_AGENT_TOKEN");
   if (cfg.auth) for (const n of cfg.authNodes) if (!cfg.nodes.some((x) => x.name === n)) throw new Error(`FILEDECK_AUTH_NODES names an unknown node: ${n}`);
   if (cfg.auth) {
-    const db = new AuthDb(cfg.authFile, access);
-    const accounts = new Accounts(db);
-    if (!access?.readOnly) bootstrapAdmin(accounts, cfg.bootstrapAdminFile);
-    auth = {
-      db,
-      accounts,
-      sessions: new Sessions(db, accounts, { idleMs: cfg.sessionIdleMs, maxMs: cfg.sessionMaxMs, now: opts?.now }),
-      challenges: new Challenges(opts?.now),
-      limiter: new LoginLimiter(opts?.now),
-      tailnet: new TailnetSource({ socket: cfg.tailscaleSocket, headers: cfg.tailscaleHeaders, proxies: new ProxyList(cfg.tailscaleProxies), listenerOnly: cfg.tailscaleListen !== undefined, now: opts?.now }),
-      links: new TailnetLinks(db, opts?.now),
-    };
-    app.auth = auth;
+    const tailnet = new TailnetSource({ socket: cfg.tailscaleSocket, headers: cfg.tailscaleHeaders, proxies: new ProxyList(cfg.tailscaleProxies), listenerOnly: cfg.tailscaleListen !== undefined, now: opts?.now });
+    if (pgDb) {
+      if (cfg.bootstrapAdminFile) bootstrapPending = readBootstrapAdminFile(cfg.bootstrapAdminFile);
+      const adapter = createPostgresAuthAdapter(
+        pgDb,
+        { idleMs: cfg.sessionIdleMs, maxMs: cfg.sessionMaxMs, maxSwitchMs: AS_ROOT_MS, admins: cfg.admins, tailscale: tailnet.mode },
+        writable,
+      );
+      pgAuth = Object.assign(adapter, { tailnet });
+      auth = pgAuth;
+      app.pgAuth = pgAuth;
+    } else {
+      const db = new AuthDb(cfg.authFile, access);
+      const accounts = new Accounts(db);
+      if (!access?.readOnly) bootstrapAdmin(accounts, cfg.bootstrapAdminFile);
+      const sqliteAuth: HubAuth = {
+        db,
+        accounts,
+        sessions: new Sessions(db, accounts, { idleMs: cfg.sessionIdleMs, maxMs: cfg.sessionMaxMs, now: opts?.now }),
+        challenges: new Challenges(opts?.now),
+        limiter: new LoginLimiter(opts?.now),
+        tailnet,
+        links: new TailnetLinks(db, opts?.now),
+      };
+      auth = sqliteAuth;
+      app.auth = sqliteAuth;
+    }
     // Event streams end with their session (auth/streams.ts): told to by the session store, or found out by the check every minute.
     const sessions = auth.sessions;
     const streams = new LiveStreams({ peek: (key) => sessions.peek(key), checkMs: opts?.streamCheckMs, bindCheckMs: opts?.streamCheckMs, now: opts?.now });
@@ -397,11 +421,11 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   // A dot-node marker needs a trailing slash even when it points to the agent root.
   app.all("/api/dot-nodes/@.", (c) => c.json({ error: "not found" }, 404));
   app.all("/api/dot-nodes/@..", (c) => c.json({ error: "not found" }, 404));
-  const shareTokens = auth && (!access?.readOnly || auth.db.db.prepare(
+  const shareTokens = auth && (pgDb || !access?.readOnly || (auth as HubAuth).db.db.prepare(
     "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'share_tokens'",
-  ).get()) ? new ShareTokens(sqliteShareTokens(auth.db.db, access), cfg.agentToken!, (kind, name) =>
-    kind === "virt" ? auth.accounts.identity(kind, name) ?? undefined
-      : { kind, name, admin: cfg.admins.includes(name), epoch: auth.accounts.epochOf(kind, name) },
+  ).get()) ? new ShareTokens(pgDb ? postgresShareTokens(pgDb) : sqliteShareTokens((auth as HubAuth).db.db, access), cfg.agentToken!, async (kind, name) =>
+    kind === "virt" ? (await auth.accounts.identity(kind, name)) ?? undefined
+      : { kind, name, admin: cfg.admins.includes(name), epoch: await auth.accounts.epochOf(kind, name) },
     opts?.now) : undefined;
   app.use("*", apiTokenAuth(cfg.apiToken, auth ? () => tokenIdentity(cfg, auth.accounts) : undefined,
     cfg.apiScopes, k8s, shareTokens, auth?.limiter ?? new LoginLimiter(opts?.now)));
@@ -458,7 +482,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   /** Cancels the live jobs of `name` started under the switch that ended at `until` (their `asRootUntil` is that very value). */
   const cancelRootJobs = async (name: string, until: number, ms: number): Promise<void> => {
     if (!auth) return;
-    const id: Identity = { kind: "sys", name, admin: cfg.admins.includes(name), epoch: auth.accounts.epochOf("sys", name) };
+    const id: Identity = { kind: "sys", name, admin: cfg.admins.includes(name), epoch: await auth.accounts.epochOf("sys", name) };
     await userContext.run(id, () =>
       cancelAgentJobs({
         call: callNode,
@@ -478,7 +502,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     const n = cfg.nodes.find((x) => x.name === node);
     return n ? agentCall(n, rest, init, "view") : Promise.reject(new Error(`unknown node ${node}`));
   };
-  if (auth) registerAuth(app, { cfg, ...auth, system: opts?.system ?? app.systemAuth ?? unavailableSystemAuth, now: opts?.now, onSignIn, onAsRootEnd: endRootJobs });
+  if (auth) registerAuth(app, { cfg, ...auth, ...(pgAuth ? { handoffNonces: pgAuth.handoffNonces } : {}), system: opts?.system ?? app.systemAuth ?? unavailableSystemAuth, now: opts?.now, onSignIn, onAsRootEnd: endRootJobs });
   else registerAuthOff(app);
   app.use("*", viewAsMiddleware(cfg, auth?.accounts));
   // The vault file is shared with the other hub pod of a rollout through the writer switch (vault-switch.ts, docs/vault-switchover.md). The peer calls
@@ -527,6 +551,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     // Every step runs, even when an earlier one fails (a store that is still draining must not keep the vault, the auth store and the backends open).
     // A failed step is logged once, and the call rejects at the end so the drain exits with code 1.
     await runCleanupSteps([
+      { name: "auth change reader", run: () => { authChangeReader?.stop(); if (switchExpireTimer) clearInterval(switchExpireTimer); } },
       { name: "share tokens", run: () => shareTokens?.close() },
       { name: "health", run: () => health.close() },
       { name: "diff sessions", run: () => { if (cfg.hubHaDrain) diffs.closeSessions(); } },
@@ -548,12 +573,15 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
    * session the switch belongs to still holds it with the same end, the name is still in FILEDECK_ADMINS, the account epoch has not
    * risen, and the end is still ahead. Otherwise the call goes as the plain system user.
    */
-  const asRootOk = (id: Identity & { kind: "sys" }): boolean => {
+  const asRootOk = async (id: Identity & { kind: "sys" }): Promise<boolean> => {
     if (!auth || !id.asRootSession || id.asRootUntil === undefined) return false;
     const now = (opts?.now ?? Date.now)();
-    return (
-      auth.sessions.asRootOf(id.asRootSession) === id.asRootUntil && cfg.admins.includes(id.name) && auth.accounts.epochOf("sys", id.name) === id.epoch && now < id.asRootUntil
-    );
+    if (!cfg.admins.includes(id.name) || now >= id.asRootUntil) return false;
+    const [asRootUntil, epoch] = await Promise.all([
+      auth.sessions.asRootOf(id.asRootSession),
+      auth.accounts.epochOf("sys", id.name),
+    ]);
+    return asRootUntil === id.asRootUntil && epoch === id.epoch;
   };
   const bindingUnavailable = () => Response.json({ error: "local account binding unavailable" }, { status: 503, headers: { "Retry-After": "10" } });
   const accountChanged = () => Response.json({ error: "account changed" }, { status: 401 });
@@ -569,7 +597,8 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     const id = currentUser();
     const send = async (binding?: string | null) => {
       const nonce = auth && cleanup ? randomUUID() : undefined;
-      let request = withAgentToken(init, cfg.agentToken, n.name, cfg.auth, asRootOk, storageGroups, binding, nonce, accountChange);
+      const rootOk = id?.kind === "sys" && id.asRootUntil !== undefined ? await asRootOk(id) : false;
+      let request = withAgentToken(init, cfg.agentToken, n.name, cfg.auth, () => rootOk, storageGroups, binding, nonce, accountChange);
       if (cleanup && !cfg.auth && cfg.agentToken && request) {
         // With sign-in off every caller of the hub is an administrator. The agent still needs a signed claim for cleanup data.
         const headers = new Headers(request.headers);
@@ -599,7 +628,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
         void response.body?.cancel();
         return bindingUnavailable();
       }
-      if (id && auth.accounts.epochOf(id.kind, id.name) !== id.epoch) {
+      if (id && (await auth.accounts.epochOf(id.kind, id.name)) !== id.epoch) {
         void response.body?.cancel();
         return accountChanged();
       }
@@ -611,7 +640,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
       const bound = async () => {
         let binding: string | null | undefined;
         try {
-          binding = accounts.runAsBinding(id.name, n.name, id.epoch);
+          binding = await accounts.runAsBinding(id.name, n.name, id.epoch);
         } catch {
           return bindingUnavailable();
         }
@@ -622,7 +651,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
         if (cleanup && !inline) return new Response(null, { status: 405 });
         const response = await (inline
           ? send(null)
-          : agentFetch(n.url + RUN_AS_PROBE, withAgentToken({ signal: init?.signal }, cfg.agentToken, n.name, true, asRootOk, false, null)));
+          : agentFetch(n.url + RUN_AS_PROBE, withAgentToken({ signal: init?.signal }, cfg.agentToken, n.name, true, () => false, false, null)));
         if (!response.ok) return response;
         const offered = response.headers.get(RUN_AS_HEADER);
         if (!cleanup && inline && offered === null) return response;
@@ -630,11 +659,11 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
         if (!cleanup && response.status === 200 && offered === null) return send(); // older agents answer with their usual node info
         if (response.status !== 204 || offered === null || !RUN_AS_ATTESTATION.test(offered)) return bindingUnavailable();
         try {
-          binding = accounts.bindRunAs(id.name, n.name, id.epoch, offered);
+          binding = await accounts.bindRunAs(id.name, n.name, id.epoch, offered);
         } catch {
           // A concurrent first request can have saved the binding before this hub lost write access.
           try {
-            binding = accounts.runAsBinding(id.name, n.name, id.epoch);
+            binding = await accounts.runAsBinding(id.name, n.name, id.epoch);
           } catch {
             return bindingUnavailable();
           }
@@ -645,7 +674,11 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
       return bound();
     }
     const p = send();
-    if (id?.kind === "sys" && id.asRootUntil !== undefined && asRootOk(id)) rootCalls.track(RootCalls.key(id.name, id.asRootUntil), p);
+    if (id?.kind === "sys" && id.asRootUntil !== undefined) {
+      void asRootOk(id).then((ok) => {
+        if (ok) rootCalls.track(RootCalls.key(id.name, id.asRootUntil!), p);
+      });
+    }
     return p;
   };
   /**
@@ -674,7 +707,9 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     if (known && known.until > now) return known.value;
     const entry: { value: Promise<Probe>; until: number } = { value: Promise.resolve(false), until: now + CONFIRM_MS };
     entry.value = (async (): Promise<Probe> => {
-      const res = await agentFetch(n.url + "/api/info", withAgentToken({ signal: AbortSignal.timeout(5000) }, cfg.agentToken, n.name, cfg.auth, asRootOk));
+      const id = currentUser();
+      const rootOk = id?.kind === "sys" && id.asRootUntil !== undefined ? await asRootOk(id) : false;
+      const res = await agentFetch(n.url + "/api/info", withAgentToken({ signal: AbortSignal.timeout(5000) }, cfg.agentToken, n.name, cfg.auth, () => rootOk));
       if (res.status === 401) return { status: 401, text: (await res.text().catch(() => "")).slice(0, 500) }; // (the agent's own refusal, for this caller: an identity that is out of date)
       // only a 200 answer in JSON counts (the Rust agent has no `accessHeader`: it does not confirm)
       let info: { accessHeader?: unknown } | null | undefined;
@@ -701,8 +736,8 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     if (!id) return agentSend(n, rest, init, storageGroups, accountChange); // (throws: a call without an identity)
     const caller: Caller = {
       signInOff: false,
-      rootActing: id.kind === "sys" && id.asRootUntil !== undefined && asRootOk(id),
-      admin: isAdmin(cfg, auth.accounts, id),
+      rootActing: id.kind === "sys" && id.asRootUntil !== undefined && (await asRootOk(id)),
+      admin: await isAdmin(cfg, auth.accounts, id),
       grants: id.kind === "virt" ? id.nodes[n.name]?.grants : undefined,
     };
     const route = routeClass(init?.method ?? "GET", rest);
@@ -736,12 +771,12 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
    * outlived a change of its account (a deleted name reads its retired epoch, a name made again starts above it) never uses the
    * grants of what the account is now.
    */
-  const sourceGrants = auth ? new SourceGrants(auth.db) : undefined;
-  const sourceAccessOf = (id: Identity | undefined, source: string): SourceAccess | undefined => {
+  const sourceGrants = auth ? (pgAuth ? pgAuth.sourceGrants : new SourceGrants((auth as HubAuth).db)) : undefined;
+  const sourceAccessOf = async (id: Identity | undefined, source: string): Promise<SourceAccess | undefined> => {
     if (!auth || !sourceGrants || !id) return undefined;
-    if (auth.accounts.epochOf(id.kind, id.name) !== id.epoch) return undefined;
-    if (isAdmin(cfg, auth.accounts, id)) return { write: true };
-    return sourceGrants.get(source, id.kind, id.name);
+    if ((await auth.accounts.epochOf(id.kind, id.name)) !== id.epoch) return undefined;
+    if (await isAdmin(cfg, auth.accounts, id)) return { write: true };
+    return await sourceGrants.get(source, id.kind, id.name);
   };
   /** Source types that only ever read (object stores): changes are refused for everyone, administrators too, with sign-in on or off. */
   const fixedReadOnly = (name: string) => OBJECT_STORE_TYPES.has(sources.get(name)?.config.type ?? "");
@@ -753,15 +788,15 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     // transfers, compares and the vault routes are all covered, and a grant taken away stops a running job at its next call. A
     // read-only grant lets only GET and HEAD through; a change is refused before the source app sees it.
     agents.set(name, {
-      fetch: (rest, init) => {
+      fetch: async (rest, init) => {
         const method = (init?.method ?? "GET").toUpperCase();
         const changes = method !== "GET" && method !== "HEAD";
         // the grant comes first: an account without one gets "No access", whatever it asks, and learns nothing about the store
-        const access = cfg.auth ? sourceAccessOf(currentUser(), name) : undefined;
-        if (cfg.auth && !access) return Promise.reject(new NoAccessError());
-        if (changes && fixedReadOnly(name)) return Promise.resolve(Response.json({ error: OBJECT_STORE_READ_ONLY }, { status: 403 }));
-        if (cfg.auth && access && !access.write && changes) return Promise.resolve(Response.json({ error: SOURCE_READ_ONLY }, { status: 403 }));
-        return Promise.resolve(sapp.fetch(new Request("http://source" + rest, init)));
+        const access = cfg.auth ? await sourceAccessOf(currentUser(), name) : undefined;
+        if (cfg.auth && !access) throw new NoAccessError();
+        if (changes && fixedReadOnly(name)) return Response.json({ error: OBJECT_STORE_READ_ONLY }, { status: 403 });
+        if (cfg.auth && access && !access.write && changes) return Response.json({ error: SOURCE_READ_ONLY }, { status: 403 });
+        return sapp.fetch(new Request("http://source" + rest, init));
       },
     });
   }
@@ -793,12 +828,12 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
    * What the presence cache says of a system account on a node. A stale answer still counts; a refresh is started in the background
    * when one is due, and no request waits for it here (only /api/nodes waits, at most 2 s).
    */
-  const present = (name: string, node: string): boolean | undefined => {
+  const present = async (name: string, node: string): Promise<boolean | undefined> => {
     // a name that is not a machine answers as a hidden one (403, not 404), so a system account cannot learn hidden names by trying
     if (!nodeNames.has(node)) return false;
     // act as root: every configured machine is open, also one without the account (the agent then needs no account)
     const id = currentUser();
-    if (id?.kind === "sys" && id.name === name && asRootOk(id)) return true;
+    if (id?.kind === "sys" && id.name === name && (await asRootOk(id))) return true;
     if (!presence) return undefined;
     if (presence.due(name)) void presence.refresh(name);
     return presence.known(name, node);
@@ -807,13 +842,21 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
    * Whether the person behind the current request may use a node or source. A network source needs a grant (or an administrator,
    * `sourceAccessOf`). With auth off everything is open, as before.
    */
-  const mayUse = (name: string) => !cfg.auth || (sources.has(name) ? sourceAccessOf(currentUser(), name) !== undefined : canUseNode(currentUser(), name, present));
+  const mayUse = async (name: string): Promise<boolean> => {
+    if (!cfg.auth) return true;
+    if (sources.has(name)) return (await sourceAccessOf(currentUser(), name)) !== undefined;
+    const id = currentUser();
+    if (!id) return false;
+    const known = id.kind === "sys" ? await present(id.name, name) : undefined;
+    return canUseNode(id, name, () => known);
+  };
   /**
    * Whether the person behind the current request may change things on a node or source: false only for a network source the caller
    * has read-only. Checked up front where a request would remove from or rename on it (a move, trash, delete), so a move out of it is
    * refused before anything is copied. Access as such is `mayUse`'s question.
    */
-  const mayChange = (name: string) => !sources.has(name) || (!fixedReadOnly(name) && (!cfg.auth || sourceAccessOf(currentUser(), name)?.write !== false));
+  const mayChange = async (name: string): Promise<boolean> =>
+    !sources.has(name) || (!fixedReadOnly(name) && (!cfg.auth || (await sourceAccessOf(currentUser(), name))?.write !== false));
   const noAccess = (c: import("hono").Context) => c.json({ error: "no access to this machine" }, 403);
   /**
    * A node the account may not use and a node that does not exist get one answer on the status routes, so the status code cannot tell which
@@ -869,11 +912,46 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   });
   // Readiness is a real warm check, and liveness (/healthz) is not: ready means the page shell renders and the vault answers a read. The first 200 lets this
   // pod ask the old one for the vault writer role; from the start of a drain it is 503 (see `leave`).
+  if (pgAuth) {
+    const readerName = process.env.POD_NAME || process.env.HOSTNAME || `hub-${randomUUID()}`;
+    const reader = new AuthChangeReader({
+      store: pgAuth.changes,
+      reader: readerName,
+      apply: (change) => {
+        pgAuth!.applyChange(change);
+        if ("kind" in change.end) calls.endAccount(change.end.kind, change.end.name);
+      },
+      onStale: () => {
+        app.streams?.endAll();
+      },
+    });
+    authChangeReader = reader;
+    app.authChangeReader = reader;
+    switchExpireTimer = setInterval(() => {
+      if (!closed && writable()) void pgAuth!.switches.expire().catch(() => undefined);
+    }, 1000);
+    switchExpireTimer.unref();
+  }
   registerReadyz(app, readiness, async () => {
     await renderShell();
     if (pgDb) {
       await checkPostgresSchema(pgDb);
       await pgVault!.probe();
+      if (pgAuth) {
+        if (bootstrapPending && !bootstrapDone) {
+          bootstrapPromise ??= pgAuth.accounts.bootstrap(bootstrapPending.name, bootstrapPending.passwordHash).then(() => {
+            bootstrapDone = true;
+          }).finally(() => {
+            bootstrapPromise = undefined;
+          });
+          await bootstrapPromise;
+        }
+        if (authChangeReader) {
+          authChangeReader.start();
+          await authChangeReader.pollNow();
+          if (!authChangeReader.current()) throw new Error("auth change reader is stale");
+        }
+      }
     }
   }, () => userContext.exit(() => diskSampler.start()));
   if (!pgDb && cfg.hubMetricsPort && vaultSwitch) registerPeerRoutes(metrics, vaultSwitch);
@@ -887,19 +965,24 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
 
   const diskAccessUnavailable = (c: import("hono").Context, error = DISK_ACCESS_PENDING) =>
     c.json({ error }, 503, { "Retry-After": "10", "Cache-Control": "no-store" });
-  const diskAccessFor = (id: Identity | undefined, node: string, restrictGroups = false) =>
-    diskAccess(id?.kind === "sys" && !asRootOk(id), id?.kind === "virt" ? id.nodes[node]?.grants ?? [] : undefined, restrictGroups);
-  const groupAccessFor = (id: Identity | undefined, node: string) =>
-    diskAccessFor(id, node, !!auth && !isAdmin(cfg, auth.accounts, id));
+  const diskAccessFor = (id: Identity | undefined, node: string, restrictGroups = false, rootActing = false) =>
+    diskAccess(id?.kind === "sys" && !rootActing, id?.kind === "virt" ? id.nodes[node]?.grants ?? [] : undefined, restrictGroups);
+  const groupAccessFor = async (id: Identity | undefined, node: string) =>
+    diskAccessFor(
+      id,
+      node,
+      !!auth && !(await isAdmin(cfg, auth.accounts, id)),
+      id?.kind === "sys" && id.asRootUntil !== undefined ? await asRootOk(id) : false,
+    );
 
   app.get(DISK_HISTORY_PATH, async (c) => {
     const { node, mount } = c.req.query();
     const range = historyRange(c.req.query(), cfg.diskHistory.intervalMs);
     if (!node || !canonicalDiskPath(mount) || !range) return c.json({ error: "node, mount and a bounded range of up to 2000 points are required" }, 400);
-    if (!nodeNames.has(node) || !mayUse(node)) return noNode(c);
+    if (!nodeNames.has(node) || !(await mayUse(node))) return noNode(c);
     const id = currentUser();
     if (auth && !id) return noAccess(c);
-    const access = diskAccessFor(id, node);
+    const access = diskAccessFor(id, node, false, id?.kind === "sys" && id.asRootUntil !== undefined ? await asRootOk(id) : false);
     if (!access.allowsPath(mount)) return noAccess(c);
     if (access.checkHistoryPath) {
       // Check the mount path as the caller, without a capacity probe or a scan.
@@ -921,12 +1004,13 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     const id = currentUser();
     if (auth && !id) return c.json({ error: "administrators only" }, 403);
     const name = c.req.query("node");
-    const visible = cfg.nodes.filter((n) => mayUse(n.name));
+    const visible: Config["nodes"] = [];
+    for (const n of cfg.nodes) if (await mayUse(n.name)) visible.push(n);
     const targets = name === undefined ? visible : visible.filter((n) => n.name === name);
     if (name !== undefined && !targets.length) return c.json({ error: "unknown node" }, 404);
     const signal = AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(8000)]);
     const replies = await Promise.all(targets.map(async (n): Promise<AgentGroups | null | false> => {
-      const access = groupAccessFor(id, n.name);
+      const access = await groupAccessFor(id, n.name);
       try {
         const res = await agentCall(n, "/api/groups", { signal }, access.checkGroupView ? "view" : true);
         if (!access.accepts("groups", res)) {
@@ -961,22 +1045,27 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     // a virtual account's grant paths on each machine, in stored order (the gate reads the identity from the store on every call); the
     // web app opens the machine at the first one
     const rootsOf = (node: string) => (cfg.auth && id?.kind === "virt" && Object.hasOwn(id.nodes, node) ? { roots: id.nodes[node]!.grants.map((g) => g.path) } : {});
+    const allowedNodes: Config["nodes"] = [];
+    for (const n of cfg.nodes) if (inShare(n.name) && (await mayUse(n.name))) allowedNodes.push(n);
     const nodes = await Promise.all(
-      cfg.nodes.filter((n) => inShare(n.name) && mayUse(n.name)).map(async (n) => {
+      allowedNodes.map(async (n) => {
         // open probe: no token needed; one slow answer from a busy agent does not make it offline (node-probe.ts)
         return { name: n.name, online: await probe(n.name, n.url), ...rootsOf(n.name), ...(shared ? { readOnly: true } : {}) };
       }),
     );
     // with sign-in on, only the sources the caller has access to; one it may only read says so
+    const allowedSrcs: { config: { name: string; type: string; host: string }; readOnly: boolean }[] = [];
+    for (const { config } of sources.values()) {
+      if (!inShare(config.name)) continue;
+      if (!cfg.auth) {
+        allowedSrcs.push({ config, readOnly: fixedReadOnly(config.name) });
+        continue;
+      }
+      const access = await sourceAccessOf(id, config.name);
+      if (access) allowedSrcs.push({ config, readOnly: !!shared || !access.write || fixedReadOnly(config.name) });
+    }
     const srcs = await Promise.all(
-      [...sources.values()]
-        .flatMap(({ config }) => {
-          if (!inShare(config.name)) return [];
-          if (!cfg.auth) return [{ config, readOnly: fixedReadOnly(config.name) }];
-          const access = sourceAccessOf(id, config.name);
-          return access ? [{ config, readOnly: !!shared || !access.write || fixedReadOnly(config.name) }] : [];
-        })
-        .map(async ({ config, readOnly }) => {
+      allowedSrcs.map(async ({ config, readOnly }) => {
           const s = await sourceOnline(config.name);
           return { name: config.name, type: config.type, host: config.host, online: s.ok, ...(s.reason ? { offlineReason: s.reason } : {}), ...(readOnly ? { readOnly: true } : {}) };
         }),
@@ -1003,10 +1092,10 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
    * `startsAgentJob`): cutting it would not keep the agent from starting the job, and it would end the wait in `endRootJobs` early, so
    * its listing could miss that job. Those calls are short, and that wait and the late relist cover them.
    */
-  const startCall = (jobRoute = false): AccountCall | undefined => {
+  const startCall = async (jobRoute = false): Promise<AccountCall | undefined> => {
     const id = cfg.auth ? currentUser() : undefined;
     if (!id) return undefined;
-    const root = !jobRoute && id.kind === "sys" && id.asRootUntil !== undefined && asRootOk(id) ? { key: RootCalls.key(id.name, id.asRootUntil), until: id.asRootUntil } : undefined;
+    const root = !jobRoute && id.kind === "sys" && id.asRootUntil !== undefined && (await asRootOk(id)) ? { key: RootCalls.key(id.name, id.asRootUntil), until: id.asRootUntil } : undefined;
     const primary = calls.start(id.kind, id.name, root, { jobStart: jobRoute });
     const actor = currentActor();
     if (!actor || (actor.kind === id.kind && actor.name === id.name)) return primary;
@@ -1027,15 +1116,16 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   app.get(DISKS_PATH, async (c) => {
     const id = currentUser();
     if (auth && !id) return noAccess(c);
-    const nodes = [...nodeNames].filter(mayUse);
+    const nodes: string[] = [];
+    for (const n of nodeNames) if (await mayUse(n)) nodes.push(n);
     const now = opts?.now ?? Date.now;
     const at = now();
-    const asRoot = id?.kind === "sys" && asRootOk(id);
-    const call = startCall();
+    const asRoot = id?.kind === "sys" && id.asRootUntil !== undefined ? await asRootOk(id) : false;
+    const call = await startCall();
     try {
       const read = () => diskOverview(nodes, at, cfg.diskHistory, diskHistory, callNode,
         call ? AbortSignal.any([call.signal, c.req.raw.signal]) : new AbortController().signal,
-        (node) => diskAccessFor(id, node),
+        (node) => diskAccessFor(id, node, false, asRoot),
         // A scoped API token never gets cleanup events or Mac metrics.
         c.get("disksToken") ? undefined : diskSources,
       );
@@ -1061,9 +1151,9 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
         answer = await cached.json;
       }
       const actor = currentActor();
-      if (call?.signal.aborted || (id && auth && auth.accounts.epochOf(id.kind, id.name) !== id.epoch) ||
-          (actor && auth && auth.accounts.epochOf(actor.kind, actor.name) !== actor.epoch) ||
-          (asRoot && id?.kind === "sys" && !asRootOk(id))) return noAccess(c);
+      if (call?.signal.aborted || (id && auth && (await auth.accounts.epochOf(id.kind, id.name)) !== id.epoch) ||
+          (actor && auth && (await auth.accounts.epochOf(actor.kind, actor.name)) !== actor.epoch) ||
+          (asRoot && id?.kind === "sys" && !(await asRootOk(id)))) return noAccess(c);
       return c.body(answer, 200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
     } finally {
       call?.done();
@@ -1072,12 +1162,12 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   app.accountChanged = async (before: Identity): Promise<void> => {
     if (!auth) return;
     // a system administrator's act-as-root switches still on: read before the sessions go, their root jobs are cancelled below
-    const roots = before.kind === "sys" ? auth.sessions.liveAsRootEnds(before.name) : [];
-    auth.sessions.endAll(before.kind, before.name);
+    const roots = before.kind === "sys" ? await auth.sessions.liveAsRootEnds(before.name) : [];
+    await auth.sessions.endAll(before.kind, before.name);
     // its proxied requests and transfers in flight, to machines and sources alike, are cut now (uploads fail, downloads stop); calls
     // that start an agent job are left to settle, so the waits below see the job they make
     calls.endAccount(before.kind, before.name);
-    const id: Identity = { ...before, epoch: auth.accounts.epochOf(before.kind, before.name) };
+    const id: Identity = { ...before, epoch: await auth.accounts.epochOf(before.kind, before.name) };
     const nodes = before.kind === "sys" ? cfg.nodes.map((n) => n.name) : Object.keys(before.nodes).filter((x) => nodeNames.has(x));
     // Job revocation delivers the new epoch with the previous grants, even after account deletion.
     // It must stop old work without binding the previous run-as account to the new epoch.
@@ -1108,7 +1198,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
       filterBookmarks: async (targetId, bookmarks) => {
         if (presence && targetId.kind === "sys" && presence.due(targetId.name)) await presence.refresh(targetId.name, opts?.nodesWaitMs ?? 2000);
         return runAs(targetId, () =>
-          filterBookmarks(targetId, bookmarks, {
+          filterBookmarksAsync(targetId, bookmarks, {
             isSource: (node) => sources.has(node),
             sourceAccess: (id, source) => sourceAccessOf(id, source),
             present,
@@ -1121,13 +1211,13 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   // subscribed account's jobs as that account (hub operations, compares, each machine's jobs) and sends one push per job that ended.
   if (cfg.push && (pgDb || (storePresent(cfg.pushFile) && (!access?.readOnly || cfg.pushFile !== ":memory:")))) {
     const store: HubPushStore = pgDb ? new PostgresPushStore(pgDb, pgGate) : new PushStore(cfg.pushFile, undefined, access);
-    const toId = (owner: string): Identity | undefined => {
+    const toId = async (owner: string): Promise<Identity | undefined> => {
       if (!auth) return undefined;
       const i = owner.indexOf(":");
       const kind = owner.slice(0, i);
       const name = owner.slice(i + 1);
-      if (kind === "virt") return auth.accounts.identity("virt", name) ?? undefined;
-      if (kind === "sys" && name) return { kind: "sys", name, admin: false, epoch: auth.accounts.epochOf("sys", name) };
+      if (kind === "virt") return (await auth.accounts.identity("virt", name)) ?? undefined;
+      if (kind === "sys" && name) return { kind: "sys", name, admin: false, epoch: await auth.accounts.epochOf("sys", name) };
       return undefined;
     };
     const listJobs = async (who: Identity | undefined, signal?: AbortSignal): Promise<SourcedJob[]> => {
@@ -1161,11 +1251,11 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
       subject: cfg.pushSubject,
       signIn: !!auth,
       sessionState: auth
-        ? (k) => {
-            const st = auth!.sessions.state(k);
+        ? async (k) => {
+            const st = await auth!.sessions.state(k);
             // A Tailscale session with the headers source cannot be checked again without a request: once it is idle (the app is closed), its
             // subscriptions go with it. The socket source is asked again before each push (`bound`).
-            if (st.state === "idle" && auth!.tailnet.mode !== "socket" && auth!.sessions.tailnetOf(k)) return { state: "gone" } as const;
+            if (st.state === "idle" && auth!.tailnet.mode !== "socket" && (await auth!.sessions.tailnetOf(k))) return { state: "gone" } as const;
             return st;
           }
         : undefined,
@@ -1320,11 +1410,11 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
       preserveTimes?: boolean;
     } | null;
     // a node the caller may not use and one that does not exist look the same, so hidden node names stay hidden
-    for (const end of [b?.src, b?.dst]) if (typeof end?.node === "string" && !mayUse(end.node)) return noAccess(c);
+    for (const end of [b?.src, b?.dst]) if (typeof end?.node === "string" && !(await mayUse(end.node))) return noAccess(c);
     // a move removes the source at the end: out of a read-only source it is refused before anything is copied
-    if (b?.op === "move" && typeof b.src?.node === "string" && !mayChange(b.src.node)) return c.json({ error: SOURCE_READ_ONLY }, 403);
+    if (b?.op === "move" && typeof b.src?.node === "string" && !(await mayChange(b.src.node))) return c.json({ error: SOURCE_READ_ONLY }, 403);
     // a copy or a move writes into its destination: into a read-only source it is refused before anything is read
-    if (typeof b?.dst?.node === "string" && !mayChange(b.dst.node)) return c.json({ error: SOURCE_READ_ONLY }, 403);
+    if (typeof b?.dst?.node === "string" && !(await mayChange(b.dst.node))) return c.json({ error: SOURCE_READ_ONLY }, 403);
     const srcTarget = b?.src && agents.get(b.src.node);
     const dstTarget = b?.dst && agents.get(b.dst.node);
     if (!b?.src || !b.dst || !srcTarget || !dstTarget) return c.json({ error: "unknown node" }, 404);
@@ -1332,7 +1422,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
       return c.json({ error: "invalid path" }, 400);
     }
     // cut when the account changes: the call in flight fails (a file being written fails, not cut short) and no further call is made
-    const call = startCall();
+    const call = await startCall();
     const src = call ? cuttableTarget(srcTarget, call.signal) : srcTarget;
     const dst = call ? cuttableTarget(dstTarget, call.signal) : dstTarget;
     try {
@@ -1372,9 +1462,9 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
    * Whether the account a request began as is still the same account (it exists, at the epoch read when the request began). A password
    * typed in a request that waited on its agent is saved only then: an account deleted, made again or changed meanwhile gets nothing.
    */
-  const ownerHoldsFor = (id: Identity | undefined): (() => boolean) | undefined => {
+  const ownerHoldsFor = (id: Identity | undefined): (() => Promise<boolean>) | undefined => {
     if (!auth || !id) return undefined;
-    return () => (id.kind === "sys" || auth.accounts.get(id.name) !== undefined) && auth.accounts.epochOf(id.kind, id.name) === id.epoch;
+    return async () => (id.kind === "sys" || (await auth.accounts.get(id.name)) !== undefined) && (await auth.accounts.epochOf(id.kind, id.name)) === id.epoch;
   };
   registerVaultRoutes(app, vault, (n) => cfg.nodes.some((x) => x.name === n), cfg.auth ? { owner: vaultOwner, mayUse } : undefined);
 
@@ -1394,12 +1484,12 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     const a = auth;
     return {
       bound: async () => {
-        const s = a.sessions.recordOf(key);
+        const s = await a.sessions.recordOf(key);
         if (!s) return "end";
-        const b = tailnetBinding(await src.identifyInput(input, { background: true }), s, a.links);
+        const b = await tailnetBindingAsync(await src.identifyInput(input, { background: true }), s, a.links);
         if (b === "ok" || b === "unavailable") return "ok";
         if (b === "none") return "end";
-        a.sessions.endKey(key);
+        await a.sessions.endKey(key);
         (auditSink ?? ((l: string) => console.log(l)))(
           JSON.stringify({
             audit: true,
@@ -1420,9 +1510,9 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
    * act-as-root switch ends with the switch too (turned off, its end passed, or no longer held). The gate gave the identity the switch, so the agent
    * call may have carried it: the stream counts as one, and track ends it at once if the switch is already gone.
    */
-  const trackLive = (c: import("hono").Context, out: Response, session: string, upstream: AbortController, id: Identity): Response => {
+  const trackLive = async (c: import("hono").Context, out: Response, session: string, upstream: AbortController, id: Identity): Promise<Response> => {
     const asRoot = id.kind === "sys" && id.asRootUntil !== undefined ? { until: id.asRootUntil, ok: () => asRootOk(id) } : undefined;
-    const absolute = auth?.sessions.endsAt(session);
+    const absolute = await auth?.sessions.endsAt(session);
     const ts = sessionMethodOf(c) === "tailscale" ? tailnetStream(c, session) : {};
     const endsAt = ts.endsAt !== undefined ? Math.min(absolute ?? Infinity, ts.endsAt) : absolute;
     return app.streams!.track(session, id.kind, id.name, out, { abort: () => upstream.abort(), asRoot, endsAt, ...(ts.bound ? { bound: ts.bound } : {}) });
@@ -1432,20 +1522,21 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
    * any other signed-in account gets the view routes of each agent, with only what that account may open (status-view.ts). Nobody gets
    * either without an account behind the call.
    */
-  const mayReadChanges = () => !cfg.auth || (auth !== undefined && isAdmin(cfg, auth.accounts, currentUser()));
+  const mayReadChanges = async (): Promise<boolean> => !cfg.auth || (auth !== undefined && (await isAdmin(cfg, auth.accounts, currentUser())));
   const signedIn = () => !cfg.auth || currentUser() !== undefined;
   /** the agents to ask: the full routes for an administrator (and sign-in off), the view routes for the others */
-  const statusAgents = () => (mayReadChanges() ? agents : viewAgents);
-  const statusPath = (full: string) => (mayReadChanges() ? full : VIEW_OF[full]!);
+  const statusAgents = async () => ((await mayReadChanges()) ? agents : viewAgents);
+  const statusPath = (full: string, admin: boolean) => (admin ? full : VIEW_OF[full]!);
   app.get("/api/status", async (c) => {
     if (!signedIn()) return c.json({ error: "administrators only" }, 403);
-    const names = cfg.nodes.map((n) => n.name).filter(mayUse);
+    const names: string[] = [];
+    for (const n of cfg.nodes) if (await mayUse(n.name)) names.push(n.name);
     const node = c.req.query("node");
     if (node !== undefined && !names.includes(node)) return noAccess(c);
-    const call = startCall();
+    const call = await startCall();
     try {
       const signal = call ? AbortSignal.any([call.signal, c.req.raw.signal]) : c.req.raw.signal;
-      const full = mayReadChanges();
+      const full = await mayReadChanges();
       const nodes = await readHubNodeStatus(node === undefined ? names : [node], full ? callNode : callNodeView, signal, full ? undefined : VIEW_PATHS.nodeStatus);
       if (signal.aborted) return c.json({ error: "request ended" }, 403);
       return c.json({ nodes }, 200, { "cache-control": "no-store" });
@@ -1461,9 +1552,15 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     if (!signedIn()) return c.json({ error: "administrators only" }, 403);
     const q = new URL(c.req.url).searchParams;
     const wanted = q.getAll("node").flatMap((n) => n.split(",")).map((n) => n.trim()).filter(Boolean);
-    const names = wanted.length ? [...new Set(wanted)] : cfg.nodes.map((n) => n.name).filter((n) => mayUse(n));
+    let names: string[];
+    if (wanted.length) {
+      names = [...new Set(wanted)];
+    } else {
+      names = [];
+      for (const n of cfg.nodes) if (await mayUse(n.name)) names.push(n.name);
+    }
     // a node that does not exist and a node the account may not use get the same answer: the status code must not tell which names exist
-    for (const n of names) if (!mayUse(n) || !agents.has(n)) return noNode(c);
+    for (const n of names) if (!(await mayUse(n)) || !agents.has(n)) return noNode(c);
     if (!names.length) return c.json({ error: "no node" }, 404);
     const since = new Map<string, string>();
     try {
@@ -1476,15 +1573,17 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
       const session = app.streams ? sessionKeyOf(c) : undefined;
       const upstream = new AbortController();
       const id = currentUser();
+      const admin = await mayReadChanges();
+      const targets = admin ? agents : viewAgents;
       const body = fanIn({
-        targets: names.map((node) => ({ node, fetch: (rest: string, init?: RequestInit) => statusAgents().get(node)!.fetch(rest, init) })),
-        path: statusPath(changesPath),
+        targets: names.map((node) => ({ node, fetch: (rest: string, init?: RequestInit) => targets.get(node)!.fetch(rest, init) })),
+        path: statusPath(changesPath, admin),
         filter: filter.toParams(),
         since,
         signal: AbortSignal.any([c.req.raw.signal, upstream.signal]),
       });
       const out = longStreams.track(new Response(body, { headers: NDJSON }), c); // (never ends by itself: the merged change feed)
-      return app.streams && session !== undefined && id ? trackLive(c, out, session, upstream, id) : out;
+      return app.streams && session !== undefined && id ? await trackLive(c, out, session, upstream, id) : out;
     } catch (e) {
       if (e instanceof FsError) return c.json({ error: e.message }, e.status as 400);
       throw e;
@@ -1492,23 +1591,25 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   });
 
   // Disk pressure (docs/disk-pressure.md): one node at a time, or a summary of every node. Administrators only, like the change events.
-  const pressureNode = (c: import("hono").Context): { node: string; rest: string } | Response => {
+  const pressureNode = async (c: import("hono").Context): Promise<{ node: string; rest: string } | Response> => {
     const q = new URL(c.req.url).searchParams;
     const node = q.get("node");
     if (!node) return c.json({ error: "node is required" }, 400);
-    if (!mayUse(node) || !agents.has(node)) return noNode(c);
+    if (!(await mayUse(node)) || !agents.has(node)) return noNode(c);
     const p = pressureQuery(q);
     if ("error" in p) return c.json({ error: p.error }, 400);
     return { node, rest: new URLSearchParams([...(p.disk !== undefined ? [["disk", p.disk]] : []), ["top", String(p.top)]]).toString() };
   };
   app.get(DISK_PRESSURE_PATH, async (c) => {
     if (!signedIn()) return c.json({ error: "administrators only" }, 403);
-    const t = pressureNode(c);
+    const t = await pressureNode(c);
     if (t instanceof Response) return t;
-    const call = startCall();
+    const call = await startCall();
     try {
       const signal = call ? AbortSignal.any([call.signal, c.req.raw.signal, AbortSignal.timeout(15_000)]) : AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(15_000)]);
-      const r = await statusAgents().get(t.node)!.fetch(`${statusPath(DISK_PRESSURE_PATH)}?${t.rest}`, { signal });
+      const admin = await mayReadChanges();
+      const targets = admin ? agents : viewAgents;
+      const r = await targets.get(t.node)!.fetch(`${statusPath(DISK_PRESSURE_PATH, admin)}?${t.rest}`, { signal });
       return new Response(r.body, { status: r.status, headers: { "content-type": r.headers.get("content-type") ?? "application/json", "cache-control": "no-store" } });
     } catch {
       return c.json({ error: "agent unreachable" }, 502);
@@ -1519,15 +1620,24 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   app.get(`${DISK_PRESSURE_PATH}/nodes`, async (c) => {
     if (!signedIn()) return c.json({ error: "administrators only" }, 403);
     const wanted = new URL(c.req.url).searchParams.getAll("node").flatMap((n) => n.split(",")).map((n) => n.trim()).filter(Boolean);
-    for (const n of wanted) if (!mayUse(n) || !agents.has(n)) return noNode(c);
-    const names = wanted.length ? [...new Set(wanted)] : cfg.nodes.map((n) => n.name).filter((n) => mayUse(n));
-    const call = startCall();
+    for (const n of wanted) if (!(await mayUse(n)) || !agents.has(n)) return noNode(c);
+    let names: string[];
+    if (wanted.length) {
+      names = [...new Set(wanted)];
+    } else {
+      names = [];
+      for (const n of cfg.nodes) if (await mayUse(n.name)) names.push(n.name);
+    }
+    const call = await startCall();
     try {
       const signal = call ? AbortSignal.any([call.signal, c.req.raw.signal]) : c.req.raw.signal;
+      const admin = await mayReadChanges();
+      const targets = admin ? agents : viewAgents;
+      const pathToUse = statusPath(DISK_PRESSURE_PATH, admin);
       const rows = await Promise.all(
         names.map(async (node) => {
           try {
-            const r = await statusAgents().get(node)!.fetch(`${statusPath(DISK_PRESSURE_PATH)}?top=0`, { signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]) });
+            const r = await targets.get(node)!.fetch(`${pathToUse}?top=0`, { signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]) });
             if (!r.ok) {
               await r.body?.cancel();
               return { node, state: r.status === 404 ? "unsupported" : "unavailable", disks: [], source: null, at: 0 };
@@ -1546,16 +1656,18 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   });
   app.get(DISK_PRESSURE_STREAM_PATH, async (c) => {
     if (!signedIn()) return c.json({ error: "administrators only" }, 403);
-    const t = pressureNode(c);
+    const t = await pressureNode(c);
     if (t instanceof Response) return t;
     const session = app.streams ? sessionKeyOf(c) : undefined;
     const upstream = new AbortController();
     const id = currentUser();
     try {
-      const r = await statusAgents().get(t.node)!.fetch(`${statusPath(DISK_PRESSURE_STREAM_PATH)}?${t.rest}`, { signal: AbortSignal.any([c.req.raw.signal, upstream.signal]) });
+      const admin = await mayReadChanges();
+      const targets = admin ? agents : viewAgents;
+      const r = await targets.get(t.node)!.fetch(`${statusPath(DISK_PRESSURE_STREAM_PATH, admin)}?${t.rest}`, { signal: AbortSignal.any([c.req.raw.signal, upstream.signal]) });
       if (!r.ok) return new Response(r.body, { status: r.status, headers: { "content-type": r.headers.get("content-type") ?? "application/json", "cache-control": "no-store" } });
       const out = longStreams.track(new Response(r.body, { headers: NDJSON }), c); // (never ends by itself: the disk pressure feed)
-      return app.streams && session !== undefined && id ? trackLive(c, out, session, upstream, id) : out;
+      return app.streams && session !== undefined && id ? await trackLive(c, out, session, upstream, id) : out;
     } catch (e) {
       if ((e as Error).name === "AbortError") return new Response(null, { status: 499 });
       return c.json({ error: "agent unreachable" }, 502);
@@ -1584,7 +1696,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     // a node the caller may not use and one that does not exist look the same, so hidden node names stay hidden
     const id = currentUser();
     const shared = c.get("sharedRead");
-    if (!mayUse(node) || (shared?.node != null && shared.node !== node)) return noAccess(c);
+    if (!(await mayUse(node)) || (shared?.node != null && shared.node !== node)) return noAccess(c);
     const base = agents.get(node);
     if (!base) return c.json({ error: "unknown node" }, 404);
     // the agents' sign-in routes answer only the hub (they would be a way past its limiter)
@@ -1603,7 +1715,11 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
       : agentPath === "/api/du" ? (url.searchParams.getAll("topConsumers").includes("1") ? "consumers" : "du")
       : undefined;
     if (diskRead && auth && !id) return noAccess(c);
-    const disk = diskRead === "groups" ? groupAccessFor(id, node) : diskRead ? diskAccessFor(id, node) : undefined;
+    const disk = diskRead === "groups"
+      ? await groupAccessFor(id, node)
+      : diskRead
+        ? diskAccessFor(id, node, false, id?.kind === "sys" && id.asRootUntil !== undefined ? await asRootOk(id) : false)
+        : undefined;
     const isDu = diskRead === "du" || diskRead === "consumers";
     if (disk?.folderOnly && (diskRead === "stat" || isDu)) {
       try {
@@ -1619,15 +1735,16 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     // the status routes of an account that is not an administrator go to the agent's view routes (only what the account may open); any other
     // way to these routes (a method other than GET, a path the hub cannot name) stays refused
     const statusRoute = isChanges || isPressure || agentPath === NODE_STATUS_PATH;
-    const viewRest = statusRoute && !mayReadChanges() && signedIn() && c.req.method === "GET" && agentPath !== undefined ? VIEW_OF[agentPath] : undefined;
-    if ((statusRoute && !mayReadChanges() && !viewRest) || (agentPath === HOLDERS_PATH && !mayReadChanges())) return c.json({ error: "administrators only" }, 403);
+    const canReadChanges = await mayReadChanges();
+    const viewRest = statusRoute && !canReadChanges && signedIn() && c.req.method === "GET" && agentPath !== undefined ? VIEW_OF[agentPath] : undefined;
+    if ((statusRoute && !canReadChanges && !viewRest) || (agentPath === HOLDERS_PATH && !canReadChanges)) return c.json({ error: "administrators only" }, 403);
     // The agent's debug routes (profiles of the process) answer an administrator's claim, or any caller on the agent's own loopback. A hub that reaches its agent over
     // the loopback (NODES=local=http://127.0.0.1:8081) would make every proxied call a loopback call there, so the hub judges these paths itself: an administrator
     // only, and never with sign-in off (judged on the normalised path, as for the change stream).
     const isDebug = agentPath !== undefined && /^\/api\/debug(\/|$)/.test(agentPath);
-    if (isDebug && !(cfg.auth && mayReadChanges())) return c.json({ error: "administrators only" }, 403);
+    if (isDebug && !(cfg.auth && canReadChanges)) return c.json({ error: "administrators only" }, 403);
     // the agent's metrics name workloads, pods and paths when an operator turns those on: administrators only (with sign-in off, as before)
-    if (cfg.auth && agentPath === "/metrics" && !mayReadChanges()) return c.json({ error: "administrators only" }, 403);
+    if (cfg.auth && agentPath === "/metrics" && !canReadChanges) return c.json({ error: "administrators only" }, 403);
     // a request without a body (content-length 0 and no transfer-encoding) is sent as such, so it uses a pooled connection like a GET; only a real body is streamed on a connection of its own
     const len0 = c.req.header("content-length");
     const hasBody = !["GET", "HEAD"].includes(c.req.method) && (c.req.header("transfer-encoding") !== undefined || (len0 === undefined ? c.req.raw.body !== null : len0 !== "0"));
@@ -1665,7 +1782,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     // changes it is cut (a body on its way up fails, so the agent or source drops a partial upload; the answer stops).
     const shareRead = shared && await shareTokens?.startRead(shared);
     if (shared && (!shareRead || shareRead.signal.aborted)) return inactiveShare(c);
-    const call = startCall(startsAgentJob(c.req.method, rest));
+    const call = await startCall(startsAgentJob(c.req.method, rest));
     const sendTo = viewRest || (diskRead === "groups" && disk?.checkGroupView) ? viewAgents.get(node)! : base;
     const target = call ? cuttableTarget(sendTo, call.signal) : sendTo;
     if (shareRead) init.signal = AbortSignal.any([init.signal!, shareRead.signal]);
@@ -1702,7 +1819,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
         return r;
       }
       const who0 = currentUser();
-      if (cfg.auth && agentPath === "/api/info" && c.req.method === "GET" && r.ok && !(who0?.kind === "sys" && who0.asRootUntil !== undefined && asRootOk(who0))) {
+      if (cfg.auth && agentPath === "/api/info" && c.req.method === "GET" && r.ok && !(who0?.kind === "sys" && who0.asRootUntil !== undefined && (await asRootOk(who0)))) {
         // a caller that does not act as root learns the version and that the agent is up, never a path, a host or a node id
         try {
           const info = await readLimitedJson(cut(r)) as { version?: unknown; accessHeader?: unknown } | null;
@@ -1774,7 +1891,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
       const cutOut = cut(new Response(r.body, { status: r.status, headers: clean(r.headers, true) }));
       const out = endless ? longStreams.track(cutOut, c) : cutOut;
       const id = currentUser();
-      if (app.streams && session !== undefined && upstream && id && endless) return trackLive(c, out, session, upstream, id);
+      if (app.streams && session !== undefined && upstream && id && endless) return await trackLive(c, out, session, upstream, id);
       return out;
     } catch (e) {
       done();

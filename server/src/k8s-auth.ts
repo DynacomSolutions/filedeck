@@ -108,7 +108,7 @@ export function createReviewer(cfg: K8sAuthConfig, post: PostReview = defaultPos
     if (!allowed(cfg.allow, namespace, name)) return deny(403, `${namespace}/${name}`);
     return remember({ ok: true, namespace, name }, Math.min(expiryMs(token) ?? Infinity, now() + MAX_TTL_MS));
   }
-  return async (token: string, address = "", blockedFor?: () => number | undefined): Promise<Reviewed> => {
+  return async (token: string, address = "", blockedFor?: () => number | undefined | Promise<number | undefined>): Promise<Reviewed> => {
     const key = createHash("sha256").update(token).digest("hex");
     let hit = cache.get(key);
     if (hit && hit.until <= now()) {
@@ -116,7 +116,8 @@ export function createReviewer(cfg: K8sAuthConfig, post: PostReview = defaultPos
       hit = undefined;
     }
     if (hit?.result.ok) return hit.result;
-    const retryAfterMs = blockedFor?.();
+    const blocked = blockedFor?.();
+    const retryAfterMs = blocked instanceof Promise ? await blocked : blocked;
     if (retryAfterMs !== undefined) return { ok: false, status: 429, reason: "Too many failed token attempts.", retryAfterMs };
     if (hit) return hit.result;
 

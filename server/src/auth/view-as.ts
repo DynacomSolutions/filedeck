@@ -7,7 +7,14 @@ import { currentUser, runAsView } from "./context.ts";
 import type { Grant, Identity } from "./identity.ts";
 import { sessionKeyOf } from "./routes.ts";
 import type { SourceAccess } from "./source-grants.ts";
-import { NAME_RE, type Accounts } from "./store.ts";
+import { NAME_RE, type AccountRecord } from "./store.ts";
+import type { Awaitable } from "../hub-store/index.ts";
+
+type AccountsLookup = {
+  get(name: string): Awaitable<AccountRecord | undefined>;
+  identity(kind: "virt", name: string): Awaitable<Identity | undefined>;
+  epochOf(kind: "sys" | "virt", name: string): Awaitable<number>;
+};
 
 /** Request header an administrator sends to preview read routes as another account (`sys:<name>` or `virt:<name>`). */
 export const VIEW_AS_HEADER = "x-filedeck-view-as";
@@ -38,9 +45,11 @@ export function parseViewAs(raw: string): ViewAsTarget | null {
 }
 
 /** Resolve a target account to its read-only preview identity. Never grants act-as-root. */
-export function resolveViewAsIdentity(target: ViewAsTarget, cfg: Config, accounts: Accounts): Identity | undefined {
+export function resolveViewAsIdentity(target: ViewAsTarget, cfg: Config, accounts: AccountsLookup): Awaitable<Identity | undefined> {
   if (target.kind === "virt") return accounts.identity("virt", target.name);
-  return { kind: "sys", name: target.name, admin: cfg.admins.includes(target.name), epoch: accounts.epochOf("sys", target.name) };
+  const epoch = accounts.epochOf("sys", target.name);
+  if (epoch instanceof Promise) return epoch.then((e) => ({ kind: "sys", name: target.name, admin: cfg.admins.includes(target.name), epoch: e }));
+  return { kind: "sys", name: target.name, admin: cfg.admins.includes(target.name), epoch };
 }
 
 function pathWithinGrant(canon: string, grant: Grant): boolean {
@@ -78,8 +87,42 @@ export function canUseBookmark(id: Identity, bookmark: BookmarkEntry, opts: Book
 }
 
 /** Filter a list of bookmarks to those `id` may access. */
+/** Filter a list of bookmarks to those `id` may access. */
 export function filterBookmarks<T extends BookmarkEntry>(id: Identity, bookmarks: readonly T[], opts: BookmarkFilterOptions): T[] {
   return bookmarks.filter((b) => canUseBookmark(id, b, opts));
+}
+
+export interface AsyncBookmarkFilterOptions {
+  isSource: (node: string) => boolean;
+  sourceAccess: (id: Identity, source: string) => Awaitable<SourceAccess | undefined>;
+  present?: (name: string, node: string) => Awaitable<boolean | undefined>;
+}
+
+/** Async version of `filterBookmarks` for stores where source grants or presence checks may be async. */
+export async function filterBookmarksAsync<T extends BookmarkEntry>(id: Identity, bookmarks: readonly T[], opts: AsyncBookmarkFilterOptions): Promise<T[]> {
+  const out: T[] = [];
+  for (const bookmark of bookmarks) {
+    if (typeof bookmark.node !== "string" || !bookmark.node || typeof bookmark.path !== "string" || !bookmark.path) continue;
+    let canon: string;
+    try {
+      canon = "/" + cleanVirtual(bookmark.path).join("/");
+    } catch (e) {
+      if (e instanceof PathError) continue;
+      throw e;
+    }
+    if (opts.isSource(bookmark.node)) {
+      if ((await opts.sourceAccess(id, bookmark.node)) !== undefined) out.push(bookmark);
+      continue;
+    }
+    const known = opts.present ? await opts.present(id.name, bookmark.node) : undefined;
+    if (!canUseNode(id, bookmark.node, () => known)) continue;
+    if (id.kind === "virt") {
+      const access = Object.hasOwn(id.nodes, bookmark.node) ? id.nodes[bookmark.node] : undefined;
+      if (!access || !access.grants.some((g) => pathWithinGrant(canon, g))) continue;
+    }
+    out.push(bookmark);
+  }
+  return out;
 }
 
 function isAuthOrAdminPath(p: string): boolean {
@@ -158,7 +201,7 @@ function checkViewAsRoute(c: Context): string | null {
  * - Runs the downstream request inside `runAsView(caller, targetId, next)` so hub checks enforce the target's
  *   access while live revocation cuts the call if either the administrator or the target changes.
  */
-export function viewAsMiddleware(cfg: Config, accounts: Accounts | undefined): MiddlewareHandler {
+export function viewAsMiddleware(cfg: Config, accounts: AccountsLookup | undefined): MiddlewareHandler {
   return async (c: Context, next) => {
     const rawHeader = c.req.header(VIEW_AS_HEADER);
     const rawQuery = cfg.auth ? c.req.query(VIEW_AS_QUERY) : undefined;
@@ -167,7 +210,7 @@ export function viewAsMiddleware(cfg: Config, accounts: Accounts | undefined): M
     if (isAuthOrAdminPath(c.req.path)) return next();
 
     const caller = currentUser();
-    if (!caller || sessionKeyOf(c) === undefined || !isAdmin(cfg, accounts, caller)) {
+    if (!caller || sessionKeyOf(c) === undefined || !(await isAdmin(cfg, accounts, caller))) {
       return c.json({ error: "administrators only" }, 403);
     }
     if (rawHeader !== undefined && rawQuery !== undefined && rawHeader !== rawQuery) {
@@ -191,7 +234,7 @@ export function viewAsMiddleware(cfg: Config, accounts: Accounts | undefined): M
     if (routeErr) {
       return c.json({ error: routeErr }, 403);
     }
-    const targetId = resolveViewAsIdentity(target, cfg, accounts);
+    const targetId = await resolveViewAsIdentity(target, cfg, accounts);
     if (!targetId) {
       return c.json({ error: "account not found" }, 404);
     }

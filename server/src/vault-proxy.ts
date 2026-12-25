@@ -3,6 +3,7 @@ import path from "node:path";
 import { FsError } from "./fsops.ts";
 import { passwordFromHeader } from "./sevenzip.ts";
 import { VaultKeyMismatch, type Owner, type Scope } from "./vault.ts";
+import type { Awaitable } from "./hub-store/index.ts";
 import type { VaultStore } from "./vault-switch.ts";
 import type { Target } from "./hub.ts";
 import { MAX_JSON_BODY } from "./request-guard.ts";
@@ -98,7 +99,7 @@ export const isPasswordRoute = (method: string, rest: string) => ROUTES.some((r)
  */
 export interface VaultAccess {
   owner(): Owner;
-  mayUse(node: string): boolean;
+  mayUse(node: string): Awaitable<boolean>;
 }
 
 export function registerVaultRoutes(app: Hono, vault: VaultStore, nodeExists: (n: string) => boolean, access?: VaultAccess) {
@@ -107,13 +108,14 @@ export function registerVaultRoutes(app: Hono, vault: VaultStore, nodeExists: (n
   app.use("/api/vault/*", async (c, next) => (c.get("viewAs" as never) ? c.json({ error: "vault is not available in view-as mode" }, 403) : next()));
   app.get("/api/vault", async (c) => {
     // an entry for a node the account can no longer use is not listed, so the node's name stays hidden
-    const entries = (await vault.list(owner())).filter((e) => !access || access.mayUse(e.node));
+    const listed = await vault.list(owner());
+    const entries = access ? (await Promise.all(listed.map(async (e) => ((await access.mayUse(e.node)) ? e : null)))).filter((e): e is (typeof listed)[number] => e !== null) : listed;
     return c.json({ entries, persistent: vault.persistent, ttlSeconds: Math.round(vault.ttlMs / 1000), maxHours: Math.round(vault.maxMs / 3600_000) });
   });
   app.post("/api/vault/forget", async (c) => {
     const b = (await c.req.json().catch(() => null)) as { node?: unknown; path?: unknown } | null;
     // a node the caller may not use and one that does not exist look the same, so hidden node names stay hidden
-    if (access && typeof b?.node === "string" && (!access.mayUse(b.node) || !nodeExists(b.node))) return c.json({ error: "no access to this machine" }, 403);
+    if (access && typeof b?.node === "string" && (!(await access.mayUse(b.node)) || !nodeExists(b.node))) return c.json({ error: "no access to this machine" }, 403);
     if (!b || typeof b.node !== "string" || typeof b.path !== "string" || !b.path.startsWith("/") || !nodeExists(b.node)) return c.json({ error: "node and absolute path required" }, 400);
     return c.json({ removed: await vault.forgetPath(b.node, b.path, owner()) });
   });
@@ -146,7 +148,7 @@ export async function proxyWithVault(o: {
    * Asked just before a typed password is saved, after the agent has answered: false when the owner is no longer the account the
    * request began as (deleted, made again or changed meanwhile), and then nothing is saved. Must not wait.
    */
-  ownerHolds?: () => boolean;
+  ownerHolds?: () => Awaitable<boolean>;
   node: string;
   target: Target;
   method: string;
@@ -251,7 +253,7 @@ export async function proxyWithVault(o: {
     const where = scope === "folder" ? path.posix.dirname(file) : file;
     const fid = scope === "file" ? await fidOf() : undefined;
     // checked after the last wait, with nothing between it and the save
-    if (o.writable?.() !== false && o.ownerHolds?.() !== false) await Promise.resolve().then(() => o.vault.put(o.node, where, typed, { remember: save === "forever", scope, fid, owner: o.owner }))
+    if (o.writable?.() !== false && (!o.ownerHolds || (await o.ownerHolds()) !== false)) await Promise.resolve().then(() => o.vault.put(o.node, where, typed, { remember: save === "forever", scope, fid, owner: o.owner }))
       .catch((e) => {
         if (!(e instanceof VaultKeyMismatch)) throw e;
         noteRefusedSave(e, o.warn ?? ((line) => console.warn(line))); // a row under another key is kept; the response is still served
