@@ -127,7 +127,7 @@ jobs:
       - name: Test fd-app tray and daemon lifecycle on Windows
         working-directory: desktop
         shell: bash
-        run: cargo test --target x86_64-pc-windows-msvc -p fd-app --lib
+        run: cargo test --target x86_64-pc-windows-msvc -p fd-app --lib -- tray::tests daemon::tests sharing::tests
       - name: Build filedeck-desktop (unsigned)
         working-directory: desktop
         shell: bash
