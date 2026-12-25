@@ -48,7 +48,7 @@ test("createHub with FILEDECK_HUB_STORE=postgres and FILEDECK_AUTH=on", {
       DELETE FROM filedeck.accounts WHERE name LIKE 'pgauth-%';
       DELETE FROM filedeck.retired_accounts WHERE name LIKE 'pgauth-%';
       DELETE FROM filedeck.hub_flags WHERE name = 'bootstrap_used';
-      DELETE FROM filedeck.auth_changes WHERE name LIKE 'pgauth-%';
+      DELETE FROM filedeck.auth_changes WHERE event->>'name' LIKE 'pgauth-%';
     `);
   };
   await clean();
