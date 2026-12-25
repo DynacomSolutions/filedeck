@@ -926,25 +926,80 @@ test("Postgres auth store: accounts, sessions, challenges and rate limits", {
         INSERT INTO filedeck.rate_limits (rule, subject, window_start, count, times, streak, blocked_until, generation)
         VALUES ('name', 'ha3-blocked', $1, 1, ARRAY[$1::bigint], 5, $2, $1)
       `, [now, now + 600_000]);
-      const seen: string[] = [];
+      const seen: Array<{ sql: string; params: unknown[] }> = [];
       const spy = new Proxy(dbA, {
         get(target, key) {
           if (key !== "transaction") return Reflect.get(target, key, target);
           return (fn: (tx: { query: (...args: never[]) => unknown }) => unknown, ...rest: unknown[]) =>
-            (target.transaction as (...args: unknown[]) => unknown)((tx: { query: (sql: string, ...more: unknown[]) => unknown }) =>
-              fn({ ...tx, query: (sql: string, ...more: unknown[]) => { seen.push(sql); return tx.query(sql, ...more); } } as never), ...rest);
+            (target.transaction as (...args: unknown[]) => unknown)((tx: { query: (sql: string, params?: unknown[], ...more: unknown[]) => unknown }) =>
+              fn({ ...tx, query: (sql: string, params: unknown[] = [], ...more: unknown[]) => { seen.push({ sql, params }); return tx.query(sql, params, ...more); } } as never), ...rest);
         },
       });
       const store = createPostgresAuthStore(spy, baseOptions);
       assert.ok((await store.limits.reserve("ha3-open-trigger", "203.0.113.162", "name")).ok);
-      const prune = seen.filter((sql) => /ORDER BY \(streak > 0/.test(sql));
+      const prune = seen.filter((q) => /ORDER BY \(streak > 0/.test(q.sql));
       assert.equal(prune.length, 1, "the ordered prune ran once");
-      assert.match(prune[0]!, /FOR UPDATE OF r SKIP LOCKED/);
-      assert.match(prune[0]!, /r\.generation = v\.generation/);
-      assert.match(prune[0]!, /r\.window_start = v\.window_start/);
+      assert.match(prune[0]!.sql, /WITH victims AS MATERIALIZED/);
+      assert.match(prune[0]!.sql, /FOR UPDATE OF r SKIP LOCKED/);
+      assert.match(prune[0]!.sql, /r\.generation = v\.generation/);
+      assert.match(prune[0]!.sql, /r\.window_start = v\.window_start/);
       const { rows } = await migrator.query("SELECT count(*) AS n FROM filedeck.rate_limits WHERE rule = ANY($1::text[])", [["name", "tailnet", "address", "token"]]);
       assert.ok(Number(rows[0]!.n) <= 9_000, "the prune went down to 90% of the cap");
       assert.equal((await migrator.query("SELECT 1 FROM filedeck.rate_limits WHERE rule = 'name' AND subject = 'ha3-blocked'")).rowCount, 1, "an active block is pruned last");
+      assert.equal((await migrator.query("SELECT 1 FROM filedeck.rate_limits WHERE rule = 'name' AND subject = 'ha3-open-trigger'")).rowCount, 1, "the row written by this reserve is kept");
+      assert.equal((await migrator.query("SELECT 1 FROM filedeck.rate_limits WHERE rule = 'address' AND subject = '203.0.113.162'")).rowCount, 1, "the address row written by this reserve is kept");
+
+      // Execute the captured picked + DELETE clause against Postgres after a victim is mutated into an active block:
+      // pre-494 SQL (joining only on rule/subject) deletes the newly blocked row; the fixed recheck join keeps it.
+      const pickedAndDelete = prune[0]!.sql.match(/picked AS MATERIALIZED[\s\S]+$/);
+      assert.ok(pickedAndDelete, "the prune SQL has a separate picked recheck CTE");
+      const victimAt = Date.now();
+      await migrator.query(`
+        INSERT INTO filedeck.rate_limits (rule, subject, window_start, count, times, streak, blocked_until, generation)
+        VALUES
+          ('name', 'ha3-l12-changed-gen', $1, 1, ARRAY[$1::bigint], 5, $2, $1 + 1),
+          ('name', 'ha3-l12-changed-window', $1 + 5000, 1, ARRAY[$1::bigint], 0, NULL, $1),
+          ('name', 'ha3-l12-changed-streak', $1, 1, ARRAY[$1::bigint], 5, $2, $1),
+          ('name', 'ha3-l12-changed-blocked', $1, 1, ARRAY[$1::bigint], 0, $2, $1),
+          ('name', 'ha3-l12-changed-failures', $1, 2, ARRAY[$1::bigint, $1::bigint], 0, NULL, $1),
+          ('name', 'ha3-l12-unchanged', $1, 1, ARRAY[$1::bigint], 0, NULL, $1)
+      `, [victimAt, victimAt + 600_000]);
+      await migrator.query(`
+        WITH victims(rule, subject, window_start, generation, streak, blocked_until, failures) AS (
+          VALUES
+            ('name', 'ha3-l12-changed-gen', $1::bigint, $1::bigint, 0, NULL::bigint, 1),
+            ('name', 'ha3-l12-changed-window', $1::bigint, $1::bigint, 0, NULL::bigint, 1),
+            ('name', 'ha3-l12-changed-streak', $1::bigint, $1::bigint, 0, NULL::bigint, 1),
+            ('name', 'ha3-l12-changed-blocked', $1::bigint, $1::bigint, 0, NULL::bigint, 1),
+            ('name', 'ha3-l12-changed-failures', $1::bigint, $1::bigint, 0, NULL::bigint, 1),
+            ('name', 'ha3-l12-unchanged', $1::bigint, $1::bigint, 0, NULL::bigint, 1)
+        ),
+        ${pickedAndDelete[0]}
+      `, [victimAt]);
+      const surviving = (await migrator.query<{ subject: string }>(
+        "SELECT subject FROM filedeck.rate_limits WHERE subject LIKE 'ha3-l12-%' ORDER BY subject",
+      )).rows.map((r) => r.subject);
+      assert.deepEqual(surviving, [
+        "ha3-l12-changed-blocked",
+        "ha3-l12-changed-failures",
+        "ha3-l12-changed-gen",
+        "ha3-l12-changed-streak",
+        "ha3-l12-changed-window",
+      ], "every mutated victim survived the recheck and only the unchanged victim was deleted");
+      await clean();
+    });
+
+    await t.test("L13: reserve prune never deletes the rate-limit rows written by the same transaction", async () => {
+      const now = Date.now();
+      await migrator.query(`
+        INSERT INTO filedeck.rate_limits (rule, subject, window_start, count, times)
+        SELECT 'name', 'ha3-keep-' || g, $1, 2, ARRAY[$1::bigint, $1::bigint] FROM generate_series(1, 10050) g
+      `, [now]);
+      const res = await a.limits.reserve("ha3-keep-self", "203.0.113.163", "name");
+      assert.ok(res.ok);
+      assert.equal((await migrator.query("SELECT 1 FROM filedeck.rate_limits WHERE rule = 'name' AND subject = 'ha3-keep-self'")).rowCount, 1, "the reserve's own name row stays despite having fewer failures");
+      assert.equal((await migrator.query("SELECT 1 FROM filedeck.rate_limits WHERE rule = 'address' AND subject = '203.0.113.163'")).rowCount, 1, "the reserve's own address row stays despite having fewer failures");
+      assert.equal((await migrator.query("SELECT 1 FROM filedeck.rate_reservations WHERE id = $1", [res.id])).rowCount, 1, "the reserve's own reservation stays");
       await clean();
     });
 
