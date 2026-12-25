@@ -422,7 +422,7 @@ export function registerAuth(app: Hono, deps: AuthDeps): void {
     return c.json({ auth: true, kind: id.kind, name: id.name, admin: id.admin, ...asRoot, ...method });
   });
 
-  const checkAndReserve = async (name: string, ip: string, family?: NameFamily): Promise<{ ok: false; retryAfterMs: number } | { succeed(): Awaitable<void> }> => {
+  const checkAndReserve = async (name: string, ip: string, family?: NameFamily): Promise<{ ok: false; retryAfterMs: number } | { ok: true; succeed(): Awaitable<void> }> => {
     const lim = limiter.check(name, ip, family);
     if (lim instanceof Promise) {
       const checked = await lim;
@@ -431,7 +431,9 @@ export function registerAuth(app: Hono, deps: AuthDeps): void {
       return lim;
     }
     const attempt = limiter.reserve(name, ip, family);
-    return attempt instanceof Promise ? await attempt : attempt;
+    const resolved = attempt instanceof Promise ? await attempt : attempt;
+    if (!("succeed" in resolved)) return resolved;
+    return { ok: true, succeed: () => resolved.succeed() };
   };
 
   app.post("/api/auth/login", async (c) => {
@@ -442,7 +444,7 @@ export function registerAuth(app: Hono, deps: AuthDeps): void {
     const ip = clientOf(c).ip ?? "";
     // counted before any wait, so parallel guesses cannot all pass the check; given back on success
     const attempt = await checkAndReserve(name ?? "", ip);
-    if ("ok" in attempt) return tooMany(c, attempt.retryAfterMs);
+    if (!attempt.ok) return tooMany(c, attempt.retryAfterMs);
     let kind: "sys" | "virt" | undefined;
     let proof: SignInProof | undefined;
     // root never signs in, and never reaches the system check
@@ -483,7 +485,7 @@ export function registerAuth(app: Hono, deps: AuthDeps): void {
     const sig = str(b?.signature);
     const ip = clientOf(c).ip ?? "";
     const attempt = await checkAndReserve(name ?? "", ip);
-    if ("ok" in attempt) return tooMany(c, attempt.retryAfterMs);
+    if (!attempt.ok) return tooMany(c, attempt.retryAfterMs);
     let kind: "sys" | "virt" | undefined;
     let proof: SignInProof | undefined;
     // The challenge is taken (used up) before any other check, so every attempt that names it ends it.
@@ -604,7 +606,7 @@ export function registerAuth(app: Hono, deps: AuthDeps): void {
     const limKey = id.login ?? id.tags.join(",");
     const ip = clientOf(c).ip ?? "";
     const attempt = await checkAndReserve(limKey, ip, "tailnet");
-    if ("ok" in attempt) return tooMany(c, attempt.retryAfterMs);
+    if (!attempt.ok) return tooMany(c, attempt.retryAfterMs);
     const refuse = (reason: string, accounts?: string[]) => {
       setAuditTailnet(c, { ...seen, reason, ...(accounts ? { accounts } : {}) });
       return failed(c);
@@ -728,7 +730,7 @@ export function registerAuth(app: Hono, deps: AuthDeps): void {
     const key = id ? (id.login ?? id.tags.join(",")) : "";
     const ip = clientOf(c).ip ?? "";
     const attempt = await checkAndReserve(key, ip, "tailnet");
-    if ("ok" in attempt) return tooMany(c, attempt.retryAfterMs);
+    if (!attempt.ok) return tooMany(c, attempt.retryAfterMs);
     const refuse = (reason: string, accounts?: string[]) => {
       setAuditTailnet(c, { ...seen, reason, ...(accounts ? { accounts } : {}) });
       return failed(c);
@@ -787,7 +789,7 @@ export function registerAuth(app: Hono, deps: AuthDeps): void {
     const name = id.name;
     const ip = clientOf(c).ip ?? "";
     const attempt = await checkAndReserve(name, ip);
-    if ("ok" in attempt) return tooMany(c, attempt.retryAfterMs);
+    if (!attempt.ok) return tooMany(c, attempt.retryAfterMs);
     const b = await body(c);
     const pw = str(b?.password);
     let ok = false;
