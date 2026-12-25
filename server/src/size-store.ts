@@ -3418,21 +3418,6 @@ export class SizeStore {
           if (!extra.length) return stored;
           return [...stored, ...extra].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
         };
-        const readAllChildren = async (parent: string, afterPath = ""): Promise<(Row & { partial?: boolean })[]> => {
-          const outRows: (Row & { partial?: boolean })[] = [];
-          let cur = afterPath;
-          for (;;) {
-            const rows = await this.read("treeChildrenAfter", SQL.treeChildrenAfter, [parent, cur, PAGE], null);
-            if (!rows) throw new FsError(503, "the size store is busy; try again");
-            for (const x of rows) {
-              const p = x.path as string;
-              if (p !== parent) outRows.push(this.toRow(x));
-              cur = p;
-            }
-            if (rows.length < PAGE) break;
-          }
-          return mergeUnfinished(parent, outRows, afterPath);
-        };
         const BATCH_PARENTS = 32;
         const BATCH_LIMIT = 4096;
         const batchChildren = async (parents: (Row & { partial?: boolean })[]): Promise<Map<string, (Row & { partial?: boolean })[]>> => {
@@ -3460,7 +3445,9 @@ export class SizeStore {
           return result;
         };
 
-        // Determine if cursor allows jumping directly into top's children or a specific depth-1 branch.
+        // For depth === 1, a dir cursor can seek directly with `topAfter = cursor.p` because direct children never interleave.
+        // For depth === 2, odd names (e.g. "x-1" between "x" and "x/in") can interleave with grandchildren, so we keep the
+        // fast batched parent-index scan and skip entries in exact byte-by-byte path order until the cursor is reached.
         let topAfter = "";
         let startFromTop = true;
         let startTopExtras = true;
@@ -3468,100 +3455,56 @@ export class SizeStore {
           if (cursor.p === virtual && cursor.t === "dir") {
             skipping = false;
             startFromTop = false;
-          } else {
-            const cLevel = levels(cursor.p);
-            if (cLevel === 1) {
-              if (cursor.t === "dir") {
-                if (depth === 1) {
-                  skipping = false;
-                  startFromTop = false;
-                  startTopExtras = false;
-                  topAfter = cursor.p;
-                } else {
-                  // depth === 2: we must resume inside cursor.p's extras/grandchildren
-                  const parentRow = await this.treeTop(cursor.p);
-                  startFromTop = false;
-                  startTopExtras = false;
-                  if (parentRow && (await isIncluded(top, parentRow))) {
-                    skipping = false;
-                    await extras(parentRow);
-                    const kids = await readAllChildren(parentRow.path);
-                    for (const kid of kids) {
-                      if (await isIncluded(parentRow, kid)) await out(asEntry(kid));
-                    }
-                  } else {
-                    skipping = false;
-                  }
-                  topAfter = cursor.p;
-                }
-              }
-              // If cursor.t !== "dir", it's an extra of top (file/symlink/other/mount): walk top extras and skip until matched.
-            } else if (cLevel === 2 && depth === 2) {
-              const parentPath = path.posix.dirname(cursor.p);
-              const parentRow = await this.treeTop(parentPath);
-              startFromTop = false;
-              startTopExtras = false;
-              if (parentRow && (await isIncluded(top, parentRow))) {
-                if (cursor.t === "dir") {
-                  skipping = false;
-                  const kids = await readAllChildren(parentPath, cursor.p);
-                  for (const kid of kids) {
-                    if (await isIncluded(parentRow, kid)) await out(asEntry(kid));
-                  }
-                } else {
-                  await extras(parentRow);
-                  const kids = await readAllChildren(parentPath);
-                  for (const kid of kids) {
-                    if (await isIncluded(parentRow, kid)) await out(asEntry(kid));
-                  }
-                }
-              } else {
-                skipping = false;
-              }
-              topAfter = parentPath;
-            }
+          } else if (depth === 1 && levels(cursor.p) === 1 && cursor.t === "dir") {
+            skipping = false;
+            startFromTop = false;
+            startTopExtras = false;
+            topAfter = cursor.p;
           }
         }
 
         if (startFromTop) await out(asEntry(top));
         if (startTopExtras) await extras(top);
 
-        // Emit depth-1 children (and for depth=2, each child's extras + depth-2 children) in path order.
+        // Emit depth-1 children (and for depth=2, merge grandchildren in exact byte-by-byte path order).
+        const pathCmp = (a: string, b: string) => Buffer.compare(Buffer.from(a), Buffer.from(b));
         let pendingUnfinished = (unfinishedByParent.get(top.path) ?? []).filter((x) => x.path !== top.path && x.path > topAfter);
         let uIdx = 0;
-        const emitChild = async (c: Row & { partial?: boolean }, preloaded?: (Row & { partial?: boolean })[]) => {
-          await out(asEntry(c));
-          if (depth === 2) {
-            await extras(c);
-            if (preloaded) {
-              for (const g of preloaded) {
-                if (await isIncluded(c, g)) await out(asEntry(g));
-              }
-            } else {
-              let gCur = "";
-              let gUnf = (unfinishedByParent.get(c.path) ?? []).filter((x) => x.path !== c.path);
-              let gu = 0;
-              for (;;) {
-                const gRows = await this.read("treeChildrenAfter", SQL.treeChildrenAfter, [c.path, gCur, PAGE], null);
-                if (!gRows) throw new FsError(503, "the size store is busy; try again");
-                for (const gx of gRows) {
-                  const gp = gx.path as string;
-                  for (; gu < gUnf.length && gUnf[gu]!.path <= gp; gu++) {
-                    if (gUnf[gu]!.path < gp && (await isIncluded(c, gUnf[gu]!))) await out(asEntry(gUnf[gu]!));
-                  }
-                  if (gp !== c.path) {
-                    const gRow = this.toRow(gx);
-                    if (await isIncluded(c, gRow)) await out(asEntry(gRow));
-                  }
-                  gCur = gp;
-                }
-                if (gRows.length < PAGE) break;
-              }
-              for (; gu < gUnf.length; gu++) {
-                if (await isIncluded(c, gUnf[gu]!)) await out(asEntry(gUnf[gu]!));
-              }
-            }
+        const pendingGrand: { parent: Row & { partial?: boolean }; row: Row & { partial?: boolean } }[] = [];
+        const flushGrandBefore = async (limitPath: string | undefined) => {
+          if (!pendingGrand.length) return;
+          pendingGrand.sort((a, b) => pathCmp(a.row.path, b.row.path));
+          let k = 0;
+          while (k < pendingGrand.length) {
+            const item = pendingGrand[k]!;
+            if (limitPath !== undefined && pathCmp(item.row.path, limitPath) >= 0) break;
+            if (await isIncluded(item.parent, item.row)) await out(asEntry(item.row));
+            k++;
           }
+          if (k > 0) pendingGrand.splice(0, k);
+        };
+        const enqueueGrand = async (c: Row & { partial?: boolean }, preloaded?: (Row & { partial?: boolean })[]) => {
+          if (preloaded) {
+            for (const g of preloaded) pendingGrand.push({ parent: c, row: g });
+            return;
+          }
+          let gCur = "";
+          const gUnf = (unfinishedByParent.get(c.path) ?? []).filter((x) => x.path !== c.path);
+          let gu = 0;
+          for (;;) {
+            const gRows = await this.read("treeChildrenAfter", SQL.treeChildrenAfter, [c.path, gCur, PAGE], null);
+            if (!gRows) throw new FsError(503, "the size store is busy; try again");
+            for (const gx of gRows) {
+              const gp = gx.path as string;
+              for (; gu < gUnf.length && gUnf[gu]!.path <= gp; gu++) {
+                if (gUnf[gu]!.path < gp) pendingGrand.push({ parent: c, row: gUnf[gu]! });
+              }
+              if (gp !== c.path) pendingGrand.push({ parent: c, row: this.toRow(gx) });
+              gCur = gp;
+            }
+            if (gRows.length < PAGE) break;
+          }
+          for (; gu < gUnf.length; gu++) pendingGrand.push({ parent: c, row: gUnf[gu]! });
         };
 
         let cur = topAfter;
@@ -3590,11 +3533,17 @@ export class SizeStore {
             for (let i = 0; i < included.length; i += BATCH_PARENTS) {
               const chunk = included.slice(i, i + BATCH_PARENTS);
               const preloaded = await batchChildren(chunk);
-              for (const c of chunk) await emitChild(c, preloaded.get(c.path));
+              for (const c of chunk) {
+                await flushGrandBefore(c.path);
+                await out(asEntry(c));
+                await extras(c);
+                await enqueueGrand(c, preloaded.get(c.path));
+              }
             }
           }
           if (rows.length < PAGE) break;
         }
+        if (depth === 2) await flushGrandBefore(undefined);
         return finish(false, false);
       }
       await out(asEntry(top));

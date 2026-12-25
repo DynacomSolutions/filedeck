@@ -518,6 +518,7 @@ impl Store {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn tree_each_paged(
         &self,
         virtual_path: &str,
@@ -721,65 +722,11 @@ fn run_shallow(rd: &mut Reader<'_>, virtual_path: &str, depth: u32) -> Result<()
         if c.p == virtual_path && c.t == EntryType::Dir {
             rd.skipping = None;
             start_from_top = false;
-        } else {
-            let c_level = rd.levels(&c.p);
-            if c_level == 1 {
-                if c.t == EntryType::Dir {
-                    if depth == 1 {
-                        rd.skipping = None;
-                        start_from_top = false;
-                        start_top_extras = false;
-                        top_after = c.p;
-                    } else {
-                        let parent_row = rd.s.tree_top(&c.p)?;
-                        start_from_top = false;
-                        start_top_extras = false;
-                        rd.skipping = None;
-                        if let Some(parent_row) = parent_row
-                            && rd.is_included(&top, &parent_row)?
-                        {
-                            rd.extras(&parent_row)?;
-                            for kid in
-                                read_all_children(rd.s, &parent_row.path, "", &unfinished)?
-                            {
-                                if rd.is_included(&parent_row, &kid)? {
-                                    rd.out(as_entry(&kid))?;
-                                }
-                            }
-                        }
-                        top_after = c.p;
-                    }
-                }
-            } else if c_level == 2 && depth == 2 {
-                let parent_path = crate::vpath::parent_of(&c.p);
-                let parent_row = rd.s.tree_top(&parent_path)?;
-                start_from_top = false;
-                start_top_extras = false;
-                if let Some(parent_row) = parent_row
-                    && rd.is_included(&top, &parent_row)?
-                {
-                    if c.t == EntryType::Dir {
-                        rd.skipping = None;
-                        for kid in
-                            read_all_children(rd.s, &parent_path, &c.p, &unfinished)?
-                        {
-                            if rd.is_included(&parent_row, &kid)? {
-                                rd.out(as_entry(&kid))?;
-                            }
-                        }
-                    } else {
-                        rd.extras(&parent_row)?;
-                        for kid in read_all_children(rd.s, &parent_path, "", &unfinished)? {
-                            if rd.is_included(&parent_row, &kid)? {
-                                rd.out(as_entry(&kid))?;
-                            }
-                        }
-                    }
-                } else {
-                    rd.skipping = None;
-                }
-                top_after = parent_path;
-            }
+        } else if depth == 1 && rd.levels(&c.p) == 1 && c.t == EntryType::Dir {
+            rd.skipping = None;
+            start_from_top = false;
+            start_top_extras = false;
+            top_after = c.p;
         }
     }
 
@@ -801,6 +748,32 @@ fn run_shallow(rd: &mut Reader<'_>, virtual_path: &str, depth: u32) -> Result<()
         .unwrap_or_default();
     let mut u_idx = 0usize;
     let mut cur = top_after;
+    let mut pending_grand: Vec<(Row, Row)> = Vec::new();
+
+    let flush_grand = |rd: &mut Reader<'_>,
+                       pending: &mut Vec<(Row, Row)>,
+                       limit_path: Option<&str>|
+     -> Result<(), Stop> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        pending.sort_by(|a, b| a.1.path.cmp(&b.1.path));
+        let mut k = 0usize;
+        while k < pending.len() {
+            if limit_path.is_some_and(|lp| pending[k].1.path.as_str() >= lp) {
+                break;
+            }
+            let (parent, row) = pending[k].clone();
+            if rd.is_included(&parent, &row)? {
+                rd.out(as_entry(&row))?;
+            }
+            k += 1;
+        }
+        if k > 0 {
+            pending.drain(0..k);
+        }
+        Ok(())
+    };
 
     loop {
         let rows = read_children_after(rd.s, &top.path, &cur)?;
@@ -838,19 +811,16 @@ fn run_shallow(rd: &mut Reader<'_>, virtual_path: &str, depth: u32) -> Result<()
             for chunk in included.chunks(BATCH_PARENTS) {
                 let preloaded = batch_children(rd.s, chunk, &unfinished)?;
                 for c in chunk {
+                    flush_grand(rd, &mut pending_grand, Some(&c.path))?;
                     rd.out(as_entry(c))?;
                     rd.extras(c)?;
                     if let Some(kids) = preloaded.get(&c.path) {
                         for g in kids {
-                            if rd.is_included(c, g)? {
-                                rd.out(as_entry(g))?;
-                            }
+                            pending_grand.push((c.clone(), g.clone()));
                         }
                     } else {
                         for g in read_all_children(rd.s, &c.path, "", &unfinished)? {
-                            if rd.is_included(c, &g)? {
-                                rd.out(as_entry(&g))?;
-                            }
+                            pending_grand.push((c.clone(), g));
                         }
                     }
                 }
@@ -859,6 +829,9 @@ fn run_shallow(rd: &mut Reader<'_>, virtual_path: &str, depth: u32) -> Result<()
         if done {
             break;
         }
+    }
+    if depth == 2 {
+        flush_grand(rd, &mut pending_grand, None)?;
     }
     Ok(())
 }
@@ -993,7 +966,8 @@ mod tests {
         let big = dir.path().join("big");
         fs::create_dir(&big).unwrap();
         let db_path = dir.path().join("sizes.db");
-        let store = Store::open(Some(&db_path), Options::new(dir.path().to_str().unwrap())).unwrap();
+        let store =
+            Store::open(Some(&db_path), Options::new(dir.path().to_str().unwrap())).unwrap();
         let n1 = 2500usize;
         let n2 = 2usize;
         {
