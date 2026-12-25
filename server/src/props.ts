@@ -11,7 +11,7 @@ import { hitsReadOnly, isScanDenied, isScanExcluded, jobMayWrite, reachesReadOnl
 import type { JobCtl, JobOrigin, JobState, JobView, Jobs } from "./jobs.ts";
 import type { Config } from "./config.ts";
 import { stream } from "hono/streaming";
-import { SizeStore, WALK_TIMEOUT_MESSAGE, type DuEntry } from "./size-store.ts";
+import { SizeStore, WALK_TIMEOUT_MESSAGE, decodeDuCursor, type DuCursor, type DuEntry, type TreePageOptions } from "./size-store.ts";
 import { spillPath } from "./index-cache.ts";
 import { requestJobMeta } from "./job-meta.ts";
 import { deniedMountSource, repairTarget, type FillScan, type RepairEvidence } from "./mount-fill.ts";
@@ -671,7 +671,7 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
    * Each folder is asked once for the whole answer.
    */
   const answerTree = (c: Context, virtual: string, depth: number, all: boolean, head: { cached: boolean; watched: boolean; stale?: boolean; ageMs?: number; refreshJobId?: string }, t: {
-    recheck?: () => Promise<boolean>; done?: () => void; checkCached?: boolean; partial?: { dev: number; walks: ReadonlyMap<string, string>; blockedBy: string[] };
+    recheck?: () => Promise<boolean>; done?: () => void; checkCached?: boolean; partial?: { dev: number; walks: ReadonlyMap<string, string>; blockedBy: string[] }; page?: TreePageOptions;
   } = {}) => {
     c.header("Content-Type", "application/json; charset=UTF-8");
     let ended = false;
@@ -690,7 +690,8 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
       let probes = 0;
       const policy = fillMountPolicy(cfg.root, cfg.procMounts, cfg.kubeletPodsDir);
       const put = async (e: DuEntry) => {
-        if (t.checkCached && probes < 1024 && e.scannedAt && !e.partial && (e.type === "dir" || e.type === "mount")) {
+        const probeCap = t.page?.cursor ? 0 : t.page ? 64 : 1024;
+        if (t.checkCached && probes < probeCap && e.scannedAt && !e.partial && (e.type === "dir" || e.type === "mount")) {
           probes++;
           const snapshot = await policy;
           const evidence = { path: e.path, scannedAt: e.scannedAt, identity: snapshot.identity(e.path) };
@@ -734,13 +735,13 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
         };
         const oneFileSystem = flag(c.req.query("oneFileSystem"));
         const r = t.partial
-          ? await sizes.partialTreeEach(virtual, t.partial.dev, depth, all, oneFileSystem, t.partial.walks, collect)
-          : await sizes.treeEach(virtual, depth, all, collect, oneFileSystem, await policy);
+          ? await sizes.partialTreeEach(virtual, t.partial.dev, depth, all, oneFileSystem, t.partial.walks, collect, t.page)
+          : await sizes.treeEach(virtual, depth, all, collect, oneFileSystem, await policy, t.page);
         await flush();
         // the folder's rows went between the check before the answer and its read (a change removed them): never an empty answer that looks complete
-        if (!found) throw new ops.FsError(404, "the sizes of this folder were removed while the answer was read; ask again");
+        if (!found && !t.page?.cursor) throw new ops.FsError(404, "the sizes of this folder were removed while the answer was read; ask again");
         const stale = head.stale || repairs.size > 0 || (t.recheck ? !(await t.recheck()) : false);
-        tail = { truncated: r.truncated, ...(r.partial ? { partial: true } : {}), ...(stale ? { stale: true } : {}), ...(t.partial ? { blockedBy: t.partial.blockedBy } : {}) };
+        tail = { truncated: r.truncated, ...(r.partial ? { partial: true } : {}), ...(stale ? { stale: true } : {}), ...(t.partial ? { blockedBy: t.partial.blockedBy } : {}), ...(r.nextCursor ? { nextCursor: r.nextCursor } : {}) };
       } catch (e) {
         tail = { truncated: true, error: e instanceof Error ? e.message : String(e) };
       } finally {
@@ -779,13 +780,27 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
     if (stat && !stat.isDirectory()) throw bad("not a directory");
     const all = flag(q("all"));
     const fresh = flag(q("fresh"));
+    let limit: number | undefined;
+    if (q("limit") !== undefined) {
+      const n = Number(q("limit"));
+      if (!Number.isInteger(n) || n < 1 || n > 10_000) throw bad("limit must be an integer between 1 and 10000");
+      limit = n;
+    }
+    let cursor: DuCursor | undefined;
+    if (q("cursor") !== undefined) {
+      cursor = decodeDuCursor(q("cursor")!, r.virtual, depth);
+      if (!cursor) throw bad("invalid cursor");
+      if (limit === undefined) limit = 500;
+    }
+    const page: TreePageOptions | undefined = limit !== undefined || cursor !== undefined ? { limit, cursor } : undefined;
+    if (page && (flag(q("topConsumers")) || flag(q("children")))) throw bad("limit and cursor cannot be combined with topConsumers or children");
     // refresh=auto: answer from the stored rows at once; a part that is not vouched for also starts (or joins) one background scan of this folder
     if (q("refresh") !== undefined && q("refresh") !== "auto") throw bad("refresh must be auto");
     const auto = q("refresh") === "auto";
     if (auto && (fresh || flag(q("cachedOnly")))) throw bad("refresh=auto conflicts with fresh and cachedOnly");
     if (!stat) {
       if (!(await sizes.treeTop(r.virtual))) throw new ops.FsError(404, "no such file or directory");
-      return answerTree(c, r.virtual, depth, all, { cached: sizes.persistent, watched: false, stale: true }, { checkCached: true });
+      return answerTree(c, r.virtual, depth, all, { cached: sizes.persistent, watched: false, stale: true }, { checkCached: true, page });
     }
     if (flag(q("topConsumers"))) {
       if (!flag(q("cachedOnly")) || fresh || all || flag(q("children"))) throw bad("topConsumers requires cachedOnly=1 without fresh, all or children");
@@ -850,7 +865,7 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
         const allowed = await o.canList?.(c, checks);
         const visible = new Set(checks.filter((_, i) => !allowed || allowed[i]));
         return answerTree(c, r.virtual, depth, all, { cached: sizes.persistent, watched: sizes.covers(r.virtual), stale: true }, {
-          partial: { dev: stat.dev, walks, blockedBy: paths.filter((_, i) => chains[i]!.every((p) => visible.has(p))) },
+          partial: { dev: stat.dev, walks, blockedBy: paths.filter((_, i) => chains[i]!.every((p) => visible.has(p))) }, page,
         });
       }
     }
@@ -863,14 +878,14 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
       const top = await sizes.treeTop(r.virtual);
       if (!top) return c.body(null, 204);
       const vouched = !all && (await sizes.vouches(r.virtual));
-      return answerTree(c, r.virtual, depth, all, { cached: sizes.persistent, watched: sizes.covers(r.virtual), stale: !vouched, ageMs: ageOf(top) }, { checkCached: true, recheck: vouched ? () => sizes.vouches(r.virtual) : undefined });
+      return answerTree(c, r.virtual, depth, all, { cached: sizes.persistent, watched: sizes.covers(r.virtual), stale: !vouched, ageMs: ageOf(top) }, { checkCached: true, recheck: vouched ? () => sizes.vouches(r.virtual) : undefined, page });
     }
     if (!fresh) {
       // Watched, validated by a clean walk since the watcher became ready, and nothing pending or dirty on the folder, below it or above it: answer
       // from the store at once, no job (see SizeStore.freshTree). Only the writer vouches.
       // (checked again after the last entry: a change that arrived meanwhile makes the answer `stale`)
       const stored = await sizes.treeTop(r.virtual);
-      if (!all && stored && (await sizes.vouches(r.virtual))) return answerTree(c, r.virtual, depth, all, { cached: sizes.persistent, watched: true, ageMs: ageOf(stored) }, { recheck: () => sizes.vouches(r.virtual) });
+      if (!all && stored && (await sizes.vouches(r.virtual))) return answerTree(c, r.virtual, depth, all, { cached: sizes.persistent, watched: true, ageMs: ageOf(stored) }, { recheck: () => sizes.vouches(r.virtual), page });
       // refresh=auto and the folder is stored but not vouched for: the stored rows go out now, flagged `stale`. One low-priority scan of this folder (no
       // other) is joined or started, and its id is in the answer. No job starts while another process writes the store, while a scan of an overlapping
       // folder is live (it would queue behind it) or while REFRESH_MAX refresh scans run, but a live scan of this very folder is always joined.
@@ -885,12 +900,12 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
           jobs.touch(refreshJobId);
           o.follows?.(c, refreshJobId); // the client may poll it (see the jobs routes)
         }
-        return answerTree(c, r.virtual, depth, all, { cached: sizes.persistent, watched: sizes.covers(r.virtual), stale: true, ageMs: ageOf(stored), refreshJobId });
+        return answerTree(c, r.virtual, depth, all, { cached: sizes.persistent, watched: sizes.covers(r.virtual), stale: true, ageMs: ageOf(stored), refreshJobId }, { page });
       }
       // Not vouched for, and either another process holds the writer lease (a rolling deploy) or a scan of another overlapping folder is live (a job here would
       // queue behind it, possibly for hours): answer from the stored rows, flagged `stale: true`, and start nothing; the next request starts a job if it is still needed.
       if ((!(await sizes.mayScan()) || jobs.findLive("du", overlap) || jobs.findLive("size", overlap)) && (await sizes.treeTop(r.virtual)))
-        return answerTree(c, r.virtual, depth, all, { cached: sizes.persistent, watched: sizes.covers(r.virtual), stale: true });
+        return answerTree(c, r.virtual, depth, all, { cached: sizes.persistent, watched: sizes.covers(r.virtual), stale: true }, { page });
     }
     const key = [r.virtual, depth, all, fresh].join("\0");
     // A detached run is kept while its job is queued or running and for a minute after it ends (not after the 202).
@@ -976,7 +991,7 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
         const cached = (replay || (run.out ? run.out.read : jr.read ?? -1) === 0) && sizes.persistent;
         // stale too when, while the answer was read, a walk of an overlapping folder came or the watcher lost changes (an overflow leaves only a stale mark)
         handed = true;
-        return answerTree(c, r.virtual, depth, all, { cached, watched: sizes.covers(r.virtual), stale }, { recheck: async () => !sizes.lockedSince(r.virtual, mark, { watch, opens: opens0 }) && !sizes.markedSince(r.virtual, t0), done: watch.end });
+        return answerTree(c, r.virtual, depth, all, { cached, watched: sizes.covers(r.virtual), stale }, { recheck: async () => !sizes.lockedSince(r.virtual, mark, { watch, opens: opens0 }) && !sizes.markedSince(r.virtual, t0), done: watch.end, page });
       }
     } finally {
       if (!handed) watch.end();

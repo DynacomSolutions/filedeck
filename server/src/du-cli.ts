@@ -153,6 +153,8 @@ export interface DuAnswer {
   partial?: boolean;
   /** the agent could not read the whole answer (the entries before it are good) */
   error?: string;
+  /** opaque cursor when more entries are available on the next page */
+  nextCursor?: string;
 }
 
 /** The API lists folders level by level; du lists children before their parent, in path order. */
@@ -203,6 +205,9 @@ export interface RunIo {
 
 /** Seconds of one job request: the hub holds it until the job ends (long poll), so there is no poll interval. */
 export const JOB_WAIT_S = 20;
+
+/** Page size requested for depth 1 and depth 2 reads so large directories stay responsive across proxies. */
+export const DU_PAGE_LIMIT = 500;
 
 interface Job {
   state: string;
@@ -291,6 +296,7 @@ export async function run(argv: string[], env: Record<string, string | undefined
     if (o.fresh) q.set("fresh", "1");
     if (o.cached) q.set("cachedOnly", "1");
     if (o.refreshAuto) q.set("refresh", "auto");
+    if (o.depth === 1 || o.depth === 2) q.set("limit", String(DU_PAGE_LIMIT));
     const url = `${api}/du?${q}`;
     try {
       let polled = false;
@@ -339,7 +345,37 @@ export async function run(argv: string[], env: Record<string, string | undefined
         const msg = ((await r.json().catch(() => null)) as { error?: string } | null)?.error ?? r.statusText;
         throw new Error(`HTTP ${r.status}: ${msg}`);
       }
-      const ans = (await r.json()) as DuAnswer;
+      const firstPage = (await r.json()) as DuAnswer;
+      const ans: DuAnswer = { ...firstPage, entries: [...firstPage.entries] };
+      delete ans.nextCursor;
+      let nextCursor = firstPage.nextCursor;
+      const seenCursors = new Set<string>();
+      while (nextCursor) {
+        if (seenCursors.has(nextCursor)) throw new Error("server repeated pagination cursor");
+        seenCursors.add(nextCursor);
+        stopIfAsked();
+        if (io.now() >= deadline) throw new Error(`timed out after ${o.timeout} s`);
+        const pq = new URLSearchParams(q);
+        pq.set("cursor", nextCursor);
+        if (!pq.has("limit")) pq.set("limit", String(DU_PAGE_LIMIT));
+        // Continuation pages should never start a new scan/refresh job on a stale cache.
+        pq.delete("fresh");
+        pq.delete("refresh");
+        pq.set("cachedOnly", "1");
+        const pr = await patient(`${api}/du?${pq}`, label);
+        if (pr.status === 204) break;
+        if (!pr.ok) {
+          const msg = ((await pr.json().catch(() => null)) as { error?: string } | null)?.error ?? pr.statusText;
+          throw new Error(`HTTP ${pr.status}: ${msg}`);
+        }
+        const page = (await pr.json()) as DuAnswer;
+        ans.entries.push(...page.entries);
+        if (page.truncated) ans.truncated = true;
+        if (page.partial) ans.partial = true;
+        if (page.stale) ans.stale = true;
+        if (page.error && !ans.error) ans.error = page.error;
+        nextCursor = page.nextCursor;
+      }
       if (o.oneFileSystem && ans.entries.some((e) => e.mount === undefined || e.type === "mount"))
         throw new Error("the agent does not support --one-file-system");
       if (o.json) io.out(JSON.stringify({ node: t.node, ...ans }) + "\n");

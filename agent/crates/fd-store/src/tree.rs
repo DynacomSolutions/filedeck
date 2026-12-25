@@ -6,12 +6,12 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 
 use rusqlite::params;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::StoreError;
 use crate::rows::{
-    Row, SQL_MOUNTS_OF, SQL_PARTIAL_BELOW, SQL_TREE_AFTER, SQL_TREE_FROM, from_sql,
-    partial_from_sql,
+    COLS, Row, SQL_MOUNTS_OF, SQL_PARTIAL_BELOW, SQL_TREE_AFTER, SQL_TREE_CHILDREN_AFTER,
+    SQL_TREE_FROM, from_sql, partial_from_sql,
 };
 use crate::store::Store;
 use crate::vpath::{base_name, below, is_reserved_name, virtual_join};
@@ -21,7 +21,7 @@ const PAGE: i64 = 256;
 const MOUNTS_PER_DIR: i64 = 256;
 
 /// The kind of an entry of a `du` answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EntryType {
     Dir,
@@ -50,12 +50,29 @@ pub struct DuEntry {
     pub partial: bool,
 }
 
+/// Pagination cursor for `du` tree reads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DuCursor {
+    pub v: String,
+    pub d: u32,
+    pub p: String,
+    pub t: EntryType,
+}
+
+/// Optional paging options for `tree_each` / `partial_tree_each`.
+#[derive(Debug, Clone, Default)]
+pub struct TreePageOptions {
+    pub limit: Option<usize>,
+    pub cursor: Option<DuCursor>,
+}
+
 /// How a tree read ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeEnd {
     pub found: bool,
     pub truncated: bool,
     pub partial: bool,
+    pub next_cursor: Option<DuCursor>,
 }
 
 struct KnownBranch {
@@ -224,6 +241,8 @@ pub struct PartialView<'a> {
 enum Stop {
     /// the entry cap is reached
     Full,
+    /// the page limit is reached (more entries remain)
+    PageDone,
     Err(StoreError),
 }
 
@@ -258,6 +277,9 @@ struct Reader<'a> {
     s: &'a Store,
     emit: &'a mut Emit<'a>,
     budget: usize,
+    remaining: Option<usize>,
+    skipping: Option<DuCursor>,
+    last_emitted: Option<DuEntry>,
     partial: bool,
     all: bool,
     one_file_system: bool,
@@ -273,14 +295,47 @@ struct Reader<'a> {
 
 impl Reader<'_> {
     fn out(&mut self, e: DuEntry) -> Result<(), Stop> {
+        if let Some(ref c) = self.skipping {
+            if e.path == c.p && e.kind == c.t {
+                self.skipping = None;
+            }
+            return Ok(());
+        }
+        if self.remaining == Some(0) {
+            return Err(Stop::PageDone);
+        }
         if self.budget == 0 {
             return Err(Stop::Full);
         }
         self.budget -= 1;
+        if let Some(ref mut r) = self.remaining {
+            *r -= 1;
+        }
         if e.partial {
             self.partial = true;
         }
+        self.last_emitted = Some(e.clone());
         (self.emit)(e).map_err(Stop::Err)
+    }
+
+    fn is_included(&self, parent: &Row, r: &Row) -> Result<bool, Stop> {
+        let same_device = (parent.dev - r.dev).abs() <= f64::EPSILON;
+        let same_mount = same_device
+            || self
+                .policy
+                .is_some_and(|p| p.same_subvolume_mount(&r.parent, &r.path));
+        if same_mount
+            && (parent.own.mounts > 0 || parent.partial)
+            && (!same_device || self.policy.is_some_and(|p| p.is_mountpoint(&r.path)))
+        {
+            let skipped = self.s.read(|db| {
+                db.prepare_cached("SELECT EXISTS (SELECT 1 FROM mountpoints WHERE path = ?)")?
+                    .query_row([&r.path], |row| row.get::<_, bool>(0))
+            })?;
+            Ok(!skipped)
+        } else {
+            Ok(same_mount)
+        }
     }
 
     fn levels(&self, p: &str) -> i64 {
@@ -384,23 +439,7 @@ impl Reader<'_> {
             return Ok(());
         }
         let included = if let Some(parent) = self.open.get(&r.parent) {
-            let same_device = (parent.dev - r.dev).abs() <= f64::EPSILON;
-            let same_mount = same_device
-                || self
-                    .policy
-                    .is_some_and(|p| p.same_subvolume_mount(&r.parent, &r.path));
-            if same_mount
-                && (parent.own.mounts > 0 || parent.partial)
-                && (!same_device || self.policy.is_some_and(|p| p.is_mountpoint(&r.path)))
-            {
-                let skipped = self.s.read(|db| {
-                    db.prepare_cached("SELECT EXISTS (SELECT 1 FROM mountpoints WHERE path = ?)")?
-                        .query_row([&r.path], |row| row.get::<_, bool>(0))
-                })?;
-                !skipped
-            } else {
-                same_mount
-            }
+            self.is_included(parent, &r)?
         } else {
             false
         };
@@ -442,6 +481,7 @@ impl Store {
             found: true,
             truncated: reader.truncated,
             partial: true,
+            next_cursor: None,
         })
     }
     /// The tree under `virtual_path`, streamed to `emit` (a failure of `emit` ends the read). At most `max_entries`
@@ -467,11 +507,34 @@ impl Store {
         policy: Option<&fd_fs::FillMountPolicy>,
         emit: &mut Emit<'_>,
     ) -> Result<TreeEnd, StoreError> {
+        self.tree_each_paged(
+            virtual_path,
+            depth,
+            all,
+            one_file_system,
+            policy,
+            None,
+            emit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn tree_each_paged(
+        &self,
+        virtual_path: &str,
+        depth: u32,
+        all: bool,
+        one_file_system: bool,
+        policy: Option<&fd_fs::FillMountPolicy>,
+        page: Option<&TreePageOptions>,
+        emit: &mut Emit<'_>,
+    ) -> Result<TreeEnd, StoreError> {
         let Some(top) = self.tree_top(virtual_path)? else {
             return Ok(TreeEnd {
                 found: false,
                 truncated: false,
                 partial: false,
+                next_cursor: None,
             });
         };
         let base = if virtual_path == "/" {
@@ -485,6 +548,9 @@ impl Store {
             s: self,
             emit,
             budget: self.opts.max_entries,
+            remaining: page.and_then(|p| p.limit),
+            skipping: page.and_then(|p| p.cursor.clone()),
+            last_emitted: None,
             partial: false,
             all,
             one_file_system,
@@ -497,20 +563,277 @@ impl Store {
             jump: None,
             policy,
         };
-        match run(&mut rd, virtual_path) {
+        let res = if depth == 1 || depth == 2 {
+            run_shallow(&mut rd, virtual_path, depth)
+        } else {
+            run(&mut rd, virtual_path)
+        };
+        match res {
             Ok(()) => Ok(TreeEnd {
                 found: true,
                 truncated: false,
                 partial: rd.partial,
+                next_cursor: None,
+            }),
+            Err(Stop::PageDone) => Ok(TreeEnd {
+                found: true,
+                truncated: false,
+                partial: rd.partial,
+                next_cursor: rd.last_emitted.map(|e| DuCursor {
+                    v: virtual_path.to_owned(),
+                    d: depth,
+                    p: e.path,
+                    t: e.kind,
+                }),
             }),
             Err(Stop::Full) => Ok(TreeEnd {
                 found: true,
                 truncated: true,
                 partial: rd.partial,
+                next_cursor: None,
             }),
             Err(Stop::Err(e)) => Err(e),
         }
     }
+}
+
+fn read_children_after(s: &Store, parent: &str, after: &str) -> Result<Vec<Row>, StoreError> {
+    s.read(|c| {
+        let mut st = c.prepare_cached(&SQL_TREE_CHILDREN_AFTER)?;
+        let rows = st.query_map(params![parent, after, PAGE], from_sql)?;
+        rows.collect()
+    })
+}
+
+fn read_all_children(
+    s: &Store,
+    parent: &str,
+    after: &str,
+    unfinished: &HashMap<String, Vec<Row>>,
+) -> Result<Vec<Row>, StoreError> {
+    let mut out = Vec::new();
+    let mut cur = after.to_owned();
+    loop {
+        let rows = read_children_after(s, parent, &cur)?;
+        let done = i64::try_from(rows.len()).unwrap_or(0) < PAGE;
+        for r in rows {
+            cur.clone_from(&r.path);
+            if r.path != parent {
+                out.push(r);
+            }
+        }
+        if done {
+            break;
+        }
+    }
+    if let Some(part) = unfinished.get(parent) {
+        let seen: std::collections::HashSet<String> = out.iter().map(|r| r.path.clone()).collect();
+        let mut added = false;
+        for r in part {
+            if r.path != parent && r.path.as_str() > after && !seen.contains(&r.path) {
+                out.push(r.clone());
+                added = true;
+            }
+        }
+        if added {
+            out.sort_by(|a, b| a.path.cmp(&b.path));
+        }
+    }
+    Ok(out)
+}
+
+fn batch_children(
+    s: &Store,
+    parents: &[Row],
+    unfinished: &HashMap<String, Vec<Row>>,
+) -> Result<HashMap<String, Vec<Row>>, StoreError> {
+    const BATCH_LIMIT: usize = 4096;
+    let mut out = HashMap::new();
+    if parents.is_empty() {
+        return Ok(out);
+    }
+    let placeholders = vec!["?"; parents.len()].join(",");
+    let sql = format!(
+        "SELECT {}, NULL, NULL FROM sizes s INDEXED BY sizes_parent WHERE s.parent IN ({placeholders}) LIMIT ?",
+        *COLS
+    );
+    let rows: Vec<Row> = s.read(|c| {
+        let mut st = c.prepare(&sql)?;
+        let mut values: Vec<rusqlite::types::Value> = parents
+            .iter()
+            .map(|p| rusqlite::types::Value::Text(p.path.clone()))
+            .collect();
+        values.push(rusqlite::types::Value::Integer(
+            i64::try_from(BATCH_LIMIT).unwrap_or(4096),
+        ));
+        let rows = st.query_map(rusqlite::params_from_iter(values), from_sql)?;
+        rows.collect()
+    })?;
+    if rows.len() >= BATCH_LIMIT {
+        return Ok(out);
+    }
+    for p in parents {
+        out.insert(p.path.clone(), Vec::new());
+    }
+    for r in rows {
+        if r.path == r.parent {
+            continue;
+        }
+        if let Some(list) = out.get_mut(&r.parent) {
+            list.push(r);
+        }
+    }
+    for p in parents {
+        if let Some(list) = out.get_mut(&p.path) {
+            if let Some(part) = unfinished.get(&p.path) {
+                let seen: std::collections::HashSet<String> =
+                    list.iter().map(|r| r.path.clone()).collect();
+                for r in part {
+                    if r.path != p.path && !seen.contains(&r.path) {
+                        list.push(r.clone());
+                    }
+                }
+            }
+            list.sort_by(|a, b| a.path.cmp(&b.path));
+        }
+    }
+    Ok(out)
+}
+
+/// Fast path for `depth == 1` and `depth == 2` using the `sizes_parent` index.
+fn run_shallow(rd: &mut Reader<'_>, virtual_path: &str, depth: u32) -> Result<(), Stop> {
+    const BATCH_PARENTS: usize = 32;
+    let top = rd.top.clone();
+    let (lo, hi) = below(virtual_path);
+    let unfinished_rows: Vec<Row> = rd.s.read(|c| {
+        let mut st = c.prepare_cached(SQL_PARTIAL_BELOW)?;
+        let rows = st.query_map(params![lo, hi], partial_from_sql)?;
+        rows.collect()
+    })?;
+    let mut unfinished: HashMap<String, Vec<Row>> = HashMap::new();
+    for r in unfinished_rows {
+        unfinished.entry(r.parent.clone()).or_default().push(r);
+    }
+
+    let mut top_after = String::new();
+    let mut start_from_top = true;
+    let mut start_top_extras = true;
+    if let Some(c) = rd.skipping.clone() {
+        if c.p == virtual_path && c.t == EntryType::Dir {
+            rd.skipping = None;
+            start_from_top = false;
+        } else if depth == 1 && rd.levels(&c.p) == 1 && c.t == EntryType::Dir {
+            rd.skipping = None;
+            start_from_top = false;
+            start_top_extras = false;
+            top_after = c.p;
+        }
+    }
+
+    if start_from_top {
+        rd.out(as_entry(&top))?;
+    }
+    if start_top_extras {
+        rd.extras(&top)?;
+    }
+
+    let pending_unf: Vec<Row> = unfinished
+        .get(&top.path)
+        .map(|v| {
+            v.iter()
+                .filter(|r| r.path != top.path && r.path > top_after)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut u_idx = 0usize;
+    let mut cur = top_after;
+    let mut pending_grand: Vec<(Row, Row)> = Vec::new();
+
+    let flush_grand = |rd: &mut Reader<'_>,
+                       pending: &mut Vec<(Row, Row)>,
+                       limit_path: Option<&str>|
+     -> Result<(), Stop> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        pending.sort_by(|a, b| a.1.path.cmp(&b.1.path));
+        let mut k = 0usize;
+        while k < pending.len() {
+            if limit_path.is_some_and(|lp| pending[k].1.path.as_str() >= lp) {
+                break;
+            }
+            let (parent, row) = pending[k].clone();
+            if rd.is_included(&parent, &row)? {
+                rd.out(as_entry(&row))?;
+            }
+            k += 1;
+        }
+        if k > 0 {
+            pending.drain(0..k);
+        }
+        Ok(())
+    };
+
+    loop {
+        let rows = read_children_after(rd.s, &top.path, &cur)?;
+        let done = i64::try_from(rows.len()).unwrap_or(0) < PAGE;
+        let mut page_rows = Vec::with_capacity(rows.len());
+        for r in rows {
+            while u_idx < pending_unf.len() && pending_unf[u_idx].path <= r.path {
+                if pending_unf[u_idx].path < r.path {
+                    page_rows.push(pending_unf[u_idx].clone());
+                }
+                u_idx += 1;
+            }
+            cur.clone_from(&r.path);
+            if r.path != top.path {
+                page_rows.push(r);
+            }
+        }
+        if done {
+            while u_idx < pending_unf.len() {
+                page_rows.push(pending_unf[u_idx].clone());
+                u_idx += 1;
+            }
+        }
+        let mut included = Vec::with_capacity(page_rows.len());
+        for r in page_rows {
+            if rd.is_included(&top, &r)? {
+                included.push(r);
+            }
+        }
+        if depth == 1 {
+            for c in included {
+                rd.out(as_entry(&c))?;
+            }
+        } else {
+            for chunk in included.chunks(BATCH_PARENTS) {
+                let preloaded = batch_children(rd.s, chunk, &unfinished)?;
+                for c in chunk {
+                    flush_grand(rd, &mut pending_grand, Some(&c.path))?;
+                    rd.out(as_entry(c))?;
+                    rd.extras(c)?;
+                    if let Some(kids) = preloaded.get(&c.path) {
+                        for g in kids {
+                            pending_grand.push((c.clone(), g.clone()));
+                        }
+                    } else {
+                        for g in read_all_children(rd.s, &c.path, "", &unfinished)? {
+                            pending_grand.push((c.clone(), g));
+                        }
+                    }
+                }
+            }
+        }
+        if done {
+            break;
+        }
+    }
+    if depth == 2 {
+        flush_grand(rd, &mut pending_grand, None)?;
+    }
+    Ok(())
 }
 
 fn run(rd: &mut Reader<'_>, virtual_path: &str) -> Result<(), Stop> {
@@ -635,5 +958,73 @@ mod tests {
         assert_eq!(entries[1].path, "/big/d0000");
         assert_eq!(entries[n].path, format!("/big/d{:04}", n - 1));
         assert_eq!(entries[1].bytes, 5);
+    }
+
+    #[test]
+    fn tree_each_paged_matches_unpaged_for_depth_1_and_2() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big");
+        fs::create_dir(&big).unwrap();
+        let db_path = dir.path().join("sizes.db");
+        let store =
+            Store::open(Some(&db_path), Options::new(dir.path().to_str().unwrap())).unwrap();
+        let n1 = 2500usize;
+        let n2 = 2usize;
+        {
+            let c = rusqlite::Connection::open(&db_path).unwrap();
+            c.execute_batch("BEGIN").unwrap();
+            let mut st = c.prepare(
+                "INSERT OR REPLACE INTO sizes (path, parent, ino, dev, mtime_ms, scanned_at, seen_at, ver, own_bytes, own_disk, own_files, own_symlinks, own_other, own_dirs, own_mounts, own_errors, own_links, own_link_checked, tot_bytes, tot_disk, tot_files, tot_symlinks, tot_other, tot_dirs, tot_mounts, tot_errors, tot_links, tot_link_checked) VALUES (?, ?, 1, 7, 1, 1000, 1000, 1, 0,0,0,0,0,0,0,0,0,0, 1,1,1,0,0,1,0,0,0,0)",
+            ).unwrap();
+            st.execute(params!["/big", "/"]).unwrap();
+            for i in 0..n1 {
+                let a = format!("/big/w{i:04}");
+                st.execute(params![a, "/big"]).unwrap();
+                for j in 0..n2 {
+                    let b = format!("{a}/s{j:02}");
+                    st.execute(params![b, a]).unwrap();
+                    st.execute(params![format!("{b}/leaf"), b]).unwrap();
+                }
+            }
+            c.execute_batch("COMMIT").unwrap();
+        }
+
+        for depth in [1u32, 2u32] {
+            let mut all = Vec::new();
+            let end = store
+                .tree_each_paged("/big", depth, false, true, None, None, &mut |e| {
+                    all.push(e.path);
+                    Ok(())
+                })
+                .unwrap();
+            assert!(end.found && !end.truncated && end.next_cursor.is_none());
+            let expected = if depth == 1 {
+                1 + n1
+            } else {
+                1 + n1 * (1 + n2)
+            };
+            assert_eq!(all.len(), expected);
+
+            let mut paged = Vec::new();
+            let mut cursor = None;
+            loop {
+                let opts = TreePageOptions {
+                    limit: Some(500),
+                    cursor: cursor.take(),
+                };
+                let end = store
+                    .tree_each_paged("/big", depth, false, true, None, Some(&opts), &mut |e| {
+                        paged.push(e.path);
+                        Ok(())
+                    })
+                    .unwrap();
+                assert!(!end.truncated);
+                cursor = end.next_cursor;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(paged, all);
+        }
     }
 }

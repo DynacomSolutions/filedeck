@@ -17,8 +17,11 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxPath, RawQuery, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use fd_store::{
-    DuEntry, EntryType, PartialView, Row, StoreError, clean_virtual, now_ms, resolve_read,
+    DuCursor, DuEntry, EntryType, PartialView, Row, StoreError, TreePageOptions, clean_virtual,
+    now_ms, resolve_read,
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
@@ -183,6 +186,21 @@ struct DuView {
     all: bool,
     one_file_system: bool,
     mount_source: fd_fs::MountSource,
+    page: Option<TreePageOptions>,
+}
+
+fn encode_cursor(c: &DuCursor) -> String {
+    let bytes = serde_json::to_vec(c).unwrap_or_default();
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn decode_cursor(raw: &str, virtual_path: &str, depth: u32) -> Option<DuCursor> {
+    if raw.is_empty() || raw.len() > 4096 {
+        return None;
+    }
+    let bytes = URL_SAFE_NO_PAD.decode(raw).ok()?;
+    let c: DuCursor = serde_json::from_slice(&bytes).ok()?;
+    (c.v == virtual_path && c.d == depth).then_some(c)
 }
 
 fn mount_of<'a>(points: &HashSet<String>, virtual_path: &'a str) -> &'a str {
@@ -271,10 +289,17 @@ fn answer_tree(
         let r = {
             let mut sink = buf.clone();
             buf.clear();
+            let probe_cap = if view.page.as_ref().is_some_and(|p| p.cursor.is_some()) {
+                0
+            } else if view.page.is_some() {
+                64
+            } else {
+                1024
+            };
             let mut collect = |e: DuEntry| {
                 found = true;
                 if head.cache_repair.is_some()
-                    && probes < 1024
+                    && probes < probe_cap
                     && !e.partial
                     && matches!(e.kind, EntryType::Dir | EntryType::Mount)
                     && let Some(scanned_at) = e.scanned_at
@@ -304,12 +329,13 @@ fn answer_tree(
                     &mut collect,
                 )
             } else {
-                sizes.store.tree_each_with_policy(
+                sizes.store.tree_each_paged(
                     &virtual_path,
                     view.depth,
                     view.all,
                     view.one_file_system,
                     Some(&policy),
+                    view.page.as_ref(),
                     &mut collect,
                 )
             };
@@ -320,7 +346,7 @@ fn answer_tree(
             return;
         }
         let tail: Value = match r {
-            Ok(end) if found => {
+            Ok(end) if found || view.page.as_ref().is_some_and(|p| p.cursor.is_some()) => {
                 let stale = head.stale || !repairs.is_empty() || recheck.is_some_and(|f| !f());
                 let mut m = Map::new();
                 m.insert("truncated".into(), json!(end.truncated));
@@ -334,6 +360,9 @@ fn answer_tree(
                     let mut paths: Vec<_> = walks.keys().collect();
                     paths.sort();
                     m.insert("blockedBy".into(), json!(paths));
+                }
+                if let Some(c) = end.next_cursor {
+                    m.insert("nextCursor".into(), json!(encode_cursor(&c)));
                 }
                 Value::Object(m)
             }
@@ -442,11 +471,38 @@ async fn du_inner(state: &AppState, raw: Option<&str>) -> Result<Response, ApiEr
     let all = flag(q.get("all"));
     let fresh = flag(q.get("fresh"));
     let one_file_system = flag(q.get("oneFileSystem"));
+    let mut limit = match q.get("limit") {
+        None => None,
+        Some(l) => {
+            let n = js_whole(l)
+                .filter(|n| (1..=10_000).contains(n))
+                .ok_or_else(|| ApiError::bad("limit must be an integer between 1 and 10000"))?;
+            Some(usize::try_from(n).unwrap_or(500))
+        }
+    };
+    let cursor = match q.get("cursor") {
+        None => None,
+        Some(raw) => {
+            let c = decode_cursor(raw, &r.virtual_path, depth)
+                .ok_or_else(|| ApiError::bad("invalid cursor"))?;
+            if limit.is_none() {
+                limit = Some(500);
+            }
+            Some(c)
+        }
+    };
+    let page = (limit.is_some() || cursor.is_some()).then_some(TreePageOptions { limit, cursor });
+    if page.is_some() && (flag(q.get("topConsumers")) || flag(q.get("children"))) {
+        return Err(ApiError::bad(
+            "limit and cursor cannot be combined with topConsumers or children",
+        ));
+    }
     let view = DuView {
         depth,
         all,
         one_file_system,
         mount_source: state.inner.mounts.clone(),
+        page,
     };
     if let Some(v) = q.get("refresh")
         && v != "auto"

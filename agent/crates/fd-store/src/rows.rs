@@ -73,6 +73,12 @@ pub(crate) static SQL_TREE_FROM: LazyLock<String> = LazyLock::new(|| {
         *COLS
     )
 });
+pub(crate) static SQL_TREE_CHILDREN_AFTER: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT {}, NULL, NULL FROM sizes s INDEXED BY sizes_parent WHERE s.parent = ? AND s.path > ? ORDER BY s.path LIMIT ?",
+        *COLS
+    )
+});
 pub(crate) static SQL_PUT: LazyLock<String> = LazyLock::new(|| {
     let cols = row_columns();
     format!(
