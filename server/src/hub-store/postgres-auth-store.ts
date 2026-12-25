@@ -796,8 +796,9 @@ export function createPostgresAuthStore(db: PostgresDatabase, options: PostgresA
     return rows[0]!.ok;
   };
 
-  /** Keep the sign-in keys under the in-memory cap: forgotten keys first, then open keys with fewest failures, then the oldest blocked. */
-  const pruneLimits = async (tx: Tx, now: number) => {
+  /** Keep the sign-in keys under the in-memory cap: forgotten keys first, then open keys with fewest failures, then the oldest blocked.
+   *  `keep` lists rows locked and written by this transaction, because `FOR UPDATE SKIP LOCKED` does not skip the current transaction's own locks. */
+  const pruneLimits = async (tx: Tx, now: number, keep: readonly (readonly [string, string])[] = []) => {
     const { rows } = await tx.query<{ n: string }>("SELECT count(*) AS n FROM filedeck.rate_limits WHERE rule = ANY($1::text[])", [SIGN_IN_RULES]);
     if (Number(rows[0]!.n) <= MAX_KEYS) return;
     // Two pruners that delete many rows in different orders can deadlock. One prunes, and the other skips: the next reserve prunes again.
@@ -814,12 +815,18 @@ export function createPostgresAuthStore(db: PostgresDatabase, options: PostgresA
     const { rows: [left] } = await tx.query<{ n: string }>("SELECT count(*) AS n FROM filedeck.rate_limits WHERE rule = ANY($1::text[])", [SIGN_IN_RULES]);
     const excess = Number(left!.n) - Math.floor(MAX_KEYS * 0.9);
     if (excess <= 0) return;
+    const keepRules = keep.map(([rule]) => rule);
+    const keepSubjects = keep.map(([, subject]) => subject);
     // Choose the victims without a lock, and then lock only those. The join checks all the values that the choice read again.
     // A reserve that blocked a victim after the choice changed its generation, so the join drops the row and the block stays.
+    // Exclude `keep` explicitly because `FOR UPDATE SKIP LOCKED` ignores locks held by this same transaction.
     await tx.query(`
       WITH victims AS MATERIALIZED (
         SELECT rule, subject, window_start, generation, streak, blocked_until, cardinality(times) AS failures FROM filedeck.rate_limits
         WHERE rule = ANY($1::text[])
+          AND NOT EXISTS (
+            SELECT 1 FROM unnest($4::text[], $5::text[]) AS k(rule, subject)
+            WHERE k.rule = rate_limits.rule AND k.subject = rate_limits.subject)
         ORDER BY (streak > 0 AND blocked_until > $2), cardinality(times), window_start LIMIT $3),
       picked AS MATERIALIZED (
         SELECT r.rule, r.subject FROM filedeck.rate_limits r
@@ -827,7 +834,7 @@ export function createPostgresAuthStore(db: PostgresDatabase, options: PostgresA
           AND r.streak = v.streak AND r.blocked_until IS NOT DISTINCT FROM v.blocked_until AND cardinality(r.times) = v.failures
         FOR UPDATE OF r SKIP LOCKED)
       DELETE FROM filedeck.rate_limits d USING picked p WHERE d.rule = p.rule AND d.subject = p.subject
-    `, [SIGN_IN_RULES, now, excess]);
+    `, [SIGN_IN_RULES, now, excess, keepRules, keepSubjects]);
   };
 
   const limitTransaction = <T>(run: (tx: Tx, now: number) => Promise<T>): Promise<T> =>
@@ -866,11 +873,12 @@ export function createPostgresAuthStore(db: PostgresDatabase, options: PostgresA
         `, [id, nameRule, nameSubject, addressSubject, named.gen, addressed.gen, now + RESERVATION_MS, now, addressed.raised, addressed.until, addressed.previousUntil]);
         // A `succeed` holds its reservation row while it waits for the limit rows that this reserve holds. Skip the rows that it holds,
         // so this reserve never waits for a reservation row after it took limit rows. Waiting for one could deadlock (40P01).
+        // Also exclude `id` explicitly: `FOR UPDATE SKIP LOCKED` does not skip rows locked by this transaction (and its expires_at is in the future).
         await tx.query(`
-          WITH picked AS MATERIALIZED (SELECT id FROM filedeck.rate_reservations WHERE expires_at <= $1 FOR UPDATE SKIP LOCKED)
+          WITH picked AS MATERIALIZED (SELECT id FROM filedeck.rate_reservations WHERE expires_at <= $1 AND id <> $2 FOR UPDATE SKIP LOCKED)
           DELETE FROM filedeck.rate_reservations WHERE id IN (SELECT id FROM picked)
-        `, [now]);
-        await pruneLimits(tx, now);
+        `, [now, id]);
+        await pruneLimits(tx, now, [[nameRule, nameSubject], ["address", addressSubject]]);
         return { ok: true, id };
       });
     },
@@ -956,7 +964,7 @@ export function createPostgresAuthStore(db: PostgresDatabase, options: PostgresA
           return { ok: false, retryAfterMs } as const;
         }
         await saveLimit(tx, "token", subject, recordFailure(e, now, nextGen(Number(row.generation), now)).entry);
-        await pruneLimits(tx, now);
+        await pruneLimits(tx, now, [["token", subject]]);
         return { ok: true } as const;
       });
     },

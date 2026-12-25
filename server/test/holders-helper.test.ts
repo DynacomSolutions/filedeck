@@ -167,11 +167,11 @@ test("holders helper: with the privilege, the table sees what processes hold, as
     assert.equal(first.proven, true, first.reasons.join("; "));
     assert.deepEqual(first.holders, [], "nothing holds the new tree");
 
-    // a working folder
+    // a working folder (other test workers running on the host can appear on the same device: check only this test's own processes)
     const cwd = start("sleep", ["300"], path.join(tree, "sub"));
     await until(async () => (await kindsOf(cwd.pid!)).includes("cwd"), 15_000, "the working folder");
     const a = await holdersOf(h, path.join(tree, "sub/deep"));
-    assert.deepEqual(a.holders.map((x) => x.pid), [], "the working folder is above sub/deep: not held");
+    assert.deepEqual(a.holders.filter((x) => isOwn(x.pid)).map((x) => x.pid), [], "the working folder is above sub/deep: not held");
 
     // a descriptor, a descriptor that is closed, and a descriptor that is passed on to a child by fork
     const fdp = start("sh", ["-c", `exec 3< ${tree}/sub/deep/file; sleep 300`]);
@@ -200,7 +200,7 @@ test("holders helper: with the privilege, the table sees what processes hold, as
 
     // a process that ends is forgotten, and then the answer is a proof of no holder
     killAll();
-    await until(async () => (await holdersOf(h, tree)).holders.length === 0, 20_000, "every holder gone");
+    await until(async () => !(await holdersOf(h, tree)).holders.some((x) => isOwn(x.pid)), 20_000, "every holder gone");
     const done = await afterSharingClears(h, tree);
     assert.equal(done.proven, true, done.reasons.join("; "));
     assert.equal(done.held, false);
