@@ -171,6 +171,21 @@ export const migrations = [{
     );
     CREATE INDEX tailnet_handoff_nonces_exp ON filedeck.tailnet_handoff_nonces (expires_at);
   `,
+}, {
+  version: 5,
+  sql: `
+    -- One database-clock claim across all hubs. No connection is held while polling agents.
+    CREATE TABLE filedeck.live_cycle (
+      id integer PRIMARY KEY CHECK (id = 1), started_at bigint NOT NULL
+    );
+    CREATE TABLE filedeck.live_nodes (
+      node text PRIMARY KEY,
+      observed_at bigint NOT NULL, updated_at bigint NOT NULL,
+      state text NOT NULL CHECK (state IN ('available', 'unavailable', 'unsupported')),
+      snapshot jsonb,
+      CHECK ((state = 'available') = (snapshot IS NOT NULL))
+    );
+  `,
 }];
 
 const edit = ["SELECT", "INSERT", "UPDATE", "DELETE"];
@@ -197,6 +212,8 @@ export const runtimeTablePrivileges: Record<string, readonly string[]> = {
   auth_changes: append,
   auth_change_cursors: upsert,
   root_switches: upsert,
+  live_cycle: upsert,
+  live_nodes: edit,
   disk_cycle: upsert,
   disk_fs: edit,
   disk_sample: edit,

@@ -551,6 +551,9 @@ struct thr {
 };
 static struct thr thr[THR_SLOTS];
 static int npend;
+/* Earliest possible deadline. A collision/close can leave it early, never late.
+ * Under a steady stream of reads avoid sweeping all THR_SLOTS on every poll. */
+static long long thr_next;
 
 static void thr_release(struct thr *t) {
 	if (t->due) npend--;
@@ -560,10 +563,15 @@ static void thr_release(struct thr *t) {
 }
 
 static void thr_flush(long long now, int force) {
-	if (!npend) return;
+	if (!npend || (!force && now < thr_next)) return;
+	thr_next = 0;
 	for (int i = 0; i < THR_SLOTS && npend; i++) {
 		struct thr *t = &thr[i];
-		if (!t->due || (!force && t->due > now)) continue;
+		if (!t->due) continue;
+		if (!force && t->due > now) {
+			if (!thr_next || t->due < thr_next) thr_next = t->due;
+			continue;
+		}
 		emit_vis('M', t->isdir, t->fsid, t->path);
 		t->last = now;
 		thr_release(t);
@@ -580,6 +588,7 @@ static int thr_modify(uint64_t key, long long now, int isdir, const int *fsid, c
 			t->isdir = isdir;
 			memcpy(t->fsid, fsid, sizeof t->fsid);
 			t->due = t->last + THROTTLE_MS;
+			if (!npend || t->due < thr_next) thr_next = t->due;
 			npend++;
 		}
 		return 0;
