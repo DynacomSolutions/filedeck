@@ -97,6 +97,7 @@ export async function createMcp(cfg: Config, hub: McpHub, o: McpOptions = {}): P
       metrics,
       allowedHosts: cfg.mcpAllowedHosts,
       sessionsPerGrant: cfg.mcpSessionsPerGrant,
+      stateless: cfg.mcpStateless,
       serverVersion: serverVersion(),
       hubHealthy: o.hubHealthy,
       hubReady: o.hubReady,

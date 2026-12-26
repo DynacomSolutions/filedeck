@@ -35,6 +35,7 @@ Everything a client needs to find the server is a setting of the hub. There is n
 | Grants | `FILEDECK_MCP_GRANTS_FILE`: a JSON file. Chart: `hub.mcp.grants`. |
 | TLS | `FILEDECK_MCP_TLS_CERT` and `FILEDECK_MCP_TLS_KEY` (PEM files). Chart: `hub.mcp.tls.secretName`, a `kubernetes.io/tls` Secret. |
 | Default account | `FILEDECK_MCP_ACCOUNT` (chart: `hub.mcp.account`). Sign-in on only. A grant may name its own account. |
+| Stateless mode | `FILEDECK_MCP_STATELESS=1` (chart: `hub.mcp.stateless`, default `true` in chart, `false` in server config). When on, only `POST /mcp` is allowed, no `Mcp-Session-Id` is issued, and each request runs independently with no background watches. |
 | Poll interval | `FILEDECK_MCP_POLL_MS` (chart: `hub.mcp.pollMs`, default 5000, 1000 to 600000) |
 | Sessions for each grant | `FILEDECK_MCP_SESSIONS_PER_GRANT` (chart: `hub.mcp.sessionsPerGrant`, default 32, 1 to 256) |
 | Allowed hosts | `FILEDECK_MCP_ALLOWED_HOSTS` (chart: `hub.mcp.allowedHosts`): host names, separated by commas. Empty (the default) means any host. It is not `FILEDECK_ALLOWED_HOSTS`. |
@@ -58,7 +59,8 @@ A grants file with no grants is valid. The listener then answers 401 to every re
 
 - The listener serves HTTPS only when TLS is configured, and it serves nothing else on that port. The hub reads the certificate and the key again when their folder changes (no timer). A renewed pair (for example from cert-manager) is used for new connections with no restart. A pair that cannot be loaded is ignored, and the last good pair stays.
 - MCP protocol versions 2025-11-25 and 2025-06-18 are tested. The server answers with the version that the client asks for when it knows that version.
-- One endpoint, `/mcp`. `POST` sends a request, a notification or a response. `GET` opens the stream for notifications from the server. `DELETE` ends the session. `PUT` and the other methods answer 405.
+- One endpoint, `/mcp`. In stateful mode (`FILEDECK_MCP_STATELESS` unset or not `1`), `POST` sends a request, a notification or a response, `GET` opens the stream for notifications from the server, `DELETE` ends the session, and `PUT` and the other methods answer 405.
+- In stateless mode (`FILEDECK_MCP_STATELESS=1`), only `POST /mcp` is allowed. `GET /mcp`, `DELETE /mcp` and other methods answer 405 with `Allow: POST`. No `Mcp-Session-Id` header is emitted or accepted as session state, no in-memory session table is used, and no background watches start. Server capabilities omit `resources.subscribe` and `resources.listChanged`. Every request passes full authentication and ACL checks and runs on an ephemeral `McpServer` and transport that close when the response finishes. This mode is safe for multi-replica HA hubs without sticky sessions.
 - The first request must be `initialize`. The answer has the header `Mcp-Session-Id`. The client sends that header on every other request, with the same token. An unknown session id answers 404, and the client then starts again with `initialize`.
 - A request body has at most 4 MiB. A hub holds at most 256 sessions, a grant at most `FILEDECK_MCP_SESSIONS_PER_GRANT` (default 32), and a session at most 256 subscriptions. A session with no request and no open stream for 15 minutes ends.
 - When a grant is at its limit, a new `initialize` ends one session of that grant (`filedeck_mcp_sessions_closed_total{reason="evicted"}`). A session with no open event stream goes first, and among those the one that made no request for the longest time. A session that holds an open stream goes only when every session of the grant holds one, and then again the one with the oldest last request. The client of the ended session gets 404 and starts again. One grant cannot fill the hub.
@@ -100,6 +102,7 @@ The grants file is a JSON array. The chart writes it from `hub.mcp.grants` into 
 | `tokenFile` | A file that holds the token (at least 16 characters; white space at the ends is cut). Two grants may not have the same token. |
 | `resources` | A list of URI prefixes and URI templates. Not empty. |
 | `tools` | A list of tool names, or `*` for every tool. Not empty. |
+| `paths` | Optional list of absolute POSIX path prefixes (no `..` or `.` segments, no NUL bytes). When set, `filedeck_du`, `filedeck_list`, `filedeck_stat` and `filedeck_change_events` enforce segment-boundary prefix matching (`/` matches all; `/data/media` matches `/data/media` and `/data/media/sub`, never `/data/media2`). Changing `paths` rotates the grant fingerprint and revokes stateful sessions. |
 | `account` | Sign-in on only: the account that the grant reads as. Without it the grant uses `FILEDECK_MCP_ACCOUNT`. |
 
 Scope rules:
@@ -129,6 +132,13 @@ A request with a token that no grant has now gets 401. This is the token of a re
 No restart is needed. With the chart, editing a token Secret or the grants ConfigMap takes effect when the kubelet refreshes the mounted file (about a minute). Removing a grant from `hub.mcp.grants` with Helm also changes the volumes of the hub pod, so Helm rolls the hub too. The grant is revoked in both ways.
 
 ## Authentication and permissions
+
+Every MCP request passes four ACL layers in order:
+
+1. **Transport and peer boundary**: NetworkPolicy (`hub.mcp.allowFrom`), TLS (`FILEDECK_MCP_TLS_CERT` / `FILEDECK_MCP_TLS_KEY`), `Host` allowlist (`FILEDECK_MCP_ALLOWED_HOSTS`, `421`), and `Origin` check (`403`).
+2. **Bearer token**: constant-time comparison against hot-reloaded grant tokens (`401`).
+3. **Grant scope**: allowed `tools`, `resources` URI patterns/templates, and optional `paths` POSIX prefixes (`Scope.allowsTool`, `Scope.allowsResource`, `Scope.allowsNode`, `Scope.allowsPath`).
+4. **Hub/Agent account**: when sign-in is on, every tool call and resource read acts as the grant's non-root account (`403` when missing or `root`).
 
 The server finds the grant of a request by its bearer token. Every grant is compared with a constant-time comparison, so the time of an answer does not tell how close a token is. A request without a token that matches a grant never reaches a tool. The two probe paths need no token and give no data.
 

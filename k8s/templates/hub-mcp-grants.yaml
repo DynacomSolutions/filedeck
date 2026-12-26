@@ -7,6 +7,7 @@ the pod's volumes, so the hub rolls then; the revoked grant stops working in bot
 {{- $grants := list }}
 {{- range .Values.hub.mcp.grants }}
 {{- $g := dict "id" .id "tokenFile" (printf "/var/run/filedeck/mcp/%s/token" .id) "resources" .resources "tools" .tools }}
+{{- with .paths }}{{ $_ := set $g "paths" . }}{{ end }}
 {{- with .account }}{{ $_ := set $g "account" . }}{{ end }}
 {{- $grants = append $grants $g }}
 {{- end }}

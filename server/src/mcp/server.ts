@@ -67,6 +67,8 @@ export interface McpHttpOptions {
   maxBacklog?: number;
   /** most open sessions in all (default 256); a test sets it */
   maxSessions?: number;
+  /** serve stateless Streamable HTTP on POST /mcp (no Mcp-Session-Id, no GET/DELETE, no background watches) */
+  stateless?: boolean;
   serverVersion: string;
   /** Whether the hub's own listener answers; liveness and readiness need it too (main.ts asks /healthz on loopback). Default: always true. */
   hubHealthy?: () => Promise<boolean>;
@@ -588,6 +590,7 @@ export class McpHttp {
   }
 
   private async route(req: IncomingMessage, res: ServerResponse, grant: Grant): Promise<void> {
+    if (this.o.stateless) return this.routeStateless(req, res, grant);
     const { metrics } = this.o;
     const gid = grant.id;
     const method = req.method ?? "GET";
@@ -732,8 +735,77 @@ export class McpHttp {
     }
   }
 
+  private async routeStateless(req: IncomingMessage, res: ServerResponse, grant: Grant): Promise<void> {
+    const { metrics } = this.o;
+    const gid = grant.id;
+    const method = req.method ?? "GET";
+    if (method !== "POST") {
+      metrics.request(gid, "bad_method");
+      return this.reply(res, 405, { error: "method not allowed" }, { allow: "POST" });
+    }
+    let body: unknown;
+    try {
+      body = await this.readBody(req);
+    } catch (e) {
+      metrics.request(gid, "bad_body");
+      metrics.error(gid, "protocol");
+      return e instanceof RangeError ? this.rpcError(res, 413, ErrorCode.InvalidRequest, "request body too large") : this.rpcError(res, 400, ErrorCode.ParseError, "parse error");
+    }
+    if (this.draining) {
+      metrics.request(gid, "draining");
+      return this.rpcError(res, 503, ErrorCode.InternalError, "the server is shutting down", { "retry-after": "1" });
+    }
+    const audience = this.audienceOf(grant);
+    const info: McpSession = { grant: grant.id, audience, scope: new Scope(grant), call: this.callerFor(audience), metrics };
+    const mcp = new McpServer(
+      { name: "filedeck", title: "FileDeck", version: this.o.serverVersion },
+      {
+        capabilities: { resources: {}, tools: {} },
+        instructions:
+          `FileDeck contract ${CONTRACT} (docs/mcp.md). Stateless Streamable HTTP mode: read-only tools and filedeck:// resources for nodes, scans, jobs and change events. ` +
+          "Each POST /mcp request is independent and requires no Mcp-Session-Id header. Subscriptions and event streams are disabled in this mode.",
+      },
+    );
+    const register = mcp.server.setRequestHandler.bind(mcp.server);
+    mcp.server.setRequestHandler = (schema, handler) => register(schema, (request, extra) => {
+      const handling = Promise.resolve().then(() => handler(request, extra));
+      this.handlers.add(handling);
+      return handling.finally(() => this.handlers.delete(handling));
+    });
+    for (const m of this.o.modules) m.register(mcp, info);
+    // McpServer.setResourceRequestHandlers() unconditionally adds listChanged: true when any resource is registered.
+    // Remove subscribe and listChanged in stateless mode so clients know notifications and streams are disabled.
+    const caps = (mcp.server as unknown as { getCapabilities(): { resources?: { subscribe?: boolean; listChanged?: boolean } } }).getCapabilities();
+    if (caps.resources) {
+      delete caps.resources.subscribe;
+      delete caps.resources.listChanged;
+    }
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+      enableJsonResponse: true,
+    });
+    await mcp.connect(transport);
+    metrics.request(gid, "ok");
+    this.inflight++;
+    this.limitBacklog(res, { grantId: gid });
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      if (--this.inflight === 0) for (const w of this.idleWaiters.splice(0)) w();
+      void transport.close().catch(() => undefined);
+      void mcp.close().catch(() => undefined);
+    };
+    res.once("close", cleanup);
+    try {
+      await transport.handleRequest(req, res, body);
+    } finally {
+      cleanup();
+    }
+  }
+
   /** The answer to a POST goes to a client that does not read it: the bytes that wait in the hub pass the limit, so the connection is cut (the client asks again). */
-  private limitBacklog(res: ServerResponse, s: Session): void {
+  private limitBacklog(res: ServerResponse, s: Pick<Session, "grantId">): void {
     const limit = this.o.maxBacklog ?? MAX_BACKLOG;
     const write = res.write.bind(res);
     res.write = ((...args: unknown[]) => {

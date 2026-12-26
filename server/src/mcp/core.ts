@@ -324,6 +324,10 @@ class AudienceCore {
       if (!scope.allowsNode(node)) throw new ToolError(`forbidden: node ${node} is outside the grant`);
       return node;
     };
+    const pathOk = (rawPath: string): string => {
+      if (!scope.allowsPath(rawPath)) throw new ToolError(`forbidden: path is outside the grant scope`);
+      return rawPath;
+    };
     const names = (node: string | undefined): string[] => (node !== undefined ? [nodeOk(node)] : this.o.nodes.filter((n) => scope.allowsNode(n)));
     const nodeArg = z.string().min(1).describe("node name (see filedeck_nodes)");
     const pathArg = z.string().min(1).describe("absolute path on the node, for example /srv");
@@ -348,6 +352,7 @@ class AudienceCore {
       output: { node: z.string(), path: z.string(), stored: z.boolean(), entries: z.array(record), cached: z.boolean().optional(), truncated: z.boolean().optional(), watched: z.boolean().optional(), stale: z.boolean().optional(), partial: z.boolean().optional(), error: z.string().optional() },
     }, async (a, signal) => {
       nodeOk(a.node);
+      pathOk(a.path);
       const q = new URLSearchParams({ path: a.path, depth: String(a.depth), cachedOnly: "1", ...(a.all ? { all: "1" } : {}) });
       const r = await call.json(`/api/nodes/${encodeURIComponent(a.node)}/api/du?${q}`, signal);
       if (r.status === 204) return { node: a.node, path: a.path, stored: false, entries: [] };
@@ -362,6 +367,7 @@ class AudienceCore {
       output: { node: z.string(), path: z.string(), entries: z.array(record), total: z.number(), truncated: z.boolean() },
     }, async (a, signal) => {
       nodeOk(a.node);
+      pathOk(a.path);
       const q = new URLSearchParams({ path: a.path, ...(a.hidden ? { hidden: "1" } : {}) });
       const r = await call.json(`/api/nodes/${encodeURIComponent(a.node)}/api/fs/list?${q}`, signal);
       if (r.status !== 200) throw failure(`${a.node}:${a.path}`, r.status, r.body);
@@ -376,6 +382,7 @@ class AudienceCore {
       output: { node: z.string(), entry: record },
     }, async (a, signal) => {
       nodeOk(a.node);
+      pathOk(a.path);
       const r = await call.json(`/api/nodes/${encodeURIComponent(a.node)}/api/fs/stat?${new URLSearchParams({ path: a.path })}`, signal);
       if (r.status !== 200) throw failure(`${a.node}:${a.path}`, r.status, r.body);
       return { node: a.node, entry: r.body as Record<string, unknown> };
@@ -561,6 +568,14 @@ class AudienceCore {
       output: { node: z.string(), events: z.array(record), count: z.number(), nextCursor: z.string().optional(), needsRescan: z.boolean().describe("true when the answer holds a reset or overflow event: scan what you follow again"), ended: z.enum(["limit", "idle", "timeout", "lagged", "closed"]) },
     }, async (a, signal) => {
       nodeOk(a.node);
+      let prefixes = a.prefix;
+      if (scope.allowedPaths) {
+        if (prefixes?.length) {
+          for (const p of prefixes) pathOk(p);
+        } else {
+          prefixes = [...scope.allowedPaths];
+        }
+      }
       let since = a.since;
       if (!since) {
         const [st] = await this.status(a.node, signal);
@@ -569,7 +584,8 @@ class AudienceCore {
         if (oldest) since = `${oldest[1]}${Math.max(0, Number(oldest[2]) - 1)}`;
       }
       const q = new URLSearchParams();
-      for (const k of ["kind", "prefix", "glob", "label"] as const) for (const v of a[k] ?? []) q.append(k, v);
+      for (const v of prefixes ?? []) q.append("prefix", v);
+      for (const k of ["kind", "glob", "label"] as const) for (const v of a[k] ?? []) q.append(k, v);
       if (a.type) q.set("type", a.type);
       if (since) q.set("since", since);
       const stop = new AbortController();
