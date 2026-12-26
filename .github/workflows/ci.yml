@@ -445,7 +445,7 @@ jobs:
           push: false
           tags: filedeck-ci:test
           cache-from: type=gha,scope=image
-          cache-to: type=gha,scope=image,mode=max
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,scope=image,mode=max' || '' }}
         timeout-minutes: 18
       - name: Smoke check the image
         run: scripts/ci-image-smoke.sh filedeck-ci:test
