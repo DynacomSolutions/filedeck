@@ -124,7 +124,13 @@ helm.sh/chart: {{ printf "%s-%s" .root.Chart.Name .root.Chart.Version | replace 
 {{- /* Checks of hub.mcp.grants: a unique id, a token Secret, and a scope that is written out (an empty scope is a mistake, not "everything"). */}}
 {{- define "filedeck.mcpGrantChecks" -}}
 {{- $seen := dict -}}
+{{- $allowedGrantKeys := list "id" "tokenSecret" "resources" "tools" "paths" "account" -}}
 {{- range $i, $g := .Values.hub.mcp.grants -}}
+{{- range $k, $_ := $g -}}
+{{- if not (has $k $allowedGrantKeys) -}}
+{{- fail (printf "hub.mcp.grants[%d] has unknown key %q (allowed: id, tokenSecret, resources, tools, paths, account)" $i $k) -}}
+{{- end -}}
+{{- end -}}
 {{- if not (regexMatch "^[a-z0-9][a-z0-9-]{0,31}$" (toString ($g.id | default ""))) -}}
 {{- fail (printf "hub.mcp.grants[%d].id must be 1 to 32 characters of a-z, 0-9 and - (it is a metrics label)" $i) -}}
 {{- end -}}

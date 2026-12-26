@@ -704,6 +704,9 @@ grep -q '\\"paths\\":\[\\"/data/media\\"\]' <<<"$paths_ok"
 for bad_paths in '[]' 'null' '["../x"]' '["/data/../etc"]' '["rel"]' '["/data/./x"]' '[""]'; do
   refuse "${mcp[@]}" --set-json "hub.mcp.grants[0].paths=$bad_paths"
 done
+# N8: unknown grant keys (such as misspelt `path` instead of `paths`) fail render instead of failing open
+refuse "${mcp[@]}" --set-json 'hub.mcp.grants[0].path=["/data/media"]'
+refuse "${mcp[@]}" --set-json 'hub.mcp.grants[0].path=["/data/media"]' -s templates/hub-mcp-grants.yaml
 # The public route points at the http port only
 test -z "$("${mcp[@]}" --set 'route.enabled=true' -s templates/httproute.yaml 2>/dev/null | grep -E 'mcp|9092' || true)"
 # With hub.networkPolicy.enabled true (the default), the MCP policy must not open http/metrics; only the MCP port for listed peers.

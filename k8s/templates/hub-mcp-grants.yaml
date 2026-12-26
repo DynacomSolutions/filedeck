@@ -1,4 +1,5 @@
 {{- if .Values.hub.mcp.enabled }}
+{{- include "filedeck.mcpGrantChecks" . }}
 {{- /*
 The list of grants. The hub watches this file and the token files. It has no checksum annotation on the pod on purpose: an edit of the list
 or of a token Secret applies in a minute or so (the kubelet refreshes mounted files) and needs no restart. Removing a grant with Helm also changes

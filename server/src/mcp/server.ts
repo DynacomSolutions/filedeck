@@ -548,6 +548,7 @@ export class McpHttp {
         req.off("end", onEnd);
         req.off("error", onError);
         req.off("aborted", onAborted);
+        req.off("close", onClose);
         fn();
       };
       const onData = (c: Buffer) => {
@@ -569,6 +570,9 @@ export class McpHttp {
       };
       const onError = (e: Error) => finish(() => reject(e));
       const onAborted = () => finish(() => reject(new Error("request aborted")));
+      const onClose = () => {
+        if (!req.complete) finish(() => reject(new Error("request closed")));
+      };
       const timer = setTimeout(() => {
         req.pause();
         finish(() => reject(new BodyTimeoutError("request body timeout")));
@@ -578,6 +582,7 @@ export class McpHttp {
       req.on("end", onEnd);
       req.on("error", onError);
       req.on("aborted", onAborted);
+      req.on("close", onClose);
     });
   }
 
@@ -820,30 +825,12 @@ export class McpHttp {
       metrics.request(gid, "bad_method");
       return this.reply(res, 405, { error: "method not allowed" }, { allow: "POST" });
     }
-    let body: unknown;
-    try {
-      body = await this.readBody(req);
-    } catch (e) {
-      metrics.request(gid, "bad_body");
-      metrics.error(gid, "protocol");
-      if (e instanceof BodyTimeoutError) return this.rpcError(res, 408, ErrorCode.InvalidRequest, "request body timeout", { connection: "close" });
-      return e instanceof RangeError ? this.rpcError(res, 413, ErrorCode.InvalidRequest, "request body too large") : this.rpcError(res, 400, ErrorCode.ParseError, "parse error");
-    }
-    // Re-check grant revocation/changes after reading a potentially slow request body.
-    const verified = await this.recheckGrant(req, res, grant);
-    if (!verified) return;
-    grant = verified;
     if (this.draining) {
       metrics.request(gid, "draining");
       return this.rpcError(res, 503, ErrorCode.InternalError, "the server is shutting down", { "retry-after": "1" });
     }
-    const ids = requestIds(body);
-    const cancelled = new Set(cancelledIds(body));
-    if (new Set(ids).size < ids.length || ids.some((id) => cancelled.has(id))) {
-      metrics.request(gid, "bad_body");
-      metrics.error(gid, "protocol");
-      return this.rpcError(res, 400, ErrorCode.InvalidRequest, "duplicate or same-batch cancelled request id");
-    }
+    // Acquire the per-grant and global concurrency slot BEFORE reading the request body so
+    // slow/unfinished bodies cannot bypass sessionsPerGrant or maxSessions to buffer memory.
     const grantLimit = this.o.sessionsPerGrant ?? SESSIONS_PER_GRANT;
     const globalLimit = this.o.maxSessions ?? MAX_SESSIONS;
     const grantActive = this.statelessInflightByGrant.get(gid) ?? 0;
@@ -851,88 +838,186 @@ export class McpHttp {
       metrics.request(gid, "busy");
       return this.rpcError(res, 503, ErrorCode.InternalError, "too many concurrent requests", { "retry-after": "1" });
     }
+    let reservedSlots = 1;
     this.statelessInflightByGrant.set(gid, grantActive + 1);
-    this.statelessInflightTotal++;
-
-    const audience = this.audienceOf(grant);
-    const info: McpSession = { grant: grant.id, audience, scope: new Scope(grant), call: this.callerFor(audience), metrics };
-    const mcp = new McpServer(
-      { name: "filedeck", title: "FileDeck", version: this.o.serverVersion },
-      {
-        capabilities: { resources: {}, tools: {} },
-        instructions:
-          `FileDeck contract ${CONTRACT} (docs/mcp.md). Stateless Streamable HTTP mode: read-only tools and filedeck:// resources for nodes, scans, jobs and change events. ` +
-          "Each POST /mcp request is independent and requires no Mcp-Session-Id header. Subscriptions and event streams are disabled in this mode.",
-      },
-    );
-    const register = mcp.server.setRequestHandler.bind(mcp.server);
-    mcp.server.setRequestHandler = (schema, handler) => register(schema, (request, extra) => {
-      const handling = Promise.resolve().then(() => handler(request, extra));
-      this.handlers.add(handling);
-      return handling.finally(() => this.handlers.delete(handling));
-    });
-    for (const m of this.o.modules) m.register(mcp, info);
-    // McpServer registers listChanged: true automatically when tools or resources are registered.
-    // Remove subscribe and listChanged in stateless mode so clients know notifications and streams are disabled.
-    const caps = (mcp.server as unknown as {
-      getCapabilities(): {
-        resources?: { subscribe?: boolean; listChanged?: boolean };
-        tools?: { listChanged?: boolean };
-      };
-    }).getCapabilities();
-    if (caps.resources) {
-      delete caps.resources.subscribe;
-      delete caps.resources.listChanged;
-    }
-    if (caps.tools) {
-      delete caps.tools.listChanged;
-    }
-    const transport = new StreamableHTTPServerTransport({
-      sessionIdGenerator: undefined,
-      enableJsonResponse: true,
-    });
-
-    this.inflight++;
-    let worked = false;
-    const endWork = () => {
-      if (worked) return;
-      worked = true;
-      if (--this.inflight === 0) for (const w of this.idleWaiters.splice(0)) w();
-    };
-    const pending = new Set<string | number>(ids);
-    if (pending.size === 0) endWork();
-    const send = transport.send.bind(transport);
-    transport.send = async (msg, options) => {
-      try {
-        return await send(msg, options);
-      } finally {
-        if ("id" in msg && msg.id !== undefined && ("result" in msg || "error" in msg)) {
-          pending.delete(msg.id);
-          if (pending.size === 0) endWork();
-        }
-      }
-    };
-
-    let cleaned = false;
-    const cleanup = () => {
-      if (cleaned) return;
-      cleaned = true;
-      endWork();
-      this.statelessInflightTotal--;
-      const rem = (this.statelessInflightByGrant.get(gid) ?? 1) - 1;
+    this.statelessInflightTotal += 1;
+    const releaseSlots = () => {
+      if (reservedSlots === 0) return;
+      const n = reservedSlots;
+      reservedSlots = 0;
+      this.statelessInflightTotal -= n;
+      const rem = (this.statelessInflightByGrant.get(gid) ?? n) - n;
       if (rem > 0) this.statelessInflightByGrant.set(gid, rem);
       else this.statelessInflightByGrant.delete(gid);
-      void transport.close().catch(() => undefined);
-      void mcp.close().catch(() => undefined);
     };
-    res.once("close", cleanup);
+    res.once("close", releaseSlots);
+
     try {
-      await mcp.connect(transport);
-      metrics.request(gid, "ok");
-      this.limitBacklog(res, { grantId: gid });
-      await transport.handleRequest(req, res, body);
+      let body: unknown;
+      try {
+        body = await this.readBody(req);
+      } catch (e) {
+        metrics.request(gid, "bad_body");
+        metrics.error(gid, "protocol");
+        if (e instanceof BodyTimeoutError) return this.rpcError(res, 408, ErrorCode.InvalidRequest, "request body timeout", { connection: "close" });
+        return e instanceof RangeError ? this.rpcError(res, 413, ErrorCode.InvalidRequest, "request body too large") : this.rpcError(res, 400, ErrorCode.ParseError, "parse error");
+      }
+      // Re-check grant revocation/changes after reading a potentially slow request body.
+      const verified = await this.recheckGrant(req, res, grant);
+      if (!verified) return;
+      grant = verified;
+      if (this.draining) {
+        metrics.request(gid, "draining");
+        return this.rpcError(res, 503, ErrorCode.InternalError, "the server is shutting down", { "retry-after": "1" });
+      }
+      const ids = requestIds(body);
+      const cancelled = new Set(cancelledIds(body));
+      if (new Set(ids).size < ids.length || ids.some((id) => cancelled.has(id))) {
+        metrics.request(gid, "bad_body");
+        metrics.error(gid, "protocol");
+        return this.rpcError(res, 400, ErrorCode.InvalidRequest, "duplicate or same-batch cancelled request id");
+      }
+      // For JSON-RPC batches, reserve additional slots up to the remaining grant/global budget
+      // and cap in-batch handler concurrency to the reserved slots so a batch can never exceed
+      // sessionsPerGrant or maxSessions concurrent tool calls.
+      let batchConcurrency = 1;
+      if (ids.length > 1) {
+        const curGrant = this.statelessInflightByGrant.get(gid) ?? reservedSlots;
+        const extraGrant = Math.max(0, grantLimit - curGrant);
+        const extraGlobal = Math.max(0, globalLimit - this.statelessInflightTotal);
+        const extra = Math.min(ids.length - 1, extraGrant, extraGlobal);
+        if (extra > 0) {
+          reservedSlots += extra;
+          this.statelessInflightByGrant.set(gid, curGrant + extra);
+          this.statelessInflightTotal += extra;
+          batchConcurrency = 1 + extra;
+        }
+      }
+
+      const audience = this.audienceOf(grant);
+      const info: McpSession = { grant: grant.id, audience, scope: new Scope(grant), call: this.callerFor(audience), metrics };
+      const mcp = new McpServer(
+        { name: "filedeck", title: "FileDeck", version: this.o.serverVersion },
+        {
+          capabilities: { resources: {}, tools: {} },
+          instructions:
+            `FileDeck contract ${CONTRACT} (docs/mcp.md). Stateless Streamable HTTP mode: read-only tools and filedeck:// resources for nodes, scans, jobs and change events. ` +
+            "Each POST /mcp request is independent and requires no Mcp-Session-Id header. Subscriptions and event streams are disabled in this mode.",
+        },
+      );
+      let activeHandlers = 0;
+      const handlerQueue: (() => void)[] = [];
+      const acquireHandlerSlot = (sig?: AbortSignal): Promise<void> => {
+        if (activeHandlers < batchConcurrency) {
+          activeHandlers++;
+          return Promise.resolve();
+        }
+        if (sig?.aborted) return Promise.reject(sig.reason ?? new Error("aborted"));
+        return new Promise<void>((resolve, reject) => {
+          const onWake = () => {
+            sig?.removeEventListener("abort", onAbort);
+            if (sig?.aborted) {
+              releaseHandlerSlot();
+              reject(sig.reason ?? new Error("aborted"));
+              return;
+            }
+            resolve();
+          };
+          const onAbort = () => {
+            const idx = handlerQueue.indexOf(onWake);
+            if (idx >= 0) handlerQueue.splice(idx, 1);
+            reject(sig?.reason ?? new Error("aborted"));
+          };
+          sig?.addEventListener("abort", onAbort, { once: true });
+          handlerQueue.push(onWake);
+        });
+      };
+      const releaseHandlerSlot = () => {
+        const next = handlerQueue.shift();
+        if (next) next();
+        else activeHandlers--;
+      };
+      for (const m of this.o.modules) m.register(mcp, info);
+      // Wrap every registered request handler (including those installed in McpServer's constructor
+      // for tools/call and resources/read) so in-batch execution respects batchConcurrency and drain().
+      const handlerMap = (mcp.server as unknown as {
+        _requestHandlers: Map<string, (request: unknown, extra: { signal?: AbortSignal }) => Promise<unknown>>;
+      })._requestHandlers;
+      for (const [methodName, origHandler] of handlerMap) {
+        handlerMap.set(methodName, (request, extra) => {
+          const handling = (async () => {
+            await acquireHandlerSlot(extra?.signal);
+            try {
+              return await origHandler(request, extra);
+            } finally {
+              releaseHandlerSlot();
+            }
+          })();
+          this.handlers.add(handling);
+          return handling.finally(() => this.handlers.delete(handling));
+        });
+      }
+      // McpServer registers listChanged: true automatically when tools or resources are registered.
+      // Remove subscribe and listChanged in stateless mode so clients know notifications and streams are disabled.
+      const caps = (mcp.server as unknown as {
+        getCapabilities(): {
+          resources?: { subscribe?: boolean; listChanged?: boolean };
+          tools?: { listChanged?: boolean };
+        };
+      }).getCapabilities();
+      if (caps.resources) {
+        delete caps.resources.subscribe;
+        delete caps.resources.listChanged;
+      }
+      if (caps.tools) {
+        delete caps.tools.listChanged;
+      }
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: undefined,
+        enableJsonResponse: true,
+      });
+
+      this.inflight++;
+      let worked = false;
+      const endWork = () => {
+        if (worked) return;
+        worked = true;
+        if (--this.inflight === 0) for (const w of this.idleWaiters.splice(0)) w();
+      };
+      const pending = new Set<string | number>(ids);
+      if (pending.size === 0) endWork();
+      const send = transport.send.bind(transport);
+      transport.send = async (msg, options) => {
+        try {
+          return await send(msg, options);
+        } finally {
+          if ("id" in msg && msg.id !== undefined && ("result" in msg || "error" in msg)) {
+            pending.delete(msg.id);
+            if (pending.size === 0) endWork();
+          }
+        }
+      };
+
+      let cleaned = false;
+      const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
+        endWork();
+        releaseSlots();
+        void transport.close().catch(() => undefined);
+        void mcp.close().catch(() => undefined);
+      };
+      res.once("close", cleanup);
+      try {
+        await mcp.connect(transport);
+        metrics.request(gid, "ok");
+        this.limitBacklog(res, { grantId: gid });
+        await transport.handleRequest(req, res, body);
+      } finally {
+        cleanup();
+      }
     } finally {
-      cleanup();
+      releaseSlots();
     }
   }
 
