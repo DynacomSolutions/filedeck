@@ -1,11 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import net, { type AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { serve } from "@hono/node-server";
 import { createAgent } from "../src/agent.ts";
 import { loadConfig } from "../src/config.ts";
@@ -450,47 +448,6 @@ test("H2: grant with paths default-denies non-path-aware tools and node status/s
   assert.equal(nodes.json?.result?.isError, undefined);
   const nodesRes = await rpc(b.url, token, 20, "resources/read", { uri: "filedeck://nodes" });
   assert.equal(nodesRes.json?.error, undefined);
-});
-
-test("H3: Helm chart rejects empty, null, relative, and traversal grant paths", () => {
-  const chartDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../k8s");
-  const baseValues = {
-    hub: {
-      mcp: {
-        enabled: true,
-        tls: { secretName: "mcp-tls" },
-        grants: [
-          {
-            id: "g1",
-            tokenSecret: { name: "mcp-g1", key: "token" },
-            resources: ["filedeck://nodes/local/"],
-            tools: ["filedeck_list"],
-          },
-        ],
-      },
-    },
-  };
-  const render = (pathsVal: unknown) => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-helm-h3-"));
-    try {
-      const vals = structuredClone(baseValues) as any;
-      if (pathsVal !== undefined) vals.hub.mcp.grants[0].paths = pathsVal;
-      const vf = path.join(dir, "values.json");
-      fs.writeFileSync(vf, JSON.stringify(vals));
-      return execFileSync("helm", ["template", "fd", chartDir, "-f", vf], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  };
-
-  // Valid paths renders and includes paths in ConfigMap (YAML double-quoted JSON string escapes quotes)
-  const okYaml = render(["/data/media"]);
-  assert.match(okYaml, /\\"paths\\":\[\\"\/data\/media\\"\]/);
-
-  // Invalid paths MUST fail Helm template rendering
-  for (const bad of [[], null, ["../x"], ["/data/../etc"], ["rel"], ["/data/./x"], [""]]) {
-    assert.throws(() => render(bad), `expected helm template to fail for paths=${JSON.stringify(bad)}`);
-  }
 });
 
 test("M1: slow held request body is rejected with 401 after token revocation", async (t) => {

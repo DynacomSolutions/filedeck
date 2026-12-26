@@ -698,6 +698,12 @@ grep -q 'name: filedeck-mcp-grant-scopes' <<<"$mcphub"
 grep -q 'grants.json: "\[{\\"id\\":\\"ops\\"' <<<"$grants"
 grep -q 'filedeck://nodes/web1/' <<<"$grants"
 grep -q '/var/run/filedeck/mcp/ops/token' <<<"$grants"
+# H3: grant.paths renders when valid, and empty/null/relative/traversal values are rejected (never silently dropped)
+paths_ok=$("${mcp[@]}" --set-json 'hub.mcp.grants[0].paths=["/data/media"]' -s templates/hub-mcp-grants.yaml)
+grep -q '\\"paths\\":\[\\"/data/media\\"\]' <<<"$paths_ok"
+for bad_paths in '[]' 'null' '["../x"]' '["/data/../etc"]' '["rel"]' '["/data/./x"]' '[""]'; do
+  refuse "${mcp[@]}" --set-json "hub.mcp.grants[0].paths=$bad_paths"
+done
 # The public route points at the http port only
 test -z "$("${mcp[@]}" --set 'route.enabled=true' -s templates/httproute.yaml 2>/dev/null | grep -E 'mcp|9092' || true)"
 # With hub.networkPolicy.enabled true (the default), the MCP policy must not open http/metrics; only the MCP port for listed peers.
