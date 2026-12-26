@@ -217,6 +217,10 @@ spec:
               value: {{ $mcp.pollMs | quote }}
             - name: FILEDECK_MCP_SESSIONS_PER_GRANT
               value: {{ $mcp.sessionsPerGrant | quote }}
+            {{- if or (not (hasKey $mcp "stateless")) $mcp.stateless }}
+            - name: FILEDECK_MCP_STATELESS
+              value: "1"
+            {{- end }}
             {{- with $mcp.allowedHosts }}
             # Host names that the MCP listener answers to (in-cluster clients use the Service name). Empty = any; it does not use hub.allowedHosts.
             - name: FILEDECK_MCP_ALLOWED_HOSTS

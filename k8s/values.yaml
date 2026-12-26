@@ -258,6 +258,9 @@ hub:
   mcp:
     enabled: false
     port: 9092
+    # Stateless Streamable HTTP mode (default true): POST /mcp only, no Mcp-Session-Id, no GET/DELETE, no background watches.
+    # Safe for HA multi-replica hubs and zero 24/7 stateful client daemons.
+    stateless: true
     # A kubernetes.io/tls Secret (tls.crt and tls.key), for example made by cert-manager. Required: the listener never serves plain HTTP.
     # The hub reads the files again when they change, so a renewed certificate needs no restart.
     tls:
@@ -278,6 +281,7 @@ hub:
     #   resources: URI prefixes or templates the grant may read and follow, for example "filedeck://nodes/web1/" or "filedeck://nodes/{node}/status";
     #              "filedeck://" is everything
     #   tools: tool names the grant may call; "*" is every tool
+    #   paths: optional list of absolute POSIX path prefixes the grant may access (segment-boundary match; no .. segments)
     #   account: with sign-in on, the account the grant reads as (else hub.mcp.account)
     grants: []
     # for example:
@@ -285,7 +289,8 @@ hub:
     #   - id: ops-reader
     #     tokenSecret: {name: filedeck-mcp-ops, key: token}
     #     resources: ["filedeck://nodes/web1/"]
-    #     tools: [filedeck_du, filedeck_list, filedeck_scan_status]
+    #     tools: [filedeck_du, filedeck_list, filedeck_stat]
+    #     paths: ["/data/media"]
     allowFrom: []
     # for example:
     # allowFrom:

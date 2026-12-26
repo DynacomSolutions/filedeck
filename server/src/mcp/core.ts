@@ -1,7 +1,12 @@
+import path from "node:path";
 import { ResourceTemplate, type McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
+import { Filter } from "../events/filter.ts";
+import { CONTROL_KINDS } from "../events/types.ts";
+import { FsError } from "../fsops.ts";
 import { CONTRACT, LIST_URI, changeIdOf, type McpEvent, type McpEventSink, type McpModule, type McpRelease, type McpSession } from "./events.ts";
+import { normalizeAclPath, type Scope } from "./grants.ts";
 import type { McpMetrics } from "./metrics.ts";
 import { failure, ToolError, type HubCaller } from "./hub-call.ts";
 import { readTool } from "./tool.ts";
@@ -35,6 +40,104 @@ const JOB_URI = /^filedeck:\/\/jobs\/([^/]+)$/;
 /** A job id as the agents make it. The id goes into a request path, so nothing else is asked. */
 const JOB_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const MAX_LISTED_JOBS = 200;
+const MAX_SYMLINK_HOPS = 40;
+/** Hard cap on total agent `stat` calls across a single `verifyPathScope` check (guards against symlink cycles and deep path amplification). */
+const MAX_VERIFY_STAT_CALLS = 64;
+/** Maximum wall-clock time for a single `verifyPathScope` check (ms). */
+const VERIFY_PATH_TIMEOUT_MS = 10_000;
+
+/** Whether `rawPath` is equal to or a strict ancestor of any path in `allowed` (or global `/`). */
+function isAncestorOfAllowed(rawPath: string, allowed: readonly string[]): boolean {
+  const norm = normalizeAclPath(rawPath);
+  if (!norm) return false;
+  if (norm === "/") return true;
+  return allowed.some((a) => a === norm || a.startsWith(`${norm}/`));
+}
+
+/** Filters/clamps a node's virtual account `roots` to only paths within `scope.allowedPaths` (never revealing outside roots). */
+function filterNodeForScope<T extends { name: string; roots?: unknown }>(node: T, scope: Scope): T {
+  const allowed = scope.allowedPaths;
+  if (!allowed || !Array.isArray(node.roots)) return node;
+  const out: string[] = [];
+  const push = (p: string) => {
+    if (!out.includes(p)) out.push(p);
+  };
+  for (const r of node.roots) {
+    if (typeof r !== "string") continue;
+    const norm = normalizeAclPath(r);
+    if (!norm) continue;
+    if (scope.allowsPath(norm)) {
+      push(norm);
+    } else if (norm === "/") {
+      for (const a of allowed) push(a);
+    } else {
+      for (const a of allowed) {
+        if (a.startsWith(`${norm}/`)) push(a);
+      }
+    }
+  }
+  return { ...node, roots: out };
+}
+
+/**
+ * Filters a single change event against `scope.allowedPaths`, matching `viewChangeLines` semantics:
+ * - Move events with one endpoint outside `grant.paths` redact the outside endpoint (move-in drops `from`/`fromLabels`;
+ *   move-out becomes a `delete` at `from` with `fromLabels` promoted to `labels`).
+ * - Events with neither endpoint inside `grant.paths` are dropped.
+ * - Control (`overflow`, `reset`, `lagged`) and `pressure` events affecting an ancestor of any allowed path are kept
+ *   with the outside `path` redacted so `needsRescan` stays accurate without leaking outside paths.
+ */
+function filterChangeEvent(ev: Record<string, unknown>, scope: Scope): Record<string, unknown> | null {
+  const allowed = scope.allowedPaths;
+  if (!allowed) return ev;
+  const kind = typeof ev.kind === "string" ? ev.kind : "";
+  const p = typeof ev.path === "string" ? ev.path : undefined;
+  if (CONTROL_KINDS.has(kind)) {
+    if (kind === "lagged") {
+      if (p !== undefined && !scope.allowsPath(p)) {
+        const { path: _p, ...rest } = ev;
+        return rest;
+      }
+      return ev;
+    }
+    if (kind === "overflow" || kind === "reset") {
+      if (p === undefined || scope.allowsPath(p)) return ev;
+      if (isAncestorOfAllowed(p, allowed)) {
+        const { path: _p, ...rest } = ev;
+        return rest;
+      }
+      return null;
+    }
+    if (p !== undefined && !scope.allowsPath(p)) return null;
+    if (Array.isArray(ev.unwatched)) {
+      return { ...ev, unwatched: ev.unwatched.filter((x) => typeof x === "string" && scope.allowsPath(x)) };
+    }
+    return ev;
+  }
+  if (kind === "pressure") {
+    if (p === undefined) return null;
+    if (scope.allowsPath(p)) return ev;
+    if (isAncestorOfAllowed(p, allowed)) {
+      const { path: _p, ...rest } = ev;
+      return rest;
+    }
+    return null;
+  }
+  if (p === undefined) return null;
+  const from = typeof ev.from === "string" ? ev.from : undefined;
+  const here = scope.allowsPath(p);
+  const there = from !== undefined ? scope.allowsPath(from) : false;
+  if (here && (from === undefined || there)) return ev;
+  if (here) {
+    const { from: _from, fromLabels: _fromLabels, ...rest } = ev;
+    return rest;
+  }
+  if (there && from !== undefined) {
+    const { from: _from, fromLabels, labels: _labels, ...rest } = ev;
+    return { ...rest, kind: "delete", path: from, ...(fromLabels ? { labels: fromLabels } : {}) };
+  }
+  return null;
+}
 
 export interface CoreOptions {
   nodes: readonly string[];
@@ -324,6 +427,141 @@ class AudienceCore {
       if (!scope.allowsNode(node)) throw new ToolError(`forbidden: node ${node} is outside the grant`);
       return node;
     };
+    const pathDenied = () => new ToolError("forbidden: path is outside the grant scope");
+    const pathOk = (rawPath: string): string => {
+      if (!scope.allowsPath(rawPath)) throw pathDenied();
+      return rawPath;
+    };
+    const verifyPathScope = async (
+      node: string,
+      rawPath: string,
+      signal: AbortSignal,
+    ): Promise<{ status: number; body: unknown }> => {
+      const norm = normalizeAclPath(rawPath);
+      if (!norm || !scope.allowsPath(norm)) throw pathDenied();
+      const timeoutSignal = AbortSignal.timeout(VERIFY_PATH_TIMEOUT_MS);
+      const checkSignal = AbortSignal.any([signal, timeoutSignal]);
+      const state = { hops: 0, statCalls: 0, visited: new Set<string>() };
+      const statOne = async (p: string): Promise<{ status: number; body: unknown }> => {
+        if (timeoutSignal.aborted) throw pathDenied();
+        if (signal.aborted) throw signal.reason ?? new Error("aborted");
+        if (++state.statCalls > MAX_VERIFY_STAT_CALLS) throw pathDenied();
+        try {
+          return await call.json(`/api/nodes/${encodeURIComponent(node)}/api/fs/stat?${new URLSearchParams({ path: p })}`, checkSignal);
+        } catch (e) {
+          if (timeoutSignal.aborted && !signal.aborted) throw pathDenied();
+          throw e;
+        }
+      };
+      // Resolves an intermediate path segment before a `..` pop so `s/../file` follows `s` (matching POSIX/agent semantics)
+      // instead of collapsing `s/..` as text. Fails closed on missing, non-dir, escaping, cyclic, or budget-exhausted paths.
+      const resolveCanonicalDir = async (dirPath: string): Promise<string> => {
+        if (!scope.allowsPath(dirPath)) throw pathDenied();
+        const r = await statOne(dirPath);
+        if (r.status === 200 && r.body && typeof r.body === "object") {
+          const e = r.body as Record<string, unknown>;
+          if (typeof e.path !== "string" || !scope.allowsPath(e.path)) throw pathDenied();
+          if (e.type === "symlink") {
+            if (state.visited.has(e.path) || ++state.hops > MAX_SYMLINK_HOPS) throw pathDenied();
+            state.visited.add(e.path);
+            const target = typeof e.target === "string" ? await resolveSymlinkTargetChecked(e.path, e.target) : undefined;
+            if (!target) throw pathDenied();
+            return resolveCanonicalDir(target);
+          }
+          if (e.type === "dir") return e.path;
+          throw pathDenied();
+        }
+        throw pathDenied();
+      };
+      const resolveSymlinkTargetChecked = async (linkPath: string, target: string): Promise<string | undefined> => {
+        if (!target || target.includes("\0")) return undefined;
+        const parent = path.posix.dirname(linkPath);
+        const isAbs = target.startsWith("/");
+        const base = isAbs || parent === "/" ? [] : parent.slice(1).split("/").filter(Boolean);
+        // `linkPath` comes from canonical `entry.path`, so its parent segments are already symlink-free real directories.
+        let verifiedLen = isAbs ? 0 : base.length;
+        for (const seg of target.split("/")) {
+          if (seg === "" || seg === ".") continue;
+          if (seg === "..") {
+            if (base.length === 0) continue;
+            if (base.length > verifiedLen) {
+              const resolved = await resolveCanonicalDir("/" + base.join("/"));
+              base.length = 0;
+              if (resolved !== "/") base.push(...resolved.slice(1).split("/"));
+              verifiedLen = base.length;
+            }
+            if (base.length > 0) {
+              base.pop();
+              verifiedLen = Math.min(verifiedLen, base.length);
+            }
+            continue;
+          }
+          base.push(seg);
+        }
+        return "/" + base.join("/");
+      };
+
+      let current = norm;
+      let firstResult: { status: number; body: unknown } | undefined;
+      for (;;) {
+        if (!scope.allowsPath(current)) throw pathDenied();
+        const r = await statOne(current);
+        if (!firstResult) firstResult = r;
+        if (r.status === 404 || r.status === 400) {
+          // Binary search over allowed strict ancestor prefixes: O(log N) stat calls instead of O(N).
+          const parts = current === "/" ? [] : current.slice(1).split("/");
+          const ancestors: string[] = [];
+          if (current !== "/" && scope.allowsPath("/")) ancestors.push("/");
+          for (let i = 1; i < parts.length; i++) {
+            const p = "/" + parts.slice(0, i).join("/");
+            if (scope.allowsPath(p)) ancestors.push(p);
+          }
+          let lo = 0;
+          let hi = ancestors.length - 1;
+          let bestIdx = -1;
+          let bestEntry: Record<string, unknown> | undefined;
+          while (lo <= hi) {
+            const mid = (lo + hi) >> 1;
+            const pr = await statOne(ancestors[mid]!);
+            if (pr.status === 200 && pr.body && typeof pr.body === "object") {
+              const pe = pr.body as Record<string, unknown>;
+              if (typeof pe.path !== "string" || !scope.allowsPath(pe.path)) throw pathDenied();
+              bestIdx = mid;
+              bestEntry = pe;
+              lo = mid + 1;
+            } else if (pr.status === 403) {
+              throw pathDenied();
+            } else if (pr.status === 404 || pr.status === 400) {
+              hi = mid - 1;
+            } else {
+              throw failure(`${node}:${rawPath}`, pr.status, pr.body);
+            }
+          }
+          if (bestEntry && bestEntry.type === "symlink") {
+            const linkPath = bestEntry.path as string;
+            if (state.visited.has(linkPath) || ++state.hops > MAX_SYMLINK_HOPS) throw pathDenied();
+            state.visited.add(linkPath);
+            const target = typeof bestEntry.target === "string" ? await resolveSymlinkTargetChecked(linkPath, bestEntry.target) : undefined;
+            if (!target || !scope.allowsPath(target)) throw pathDenied();
+            const anc = ancestors[bestIdx]!;
+            const suffix = anc === "/" ? current : current.slice(anc.length);
+            current = (target === "/" ? "" : target) + suffix;
+            continue;
+          }
+          return firstResult;
+        }
+        if (r.status === 403) throw pathDenied();
+        if (r.status !== 200) throw failure(`${node}:${rawPath}`, r.status, r.body);
+        const entry = r.body as Record<string, unknown> | undefined;
+        if (!entry || typeof entry.path !== "string" || !scope.allowsPath(entry.path)) throw pathDenied();
+        if (entry.type !== "symlink") return firstResult;
+        if (state.visited.has(entry.path) || ++state.hops > MAX_SYMLINK_HOPS) throw pathDenied();
+        state.visited.add(entry.path);
+        const next = typeof entry.target === "string" ? await resolveSymlinkTargetChecked(entry.path, entry.target) : undefined;
+        if (!next || !scope.allowsPath(next)) throw pathDenied();
+        current = next;
+      }
+    };
     const names = (node: string | undefined): string[] => (node !== undefined ? [nodeOk(node)] : this.o.nodes.filter((n) => scope.allowsNode(n)));
     const nodeArg = z.string().min(1).describe("node name (see filedeck_nodes)");
     const pathArg = z.string().min(1).describe("absolute path on the node, for example /srv");
@@ -336,9 +574,10 @@ class AudienceCore {
     }, async (_a, signal) => {
       const r = await call.json("/api/nodes", signal);
       if (r.status !== 200) throw failure("nodes", r.status, r.body);
-      const b = r.body as { nodes?: { name: string }[]; sources?: unknown[] };
+      const b = r.body as { nodes?: { name: string; roots?: unknown }[]; sources?: unknown[] };
       // a grant sees the nodes it names; the network sources only when it names the node list itself
-      return { nodes: (b.nodes ?? []).filter((n) => scope.allowsNode(n.name)), sources: scope.allowsResource(URI.nodes) ? b.sources ?? [] : [] };
+      const nodes = (b.nodes ?? []).filter((n) => scope.allowsNode(n.name)).map((n) => filterNodeForScope(n, scope));
+      return { nodes, sources: scope.allowsResource(URI.nodes) ? b.sources ?? [] : [] };
     });
 
     readTool(server, ctx, "filedeck_du", {
@@ -348,11 +587,22 @@ class AudienceCore {
       output: { node: z.string(), path: z.string(), stored: z.boolean(), entries: z.array(record), cached: z.boolean().optional(), truncated: z.boolean().optional(), watched: z.boolean().optional(), stale: z.boolean().optional(), partial: z.boolean().optional(), error: z.string().optional() },
     }, async (a, signal) => {
       nodeOk(a.node);
+      pathOk(a.path);
+      if (scope.allowedPaths) await verifyPathScope(a.node, a.path, signal);
       const q = new URLSearchParams({ path: a.path, depth: String(a.depth), cachedOnly: "1", ...(a.all ? { all: "1" } : {}) });
       const r = await call.json(`/api/nodes/${encodeURIComponent(a.node)}/api/du?${q}`, signal);
       if (r.status === 204) return { node: a.node, path: a.path, stored: false, entries: [] };
       if (r.status !== 200) throw failure(`${a.node}:${a.path}`, r.status, r.body);
-      return { node: a.node, stored: true, ...(r.body as Record<string, unknown>) };
+      const body = { ...(r.body as Record<string, unknown>) };
+      if (scope.allowedPaths) {
+        if (typeof body.path !== "string" || !scope.allowsPath(body.path)) throw pathDenied();
+        if (Array.isArray(body.entries)) {
+          body.entries = body.entries.filter(
+            (e) => e && typeof e === "object" && typeof (e as Record<string, unknown>).path === "string" && scope.allowsPath((e as Record<string, unknown>).path as string),
+          );
+        }
+      }
+      return { node: a.node, stored: true, ...body };
     });
 
     readTool(server, ctx, "filedeck_list", {
@@ -362,11 +612,28 @@ class AudienceCore {
       output: { node: z.string(), path: z.string(), entries: z.array(record), total: z.number(), truncated: z.boolean() },
     }, async (a, signal) => {
       nodeOk(a.node);
+      pathOk(a.path);
+      if (scope.allowedPaths) await verifyPathScope(a.node, a.path, signal);
       const q = new URLSearchParams({ path: a.path, ...(a.hidden ? { hidden: "1" } : {}) });
       const r = await call.json(`/api/nodes/${encodeURIComponent(a.node)}/api/fs/list?${q}`, signal);
       if (r.status !== 200) throw failure(`${a.node}:${a.path}`, r.status, r.body);
       const b = r.body as { path: string; entries: Record<string, unknown>[]; truncated?: boolean };
-      return { node: a.node, path: b.path, entries: b.entries.slice(0, a.limit), total: b.entries.length, truncated: b.entries.length > a.limit || b.truncated === true };
+      if (scope.allowedPaths && (typeof b.path !== "string" || !scope.allowsPath(b.path))) throw pathDenied();
+      let entries = b.entries;
+      if (scope.allowedPaths) {
+        entries = entries
+          .filter((e) => typeof e.path !== "string" || scope.allowsPath(e.path))
+          .map((e) => {
+            // A directory listing cannot prove a symlink (or chained symlink) stays inside grant.paths,
+            // so strip linkDir and broken to avoid leaking outside target existence/type.
+            if (e.type === "symlink") {
+              const { linkDir: _ld, broken: _br, ...safe } = e;
+              return safe;
+            }
+            return e;
+          });
+      }
+      return { node: a.node, path: b.path, entries: entries.slice(0, a.limit), total: entries.length, truncated: entries.length > a.limit || b.truncated === true };
     });
 
     readTool(server, ctx, "filedeck_stat", {
@@ -376,9 +643,14 @@ class AudienceCore {
       output: { node: z.string(), entry: record },
     }, async (a, signal) => {
       nodeOk(a.node);
-      const r = await call.json(`/api/nodes/${encodeURIComponent(a.node)}/api/fs/stat?${new URLSearchParams({ path: a.path })}`, signal);
+      pathOk(a.path);
+      const r = scope.allowedPaths
+        ? await verifyPathScope(a.node, a.path, signal)
+        : await call.json(`/api/nodes/${encodeURIComponent(a.node)}/api/fs/stat?${new URLSearchParams({ path: a.path })}`, signal);
       if (r.status !== 200) throw failure(`${a.node}:${a.path}`, r.status, r.body);
-      return { node: a.node, entry: r.body as Record<string, unknown> };
+      const entry = r.body as Record<string, unknown>;
+      if (scope.allowedPaths && (typeof entry.path !== "string" || !scope.allowsPath(entry.path))) throw pathDenied();
+      return { node: a.node, entry };
     });
 
     const rootsShape = z.array(record);
@@ -561,6 +833,14 @@ class AudienceCore {
       output: { node: z.string(), events: z.array(record), count: z.number(), nextCursor: z.string().optional(), needsRescan: z.boolean().describe("true when the answer holds a reset or overflow event: scan what you follow again"), ended: z.enum(["limit", "idle", "timeout", "lagged", "closed"]) },
     }, async (a, signal) => {
       nodeOk(a.node);
+      let prefixes = a.prefix;
+      if (scope.allowedPaths) {
+        if (prefixes?.length) {
+          for (const p of prefixes) pathOk(p);
+        } else {
+          prefixes = [...scope.allowedPaths];
+        }
+      }
       let since = a.since;
       if (!since) {
         const [st] = await this.status(a.node, signal);
@@ -568,8 +848,27 @@ class AudienceCore {
         const oldest = st?.state === "available" ? /^(.*:)(\d+)$/.exec(st.status.journal.oldestCursor ?? "") : null;
         if (oldest) since = `${oldest[1]}${Math.max(0, Number(oldest[2]) - 1)}`;
       }
+      let postFilter: Filter | undefined;
+      if (scope.allowedPaths && (a.glob?.length || a.label?.length || a.kind?.length)) {
+        try {
+          postFilter = new Filter({
+            ...(a.glob?.length ? { glob: a.glob } : {}),
+            ...(a.label?.length ? { label: a.label } : {}),
+            ...(a.kind?.length ? { kind: a.kind } : {}),
+            ...(a.type ? { type: a.type } : {}),
+          });
+        } catch (e) {
+          if (e instanceof FsError) throw new ToolError(e.message);
+          throw e;
+        }
+      }
       const q = new URLSearchParams();
-      for (const k of ["kind", "prefix", "glob", "label"] as const) for (const v of a[k] ?? []) q.append(k, v);
+      for (const v of prefixes ?? []) q.append("prefix", v);
+      // When grant.paths is set, never forward glob/label/kind to the agent: apply them after redacting
+      // moves so hidden endpoints and labels cannot be probed as an oracle.
+      if (!scope.allowedPaths) {
+        for (const k of ["kind", "glob", "label"] as const) for (const v of a[k] ?? []) q.append(k, v);
+      }
       if (a.type) q.set("type", a.type);
       if (since) q.set("since", since);
       const stop = new AbortController();
@@ -613,9 +912,25 @@ class AudienceCore {
             }
             if (typeof ev.cursor === "string") nextCursor = ev.cursor;
             if (ev.kind === "ping" || ev.kind === "ready") continue;
-            if (ev.kind === "reset" || ev.kind === "overflow") needsRescan = true;
-            events.push(ev);
-            if (ev.kind === "lagged") {
+            const filtered = filterChangeEvent(ev, scope);
+            if (!filtered) continue;
+            if (postFilter) {
+              const kind = typeof filtered.kind === "string" ? filtered.kind : "";
+              if (kind !== "lagged") {
+                const ok = postFilter.match({
+                  kind: kind as never,
+                  dir: filtered.dir === true,
+                  path: typeof filtered.path === "string" ? filtered.path : undefined,
+                  from: typeof filtered.from === "string" ? filtered.from : undefined,
+                  labels: filtered.labels && typeof filtered.labels === "object" ? (filtered.labels as Record<string, string>) : undefined,
+                  fromLabels: filtered.fromLabels && typeof filtered.fromLabels === "object" ? (filtered.fromLabels as Record<string, string>) : undefined,
+                });
+                if (!ok) continue;
+              }
+            }
+            if (filtered.kind === "reset" || filtered.kind === "overflow") needsRescan = true;
+            events.push(filtered);
+            if (filtered.kind === "lagged") {
               ended = "lagged"; // too slow: the stream ends, and `cursor` is the place to continue from
               break read;
             }
@@ -653,8 +968,9 @@ class AudienceCore {
       server.registerResource("nodes", URI.nodes, { title: "Nodes", description: "The nodes and network sources, and whether each answers.", mimeType: "application/json" }, async (uri, extra) => {
         guard(uri.href);
         const v = await this.readVisible(extra.signal);
+        const nodes = v.body.nodes.filter((n) => scope.allowsNode(n.name)).map((n) => filterNodeForScope(n as { name: string; online: boolean; roots?: unknown }, scope));
         // the key has the nodes and sources of the account, with the answer of a running watch where there is one: a notice makes the same key
-        return this.resource(uri.href, this.snapKey(URI.nodes) ?? nodesKey(v.body.nodes, v.sources), { nodes: v.body.nodes, sources: v.body.sources });
+        return this.resource(uri.href, this.snapKey(URI.nodes) ?? nodesKey(v.body.nodes, v.sources), { nodes, sources: v.body.sources });
       });
     if (scope.allowsHubJobs)
       server.registerResource("hub-jobs", URI.hubJobs, { title: "Hub operations", description: "The hub's own jobs: copy, move, trash and sync.", mimeType: "application/json" }, async (uri, extra) => {

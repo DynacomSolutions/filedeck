@@ -125,6 +125,7 @@ export interface GrantDef {
   token: string;
   resources: string[];
   tools: string[];
+  paths?: string[];
   account?: string;
 }
 
@@ -198,7 +199,7 @@ async function bootSteps(o: Parameters<typeof boot>[0] & {}, cleanups: (() => Pr
     const list = defs.map((d) => {
       const tokenFile = path.join(dir, `token-${d.id}`);
       fs.writeFileSync(tokenFile, d.token + "\n");
-      return { id: d.id, tokenFile, resources: d.resources, tools: d.tools, ...(d.account ? { account: d.account } : {}) };
+      return { id: d.id, tokenFile, resources: d.resources, tools: d.tools, ...(d.paths ? { paths: d.paths } : {}), ...(d.account ? { account: d.account } : {}) };
     });
     fs.writeFileSync(grantsFile + ".tmp", JSON.stringify(list));
     fs.renameSync(grantsFile + ".tmp", grantsFile);
