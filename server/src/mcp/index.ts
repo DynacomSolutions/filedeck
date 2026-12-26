@@ -38,6 +38,10 @@ export interface McpOptions {
   maxBacklog?: number;
   /** most open sessions in all (see McpHttpOptions.maxSessions); tests set it */
   maxSessions?: number;
+  /** maximum time to read a POST request body in ms; tests set it */
+  bodyTimeoutMs?: number;
+  /** maximum time a buffered response may stall without draining in ms; tests set it */
+  writeStallMs?: number;
 }
 
 const serverVersion = (): string => {
@@ -105,6 +109,8 @@ export async function createMcp(cfg: Config, hub: McpHub, o: McpOptions = {}): P
       keepAliveMs: o.keepAliveMs,
       maxBacklog: o.maxBacklog,
       maxSessions: o.maxSessions,
+      bodyTimeoutMs: o.bodyTimeoutMs,
+      writeStallMs: o.writeStallMs,
       log,
     });
   } catch (e) {

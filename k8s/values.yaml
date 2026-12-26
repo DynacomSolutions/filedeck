@@ -289,7 +289,7 @@ hub:
     #   - id: ops-reader
     #     tokenSecret: {name: filedeck-mcp-ops, key: token}
     #     resources: ["filedeck://nodes/web1/"]
-    #     tools: [filedeck_du, filedeck_list, filedeck_scan_status]
+    #     tools: [filedeck_du, filedeck_list, filedeck_stat]
     #     paths: ["/data/media"]
     allowFrom: []
     # for example:

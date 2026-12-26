@@ -1,7 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import net, { type AddressInfo } from "node:net";
+import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { serve } from "@hono/node-server";
+import { createAgent } from "../src/agent.ts";
 import { loadConfig } from "../src/config.ts";
 import { GrantStore, Scope } from "../src/mcp/grants.ts";
 import { boot, everything, sleep, until } from "./mcp-support.ts";
@@ -53,6 +59,7 @@ test("stateless mode: full MCP lifecycle works without Mcp-Session-Id", async (t
   assert.equal(init.res.headers.get("content-type")?.includes("application/json"), true);
   assert.equal(init.json?.result?.capabilities?.resources?.subscribe, undefined);
   assert.equal(init.json?.result?.capabilities?.resources?.listChanged, undefined);
+  assert.equal(init.json?.result?.capabilities?.tools?.listChanged, undefined);
   assert.match(init.json?.result?.instructions ?? "", /Stateless Streamable HTTP mode/);
   assert.equal(b.mcp.sessionCount, 0);
 
@@ -318,4 +325,348 @@ test("GrantStore and Scope: paths validation, normalization, boundary matching, 
 
   const open = new Scope(everything());
   assert.equal(open.allowsPath("/anywhere"), true);
+});
+
+// ---- Security review regression tests (H1-H3, M1-M4, L1-L2) ----
+
+test("H1: symlink inside grant.paths pointing outside is denied on filedeck_list, filedeck_stat, filedeck_du (real agent)", async (t) => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-mcp-h1-")));
+  fs.mkdirSync(path.join(tmp, "data/media/sub"), { recursive: true });
+  fs.mkdirSync(path.join(tmp, "secret"), { recursive: true });
+  fs.writeFileSync(path.join(tmp, "data/media/ok.txt"), "ok");
+  fs.writeFileSync(path.join(tmp, "secret/payroll.txt"), "top-secret");
+  // Symlink inside /data/media pointing to /secret (relative) and /secret/payroll.txt (absolute)
+  fs.symlinkSync("../../secret", path.join(tmp, "data/media/link-dir"));
+  fs.symlinkSync("/secret/payroll.txt", path.join(tmp, "data/media/link-file"));
+  // Symlink inside /data/media pointing to another path inside /data/media (allowed)
+  fs.symlinkSync("sub", path.join(tmp, "data/media/link-inside"));
+
+  const agent = createAgent(loadConfig({ FILEDECK_ROOT: tmp, FILEDECK_NODE: "n", FILEDECK_EVENTS_JOURNAL_BYTES: "0" } as never));
+  const agentSrv = await new Promise<ReturnType<typeof serve>>((res) => {
+    const s = serve({ fetch: agent.fetch, port: 0, hostname: "127.0.0.1" }, () => res(s));
+  });
+  const agentUrl = `http://127.0.0.1:${(agentSrv.address() as AddressInfo).port}`;
+  t.after(async () => {
+    await (agent as unknown as { close(): Promise<void> }).close().catch(() => undefined);
+    agentSrv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const mediaToken = "mcp-h1-token-" + "1".repeat(24);
+  const b = await boot({
+    agentUrl,
+    env: statelessEnv,
+    grants: [
+      {
+        id: "media",
+        token: mediaToken,
+        resources: ["filedeck://nodes/n/"],
+        tools: ["filedeck_du", "filedeck_list", "filedeck_stat"],
+        paths: ["/data/media"],
+      },
+    ],
+  });
+  t.after(() => b.close());
+
+  // Allowed real path & in-scope symlink succeed
+  const okList = await rpc(b.url, mediaToken, 1, "tools/call", { name: "filedeck_list", arguments: { node: "n", path: "/data/media" } });
+  assert.equal(okList.json?.result?.isError, undefined);
+  const okInside = await rpc(b.url, mediaToken, 2, "tools/call", { name: "filedeck_list", arguments: { node: "n", path: "/data/media/link-inside" } });
+  assert.equal(okInside.json?.result?.isError, undefined);
+
+  // Escaping symlink denied on filedeck_list, filedeck_stat, filedeck_du (direct and nested child)
+  for (const [id, name, p] of [
+    [3, "filedeck_list", "/data/media/link-dir"],
+    [4, "filedeck_stat", "/data/media/link-dir"],
+    [5, "filedeck_stat", "/data/media/link-dir/payroll.txt"],
+    [6, "filedeck_stat", "/data/media/link-file"],
+    [7, "filedeck_du", "/data/media/link-dir"],
+    [8, "filedeck_list", "/data/media/link-dir/nonexistent"],
+  ] as const) {
+    const res = await rpc(b.url, mediaToken, id, "tools/call", { name, arguments: { node: "n", path: p } });
+    assert.equal(res.res.status, 200, `${name} ${p}`);
+    assert.equal(res.json?.result?.isError, true, `${name} ${p} must be denied`);
+    assert.match(JSON.stringify(res.json?.result), /forbidden/i, `${name} ${p} must say forbidden`);
+    assert.doesNotMatch(JSON.stringify(res.json?.result), /payroll/, `${name} ${p} must not leak secret names`);
+  }
+});
+
+test("H2: grant with paths default-denies non-path-aware tools and node status/scans/jobs resources", async (t) => {
+  const token = "mcp-h2-token-" + "2".repeat(24);
+  const b = await boot({
+    env: statelessEnv,
+    grants: [
+      {
+        id: "scoped",
+        token,
+        resources: ["filedeck://"],
+        tools: ["*"],
+        paths: ["/data/media"],
+      },
+    ],
+  });
+  t.after(() => b.close());
+  b.agent.state.jobs.push({ id: "job-secret", kind: "size", title: "Folder size: /srv/payroll", state: "done", origin: "cli", progress: { entries: 1 }, createdAt: 1 });
+
+  const tools = await rpc(b.url, token, 1, "tools/list");
+  const names = (tools.json?.result?.tools as { name: string }[]).map((x) => x.name).sort();
+  assert.deepEqual(names, ["filedeck_change_events", "filedeck_du", "filedeck_list", "filedeck_nodes", "filedeck_stat"]);
+
+  for (const [idx, toolName] of [
+    [2, "filedeck_scan_status"],
+    [3, "filedeck_node_status"],
+    [4, "filedeck_jobs_list"],
+    [5, "filedeck_job_get"],
+    [6, "filedeck_storage_groups"],
+    [7, "filedeck_disk_pressure"],
+    [8, "filedeck_disk_pressure_nodes"],
+    [9, "filedeck_pressure_levels"],
+    [10, "filedeck_disk_verify_list"],
+    [11, "filedeck_disk_verify_get"],
+  ] as const) {
+    const r = await rpc(b.url, token, idx, "tools/call", { name: toolName, arguments: toolName === "filedeck_job_get" ? { id: "job-secret" } : { node: "n" } });
+    assert.equal(r.json?.result?.isError, true, `${toolName} must be denied`);
+  }
+
+  // Resources: only filedeck://nodes is listed; templates list is empty; status/scans/jobs/hub/jobs/job reads fail
+  const resList = await rpc(b.url, token, 12, "resources/list");
+  assert.deepEqual((resList.json?.result?.resources as { uri: string }[]).map((r) => r.uri), ["filedeck://nodes"]);
+  const tmplList = await rpc(b.url, token, 13, "resources/templates/list");
+  assert.deepEqual(tmplList.json?.result?.resourceTemplates, []);
+
+  for (const [idx, uri] of [
+    [14, "filedeck://nodes/n/status"],
+    [15, "filedeck://nodes/n/scans"],
+    [16, "filedeck://nodes/n/jobs"],
+    [17, "filedeck://hub/jobs"],
+    [18, "filedeck://jobs/job-secret"],
+  ] as const) {
+    const r = await rpc(b.url, token, idx, "resources/read", { uri });
+    assert.ok(r.json?.error, `${uri} read must be rejected`);
+  }
+
+  // filedeck_nodes and filedeck://nodes still work
+  const nodes = await rpc(b.url, token, 19, "tools/call", { name: "filedeck_nodes", arguments: {} });
+  assert.equal(nodes.json?.result?.isError, undefined);
+  const nodesRes = await rpc(b.url, token, 20, "resources/read", { uri: "filedeck://nodes" });
+  assert.equal(nodesRes.json?.error, undefined);
+});
+
+test("H3: Helm chart rejects empty, null, relative, and traversal grant paths", () => {
+  const chartDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../k8s");
+  const baseValues = {
+    hub: {
+      mcp: {
+        enabled: true,
+        tls: { secretName: "mcp-tls" },
+        grants: [
+          {
+            id: "g1",
+            tokenSecret: { name: "mcp-g1", key: "token" },
+            resources: ["filedeck://nodes/local/"],
+            tools: ["filedeck_list"],
+          },
+        ],
+      },
+    },
+  };
+  const render = (pathsVal: unknown) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-helm-h3-"));
+    try {
+      const vals = structuredClone(baseValues) as any;
+      if (pathsVal !== undefined) vals.hub.mcp.grants[0].paths = pathsVal;
+      const vf = path.join(dir, "values.json");
+      fs.writeFileSync(vf, JSON.stringify(vals));
+      return execFileSync("helm", ["template", "fd", chartDir, "-f", vf], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  // Valid paths renders and includes paths in ConfigMap (YAML double-quoted JSON string escapes quotes)
+  const okYaml = render(["/data/media"]);
+  assert.match(okYaml, /\\"paths\\":\[\\"\/data\/media\\"\]/);
+
+  // Invalid paths MUST fail Helm template rendering
+  for (const bad of [[], null, ["../x"], ["/data/../etc"], ["rel"], ["/data/./x"], [""]]) {
+    assert.throws(() => render(bad), `expected helm template to fail for paths=${JSON.stringify(bad)}`);
+  }
+});
+
+test("M1: slow held request body is rejected with 401 after token revocation", async (t) => {
+  const token = "mcp-m1-token-" + "3".repeat(24);
+  const b = await boot({
+    env: statelessEnv,
+    grants: [everything({ id: "m1", token })],
+  });
+  t.after(() => b.close());
+
+  const url = new URL(b.url);
+  const payload = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" });
+  const sock = net.connect(Number(url.port), url.hostname);
+  t.after(() => sock.destroy());
+  await new Promise<void>((r) => sock.once("connect", () => r()));
+
+  // Send headers and first half of body so server enters readBody() after initial auth
+  const head =
+    `POST /mcp HTTP/1.1\r\n` +
+    `host: ${url.host}\r\n` +
+    `authorization: Bearer ${token}\r\n` +
+    `content-type: application/json\r\n` +
+    `accept: application/json, text/event-stream\r\n` +
+    `content-length: ${Buffer.byteLength(payload)}\r\n\r\n`;
+  sock.write(head + payload.slice(0, 10));
+  await sleep(60);
+
+  // Revoke token while request body is still in flight
+  b.setGrants([]);
+  await sleep(100);
+
+  // Finish sending body -> must get 401 after recheckGrant
+  const response = new Promise<string>((resolve) => {
+    let data = "";
+    sock.on("data", (chunk) => {
+      data += chunk.toString("utf8");
+      if (data.includes("\r\n\r\n")) resolve(data);
+    });
+  });
+  sock.write(payload.slice(10));
+  const raw = await response;
+  assert.match(raw, /^HTTP\/1\.1 401 /);
+});
+
+test("M2: maxBacklog cuts slow reader in stateless mode", async (t) => {
+  const b = await boot({ env: statelessEnv, mcp: { maxBacklog: 64 * 1024, writeStallMs: 1000 } });
+  t.after(() => b.close());
+  // Produce a large JSON response (~20 MB) that exceeds kernel socket buffer + maxBacklog
+  const pad = "x".repeat(100_000);
+  b.agent.state.jobs = Array.from({ length: 200 }, (_, i) => ({
+    id: `j-${i}`,
+    kind: "size",
+    title: pad,
+    state: "done",
+    origin: "cli",
+    progress: { entries: 1 },
+    createdAt: i,
+  }));
+
+  const url = new URL(b.url);
+  const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "filedeck_jobs_list", arguments: { limit: 200 } } });
+  const sock = net.connect(Number(url.port), url.hostname);
+  t.after(() => sock.destroy());
+  let closed = false;
+  sock.once("close", () => (closed = true));
+  await new Promise<void>((r) => sock.once("connect", () => r()));
+  sock.on("data", () => sock.pause());
+  sock.on("error", () => undefined);
+  sock.write(
+    `POST /mcp HTTP/1.1\r\n` +
+    `host: ${url.host}\r\n` +
+    `authorization: Bearer ${b.token}\r\n` +
+    `content-type: application/json\r\n` +
+    `accept: application/json, text/event-stream\r\n` +
+    `content-length: ${Buffer.byteLength(body)}\r\n\r\n` +
+    body,
+  );
+
+  const metrics = async () => (await b.hub.metrics.request("/metrics")).text();
+  for (const t0 = Date.now(); !(await metrics()).includes('filedeck_mcp_errors_total{grant="all",kind="slow"} 1') && Date.now() - t0 < 8000; ) await sleep(50);
+  assert.match(await metrics(), /filedeck_mcp_errors_total\{grant="all",kind="slow"\} 1/);
+  // Drain the client socket so it observes the server-side reset/EOF cleanly
+  sock.removeAllListeners("data");
+  sock.on("data", () => undefined);
+  sock.resume();
+  await until(() => closed, 6000);
+  await Promise.race([b.mcp.drain(), sleep(4000).then(() => assert.fail("drain blocked after slow stateless reader"))]);
+});
+
+test("M3: cancelled call in stateless batch is rejected and never blocks drain()", async (t) => {
+  const b = await boot({ env: statelessEnv });
+  t.after(() => b.close());
+
+  const batch = [
+    { jsonrpc: "2.0", id: 42, method: "tools/call", params: { name: "filedeck_nodes", arguments: {} } },
+    { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 42 } },
+  ];
+  const res = await postRpc(b.url, b.token, batch);
+  assert.equal(res.status, 400);
+
+  const metrics = await (await b.hub.metrics.request("/metrics")).text();
+  assert.match(metrics, /filedeck_mcp_inflight_requests 0/);
+  await Promise.race([b.mcp.drain(), sleep(2000).then(() => assert.fail("drain blocked by cancelled stateless batch"))]);
+});
+
+test("M4: filedeck_change_events redacts outside move endpoints and excludes sibling prefix", async (t) => {
+  const token = "mcp-m4-token-" + "4".repeat(24);
+  const b = await boot({
+    env: statelessEnv,
+    grants: [
+      {
+        id: "m4",
+        token,
+        resources: ["filedeck://nodes/n/"],
+        tools: ["filedeck_change_events"],
+        paths: ["/data/media"],
+      },
+    ],
+  });
+  t.after(() => b.close());
+  b.agent.state.changes = [
+    // Allowed create
+    { cursor: "n:e1:1", kind: "create", path: "/data/media/ok.txt", type: "file" },
+    // Sibling prefix outside scope -> dropped
+    { cursor: "n:e1:2", kind: "create", path: "/data/media2/secret.txt", type: "file" },
+    // Move INTO scope from outside -> `from` and `fromLabels` redacted
+    { cursor: "n:e1:3", kind: "move", path: "/data/media/arrived.txt", from: "/srv/payroll/salary.csv", fromLabels: { dept: "hr" }, labels: { area: "media" }, type: "file" },
+    // Move OUT OF scope -> converted to `delete` at `from`, destination path/labels hidden
+    { cursor: "n:e1:4", kind: "move", path: "/srv/payroll/leaked.csv", from: "/data/media/gone.txt", fromLabels: { area: "media" }, labels: { dept: "hr" }, type: "file" },
+    // Move entirely inside scope -> both ends kept
+    { cursor: "n:e1:5", kind: "move", path: "/data/media/b.txt", from: "/data/media/a.txt", type: "file" },
+    // Move entirely outside scope -> dropped
+    { cursor: "n:e1:6", kind: "move", path: "/srv/other/b", from: "/srv/other/a", type: "file" },
+  ];
+
+  const ev = await rpc(b.url, token, 1, "tools/call", { name: "filedeck_change_events", arguments: { node: "n", idleMs: 80, maxMs: 250 } });
+  assert.equal(ev.json?.result?.isError, undefined);
+  const events = ev.json?.result?.structuredContent?.events as Record<string, unknown>[];
+  assert.equal(events.length, 4);
+  assert.equal(events[0]?.path, "/data/media/ok.txt");
+  assert.equal(events[1]?.kind, "move");
+  assert.equal(events[1]?.path, "/data/media/arrived.txt");
+  assert.equal("from" in events[1]!, false);
+  assert.equal("fromLabels" in events[1]!, false);
+  assert.equal(events[2]?.kind, "delete");
+  assert.equal(events[2]?.path, "/data/media/gone.txt");
+  assert.equal("from" in events[2]!, false);
+  assert.deepEqual(events[2]?.labels, { area: "media" });
+  assert.equal(events[3]?.kind, "move");
+  assert.equal(events[3]?.path, "/data/media/b.txt");
+  assert.equal(events[3]?.from, "/data/media/a.txt");
+  assert.doesNotMatch(JSON.stringify(events), /payroll|media2|other/);
+});
+
+test("L1: stateless mode enforces per-grant and global concurrency limits with 503 Retry-After: 1", async (t) => {
+  const b = await boot({
+    env: { ...statelessEnv, FILEDECK_MCP_SESSIONS_PER_GRANT: "1" },
+  });
+  t.after(() => b.close());
+  b.agent.state.stored.add("/data/media");
+
+  let release!: () => void;
+  b.agent.state.hold.set("/api/du", new Promise<void>((r) => { release = r; }));
+
+  const first = rpc(b.url, b.token, 1, "tools/call", { name: "filedeck_du", arguments: { node: "n", path: "/data/media" } });
+  await until(() => (b.agent.state.hits.get("/api/du") ?? 0) >= 1);
+
+  const second = await rpc(b.url, b.token, 2, "ping");
+  assert.equal(second.res.status, 503);
+  assert.equal(second.res.headers.get("retry-after"), "1");
+
+  release();
+  const ok = await first;
+  assert.equal(ok.res.status, 200);
+
+  // Slot is released once first request finishes
+  const third = await rpc(b.url, b.token, 3, "ping");
+  assert.equal(third.res.status, 200);
 });

@@ -118,6 +118,28 @@ export function couldMatch(entry: string, template: string): boolean {
   return e.segments.every((seg, i) => segmentsOverlap(seg, t[i]!));
 }
 
+/**
+ * Tools that enforce `grant.paths` (or only expose node names).
+ * When a grant sets `paths`, every tool outside this allowlist is default-denied
+ * so non-path-aware tools (and any future tools) cannot leak paths outside `grant.paths`.
+ */
+export const PATH_SCOPED_TOOLS: ReadonlySet<string> = new Set([
+  "filedeck_nodes",
+  "filedeck_du",
+  "filedeck_list",
+  "filedeck_stat",
+  "filedeck_change_events",
+]);
+
+/**
+ * Resources that are safe when a grant sets `paths`.
+ * Every other resource (`status`, `scans`, `jobs`, `hub/jobs`, `jobs/{id}`) is default-denied
+ * when `grant.paths` is set, while `allowsNode(node)` still checks `filedeck://nodes/<node>/`.
+ */
+export const PATH_SCOPED_RESOURCES: ReadonlySet<string> = new Set([
+  "filedeck://nodes",
+]);
+
 /** What a session may do: the grant's tools, resources, and optional path prefixes. */
 export class Scope {
   constructor(private readonly grant: Pick<Grant, "tools" | "resources" | "paths">) {}
@@ -127,6 +149,7 @@ export class Scope {
   }
 
   allowsTool(name: string): boolean {
+    if (this.grant.paths && !PATH_SCOPED_TOOLS.has(name)) return false;
     return this.grant.tools.includes("*") || this.grant.tools.includes(name);
   }
 
@@ -146,11 +169,13 @@ export class Scope {
   }
 
   allowsResource(uri: string): boolean {
+    if (this.grant.paths && !PATH_SCOPED_RESOURCES.has(uri)) return false;
     return this.grant.resources.some((e) => uriMatches(e, uri));
   }
 
   /** Whether the grant may use a resource template at all (some URI of it may match). */
   allowsTemplate(template: string): boolean {
+    if (this.grant.paths) return false;
     return this.grant.resources.some((e) => couldMatch(e, template));
   }
 
@@ -159,7 +184,8 @@ export class Scope {
    * such as `filedeck://nodes/{node}/`). A grant for one resource of a node (its status, scans or jobs) does not give the tools on that node.
    */
   allowsNode(node: string): boolean {
-    return this.allowsResource(`filedeck://nodes/${encodeURIComponent(node)}/`);
+    const uri = `filedeck://nodes/${encodeURIComponent(node)}/`;
+    return this.grant.resources.some((e) => uriMatches(e, uri));
   }
 
   get allowsHubJobs(): boolean {

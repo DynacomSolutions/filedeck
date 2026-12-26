@@ -1,7 +1,10 @@
+import path from "node:path";
 import { ResourceTemplate, type McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
+import { CONTROL_KINDS } from "../events/types.ts";
 import { CONTRACT, LIST_URI, changeIdOf, type McpEvent, type McpEventSink, type McpModule, type McpRelease, type McpSession } from "./events.ts";
+import { normalizeAclPath, type Scope } from "./grants.ts";
 import type { McpMetrics } from "./metrics.ts";
 import { failure, ToolError, type HubCaller } from "./hub-call.ts";
 import { readTool } from "./tool.ts";
@@ -35,6 +38,67 @@ const JOB_URI = /^filedeck:\/\/jobs\/([^/]+)$/;
 /** A job id as the agents make it. The id goes into a request path, so nothing else is asked. */
 const JOB_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const MAX_LISTED_JOBS = 200;
+const MAX_SYMLINK_HOPS = 40;
+
+/** Resolves a symlink target relative to the link's parent directory, clamping `..` at `/` (matching agent confinement). */
+function resolveSymlinkTarget(linkPath: string, target: string): string | undefined {
+  if (!target || target.includes("\0")) return undefined;
+  const parent = path.posix.dirname(linkPath);
+  const stack = target.startsWith("/") || parent === "/" ? [] : parent.slice(1).split("/").filter(Boolean);
+  for (const seg of target.split("/")) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") {
+      if (stack.length > 0) stack.pop();
+      continue;
+    }
+    stack.push(seg);
+  }
+  return "/" + stack.join("/");
+}
+
+/**
+ * Filters a single change event against `scope.allowedPaths`, matching `viewChangeLines` semantics:
+ * - Move events with one endpoint outside `grant.paths` redact the outside endpoint (move-in drops `from`/`fromLabels`;
+ *   move-out becomes a `delete` at `from` with `fromLabels` promoted to `labels`).
+ * - Events with neither endpoint inside `grant.paths` are dropped.
+ * - Control and pressure events carrying paths outside `grant.paths` are dropped or filtered.
+ */
+function filterChangeEvent(ev: Record<string, unknown>, scope: Scope): Record<string, unknown> | null {
+  if (!scope.allowedPaths) return ev;
+  const kind = typeof ev.kind === "string" ? ev.kind : "";
+  const p = typeof ev.path === "string" ? ev.path : undefined;
+  if (CONTROL_KINDS.has(kind)) {
+    if (kind === "lagged") {
+      if (p !== undefined && !scope.allowsPath(p)) {
+        const { path: _p, ...rest } = ev;
+        return rest;
+      }
+      return ev;
+    }
+    if (p !== undefined && !scope.allowsPath(p)) return null;
+    if (Array.isArray(ev.unwatched)) {
+      return { ...ev, unwatched: ev.unwatched.filter((x) => typeof x === "string" && scope.allowsPath(x)) };
+    }
+    return ev;
+  }
+  if (kind === "pressure") {
+    return p !== undefined && scope.allowsPath(p) ? ev : null;
+  }
+  if (p === undefined) return null;
+  const from = typeof ev.from === "string" ? ev.from : undefined;
+  const here = scope.allowsPath(p);
+  const there = from !== undefined ? scope.allowsPath(from) : false;
+  if (here && (from === undefined || there)) return ev;
+  if (here) {
+    const { from: _from, fromLabels: _fromLabels, ...rest } = ev;
+    return rest;
+  }
+  if (there && from !== undefined) {
+    const { from: _from, fromLabels, labels: _labels, ...rest } = ev;
+    return { ...rest, kind: "delete", path: from, ...(fromLabels ? { labels: fromLabels } : {}) };
+  }
+  return null;
+}
 
 export interface CoreOptions {
   nodes: readonly string[];
@@ -324,9 +388,59 @@ class AudienceCore {
       if (!scope.allowsNode(node)) throw new ToolError(`forbidden: node ${node} is outside the grant`);
       return node;
     };
+    const pathDenied = () => new ToolError("forbidden: path is outside the grant scope");
     const pathOk = (rawPath: string): string => {
-      if (!scope.allowsPath(rawPath)) throw new ToolError(`forbidden: path is outside the grant scope`);
+      if (!scope.allowsPath(rawPath)) throw pathDenied();
       return rawPath;
+    };
+    const verifyPathScope = async (
+      node: string,
+      rawPath: string,
+      signal: AbortSignal,
+    ): Promise<{ status: number; body: unknown }> => {
+      const norm = normalizeAclPath(rawPath);
+      if (!norm || !scope.allowsPath(norm)) throw pathDenied();
+      const statOne = (p: string) =>
+        call.json(`/api/nodes/${encodeURIComponent(node)}/api/fs/stat?${new URLSearchParams({ path: p })}`, signal);
+      let current = norm;
+      let firstResult: { status: number; body: unknown } | undefined;
+      for (let hop = 0; hop <= MAX_SYMLINK_HOPS; hop++) {
+        if (!scope.allowsPath(current)) throw pathDenied();
+        const r = await statOne(current);
+        if (hop === 0) firstResult = r;
+        if (r.status === 404) {
+          let parent = path.posix.dirname(current);
+          while (parent !== current && scope.allowsPath(parent)) {
+            const pr = await statOne(parent);
+            if (pr.status === 200 && pr.body && typeof pr.body === "object") {
+              const pe = pr.body as Record<string, unknown>;
+              if (typeof pe.path !== "string" || !scope.allowsPath(pe.path)) throw pathDenied();
+              if (pe.type === "symlink") {
+                const target = typeof pe.target === "string" ? resolveSymlinkTarget(pe.path, pe.target) : undefined;
+                if (!target || !scope.allowsPath(target)) throw pathDenied();
+                await verifyPathScope(node, target, signal);
+              }
+              break;
+            }
+            if (pr.status === 403) throw pathDenied();
+            if (pr.status !== 404) throw failure(`${node}:${rawPath}`, pr.status, pr.body);
+            const nextParent = path.posix.dirname(parent);
+            if (nextParent === parent) break;
+            parent = nextParent;
+          }
+          return firstResult!;
+        }
+        if (r.status === 403) throw pathDenied();
+        if (r.status !== 200) throw failure(`${node}:${rawPath}`, r.status, r.body);
+        const entry = r.body as Record<string, unknown> | undefined;
+        if (!entry || typeof entry.path !== "string" || !scope.allowsPath(entry.path)) throw pathDenied();
+        if (entry.type !== "symlink") return firstResult!;
+        const next = typeof entry.target === "string" ? resolveSymlinkTarget(entry.path, entry.target) : undefined;
+        if (!next || !scope.allowsPath(next)) throw pathDenied();
+        if (hop === MAX_SYMLINK_HOPS) throw pathDenied();
+        current = next;
+      }
+      throw pathDenied();
     };
     const names = (node: string | undefined): string[] => (node !== undefined ? [nodeOk(node)] : this.o.nodes.filter((n) => scope.allowsNode(n)));
     const nodeArg = z.string().min(1).describe("node name (see filedeck_nodes)");
@@ -353,11 +467,21 @@ class AudienceCore {
     }, async (a, signal) => {
       nodeOk(a.node);
       pathOk(a.path);
+      if (scope.allowedPaths) await verifyPathScope(a.node, a.path, signal);
       const q = new URLSearchParams({ path: a.path, depth: String(a.depth), cachedOnly: "1", ...(a.all ? { all: "1" } : {}) });
       const r = await call.json(`/api/nodes/${encodeURIComponent(a.node)}/api/du?${q}`, signal);
       if (r.status === 204) return { node: a.node, path: a.path, stored: false, entries: [] };
       if (r.status !== 200) throw failure(`${a.node}:${a.path}`, r.status, r.body);
-      return { node: a.node, stored: true, ...(r.body as Record<string, unknown>) };
+      const body = { ...(r.body as Record<string, unknown>) };
+      if (scope.allowedPaths) {
+        if (typeof body.path !== "string" || !scope.allowsPath(body.path)) throw pathDenied();
+        if (Array.isArray(body.entries)) {
+          body.entries = body.entries.filter(
+            (e) => e && typeof e === "object" && typeof (e as Record<string, unknown>).path === "string" && scope.allowsPath((e as Record<string, unknown>).path as string),
+          );
+        }
+      }
+      return { node: a.node, stored: true, ...body };
     });
 
     readTool(server, ctx, "filedeck_list", {
@@ -368,11 +492,28 @@ class AudienceCore {
     }, async (a, signal) => {
       nodeOk(a.node);
       pathOk(a.path);
+      if (scope.allowedPaths) await verifyPathScope(a.node, a.path, signal);
       const q = new URLSearchParams({ path: a.path, ...(a.hidden ? { hidden: "1" } : {}) });
       const r = await call.json(`/api/nodes/${encodeURIComponent(a.node)}/api/fs/list?${q}`, signal);
       if (r.status !== 200) throw failure(`${a.node}:${a.path}`, r.status, r.body);
       const b = r.body as { path: string; entries: Record<string, unknown>[]; truncated?: boolean };
-      return { node: a.node, path: b.path, entries: b.entries.slice(0, a.limit), total: b.entries.length, truncated: b.entries.length > a.limit || b.truncated === true };
+      if (scope.allowedPaths && (typeof b.path !== "string" || !scope.allowsPath(b.path))) throw pathDenied();
+      let entries = b.entries;
+      if (scope.allowedPaths) {
+        entries = entries
+          .filter((e) => typeof e.path !== "string" || scope.allowsPath(e.path))
+          .map((e) => {
+            if (e.type === "symlink" && typeof e.target === "string" && typeof e.path === "string") {
+              const target = resolveSymlinkTarget(e.path, e.target);
+              if (!target || !scope.allowsPath(target)) {
+                const { linkDir: _ld, broken: _br, ...safe } = e;
+                return safe;
+              }
+            }
+            return e;
+          });
+      }
+      return { node: a.node, path: b.path, entries: entries.slice(0, a.limit), total: entries.length, truncated: entries.length > a.limit || b.truncated === true };
     });
 
     readTool(server, ctx, "filedeck_stat", {
@@ -383,9 +524,13 @@ class AudienceCore {
     }, async (a, signal) => {
       nodeOk(a.node);
       pathOk(a.path);
-      const r = await call.json(`/api/nodes/${encodeURIComponent(a.node)}/api/fs/stat?${new URLSearchParams({ path: a.path })}`, signal);
+      const r = scope.allowedPaths
+        ? await verifyPathScope(a.node, a.path, signal)
+        : await call.json(`/api/nodes/${encodeURIComponent(a.node)}/api/fs/stat?${new URLSearchParams({ path: a.path })}`, signal);
       if (r.status !== 200) throw failure(`${a.node}:${a.path}`, r.status, r.body);
-      return { node: a.node, entry: r.body as Record<string, unknown> };
+      const entry = r.body as Record<string, unknown>;
+      if (scope.allowedPaths && (typeof entry.path !== "string" || !scope.allowsPath(entry.path))) throw pathDenied();
+      return { node: a.node, entry };
     });
 
     const rootsShape = z.array(record);
@@ -629,9 +774,11 @@ class AudienceCore {
             }
             if (typeof ev.cursor === "string") nextCursor = ev.cursor;
             if (ev.kind === "ping" || ev.kind === "ready") continue;
-            if (ev.kind === "reset" || ev.kind === "overflow") needsRescan = true;
-            events.push(ev);
-            if (ev.kind === "lagged") {
+            const filtered = filterChangeEvent(ev, scope);
+            if (!filtered) continue;
+            if (filtered.kind === "reset" || filtered.kind === "overflow") needsRescan = true;
+            events.push(filtered);
+            if (filtered.kind === "lagged") {
               ended = "lagged"; // too slow: the stream ends, and `cursor` is the place to continue from
               break read;
             }
