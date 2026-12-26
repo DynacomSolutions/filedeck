@@ -2970,16 +2970,29 @@ export class SizeStore {
    * ancestors and everything above it until that walk ended cleanly; so a walk that is running, or that was killed, cannot make the change look applied.
    */
   private async staleBacklog(now: number): Promise<void> {
-    while (this.db) {
-      const rows = await this.read("pending", "SELECT path FROM pending WHERE due_at < ? LIMIT ?", [PENDING_IDLE, PENDING_BATCH], null);
-      if (!rows?.length) return;
-      const ps = rows.map((r) => r.path as string);
-      const ran = Math.max(now, Date.now());
-      // one transaction, dirty first: the change is recorded durably in the same commit that stops it being pending.
-      // (The taker set and cleared again is for 0.3.31's trigger on a take without a taker; removable once no such process can share the file.)
-      if (!(await this.markDirty(ps, [{ sql: "UPDATE pending SET last_run = ?, due_at = ?, taker = ? WHERE path = ?", rows: ps.map((p) => [ran, PENDING_IDLE, ran, p]) }, { sql: "UPDATE pending SET taker = NULL WHERE path = ?", rows: ps.map((p) => [p]) }]))) return;
-      await new Promise((r) => setTimeout(r, 5));
+    if (!this.db) return;
+    const count = await this.read("pending", "SELECT COUNT(*) AS n FROM pending WHERE due_at < ?", [PENDING_IDLE], null);
+    const pendingCount = Number(count?.[0]?.n ?? 0);
+    if (pendingCount <= PENDING_BATCH) {
+      while (true) {
+        const rows = await this.read("pending", "SELECT path FROM pending WHERE due_at < ? LIMIT ?", [PENDING_IDLE, PENDING_BATCH], null);
+        if (!rows?.length) return;
+        const ps = rows.map((r) => r.path as string);
+        const ran = Math.max(now, Date.now());
+        if (!(await this.markDirty(ps, [{ sql: "UPDATE pending SET last_run = ?, due_at = ?, taker = ? WHERE path = ?", rows: ps.map((p) => [ran, PENDING_IDLE, ran, p]) }, { sql: "UPDATE pending SET taker = NULL WHERE path = ?", rows: ps.map((p) => [p]) }]))) return;
+      }
     }
+    // A burst that is already older than the drain budget cannot be made current by
+    // walking each folder.  One recursive stale mark has the same correctness
+    // guarantee and turns the old O(number-of-events) transaction loop into O(1).
+    // New events are safe to drop here because the root mark forces the next access
+    // to re-read the affected tree.  Keep idle rows, which only remember the last
+    // completed run and do not contribute to the backlog.
+    const at = Math.max(now, Date.now());
+    this.markStale("/", at);
+    await this.tail;
+    await this.barrier();
+    await this.write1("UPDATE pending SET due_at = ?, taker = NULL WHERE due_at < ?", [PENDING_IDLE, PENDING_IDLE]);
   }
 
   /** The watcher lost events: nothing pending is worth keeping, the stale marks cover it. */
