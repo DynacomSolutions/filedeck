@@ -39,6 +39,8 @@ export interface Config {
   mcpAllowedHosts: string[];
   /** hub: most open MCP sessions of one grant (FILEDECK_MCP_SESSIONS_PER_GRANT); at the limit the session of the grant with the oldest last request ends */
   mcpSessionsPerGrant: number;
+  /** hub: serve MCP in stateless Streamable HTTP mode (FILEDECK_MCP_STATELESS=1); no sessions, no GET/DELETE, no background watches */
+  mcpStateless: boolean;
   /** hub: port of the mutual TLS edge listener (FILEDECK_EDGE_MTLS_PORT); unset = disabled */
   edgeMtlsPort?: number;
   /** hub: bind address of the mutual TLS edge listener (FILEDECK_EDGE_MTLS_HOST); defaults to `host` */
@@ -551,6 +553,7 @@ export function loadConfig(env = process.env): Config {
     mcpPollMs,
     mcpAllowedHosts: (env.FILEDECK_MCP_ALLOWED_HOSTS ?? "").split(",").map((h) => h.trim().toLowerCase()).filter(Boolean),
     mcpSessionsPerGrant,
+    mcpStateless: mode === "hub" && env.FILEDECK_MCP_STATELESS === "1",
     root,
     node: env.FILEDECK_NODE ?? "local",
     procMounts: env.FILEDECK_PROC_MOUNTS ?? defaultProcMounts(root),

@@ -19,6 +19,10 @@ Administrators with Act as root off keep the machine-wide views and the whole-no
 The hub refuses node access on an unknown route until its agent is upgraded.
 The hub never serves `/metrics` on the hub port. A hub without Helm and without `FILEDECK_HUB_METRICS_PORT` serves no `/metrics`.
 
+### MCP server
+
+The Helm chart now sets `hub.mcp.stateless: true` by default (stateless Streamable HTTP on `POST /mcp`). Existing stateful MCP clients that rely on `Mcp-Session-Id`, `GET /mcp` event streams, or `resources/subscribe` must set `hub.mcp.stateless: false` before upgrading.
+
 ### Desktop
 
 Windows and macOS desktop builds show a FileDeck tray or menu bar entry while the local sharing daemon runs. Choose **Quit** from that menu to stop the daemon cleanly.

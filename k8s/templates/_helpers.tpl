@@ -124,7 +124,13 @@ helm.sh/chart: {{ printf "%s-%s" .root.Chart.Name .root.Chart.Version | replace 
 {{- /* Checks of hub.mcp.grants: a unique id, a token Secret, and a scope that is written out (an empty scope is a mistake, not "everything"). */}}
 {{- define "filedeck.mcpGrantChecks" -}}
 {{- $seen := dict -}}
+{{- $allowedGrantKeys := list "id" "tokenSecret" "resources" "tools" "paths" "account" -}}
 {{- range $i, $g := .Values.hub.mcp.grants -}}
+{{- range $k, $_ := $g -}}
+{{- if not (has $k $allowedGrantKeys) -}}
+{{- fail (printf "hub.mcp.grants[%d] has unknown key %q (allowed: id, tokenSecret, resources, tools, paths, account)" $i $k) -}}
+{{- end -}}
+{{- end -}}
 {{- if not (regexMatch "^[a-z0-9][a-z0-9-]{0,31}$" (toString ($g.id | default ""))) -}}
 {{- fail (printf "hub.mcp.grants[%d].id must be 1 to 32 characters of a-z, 0-9 and - (it is a metrics label)" $i) -}}
 {{- end -}}
@@ -133,6 +139,21 @@ helm.sh/chart: {{ printf "%s-%s" .root.Chart.Name .root.Chart.Version | replace 
 {{- if not (and $g.tokenSecret $g.tokenSecret.name) -}}{{- fail (printf "hub.mcp.grants[%d].tokenSecret.name is required" $i) -}}{{- end -}}
 {{- if not $g.resources -}}{{- fail (printf "hub.mcp.grants[%d].resources must list URI templates or prefixes (filedeck:// is everything)" $i) -}}{{- end -}}
 {{- if not $g.tools -}}{{- fail (printf "hub.mcp.grants[%d].tools must list tool names (* is every tool)" $i) -}}{{- end -}}
+{{- if hasKey $g "paths" -}}
+{{- if not (and (kindIs "slice" $g.paths) (gt (len $g.paths) 0)) -}}
+{{- fail (printf "hub.mcp.grants[%d].paths must be a non-empty list of absolute POSIX paths" $i) -}}
+{{- end -}}
+{{- range $j, $p := $g.paths -}}
+{{- if not (and (kindIs "string" $p) (hasPrefix "/" $p) (not (contains "\x00" $p))) -}}
+{{- fail (printf "hub.mcp.grants[%d].paths[%d] must be a non-empty absolute POSIX path without NUL bytes" $i $j) -}}
+{{- end -}}
+{{- range (splitList "/" $p) -}}
+{{- if or (eq . "..") (eq . ".") -}}
+{{- fail (printf "hub.mcp.grants[%d].paths[%d] must not contain '.' or '..' path segments" $i $j) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- if and $.Values.auth.enabled (not $g.account) (not $.Values.hub.mcp.account) -}}
 {{- fail (printf "hub.mcp.grants[%d] needs an account (or set hub.mcp.account) when auth.enabled is true" $i) -}}
 {{- end -}}

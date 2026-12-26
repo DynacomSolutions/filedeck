@@ -14,12 +14,41 @@ import path from "node:path";
 
 export interface Grant {
   id: string;
-  /** hash of the id, the scope, the account and the token: it changes when any of them changes */
+  /** hash of the id, the scope, the paths, the account and the token: it changes when any of them changes */
   fingerprint: string;
   resources: readonly string[];
   tools: readonly string[];
+  paths?: readonly string[];
   account?: string;
   tokenDigest: Buffer;
+}
+
+/**
+ * Normalizes a POSIX path for ACL validation and matching.
+ * Returns undefined if the path contains NUL bytes, is not absolute, or has `..` traversal segments.
+ */
+export function normalizeAclPath(raw: string): string | undefined {
+  if (!raw || raw.includes("\0") || !raw.startsWith("/")) return undefined;
+  const parts = raw.split("/").filter(Boolean);
+  if (parts.some((p) => p === ".." || p === ".")) return undefined;
+  return parts.length === 0 ? "/" : `/${parts.join("/")}`;
+}
+
+/**
+ * Validates and normalizes an optional `paths` array from a grant entry.
+ * Returns `{ ok: true, paths }` or `{ ok: false, error }`.
+ */
+function parseGrantPaths(v: unknown): { ok: true; paths: string[] | undefined } | { ok: false; error: string } {
+  if (v === undefined) return { ok: true, paths: undefined };
+  if (!Array.isArray(v) || v.length === 0) return { ok: false, error: "paths must be a non-empty array of absolute POSIX paths" };
+  const out: string[] = [];
+  for (const item of v) {
+    if (typeof item !== "string" || !item) return { ok: false, error: "each path in paths must be a non-empty string" };
+    const norm = normalizeAclPath(item);
+    if (!norm) return { ok: false, error: `invalid path in paths: ${JSON.stringify(item)}` };
+    if (!out.includes(norm)) out.push(norm);
+  }
+  return { ok: true, paths: out };
 }
 
 export const GRANT_ID = /^[a-z0-9][a-z0-9-]{0,31}$/;
@@ -89,20 +118,64 @@ export function couldMatch(entry: string, template: string): boolean {
   return e.segments.every((seg, i) => segmentsOverlap(seg, t[i]!));
 }
 
-/** What a session may do: the grant's tools and resources. */
+/**
+ * Tools that enforce `grant.paths` (or only expose node names).
+ * When a grant sets `paths`, every tool outside this allowlist is default-denied
+ * so non-path-aware tools (and any future tools) cannot leak paths outside `grant.paths`.
+ */
+export const PATH_SCOPED_TOOLS: ReadonlySet<string> = new Set([
+  "filedeck_nodes",
+  "filedeck_du",
+  "filedeck_list",
+  "filedeck_stat",
+  "filedeck_change_events",
+]);
+
+/**
+ * Resources that are safe when a grant sets `paths`.
+ * Every other resource (`status`, `scans`, `jobs`, `hub/jobs`, `jobs/{id}`) is default-denied
+ * when `grant.paths` is set, while `allowsNode(node)` still checks `filedeck://nodes/<node>/`.
+ */
+export const PATH_SCOPED_RESOURCES: ReadonlySet<string> = new Set([
+  "filedeck://nodes",
+]);
+
+/** What a session may do: the grant's tools, resources, and optional path prefixes. */
 export class Scope {
-  constructor(private readonly grant: Pick<Grant, "tools" | "resources">) {}
+  constructor(private readonly grant: Pick<Grant, "tools" | "resources" | "paths">) {}
+
+  get allowedPaths(): readonly string[] | undefined {
+    return this.grant.paths;
+  }
 
   allowsTool(name: string): boolean {
+    if (this.grant.paths && !PATH_SCOPED_TOOLS.has(name)) return false;
     return this.grant.tools.includes("*") || this.grant.tools.includes(name);
   }
 
+  /**
+   * Checks whether `rawPath` is allowed by the grant's optional `paths` ACL.
+   * When `grant.paths` is undefined, returns true (Hub/Agent account ACL still applies).
+   * Matches strictly on POSIX path segment boundaries (`/` matches all; `/data/media` matches
+   * `/data/media` and `/data/media/sub`, never `/data/media2`). Rejects NUL bytes, relative paths,
+   * and `.` / `..` traversal segments.
+   */
+  allowsPath(rawPath: string): boolean {
+    const allowed = this.grant.paths;
+    if (!allowed) return true;
+    const norm = normalizeAclPath(rawPath);
+    if (!norm) return false;
+    return allowed.some((prefix) => prefix === "/" || norm === prefix || norm.startsWith(`${prefix}/`));
+  }
+
   allowsResource(uri: string): boolean {
+    if (this.grant.paths && !PATH_SCOPED_RESOURCES.has(uri)) return false;
     return this.grant.resources.some((e) => uriMatches(e, uri));
   }
 
   /** Whether the grant may use a resource template at all (some URI of it may match). */
   allowsTemplate(template: string): boolean {
+    if (this.grant.paths) return false;
     return this.grant.resources.some((e) => couldMatch(e, template));
   }
 
@@ -111,7 +184,8 @@ export class Scope {
    * such as `filedeck://nodes/{node}/`). A grant for one resource of a node (its status, scans or jobs) does not give the tools on that node.
    */
   allowsNode(node: string): boolean {
-    return this.allowsResource(`filedeck://nodes/${encodeURIComponent(node)}/`);
+    const uri = `filedeck://nodes/${encodeURIComponent(node)}/`;
+    return this.grant.resources.some((e) => uriMatches(e, uri));
   }
 
   get allowsHubJobs(): boolean {
@@ -203,8 +277,13 @@ export class GrantStore {
       const strings = (v: unknown) => (Array.isArray(v) && v.every((x) => typeof x === "string" && x) ? (v as string[]) : undefined);
       const resources = strings(raw?.resources);
       const tools = strings(raw?.tools);
+      const parsedPaths = parseGrantPaths(raw?.paths);
       if (!GRANT_ID.test(id) || next.has(id) || !resources?.length || !tools?.length || typeof raw.tokenFile !== "string") {
         log(`MCP grant ${JSON.stringify(id)} is ignored: it needs a unique id (a-z, 0-9, -), resources, tools and tokenFile`);
+        continue;
+      }
+      if (!parsedPaths.ok) {
+        log(`MCP grant ${JSON.stringify(id)} is ignored: ${parsedPaths.error}`);
         continue;
       }
       files.push(raw.tokenFile);
@@ -236,13 +315,15 @@ export class GrantStore {
       tokens.add(token);
       nextTokens.set(`${id}\0${raw.tokenFile}`, token);
       const account = typeof raw.account === "string" && raw.account ? raw.account : undefined;
+      const paths = parsedPaths.paths;
       next.set(id, {
         id,
         resources,
         tools,
+        ...(paths ? { paths } : {}),
         account,
         tokenDigest: digest(token),
-        fingerprint: createHash("sha256").update(JSON.stringify([id, resources, tools, account ?? null, token])).digest("hex"),
+        fingerprint: createHash("sha256").update(JSON.stringify([id, resources, tools, paths ?? null, account ?? null, token])).digest("hex"),
       });
     }
     signal?.throwIfAborted();
