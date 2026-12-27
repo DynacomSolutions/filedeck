@@ -180,6 +180,7 @@ interface AutomaticScan {
 }
 
 interface Held {
+  automatic?: boolean;
   path: string;
   aliases?: string[];
   probe?: boolean;
@@ -1562,13 +1563,13 @@ export class SizeStore {
     if (this.lockSeq - mark > this.recentLocks.length) return true;
     return this.recentLocks.some((l) => l.seq > mark && !l.probe && overlaps(l.path));
   }
-  async lock(virtual: string, signal?: AbortSignal, /** only waits for the walks ahead (see `lockedSince`) */ probe = false, opts?: { nest?: boolean; aliases?: string[] }): Promise<() => void> {
+  async lock(virtual: string, signal?: AbortSignal, /** only waits for the walks ahead (see `lockedSince`) */ probe = false, opts?: { nest?: boolean; aliases?: string[]; automatic?: boolean }): Promise<() => void> {
     const overlaps = (h: Held) => (h.aliases ?? [h.path]).some((p) =>
       (opts?.aliases ?? [virtual]).some((q) => atOrBelow(p, q) || atOrBelow(q, p)));
     const canceled = () => new FsError(400, "canceled");
     if (signal?.aborted) throw canceled();
     let release!: () => void;
-    const h: Held = { path: virtual, aliases: opts?.aliases, probe, done: new Promise<void>((r) => (release = r)), since: Date.now(), granted: false, scan: !!opts?.nest && !probe, phase: "queued", claims: [], mine: [] };
+    const h: Held = { path: virtual, aliases: opts?.aliases, automatic: opts?.automatic, probe, done: new Promise<void>((r) => (release = r)), since: Date.now(), granted: false, scan: !!opts?.nest && !probe, phase: "queued", claims: [], mine: [] };
     const ahead = this.held.filter(overlaps);
     h.granted = ahead.length === 0;
     this.held.push(h);
@@ -1704,11 +1705,17 @@ export class SizeStore {
     return (h.aliases ?? [h.path]).some(p => atOrBelow(target, p) || atOrBelow(p, target));
   }
 
-  /** Subscribe to the existing holders without enqueuing a new lock. Before
-   * taking rows, a root scan blocks every path, so even the take can wait. */
+  /** Only invalidations may pass this lock. A foreground root still blocks all work. */
+  recoveringUnderFill(): boolean {
+    return this.held.some(h => h.path === "/" && h.automatic && h.granted);
+  }
+
+  /** Subscribe to existing holders without enqueuing a new lock. */
   watchBlocker(paths?: string[]): Promise<void> | undefined {
-    const holders = this.held.filter(h => paths
-      ? paths.some(v => this.conflicts(h, parentOf(v) || v)) : h.path === "/");
+    // Recheck at each root handover. A queued fill can permit recovery
+    // long before the last waiter leaves.
+    if (!paths) return this.held.find(h => h.path === "/")?.done;
+    const holders = this.held.filter(h => paths.some(v => this.conflicts(h, parentOf(v) || v)));
     if (holders.length) return Promise.all(holders.map(h => h.done)).then(() => {});
   }
 
@@ -2600,7 +2607,8 @@ export class SizeStore {
       if (spent.length) parts.push({ sql: "DELETE FROM stale_trees WHERE path = ? AND at = ?", rows: spent });
       // (a lease lost and taken again under the walk: others wrote meanwhile, what the walk read may be older than that)
       const vouch = !untrusted && !tooDeep && !incomplete && ready0 <= now && this.ready() === ready0 && this.covers(virtual) && this.epoch === epoch;
-      parts.push({ sql: ORPHAN_DIRTY, rows: [[]] }); // dirty marks of folders that are no longer stored point at nothing
+      // A nested scan cannot prune marks for the outer fill's buffered rows.
+      if (virtual === "/" || !this.recoveringUnderFill()) parts.push({ sql: ORPHAN_DIRTY, rows: [[]] });
       if (coverageKey && !tooDeep && !untrusted && !root!.tot.errors && this.covers(virtual, false)
           && ready0 <= now && this.ready() === ready0 && this.epoch === epoch && (walkClosed || this.file === ":memory:")) {
         parts.push({ sql: "INSERT OR REPLACE INTO mount_coverage(path, layout, started, epoch) VALUES (?, ?, ?, ?)",
@@ -2741,7 +2749,7 @@ export class SizeStore {
    * `after` runs once the scan is stored, still under the lock, so it never sees a half-written scan.
    */
   async scanRead<T = undefined>(virtual: string, ctl: JobCtl = noCtl(), fresh: boolean | number = false, release?: () => void, after?: () => Promise<T>, /** when the scan's job began (see `walk`) */ since?: number, automatic?: AutomaticScan): Promise<{ res: SizeResult; read: number; untrusted: boolean; extra?: T }> {
-    release ??= await this.lock(resolveRead(this.o.root, virtual).virtual, undefined, false, { nest: true });
+    release ??= await this.lock(resolveRead(this.o.root, virtual).virtual, undefined, false, { nest: true, automatic: !!automatic });
     const held = this.entries.get(release);
     /** the change this scan makes to its folder's totals, for the walk above it (null = not known) */
     let delta: Sums | null = null;
@@ -3260,7 +3268,12 @@ export class SizeStore {
    */
   async markDirty(paths: string[], also: { sql: string; rows: (string | number)[][] }[] = []): Promise<boolean> {
     const at = Date.now();
-    return this.txn([{ sql: DIRTY_SQL, rows: paths.map((p) => [p, parentOf(p), at]) }, ...also]);
+    // An automatic scan can have both folder and parent in its uncommitted
+    // batch. Keep a parent mark even then, until the root prunes orphans.
+    const sql = this.recoveringUnderFill()
+      ? "INSERT INTO dirty(path, at) VALUES (CASE WHEN EXISTS (SELECT 1 FROM sizes WHERE path = ?1) THEN ?1 ELSE ?2 END, ?3) ON CONFLICT(path) DO UPDATE SET at = MAX(at + 1, excluded.at)"
+      : DIRTY_SQL;
+    return this.txn([{ sql, rows: paths.map((p) => [p, parentOf(p) || "/", at]) }, ...also]);
   }
 
   /** Many rows of one statement in one transaction: on the writer worker for a file-backed store, else inline. False when the store is unusable. */
@@ -3318,7 +3331,7 @@ export class SizeStore {
     if (!this.db || !(await this.canWrite())) return [];
     const far = now + t.modifyMs + t.settleMs;
     const col = async (sql: string, ...a: number[]) => (await this.read("pending", sql, a, null))?.map((r) => r.path as string);
-    if (t.adaptive && this.watchBlocker()) {
+    if (t.adaptive && this.watchBlocker() && !this.recoveringUnderFill()) {
       t.wakeAt?.(now);
       return [];
     }
@@ -3342,6 +3355,11 @@ export class SizeStore {
       if (t.adaptive) this.collapsingPending = true;
       await this.staleBacklog(now, t);
       return null;
+    }
+    // Wake on lock release or the first instant this row becomes stale.
+    if (t.recoveryOnly || (t.adaptive && this.watchBlocker())) {
+      t.wakeAt?.(oldest + maxAge + 1);
+      return [];
     }
     let got = await col("SELECT path FROM pending WHERE due_at <= ? ORDER BY due_at LIMIT ?", now, limit);
     if (!got) {
@@ -3397,11 +3415,11 @@ export class SizeStore {
    * ancestors and everything above it until that walk ended cleanly; so a walk that is running, or that was killed, cannot make the change look applied.
    */
   private async staleBacklog(now: number, t: TakeOptions): Promise<void> {
-    // Short transactions on the writer. A root walk can acquire the lock
-    // between pages. Leave the rest pending for its release notification.
+    // Under an automatic scan only exchange pending rows for invalidations.
+    // A concurrent walk clears only the exact dirty timestamp it read.
     const page = t.adaptive ? PAGE * 4 : PENDING_BATCH;
     while (this.db) {
-      if (t.adaptive && this.watchBlocker()) {
+      if (t.adaptive && this.watchBlocker() && !this.recoveringUnderFill()) {
         t.wakeAt?.(Date.now());
         return;
       }

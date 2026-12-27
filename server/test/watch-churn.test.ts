@@ -758,3 +758,41 @@ test("SizeStore clearPending resets adaptive collapsingPending so fresh rows are
   assert.deepEqual(next, ["/sub"], "fresh pending row after clearPending must be returned, not collapsed");
   void wokeAt;
 });
+
+test("an automatic root scan allows paged recovery and parks fresh reads until release", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "fill-backlog-"));
+  fs.mkdirSync(root + "/known");
+  const store = new SizeStore(":memory:", { root, ttlMs: 60_000, maxEntries: 10_000 });
+  const watch = new FanWatch(store, { ...options, root });
+  const db = (store as any).db;
+  const count = () => db.prepare("SELECT count(*) AS n FROM pending").get().n;
+  let reads = 0;
+  store.applyBatch = async paths => {
+    reads++;
+    return { done: new Set(paths), busy: new Set() };
+  };
+  t.after(async () => { watch.stop(); await store.close(); fs.rmSync(root, { recursive: true }); });
+  await store.scan("/");
+  const release = await store.lock("/", undefined, false, { nest: true, automatic: true });
+  const old = Array.from({ length: 2049 }, (_, i) => ({
+    path: (i ? "/known/" : "/buffered/") + i, dueAt: 1, modify: false,
+  }));
+  assert.ok(await store.notePending(old, 30_000));
+  watch.line("W f " + root + "/known/output");
+  await flush(watch);
+  assert.equal(count(), 1025);
+  for (let i = 0; i < 100 && count(); i++) await new Promise(r => setTimeout(r, 10));
+  assert.equal(count(), 0);
+  assert.equal(reads, 0);
+  assert.deepEqual(db.prepare("SELECT path FROM dirty ORDER BY path").all().map((r: any) => r.path), ["/buffered", "/known"]);
+  const now = Date.now();
+  assert.ok(await store.notePending([{ path: "/fresh", dueAt: now, modify: false }], 30_000));
+  let wake = 0;
+  assert.deepEqual(await store.takeDue(now, 64, { adaptive: true, settleMs: 100, modifyMs: 30_000, wakeAt: at => wake = at }), []);
+  assert.equal(count(), 1);
+  assert.equal(wake, now + 300_001);
+  release();
+  await new Promise(r => setImmediate(r));
+  await flush(watch);
+  assert.ok(reads > 0);
+});
