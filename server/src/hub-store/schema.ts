@@ -1,5 +1,13 @@
 export const HUB_SCHEMA = "filedeck";
 
+/**
+ * Rolling-upgrade compatibility window for additive schema changes.
+ * Rollout order: deploy new hub pods against v4 (live-state degrades to in-memory until v5 exists),
+ * then run the v5 migration once all pods are on the new release; running pods adopt v5 automatically.
+ */
+export const MIN_COMPATIBLE_SCHEMA_VERSION = 4;
+export const LIVE_STATE_SCHEMA_VERSION = 5;
+
 // Use a transaction lock for the schema, and separate transaction locks for auth and samples.
 export const MIGRATION_LOCK = 1480874001;
 export const AUTH_CHANGE_LOCK = 1480874002;
@@ -171,6 +179,21 @@ export const migrations = [{
     );
     CREATE INDEX tailnet_handoff_nonces_exp ON filedeck.tailnet_handoff_nonces (expires_at);
   `,
+}, {
+  version: 5,
+  sql: `
+    -- One database-clock claim across all hubs. No connection is held while polling agents.
+    CREATE TABLE filedeck.live_cycle (
+      id integer PRIMARY KEY CHECK (id = 1), started_at bigint NOT NULL, published_at bigint
+    );
+    CREATE TABLE filedeck.live_nodes (
+      node text PRIMARY KEY,
+      observed_at bigint NOT NULL, updated_at bigint NOT NULL,
+      state text NOT NULL CHECK (state IN ('available', 'unavailable', 'unsupported')),
+      snapshot jsonb,
+      CHECK ((state = 'available') = (snapshot IS NOT NULL))
+    );
+  `,
 }];
 
 const edit = ["SELECT", "INSERT", "UPDATE", "DELETE"];
@@ -197,6 +220,8 @@ export const runtimeTablePrivileges: Record<string, readonly string[]> = {
   auth_changes: append,
   auth_change_cursors: upsert,
   root_switches: upsert,
+  live_cycle: upsert,
+  live_nodes: edit,
   disk_cycle: upsert,
   disk_fs: edit,
   disk_sample: edit,
@@ -209,3 +234,11 @@ export const runtimeTablePrivileges: Record<string, readonly string[]> = {
 };
 
 export const runtimeSequences = ["auth_changes_id_seq", "root_switch_id_seq", "disk_fs_id_seq"];
+
+const LIVE_STATE_TABLES = new Set(["live_cycle", "live_nodes"]);
+
+/** Expected runtime table grants for a given compatible schema version. */
+export function runtimeTablePrivilegesFor(schemaVersion: number): Record<string, readonly string[]> {
+  if (schemaVersion >= LIVE_STATE_SCHEMA_VERSION) return runtimeTablePrivileges;
+  return Object.fromEntries(Object.entries(runtimeTablePrivileges).filter(([table]) => !LIVE_STATE_TABLES.has(table)));
+}

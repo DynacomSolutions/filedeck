@@ -285,7 +285,11 @@ export interface FillMountPolicy {
 
 /** A mount snapshot for automatic scans. The table includes excluded mounts so a walk can avoid them before I/O. */
 export async function fillMountPolicy(root: string, procMounts: string, kubeletPodsDir: string): Promise<FillMountPolicy> {
-  const info = parseMountInfo(await readMountInfoText(root, procMounts));
+  return policyFromTable(root, procMounts, kubeletPodsDir, await readMountInfoText(root, procMounts));
+}
+
+async function policyFromTable(root: string, procMounts: string, kubeletPodsDir: string, text: string): Promise<FillMountPolicy> {
+  const info = parseMountInfo(text);
   const mounts = info.size ? [...info.values()] : await mountTableForFill(root, procMounts);
   const table = new Map(mounts.map((m) => [m.mountpoint, m]));
   const points = new Set(table.keys());
@@ -341,7 +345,7 @@ export async function fillMountPolicy(root: string, procMounts: string, kubeletP
     }
     return true;
   };
-  return {
+  const policy: FillMountPolicy = {
     mounts: [...eligibleMounts],
     sourcePaths: (p) => aliases(p).slice(1),
     eligible,
@@ -350,7 +354,11 @@ export async function fillMountPolicy(root: string, procMounts: string, kubeletP
     excludedMount,
     points,
     refresh: async (): Promise<FillMountPolicy | undefined> => {
-      const current = await fillMountPolicy(root, procMounts, kubeletPodsDir);
+      // Always read mountinfo again. An identical table needs no new policy or
+      // alias map. A mounts-only fallback still has to read the other file.
+      const next = await readMountInfoText(root, procMounts);
+      if (info.size && text === next) return policy;
+      const current = await policyFromTable(root, procMounts, kubeletPodsDir, next);
       return current.points.size ? current : undefined;
     },
     layout: (scanRoot: string, automatic: boolean) => JSON.stringify([...points]
@@ -365,6 +373,7 @@ export async function fillMountPolicy(root: string, procMounts: string, kubeletP
         | (minor & 0xffn) | ((minor & ~0xffn) << 12n));
     },
   };
+  return policy;
 }
 
 /** Probe each component without following a symlink or entering an excluded mount. */

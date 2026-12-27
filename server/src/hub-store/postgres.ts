@@ -1,7 +1,7 @@
 import pg from "pg";
 import type { PoolClient, QueryResultRow } from "pg";
 import type { PostgresConnection } from "./settings.ts";
-import { migrations, runtimeSequences, runtimeTablePrivileges } from "./schema.ts";
+import { migrations, MIN_COMPATIBLE_SCHEMA_VERSION, runtimeSequences, runtimeTablePrivilegesFor } from "./schema.ts";
 
 export interface PostgresSession {
   query<Row extends QueryResultRow = QueryResultRow>(sql: string, values?: unknown[]): Promise<{ rows: Row[]; rowCount: number | null }>;
@@ -189,8 +189,8 @@ export async function checkPostgresAuthDurability(session: PostgresSession): Pro
   if (rows[0]?.valid !== true) throw new Error("FileDeck Postgres cannot verify synchronous authentication commits");
 }
 
-/** Run at startup and during readiness checks through the writable pooler. */
-export async function checkPostgresSchema(session: PostgresSession): Promise<void> {
+/** Run at startup and during readiness checks through the writable pooler. Returns the applied schema version. */
+export async function checkPostgresSchema(session: PostgresSession): Promise<number> {
   const { rows } = await session.query<{ valid: boolean }>(`
     SELECT current_user = session_user AND NOT pg_is_in_recovery() AND current_setting('transaction_read_only') = 'off'
       AND NOT has_database_privilege(current_user, current_database(), 'CREATE, TEMPORARY')
@@ -203,9 +203,14 @@ export async function checkPostgresSchema(session: PostgresSession): Promise<voi
   await checkPostgresAuthDurability(session);
   await checkPostgresOwnership(session);
   const versions = await schemaVersions(session);
-  if (versions.length !== migrations.length || versions.some((version, i) => version !== migrations[i]?.version)) {
+  if (
+    versions.length < MIN_COMPATIBLE_SCHEMA_VERSION
+    || versions.length > migrations.length
+    || versions.some((version, i) => version !== migrations[i]?.version)
+  ) {
     throw new Error("FileDeck Postgres schema version is incompatible");
   }
+  return versions.at(-1)!;
 }
 
 // This is the routine ACL digest for an unprivileged login on the Postgres 17 image pinned in CI.
@@ -229,7 +234,7 @@ const routineGrantDigest = `
   ) AS routines
 `;
 
-async function checkPostgresGrants(session: PostgresSession): Promise<void> {
+async function checkPostgresGrants(session: PostgresSession, schemaVersion: number): Promise<void> {
   const { rows } = await session.query<{ valid: boolean }>(`
     WITH expected AS (
       SELECT key AS name, false AS sequence, ARRAY(SELECT jsonb_array_elements_text(value)) AS privileges
@@ -337,7 +342,7 @@ async function checkPostgresGrants(session: PostgresSession): Promise<void> {
         AND NOT (d.classid = 'pg_namespace'::regclass AND d.objid = 'filedeck'::regnamespace)
         AND NOT (d.classid = 'pg_class'::regclass AND d.objid IN (SELECT oid FROM objects))
     ) AS valid
-  `, [JSON.stringify(runtimeTablePrivileges), runtimeSequences, postgres17RoutineGrants]);
+  `, [JSON.stringify(runtimeTablePrivilegesFor(schemaVersion)), runtimeSequences, postgres17RoutineGrants]);
   if (rows[0]?.valid !== true) throw new Error("FileDeck Postgres runtime grants do not match the grant policy");
 }
 
@@ -351,8 +356,8 @@ export async function openPostgresRuntime(connection: PostgresConnection): Promi
     if (version?.major !== supportedMajor) {
       throw new Error(`PostgreSQL major version ${version?.major ?? "unknown"} is not supported, supported: ${supportedMajor}`);
     }
-    await checkPostgresSchema(database);
-    await checkPostgresGrants(database);
+    const schemaVersion = await checkPostgresSchema(database);
+    await checkPostgresGrants(database, schemaVersion);
     return database;
   } catch (error) {
     await database.close();

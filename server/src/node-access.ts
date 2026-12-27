@@ -92,6 +92,7 @@ export const AGENT_ROUTES: readonly Entry[] = [
   r("/api/info", "the accessHeader flag, which the hub reads to learn what the agent confirms; the hub shows a caller that is not root version and health only", "public"),
   // whole-node-read: machine-wide, the agent applies no account rule
   r("/api/node-status", "node health, machine-wide", "whole-node-read"),
+  r("/api/live-sample", "live machine sample collected by the hub sampler", "whole-node-read"),
   r("/api/v1/changes", "change events with paths, machine-wide", "whole-node-read"),
   r("/api/v1/pressure", "filesystem pressure levels, machine-wide", "whole-node-read"),
   r("/api/v1/disk-pressure", "disk pressure with paths and processes, machine-wide", "whole-node-read"),

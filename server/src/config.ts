@@ -202,6 +202,7 @@ export interface Config {
   /** hub: what the API token may read (FILEDECK_API_TOKEN_SCOPES, comma separated): `du` (folder sizes, the default) and `changes` (the change event stream) */
   apiScopes: string[];
   diskHistory: DiskHistoryConfig;
+  liveStateIntervalMs: number;
   diskHistoryFile?: string;
   /** agent: path of the node-local Unix socket that serves change events (FILEDECK_EVENTS_SOCKET); empty = off. Its folder is made mode 0750 and the socket 0660 */
   eventsSocket: string;
@@ -353,6 +354,12 @@ function diskHistorySettings(env: NodeJS.ProcessEnv): DiskHistoryConfig {
   if (days > 365) throw new Error("FILEDECK_DISK_HISTORY_RETENTION_DAYS must be between 1 and 365");
   if (high > 100 || clear >= high) throw new Error("disk history requires 1 <= clear percent < high percent <= 100");
   return { intervalMs: interval * 1000, retentionMs: days * 86_400_000, highPercent: high, clearPercent: clear };
+}
+
+function liveStateInterval(env: NodeJS.ProcessEnv): number {
+  const seconds = wholeSetting(env, "FILEDECK_LIVE_STATE_INTERVAL_SECONDS", 10);
+  if (seconds < 10 || seconds > 2_147_483) throw new Error("FILEDECK_LIVE_STATE_INTERVAL_SECONDS must be between 10 and 2147483");
+  return seconds * 1000;
 }
 
 const warnedSettings = new Set<string>();
@@ -651,6 +658,7 @@ export function loadConfig(env = process.env): Config {
     apiTokenAccount: env.FILEDECK_API_TOKEN_ACCOUNT || undefined,
     apiScopes: [...new Set((env.FILEDECK_API_TOKEN_SCOPES ?? "du").split(",").map((x) => x.trim()).filter(Boolean))],
     diskHistory: diskHistorySettings(mode === "hub" ? env : {}),
+    liveStateIntervalMs: liveStateInterval(mode === "hub" ? env : {}),
     diskHistoryFile: mode === "hub" ? env.FILEDECK_DISK_HISTORY_FILE || (env.FILEDECK_VAULT_FILE && vaultFile !== ":memory:" ? path.join(path.dirname(vaultFile), "disk-history.sqlite") : undefined) : undefined,
     eventsSocket: env.FILEDECK_EVENTS_SOCKET ?? "",
     eventsSocketGroup: env.FILEDECK_EVENTS_SOCKET_GROUP ?? "",
