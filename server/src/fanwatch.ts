@@ -15,7 +15,8 @@ import { sizeExcluder } from "./size-exclude.ts";
  *   KIND DIR PATH | R DIR NEW<TAB>OLD | #caps ... | #ready N | #stats ... | c PATH | !overflow | #sync
  *   (KIND: C created, D deleted, M modified, W closed after writing, A attributes; DIR: d folder, f other)
  * An older helper printed one line per changed folder (`x|w|m PATH`); those lines still feed the size store.
- * Each changed folder (the entry's parent, and for a folder entry the folder itself) goes to `SizeStore.applyChanged`, debounced per folder (pending folders live in the size store's SQLite file, see SizeStore.notePending): structure changes and closed writes
+ * Adaptive changes are debounced in memory and applied in batches. Handover saves outstanding changes in SQLite.
+ * Legacy timings use SizeStore.notePending for each flush. Structure changes and closed writes
  * settle for `settleMs`, an ongoing write (modify) re-reads a folder at most every `modifyMs`.
  * Without the helper, the capabilities or kernel support the agent logs once and keeps the TTL/mtime behaviour.
  */
@@ -88,6 +89,15 @@ const KIND_OF = { C: "create", D: "delete", M: "modify", W: "close_write", A: "a
 /** a changed folder whose lock was busy is tried again after this long (ms) */
 const RETRY_MS = 1000;
 
+export interface TakeOptions {
+  modifyMs: number;
+  settleMs: number;
+  adaptive?: boolean;
+  commitMs?: number;
+  dirtyMax?: number;
+  wakeAt?(at: number): void;
+}
+
 export interface ChangeSink {
   /** false when `wait` is false and an overlapping walk holds or waits for the lock: nothing was applied, the caller tries the folder again later */
   applyChanged(virtual: string, ctl?: undefined, opts?: { wait?: boolean }): Promise<boolean | void>;
@@ -98,7 +108,7 @@ export interface ChangeSink {
   /** keep changed folders on disk: false when that is not possible (the watcher then keeps them in memory) */
   notePending?(items: { path: string; dueAt: number; modify: boolean }[], modifyMs: number): Promise<boolean>;
   /** folders due at `now` (oldest first, at most `limit`), marked as run; null = the backlog was too old to drain: the store marked the pending folders stale itself and dropped the rows */
-  takeDue?(now: number, limit: number, t: { modifyMs: number; settleMs: number; adaptive?: boolean }): Promise<string[] | null>;
+  takeDue?(now: number, limit: number, t: TakeOptions): Promise<string[] | null>;
   /** re-reads ended at `endedAt`: modifyMs counts from there. `hold` = push a waiting row to endedAt + modifyMs (false when a settle event arrived since the folder was taken) */
   noteRan?(runs: { path: string; endedAt: number; hold: boolean }[], modifyMs: number): Promise<void>;
   clearPending?(): Promise<void>;
@@ -151,6 +161,10 @@ export class FanWatch {
   private lastTake = 0;
   private resume: (() => void) | null = null;
   private timer: NodeJS.Timeout | null = null;
+  private timerAt = Infinity;
+  private nextTakeAt = Infinity;
+  /** Direct batches never acquired a SQLite taker, including across lock retries. */
+  private direct = new Set<string>();
   /** fallback while the store is unusable: due time per folder (capped by maxPending), and last runs for the modify interval */
   private mem = new Map<string, number>();
   private lastRun = new Map<string, number>();
@@ -505,6 +519,8 @@ export class FanWatch {
     for (const p of this.churn.queue.keys()) if (hit(p)) return false;
     for (const p of this.flushing.keys()) if (hit(p)) return false;
     for (const p of this.mem.keys()) if (hit(p)) return false;
+    for (const p of this.parked) if (hit(p)) return false;
+    for (const p of this.retry) if (hit(p)) return false;
     for (const p of this.taken.keys()) if (hit(p)) return false;
     return true;
   }
@@ -546,12 +562,12 @@ export class FanWatch {
         // and wait for its answer. Without that (an old helper, a stuck pipe) the run is not reported clean.
         const synced = await this.sync(1500);
         await this.flush();
-        const clean = synced && !this.resume && !this.buf.size && !this.churn.queue.size && !this.mem.size && !this.inflight && !this.draining && !this.taken.size;
+        const clean = synced && !this.resume && !this.buf.size && !this.churn.queue.size && !this.mem.size && !this.direct.size && !this.parked.size && !this.retry.length && !this.inflight && !this.draining && !this.taken.size;
         this.session = null;
         await this.store.sessionEnd?.(sess.id, clean, this.lostAt);
       }
       // changes of the commit interval that is still open reach the store whatever the state of the run: the next process applies them
-      if (this.buf.size || this.churn.queue.size) await this.flush().catch(() => {});
+      if (this.buf.size || this.churn.queue.size || this.direct.size || this.mem.size || this.parked.size || this.retry.length) await this.flush().catch(() => {});
     } finally {
       this.stop();
     }
@@ -584,7 +600,10 @@ export class FanWatch {
   stop() {
     this.stopped = true;
     if (this.restartTimer) clearTimeout(this.restartTimer);
-    if (this.timer) clearInterval(this.timer);
+    if (this.timer) {
+      if (this.commitMs) clearTimeout(this.timer);
+      else clearInterval(this.timer);
+    }
     if (this.reconcileTimer) clearInterval(this.reconcileTimer);
     if (this.sessionTimer) clearInterval(this.sessionTimer);
     this.sessionTimer = null;
@@ -781,6 +800,7 @@ export class FanWatch {
   private overflow() {
     this.lostEvents++;
     this.taken.clear();
+    this.direct.clear();
     const now = Date.now();
     this.publish({ kind: "overflow", scope: "node", window: { from: this.o.bus?.lastEventAt || now, to: now }, reason: "the kernel dropped events" });
     this.since = this.lostAt = Math.max(this.since, Date.now());
@@ -795,20 +815,44 @@ export class FanWatch {
     this.o.onReady?.();
   }
 
-  /** The flush and drain tick runs only while folders wait to be applied (or the store may still hold some): `tick` stops it when nothing is left. */
+  /** A new cold path can advance a hot tree's deadline without polling the queue. */
   private ensureTimer() {
-    if (this.timer || this.stopped) return;
-    this.timer = setInterval(() => void this.tick(), Math.max(10, Math.min(this.commitMs ? 100 : FLUSH_MS, this.settleMs)));
+    if (this.stopped || this.handingOver) return;
+    if (!this.commitMs) {
+      this.timer ??= setInterval(() => void this.tick(), Math.max(10, Math.min(FLUSH_MS, this.settleMs))).unref();
+      return;
+    }
+    if (this.committing) return;
+    const now = Date.now();
+    let at = this.churn.nextAt;
+    if (!this.blocked) {
+      if (this.store.isWriter === false) at = Math.min(at, now + SESSION_MS);
+      else if (!this.draining) {
+        if ((this.store.takeDue && this.firstTake) || this.retry.length) at = Math.min(at, now);
+        at = Math.min(at, this.nextTakeAt);
+        if (this.mem.size) at = Math.min(at, this.mem.values().next().value!);
+        if (!this.store.applyBatch && this.activeUntil >= this.lastTake && this.store.takeDue) {
+          at = Math.min(at, now + Math.max(10, Math.min(FLUSH_MS, this.settleMs)));
+        }
+      }
+    }
+    if (at === Infinity || (this.timer && this.timerAt <= at)) return;
+    if (this.timer) clearTimeout(this.timer);
+    this.timerAt = at;
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      this.timerAt = Infinity;
+      void this.tick();
+    }, Math.max(1, at - now));
     this.timer.unref();
   }
 
   private schedule(v: string, modify: boolean): boolean {
     if (this.excluded(v)) return false;
-    // This take is already durable. Its re-read starts after the lock
+    // The parked take stays visible. Its re-read starts after the lock
     // releases and therefore includes all changes made while parked.
     if (this.parked.has(v)) return true;
     const now = Date.now();
-    this.ensureTimer();
     if (this.commitMs) {
       this.churn.observe(v, now);
       this.sizeStats.collapsed = this.churn.collapsed;
@@ -818,6 +862,7 @@ export class FanWatch {
       else this.buf.set(v, { at: now + this.settleMs, modify });
       if (this.buf.size >= FLUSH_MAX) void this.flush();
     }
+    this.ensureTimer();
     return true;
   }
 
@@ -826,6 +871,23 @@ export class FanWatch {
   private async flush(force = true): Promise<void> {
     const now = Date.now();
     const { trees: roots, paths: due } = this.churn.take(now, force);
+    // A parked direct take has no durable row yet. Save it with the open
+    // window before declaring continuity, even if the scan never released.
+    if (this.commitMs && this.handingOver) {
+      const seen = new Set(due);
+      const add = (p: string) => {
+        if (!seen.has(p)) {
+          seen.add(p);
+          due.push(p);
+        }
+      };
+      for (const p of this.mem.keys()) add(p);
+      for (const p of this.direct) add(p);
+      for (const p of this.parked) add(p);
+      for (const p of this.retry) add(p);
+      this.mem.clear();
+      this.retry.length = 0;
+    }
     if (!this.buf.size && !roots.length && !due.length) return;
     const items = this.commitMs ? due.map(path => ({ path, dueAt: now, modify: false }))
       : [...this.buf].map(([path, e]) => ({ path, dueAt: e.at, modify: e.modify }));
@@ -840,7 +902,28 @@ export class FanWatch {
         if (this.store.markTrees) this.lostAt = this.since = Date.now();
       }
       if (!items.length) return;
+      if (this.commitMs && !this.handingOver && this.store.applyBatch) {
+        // Keep the batch visible to settled() until drain takes it. Under a
+        // long root lock, spill excess changes as durable invalidations.
+        const spill: string[] = [];
+        for (const p of due) {
+          if (this.mem.has(p) || this.parked.has(p)) continue;
+          if (this.mem.size + this.direct.size < this.dirtyMax) this.mem.set(p, now);
+          else spill.push(p);
+        }
+        if (spill.length && !await this.store.markTrees?.(spill)) {
+          for (const p of spill) this.store.markStale(p);
+          this.lostAt = this.since = Date.now();
+        }
+        return;
+      }
       if (this.store.notePending && (await this.store.notePending(items, this.modifyMs))) {
+        if (this.handingOver) {
+          for (const p of this.direct) this.taken.delete(p);
+          for (const p of this.parked) this.taken.delete(p);
+          this.direct.clear();
+          this.parked.clear();
+        }
         this.firstTake = true;
         if (!this.commitMs) this.activeUntil = Date.now() + this.modifyMs + this.settleMs;
         return;
@@ -880,7 +963,7 @@ export class FanWatch {
 
   private async tick() {
     if (!this.committing && !this.handingOver) await this.commit(false);
-    if (this.idle() && this.timer) {
+    if (!this.commitMs && this.timer && this.idle()) {
       clearInterval(this.timer);
       this.timer = null;
     }
@@ -891,6 +974,7 @@ export class FanWatch {
     if (this.blocked && !this.buf.size && !this.churn.queue.size && !this.inflight) return true;
     if (this.buf.size || this.churn.queue.size || this.mem.size || this.inflight || this.draining || this.taken.size > this.parked.size || this.flushing.size) return false;
     if (this.store.isWriter === false) return false; // a standby has nothing to apply, but it must take over rows when it gets the lease
+    if (this.nextTakeAt !== Infinity) return false;
     if (Date.now() <= this.activeUntil) return false;
     return !this.store.takeDue || (!this.firstTake && this.lastTake > this.activeUntil);
   }
@@ -905,20 +989,27 @@ export class FanWatch {
     } finally {
       this.committing = false;
       this.churn.feedback(Date.now(), Date.now() - t0);
+      if (this.commitMs && !this.idle()) this.ensureTimer();
     }
   }
 
   /** The re-reads ended (or failed): modifyMs counts from their end, not from when the folders were taken. One write per batch. */
-  private async ran(ends: [string, number][]) {
-    const runs = ends.map(([path, endedAt]) => ({ path, endedAt, hold: !this.taken.get(path) }));
-    for (const [v] of ends) this.taken.delete(v);
+  private async ran(ends: [string, number][], direct?: ReadonlySet<string>) {
+    const runs = ends.filter(([path]) => !(direct ? direct.has(path) : this.direct.has(path))).map(([path, endedAt]) => ({ path, endedAt, hold: !this.taken.get(path) }));
+    for (const [v] of ends) {
+      this.direct.delete(v);
+      this.taken.delete(v);
+    }
     for (const { path, endedAt, hold } of runs) {
       if (this.lastRun.has(path)) {
         this.lastRun.delete(path);
         this.lastRun.set(path, endedAt);
       }
       const at = this.mem.get(path);
-      if (at !== undefined && hold) this.mem.set(path, Math.max(at, endedAt + this.modifyMs));
+      if (at !== undefined && hold) {
+        this.mem.delete(path);
+        this.mem.set(path, Math.max(at, endedAt + this.modifyMs));
+      }
     }
     try {
       if (runs.length) await this.store.noteRan?.(runs, this.modifyMs);
@@ -940,13 +1031,16 @@ export class FanWatch {
   }
 
   pressure() {
-    return { hot: this.churn.count, depth: this.buf.size + this.churn.queue.size,
+    return { hot: this.churn.count, depth: this.buf.size + this.churn.queue.size + this.mem.size,
       interval: this.churn.interval, deferred: this.parked.size, retries: this.retries };
   }
 
   private park(holder: Promise<void>, paths: string[]) {
     const parked = this.parked;
-    for (const p of paths) parked.add(p);
+    for (const p of paths) {
+      parked.add(p);
+      this.mem.delete(p);
+    }
     // A root walk blocks all changes. With a narrower lock keep draining
     // unrelated folders until the in-memory budget is full.
     if (!paths.length || parked.size >= this.dirtyMax) this.blocked = holder;
@@ -957,7 +1051,7 @@ export class FanWatch {
       this.retry.push(...paths);
       this.retries += paths.length;
       this.ensureTimer();
-      void this.drain();
+      if (!this.committing) void this.drain();
     });
   }
 
@@ -973,22 +1067,37 @@ export class FanWatch {
           break;
         }
         let batch: string[] | null = this.retry.splice(0, DRAIN_BATCH);
-        if (!batch.length && this.store.takeDue && (this.firstTake || now <= this.activeUntil || this.lastTake <= this.activeUntil || now - this.lastTake >= this.modifyMs)) {
+        const legacy = !this.commitMs || !this.store.applyBatch;
+        const poll = legacy && (now <= this.activeUntil || this.lastTake <= this.activeUntil || now - this.lastTake >= this.modifyMs);
+        if (!batch.length && this.store.takeDue && (this.firstTake || now >= this.nextTakeAt || poll)) {
           // the periodic read catches a row that fell due after activeUntil (a modify row waits for last_run + modifyMs, an event loop stall can skip its window)
           this.firstTake = false;
           this.lastTake = now;
-          batch = await this.store.takeDue(now, DRAIN_BATCH, { modifyMs: this.modifyMs, settleMs: this.settleMs, adaptive: !!this.commitMs });
+          this.nextTakeAt = Infinity;
+          batch = await this.store.takeDue(now, DRAIN_BATCH, {
+            modifyMs: this.modifyMs, settleMs: this.settleMs, adaptive: !!this.commitMs,
+            commitMs: this.commitMs, dirtyMax: this.dirtyMax, wakeAt: at => { this.nextTakeAt = at; },
+          });
+          // An inherited take also covers any change waiting for its first read.
+          if (this.commitMs && this.store.applyBatch && batch) for (const p of batch) this.mem.delete(p);
           if (batch?.length === DRAIN_BATCH) this.firstTake = true;
           if (batch === null) {
             // the store marked just those folders stale (nothing was lost, only not applied): the watched trees stay trusted
             this.note("changed folders are too far behind, marking them stale to be re-read on access");
-            break;
+            batch = [];
           }
         }
         if (!batch.length && this.mem.size) {
-          batch = [...this.mem].filter(([, at]) => at <= now).slice(0, DRAIN_BATCH).map(([p]) => p);
+          for (const [p, at] of this.mem) {
+            if (at <= now && !this.parked.has(p)) batch.push(p);
+            if (batch.length === DRAIN_BATCH) break;
+          }
           for (const p of batch) {
             this.mem.delete(p);
+            if (this.commitMs && this.store.applyBatch) {
+              this.direct.add(p);
+              continue;
+            }
             this.lastRun.delete(p);
             this.lastRun.set(p, now);
           }
@@ -1001,10 +1110,11 @@ export class FanWatch {
         if (!batch.length) break;
         for (const v of batch) if (!this.taken.has(v)) this.taken.set(v, false);
         const ends: [string, number][] = [];
-        // Keep the durable taker until the conflicting lock is released. No
+        // Keep the take until the conflicting lock is released. No
         // pending rewrite, polling read or individual apply while it is held.
         const stopping = () => this.stopped || this.handingOver || this.store.isWriter === false;
         if (this.store.applyBatch) {
+          const directBatch = new Set(batch.filter(v => this.direct.has(v)));
           const result = await this.store.applyBatch(batch, stopping).catch(() => undefined);
           const parked = [...(result?.busy ?? [])];
           const incomplete = batch.filter(v => !result?.done.has(v) && !result?.busy.has(v));
@@ -1012,8 +1122,8 @@ export class FanWatch {
             for (const v of incomplete) this.store.markStale(v);
           }
           const ended = Date.now();
-          await this.ran(batch.filter(v => !result?.busy.has(v)).map(v => [v, ended]));
-          if (parked.length) {
+          await this.ran(batch.filter(v => !result?.busy.has(v)).map(v => [v, ended]), directBatch);
+          if (parked.length && !stopping()) {
             // A lock can be released between the failed tryLock and
             // subscription. Yield once in that case and retry the exact take.
             this.park(this.store.watchBlocker?.(parked) ?? new Promise<void>(r => setImmediate(r)), parked);
@@ -1052,6 +1162,7 @@ export class FanWatch {
       }
     } finally {
       this.draining = false;
+      if (this.commitMs && !this.idle()) this.ensureTimer();
     }
   }
 }

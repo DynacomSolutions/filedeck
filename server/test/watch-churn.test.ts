@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
 import { test } from "node:test";
 import { setImmediate as yieldTurn } from "node:timers/promises";
@@ -125,11 +126,11 @@ test("a held lock does no work between release notifications, then applies the l
   w.line("C f /busy/file");
   await flush(w);
   for (let i = 0; i < 1000; i++) await tick(w);
-  assert.deepEqual([attempts, takes, runs, notes], [1, 1, 0, 1]);
+  assert.deepEqual([attempts, takes, runs, notes], [1, 1, 0, 0]);
   blocked = false;
   unlock();
   await yieldTurn();
-  assert.deepEqual([attempts, runs, notes, w.pressure().deferred], [2, 1, 1, 0]);
+  assert.deepEqual([attempts, runs, notes, w.pressure().deferred], [2, 1, 0, 0]);
 });
 
 for (const directory of [false, true]) {
@@ -215,35 +216,140 @@ test("a narrow lock leaves editor changes live while repeated events stay parked
   w.line("W f /docs/editor/file");
   now += 200;
   await tick(w);
-  assert.deepEqual(writes, [["/build/out"], ["/docs/editor"]]);
-  assert.deepEqual(calls, writes);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(calls, [["/build/out"], ["/docs/editor"]]);
   busy = false;
   unlock();
   await yieldTurn();
-  assert.deepEqual(calls, [...writes, ["/build/out"]]);
+  assert.deepEqual(calls, [["/build/out"], ["/docs/editor"], ["/build/out"]]);
 });
 
-test("adaptive drain retains due changes across a long root walk", async t => {
+test("adaptive recovery parks under a root scan and collapses stale or oversized queues in bounded transactions", async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "deferred-root-"));
-  const store = new SizeStore(path.join(dir, "sizes.db"), { root: dir, ttlMs: 60_000, maxEntries: 1000 });
+  const file = path.join(dir, "sizes.db");
+  const root = path.join(dir, "tree");
+  fs.mkdirSync(root + "/jobs", { recursive: true });
+  fs.mkdirSync(root + "/quiet");
+  const store = new SizeStore(file, { root, ttlMs: 60_000, maxEntries: 1000 });
   t.after(async () => { await store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
-  await store.whenWriter();
-  await store.notePending([{ path: "/still-pending", dueAt: Date.now() - 600_000, modify: false }], 30_000);
-  assert.deepEqual(await store.takeDue(Date.now(), 10, { modifyMs: 30_000, settleMs: 1000, adaptive: true }), ["/still-pending"]);
+  await store.scan("/");
+  const db = new DatabaseSync(file, { readOnly: true });
+  t.after(() => db.close());
+  const pending = () => Number(db.prepare("SELECT count(*) n FROM pending").get()!.n);
+  const now = Date.now();
+  const timing = { modifyMs: 30_000, settleMs: 1000, adaptive: true, commitMs: 30_000, dirtyMax: 2000 };
+  for (const [count, age] of [[10_501, 600_000], [4001, 0], [1, 600_000]] as const) {
+    await store.notePending(Array.from({ length: count }, (_, i) => ({
+      path: "/jobs/" + i, dueAt: now - age, modify: false,
+    })), timing.modifyMs);
+    const release = await store.lock("/");
+    try {
+      assert.deepEqual(await store.takeDue(now, 256, timing), []);
+      assert.equal(pending(), count);
+    } finally { release(); }
+    const tx = store.writeTransactions;
+    assert.equal(await store.takeDue(now, 256, timing), null);
+    const writes = store.writeTransactions - tx;
+    if (count > 10_000) assert.ok(writes > 1 && writes < count / 256, String(writes));
+    assert.equal(pending(), 0);
+    assert.deepEqual(db.prepare("SELECT path FROM dirty").all().map(r => r.path), ["/jobs"]);
+    assert.deepEqual(await store.takeDue(now, 256, timing), []);
+  }
+});
+
+test("live changes pass between recovery pages and a short tail still collapses", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "interleaved-recovery-"));
+  const store = new SizeStore(":memory:", { root: dir, ttlMs: 60_000, maxEntries: 1000 });
+  const applied: string[][] = [];
+  const watch = new FanWatch(store, options);
+  t.after(async () => { watch.stop(); await store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  t.mock.method(store, "applyBatch", async (ps: string[]) => {
+    applied.push(ps);
+    return { done: new Set(ps), busy: new Set() };
+  });
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  await store.notePending(Array.from({ length: 4001 }, (_, i) => ({
+    path: "/jobs/" + i, dueAt: now, modify: false,
+  })), 1000);
+  const state = watch as unknown as { nextTakeAt: number };
+  watch.line("W f /editor/file");
+  await flush(watch);
+  assert.deepEqual(applied, [["/editor"]]);
+  assert.ok(state.nextTakeAt > now && Number.isFinite(state.nextTakeAt));
+  for (let page = 1; page < 4; page++) {
+    assert.ok(state.nextTakeAt > now);
+    now = state.nextTakeAt;
+    await tick(watch);
+  }
+  assert.deepEqual(applied, [["/editor"]]);
+  assert.equal(state.nextTakeAt, Infinity);
+  assert.deepEqual(await store.takeDue(now, 256, { modifyMs: 30000, settleMs: 1000, adaptive: true }), []);
+});
+
+test("adaptive batches bypass pending, compact wide trees and preserve parked paths on handover", async t => {
+  const trees: string[][] = [], saved: string[][] = [], applied: string[][] = [];
+  let takes = 0, runs = 0;
+  const watch = new FanWatch({
+    markStale() { assert.fail(); }, async applyChanged() { assert.fail(); },
+    async markTrees(ps) { trees.push(ps); return true; },
+    async takeDue() { takes++; return []; },
+    async notePending(items) { saved.push(items.map(i => i.path)); return true; },
+    async noteRan() { runs++; },
+    async applyBatch(ps) {
+      applied.push(ps);
+      return { done: new Set(ps.filter(p => p !== "/locked")), busy: new Set(ps.filter(p => p === "/locked")) };
+    },
+    watchBlocker(ps) { return ps ? new Promise<void>(() => {}) : undefined; },
+  }, options);
+  t.after(() => watch.stop());
+  await tick(watch); // startup recovery
+  for (let i = 0; i < 2000; i++) watch.line(`W f /jobs/${i}/output`);
+  watch.line("W f /editor/file");
+  watch.line("W f /locked/file");
+  await flush(watch);
+  assert.deepEqual(trees, [["/jobs"]]);
+  assert.deepEqual(applied, [["/editor", "/locked"]]);
+  assert.equal(watch.settled("/locked"), false);
+  assert.equal(watch.settled("/editor"), true);
+  assert.deepEqual([takes, runs, saved.length], [1, 0, 0]);
+  await watch.handover(0);
+  assert.deepEqual(saved, [["/locked"]]);
+});
+
+test("adaptive timer sleeps to the quiet check and a cold path advances it", async t => {
+  let now = 100_000;
+  t.mock.method(Date, "now", () => now);
+  const applied: string[] = [];
+  const watch = new FanWatch({
+    markStale() { assert.fail(); }, async applyChanged(p) { applied.push(p); },
+  }, options);
+  t.after(() => watch.stop());
+  const timer = watch as unknown as { timerAt: number; timer: NodeJS.Timeout | null };
+  for (let i = 0; i < 200; i++) watch.line("W f /jobs/out");
+  // Simulate the first timer firing after escalation of the original deadline.
+  now += 150;
+  clearTimeout(timer.timer!);
+  timer.timer = null;
+  await tick(watch);
+  assert.equal(timer.timerAt, 101_000);
+  watch.line("W f /editor/out");
+  assert.equal(timer.timerAt, now + 150);
+  now += 150;
+  await tick(watch);
+  assert.deepEqual(applied, ["/editor"]);
 });
 
 test("deep builds with distinct parents collapse at the first shared busy ancestor", () => {
   const q = new WatchChurn(30_000, 2000);
-  const paths = new Set<string>();
   for (let i = 0; i < 500; ++i) {
     const p = `/workspace/build/jobs/${i}/debug/obj`;
     q.observe(p, i);
-    paths.add(p);
   }
   assert.deepEqual([...q.queue.keys()], ["/workspace/build/jobs"]);
   q.observe("/workspace/editor", 500);
   assert.deepEqual(q.take(650).paths, ["/workspace/editor"]);
-  assert.deepEqual(new Set(q.take(1500).paths), paths);
+  assert.deepEqual(q.take(1500), { paths: [], trees: ["/workspace/build/jobs"] });
 });
 
 test("separate builds cannot heat a workspace through repeated writes to their own directories", () => {
@@ -252,7 +358,9 @@ test("separate builds cannot heat a workspace through repeated writes to their o
   q.observe("/workspace/editor", 1);
   assert.deepEqual(q.take(151).paths, ["/workspace/editor"]);
   assert.equal(q.count, 8);
-  assert.equal(q.take(1000).paths.length, 8 * 127);
+  const result = q.take(1000);
+  assert.deepEqual(result.paths, []);
+  assert.deepEqual(result.trees.sort(), Array.from({ length: 8 }, (_, i) => `/workspace/project-${i}/obj`));
 });
 
 test("capacity compaction does not collapse quiet /home/user into / and respects backoff across churn ticks", () => {
@@ -538,4 +646,115 @@ test("applyBatch invalidates stored descendants when neither path nor its parent
   assert.equal(await store.vouches("/a/b/c"), false, "descendant /a/b/c must no longer be vouched after applyBatch(['/a'])");
   const summary = await store.liveSummary(["/a/b/c"]);
   assert.equal(summary?.folders.find((f) => f.path === "/a/b/c")?.pending, true);
+});
+
+test("FanWatch keeps parked direct paths unsettled across concurrent flush and does not call noteRan on late direct completion during handover", async () => {
+  let releaseLock!: () => void;
+  const lockPromise = new Promise<void>((r) => { releaseLock = r; });
+  let finishSlowBatch!: () => void;
+  const slowBatch = new Promise<void>((r) => { finishSlowBatch = r; });
+  const notedPending: string[] = [];
+  const notedRan: string[] = [];
+  let batchCalls = 0;
+
+  const sink = {
+    isWriter: true,
+    markStale() {},
+    async markTrees() { return true; },
+    async markDirty() { return true; },
+    async applyChanged() { return true; },
+    watchBlocker(paths?: string[]) { return paths?.includes("/a") ? lockPromise : undefined; },
+    async notePending(items: { path: string }[]) {
+      for (const i of items) notedPending.push(i.path);
+      return true;
+    },
+    async noteRan(runs: { path: string }[]) {
+      for (const r of runs) notedRan.push(r.path);
+    },
+    async applyBatch(paths: string[]) {
+      batchCalls++;
+      if (batchCalls === 1) {
+        // Simulate a concurrent flush arriving while attempt 1 is in flight and will park /a.
+        return { done: new Set<string>(), busy: new Set(paths) };
+      }
+      await slowBatch;
+      return { done: new Set(paths), busy: new Set<string>() };
+    },
+  };
+
+  const w = new FanWatch(sink as never, { root: "/", helper: "/bin/false", procMounts: "/dev/null", commitMs: 30_000, dirtyMax: 100 });
+  const fw = w as unknown as {
+    mem: Map<string, number>;
+    parked: Set<string>;
+    direct: Set<string>;
+    schedule(v: string, modify: boolean): boolean;
+    flush(force?: boolean): Promise<void>;
+    drain(): Promise<void>;
+  };
+
+  // Seed /a in mem, start drain -> attempt 1 parks /a on lockPromise.
+  fw.mem.set("/a", 0);
+  await fw.drain();
+  assert.equal(fw.parked.has("/a"), true);
+  assert.equal(w.settled("/a"), false, "parked path must remain unsettled");
+
+  // Even if mem somehow had /a while parked, park() removed it and drain() skips parked paths.
+  fw.mem.set("/a", 0);
+  await fw.drain();
+  assert.equal(batchCalls, 1, "drain must not re-run a parked path from mem");
+  assert.equal(w.settled("/a"), false);
+
+  // Release lock -> attempt 2 starts slowBatch on /a.
+  releaseLock();
+  for (let i = 0; i < 50 && batchCalls < 2; i++) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(batchCalls, 2);
+
+  // Simulate handover flushing direct paths before slowBatch resolves.
+  (w as unknown as { handingOver: boolean }).handingOver = true;
+  await fw.flush(true);
+  assert.equal(notedPending.includes("/a"), true, "handover flush must persist in-flight direct path");
+  assert.equal(fw.direct.size, 0);
+  assert.equal(fw.parked.size, 0);
+
+  // Now let slowBatch finish: ran() must recognize /a as direct and NOT call noteRan.
+  finishSlowBatch();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(notedRan, [], "late direct applyBatch completion must not call noteRan on handover-persisted rows");
+  w.stop();
+});
+
+test("SizeStore clearPending resets adaptive collapsingPending so fresh rows are taken normally", async (t) => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-clear-collapse-")));
+  const root = path.join(dir, "root");
+  fs.mkdirSync(path.join(root, "sub"), { recursive: true });
+  fs.writeFileSync(path.join(root, "sub/a.txt"), "hello");
+  const store = new SizeStore(path.join(dir, "sizes.db"), { root, ttlMs: 60_000, maxEntries: 1000 });
+  t.after(async () => { await store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  await store.whenWriter();
+  await store.scan("/");
+
+  // Trigger paged adaptive collapse with stale pending rows (> dirtyMax * 2).
+  const old = Date.now() - 120_000;
+  const staleItems = Array.from({ length: 40 }, (_, i) => ({ path: `/sub/d${i}`, dueAt: old, modify: false }));
+  assert.equal(await store.notePending(staleItems, 30_000), true);
+  let wokeAt: number | undefined;
+  const first = await store.takeDue(Date.now(), 64, {
+    modifyMs: 30_000, settleMs: 150, adaptive: true, commitMs: 30_000, dirtyMax: 16,
+    wakeAt: (at) => { wokeAt = at; },
+  });
+  assert.equal(first, null, "oversized stale pending queue should enter collapse mode");
+
+  // Force collapsingPending = true (simulating multi-page backlog interrupted by overflow/clearPending).
+  (store as unknown as { collapsingPending: boolean }).collapsingPending = true;
+  await store.clearPending();
+
+  // Add one fresh pending row and verify takeDue returns it instead of collapsing it.
+  const now = Date.now();
+  assert.equal(await store.notePending([{ path: "/sub", dueAt: now - 10, modify: false }], 30_000), true);
+  const next = await store.takeDue(now, 64, {
+    modifyMs: 30_000, settleMs: 150, adaptive: true, commitMs: 30_000, dirtyMax: 16,
+    wakeAt: (at) => { wokeAt = at; },
+  });
+  assert.deepEqual(next, ["/sub"], "fresh pending row after clearPending must be returned, not collapsed");
+  void wokeAt;
 });

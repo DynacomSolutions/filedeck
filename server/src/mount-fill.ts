@@ -27,9 +27,6 @@ export function deniedMountSource(cfg: Config, policy: FillMountPolicy, p: strin
     || isScanDenied(cfg.scanDeny, source) || isScanExcluded(cfg.scanDeny, source));
 }
 
-const overlaps = (a: string, b: string) =>
-  a === b || a === "/" || b === "/" || a.startsWith(b + "/") || b.startsWith(a + "/");
-
 /** Recheck the same evidence under the scan lock before a repair writes rows. */
 export async function repairTarget(cfg: Config, sizes: SizeStore, policy: FillMountPolicy, evidence: RepairEvidence) {
   const p = evidence.path;
@@ -53,18 +50,13 @@ export async function repairTarget(cfg: Config, sizes: SizeStore, policy: FillMo
   }
 }
 
-/** Queue up to two disjoint mounts. Each walk discovers and stores its children. */
+/** Run one automatic mount or repair at a time. Each walk discovers and stores its children. */
 export function mountFill(cfg: Config, jobs: Jobs, sizes: SizeStore, host: FillHost, retryMs = RETRY_MS, mountRetryMs = MOUNT_RETRY_MS) {
   let reload = false;
   let working = false;
-  const active = new Map<string, string[]>();
-  let policy: FillMountPolicy | undefined;
+  let active: string | undefined;
   let coverageStart = Infinity;
   const denied = new Set<string>();
-  const paths = (p: string) => [p, ...(policy?.sourcePaths(p) ?? [])];
-  const canStart = (p: string) => !paths(p).some((a) =>
-    [...active.values()].some((roots) => roots.some((b) => overlaps(a, b))));
-  const idle = () => jobs.idleExceptMountFills(active);
   let known = new Map<string, string | undefined>();
   type Candidate = { scan: FillScan; run: FillRun; retries: number; readyAt: number };
   const pending = new Map<string, Candidate>();
@@ -76,13 +68,12 @@ export function mountFill(cfg: Config, jobs: Jobs, sizes: SizeStore, host: FillH
   };
 
   function kick() {
-    if (working || active.size >= 2 || !idle() || jobs.isStopping || sizes.stopping) return;
+    if (working || active !== undefined || !jobs.idle || jobs.isStopping || sizes.stopping) return;
     clearTimeout(wake);
     const now = performance.now();
     if (!reload) {
       let next = Infinity;
-      for (const queue of [pending, repairs]) for (const [p, candidate] of queue) {
-        if (!canStart(p)) continue;
+      for (const queue of [pending, repairs]) for (const candidate of queue.values()) {
         next = Math.min(next, candidate.readyAt);
       }
       if (next > now) {
@@ -102,11 +93,11 @@ export function mountFill(cfg: Config, jobs: Jobs, sizes: SizeStore, host: FillH
 
   async function run() {
     await pause(YIELD_MS);
-    if (!idle() || jobs.isStopping) return;
+    if (!jobs.idle || jobs.isStopping) return;
     await sizes.whenWriter();
     if (reload) {
       reload = false;
-      policy = await fillMountPolicy(cfg.root, cfg.procMounts, cfg.kubeletPodsDir);
+      const policy = await fillMountPolicy(cfg.root, cfg.procMounts, cfg.kubeletPodsDir);
       const next = new Map<string, string | undefined>();
       const since = sizes.watchedSince();
       const reassess = Number.isFinite(since) && since !== coverageStart;
@@ -123,7 +114,7 @@ export function mountFill(cfg: Config, jobs: Jobs, sizes: SizeStore, host: FillH
         if (isScanDenied(cfg.scanDeny, p) || isScanExcluded(cfg.scanDeny, p)) continue;
         next.set(p, identity);
         const row = reassess ? await sizes.treeTop(p) : undefined;
-        const missed = reassess && (active.has(p) || !row || row.scanned_at < since || sizes.markedSince(p, row.scanned_at));
+        const missed = reassess && (!row || row.scanned_at < since || sizes.markedSince(p, row.scanned_at));
         if (!known.has(p) || known.get(p) !== identity || missed) {
           pending.delete(p);
           enqueue(pending, p, { identity, coverageStart: Number.isFinite(since) ? since : undefined });
@@ -134,10 +125,10 @@ export function mountFill(cfg: Config, jobs: Jobs, sizes: SizeStore, host: FillH
       for (const key of deniedNow) denied.add(key);
       known = next;
     }
-    if (!idle() || jobs.isStopping) return;
+    if (!jobs.idle || jobs.isStopping) return;
     const now = performance.now();
     const ready = (queue: Map<string, Candidate>) => {
-      for (const entry of queue) if (entry[1].readyAt <= now && canStart(entry[0])) return entry;
+      for (const entry of queue) if (entry[1].readyAt <= now) return entry;
     };
     const mount = ready(pending);
     const queue = mount ? pending : repairs;
@@ -145,9 +136,9 @@ export function mountFill(cfg: Config, jobs: Jobs, sizes: SizeStore, host: FillH
     if (!entry) return;
     const [p, candidate] = entry;
     queue.delete(p);
-    active.set(p, paths(p));
+    active = p;
     const result = host.start(p, (outcome) => {
-      active.delete(p);
+      active = undefined;
       if (queue.has(p) || (!candidate.scan.repair && (!known.has(p) || known.get(p) !== candidate.scan.identity))) {
         kick();
         return;
@@ -170,7 +161,7 @@ export function mountFill(cfg: Config, jobs: Jobs, sizes: SizeStore, host: FillH
       }
       kick();
     }, candidate.scan, candidate.run);
-    if (result !== "started") active.delete(p);
+    if (result !== "started") active = undefined;
   }
 
   jobs.onMountFillIdle = kick;
@@ -180,7 +171,7 @@ export function mountFill(cfg: Config, jobs: Jobs, sizes: SizeStore, host: FillH
       const key = repairKey(p, evidence);
       if ((exhausted.get(key) ?? 0) > now) continue;
       exhausted.delete(key);
-      if (repairs.has(p) || active.has(p) || isScanDenied(cfg.scanDeny, p)) continue;
+      if (repairs.has(p) || active === p || isScanDenied(cfg.scanDeny, p)) continue;
       if (repairs.size >= MAX_REPAIRS) break;
       enqueue(repairs, p, { repair: evidence });
     }

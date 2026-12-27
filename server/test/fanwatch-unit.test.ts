@@ -120,6 +120,12 @@ function neg(scenario: string) {
   return { lines: lines.filter((l) => !l.startsWith("#stats") && !l.startsWith("calls=")), opens: n("opens"), unresolved: n("unresolved"), calls: Number(lines.find((l) => l.startsWith("calls="))?.slice(6)) };
 }
 
+test("20,000 ESTALE and ENOENT events emit one aggregate and open each handle once", { skip }, () => {
+  assert.deepEqual(run("neg-burst"), [
+    "#stats events=20000 hits=19998 misses=2 opens=2 unresolved=20000 emitted=0",
+  ]);
+});
+
 test("helper mounts: a deleted folder ends the search at the first mount and is remembered: two events cost one system call, not one per mount and event", { skip }, () => {
   const r = neg("neg-gone"); // three mounts of the filesystem, a folder that is gone, two events in it
   assert.deepEqual(r.lines, []);

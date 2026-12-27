@@ -788,7 +788,7 @@ test("mount fill skips a bind whose source is denied", { timeout: 5000 }, async 
   assert.deepEqual(started, ["/backup"]);
 });
 
-test("two disjoint mount fill jobs run together while an overlapping mount waits", { timeout: 10000 }, async (t) => {
+test("mount fill serialises disjoint and overlapping walks", { timeout: 10000 }, async (t) => {
   const { dir, root, app, config } = setup();
   t.after(() => app.close());
   fs.mkdirSync(path.join(root, "a/child"), { recursive: true });
@@ -798,39 +798,66 @@ test("two disjoint mount fill jobs run together while an overlapping mount waits
     "2 1 8:2 / /a/child rw - ext4 /dev/child rw",
     "3 0 8:3 / /b rw - ext4 /dev/b rw",
   ].join("\n"));
-  const gate = deferred();
-  const concurrent = deferred();
-  const childDone = deferred();
-  const opened = new Set<string>();
-  const opendir = fs.promises.opendir.bind(fs.promises);
-  t.mock.method(fs.promises, "opendir", async (...args: Parameters<typeof opendir>) => {
-    const p = path.relative(root, String(args[0]));
-    opened.add(p);
-    if (p === "a" || p === "b") {
-      if (opened.size === 2) concurrent.resolve();
-      await gate.promise;
-    }
-    return opendir(...args);
-  });
+  const done = deferred();
+  const completed: string[] = [];
+  let active = 0, peak = 0;
   const host = (app.sizes as SizeStore & { groupScan: Parameters<typeof mountFill>[3] }).groupScan;
   const reload = mountFill(config, app.jobs, app.sizes, {
     ...host,
     start(p, end, scan, run) {
+      peak = Math.max(peak, ++active);
       return host.start(p, (outcome) => {
+        active--;
+        if (outcome === "done") completed.push(p);
         end(outcome);
-        if (p === "/a/child") childDone.resolve();
+        if (completed.length === 3) done.resolve();
       }, scan, run);
     },
   });
+  // Hold each directory open past the scheduler's yield so a second
+  // disjoint walk would overlap the first if it were allowed to start.
+  const opendir = fs.promises.opendir.bind(fs.promises);
+  t.mock.method(fs.promises, "opendir", async (...args: Parameters<typeof opendir>) => {
+    await new Promise(resolve => setTimeout(resolve, 75));
+    return opendir(...args);
+  });
   reload();
-  try {
-    await concurrent.promise;
-    assert.deepEqual([...opened].sort(), ["a", "b"]);
-  } finally {
-    gate.resolve();
-  }
-  await childDone.promise;
-  assert.ok(opened.has("a/child"));
+  await done.promise;
+  assert.equal(peak, 1);
+  assert.deepEqual(completed.sort(), ["/a", "/a/child", "/b"]);
+});
+
+test("only automatic walks sleep in proportion to work and exclude the pause from their budget", async t => {
+  const { dir, root, app, config } = setup();
+  t.after(() => app.close());
+  fs.mkdirSync(path.join(root, "tree"));
+  fs.writeFileSync(path.join(root, "tree/file"), "abc");
+  fs.writeFileSync(path.join(dir, "mountinfo"), "1 0 8:1 / / rw - ext4 /dev/data rw\n");
+  const policy = await fillMountPolicy(root, config.procMounts, "");
+  const store = new TestSizeStore(":memory:", { root, ttlMs: 60_000, maxEntries: 1000 });
+  let now = 0;
+  const waits: number[] = [];
+  t.mock.method(performance, "now", () => now);
+  const lstat = fs.promises.lstat.bind(fs.promises);
+  t.mock.method(fs.promises, "lstat", async (...args: Parameters<typeof lstat>) => {
+    if (String(args[0]).endsWith("/tree/file")) now += 12;
+    return lstat(...args);
+  });
+  const timer = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (fn: () => void, ms: number) => {
+    waits.push(ms);
+    now += ms;
+    return timer(fn, 0);
+  });
+  const result = await store.scanRead("/tree", undefined, true, undefined, undefined, undefined, {
+    policy, needed: async () => true, denied: () => false, skipCurrent: false, foregroundRunning: () => false,
+    run: { resume: { stamps: [] }, budgetMs: 20 },
+  });
+  assert.equal(result.res.bytes, 3);
+  assert.deepEqual(waits, [12 * 19]);
+  waits.length = 0;
+  assert.equal((await store.scan("/tree", undefined, true)).bytes, 3);
+  assert.deepEqual(waits, []);
 });
 
 test("watcher readiness reassesses a known mount filled before coverage began", { timeout: 10000 }, async (t) => {

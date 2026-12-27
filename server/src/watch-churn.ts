@@ -4,6 +4,7 @@
 const WINDOWS = [150, 1000, 5000, 15000, 30000];
 const SECOND = 1000;
 const HOT = 50;
+const TREE_MEMBERS = 64;
 type Rate = { start: number; events: number; last: number; level: number };
 type Entry = { first: number; due: number; tree: boolean; members?: Set<string>; collapsed?: boolean };
 const parent = (p: string) => p.slice(0, p.lastIndexOf("/"));
@@ -13,6 +14,8 @@ export class WatchChurn {
   private rates = new Map<string, Rate>();
   private hot = new Map<string, Rate>();
   readonly queue = new Map<string, Entry>();
+  // Lower bound updated in O(1) on insertion, recomputed when a timer fires.
+  nextAt = Infinity;
   private slowUntil = 0;
   // Keep the exact union while it fits, including deletions. Only an oversized
   // subtree needs a durable invalidation and a walk on its next read.
@@ -30,6 +33,7 @@ export class WatchChurn {
   }
 
   clear() {
+    this.nextAt = Infinity;
     this.members = 0;
     this.queue.clear();
     this.hot.clear();
@@ -64,7 +68,7 @@ export class WatchChurn {
 
   private include(entry: Entry, path: string) {
     if (!entry.members || entry.members.has(path)) return;
-    if (this.members >= this.capacity) {
+    if (entry.members.size >= TREE_MEMBERS || this.members >= this.capacity) {
       this.members -= entry.members.size;
       delete entry.members;
       return;
@@ -79,6 +83,7 @@ export class WatchChurn {
     const old = this.queue.get(p);
     if (old && (!tree || old.tree)) {
       old.due = old.first + window;
+      this.nextAt = Math.min(this.nextAt, old.due);
       if (collapsed) old.collapsed = true;
       if (old.tree && path !== undefined) this.include(old, path);
       return;
@@ -102,6 +107,7 @@ export class WatchChurn {
     }
     entry.due = entry.first + window;
     this.queue.set(p, entry);
+    this.nextAt = Math.min(this.nextAt, entry.due, tree && !collapsed ? now + SECOND : Infinity);
   }
 
   private heaviestRoot(exclude: string): string {
@@ -229,12 +235,17 @@ export class WatchChurn {
 
   take(now: number, force = false) {
     const trees: string[] = [], paths: string[] = [];
+    this.nextAt = Infinity;
     for (const [p, r] of this.hot) if (now < r.last || now - r.last >= SECOND) this.hot.delete(p);
     for (const [p, e] of this.queue) {
       // After a quiet second the storm has passed. Publish its final state
       // without waiting out the old maximum window. Capacity-collapsed trees
       // still wait out their backoff window so wide churn cannot flush every tick.
-      if (!force && now >= e.first && now < e.due && (!e.tree || e.collapsed || this.hot.has(p))) continue;
+      const hot = e.tree && !e.collapsed ? this.hot.get(p) : undefined;
+      if (!force && now >= e.first && now < e.due && (!e.tree || e.collapsed || hot)) {
+        this.nextAt = Math.min(this.nextAt, e.due, hot ? hot.last + SECOND : Infinity);
+        continue;
+      }
       this.queue.delete(p);
       if (e.members) {
         this.members -= e.members.size;
