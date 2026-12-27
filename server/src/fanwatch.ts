@@ -640,15 +640,21 @@ export class FanWatch {
     const own = (p: string | null) => !!p && !!this.o.ignorePath && this.o.ignorePath(p);
     if (kind === "R") {
       // a move from or to a place outside what is served (or a trash store) is a create or a delete as far as this agent shows
-      if (own(v) || own(old)) return void [v, old].forEach((p) => p && this.touch(p, dir, false));
+      if (own(v) || own(old)) {
+        for (const p of [v, old]) if (p && !own(p)) {
+          this.publish({ kind: p === v ? "create" : "delete", dir, path: p });
+          this.touch(p, dir, false);
+        }
+        return;
+      }
       if (v && old) this.publish({ kind: "move", dir, path: v, from: old });
       else if (v) this.publish({ kind: "create", dir, path: v });
       else if (old) this.publish({ kind: "delete", dir, path: old });
       for (const p of [v, old]) if (p) this.touch(p, dir, false);
       return;
     }
-    if (!v) return;
-    if (!own(v)) this.publish({ kind: KIND_OF[kind as keyof typeof KIND_OF], dir, path: v });
+    if (!v || own(v)) return;
+    this.publish({ kind: KIND_OF[kind as keyof typeof KIND_OF], dir, path: v });
     this.touch(v, dir, kind === "M");
   }
 
