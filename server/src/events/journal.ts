@@ -1,12 +1,14 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
+import { promisify } from "node:util";
+import { constants, createGunzip, gzip, gunzip } from "node:zlib";
 import { randomBytes } from "node:crypto";
 import { formatCursor } from "./cursor.ts";
 
 /**
  * The event journal of one agent: a bounded, append-only record of the encoded event lines, so a subscriber that was away can read what it
- * missed. Lines are kept as they were sent (JSON, one per line, the cursor first), in segment files `seg-<first seq>.jsonl` next to a `meta.json` that
+ * missed. Lines are kept as they were sent (JSON, one per line, the cursor first), in plain or gzip segment files `seg-<first seq>.jsonl[.gz]` next to a `meta.json` that
  * holds the epoch. Whole segments are removed from the old end when the journal is older than `maxAgeMs` or larger than `maxBytes`.
  * The last events are also kept in memory (the ring), so a client that is close behind reads no file.
  *
@@ -52,9 +54,14 @@ interface Segment {
   /** time of the segment's first event (0 = not known) */
   firstTime: number;
   file: string;
+  /** Each flush appends one gzip member. Keep the logical byte budget
+   * and the physical offset of the last member for a bounded restart. */
+  gzip?: { stored: number; tail: number };
 }
 
-const SEG = /^seg-(\d{15})\.jsonl$/;
+const SEG = /^seg-(\d{15})\.jsonl(\.gz)?$/;
+const compress = promisify(gzip);
+const decompress = promisify(gunzip);
 const segName = (first: number) => `seg-${String(first).padStart(15, "0")}.jsonl`;
 const DEFAULT_MAX_BYTES = 256 * 1024 ** 2;
 /** The journal's files are read and written through the page cache, which the memory cgroup of the pod is charged for: it may hold at most this share of the limit. */
@@ -198,11 +205,21 @@ export class Journal {
       await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
       const names = (await fsp.readdir(dir)).filter((n) => SEG.test(n)).sort();
       let epoch = "";
+      let packed: Record<string, { stored: number; tail: number; bytes: number; firstTime: number }> | undefined;
+      let head: number | undefined;
       let clean = false;
       this.coveredUntil = 0;
       try {
-        const m = JSON.parse(await fsp.readFile(path.join(dir, "meta.json"), "utf8")) as { epoch?: unknown; node?: unknown; clean?: unknown; covered?: unknown };
-        if (typeof m.epoch === "string" && /^[0-9a-z]{1,16}$/.test(m.epoch) && m.node === this.o.node) epoch = m.epoch;
+        const m = JSON.parse(await fsp.readFile(path.join(dir, "meta.json"), "utf8"));
+        // On downgrade a plain writer must reset, never reuse a cursor
+        // for an event held only in a compressed segment.
+        const id = m.gzipEpoch ?? m.epoch;
+        if (typeof id === "string" && /^[0-9a-z]{1,16}$/.test(id) && m.node === this.o.node) epoch = id;
+        if (m.gzipEpoch) {
+          packed = m.packed;
+          head = m.head;
+          if (!packed || typeof packed !== "object" || !Number.isSafeInteger(head)) epoch = "";
+        }
         clean = m.clean === true;
         if (!clean) this.uncleanOpens++;
         this.coveredUntil = typeof m.covered === "number" ? m.covered : 0;
@@ -210,22 +227,42 @@ export class Journal {
         /* no meta, or damaged: a new epoch below */
       }
       const segs: Segment[] = [];
+      let compressed = 0;
       for (const n of names) {
         const file = path.join(dir, n);
+        if (n.endsWith(".gz") && !packed) {
+          // Orphan from a crash or a downgrade to a plain writer.
+          await fsp.rm(file, { force: true });
+          continue;
+        }
         const st = await fsp.stat(file);
-        segs.push({ first: Number(SEG.exec(n)![1]), last: Number(SEG.exec(n)![1]) - 1, bytes: st.size, lastTime: st.mtimeMs, firstTime: 0, file });
+        const first = Number(SEG.exec(n)![1]);
+        const s: Segment = { first, last: first - 1, bytes: st.size, lastTime: st.mtimeMs, firstTime: 0, file };
+        if (n.endsWith(".gz")) {
+          compressed++;
+          const g = packed?.[n];
+          if (!g || g.stored !== st.size || !Number.isSafeInteger(g.tail) || g.tail < 0 || g.tail >= g.stored ||
+              !Number.isSafeInteger(g.bytes) || g.bytes <= 0 || !Number.isFinite(g.firstTime)) epoch = "";
+          else {
+            s.gzip = { stored: g.stored, tail: g.tail };
+            s.bytes = g.bytes;
+            s.firstTime = g.firstTime;
+          }
+        }
+        segs.push(s);
       }
       // the tail of the newest segment tells where the sequence continues; a half-written last line is cut off
       const lastSeg = segs.at(-1);
       let ok = !!epoch && clean && segs.length > 0;
-      if (ok && lastSeg) ok = await this.scanTail(lastSeg);
+      if (packed && Object.keys(packed).length !== compressed) ok = false;
+      if (ok && lastSeg) ok = await this.scanTail(lastSeg) && (head === undefined || head === lastSeg.last);
       if (ok) {
         for (let i = 0; i < segs.length - 1; i++) segs[i]!.last = segs[i + 1]!.first - 1;
         this.segs = segs.filter((s) => s.last >= s.first - 1);
         this.seq = lastSeg!.last;
         this.epoch = epoch;
         const first = this.segs[0];
-        if (first) first.firstTime = await this.firstTimeOf(first);
+        if (first && !first.gzip) first.firstTime = await this.firstTimeOf(first);
       } else {
         // not stopped cleanly, lost or damaged: nothing on disk is trusted, the epoch changes, and old cursors get a reset
         for (const s of segs) await fsp.rm(s.file, { force: true });
@@ -251,7 +288,11 @@ export class Journal {
     // (two containers of one volume may both be process 1: the name holds random bytes, not only the process number)
     const tmp = path.join(dir, `meta.json.${process.pid}.${randomBytes(6).toString("hex")}`);
     try {
-      await fsp.writeFile(tmp, JSON.stringify({ epoch: this.epoch, node: this.o.node, clean, covered: this.o.now() }), { mode: 0o600 });
+      const id = clean && this.segs.some(s => s.gzip)
+        ? { gzipEpoch: this.epoch, head: this.seq, packed: Object.fromEntries(this.segs.filter(s => s.gzip).map(s =>
+          [path.basename(s.file), { ...s.gzip, bytes: s.bytes, firstTime: s.firstTime }])) }
+        : { epoch: this.epoch };
+      await fsp.writeFile(tmp, JSON.stringify({ ...id, node: this.o.node, clean, covered: this.o.now() }), { mode: 0o600 });
       // (a release that started while the file was written: the lease is gone, so `meta.json` is not replaced, it belongs to the next writer)
       if (this.dropping) {
         await fsp.rm(tmp, { force: true });
@@ -277,12 +318,17 @@ export class Journal {
     try {
       const size = (await fh.stat()).size;
       if (size === 0) return false;
-      const len = Math.min(size, 128 * 1024);
-      const buf = Buffer.alloc(len);
+      const len = s.gzip ? size - s.gzip.tail : Math.min(size, 128 * 1024);
+      let buf: Buffer = Buffer.alloc(len);
       await fh.read(buf, 0, len, size - len);
+      if (s.gzip) {
+        try { buf = await decompress(buf, { maxOutputLength: s.bytes }); }
+        catch { return false; }
+        if (buf.at(-1) !== 0x0a) return false;
+      }
       const nl = buf.lastIndexOf(0x0a);
       if (nl < 0) return false;
-      if (nl !== len - 1) {
+      if (nl !== buf.length - 1) {
         await fh.truncate(size - len + nl + 1);
         s.bytes = size - len + nl + 1;
       }
@@ -386,27 +432,39 @@ export class Journal {
     this.pendingBytes = 0;
     const data = lines.length === 1 ? lines[0]! : Buffer.concat(lines);
     let cur = this.segs.at(-1);
+    // A small ready line must not keep the entire first busy segment plain.
+    // Compress batches large enough to fill a zlib chunk. Continue each
+    // compressed segment with complete members until rotation.
+    const pack = bytes >= constants.Z_DEFAULT_CHUNK;
     // Each step below checks `dropping` again: a `release()` can start while an earlier step waits on the disk, and after it started nothing may be
     // written (the lease is gone, the next writer owns the folder). A file handle that was opened meanwhile is closed again.
-    if (!this.fh && cur && cur.bytes < this.o.segmentBytes) {
+    if (!this.fh && cur && cur.bytes < this.o.segmentBytes && (!pack || cur.gzip)) {
       const fh = await fsp.open(cur.file, "a"); // (the first flush after open continues the last segment)
       if (this.dropping) return void (await fh.close().catch(() => {}));
       this.fh = fh;
     }
-    if (!cur || cur.bytes >= this.o.segmentBytes) {
+    if (!cur || cur.bytes >= this.o.segmentBytes || (pack && !cur.gzip)) {
       await this.fh?.close();
       this.fh = null;
       if (this.dropping) return;
-      const file = path.join(this.o.dir, segName(first));
+      const file = path.join(this.o.dir, segName(first) + (pack ? ".gz" : ""));
       const fh = await fsp.open(file, "a", 0o600);
       if (this.dropping) return void (await fh.close().catch(() => {}));
       this.fh = fh;
       cur = { first, last: first - 1, bytes: 0, lastTime, firstTime: 0, file };
+      if (pack) cur.gzip = { stored: 0, tail: 0 };
       this.segs.push(cur);
     }
     cur = this.segs.at(-1)!;
     if (this.dropping) return;
-    await this.fh!.write(data);
+    const out = cur.gzip ? await compress(data, { level: constants.Z_BEST_SPEED }) : data;
+    if (this.dropping) return;
+    const { bytesWritten } = await this.fh!.write(out);
+    if (bytesWritten !== out.length) throw new Error("short journal write");
+    if (cur.gzip) {
+      cur.gzip.tail = cur.gzip.stored;
+      cur.gzip.stored += bytesWritten;
+    }
     cur.bytes += bytes;
     cur.last = first + lines.length - 1;
     cur.lastTime = lastTime;
@@ -492,13 +550,11 @@ export class Journal {
       }
       try {
         let carry: Buffer = Buffer.alloc(0);
-        let pos = 0;
-        const buf = Buffer.alloc(READ_CHUNK);
-        for (;;) {
-          const { bytesRead } = await fh.read(buf, 0, buf.length, pos);
-          if (!bytesRead) break;
-          pos += bytesRead;
-          let chunk: Buffer = carry.length ? Buffer.concat([carry, buf.subarray(0, bytesRead)]) : Buffer.from(buf.subarray(0, bytesRead));
+        // Snapshot complete members only. Another append can be in flight.
+        const source = fh.createReadStream({ autoClose: false, highWaterMark: READ_CHUNK, end: (s.gzip?.stored ?? s.bytes) - 1 });
+        const stream = s.gzip ? source.compose(createGunzip({ chunkSize: READ_CHUNK })) : source;
+        for await (const data of stream) {
+          let chunk: Buffer = carry.length ? Buffer.concat([carry, data]) : data;
           const nl = chunk.lastIndexOf(0x0a);
           if (nl < 0) {
             carry = chunk;
@@ -525,6 +581,9 @@ export class Journal {
           if (end > start) yield chunk.subarray(start, end);
           if (stop) return;
         }
+        if (carry.length) throw new JournalGap("lost");
+      } catch {
+        throw new JournalGap("lost");
       } finally {
         await fh.close();
       }
