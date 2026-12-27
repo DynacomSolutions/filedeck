@@ -142,7 +142,13 @@ export function mapPath(root: string, hostPath: string): string | null {
   else if (hostPath === root) v = "/";
   else if (hostPath.startsWith(root + "/")) v = hostPath.slice(root.length);
   else return null;
-  return v.split("/").some(isReservedName) ? null : v;
+  // All reserved names start with a dot. Only materialise candidate
+  // components, including a final component without a trailing slash.
+  for (let i = v.indexOf("/."); i >= 0; i = v.indexOf("/.", i + 2)) {
+    const end = v.indexOf("/", i + 1);
+    if (isReservedName(v.slice(i + 1, end < 0 ? undefined : end))) return null;
+  }
+  return v;
 }
 
 /** Inverse of the helper's escaping: `\\` and `\xHH`. Lines are split on "\n" only, which the helper never leaves unescaped inside a path. */
@@ -672,8 +678,8 @@ export class FanWatch {
     const host = unescapeLine(tab >= 0 ? rest.slice(0, tab) : rest);
     const old = tab >= 0 ? mapPath(this.o.root, unescapeLine(rest.slice(tab + 1))) : null;
     const v = mapPath(this.o.root, host);
-    const own = (p: string | null) => !!p && !!this.o.ignorePath && this.o.ignorePath(p);
     if (kind === "R") {
+      const own = (p: string | null) => !!p && !!this.o.ignorePath && this.o.ignorePath(p);
       // a move from or to a place outside what is served (or a trash store) is a create or a delete as far as this agent shows
       if (own(v) || own(old)) {
         for (const p of [v, old]) if (p && !own(p)) {
@@ -688,7 +694,7 @@ export class FanWatch {
       for (const p of [v, old]) if (p) this.touch(p, dir, false);
       return;
     }
-    if (!v || own(v)) return;
+    if (!v || this.o.ignorePath?.(v)) return;
     this.publish({ kind: KIND_OF[kind as keyof typeof KIND_OF], dir, path: v });
     this.touch(v, dir, kind === "M");
   }

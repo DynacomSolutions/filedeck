@@ -43,6 +43,9 @@ test("mapPath: strips the root, refuses outside paths and trash stores", () => {
   assert.equal(mapPath("/host", "/elsewhere"), null);
   assert.equal(mapPath("/", "/data/a"), "/data/a");
   assert.equal(mapPath("/host", "/host/data/.filedeck-trash/x"), null);
+  assert.equal(mapPath("/", "/.hidden/.filedeck-work"), null);
+  assert.equal(mapPath("/", "/.filedeck-work-tmp/file"), null);
+  assert.equal(mapPath("/", "/.filedeck-trashcan/x"), "/.filedeck-trashcan/x");
   assert.equal(unescapeLine("/a\\x0ab\\\\c\\x0d"), "/a\nb\\c\r");
   assert.equal(unescapeLine("/a\\\\x0d"), "/a\\x0d");
 });
