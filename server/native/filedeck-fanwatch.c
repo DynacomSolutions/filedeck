@@ -420,7 +420,7 @@ static void cache_init(size_t entries) {
 static struct cent *cache_set(uint64_t h) { return cache + (size_t)(h % cache_sets) * WAYS; }
 
 /*
- * An entry whose path is "" says "no mount shows this folder": it is gone (its handle never names another folder), or every given mount was
+ * A matching entry with a NULL path returns "" and says "no mount shows this folder": it is gone (its handle never names another folder), or every given mount was
  * asked and none shows it. Without it each later event in that folder would ask every mount again (a tree removed with 40 binds: about
  * 120 system calls per event). It is dropped with the rest of the cache when a folder is renamed, and a change of the mounts restarts the helper.
  */
@@ -431,7 +431,7 @@ static const char *cache_lookup(const unsigned char *key, size_t klen) {
 	for (int i = 0; i < WAYS; i++)
 		if (s[i].gen == cache_gen && s[i].h == h && s[i].klen == klen && !memcmp(s[i].key, key, klen)) {
 			s[i].tick = ++cache_tick;
-			return s[i].path;
+			return s[i].path ? s[i].path : "";
 		}
 	return NULL;
 }
@@ -455,8 +455,10 @@ static void cache_put(const unsigned char *key, size_t klen, const char *path) {
 		for (int i = 1; i < WAYS; i++)
 			if ((int)(s[i].tick - v->tick) < 0) v = &s[i]; /* the least recently used */
 	}
-	char *copy = strdup(path);
-	if (!copy) return;
+	/* A matching slot with a NULL path is a negative hit. Deleted
+	 * handles need no per-entry string allocation, even on a cold miss. */
+	char *copy = *path ? strdup(path) : NULL;
+	if (*path && !copy) return;
 	free(v->path);
 	v->path = copy;
 	v->h = h;

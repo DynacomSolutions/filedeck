@@ -20,6 +20,7 @@ static unsigned long long fake_opens;
 static int fake_open_by_handle_at(int mfd, struct file_handle *fh, int flags) {
 	(void)mfd;
 	fake_opens++;
+	if (fh->handle_bytes == 8 && !memcmp(fh->f_handle, "DIRHLOST", 8)) return errno = ENOENT, -1;
 	if (fh->handle_bytes == 8 && !memcmp(fh->f_handle, "DIRHGONE", 8)) return errno = ESTALE, -1;
 	if (fh->handle_bytes == 8 && !memcmp(fh->f_handle, "DIRHOUTS", 8)) return open("/", flags | O_PATH);
 	return errno = EBADF, -1;
@@ -40,7 +41,7 @@ struct R {
 
 static const unsigned char DIRH[8] = "DIRHANDL";
 static const unsigned char DIRH2[8] = "DIRHAND2";
-static const unsigned char *const HANDLES[] = {DIRH, DIRH2, (const unsigned char *)"DIRHGONE", (const unsigned char *)"DIRHOUTS", (const unsigned char *)"DIRHNEWH"};
+static const unsigned char *const HANDLES[] = {DIRH, DIRH2, (const unsigned char *)"DIRHGONE", (const unsigned char *)"DIRHOUTS", (const unsigned char *)"DIRHNEWH", (const unsigned char *)"DIRHLOST"};
 static int fsid[2] = {1, 2};
 
 static void prime_h(const char *path, const unsigned char *handle) {
@@ -147,6 +148,14 @@ int main(int argc, char **argv) {
 		ev1(FAN_CREATE, "b");
 		thr_flush(now_ms(), 1);
 		stats_emit();
+	} else if (!strcmp(sc, "neg-burst")) {
+		struct R r = {FAN_EVENT_INFO_TYPE_DFID_NAME, "temp", 8, 8, 0, 2};
+		for (int i = 0; i < 20000; i++) {
+			r.alt = i % 2 ? 2 : 5;
+			feed(FAN_CLOSE_WRITE, 1, &r);
+		}
+		stats_emit();
+		stats_emit(); /* unchanged counters must stay silent */
 	} else if (!strcmp(sc, "overflow")) {
 		ev1(FAN_CREATE, "a"); /* a hit */
 		struct fanotify_event_metadata ov = {0};
