@@ -184,11 +184,9 @@ async function serve(bus: EventBus, sock: net.Socket): Promise<void> {
       const batch = await sub.next();
       if (!batch) break;
       if (sock.destroyed) break;
-      sock.cork();
-      let ok = true;
-      for (const b of batch) ok = sock.write(b);
-      sock.uncork();
-      if (!ok) await waitForDrain(sock);
+      // The subscriber has already bounded this batch by bytes. Issue a
+      // single write and honour backpressure before taking the next batch.
+      if (!sock.write(batch.length === 1 ? batch[0]! : Buffer.concat(batch))) await waitForDrain(sock);
     }
   } finally {
     sub.close();

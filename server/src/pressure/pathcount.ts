@@ -1,9 +1,11 @@
+import { MountIndex } from "./mount-index.ts";
+
 /**
  * Counts change events per top folder: the first `depth` parts of the path under the mount that holds it. It is a hot path (one call per event
  * while somebody reads the pressure), so it does string work only and keeps at most `max` folders per interval.
  */
 export class PathCounter {
-  private mounts: string[] = [];
+  private mounts = new MountIndex<string>();
   private counts = new Map<string, number>();
   private other = 0;
 
@@ -11,33 +13,21 @@ export class PathCounter {
 
   /** mount points of the machine (virtual paths); the longest match wins */
   setMounts(points: string[]): void {
-    this.mounts = [...new Set(points)].sort((a, b) => b.length - a.length);
+    this.mounts = new MountIndex();
+    for (const point of points) this.mounts.add(point, point);
   }
 
   /** The top folder of a path, or undefined when no mount holds it. */
   topFolder(p: string): { mount: string; folder: string } | undefined {
-    for (const m of this.mounts) {
-      let rest: string;
-      if (m === "/") rest = p;
-      else if (p === m) rest = "";
-      else if (p.startsWith(m + "/")) rest = p.slice(m.length);
-      else continue;
-      let end = 0;
-      let parts = 0;
-      while (parts < this.depth) {
-        const next = rest.indexOf("/", end + 1);
-        parts++;
-        if (next < 0) {
-          // the entry itself is the last part: its folder is the one above it
-          end = Math.max(0, rest.lastIndexOf("/"));
-          break;
-        }
-        end = next;
-      }
-      const folder = (m === "/" ? "" : m) + rest.slice(0, end);
-      return { mount: m, folder: folder || "/" };
+    const mount = this.mounts.find(p);
+    if (!mount) return;
+    let end = mount === "/" ? 0 : mount.length;
+    for (let i = 0; i < this.depth; i++) {
+      const next = p.indexOf("/", end + 1);
+      if (next < 0) break; // the last part is the entry itself
+      end = next;
     }
-    return undefined;
+    return { mount, folder: p.slice(0, end) || "/" };
   }
 
   add(p: string | undefined): void {

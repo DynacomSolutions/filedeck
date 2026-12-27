@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { Deadline } from "../deadline.ts";
+import { MountIndex } from "../pressure/mount-index.ts";
 import { networkKind, parseMounts, readMountTable } from "../mounts.ts";
 import type { Matchable, NewEvent } from "./types.ts";
 
@@ -135,6 +136,7 @@ const RING_STEP_MS = 60_000;
 export class PressureWatcher {
   private readonly o: PressureWatcherOptions & { minGapMs: number; mountsMs: number; now: () => number };
   private fsList: Fs[] = [];
+  private mounts = new MountIndex<Fs>();
   private mountsAt = 0;
   private loading?: Promise<void>;
   private off?: () => void;
@@ -144,7 +146,7 @@ export class PressureWatcher {
 
   constructor(o: PressureWatcherOptions) {
     this.o = { minGapMs: 10_000, mountsMs: 60_000, now: Date.now, ...o };
-    // The listener is cheap: a longest-prefix lookup in a short list. It starts nothing while the list is empty.
+    // The listener looks up only the components of the changed path. It starts nothing while the list is empty.
     this.off = o.bus.listen((e) => this.event(e));
   }
 
@@ -179,6 +181,8 @@ export class PressureWatcher {
       }
       for (const f of old.values()) if (![...byDev.values()].includes(f)) f.trail.clear();
       this.fsList = [...byDev.values()].sort((a, b) => b.path.length - a.path.length);
+      this.mounts = new MountIndex();
+      for (const f of this.fsList) this.mounts.add(f.path, f);
       // the thresholds of a filesystem: the first configured path that lies on it, else the default
       for (const f of this.fsList) {
         const c = this.o.config.filesystems.find((x) => this.find(x.path) === f);
@@ -195,8 +199,7 @@ export class PressureWatcher {
   }
 
   private find(p: string): Fs | undefined {
-    for (const f of this.fsList) if (f.path === "/" || p === f.path || p.startsWith(f.path + "/")) return f;
-    return undefined;
+    return this.mounts.find(p);
   }
 
   private event(e: Matchable): void {

@@ -189,6 +189,17 @@ test("path counter: the top folder is the first parts under the longest mount; c
   assert.equal(c.take().folders.size, 0, "take empties the counter");
 });
 
+test("path counter chooses nested mounts by component and replaces the index on refresh", () => {
+  const c = new PathCounter(1);
+  c.setMounts(["/var/lib/run", "/", "/var", "/var/lib/run/深", "/var/lib/run"]);
+  assert.deepEqual(c.topFolder("/var/lib/run/深/a/file"), { mount: "/var/lib/run/深", folder: "/var/lib/run/深/a" });
+  assert.deepEqual(c.topFolder("/var/lib/run"), { mount: "/var/lib/run", folder: "/var/lib/run" });
+  assert.deepEqual(c.topFolder("/var/lib/runner/file"), { mount: "/var", folder: "/var/lib" });
+  c.setMounts(["/var/lib"]);
+  assert.deepEqual(c.topFolder("/var/lib/run/深/a/file"), { mount: "/var/lib", folder: "/var/lib/run" });
+  assert.equal(c.topFolder("/var/lib2/file"), undefined);
+});
+
 test("iotrace helper lookup: an explicit value is used as given, off disables it, else installed or built", () => {
   const dir = path.join(tmp, "native");
   fs.mkdirSync(dir, { recursive: true });

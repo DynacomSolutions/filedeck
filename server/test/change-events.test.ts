@@ -861,3 +861,52 @@ test("bus: when the journal is lost while a new reader replays it, `reset` comes
   assert.deepEqual(got.map((x) => x.kind), ["reset", "ready"]);
   assert.match(String(got[0]!.reason), /lost/);
 });
+
+test("journal: stopping a gzip segment replay early leaves no unhandled stream error", async () => {
+  const dir = tmp();
+  const j = new Journal({ dir, node: "n1", ringEvents: 10, flushMs: 5 });
+  await j.open();
+  for (let k = 0; k < 6; k++) {
+    mk(j, (n) => 1000 + n, 400);
+    await j.flush();
+  }
+  const gz = fs.readdirSync(dir).filter((f) => f.endsWith(".jsonl.gz"));
+  assert.ok(gz.length > 0, "expected compressed gzip journal segment");
+  // 1) Stop mid-segment via upTo < head
+  const partial = await readAll(j, 0, j.head - 100);
+  assert.equal(partial.length, j.head - 100);
+  // 2) Break early during async iteration (client disconnect)
+  let chunks = 0;
+  for await (const c of j.read(0, j.head)) {
+    chunks += c.length;
+    break;
+  }
+  assert.ok(chunks > 0);
+  await new Promise((r) => setTimeout(r, 50));
+  await j.close();
+});
+
+test("journal: a gzip segment with a zeroed trailing member throws JournalGap(lost)", async () => {
+  const dir = tmp();
+  const j = new Journal({ dir, node: "n1", ringEvents: 10, flushMs: 5 });
+  await j.open();
+  mk(j, (n) => 1000 + n, 500);
+  await j.flush();
+  const gzName = fs.readdirSync(dir).find((f) => f.endsWith(".jsonl.gz"));
+  assert.ok(gzName, "expected compressed gzip journal segment");
+  const gzPath = path.join(dir, gzName);
+  const firstMemberEnd = fs.statSync(gzPath).size;
+  mk(j, (n) => 1000 + n, 500);
+  await j.flush();
+  const totalBytes = fs.statSync(gzPath).size;
+  assert.ok(totalBytes > firstMemberEnd, "expected second gzip member appended");
+  // Zero out the second member so gunzip stops cleanly after the first member.
+  const buf = fs.readFileSync(gzPath);
+  buf.fill(0, firstMemberEnd);
+  fs.writeFileSync(gzPath, buf);
+  await assert.rejects(
+    readAll(j, 0, j.head),
+    (e: unknown) => e instanceof JournalGap && e.why === "lost",
+  );
+  await j.close();
+});

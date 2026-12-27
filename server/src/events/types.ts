@@ -83,8 +83,13 @@ export function pingLine(node: string): Buffer {
 }
 
 export function encodeEvent(ev: ChangeEvent): Buffer {
+  return encodeLine(ev, ev.cursor, ev.node);
+}
+
+/** Encode a newly stamped event without first copying all its fields to add the cursor. */
+export function encodeLine(ev: NewEvent & { time: number; labels?: Matchable["labels"]; fromLabels?: Matchable["fromLabels"] }, cursor: string, node: string): Buffer {
   // fixed field order, the cursor first: the journal finds a line's cursor without parsing it (see journal.ts)
-  const o: Record<string, unknown> = { cursor: ev.cursor, time: ev.time, node: ev.node, kind: ev.kind, dir: ev.dir };
+  const o: Record<string, unknown> = { cursor, time: ev.time, node, kind: ev.kind, dir: !!ev.dir };
   if (ev.path !== undefined) o.path = ev.path;
   if (ev.from !== undefined) o.from = ev.from;
   if (ev.labels) o.labels = ev.labels;

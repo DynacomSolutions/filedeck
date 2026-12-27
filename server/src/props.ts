@@ -517,7 +517,7 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
           await sizes.whenWriter(signal);
           const aliases = await scanAliases(cfg.root, cfg.procMounts);
           if (origin === "ui" || origin === "cli") yieldFill(virtual, !!fresh, aliases);
-          const lockPromise = sizes.lock(virtual, signal, false, { nest: true, aliases: aliases(virtual) });
+          const lockPromise = sizes.lock(virtual, signal, false, { nest: true, aliases: aliases(virtual), automatic: !!fill });
           // The place in sizes.lock is now reserved synchronously; release the creation-order gate for the next scan.
           doneTurn();
           release = await lockPromise;

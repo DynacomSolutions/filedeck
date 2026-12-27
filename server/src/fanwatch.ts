@@ -93,6 +93,7 @@ export interface TakeOptions {
   modifyMs: number;
   settleMs: number;
   adaptive?: boolean;
+  recoveryOnly?: boolean;
   commitMs?: number;
   dirtyMax?: number;
   wakeAt?(at: number): void;
@@ -103,6 +104,7 @@ export interface ChangeSink {
   applyChanged(virtual: string, ctl?: undefined, opts?: { wait?: boolean }): Promise<boolean | void>;
   applyBatch?(paths: string[], stopping: () => boolean): Promise<{ done: Set<string>; busy: Set<string> }>;
   watchBlocker?(paths?: string[]): Promise<void> | undefined;
+  recoveringUnderFill?(): boolean;
   markTrees?(roots: string[]): Promise<boolean>;
   markStale(virtual: string): void;
   /** keep changed folders on disk: false when that is not possible (the watcher then keeps them in memory) */
@@ -140,7 +142,13 @@ export function mapPath(root: string, hostPath: string): string | null {
   else if (hostPath === root) v = "/";
   else if (hostPath.startsWith(root + "/")) v = hostPath.slice(root.length);
   else return null;
-  return v.split("/").some(isReservedName) ? null : v;
+  // All reserved names start with a dot. Only materialise candidate
+  // components, including a final component without a trailing slash.
+  for (let i = v.indexOf("/."); i >= 0; i = v.indexOf("/.", i + 2)) {
+    const end = v.indexOf("/", i + 1);
+    if (isReservedName(v.slice(i + 1, end < 0 ? undefined : end))) return null;
+  }
+  return v;
 }
 
 /** Inverse of the helper's escaping: `\\` and `\xHH`. Lines are split on "\n" only, which the helper never leaves unescaped inside a path. */
@@ -670,8 +678,8 @@ export class FanWatch {
     const host = unescapeLine(tab >= 0 ? rest.slice(0, tab) : rest);
     const old = tab >= 0 ? mapPath(this.o.root, unescapeLine(rest.slice(tab + 1))) : null;
     const v = mapPath(this.o.root, host);
-    const own = (p: string | null) => !!p && !!this.o.ignorePath && this.o.ignorePath(p);
     if (kind === "R") {
+      const own = (p: string | null) => !!p && !!this.o.ignorePath && this.o.ignorePath(p);
       // a move from or to a place outside what is served (or a trash store) is a create or a delete as far as this agent shows
       if (own(v) || own(old)) {
         for (const p of [v, old]) if (p && !own(p)) {
@@ -686,7 +694,7 @@ export class FanWatch {
       for (const p of [v, old]) if (p) this.touch(p, dir, false);
       return;
     }
-    if (!v || own(v)) return;
+    if (!v || this.o.ignorePath?.(v)) return;
     this.publish({ kind: KIND_OF[kind as keyof typeof KIND_OF], dir, path: v });
     this.touch(v, dir, kind === "M");
   }
@@ -825,7 +833,9 @@ export class FanWatch {
     if (this.committing) return;
     const now = Date.now();
     let at = this.churn.nextAt;
-    if (!this.blocked) {
+    if (this.blocked && this.store.recoveringUnderFill?.() && !this.draining && this.store.isWriter !== false) {
+      at = Math.min(at, this.firstTake ? now : this.nextTakeAt);
+    } else if (!this.blocked) {
       if (this.store.isWriter === false) at = Math.min(at, now + SESSION_MS);
       else if (!this.draining) {
         if ((this.store.takeDue && this.firstTake) || this.retry.length) at = Math.min(at, now);
@@ -971,7 +981,8 @@ export class FanWatch {
 
   /** Nothing waits: no event is buffered, in flight or held, and the store has been read once since its last due time. */
   private idle(): boolean {
-    if (this.blocked && !this.buf.size && !this.churn.queue.size && !this.inflight) return true;
+    if (this.blocked && !this.buf.size && !this.churn.queue.size && !this.inflight)
+      return !this.store.recoveringUnderFill?.() || (!this.firstTake && this.nextTakeAt === Infinity);
     if (this.buf.size || this.churn.queue.size || this.mem.size || this.inflight || this.draining || this.taken.size > this.parked.size || this.flushing.size) return false;
     if (this.store.isWriter === false) return false; // a standby has nothing to apply, but it must take over rows when it gets the lease
     if (this.nextTakeAt !== Infinity) return false;
@@ -1046,7 +1057,10 @@ export class FanWatch {
     if (!paths.length || parked.size >= this.dirtyMax) this.blocked = holder;
     void holder.then(() => {
       if (this.parked !== parked || this.stopped || this.handingOver) return;
-      if (this.blocked === holder) this.blocked = undefined;
+      if (this.blocked === holder) {
+        this.blocked = undefined;
+        this.firstTake = true;
+      }
       for (const p of paths) parked.delete(p);
       this.retry.push(...paths);
       this.retries += paths.length;
@@ -1056,17 +1070,15 @@ export class FanWatch {
   }
 
   private async drain() {
-    if (this.draining || this.blocked) return;
+    if (this.draining) return;
     this.draining = true;
     try {
       while (!this.stopped && !this.handingOver && this.store.isWriter !== false) {
         const now = Date.now();
-        const blocker = this.store.watchBlocker?.();
-        if (blocker) {
-          this.park(blocker, []);
-          break;
-        }
-        let batch: string[] | null = this.retry.splice(0, DRAIN_BATCH);
+        const blocker = this.blocked ?? this.store.watchBlocker?.();
+        if (blocker && !this.blocked) this.park(blocker, []);
+        if (blocker && (!this.commitMs || !this.store.recoveringUnderFill?.())) break;
+        let batch: string[] | null = blocker ? [] : this.retry.splice(0, DRAIN_BATCH);
         const legacy = !this.commitMs || !this.store.applyBatch;
         const poll = legacy && (now <= this.activeUntil || this.lastTake <= this.activeUntil || now - this.lastTake >= this.modifyMs);
         if (!batch.length && this.store.takeDue && (this.firstTake || now >= this.nextTakeAt || poll)) {
@@ -1075,7 +1087,7 @@ export class FanWatch {
           this.lastTake = now;
           this.nextTakeAt = Infinity;
           batch = await this.store.takeDue(now, DRAIN_BATCH, {
-            modifyMs: this.modifyMs, settleMs: this.settleMs, adaptive: !!this.commitMs,
+            modifyMs: this.modifyMs, settleMs: this.settleMs, adaptive: !!this.commitMs, recoveryOnly: !!blocker,
             commitMs: this.commitMs, dirtyMax: this.dirtyMax, wakeAt: at => { this.nextTakeAt = at; },
           });
           // An inherited take also covers any change waiting for its first read.
@@ -1087,6 +1099,7 @@ export class FanWatch {
             batch = [];
           }
         }
+        if (blocker) break; // at most one recovery page, leave live changes parked
         if (!batch.length && this.mem.size) {
           for (const [p, at] of this.mem) {
             if (at <= now && !this.parked.has(p)) batch.push(p);

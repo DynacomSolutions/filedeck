@@ -3,7 +3,7 @@ import { formatCursor, parseCursor } from "./cursor.ts";
 import { Filter } from "./filter.ts";
 import { Journal, JournalGap, lineSeq, type JournalOptions } from "./journal.ts";
 import { LabelRules } from "./labels.ts";
-import { CONTROL_KINDS, encodeEvent, laggedLine, pingLine, type ChangeEvent, type Encoded, type Matchable, type NewEvent } from "./types.ts";
+import { CONTROL_KINDS, encodeEvent, laggedLine, pingLine, encodeLine, type Encoded, type Matchable, type NewEvent } from "./types.ts";
 
 /**
  * The agent's event bus: one in-process point where the watcher's events enter (`publish`), get a cursor, are encoded once, are kept in the
@@ -383,7 +383,7 @@ export class EventBus {
     const control = CONTROL_KINDS.has(ev.kind);
     const labels = ev.path !== undefined && !control ? this.labels.labels(ev.path) : undefined;
     const fromLabels = ev.from !== undefined ? this.labels.labels(ev.from) : undefined;
-    const s: Staged = { ...ev, time, ...(labels ? { labels } : {}), ...(fromLabels && fromLabels !== labels ? { fromLabels } : {}) };
+    const s: Staged = { ...ev, time, labels, fromLabels: fromLabels === labels ? undefined : fromLabels };
     if (this.listeners.size) {
       const m: Matchable = { kind: s.kind, dir: !!s.dir, path: s.path, from: s.from, labels: s.labels, fromLabels: s.fromLabels };
       for (const l of this.listeners) this.safely(() => l(m));
@@ -449,16 +449,19 @@ export class EventBus {
     this.releasing = this.journal.release().catch(() => {}).then(done);
   }
 
-  private commit(s: Staged): void {
+  private commit(ev: Staged): void {
     const { seq, cursor } = this.journal.next();
-    const ev: ChangeEvent = { ...s, cursor, time: s.time, node: this.node, dir: !!s.dir };
-    const line = encodeEvent(ev);
+    const line = encodeLine(ev, cursor, this.node);
     this.journal.write(seq, ev.time, line);
-    const enc: Encoded = { seq, time: ev.time, kind: ev.kind, dir: ev.dir, path: ev.path, from: ev.from, labels: ev.labels, fromLabels: ev.fromLabels, line };
     this.events[ev.kind] = (this.events[ev.kind] ?? 0) + 1;
     if (ev.kind === "overflow") this.overflows++;
     if (ev.kind === "reset") this.resets++;
     this.lastEventAt = ev.time;
+    if (!this.subs.size) {
+      this.lagMs *= 0.9;
+      return;
+    }
+    const enc: Encoded = { seq, time: ev.time, kind: ev.kind, dir: !!ev.dir, path: ev.path, from: ev.from, labels: ev.labels, fromLabels: ev.fromLabels, line };
     const t0 = performance.now();
     for (const sub of this.subs) sub.offer(enc);
     this.lagMs = Math.max(this.lagMs * 0.9, performance.now() - t0);

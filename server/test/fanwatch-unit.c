@@ -58,7 +58,7 @@ static void prime2(const char *path) { prime_h(path, DIRH2); }
 static void addm(const char *target, const char *root) {
 	struct fsrec *f = &fss[0];
 	f->m = realloc(f->m, (size_t)(f->nm + 1) * sizeof *f->m);
-	f->m[f->nm] = (struct mnt){strdup(target), strlen(target), strdup(root), strlen(root), 99, strdup(target), f->nm};
+	f->m[f->nm] = (struct mnt){strdup(target), strlen(target), strdup(root), strlen(root), 99, strdup(target), f->nm, 0, 0};
 	f->nm++;
 	qsort(f->m, (size_t)f->nm, sizeof *f->m, mnt_cmp);
 }

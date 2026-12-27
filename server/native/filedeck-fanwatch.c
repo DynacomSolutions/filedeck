@@ -108,11 +108,13 @@ struct mnt {
 	int fd;
 	char *arg; /* owned copy of the mount path: used to mark, remove, and name it in a message */
 	int id; /* mount id (name_to_handle_at, mountinfo field 1), -1 when unknown */
+	int bucket, next; /* root index, rebuilt after any change to this filesystem */
 };
 struct fsrec {
 	int fsid[2];
 	struct mnt *m; /* sorted: the root "/" first, then by the length of the root */
 	int nm;
+	int indexed;
 	int marked;
 };
 static struct fsrec fss[MAXFS];
@@ -244,13 +246,42 @@ static int mnt_cmp(const void *x, const void *y) {
 	return strcmp(a->target, b->target);
 }
 
+/* Index exact roots, using one bucket per mount. Build in reverse order so
+ * identical roots retain their target order. A hash only selects candidates:
+ * mnt_path still checks the entire root and its component boundary. */
+static uint64_t hash64(const void *p, size_t n, uint64_t h);
+static void index_roots(struct fsrec *f) {
+	for (int i = 0; i < f->nm; i++) f->m[i].bucket = -1;
+	for (int i = f->nm - 1; i >= 0; i--) {
+		struct mnt *m = &f->m[i];
+		int b = (int)(hash64(m->root, m->rlen, 0) % f->nm);
+		m->next = f->m[b].bucket;
+		f->m[b].bucket = i;
+	}
+	f->indexed = 1;
+}
+
 /* Report one entry under every mount of its filesystem that shows it. Nothing is reported when no mount does (counted as unresolved). */
 static int emit_vis(char kind, int isdir, const int *fsid, const char *rel) {
 	int fi = find_fs(fsid), n = 0;
 	char buf[PATH_MAX];
-	if (fi >= 0)
-		for (int i = 0; i < fss[fi].nm; i++)
-			if (mnt_path(&fss[fi].m[i], rel, buf, sizeof buf) == 0) { emit(kind, isdir, buf, NULL); n++; }
+	struct fsrec *f = fi >= 0 ? &fss[fi] : NULL;
+	if (f && f->nm == 1) {
+		if (mnt_path(f->m, rel, buf, sizeof buf) == 0) { emit(kind, isdir, buf, NULL); n++; }
+	} else if (f && f->nm > 1) {
+		if (!f->indexed) index_roots(f);
+		/* Visit "/" then each longer component prefix, in mnt_cmp order. */
+		uint64_t h = 0;
+		for (size_t len = 1; rel[len - 1]; len++) {
+			h = hash64(rel + len - 1, 1, h);
+			if (len > 1 && rel[len] && rel[len] != '/') continue;
+			for (int i = f->m[h % f->nm].bucket; i >= 0; i = f->m[i].next) {
+				if (f->m[i].rlen != len || mnt_path(&f->m[i], rel, buf, sizeof buf) != 0) continue;
+				emit(kind, isdir, buf, NULL);
+				n++;
+			}
+		}
+	}
 	if (!n) n_unresolved++;
 	return n;
 }
@@ -378,6 +409,7 @@ static int fs_add(struct fsrec *f, int fd, const char *arg, int id) {
 	m->fd = fd;
 	m->id = id;
 	f->nm++;
+	f->indexed = 0;
 	return 1;
 }
 
@@ -953,6 +985,7 @@ static void mount_remove_live(int fan, unsigned long long mask, const char *path
 				mnt_free(&f->m[j]);
 				for (int k = j + 1; k < f->nm; k++) f->m[k - 1] = f->m[k];
 				f->nm--;
+				f->indexed = 0;
 				removed = 1;
 			} else {
 				j++;

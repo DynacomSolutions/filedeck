@@ -620,3 +620,41 @@ test("automatic mount fill reuses clean coverage across handover, reads only dir
   assert.equal(afterGap.read, initial.read);
   assert.equal(afterGap.res.bytes, 13);
 });
+
+test("recovery after a fill reads a folder keeps a newer invalidation through commit", async () => {
+  const { proc, root, db } = world("recovery-under-fill");
+  const { fillMountPolicy, mountDevice } = await import("../src/mounts.ts");
+  fs.writeFileSync(path.join(root, "../mountinfo"), `1 0 ${mountDevice(BigInt(fs.statSync(root).dev))} / / rw - ext4 /dev/x rw\n`);
+  const policy = await fillMountPolicy(root, path.join(root, "../mounts"), "");
+  const a = proc("a");
+  await up(a);
+  const { store } = a;
+  const fill = () => store.scanRead("/", undefined, true, undefined, undefined, undefined, {
+    policy, needed: async () => true, denied: () => false, skipCurrent: false,
+    coverageStart: a.w.watchedSince(), foregroundRunning: () => false,
+  });
+  await fill();
+  assert.ok(await store.vouches("/a/x"));
+  assert.ok(await store.markDirty(["/a/x"]));
+  const refresh = policy.refresh.bind(policy);
+  let changed = false;
+  policy.refresh = async () => {
+    if (!changed && store.recoveringUnderFill()) {
+      changed = true;
+      fs.writeFileSync(path.join(root, "a/x/f"), "changed");
+      assert.ok(await store.notePending([{ path: "/a/x", dueAt: 1, modify: false }], 30_000));
+      assert.equal(await store.takeDue(Date.now(), 64, { adaptive: true, settleMs: 100, modifyMs: 30_000 }), null);
+    }
+    return refresh();
+  };
+  assert.equal((await fill()).res.bytes, 15);
+  assert.ok(changed);
+  assert.equal(rows(db, "SELECT path FROM pending").length, 0);
+  assert.equal(rows(db, "SELECT path FROM dirty WHERE path = '/a/x'").length, 1);
+  assert.equal(await store.vouches("/"), false);
+  assert.equal(await store.vouches("/a/x"), false);
+  assert.equal((await fill()).res.bytes, 17);
+  assert.ok(await store.vouches("/a/x"));
+  a.w.stop();
+  await store.close();
+});
