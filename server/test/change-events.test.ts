@@ -333,6 +333,25 @@ test("bus: a cursor of another epoch, or older than the journal, or from the fut
   await assert.rejects(b.subscribe(new Filter(), "other:" + epoch + ":3", "http"), (x: { status?: number }) => x.status === 400, "a cursor of another node");
 });
 
+test("bus: lag before an unread reset retains the original cursor until the reset drains", async () => {
+  const b = bus({ maxQueueBytes: 512 });
+  await b.whenServing();
+  b.publish(ev("create", "/before"));
+  for (const since of ["n1:previous:1", b.cursorOf(999)]) {
+    const sub = await b.subscribe(new Filter(), since, "socket");
+    b.publish(ev("create", "/" + "x".repeat(600)));
+    const [lag] = await take(sub, 1);
+    assert.equal(lag!.kind, "lagged");
+    assert.equal(lag!.cursor, since);
+    const retry = await b.subscribe(new Filter(), since, "socket");
+    assert.equal((await take(retry, 1))[0]!.kind, "reset");
+    assert.equal(retry.delivered, b.journal.head);
+    assert.equal(retry.resumeCursor, b.cursorOf(b.journal.head));
+    retry.close();
+    sub.close();
+  }
+});
+
 test("bus: a subscriber that does not read is ended with a lagged line and its last cursor, and never holds the others", async () => {
   const b = bus({ maxQueueBytes: 20_000 });
   const slow = await b.subscribe(new Filter(), undefined, "socket");
@@ -1020,20 +1039,23 @@ test("journal: transient flush failure followed by a queued succeeding flush thr
   const fh = (j as unknown as { fh: { write: (...a: unknown[]) => Promise<unknown> } }).fh;
   assert.ok(fh, "expected open segment file handle after first flush");
   const realWrite = fh.write.bind(fh);
-  let failedOnce = false;
-  fh.write = async (...args: unknown[]) => {
-    if (!failedOnce) {
-      failedOnce = true;
-      fh.write = realWrite;
-      throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
-    }
-    return realWrite(...args);
+  let entered!: () => void, release!: () => void;
+  const writing = new Promise<void>(resolve => { entered = resolve; });
+  const held = new Promise<void>(resolve => { release = resolve; });
+  fh.write = async () => {
+    fh.write = realWrite;
+    entered();
+    await held;
+    throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
   };
   mk(j, (n) => n, 4); // 5..8 (will fail)
   const flushA = j.flush();
+  await writing;
   mk(j, (n) => n, 4); // 9..12 (queued behind flushA, will succeed)
   const flushB = j.flush();
+  assert.notEqual(flushA, flushB);
   const reading = readAll(j, 0, 12);
+  release();
   await Promise.all([flushA, flushB]);
   await assert.rejects(reading, (e: unknown) => e instanceof JournalGap && e.why === "lost");
   assert.equal(j.persistent, false);

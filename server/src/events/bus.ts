@@ -60,6 +60,11 @@ export class Subscriber {
   state: "replay" | "live" | "closing" | "closed" = "live";
   /** the newest sequence number handed to the transport (or evaluated, for a ping): the point to resume from */
   delivered = 0;
+  private pendingReset?: { line: Buffer; head: number; resume: string };
+
+  get resumeCursor(): string | undefined {
+    return this.pendingReset?.resume ?? (this.delivered ? this.bus.cursorOf(this.delivered) : undefined);
+  }
   sent = 0;
 
   constructor(
@@ -109,7 +114,7 @@ export class Subscriber {
   /** The queue filled: drop it, say so, end the stream once that line is read. */
   private lag() {
     this.bus.droppedLagged++;
-    this.q = [laggedLine(this.bus.node, this.delivered ? this.bus.cursorOf(this.delivered) : undefined)];
+    this.q = [laggedLine(this.bus.node, this.resumeCursor)];
     this.qSeq = [0];
     this.qBytes = this.q[0]!.length;
     this.live = [];
@@ -150,7 +155,7 @@ export class Subscriber {
     try {
       const gap = this.bus.journal.check(since.epoch, since.seq);
       if (gap) {
-        this.queueReset(gap.why);
+        this.queueReset(gap.why, formatCursor(this.bus.node, since.epoch, since.seq));
         this.queueReady(head);
       } else {
         // the current state comes before the journal lines; its cursor is the point this subscriber starts from, so a client that stops after it loses nothing
@@ -197,7 +202,7 @@ export class Subscriber {
         this.qSeq.splice(at, 1);
         this.qBytes -= ready!.length;
       }
-      this.queueReset(e.why);
+      this.queueReset(e.why, this.bus.cursorOf(this.delivered));
       if (ready) this.queueReady(head);
     }
     if (this.state !== "replay") return;
@@ -226,13 +231,15 @@ export class Subscriber {
   }
 
   /** The cursor asked for cannot be continued from: one `reset` line (its cursor is the journal's head), then live events. */
-  private queueReset(why: string) {
+  private queueReset(why: string, resume: string) {
     const head = this.bus.journal.head;
     const line = Buffer.from(
       JSON.stringify({ cursor: this.bus.cursorOf(head), time: this.bus.now(), node: this.bus.node, kind: "reset", dir: false, scope: "node", reason: `cursor not usable (${why}): look at everything again` }) + "\n",
     );
     this.bus.resets++;
-    this.delivered = head;
+    // Until next() hands this line to the reader, a disconnect must repeat
+    // the reset, even when the request named an older epoch or a future seq.
+    this.pendingReset = { line, head, resume };
     this.enqueue(line, 0);
   }
 
@@ -245,6 +252,10 @@ export class Subscriber {
         this.q = [];
         this.qSeq = [];
         this.qBytes = 0;
+        if (this.pendingReset && batch.includes(this.pendingReset.line)) {
+          this.delivered = this.pendingReset.head;
+          this.pendingReset = undefined;
+        }
         for (const s of seqs) if (s > this.delivered) this.delivered = s;
         this.sent += batch.length;
         this.room?.();
@@ -490,7 +501,7 @@ export class EventBus {
    */
   private demote(why: string) {
     this.state = "demoting";
-    for (const s of [...this.subs]) s.endWith(laggedLine(this.node, s.delivered ? this.cursorOf(s.delivered) : undefined));
+    for (const s of [...this.subs]) s.endWith(laggedLine(this.node, s.resumeCursor));
     this.o.log?.(`event bus: ${why}`);
     const done = () => {
       if (this.state === "demoting") this.state = "staging";
