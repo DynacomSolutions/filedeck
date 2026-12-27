@@ -167,8 +167,10 @@ hub:
   replicas: 1
   # Eligible hostnames for a hub with two or more replicas. Reserve a spare node for rollouts.
   homeNodes: [hq, hq0, hq1]
+  # The Postgres hubs share one poll per interval. Match the 10 s agent status cache.
+  liveStateIntervalSeconds: 10
   store:
-    # Use SQLite until the server supports Postgres storage.
+    # SQLite keeps the latest live state in memory. Postgres shares it across replicas.
     type: sqlite
     postgres:
       # Use the runtime login URL for the writable pooler. Include sslmode=verify-full.

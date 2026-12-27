@@ -53,17 +53,19 @@ export function ownState(o: OwnStateOptions): (virtual: string) => boolean {
   const storeFile = new RegExp(`^(?:index|sizes|jobs)-${o.node.replace(/[^A-Za-z0-9_-]/g, "\\$&")}\\.db`);
   const spillFile = new RegExp(`^filedeck-(?:index|sizes|jobs)-${process.pid}-`);
   return (virtual) => {
-    const segs = virtual.split("/").filter(Boolean);
-    for (let i = 0; i < segs.length; i++) {
-      const seg = segs[i]!;
-      const prefix = "/" + segs.slice(0, i).join("/");
-      const upTo = "/" + segs.slice(0, i + 1).join("/");
-      if (journalName !== null && seg === journalName && o.journalDir && same(upTo, o.journalDir)) return true;
-      if (i === segs.length - 1) {
-        if (o.stateDir && storeFile.test(seg) && same(prefix === "/" ? "" : prefix, o.stateDir)) return true;
-        if (spillFile.test(seg) && same(prefix === "/" ? "" : prefix, o.tmpDir)) return true;
+    // Build a prefix only for a matching name. Joining every prefix twice made
+    // even unrelated changes cost quadratic time in the depth of the directory.
+    if (journalName && o.journalDir) {
+      const part = "/" + journalName;
+      for (let at = virtual.indexOf(part); at >= 0; at = virtual.indexOf(part, at + part.length)) {
+        const end = at + part.length;
+        if ((end === virtual.length || virtual[end] === "/") && same(virtual.slice(0, end), o.journalDir)) return true;
       }
     }
+    const slash = virtual.lastIndexOf("/");
+    const name = virtual.slice(slash + 1);
+    if (o.stateDir && storeFile.test(name) && same(virtual.slice(0, slash), o.stateDir)) return true;
+    if (spillFile.test(name) && same(virtual.slice(0, slash), o.tmpDir)) return true;
     return false;
   };
 }

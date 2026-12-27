@@ -179,6 +179,8 @@ spec:
           env:
             - name: FILEDECK_MODE
               value: hub
+            - name: FILEDECK_LIVE_STATE_INTERVAL_SECONDS
+              value: {{ .Values.hub.liveStateIntervalSeconds | quote }}
             {{- if $ha }}
             - name: FILEDECK_HUB_HA_DRAIN
               value: "1"

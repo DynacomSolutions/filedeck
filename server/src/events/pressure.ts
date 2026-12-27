@@ -311,6 +311,15 @@ export class PressureWatcher {
     return from ? Math.max(0, from.avail - avail) : 0;
   }
 
+  /** Already measured levels for the hub. This must never start statfs or emit events. */
+  get latest(): Omit<FsState, "thresholds">[] {
+    return this.fsList.flatMap(({ state }) => {
+      if (!state) return [];
+      const { thresholds, ...sample } = state;
+      return [sample];
+    });
+  }
+
   /** The level of every local filesystem now (one `statfs` each). This is the demand of `GET /api/v1/pressure`. */
   async current(): Promise<FsState[]> {
     await this.loadMounts();

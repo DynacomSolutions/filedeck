@@ -21,6 +21,8 @@ import { Deadline } from "./deadline.ts";
 import { agentAuth, agentUser } from "./agent-auth.ts";
 import { USER_HEADER, canReadWholeNode, type UserClaim } from "./auth/identity.ts";
 import { DISK_ACCESS_HEADER, MOUNT_SAMPLE_HEADER } from "./disk-history-types.ts";
+import { LIVE_SAMPLE_PATH } from "./node-status-types.ts";
+import type { LiveSnapshot } from "./hub-store/live-state.ts";
 import { sandboxInfo, sandboxSummary } from "./sandbox.ts";
 import { audit, trustProxies, type AuditSink } from "./audit.ts";
 import { requestGuard } from "./request-guard.ts";
@@ -337,6 +339,21 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
     ? new MacWatch(sizes, { root, procMounts: cfg.procMounts, bus, onMountChange: cfg.mountFill ? fillMounts : undefined, onReady: fillMounts, kubeletPodsDir: cfg.kubeletPodsDir })
     : new FanWatch(sizes, { onReady: () => { fillMounts(); void fillStale(); }, onMountChange: fillMounts, helper: cfg.fanwatch, root, procMounts: cfg.procMounts, kubeletPodsDir: cfg.kubeletPodsDir, handoverMs: cfg.handoverMs, commitMs: cfg.sizeCommitMs, exclude: cfg.sizeExclude, dirtyMax: cfg.sizeDirtyMax, bus, ignorePath: ownState({ node: cfg.node, root, journalDir, stateDir: cfg.indexDir, tmpDir: os.tmpdir() }) });
   const readNodeStatus = registerNodeStatus(app, cfg, sizes, fan, bus);
+  app.get(LIVE_SAMPLE_PATH, async (c) => {
+    if (c.req.header(MOUNT_SAMPLE_HEADER) !== "1" || c.req.header(USER_HEADER) !== undefined) return c.notFound();
+    const status = await readNodeStatus();
+    const list = jobs.list();
+    const snapshot: LiveSnapshot = {
+      status,
+      sizes: await sizes.liveSummary(status.roots.map((root) => root.path)),
+      jobs: {
+        running: list.filter((job) => job.state === "running").length,
+        queued: list.filter((job) => job.state === "queued").length,
+      },
+      pressure: { io: null, filesystems: fsPressure?.latest ?? [] },
+    };
+    return c.json(snapshot, 200, { "cache-control": "no-store" });
+  });
   // Who holds what, live (eBPF, docs/holders.md). Off unless the chart sets FILEDECK_HOLDERS; where the kernel or the permissions refuse it, it says so in its answers.
   const holders = new Holders({ helper: cfg.holders, root, ringMb: cfg.holdersRingMb });
   registerHolderRoutes(app, cfg, holders);

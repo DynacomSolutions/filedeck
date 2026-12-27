@@ -90,6 +90,8 @@ const RETRY_MS = 1000;
 export interface ChangeSink {
   /** false when `wait` is false and an overlapping walk holds or waits for the lock: nothing was applied, the caller tries the folder again later */
   applyChanged(virtual: string, ctl?: undefined, opts?: { wait?: boolean }): Promise<boolean | void>;
+  /** Return only the folders reconciled by the batch. The rest use the ordinary path. */
+  applyBatch?(paths: string[], stopping: () => boolean): Promise<Set<string>>;
   markStale(virtual: string): void;
   /** keep changed folders on disk: false when that is not possible (the watcher then keeps them in memory) */
   notePending?(items: { path: string; dueAt: number; modify: boolean }[], modifyMs: number): Promise<boolean>;
@@ -209,16 +211,7 @@ export class FanWatch {
     this.modifyMs = o.modifyMs ?? 30_000;
     this.commitMs = Math.max(0, o.commitMs ?? 0);
     this.dirtyMax = Math.max(16, o.dirtyMax ?? 2000);
-    const rawExcluded = sizeExcluder(o.exclude ?? []);
-    const excludedCache = new Map<string, boolean>();
-    this.excluded = (virtual: string) => {
-      const hit = excludedCache.get(virtual);
-      if (hit !== undefined) return hit;
-      const res = rawExcluded(virtual);
-      if (excludedCache.size >= 4096) excludedCache.clear();
-      excludedCache.set(virtual, res);
-      return res;
-    };
+    this.excluded = sizeExcluder(o.exclude ?? []); // already memoised
   }
 
   private warn(msg: string) {
@@ -772,14 +765,18 @@ export class FanWatch {
 
   private schedule(v: string, modify: boolean): boolean {
     if (this.excluded(v)) return false;
-    this.ensureTimer();
-    if (!this.openAt) this.openAt = Date.now();
     const cur = this.buf.get(v);
-    // a settle event wins over a modify event: it is not held back by the modify interval
-    this.buf.set(v, { at: cur ? Math.min(cur.at, Date.now() + this.settleMs) : Date.now() + this.settleMs, modify: (cur?.modify ?? true) && modify });
-    if (this.commitMs > 0) {
-      if (this.buf.size >= this.dirtyMax) this.collapse();
-    } else if (this.buf.size >= FLUSH_MAX) void this.flush();
+    if (cur) {
+      // A settle event wins over a modify without postponing the first due time.
+      cur.modify &&= modify;
+      return true;
+    }
+    this.ensureTimer();
+    const now = Date.now();
+    this.openAt ||= now;
+    this.buf.set(v, { at: now + this.settleMs, modify });
+    if (this.commitMs > 0 && this.buf.size >= this.dirtyMax) this.collapse();
+    else if (!this.commitMs && this.buf.size >= FLUSH_MAX) void this.flush();
     return true;
   }
 
@@ -788,23 +785,27 @@ export class FanWatch {
    * whatever the subtree holds), which the next read of it re-scans. The deepest level that brings the buffer under half the cap is used.
    */
   private collapse() {
+    // A journal can retain the exact set, including unrelated top-level changes.
+    // No synthetic "/" mark: only the kernel's overflow signal indicates lost events.
+    if (this.store.applyBatch && this.store.isWriter !== false) return void this.flush();
     const target = this.dirtyMax >> 1;
-    for (let depth = 6; depth >= 0 && this.buf.size > target; depth--) {
+    for (let depth = 6; depth > 0 && this.buf.size > target; depth--) {
       const groups = new Map<string, string[]>();
       for (const p of this.buf.keys()) {
         let end = 0;
         for (let d = 0; d < depth && end >= 0; d++) end = p.indexOf("/", end + 1) < 0 ? -1 : p.indexOf("/", end + 1);
-        const prefix = depth === 0 ? "/" : end < 0 ? p : p.slice(0, end);
+        const prefix = end < 0 ? p : p.slice(0, end);
         (groups.get(prefix) ?? groups.set(prefix, []).get(prefix)!).push(p);
       }
       for (const [prefix, members] of groups) {
-        if (members.length < 2 && depth > 0) continue;
+        if (prefix === "/" || members.length < 2) continue;
         for (const m of members) this.buf.delete(m);
         this.store.markStale(prefix);
         this.sizeStats.collapsed++;
         if (this.buf.size <= target) break;
       }
     }
+    if (this.buf.size >= this.dirtyMax) void this.flush();
   }
 
   /** Hand the buffered events to the store (disk). With no usable store they wait in memory, capped like the old behaviour. */
@@ -910,7 +911,7 @@ export class FanWatch {
     this.keepInMemory(items);
   }
 
-  /** Apply the folders whose time has come, one after the other, taking them from the store a batch at a time. */
+  /** Apply due folders in batches. A busy or unsupported path still gets its individual attempt. */
   private async drain() {
     if (this.draining) return;
     this.draining = true;
@@ -948,13 +949,19 @@ export class FanWatch {
         // folders whose lock was busy: never queue behind a long walk (that would block every walk asked after it), try them again soon.
         // (Not a dirty mark: a folder that is not stored yet has no row to mark, and a stale mark would collapse on a long busy spell.)
         const busy: string[] = [];
+        const stopping = () => this.stopped || this.handingOver || this.store.isWriter === false;
+        const done = batch.length > 1 && !stopping() ? await this.store.applyBatch?.(batch, stopping).catch(() => undefined) : undefined;
+        const ended = Date.now();
+        if (done) for (const v of done) ends.push([v, ended]);
         let yieldAt = Date.now() + 15;
         for (const v of batch) {
-          if (this.stopped || this.handingOver) break;
+          if (stopping()) break;
+          if (done?.has(v)) continue;
           try {
             if ((await this.store.applyChanged(v, undefined, { wait: false })) === false) busy.push(v);
           } catch {
-            /* a folder that vanished or cannot be read: the next scan deals with it */
+            // Keep a failed re-read visible until a walk can repair it.
+            if (!(await this.store.markDirty?.([v]))) busy.push(v);
           }
           const t = Date.now();
           ends.push([v, t]);
@@ -964,7 +971,8 @@ export class FanWatch {
           }
         }
         // taken and not applied (the process is stopping): dirty, so the next process re-reads them
-        const rest = batch.filter((v) => !ends.some(([e]) => e === v));
+        const applied = new Set(ends.map(([v]) => v));
+        const rest = batch.filter((v) => !applied.has(v));
         if (rest.length) {
           if (!(await this.store.markDirty?.(rest))) for (const v of rest) this.store.markStale(v);
           for (const v of rest) this.taken.delete(v);

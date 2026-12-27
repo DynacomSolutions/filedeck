@@ -188,12 +188,26 @@ async function serve(bus: EventBus, sock: net.Socket): Promise<void> {
       let ok = true;
       for (const b of batch) ok = sock.write(b);
       sock.uncork();
-      if (!ok) await new Promise<void>((res) => sock.once("drain", res).once("close", res));
+      if (!ok) await waitForDrain(sock);
     }
   } finally {
     sub.close();
     sock.end();
   }
+}
+
+/** A client can stall thousands of times on a single connection. Remove the other
+ * listener on either outcome, including when the peer disappears before drain. */
+export function waitForDrain(sock: net.Socket): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => {
+      sock.off("drain", done);
+      sock.off("close", done);
+      resolve();
+    };
+    if (sock.destroyed) return resolve();
+    sock.once("drain", done).once("close", done);
+  });
 }
 
 function readLine(sock: net.Socket): Promise<string> {

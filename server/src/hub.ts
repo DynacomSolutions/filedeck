@@ -41,6 +41,8 @@ import { createPostgresAuthAdapter, type PostgresAuthAdapter } from "./hub-store
 import { checkPostgresSchema, createPostgresDatabase, type PostgresDatabase } from "./hub-store/postgres.ts";
 import { PostgresDiskHistoryStore } from "./hub-store/postgres-disk-history.ts";
 import { HUB_QUERY_MS, PostgresJobStore } from "./hub-store/postgres-jobs.ts";
+import { LiveSampler, MemoryLiveStore, PostgresLiveStore } from "./hub-store/live-state.ts";
+import { LIVE_SAMPLE_PATH, STATUS_TIMEOUT_MS } from "./node-status-types.ts";
 import { PostgresPushStore } from "./hub-store/postgres-push.ts";
 import type { PostgresConnection } from "./hub-store/settings.ts";
 import { PostgresVault } from "./hub-store/vault.ts";
@@ -502,6 +504,13 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     const n = cfg.nodes.find((x) => x.name === node);
     return n ? agentCall(n, rest, init, "view") : Promise.reject(new Error(`unknown node ${node}`));
   };
+  const liveStore = pgDb ? new PostgresLiveStore(pgDb) : new MemoryLiveStore(opts?.now);
+  const liveSampler = new LiveSampler({
+    store: liveStore,
+    nodes: cfg.nodes.map((n) => n.name), intervalMs: cfg.liveStateIntervalMs, writable,
+    fetch: (node, signal) => callNode(node, LIVE_SAMPLE_PATH, { headers: { [MOUNT_SAMPLE_HEADER]: "1" }, signal, redirect: "error" }),
+    log: (reason) => console.error(reason),
+  });
   if (auth) registerAuth(app, { cfg, ...auth, ...(pgAuth ? { handoffNonces: pgAuth.handoffNonces } : {}), system: opts?.system ?? app.systemAuth ?? unavailableSystemAuth, now: opts?.now, onSignIn, onAsRootEnd: endRootJobs });
   else registerAuthOff(app);
   app.use("*", viewAsMiddleware(cfg, auth?.accounts));
@@ -555,6 +564,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
       { name: "share tokens", run: () => shareTokens?.close() },
       { name: "health", run: () => health.close() },
       { name: "diff sessions", run: () => { if (cfg.hubHaDrain) diffs.closeSessions(); } },
+      { name: "live state", run: () => liveSampler.stop() },
       { name: "disk sampler", run: () => diskSampler.stop() },
       { name: "disk history", run: () => diskHistory.close() },
       { name: "push watch", run: () => push?.watch.stop() },
@@ -898,7 +908,7 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   app.get("/healthz", (c) => c.text("ok"));
   app.endStreams = () => longStreams.end();
   app.drainStreams = (deadline) => longStreams.finish(deadline, (signal) => {
-    backgroundStopped ??= Promise.all([diskSampler.stop(), push?.watch.stop(), opq?.interrupt(undefined, true)]);
+    backgroundStopped ??= Promise.all([liveSampler.stop(), diskSampler.stop(), push?.watch.stop(), opq?.interrupt(undefined, true)]);
     return Promise.all([diffs.finishWork(signal), backgroundStopped]);
   });
   // more metric lines, added by parts of the hub that start later (the MCP server)
@@ -953,14 +963,14 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
         }
       }
     }
-  }, () => userContext.exit(() => diskSampler.start()));
+  }, () => userContext.exit(() => { liveSampler.start(); diskSampler.start(); }));
   if (!pgDb && cfg.hubMetricsPort && vaultSwitch) registerPeerRoutes(metrics, vaultSwitch);
   if (vaultSwitch) extraMetrics.push(() => vaultSwitch.metricLines());
   app.leave = async () => {
     readiness.drain();
     await pgVault?.drain();
     longStreams.begin();
-    await diskSampler.stop();
+    await Promise.all([liveSampler.stop(), diskSampler.stop()]);
   };
 
   const diskAccessUnavailable = (c: import("hono").Context, error = DISK_ACCESS_PENDING) =>
@@ -1527,6 +1537,15 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   /** the agents to ask: the full routes for an administrator (and sign-in off), the view routes for the others */
   const statusAgents = async () => ((await mayReadChanges()) ? agents : viewAgents);
   const statusPath = (full: string, admin: boolean) => (admin ? full : VIEW_OF[full]!);
+  app.get("/api/live-state", async (c) => {
+    if (!signedIn() || !await mayReadChanges()) return c.json({ error: "administrators only" }, 403);
+    const requested = c.req.query("node");
+    const names: string[] = [];
+    for (const n of cfg.nodes) if ((requested === undefined || requested === n.name) && await mayUse(n.name)) names.push(n.name);
+    if (requested !== undefined && !names.length) return noAccess(c);
+    const rows = await liveSampler.read(names);
+    return c.json({ nodes: names.map((node) => rows.find((row) => row.node === node) ?? { node, state: "pending", stale: true, updatedAt: null, observedAt: null }) }, 200, { "cache-control": "no-store" });
+  });
   app.get("/api/status", async (c) => {
     if (!signedIn()) return c.json({ error: "administrators only" }, 403);
     const names: string[] = [];
