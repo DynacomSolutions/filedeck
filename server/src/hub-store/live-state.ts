@@ -1,3 +1,4 @@
+import { readLimitedJson } from "../disk-overview.ts";
 import type { FsState } from "../events/pressure.ts";
 import { STATUS_TIMEOUT_MS, type NodeStatus } from "../node-status-types.ts";
 import type { Psi } from "../pressure/types.ts";
@@ -70,6 +71,7 @@ export interface PostgresLiveStoreOptions {
 export class PostgresLiveStore implements LiveStore {
   private readonly ready: () => boolean;
   private readonly fallback: LiveStore;
+  private pgPublished = false;
 
   constructor(private db: PostgresDatabase, opts: PostgresLiveStoreOptions = {}) {
     this.ready = opts.ready ?? (() => true);
@@ -111,7 +113,9 @@ export class PostgresLiveStore implements LiveStore {
             WHERE NOT EXISTS (SELECT FROM samples WHERE node = n.node)
         )
         SELECT EXISTS (SELECT FROM held) AS published`, [at, JSON.stringify(batch)], limits);
-      return rows[0]!.published;
+      const published = rows[0]!.published;
+      if (published) this.pgPublished = true;
+      return published;
     } catch (error) {
       if (isMissingTable(error)) return this.fallback.publish(at, batch);
       throw error;
@@ -127,6 +131,13 @@ export class PostgresLiveStore implements LiveStore {
         FROM filedeck.live_nodes WHERE node = ANY($1::text[])`, [nodes, maxAgeMs], limits);
       const byNode = new Map(rows.map(({ observed_at, updated_at, ...sample }) =>
         [sample.node, { ...sample, observedAt: Number(observed_at), updatedAt: Number(updated_at) }]));
+      if (!this.pgPublished) {
+        const missing = nodes.filter((node) => !byNode.has(node));
+        if (missing.length) {
+          const retained = await this.fallback.read(missing, maxAgeMs);
+          for (const row of retained) byNode.set(row.node, row);
+        }
+      }
       return nodes.flatMap((node) => byNode.get(node) ?? []);
     } catch (error) {
       if (isMissingTable(error)) return this.fallback.read(nodes, maxAgeMs);
@@ -194,7 +205,7 @@ export class LiveSampler {
           await res.body?.cancel();
           if (res.status === 404) return { node, state: "unsupported", snapshot: null };
         } else {
-          const snapshot = await res.json() as LiveSnapshot;
+          const snapshot = await readLimitedJson(res) as LiveSnapshot;
           if (Number.isFinite(snapshot?.status?.sampledAt) && snapshot.status.watcher && snapshot.status.sizeStore
               && Array.isArray(snapshot.status.roots) && snapshot.jobs && snapshot.pressure && "sizes" in snapshot) {
             const { status, sizes, jobs, pressure } = snapshot;

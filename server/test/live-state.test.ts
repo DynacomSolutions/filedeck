@@ -10,6 +10,7 @@ import pg from "pg";
 import { createAgent } from "../src/agent.ts";
 import { signClaim, USER_HEADER } from "../src/auth/identity.ts";
 import { loadConfig } from "../src/config.ts";
+import { AGENT_REPLY_LIMIT_BYTES } from "../src/disk-overview.ts";
 import { MOUNT_SAMPLE_HEADER } from "../src/disk-history-types.ts";
 import { createHub } from "../src/hub.ts";
 import { LiveSampler, MemoryLiveStore, PostgresLiveStore, type LiveSnapshot } from "../src/hub-store/live-state.ts";
@@ -322,4 +323,111 @@ test("Postgres hub passes readiness on v4 schema without live tables and switche
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   assert.equal(v5Ready, true, "expected hub to switch to PostgresLiveStore once schema reaches v5");
+});
+
+test("live sampler rejects oversized /api/live-sample responses as unavailable without affecting sibling nodes", async () => {
+  let oversizedCancelled = false;
+  const store = new MemoryLiveStore(() => 1000);
+  const sampler = new LiveSampler({
+    store,
+    nodes: ["big", "ok"],
+    intervalMs: 60_000,
+    writable: () => true,
+    fetch: async (node) => {
+      if (node === "big") {
+        const chunk = new Uint8Array(1024 * 1024);
+        let sent = 0;
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (sent > AGENT_REPLY_LIMIT_BYTES + 1024 * 1024) {
+              controller.close();
+              return;
+            }
+            sent += chunk.byteLength;
+            controller.enqueue(chunk);
+          },
+          cancel() {
+            oversizedCancelled = true;
+          },
+        });
+        return new Response(stream, { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return new Response(JSON.stringify(snapshot), { status: 200, headers: { "content-type": "application/json" } });
+    },
+    log: () => undefined,
+  });
+  await sampler.poll();
+  const rows = await store.read(["big", "ok"], 60_000);
+  assert.equal(oversizedCancelled, true, "expected oversized stream to be cancelled");
+  assert.equal(rows[0]?.node, "big");
+  assert.equal(rows[0]?.state, "unavailable");
+  assert.equal(rows[0]?.snapshot, null);
+  assert.equal(rows[1]?.node, "ok");
+  assert.equal(rows[1]?.state, "available");
+  assert.equal(rows[1]?.snapshot?.status.sampledAt, 1);
+});
+
+test("PostgresLiveStore keeps serving retained memory snapshot during v4->v5 transition until Postgres publishes", async () => {
+  const pgRows = new Map<string, { node: string; state: string; snapshot: LiveSnapshot | null; observed_at: string; updated_at: string; stale: boolean }>();
+  let pgStartedAt: number | undefined;
+  let pgReads = 0;
+  const db: PostgresDatabase = {
+    async query(sql, values) {
+      if (sql.includes("INSERT INTO filedeck.live_cycle")) {
+        pgStartedAt = 2000;
+        return { rows: [{ started_at: "2000" }] as never, rowCount: 1 };
+      }
+      if (sql.includes("INSERT INTO filedeck.live_nodes")) {
+        const at = Number(values?.[0]);
+        if (pgStartedAt !== at) return { rows: [{ published: false }] as never, rowCount: 1 };
+        const batch = JSON.parse(String(values?.[1])) as Array<{ node: string; state: string; snapshot: LiveSnapshot | null }>;
+        pgRows.clear();
+        for (const item of batch) {
+          pgRows.set(item.node, { ...item, observed_at: String(at), updated_at: String(at), stale: false });
+        }
+        return { rows: [{ published: true }] as never, rowCount: 1 };
+      }
+      if (sql.includes("FROM filedeck.live_nodes")) {
+        pgReads++;
+        const wanted = (values?.[0] as string[]) ?? [];
+        const matched = wanted.flatMap((n) => pgRows.has(n) ? [pgRows.get(n)!] : []);
+        return { rows: matched as never, rowCount: matched.length };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+    async transaction() { throw new Error("unexpected"); },
+    async close() {},
+  };
+
+  let ready = false;
+  const fallback = new MemoryLiveStore(() => 1000);
+  const store = new PostgresLiveStore(db, { ready: () => ready, fallback });
+
+  // Populate memory fallback while on v4.
+  const atV4 = await store.claim(100);
+  assert.equal(atV4, 1000);
+  assert.equal(await store.publish(atV4!, [{ node: "n1", state: "available", snapshot }]), true);
+
+  // Flip readiness to v5 BEFORE any v5 poll runs: retained memory row must keep serving (no pending gap).
+  ready = true;
+  const duringTransition = await store.read(["n1"], 500);
+  assert.equal(pgReads, 1);
+  assert.equal(duringTransition.length, 1);
+  assert.equal(duringTransition[0]?.node, "n1");
+  assert.equal(duringTransition[0]?.state, "available");
+  assert.equal(duringTransition[0]?.observedAt, 1000);
+
+  // Run v5 poll and publish to Postgres: Postgres rows now take over.
+  const atV5 = await store.claim(100);
+  assert.equal(atV5, 2000);
+  const v5Snapshot = { ...snapshot, status: { ...snapshot.status, sampledAt: 2 } } as LiveSnapshot;
+  assert.equal(await store.publish(atV5!, [{ node: "n1", state: "available", snapshot: v5Snapshot }]), true);
+  const afterPublish = await store.read(["n1"], 500);
+  assert.equal(afterPublish.length, 1);
+  assert.equal(afterPublish[0]?.observedAt, 2000);
+  assert.equal(afterPublish[0]?.snapshot?.status.sampledAt, 2);
+
+  // Once Postgres has published, a node removed from Postgres must not resurrect from fallback.
+  pgRows.delete("n1");
+  assert.deepEqual(await store.read(["n1"], 500), []);
 });
