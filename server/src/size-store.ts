@@ -1880,7 +1880,9 @@ export class SizeStore {
     /** a folder past DU_MAX_DEPTH was counted, not entered: marks below it were not looked at */
     let tooDeep = false;
     const stamp = (this.stamp = Math.max(now, this.stamp + 1));
-    const chunk = this.o.commitChunk ?? COMMIT_CHUNK;
+    // Automatic scans stream directory entries without read-ahead. Keep at
+    // most one smaller row batch live, including the writer's message copy.
+    const chunk = this.o.commitChunk ?? (auto ? PAGE * 4 : COMMIT_CHUNK);
     let seen = 0;
     let bytes = 0;
     let read = 0;
@@ -1911,10 +1913,13 @@ export class SizeStore {
     let batchStart = performance.now();
     const checkpoint = async (work = 1) => {
       batchWork += work;
-      if (batchWork < 128 && performance.now() - batchStart < 20) return;
+      const elapsed = performance.now() - batchStart;
+      if (batchWork < 128 && elapsed < 10) return;
       canceled();
       const pausedAt = performance.now();
-      await sleepMs(25);
+      // Aim for 5% active time. Bound the pause after a slow I/O operation
+      // and honour the existing explicit opt-out from CPU pacing.
+      if (this.o.cpuShare !== 0) await sleepMs(Math.min(500, Math.max(50, elapsed * 19)));
       interrupted();
       while (mode.automatic?.foregroundRunning()) {
         await sleepMs(100);
@@ -2019,7 +2024,7 @@ export class SizeStore {
             ),
           );
           const w0 = performance.now();
-          if (last) await drain();
+          if (last || auto) await drain();
           else if (inflight.length >= COMMITS_IN_FLIGHT) await inflight.shift();
           if (performance.now() - w0 > SLOW_SEND_MS) slowLog("size-flush-wait", performance.now() - w0, virtual);
         }

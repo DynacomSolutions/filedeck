@@ -83,7 +83,6 @@ export interface JobsStore {
 interface Job extends JobView {
   /** with sign-in on, the account that started it (`<kind>:<name>`); kept in the stored params too, so an adopted job keeps it */
   owner?: string;
-  automaticMountFill?: boolean;
   /** JSON of the allowlisted params, null = not rebuildable */
   params?: string | null;
   /** the last write to the store was skipped */
@@ -253,7 +252,7 @@ export class Jobs {
    * is the switch's end as the hub gave it, which names the switch (the view's `asRootUntil`; `until` when not given). Both are kept in
    * the stored params (`asRootEndsAt`, `asRootUntil`) in the same way as `owner`, so an adopted job is canceled at the same time.
    */
-  create(kind: string, title: string, run: (ctl: JobCtl) => Promise<unknown>, onDrop?: () => void, gate?: (signal: AbortSignal, self: { id: string; createdAt: number }) => Promise<GateResult>, meta?: { params?: unknown; id?: string; createdAt?: number; origin?: JobOrigin; owner?: string; until?: number; rootSwitch?: number; automaticMountFill?: boolean; onEnd?: (state: JobState) => void }): JobView {
+  create(kind: string, title: string, run: (ctl: JobCtl) => Promise<unknown>, onDrop?: () => void, gate?: (signal: AbortSignal, self: { id: string; createdAt: number }) => Promise<GateResult>, meta?: { params?: unknown; id?: string; createdAt?: number; origin?: JobOrigin; owner?: string; until?: number; rootSwitch?: number; onEnd?: (state: JobState) => void }): JobView {
     const owner = meta?.owner ?? ownerIn(meta?.params);
     const until = meta?.until ?? numberIn(meta?.params, "asRootEndsAt") ?? numberIn(meta?.params, "asRootUntil");
     const rootSwitch = until === undefined ? undefined : (meta?.rootSwitch ?? numberIn(meta?.params, "asRootUntil") ?? until);
@@ -270,7 +269,6 @@ export class Jobs {
       requestedPath: scanPath(kind, params, "requestedPath"),
       state: "queued",
       origin: meta?.origin ?? "ui",
-      automaticMountFill: meta?.automaticMountFill,
       progress: { bytes: 0, totalBytes: 0, entries: 0, totalEntries: 0, current: "" },
       createdAt: meta?.createdAt ?? Date.now(),
       run,
@@ -332,7 +330,7 @@ export class Jobs {
   }
 
   private view(j: Job, queue: "detail" | "none" = "detail"): JobView {
-    const { run: _r, onDrop: _d, gated: _g, urgent: _u, abort: _a, big: _b, params: _p, dirty: _y, owner: _o, automaticMountFill: _m, ...v } = j;
+    const { run: _r, onDrop: _d, gated: _g, urgent: _u, abort: _a, big: _b, params: _p, dirty: _y, owner: _o, ...v } = j;
     const out: JobView = { ...v, progress: { ...j.progress } };
     if (j.state === "queued" && queue === "detail") {
       const all = [...this.jobs.values()].sort((a, b) => a.createdAt - b.createdAt);
@@ -656,13 +654,6 @@ export class Jobs {
     return true;
   }
 
-  idleExceptMountFills(fills: ReadonlyMap<string, unknown>): boolean {
-    for (const j of this.jobs.values()) {
-      if (live(j.state) && !(j.automaticMountFill && Jobs.lowest(j) && j.path && fills.has(j.path))) return false;
-    }
-    return true;
-  }
-
   foregroundRunning(fill: AbortSignal): boolean {
     let foreground = false;
     for (const j of this.jobs.values()) {
@@ -723,7 +714,7 @@ export class Jobs {
     for (const lowest of [false, true]) {
       for (const j of this.jobs.values()) {
         if (j.state !== "queued" || j.gated || Jobs.lowest(j) !== lowest) continue;
-        if (lowest && !this.canStartLowest(j)) continue;
+        if (lowest && !this.canStartLowest()) continue;
         // an urgent job starts whatever the limit says; the others wait for room (and a later urgent job is still looked at)
         if (!j.urgent && !this.canStart()) continue;
         this.start(j);
@@ -731,12 +722,9 @@ export class Jobs {
     }
   }
 
-  private canStartLowest(candidate: Job): boolean {
-    let fills = 0;
+  private canStartLowest(): boolean {
     for (const j of this.jobs.values()) {
-      if (Jobs.lowest(j)) {
-        if (j.state === "running" && (!candidate.automaticMountFill || !j.automaticMountFill || ++fills >= 2)) return false;
-      } else if (j.state === "running" || (j.state === "queued" && !j.gated)) return false;
+      if (j.state === "running" || (!Jobs.lowest(j) && j.state === "queued" && !j.gated)) return false;
     }
     return true;
   }

@@ -54,7 +54,8 @@ While a group's folders wait or are being scanned, the answer carries `scanning`
 The Linux and macOS agents discover local data mounts at startup and when their mount watcher reports a change.
 This fill also runs on nodes without group rules.
 The queue's idle event starts scans of missing trees at the lowest priority.
-The agent scans child trees before their mount roots and can scan two disjoint trees in parallel.
+The TypeScript agent runs one automatic mount scan or repair at a time.
+It pauses between batches and gives foreground jobs priority.
 The walks measure the full child trees, so cached reads have totals through depth three and below.
 Each walk includes Btrfs subvolumes on the same mount. A nested data mount gets its own walk.
 The agent checks the mount table during a walk and before it stores the final total.
