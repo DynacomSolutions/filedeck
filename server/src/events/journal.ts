@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
+import { pipeline } from "node:stream";
 import { promisify } from "node:util";
 import { constants, createGunzip, gzip, gunzip } from "node:zlib";
 import { randomBytes } from "node:crypto";
@@ -550,9 +551,10 @@ export class Journal {
       }
       try {
         let carry: Buffer = Buffer.alloc(0);
+        let lastRead = expect - 1;
         // Snapshot complete members only. Another append can be in flight.
         const source = fh.createReadStream({ autoClose: false, highWaterMark: READ_CHUNK, end: (s.gzip?.stored ?? s.bytes) - 1 });
-        const stream = s.gzip ? source.compose(createGunzip({ chunkSize: READ_CHUNK })) : source;
+        const stream = s.gzip ? pipeline(source, createGunzip({ chunkSize: READ_CHUNK }), () => {}) : source;
         for await (const data of stream) {
           let chunk: Buffer = carry.length ? Buffer.concat([carry, data]) : data;
           const nl = chunk.lastIndexOf(0x0a);
@@ -571,17 +573,19 @@ export class Journal {
           let end = start;
           let stop = false;
           while (end < chunk.length) {
-            if (lineSeq(chunk, end) > upTo) {
+            const seq = lineSeq(chunk, end);
+            if (seq > upTo) {
               stop = true;
               break;
             }
+            if (seq > lastRead) lastRead = seq;
             const e = chunk.indexOf(0x0a, end);
             end = e < 0 ? chunk.length : e + 1;
           }
           if (end > start) yield chunk.subarray(start, end);
           if (stop) return;
         }
-        if (carry.length) throw new JournalGap("lost");
+        if (carry.length || lastRead < Math.min(upTo, s.last)) throw new JournalGap("lost");
       } catch {
         throw new JournalGap("lost");
       } finally {

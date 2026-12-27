@@ -784,13 +784,19 @@ test("an automatic root scan allows paged recovery and parks fresh reads until r
   for (let i = 0; i < 100 && count(); i++) await new Promise(r => setTimeout(r, 10));
   assert.equal(count(), 0);
   assert.equal(reads, 0);
-  assert.deepEqual(db.prepare("SELECT path FROM dirty ORDER BY path").all().map((r: any) => r.path), ["/buffered", "/known"]);
+  const dirty = new Set<string>(db.prepare("SELECT path FROM dirty").all().map((r: any) => r.path));
+  assert.ok(dirty.has("/buffered") && dirty.has("/buffered/0"), "marks both buffered folder and its parent dirty during fill");
+  assert.ok(dirty.has("/known") && dirty.has("/known/1") && dirty.has("/known/2048"), "marks both changed child and known parent dirty during fill");
   const now = Date.now();
   assert.ok(await store.notePending([{ path: "/fresh", dueAt: now, modify: false }], 30_000));
   let wake = 0;
-  assert.deepEqual(await store.takeDue(now, 64, { adaptive: true, settleMs: 100, modifyMs: 30_000, wakeAt: at => wake = at }), []);
+  assert.deepEqual(await store.takeDue(now, 64, { adaptive: true, recoveryOnly: true, settleMs: 100, modifyMs: 30_000, wakeAt: at => wake = at }), []);
   assert.equal(count(), 1);
   assert.equal(wake, now + 300_001);
+  // Without recoveryOnly, a watchBlocker race wakes immediately instead of parking for maxAge (~300s).
+  let raceWake = 0;
+  assert.deepEqual(await store.takeDue(now, 64, { adaptive: true, recoveryOnly: false, settleMs: 100, modifyMs: 30_000, wakeAt: at => raceWake = at }), []);
+  assert.equal(raceWake, now);
   release();
   await new Promise(r => setImmediate(r));
   await flush(watch);

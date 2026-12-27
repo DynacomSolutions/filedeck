@@ -3268,12 +3268,24 @@ export class SizeStore {
    */
   async markDirty(paths: string[], also: { sql: string; rows: (string | number)[][] }[] = []): Promise<boolean> {
     const at = Date.now();
-    // An automatic scan can have both folder and parent in its uncommitted
-    // batch. Keep a parent mark even then, until the root prunes orphans.
-    const sql = this.recoveringUnderFill()
-      ? "INSERT INTO dirty(path, at) VALUES (CASE WHEN EXISTS (SELECT 1 FROM sizes WHERE path = ?1) THEN ?1 ELSE ?2 END, ?3) ON CONFLICT(path) DO UPDATE SET at = MAX(at + 1, excluded.at)"
-      : DIRTY_SQL;
-    return this.txn([{ sql, rows: paths.map((p) => [p, parentOf(p) || "/", at]) }, ...also]);
+    // An automatic scan can have walked a folder whose row is still in its
+    // uncommitted batch. Mark both the folder and its parent so the outdated
+    // row cannot be reused or vouched for once committed; root commit prunes orphans.
+    if (this.recoveringUnderFill()) {
+      const targets = new Set<string>();
+      for (const p of paths) {
+        targets.add(p);
+        targets.add(parentOf(p) || "/");
+      }
+      return this.txn([
+        {
+          sql: "INSERT INTO dirty(path, at) VALUES (?1, ?2) ON CONFLICT(path) DO UPDATE SET at = MAX(at + 1, excluded.at)",
+          rows: [...targets].map((p) => [p, at]),
+        },
+        ...also,
+      ]);
+    }
+    return this.txn([{ sql: DIRTY_SQL, rows: paths.map((p) => [p, parentOf(p) || "/", at]) }, ...also]);
   }
 
   /** Many rows of one statement in one transaction: on the writer worker for a file-backed store, else inline. False when the store is unusable. */
@@ -3357,8 +3369,12 @@ export class SizeStore {
       return null;
     }
     // Wake on lock release or the first instant this row becomes stale.
-    if (t.recoveryOnly || (t.adaptive && this.watchBlocker())) {
+    if (t.recoveryOnly) {
       t.wakeAt?.(oldest + maxAge + 1);
+      return [];
+    }
+    if (t.adaptive && this.watchBlocker()) {
+      t.wakeAt?.(now);
       return [];
     }
     let got = await col("SELECT path FROM pending WHERE due_at <= ? ORDER BY due_at LIMIT ?", now, limit);
