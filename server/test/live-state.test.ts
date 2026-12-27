@@ -182,12 +182,13 @@ test("PostgresLiveStore degrades to memory on missing v5 tables (42P01) and uses
   let ready = false;
   const store = new PostgresLiveStore(db, { ready: () => ready, fallback: new MemoryLiveStore(() => 1000) });
 
-  // While ready() is false (v4 schema), Postgres is not queried and fallback serves live state.
+  // While ready() is false (v4 schema), claim/publish skip Postgres and read degrades on 42P01.
   const atV4 = await store.claim(100);
   assert.equal(atV4, 1000);
   assert.equal(await store.publish(atV4!, [{ node: "n", state: "available", snapshot }]), true);
-  assert.equal((await store.read(["n"], 500))[0]?.state, "available");
   assert.equal(pgQueries, 0);
+  assert.equal((await store.read(["n"], 500))[0]?.state, "available");
+  assert.equal(pgQueries, 1);
 
   // Even if ready() is true before v5 tables exist, 42P01 degrades cleanly without throwing.
   ready = true;
@@ -229,7 +230,7 @@ test("Postgres hub passes readiness on v4 schema without live tables and switche
   });
 
   let schemaVersions = [1, 2, 3, 4];
-  let liveSqlCount = 0;
+  let liveWriteSqlCount = 0;
   let pgStartedAt: number | undefined;
   let pgPublishedAt: number | undefined;
   const pgLiveRows = new Map<string, { node: string; state: string; snapshot: LiveSnapshot | null; observed_at: string; updated_at: string; stale: boolean }>();
@@ -239,7 +240,7 @@ test("Postgres hub passes readiness on v4 schema without live tables and switche
       return { rows: schemaVersions.map((version) => ({ version })), rowCount: schemaVersions.length };
     }
     if (sql.includes("filedeck.live_cycle") || sql.includes("filedeck.live_nodes")) {
-      liveSqlCount++;
+      if (sql.includes("INSERT INTO filedeck.live_")) liveWriteSqlCount++;
       if (!schemaVersions.includes(5)) {
         const err = new Error("relation does not exist") as Error & { code: string };
         err.code = "42P01";
@@ -314,7 +315,7 @@ test("Postgres hub passes readiness on v4 schema without live tables and switche
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   assert.equal(v4Ready, true, "expected /api/live-state to serve live data on v4 schema");
-  assert.equal(liveSqlCount, 0, "expected no queries against v5 live tables while schema is v4");
+  assert.equal(liveWriteSqlCount, 0, "expected no writes against v5 live tables while schema is v4");
 
   // (b) After v5 migration runs: next readiness check enables PostgresLiveStore cleanly.
   schemaVersions = [1, 2, 3, 4, 5];
@@ -324,7 +325,7 @@ test("Postgres hub passes readiness on v4 schema without live tables and switche
     const res = await hub.request("http://localhost/api/live-state");
     assert.equal(res.status, 200);
     const body = await res.json() as { nodes: Array<{ node: string; state: string }> };
-    if (liveSqlCount > 0 && pgLiveRows.has("n1") && body.nodes[0]?.state === "available") {
+    if (liveWriteSqlCount > 0 && pgLiveRows.has("n1") && body.nodes[0]?.state === "available") {
       v5Ready = true;
       break;
     }
@@ -375,13 +376,19 @@ test("live sampler rejects oversized /api/live-sample responses as unavailable w
   assert.equal(rows[1]?.snapshot?.status.sampledAt, 1);
 });
 
-test("PostgresLiveStore shares publication state across replicas during v4->v5 transition without dropping or resurrecting nodes", async () => {
+test("PostgresLiveStore shares publication state across replicas with staggered readiness during v4->v5 transition", async () => {
   const pgRows = new Map<string, { node: string; state: string; snapshot: LiveSnapshot | null; observed_at: string; updated_at: string; stale: boolean }>();
+  let v5TablesExist = false;
   let pgStartedAt: number | undefined;
   let pgPublishedAt: number | undefined;
   let pgReads = 0;
   const db: PostgresDatabase = {
     async query(sql, values) {
+      if (!v5TablesExist) {
+        const err = new Error("relation does not exist") as Error & { code: string };
+        err.code = "42P01";
+        throw err;
+      }
       if (sql.includes("INSERT INTO filedeck.live_cycle")) {
         pgStartedAt = 2000;
         return { rows: [{ started_at: "2000" }] as never, rowCount: 1 };
@@ -411,9 +418,10 @@ test("PostgresLiveStore shares publication state across replicas during v4->v5 t
     async close() {},
   };
 
-  let ready = false;
-  const replica1 = new PostgresLiveStore(db, { ready: () => ready, fallback: new MemoryLiveStore(() => 1000) });
-  const replica2 = new PostgresLiveStore(db, { ready: () => ready, fallback: new MemoryLiveStore(() => 1000) });
+  let ready1 = false;
+  let ready2 = false;
+  const replica1 = new PostgresLiveStore(db, { ready: () => ready1, fallback: new MemoryLiveStore(() => 1000) });
+  const replica2 = new PostgresLiveStore(db, { ready: () => ready2, fallback: new MemoryLiveStore(() => 1000) });
 
   // Populate memory fallback on both replicas while on v4 (with n1 and soon-to-be-retired n2).
   for (const store of [replica1, replica2]) {
@@ -423,11 +431,15 @@ test("PostgresLiveStore shares publication state across replicas during v4->v5 t
       { node: "n1", state: "available", snapshot },
       { node: "n2", state: "available", snapshot },
     ]), true);
+    const v4Rows = await store.read(["n1", "n2"], 500);
+    assert.equal(v4Rows.length, 2);
+    assert.equal(v4Rows[0]?.observedAt, 1000);
   }
 
-  // Flip readiness to v5 and claim on replica1 (first publish still in flight):
-  // both replicas must keep serving retained v4 snapshots with zero interruption.
-  ready = true;
+  // Migration v5 lands; only replica1 has completed its readiness probe (ready2 stays false).
+  // Replica1 claims v5 (first publish still in flight): both replicas keep serving v4 snapshots.
+  v5TablesExist = true;
+  ready1 = true;
   const atV5 = await replica1.claim(100);
   assert.equal(atV5, 2000);
   for (const store of [replica1, replica2]) {
@@ -440,9 +452,11 @@ test("PostgresLiveStore shares publication state across replicas during v4->v5 t
   assert.equal(pgReads, 2);
 
   // Replica1 commits the first v5 publication with n2 retired (only n1 remains).
-  // Replica2 never publishes, yet MUST see n1 from Postgres AND must NOT resurrect retired n2 from its v4 fallback.
+  // Replica2's readiness probe has STILL not run (ready2 === false), yet replica2 MUST
+  // read the committed v5 snapshot from Postgres immediately and NOT return stale v4 n1 or retired n2.
   const v5Snapshot = { ...snapshot, status: { ...snapshot.status, sampledAt: 2 } } as LiveSnapshot;
   assert.equal(await replica1.publish(atV5!, [{ node: "n1", state: "available", snapshot: v5Snapshot }]), true);
+  assert.equal(ready2, false);
   for (const store of [replica1, replica2]) {
     const afterPublish = await store.read(["n1", "n2"], 500);
     assert.equal(afterPublish.length, 1);

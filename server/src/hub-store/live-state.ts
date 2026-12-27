@@ -124,7 +124,9 @@ export class PostgresLiveStore implements LiveStore {
 
   async read(nodes: string[], maxAgeMs: number): Promise<LiveRow[]> {
     if (!nodes.length) return [];
-    if (!this.ready()) return this.fallback.read(nodes, maxAgeMs);
+    // Query Postgres even before this replica's readiness probe sees schema v5 so a
+    // committed publication from another replica takes effect immediately; on v4 the
+    // missing-table (42P01) catch falls back to the local memory store.
     try {
       const { rows } = await this.db.query<{
         published: boolean;
