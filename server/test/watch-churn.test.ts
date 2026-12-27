@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { FanWatch, type ChangeSink } from "../src/fanwatch.ts";
+import { fillMountPolicy, mountDevice } from "../src/mounts.ts";
 import { WatchChurn } from "../src/watch-churn.ts";
 import { SizeStore } from "../src/size-store.ts";
 
@@ -251,4 +253,214 @@ test("separate builds cannot heat a workspace through repeated writes to their o
   assert.deepEqual(q.take(151).paths, ["/workspace/editor"]);
   assert.equal(q.count, 8);
   assert.equal(q.take(1000).paths.length, 8 * 127);
+});
+
+test("capacity compaction does not collapse quiet /home/user into / and respects backoff across churn ticks", () => {
+  const q = new WatchChurn(30_000, 100);
+  for (let i = 0; i < 99; i++) q.observe(`/d${i}`, 1000);
+  q.observe("/home/user", 1000);
+  assert.equal(q.queue.has("/"), false, "quiet arrival must not collapse /");
+  const flushed = q.take(1200);
+  assert.ok(flushed.paths.includes("/home/user"), "quiet /home/user must flush within <300 ms");
+  assert.deepEqual(flushed.trees, []);
+
+  // Also verify compaction picks the heaviest existing subtree when over capacity instead of climbing from quiet /home/user.
+  const q2 = new WatchChurn(30_000, 100);
+  for (let i = 0; i < 100; i++) q2.observe(`/build/job-${i}`, 1000);
+  q2.observe("/home/user", 1000);
+  assert.equal(q2.queue.has("/"), false, "over-capacity compaction must pick /build, not /");
+  assert.ok(q2.queue.has("/build"));
+  assert.ok(q2.take(1200).paths.includes("/home/user"), "quiet /home/user must stay live under /build compaction");
+
+  // Capacity-collapsed trees must respect their backoff window instead of flushing every 100 ms.
+  const q3 = new WatchChurn(30_000, 100);
+  let treeFlushes = 0;
+  for (let tickIdx = 0; tickIdx < 5; tickIdx++) {
+    const now = 2000 + tickIdx * 100;
+    for (let i = 0; i < 150; i++) q3.observe(`/ephemeral-${tickIdx}-${i}`, now);
+    assert.ok(q3.queue.size <= 100);
+    const out = q3.take(now + 100);
+    treeFlushes += out.trees.length;
+  }
+  assert.equal(treeFlushes, 0, "capacity-collapsed trees must wait out their backoff instead of flushing every 100 ms");
+});
+
+test("refreshEntries preserves mountpoint children and keeps /home/alice vouched on root updates", async (t) => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-mount-refresh-")));
+  const root = path.join(dir, "root");
+  fs.mkdirSync(path.join(root, "proc"), { recursive: true });
+  fs.mkdirSync(path.join(root, "mnt"), { recursive: true });
+  fs.mkdirSync(path.join(root, "home/alice"), { recursive: true });
+  fs.writeFileSync(path.join(root, "rootfile.txt"), "1234");
+  fs.writeFileSync(path.join(root, "mnt/disk.bin"), "12345");
+  fs.writeFileSync(path.join(root, "home/alice/file.txt"), "hello!");
+  const rootDev = Number(fs.statSync(root).dev);
+  const procDev = rootDev + 1;
+  const mntDev = rootDev + 2;
+  const realLstat = fsp.lstat.bind(fsp);
+  const realStat = fsp.stat.bind(fsp);
+  const withCrossDev = <T extends typeof fsp.lstat>(fn: T) => (async (p: fs.PathLike, ...rest: unknown[]) => {
+    const s = await (fn as (...args: unknown[]) => Promise<fs.Stats>)(p, ...rest);
+    const sp = String(p);
+    if (sp === path.join(root, "proc") || sp.startsWith(path.join(root, "proc") + "/")) {
+      Object.defineProperty(s, "dev", { value: procDev });
+    } else if (sp === path.join(root, "mnt") || sp.startsWith(path.join(root, "mnt") + "/")) {
+      Object.defineProperty(s, "dev", { value: mntDev });
+    }
+    return s;
+  }) as T;
+  t.mock.method(fsp, "lstat", withCrossDev(realLstat));
+  t.mock.method(fsp, "stat", withCrossDev(realStat));
+
+  const procMounts = path.join(dir, "mounts");
+  const mountInfo = path.join(dir, "mountinfo");
+  fs.writeFileSync(procMounts, "/dev/root / ext4 rw 0 0\nproc /proc proc rw 0 0\n/dev/mnt /mnt ext4 rw 0 0\n");
+  fs.writeFileSync(mountInfo, [
+    `1 0 ${mountDevice(BigInt(rootDev))} / / rw - ext4 /dev/root rw`,
+    `2 1 ${mountDevice(BigInt(procDev))} / /proc rw - proc proc rw`,
+    `3 1 ${mountDevice(BigInt(mntDev))} / /mnt rw - ext4 /dev/mnt rw`,
+  ].join("\n") + "\n");
+  const policy = await fillMountPolicy(root, procMounts, "");
+  const store = new SizeStore(path.join(dir, "sizes.db"), {
+    root, ttlMs: 60_000, maxEntries: 1000,
+    mountPolicy: async () => policy,
+  });
+  store.covers = () => true;
+  store.quiet = () => true;
+  store.watchedSince = () => 1;
+  t.after(async () => { await store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  await store.whenWriter();
+
+  await store.scan("/");
+  await store.scan("/home/alice");
+  await store.scan("/mnt");
+  assert.equal(await store.vouches("/home/alice"), true, "initial scan must vouch /home/alice");
+  const beforeMounts = (await store.tree("/", 1, false)).entries.filter((e) => e.type === "mount").map((e) => e.path);
+  assert.deepEqual(beforeMounts, ["/mnt", "/proc"]);
+
+  // Modify /rootfile.txt and apply via applyBatch(["/"]).
+  fs.writeFileSync(path.join(root, "rootfile.txt"), "1234567890");
+  const batch = await store.applyBatch(["/"], () => false);
+  assert.equal(batch.done.has("/"), true, "applyBatch(['/']) must succeed with mountpoint children");
+  assert.equal((await store.tree("/", 0, false)).entries[0]?.bytes, 16);
+  assert.equal(await store.vouches("/home/alice"), true, "vouches('/home/alice') must stay true after applyBatch('/')");
+  assert.deepEqual(
+    (await store.tree("/", 1, false)).entries.filter((e) => e.type === "mount").map((e) => e.path),
+    ["/mnt", "/proc"],
+    "mountpoints table must retain /mnt and /proc after applyBatch",
+  );
+  assert.equal((await store.tree("/mnt", 0, false)).entries[0]?.bytes, 5, "stored mount row /mnt must not be deleted");
+
+  // Modify /rootfile.txt again and apply via applyChanged("/").
+  fs.writeFileSync(path.join(root, "rootfile.txt"), "12");
+  assert.equal(await store.applyChanged("/"), true);
+  assert.equal((await store.tree("/", 0, false)).entries[0]?.bytes, 8);
+  assert.equal(await store.vouches("/home/alice"), true, "vouches('/home/alice') must stay true after applyChanged('/')");
+  assert.deepEqual(
+    (await store.tree("/", 1, false)).entries.filter((e) => e.type === "mount").map((e) => e.path),
+    ["/mnt", "/proc"],
+    "mountpoints table must retain /mnt and /proc after applyChanged",
+  );
+  assert.equal((await store.tree("/mnt", 0, false)).entries[0]?.bytes, 5, "stored mount row /mnt must survive applyChanged");
+});
+
+test("applyBatch handles transient ENOENT and isolates per-directory errors from quiet siblings", async (t) => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-enoent-batch-")));
+  const root = path.join(dir, "root");
+  fs.mkdirSync(path.join(root, "zzz_hot_churn/sub"), { recursive: true });
+  fs.mkdirSync(path.join(root, "aaa_quiet/sub"), { recursive: true });
+  fs.writeFileSync(path.join(root, "zzz_hot_churn/ephemeral.txt"), "temp");
+  fs.writeFileSync(path.join(root, "zzz_hot_churn/keep.txt"), "ok");
+  fs.writeFileSync(path.join(root, "aaa_quiet/doc.txt"), "old");
+  const store = new SizeStore(path.join(dir, "sizes.db"), { root, ttlMs: 60_000, maxEntries: 1000 });
+  t.after(async () => { await store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  await store.whenWriter();
+  await store.scan("/");
+
+  fs.writeFileSync(path.join(root, "aaa_quiet/doc.txt"), "updated-quiet");
+  const realLstat = fsp.lstat.bind(fsp);
+  t.mock.method(fsp, "lstat", async (p: fs.PathLike, ...rest: unknown[]) => {
+    if (String(p).endsWith("zzz_hot_churn/ephemeral.txt")) {
+      const err = new Error("ENOENT: vanished") as NodeJS.ErrnoException;
+      err.code = "ENOENT";
+      throw err;
+    }
+    return (realLstat as (...args: unknown[]) => Promise<fs.Stats>)(p, ...rest);
+  });
+
+  const res = await store.applyBatch(["/zzz_hot_churn", "/aaa_quiet"], () => false);
+  assert.equal(res.done.has("/aaa_quiet"), true, "/aaa_quiet must succeed despite transient ENOENT in /zzz_hot_churn");
+  assert.equal((await store.tree("/aaa_quiet", 0, false)).entries[0]?.bytes, "updated-quiet".length);
+  assert.equal(res.done.has("/zzz_hot_churn"), true, "vanished ephemeral entry must be skipped cleanly");
+  assert.equal((await store.tree("/zzz_hot_churn", 0, false)).entries[0]?.bytes, 2);
+
+  // Also verify a non-ENOENT per-directory error in /zzz_hot_churn does not abort /aaa_quiet.
+  fs.writeFileSync(path.join(root, "aaa_quiet/doc.txt"), "updated-again");
+  t.mock.method(fsp, "lstat", async (p: fs.PathLike, ...rest: unknown[]) => {
+    if (String(p).endsWith("zzz_hot_churn/keep.txt")) {
+      const err = new Error("EACCES: denied") as NodeJS.ErrnoException;
+      err.code = "EACCES";
+      throw err;
+    }
+    return (realLstat as (...args: unknown[]) => Promise<fs.Stats>)(p, ...rest);
+  });
+  const res2 = await store.applyBatch(["/zzz_hot_churn", "/aaa_quiet"], () => false);
+  assert.equal(res2.done.has("/aaa_quiet"), true, "/aaa_quiet must still succeed when /zzz_hot_churn throws EACCES");
+  assert.equal(res2.done.has("/zzz_hot_churn"), false);
+  assert.equal((await store.tree("/aaa_quiet", 0, false)).entries[0]?.bytes, "updated-again".length);
+});
+
+test("refreshEntries refuses to reuse stale-marked or dirty child rows and keeps liveSummary pending", async (t) => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-stale-child-")));
+  const root = path.join(dir, "root");
+  fs.mkdirSync(path.join(root, "workspace/hot"), { recursive: true });
+  fs.writeFileSync(path.join(root, "workspace/hot/data.bin"), "x".repeat(100));
+  fs.writeFileSync(path.join(root, "workspace/readme.txt"), "hi");
+  const store = new SizeStore(path.join(dir, "sizes.db"), { root, ttlMs: 60_000, maxEntries: 1000 });
+  store.quiet = () => true;
+  t.after(async () => { await store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  await store.whenWriter();
+  await store.scan("/workspace");
+
+  // Overwrite data.bin to 50,000 B (mtime of /workspace/hot does not change!) and mark /workspace/hot stale.
+  fs.writeFileSync(path.join(root, "workspace/hot/data.bin"), "y".repeat(50_000));
+  assert.equal(await store.markTrees(["/workspace/hot"]), true);
+
+  // Update /workspace/readme.txt to 10 B and run applyBatch(["/workspace"]).
+  fs.writeFileSync(path.join(root, "workspace/readme.txt"), "1234567890");
+  const res = await store.applyBatch(["/workspace"], () => false);
+  assert.equal(res.done.has("/workspace"), false, "refreshEntries must refuse to roll up stale-marked child");
+
+  const summary = await store.liveSummary(["/workspace"]);
+  const ws = summary?.folders.find((f) => f.path === "/workspace");
+  assert.ok(ws, "/workspace must be present in liveSummary");
+  assert.notEqual(
+    ws.bytes === 110 && ws.pending === false,
+    true,
+    "liveSummary must not report stale 110 bytes with pending: false",
+  );
+  assert.equal(ws.pending, true, "/workspace must remain pending until /workspace/hot is re-walked");
+});
+
+test("applyBatch invalidates stored descendants when neither path nor its parent is in sizes", async (t) => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-below-batch-")));
+  const root = path.join(dir, "root");
+  fs.mkdirSync(path.join(root, "a/b/c"), { recursive: true });
+  fs.writeFileSync(path.join(root, "a/b/c/file.txt"), "hello");
+  const store = new SizeStore(path.join(dir, "sizes.db"), { root, ttlMs: 60_000, maxEntries: 1000 });
+  store.covers = () => true;
+  store.quiet = () => true;
+  store.watchedSince = () => 1;
+  t.after(async () => { await store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  await store.whenWriter();
+
+  // Scan only /a/b/c so neither /a nor / is in sizes, but descendant /a/b/c is vouched.
+  await store.scan("/a/b/c");
+  assert.equal(await store.vouches("/a/b/c"), true);
+
+  const res = await store.applyBatch(["/a"], () => false);
+  assert.equal(res.done.has("/a"), true);
+  assert.equal(await store.vouches("/a/b/c"), false, "descendant /a/b/c must no longer be vouched after applyBatch(['/a'])");
+  const summary = await store.liveSummary(["/a/b/c"]);
+  assert.equal(summary?.folders.find((f) => f.path === "/a/b/c")?.pending, true);
 });

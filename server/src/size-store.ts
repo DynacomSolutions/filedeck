@@ -334,6 +334,8 @@ const SQL = {
   treeFrom: "SELECT * FROM sizes WHERE path >= ? AND path < ? ORDER BY path LIMIT ?",
   /** direct child folders in path order via the `sizes_parent` index (fast path for depth 1 and depth 2 reads) */
   treeChildrenAfter: "SELECT * FROM sizes INDEXED BY sizes_parent WHERE parent = ? AND path > ? ORDER BY path LIMIT ?",
+  /** direct child folders with dirty marks for incremental watcher refresh */
+  watchChildren: `SELECT s.*, ${DIRTY} FROM sizes s INDEXED BY sizes_parent WHERE s.parent = ? AND s.path > ? ORDER BY s.path LIMIT ?`,
   treeChildrenOf: (n: number) => `SELECT * FROM sizes INDEXED BY sizes_parent WHERE parent IN (${Array(n).fill("?").join(",")}) LIMIT ?`,
   /** the mount points below a folder, with the totals of their own scan when there is one */
   mountsOf: "SELECT m.path, s.scanned_at, s.tot_bytes, s.tot_disk, s.tot_files, s.tot_dirs FROM mountpoints m LEFT JOIN sizes s ON s.path = m.path AND s.dev = m.dev WHERE m.parent = ? ORDER BY m.path LIMIT ?",
@@ -2857,34 +2859,59 @@ export class SizeStore {
       const node: Node = { path: v, parent: parentOf(v), ino: Number(s.ino), dev: Number(s.dev), mtime_ms: s.mtimeMs,
         scanned_at: stamp, seen_at: stamp, ver: epoch, reused: false, own: zero(), tot: zero(), up: parent };
       patch.push(node);
-      const kids = await this.read("watchChildren", SQL.treeChildrenAfter, [v, "", CACHED + 1], null);
+      const kids = await this.read("watchChildren", SQL.watchChildren, [v, "", CACHED + 1], null);
       if (!kids || kids.length > CACHED) return false;
       const prior = new Map(kids.map(r => [String(r.path), this.toRow(r)]));
+      const isMountChild = (key: string) => !!policy && (policy.points.has(key) || (policy.eligible(v) && policy.boundary(key)));
+      const recordMount = (key: string, dev: number) => {
+        node.own.dirs++;
+        node.own.mounts++;
+        prior.delete(key);
+        if ((node.mnts ??= []).length < MOUNTS_PER_DIR) node.mnts.push([key, dev]);
+      };
       for (let j = 0; j < names.length; j += BATCH) {
         const part = names.slice(j, j + BATCH).filter(n => !isReservedName(n));
-        const stats = await Promise.all(part.map(n => fs.lstat(path.join(real.real, n))));
+        const toStat: { n: string; key: string }[] = [];
+        for (const n of part) {
+          const key = virtualJoin(v, n);
+          if (isMountChild(key)) {
+            recordMount(key, policy!.device(key) ?? 0);
+            continue;
+          }
+          toStat.push({ n, key });
+        }
+        const stats = await Promise.all(toStat.map(({ n }) => fs.lstat(path.join(real.real, n)).catch((e: NodeJS.ErrnoException) => {
+          if (e.code === "ENOENT") return null;
+          throw e;
+        })));
         for (const [k, child] of stats.entries()) {
-          const key = virtualJoin(v, part[k]!);
-          if (policy?.boundary(key)) return false;
+          if (!child) continue;
+          const key = toStat[k]!.key;
           if (!child.isDirectory()) {
             countEntry(node.own, child);
             continue;
           }
-          if (Number(child.dev) !== node.dev && !policy?.sameSubvolumeMount(v, key)) return false;
+          if (Number(child.dev) !== node.dev && !policy?.sameSubvolumeMount(v, key)) {
+            recordMount(key, Number(child.dev));
+            continue;
+          }
           node.own.disk += Number(child.blocks) * 512;
           node.own.dirs++;
           const cached = prior.get(key);
           prior.delete(key);
-          if (cached && cached.ino === Number(child.ino) && cached.dev === Number(child.dev) && cached.mtime_ms === child.mtimeMs) {
+          if (cached && cached.scanned_at > 0 && cached.dirty === undefined && cached.tot.errors === 0
+              && !this.markedSince(key, cached.scanned_at)
+              && cached.ino === Number(child.ino) && cached.dev === Number(child.dev) && cached.mtime_ms === child.mtimeMs) {
             addTo(node.tot, cached.tot);
           } else {
+            if (cached && (cached.scanned_at === 0 || cached.dirty !== undefined || cached.tot.errors > 0 || this.markedSince(key, cached.scanned_at))) return false;
             if (--budget < 0) return false;
             pending.push({ path: key, st: child, parent: node });
           }
         }
       }
       for (const [key, row] of prior) {
-        if (policy?.boundary(key) || (row.dev !== node.dev && !policy?.sameSubvolumeMount(v, key))) return false;
+        if (isMountChild(key) || (row.dev !== node.dev && !policy?.sameSubvolumeMount(v, key))) continue;
         removed.push(key);
       }
       addTo(node.tot, node.own);
@@ -2897,7 +2924,7 @@ export class SizeStore {
     const last = patch.at(-1)!;
     const mount = policy?.mountpoint(p), subvolumes = policy?.sameSubvolumeMount(p, p);
     if (this.file === ":memory:") return this.commitInline(last, patch, p, undefined, mount, subvolumes, false, removed);
-    await this.send({ op: "commit", removed, items: patch.map(n => ({ path: n.path, row: rowValues(n), mounts: [] })),
+    await this.send({ op: "commit", removed, items: patch.map(n => ({ path: n.path, row: rowValues(n), mounts: n.mnts ?? [] })),
       last: { path: p, dev: last.dev, tot: last.tot, mount, subvolumes } });
     return true;
   }
@@ -2934,15 +2961,22 @@ export class SizeStore {
       if (!targets.length) return result;
       await this.tail;
       const known = await this.getMany([...new Set(targets.flatMap((p) => [p, parentOf(p)]))]);
-      if (!known.size || !valid()) return result;
+      if (!valid()) return result;
       const policy = await this.o.mountPolicy?.();
       const now = this.stamp = this.nextAt();
       const parents = new Map<string, string[]>();
       const leaves: { row: Row; delta: number[] }[] = [];
+      const staleRoots: string[] = [];
       await Promise.all(targets.map((p) => this.io(async () => {
         if (!valid()) return;
         const before = known.get(p);
         const parent = parentOf(p);
+        if (!before && !known.has(parent)) {
+          const belowRows = await this.read("below", "SELECT 1 FROM sizes WHERE path > ? AND path < ? LIMIT 1", [...below(p)], null);
+          if (belowRows === null || belowRows.length) staleRoots.push(p);
+          done.add(p);
+          return;
+        }
         const r = resolveRead(this.o.root, p);
         if (r.virtual !== p) return; // alias: do not write under the wrong lock
         const st = await fs.lstat(r.real).catch((e: NodeJS.ErrnoException) => {
@@ -2955,7 +2989,7 @@ export class SizeStore {
           parents.set(parent, list);
           return;
         }
-        if (before && st?.isDirectory() && (before.hasKids || this.file === ":memory:")) {
+        if (before && st?.isDirectory() && (before.hasKids || before.tot.mounts || this.file === ":memory:")) {
           if (!parents.has(p)) parents.set(p, []);
           return;
         }
@@ -2968,7 +3002,11 @@ export class SizeStore {
         const own = zero();
         for (const name of names) {
           if (isReservedName(name)) continue;
-          const s = await fs.lstat(path.join(r.real, name));
+          const s = await fs.lstat(path.join(r.real, name)).catch((e: NodeJS.ErrnoException) => {
+            if (e.code === "ENOENT") return null;
+            throw e;
+          });
+          if (!s) continue;
           if (s.isDirectory()) {
             if (!parents.has(p)) parents.set(p, []);
             return;
@@ -2978,6 +3016,11 @@ export class SizeStore {
         const row: Row = { ...before, own, tot: own, mtime_ms: st.mtimeMs, seen_at: now, scanned_at: now, ver: epoch };
         leaves.push({ row, delta: METRICS.map((m) => own[m] - before.tot[m]) });
       }).catch(() => { /* leave it unconfirmed */ })));
+      if (staleRoots.length && valid()) {
+        if (!(await this.markTrees(staleRoots))) {
+          for (const p of staleRoots) this.markStale(p);
+        }
+      }
       if (leaves.length && valid()) {
         const current = await policy?.refresh();
         const items = leaves.filter(({ row }) => !parents.has(row.path) && (current === policy ||
@@ -2997,7 +3040,14 @@ export class SizeStore {
         if (r.virtual !== p) continue;
         const st = await fs.lstat(r.real).catch(() => null);
         if (!st?.isDirectory()) continue;
-        if (!await this.refreshEntries(p, st, policy, noCtl(), valid)) continue;
+        let ok = false;
+        try {
+          ok = await this.refreshEntries(p, st, policy, noCtl(), valid);
+        } catch (e) {
+          if (this.isFenced(e) || this.isBusy(e)) throw e;
+          continue;
+        }
+        if (!ok) continue;
         if (requested.has(p)) done.add(p);
         for (const child of children) done.add(child);
       }
