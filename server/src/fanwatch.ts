@@ -519,6 +519,8 @@ export class FanWatch {
     for (const p of this.churn.queue.keys()) if (hit(p)) return false;
     for (const p of this.flushing.keys()) if (hit(p)) return false;
     for (const p of this.mem.keys()) if (hit(p)) return false;
+    for (const p of this.parked) if (hit(p)) return false;
+    for (const p of this.retry) if (hit(p)) return false;
     for (const p of this.taken.keys()) if (hit(p)) return false;
     return true;
   }
@@ -560,12 +562,12 @@ export class FanWatch {
         // and wait for its answer. Without that (an old helper, a stuck pipe) the run is not reported clean.
         const synced = await this.sync(1500);
         await this.flush();
-        const clean = synced && !this.resume && !this.buf.size && !this.churn.queue.size && !this.mem.size && !this.inflight && !this.draining && !this.taken.size;
+        const clean = synced && !this.resume && !this.buf.size && !this.churn.queue.size && !this.mem.size && !this.direct.size && !this.parked.size && !this.retry.length && !this.inflight && !this.draining && !this.taken.size;
         this.session = null;
         await this.store.sessionEnd?.(sess.id, clean, this.lostAt);
       }
       // changes of the commit interval that is still open reach the store whatever the state of the run: the next process applies them
-      if (this.buf.size || this.churn.queue.size || this.direct.size || this.mem.size) await this.flush().catch(() => {});
+      if (this.buf.size || this.churn.queue.size || this.direct.size || this.mem.size || this.parked.size || this.retry.length) await this.flush().catch(() => {});
     } finally {
       this.stop();
     }
@@ -872,9 +874,19 @@ export class FanWatch {
     // A parked direct take has no durable row yet. Save it with the open
     // window before declaring continuity, even if the scan never released.
     if (this.commitMs && this.handingOver) {
-      for (const p of this.mem.keys()) due.push(p);
-      for (const p of this.direct) due.push(p);
+      const seen = new Set(due);
+      const add = (p: string) => {
+        if (!seen.has(p)) {
+          seen.add(p);
+          due.push(p);
+        }
+      };
+      for (const p of this.mem.keys()) add(p);
+      for (const p of this.direct) add(p);
+      for (const p of this.parked) add(p);
+      for (const p of this.retry) add(p);
       this.mem.clear();
+      this.retry.length = 0;
     }
     if (!this.buf.size && !roots.length && !due.length) return;
     const items = this.commitMs ? due.map(path => ({ path, dueAt: now, modify: false }))
@@ -908,7 +920,9 @@ export class FanWatch {
       if (this.store.notePending && (await this.store.notePending(items, this.modifyMs))) {
         if (this.handingOver) {
           for (const p of this.direct) this.taken.delete(p);
+          for (const p of this.parked) this.taken.delete(p);
           this.direct.clear();
+          this.parked.clear();
         }
         this.firstTake = true;
         if (!this.commitMs) this.activeUntil = Date.now() + this.modifyMs + this.settleMs;
@@ -980,8 +994,8 @@ export class FanWatch {
   }
 
   /** The re-reads ended (or failed): modifyMs counts from their end, not from when the folders were taken. One write per batch. */
-  private async ran(ends: [string, number][]) {
-    const runs = ends.filter(([path]) => !this.direct.has(path)).map(([path, endedAt]) => ({ path, endedAt, hold: !this.taken.get(path) }));
+  private async ran(ends: [string, number][], direct?: ReadonlySet<string>) {
+    const runs = ends.filter(([path]) => !(direct ? direct.has(path) : this.direct.has(path))).map(([path, endedAt]) => ({ path, endedAt, hold: !this.taken.get(path) }));
     for (const [v] of ends) {
       this.direct.delete(v);
       this.taken.delete(v);
@@ -992,7 +1006,10 @@ export class FanWatch {
         this.lastRun.set(path, endedAt);
       }
       const at = this.mem.get(path);
-      if (at !== undefined && hold) this.mem.set(path, Math.max(at, endedAt + this.modifyMs));
+      if (at !== undefined && hold) {
+        this.mem.delete(path);
+        this.mem.set(path, Math.max(at, endedAt + this.modifyMs));
+      }
     }
     try {
       if (runs.length) await this.store.noteRan?.(runs, this.modifyMs);
@@ -1020,7 +1037,10 @@ export class FanWatch {
 
   private park(holder: Promise<void>, paths: string[]) {
     const parked = this.parked;
-    for (const p of paths) parked.add(p);
+    for (const p of paths) {
+      parked.add(p);
+      this.mem.delete(p);
+    }
     // A root walk blocks all changes. With a narrower lock keep draining
     // unrelated folders until the in-memory budget is full.
     if (!paths.length || parked.size >= this.dirtyMax) this.blocked = holder;
@@ -1031,7 +1051,7 @@ export class FanWatch {
       this.retry.push(...paths);
       this.retries += paths.length;
       this.ensureTimer();
-      void this.drain();
+      if (!this.committing) void this.drain();
     });
   }
 
@@ -1069,7 +1089,7 @@ export class FanWatch {
         }
         if (!batch.length && this.mem.size) {
           for (const [p, at] of this.mem) {
-            if (at <= now) batch.push(p);
+            if (at <= now && !this.parked.has(p)) batch.push(p);
             if (batch.length === DRAIN_BATCH) break;
           }
           for (const p of batch) {
@@ -1094,6 +1114,7 @@ export class FanWatch {
         // pending rewrite, polling read or individual apply while it is held.
         const stopping = () => this.stopped || this.handingOver || this.store.isWriter === false;
         if (this.store.applyBatch) {
+          const directBatch = new Set(batch.filter(v => this.direct.has(v)));
           const result = await this.store.applyBatch(batch, stopping).catch(() => undefined);
           const parked = [...(result?.busy ?? [])];
           const incomplete = batch.filter(v => !result?.done.has(v) && !result?.busy.has(v));
@@ -1101,8 +1122,8 @@ export class FanWatch {
             for (const v of incomplete) this.store.markStale(v);
           }
           const ended = Date.now();
-          await this.ran(batch.filter(v => !result?.busy.has(v)).map(v => [v, ended]));
-          if (parked.length) {
+          await this.ran(batch.filter(v => !result?.busy.has(v)).map(v => [v, ended]), directBatch);
+          if (parked.length && !stopping()) {
             // A lock can be released between the failed tryLock and
             // subscription. Yield once in that case and retry the exact take.
             this.park(this.store.watchBlocker?.(parked) ?? new Promise<void>(r => setImmediate(r)), parked);

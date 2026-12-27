@@ -647,3 +647,114 @@ test("applyBatch invalidates stored descendants when neither path nor its parent
   const summary = await store.liveSummary(["/a/b/c"]);
   assert.equal(summary?.folders.find((f) => f.path === "/a/b/c")?.pending, true);
 });
+
+test("FanWatch keeps parked direct paths unsettled across concurrent flush and does not call noteRan on late direct completion during handover", async () => {
+  let releaseLock!: () => void;
+  const lockPromise = new Promise<void>((r) => { releaseLock = r; });
+  let finishSlowBatch!: () => void;
+  const slowBatch = new Promise<void>((r) => { finishSlowBatch = r; });
+  const notedPending: string[] = [];
+  const notedRan: string[] = [];
+  let batchCalls = 0;
+
+  const sink = {
+    isWriter: true,
+    markStale() {},
+    async markTrees() { return true; },
+    async markDirty() { return true; },
+    async applyChanged() { return true; },
+    watchBlocker(paths?: string[]) { return paths?.includes("/a") ? lockPromise : undefined; },
+    async notePending(items: { path: string }[]) {
+      for (const i of items) notedPending.push(i.path);
+      return true;
+    },
+    async noteRan(runs: { path: string }[]) {
+      for (const r of runs) notedRan.push(r.path);
+    },
+    async applyBatch(paths: string[]) {
+      batchCalls++;
+      if (batchCalls === 1) {
+        // Simulate a concurrent flush arriving while attempt 1 is in flight and will park /a.
+        return { done: new Set<string>(), busy: new Set(paths) };
+      }
+      await slowBatch;
+      return { done: new Set(paths), busy: new Set<string>() };
+    },
+  };
+
+  const w = new FanWatch(sink as never, { root: "/", helper: "/bin/false", procMounts: "/dev/null", commitMs: 30_000, dirtyMax: 100 });
+  const fw = w as unknown as {
+    mem: Map<string, number>;
+    parked: Set<string>;
+    direct: Set<string>;
+    schedule(v: string, modify: boolean): boolean;
+    flush(force?: boolean): Promise<void>;
+    drain(): Promise<void>;
+  };
+
+  // Seed /a in mem, start drain -> attempt 1 parks /a on lockPromise.
+  fw.mem.set("/a", 0);
+  await fw.drain();
+  assert.equal(fw.parked.has("/a"), true);
+  assert.equal(w.settled("/a"), false, "parked path must remain unsettled");
+
+  // Even if mem somehow had /a while parked, park() removed it and drain() skips parked paths.
+  fw.mem.set("/a", 0);
+  await fw.drain();
+  assert.equal(batchCalls, 1, "drain must not re-run a parked path from mem");
+  assert.equal(w.settled("/a"), false);
+
+  // Release lock -> attempt 2 starts slowBatch on /a.
+  releaseLock();
+  for (let i = 0; i < 50 && batchCalls < 2; i++) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(batchCalls, 2);
+
+  // Simulate handover flushing direct paths before slowBatch resolves.
+  (w as unknown as { handingOver: boolean }).handingOver = true;
+  await fw.flush(true);
+  assert.equal(notedPending.includes("/a"), true, "handover flush must persist in-flight direct path");
+  assert.equal(fw.direct.size, 0);
+  assert.equal(fw.parked.size, 0);
+
+  // Now let slowBatch finish: ran() must recognize /a as direct and NOT call noteRan.
+  finishSlowBatch();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(notedRan, [], "late direct applyBatch completion must not call noteRan on handover-persisted rows");
+  w.stop();
+});
+
+test("SizeStore clearPending resets adaptive collapsingPending so fresh rows are taken normally", async (t) => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-clear-collapse-")));
+  const root = path.join(dir, "root");
+  fs.mkdirSync(path.join(root, "sub"), { recursive: true });
+  fs.writeFileSync(path.join(root, "sub/a.txt"), "hello");
+  const store = new SizeStore(path.join(dir, "sizes.db"), { root, ttlMs: 60_000, maxEntries: 1000 });
+  t.after(async () => { await store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  await store.whenWriter();
+  await store.scan("/");
+
+  // Trigger paged adaptive collapse with stale pending rows (> dirtyMax * 2).
+  const old = Date.now() - 120_000;
+  const staleItems = Array.from({ length: 40 }, (_, i) => ({ path: `/sub/d${i}`, dueAt: old, modify: false }));
+  assert.equal(await store.notePending(staleItems, 30_000), true);
+  let wokeAt: number | undefined;
+  const first = await store.takeDue(Date.now(), 64, {
+    modifyMs: 30_000, settleMs: 150, adaptive: true, commitMs: 30_000, dirtyMax: 16,
+    wakeAt: (at) => { wokeAt = at; },
+  });
+  assert.equal(first, null, "oversized stale pending queue should enter collapse mode");
+
+  // Force collapsingPending = true (simulating multi-page backlog interrupted by overflow/clearPending).
+  (store as unknown as { collapsingPending: boolean }).collapsingPending = true;
+  await store.clearPending();
+
+  // Add one fresh pending row and verify takeDue returns it instead of collapsing it.
+  const now = Date.now();
+  assert.equal(await store.notePending([{ path: "/sub", dueAt: now - 10, modify: false }], 30_000), true);
+  const next = await store.takeDue(now, 64, {
+    modifyMs: 30_000, settleMs: 150, adaptive: true, commitMs: 30_000, dirtyMax: 16,
+    wakeAt: (at) => { wokeAt = at; },
+  });
+  assert.deepEqual(next, ["/sub"], "fresh pending row after clearPending must be returned, not collapsed");
+  void wokeAt;
+});

@@ -908,6 +908,7 @@ export class SizeStore {
   private loseLease() {
     this.epoch = 0;
     this.idxReady = false;
+    this.collapsingPending = false;
   }
   /**
    * This process is the writer from now on. What the previous holder may have left half done is recorded as stale before anything is served as fresh:
@@ -3444,6 +3445,7 @@ export class SizeStore {
   /** The watcher lost events: nothing pending is worth keeping, the stale marks cover it. */
   async clearPending(): Promise<void> {
     this.taken.clear();
+    this.collapsingPending = false;
     // bounded batches (the writer never holds one huge transaction), a pause between them; not `write`: size walks wait on its tail
     while (this.db && (await this.canWrite()) && (await this.read("pending", "SELECT 1 FROM pending LIMIT 1", [], null))?.length) {
       await this.write1("DELETE FROM pending WHERE path IN (SELECT path FROM pending LIMIT ?)", [PENDING_BATCH]);
