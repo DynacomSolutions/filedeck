@@ -1010,6 +1010,36 @@ test("journal: failed flush during read throws JournalGap(lost) and bus emits re
   for (const p of blockers) fs.rmdirSync(p);
 });
 
+test("journal: transient flush failure followed by a queued succeeding flush throws JournalGap(lost)", async () => {
+  const jdir = tmp();
+  const j = new Journal({ dir: jdir, node: "n1", flushMs: 5, ringEvents: 2, log: () => {} });
+  await j.open();
+  mk(j, (n) => n, 4);
+  await j.flush();
+  // Fail exactly one write (e.g. transient ENOSPC), letting the queued next flush succeed on the same segment.
+  const fh = (j as unknown as { fh: { write: (...a: unknown[]) => Promise<unknown> } }).fh;
+  assert.ok(fh, "expected open segment file handle after first flush");
+  const realWrite = fh.write.bind(fh);
+  let failedOnce = false;
+  fh.write = async (...args: unknown[]) => {
+    if (!failedOnce) {
+      failedOnce = true;
+      fh.write = realWrite;
+      throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+    }
+    return realWrite(...args);
+  };
+  mk(j, (n) => n, 4); // 5..8 (will fail)
+  const flushA = j.flush();
+  mk(j, (n) => n, 4); // 9..12 (queued behind flushA, will succeed)
+  const flushB = j.flush();
+  const reading = readAll(j, 0, 12);
+  await Promise.all([flushA, flushB]);
+  await assert.rejects(reading, (e: unknown) => e instanceof JournalGap && e.why === "lost");
+  assert.equal(j.persistent, false);
+  await j.close();
+});
+
 test("bus: a stalled replay reader is ended as lagged when it stops draining queued output", async () => {
   const b = bus({ maxQueueBytes: 512, replayStallMs: 60 });
   await b.whenServing();

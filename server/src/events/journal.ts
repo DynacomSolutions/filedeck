@@ -545,6 +545,7 @@ export class Journal {
     }
     if (!this.persistent) throw new JournalGap("old");
     await this.flush();
+    if (!this.persistent) throw new JournalGap("lost");
     if (after + 1 < this.oldest) throw new JournalGap("old");
     let expect = after + 1;
     for (const s of [...this.segs]) {
