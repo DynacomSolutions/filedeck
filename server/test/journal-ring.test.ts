@@ -10,7 +10,7 @@ test("ring wraps by sequence, evicts by bytes and releases oversized lines", asy
   add("12345");
   assert.equal(journal.oldest, 1000);
   assert.equal(journal.lastTime, 1001);
-  assert.equal(Buffer.concat(await Array.fromAsync(journal.read(999, 1001))).toString(), "912345");
+  assert.equal(Buffer.concat([...journal.read(999, 1001)] ).toString(), "912345");
   add("1234567");
   assert.equal(journal.oldest, 1003);
   assert.equal(journal.structureEntries()["journal.ringBytes"], 0);
