@@ -83,7 +83,7 @@ export class PostgresLiveStore implements LiveStore {
       const { rows } = await this.db.query<{ started_at: string }>(`
         INSERT INTO filedeck.live_cycle AS c (id, started_at) VALUES (1, ${millis})
         ON CONFLICT (id) DO UPDATE SET started_at = excluded.started_at
-          WHERE c.started_at <= excluded.started_at - $1::bigint
+          WHERE c.started_at <= excluded.started_at - GREATEST(1, $1::bigint)
         RETURNING started_at`, [intervalMs], limits);
       return rows.length ? Number(rows[0]!.started_at) : undefined;
     } catch (error) {
@@ -92,30 +92,63 @@ export class PostgresLiveStore implements LiveStore {
     }
   }
 
+  // The cache is just an encoder. The database checks the exact base under
+  // the cycle fence. A restart, a different replica or a dropped reply costs
+  // at most one full snapshot, and v5 readers always see complete JSON.
+  private base = new Map<string, { at: number; folders: string[] }>();
+
   async publish(at: number, batch: NodeSample[]) {
     if (!this.ready()) return this.fallback.publish(at, batch);
+    const next = new Map<string, { at: number; folders: string[] }>();
+    const encoded = batch.map(sample => {
+      const sizes = sample.snapshot?.sizes;
+      if (!sample.snapshot || !Array.isArray(sizes?.folders)) return sample;
+      const prior = this.base.get(sample.node);
+      const folders = sizes.folders.map(f => JSON.stringify(f));
+      next.set(sample.node, { at, folders });
+      if (!prior || !folders.length) return sample;
+      // Preserve the order and membership of the current projection. Integer
+      // slots copy unchanged folders. Objects replace or append changed rows.
+      const slots = sizes.folders.map((f, i) => folders[i] === prior.folders[i] ? i : f);
+      if (!slots.some(x => typeof x === "number")) return sample;
+      return { ...sample, base: prior.at, snapshot: { ...sample.snapshot, sizes: { ...sizes, folders: slots } } };
+    });
     try {
-      // Lock only during publication. If another replica took over while agents
-      // were answering, neither the upsert nor removal of retired nodes may run.
-      const { rows } = await this.db.query<{ published: boolean }>(`
-        WITH held AS (
-          UPDATE filedeck.live_cycle
-            SET published_at = ${millis}
-            WHERE id = 1 AND started_at = $1
-            RETURNING started_at, published_at
-        ), samples AS (
-          SELECT * FROM jsonb_to_recordset($2::jsonb) AS x(node text, state text, snapshot jsonb)
-        ), written AS (
-          INSERT INTO filedeck.live_nodes (node, observed_at, updated_at, state, snapshot)
-            SELECT node, started_at, published_at, state, snapshot FROM samples CROSS JOIN held
-          ON CONFLICT (node) DO UPDATE SET observed_at = excluded.observed_at,
-            updated_at = excluded.updated_at, state = excluded.state, snapshot = excluded.snapshot
-        ), retired AS (
-          DELETE FROM filedeck.live_nodes n USING held
-            WHERE NOT EXISTS (SELECT FROM samples WHERE node = n.node)
-        )
-        SELECT EXISTS (SELECT FROM held) AS published`, [at, JSON.stringify(batch)], limits);
-      return rows[0]!.published;
+      const write = async (samples: typeof encoded) => {
+        const { rows } = await this.db.query<{ published: boolean; missed: boolean }>(`
+          WITH input AS (
+            SELECT * FROM jsonb_to_recordset($2::jsonb) AS x(node text, state text, snapshot jsonb, base bigint)
+          ), samples AS (
+            SELECT i.node, i.state, i.base IS NOT NULL AND n.node IS NULL AS missed,
+              CASE WHEN i.base IS NULL THEN i.snapshot ELSE
+                jsonb_set(i.snapshot, '{sizes,folders}', (
+                  SELECT jsonb_agg(CASE WHEN jsonb_typeof(slot) = 'number'
+                    THEN n.snapshot->'sizes'->'folders'->(slot::integer) ELSE slot END ORDER BY ord)
+                  FROM jsonb_array_elements(i.snapshot->'sizes'->'folders') WITH ORDINALITY AS a(slot, ord)
+                )) END AS snapshot
+            FROM input i LEFT JOIN filedeck.live_nodes n ON n.node = i.node AND n.observed_at = i.base
+          ), held AS (
+            UPDATE filedeck.live_cycle
+              SET published_at = ${millis}
+              WHERE id = 1 AND started_at = $1 AND NOT EXISTS (SELECT FROM samples WHERE missed)
+              RETURNING started_at, published_at
+          ), written AS (
+            INSERT INTO filedeck.live_nodes (node, observed_at, updated_at, state, snapshot)
+              SELECT node, started_at, published_at, state, snapshot FROM samples CROSS JOIN held
+            ON CONFLICT (node) DO UPDATE SET observed_at = excluded.observed_at,
+              updated_at = excluded.updated_at, state = excluded.state, snapshot = excluded.snapshot
+          ), retired AS (
+            DELETE FROM filedeck.live_nodes n USING held
+              WHERE NOT EXISTS (SELECT FROM samples WHERE node = n.node)
+          )
+          SELECT EXISTS (SELECT FROM held) AS published, EXISTS (SELECT FROM samples WHERE missed) AS missed`,
+          [at, JSON.stringify(samples)], limits);
+        return rows[0]!;
+      };
+      const first = await write(encoded);
+      const published = first.missed ? (await write(batch)).published : first.published;
+      if (published) this.base = next;
+      return published;
     } catch (error) {
       if (isMissingTable(error)) return this.fallback.publish(at, batch);
       throw error;

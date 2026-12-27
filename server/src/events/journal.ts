@@ -92,7 +92,14 @@ export class Journal {
   epoch = "";
   private seq = 0;
   private segs: Segment[] = [];
-  private ring: { seq: number; time: number; line: Buffer }[] = [];
+  // Consecutive sequence numbers address slots directly. Drop the buffer reference
+  // on byte eviction even when there are unused slots at the end of the ring.
+  private ring: ({ seq: number; time: number; line: Buffer } | undefined)[] = [];
+  private ringCount = 0;
+  private ringAt(seq: number) {
+    if (seq <= this.seq - this.ringCount || seq > this.seq) return;
+    return this.ring[seq % this.o.ringEvents];
+  }
   private ringBytes = 0;
   private pending: Buffer[] = [];
   private pendingBytes = 0;
@@ -147,17 +154,17 @@ export class Journal {
   get oldest(): number {
     if (this.segs.length) return this.segs[0]!.first;
     if (this.pending.length) return this.pendingFirst; // (written but for the flush that is due)
-    return this.ring.length ? this.ring[0]!.seq : this.seq + 1;
+    return this.seq - this.ringCount + 1;
   }
 
   /** Time of the newest event on disk or in the ring (0 = none). */
   get lastTime(): number {
-    return Math.max(this.pendingLastTime, this.ring.at(-1)?.time ?? 0, this.segs.at(-1)?.lastTime ?? 0);
+    return Math.max(this.pendingLastTime, this.ringAt(this.seq)?.time ?? 0, this.segs.at(-1)?.lastTime ?? 0);
   }
 
   /** Entries held in memory (see EventBus.entries). */
   structureEntries(): Record<string, number> {
-    return { "journal.ring": this.ring.length, "journal.ringBytes": this.ringBytes, "journal.pending": this.pending.length, "journal.pendingBytes": this.pendingBytes, "journal.segments": this.segs.length };
+    return { "journal.ring": this.ringCount, "journal.ringBytes": this.ringBytes, "journal.pending": this.pending.length, "journal.pendingBytes": this.pendingBytes, "journal.segments": this.segs.length };
   }
 
   /** the size limit in bytes */
@@ -171,7 +178,7 @@ export class Journal {
 
   /** Age in ms of the oldest event still held (0 = none). */
   get oldestAgeMs(): number {
-    const t = this.segs[0]?.firstTime || this.ring[0]?.time || 0;
+    const t = this.segs[0]?.firstTime || this.ringAt(this.seq - this.ringCount + 1)?.time || 0;
     return t ? Math.max(0, this.o.now() - t) : 0;
   }
 
@@ -322,9 +329,17 @@ export class Journal {
     if (seq !== this.seq + 1) throw new Error("journal: events must be written in order");
     this.seq = seq;
     this.appended++;
-    this.ring.push({ seq, time, line });
-    this.ringBytes += line.length;
-    while (this.ring.length > this.o.ringEvents || this.ringBytes > this.o.ringBytes) this.ringBytes -= this.ring.shift()!.line.length;
+    const capacity = this.o.ringEvents;
+    while (this.ringCount && (this.ringCount >= capacity || this.ringBytes + line.length > this.o.ringBytes)) {
+      const i = (seq - this.ringCount--) % capacity;
+      this.ringBytes -= this.ring[i]!.line.length;
+      this.ring[i] = undefined;
+    }
+    if (capacity > 0 && line.length <= this.o.ringBytes) {
+      this.ring[seq % capacity] = { seq, time, line };
+      this.ringCount++;
+      this.ringBytes += line.length;
+    }
     if (!this.persistent || this.closed || this.dropping) return;
     if (!this.pending.length) this.pendingFirst = seq;
     this.pending.push(line);
@@ -395,7 +410,7 @@ export class Journal {
     cur.bytes += bytes;
     cur.last = first + lines.length - 1;
     cur.lastTime = lastTime;
-    if (!cur.firstTime) cur.firstTime = this.ring.find((r) => r.seq === first)?.time ?? lastTime;
+    if (!cur.firstTime) cur.firstTime = this.ringAt(first)?.time ?? lastTime;
     await this.trim();
   }
 
@@ -419,6 +434,7 @@ export class Journal {
     for (const s of this.segs) await fsp.rm(s.file, { force: true });
     this.segs = [];
     this.ring = [];
+    this.ringCount = 0;
     this.ringBytes = 0;
     this.seq = 0;
     this.epoch = newEpoch();
@@ -439,11 +455,11 @@ export class Journal {
    */
   async *read(after: number, upTo: number): AsyncGenerator<Buffer> {
     if (after >= upTo) return;
-    const r0 = this.ring[0];
+    const r0 = this.ringAt(this.seq - this.ringCount + 1);
     if (r0 && after + 1 >= r0.seq) {
-      // a copy of what is wanted, taken at once: `write()` may shift the ring while a chunk is being passed on, and an index into the live ring would skip events
-      const first = Math.max(0, after + 1 - r0.seq);
-      const wanted = this.ring.slice(first, Math.max(first, upTo - r0.seq + 1));
+      // Snapshot before yielding. Later writes may overwrite any live slot.
+      const wanted = [];
+      for (let seq = after + 1; seq <= Math.min(upTo, this.seq); seq++) wanted.push(this.ringAt(seq)!);
       let batch: Buffer[] = [];
       let n = 0;
       let expect = after + 1;
@@ -553,6 +569,7 @@ export class Journal {
     this.fh = null;
     this.segs = [];
     this.ring = [];
+    this.ringCount = 0;
     this.ringBytes = 0;
     this.pending = [];
     this.pendingBytes = 0;

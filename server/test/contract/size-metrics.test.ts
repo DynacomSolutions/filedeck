@@ -25,7 +25,17 @@ contractTest("/metrics reports the size store as available and not damaged", asy
     assert.match(t, /^filedeck_watcher_mounts_covered \d+$/m);
     assert.match(t, /^filedeck_watcher_mounts_unsupported \d+$/m);
     assert.match(t, /^filedeck_watcher_mount_aliases \d+$/m);
-    assert.equal(t.split("\n").filter((l) => l && !l.startsWith("#")).length, 124); // (108 base series + 16 of the holder table)
+    for (const origin of ["ui", "cli", "watcher", "groups", "adopted"]) {
+      assert.ok(t.includes(`filedeck_size_walks_active{origin="${origin}"} 0\n`));
+    }
+    for (const name of ["busy_deferred", "busy_retries_total", "hot_subtrees", "dirty_queue_depth", "debounce_seconds"]) {
+      assert.ok(t.includes(`filedeck_size_${name} 0\n`));
+    }
+    assert.match(t, /^filedeck_fanwatch_emitted_lines_total 0$/m);
+    assert.match(t, /^# TYPE filedeck_size_writer_operations_total counter$/m);
+    // Operation labels appear as the writer first performs each operation.
+    const fixed = t.split("\n").filter(l => l && !l.startsWith("#") && !l.startsWith("filedeck_size_writer_operations_total{"));
+    assert.equal(fixed.length, 124 + 5 + 5 + 1);
     // a job that waits shows in the gauges (it needs the agent's job queue, so it runs in process only)
     if (inProcessOnly()) {
       const jobs = (app.raw as unknown as { jobs: { create(k: string, t: string, run: () => Promise<unknown>, d?: undefined, gate?: () => Promise<void>): unknown } }).jobs;

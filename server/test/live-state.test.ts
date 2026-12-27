@@ -466,3 +466,34 @@ test("PostgresLiveStore shares publication state across replicas with staggered 
     assert.deepEqual(await store.read(["n2"], 500), []);
   }
 });
+
+test("live publication sends only changed folders and retries from a complete projection after a replica change", async () => {
+  const sent: { base?: number; snapshot: { sizes: { folders: unknown[] } } }[] = [];
+  let previous = 0;
+  const db = {
+    async query(sql: string, args: unknown[]) {
+      assert.match(sql, /n\.observed_at = i\.base/);
+      assert.match(sql, /started_at = \$1 AND NOT EXISTS/);
+      const [sample] = JSON.parse(String(args[1]));
+      sent.push(sample);
+      const missed = sample.base !== undefined && sample.base !== previous;
+      if (!missed) previous = Number(args[0]);
+      return { rows: [{ published: !missed, missed }] };
+    },
+  } as unknown as PostgresDatabase;
+  const hub = new PostgresLiveStore(db);
+  const put = (store: PostgresLiveStore, at: number) => store.publish(at, [{
+    node: "east", state: "available",
+    snapshot: { ...snapshot, sizes: { folders: [{ path: "/a", bytes: 3 }, { path: "/b", bytes: at }] } } as LiveSnapshot,
+  }]);
+  assert.ok(await put(hub, 1));
+  assert.ok(await put(hub, 2));
+  assert.equal(sent[1]?.base, 1);
+  assert.deepEqual(sent[1]?.snapshot.sizes.folders, [0, { path: "/b", bytes: 2 }]);
+  assert.ok(await put(new PostgresLiveStore(db), 3));
+  assert.ok(await put(hub, 4));
+  assert.equal(sent.length, 5);
+  assert.equal(sent[3]?.base, 2);
+  assert.equal(sent[4]?.base, undefined);
+  assert.deepEqual(sent[4]?.snapshot.sizes.folders, [{ path: "/a", bytes: 3 }, { path: "/b", bytes: 4 }]);
+});

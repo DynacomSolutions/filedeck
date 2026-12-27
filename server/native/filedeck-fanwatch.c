@@ -156,9 +156,12 @@ static size_t put_path(char *buf, size_t n, const char *path) {
 	return n;
 }
 
+static unsigned long long n_emitted;
+
 static void emit(char kind, int isdir, const char *path, const char *old) {
 	static char buf[LINE_MAX_BYTES + 8];
 	size_t n = 0;
+	if (kind != 'c') n_emitted++;
 	buf[n++] = kind;
 	buf[n++] = ' ';
 	if (kind != 'c') { buf[n++] = isdir ? 'd' : 'f'; buf[n++] = ' '; }
@@ -187,25 +190,31 @@ static long long now_ms(void) {
 /* ---- counters ---- */
 
 static unsigned long long n_events, n_hits, n_misses, n_opens, n_unresolved;
-static unsigned long long stats_sent[5];
+static unsigned long long stats_sent[6];
 
 static int stats_pending(void) {
-	unsigned long long cur[5] = {n_events, n_hits, n_misses, n_opens, n_unresolved};
+	unsigned long long cur[6] = {n_events, n_hits, n_misses, n_opens, n_unresolved, n_emitted};
 	return memcmp(cur, stats_sent, sizeof cur) != 0;
 }
 
 static void stats_emit(void) {
-	unsigned long long cur[5] = {n_events, n_hits, n_misses, n_opens, n_unresolved};
+	unsigned long long cur[6] = {n_events, n_hits, n_misses, n_opens, n_unresolved, n_emitted};
 	if (!memcmp(cur, stats_sent, sizeof cur)) return;
 	memcpy(stats_sent, cur, sizeof cur);
-	emitf("#stats events=%llu hits=%llu misses=%llu opens=%llu unresolved=%llu\n", cur[0], cur[1], cur[2], cur[3], cur[4]);
+	emitf("#stats events=%llu hits=%llu misses=%llu opens=%llu unresolved=%llu emitted=%llu\n", cur[0], cur[1], cur[2], cur[3], cur[4], cur[5]);
 }
 
 /* ---- filesystems ---- */
 
 static int find_fs(const int *fsid) {
+	/* Resolve and emit both ask for this id. Recheck the full id on every
+	 * hit so a collision or a live change of the mount table is harmless. */
+	static int recent[MAXFS];
+	unsigned slot = ((unsigned)fsid[0] * 31u + (unsigned)fsid[1] * 2u) % MAXFS;
+	int hit = recent[slot];
+	if (hit < nfs && !memcmp(fss[hit].fsid, fsid, sizeof fss[hit].fsid)) return hit;
 	for (int i = 0; i < nfs; i++)
-		if (fss[i].fsid[0] == fsid[0] && fss[i].fsid[1] == fsid[1]) return i;
+		if (!memcmp(fss[i].fsid, fsid, sizeof fss[i].fsid)) return recent[slot] = i;
 	return -1;
 }
 
@@ -727,6 +736,16 @@ static void handle(const struct fanotify_event_metadata *ev) {
 	if (!(ev->mask & ENTRY_MASK)) return;
 	/* an entry event names its entry; a record without a name (an inode event) is not one of them */
 	if (!dfid.name) return;
+	/* If a trailing modify is already owed, another pure modify in the same
+	 * window cannot change the output. Avoid the handle lookup and path copies.
+	 * Never fold creates, closes, deletes or moves into that trailing report. */
+	uint64_t key = 0;
+	if (ev->mask & FAN_MODIFY) {
+		key = rec_key(&dfid);
+		t = now_ms();
+		const struct thr *pending = &thr[key % THR_SLOTS];
+		if ((ev->mask & ENTRY_MASK) == FAN_MODIFY && pending->key == key && pending->due > t) return;
+	} else if (npend && (ev->mask & (FAN_CLOSE_WRITE | FAN_DELETE))) key = rec_key(&dfid);
 	if (rec_path(&dfid, path, sizeof path) < 0) {
 		/* The folder holding the entry is gone already (a tree removed faster than it is read). A removed folder
 		 * that was seen before is still in the cache under its own id, so its removal is reported all the same. */
@@ -751,7 +770,7 @@ static void handle(const struct fanotify_event_metadata *ev) {
 		char here[PATH_MAX];
 		delete_first = first_path(dfid.fsid, path, here, sizeof here) == 0 && fstatat(AT_FDCWD, here, &st, AT_SYMLINK_NOFOLLOW) == 0;
 	}
-	if (delete_first) { thr_done(rec_key(&dfid)); emit_vis('D', isdir, dfid.fsid, path); }
+	if (delete_first) { thr_done(key); emit_vis('D', isdir, dfid.fsid, path); }
 	if (created) {
 		emit_vis('C', isdir, dfid.fsid, path);
 		/* a new folder: its place is known now, so its first event needs no lookup */
@@ -763,14 +782,13 @@ static void handle(const struct fanotify_event_metadata *ev) {
 	}
 	if (ev->mask & FAN_ATTRIB) emit_vis('A', isdir, dfid.fsid, path);
 	if (ev->mask & FAN_MODIFY) {
-		t = now_ms();
-		if (thr_modify(rec_key(&dfid), t, isdir, dfid.fsid, path)) emit_vis('M', isdir, dfid.fsid, path);
+		if (thr_modify(key, t, isdir, dfid.fsid, path)) emit_vis('M', isdir, dfid.fsid, path);
 	}
 	if (ev->mask & FAN_CLOSE_WRITE) {
-		thr_done(rec_key(&dfid));
+		thr_done(key);
 		emit_vis('W', isdir, dfid.fsid, path);
 	}
-	if (deleted && !delete_first) { thr_done(rec_key(&dfid)); emit_vis('D', isdir, dfid.fsid, path); }
+	if (deleted && !delete_first) { thr_done(key); emit_vis('D', isdir, dfid.fsid, path); }
 }
 
 static int fail(int code, const char *msg, const char *arg) {

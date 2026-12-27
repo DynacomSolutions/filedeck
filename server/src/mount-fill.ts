@@ -123,7 +123,7 @@ export function mountFill(cfg: Config, jobs: Jobs, sizes: SizeStore, host: FillH
         if (isScanDenied(cfg.scanDeny, p) || isScanExcluded(cfg.scanDeny, p)) continue;
         next.set(p, identity);
         const row = reassess ? await sizes.treeTop(p) : undefined;
-        const missed = reassess && (active.has(p) || (!!row && row.scanned_at < since));
+        const missed = reassess && (active.has(p) || !row || row.scanned_at < since || sizes.markedSince(p, row.scanned_at));
         if (!known.has(p) || known.get(p) !== identity || missed) {
           pending.delete(p);
           enqueue(pending, p, { identity, coverageStart: Number.isFinite(since) ? since : undefined });

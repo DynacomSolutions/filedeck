@@ -11,6 +11,7 @@ import { DEFAULT_SIZE_EXCLUDE, parseSizeExclude, sizeExcluder } from "../src/siz
 import { SizeStore } from "../src/size-store.ts";
 import { loadConfig } from "../src/config.ts";
 
+const customExclusions = "pg_wal,node_modules,target,.git/objects,cargo-target";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const until = async (f: () => boolean, ms = 10_000) => {
   for (const t0 = Date.now(); !f() && Date.now() - t0 < ms; ) await sleep(10);
@@ -45,7 +46,7 @@ const watch = (k: ChangeSink, o: Partial<ConstructorParameters<typeof FanWatch>[
 };
 
 test("sizeExcluder: names at any depth, runs of names, globs; never a part of a name", () => {
-  const ex = sizeExcluder(parseSizeExclude(DEFAULT_SIZE_EXCLUDE));
+  const ex = sizeExcluder(parseSizeExclude(customExclusions));
   for (const p of ["/a/node_modules", "/a/node_modules/x/y", "/pg/data/pg_wal", "/r/target/debug", "/r/.git/objects/ab", "/r/.git/objects", "/c/cargo-target/wt-x"]) assert.ok(ex(p), p);
   for (const p of ["/a", "/", "/a/node_modules2", "/a/xtarget", "/r/.git", "/r/.git/refs", "/r/objects", "/r/.gitx/objects", "/a/targets/b"]) assert.ok(!ex(p), p);
   const g = sizeExcluder(parseSizeExclude("cargo-*, build{1,2}\n/tmp-x/"));
@@ -55,10 +56,11 @@ test("sizeExcluder: names at any depth, runs of names, globs; never a part of a 
   assert.deepEqual(parseSizeExclude(" a , b/c/ ,, "), ["a", "b/c"]);
 });
 
-test("config: FILEDECK_SIZE_COMMIT_MS defaults to 30000, FILEDECK_SIZE_EXCLUDE to the five folders; an empty list switches excludes off", () => {
+test("config: FILEDECK_SIZE_COMMIT_MS caps adaptive debounce at thirty seconds and all folders are watched", () => {
   const c = loadConfig({} as NodeJS.ProcessEnv);
   assert.equal(c.sizeCommitMs, 30_000);
-  assert.deepEqual(c.sizeExclude, ["pg_wal", "node_modules", "target", ".git/objects", "cargo-target"]);
+  assert.equal(DEFAULT_SIZE_EXCLUDE, "");
+  assert.deepEqual(c.sizeExclude, []);
   assert.equal(loadConfig({ FILEDECK_SIZE_COMMIT_MS: "5000", FILEDECK_SIZE_EXCLUDE: "" } as NodeJS.ProcessEnv).sizeCommitMs, 5000);
   assert.deepEqual(loadConfig({ FILEDECK_SIZE_EXCLUDE: "" } as NodeJS.ProcessEnv).sizeExclude, []);
 });
@@ -67,13 +69,13 @@ test("commit interval: many events of one folder are one re-read, and nothing is
   const k = sink();
   const w = watch(k.s, { commitMs: 1500 });
   const t0 = Date.now();
-  for (let i = 0; i < 1000; i++) w.line(`C f /data/busy/f${i}`);
-  for (let i = 0; i < 1000; i++) w.line(`W f /data/busy/f${i}`);
+  for (let i = 0; i < 20; i++) w.line(`C f /data/busy/f${i}`);
+  for (let i = 0; i < 20; i++) w.line(`W f /data/busy/f${i}`);
   await sleep(200);
   if (Date.now() - t0 < 1000) assert.equal(k.applied.length, 0, "inside the interval nothing is written or re-read");
   await until(() => k.applied.length >= 1);
   await sleep(150);
-  assert.deepEqual(k.applied.map((a) => a.v), ["/data/busy"], "one re-read for 2000 events");
+  assert.deepEqual(k.applied.map((a) => a.v), ["/data/busy"], "one re-read for 40 events");
   assert.ok(k.applied[0]!.at - t0 >= 1200, `applied after ${k.applied[0]!.at - t0} ms`);
   const st = w.status().size;
   assert.equal(st.commits, 1);
@@ -93,6 +95,9 @@ test("the cap: too many changed folders in one interval become one stale mark pe
   const w = watch(k.s, { commitMs: 60_000, dirtyMax: 64 });
   for (let i = 0; i < 5000; i++) w.line(`C f /data/proj/mod${i % 400}/sub${i % 7}/f${i}`);
   assert.ok(w.status().backlog <= 64, `backlog ${w.status().backlog}`);
+  assert.equal(k.stale.length, 0, "the burst does not write through to the store");
+  assert.equal(w.settled("/data/proj"), false);
+  await w.handover(0);
   assert.ok(k.stale.length > 0 && k.stale.every((p) => p === "/data/proj" || p.startsWith("/data/proj/") || p === "/data" || p === "/"), `marks ${k.stale}`);
   assert.ok(w.status().size.collapsed > 0);
 });
@@ -113,7 +118,7 @@ test("excludes: no size write for an excluded folder, but the event stream, jour
   const bus = new EventBus({ node: "n1", journal: { dir: null } });
   buses.push(bus);
   const k = sink();
-  const w = watch(k.s, { root, bus, commitMs: 0, exclude: parseSizeExclude(DEFAULT_SIZE_EXCLUDE) });
+  const w = watch(k.s, { root, bus, commitMs: 0, exclude: parseSizeExclude(customExclusions) });
   const h = (p: string) => root + p;
   const lines = [
     `C f ${h("/r/node_modules/a/index.js")}`,

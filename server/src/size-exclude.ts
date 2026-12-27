@@ -1,11 +1,7 @@
 import { compileGlobs, splitPatterns } from "./glob.ts";
 
-/**
- * Folders whose changes never reach the folder-size store (FILEDECK_SIZE_EXCLUDE): build output, package folders, database logs and
- * git objects change very often and their size is not worth a write for each change. The size of such a folder comes from the scheduled
- * scans only. This list is for the size store alone: the change event journal, the socket and the change stream never use it.
- */
-export const DEFAULT_SIZE_EXCLUDE = "pg_wal,node_modules,target,.git/objects,cargo-target";
+/** Operators can still specify exclusions. The default rate policy covers all paths. */
+export const DEFAULT_SIZE_EXCLUDE = "";
 
 /** "a, b/c" -> ["a", "b/c"] (commas inside {braces} stay in one pattern; surrounding "/" and blanks are removed) */
 export function parseSizeExclude(s: string): string[] {

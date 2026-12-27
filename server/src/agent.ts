@@ -346,7 +346,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   Object.assign(app, { fsPressure });
   const fan = process.platform === "darwin"
     ? new MacWatch(sizes, { root, procMounts: cfg.procMounts, bus, onMountChange: cfg.mountFill ? fillMounts : undefined, onReady: fillMounts, kubeletPodsDir: cfg.kubeletPodsDir })
-    : new FanWatch(sizes, { onReady: () => { fillMounts(); void fillStale(); }, onMountChange: fillMounts, helper: cfg.fanwatch, root, procMounts: cfg.procMounts, kubeletPodsDir: cfg.kubeletPodsDir, handoverMs: cfg.handoverMs, commitMs: cfg.sizeCommitMs, exclude: cfg.sizeExclude, dirtyMax: cfg.sizeDirtyMax, bus, ignorePath: ownState({ node: cfg.node, root, journalDir, stateDir: cfg.indexDir, tmpDir: os.tmpdir() }) });
+    : new FanWatch(sizes, { onUnavailable: fillMounts, onReady: () => { fillMounts(); void fillStale(); }, onMountChange: fillMounts, helper: cfg.fanwatch, root, procMounts: cfg.procMounts, kubeletPodsDir: cfg.kubeletPodsDir, handoverMs: cfg.handoverMs, commitMs: cfg.sizeCommitMs, exclude: cfg.sizeExclude, dirtyMax: cfg.sizeDirtyMax, bus, ignorePath: ownState({ node: cfg.node, root, journalDir, stateDir: cfg.indexDir, tmpDir: os.tmpdir() }) });
   const readNodeStatus = registerNodeStatus(app, cfg, sizes, fan, bus);
   readLiveSample = async (): Promise<LiveSnapshot> => {
     const status = await readNodeStatus();
@@ -408,6 +408,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
     const h = sizes.health();
     const q = jobs.queuedStats();
     const w = fan.status();
+    const load = fan instanceof FanWatch ? fan.pressure() : undefined;
     const sw = (w as { size?: SizeWriteStats }).size ?? { commits: 0, dirtyPaths: 0, lastDirtyPaths: 0, excludedEvents: 0, collapsed: 0, commitSeconds: 0 };
     return c.text(
       [
@@ -459,7 +460,23 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
         "# HELP filedeck_watcher_lost_events_total Native events lost to overflow",
         "# TYPE filedeck_watcher_lost_events_total counter",
         `filedeck_watcher_lost_events_total ${w.lostEvents}`,
-        "# HELP filedeck_size_commits_total Size store commit rounds: one per interval (FILEDECK_SIZE_COMMIT_MS) with changed folders",
+        "# TYPE filedeck_size_walks_active gauge",
+        ...(["ui", "cli", "watcher", "groups", "adopted"] as const).map(origin =>
+          `filedeck_size_walks_active{origin="${origin}"} ${jobs.liveByOrigin(origin).filter(j => j.state === "running" && (j.kind === "size" || j.kind === "du")).length}`),
+        "# TYPE filedeck_size_writer_operations_total counter",
+        ...[...sizes.writerOps].map(([op, count]) => `filedeck_size_writer_operations_total{operation="${op}"} ${count}`),
+        "# TYPE filedeck_size_busy_deferred gauge",
+        `filedeck_size_busy_deferred ${load?.deferred ?? 0}`,
+        "# TYPE filedeck_size_busy_retries_total counter",
+        `filedeck_size_busy_retries_total ${load?.retries ?? 0}`,
+        "# TYPE filedeck_size_hot_subtrees gauge",
+        `filedeck_size_hot_subtrees ${load?.hot ?? 0}`,
+        "# TYPE filedeck_size_dirty_queue_depth gauge",
+        `filedeck_size_dirty_queue_depth ${load?.depth ?? 0}`,
+        "# HELP filedeck_size_debounce_seconds Largest window of any queued path",
+        "# TYPE filedeck_size_debounce_seconds gauge",
+        `filedeck_size_debounce_seconds ${(load?.interval ?? 0) / 1000}`,
+        "# HELP filedeck_size_commits_total Batches of changed folders handed to the store",
         "# TYPE filedeck_size_commits_total counter",
         `filedeck_size_commits_total ${sw.commits}`,
         "# HELP filedeck_size_commit_dirty_paths_total Changed folders handed to the size store, summed over all commit rounds",
@@ -522,7 +539,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   let socket: EventSocket | undefined;
   (app as unknown as { startWatcher: () => void }).startWatcher = () => {
     void fan.start();
-    fillMounts();
+    if (!(fan instanceof FanWatch) || !cfg.fanwatch) fillMounts();
     holders.start();
     // the group sizes: scans for what has no stored size, then the watcher keeps them current; the rules file is followed from here on
     // At start only the folders with no stored size: before the watcher is ready every stored size looks stale. The stale ones are loaded when it is ready (onReady).

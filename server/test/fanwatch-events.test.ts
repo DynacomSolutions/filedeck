@@ -177,7 +177,7 @@ test("thousands of events a second are published without holding the helper's pi
   assert.ok(ms < 20_000, `50k events took ${ms} ms`);
 });
 
-test("the agent's own state files (journal, stores) are not published, so writing the journal makes no event; the size store still hears of the folder", async () => {
+test("the agent's own state files (journal, stores) are not published, so writing the journal makes no event; the size queue also ignores them", async () => {
   const r = rig();
   const state = path.join(r.root, "var/lib/filedeck/index");
   fs.mkdirSync(path.join(state, "changes-n1"), { recursive: true });
@@ -195,8 +195,8 @@ test("the agent's own state files (journal, stores) are not published, so writin
   w.line(`C f ${r.host("/data/sub/changes-n1")}`);
   const ev = (await held(r.bus)).map((e) => [e.kind, e.path]);
   assert.deepEqual(ev, [["create", "/data/changes-n1/x"], ["create", "/data/sub/sizes-n1.db"], ["create", "/data/sub/changes-n1"]]);
-  await until(() => r.calls.includes("/var/lib/filedeck/index/changes-n1"));
-  assert.ok(r.calls.includes("/var/lib/filedeck/index/changes-n1"), "the size store is still told, as before");
+  await until(() => r.calls.includes("/data/sub"));
+  assert.deepEqual(r.calls.sort(), ["/data/changes-n1", "/data/sub"]);
   // the temporary folder's spill files of this process
   const tmp = fs.realpathSync(os.tmpdir());
   const spill = ownState({ node: "n1", root: "/", journalDir: null, stateDir: "", tmpDir: tmp });

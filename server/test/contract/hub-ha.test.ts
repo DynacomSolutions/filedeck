@@ -11,6 +11,7 @@ import { AuthChangeReader } from "../../src/hub-store/auth-changes.ts";
 import { migrateHubStore } from "../../src/hub-store/migrate.ts";
 import { createPostgresAuthStore, type PostgresAuthOptions } from "../../src/hub-store/postgres-auth-store.ts";
 import { PostgresDiskHistoryStore } from "../../src/hub-store/postgres-disk-history.ts";
+import { PostgresLiveStore, type LiveSnapshot, type NodeSample as LiveNodeSample } from "../../src/hub-store/live-state.ts";
 import { createPostgresDatabase, type PostgresDatabase } from "../../src/hub-store/postgres.ts";
 import { DISK_CYCLE_LOCK } from "../../src/hub-store/schema.ts";
 import { PostgresVault } from "../../src/hub-store/vault.ts";
@@ -58,6 +59,7 @@ test("two hubs on one Postgres", { skip }, async (t) => {
       DELETE FROM filedeck.rate_limits WHERE subject LIKE 'ha9-%' OR subject LIKE '198.51.100.%';
       DELETE FROM filedeck.vault_entries WHERE node LIKE 'ha9-%';
       DELETE FROM filedeck.disk_sample; DELETE FROM filedeck.disk_hour; DELETE FROM filedeck.disk_fs; DELETE FROM filedeck.disk_cycle;
+      DELETE FROM filedeck.live_nodes; DELETE FROM filedeck.live_cycle;
     `);
   };
   t.after(async () => {
@@ -248,6 +250,91 @@ test("two hubs on one Postgres", { skip }, async (t) => {
     assert.equal(await fencedVault.purge(), 0);
     assert.equal((await fencedVault.get("ha9-n", "/keep.zip", undefined, true))?.password, "pw-keep", "a fenced read still works");
     assert.deepEqual(await writer.rows(), before, "the rows are unchanged, a use is not recorded");
+  });
+
+  await check("live state: PostgresLiveStore delta-expansion CTE expands unchanged folders and falls back on base miss", async () => {
+    const [a, b] = [new PostgresLiveStore(await pool()), new PostgresLiveStore(await pool())];
+    const makeSnapshot = (sampledAt: number, folders: Array<{ path: string; bytes: number; pending?: boolean }>): LiveSnapshot => ({
+      status: { sampledAt, sizeStore: { available: true, damaged: false }, roots: [], watcher: {}, journal: {} },
+      sizes: {
+        activeScans: 0, dirtyFolders: 0, staleTrees: 0, queued: 0, lagMs: 0,
+        folders: folders.map((f) => ({
+          path: f.path, scannedAt: sampledAt, pending: f.pending ?? false,
+          bytes: f.bytes, diskBytes: f.bytes, files: 1, dirs: 0, errors: 0,
+        })),
+      },
+      jobs: { running: 0, queued: 0 },
+      pressure: { io: null, filesystems: [] },
+    }) as unknown as LiveSnapshot;
+
+    const claimNext = async (store: PostgresLiveStore, intervalMs = 1): Promise<number> => {
+      for (let i = 0; i < 40; i++) {
+        const at = await store.claim(intervalMs);
+        if (at !== undefined) return at;
+        await delay(5);
+      }
+      assert.fail("timed out claiming live cycle");
+    };
+
+    // Initial full snapshot published by replica A.
+    const t1 = await claimNext(a, 100);
+    assert.equal(await b.claim(100), undefined, "second replica cannot claim inside the interval");
+    const snap1 = makeSnapshot(t1, [
+      { path: "/", bytes: 1000 },
+      { path: "/home", bytes: 400 },
+      { path: "/var", bytes: 600 },
+    ]);
+    const batch1: LiveNodeSample[] = [{ node: "ha9-live", state: "available", snapshot: snap1 }];
+    assert.equal(await a.publish(t1, batch1), true);
+
+    const row1 = (await migrator.query<{ snapshot: LiveSnapshot }>("SELECT snapshot FROM filedeck.live_nodes WHERE node = 'ha9-live'")).rows[0];
+    assert.deepEqual(row1?.snapshot, snap1);
+
+    // Delta publish by replica A: /home unchanged (integer slot), / and /var updated (object slots).
+    const t2 = await claimNext(a, 1);
+    const snap2 = makeSnapshot(t2, [
+      { path: "/", bytes: 1200 },
+      { path: "/home", bytes: 400 },
+      { path: "/var", bytes: 800 },
+    ]);
+    // Keep /home identical to snap1 so PostgresLiveStore encodes slot 1 as integer 1.
+    snap2.sizes!.folders[1] = snap1.sizes!.folders[1]!;
+    assert.equal(await a.publish(t2, [{ node: "ha9-live", state: "available", snapshot: snap2 }]), true);
+
+    const row2 = (await migrator.query<{ snapshot: LiveSnapshot }>("SELECT snapshot FROM filedeck.live_nodes WHERE node = 'ha9-live'")).rows[0];
+    assert.deepEqual(row2?.snapshot, snap2, "CTE must expand integer slots to full folder objects in filedeck.live_nodes");
+    const read2 = await b.read(["ha9-live"], 60_000);
+    assert.equal(read2.length, 1);
+    assert.equal(read2[0]!.state, "available");
+    assert.deepEqual(read2[0]!.snapshot, snap2);
+
+    // Second replica B publishes a newer snapshot, advancing observed_at so A's cached base misses.
+    const t3 = await claimNext(b, 1);
+    const snap3 = makeSnapshot(t3, [
+      { path: "/", bytes: 1500 },
+      { path: "/home", bytes: 500 },
+      { path: "/var", bytes: 1000 },
+    ]);
+    assert.equal(await b.publish(t3, [{ node: "ha9-live", state: "available", snapshot: snap3 }]), true);
+
+    // Replica A now publishes with a delta against its stale base t2; CTE signals missed and A retries full snapshot.
+    const t4 = await claimNext(a, 1);
+    const snap4 = makeSnapshot(t4, [
+      { path: "/", bytes: 1600 },
+      { path: "/home", bytes: 400 },
+      { path: "/var", bytes: 1200 },
+    ]);
+    snap4.sizes!.folders[1] = snap2.sizes!.folders[1]!;
+    assert.equal(await a.publish(t4, [{ node: "ha9-live", state: "available", snapshot: snap4 }]), true);
+
+    const row4 = (await migrator.query<{ snapshot: LiveSnapshot; observed_at: string }>(
+      "SELECT snapshot, observed_at FROM filedeck.live_nodes WHERE node = 'ha9-live'",
+    )).rows[0];
+    assert.equal(Number(row4?.observed_at), t4);
+    assert.deepEqual(row4?.snapshot, snap4, "base miss must fall back to full snapshot and persist expanded JSONB");
+    const read4 = await a.read(["ha9-live"], 60_000);
+    assert.equal(read4.length, 1);
+    assert.deepEqual(read4[0]!.snapshot, snap4);
   });
 });
 
