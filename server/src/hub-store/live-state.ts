@@ -57,48 +57,81 @@ export class MemoryLiveStore implements LiveStore {
 const limits = { statementMs: HUB_QUERY_MS, lockMs: STATUS_TIMEOUT_MS };
 const millis = "floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint";
 
+const isMissingTable = (error: unknown) =>
+  typeof (error as { code?: unknown } | null)?.code === "string" && (error as { code: string }).code === "42P01";
+
+export interface PostgresLiveStoreOptions {
+  /** When false (e.g. rolling upgrade on schema v4 before migration v5), degrade to the in-memory fallback. */
+  ready?: () => boolean;
+  fallback?: LiveStore;
+}
+
 /** The database clock, including the age test, avoids assumptions about replica clocks. */
 export class PostgresLiveStore implements LiveStore {
-  constructor(private db: PostgresDatabase) {}
+  private readonly ready: () => boolean;
+  private readonly fallback: LiveStore;
+
+  constructor(private db: PostgresDatabase, opts: PostgresLiveStoreOptions = {}) {
+    this.ready = opts.ready ?? (() => true);
+    this.fallback = opts.fallback ?? new MemoryLiveStore();
+  }
 
   async claim(intervalMs: number) {
-    const { rows } = await this.db.query<{ started_at: string }>(`
-      INSERT INTO filedeck.live_cycle AS c (id, started_at) VALUES (1, ${millis})
-      ON CONFLICT (id) DO UPDATE SET started_at = excluded.started_at
-        WHERE c.started_at <= excluded.started_at - $1::bigint
-      RETURNING started_at`, [intervalMs], limits);
-    return rows.length ? Number(rows[0]!.started_at) : undefined;
+    if (!this.ready()) return this.fallback.claim(intervalMs);
+    try {
+      const { rows } = await this.db.query<{ started_at: string }>(`
+        INSERT INTO filedeck.live_cycle AS c (id, started_at) VALUES (1, ${millis})
+        ON CONFLICT (id) DO UPDATE SET started_at = excluded.started_at
+          WHERE c.started_at <= excluded.started_at - $1::bigint
+        RETURNING started_at`, [intervalMs], limits);
+      return rows.length ? Number(rows[0]!.started_at) : undefined;
+    } catch (error) {
+      if (isMissingTable(error)) return this.fallback.claim(intervalMs);
+      throw error;
+    }
   }
 
   async publish(at: number, batch: NodeSample[]) {
-    // Lock only during publication. If another replica took over while agents
-    // were answering, neither the upsert nor removal of retired nodes may run.
-    const { rows } = await this.db.query<{ published: boolean }>(`
-      WITH held AS (
-        SELECT started_at FROM filedeck.live_cycle WHERE id = 1 AND started_at = $1 FOR UPDATE
-      ), samples AS (
-        SELECT * FROM jsonb_to_recordset($2::jsonb) AS x(node text, state text, snapshot jsonb)
-      ), written AS (
-        INSERT INTO filedeck.live_nodes (node, observed_at, updated_at, state, snapshot)
-          SELECT node, started_at, ${millis}, state, snapshot FROM samples CROSS JOIN held
-        ON CONFLICT (node) DO UPDATE SET observed_at = excluded.observed_at,
-          updated_at = excluded.updated_at, state = excluded.state, snapshot = excluded.snapshot
-      ), retired AS (
-        DELETE FROM filedeck.live_nodes n USING held
-          WHERE NOT EXISTS (SELECT FROM samples WHERE node = n.node)
-      )
-      SELECT EXISTS (SELECT FROM held) AS published`, [at, JSON.stringify(batch)], limits);
-    return rows[0]!.published;
+    if (!this.ready()) return this.fallback.publish(at, batch);
+    try {
+      // Lock only during publication. If another replica took over while agents
+      // were answering, neither the upsert nor removal of retired nodes may run.
+      const { rows } = await this.db.query<{ published: boolean }>(`
+        WITH held AS (
+          SELECT started_at FROM filedeck.live_cycle WHERE id = 1 AND started_at = $1 FOR UPDATE
+        ), samples AS (
+          SELECT * FROM jsonb_to_recordset($2::jsonb) AS x(node text, state text, snapshot jsonb)
+        ), written AS (
+          INSERT INTO filedeck.live_nodes (node, observed_at, updated_at, state, snapshot)
+            SELECT node, started_at, ${millis}, state, snapshot FROM samples CROSS JOIN held
+          ON CONFLICT (node) DO UPDATE SET observed_at = excluded.observed_at,
+            updated_at = excluded.updated_at, state = excluded.state, snapshot = excluded.snapshot
+        ), retired AS (
+          DELETE FROM filedeck.live_nodes n USING held
+            WHERE NOT EXISTS (SELECT FROM samples WHERE node = n.node)
+        )
+        SELECT EXISTS (SELECT FROM held) AS published`, [at, JSON.stringify(batch)], limits);
+      return rows[0]!.published;
+    } catch (error) {
+      if (isMissingTable(error)) return this.fallback.publish(at, batch);
+      throw error;
+    }
   }
 
   async read(nodes: string[], maxAgeMs: number): Promise<LiveRow[]> {
     if (!nodes.length) return [];
-    const { rows } = await this.db.query<NodeSample & { observed_at: string; updated_at: string; stale: boolean }>(`
-      SELECT node, state, snapshot, observed_at, updated_at, ${millis} - updated_at > $2::bigint AS stale
-      FROM filedeck.live_nodes WHERE node = ANY($1::text[])`, [nodes, maxAgeMs], limits);
-    const byNode = new Map(rows.map(({ observed_at, updated_at, ...sample }) =>
-      [sample.node, { ...sample, observedAt: Number(observed_at), updatedAt: Number(updated_at) }]));
-    return nodes.flatMap((node) => byNode.get(node) ?? []);
+    if (!this.ready()) return this.fallback.read(nodes, maxAgeMs);
+    try {
+      const { rows } = await this.db.query<NodeSample & { observed_at: string; updated_at: string; stale: boolean }>(`
+        SELECT node, state, snapshot, observed_at, updated_at, ${millis} - updated_at > $2::bigint AS stale
+        FROM filedeck.live_nodes WHERE node = ANY($1::text[])`, [nodes, maxAgeMs], limits);
+      const byNode = new Map(rows.map(({ observed_at, updated_at, ...sample }) =>
+        [sample.node, { ...sample, observedAt: Number(observed_at), updatedAt: Number(updated_at) }]));
+      return nodes.flatMap((node) => byNode.get(node) ?? []);
+    } catch (error) {
+      if (isMissingTable(error)) return this.fallback.read(nodes, maxAgeMs);
+      throw error;
+    }
   }
 }
 

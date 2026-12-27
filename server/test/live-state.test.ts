@@ -1,8 +1,24 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { rootCertificates } from "node:tls";
 import { test } from "node:test";
-import { LiveSampler, MemoryLiveStore, type LiveSnapshot } from "../src/hub-store/live-state.ts";
+import type { AddressInfo } from "node:net";
+import { serve } from "@hono/node-server";
+import pg from "pg";
+import { createAgent } from "../src/agent.ts";
+import { signClaim, USER_HEADER } from "../src/auth/identity.ts";
+import { loadConfig } from "../src/config.ts";
+import { MOUNT_SAMPLE_HEADER } from "../src/disk-history-types.ts";
+import { createHub } from "../src/hub.ts";
+import { LiveSampler, MemoryLiveStore, PostgresLiveStore, type LiveSnapshot } from "../src/hub-store/live-state.ts";
+import type { PostgresDatabase } from "../src/hub-store/postgres.ts";
+import { LIVE_SAMPLE_PATH } from "../src/node-status-types.ts";
 
 const snapshot = { status: { sampledAt: 1, sizeStore: { available: true, damaged: false }, roots: [], watcher: {}, journal: {} }, sizes: null, jobs: { running: 0, queued: 0 }, pressure: { io: null, filesystems: [] } } as unknown as LiveSnapshot;
+
+const tempDir = () => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-live-state-")));
 
 test("memory live state fences polls and reports stale rows", async () => {
   let now = 1000;
@@ -32,4 +48,278 @@ test("live sampler polls once and publishes an unavailable node without a queue"
   const row = (await store.read(["n"], 60_000))[0]!;
   assert.equal(row.state, "unavailable");
   assert.equal(row.stale, false);
+});
+
+test("authenticated hub LiveSampler polls /api/live-sample and serves admins only", async (t) => {
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const root = path.join(dir, "root");
+  const staticDir = path.join(dir, "static");
+  fs.mkdirSync(root);
+  fs.mkdirSync(staticDir);
+  fs.writeFileSync(path.join(staticDir, "index.html"), "<!doctype html><title>FileDeck</title>");
+  const token = "agent-live-sample-token";
+  const agent = createAgent(
+    loadConfig({ FILEDECK_ROOT: root, FILEDECK_NODE: "n1", FILEDECK_AGENT_TOKEN: token, FILEDECK_AUTH: "on", FILEDECK_MOUNT_FILL: "off" } as never),
+    () => {},
+  );
+  const srv = await new Promise<ReturnType<typeof serve>>((res) => {
+    const s = serve({ fetch: agent.fetch, hostname: "127.0.0.1", port: 0 }, () => res(s));
+  });
+  t.after(async () => {
+    await agent.close();
+    srv.close();
+    (srv as unknown as { closeAllConnections?(): void }).closeAllConnections?.();
+  });
+
+  // Agent endpoint checks: token + MOUNT_SAMPLE_HEADER without USER_HEADER only.
+  const authHeader = `Bearer ${token}`;
+  const validClaim = signClaim({ kind: "sys", name: "admin1", admin: true, epoch: 0, iat: Date.now() }, token);
+  assert.equal((await agent.request(LIVE_SAMPLE_PATH, { headers: { [MOUNT_SAMPLE_HEADER]: "1" } })).status, 401);
+  assert.equal((await agent.request(LIVE_SAMPLE_PATH, { headers: { authorization: authHeader } })).status, 401);
+  assert.equal((await agent.request(LIVE_SAMPLE_PATH, { headers: { authorization: authHeader, [MOUNT_SAMPLE_HEADER]: "1", [USER_HEADER]: validClaim } })).status, 404);
+  const direct = await agent.request(LIVE_SAMPLE_PATH, { headers: { authorization: authHeader, [MOUNT_SAMPLE_HEADER]: "1" } });
+  assert.equal(direct.status, 200);
+  const directBody = await direct.json() as LiveSnapshot;
+  assert.ok(Number.isFinite(directBody.status.sampledAt));
+
+  const { port } = srv.address() as AddressInfo;
+  const hubCfg = loadConfig({
+    FILEDECK_MODE: "hub",
+    FILEDECK_AUTH: "on",
+    FILEDECK_ADMINS: "admin1",
+    FILEDECK_AGENT_TOKEN: token,
+    FILEDECK_STATIC: staticDir,
+    FILEDECK_PUSH: "off",
+    NODES: `n1=http://127.0.0.1:${port}`,
+  } as never);
+  hubCfg.liveStateIntervalMs = 40;
+  const hub = createHub(hubCfg);
+  t.after(() => hub.close());
+
+  hub.auth!.accounts.create({ name: "viewer1", password: "pw-viewer1-123", admin: false, nodes: { n1: { runAs: "guest", grants: [{ path: "/", write: false }] } } });
+  const adminCookie = `__Host-filedeck=${hub.auth!.sessions.create("sys", "admin1")}`;
+  const viewerCookie = `__Host-filedeck=${hub.auth!.sessions.create("virt", "viewer1")}`;
+  const peer = { incoming: { socket: { remoteAddress: "127.0.0.1", encrypted: false } } };
+
+  // Readiness starts the background LiveSampler.
+  assert.equal((await hub.request("http://localhost/readyz")).status, 200);
+
+  // Wait for LiveSampler to populate live state from the authenticated agent.
+  let populated: { nodes: Array<{ node: string; state: string; snapshot?: LiveSnapshot }> } | undefined;
+  for (let i = 0; i < 40; i++) {
+    const res = await hub.request("http://localhost/api/live-state", { headers: { cookie: adminCookie } }, peer as never);
+    assert.equal(res.status, 200);
+    const body = await res.json() as { nodes: Array<{ node: string; state: string; snapshot?: LiveSnapshot }> };
+    if (body.nodes[0]?.state === "available") {
+      populated = body;
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.ok(populated, "expected LiveSampler to populate /api/live-state with auth enabled");
+  assert.equal(populated.nodes[0]?.node, "n1");
+  assert.equal(populated.nodes[0]?.state, "available");
+  assert.ok(Number.isFinite(populated.nodes[0]?.snapshot?.status?.sampledAt));
+
+  // Non-admins and unauthenticated callers are denied.
+  assert.equal((await hub.request("http://localhost/api/live-state", { headers: { cookie: viewerCookie } }, peer as never)).status, 403);
+  assert.equal((await hub.request("http://localhost/api/live-state", {}, peer as never)).status, 401);
+
+  // Proxy requests cannot smuggle MOUNT_SAMPLE_HEADER or reach /api/live-sample.
+  const proxied = await hub.request(`http://localhost/api/nodes/n1${LIVE_SAMPLE_PATH}`, {
+    headers: { cookie: adminCookie, [MOUNT_SAMPLE_HEADER]: "1" },
+  }, peer as never);
+  assert.equal(proxied.status, 404);
+});
+
+test("PostgresLiveStore degrades to memory on missing v5 tables (42P01) and uses Postgres when ready", async () => {
+  let pgQueries = 0;
+  let tableExists = false;
+  const rows = new Map<string, { node: string; state: string; snapshot: LiveSnapshot | null; observed_at: string; updated_at: string; stale: boolean }>();
+  let startedAt: number | undefined;
+  const db: PostgresDatabase = {
+    async query(sql, values) {
+      pgQueries++;
+      if (!tableExists) {
+        const err = new Error("relation does not exist") as Error & { code: string };
+        err.code = "42P01";
+        throw err;
+      }
+      if (sql.includes("INSERT INTO filedeck.live_cycle")) {
+        const now = 2000;
+        const interval = Number(values?.[0] ?? 0);
+        if (startedAt !== undefined && now - startedAt < interval) return { rows: [], rowCount: 0 };
+        startedAt = now;
+        return { rows: [{ started_at: String(now) }] as never, rowCount: 1 };
+      }
+      if (sql.includes("INSERT INTO filedeck.live_nodes")) {
+        const at = Number(values?.[0]);
+        if (startedAt !== at) return { rows: [{ published: false }] as never, rowCount: 1 };
+        const batch = JSON.parse(String(values?.[1])) as Array<{ node: string; state: string; snapshot: LiveSnapshot | null }>;
+        rows.clear();
+        for (const item of batch) {
+          rows.set(item.node, { ...item, observed_at: String(at), updated_at: String(at), stale: false });
+        }
+        return { rows: [{ published: true }] as never, rowCount: 1 };
+      }
+      if (sql.includes("FROM filedeck.live_nodes")) {
+        const wanted = (values?.[0] as string[]) ?? [];
+        const matched = wanted.flatMap((n) => rows.has(n) ? [rows.get(n)!] : []);
+        return { rows: matched as never, rowCount: matched.length };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+    async transaction() { throw new Error("unexpected"); },
+    async close() {},
+  };
+
+  let ready = false;
+  const store = new PostgresLiveStore(db, { ready: () => ready, fallback: new MemoryLiveStore(() => 1000) });
+
+  // While ready() is false (v4 schema), Postgres is not queried and fallback serves live state.
+  const atV4 = await store.claim(100);
+  assert.equal(atV4, 1000);
+  assert.equal(await store.publish(atV4!, [{ node: "n", state: "available", snapshot }]), true);
+  assert.equal((await store.read(["n"], 500))[0]?.state, "available");
+  assert.equal(pgQueries, 0);
+
+  // Even if ready() is true before v5 tables exist, 42P01 degrades cleanly without throwing.
+  ready = true;
+  const at42P01 = await store.claim(0);
+  assert.equal(at42P01, 1000);
+  assert.equal(await store.publish(at42P01!, [{ node: "n", state: "available", snapshot }]), true);
+  assert.equal((await store.read(["n"], 500))[0]?.state, "available");
+  assert.ok(pgQueries >= 3);
+
+  // Once v5 tables exist, PostgresLiveStore uses Postgres directly.
+  tableExists = true;
+  const atV5 = await store.claim(100);
+  assert.equal(atV5, 2000);
+  assert.equal(await store.publish(atV5!, [{ node: "n", state: "available", snapshot }]), true);
+  const pgRead = await store.read(["n"], 500);
+  assert.equal(pgRead.length, 1);
+  assert.equal(pgRead[0]?.observedAt, 2000);
+});
+
+test("Postgres hub passes readiness on v4 schema without live tables and switches to PostgresLiveStore on v5", async (t) => {
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const staticDir = path.join(dir, "static");
+  fs.mkdirSync(staticDir);
+  fs.writeFileSync(path.join(staticDir, "index.html"), "<!doctype html><title>FileDeck</title>");
+  const caFile = path.join(dir, "ca.pem");
+  fs.writeFileSync(caFile, rootCertificates[0]!);
+
+  const root = path.join(dir, "root");
+  fs.mkdirSync(root);
+  const agent = createAgent(loadConfig({ FILEDECK_ROOT: root, FILEDECK_NODE: "n1", FILEDECK_MOUNT_FILL: "off" } as never), () => {});
+  const srv = await new Promise<ReturnType<typeof serve>>((res) => {
+    const s = serve({ fetch: agent.fetch, hostname: "127.0.0.1", port: 0 }, () => res(s));
+  });
+  t.after(async () => {
+    await agent.close();
+    srv.close();
+    (srv as unknown as { closeAllConnections?(): void }).closeAllConnections?.();
+  });
+
+  let schemaVersions = [1, 2, 3, 4];
+  let liveSqlCount = 0;
+  let pgStartedAt: number | undefined;
+  const pgLiveRows = new Map<string, { node: string; state: string; snapshot: LiveSnapshot | null; observed_at: string; updated_at: string; stale: boolean }>();
+
+  const runSql = async (sql: string, values?: unknown[]) => {
+    if (sql.includes("filedeck.schema_migrations")) {
+      return { rows: schemaVersions.map((version) => ({ version })), rowCount: schemaVersions.length };
+    }
+    if (sql.includes("filedeck.live_cycle") || sql.includes("filedeck.live_nodes")) {
+      liveSqlCount++;
+      if (!schemaVersions.includes(5)) {
+        const err = new Error("relation does not exist") as Error & { code: string };
+        err.code = "42P01";
+        throw err;
+      }
+      if (sql.includes("INSERT INTO filedeck.live_cycle")) {
+        const now = Date.now();
+        const interval = Number(values?.[0] ?? 0);
+        if (pgStartedAt !== undefined && now - pgStartedAt < interval) return { rows: [], rowCount: 0 };
+        pgStartedAt = now;
+        return { rows: [{ started_at: String(now) }], rowCount: 1 };
+      }
+      if (sql.includes("INSERT INTO filedeck.live_nodes")) {
+        const at = Number(values?.[0]);
+        if (pgStartedAt !== at) return { rows: [{ published: false }], rowCount: 1 };
+        const batch = JSON.parse(String(values?.[1])) as Array<{ node: string; state: string; snapshot: LiveSnapshot | null }>;
+        pgLiveRows.clear();
+        for (const item of batch) {
+          pgLiveRows.set(item.node, { ...item, observed_at: String(at), updated_at: String(at), stale: false });
+        }
+        return { rows: [{ published: true }], rowCount: 1 };
+      }
+      if (sql.includes("FROM filedeck.live_nodes")) {
+        const wanted = (values?.[0] as string[]) ?? [];
+        const matched = wanted.flatMap((n) => pgLiveRows.has(n) ? [pgLiveRows.get(n)!] : []);
+        return { rows: matched, rowCount: matched.length };
+      }
+    }
+    if (sql.includes("FROM filedeck.vault_entries")) return { rows: [], rowCount: 0 };
+    if (sql.includes("AS valid")) return { rows: [{ valid: true }], rowCount: 1 };
+    return { rows: [], rowCount: 0 };
+  };
+
+  t.mock.method(pg.Pool.prototype, "query", async (sql: string, values?: unknown[]) => runSql(sql, values));
+  t.mock.method(pg.Pool.prototype, "connect", async () => ({
+    query: (sql: string, values?: unknown[]) => runSql(sql, values),
+    on() {},
+    removeListener() {},
+    release() {},
+  }));
+  t.mock.method(pg.Pool.prototype, "end", async () => {});
+
+  const { port } = srv.address() as AddressInfo;
+  const pgHubCfg = loadConfig({
+    FILEDECK_MODE: "hub",
+    FILEDECK_HUB_STORE: "postgres",
+    FILEDECK_POSTGRES_URL: "postgresql://runtime:secret@pg.internal:5432/filedeck?sslmode=verify-full",
+    FILEDECK_POSTGRES_CA_FILE: caFile,
+    FILEDECK_VAULT_KEY: "0123456789abcdef0123456789abcdef",
+    FILEDECK_STATIC: staticDir,
+    FILEDECK_PUSH: "off",
+    NODES: `n1=http://127.0.0.1:${port}`,
+  } as never);
+  pgHubCfg.liveStateIntervalMs = 40;
+  const hub = createHub(pgHubCfg);
+  t.after(() => hub.close());
+
+  // (a) On v4 schema: readiness passes, LiveSampler + /api/live-state work cleanly without touching v5 tables.
+  assert.equal((await hub.request("http://localhost/readyz")).status, 200);
+  let v4Ready = false;
+  for (let i = 0; i < 40; i++) {
+    const res = await hub.request("http://localhost/api/live-state");
+    assert.equal(res.status, 200);
+    const body = await res.json() as { nodes: Array<{ node: string; state: string }> };
+    if (body.nodes[0]?.state === "available") {
+      v4Ready = true;
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.equal(v4Ready, true, "expected /api/live-state to serve live data on v4 schema");
+  assert.equal(liveSqlCount, 0, "expected no queries against v5 live tables while schema is v4");
+
+  // (b) After v5 migration runs: next readiness check enables PostgresLiveStore cleanly.
+  schemaVersions = [1, 2, 3, 4, 5];
+  assert.equal((await hub.request("http://localhost/readyz")).status, 200);
+  let v5Ready = false;
+  for (let i = 0; i < 40; i++) {
+    const res = await hub.request("http://localhost/api/live-state");
+    assert.equal(res.status, 200);
+    const body = await res.json() as { nodes: Array<{ node: string; state: string }> };
+    if (liveSqlCount > 0 && pgLiveRows.has("n1") && body.nodes[0]?.state === "available") {
+      v5Ready = true;
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.equal(v5Ready, true, "expected hub to switch to PostgresLiveStore once schema reaches v5");
 });

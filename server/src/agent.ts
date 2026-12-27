@@ -152,6 +152,15 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
       return c.json({ error: "mount table unavailable" }, 503);
     }
   });
+  let readLiveSample: (() => Promise<LiveSnapshot>) | undefined;
+  // The hub's own live state poll uses only the agent credential (no user claim). Public proxy calls cannot set this header.
+  app.use(LIVE_SAMPLE_PATH, async (c, next) => {
+    if (c.req.method !== "GET" || c.req.header(MOUNT_SAMPLE_HEADER) !== "1" || c.req.header(USER_HEADER) !== undefined || (cfg.auth && !cfg.agentToken)) {
+      return next();
+    }
+    if (!readLiveSample) return c.json({ error: "live sample unavailable" }, 503);
+    return c.json(await readLiveSample(), 200, { "cache-control": "no-store" });
+  });
   app.use("*", agentUser(cfg, auditSink, debugOpen)); // with auth on: a valid signed user header, or 401
   // The worker confirms stat itself. These routes confirm successful checks here.
   for (const route of ["/api/mounts", "/api/du"]) {
@@ -339,11 +348,10 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
     ? new MacWatch(sizes, { root, procMounts: cfg.procMounts, bus, onMountChange: cfg.mountFill ? fillMounts : undefined, onReady: fillMounts, kubeletPodsDir: cfg.kubeletPodsDir })
     : new FanWatch(sizes, { onReady: () => { fillMounts(); void fillStale(); }, onMountChange: fillMounts, helper: cfg.fanwatch, root, procMounts: cfg.procMounts, kubeletPodsDir: cfg.kubeletPodsDir, handoverMs: cfg.handoverMs, commitMs: cfg.sizeCommitMs, exclude: cfg.sizeExclude, dirtyMax: cfg.sizeDirtyMax, bus, ignorePath: ownState({ node: cfg.node, root, journalDir, stateDir: cfg.indexDir, tmpDir: os.tmpdir() }) });
   const readNodeStatus = registerNodeStatus(app, cfg, sizes, fan, bus);
-  app.get(LIVE_SAMPLE_PATH, async (c) => {
-    if (c.req.header(MOUNT_SAMPLE_HEADER) !== "1" || c.req.header(USER_HEADER) !== undefined) return c.notFound();
+  readLiveSample = async (): Promise<LiveSnapshot> => {
     const status = await readNodeStatus();
     const list = jobs.list();
-    const snapshot: LiveSnapshot = {
+    return {
       status,
       sizes: await sizes.liveSummary(status.roots.map((root) => root.path)),
       jobs: {
@@ -352,8 +360,8 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
       },
       pressure: { io: null, filesystems: fsPressure?.latest ?? [] },
     };
-    return c.json(snapshot, 200, { "cache-control": "no-store" });
-  });
+  };
+  app.get(LIVE_SAMPLE_PATH, (c) => c.notFound());
   // Who holds what, live (eBPF, docs/holders.md). Off unless the chart sets FILEDECK_HOLDERS; where the kernel or the permissions refuse it, it says so in its answers.
   const holders = new Holders({ helper: cfg.holders, root, ringMb: cfg.holdersRingMb });
   registerHolderRoutes(app, cfg, holders);

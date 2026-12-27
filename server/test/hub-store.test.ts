@@ -573,8 +573,15 @@ test("migration locks before DDL and applies each version once", async () => {
   assert.ok(stub.sql.findIndex((sql) => sql.includes("pg_advisory_xact_lock")) <
     stub.sql.findIndex((sql) => sql.includes("CREATE SCHEMA")));
   assert.equal(stub.sql.filter((sql) => sql === "COMMIT").length, 2);
-  await checkPostgresSchema(stub.db);
-  stub.versions.push(999);
+  assert.equal(await checkPostgresSchema(stub.db), 5);
+  // Rolling-upgrade compatibility: v4 is accepted while v3, gaps, and future versions are rejected.
+  stub.versions.splice(0, stub.versions.length, 1, 2, 3, 4);
+  assert.equal(await checkPostgresSchema(stub.db), 4);
+  stub.versions.splice(0, stub.versions.length, 1, 2, 3);
+  await assert.rejects(checkPostgresSchema(stub.db), /version is incompatible/);
+  stub.versions.splice(0, stub.versions.length, 1, 2, 3, 5);
+  await assert.rejects(checkPostgresSchema(stub.db), /version is incompatible/);
+  stub.versions.splice(0, stub.versions.length, ...migrations.map(({ version }) => version), 999);
   await assert.rejects(checkPostgresSchema(stub.db), /version is incompatible/);
   await assert.rejects(migrateHubStore(stub.db, "runtime"), /version is incompatible/);
   assert.equal(stub.sql.at(-1), "ROLLBACK");

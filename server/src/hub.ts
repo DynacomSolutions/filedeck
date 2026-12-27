@@ -39,6 +39,7 @@ import type { HubPushStore } from "./hub-store/push.ts";
 import { AuthChangeReader } from "./hub-store/auth-changes.ts";
 import { createPostgresAuthAdapter, type PostgresAuthAdapter } from "./hub-store/postgres-auth-adapter.ts";
 import { checkPostgresSchema, createPostgresDatabase, type PostgresDatabase } from "./hub-store/postgres.ts";
+import { LIVE_STATE_SCHEMA_VERSION } from "./hub-store/schema.ts";
 import { PostgresDiskHistoryStore } from "./hub-store/postgres-disk-history.ts";
 import { HUB_QUERY_MS, PostgresJobStore } from "./hub-store/postgres-jobs.ts";
 import { LiveSampler, MemoryLiveStore, PostgresLiveStore } from "./hub-store/live-state.ts";
@@ -504,11 +505,23 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
     const n = cfg.nodes.find((x) => x.name === node);
     return n ? agentCall(n, rest, init, "view") : Promise.reject(new Error(`unknown node ${node}`));
   };
-  const liveStore = pgDb ? new PostgresLiveStore(pgDb) : new MemoryLiveStore(opts?.now);
+  let liveStateReady = false;
+  const liveStore = pgDb
+    ? new PostgresLiveStore(pgDb, { ready: () => liveStateReady, fallback: new MemoryLiveStore(opts?.now) })
+    : new MemoryLiveStore(opts?.now);
   const liveSampler = new LiveSampler({
     store: liveStore,
     nodes: cfg.nodes.map((n) => n.name), intervalMs: cfg.liveStateIntervalMs, writable,
-    fetch: (node, signal) => callNode(node, LIVE_SAMPLE_PATH, { headers: { [MOUNT_SAMPLE_HEADER]: "1" }, signal, redirect: "error" }),
+    fetch: (node, signal) => {
+      const target = cfg.nodes.find((x) => x.name === node);
+      if (!target) return Promise.reject(new Error(`unknown node ${node}`));
+      const init = withAgentToken({
+        headers: { [MOUNT_SAMPLE_HEADER]: "1" },
+        signal,
+        redirect: "error",
+      }, cfg.agentToken, target.name);
+      return agentFetch(target.url + LIVE_SAMPLE_PATH, init);
+    },
     log: (reason) => console.error(reason),
   });
   if (auth) registerAuth(app, { cfg, ...auth, ...(pgAuth ? { handoffNonces: pgAuth.handoffNonces } : {}), system: opts?.system ?? app.systemAuth ?? unavailableSystemAuth, now: opts?.now, onSignIn, onAsRootEnd: endRootJobs });
@@ -945,7 +958,10 @@ function createSqliteHub(cfg: Config, injected?: Record<string, SourceBackend>, 
   registerReadyz(app, readiness, async () => {
     await renderShell();
     if (pgDb) {
-      await checkPostgresSchema(pgDb);
+      const schemaVersion = await checkPostgresSchema(pgDb);
+      const wasReady = liveStateReady;
+      liveStateReady = schemaVersion >= LIVE_STATE_SCHEMA_VERSION;
+      if (!wasReady && liveStateReady) void userContext.exit(() => liveSampler.poll());
       await pgVault!.probe();
       if (pgAuth) {
         if (bootstrapPending && !bootstrapDone) {
