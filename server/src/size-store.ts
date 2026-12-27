@@ -1,4 +1,5 @@
 import { fillDirectory, type FillMountPolicy } from "./mounts.ts";
+import type { TakeOptions } from "./fanwatch.ts";
 import type { FillRun } from "./group-fill.ts";
 import type { RepairEvidence } from "./mount-fill.ts";
 import fs from "node:fs/promises";
@@ -3305,31 +3306,53 @@ export class SizeStore {
   }
 
   private lastPrune = 0;
+  /** Once over the bound, finish even when only a short tail remains. */
+  private collapsingPending = false;
   /**
    * Up to `limit` folders whose due time has come, oldest first; they are marked run at `now` and not returned again until noted again.
-   * Null when the oldest due time is more than 10 x modifyMs ago (the backlog would take too long to apply): the pending folders are then
-   * marked dirty one by one and dropped (`staleBacklog`); no watched tree is marked, only what changed is re-read on its next access. Due times far in the future (the clock stepped back) count as due.
+   * A stale or oversized backlog becomes durable dirty marks instead. Inspect
+   * only the leading due index entries, even for a multi-million row store.
    */
-  async takeDue(now: number, limit: number, t: { modifyMs: number; settleMs: number; adaptive?: boolean }): Promise<string[] | null> {
+  async takeDue(now: number, limit: number, t: TakeOptions): Promise<string[] | null> {
     if (!this.db || !(await this.canWrite())) return [];
     const far = now + t.modifyMs + t.settleMs;
     const col = async (sql: string, ...a: number[]) => (await this.read("pending", sql, a, null))?.map((r) => r.path as string);
-    // An adaptive take can be old solely because a root walk held its
-    // lock. Its entries are coalesced and still represent the latest state.
-    if (!t.adaptive) {
-      const min = await this.read("pending", "SELECT MIN(due_at) d FROM pending", [], null);
-      if (!min) return [];
-      const oldest = min[0]?.d as number | null | undefined;
-      if (oldest != null && oldest < PENDING_IDLE && oldest < now - 10 * t.modifyMs) {
-        await this.staleBacklog(now);
-        return null;
-      }
+    if (t.adaptive && this.watchBlocker()) {
+      t.wakeAt?.(now);
+      return [];
+    }
+    if (t.adaptive && this.collapsingPending) {
+      await this.staleBacklog(now, t);
+      return null;
+    }
+    const maxAge = Math.max(10 * t.modifyMs, 2 * (t.commitMs ?? 0));
+    const maxRows = t.adaptive ? 2 * (t.dirtyMax ?? 2000) : 0;
+    const head = await this.read("pending", `SELECT
+      (SELECT min(due_at) FROM pending WHERE due_at < ?) oldest,
+      EXISTS(SELECT 1 FROM pending WHERE due_at < ? LIMIT 1 OFFSET ?) oversized`,
+      [PENDING_IDLE, PENDING_IDLE, maxRows], null);
+    if (!head) {
+      t.wakeAt?.(now + t.settleMs);
+      return [];
+    }
+    const oldest = head[0]?.oldest as number | null | undefined;
+    if (oldest == null) return [];
+    if (oldest < now - maxAge || (t.adaptive && head[0]?.oversized)) {
+      if (t.adaptive) this.collapsingPending = true;
+      await this.staleBacklog(now, t);
+      return null;
     }
     let got = await col("SELECT path FROM pending WHERE due_at <= ? ORDER BY due_at LIMIT ?", now, limit);
-    if (!got) return [];
+    if (!got) {
+      t.wakeAt?.(now + t.settleMs);
+      return [];
+    }
     if (got.length < limit) {
       const idle = await col("SELECT path FROM pending WHERE due_at > ? AND due_at < ? LIMIT ?", far, PENDING_IDLE, limit - got.length);
-      if (!idle) return [];
+      if (!idle) {
+        t.wakeAt?.(now + t.settleMs);
+        return [];
+      }
       got = [...got, ...idle];
     }
     // from here until noteRan the change is being applied: `freshTree` must not vouch for these folders (the rows go idle below, before the caller knows)
@@ -3342,6 +3365,12 @@ export class SizeStore {
     if (got.length && ran - this.lastPrune > 1000) {
       this.lastPrune = ran;
       await this.write1("DELETE FROM pending WHERE path IN (SELECT path FROM pending WHERE due_at = ? AND taker IS NULL AND (last_run < ? OR last_run > ?) LIMIT ?)", [PENDING_IDLE, ran - t.modifyMs, ran + t.modifyMs, PENDING_BATCH]);
+    }
+    if (t.adaptive && got.length < limit && t.wakeAt) {
+      // The last inherited modify may still be settling. No periodic poll.
+      const next = await this.read("pending", "SELECT min(due_at) d FROM pending WHERE due_at < ?", [PENDING_IDLE], null);
+      if (!next) t.wakeAt(now + t.settleMs);
+      else if (next[0]?.d != null) t.wakeAt(Number(next[0].d));
     }
     return got;
   }
@@ -3366,16 +3395,49 @@ export class SizeStore {
    * a failure leaves the folder pending. A dirty folder is re-read by the next walk that reaches it, never reused, and `freshTree` refuses it, its
    * ancestors and everything above it until that walk ended cleanly; so a walk that is running, or that was killed, cannot make the change look applied.
    */
-  private async staleBacklog(now: number): Promise<void> {
+  private async staleBacklog(now: number, t: TakeOptions): Promise<void> {
+    // Short transactions on the writer. A root walk can acquire the lock
+    // between pages. Leave the rest pending for its release notification.
+    const page = t.adaptive ? PAGE * 4 : PENDING_BATCH;
     while (this.db) {
-      const rows = await this.read("pending", "SELECT path FROM pending WHERE due_at < ? LIMIT ?", [PENDING_IDLE, PENDING_BATCH], null);
-      if (!rows?.length) return;
+      if (t.adaptive && this.watchBlocker()) {
+        t.wakeAt?.(Date.now());
+        return;
+      }
+      const start = performance.now();
+      const rows = await this.read("pending", "SELECT path FROM pending WHERE due_at < ? ORDER BY due_at LIMIT ?", [PENDING_IDLE, page], null);
+      if (!rows?.length) {
+        if (!rows) t.wakeAt?.(Date.now() + t.settleMs);
+        else if (t.adaptive) this.collapsingPending = false;
+        return;
+      }
       const ps = rows.map((r) => r.path as string);
+      // Adaptive mode has no last-run throttle. Clear both timestamps together
+      // so the compatibility triggers see an idle row, then prune by index.
       const ran = Math.max(now, Date.now());
-      // one transaction, dirty first: the change is recorded durably in the same commit that stops it being pending.
-      // (The taker set and cleared again is for 0.3.31's trigger on a take without a taker; removable once no such process can share the file.)
-      if (!(await this.markDirty(ps, [{ sql: "UPDATE pending SET last_run = ?, due_at = ?, taker = ? WHERE path = ?", rows: ps.map((p) => [ran, PENDING_IDLE, ran, p]) }, { sql: "UPDATE pending SET taker = NULL WHERE path = ?", rows: ps.map((p) => [p]) }]))) return;
-      await new Promise((r) => setTimeout(r, 5));
+      const ok = await this.markDirty(ps, t.adaptive ? [
+        { sql: `UPDATE pending SET due_at = ${PENDING_IDLE}, last_run = NULL, taker = NULL WHERE path = ?`, rows: ps.map(p => [p]) },
+        { sql: "DELETE FROM pending WHERE path IN (SELECT path FROM pending INDEXED BY pending_idle_run WHERE due_at = ? AND last_run IS NULL AND taker IS NULL LIMIT ?)", rows: [[PENDING_IDLE, page]] },
+      ] : [
+        { sql: "UPDATE pending SET last_run = ?, due_at = ?, taker = ? WHERE path = ?", rows: ps.map((p) => [ran, PENDING_IDLE, ran, p]) },
+        { sql: "UPDATE pending SET taker = NULL WHERE path = ?", rows: ps.map((p) => [p]) },
+      ]);
+      if (!ok) {
+        t.wakeAt?.(Date.now() + t.settleMs);
+        return;
+      }
+      if (ps.length < page) {
+        if (t.adaptive) this.collapsingPending = false;
+        return;
+      }
+      const pause = t.adaptive ? Math.min(500, Math.max(5, (performance.now() - start) * 8)) : 5;
+      // Give live changes a turn between recovery transactions. A caller
+      // without a scheduler waits here until the entire backlog is safe.
+      if (t.adaptive && t.wakeAt) {
+        t.wakeAt(Date.now() + pause);
+        return;
+      }
+      await sleepMs(pause);
     }
   }
 

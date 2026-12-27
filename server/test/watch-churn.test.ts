@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
 import { test } from "node:test";
 import { setImmediate as yieldTurn } from "node:timers/promises";
@@ -125,11 +126,11 @@ test("a held lock does no work between release notifications, then applies the l
   w.line("C f /busy/file");
   await flush(w);
   for (let i = 0; i < 1000; i++) await tick(w);
-  assert.deepEqual([attempts, takes, runs, notes], [1, 1, 0, 1]);
+  assert.deepEqual([attempts, takes, runs, notes], [1, 1, 0, 0]);
   blocked = false;
   unlock();
   await yieldTurn();
-  assert.deepEqual([attempts, runs, notes, w.pressure().deferred], [2, 1, 1, 0]);
+  assert.deepEqual([attempts, runs, notes, w.pressure().deferred], [2, 1, 0, 0]);
 });
 
 for (const directory of [false, true]) {
@@ -215,35 +216,140 @@ test("a narrow lock leaves editor changes live while repeated events stay parked
   w.line("W f /docs/editor/file");
   now += 200;
   await tick(w);
-  assert.deepEqual(writes, [["/build/out"], ["/docs/editor"]]);
-  assert.deepEqual(calls, writes);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(calls, [["/build/out"], ["/docs/editor"]]);
   busy = false;
   unlock();
   await yieldTurn();
-  assert.deepEqual(calls, [...writes, ["/build/out"]]);
+  assert.deepEqual(calls, [["/build/out"], ["/docs/editor"], ["/build/out"]]);
 });
 
-test("adaptive drain retains due changes across a long root walk", async t => {
+test("adaptive recovery parks under a root scan and collapses stale or oversized queues in bounded transactions", async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "deferred-root-"));
-  const store = new SizeStore(path.join(dir, "sizes.db"), { root: dir, ttlMs: 60_000, maxEntries: 1000 });
+  const file = path.join(dir, "sizes.db");
+  const root = path.join(dir, "tree");
+  fs.mkdirSync(root + "/jobs", { recursive: true });
+  fs.mkdirSync(root + "/quiet");
+  const store = new SizeStore(file, { root, ttlMs: 60_000, maxEntries: 1000 });
   t.after(async () => { await store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
-  await store.whenWriter();
-  await store.notePending([{ path: "/still-pending", dueAt: Date.now() - 600_000, modify: false }], 30_000);
-  assert.deepEqual(await store.takeDue(Date.now(), 10, { modifyMs: 30_000, settleMs: 1000, adaptive: true }), ["/still-pending"]);
+  await store.scan("/");
+  const db = new DatabaseSync(file, { readOnly: true });
+  t.after(() => db.close());
+  const pending = () => Number(db.prepare("SELECT count(*) n FROM pending").get()!.n);
+  const now = Date.now();
+  const timing = { modifyMs: 30_000, settleMs: 1000, adaptive: true, commitMs: 30_000, dirtyMax: 2000 };
+  for (const [count, age] of [[10_501, 600_000], [4001, 0], [1, 600_000]] as const) {
+    await store.notePending(Array.from({ length: count }, (_, i) => ({
+      path: "/jobs/" + i, dueAt: now - age, modify: false,
+    })), timing.modifyMs);
+    const release = await store.lock("/");
+    try {
+      assert.deepEqual(await store.takeDue(now, 256, timing), []);
+      assert.equal(pending(), count);
+    } finally { release(); }
+    const tx = store.writeTransactions;
+    assert.equal(await store.takeDue(now, 256, timing), null);
+    const writes = store.writeTransactions - tx;
+    if (count > 10_000) assert.ok(writes > 1 && writes < count / 256, String(writes));
+    assert.equal(pending(), 0);
+    assert.deepEqual(db.prepare("SELECT path FROM dirty").all().map(r => r.path), ["/jobs"]);
+    assert.deepEqual(await store.takeDue(now, 256, timing), []);
+  }
+});
+
+test("live changes pass between recovery pages and a short tail still collapses", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "interleaved-recovery-"));
+  const store = new SizeStore(":memory:", { root: dir, ttlMs: 60_000, maxEntries: 1000 });
+  const applied: string[][] = [];
+  const watch = new FanWatch(store, options);
+  t.after(async () => { watch.stop(); await store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  t.mock.method(store, "applyBatch", async (ps: string[]) => {
+    applied.push(ps);
+    return { done: new Set(ps), busy: new Set() };
+  });
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  await store.notePending(Array.from({ length: 4001 }, (_, i) => ({
+    path: "/jobs/" + i, dueAt: now, modify: false,
+  })), 1000);
+  const state = watch as unknown as { nextTakeAt: number };
+  watch.line("W f /editor/file");
+  await flush(watch);
+  assert.deepEqual(applied, [["/editor"]]);
+  assert.ok(state.nextTakeAt > now && Number.isFinite(state.nextTakeAt));
+  for (let page = 1; page < 4; page++) {
+    assert.ok(state.nextTakeAt > now);
+    now = state.nextTakeAt;
+    await tick(watch);
+  }
+  assert.deepEqual(applied, [["/editor"]]);
+  assert.equal(state.nextTakeAt, Infinity);
+  assert.deepEqual(await store.takeDue(now, 256, { modifyMs: 30000, settleMs: 1000, adaptive: true }), []);
+});
+
+test("adaptive batches bypass pending, compact wide trees and preserve parked paths on handover", async t => {
+  const trees: string[][] = [], saved: string[][] = [], applied: string[][] = [];
+  let takes = 0, runs = 0;
+  const watch = new FanWatch({
+    markStale() { assert.fail(); }, async applyChanged() { assert.fail(); },
+    async markTrees(ps) { trees.push(ps); return true; },
+    async takeDue() { takes++; return []; },
+    async notePending(items) { saved.push(items.map(i => i.path)); return true; },
+    async noteRan() { runs++; },
+    async applyBatch(ps) {
+      applied.push(ps);
+      return { done: new Set(ps.filter(p => p !== "/locked")), busy: new Set(ps.filter(p => p === "/locked")) };
+    },
+    watchBlocker(ps) { return ps ? new Promise<void>(() => {}) : undefined; },
+  }, options);
+  t.after(() => watch.stop());
+  await tick(watch); // startup recovery
+  for (let i = 0; i < 2000; i++) watch.line(`W f /jobs/${i}/output`);
+  watch.line("W f /editor/file");
+  watch.line("W f /locked/file");
+  await flush(watch);
+  assert.deepEqual(trees, [["/jobs"]]);
+  assert.deepEqual(applied, [["/editor", "/locked"]]);
+  assert.equal(watch.settled("/locked"), false);
+  assert.equal(watch.settled("/editor"), true);
+  assert.deepEqual([takes, runs, saved.length], [1, 0, 0]);
+  await watch.handover(0);
+  assert.deepEqual(saved, [["/locked"]]);
+});
+
+test("adaptive timer sleeps to the quiet check and a cold path advances it", async t => {
+  let now = 100_000;
+  t.mock.method(Date, "now", () => now);
+  const applied: string[] = [];
+  const watch = new FanWatch({
+    markStale() { assert.fail(); }, async applyChanged(p) { applied.push(p); },
+  }, options);
+  t.after(() => watch.stop());
+  const timer = watch as unknown as { timerAt: number; timer: NodeJS.Timeout | null };
+  for (let i = 0; i < 200; i++) watch.line("W f /jobs/out");
+  // Simulate the first timer firing after escalation of the original deadline.
+  now += 150;
+  clearTimeout(timer.timer!);
+  timer.timer = null;
+  await tick(watch);
+  assert.equal(timer.timerAt, 101_000);
+  watch.line("W f /editor/out");
+  assert.equal(timer.timerAt, now + 150);
+  now += 150;
+  await tick(watch);
+  assert.deepEqual(applied, ["/editor"]);
 });
 
 test("deep builds with distinct parents collapse at the first shared busy ancestor", () => {
   const q = new WatchChurn(30_000, 2000);
-  const paths = new Set<string>();
   for (let i = 0; i < 500; ++i) {
     const p = `/workspace/build/jobs/${i}/debug/obj`;
     q.observe(p, i);
-    paths.add(p);
   }
   assert.deepEqual([...q.queue.keys()], ["/workspace/build/jobs"]);
   q.observe("/workspace/editor", 500);
   assert.deepEqual(q.take(650).paths, ["/workspace/editor"]);
-  assert.deepEqual(new Set(q.take(1500).paths), paths);
+  assert.deepEqual(q.take(1500), { paths: [], trees: ["/workspace/build/jobs"] });
 });
 
 test("separate builds cannot heat a workspace through repeated writes to their own directories", () => {
@@ -252,7 +358,9 @@ test("separate builds cannot heat a workspace through repeated writes to their o
   q.observe("/workspace/editor", 1);
   assert.deepEqual(q.take(151).paths, ["/workspace/editor"]);
   assert.equal(q.count, 8);
-  assert.equal(q.take(1000).paths.length, 8 * 127);
+  const result = q.take(1000);
+  assert.deepEqual(result.paths, []);
+  assert.deepEqual(result.trees.sort(), Array.from({ length: 8 }, (_, i) => `/workspace/project-${i}/obj`));
 });
 
 test("capacity compaction does not collapse quiet /home/user into / and respects backoff across churn ticks", () => {
