@@ -2715,7 +2715,7 @@ export class SizeStore {
     const params = [JSON.stringify(chain), ...below(p)];
     const changes = await this.read("mountChanges", `
       SELECT 1 FROM dirty WHERE ${cond}
-      UNION ALL SELECT 1 FROM pending WHERE ${PENDING_LIVE} AND ${cond}
+      UNION ALL SELECT 1 FROM pending WHERE (${PENDING_LIVE} OR taker IS NOT NULL) AND ${cond}
       UNION ALL SELECT 1 FROM walking WHERE ${cond} AND epoch <> ?
       LIMIT 1`, [...params, ...params, ...params, this.epoch], null);
     return changes?.length === 0 && clean();

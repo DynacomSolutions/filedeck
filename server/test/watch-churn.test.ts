@@ -229,3 +229,26 @@ test("adaptive drain retains due changes across a long root walk", async t => {
   await store.notePending([{ path: "/still-pending", dueAt: Date.now() - 600_000, modify: false }], 30_000);
   assert.deepEqual(await store.takeDue(Date.now(), 10, { modifyMs: 30_000, settleMs: 1000, adaptive: true }), ["/still-pending"]);
 });
+
+test("deep builds with distinct parents collapse at the first shared busy ancestor", () => {
+  const q = new WatchChurn(30_000, 2000);
+  const paths = new Set<string>();
+  for (let i = 0; i < 500; ++i) {
+    const p = `/workspace/build/jobs/${i}/debug/obj`;
+    q.observe(p, i);
+    paths.add(p);
+  }
+  assert.deepEqual([...q.queue.keys()], ["/workspace/build/jobs"]);
+  q.observe("/workspace/editor", 500);
+  assert.deepEqual(q.take(650).paths, ["/workspace/editor"]);
+  assert.deepEqual(new Set(q.take(1500).paths), paths);
+});
+
+test("separate builds cannot heat a workspace through repeated writes to their own directories", () => {
+  const q = new WatchChurn(30_000, 2000);
+  for (let i = 0; i < 100_000; ++i) q.observe(`/workspace/project-${i % 8}/obj/${i % 127}`, 0);
+  q.observe("/workspace/editor", 1);
+  assert.deepEqual(q.take(151).paths, ["/workspace/editor"]);
+  assert.equal(q.count, 8);
+  assert.equal(q.take(1000).paths.length, 8 * 127);
+});

@@ -132,11 +132,16 @@ export class WatchChurn {
       if (queued?.tree) return this.include(queued, path);
     }
     const leaf = this.sample(path, now);
-    // Count siblings together, never the entire chain up to a shared
-    // workspace root. Distinct build trees must not delay an editor there.
-    for (let p = path; p; p = p === path ? parent(p) : "") {
+    // Count each direct change at its parent. Further up, count a branch
+    // only when it first becomes active this second. A hundred output files
+    // in a single build must not throttle its workspace, while a hundred
+    // different build directories need a common checkpoint.
+    for (let p = path; p; p = parent(p)) {
       const rate = p === path ? leaf : this.sample(p, now);
-      if (rate.events <= HOT) continue;
+      if (rate.events <= HOT) {
+        if (p !== path && rate.events > 1) break;
+        continue;
+      }
       if (this.hot.size >= this.capacity) this.hot.delete(this.hot.keys().next().value!);
       this.hot.set(p, rate);
       // Do not charge the same burst to a quiet sibling's common parent.
