@@ -802,3 +802,43 @@ test("an automatic root scan allows paged recovery and parks fresh reads until r
   await flush(watch);
   assert.ok(reads > 0);
 });
+
+test("a cold deadline batches waiting siblings without advancing the busy deadline", () => {
+  const q = new WatchChurn(30_000, 2000);
+  q.observe("/first", 1000);
+  for (let i = 0; i < 5; i++) q.observe("/busy", 1010 + i);
+  q.observe("/second", 1149);
+  assert.deepEqual(q.take(1149, false, true).paths, []);
+  assert.deepEqual(q.take(1150, false, true).paths, ["/first", "/second"]);
+  assert.deepEqual(q.take(2010, false, true).paths, ["/busy"]);
+});
+
+test("a wide parent stays dirty across restart until the next exact read", async t => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-wide-parent-")));
+  const root = path.join(dir, "root");
+  const open = () => {
+    const s = new SizeStore(path.join(dir, "sizes.db"), { root, ttlMs: 60_000, maxEntries: 10000 });
+    s.covers = s.quiet = () => true;
+    s.watchedSince = () => 1;
+    return s;
+  };
+  fs.mkdirSync(root);
+  for (let i = 0; i < 80; i++) fs.mkdirSync(path.join(root, String(i)));
+  let store = open();
+  const w = new FanWatch(store, { ...options, root });
+  t.after(async () => { w.stop(); await store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  await store.whenWriter();
+  await store.scan("/");
+  assert.equal(await store.vouches("/"), true);
+  fs.writeFileSync(path.join(root, "new"), "changed");
+  w.line("C f " + root + "/new");
+  await flush(w);
+  assert.equal(await store.vouches("/"), false);
+  w.stop();
+  await store.close();
+  store = open();
+  await store.whenWriter();
+  assert.equal(await store.vouches("/"), false);
+  assert.equal((await store.scan("/")).bytes, 7);
+  assert.equal(await store.vouches("/"), true);
+});

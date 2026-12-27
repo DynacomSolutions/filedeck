@@ -12,6 +12,9 @@ const within = (p: string, root: string) => root === "/" || p === root || p.star
 
 export class WatchChurn {
   private rates = new Map<string, Rate>();
+  // Once an ancestor is hot, repeated events below it need no walk up
+  // the path. Cache only exact routing decisions for this hot set.
+  private routes = new Map<string, string>();
   private hot = new Map<string, Rate>();
   readonly queue = new Map<string, Entry>();
   // Lower bound updated in O(1) on insertion, recomputed when a timer fires.
@@ -36,6 +39,7 @@ export class WatchChurn {
     this.nextAt = Infinity;
     this.members = 0;
     this.queue.clear();
+    this.routes.clear();
     this.hot.clear();
     this.rates.clear();
   }
@@ -151,12 +155,17 @@ export class WatchChurn {
     rate.last = now;
     rate.level = Math.max(rate.level, 3);
     if (!this.hot.has(root) && this.hot.size >= this.capacity) this.hot.delete(this.hot.keys().next().value!);
+    this.routes.clear();
     this.hot.set(root, rate);
     this.put(root, now, rate.level, true, undefined, true);
   }
 
   observe(path: string, now: number) {
-    for (let p = path; p; p = parent(p)) {
+    const cached = this.routes.get(path);
+    // Re-evaluate from the leaf after a quiet period or promotion.
+    const last = cached === undefined ? undefined : this.hot.get(cached)?.last;
+    const start = last !== undefined && now >= last && now - last < SECOND ? cached! : path;
+    for (let p = start; p; p = parent(p)) {
       const r = this.hot.get(p);
       if (r && now >= r.last && now - r.last < SECOND) {
         // Measure the hot stream in windows too. A trickle that never
@@ -172,6 +181,7 @@ export class WatchChurn {
           r.start = now;
           r.events = 0;
         }
+        if (start !== cached && this.routes.size < this.capacity) this.routes.set(path, p);
         r.last = now;
         if (++r.events > HOT * 2) r.level = 4;
         this.put(p, now, r.level, true, path);
@@ -220,6 +230,7 @@ export class WatchChurn {
         continue;
       }
       if (this.hot.size >= this.capacity) this.hot.delete(this.hot.keys().next().value!);
+      this.routes.clear();
       this.hot.set(p, rate);
       // Do not charge the same burst to a quiet sibling's common parent.
       for (let a = parent(p); a; a = parent(a)) this.rates.delete(a);
@@ -233,7 +244,19 @@ export class WatchChurn {
     }
   }
 
-  take(now: number, force = false) {
+  take(now: number, force = false, batchCold = false) {
+    // The first cold deadline opens one batch for the other cold paths
+    // already waiting. Never delay a quiet edit or pull a busy path forward.
+    const cold = Math.min(this.cap, WINDOWS[0]!);
+    let collectCold = false;
+    if (batchCold && !force && now >= this.nextAt) {
+      for (const e of this.queue.values()) {
+        if (!e.tree && e.due <= now && e.due - e.first === cold) {
+          collectCold = true;
+          break;
+        }
+      }
+    }
     const trees: string[] = [], paths: string[] = [];
     this.nextAt = Infinity;
     for (const [p, r] of this.hot) if (now < r.last || now - r.last >= SECOND) this.hot.delete(p);
@@ -242,7 +265,8 @@ export class WatchChurn {
       // without waiting out the old maximum window. Capacity-collapsed trees
       // still wait out their backoff window so wide churn cannot flush every tick.
       const hot = e.tree && !e.collapsed ? this.hot.get(p) : undefined;
-      if (!force && now >= e.first && now < e.due && (!e.tree || e.collapsed || hot)) {
+      if (!force && now >= e.first && now < e.due && (!e.tree || e.collapsed || hot)
+          && !(collectCold && !e.tree && e.due - e.first === cold)) {
         this.nextAt = Math.min(this.nextAt, e.due, hot ? hot.last + SECOND : Infinity);
         continue;
       }

@@ -140,7 +140,7 @@ export function mapPath(root: string, hostPath: string): string | null {
   let v: string;
   if (root === "/") v = hostPath;
   else if (hostPath === root) v = "/";
-  else if (hostPath.startsWith(root + "/")) v = hostPath.slice(root.length);
+  else if (hostPath.charCodeAt(root.length) === 47 && hostPath.startsWith(root)) v = hostPath.slice(root.length);
   else return null;
   // All reserved names start with a dot. Only materialise candidate
   // components, including a final component without a trailing slash.
@@ -631,6 +631,9 @@ export class FanWatch {
 
   /** One helper output line. */
   line(l: string) {
+    const kind = l[0]!;
+    // an entry event: KIND DIR PATH (a move: NEW<TAB>OLD)
+    if (l[1] === " " && l[3] === " " && (l[2] === "d" || l[2] === "f") && "CDMWAR".includes(kind)) return void this.entry(kind, l[2] === "d", l.slice(4));
     if (l === "!overflow") return this.overflow();
     if (l === "#sync") return void this.syncing.slice().forEach((f) => f());
     if (l.startsWith("#stats ")) return void this.stats(l);
@@ -663,9 +666,6 @@ export class FanWatch {
       }
       return void this.note(`cannot watch ${host}, changes there are seen only by age and folder mtime`);
     }
-    const kind = l[0] as string;
-    // an entry event: KIND DIR PATH (a move: NEW<TAB>OLD)
-    if (l[1] === " " && l[3] === " " && (l[2] === "d" || l[2] === "f") && "CDMWAR".includes(kind)) return void this.entry(kind, l[2] === "d", l.slice(4));
     // an older helper: one line per folder
     if ((kind !== "x" && kind !== "w" && kind !== "m") || l[1] !== " ") return;
     const v = mapPath(this.o.root, unescapeLine(l.slice(2)));
@@ -866,6 +866,7 @@ export class FanWatch {
     if (this.commitMs) {
       this.churn.observe(v, now);
       this.sizeStats.collapsed = this.churn.collapsed;
+      if (this.timer && this.timerAt <= this.churn.nextAt) return true;
     } else {
       const cur = this.buf.get(v);
       if (cur) cur.modify &&= modify;
@@ -880,7 +881,7 @@ export class FanWatch {
    * A crash leaves an unclean watch session, which fences automatic reuse. */
   private async flush(force = true): Promise<void> {
     const now = Date.now();
-    const { trees: roots, paths: due } = this.churn.take(now, force);
+    const { trees: roots, paths: due } = this.churn.take(now, force, !!this.store.applyBatch);
     // A parked direct take has no durable row yet. Save it with the open
     // window before declaring continuity, even if the scan never released.
     if (this.commitMs && this.handingOver) {
