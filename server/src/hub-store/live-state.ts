@@ -71,7 +71,6 @@ export interface PostgresLiveStoreOptions {
 export class PostgresLiveStore implements LiveStore {
   private readonly ready: () => boolean;
   private readonly fallback: LiveStore;
-  private pgPublished = false;
 
   constructor(private db: PostgresDatabase, opts: PostgresLiveStoreOptions = {}) {
     this.ready = opts.ready ?? (() => true);
@@ -100,12 +99,15 @@ export class PostgresLiveStore implements LiveStore {
       // were answering, neither the upsert nor removal of retired nodes may run.
       const { rows } = await this.db.query<{ published: boolean }>(`
         WITH held AS (
-          SELECT started_at FROM filedeck.live_cycle WHERE id = 1 AND started_at = $1 FOR UPDATE
+          UPDATE filedeck.live_cycle
+            SET published_at = ${millis}
+            WHERE id = 1 AND started_at = $1
+            RETURNING started_at, published_at
         ), samples AS (
           SELECT * FROM jsonb_to_recordset($2::jsonb) AS x(node text, state text, snapshot jsonb)
         ), written AS (
           INSERT INTO filedeck.live_nodes (node, observed_at, updated_at, state, snapshot)
-            SELECT node, started_at, ${millis}, state, snapshot FROM samples CROSS JOIN held
+            SELECT node, started_at, published_at, state, snapshot FROM samples CROSS JOIN held
           ON CONFLICT (node) DO UPDATE SET observed_at = excluded.observed_at,
             updated_at = excluded.updated_at, state = excluded.state, snapshot = excluded.snapshot
         ), retired AS (
@@ -113,9 +115,7 @@ export class PostgresLiveStore implements LiveStore {
             WHERE NOT EXISTS (SELECT FROM samples WHERE node = n.node)
         )
         SELECT EXISTS (SELECT FROM held) AS published`, [at, JSON.stringify(batch)], limits);
-      const published = rows[0]!.published;
-      if (published) this.pgPublished = true;
-      return published;
+      return rows[0]!.published;
     } catch (error) {
       if (isMissingTable(error)) return this.fallback.publish(at, batch);
       throw error;
@@ -126,17 +126,34 @@ export class PostgresLiveStore implements LiveStore {
     if (!nodes.length) return [];
     if (!this.ready()) return this.fallback.read(nodes, maxAgeMs);
     try {
-      const { rows } = await this.db.query<NodeSample & { observed_at: string; updated_at: string; stale: boolean }>(`
-        SELECT node, state, snapshot, observed_at, updated_at, ${millis} - updated_at > $2::bigint AS stale
-        FROM filedeck.live_nodes WHERE node = ANY($1::text[])`, [nodes, maxAgeMs], limits);
-      const byNode = new Map(rows.map(({ observed_at, updated_at, ...sample }) =>
-        [sample.node, { ...sample, observedAt: Number(observed_at), updatedAt: Number(updated_at) }]));
-      if (!this.pgPublished) {
-        const missing = nodes.filter((node) => !byNode.has(node));
-        if (missing.length) {
-          const retained = await this.fallback.read(missing, maxAgeMs);
-          for (const row of retained) byNode.set(row.node, row);
-        }
+      const { rows } = await this.db.query<{
+        published: boolean;
+        node: string | null;
+        state: NodeSample["state"] | null;
+        snapshot: LiveSnapshot | null;
+        observed_at: string | null;
+        updated_at: string | null;
+        stale: boolean | null;
+      }>(`
+        WITH state AS (
+          SELECT EXISTS (
+            SELECT 1 FROM filedeck.live_cycle WHERE id = 1 AND published_at IS NOT NULL
+          ) AS published
+        )
+        SELECT
+          state.published,
+          n.node, n.state, n.snapshot, n.observed_at, n.updated_at,
+          CASE WHEN n.node IS NULL THEN NULL ELSE ${millis} - n.updated_at > $2::bigint END AS stale
+        FROM state
+        LEFT JOIN filedeck.live_nodes n ON n.node = ANY($1::text[])`, [nodes, maxAgeMs], limits);
+      if (!rows[0]?.published) return this.fallback.read(nodes, maxAgeMs);
+      const byNode = new Map<string, LiveRow>();
+      for (const row of rows) {
+        if (row.node === null || row.state === null || row.observed_at === null || row.updated_at === null || row.stale === null) continue;
+        const sample = row.state === "available"
+          ? { node: row.node, state: "available" as const, snapshot: row.snapshot! }
+          : { node: row.node, state: row.state, snapshot: null };
+        byNode.set(row.node, { ...sample, observedAt: Number(row.observed_at), updatedAt: Number(row.updated_at), stale: row.stale });
       }
       return nodes.flatMap((node) => byNode.get(node) ?? []);
     } catch (error) {

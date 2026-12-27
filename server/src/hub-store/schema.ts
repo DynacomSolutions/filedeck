@@ -184,7 +184,7 @@ export const migrations = [{
   sql: `
     -- One database-clock claim across all hubs. No connection is held while polling agents.
     CREATE TABLE filedeck.live_cycle (
-      id integer PRIMARY KEY CHECK (id = 1), started_at bigint NOT NULL
+      id integer PRIMARY KEY CHECK (id = 1), started_at bigint NOT NULL, published_at bigint
     );
     CREATE TABLE filedeck.live_nodes (
       node text PRIMARY KEY,

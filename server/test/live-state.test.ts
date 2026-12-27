@@ -139,6 +139,7 @@ test("PostgresLiveStore degrades to memory on missing v5 tables (42P01) and uses
   let tableExists = false;
   const rows = new Map<string, { node: string; state: string; snapshot: LiveSnapshot | null; observed_at: string; updated_at: string; stale: boolean }>();
   let startedAt: number | undefined;
+  let publishedAt: number | undefined;
   const db: PostgresDatabase = {
     async query(sql, values) {
       pgQueries++;
@@ -158,16 +159,19 @@ test("PostgresLiveStore degrades to memory on missing v5 tables (42P01) and uses
         const at = Number(values?.[0]);
         if (startedAt !== at) return { rows: [{ published: false }] as never, rowCount: 1 };
         const batch = JSON.parse(String(values?.[1])) as Array<{ node: string; state: string; snapshot: LiveSnapshot | null }>;
+        publishedAt = at;
         rows.clear();
         for (const item of batch) {
           rows.set(item.node, { ...item, observed_at: String(at), updated_at: String(at), stale: false });
         }
         return { rows: [{ published: true }] as never, rowCount: 1 };
       }
-      if (sql.includes("FROM filedeck.live_nodes")) {
+      if (sql.includes("LEFT JOIN filedeck.live_nodes")) {
+        const published = publishedAt !== undefined;
         const wanted = (values?.[0] as string[]) ?? [];
-        const matched = wanted.flatMap((n) => rows.has(n) ? [rows.get(n)!] : []);
-        return { rows: matched as never, rowCount: matched.length };
+        const matched = wanted.flatMap((n) => rows.has(n) ? [{ published, ...rows.get(n)! }] : []);
+        const out = matched.length ? matched : [{ published, node: null, state: null, snapshot: null, observed_at: null, updated_at: null, stale: null }];
+        return { rows: out as never, rowCount: out.length };
       }
       return { rows: [], rowCount: 0 };
     },
@@ -227,6 +231,7 @@ test("Postgres hub passes readiness on v4 schema without live tables and switche
   let schemaVersions = [1, 2, 3, 4];
   let liveSqlCount = 0;
   let pgStartedAt: number | undefined;
+  let pgPublishedAt: number | undefined;
   const pgLiveRows = new Map<string, { node: string; state: string; snapshot: LiveSnapshot | null; observed_at: string; updated_at: string; stale: boolean }>();
 
   const runSql = async (sql: string, values?: unknown[]) => {
@@ -251,16 +256,19 @@ test("Postgres hub passes readiness on v4 schema without live tables and switche
         const at = Number(values?.[0]);
         if (pgStartedAt !== at) return { rows: [{ published: false }], rowCount: 1 };
         const batch = JSON.parse(String(values?.[1])) as Array<{ node: string; state: string; snapshot: LiveSnapshot | null }>;
+        pgPublishedAt = at;
         pgLiveRows.clear();
         for (const item of batch) {
           pgLiveRows.set(item.node, { ...item, observed_at: String(at), updated_at: String(at), stale: false });
         }
         return { rows: [{ published: true }], rowCount: 1 };
       }
-      if (sql.includes("FROM filedeck.live_nodes")) {
+      if (sql.includes("LEFT JOIN filedeck.live_nodes")) {
+        const published = pgPublishedAt !== undefined;
         const wanted = (values?.[0] as string[]) ?? [];
-        const matched = wanted.flatMap((n) => pgLiveRows.has(n) ? [pgLiveRows.get(n)!] : []);
-        return { rows: matched, rowCount: matched.length };
+        const matched = wanted.flatMap((n) => pgLiveRows.has(n) ? [{ published, ...pgLiveRows.get(n)! }] : []);
+        const out = matched.length ? matched : [{ published, node: null, state: null, snapshot: null, observed_at: null, updated_at: null, stale: null }];
+        return { rows: out, rowCount: out.length };
       }
     }
     if (sql.includes("FROM filedeck.vault_entries")) return { rows: [], rowCount: 0 };
@@ -367,9 +375,10 @@ test("live sampler rejects oversized /api/live-sample responses as unavailable w
   assert.equal(rows[1]?.snapshot?.status.sampledAt, 1);
 });
 
-test("PostgresLiveStore keeps serving retained memory snapshot during v4->v5 transition until Postgres publishes", async () => {
+test("PostgresLiveStore shares publication state across replicas during v4->v5 transition without dropping or resurrecting nodes", async () => {
   const pgRows = new Map<string, { node: string; state: string; snapshot: LiveSnapshot | null; observed_at: string; updated_at: string; stale: boolean }>();
   let pgStartedAt: number | undefined;
+  let pgPublishedAt: number | undefined;
   let pgReads = 0;
   const db: PostgresDatabase = {
     async query(sql, values) {
@@ -381,17 +390,20 @@ test("PostgresLiveStore keeps serving retained memory snapshot during v4->v5 tra
         const at = Number(values?.[0]);
         if (pgStartedAt !== at) return { rows: [{ published: false }] as never, rowCount: 1 };
         const batch = JSON.parse(String(values?.[1])) as Array<{ node: string; state: string; snapshot: LiveSnapshot | null }>;
+        pgPublishedAt = at;
         pgRows.clear();
         for (const item of batch) {
           pgRows.set(item.node, { ...item, observed_at: String(at), updated_at: String(at), stale: false });
         }
         return { rows: [{ published: true }] as never, rowCount: 1 };
       }
-      if (sql.includes("FROM filedeck.live_nodes")) {
+      if (sql.includes("LEFT JOIN filedeck.live_nodes")) {
         pgReads++;
+        const published = pgPublishedAt !== undefined;
         const wanted = (values?.[0] as string[]) ?? [];
-        const matched = wanted.flatMap((n) => pgRows.has(n) ? [pgRows.get(n)!] : []);
-        return { rows: matched as never, rowCount: matched.length };
+        const matched = wanted.flatMap((n) => pgRows.has(n) ? [{ published, ...pgRows.get(n)! }] : []);
+        const out = matched.length ? matched : [{ published, node: null, state: null, snapshot: null, observed_at: null, updated_at: null, stale: null }];
+        return { rows: out as never, rowCount: out.length };
       }
       return { rows: [], rowCount: 0 };
     },
@@ -400,34 +412,43 @@ test("PostgresLiveStore keeps serving retained memory snapshot during v4->v5 tra
   };
 
   let ready = false;
-  const fallback = new MemoryLiveStore(() => 1000);
-  const store = new PostgresLiveStore(db, { ready: () => ready, fallback });
+  const replica1 = new PostgresLiveStore(db, { ready: () => ready, fallback: new MemoryLiveStore(() => 1000) });
+  const replica2 = new PostgresLiveStore(db, { ready: () => ready, fallback: new MemoryLiveStore(() => 1000) });
 
-  // Populate memory fallback while on v4.
-  const atV4 = await store.claim(100);
-  assert.equal(atV4, 1000);
-  assert.equal(await store.publish(atV4!, [{ node: "n1", state: "available", snapshot }]), true);
+  // Populate memory fallback on both replicas while on v4 (with n1 and soon-to-be-retired n2).
+  for (const store of [replica1, replica2]) {
+    const atV4 = await store.claim(100);
+    assert.equal(atV4, 1000);
+    assert.equal(await store.publish(atV4!, [
+      { node: "n1", state: "available", snapshot },
+      { node: "n2", state: "available", snapshot },
+    ]), true);
+  }
 
-  // Flip readiness to v5 BEFORE any v5 poll runs: retained memory row must keep serving (no pending gap).
+  // Flip readiness to v5 and claim on replica1 (first publish still in flight):
+  // both replicas must keep serving retained v4 snapshots with zero interruption.
   ready = true;
-  const duringTransition = await store.read(["n1"], 500);
-  assert.equal(pgReads, 1);
-  assert.equal(duringTransition.length, 1);
-  assert.equal(duringTransition[0]?.node, "n1");
-  assert.equal(duringTransition[0]?.state, "available");
-  assert.equal(duringTransition[0]?.observedAt, 1000);
-
-  // Run v5 poll and publish to Postgres: Postgres rows now take over.
-  const atV5 = await store.claim(100);
+  const atV5 = await replica1.claim(100);
   assert.equal(atV5, 2000);
-  const v5Snapshot = { ...snapshot, status: { ...snapshot.status, sampledAt: 2 } } as LiveSnapshot;
-  assert.equal(await store.publish(atV5!, [{ node: "n1", state: "available", snapshot: v5Snapshot }]), true);
-  const afterPublish = await store.read(["n1"], 500);
-  assert.equal(afterPublish.length, 1);
-  assert.equal(afterPublish[0]?.observedAt, 2000);
-  assert.equal(afterPublish[0]?.snapshot?.status.sampledAt, 2);
+  for (const store of [replica1, replica2]) {
+    const duringTransition = await store.read(["n1", "n2"], 500);
+    assert.equal(duringTransition.length, 2);
+    assert.equal(duringTransition[0]?.state, "available");
+    assert.equal(duringTransition[0]?.observedAt, 1000);
+    assert.equal(duringTransition[1]?.node, "n2");
+  }
+  assert.equal(pgReads, 2);
 
-  // Once Postgres has published, a node removed from Postgres must not resurrect from fallback.
-  pgRows.delete("n1");
-  assert.deepEqual(await store.read(["n1"], 500), []);
+  // Replica1 commits the first v5 publication with n2 retired (only n1 remains).
+  // Replica2 never publishes, yet MUST see n1 from Postgres AND must NOT resurrect retired n2 from its v4 fallback.
+  const v5Snapshot = { ...snapshot, status: { ...snapshot.status, sampledAt: 2 } } as LiveSnapshot;
+  assert.equal(await replica1.publish(atV5!, [{ node: "n1", state: "available", snapshot: v5Snapshot }]), true);
+  for (const store of [replica1, replica2]) {
+    const afterPublish = await store.read(["n1", "n2"], 500);
+    assert.equal(afterPublish.length, 1);
+    assert.equal(afterPublish[0]?.node, "n1");
+    assert.equal(afterPublish[0]?.observedAt, 2000);
+    assert.equal(afterPublish[0]?.snapshot?.status.sampledAt, 2);
+    assert.deepEqual(await store.read(["n2"], 500), []);
+  }
 });
