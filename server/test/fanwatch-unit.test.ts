@@ -149,3 +149,9 @@ test("helper mounts: removing one mount leaves unchanged mounts active and unesc
     "C f /srv/p/repositories/.data/o/x/after",
   ]);
 });
+
+test("repeated native modifies skip path resolution but keep the close and the next entry", { skip }, () => {
+  const lines = run("burst");
+  assert.deepEqual(lines.slice(0, -1), ["M f /work/a", "W f /work/a", "C f /work/b"]);
+  assert.match(lines.at(-1)!, /events=1002 hits=4 .*emitted=3/);
+});

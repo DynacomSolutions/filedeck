@@ -141,7 +141,13 @@ int main(int argc, char **argv) {
 	uint64_t all = FAN_CREATE | FAN_DELETE | FAN_ATTRIB | FAN_MODIFY | FAN_CLOSE_WRITE;
 	if (!strcmp(sc, "merged")) ev1(all, "f"); /* DIR/f exists or not: the caller decides */
 	else if (!strcmp(sc, "modify-delete")) ev1(FAN_MODIFY | FAN_CLOSE_WRITE | FAN_DELETE, "f");
-	else if (!strcmp(sc, "overflow")) {
+	else if (!strcmp(sc, "burst")) {
+		for (int i = 0; i < 1000; i++) ev1(FAN_MODIFY, "a");
+		ev1(FAN_CLOSE_WRITE, "a");
+		ev1(FAN_CREATE, "b");
+		thr_flush(now_ms(), 1);
+		stats_emit();
+	} else if (!strcmp(sc, "overflow")) {
 		ev1(FAN_CREATE, "a"); /* a hit */
 		struct fanotify_event_metadata ov = {0};
 		ov.event_len = sizeof ov;
