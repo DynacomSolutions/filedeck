@@ -8,7 +8,7 @@ import { formatCursor, parseCursor } from "../src/events/cursor.ts";
 import { Filter, filterFromParams } from "../src/events/filter.ts";
 import { Journal, JournalGap, lineSeq } from "../src/events/journal.ts";
 import { LabelRules } from "../src/events/labels.ts";
-import type { Matchable } from "../src/events/types.ts";
+import { encodeEvent, type Matchable } from "../src/events/types.ts";
 
 const dirs: string[] = [];
 const buses: EventBus[] = [];
@@ -65,6 +65,16 @@ test("labels: segments only, the most specific template wins, the first of equal
   assert.equal(l.labels("/other/x"), undefined);
   assert.equal(l.labels("/"), undefined);
   assert.equal(new LabelRules().labels("/a"), undefined);
+});
+
+test("label root checks keep single-segment keys distinct and permit dynamic roots", () => {
+  const rules = new LabelRules("/{org},/team/{name}");
+  assert.deepEqual(rules.labels("/one"), { org: "one" });
+  assert.deepEqual(rules.labels("/two"), { org: "two" });
+  assert.deepEqual(rules.labels("/team/two"), { name: "two" });
+  const literal = new LabelRules("/team/{org}");
+  assert.equal(literal.labels("/teams/x"), undefined);
+  assert.deepEqual(literal.labels("/team/x"), { org: "x" });
 });
 
 test("labels: a bad template is refused when it is read", () => {
@@ -464,6 +474,7 @@ test("journal: a journal that was not closed (a crash) is not continued in its e
   const b = new Journal({ dir, node: "n1" });
   await b.open();
   assert.notEqual(b.epoch, a.epoch, "a new epoch: readers hold cursors that the disk may not reach");
+  await a.release();
   assert.equal(b.head, 0);
   assert.equal(fs.readdirSync(dir).filter((n) => n.startsWith("seg-")).length, 0, "the old epoch's segments are gone");
   await b.close();
@@ -687,6 +698,7 @@ test("journal: an open that finds a journal its last writer did not close cleanl
   const b = new Journal({ dir, node: "n1" });
   await b.open();
   assert.equal(b.uncleanOpens, 1);
+  await a.release();
   await b.close();
   const c = new Journal({ dir, node: "n1" });
   await c.open();
@@ -909,4 +921,158 @@ test("journal: a gzip segment with a zeroed trailing member throws JournalGap(lo
     (e: unknown) => e instanceof JournalGap && e.why === "lost",
   );
   await j.close();
+});
+
+test("replay reads a burst beyond the queue once in cursor order and continues live", async () => {
+  const b = bus({ maxQueueBytes: 2048 });
+  await b.whenServing();
+  const publish = (i: number) => b.publish(ev("create", i % 2 ? "/keep/" + i : "/skip/" + i));
+  for (let i = 1; i <= 300; i++) publish(i);
+  const sub = await b.subscribe(new Filter({ prefix: ["/keep"] }), b.cursorOf(0), "socket");
+  assert.equal(sub.state, "replay");
+  for (let i = 301; i <= 900; i++) publish(i);
+  const got = await take(sub, 450);
+  assert.deepEqual(got.map(e => e.cursor), Array.from({ length: 450 }, (_, i) => b.cursorOf(2 * i + 1)));
+  assert.equal(b.droppedLagged, 0);
+  b.publish(ev("create", "/keep/live"));
+  assert.equal((await take(sub, 1))[0]!.path, "/keep/live");
+});
+
+test("replay filters agree with decoded entries, labels, moves, escapes and controls", () => {
+  const paths = ["/", "/abc", "/a", "/a/b", "/a/雪", '/a/"quoted"', "/a/\\name", "/a/line\n"];
+  for (const filter of [
+    new Filter({ prefix: ["/a"] }), new Filter({ prefix: ["/"], type: "dir" }),
+    new Filter({ prefix: ["/a/雪"], kind: ["delete"] }), new Filter({ glob: ["a/**"] }),
+    new Filter({ label: ["repo:b", "repo:雪"] }), new Filter({ label: ['repo:"quoted"'] }),
+    new Filter({ kind: ["create"], type: "file" }),
+  ]) for (const p of paths) for (const kind of ["create", "delete", "move", "reset", "pressure"] as const) {
+    const e = { kind, dir: kind === "delete", path: p, node: "n", cursor: "n:e:1", time: 1,
+      ...(kind === "move" ? { from: "/a/b", fromLabels: { repo: "b" } } : {}),
+      ...(p.startsWith("/a/") ? { labels: { repo: p.slice(3) } } : {}) };
+    const line = encodeEvent(e).toString();
+    assert.equal(filter.matchLine(line), filter.match(JSON.parse(line)), line);
+  }
+});
+
+test("journal seeks to recent gzip members without skipping or repeating a boundary", async () => {
+  const j = new Journal({ dir: tmp(), node: "n1", ringEvents: 1 });
+  await j.open();
+  try {
+    for (let i = 1; i <= 12; i++) {
+      j.write(i, i, encodeEvent({ node: "n1", cursor: "n1:e:" + i, time: i, kind: "create", dir: false, path: "/" + "a".repeat(70_000) }));
+      if (i % 4 === 0) await j.flush();
+    }
+    for (const after of [3, 4, 5, 7, 8, 9]) {
+      const got: number[] = [];
+      for await (const chunk of j.read(after, 12)) {
+        for (const line of chunk.toString().trimEnd().split("\n")) got.push(lineSeq(Buffer.from(line)));
+      }
+      assert.deepEqual(got, Array.from({ length: 12 - after }, (_, i) => after + i + 1));
+    }
+  } finally { await j.close(); }
+});
+
+test("journal: failed flush during read throws JournalGap(lost) and bus emits reset instead of skipping cursors", async () => {
+  // Direct Journal.read must throw JournalGap("lost") when flush fails and segments end before upTo.
+  const jdir = tmp();
+  const j = new Journal({ dir: jdir, node: "n1", flushMs: 5, segmentBytes: 1, ringEvents: 2, log: () => {} });
+  await j.open();
+  mk(j, (n) => n, 4);
+  await j.flush();
+  const jBlocker = path.join(jdir, "seg-000000000000005.jsonl");
+  fs.mkdirSync(jBlocker);
+  mk(j, (n) => n, 4);
+  await assert.rejects(readAll(j, 0, 8), (e: unknown) => e instanceof JournalGap && e.why === "lost");
+  await j.close();
+  fs.rmdirSync(jBlocker);
+
+  // Bus catch-up replay must emit reset when a journal flush fails instead of jumping cursors.
+  const dir = tmp();
+  const b = bus({ journal: { dir, flushMs: 5, segmentBytes: 1, ringEvents: 10 }, maxQueueBytes: 512, pingMs: 200, log: () => {} });
+  await b.whenServing();
+  for (let i = 1; i <= 50; i++) b.publish(ev("create", `/keep/${i}`));
+  await b.journal.flush();
+  const nextBase = `seg-${String(b.journal.head + 1).padStart(15, "0")}`;
+  const blockers = [path.join(dir, `${nextBase}.jsonl`), path.join(dir, `${nextBase}.jsonl.gz`)];
+  for (const p of blockers) fs.mkdirSync(p);
+  const sub = await b.subscribe(new Filter({ prefix: ["/keep"] }), b.cursorOf(0), "socket");
+  assert.equal(sub.state, "replay");
+  for (let i = 51; i <= 250; i++) b.publish(ev("create", `/keep/${i}`));
+  const seen: Record<string, unknown>[] = [];
+  for (;;) {
+    const batch = await sub.next();
+    if (!batch) break;
+    for (const line of batch) seen.push(JSON.parse(line.toString("utf8")));
+    if (seen.some((e) => e.kind === "reset") || seen.length >= 260) break;
+  }
+  assert.ok(seen.some((e) => e.kind === "reset"), "expected reset when catch-up flush fails");
+  sub.close();
+  for (const p of blockers) fs.rmdirSync(p);
+});
+
+test("journal: transient flush failure followed by a queued succeeding flush throws JournalGap(lost)", async () => {
+  const jdir = tmp();
+  const j = new Journal({ dir: jdir, node: "n1", flushMs: 5, ringEvents: 2, log: () => {} });
+  await j.open();
+  mk(j, (n) => n, 4);
+  await j.flush();
+  // Fail exactly one write (e.g. transient ENOSPC), letting the queued next flush succeed on the same segment.
+  const fh = (j as unknown as { fh: { write: (...a: unknown[]) => Promise<unknown> } }).fh;
+  assert.ok(fh, "expected open segment file handle after first flush");
+  const realWrite = fh.write.bind(fh);
+  let failedOnce = false;
+  fh.write = async (...args: unknown[]) => {
+    if (!failedOnce) {
+      failedOnce = true;
+      fh.write = realWrite;
+      throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+    }
+    return realWrite(...args);
+  };
+  mk(j, (n) => n, 4); // 5..8 (will fail)
+  const flushA = j.flush();
+  mk(j, (n) => n, 4); // 9..12 (queued behind flushA, will succeed)
+  const flushB = j.flush();
+  const reading = readAll(j, 0, 12);
+  await Promise.all([flushA, flushB]);
+  await assert.rejects(reading, (e: unknown) => e instanceof JournalGap && e.why === "lost");
+  assert.equal(j.persistent, false);
+  await j.close();
+});
+
+test("bus: a stalled replay reader is ended as lagged when it stops draining queued output", async () => {
+  const b = bus({ maxQueueBytes: 512, replayStallMs: 60 });
+  await b.whenServing();
+  for (let i = 1; i <= 80; i++) b.publish(ev("create", `/keep/${i}`));
+  const sub = await b.subscribe(new Filter({ prefix: ["/keep"] }), b.cursorOf(0), "socket");
+  assert.equal(sub.state, "replay");
+  // Do not call sub.next() until past replayStallMs.
+  await until(() => sub.state === "closing", 2000);
+  assert.equal(b.droppedLagged, 1);
+  const end = await take(sub, 1);
+  assert.equal(end[0]!.kind, "lagged");
+  assert.equal(await sub.next(), null);
+});
+
+test("bus: a draining replay reader continues across multiple stalls windows without lagging", async () => {
+  const b = bus({ maxQueueBytes: 512, replayStallMs: 80 });
+  await b.whenServing();
+  for (let i = 1; i <= 120; i++) b.publish(ev("create", `/keep/${i}`));
+  const sub = await b.subscribe(new Filter({ prefix: ["/keep"] }), b.cursorOf(0), "socket");
+  assert.equal(sub.state, "replay");
+  const got: number[] = [];
+  while (got.length < 120) {
+    const batch = await sub.next();
+    assert.ok(batch, "draining replay reader must not end early");
+    for (const line of batch) {
+      const parsed = JSON.parse(line.toString("utf8")) as { kind: string; cursor: string };
+      assert.notEqual(parsed.kind, "lagged");
+      if (parsed.kind === "create") got.push(Number(parsed.cursor.split(":")[2]));
+    }
+    // Pause briefly (under replayStallMs) so total replay spans > replayStallMs while actively draining.
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.deepEqual(got, Array.from({ length: 120 }, (_, i) => i + 1));
+  assert.equal(b.droppedLagged, 0);
+  sub.close();
 });

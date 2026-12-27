@@ -161,7 +161,11 @@ static size_t put_path(char *buf, size_t n, const char *path) {
 static unsigned long long n_emitted;
 
 static void emit(char kind, int isdir, const char *path, const char *old) {
-	static char buf[LINE_MAX_BYTES + 8];
+	/* Escape straight into the output batch. Leave room for two fully
+	 * escaped paths, including the temporary terminator in put_path. */
+	_Static_assert(sizeof obuf >= LINE_MAX_BYTES + 8, "output buffer too small");
+	if (sizeof obuf - olen < LINE_MAX_BYTES + 8) out_flush();
+	char *buf = obuf + olen;
 	size_t n = 0;
 	if (kind != 'c') n_emitted++;
 	buf[n++] = kind;
@@ -170,7 +174,7 @@ static void emit(char kind, int isdir, const char *path, const char *old) {
 	n = put_path(buf, n, path);
 	if (old) { buf[n++] = '\t'; n = put_path(buf, n, old); }
 	buf[n++] = '\n';
-	out(buf, n);
+	olen += n;
 }
 
 static void emitf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

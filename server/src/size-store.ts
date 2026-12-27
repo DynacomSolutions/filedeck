@@ -2855,7 +2855,7 @@ export class SizeStore {
    * Leave larger or ambiguous changes for an on-demand scan. Nothing is committed
    * until the whole patch and the mount layout have been checked.
    */
-  private async refreshEntries(p: string, st: Stats, policy: FillMountPolicy | undefined, ctl: JobCtl, valid: () => boolean) {
+  private async refreshEntries(p: string, st: Stats, policy: FillMountPolicy | undefined, ctl: JobCtl, valid: () => boolean, limitOwn = CACHED) {
     const epoch = this.epoch, generation = this.switches;
     const stamp = this.stamp = Math.max(this.nextAt(), this.stamp + 1);
     const pending = [{ path: p, st, parent: undefined as Node | undefined }];
@@ -2867,7 +2867,7 @@ export class SizeStore {
       if (ctl.signal.aborted || !valid() || !s.isDirectory() || (parent && policy?.boundary(v))) return false;
       const real = resolveRead(this.o.root, v);
       if (real.virtual !== v) return false;
-      const limit = parent ? budget : CACHED;
+      const limit = parent ? budget : limitOwn;
       const names = await firstNames(real.real, limit + 1);
       if (names.length > limit) return false;
       if (parent) budget -= names.length;
@@ -3064,7 +3064,9 @@ export class SizeStore {
         if (!st?.isDirectory()) continue;
         let ok = false;
         try {
-          ok = await this.refreshEntries(p, st, policy, noCtl(), valid);
+          // Keep background parent listings to the same stat budget as
+          // leaves. Larger changes stay dirty for an exact on-demand scan.
+          ok = await this.refreshEntries(p, st, policy, noCtl(), valid, BATCH);
         } catch (e) {
           if (this.isFenced(e) || this.isBusy(e)) throw e;
           continue;

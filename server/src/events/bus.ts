@@ -36,6 +36,8 @@ export interface BusOptions {
   stageMax?: number;
   /** how long a subscriber waits for this process to become the writer (default 15 s) */
   writerWaitMs?: number;
+  /** how long a replay reader may leave queued output unread before it is ended as lagged (default 30 s) */
+  replayStallMs?: number;
   log?: (s: string) => void;
 }
 
@@ -53,6 +55,8 @@ export class Subscriber {
   private room: (() => void) | null = null;
   private live: Encoded[] = [];
   private liveBytes = 0;
+  /** The journal holds the tail if it outgrows the in-memory hand-off. */
+  private catchUp = false;
   state: "replay" | "live" | "closing" | "closed" = "live";
   /** the newest sequence number handed to the transport (or evaluated, for a ping): the point to resume from */
   delivered = 0;
@@ -67,6 +71,7 @@ export class Subscriber {
   /** The bus offers each new event. */
   offer(e: Encoded): void {
     if (this.state === "closed" || this.state === "closing") return;
+    if (this.catchUp) return;
     if (!this.filter.match(e)) {
       // nothing is queued for an event the filter refuses; the resume point still moves when nothing is waiting before it
       if (this.state === "live" && !this.q.length) this.delivered = e.seq;
@@ -75,7 +80,13 @@ export class Subscriber {
     if (this.state === "replay") {
       this.live.push(e);
       this.liveBytes += e.line.length;
-      if (this.liveBytes > this.bus.maxQueueBytes) this.lag();
+      if (this.liveBytes + this.qBytes > this.bus.maxQueueBytes) {
+        // Resume from the end of the current snapshot instead of disconnecting
+        // a reader that is draining it. Keep no second copy of that range.
+        this.live = [];
+        this.liveBytes = 0;
+        this.catchUp = true;
+      }
       return;
     }
     this.enqueue(e.line, e.seq);
@@ -108,6 +119,24 @@ export class Subscriber {
     this.wake();
   }
 
+  /** Wait for the reader to drain queued output, or end it as lagged if it stalls too long. */
+  private waitRoom(): Promise<void> {
+    return new Promise<void>((res) => {
+      const done = () => {
+        clearTimeout(t);
+        if (this.room === done) this.room = null;
+        res();
+      };
+      const t = setTimeout(() => {
+        if (this.room === done) this.room = null;
+        if (this.state === "replay") this.lag();
+        res();
+      }, this.bus.replayStallMs);
+      t.unref();
+      this.room = done;
+    });
+  }
+
   /** Called by the bus: this subscriber starts at the journal position `since` (or live when none). */
   async start(since: { epoch: string; seq: number } | null, head: number): Promise<void> {
     if (!since) {
@@ -126,27 +155,40 @@ export class Subscriber {
       } else {
         // the current state comes before the journal lines; its cursor is the point this subscriber starts from, so a client that stops after it loses nothing
         ready = this.queueReady(since.seq);
-        for await (const chunk of this.bus.journal.read(since.seq, head)) {
-          if (this.state !== "replay") return;
-          let start = 0;
-          const out: Buffer[] = [];
-          while (start < chunk.length) {
-            let end = chunk.indexOf(0x0a, start);
-            end = end < 0 ? chunk.length : end + 1;
-            const line = chunk.subarray(start, end);
-            start = end;
-            if (this.accepts(line)) {
-              out.push(line);
+        let after = since.seq;
+        do {
+          this.catchUp = false;
+          for await (const chunk of this.bus.journal.read(after, head)) {
+            if (this.state !== "replay") return;
+            for (let start = 0; start < chunk.length;) {
+              const nl = chunk.indexOf(0x0a, start);
+              const line = chunk.subarray(start, nl < 0 ? chunk.length : nl + 1);
+              start += line.length;
+              if (!this.accepts(line)) continue;
+              if (this.qBytes && this.qBytes + line.length > this.bus.maxQueueBytes) {
+                await this.waitRoom();
+                if (this.state !== "replay") return;
+              }
+              this.enqueue(line, lineSeq(line));
+              this.bus.replayed++;
+            }
+            if (this.qBytes && (this.qBytes > this.bus.maxQueueBytes / 2 || this.qBytes + this.liveBytes > this.bus.maxQueueBytes)) {
+              await this.waitRoom();
+              if (this.state !== "replay") return;
             }
           }
-          for (const l of out) this.enqueue(l, lineSeq(l));
-          this.bus.replayed += out.length;
-          // flow control: the reader takes what is queued before more is read
-          while (this.state === "replay" && this.qBytes > this.bus.maxQueueBytes / 2) await new Promise<void>((r) => (this.room = r));
-        }
+          if (this.state !== "replay") return;
+          after = head;
+          head = this.bus.journal.head;
+        } while (this.catchUp);
       }
     } catch (e) {
+      if (this.state !== "replay") return;
       if (!(e instanceof JournalGap)) throw e;
+      this.catchUp = false;
+      this.live = [];
+      this.liveBytes = 0;
+      head = this.bus.journal.head;
       // the journal was lost while it was read: the `reset` comes before the `ready` line, so the `ready` that is still waiting in the queue is put after it
       // (one that the reader took already stays where it was, and `ready` follows the reset again)
       const at = ready ? this.q.indexOf(ready) : -1;
@@ -164,13 +206,13 @@ export class Subscriber {
     const live = this.live;
     this.live = [];
     this.liveBytes = 0;
-    for (const e of live) this.offer(e);
+    for (const e of live) this.enqueue(e.line, e.seq);
   }
 
   private accepts(line: Buffer): boolean {
     if (this.filter.empty) return true;
     try {
-      return this.filter.match(JSON.parse(line.toString("utf8")) as Matchable);
+      return this.filter.matchLine(line.toString("utf8"));
     } catch {
       return false;
     }
@@ -257,6 +299,7 @@ export class EventBus {
   readonly labels: LabelRules;
   readonly maxQueueBytes: number;
   readonly pingMs: number;
+  readonly replayStallMs: number;
   now: () => number;
   private subs = new Set<Subscriber>();
   private listeners = new Set<(e: Matchable) => void>();
@@ -287,6 +330,7 @@ export class EventBus {
     this.labels = o.labels ?? new LabelRules();
     this.maxQueueBytes = o.maxQueueBytes ?? 1024 * 1024;
     this.pingMs = o.pingMs ?? 15_000;
+    this.replayStallMs = o.replayStallMs ?? 30_000;
     this.journal = new Journal({ ...o.journal, node: o.node, now: this.now, log: o.log });
   }
 
@@ -383,10 +427,15 @@ export class EventBus {
     const control = CONTROL_KINDS.has(ev.kind);
     const labels = ev.path !== undefined && !control ? this.labels.labels(ev.path) : undefined;
     const fromLabels = ev.from !== undefined ? this.labels.labels(ev.from) : undefined;
-    const s: Staged = { ...ev, time, labels, fromLabels: fromLabels === labels ? undefined : fromLabels };
+    const s: Staged = !control && ev.from === undefined && ev.kind !== "pressure" &&
+        !ev.scope && !ev.window && !ev.reason && !ev.unwatched
+      ? { kind: ev.kind, dir: ev.dir, path: ev.path, time, labels }
+      : { ...ev, time, labels, fromLabels: fromLabels === labels ? undefined : fromLabels };
     if (this.listeners.size) {
       const m: Matchable = { kind: s.kind, dir: !!s.dir, path: s.path, from: s.from, labels: s.labels, fromLabels: s.fromLabels };
-      for (const l of this.listeners) this.safely(() => l(m));
+      for (const l of this.listeners) {
+        try { l(m); } catch { /* isolate listener failures */ }
+      }
     }
     if (this.state === "serving") {
       // the lease is checked at each event: a process that lost it writes nothing more

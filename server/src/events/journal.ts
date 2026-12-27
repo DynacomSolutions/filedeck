@@ -58,6 +58,8 @@ interface Segment {
   /** Each flush appends one gzip member. Keep the logical byte budget
    * and the physical offset of the last member for a bounded restart. */
   gzip?: { stored: number; tail: number };
+  /** Sparse in-memory seek points at complete member boundaries. */
+  seeks?: { first: number; offset: number; logical: number }[];
 }
 
 const SEG = /^seg-(\d{15})\.jsonl(\.gz)?$/;
@@ -431,7 +433,7 @@ export class Journal {
     const lastTime = this.pendingLastTime;
     this.pending = [];
     this.pendingBytes = 0;
-    const data = lines.length === 1 ? lines[0]! : Buffer.concat(lines);
+    const data = lines.length === 1 ? lines[0]! : Buffer.concat(lines, bytes);
     let cur = this.segs.at(-1);
     // A small ready line must not keep the entire first busy segment plain.
     // Compress batches large enough to fill a zlib chunk. Continue each
@@ -463,6 +465,11 @@ export class Journal {
     const { bytesWritten } = await this.fh!.write(out);
     if (bytesWritten !== out.length) throw new Error("short journal write");
     if (cur.gzip) {
+      // Reconnecting readers need only the suffix, not a full segment
+      // inflate. Bound the index by logical bytes even on tiny flushes.
+      if (cur.bytes - (cur.seeks?.at(-1)?.logical ?? 0) >= READ_CHUNK) {
+        (cur.seeks ??= []).push({ first, offset: cur.gzip.stored, logical: cur.bytes });
+      }
       cur.gzip.tail = cur.gzip.stored;
       cur.gzip.stored += bytesWritten;
     }
@@ -538,6 +545,7 @@ export class Journal {
     }
     if (!this.persistent) throw new JournalGap("old");
     await this.flush();
+    if (!this.persistent) throw new JournalGap("lost");
     if (after + 1 < this.oldest) throw new JournalGap("old");
     let expect = after + 1;
     for (const s of [...this.segs]) {
@@ -553,7 +561,8 @@ export class Journal {
         let carry: Buffer = Buffer.alloc(0);
         let lastRead = expect - 1;
         // Snapshot complete members only. Another append can be in flight.
-        const source = fh.createReadStream({ autoClose: false, highWaterMark: READ_CHUNK, end: (s.gzip?.stored ?? s.bytes) - 1 });
+        const offset = s.seeks?.findLast(point => point.first <= expect)?.offset ?? 0;
+        const source = fh.createReadStream({ start: offset, autoClose: false, highWaterMark: READ_CHUNK, end: (s.gzip?.stored ?? s.bytes) - 1 });
         const stream = s.gzip ? pipeline(source, createGunzip({ chunkSize: READ_CHUNK }), () => {}) : source;
         for await (const data of stream) {
           let chunk: Buffer = carry.length ? Buffer.concat([carry, data]) : data;
@@ -593,6 +602,7 @@ export class Journal {
       }
       expect = s.last + 1;
     }
+    if (expect <= upTo) throw new JournalGap("lost");
   }
 
   /**
