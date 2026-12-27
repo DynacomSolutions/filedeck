@@ -283,6 +283,21 @@ test("capacity compaction does not collapse quiet /home/user into / and respects
     treeFlushes += out.trees.length;
   }
   assert.equal(treeFlushes, 0, "capacity-collapsed trees must wait out their backoff instead of flushing every 100 ms");
+
+  // Wide depth-2 churn (/u0/sub .. /u499/sub) must keep queue.size strictly bounded <= capacity.
+  const q4 = new WatchChurn(30_000, 100);
+  for (let i = 0; i < 500; i++) {
+    q4.observe(`/u${i}/sub`, 3000);
+    assert.ok(q4.queue.size <= 100, `queue.size must stay <= 100 at i=${i}, got ${q4.queue.size}`);
+  }
+  assert.equal(q4.queue.has("/"), true, "uncollapsible depth-2 fanout must fall back to /");
+
+  // 100 top-level dirs + quiet /home/user must not leave queue.size > capacity or collapse only /home/user.
+  const q5 = new WatchChurn(30_000, 100);
+  for (let i = 0; i < 100; i++) q5.observe(`/d${i}`, 4000);
+  q5.observe("/home/user", 4000);
+  assert.ok(q5.queue.size <= 100, `queue.size must shrink <= 100, got ${q5.queue.size}`);
+  assert.equal(q5.queue.has("/home"), false, "count-1 ancestor /home must not be collapsed ahead of top-level fanout");
 });
 
 test("refreshEntries preserves mountpoint children and keeps /home/alice vouched on root updates", async (t) => {
@@ -362,6 +377,66 @@ test("refreshEntries preserves mountpoint children and keeps /home/alice vouched
     "mountpoints table must retain /mnt and /proc after applyChanged",
   );
   assert.equal((await store.tree("/mnt", 0, false)).entries[0]?.bytes, 5, "stored mount row /mnt must survive applyChanged");
+});
+
+test("refreshEntries preserves same-device boundary directory bytes and never inserts fake mountpoints", async (t) => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-boundary-snap-")));
+  const root = path.join(dir, "root");
+  fs.mkdirSync(path.join(root, "snap"), { recursive: true });
+  fs.mkdirSync(path.join(root, "proc"), { recursive: true });
+  fs.writeFileSync(path.join(root, "snap/pkg.bin"), "x".repeat(1000));
+  fs.writeFileSync(path.join(root, "rootfile.txt"), "1234");
+  const rootDev = Number(fs.statSync(root).dev);
+  const procDev = rootDev + 1;
+  const realLstat = fsp.lstat.bind(fsp);
+  const realStat = fsp.stat.bind(fsp);
+  const withProcDev = <T extends typeof fsp.lstat>(fn: T) => (async (p: fs.PathLike, ...rest: unknown[]) => {
+    const s = await (fn as (...args: unknown[]) => Promise<fs.Stats>)(p, ...rest);
+    const sp = String(p);
+    if (sp === path.join(root, "proc") || sp.startsWith(path.join(root, "proc") + "/")) {
+      Object.defineProperty(s, "dev", { value: procDev });
+    }
+    return s;
+  }) as T;
+  t.mock.method(fsp, "lstat", withProcDev(realLstat));
+  t.mock.method(fsp, "stat", withProcDev(realStat));
+
+  const procMounts = path.join(dir, "mounts");
+  const mountInfo = path.join(dir, "mountinfo");
+  fs.writeFileSync(procMounts, "/dev/root / ext4 rw 0 0\nproc /proc proc rw 0 0\n");
+  fs.writeFileSync(mountInfo, [
+    `1 0 ${mountDevice(BigInt(rootDev))} / / rw - ext4 /dev/root rw`,
+    `2 1 ${mountDevice(BigInt(procDev))} / /proc rw - proc proc rw`,
+  ].join("\n") + "\n");
+  const policy = await fillMountPolicy(root, procMounts, "");
+  assert.equal(policy.boundary("/snap"), true, "/snap must be a same-device policy boundary");
+  assert.equal(policy.points.has("/snap"), false, "/snap must not be in policy.points");
+
+  const store = new SizeStore(path.join(dir, "sizes.db"), {
+    root, ttlMs: 60_000, maxEntries: 1000,
+    mountPolicy: async () => policy,
+  });
+  t.after(async () => { await store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  await store.whenWriter();
+
+  // Foreground scan includes same-device /snap (1000 B) + /rootfile.txt (4 B) = 1004 B.
+  await store.scan("/");
+  assert.equal((await store.tree("/", 0, false)).entries[0]?.bytes, 1004);
+
+  // Edit /rootfile.txt to 6 B and run applyBatch(["/"]).
+  fs.writeFileSync(path.join(root, "rootfile.txt"), "123456");
+  const res = await store.applyBatch(["/"], () => false);
+  assert.equal(res.done.has("/"), true);
+  assert.equal((await store.tree("/", 0, false)).entries[0]?.bytes, 1006, "/ must retain /snap bytes");
+  const rootEntries = (await store.tree("/", 1, false)).entries;
+  const snapEntries = rootEntries.filter((e) => e.path === "/snap");
+  assert.equal(snapEntries.length, 1, "/snap must not appear as duplicate mount+dir entries");
+  assert.equal(snapEntries[0]?.type, "dir", "/snap must stay type=dir, not mount");
+  assert.deepEqual(
+    rootEntries.filter((e) => e.type === "mount").map((e) => e.path),
+    ["/proc"],
+    "only real mountpoints may be in mountpoints table",
+  );
 });
 
 test("applyBatch handles transient ENOENT and isolates per-directory errors from quiet siblings", async (t) => {

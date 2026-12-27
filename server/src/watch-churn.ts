@@ -108,7 +108,7 @@ export class WatchChurn {
     const counts = new Map<string, number>();
     for (const p of this.queue.keys()) {
       if (p === exclude) continue;
-      for (let a = parent(p); a; a = parent(a)) {
+      for (let a = p; a && a !== "/"; a = parent(a)) {
         if (within(exclude, a)) continue;
         counts.set(a, (counts.get(a) ?? 0) + 1);
       }
@@ -116,6 +116,7 @@ export class WatchChurn {
     let best = "";
     let bestCount = 1;
     for (const [a, count] of counts) {
+      if (count < 2) continue;
       if (count > bestCount || (count === bestCount && a.length > best.length)) {
         best = a;
         bestCount = count;
@@ -124,11 +125,12 @@ export class WatchChurn {
     if (best) return best;
     const allCounts = new Map<string, number>();
     for (const p of this.queue.keys()) {
-      for (let a = parent(p); a; a = parent(a)) {
+      for (let a = p; a && a !== "/"; a = parent(a)) {
         allCounts.set(a, (allCounts.get(a) ?? 0) + 1);
       }
     }
     for (const [a, count] of allCounts) {
+      if (count < 2) continue;
       if (count > bestCount || (count === bestCount && a.length > best.length)) {
         best = a;
         bestCount = count;

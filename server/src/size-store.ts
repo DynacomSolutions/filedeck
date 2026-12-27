@@ -2862,7 +2862,8 @@ export class SizeStore {
       const kids = await this.read("watchChildren", SQL.watchChildren, [v, "", CACHED + 1], null);
       if (!kids || kids.length > CACHED) return false;
       const prior = new Map(kids.map(r => [String(r.path), this.toRow(r)]));
-      const isMountChild = (key: string) => !!policy && (policy.points.has(key) || (policy.eligible(v) && policy.boundary(key)));
+      const isMountPoint = (key: string) => !!policy?.points.has(key);
+      const isAutoBoundary = (key: string) => !!policy && !policy.points.has(key) && policy.eligible(v) && policy.boundary(key);
       const recordMount = (key: string, dev: number) => {
         node.own.dirs++;
         node.own.mounts++;
@@ -2874,8 +2875,13 @@ export class SizeStore {
         const toStat: { n: string; key: string }[] = [];
         for (const n of part) {
           const key = virtualJoin(v, n);
-          if (isMountChild(key)) {
+          if (isMountPoint(key)) {
             recordMount(key, policy!.device(key) ?? 0);
+            continue;
+          }
+          if (isAutoBoundary(key) && !prior.has(key)) {
+            node.own.dirs++;
+            node.own.mounts++;
             continue;
           }
           toStat.push({ n, key });
@@ -2911,7 +2917,7 @@ export class SizeStore {
         }
       }
       for (const [key, row] of prior) {
-        if (isMountChild(key) || (row.dev !== node.dev && !policy?.sameSubvolumeMount(v, key))) continue;
+        if (isMountPoint(key) || (row.dev !== node.dev && !policy?.sameSubvolumeMount(v, key))) continue;
         removed.push(key);
       }
       addTo(node.tot, node.own);
@@ -2974,7 +2980,7 @@ export class SizeStore {
         if (!before && !known.has(parent)) {
           const belowRows = await this.read("below", "SELECT 1 FROM sizes WHERE path > ? AND path < ? LIMIT 1", [...below(p)], null);
           if (belowRows === null || belowRows.length) staleRoots.push(p);
-          done.add(p);
+          else done.add(p);
           return;
         }
         const r = resolveRead(this.o.root, p);
@@ -3020,6 +3026,7 @@ export class SizeStore {
         if (!(await this.markTrees(staleRoots))) {
           for (const p of staleRoots) this.markStale(p);
         }
+        for (const p of staleRoots) done.add(p);
       }
       if (leaves.length && valid()) {
         const current = await policy?.refresh();
