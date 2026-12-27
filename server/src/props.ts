@@ -489,6 +489,7 @@ export function registerSizeRoutes(app: Hono, cfg: Config, jobs: Jobs, o: SizeAc
               ? (await repairTarget(cfg, sizes, policy!, fill.repair)) === virtual
               : policy!.identity(virtual) === fill.identity)),
             coverageStart: fill?.coverageStart,
+            scanDeny: cfg.scanDeny,
             skipCurrent: !!fill && !fill.repair,
             run: fillRun,
             foregroundRunning: () => jobs.foregroundRunning(ctl.signal),

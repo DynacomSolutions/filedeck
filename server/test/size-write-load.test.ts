@@ -80,7 +80,7 @@ async function run(label: string, o: { commitMs: number; exclude: string[]; sub:
 test("load: 50,000 events in a busy subtree cost far fewer writes with the commit interval, and none in an excluded folder", async () => {
   const legacy = await run("legacy (before)", { commitMs: 0, exclude: [], sub: "busy" });
   const batched = await run("batched (after)", { commitMs: 1500, exclude: parseSizeExclude(DEFAULT_SIZE_EXCLUDE), sub: "busy" });
-  const excluded = await run("excluded folder (after)", { commitMs: 1500, exclude: parseSizeExclude(DEFAULT_SIZE_EXCLUDE), sub: "node_modules" });
+  const excluded = await run("excluded folder (after)", { commitMs: 1500, exclude: ["node_modules"], sub: "node_modules" });
   assert.ok(batched.tx * 3 < legacy.tx, `batched ${batched.tx} against legacy ${legacy.tx}`);
   assert.ok(excluded.tx <= 5, `excluded folder: ${excluded.tx} write transactions`);
   assert.ok(excluded.stats.excludedEvents >= EVENTS);

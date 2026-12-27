@@ -575,3 +575,48 @@ test("C5 a carried run that loses and regains the lease (no other holder wrote) 
   await sleep(100);
   assert.ok(await B.store.freshTree("/", 0, false));
 });
+
+test("automatic mount fill reuses clean coverage across handover, reads only dirty branches and recovers from gaps", async () => {
+  const { proc, root, db } = world("covered-mount");
+  const { fillMountPolicy, mountDevice } = await import("../src/mounts.ts");
+  const mounts = path.join(root, "../mounts");
+  fs.writeFileSync(path.join(root, "../mountinfo"), `1 0 ${mountDevice(BigInt(fs.statSync(root).dev))} / / rw - ext4 /dev/x rw\n`);
+  const policy = await fillMountPolicy(root, mounts, "");
+  const fill = (p: Proc, scanDeny: string[] = []) => p.store.scanRead("/", undefined, true, undefined, undefined, undefined, {
+    policy, needed: async () => true, denied: () => false, skipCurrent: true,
+    coverageStart: p.w.watchedSince(), foregroundRunning: () => false, scanDeny,
+  });
+  const a = proc("a");
+  await up(a);
+  const initial = await fill(a);
+  assert.equal(initial.res.bytes, 15);
+  assert.equal(rows(db, "SELECT * FROM mount_coverage").length, 1);
+  await sleep(5);
+  const b = proc("b");
+  await up(b);
+  await a.w.handover();
+  await a.store.close();
+  await until(() => b.store.isWriter && b.w.chainMin() !== null, 5000);
+  assert.equal((await fill(b)).read, 0);
+  fs.writeFileSync(path.join(root, "a/x/f"), "changed");
+  assert.equal(await b.store.markDirty(["/a/x"]), true);
+  const update = await fill(b);
+  assert.equal(update.res.bytes, 17);
+  assert.ok(update.read > 0 && update.read < initial.read, `${update.read} of ${initial.read}`);
+  assert.equal((await fill(b, ["/policy-change"])).read, initial.read);
+  await sleep(5);
+  fs.writeFileSync(path.join(root, "b/z/f"), "new");
+  b.w.line("!overflow");
+  const recovered = await fill(b, ["/policy-change"]);
+  assert.equal(recovered.read, initial.read);
+  assert.equal(recovered.res.bytes, 15);
+  b.w.stop();
+  await b.store.close();
+  await sleep(5);
+  fs.writeFileSync(path.join(root, "a/y/f"), "gap");
+  const c = proc("c");
+  await up(c);
+  const afterGap = await fill(c, ["/policy-change"]);
+  assert.equal(afterGap.read, initial.read);
+  assert.equal(afterGap.res.bytes, 13);
+});

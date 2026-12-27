@@ -6,7 +6,7 @@ import { closeSync, constants as fsc, fsyncSync, linkSync, mkdirSync, openSync, 
 import path from "node:path";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { Worker } from "node:worker_threads";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { loadSqlite, openDb } from "./index-cache.ts";
 import { genFile, listGens, listGensSync, removeBelow, rwUri, type Gen } from "./size-gen.ts";
 import { walkRelief } from "./memcg.ts";
@@ -173,6 +173,7 @@ interface AutomaticScan {
   needed: () => Promise<boolean>;
   skipCurrent: boolean;
   coverageStart?: number;
+  scanDeny?: string[];
   run?: FillRun;
   foregroundRunning: () => boolean;
 }
@@ -370,8 +371,10 @@ const SCHEMA = `
   CREATE TABLE IF NOT EXISTS stale_trees (path TEXT PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID;
   -- folders known to have changed (a backlog the watcher could not apply): the row of the folder itself may be out of date since \`at\`
   CREATE TABLE IF NOT EXISTS dirty (path TEXT PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID;
-  -- a full walk of the path ended cleanly while the watcher was running; it began at \`started\`
-  -- \`epoch\`: the writer lease the walk ran under. A validation of an earlier lease counts only inside a clean watcher hand-over (see \`carried\`).
+  -- A completed mount fill under a specific policy. A foreground scan alone
+  -- cannot establish coverage because it can cross different mount boundaries.
+  CREATE TABLE IF NOT EXISTS mount_coverage (path TEXT PRIMARY KEY, layout TEXT NOT NULL, started INTEGER NOT NULL, epoch INTEGER NOT NULL) WITHOUT ROWID;
+  -- A full walk completed under the watcher. An earlier lease counts only inside a clean handover.
   CREATE TABLE IF NOT EXISTS validated (path TEXT PRIMARY KEY, started INTEGER NOT NULL, epoch INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
   -- the one process that may write: \`epoch\` grows with every change of holder, every write transaction checks it (fencing)
   CREATE TABLE IF NOT EXISTS writer (id INTEGER PRIMARY KEY CHECK (id = 1), epoch INTEGER NOT NULL, owner TEXT NOT NULL, beat INTEGER NOT NULL, released INTEGER NOT NULL DEFAULT 0);
@@ -1337,7 +1340,7 @@ export class SizeStore {
   /** For the metrics route: is the store answering from its file, and is its file damaged beyond repair. */
   /** Entries held by each in-memory structure (see FanWatch.entries). */
   structureEntries(): Record<string, number> {
-    return { "sizes.marks": this.marks.size, "sizes.unsaved": this.unsaved.size, "sizes.taken": this.taken.size, "sizes.held": this.held.length, "sizes.pending": this.pending.size, "sizes.markWrites": this.markWrites.size, "sizes.minEpochWritten": this.minEpochWritten.size, "sizes.answers": this.answers.size, "sizes.walks": this.walks.length };
+    return { "sizes.marks": this.marks.size, "sizes.unsaved": this.unsaved.size, "sizes.taken": this.taken.size, "sizes.held": this.held.length, "sizes.pending": this.pending.size, "sizes.markWrites": this.markWrites.size, "sizes.answers": this.answers.size, "sizes.walks": this.walks.length };
   }
 
   health(): { available: boolean; damaged: boolean } {
@@ -1407,6 +1410,7 @@ export class SizeStore {
       else this.writer = nw;
     }
     const ww = w;
+    if (!read) this.writerOps.set(String(m.op), (this.writerOps.get(String(m.op)) ?? 0) + 1);
     if (!read && (m.op === "commit" || m.op === "tx" || m.op === "many" || m.op === "exec" || m.op === "meta")) this.writeTransactions++;
     return new Promise((res, rej) => {
       const id = ++this.seq;
@@ -1419,6 +1423,7 @@ export class SizeStore {
   private closed = false;
   /** write transactions sent to the writer worker (each op is one transaction): for the load test and the metrics */
   writeTransactions = 0;
+  readonly writerOps = new Map<string, number>();
   /** mark writes not yet committed: a shutdown waits for them (a mark lost at exit would let a change look fresh after the restart) */
   private markWrites = new Set<Promise<void>>();
   private markWrite(p: Promise<void>) {
@@ -1852,6 +1857,10 @@ export class SizeStore {
     // after every mark (few): rows this walk writes must count as fresh, even when a mark was made in this millisecond
     const now = this.nextAt();
     const ready0 = this.ready();
+    const auto = mode.automatic;
+    const coverageKey = auto?.skipCurrent ? this.coverageKey(virtual, auto) : undefined;
+    const coverage = coverageKey && !mode.changedMounts && !resume?.mountRetry
+      ? await this.coverage(virtual, coverageKey) : undefined;
     /** the lease moved on under this walk: nothing more can be written, the walk ends */
     let fenced = false;
     let walkStarted = false;
@@ -2339,6 +2348,19 @@ export class SizeStore {
       // (a plain du stays cheap), but a walk that reused one cannot vouch for the tree when it ends.
       const watchedTrust = !!stored && stored.ver > 0 && stored.scanned_at >= this.ready() && this.covers(t.virtual);
       if (stored?.dirty !== undefined && seenDirty.length < DIRTY_SEEN_MAX) seenDirty.push([t.virtual, stored.dirty]);
+      // The mount's previous scan may now have one dirty branch. Skip whole
+      // clean branches, including their directory enumeration and stat calls.
+      if (!t.root && coverage && stored && stored.dirty === undefined && stored.ver > 0
+        && stored.scanned_at > 0 && !stored.tot.errors && !stored.tot.mounts
+        && stored.ino === ino && stored.dev === Number(s.dev) && stored.mtime_ms === s.mtimeMs
+        && await this.coveredBranch(t.virtual, coverage)) {
+        seen += stored.tot.files + stored.tot.dirs + stored.tot.symlinks + stored.tot.other;
+        bytes += stored.tot.bytes;
+        ctl.progress.entries = seen;
+        ctl.progress.bytes = bytes;
+        await finish({ ...stored, seen_at: stamp, up: t.up, reused: true, touch: true, ownIn: true });
+        return null;
+      }
       if (!t.root && stored && resume?.stamps.includes(stored.scanned_at)
         && stored.ver === epoch && stored.dirty === undefined && stored.tot.errors === 0 && stored.tot.mounts === 0
         && stored.ino === ino && stored.dev === Number(s.dev) && stored.mtime_ms === s.mtimeMs
@@ -2570,6 +2592,11 @@ export class SizeStore {
       // (a lease lost and taken again under the walk: others wrote meanwhile, what the walk read may be older than that)
       const vouch = !untrusted && !tooDeep && !incomplete && ready0 <= now && this.ready() === ready0 && this.covers(virtual) && this.epoch === epoch;
       parts.push({ sql: ORPHAN_DIRTY, rows: [[]] }); // dirty marks of folders that are no longer stored point at nothing
+      if (coverageKey && !tooDeep && !untrusted && !root!.tot.errors && this.covers(virtual, false)
+          && ready0 <= now && this.ready() === ready0 && this.epoch === epoch && (walkClosed || this.file === ":memory:")) {
+        parts.push({ sql: "INSERT OR REPLACE INTO mount_coverage(path, layout, started, epoch) VALUES (?, ?, ?, ?)",
+          rows: [[virtual, coverageKey, now, epoch]] });
+      }
       if (vouch) {
         this.maxValidated = Math.max(this.maxValidated, now);
         parts.push({ sql: "DELETE FROM validated WHERE path > ? AND path < ? AND started < ?", rows: [[lo, hi, now]] }, { sql: "INSERT INTO validated (path, started, epoch) VALUES (?1, ?2, ?3) ON CONFLICT(path) DO UPDATE SET epoch = CASE WHEN ?2 >= started THEN ?3 ELSE epoch END, started = MAX(started, ?2)", rows: [[virtual, now, epoch]] });
@@ -2663,6 +2690,37 @@ export class SizeStore {
     return { path: n.path, files: t.files, dirs: t.dirs, symlinks: t.symlinks, other: t.other, bytes: t.bytes, diskBytes: t.disk, truncated: false, mountsSkipped: t.mounts, errors: t.errors };
   }
 
+  private coverageKey(p: string, auto: AutomaticScan) {
+    return createHash("sha256").update(JSON.stringify([auto.policy.layout(p, true), auto.scanDeny])).digest("hex");
+  }
+
+  private async coverage(p: string, layout: string) {
+    if (!this.isWriter || !Number.isFinite(this.ready()) || !this.covers(p, false)) return;
+    const row = (await this.read("mountCoverage",
+      "SELECT started FROM mount_coverage WHERE path = ? AND layout = ? AND epoch >= ? AND started >= ?",
+      [p, layout, this.chainMin() ?? this.firstEpoch, this.ready()], null))?.[0];
+    if (row) return Number(row.started);
+  }
+
+  /** Called under the scan lock. Its own lock does not count as a change.
+   * A failed read, broken continuity or pending change always forces a walk. */
+  private async coveredBranch(p: string, started: number) {
+    const clean = () => this.isWriter && started >= this.ready() && this.covers(p, false)
+      && this.quiet(p) && !this.markedSince(p, started)
+      && ![...this.taken].some(v => atOrBelow(p, v) || atOrBelow(v, p));
+    if (!clean()) return false;
+    const chain: string[] = [];
+    for (let a = p; a; a = parentOf(a)) chain.push(a);
+    const cond = "(path IN (SELECT value FROM json_each(?)) OR (path > ? AND path < ?))";
+    const params = [JSON.stringify(chain), ...below(p)];
+    const changes = await this.read("mountChanges", `
+      SELECT 1 FROM dirty WHERE ${cond}
+      UNION ALL SELECT 1 FROM pending WHERE ${PENDING_LIVE} AND ${cond}
+      UNION ALL SELECT 1 FROM walking WHERE ${cond} AND epoch <> ?
+      LIMIT 1`, [...params, ...params, ...params, this.epoch], null);
+    return changes?.length === 0 && clean();
+  }
+
   /** `du` of one folder through the store. A single file is answered directly and not stored. */
   async scan(virtual: string, ctl: JobCtl = noCtl(), fresh = false, release?: () => void): Promise<SizeResult> {
     return (await this.scanRead(virtual, ctl, fresh, release)).res;
@@ -2690,7 +2748,14 @@ export class SizeStore {
         if (!autoStat) return unchanged();
         if (automatic.skipCurrent && !automatic.run?.resume.mountRetry && prev && prev.scanned_at && prev.scanned_at >= (automatic.coverageStart ?? 0) && prev.dirty === undefined
           && prev.dev === autoStat.dev && prev.ino === autoStat.ino && prev.mtime_ms === autoStat.mtimeMs
-          && !this.missedCoverage(virtual, prev.scanned_at) && !this.markedSince(virtual, prev.scanned_at)) return unchanged();
+          && !prev.tot.errors && !this.missedCoverage(virtual, prev.scanned_at)) {
+          const started = await this.coverage(virtual, this.coverageKey(virtual, automatic));
+          if (started && await this.coveredBranch(virtual, started)) {
+            const current = await automatic.policy.refresh();
+            if (current && current.layout(virtual, true) === automatic.policy.layout(virtual, true)
+                && this.quiet(virtual) && !this.markedSince(virtual, started)) return unchanged();
+          }
+        }
       }
       const r = automatic ? { virtual, real: path.join(this.o.root, virtual) } : resolveRead(this.o.root, virtual);
       let st: Stats;
@@ -2897,15 +2962,17 @@ export class SizeStore {
         if (!before || !st?.isDirectory() || before.dirty !== undefined
             || before.tot.mounts || before.tot.errors || before.dev !== Number(st.dev)
             || before.ino !== Number(st.ino) || st.size <= 0 || st.size > (this.o.streamAbove ?? STREAM_ABOVE)) return;
-        // Bound both the number of open folders and work per slot. Big, new and
-        // nested folders use the streamed walk, with all its mount checks.
+        // Bound work per slot. Large or ambiguous changes stay dirty for a scan.
         const names = await firstNames(r.real, BATCH + 1);
         if (names.length > BATCH) return;
         const own = zero();
         for (const name of names) {
           if (isReservedName(name)) continue;
           const s = await fs.lstat(path.join(r.real, name));
-          if (s.isDirectory()) return;
+          if (s.isDirectory()) {
+            if (!parents.has(p)) parents.set(p, []);
+            return;
+          }
           countEntry(own, s);
         }
         const row: Row = { ...before, own, tot: own, mtime_ms: st.mtimeMs, seen_at: now, scanned_at: now, ver: epoch };
@@ -3181,16 +3248,20 @@ export class SizeStore {
    * Null when the oldest due time is more than 10 x modifyMs ago (the backlog would take too long to apply): the pending folders are then
    * marked dirty one by one and dropped (`staleBacklog`); no watched tree is marked, only what changed is re-read on its next access. Due times far in the future (the clock stepped back) count as due.
    */
-  async takeDue(now: number, limit: number, t: { modifyMs: number; settleMs: number }): Promise<string[] | null> {
+  async takeDue(now: number, limit: number, t: { modifyMs: number; settleMs: number; adaptive?: boolean }): Promise<string[] | null> {
     if (!this.db || !(await this.canWrite())) return [];
     const far = now + t.modifyMs + t.settleMs;
     const col = async (sql: string, ...a: number[]) => (await this.read("pending", sql, a, null))?.map((r) => r.path as string);
-    const min = await this.read("pending", "SELECT MIN(due_at) d FROM pending", [], null);
-    if (!min) return [];
-    const oldest = min[0]?.d as number | null | undefined;
-    if (oldest != null && oldest < PENDING_IDLE && oldest < now - 10 * t.modifyMs) {
-      await this.staleBacklog(now);
-      return null;
+    // An adaptive take can be old solely because a root walk held its
+    // lock. Its entries are coalesced and still represent the latest state.
+    if (!t.adaptive) {
+      const min = await this.read("pending", "SELECT MIN(due_at) d FROM pending", [], null);
+      if (!min) return [];
+      const oldest = min[0]?.d as number | null | undefined;
+      if (oldest != null && oldest < PENDING_IDLE && oldest < now - 10 * t.modifyMs) {
+        await this.staleBacklog(now);
+        return null;
+      }
     }
     let got = await col("SELECT path FROM pending WHERE due_at <= ? ORDER BY due_at LIMIT ?", now, limit);
     if (!got) return [];
@@ -3248,6 +3319,7 @@ export class SizeStore {
 
   /** The watcher lost events: nothing pending is worth keeping, the stale marks cover it. */
   async clearPending(): Promise<void> {
+    this.taken.clear();
     // bounded batches (the writer never holds one huge transaction), a pause between them; not `write`: size walks wait on its tail
     while (this.db && (await this.canWrite()) && (await this.read("pending", "SELECT 1 FROM pending LIMIT 1", [], null))?.length) {
       await this.write1("DELETE FROM pending WHERE path IN (SELECT path FROM pending LIMIT ?)", [PENDING_BATCH]);
@@ -3413,6 +3485,7 @@ export class SizeStore {
       queued: Number(row.queued), lagMs: row.oldest === null ? 0 : Math.max(0, Date.now() - Number(row.oldest)),
       folders: rows.map((r) => ({
         path: String(r.path), scannedAt: Number(r.scanned_at) || null,
+        pending: !this.quiet(String(r.path)) || this.markedSince(String(r.path), Number(r.scanned_at)),
         bytes: Number(r.tot_bytes), diskBytes: Number(r.tot_disk), files: Number(r.tot_files),
         dirs: Number(r.tot_dirs), errors: Number(r.tot_errors),
       })),
@@ -3959,30 +4032,28 @@ export class SizeStore {
   async sessionTick(id: number, mountsHash: string, readyAt: number, lostAt = 0): Promise<{ since: number; newer: boolean; minEpoch: number | null } | null> {
     if (!this.db || this.file === ":memory:") return null;
     try {
-      const me = (await this.read("session", "SELECT since FROM watch_sessions WHERE id = ?", [id], null))?.[0];
-      if (!me) return null;
-      const prev = (await this.read("sessionPrev", "SELECT mounts_hash h, since, ended_at e, clean c, min_epoch m FROM watch_sessions WHERE id = (SELECT MAX(id) FROM watch_sessions WHERE id < ?)", [id], null))?.[0];
-      let since = readyAt;
-      const carried = !!prev && prev.h === mountsHash && prev.e != null && Number(prev.e) >= readyAt && Number(prev.c) === 1;
-      if (carried) since = Math.min(since, Number(prev.since));
-      // the chain's oldest usable epoch: the predecessor's when carried (null while it never held the lease: then this process's own first epoch), else this process's own first epoch
-      const minEpoch: number | null = carried && prev.m != null ? Number(prev.m) : null;
-      // events lost (an overflow) and a store that was unusable are gaps: nothing from before them is vouched for, but the run goes on
-      since = Math.max(since, lostAt, this.floor);
-      await this.post({ op: "meta", sql: "UPDATE watch_sessions SET beat = ?, since = ? WHERE id = ?", params: [Date.now(), since, id] }, false);
-      const mine = minEpoch ?? (this.firstEpoch || null); // (a run that carried but never held the lease passes its predecessor's value on)
-      if (mine !== null && this.minEpochWritten.get(id) !== mine) {
-        await this.post({ op: "meta", sql: "UPDATE watch_sessions SET min_epoch = COALESCE(min_epoch, ?) WHERE id = ?", params: [mine, id] }, false);
-        this.minEpochWritten.set(id, mine);
+      // One indexed snapshot. Only a change of continuity needs a write. The
+      // writer lease has its own heartbeat and never uses watch_sessions.beat.
+      const row = (await this.read("session", `
+        SELECT me.since, me.min_epoch, prev.mounts_hash AS hash, prev.since AS prior,
+          prev.ended_at, prev.clean, prev.min_epoch AS oldest,
+          EXISTS(SELECT 1 FROM watch_sessions WHERE mounts_hash = ? AND id > me.id) AS newer
+        FROM watch_sessions me LEFT JOIN watch_sessions prev ON prev.id =
+          (SELECT MAX(id) FROM watch_sessions WHERE id < me.id)
+        WHERE me.id = ? AND me.ended_at IS NULL`, [mountsHash, id], null))?.[0];
+      if (!row) return null;
+      const carried = row.hash === mountsHash && row.ended_at != null && Number(row.ended_at) >= readyAt && row.clean === 1;
+      const since = Math.max(carried ? Math.min(readyAt, Number(row.prior)) : readyAt, lostAt, this.floor);
+      const minEpoch = carried && row.oldest != null ? Number(row.oldest) : null;
+      const mine = minEpoch ?? (this.firstEpoch || null);
+      if (since !== row.since || mine !== row.min_epoch) {
+        await this.post({ op: "meta", sql: "UPDATE watch_sessions SET beat = ?, since = ?, min_epoch = ? WHERE id = ? AND ended_at IS NULL", params: [Date.now(), since, mine, id] }, false);
       }
-      const newer = ((await this.read("sessionNewer", "SELECT 1 FROM watch_sessions WHERE id > ? AND mounts_hash = ? LIMIT 1", [id, mountsHash], null)) ?? []).length > 0;
-      return { since, newer, minEpoch };
+      return { since, newer: !!row.newer, minEpoch };
     } catch {
       return null;
     }
   }
-  /** the `min_epoch` already written for a session: a heartbeat does not write it again */
-  private minEpochWritten = new Map<number, number>();
   /** The watcher stops. `clean`: it saw every change until now and has handed them all to the store (see FanWatch.handover). */
   async sessionEnd(id: number, clean: boolean, lostAt = 0): Promise<void> {
     if (!this.db || this.file === ":memory:") return;

@@ -20,7 +20,7 @@ const journal = !process.argv.includes("--memory-journal");
 const bus = new EventBus({ node: "bench", journal: { dir: journal ? path.join(dir, "journal") : null } });
 const watch = new FanWatch(store, { helper: "", root, procMounts: "/proc/mounts", commitMs: 5000, bus });
 const bytes = () => Number(/^write_bytes: (\d+)/m.exec(fs.readFileSync("/proc/self/io", "utf8"))![1]);
-const internals = store as unknown as { getMany(paths: string[]): Promise<unknown> };
+const internals = store as unknown as { getMany(paths: string[]): Promise<Map<string, unknown>> };
 const latencies: number[] = [];
 let producer: ChildProcess | undefined;
 let release: (() => void) | undefined;
@@ -29,7 +29,8 @@ try {
   await bus.whenServing();
   await store.scan("/");
   release = await store.lock("/");
-  const session = await store.sessionStart("bench", Date.now());
+  const readyAt = Date.now();
+  const session = await store.sessionStart("bench", readyAt);
   assert.ok(session);
   // Include an inherited backlog as well as live traffic during a root scan.
   assert.ok(await store.notePending(folders.map(path => ({ path, dueAt: Date.now(), modify: false })), 30_000));
@@ -59,8 +60,8 @@ try {
   for (let i = 0; i < 12; i++) {
     await pause(1000);
     const t = performance.now();
-    await internals.getMany(folders.slice(0, 256));
-    assert.ok(await store.sessionTick(session, "bench", start));
+    assert.equal((await internals.getMany(folders.slice(0, 256))).size, 256);
+    assert.ok(await store.sessionTick(session, "bench", readyAt));
     latencies.push(performance.now() - t);
   }
   await complete;
