@@ -86,9 +86,18 @@ export function encodeEvent(ev: ChangeEvent): Buffer {
   return encodeLine(ev, ev.cursor, ev.node);
 }
 
+const plain = /^[\x20-\x21\x23-\x5b\x5d-\x7e]*$/;
+
 /** Encode a newly stamped event without first copying all its fields to add the cursor. */
 export function encodeLine(ev: NewEvent & { time: number; labels?: Matchable["labels"]; fromLabels?: Matchable["fromLabels"] }, cursor: string, node: string): Buffer {
   // fixed field order, the cursor first: the journal finds a line's cursor without parsing it (see journal.ts)
+  // Ordinary native paths need no JSON escaping. Fall back for control
+  // characters, quotes, backslashes and non-ASCII (including lone surrogates).
+  if (ev.path !== undefined && !ev.labels && !ev.fromLabels && ev.from === undefined &&
+      !ev.scope && !ev.window && !ev.reason && !ev.unwatched && ev.kind !== "pressure" &&
+      Number.isFinite(ev.time) && plain.test(ev.path) && plain.test(cursor) && plain.test(node) && plain.test(ev.kind)) {
+    return Buffer.from(`{"cursor":"${cursor}","time":${ev.time},"node":"${node}","kind":"${ev.kind}","dir":${!!ev.dir},"path":"${ev.path}"}\n`, "latin1");
+  }
   const o: Record<string, unknown> = { cursor, time: ev.time, node, kind: ev.kind, dir: !!ev.dir };
   if (ev.path !== undefined) o.path = ev.path;
   if (ev.from !== undefined) o.from = ev.from;

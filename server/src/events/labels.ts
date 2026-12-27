@@ -23,6 +23,7 @@ export class LabelRules {
   private templates: Template[] = [];
   private cache = new Map<string, Record<string, string> | null>();
   private depth = 0;
+  private roots: Set<string> | null = new Set();
 
   /** `spec`: templates separated by a line feed, a semicolon or a comma. Throws on a bad template (so a typo in a setting is seen at start-up). */
   constructor(spec: string | string[] = []) {
@@ -48,6 +49,8 @@ export class LabelRules {
           t.literals++;
         }
       }
+      if (t.text[0] === null) this.roots = null;
+      else this.roots?.add(t.text[0]!);
       this.templates.push(t);
       this.depth = Math.max(this.depth, segs.length);
     }
@@ -61,8 +64,10 @@ export class LabelRules {
   labels(p: string): Record<string, string> | undefined {
     if (!this.templates.length) return undefined;
     // the first `depth` segments of the path decide, so they are the cache key
-    let end = 1;
-    for (let n = 0; n < this.depth && end > 0; n++) {
+    let end = p.indexOf("/", 1);
+    if (this.roots && !this.roots.has(end < 0 ? p.slice(1) : p.slice(1, end))) return undefined;
+    if (end >= 0) end++;
+    for (let n = 1; n < this.depth && end > 0; n++) {
       end = p.indexOf("/", end);
       if (end < 0) break;
       end++;

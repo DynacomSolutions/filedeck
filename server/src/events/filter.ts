@@ -37,6 +37,7 @@ export class Filter {
   private globs: Matcher | null;
   private kinds: ReadonlySet<string> | null;
   private type: "file" | "dir" | null;
+  private labelTokens?: string[][];
   private labels: Map<string, Set<string>> | null;
 
   /** Throws FsError 400 on a bad filter. */
@@ -64,6 +65,8 @@ export class Filter {
         if (!s) this.labels.set(k, (s = new Set()));
         s.add(l.slice(i + 1));
       }
+      this.labelTokens = Array.from(this.labels, ([key, values]) =>
+        Array.from(values, value => JSON.stringify(key) + ":" + JSON.stringify(value)));
     } else this.labels = null;
     this.spec = { ...(prefix.length ? { prefix } : {}), ...(glob.length ? { glob } : {}), ...(kind.length ? { kind } : {}), ...(this.type ? { type: this.type } : {}), ...(label.length ? { label } : {}) };
   }
@@ -81,6 +84,27 @@ export class Filter {
     if (this.prefixes.length && !this.underPrefix(e.path) && !this.underPrefix(e.from)) return false;
     if (this.globs && !this.globHit(e)) return false;
     return true;
+  }
+
+  /** Journal lines have the fixed field order of encodeLine. Only fast-path
+   * plain entry paths. Escapes, moves and unfamiliar layouts use the normal
+   * decoder. Label tokens can reject a line, never grant a match. */
+  matchLine(line: string): boolean {
+    const entry = /^\{"cursor":"[^"\\]*","time":\d+,"node":"[^"\\]*","kind":"(create|delete|modify|close_write|attrib)","dir":(true|false),"path":"([^"\\]*)"(?=}|,"labels":)/.exec(line);
+    if (entry) {
+      const kind = entry[1]!;
+      const dir = entry[2] === "true";
+      if (this.kinds && !this.kinds.has(kind)) return false;
+      if (this.type && dir !== (this.type === "dir")) return false;
+      if (this.prefixes.length && !this.underPrefix(entry[3])) return false;
+      if (!this.labels && !this.globs) return true;
+      if (this.labelTokens) {
+        for (const alternatives of this.labelTokens) {
+          if (!alternatives.some(token => line.includes(token))) return false;
+        }
+      }
+    }
+    return this.match(JSON.parse(line) as Matchable);
   }
 
   private labelsMatch(labels: Record<string, string> | undefined): boolean {
