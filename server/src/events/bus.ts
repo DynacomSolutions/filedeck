@@ -36,6 +36,8 @@ export interface BusOptions {
   stageMax?: number;
   /** how long a subscriber waits for this process to become the writer (default 15 s) */
   writerWaitMs?: number;
+  /** how long a replay reader may leave queued output unread before it is ended as lagged (default 30 s) */
+  replayStallMs?: number;
   log?: (s: string) => void;
 }
 
@@ -117,6 +119,24 @@ export class Subscriber {
     this.wake();
   }
 
+  /** Wait for the reader to drain queued output, or end it as lagged if it stalls too long. */
+  private waitRoom(): Promise<void> {
+    return new Promise<void>((res) => {
+      const done = () => {
+        clearTimeout(t);
+        if (this.room === done) this.room = null;
+        res();
+      };
+      const t = setTimeout(() => {
+        if (this.room === done) this.room = null;
+        if (this.state === "replay") this.lag();
+        res();
+      }, this.bus.replayStallMs);
+      t.unref();
+      this.room = done;
+    });
+  }
+
   /** Called by the bus: this subscriber starts at the journal position `since` (or live when none). */
   async start(since: { epoch: string; seq: number } | null, head: number): Promise<void> {
     if (!since) {
@@ -146,14 +166,14 @@ export class Subscriber {
               start += line.length;
               if (!this.accepts(line)) continue;
               if (this.qBytes && this.qBytes + line.length > this.bus.maxQueueBytes) {
-                await new Promise<void>((r) => (this.room = r));
+                await this.waitRoom();
                 if (this.state !== "replay") return;
               }
               this.enqueue(line, lineSeq(line));
               this.bus.replayed++;
             }
-            if (this.qBytes > this.bus.maxQueueBytes / 2 || this.qBytes + this.liveBytes > this.bus.maxQueueBytes) {
-              await new Promise<void>((r) => (this.room = r));
+            if (this.qBytes && (this.qBytes > this.bus.maxQueueBytes / 2 || this.qBytes + this.liveBytes > this.bus.maxQueueBytes)) {
+              await this.waitRoom();
               if (this.state !== "replay") return;
             }
           }
@@ -279,6 +299,7 @@ export class EventBus {
   readonly labels: LabelRules;
   readonly maxQueueBytes: number;
   readonly pingMs: number;
+  readonly replayStallMs: number;
   now: () => number;
   private subs = new Set<Subscriber>();
   private listeners = new Set<(e: Matchable) => void>();
@@ -309,6 +330,7 @@ export class EventBus {
     this.labels = o.labels ?? new LabelRules();
     this.maxQueueBytes = o.maxQueueBytes ?? 1024 * 1024;
     this.pingMs = o.pingMs ?? 15_000;
+    this.replayStallMs = o.replayStallMs ?? 30_000;
     this.journal = new Journal({ ...o.journal, node: o.node, now: this.now, log: o.log });
   }
 

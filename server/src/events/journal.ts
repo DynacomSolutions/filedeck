@@ -601,6 +601,7 @@ export class Journal {
       }
       expect = s.last + 1;
     }
+    if (expect <= upTo) throw new JournalGap("lost");
   }
 
   /**
