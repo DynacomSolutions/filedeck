@@ -174,7 +174,7 @@ test("N4 what a dead writer left half done is recorded when the next one takes t
   assert.deepEqual(await A.takeDue(realNow(), 10, T), ["/a/x"]); // taken, never reported ended
   assert.ok(rows(db, "SELECT taker FROM pending")[0].taker > 0);
   (A as Any).o.commitChunk = 1;
-  const h = hold(A, (m) => m.last);
+  const h = hold(A, (m) => m.last ?? m.parents);
   void A.scan("/", undefined, true).catch(() => undefined); // a walk whose first chunk is committed and whose root is not
   while (!h.held()) await sleep(5);
   await sleep(30);
@@ -287,7 +287,7 @@ test("P1 a writer killed in the middle of a walk: its child rows are in, the tot
   (A as Any).o.commitChunk = 1;
   fs.writeFileSync(path.join(root, "a/x/f"), "1234567890");
   await A.notePending([dueNow("/a/x")], T.modifyMs);
-  const h = hold(A, (m) => m.last);
+  const h = hold(A, (m) => m.last ?? m.parents);
   void A.scan("/a", undefined, true).catch(() => undefined);
   while (!h.held()) await sleep(5);
   await sleep(50);
@@ -677,7 +677,7 @@ test("N5' a change applied while the same writer's whole walk runs is not served
   const { root, s: A, db } = fixture("n5s", { leaseMs: 300 });
   await A.scan("/");
   await validate(A);
-  const h = hold(A, (m) => m.last);
+  const h = hold(A, (m) => m.last ?? m.parents);
   const w = A.scan("/");
   while (!h.held()) await sleep(5);
   fs.writeFileSync(path.join(root, "a/x/f"), "1234567890");
@@ -699,7 +699,7 @@ test("P5' a second event while the first take of the same folder runs ends with 
   fs.writeFileSync(path.join(root, "a/x/f"), "1234567");
   await A.notePending([dueNow("/a/x")], T.modifyMs);
   await A.takeDue(realNow(), 10, T);
-  const h = hold(A, (m) => m.last);
+  const h = hold(A, (m) => m.last ?? m.parents);
   const wa = A.applyChanged("/a/x");
   while (!h.held()) await sleep(5);
   fs.writeFileSync(path.join(root, "a/x/f"), "1234567890AB");

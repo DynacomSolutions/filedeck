@@ -147,7 +147,7 @@ export function mapPath(root: string, hostPath: string): string | null {
   for (let i = v.indexOf("."); i >= 0; i = v.indexOf(".", i + 1)) {
     if (v.charCodeAt(i - 1) !== 47) continue;
     const end = v.indexOf("/", i);
-    if (isReservedName(v.slice(i + 1, end < 0 ? undefined : end))) return null;
+    if (isReservedName(v.slice(i, end < 0 ? undefined : end))) return null;
   }
   return v;
 }
