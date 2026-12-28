@@ -1,5 +1,5 @@
 import { Abbreviation } from "./TechnicalGlossary";
-import { lazy, Suspense, useEffect, useId, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { LogIn, ScanLine } from "lucide-react";
 import { brand } from "./brand";
 import { login, loginKey, loginTailscale, tailnet, tailscaleHandoffStartUrl, type Tailnet } from "./auth";
@@ -120,21 +120,30 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
   );
 }
 
+/** Render a translated template with JSX nodes substituted for `{name}` placeholders. */
+function renderTemplate(template: string, nodes: Record<string, ReactNode>) {
+  return template.split(/(\{[a-zA-Z0-9_]+\})/g).map((part, i) => {
+    const key = /^\{([a-zA-Z0-9_]+)\}$/.exec(part)?.[1];
+    if (key !== undefined && key in nodes) return <span key={i}>{nodes[key]}</span>;
+    return part;
+  });
+}
+
 /** "as alice@github" (with the display name when it says more), or "as this device: tag:ci, tag:web" for a tagged device. */
 function TailnetAs({ t: tn }: { t: Exclude<Tailnet, null | { unavailable: true } | { handoffUrl: string }> }) {
   const t = useT();
   if (tn.login !== undefined) {
     const shown = tn.displayName && tn.displayName !== tn.login ? tn.displayName : undefined;
-    const userLabel = shown ? `${shown} (${tn.login})` : tn.login;
-    return (
-      <bdi>
-        {tn.node !== undefined ? t("signin.asUserOnNode", { user: userLabel, node: tn.node }) : t("signin.asUser", { user: userLabel })}
-      </bdi>
-    );
+    const userNode = shown ? <><bdi>{shown}</bdi> (<bdi>{tn.login}</bdi>)</> : <bdi>{tn.login}</bdi>;
+    const template = tn.node !== undefined ? t("signin.asUserOnNode") : t("signin.asUser");
+    return <>{renderTemplate(template, { user: userNode, node: <bdi>{tn.node}</bdi> })}</>;
   }
+  const devicePrefix = tn.node !== undefined
+    ? renderTemplate(t("signin.asDeviceWithNode"), { node: <bdi>{tn.node}</bdi> })
+    : t("signin.asDevice");
   return (
     <>
-      {tn.node !== undefined ? t("signin.asDeviceWithNode", { node: tn.node }) : t("signin.asDevice")}: {(tn.tags ?? []).map((g, i) => <span key={g}>{i > 0 && ", "}<bdi>{g}</bdi></span>)}
+      {devicePrefix}: {(tn.tags ?? []).map((g, i) => <span key={g}>{i > 0 && ", "}<bdi>{g}</bdi></span>)}
     </>
   );
 }
