@@ -346,7 +346,7 @@ export function createAgent(cfg: Config, auditSink?: AuditSink, opts: AgentOptio
   Object.assign(app, { fsPressure });
   const fan = process.platform === "darwin"
     ? new MacWatch(sizes, { root, procMounts: cfg.procMounts, bus, onMountChange: cfg.mountFill ? fillMounts : undefined, onReady: fillMounts, kubeletPodsDir: cfg.kubeletPodsDir })
-    : new FanWatch(sizes, { onUnavailable: fillMounts, onReady: () => { fillMounts(); void fillStale(); }, onMountChange: fillMounts, helper: cfg.fanwatch, root, procMounts: cfg.procMounts, kubeletPodsDir: cfg.kubeletPodsDir, handoverMs: cfg.handoverMs, commitMs: cfg.sizeCommitMs, exclude: cfg.sizeExclude, dirtyMax: cfg.sizeDirtyMax, bus, ignorePath: ownState({ node: cfg.node, root, journalDir, stateDir: cfg.indexDir, tmpDir: os.tmpdir() }) });
+    : new FanWatch(sizes, { onUnavailable: fillMounts, onReady: () => { fillMounts(); void fillStale(); }, onMountChange: fillMounts, helper: cfg.fanwatch, root, procMounts: cfg.procMounts, kubeletPodsDir: cfg.kubeletPodsDir, handoverMs: cfg.handoverMs, settleMs: cfg.sizeSettleMs, commitMs: cfg.sizeCommitMs, exclude: cfg.sizeExclude, dirtyMax: cfg.sizeDirtyMax, bus, ignorePath: ownState({ node: cfg.node, root, journalDir, stateDir: cfg.indexDir, tmpDir: os.tmpdir() }) });
   const readNodeStatus = registerNodeStatus(app, cfg, sizes, fan, bus);
   readLiveSample = async (): Promise<LiveSnapshot> => {
     const status = await readNodeStatus();

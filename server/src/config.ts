@@ -119,6 +119,8 @@ export interface Config {
   duAbandonMs: number;
   /** the folder-size store is written and re-read once per this many ms for all changes of the interval (0 = every 250 ms) */
   sizeCommitMs: number;
+  /** minimum settle interval between adaptive size-store batches (ms) */
+  sizeSettleMs: number;
   /** folder names, globs or runs of names whose changes never reach the size store (see size-exclude.ts) */
   sizeExclude: string[];
   /** changed folders held in memory for one interval; beyond it they are merged into stale marks of their subtrees */
@@ -611,6 +613,7 @@ export function loadConfig(env = process.env): Config {
     duAbandonMs: Number(env.FILEDECK_DU_ABANDON_MS ?? 120_000),
     handoverMs: Number(env.FILEDECK_HANDOVER_MS ?? 6000),
     sizeCommitMs: nonNegativeSetting(env, "FILEDECK_SIZE_COMMIT_MS", 30_000),
+    sizeSettleMs: nonNegativeSetting(env, "FILEDECK_SIZE_SETTLE_MS", 1000),
     sizeExclude: parseSizeExclude(env.FILEDECK_SIZE_EXCLUDE ?? DEFAULT_SIZE_EXCLUDE),
     sizeDirtyMax: nonNegativeSetting(env, "FILEDECK_SIZE_DIRTY_MAX", 2000),
     leaveStepsMs: nonNegativeSetting(env, "FILEDECK_LEAVE_STEPS_MS", 8000),

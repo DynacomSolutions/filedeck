@@ -179,6 +179,10 @@ spec:
             # Folder-size store writes (docs/configuration.md): one commit round per interval, and folders whose changes never reach the store.
             - name: FILEDECK_SIZE_COMMIT_MS
               value: {{ $.Values.agent.sizeStore.commitMs | int64 | quote }}
+            {{- if $.Values.agent.sizeStore.settleMs }}
+            - name: FILEDECK_SIZE_SETTLE_MS
+              value: {{ $.Values.agent.sizeStore.settleMs | int64 | quote }}
+            {{- end }}
             - name: FILEDECK_SIZE_EXCLUDE
               value: {{ $.Values.agent.sizeStore.exclude | quote }}
             {{- with $.Values.agent.sizeGauges }}

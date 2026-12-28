@@ -81,7 +81,7 @@ export function journalLimit(requested: number, memMax: number): { bytes: number
   return requested > cap ? { bytes: cap, clamped: true } : { bytes: requested, clamped: false };
 }
 const DEFAULT_MAX_AGE = 24 * 3600_000;
-const FLUSH_BYTES = 512 * 1024;
+const FLUSH_BYTES = 1024 * 1024;
 const STAGE_SIZE = FLUSH_BYTES + 16 * 1024;
 const MEM_STAGE_SIZE = 64 * 1024;
 const READ_CHUNK = 256 * 1024;
@@ -164,7 +164,7 @@ export class Journal {
       segmentBytes: o.segmentBytes ?? Math.max(4096, Math.min(64 * 1024 * 1024, Math.floor(maxBytes / 4))),
       ringEvents: o.ringEvents ?? 8192,
       ringBytes: o.ringBytes ?? 8 * 1024 * 1024,
-      flushMs: o.flushMs ?? 250,
+      flushMs: o.flushMs ?? 1500,
       now: o.now ?? Date.now,
     };
     this.epoch = newEpoch();
