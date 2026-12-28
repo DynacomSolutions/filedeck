@@ -111,6 +111,8 @@ test("node throughput is partial only when some drives have samples for the sele
   assert.equal(storage.sliceHasPartialIO(archiveSlice, "write"), false);
 });
 
+import { enGB } from "../src/i18n/en-GB.ts";
+
 test("the app exposes every view as a real button that opens a panel, for every account", () => {
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
   // outcome 3: the left rail has Storage only; Job status opens from the Jobs button at the top right, Live events from a button next to it
@@ -121,7 +123,7 @@ test("the app exposes every view as a real button that opens a panel, for every 
   assert.match(app, /const viewButtons = VIEW_ORDER\.map\(\(kind\) => \(\{ kind, open: openKinds\.has\(kind\) \}\)\);/);
   assert.doesNotMatch(app, /mayAdmin|VIEWS\[kind\]\.admin/);
   const panel = readFileSync(new URL("../src/ViewPanel.tsx", import.meta.url), "utf8");
-  assert.deepEqual([...panel.matchAll(/^  (\w+): \{ title: "([^"]+)", Icon: \w+ \},$/gm)].map((m) => m[1]), ["storage", "jobs", "events"]);
+  assert.deepEqual([...panel.matchAll(/^  (\w+): \{ titleKey: "([^"]+)" as const, title: "([^"]+)", Icon: \w+ \},$/gm)].map((m) => m[1]), ["storage", "jobs", "events"]);
   assert.doesNotMatch(panel, /admin/i);
 });
 
@@ -131,11 +133,14 @@ test("the rail opens Storage, which has a Disk pressure tab; the header opens Ac
   assert.doesNotMatch(source, /^  (disk|nodes): \{ title/m, "no separate Disk pressure or Node health view");
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
   const header = app.slice(app.indexOf('className="site-header__actions"'), app.indexOf("</header>"));
-  assert.match(header, /className="jobs-btn events-btn hide-phone"[^>]*aria-pressed=\{!!eventsLeaf\}[\s\S]*Live events/);
-  assert.match(header, /<button[^>]*aria-controls="jobs-panel"[^>]*>\s*<Ic\.Activity[^>]*\/>\s*<span className="bl">Active jobs<\/span>/);
+  assert.equal(enGB["app.liveEvents"], "Live events");
+  assert.equal(enGB["app.activeJobs"], "Active jobs");
+  assert.equal(enGB["view.storageSections"], "Storage sections");
+  assert.match(header, /className="jobs-btn events-btn hide-phone"[^>]*aria-pressed=\{!!eventsLeaf\}[\s\S]*t\("app\.liveEvents"\)/);
+  assert.match(header, /<button[^>]*aria-controls="jobs-panel"[^>]*>\s*<Ic\.Activity[^>]*\/>\s*<span className="bl">\{t\("app\.activeJobs"\)\}<\/span>/);
   assert.ok(header.indexOf("events-btn") < header.indexOf('aria-controls="jobs-panel"'), "Live events sits next to Active jobs");
   const panel = readFileSync(new URL("../src/ViewPanel.tsx", import.meta.url), "utf8");
-  assert.match(panel, /<SegmentedControl kind="tabs"[^>]*label="Storage sections"/);
+  assert.match(panel, /<SegmentedControl kind="tabs"[^>]*label=\{t\("view\.storageSections"\)\}/);
   assert.doesNotMatch(panel, /HeartPulse|Node health/);
 });
 

@@ -2,6 +2,7 @@ import { SkeletonLines } from "./Skeleton";
 import { useEffect, useId, useState } from "react";
 import { fileUrl } from "./api";
 import { MAX_ZIP, isEncryptedOffice, parseOffice, type Block, type OfficeDoc } from "./officeParse";
+import { useI18n } from "./i18n";
 import * as Ic from "lucide-react";
 
 /** One block as an element; a paragraph that is a list item is rendered by `blocksOf` inside its list. */
@@ -40,6 +41,7 @@ export function blocksOf(blocks: Block[]) {
 
 /** Read-only text rendering of Word, Excel, PowerPoint, OpenDocument and CSV files, parsed in the browser. */
 export function OfficeView({ node, path, ext, size }: { node: string; path: string; ext: string; size: number }) {
+  const { t } = useI18n();
   const [doc, setDoc] = useState<OfficeDoc | null>(null);
   const [err, setErr] = useState("");
   const [sheet, setSheet] = useState(0);
@@ -51,7 +53,7 @@ export function OfficeView({ node, path, ext, size }: { node: string; path: stri
     setErr("");
     setSheet(0);
     setLocked(false);
-    if (size > MAX_ZIP) return void setErr(`Too large to preview here (over ${MAX_ZIP / 1024 / 1024} MiB). Download it instead.`);
+    if (size > MAX_ZIP) return void setErr(t("office.tooLarge", { mib: MAX_ZIP / 1024 / 1024 }));
     fetch(fileUrl(node, path))
       .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((b) => {
@@ -59,15 +61,15 @@ export function OfficeView({ node, path, ext, size }: { node: string; path: stri
         const d = parseOffice(ext, b);
         if (live) setDoc(d);
       })
-      .catch((e: Error) => live && setErr(`Could not render this file: ${e.message}`));
+      .catch((e: Error) => live && setErr(t("office.renderFailed", { message: e.message })));
     return () => {
       live = false;
     };
-  }, [node, path, ext, size]);
+  }, [node, path, ext, size, t]);
   if (locked) {
     return (
       <div className="pv-empty muted pv-locked" role="alert">
-        <Ic.Lock /> This document is password protected. Office encryption cannot be opened in the preview: download it and open it with its password.
+        <Ic.Lock /> {t("office.locked")}
       </div>
     );
   }
@@ -75,7 +77,7 @@ export function OfficeView({ node, path, ext, size }: { node: string; path: stri
   if (!doc) return <SkeletonLines lines={10} />;
   if (doc.kind === "doc") {
     return (
-      <article className="pv-md pv-office" aria-label="Document text">
+      <article className="pv-md pv-office" aria-label={t("office.docTextAria")}>
         {doc.note && <p className="muted">{doc.note}</p>}
         {blocksOf(doc.blocks)}
       </article>
@@ -85,9 +87,9 @@ export function OfficeView({ node, path, ext, size }: { node: string; path: stri
     return (
       <div className="pv-office pv-slides">
         {doc.slides.map((s, i) => (
-          <section key={i} aria-label={`Slide ${i + 1}`}>
-            <h4>Slide {i + 1}</h4>
-            {s.length ? s.map((t, k) => <p key={k}>{t}</p>) : <p className="muted">(no text)</p>}
+          <section key={i} aria-label={t("office.slide", { n: i + 1 })}>
+            <h4>{t("office.slide", { n: i + 1 })}</h4>
+            {s.length ? s.map((txt, k) => <p key={k}>{txt}</p>) : <p className="muted">{t("office.noText")}</p>}
           </section>
         ))}
       </div>
@@ -97,7 +99,7 @@ export function OfficeView({ node, path, ext, size }: { node: string; path: stri
   return (
     <div className="pv-office pv-sheets">
       {doc.sheets.length > 1 && (
-        <div className="pv-tabs" role="tablist" aria-label="Sheets">
+        <div className="pv-tabs" role="tablist" aria-label={t("office.sheetsAria")}>
           {doc.sheets.map((s, i) => (
             <button key={i} role="tab" id={`${tabs}-t${i}`} aria-controls={`${tabs}-panel`} aria-selected={i === sheet} className={i === sheet ? "on" : ""} onClick={() => setSheet(i)}><Ic.Table2 /> {s.name}</button>
           ))}
@@ -115,8 +117,8 @@ export function OfficeView({ node, path, ext, size }: { node: string; path: stri
               ))}
             </tbody>
           </table>
-          {sh.truncated && <p className="muted pad">Only the first rows and columns are shown.</p>}
-          {sh.rows.length === 0 && <p className="muted pad">Empty sheet</p>}
+          {sh.truncated && <p className="muted pad">{t("office.truncated")}</p>}
+          {sh.rows.length === 0 && <p className="muted pad">{t("office.emptySheet")}</p>}
         </div>
       )}
     </div>

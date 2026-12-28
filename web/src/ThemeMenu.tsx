@@ -1,15 +1,16 @@
 import { useEffect, useState } from "react";
 import { Monitor, Moon, Sun, type LucideIcon } from "lucide-react";
 import { brand } from "./brand";
+import { useT } from "./i18n";
 import { Tip } from "./Tooltip";
 
 type Pref = "light" | "dark" | "auto";
 
 const KEY = brand.themeKey;
-const OPTIONS: { value: Pref; label: string; Icon: LucideIcon }[] = [
-  { value: "light", label: "Light", Icon: Sun },
-  { value: "dark", label: "Dark", Icon: Moon },
-  { value: "auto", label: "Auto", Icon: Monitor },
+const OPTIONS: { value: Pref; labelKey: "theme.light" | "theme.dark" | "theme.auto"; Icon: LucideIcon }[] = [
+  { value: "light", labelKey: "theme.light", Icon: Sun },
+  { value: "dark", labelKey: "theme.dark", Icon: Moon },
+  { value: "auto", labelKey: "theme.auto", Icon: Monitor },
 ];
 
 const stored = (): Pref => {
@@ -49,6 +50,7 @@ export function useTheme() {
 }
 
 export function ThemeMenu({ pref, pick }: ReturnType<typeof useTheme>) {
+  const t = useT();
   const move = (e: React.KeyboardEvent, i: number) => {
     const d = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 0;
     if (!d) return;
@@ -59,14 +61,17 @@ export function ThemeMenu({ pref, pick }: ReturnType<typeof useTheme>) {
   };
 
   return (
-    <div className="theme-seg" role="radiogroup" aria-label="Theme">
-      {OPTIONS.map(({ value, label, Icon }, i) => (
-        <Tip key={value} label={label}>
-          <button type="button" data-v={value} role="radio" aria-label={label} aria-checked={pref === value} tabIndex={pref === value ? 0 : -1} onClick={() => pick(value)} onKeyDown={(e) => move(e, i)}>
-            <Icon aria-hidden="true" />
-          </button>
-        </Tip>
-      ))}
+    <div className="theme-seg" role="radiogroup" aria-label={t("theme.label")}>
+      {OPTIONS.map(({ value, labelKey, Icon }, i) => {
+        const label = t(labelKey);
+        return (
+          <Tip key={value} label={label}>
+            <button type="button" data-v={value} role="radio" aria-label={label} aria-checked={pref === value} tabIndex={pref === value ? 0 : -1} onClick={() => pick(value)} onKeyDown={(e) => move(e, i)}>
+              <Icon aria-hidden="true" />
+            </button>
+          </Tip>
+        );
+      })}
     </div>
   );
 }

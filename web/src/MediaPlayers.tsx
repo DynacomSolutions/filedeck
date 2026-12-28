@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { fileUrl, mediaInfo, transcodeUrl, type MediaInfo } from "./api";
+import { useI18n } from "./i18n";
 import * as Ic from "lucide-react";
 
 /** Containers and codecs browsers play themselves. Others go straight to the transcoder. */
@@ -23,6 +24,7 @@ const clock = (s: number) => {
  * restarts it at an offset (`t`) read from the file's duration.
  */
 export function MediaPlayer({ node, path, name, kind }: { node: string; path: string; name: string; kind: "video" | "audio" }) {
+  const { t } = useI18n();
   const ext = name.slice(name.lastIndexOf(".") + 1).toLowerCase();
   const nativeOk = (kind === "video" ? NATIVE_VIDEO : NATIVE_AUDIO).has(ext);
   const [transcode, setTranscode] = useState(!nativeOk);
@@ -65,18 +67,18 @@ export function MediaPlayer({ node, path, name, kind }: { node: string; path: st
       {kind === "video" ? <video key={src} {...common} preload="metadata" /> : <audio key={src} {...common} preload="metadata" />}
       {transcode && (
         <div className="pv-trans">
-          <span className="muted">{kind === "video" ? "Transcoded on the fly to H.264/AAC" : "Transcoded on the fly to MP3"}{info?.video ? ` · source ${info.video.codec} ${info.video.width}×${info.video.height}` : ""}</span>
+          <span className="muted">{kind === "video" ? t("media.transcodedVideo") : t("media.transcodedAudio")}{info?.video ? t("media.sourceInfo", { codec: info.video.codec, width: info.video.width, height: info.video.height }) : ""}</span>
           {dur !== null && (
             <label className="pv-seek">
-              <span>Position {clock(offset + now)} / {clock(dur)}</span>
+              <span>{t("media.position", { current: clock(offset + now), total: clock(dur) })}</span>
               <input
                 type="range"
                 min={0}
                 max={Math.floor(dur)}
                 step={1}
                 value={pos}
-                aria-label="Seek (restarts the transcoded stream)"
-                aria-valuetext={`${clock(pos)} of ${clock(dur)}`}
+                aria-label={t("media.seekAria")}
+                aria-valuetext={t("media.seekValueText", { current: clock(pos), total: clock(dur) })}
                 onChange={(e) => setPos(Number(e.target.value))}
                 onPointerUp={() => setOffset(pos)}
                 onKeyUp={() => setOffset(pos)}
@@ -85,8 +87,8 @@ export function MediaPlayer({ node, path, name, kind }: { node: string; path: st
           )}
           {failed && (
             <span role="alert" className="pv-trans-err">
-              Could not play this file (the transcoder may be busy, or the file is not valid media).{" "}
-              <button type="button" onClick={() => { setFailed(false); setTries((n) => n + 1); }}><Ic.RotateCw /> Retry</button>
+              {t("media.playFailed")}{" "}
+              <button type="button" onClick={() => { setFailed(false); setTries((n) => n + 1); }}><Ic.RotateCw /> {t("common.retry")}</button>
             </span>
           )}
         </div>

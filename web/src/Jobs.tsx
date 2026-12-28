@@ -12,6 +12,7 @@ import { notifyJobsEnded } from "./pwa";
 import { HISTORY_KEY, addToHistory, announceEnded, endTime, nextExpiry, parseHistory, stillLingering, type HistoryEntry, type Outcome } from "./jobHistory";
 import { onStorageOwnerChange, scopedStorageKey } from "./accountStorage";
 import { publishJobsSnapshot } from "./jobsStore";
+import { formatDateTime, formatNumber, t, useI18n, type MessageKey } from "./i18n";
 
 const live = (j: JobView) => j.state === "queued" || j.state === "running";
 
@@ -40,9 +41,9 @@ function Ell({ text }: { text: string }) {
 /** Top right of a row: cancel while live, dismiss once finished (uploads and failed rows keep their dismiss). */
 const Corner = ({ title, live, onCancel, onDismiss }: { title: string; live: boolean; onCancel: () => void; onDismiss: () => void }) =>
   live ? (
-    <Tip label="Cancel"><button className="job-x" aria-label={`Cancel ${title}`} onClick={onCancel}><X /></button></Tip>
+    <Tip label={t("common.cancel")}><button className="job-x" aria-label={t("jobs.cancelTitle", { title })} onClick={onCancel}><X /></button></Tip>
   ) : (
-    <Tip label="Dismiss"><button className="job-x" aria-label={`Dismiss ${title}`} onClick={onDismiss}><X /></button></Tip>
+    <Tip label={t("common.dismiss")}><button className="job-x" aria-label={t("jobs.dismissTitle", { title })} onClick={onDismiss}><X /></button></Tip>
   );
 /** Subject line with the corner button, then the server and status pills (row actions sit at the right of the pills). */
 function Top({ title, server, pill, corner, children }: { title: string; server: string; pill: ReturnType<typeof statusPill>; corner: React.ReactNode; children?: React.ReactNode }) {
@@ -87,22 +88,27 @@ const opPct = (j: OpJob) => progressPercent(j.progress) ?? null;
 
 function detailLines(job: OpJob, eta: number | null, live: boolean): string[] {
   const p = job.progress;
-  if (job.state === "queued") return ["waiting for a free slot"];
-  if (p.current === "scanning") return ["scanning..."];
-  const unit = job.op === "copy" || job.op === "move" ? "files" : job.op === "sync" ? "steps" : "items";
+  if (job.state === "queued") return [t("jobs.waitingSlot")];
+  if (p.current === "scanning") return [t("jobs.scanning")];
+  const unit = job.op === "copy" || job.op === "move" ? t("jobs.unit.files") : job.op === "sync" ? t("jobs.unit.steps") : t("jobs.unit.items");
   const parts: string[] = [];
-  if (p.totalBytes > 0 || p.bytes > 0) parts.push(`${fmtSize(p.bytes)}${p.totalBytes > 0 ? ` of ${fmtSize(p.totalBytes)}` : ""}`);
+  if (p.totalBytes > 0 || p.bytes > 0) parts.push(p.totalBytes > 0 ? t("jobs.ofTotal", { done: fmtSize(p.bytes), total: fmtSize(p.totalBytes) }) : fmtSize(p.bytes));
   if (job.state === "running" && job.speed > 0) parts.push(`${fmtSize(job.speed)}/s`);
   if (eta !== null) parts.push(etaText(eta));
-  if (p.totalEntries > 0) parts.push(`${p.entries.toLocaleString()} of ${p.totalEntries.toLocaleString()} ${unit}`);
+  if (p.totalEntries > 0) parts.push(t("jobs.ofTotalUnit", { done: formatNumber(p.entries), total: formatNumber(p.totalEntries), unit }));
   const c = job.counts;
-  const tally = `${c.done} done${c.skipped ? `, ${c.skipped} skipped` : ""}${c.failed ? `, ${c.failed} failed` : ""}`;
+  const tally = t("jobs.tally", {
+    done: c.done,
+    skipped: c.skipped ? t("jobs.tallySkipped", { count: c.skipped }) : "",
+    failed: c.failed ? t("jobs.tallyFailed", { count: c.failed }) : "",
+  });
   if (job.state === "failed" && job.error) return [parts.join(", ") || tally, job.error].filter(Boolean);
   return [parts.join(", "), live ? p.current : tally].filter(Boolean);
 }
 
 /** A hub-side bulk job: per-item progress, throughput, pause/cancel and the conflict question. */
 function OpRow({ job, stale, detail, expanded, onToggle, onChange }: { job: OpJob; stale: boolean; detail?: OpJob; expanded: boolean; onToggle: () => void; onChange: () => void }) {
+  const { t } = useI18n();
   const [all, setAll] = useState(false);
   const [askErr, setAskErr] = useState("");
   // an answer can be refused while the job moves to a new server: show why
@@ -117,47 +123,47 @@ function OpRow({ job, stale, detail, expanded, onToggle, onChange }: { job: OpJo
     <li className={"job op " + job.state} data-job-id={job.id}>
       <Top
         title={job.title}
-        server="hub"
+        server={t("jobs.hub")}
         pill={statusPill(job.state, { stale, who: "hub", pct: p })}
         corner={<Corner title={job.title} live={live} onCancel={() => act(() => api.opAction(job.id, "cancel"))} onDismiss={() => act(() => api.dismissOp(job.id))} />}
       >
         {live && job.state !== "waiting" && (
           job.state === "paused" ? (
-            <button onClick={() => act(() => api.opAction(job.id, "resume"))}><Ic.Play /> Resume</button>
+            <button onClick={() => act(() => api.opAction(job.id, "resume"))}><Ic.Play /> {t("jobs.resume")}</button>
           ) : (
-            <button onClick={() => act(() => api.opAction(job.id, "pause"))}><Ic.Pause /> Pause</button>
+            <button onClick={() => act(() => api.opAction(job.id, "pause"))}><Ic.Pause /> {t("jobs.pause")}</button>
           )
         )}
       </Top>
       {live && (p === null ? <progress aria-label={job.title} /> : <progress aria-label={job.title} max={100} value={p} />)}
       {live && job.conflict && (
-        <div className="job-ask" role="group" aria-label="Name conflict">
+        <div className="job-ask" role="group" aria-label={t("jobs.conflictAria")}>
           <div>
-            <b>{job.conflict.name}</b> already exists at <span className="muted">{job.conflict.target}</span>
-            {job.conflict.srcType === "file" && job.conflict.dstType === "file" && <span className="muted"> ({fmtSize(job.conflict.srcSize)} replaces {fmtSize(job.conflict.dstSize)})</span>}
+            <b>{job.conflict.name}</b> {t("jobs.alreadyExistsAt")} <span className="muted">{job.conflict.target}</span>
+            {job.conflict.srcType === "file" && job.conflict.dstType === "file" && <span className="muted">{t("jobs.replacesSize", { src: fmtSize(job.conflict.srcSize), dst: fmtSize(job.conflict.dstSize) })}</span>}
           </div>
           <div className="job-ask-btns">
-            <button onClick={() => answer("skip")}><Ic.SkipForward /> Skip</button>
-            <button onClick={() => answer("overwrite")}>{job.conflict.dstType === "dir" && job.conflict.srcType === "dir" ? <Ic.Merge /> : <Ic.Replace />} {job.conflict.dstType === "dir" && job.conflict.srcType === "dir" ? "Merge" : "Overwrite"}</button>
-            <button className="primary" onClick={() => answer("rename")}><Ic.CopyPlus /> Keep both</button>
+            <button onClick={() => answer("skip")}><Ic.SkipForward /> {t("jobs.skip")}</button>
+            <button onClick={() => answer("overwrite")}>{job.conflict.dstType === "dir" && job.conflict.srcType === "dir" ? <Ic.Merge /> : <Ic.Replace />} {job.conflict.dstType === "dir" && job.conflict.srcType === "dir" ? t("jobs.merge") : t("ed.overwrite")}</button>
+            <button className="primary" onClick={() => answer("rename")}><Ic.CopyPlus /> {t("jobs.keepBoth")}</button>
           </div>
           {askErr && <Message kind="error">{askErr}</Message>}
-          <label className="ck"><input type="checkbox" checked={all} onChange={(e) => setAll(e.target.checked)} /><span className="ck-box" aria-hidden="true"><Ic.Check /></span><span>Apply to all remaining</span></label>
+          <label className="ck"><input type="checkbox" checked={all} onChange={(e) => setAll(e.target.checked)} /><span className="ck-box" aria-hidden="true"><Ic.Check /></span><span>{t("jobs.applyAllRemaining")}</span></label>
         </div>
       )}
       <Lines lines={detailLines(job, eta, live)} wrap={job.state === "failed"} />
-      <button type="button" className="job-more" aria-expanded={expanded} onClick={onToggle}><Ic.List /> {expanded ? "Hide items" : `Items (${c.total})`}</button>
+      <button type="button" className="job-more" aria-expanded={expanded} onClick={onToggle}><Ic.List /> {expanded ? t("jobs.hideItems") : t("jobs.itemsCount", { count: c.total })}</button>
       {expanded && (
-        <ul className="job-items" aria-label="Items">
+        <ul className="job-items" aria-label={t("jobs.itemsAria")}>
           {items.map((it, i) => (
             <li key={i} className={"it " + it.state}>
-              <span className="it-s">{it.state === "done" ? <Check role="img" aria-label="done" /> : it.state === "failed" ? <X role="img" aria-label="failed" /> : it.state === "skipped" ? <Minus role="img" aria-label="skipped" /> : it.state === "running" ? <Loader role="img" aria-label="running" /> : <Circle role="img" aria-label="pending" />}</span>
+              <span className="it-s">{it.state === "done" ? <Check role="img" aria-label={t("jobs.itemState.done")} /> : it.state === "failed" ? <X role="img" aria-label={t("jobs.itemState.failed")} /> : it.state === "skipped" ? <Minus role="img" aria-label={t("jobs.itemState.skipped")} /> : it.state === "running" ? <Loader role="img" aria-label={t("jobs.itemState.running")} /> : <Circle role="img" aria-label={t("jobs.itemState.pending")} />}</span>
               <span className="it-l">{it.label}</span>
               {it.error ? <span className="it-error">{it.error}</span> : it.note && <span className="muted">{it.note}</span>}
               {it.bytes > 0 && <span className="muted"> {fmtSize(it.bytes)}</span>}
             </li>
           ))}
-          {(detail ?? job).itemsTruncated && <li className="muted">more items not shown</li>}
+          {(detail ?? job).itemsTruncated && <li className="muted">{t("jobs.moreItemsHidden")}</li>}
         </ul>
       )}
     </li>
@@ -166,6 +172,7 @@ function OpRow({ job, stale, detail, expanded, onToggle, onChange }: { job: OpJo
 
 /** A browser-driven upload batch (files or a folder tree): chunked and resumable, with pause. */
 function UploadRow({ b, expanded, onToggle }: { b: UpBatch; expanded: boolean; onToggle: () => void }) {
+  const { t } = useI18n();
   const live = b.state === "running" || b.state === "paused";
   const sent = b.files.reduce((n, f) => n + (f.state === "done" ? f.file.size : f.sent), 0);
   const p = b.totalBytes > 0 ? Math.min(100, Math.round((sent / b.totalBytes) * 100)) : b.files.every((f) => f.state === "done") ? 100 : 0;
@@ -180,29 +187,29 @@ function UploadRow({ b, expanded, onToggle }: { b: UpBatch; expanded: boolean; o
         pill={statusPill(b.state, { pct: b.state === "running" ? p : null })}
         corner={<Corner title={b.title} live={live} onCancel={() => cancelUpload(b.id)} onDismiss={() => dismissUpload(b.id)} />}
       >
-        {b.state === "running" && <button onClick={() => pauseUpload(b.id)}><Ic.Pause /> Pause</button>}
-        {b.state === "paused" && <button onClick={() => resumeUpload(b.id)}><Ic.Play /> Resume</button>}
-        {failed > 0 && !live && <button onClick={() => retryFailed(b.id)}><Ic.RotateCw /> Retry failed</button>}
+        {b.state === "running" && <button onClick={() => pauseUpload(b.id)}><Ic.Pause /> {t("jobs.pause")}</button>}
+        {b.state === "paused" && <button onClick={() => resumeUpload(b.id)}><Ic.Play /> {t("jobs.resume")}</button>}
+        {failed > 0 && !live && <button onClick={() => retryFailed(b.id)}><Ic.RotateCw /> {t("jobs.retryFailed")}</button>}
       </Top>
       {live && <progress aria-label={b.title} max={100} value={p} />}
       <Lines
         lines={[
-          [`${fmtSize(sent)} of ${fmtSize(b.totalBytes)}`, b.state === "running" && b.speed > 0 ? `${fmtSize(b.speed)}/s` : "", eta !== null ? etaText(eta) : ""].filter(Boolean).join(", "),
-          [`${done} of ${b.files.length} files${b.dirs.length ? `, ${b.dirs.length} folders` : ""}`, failed ? `${failed} failed` : "", `to ${b.dir}`].filter(Boolean).join(", "),
+          [t("jobs.ofTotal", { done: fmtSize(sent), total: fmtSize(b.totalBytes) }), b.state === "running" && b.speed > 0 ? `${fmtSize(b.speed)}/s` : "", eta !== null ? etaText(eta) : ""].filter(Boolean).join(", "),
+          [t("jobs.uploadCounts", { done, total: b.files.length, dirs: b.dirs.length ? t("jobs.uploadDirs", { count: b.dirs.length }) : "" }), failed ? t("jobs.uploadFailed", { count: failed }) : "", t("jobs.toDir", { dir: b.dir })].filter(Boolean).join(", "),
         ]}
       />
-      <button type="button" className="job-more" aria-expanded={expanded} onClick={onToggle}><Ic.List /> {expanded ? "Hide items" : `Items (${b.files.length})`}</button>
+      <button type="button" className="job-more" aria-expanded={expanded} onClick={onToggle}><Ic.List /> {expanded ? t("jobs.hideItems") : t("jobs.itemsCount", { count: b.files.length })}</button>
       {expanded && (
-        <ul className="job-items" aria-label="Items">
+        <ul className="job-items" aria-label={t("jobs.itemsAria")}>
           {b.files.slice(0, 500).map((f, i) => (
             <li key={i} className={"it " + (f.state === "pending" ? "pending" : f.state)}>
-              <span className="it-s">{f.state === "done" ? <Check role="img" aria-label="done" /> : f.state === "failed" ? <X role="img" aria-label="failed" /> : f.state === "running" ? <Loader role="img" aria-label="running" /> : <Circle role="img" aria-label="pending" />}</span>
+              <span className="it-s">{f.state === "done" ? <Check role="img" aria-label={t("jobs.itemState.done")} /> : f.state === "failed" ? <X role="img" aria-label={t("jobs.itemState.failed")} /> : f.state === "running" ? <Loader role="img" aria-label={t("jobs.itemState.running")} /> : <Circle role="img" aria-label={t("jobs.itemState.pending")} />}</span>
               <span className="it-l">{f.rel}</span>
               {f.state === "running" && f.file.size > 0 && <span className="muted"> {Math.round((f.sent / f.file.size) * 100)}%</span>}
               {f.error ? <span className="it-error">{f.error}</span> : f.note && <span className="muted">{f.note}</span>}
             </li>
           ))}
-          {b.files.length > 500 && <li className="muted">more items not shown</li>}
+          {b.files.length > 500 && <li className="muted">{t("jobs.moreItemsHidden")}</li>}
         </ul>
       )}
     </li>
@@ -221,7 +228,7 @@ const loadHistory = (): HistoryEntry[] => {
 };
 const sameJson = (a: unknown, b: unknown) => a === b || JSON.stringify(a) === JSON.stringify(b);
 const sameSet = (a: ReadonlySet<string>, b: ReadonlySet<string>) => a.size === b.size && [...a].every((x) => b.has(x));
-const fmtAt = (at: number) => new Date(at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+const fmtAt = (at: number) => formatDateTime(at, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 
 /** A finished job as the tray tracks it: when it ended, whether it needs reading, and its history line. */
 interface Finished {
@@ -268,6 +275,7 @@ export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, s
   onOpenStatus?: () => void;
   onOpenEvents?: () => void;
 }) {
+  const { t } = useI18n();
   const [jobs, setJobs] = useState<Record<string, JobView[]>>({});
   const [ops, setOps] = useState<OpJob[]>([]);
   const [compares, setCompares] = useState<DiffJobView[]>([]);
@@ -316,9 +324,13 @@ export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, s
   }, []);
   const trackOp = useCallback((o: OpJob, initial?: boolean) => {
     const c = o.counts;
-    const detail = o.state === "failed" && o.error ? o.error : `${c.done} done${c.skipped ? `, ${c.skipped} skipped` : ""}${c.failed ? `, ${c.failed} failed` : ""}`;
+    const detail = o.state === "failed" && o.error ? o.error : t("jobs.tally", {
+      done: c.done,
+      skipped: c.skipped ? t("jobs.tallySkipped", { count: c.skipped }) : "",
+      failed: c.failed ? t("jobs.tallyFailed", { count: c.failed }) : "",
+    });
     track("o:" + o.id, o.state, o.finishedAt, o.createdAt, o.title, undefined, c.failed > 0 || c.skipped > 0, detail, initial);
-  }, [track]);
+  }, [track, t]);
   const flushHistory = useCallback((statusEnded: Pick<HistoryEntry, "title" | "outcome" | "detail">[] = []) => {
     const all = [...finished.current.values()].map((f) => f.entry).filter((e) => !cleared.current.has(e.key));
     setHistory((h) => addToHistory(h, all));
@@ -478,7 +490,7 @@ export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, s
   // Uploads end in this browser, so they are recorded here rather than in the poll.
   for (const u of uploads) {
     const f = u.files.filter((x) => x.state === "done").length;
-    track("u:" + u.id, u.state, u.finishedAt, u.createdAt, u.title, `${u.node}:${u.dir}`, u.files.some((x) => x.state === "failed"), `${f} / ${u.files.length} files`);
+    track("u:" + u.id, u.state, u.finishedAt, u.createdAt, u.title, `${u.node}:${u.dir}`, u.files.some((x) => x.state === "failed"), t("jobs.uploadHistoryDetail", { done: f, total: u.files.length }));
   }
   useEffect(() => flushHistory(), [uploads, flushHistory]);
   const lingers = (key: string) => {
@@ -522,15 +534,15 @@ export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, s
   return (
     <>
     {announcer}
-    <aside ref={rootRef} id="jobs-panel" className={"jobs-panel" + (shown ? " open" : "")} {...(modal ? { role: "dialog", "aria-label": "Active jobs", tabIndex: -1 } : { "aria-label": "Active jobs" })}>
+    <aside ref={rootRef} id="jobs-panel" className={"jobs-panel" + (shown ? " open" : "")} {...(modal ? { role: "dialog", "aria-label": t("jobs.activeJobs"), tabIndex: -1 } : { "aria-label": t("jobs.activeJobs") })}>
     <section className="jobs" aria-labelledby="jobs-title">
       <h2 id="jobs-title" className="jobs-title">
-        Active jobs
-        <span className="n">{asking ? "needs an answer" : running > 0 ? `${running} running` : total > 0 ? total : history.length > 0 ? `${history.length} past` : "idle"}</span>
+        {t("jobs.activeJobs")}
+        <span className="n">{asking ? t("jobs.needsAnswer") : running > 0 ? t("jobs.runningCount", { count: running }) : total > 0 ? total : history.length > 0 ? t("jobs.pastCount", { count: history.length }) : t("jobs.idle")}</span>
       </h2>
       <div className="jobs-body">
-        <button type="button" className="jobs-status-nav" onClick={onOpenStatus}>Open job status</button>
-        {onOpenEvents && <button type="button" className="jobs-status-nav" onClick={onOpenEvents}>Open live events</button>}
+        <button type="button" className="jobs-status-nav" onClick={onOpenStatus}>{t("jobs.openStatus")}</button>
+        {onOpenEvents && <button type="button" className="jobs-status-nav" onClick={onOpenEvents}>{t("jobs.openEvents")}</button>}
         {total > 0 ? (
           <ul>
             {upRows.map((b) => (
@@ -544,23 +556,23 @@ export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, s
             ))}
           </ul>
         ) : (
-          <p className="muted jobs-idle">No jobs running.</p>
+          <p className="muted jobs-idle">{t("jobs.noneRunning")}</p>
         )}
         {history.length > 0 && (
           <div className="jobs-hist">
             <div className="jobs-hist-head">
               <button type="button" aria-expanded={showHistory} aria-controls="jobs-history" onClick={() => setShowHistory(!showHistory)}>
-                <Ic.History /> History ({history.length})
+                <Ic.History /> {t("jobs.history", { count: history.length })}
               </button>
-              {showHistory && <button type="button" className="jobs-clear" onClick={clearHistory}><Ic.Eraser /> Clear history</button>}
+              {showHistory && <button type="button" className="jobs-clear" onClick={clearHistory}><Ic.Eraser /> {t("jobs.clearHistory")}</button>}
             </div>
             {showHistory && (
-              <ul id="jobs-history" className="jobs-hist-list" aria-label="Past jobs">
+              <ul id="jobs-history" className="jobs-hist-list" aria-label={t("jobs.pastJobsAria")}>
                 {history.map((h) => (
                   <li key={h.key}>
                     <div className="h-line">
                       <span className="h-title">{h.title}</span>
-                      <span className={"h-out " + h.outcome}>{h.outcome === "canceled" ? "cancelled" : h.outcome}</span>
+                      <span className={"h-out " + h.outcome}>{t(`jobs.outcome.${h.outcome}` as MessageKey)}</span>
                     </div>
                     <div className="muted h-detail">{[fmtAt(h.at), h.where, h.detail].filter(Boolean).join(" · ")}</div>
                   </li>
@@ -573,10 +585,10 @@ export function JobsTray({ nodes, shown, modal, rootRef, onInfo, renderStatus, s
       {bgRows.length > 0 && (
         <div className="jobs-bg">
           <button type="button" className="jobs-bg-toggle" aria-expanded={showBg} aria-controls="jobs-background" onClick={() => setShowBg(!showBg)}>
-            <Ic.Activity /> Background jobs <span className="n">{bgRows.length}</span>
+            <Ic.Activity /> {t("jobs.backgroundJobs")} <span className="n">{bgRows.length}</span>
           </button>
           {showBg && (
-            <ul id="jobs-background" className="jobs-bg-list" aria-label="Background jobs list">
+            <ul id="jobs-background" className="jobs-bg-list" aria-label={t("jobs.backgroundJobsAria")}>
               {bgRows.map(({ node, job }) => (
                 <JobRow key={node + job.id} node={node} job={job} stale={stale.has(`agent:${node}`)} onChange={() => void poll()} />
               ))}

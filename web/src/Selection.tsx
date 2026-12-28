@@ -15,6 +15,7 @@ import { Tip } from "./Tooltip";
 import { usePhone } from "./viewport";
 import { selectionBarLayout } from "./phoneBar";
 import { useViewAs } from "./viewAs";
+import { t, useT } from "./i18n";
 import * as Ic from "lucide-react";
 
 export interface SelRef {
@@ -52,7 +53,7 @@ export function downloadRefs(refs: SelRef[], onStatus?: ReportMessage) {
       if (zipFitsInUrl(g.node, g.dir, g.names)) return clickDownload(zipUrl(g.node, g.dir, g.names));
       zipTicketUrl(g.node, g.dir, g.names)
         .then((url) => clickDownload(url))
-        .catch((e: Error) => onStatus?.(`Download failed: ${e.message}`, "error"));
+        .catch((e: Error) => onStatus?.(t("sel.downloadFailed", { error: e.message }), "error"));
     }, i * 600);
   });
 }
@@ -60,8 +61,12 @@ export function downloadRefs(refs: SelRef[], onStatus?: ReportMessage) {
 export const counts = (refs: SelRef[]) => ({ files: refs.filter((r) => !r.dir).length, folders: refs.filter((r) => r.dir).length });
 export const summary = (refs: SelRef[], panels: number) => {
   const c = counts(refs);
-  const parts = [c.files ? `${c.files} file${c.files === 1 ? "" : "s"}` : "", c.folders ? `${c.folders} folder${c.folders === 1 ? "" : "s"}` : ""].filter(Boolean).join(", ");
-  return `${refs.length} selected (${parts}) in ${panels} panel${panels === 1 ? "" : "s"}`;
+  const parts = [
+    c.files ? (c.files === 1 ? t("common.fileCountOne") : t("common.fileCount", { count: c.files })) : "",
+    c.folders ? (c.folders === 1 ? t("common.folderCountOne") : t("common.folderCount", { count: c.folders })) : "",
+  ].filter(Boolean).join(", ");
+  const panelText = panels === 1 ? t("sel.panelCountOne") : t("sel.panelCount", { count: panels });
+  return t("sel.summary", { count: refs.length, parts, panels: panelText });
 };
 
 export const trashSpec = (refs: SelRef[]): OpSpec => ({ op: "trash", items: refs.map((r) => ({ node: r.node, path: r.path })) });
@@ -87,6 +92,7 @@ export interface BarProps {
 }
 
 export function SelectionBar({ refs, panelCount, picked, dests, onClear, onDiff, onStatus }: BarProps) {
+  const t = useT();
   // An object store (or a source the account only reads) is never changed: a selection in one keeps Download, and nothing is copied into one.
   const { nodes: nodeList } = useNodes();
   const viewAs = useViewAs();
@@ -102,37 +108,38 @@ export function SelectionBar({ refs, panelCount, picked, dests, onClear, onDiff,
   const queue = async (label: string, spec: OpSpec) => {
     try {
       await api.startOp(spec);
-      onStatus(`${label} queued (see Active jobs)`);
+      onStatus(t("sel.queued", { label }));
     } catch (e) {
-      onStatus(`${label} failed: ${(e as Error).message}`, "error");
+      onStatus(t("sel.failed", { label, error: (e as Error).message }), "error");
     }
   };
   const destItems = (op: "copy" | "move"): MenuItem[] => {
-    const label = op === "copy" ? "Copy" : "Move";
+    const label = op === "copy" ? t("common.copy") : t("common.move");
     const items: MenuItem[] = dests.filter((d) => !frozenNode(d.node)).map((d) => ({
-      label: `${label} to ${d.node}:${d.path}`,
+      label: t(op === "copy" ? "sel.copyTo" : "sel.moveTo", { target: `${d.node}:${d.path}` }),
       onSelect: () => void queue(label, { op, items: refs.map((x) => ({ node: x.node, path: x.path })), dst: { node: d.node, dir: d.path }, conflict: "ask" }),
     }));
-    return items.length ? items : [{ label: "No other panel", disabled: true }];
+    return items.length ? items : [{ label: t("sel.noOtherPanel"), disabled: true }];
   };
   const files = refs.filter(isEditable);
   const diffable = refs.length === 2 && files.length === 2;
   const nPanels = new Set(refs.map((r) => r.panel)).size || panelCount;
   const nPick = picked.length;
-  const text = refs.length ? `${refs.length} selected` : nPick ? `${nPick} panel${nPick === 1 ? "" : "s"} picked` : "No selection";
-  const detail = `${refs.length ? summary(refs, nPanels) : text}${refs.length && nPick ? `; ${nPick} panel${nPick === 1 ? "" : "s"} picked` : ""}`;
-  const clip = (mode: "copy" | "cut") => () => (setClip({ mode, items: refs.map((r) => ({ node: r.node, path: r.path })) }), onStatus(`${mode === "copy" ? "Copied" : "Cut"} ${refs.length} item(s) to the file clipboard`));
-  const doTrash = () => void queue("Trash", trashSpec(refs));
+  const pickText = nPick === 1 ? t("sel.panelsPickedOne") : t("sel.panelsPicked", { count: nPick });
+  const text = refs.length ? t("sel.selectedCount", { count: refs.length }) : nPick ? pickText : t("sel.none");
+  const detail = `${refs.length ? summary(refs, nPanels) : text}${refs.length && nPick ? `; ${pickText}` : ""}`;
+  const clip = (mode: "copy" | "cut") => () => (setClip({ mode, items: refs.map((r) => ({ node: r.node, path: r.path })) }), onStatus(t(mode === "copy" ? "sel.copiedToClip" : "sel.cutToClip", { count: refs.length })));
+  const doTrash = () => void queue(t("sel.trash"), trashSpec(refs));
   const requestDownload = () => {
     const prompt = downloadConfirmPrompt(refs);
     if (prompt) setDownloadConfirm({ refs, prompt });
     else downloadRefs(refs, onStatus);
   };
   const primary = [
-    { id: "copy", label: "Copy", tip: "Copy the selection to the file clipboard", icon: <Ic.Copy />, mIcon: Ic.Copy, run: clip("copy") },
-    { id: "cut", label: "Cut", tip: "Cut the selection to the file clipboard", icon: <Ic.Scissors />, mIcon: Ic.Scissors, run: clip("cut") },
-    { id: "download", label: "Download", tip: "Download the selection (several items or folders as a zip)", icon: <Ic.Download />, mIcon: Ic.Download, run: requestDownload },
-    { id: "trash", label: "Trash", tip: "Move the selection to the trash", icon: <Ic.Trash2 />, mIcon: Ic.Trash2, run: doTrash },
+    { id: "copy", label: t("common.copy"), tip: t("sel.copyTip"), icon: <Ic.Copy />, mIcon: Ic.Copy, run: clip("copy") },
+    { id: "cut", label: t("common.cut"), tip: t("sel.cutTip"), icon: <Ic.Scissors />, mIcon: Ic.Scissors, run: clip("cut") },
+    { id: "download", label: t("common.download"), tip: t("sel.downloadTip"), icon: <Ic.Download />, mIcon: Ic.Download, run: requestDownload },
+    { id: "trash", label: t("sel.trash"), tip: t("sel.trashTip"), icon: <Ic.Trash2 />, mIcon: Ic.Trash2, run: doTrash },
   ];
   // on a read-only node a selection can be copied out and downloaded; cut and trash would change it
   const offered = selectionActions(primary, anyFrozen);
@@ -160,26 +167,26 @@ export function SelectionBar({ refs, panelCount, picked, dests, onClear, onDiff,
   const hidden = offered.slice(shown.length);
   const openMore = (e: React.MouseEvent) => {
     const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
-    const diffItem: MenuItem = { label: "Diff files", icon: Ic.Diff, ...(diffable ? { onSelect: () => onDiff(refs[0]!, refs[1]!) } : { disabled: true }) };
+    const diffItem: MenuItem = { label: t("sel.diffFiles"), icon: Ic.Diff, ...(diffable ? { onSelect: () => onDiff(refs[0]!, refs[1]!) } : { disabled: true }) };
     setMenu({
       x: r.left,
       y: r.bottom + 2,
-      items: anyFrozen ? [...hidden.map((a): MenuItem => ({ label: a.label, icon: a.mIcon, onSelect: a.run })), ...(hidden.length ? ["sep" as const] : []), { label: "Copy to...", icon: Ic.CopyPlus, sub: destItems("copy") }, "sep", diffItem] : [
+      items: anyFrozen ? [...hidden.map((a): MenuItem => ({ label: a.label, icon: a.mIcon, onSelect: a.run })), ...(hidden.length ? ["sep" as const] : []), { label: t("sel.copyToMenu"), icon: Ic.CopyPlus, sub: destItems("copy") }, "sep", diffItem] : [
         ...hidden.map((a): MenuItem => ({ label: a.label, icon: a.mIcon, onSelect: a.run, ...(a.id === "trash" ? { danger: true } : {}) })),
         ...(hidden.length ? ["sep" as const] : []),
-        { label: "Copy to...", icon: Ic.CopyPlus, sub: destItems("copy") },
-        { label: "Move to...", icon: Ic.FolderInput, sub: destItems("move") },
-        { label: "Compress...", icon: Ic.Archive, onSelect: () => { const g = groupRefs(refs); if (g.length) setCompress(g); } },
+        { label: t("sel.copyToMenu"), icon: Ic.CopyPlus, sub: destItems("copy") },
+        { label: t("sel.moveToMenu"), icon: Ic.FolderInput, sub: destItems("move") },
+        { label: t("sel.compressMenu"), icon: Ic.Archive, onSelect: () => { const g = groupRefs(refs); if (g.length) setCompress(g); } },
         "sep",
         diffItem,
         "sep",
-        { label: "Delete permanently...", icon: Ic.CircleX, danger: true, hint: "Shift+Del", onSelect: () => { if (refs.length) setConfirm([...refs]); } },
+        { label: t("sel.deletePermanentlyMenu"), icon: Ic.CircleX, danger: true, hint: "Shift+Del", onSelect: () => { if (refs.length) setConfirm([...refs]); } },
       ],
     });
   };
   return (
     // Lives inside the page header (fixed height, always present): nothing moves when a selection starts or ends.
-    <div className={"selbar" + (layout.hideLabels ? " selbar-compact" : "")} ref={barRef} role="region" aria-label="Selection across panels">
+    <div className={"selbar" + (layout.hideLabels ? " selbar-compact" : "")} ref={barRef} role="region" aria-label={t("sel.region")}>
       <Tip label={detail}><b role="status" className={refs.length || nPick ? undefined : "selbar-none"}>{text}</b></Tip>
       {(refs.length > 0 || nPick > 0) && (
         <span className="selbar-actions">
@@ -189,12 +196,12 @@ export function SelectionBar({ refs, panelCount, picked, dests, onClear, onDiff,
             </Tip>
           ))}
           {!viewAs && refs.length > 0 && (
-            <Tip label="More selection actions">
-              <button aria-label="More selection actions" aria-haspopup="menu" onClick={openMore}><Ic.Ellipsis /></button>
+            <Tip label={t("sel.moreActions")}>
+              <button aria-label={t("sel.moreActions")} aria-haspopup="menu" onClick={openMore}><Ic.Ellipsis /></button>
             </Tip>
           )}
-          <Tip label="Clear the selection and picked panels">
-            <button aria-label="Clear" className="selbar-clear" onClick={onClear}><Ic.X /></button>
+          <Tip label={t("sel.clearTip")}>
+            <button aria-label={t("common.clear")} className="selbar-clear" onClick={onClear}><Ic.X /></button>
           </Tip>
         </span>
       )}
@@ -203,16 +210,16 @@ export function SelectionBar({ refs, panelCount, picked, dests, onClear, onDiff,
       {compress && <CompressDialog groups={compress} onClose={() => setCompress(null)} onStatus={onStatus} />}
       {confirm && (
         <ConfirmDialog
-          title="Delete permanently"
+          title={t("sel.deletePermanently")}
           message={
             confirm.length === 1
-              ? `Permanently delete ${confirm[0]!.name}? This cannot be undone.`
-              : `Permanently delete ${confirm.length} items from ${new Set(confirm.map((r) => r.panel)).size} panel(s)? This cannot be undone.`
+              ? t("sel.deleteOneConfirm", { name: confirm[0]!.name })
+              : t("sel.deleteManyConfirm", { count: confirm.length, panels: new Set(confirm.map((r) => r.panel)).size })
           }
-          action="Delete permanently"
+          action={t("sel.deletePermanently")}
           danger
           onClose={() => setConfirm(null)}
-          onConfirm={() => void queue("Delete", deleteSpec(confirm))}
+          onConfirm={() => void queue(t("common.delete"), deleteSpec(confirm))}
         />
       )}
       {downloadConfirm && (

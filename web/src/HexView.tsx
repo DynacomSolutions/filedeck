@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { fileUrl } from "./api";
 import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight } from "lucide-react";
 import { Tip } from "./Tooltip";
+import { useI18n } from "./i18n";
 
 const PAGE = 4096;
 const COLS = 16;
@@ -30,6 +31,7 @@ export function parseOffset(s: string): number | null {
 
 /** Paged hex dump of any file, read with Range requests (4 KiB at a time) so size does not matter. */
 export function HexView({ node, path, size }: { node: string; path: string; size: number }) {
+  const { t } = useI18n();
   const [page, setPage] = useState(0);
   const [bytes, setBytes] = useState<Uint8Array | null>(null);
   const [err, setErr] = useState("");
@@ -49,7 +51,7 @@ export function HexView({ node, path, size }: { node: string; path: string; size
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         setBytes(new Uint8Array(await r.arrayBuffer()));
       })
-      .catch((e: Error) => e.name !== "AbortError" && setErr("Could not read the file: " + e.message));
+      .catch((e: Error) => e.name !== "AbortError" && setErr(t("hex.readFailed", { message: e.message })));
     return () => ctl.abort();
   }, [node, path, page, size]);
   const go = (p: number) => setPage(Math.min(pages - 1, Math.max(0, p)));
@@ -58,29 +60,29 @@ export function HexView({ node, path, size }: { node: string; path: string; size
   return (
     <div className="pv-hex">
       <div className="pv-hexbar">
-        <Tip label="First page"><button onClick={() => go(0)} disabled={page === 0} aria-label="First page"><ChevronsLeft /></button></Tip>
-        <Tip label="Previous page"><button onClick={() => go(page - 1)} disabled={page === 0} aria-label="Previous page"><ChevronLeft /></button></Tip>
+        <Tip label={t("hex.firstPage")}><button onClick={() => go(0)} disabled={page === 0} aria-label={t("hex.firstPage")}><ChevronsLeft /></button></Tip>
+        <Tip label={t("hex.prevPage")}><button onClick={() => go(page - 1)} disabled={page === 0} aria-label={t("hex.prevPage")}><ChevronLeft /></button></Tip>
         <span className="muted">
-          {(page * PAGE).toString(16)}h - {Math.min(size, (page + 1) * PAGE).toString(16)}h of {size.toString(16)}h ({page + 1}/{pages})
+          {t("hex.rangeOf", { start: (page * PAGE).toString(16), end: Math.min(size, (page + 1) * PAGE).toString(16), total: size.toString(16), page: page + 1, pages })}
         </span>
-        <Tip label="Next page"><button onClick={() => go(page + 1)} disabled={page >= pages - 1} aria-label="Next page"><ChevronRight /></button></Tip>
-        <Tip label="Last page"><button onClick={() => go(pages - 1)} disabled={page >= pages - 1} aria-label="Last page"><ChevronsRight /></button></Tip>
+        <Tip label={t("hex.nextPage")}><button onClick={() => go(page + 1)} disabled={page >= pages - 1} aria-label={t("hex.nextPage")}><ChevronRight /></button></Tip>
+        <Tip label={t("hex.lastPage")}><button onClick={() => go(pages - 1)} disabled={page >= pages - 1} aria-label={t("hex.lastPage")}><ChevronsRight /></button></Tip>
         <form
           onSubmit={(e) => {
             e.preventDefault();
             const n = parseOffset(jump);
-            if (n === null) return setErr("Enter an offset such as 0x1f00, 1f00h or 4096");
+            if (n === null) return setErr(t("hex.invalidOffset"));
             setErr("");
             go(Math.floor(n / PAGE));
           }}
         >
-          <input value={jump} onChange={(e) => setJump(e.target.value)} placeholder="Go to offset" aria-label="Go to offset (0x.. hex, or decimal)" size={12} />
+          <input value={jump} onChange={(e) => setJump(e.target.value)} placeholder={t("hex.goToOffset")} aria-label={t("hex.goToOffsetAria")} size={12} />
         </form>
       </div>
       {err && <Message kind="error">{err}</Message>}
       {bytes === null && !err && <SkeletonLines lines={12} />}
-      {bytes && size === 0 && <div className="pv-empty muted">Empty file</div>}
-      <pre className="pv-hexdump" aria-label="Hex dump" tabIndex={0}>
+      {bytes && size === 0 && <div className="pv-empty muted">{t("hex.emptyFile")}</div>}
+      <pre className="pv-hexdump" aria-label={t("pv.hexDump")} tabIndex={0}>
         {rows.map((r) => (
           <div key={r.off}>
             <span className="hx-off">{r.off}</span>  <span className="hx-hex">{r.hex}</span>  <span className="hx-asc">{r.ascii}</span>

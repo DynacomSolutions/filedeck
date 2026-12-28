@@ -5,6 +5,7 @@ import { ConfirmDialog } from "./Dialogs";
 import { Tip } from "./Tooltip";
 import * as Ic from "lucide-react";
 import "./vault.css";
+import { useI18n } from "./i18n";
 
 interface VaultInfo {
   entries: VaultEntry[];
@@ -15,6 +16,7 @@ interface VaultInfo {
 
 /** Settings section: the archive and PDF passwords the server is holding. Values are never shown or sent here, only where and for how long. */
 export function SavedPasswords() {
+  const { t } = useI18n();
   const [v, setV] = useState<VaultInfo | null>(null);
   const [err, setErr] = useState("");
   const [confirm, setConfirm] = useState(false);
@@ -25,12 +27,12 @@ export function SavedPasswords() {
   }, []);
   useEffect(() => {
     load();
-    const t = window.setInterval(load, 20_000);
-    return () => window.clearInterval(t);
+    const tmr = window.setInterval(load, 20_000);
+    return () => window.clearInterval(tmr);
   }, [load]);
   useEffect(() => {
-    const t = window.setInterval(() => setNow(Date.now()), 5_000);
-    return () => window.clearInterval(t);
+    const tmr = window.setInterval(() => setNow(Date.now()), 5_000);
+    return () => window.clearInterval(tmr);
   }, []);
   const forget = (id: string) => api.vaultForget(id).then(load, (e: Error) => setErr(e.message));
   const extend = (id: string) => {
@@ -42,36 +44,36 @@ export function SavedPasswords() {
   const atLifetimeLimit = (e: VaultEntry) => Boolean(v && e.createdAt + v.maxHours * 3_600_000 <= now + 60_000);
   return (
     <section className="set-sec vault-sec" aria-labelledby="set-pw">
-      <h2 id="set-pw">Saved passwords</h2>
+      <h2 id="set-pw">{t("vault.heading")}</h2>
       <p className="muted">
-        Passwords you typed for encrypted archives and PDFs, kept encrypted on the server so you do not retype them.
-        {v ? ` Unless remembered they expire after ${Math.round(v.ttlSeconds / 60)} minutes without use, and always ${v.maxHours} hours after they were entered.` : ""}
+        {t("vault.intro")}
+        {v ? t("vault.expiryNote", { minutes: Math.round(v.ttlSeconds / 60), hours: v.maxHours }) : ""}
       </p>
       <p className="vault-note muted" role="status">
-        {v && !v.persistent ? <><Ic.TriangleAlert /> No vault key is configured, so saved passwords are held in memory only and are lost when the hub restarts.</> : ""}
+        {v && !v.persistent ? <><Ic.TriangleAlert /> {t("vault.noKeyWarning")}</> : ""}
       </p>
       {expiringSoon.length > 0 && (
         <Message kind="warning">
           <Ic.TriangleAlert />
-          <span>{expiringSoon.length === 1 ? "A saved password expires within the next minute." : `${expiringSoon.length} saved passwords expire within the next minute.`} {expiringSoon.some((e) => !atLifetimeLimit(e)) ? "Use “Keep active” to renew the idle timeout where the maximum lifetime allows." : "Re-enter the password after it expires."}</span>
+          <span>{expiringSoon.length === 1 ? t("vault.expiringOne") : t("vault.expiringMany", { count: expiringSoon.length })} {expiringSoon.some((e) => !atLifetimeLimit(e)) ? t("vault.renewHint") : t("vault.reenterHint")}</span>
         </Message>
       )}
       <div className="vault-bar">
-        <Tip label="Refresh the list"><button onClick={load}><Ic.RefreshCw /> Refresh</button></Tip>
-        <button disabled={!entries.length} onClick={() => setConfirm(true)}><Ic.Trash2 /> Forget all</button>
-        <span className="muted vault-count">{v ? `${entries.length} saved` : "Loading..."}</span>
+        <Tip label={t("vault.refreshTip")}><button onClick={load}><Ic.RefreshCw /> {t("common.refresh")}</button></Tip>
+        <button disabled={!entries.length} onClick={() => setConfirm(true)}><Ic.Trash2 /> {t("vault.forgetAll")}</button>
+        <span className="muted vault-count">{v ? t("vault.savedCount", { count: entries.length }) : t("common.loading")}</span>
       </div>
       {err && <Message kind="error">{err}</Message>}
-      <div className="vault-wrap" role="region" aria-label="Saved passwords table" tabIndex={0}>
+      <div className="vault-wrap" role="region" aria-label={t("vault.tableAria")} tabIndex={0}>
         <table className="ft vault-table">
           <thead>
             <tr>
-              <th>Location</th>
-              <th>Scope</th>
-              <th className="vault-kept">Kept</th>
-              <th className="vault-date">Last used</th>
-              <th className="vault-date">Expires at</th>
-              <th><span className="visually-hidden">Actions</span></th>
+              <th>{t("vault.colLocation")}</th>
+              <th>{t("vault.colScope")}</th>
+              <th className="vault-kept">{t("vault.colKept")}</th>
+              <th className="vault-date">{t("vault.colLastUsed")}</th>
+              <th className="vault-date">{t("vault.colExpiresAt")}</th>
+              <th><span className="visually-hidden">{t("vault.colActions")}</span></th>
             </tr>
           </thead>
           <tbody>
@@ -82,19 +84,19 @@ export function SavedPasswords() {
                     <span>{e.scope === "folder" ? <Ic.Folder className="ico" /> : <Ic.FileLock className="ico" />}<b>{e.node}</b> {e.path}</span>
                   </Tip>
                 </td>
-                <td>{e.scope === "folder" ? "All files in folder" : "This file"}{e.undecryptable && <span className="vault-expiry-warning">Cannot decrypt, forget it</span>}</td>
-                <td>{e.remembered ? <span className="pill">Remembered</span> : "Expiring"}</td>
+                <td>{e.scope === "folder" ? t("vault.scopeFolder") : t("vault.scopeFile")}{e.undecryptable && <span className="vault-expiry-warning">{t("vault.cannotDecrypt")}</span>}</td>
+                <td>{e.remembered ? <span className="pill">{t("vault.remembered")}</span> : t("vault.expiring")}</td>
                 <td className="num">{fmtDate(e.lastUsed)}</td>
-                <td className="num">{e.expiresAt === null ? "Never" : <>{fmtDate(e.expiresAt)}{expiringSoon.includes(e) && <span className="vault-expiry-warning">Expires soon</span>}</>}</td>
+                <td className="num">{e.expiresAt === null ? t("vault.never") : <>{fmtDate(e.expiresAt)}{expiringSoon.includes(e) && <span className="vault-expiry-warning">{t("vault.expiresSoon")}</span>}</>}</td>
                 <td><div className="vault-act">
-                  {expiringSoon.includes(e) && (atLifetimeLimit(e) ? <span className="vault-maxed">Maximum lifetime; re-enter after expiry</span> : <button type="button" onClick={() => extend(e.id)} disabled={extending === e.id} aria-label={`Keep the saved password for ${e.path} active`}>{extending === e.id ? "Keeping..." : "Keep active"}</button>)}
-                  <Tip label="Forget this saved password"><button aria-label={`Forget the saved password for ${e.path}`} onClick={() => void forget(e.id)}><Ic.KeyRound /> Forget</button></Tip>
+                  {expiringSoon.includes(e) && (atLifetimeLimit(e) ? <span className="vault-maxed">{t("vault.maxLifetime")}</span> : <button type="button" onClick={() => extend(e.id)} disabled={extending === e.id} aria-label={t("vault.keepActiveAria", { path: e.path })}>{extending === e.id ? t("vault.keeping") : t("vault.keepActive")}</button>)}
+                  <Tip label={t("vault.forgetTip")}><button aria-label={t("vault.forgetAria", { path: e.path })} onClick={() => void forget(e.id)}><Ic.KeyRound /> {t("vault.forget")}</button></Tip>
                 </div></td>
               </tr>
             ))}
             {v && !entries.length && (
               <tr>
-                <td colSpan={6} className="muted vault-empty">No saved passwords.</td>
+                <td colSpan={6} className="muted vault-empty">{t("vault.empty")}</td>
               </tr>
             )}
           </tbody>
@@ -102,9 +104,9 @@ export function SavedPasswords() {
       </div>
       {confirm && (
         <ConfirmDialog
-          title="Forget all saved passwords"
-          message={`Forget all ${entries.length} saved password(s)? You will be asked again the next time you open those files.`}
-          action="Forget all"
+          title={t("vault.forgetAllTitle")}
+          message={t("vault.forgetAllMsg", { count: entries.length })}
+          action={t("vault.forgetAll")}
           danger
           onConfirm={() => void api.vaultForgetAll().then(load, (e: Error) => setErr(e.message))}
           onClose={() => setConfirm(false)}

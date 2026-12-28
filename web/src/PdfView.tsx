@@ -2,6 +2,7 @@ import { Message } from "./Message";
 import { useEffect, useRef, useState } from "react";
 import { api, fileUrl, passwordState, pdfDecryptedUrl, type Pw } from "./api";
 import { PasswordInput, RememberOptions, type LockState } from "./ArchiveDialog";
+import { useI18n } from "./i18n";
 import * as Ic from "lucide-react";
 import "./archive.css";
 
@@ -11,6 +12,7 @@ import "./archive.css";
  * copy, so the password itself never reaches the page or the viewer.
  */
 export function PdfView({ node, path, name }: { node: string; path: string; name: string }) {
+  const { t } = useI18n();
   const [state, setState] = useState<"loading" | "open" | "decrypted" | "locked">("loading");
   const [lock, setLock] = useState<LockState>("required");
   const [draft, setDraft] = useState("");
@@ -44,7 +46,7 @@ export function PdfView({ node, path, name }: { node: string; path: string; name
           return;
         }
         setLock(st);
-        setErr(st === "incorrect" ? "Wrong password." : "");
+        setErr(st === "incorrect" ? t("pdf.wrongPassword") : "");
         setState("locked");
       });
   };
@@ -63,15 +65,15 @@ export function PdfView({ node, path, name }: { node: string; path: string; name
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [node, path]);
 
-  if (state === "loading") return <div className="pv-empty muted">Loading...</div>;
+  if (state === "loading") return <div className="pv-empty muted">{t("common.loading")}</div>;
   // No `sandbox` attribute: Chromium's PDF viewer refuses to load inside a sandboxed frame (the document would show
   // "blocked"). The agent already serves PDFs with `Content-Security-Policy: sandbox`, which keeps the content isolated.
   if (state === "open") return <iframe src={fileUrl(node, path)} title={name} />;
   if (state === "decrypted") return <iframe src={pdfDecryptedUrl(node, path)} title={name} />;
   return (
     <div className="av-lock">
-      <b><Ic.Lock /> This PDF is password protected</b>
-      <span className="muted">Enter the password to preview it. It is checked on the server and never shown again.</span>
+      <b><Ic.Lock /> {t("pdf.lockedTitle")}</b>
+      <span className="muted">{t("pdf.lockedHint")}</span>
       <form
         onSubmit={(e) => {
           e.preventDefault();
@@ -86,7 +88,7 @@ export function PdfView({ node, path, name }: { node: string; path: string; name
         <PasswordInput value={draft} onChange={setDraft} state={lock} targetKind="pdf" targetName={name} errorId={err ? "pdf-pw-err" : undefined} />
         <RememberOptions remember={remember} setRemember={setRemember} folder={folder} setFolder={setFolder} />
         <Message kind="error" id="pdf-pw-err">{err}</Message>
-        <button type="submit" disabled={!draft || busy}><Ic.LockOpen /> Unlock</button>
+        <button type="submit" disabled={!draft || busy}><Ic.LockOpen /> {t("pdf.unlock")}</button>
       </form>
     </div>
   );

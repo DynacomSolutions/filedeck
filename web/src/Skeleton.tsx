@@ -1,4 +1,5 @@
 import type { CSSProperties } from "react";
+import { useT } from "./i18n";
 
 /** Name widths (percent of the column) cycled through so the placeholder rows do not look like a barcode. */
 const NAME_W = [46, 62, 38, 54, 70, 44, 58, 34, 66, 50, 42, 60];
@@ -39,9 +40,10 @@ export function SkeletonTiles({ tiles = 12 }: { tiles?: number }) {
 
 /** A block of text-line placeholders for a pane that is loading (preview, properties). `lines` keeps the height stable. */
 export function SkeletonLines({ lines = 8 }: { lines?: number }) {
+  const t = useT();
   return (
     <div className="sk-lines" role="status">
-      <span className="sr-only">Loading...</span>
+      <span className="sr-only">{t("common.loading")}</span>
       {Array.from({ length: lines }, (_, i) => (
         <span key={i} className="sk" style={{ width: `${NAME_W[(i * 5) % NAME_W.length]! + 20}%` }} />
       ))}

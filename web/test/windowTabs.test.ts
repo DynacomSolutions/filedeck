@@ -169,9 +169,12 @@ test("without BroadcastChannel the localStorage storage event carries the messag
   assert.equal(TAB_CHANNEL, "filedeck-window-tabs");
 });
 
+import { enGB } from "../src/i18n/en-GB.ts";
+
 test("both kinds of panel offer Pop out to new window, and the app opens it only where a window can be taken from", () => {
   const read = (f: string) => readFileSync(new URL(`../src/${f}`, import.meta.url), "utf8");
-  for (const f of ["FilePanel.tsx", "ViewPanel.tsx"]) assert.match(read(f), /aria-label="Pop out to new window"/);
+  assert.equal(enGB["view.popOut"], "Pop out to new window");
+  for (const f of ["FilePanel.tsx", "ViewPanel.tsx"]) assert.match(read(f), /aria-label=\{t\("view\.popOut"\)\}/);
   const app = read("App.tsx");
   assert.match(app, /window\.open\(tearOffUrl\(/);
   assert.match(app, /onDockTab=\{dockTab\}/);

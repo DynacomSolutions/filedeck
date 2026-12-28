@@ -8,6 +8,7 @@ import { brand } from "../src/brand";
 import { statusPill } from "../src/jobRow";
 import { Message } from "../src/Message";
 import { Abbreviation, GlossaryButton, TECHNICAL_TERMS } from "../src/TechnicalGlossary";
+import { enGB } from "../src/i18n/en-GB";
 
 const source = new URL("../src/", import.meta.url);
 
@@ -63,17 +64,25 @@ test("the glossary gives expansions and has a named dialog", () => {
 
 test("dismissing app feedback focuses the programmatically focusable workspace", () => {
   const app = readFileSync(new URL("App.tsx", source), "utf8");
+  assert.equal(enGB["common.dismissMessage"], "Dismiss message");
   assert.match(app, /<main [^>]*ref=\{mainRef\}[^>]*tabIndex=\{-1\}/);
-  assert.match(app, /aria-label="Dismiss message" onClick=\{\(\) => \{\s*mainRef\.current\?\.focus\(\{ preventScroll: true \}\)/);
+  assert.match(app, /aria-label=\{t\("common\.dismissMessage"\)\} onClick=\{\(\) => \{\s*mainRef\.current\?\.focus\(\{ preventScroll: true \}\)/);
 });
 
 test("routine workspace feedback has a visually hidden status region", () => {
   const app = readFileSync(new URL("App.tsx", source), "utf8");
+  assert.equal(enGB["app.backView"], "Back: view");
+  assert.equal(enGB["app.forwardView"], "Forward: view");
+  assert.equal(enGB["app.backTarget"], "Back: {target}");
+  assert.equal(enGB["app.forwardTarget"], "Forward: {target}");
+  assert.equal(enGB["app.diffMarkCleared"], "Diff mark cleared");
+  assert.equal(enGB["app.swappedPanels"], "Swapped the two panels");
+  assert.equal(enGB["app.movedPanel"], "Moved panel to the {zone}");
   assert.match(app, /<div className="sr-only" role="status"><span key=\{routineStatus\.revision\}>\{routineStatus\.text\}<\/span><\/div>/);
-  assert.match(app, /setRoutineStatus\(`\$\{back \? "Back" : "Forward"\}: view`\)/);
-  assert.match(app, /setRoutineStatus\(`\$\{back \? "Back" : "Forward"\}: \$\{target\.node\}:\$\{target\.path\}`\)/);
-  assert.match(app, /setRoutineStatus\("Diff mark cleared"\)/);
-  assert.match(app, /setRoutineStatus\(zone === "center" \? "Swapped the two panels" : `Moved panel to the \$\{zone\}`\)/);
+  assert.match(app, /setRoutineStatus\(translate\(back \? "app\.backView" : "app\.forwardView"\)\)/);
+  assert.match(app, /setRoutineStatus\(translate\(back \? "app\.backTarget" : "app\.forwardTarget"/);
+  assert.match(app, /setRoutineStatus\(t\("app\.diffMarkCleared"\)\)/);
+  assert.match(app, /setRoutineStatus\(zone === "center" \? t\("app\.swappedPanels"\) : t\("app\.movedPanel"/);
 });
 
 test("failed job items keep their errors as inline details", () => {

@@ -8,6 +8,7 @@ import { SearchView } from "../src/Search.tsx";
 import { readFileSync } from "node:fs";
 import { EMPTY_SEARCH } from "../src/urlState.ts";
 import type { Block } from "../src/officeParse.ts";
+import { enGB } from "../src/i18n/en-GB.ts";
 
 const html = (n: Parameters<typeof renderToStaticMarkup>[0]) => renderToStaticMarkup(n);
 
@@ -41,7 +42,8 @@ test("search: checkboxes have names, and the visible progress is not a live regi
 test("saved passwords: the table's scroll area is a focusable named region, and the expiry alert does not count down", () => {
   // the component pulls in a stylesheet, which the test runner cannot load: check the source
   const src = readFileSync(new URL("../src/SavedPasswords.tsx", import.meta.url), "utf8");
-  assert.match(src, /className="vault-wrap" role="region" aria-label="Saved passwords table" tabIndex=\{0\}/);
+  assert.equal(enGB["vault.tableAria"], "Saved passwords table");
+  assert.match(src, /className="vault-wrap" role="region" aria-label=\{t\("vault\.tableAria"\)\} tabIndex=\{0\}/);
   assert.doesNotMatch(src, /expires in about/);
 });
 
@@ -55,7 +57,8 @@ test("password fields point at their error and are marked invalid after a wrong 
 test("the address bar enters edit mode on Enter, Space or click, not on focus", () => {
   const src = readFileSync(new URL("../src/AddressBar.tsx", import.meta.url), "utf8");
   assert.doesNotMatch(src, /onFocus=\{\(\) => !skipFocus/);
-  assert.match(src, /aria-label="Edit address" onClick=\{begin\} onKeyDown=\{\(e\) => \(e\.key === "Enter" \|\| e\.key === " "\)/);
+  assert.equal(enGB["addr.editAddress"], "Edit address");
+  assert.match(src, /aria-label=\{t\("addr\.editAddress"\)\} onClick=\{begin\} onKeyDown=\{\(e\) => \(e\.key === "Enter" \|\| e\.key === " "\)/);
 });
 
 test("the previews restore list markers that the global reset removes", () => {
@@ -67,7 +70,9 @@ test("the previews restore list markers that the global reset removes", () => {
 test("sidebar row actions are reachable by touch screen readers outside the tree, and the tooltip bubble is not page content", () => {
   const read = (f: string) => readFileSync(new URL(`../src/${f}`, import.meta.url), "utf8");
   const tree = read("SidebarTree.tsx");
-  assert.match(tree, /role="toolbar" aria-label="Navigation row actions"/);
-  assert.match(tree, /Actions for \{actionRow\.label\}/);
+  assert.equal(enGB["sidebar.navigationRowActions"], "Navigation row actions");
+  assert.equal(enGB["sidebar.actionsFor"], "Actions for {label}");
+  assert.match(tree, /role="toolbar" aria-label=\{tr\("sidebar\.navigationRowActions"\)\}/);
+  assert.match(tree, /tr\("sidebar\.actionsFor", \{ label: actionRow\.label \}\)/);
   assert.match(read("Tooltip.tsx"), /role="tooltip" aria-hidden="true"/);
 });

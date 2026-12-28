@@ -4,6 +4,7 @@ import { CircleUser, EyeOff, KeyRound, LogOut, ShieldAlert, Users } from "lucide
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { Tip } from "./Tooltip";
 import { endSharedConnection, logout, type Account } from "./auth";
+import { useT } from "./i18n";
 import { setViewAs, useViewAs } from "./viewAs";
 
 const AsRootDialog = lazy(() => import("./AsRootDialog").then((m) => ({ default: m.AsRootDialog })));
@@ -15,6 +16,7 @@ const AsRootDialog = lazy(() => import("./AsRootDialog").then((m) => ({ default:
  * session also shows "Signed in with Tailscale as <login or tag>" (the subject comes from the tailnet: shown in <bdi>).
  */
 export function AccountMenu({ account, onAsRoot, onAccounts }: { account: Account; onAsRoot: (endsAt: number) => void; onAccounts?: () => void }) {
+  const t = useT();
   const { name } = account;
   const viewAs = useViewAs();
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
@@ -23,14 +25,15 @@ export function AccountMenu({ account, onAsRoot, onAccounts }: { account: Accoun
   const items: MenuItem[] = [{ label: name, disabled: true, icon: CircleUser }];
   if (account.method === "tailscale") {
     const subject = account.tailnet;
-    items.push({ label: `Signed in with Tailscale${subject ? ` as ${subject}` : ""}`, content: <span className="ctx-text">Signed in with Tailscale{subject && <> as <bdi>{subject}</bdi></>}</span>, disabled: true, icon: KeyRound });
+    const label = subject ? t("accountMenu.tailscaleAs", { subject }) : t("accountMenu.tailscale");
+    items.push({ label, content: <span className="ctx-text"><bdi>{label}</bdi></span>, disabled: true, icon: KeyRound });
   }
   items.push("sep");
-  if (account.admin && onAccounts) items.push({ label: "Accounts…", icon: Users, onSelect: onAccounts });
-  if (account.admin && viewAs) items.push({ label: `Stop viewing as ${viewAs.name}`, icon: EyeOff, onSelect: () => setViewAs(null) });
+  if (account.admin && onAccounts) items.push({ label: t("accountMenu.accounts"), icon: Users, onSelect: onAccounts });
+  if (account.admin && viewAs) items.push({ label: t("accountMenu.stopViewingAs", { name: viewAs.name }), icon: EyeOff, onSelect: () => setViewAs(null) });
   // never for a virtual account or a system account that is not an administrator
-  if (account.kind === "sys" && account.admin) items.push({ label: "Act as root…", icon: ShieldAlert, onSelect: () => setAsking(true) });
-  items.push({ label: "Sign out", icon: LogOut, onSelect: () => void signOut() });
+  if (account.kind === "sys" && account.admin) items.push({ label: t("accountMenu.actAsRoot"), icon: ShieldAlert, onSelect: () => setAsking(true) });
+  items.push({ label: t("accountMenu.signOut"), icon: LogOut, onSelect: () => void signOut() });
   const signOut = async () => {
     setViewAs(null);
     try {
@@ -42,12 +45,12 @@ export function AccountMenu({ account, onAsRoot, onAccounts }: { account: Accoun
   };
   return (
     <>
-      <Tip label={`Signed in as ${name}`}>
+      <Tip label={t("accountMenu.signedInAs", { name })}>
         <button
           type="button"
           ref={button}
           className="account-btn"
-          aria-label={`Account: ${name}`}
+          aria-label={t("accountMenu.account", { name })}
           aria-haspopup="menu"
           aria-expanded={false}
           onClick={(e) => {

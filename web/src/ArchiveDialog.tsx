@@ -7,6 +7,7 @@ import * as Ic from "lucide-react";
 import { backdropClose, useDialogFocus } from "./dialogFocus";
 import { Dropdown } from "./Dropdown";
 import { passwordPromptText, type LockState, type PasswordTargetKind } from "./passwordPrompt";
+import { useI18n, type MessageKey } from "./i18n";
 export { passwordPromptText, type LockState, type PasswordTargetKind };
 
 export function Modal({ title, onClose, wide, describedBy, children }: { title: string; onClose: () => void; wide?: boolean; /** id of the element holding the dialog's message */ describedBy?: string; children: React.ReactNode }) {
@@ -49,20 +50,20 @@ export interface CompressGroup {
   names: string[];
 }
 
-const FORMATS: { id: ArchiveFormat; label: string; hint: string; encrypt: boolean; split: boolean }[] = [
-  { id: "zip", label: ".zip", hint: "Opens everywhere. Password uses AES-256.", encrypt: true, split: true },
-  { id: "7z", label: ".7z", hint: "Best ratio. Can also hide file names.", encrypt: true, split: true },
-  { id: "tar.gz", label: ".tar.gz", hint: "Unix standard. No password.", encrypt: false, split: false },
-  { id: "tar.zst", label: ".tar.zst", hint: "Fast and strong. No password.", encrypt: false, split: false },
-  { id: "tar.xz", label: ".tar.xz", hint: "Small, slow. No password.", encrypt: false, split: false },
+const FORMATS: { id: ArchiveFormat; label: string; hintKey: MessageKey; encrypt: boolean; split: boolean }[] = [
+  { id: "zip", label: ".zip", hintKey: "arc.format.zip.hint", encrypt: true, split: true },
+  { id: "7z", label: ".7z", hintKey: "arc.format.7z.hint", encrypt: true, split: true },
+  { id: "tar.gz", label: ".tar.gz", hintKey: "arc.format.targz.hint", encrypt: false, split: false },
+  { id: "tar.zst", label: ".tar.zst", hintKey: "arc.format.tarzst.hint", encrypt: false, split: false },
+  { id: "tar.xz", label: ".tar.xz", hintKey: "arc.format.tarxz.hint", encrypt: false, split: false },
 ];
-const LEVELS: { v: number; label: string }[] = [
-  { v: 0, label: "Store (no compression)" },
-  { v: 1, label: "Fastest" },
-  { v: 3, label: "Fast" },
-  { v: 5, label: "Normal" },
-  { v: 7, label: "Maximum" },
-  { v: 9, label: "Ultra" },
+const LEVELS: { v: number; labelKey: MessageKey }[] = [
+  { v: 0, labelKey: "arc.level.0" },
+  { v: 1, labelKey: "arc.level.1" },
+  { v: 3, labelKey: "arc.level.3" },
+  { v: 5, labelKey: "arc.level.5" },
+  { v: 7, labelKey: "arc.level.7" },
+  { v: 9, labelKey: "arc.level.9" },
 ];
 const UNITS = [
   { u: "MiB", n: 1024 ** 2 },
@@ -71,6 +72,7 @@ const UNITS = [
 
 /** Compress the selection; items from several folders (or nodes) become one archive per folder. */
 export function CompressDialog({ groups, onClose, onStatus }: { groups: CompressGroup[]; onClose: () => void; onStatus: (m: string) => void }) {
+  const { t } = useI18n();
   const total = groups.reduce((n, g) => n + g.names.length, 0);
   const first = groups[0] ?? { node: "", dir: "/", names: [] };
   const [format, setFormat] = useState<ArchiveFormat>("zip");
@@ -101,10 +103,10 @@ export function CompressDialog({ groups, onClose, onStatus }: { groups: Compress
     setErr("");
     setErrField(null);
     const volBytes = vol.trim() === "" ? undefined : Math.round(Number(vol) * unit);
-    if (spec.encrypt && pw !== pw2) return bad("pw2", "The two passwords do not match.");
-    if (/[\r\n]/.test(pw)) return bad("pw", "A password cannot contain a line break.");
-    if (format === "zip" && /[^\x20-\x7e]/.test(pw)) return bad("pw", "Zip passwords can only use plain ASCII characters. Use 7z for any characters.");
-    if (volBytes !== undefined && (!Number.isFinite(volBytes) || volBytes < 64 * 1024)) return bad("vol", "Volume size must be at least 64 KiB.");
+    if (spec.encrypt && pw !== pw2) return bad("pw2", t("arc.pwMismatch"));
+    if (/[\r\n]/.test(pw)) return bad("pw", t("arc.pwLineBreak"));
+    if (format === "zip" && /[^\x20-\x7e]/.test(pw)) return bad("pw", t("arc.pwZipAscii"));
+    if (volBytes !== undefined && (!Number.isFinite(volBytes) || volBytes < 64 * 1024)) return bad("vol", t("arc.volTooSmall"));
     const exclude = excl.split("\n").map((x) => x.trim()).filter(Boolean);
     setBusy(true);
     try {
@@ -124,7 +126,7 @@ export function CompressDialog({ groups, onClose, onStatus }: { groups: Compress
           },
           spec.encrypt && pw ? { password: pw } : undefined,
         );
-        onStatus(`Started: ${j.title}`);
+        onStatus(t("arc.started", { title: j.title }));
       }
       onClose();
     } catch (e) {
@@ -133,55 +135,55 @@ export function CompressDialog({ groups, onClose, onStatus }: { groups: Compress
     }
   };
   return (
-    <Modal title={total === 1 && first.names[0] ? `Compress ${first.names[0]}` : `Compress ${total} item(s)`} onClose={onClose} wide>
+    <Modal title={total === 1 && first.names[0] ? t("arc.compressOne", { name: first.names[0] }) : t("arc.compressMany", { count: total })} onClose={onClose} wide>
       <div className="ad-grid">
         <label>
-          Archive name
+          {t("arc.archiveName")}
           <input autoFocus value={name} onChange={(e) => setName(e.target.value)} />
         </label>
         <label>
-          Location
-          <input value={dest} placeholder={groups.length > 1 ? "Next to each item" : first.dir} onChange={(e) => setDest(e.target.value)} />
+          {t("props.field.location")}
+          <input value={dest} placeholder={groups.length > 1 ? t("arc.nextToEach") : first.dir} onChange={(e) => setDest(e.target.value)} />
         </label>
         <label>
-          Format
-          <Dropdown label="Format" value={format} onChange={(v) => setFormat(v as ArchiveFormat)} options={FORMATS.map((f) => ({ value: f.id, label: f.label }))} />
+          {t("arc.format")}
+          <Dropdown label={t("arc.format")} value={format} onChange={(v) => setFormat(v as ArchiveFormat)} options={FORMATS.map((f) => ({ value: f.id, label: f.label }))} />
         </label>
         <label>
-          Compression level
-          <Dropdown label="Compression level" value={String(level)} onChange={(v) => setLevel(Number(v))} options={LEVELS.map((l) => ({ value: String(l.v), label: l.label, disabled: l.v === 0 && !FORMATS.find((f) => f.id === format)!.encrypt }))} />
+          {t("arc.compressionLevel")}
+          <Dropdown label={t("arc.compressionLevel")} value={String(level)} onChange={(v) => setLevel(Number(v))} options={LEVELS.map((l) => ({ value: String(l.v), label: t(l.labelKey), disabled: l.v === 0 && !FORMATS.find((f) => f.id === format)!.encrypt }))} />
         </label>
         <label>
-          Password
-          <input ref={(el) => { fieldRefs.current.pw = el; }} {...fieldErr("pw")} type="password" autoComplete="new-password" value={pw} disabled={!spec.encrypt} placeholder={spec.encrypt ? "Optional" : "Not available for this format"} onChange={(e) => setPw(e.target.value)} />
+          {t("arc.password")}
+          <input ref={(el) => { fieldRefs.current.pw = el; }} {...fieldErr("pw")} type="password" autoComplete="new-password" value={pw} disabled={!spec.encrypt} placeholder={spec.encrypt ? t("arc.optional") : t("arc.notForFormat")} onChange={(e) => setPw(e.target.value)} />
         </label>
         <label>
-          Repeat password
+          {t("arc.repeatPassword")}
           <input ref={(el) => { fieldRefs.current.pw2 = el; }} {...fieldErr("pw2")} type="password" autoComplete="new-password" value={pw2} disabled={!spec.encrypt || pw === ""} onChange={(e) => setPw2(e.target.value)} />
         </label>
         <label className="chk ad-span">
-          <input type="checkbox" checked={canHdr && hdr} disabled={!canHdr} onChange={(e) => setHdr(e.target.checked)} /> Also encrypt file names (.7z with a password)
+          <input type="checkbox" checked={canHdr && hdr} disabled={!canHdr} onChange={(e) => setHdr(e.target.checked)} /> {t("arc.encryptHeaders")}
         </label>
         <label>
-          Split into volumes
+          {t("arc.splitVolumes")}
           <span className="ad-row">
-            <input ref={(el) => { fieldRefs.current.vol = el; }} {...fieldErr("vol")} type="number" min={0} step="any" inputMode="decimal" value={vol} disabled={!spec.split} placeholder={spec.split ? "No splitting" : "Zip and 7z only"} onChange={(e) => setVol(e.target.value)} />
-            <Dropdown label="Volume size unit" value={String(unit)} disabled={!spec.split} onChange={(v) => setUnit(Number(v))} options={UNITS.map((u) => ({ value: String(u.n), label: u.u }))} />
+            <input ref={(el) => { fieldRefs.current.vol = el; }} {...fieldErr("vol")} type="number" min={0} step="any" inputMode="decimal" value={vol} disabled={!spec.split} placeholder={spec.split ? t("arc.noSplitting") : t("arc.zip7zOnly")} onChange={(e) => setVol(e.target.value)} />
+            <Dropdown label={t("arc.volumeUnitAria")} value={String(unit)} disabled={!spec.split} onChange={(v) => setUnit(Number(v))} options={UNITS.map((u) => ({ value: String(u.n), label: u.u }))} />
           </span>
         </label>
         <label className="ad-excl">
-          Exclude patterns, one per line
+          {t("arc.excludePatterns")}
           <textarea rows={3} value={excl} placeholder={"*.log\nnode_modules"} spellCheck={false} onChange={(e) => setExcl(e.target.value)} />
         </label>
       </div>
       <p className="muted ad-note">
-        {spec.hint}
-        {groups.length > 1 ? ` The items sit in ${groups.length} folders, so ${groups.length} archives are made.` : ""}
+        {t(spec.hintKey)}
+        {groups.length > 1 ? t("arc.multiFoldersNote", { count: groups.length }) : ""}
       </p>
       <Message kind="error" id={errId}>{err}</Message>
       <div className="modal-actions">
-        <button type="button" onClick={onClose}><Ic.X /> Cancel</button>
-        <button type="submit" disabled={busy || total === 0} onClick={() => void go()}><Ic.Archive /> Compress</button>
+        <button type="button" onClick={onClose}><Ic.X /> {t("common.cancel")}</button>
+        <button type="submit" disabled={busy || total === 0} onClick={() => void go()}><Ic.Archive /> {t("arc.compressAction")}</button>
       </div>
     </Modal>
   );
@@ -212,16 +214,17 @@ export function PasswordInput({ value, onChange, state, disabled, label, targetK
 
 /** Remember / folder switches shown under a password field. Unticked, the hub keeps the password encrypted for a sliding window (24 h at most). */
 export function RememberOptions({ remember, setRemember, folder, setFolder, disabled }: { remember: boolean; setRemember: (v: boolean) => void; folder: boolean; setFolder: (v: boolean) => void; disabled?: boolean }) {
+  const { t } = useI18n();
   return (
     <div className="ad-rem">
-      <Tip label="Without this the server still keeps the password, encrypted, while you keep using it (it expires after a short idle time and always after 24 hours). With it, it is kept until you choose Forget saved password.">
+      <Tip label={t("arc.rememberTip")}>
         <label className="chk">
-          <input type="checkbox" checked={remember} disabled={disabled} onChange={(e) => setRemember(e.target.checked)} /> Remember
+          <input type="checkbox" checked={remember} disabled={disabled} onChange={(e) => setRemember(e.target.checked)} /> {t("arc.remember")}
         </label>
       </Tip>
-      <Tip label="Also use this password for every other file in this folder.">
+      <Tip label={t("arc.folderTip")}>
         <label className="chk">
-          <input type="checkbox" checked={folder} disabled={disabled} onChange={(e) => setFolder(e.target.checked)} /> Use for all files in this folder
+          <input type="checkbox" checked={folder} disabled={disabled} onChange={(e) => setFolder(e.target.checked)} /> {t("arc.useForFolder")}
         </label>
       </Tip>
     </div>
@@ -246,6 +249,7 @@ export function ExtractDialog({
   onClose: () => void;
   onStatus: (m: string) => void;
 }) {
+  const { t } = useI18n();
   const [dest, setDest] = useState(defaultDest);
   const [sub, setSub] = useState(!entries?.length);
   const [policy, setPolicy] = useState<OverwritePolicy>("rename");
@@ -273,46 +277,46 @@ export function ExtractDialog({
     setBusy(true);
     try {
       const j = await api.startExtract(node, archive, dest, sub, { overwrite: policy, ...(entries?.length ? { entries } : {}) }, lock !== "none" && lock !== "saved" && pw ? { password: pw, remember, folder } : undefined);
-      onStatus(`Started: ${j.title}`);
+      onStatus(t("arc.started", { title: j.title }));
       onClose();
     } catch (e) {
       const st = passwordState(e);
       if (st) setLock(st);
       setErrAbout(st ? "pw" : "dest");
-      setErr(st === "incorrect" ? "Wrong password." : st === "required" ? "Enter the archive password." : (e as Error).message);
+      setErr(st === "incorrect" ? t("pdf.wrongPassword") : st === "required" ? t("arc.enterPassword") : (e as Error).message);
       setBusy(false);
     }
   };
   return (
-    <Modal title={`Extract ${archive.split("/").pop()}`} onClose={onClose}>
-      {!!entries?.length && <p className="muted ad-note">Extracting {entries.length} selected item(s) from the archive.</p>}
+    <Modal title={t("arc.extractTitle", { name: archive.split("/").pop() ?? archive })} onClose={onClose}>
+      {!!entries?.length && <p className="muted ad-note">{t("arc.extractSelectedNote", { count: entries.length })}</p>}
       <label>
-        Destination folder
+        {t("arc.destFolder")}
         <input autoFocus value={dest} aria-invalid={!!err && errAbout === "dest" || undefined} aria-describedby={err && errAbout === "dest" ? errId : undefined} onChange={(e) => setDest(e.target.value)} />
       </label>
       <label className="chk">
-        <input type="checkbox" checked={sub} onChange={(e) => setSub(e.target.checked)} /> Put contents in a new subfolder named after the archive
+        <input type="checkbox" checked={sub} onChange={(e) => setSub(e.target.checked)} /> {t("arc.newSubfolder")}
       </label>
       <label>
-        If a file already exists
-        <Dropdown label="If a file already exists" value={policy} onChange={(v) => setPolicy(v as OverwritePolicy)} options={[
-          { value: "rename", label: "Keep both (rename the new one)" },
-          { value: "overwrite", label: "Replace the existing file" },
-          { value: "skip", label: "Skip, keep the existing file" },
+        {t("arc.ifExists")}
+        <Dropdown label={t("arc.ifExists")} value={policy} onChange={(v) => setPolicy(v as OverwritePolicy)} options={[
+          { value: "rename", label: t("arc.policy.rename") },
+          { value: "overwrite", label: t("arc.policy.overwrite") },
+          { value: "skip", label: t("arc.policy.skip") },
         ]} />
       </label>
       <PasswordInput value={pw} onChange={setPw} state={lock} targetKind="archive" targetName={archive.split("/").pop()} errorId={err && errAbout === "pw" ? errId : undefined} />
       <div className="ad-saved">
         {lock === "saved" ? (
-          <button type="button" onClick={() => setLock("required")}><Ic.KeyRound /> Use a different password</button>
+          <button type="button" onClick={() => setLock("required")}><Ic.KeyRound /> {t("arc.useDifferentPw")}</button>
         ) : (
           <RememberOptions remember={remember} setRemember={setRemember} folder={folder} setFolder={setFolder} disabled={lock === "none"} />
         )}
       </div>
       <Message kind="error" id={errId}>{err}</Message>
       <div className="modal-actions">
-        <button type="button" onClick={onClose}><Ic.X /> Cancel</button>
-        <button type="submit" disabled={busy} onClick={() => void go()}><Ic.PackageOpen /> Extract</button>
+        <button type="button" onClick={onClose}><Ic.X /> {t("common.cancel")}</button>
+        <button type="submit" disabled={busy} onClick={() => void go()}><Ic.PackageOpen /> {t("arc.extractAction")}</button>
       </div>
     </Modal>
   );

@@ -10,16 +10,17 @@ import { SystemUsersTab, type SystemCtl } from "./SystemUsersTab";
 import { anyLinkCounts } from "./accountForm";
 import { deleteAccount, forgetUnownedPasswords, listAccounts, overview, type AccountView, type Overview } from "./admin";
 import type { Account } from "./auth";
+import { useI18n, type MessageKey } from "./i18n";
 import type { ViewAsTarget } from "./viewAs";
 import "./archive.css";
 import "./accounts.css";
 import "./sessions.css";
 
 type Tab = "accounts" | "sessions" | "system";
-const TABS: { id: Tab; label: string; Icon: Ic.LucideIcon }[] = [
-  { id: "accounts", label: "Accounts", Icon: Ic.Users },
-  { id: "sessions", label: "Signed in", Icon: Ic.MonitorSmartphone },
-  { id: "system", label: "System users", Icon: Ic.Server },
+const TABS: { id: Tab; labelKey: MessageKey; Icon: Ic.LucideIcon }[] = [
+  { id: "accounts", labelKey: "acc.tabAccounts", Icon: Ic.Users },
+  { id: "sessions", labelKey: "acc.tabSessions", Icon: Ic.MonitorSmartphone },
+  { id: "system", labelKey: "acc.tabSystem", Icon: Ic.Server },
 ];
 
 /**
@@ -28,6 +29,7 @@ const TABS: { id: Tab; label: string; Icon: Ic.LucideIcon }[] = [
  * between them. The Accounts tab stays mounted (hidden) while another is shown, so an open editor keeps what was typed.
  */
 export function AccountsView({ account, onClose, onViewAs }: { account: Account; onClose: () => void; onViewAs?: (target: ViewAsTarget) => void }) {
+  const { t } = useI18n();
   const root = useRef<HTMLDivElement>(null);
   useDialogFocus(root);
   // preventScroll: focusing the overlay must not scroll the page under it
@@ -105,7 +107,7 @@ export function AccountsView({ account, onClose, onViewAs }: { account: Account;
       className="ed settings over acc-view"
       role="dialog"
       aria-modal="true"
-      aria-label="Accounts"
+      aria-label={t("acc.title")}
       tabIndex={-1}
       onKeyDown={(e) => {
         if (e.key !== "Escape") return;
@@ -117,25 +119,25 @@ export function AccountsView({ account, onClose, onViewAs }: { account: Account;
         else closeView();
       }}
     >
-      <div className="ed-head" role="group" aria-label="Toolbar">
-        <b>Accounts</b>
+      <div className="ed-head" role="group" aria-label={t("trash.toolbarAria")}>
+        <b>{t("acc.title")}</b>
         <span className="ed-spacer" />
-        <Tip label="Close" shortcut="Esc"><button type="button" disabled={busy} onClick={closeView}><Ic.X aria-hidden="true" /> Close</button></Tip>
+        <Tip label={t("common.close")} shortcut="Esc"><button type="button" disabled={busy} onClick={closeView}><Ic.X aria-hidden="true" /> {t("common.close")}</button></Tip>
       </div>
-      <div className="tr-tabs" role="tablist" aria-label="Accounts sections" onKeyDown={tabKeys}>
-        {TABS.map((t) => (
+      <div className="tr-tabs" role="tablist" aria-label={t("acc.sectionsAria")} onKeyDown={tabKeys}>
+        {TABS.map((tabItem) => (
           <button
-            key={t.id}
+            key={tabItem.id}
             type="button"
-            id={`${uid}-tab-${t.id}`}
+            id={`${uid}-tab-${tabItem.id}`}
             role="tab"
-            aria-selected={tab === t.id}
+            aria-selected={tab === tabItem.id}
             aria-controls={`${uid}-panel`}
-            tabIndex={tab === t.id ? 0 : -1}
-            className={tab === t.id ? "on" : ""}
-            onClick={() => setTab(t.id)}
+            tabIndex={tab === tabItem.id ? 0 : -1}
+            className={tab === tabItem.id ? "on" : ""}
+            onClick={() => setTab(tabItem.id)}
           >
-            <t.Icon aria-hidden="true" /> {t.label}
+            <tabItem.Icon aria-hidden="true" /> {t(tabItem.labelKey)}
           </button>
         ))}
       </div>
@@ -159,10 +161,10 @@ export function AccountsView({ account, onClose, onViewAs }: { account: Account;
             onSaved={(v, created) => {
               if (created) {
                 // open the new account's editor, where keys can be added
-                setStatus(`Account ${v.name} created. Add keys here if it signs in with one.`);
+                setStatus(t("acc.createdStatus", { name: v.name }));
                 setEditing({ v });
               } else {
-                setStatus(`Account ${v.name} saved. Its sessions have ended.`);
+                setStatus(t("acc.savedStatus", { name: v.name }));
                 setEditing(null);
               }
               load();
@@ -170,49 +172,49 @@ export function AccountsView({ account, onClose, onViewAs }: { account: Account;
           />
         ) : (
           <section className="set-sec acc-list" aria-labelledby={`${uid}-list`}>
-            <h2 id={`${uid}-list`} ref={listHeading} tabIndex={-1}>Virtual accounts</h2>
-            <p className="muted">Accounts that exist only in FileDeck. Each one acts as a system user on the machines it may use, and sees only the folders given to it.</p>
+            <h2 id={`${uid}-list`} ref={listHeading} tabIndex={-1}>{t("acc.virtualTitle")}</h2>
+            <p className="muted">{t("acc.virtualDesc")}</p>
             {data && data.overview.unownedPasswords > 0 && (
-              <section className="acc-warn acc-notice" aria-label="Old saved passwords">
+              <section className="acc-warn acc-notice" aria-label={t("acc.oldPasswordsAria")}>
                 <Ic.KeyRound aria-hidden="true" />
                 <span className="acc-notice-text">
                   {data.overview.unownedPasswords === 1
-                    ? "1 saved password from before sign-in was on is kept but not used."
-                    : `${data.overview.unownedPasswords} saved passwords from before sign-in was on are kept but not used.`}
+                    ? t("acc.oldPasswordOne")
+                    : t("acc.oldPasswordMany", { count: data.overview.unownedPasswords })}
                 </span>
-                <button type="button" onClick={() => (setStatus(""), setForgetting(true))}><Ic.Trash2 aria-hidden="true" /> Forget them</button>
+                <button type="button" onClick={() => (setStatus(""), setForgetting(true))}><Ic.Trash2 aria-hidden="true" /> {t("acc.forgetThem")}</button>
               </section>
             )}
             <div className="vault-bar">
-              <button type="button" className="primary" disabled={!data} onClick={() => (setStatus(""), setEditing({}))}><Ic.UserPlus aria-hidden="true" /> New account</button>
-              <Tip label="Refresh the list"><button type="button" onClick={load}><Ic.RefreshCw aria-hidden="true" /> Refresh</button></Tip>
-              <span className="muted vault-count">{data ? `${data.accounts.length} ${data.accounts.length === 1 ? "account" : "accounts"}` : err ? "" : "Loading..."}</span>
+              <button type="button" className="primary" disabled={!data} onClick={() => (setStatus(""), setEditing({}))}><Ic.UserPlus aria-hidden="true" /> {t("acc.newAccount")}</button>
+              <Tip label={t("acc.refreshTip")}><button type="button" onClick={load}><Ic.RefreshCw aria-hidden="true" /> {t("common.refresh")}</button></Tip>
+              <span className="muted vault-count">{data ? (data.accounts.length === 1 ? t("acc.countOne") : t("acc.countMany", { count: data.accounts.length })) : err ? "" : t("common.loading")}</span>
             </div>
             {err && <Message kind="error">{err}</Message>}
-            <div className="vault-wrap" role="region" aria-label="Virtual accounts table" tabIndex={0}>
+            <div className="vault-wrap" role="region" aria-label={t("acc.tableAria")} tabIndex={0}>
               <table className="ft acc-table">
                 <thead>
                   <tr>
-                    <th className="acc-c-name">Name</th>
-                    <th className="acc-c-admin">Administrator</th>
-                    <th className="acc-c-sign">Sign-in</th>
-                    <th>Machines</th>
-                    <th className="acc-c-num">Sessions</th>
-                    <th className="acc-c-act"><span className="visually-hidden">Actions</span></th>
+                    <th className="acc-c-name">{t("acc.colName")}</th>
+                    <th className="acc-c-admin">{t("acc.colAdmin")}</th>
+                    <th className="acc-c-sign">{t("acc.colSignIn")}</th>
+                    <th>{t("acc.colMachines")}</th>
+                    <th className="acc-c-num">{t("acc.colSessions")}</th>
+                    <th className="acc-c-act"><span className="visually-hidden">{t("acc.colActions")}</span></th>
                   </tr>
                 </thead>
                 <tbody>
                   {data?.accounts.map((a) => (
                     <tr key={a.name}>
-                      <td className="acc-c-name"><bdi>{a.name}</bdi>{self(a.name) && <span className="pill">You</span>}</td>
-                      <td>{a.admin ? "Yes" : "No"}</td>
+                      <td className="acc-c-name"><bdi>{a.name}</bdi>{self(a.name) && <span className="pill">{t("acc.you")}</span>}</td>
+                      <td>{a.admin ? t("acc.yes") : t("acc.no")}</td>
                       <td>
-                        {a.hasPassword || a.keys.length > 0 || anyLinkCounts(a.tailnet.map((l) => l.subject), data.overview.tailscale) ? "Can sign in" : "Cannot sign in"}
+                        {a.hasPassword || a.keys.length > 0 || anyLinkCounts(a.tailnet.map((l) => l.subject), data.overview.tailscale) ? t("acc.canSignIn") : t("acc.cannotSignIn")}
                         {a.tailnet.length > 0 && <span className="pill">Tailscale</span>}
                       </td>
                       <td className="acc-c-nodes">
                         {Object.keys(a.nodes).length === 0 ? (
-                          <span className="muted">None</span>
+                          <span className="muted">{t("acc.none")}</span>
                         ) : (
                           Object.keys(a.nodes).map((n, i) => (
                             <span key={n}>{i > 0 && ", "}<bdi>{n}</bdi></span>
@@ -223,17 +225,17 @@ export function AccountsView({ account, onClose, onViewAs }: { account: Account;
                       <td className="acc-c-act">
                         <span className="acc-acts">
                           {onViewAs && !self(a.name) && (
-                            <button type="button" aria-label={`View as ${a.name}`} onClick={() => onViewAs({ kind: "virt", name: a.name })}><Ic.Eye aria-hidden="true" /> View as</button>
+                            <button type="button" aria-label={t("acc.viewAsAria", { name: a.name })} onClick={() => onViewAs({ kind: "virt", name: a.name })}><Ic.Eye aria-hidden="true" /> {t("acc.viewAs")}</button>
                           )}
-                          <button type="button" aria-label={`Edit ${a.name}`} onClick={() => (setStatus(""), setEditing({ v: a }))}><Ic.Pencil aria-hidden="true" /> Edit</button>
-                          <button type="button" className="danger" aria-label={`Delete ${a.name}`} onClick={() => (setStatus(""), setDeleting(a))}><Ic.Trash2 aria-hidden="true" /> Delete</button>
+                          <button type="button" aria-label={t("acc.editAria", { name: a.name })} onClick={() => (setStatus(""), setEditing({ v: a }))}><Ic.Pencil aria-hidden="true" /> {t("acc.edit")}</button>
+                          <button type="button" className="danger" aria-label={t("acc.deleteAria", { name: a.name })} onClick={() => (setStatus(""), setDeleting(a))}><Ic.Trash2 aria-hidden="true" /> {t("common.delete")}</button>
                         </span>
                       </td>
                     </tr>
                   ))}
                   {data && data.accounts.length === 0 && (
                     <tr>
-                      <td colSpan={6} className="muted vault-empty">No virtual accounts.</td>
+                      <td colSpan={6} className="muted vault-empty">{t("acc.empty")}</td>
                     </tr>
                   )}
                 </tbody>
@@ -251,7 +253,7 @@ export function AccountsView({ account, onClose, onViewAs }: { account: Account;
             setForgetting(false);
             // the notice goes at once; focus goes to the list's heading, since the button that opened the confirm is gone
             setData((d) => d && { ...d, overview: { ...d.overview, unownedPasswords: 0 } });
-            setStatus(`${n} saved ${n === 1 ? "password" : "passwords"} forgotten.`);
+            setStatus(n === 1 ? t("acc.forgottenOne") : t("acc.forgottenMany", { count: n }));
             requestAnimationFrame(() => listHeading.current?.focus({ preventScroll: true }));
             load();
           }}
@@ -264,7 +266,7 @@ export function AccountsView({ account, onClose, onViewAs }: { account: Account;
           onClose={() => setDeleting(null)}
           onDeleted={() => {
             setDeleting(null);
-            setStatus(`Account ${deleting.name} deleted.`);
+            setStatus(t("acc.deletedStatus", { name: deleting.name }));
             load();
           }}
         />
@@ -275,6 +277,7 @@ export function AccountsView({ account, onClose, onViewAs }: { account: Account;
 
 /** Asks before deleting an account, and deletes it. A delete can take some seconds: the button shows it and cannot be pressed twice. */
 function DeleteAccount({ v, self, onClose, onDeleted }: { v: AccountView; self: boolean; onClose: () => void; onDeleted: () => void }) {
+  const { t } = useI18n();
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const sending = useRef(false);
@@ -297,15 +300,15 @@ function DeleteAccount({ v, self, onClose, onDeleted }: { v: AccountView; self: 
     }
   };
   return (
-    <Modal title="Delete account" onClose={() => !busy && onClose()} describedBy={msgId}>
+    <Modal title={t("acc.deleteTitle")} onClose={() => !busy && onClose()} describedBy={msgId}>
       <p id={msgId} className="pad0">
-        Delete the account <bdi>{v.name}</bdi>? Its sessions and jobs end, and its saved passwords are forgotten.{self ? " This is your own account: this page signs out." : ""}
+        {t("acc.deleteConfirm", { name: v.name })}{self ? t("acc.deleteConfirmSelf") : ""}
       </p>
       <Message kind="error">{err}</Message>
       <div className="modal-actions">
-        <button type="button" autoFocus disabled={busy} onClick={onClose}><Ic.X aria-hidden="true" /> Cancel</button>
+        <button type="button" autoFocus disabled={busy} onClick={onClose}><Ic.X aria-hidden="true" /> {t("common.cancel")}</button>
         <button type="submit" className="danger" disabled={busy} aria-busy={busy || undefined} onClick={() => void go()}>
-          <Ic.Trash2 aria-hidden="true" /> {busy ? "Deleting…" : "Delete"}
+          <Ic.Trash2 aria-hidden="true" /> {busy ? t("acc.deleting") : t("common.delete")}
         </button>
       </div>
     </Modal>
@@ -314,6 +317,7 @@ function DeleteAccount({ v, self, onClose, onDeleted }: { v: AccountView; self: 
 
 /** Asks before forgetting the passwords saved while sign-in was off (nobody can use them now), and forgets them. */
 function ForgetPasswords({ count, onClose, onForgotten }: { count: number; onClose: () => void; onForgotten: (removed: number) => void }) {
+  const { t } = useI18n();
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const sending = useRef(false);
@@ -332,8 +336,8 @@ function ForgetPasswords({ count, onClose, onForgotten }: { count: number; onClo
     }
   };
   return (
-    <ConfirmDialog title="Forget saved passwords" confirm="Forget them" busy={busy} error={err} onClose={onClose} onConfirm={() => void go()}>
-      Forget {count === 1 ? "the 1 saved password" : `the ${count} saved passwords`} from before sign-in was on? Nobody can use {count === 1 ? "it" : "them"} now, and this cannot be undone.
+    <ConfirmDialog title={t("acc.forgetTitle")} confirm={t("acc.forgetThem")} busy={busy} error={err} onClose={onClose} onConfirm={() => void go()}>
+      {count === 1 ? t("acc.forgetConfirmOne") : t("acc.forgetConfirmMany", { count })}
     </ConfirmDialog>
   );
 }

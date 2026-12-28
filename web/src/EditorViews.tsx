@@ -10,6 +10,7 @@ import { selectAllGoesToEditor, selectAllInEditor } from "./editorKeys";
 import { languageForPath, modelUri, monacoTheme } from "./monacoSetup";
 import { clearDraft, detectEol, eolNotice, getDraft, joinBom, splitBom, syncDraft, type EolInfo, type EolName } from "./editDrafts";
 import { ArrowLeftRight } from "lucide-react";
+import { useI18n } from "./i18n";
 import * as Ic from "lucide-react";
 
 export interface FileRef {
@@ -35,11 +36,12 @@ export const OPTS: MonacoEditor.IStandaloneEditorConstructionOptions = {
  * (the same as Ctrl+M), and Monaco announces the new mode itself, so the button carries no pressed state that could go stale.
  */
 function TabFocusToggle({ editor }: { editor: () => MonacoEditor.ICodeEditor | null | undefined }) {
+  const { t } = useI18n();
   return (
-    <Tip label="Toggle whether Tab moves focus out of the editor" shortcut="Ctrl+M">
+    <Tip label={t("ed.tabFocusTip")} shortcut="Ctrl+M">
       <button
         type="button"
-        aria-label="Toggle Tab key moves focus"
+        aria-label={t("ed.tabFocusAria")}
         onClick={() => {
           const e = editor();
           if (!e) return;
@@ -47,7 +49,7 @@ function TabFocusToggle({ editor }: { editor: () => MonacoEditor.ICodeEditor | n
           e.trigger("toolbar", "editor.action.toggleTabFocusMode", null);
         }}
       >
-        <Ic.ArrowRightToLine /><span className="ed-lbl"> Tab key</span>
+        <Ic.ArrowRightToLine /><span className="ed-lbl"> {t("ed.tabKey")}</span>
       </button>
     </Tip>
   );
@@ -102,17 +104,19 @@ function EolNotice({ text }: { text: string }) {
 }
 
 function Conflict({ onOverwrite, onReload }: { onOverwrite: () => void; onReload: () => void }) {
+  const { t } = useI18n();
   return (
     <Message kind="error">
-      <span>This file changed on disk since you opened it.</span>
-      <button onClick={onOverwrite}><Ic.Replace /> Overwrite</button>
-      <button onClick={onReload}><Ic.RotateCw /> Discard my edits and reload</button>
+      <span>{t("ed.conflictMsg")}</span>
+      <button onClick={onOverwrite}><Ic.Replace /> {t("ed.overwrite")}</button>
+      <button onClick={onReload}><Ic.RotateCw /> {t("ed.discardAndReload")}</button>
     </Message>
   );
 }
 
 /** Single-file editor with dirty indicator, Ctrl+S and conflict handling. */
 export function TextEditor({ file, onClose, onStatus, inline = false, extra }: { file: FileRef; onClose: () => void; onStatus: (m: string) => void; inline?: boolean; extra?: React.ReactNode }) {
+  const { t } = useI18n();
   const { node, path } = file;
   const [loaded, setLoaded] = useState<TextFile | null>(null);
   const [text, setText] = useState("");
@@ -155,7 +159,7 @@ export function TextEditor({ file, onClose, onStatus, inline = false, extra }: {
             setEditorValue(kept.text);
             // typed against an older version than the one on disk now: saving needs the usual overwrite decision
             if (kept.etag !== f.etag) setConflict(f.etag);
-            onStatusRef.current(`Restored unsaved changes to ${base(path)}`);
+            onStatusRef.current(t("ed.restoredUnsaved", { name: base(path) }));
           } else {
             setText(body);
             setEditorValue(body);
@@ -183,7 +187,7 @@ export function TextEditor({ file, onClose, onStatus, inline = false, extra }: {
         setEol(null);
         setConflict(null);
         setErr("");
-        onStatus(`Saved ${base(path)}`);
+        onStatus(t("ed.saved", { name: base(path) }));
       } catch (e) {
         if (e instanceof ConflictError) setConflict(e.etag);
         else setErr((e as Error).message);
@@ -196,7 +200,7 @@ export function TextEditor({ file, onClose, onStatus, inline = false, extra }: {
   useCtrlS(() => void save());
 
   const close = () => {
-    if (dirty && !confirm("Discard unsaved changes?")) return;
+    if (dirty && !confirm(t("ed.discardConfirm"))) return;
     clearDraft(node, path);
     onClose();
   };
@@ -205,7 +209,7 @@ export function TextEditor({ file, onClose, onStatus, inline = false, extra }: {
     <div
       className={"ed" + (inline ? " inline" : "")}
       role="dialog"
-      aria-label={`Editing ${base(path)}`}
+      aria-label={t("ed.editingAria", { name: base(path) })}
       onKeyDown={(e) => {
         // Focus on a toolbar button must not turn Ctrl/Cmd+A into "select the whole page" or a file-list action.
         if (selectAllGoesToEditor(e, e.target as Element) && selectAllInEditor(editorRef.current)) {
@@ -214,17 +218,17 @@ export function TextEditor({ file, onClose, onStatus, inline = false, extra }: {
         }
       }}
     >
-      <div className="ed-head" role="group" aria-label="Editor toolbar">
+      <div className="ed-head" role="group" aria-label={t("ed.toolbarAria")}>
         <b>
-          {dirty && <Tip label="Unsaved changes"><span className="dirty-dot" role="img" aria-label="Unsaved changes" /></Tip>}
+          {dirty && <Tip label={t("ed.unsavedChanges")}><span className="dirty-dot" role="img" aria-label={t("ed.unsavedChanges")} /></Tip>}
           <Tip label={`${node}:${path}`}><span>{base(path)}</span></Tip>
         </b>
         <span className="muted">{node}:{path}{loaded ? ` · ${fmtSize(loaded.size)}` : ""}</span>
         <span className="ed-spacer" />
-        <Tip label="Select all" shortcut="Ctrl+A"><button type="button" className="ed-selall" aria-label="Select all" disabled={!loaded} onClick={() => selectAllInEditor(editorRef.current)}><Ic.TextSelect /><span className="ed-lbl"> Select all</span></button></Tip>
+        <Tip label={t("ed.selectAll")} shortcut="Ctrl+A"><button type="button" className="ed-selall" aria-label={t("ed.selectAll")} disabled={!loaded} onClick={() => selectAllInEditor(editorRef.current)}><Ic.TextSelect /><span className="ed-lbl"> {t("ed.selectAll")}</span></button></Tip>
         <TabFocusToggle editor={() => editorRef.current} />
-        <Tip label="Save" shortcut="Ctrl+S"><button aria-label="Save" onClick={() => void save()} disabled={!dirty || saving}><Ic.Save /><span className="ed-lbl"> {saving ? "Saving..." : "Save"}</span></button></Tip>
-        <Tip label="Close"><button aria-label="Close" onClick={close}><Ic.X /><span className="ed-lbl"> Close</span></button></Tip>
+        <Tip label={t("common.save")} shortcut="Ctrl+S"><button aria-label={t("common.save")} onClick={() => void save()} disabled={!dirty || saving}><Ic.Save /><span className="ed-lbl"> {saving ? t("ed.saving") : t("common.save")}</span></button></Tip>
+        <Tip label={t("common.close")}><button aria-label={t("common.close")} onClick={close}><Ic.X /><span className="ed-lbl"> {t("common.close")}</span></button></Tip>
         {extra}
       </div>
       {conflict !== null && <Conflict onOverwrite={() => void save(true)} onReload={() => load(true)} />}
@@ -238,17 +242,17 @@ export function TextEditor({ file, onClose, onStatus, inline = false, extra }: {
             language={languageForPath(path)}
             value={editorValue}
             theme={theme}
-            options={OPTS}
+            options={{ ...OPTS, ariaLabel: t("ed.ariaLabel") }}
             onChange={(v) => setText(v ?? "")}
             onMount={(e) => {
               editorRef.current = e;
               setModelEol(eolOf(e.getModel()));
               e.focus();
             }}
-            loading={<div className="pad muted">Loading editor...</div>}
+            loading={<div className="pad muted">{t("ed.loadingEditor")}</div>}
           />
         )}
-        {!loaded && !err && <div className="pad muted">Loading...</div>}
+        {!loaded && !err && <div className="pad muted">{t("common.loading")}</div>}
       </div>
     </div>
   );
@@ -286,6 +290,7 @@ function OverlayFocus({ root }: { root: React.RefObject<HTMLDivElement | null> }
 /** Two-file diff: left is read-only, right is editable and saveable. */
 /** `overlay` places the diff over the panel area (inside <main>) instead of the whole page. */
 export function DiffViewer({ left, right, onClose, onStatus, overlay, inPane = false, extra }: { left: FileRef; right: FileRef; onClose: () => void; onStatus: (m: string) => void; overlay?: boolean; inPane?: boolean; extra?: React.ReactNode }) {
+  const { t } = useI18n();
   const [l, setL] = useState<TextFile | null>(null);
   const [r, setR] = useState<TextFile | null>(null);
   const [rText, setRText] = useState("");
@@ -348,7 +353,7 @@ export function DiffViewer({ left, right, onClose, onStatus, overlay, inPane = f
           if (model) setModelEol(eolOf(model));
           if (kept) {
             if (kept.etag !== b.etag) setConflict(b.etag);
-            onStatusRef.current(`Restored unsaved changes to ${base(right.path)}`);
+            onStatusRef.current(t("ed.restoredUnsaved", { name: base(right.path) }));
           }
         })
         .catch((e: Error) => setErr(e.message));
@@ -372,7 +377,7 @@ export function DiffViewer({ left, right, onClose, onStatus, overlay, inPane = f
         setEol(null);
         setConflict(null);
         setErr("");
-        onStatus(`Saved ${base(right.path)}`);
+        onStatus(t("ed.saved", { name: base(right.path) }));
       } catch (e) {
         if (e instanceof ConflictError) setConflict(e.etag);
         else setErr((e as Error).message);
@@ -385,7 +390,7 @@ export function DiffViewer({ left, right, onClose, onStatus, overlay, inPane = f
   useCtrlS(() => void save());
 
   const close = () => {
-    if (dirty && !confirm("Discard unsaved changes?")) return;
+    if (dirty && !confirm(t("ed.discardConfirm"))) return;
     clearDraft(rKey.current.node, rKey.current.path);
     onClose();
   };
@@ -398,7 +403,7 @@ export function DiffViewer({ left, right, onClose, onStatus, overlay, inPane = f
       className={"ed" + (overlay ? " over" : "") + (inPane ? " in-pane" : "")}
       // The page-level diff covers the panels, so it is a modal dialog: Tab stays in it, Escape closes it, focus returns to where it was.
       {...(overlay ? { role: "dialog", "aria-modal": true, tabIndex: -1 } : { role: "region" })}
-      aria-label="File diff"
+      aria-label={t("ed.fileDiffAria")}
       onKeyDown={(e) => {
         if (overlay && e.key === "Escape" && !e.defaultPrevented) {
           e.stopPropagation();
@@ -407,25 +412,25 @@ export function DiffViewer({ left, right, onClose, onStatus, overlay, inPane = f
       }}
     >
       {overlay && <OverlayFocus root={root} />}
-      <div className="ed-head" role="group" aria-label="Diff toolbar">
-        <b>Diff</b>
-        <Tip label={`${left.rev ? left.rev + " of " : ""}${left.node}:${left.path}`}><span className="muted ed-pair">{left.rev ? `${left.rev}:` : ""}{left.node}:{left.path}</span></Tip>
+      <div className="ed-head" role="group" aria-label={t("ed.diffToolbarAria")}>
+        <b>{t("ed.diffTitle")}</b>
+        <Tip label={left.rev ? t("ed.revOf", { rev: left.rev, node: left.node, path: left.path }) : `${left.node}:${left.path}`}><span className="muted ed-pair">{left.rev ? `${left.rev}:` : ""}{left.node}:{left.path}</span></Tip>
         <ArrowLeftRight className="muted" />
         <span className="muted ed-pair">
-          {dirty && <Tip label="Unsaved changes"><span className="dirty-dot" role="img" aria-label="Unsaved changes" /></Tip>}
+          {dirty && <Tip label={t("ed.unsavedChanges")}><span className="dirty-dot" role="img" aria-label={t("ed.unsavedChanges")} /></Tip>}
           {right.node}:{right.path}
         </span>
-        {same && <span className="pill">identical</span>}
-        {left.rev && (l as { absent?: boolean } | null)?.absent && <span className="pill">not in {left.rev}</span>}
+        {same && <span className="pill">{t("ed.identical")}</span>}
+        {left.rev && (l as { absent?: boolean } | null)?.absent && <span className="pill">{t("ed.notInRev", { rev: left.rev })}</span>}
         <span className="ed-spacer" />
         <TabFocusToggle editor={() => ed.current?.getModifiedEditor()} />
-        <Tip label="Toggle side-by-side / inline">
+        <Tip label={t("ed.toggleDiffLayout")}>
           <button onClick={() => setInline((v) => !v)} aria-pressed={inline}>
-            {inline ? <Ic.Columns2 /> : <Ic.Rows2 />} {inline ? "Side by side" : "Inline"}
+            {inline ? <Ic.Columns2 /> : <Ic.Rows2 />} {inline ? t("ed.sideBySide") : t("ed.inline")}
           </button>
         </Tip>
-        <Tip label="Save right side" shortcut="Ctrl+S"><button aria-label="Save" onClick={() => void save()} disabled={!dirty || saving}><Ic.Save /> {saving ? "Saving..." : "Save right"}</button></Tip>
-        <Tip label="Close"><button aria-label="Close" onClick={close}><Ic.X /><span className="ed-lbl"> Close</span></button></Tip>
+        <Tip label={t("ed.saveRightTip")} shortcut="Ctrl+S"><button aria-label={t("common.save")} onClick={() => void save()} disabled={!dirty || saving}><Ic.Save /> {saving ? t("ed.saving") : t("ed.saveRight")}</button></Tip>
+        <Tip label={t("common.close")}><button aria-label={t("common.close")} onClick={close}><Ic.X /><span className="ed-lbl"> {t("common.close")}</span></button></Tip>
         {extra}
       </div>
       {conflict !== null && <Conflict onOverwrite={() => void save(true)} onReload={() => load(true)} />}
@@ -443,7 +448,7 @@ export function DiffViewer({ left, right, onClose, onStatus, overlay, inPane = f
             original={l.content}
             modified={modValue}
             theme={theme}
-            options={{ ...OPTS, renderSideBySide: !inline, originalEditable: false, readOnly: false, useInlineViewWhenSpaceIsLimited: false }}
+            options={{ ...OPTS, ariaLabel: t("ed.ariaLabel"), renderSideBySide: !inline, originalEditable: false, readOnly: false, useInlineViewWhenSpaceIsLimited: false }}
             onMount={(e) => {
               ed.current = e;
              
@@ -454,10 +459,10 @@ export function DiffViewer({ left, right, onClose, onStatus, overlay, inPane = f
                 setModelEol(eolOf(e.getModifiedEditor().getModel()));
               });
             }}
-            loading={<div className="pad muted">Loading editor...</div>}
+            loading={<div className="pad muted">{t("ed.loadingEditor")}</div>}
           />
         )}
-        {!(l && r) && !err && <div className="pad muted">Loading...</div>}
+        {!(l && r) && !err && <div className="pad muted">{t("common.loading")}</div>}
       </div>
     </div>
   );

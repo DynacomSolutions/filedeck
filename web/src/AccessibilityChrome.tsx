@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 
 import { brand } from "./brand";
+import { t, useT } from "./i18n";
 
 function isVisibleDialog(dialog: HTMLElement): boolean {
   if (dialog.closest("[hidden], [aria-hidden='true']")) return false;
@@ -16,7 +17,7 @@ function dialogName(dialog: HTMLElement): string {
     const text = labelledBy.split(/\s+/).map((id) => document.getElementById(id)?.textContent?.trim()).filter(Boolean).join(" ");
     if (text) return text;
   }
-  return dialog.querySelector("h1, h2, h3, [role='heading']")?.textContent?.trim() ?? "Dialog";
+  return dialog.querySelector("h1, h2, h3, [role='heading']")?.textContent?.trim() ?? t("a11y.dialog");
 }
 
 function pageTitle() {
@@ -34,8 +35,8 @@ function pageTitle() {
   const activePanel = document.querySelector<HTMLElement>(".fp.active");
   const viewTitle = activePanel?.getAttribute("data-document-title");
   if (viewTitle) return `${viewTitle} · ${brand.title}`;
-  if (activePanel?.querySelector('[role="tab"][aria-selected="true"][id$="-health-tab"]')) return `Node health · ${brand.title}`;
-  if (document.querySelector('main[aria-label="Disks workspace"]')) return `Disks · ${brand.title}`;
+  if (activePanel?.querySelector('[role="tab"][aria-selected="true"][id$="-health-tab"]')) return `${t("a11y.nodeHealth")} · ${brand.title}`;
+  if (document.querySelector(`main[aria-label="${t("app.disksWorkspace")}"]`)) return `${t("app.disks")} · ${brand.title}`;
 
   const focusedList = document.activeElement?.closest<HTMLElement>(".fp-scroll[aria-label]");
   const activeList = document.querySelector<HTMLElement>(".fp.active .fp-scroll[aria-label]");
@@ -47,11 +48,12 @@ function pageTitle() {
   const location: [string, string] | null = separator < 0 ? null : [locationText.slice(0, separator), locationText.slice(separator + 4)];
   if (location) return `${location[0]} · ${location[1]} · ${brand.title}`;
 
-  return `Files · ${brand.title}`;
+  return `${t("app.files")} · ${brand.title}`;
 }
 
 /** Adds a skip target and keeps the browser title useful as panels and dialogs change. */
 export function AccessibilityChrome() {
+  const tr = useT();
   useEffect(() => {
     const main = document.querySelector<HTMLElement>("main");
     if (main) {
@@ -71,7 +73,7 @@ export function AccessibilityChrome() {
       observer.disconnect();
       document.removeEventListener("focusin", updateTitle);
     };
-  }, []);
+  }, [tr]);
 
-  return <a className="skip-navigation" data-nav href="#filedeck-main">Skip to file panels</a>;
+  return <a className="skip-navigation" data-nav href="#filedeck-main">{tr("a11y.skipToPanels")}</a>;
 }

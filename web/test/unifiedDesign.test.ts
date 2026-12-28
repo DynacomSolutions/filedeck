@@ -67,10 +67,13 @@ test("I07: PasswordInput names the specific PDF, archive, or network source on i
   assert.match(css, /\.ad-pw\{[^}]*flex-direction:column/);
 });
 
+import { enGB } from "../src/i18n/en-GB.ts";
+
 test("I08: wording and units align across GitUi, ErrorBoundary, and ArchiveDialog", () => {
   const gitUi = readSrc("GitUi.tsx");
   assert.doesNotMatch(gitUi, /Branch comparison/);
-  assert.match(gitUi, /aria-label="Branch diff"/);
+  assert.equal(enGB["git.branchDiff"], "Branch diff");
+  assert.match(gitUi, /aria-label=\{t\("git\.branchDiff"\)\}/);
 
   const boundary = new ErrorBoundary({ what: "FileDeck", scope: "root", children: null });
   boundary.state = { error: new Error("boom"), failed: true };
@@ -81,7 +84,8 @@ test("I08: wording and units align across GitUi, ErrorBoundary, and ArchiveDialo
   const archiveDialog = readSrc("ArchiveDialog.tsx");
   assert.match(archiveDialog, /u: "MiB"/);
   assert.match(archiveDialog, /u: "GiB"/);
-  assert.match(archiveDialog, /64 KiB/);
+  assert.match(enGB["arc.volTooSmall"], /64 KiB/);
+  assert.match(archiveDialog, /t\("arc\.volTooSmall"\)/);
 });
 
 test("I09: view toolbars keep 44px targets and 4px inset hover/active fills", () => {
@@ -102,11 +106,15 @@ test("I10 & I11: phone compare wraps full file names and Save preset requires a 
 test("I12: disk display badges use OK, Low space, Critical, and No history without hardcoding thresholds", () => {
   const panel = readSrc("DisksPanel.tsx");
   const statusDisk = readSrc("StatusDisk.tsx");
-  assert.match(panel, /green:\s*\{\s*label:\s*"OK"/);
-  assert.match(panel, /amber:\s*\{\s*label:\s*"Low space"/);
-  assert.match(panel, /red:\s*\{\s*label:\s*"Critical"/);
-  assert.match(panel, /"no data":\s*\{\s*label:\s*"No history"/);
-  assert.match(statusDisk, /reserve:\s*"Low space"/);
+  assert.equal(enGB["disk.stateOk"], "OK");
+  assert.equal(enGB["disk.stateLowSpace"], "Low space");
+  assert.equal(enGB["disk.stateCritical"], "Critical");
+  assert.equal(enGB["disk.stateNoHistory"], "No history");
+  assert.match(panel, /green:\s*\{\s*labelKey:\s*"disk\.stateOk"/);
+  assert.match(panel, /amber:\s*\{\s*labelKey:\s*"disk\.stateLowSpace"/);
+  assert.match(panel, /red:\s*\{\s*labelKey:\s*"disk\.stateCritical"/);
+  assert.match(panel, /"no data":\s*\{\s*labelKey:\s*"disk\.stateNoHistory"/);
+  assert.match(statusDisk, /reserve:\s*"disk\.stateLowSpace"/);
 });
 
 test("I13 & I14: web uses Invite a device and hides desktop-only settings", () => {
@@ -114,10 +122,12 @@ test("I13 & I14: web uses Invite a device and hides desktop-only settings", () =
   const sidebar = readSrc("SidebarTree.tsx");
   const settings = readSrc("SettingsView.tsx");
   const appSettings = readSrc("AppSettings.tsx");
-  assert.match(app, />Invite a device</);
-  assert.match(sidebar, /label:\s*"Invite a device"/);
+  assert.equal(enGB["app.inviteDevice"], "Invite a device");
+  assert.match(enGB["appSettings.install"], /Install/);
+  assert.match(app, /t\("app\.inviteDevice"\)/);
+  assert.match(sidebar, /label:\s*tr\("app\.inviteDevice"\)/);
   assert.doesNotMatch(settings + appSettings, /Share this device|Check for updates/i);
-  assert.match(appSettings, /Install/);
+  assert.match(appSettings, /t\("appSettings\.install"\)/);
 });
 
 test("I16: single-node disk tab is Live disks and fleet-wide view stays Disk pressure", () => {
@@ -128,8 +138,9 @@ test("I16: single-node disk tab is Live disks and fleet-wide view stays Disk pre
 
 test("I17: phone Settings uses a single top Settings section dropdown", () => {
   const settings = readSrc("SettingsView.tsx");
+  assert.equal(enGB["settings.section"], "Settings section");
   assert.match(settings, /className="set-phone-nav"/);
-  assert.match(settings, /label="Settings section"/);
+  assert.match(settings, /label=\{t\("settings\.section"\)\}/);
   assert.match(settings, /const show = \(id: SettingsSectionId\) => !phone \|\| section === id/);
 });
 

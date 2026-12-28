@@ -18,12 +18,12 @@ export const readOnlyText = (n: Pick<NodeInfo, "kind" | "type"> | undefined) => 
  * Menu entries (by label) that write into a read-only node or remove from it: Cut, Move, Paste, Rename, Duplicate, Compress, Extract, Edit,
  * Trash, Delete, New and Upload. Copy, Copy to folder, Copy to..., Download, Preview, paths, bookmarks and Properties stay: a copy only reads.
  */
-const CHANGING = /^(Cut|Move to folder|Move to|Paste|Rename|Duplicate|Compress|Extract|Edit|Edit in the editor|Edit link target|Move to trash|Trash|Delete permanently|Delete|New file|New folder|New symbolic link|New|Upload|Upload files|Upload folder|Upload a folder|Open trash)\b/;
+const CHANGING = /^(Cut|Move to folder|Move to|Paste|Rename|Duplicate|Compress|Extract|Edit|Edit in the editor|Edit link target|Move to trash|Trash|Delete permanently|Delete|New file|New folder|New symbolic link|New|Upload|Upload files|Upload folder|Upload a folder|Open trash)\b|^(ตัด|ย้ายไปยังโฟลเดอร์|ย้ายไปยัง|วาง|เปลี่ยนชื่อ|ทำสำเนา|บีบอัด|แตกไฟล์|แก้ไข|ย้ายไปถังขยะ|ถังขยะ|ลบถาวร|ลบ|สร้างไฟล์|ไฟล์ใหม่|สร้างโฟลเดอร์|โฟลเดอร์ใหม่|ลิงก์สัญลักษณ์ใหม่|สร้างใหม่|อัปโหลด|เปิดถังขยะ)/;
 
 /** The menu without the entries that change things; separators that end up first, last or doubled go too. */
 export function withoutChanges(items: MenuItem[], frozen: boolean): MenuItem[] {
   if (!frozen) return items;
-  const kept = items.filter((i) => i === "sep" || !CHANGING.test(i.label));
+  const kept = items.filter((i) => i === "sep" || (!i.mutates && !CHANGING.test(i.label)));
   const out: MenuItem[] = [];
   for (const i of kept) {
     if (i === "sep" && (out.length === 0 || out[out.length - 1] === "sep")) continue;

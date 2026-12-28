@@ -3,6 +3,8 @@ import { lazy, Suspense, useEffect, useId, useRef, useState } from "react";
 import { LogIn, ScanLine } from "lucide-react";
 import { brand } from "./brand";
 import { login, loginKey, loginTailscale, tailnet, tailscaleHandoffStartUrl, type Tailnet } from "./auth";
+import { useT } from "./i18n";
+import { LanguageSwitcher } from "./LanguageSwitcher";
 import { ProofFields, useProofFields } from "./ProofFields";
 import "./archive.css";
 import { connectionPanelFromPath, splitConnectionPath } from "./connectionShare";
@@ -23,6 +25,7 @@ const ConnectionPanel = lazy(() => import("./ConnectionPanel").then((m) => ({ de
  * tailnet, so they are shown as text in <bdi>.
  */
 export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
+  const t = useT();
   const [add, setAdd] = useState(() => connectionPanelFromPath(location.pathname)?.kind === "add");
   const [name, setName] = useState("");
   const f = useProofFields<"name">();
@@ -32,9 +35,12 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
   const asId = useId();
 
   useEffect(() => {
-    document.title = `Sign in · ${brand.title}`;
+    document.title = t("signin.pageTitle", { title: brand.title });
+  }, [t]);
+
+  useEffect(() => {
     let live = true;
-    void tailnet().then((t) => live && setTn(t));
+    void tailnet().then((res) => live && setTn(res));
     return () => {
       live = false;
     };
@@ -54,7 +60,7 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
     e.preventDefault();
     if (f.busy) return;
     const n = name.trim();
-    if (!n) return (f.fail("Enter your name", "name"), nameRef.current?.focus());
+    if (!n) return (f.fail(t("signin.enterName"), "name"), nameRef.current?.focus());
     const ok = await f.run((p) => ("password" in p ? login(n, p.password) : loginKey(n, p.keyText, p.passphrase)).then(() => undefined));
     if (ok) onSignedIn();
   };
@@ -62,47 +68,50 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
   return (
     <main className="signin">
       <form className="modal signin-form" aria-labelledby={`${f.errId}-h`} onSubmit={(e) => void submit(e)} noValidate>
-        <h1 id={`${f.errId}-h`}>Sign in to {brand.title}</h1>
+        <div className="signin-head">
+          <h1 id={`${f.errId}-h`}>{t("signin.heading", { title: brand.title })}</h1>
+          <LanguageSwitcher compact />
+        </div>
         {tn === undefined ? (
           // the button's space, kept while the request is pending
           <div className="signin-tailnet-wrap signin-tailnet-pending" aria-hidden="true">
             <div className="signin-tailnet">
-              <button type="button" className="signin-tailnet-btn" tabIndex={-1} disabled><LogIn aria-hidden="true" /> Sign in with Tailscale</button>
+              <button type="button" className="signin-tailnet-btn" tabIndex={-1} disabled><LogIn aria-hidden="true" /> {t("signin.tailscale")}</button>
               <p className="signin-note">&nbsp;</p>
             </div>
             <p className="signin-or">&nbsp;</p>
           </div>
         ) : tn && "unavailable" in tn ? (
-          <p className="signin-note">Tailscale sign-in is not available now.</p>
+          <p className="signin-note">{t("signin.tailscale.unavailable")}</p>
         ) : tn && "handoffUrl" in tn ? (
           <div className="signin-tailnet-wrap">
             <div className="signin-tailnet">
               <button type="button" className="signin-tailnet-btn" aria-disabled={f.busy || undefined} onClick={() => void withTailscale()}>
-                <LogIn aria-hidden="true" /> Sign in with Tailscale
+                <LogIn aria-hidden="true" /> {t("signin.tailscale")}
               </button>
-              <p className="signin-note">Continues through your tailnet host.</p>
+              <p className="signin-note">{t("signin.tailscale.handoff")}</p>
             </div>
-            <p className="signin-or">or</p>
+            <p className="signin-or">{t("signin.or")}</p>
           </div>
         ) : tn ? (
           <div className="signin-tailnet-wrap">
             <div className="signin-tailnet">
               <button type="button" className="signin-tailnet-btn" aria-disabled={f.busy || undefined} aria-describedby={asId} onClick={() => void withTailscale()}>
-                <LogIn aria-hidden="true" /> {f.busy ? "Signing in..." : "Sign in with Tailscale"}
+                <LogIn aria-hidden="true" /> {f.busy ? t("signin.signingIn") : t("signin.tailscale")}
               </button>
               <p id={asId} className="signin-note signin-as"><TailnetAs t={tn} /></p>
             </div>
-            <p className="signin-or">or</p>
+            <p className="signin-or">{t("signin.or")}</p>
           </div>
         ) : null}
         <label>
-          Name
+          {t("signin.name")}
           <input ref={nameRef} autoFocus autoComplete="username" autoCapitalize="none" spellCheck={false} value={name} {...f.errProps("name")} onChange={(e) => (setName(e.target.value), f.clearErr())} />
         </label>
-        <ProofFields f={f} groupLabel="Sign in with" />
+        <ProofFields f={f} groupLabel={t("signin.with")} />
         <div className="modal-actions">
-          <button type="button" disabled={f.busy} onClick={() => setAdd(true)}><ScanLine aria-hidden="true" /> Add by <Abbreviation term="QR" /></button>
-          <button type="submit" disabled={f.busy}><LogIn aria-hidden="true" /> {f.busy ? "Signing in..." : "Sign in"}</button>
+          <button type="button" disabled={f.busy} onClick={() => setAdd(true)}><ScanLine aria-hidden="true" /> {t("signin.addByQr")} <Abbreviation term="QR" /></button>
+          <button type="submit" disabled={f.busy}><LogIn aria-hidden="true" /> {f.busy ? t("signin.signingIn") : t("signin.submit")}</button>
         </div>
       </form>
       {add && <Suspense fallback={null}><ConnectionPanel route={{ kind: "add" }}
@@ -112,19 +121,20 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
 }
 
 /** "as alice@github" (with the display name when it says more), or "as this device: tag:ci, tag:web" for a tagged device. */
-function TailnetAs({ t }: { t: Exclude<Tailnet, null | { unavailable: true } | { handoffUrl: string }> }) {
-  if (t.login !== undefined) {
-    const shown = t.displayName && t.displayName !== t.login ? t.displayName : undefined;
+function TailnetAs({ t: tn }: { t: Exclude<Tailnet, null | { unavailable: true } | { handoffUrl: string }> }) {
+  const t = useT();
+  if (tn.login !== undefined) {
+    const shown = tn.displayName && tn.displayName !== tn.login ? tn.displayName : undefined;
+    const userLabel = shown ? `${shown} (${tn.login})` : tn.login;
     return (
-      <>
-        as {shown ? <><bdi>{shown}</bdi> (<bdi>{t.login}</bdi>)</> : <bdi>{t.login}</bdi>}
-        {t.node !== undefined && <> on <bdi>{t.node}</bdi></>}
-      </>
+      <bdi>
+        {tn.node !== undefined ? t("signin.asUserOnNode", { user: userLabel, node: tn.node }) : t("signin.asUser", { user: userLabel })}
+      </bdi>
     );
   }
   return (
     <>
-      as this device{t.node !== undefined && <> (<bdi>{t.node}</bdi>)</>}: {(t.tags ?? []).map((g, i) => <span key={g}>{i > 0 && ", "}<bdi>{g}</bdi></span>)}
+      {tn.node !== undefined ? t("signin.asDeviceWithNode", { node: tn.node }) : t("signin.asDevice")}: {(tn.tags ?? []).map((g, i) => <span key={g}>{i > 0 && ", "}<bdi>{g}</bdi></span>)}
     </>
   );
 }

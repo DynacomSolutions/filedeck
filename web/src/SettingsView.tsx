@@ -5,30 +5,46 @@ import { PresentationSettings } from "./PresentationSettings";
 import { AppSettings } from "./AppSettings";
 import { PanelCloseButton } from "./PanelCloseButton";
 import { ThemeMenu } from "./ThemeMenu";
+import { LanguageSwitcher } from "./LanguageSwitcher";
 import { Dropdown } from "./Dropdown";
 import { TREE_FOLDS, UP_ROWS, setSettings, useSettings, type TreeFold, type UpRow } from "./settings";
+import { useT, type MessageKey } from "./i18n";
 import { usePhone } from "./viewport";
 import * as Ic from "lucide-react";
 import { useDialogFocus } from "./dialogFocus";
 
 const ICON: Record<UpRow, Ic.LucideIcon> = { dots: Ic.CornerLeftUp, up: Ic.ArrowUp, hidden: Ic.EyeOff };
 const FOLD_ICON: Record<TreeFold, Ic.LucideIcon> = { 0: Ic.ListTree, 2: Ic.Ellipsis, 3: Ic.Ellipsis, 4: Ic.Ellipsis, 5: Ic.Ellipsis };
+const UP_KEYS: Record<UpRow, { label: MessageKey; help: MessageKey }> = {
+  dots: { label: "settings.up.dots", help: "settings.up.dots.help" },
+  up: { label: "settings.up.up", help: "settings.up.up.help" },
+  hidden: { label: "settings.up.hidden", help: "settings.up.hidden.help" },
+};
+const FOLD_KEYS: Record<TreeFold, { label: MessageKey; help: MessageKey }> = {
+  0: { label: "settings.fold.0", help: "settings.fold.0.help" },
+  2: { label: "settings.fold.2", help: "settings.fold.2.help" },
+  3: { label: "settings.fold.3", help: "settings.fold.3.help" },
+  4: { label: "settings.fold.4", help: "settings.fold.4.help" },
+  5: { label: "settings.fold.5", help: "settings.fold.5.help" },
+};
 
-export type SettingsSectionId = "theme" | "up" | "fold" | "reading" | "disks" | "app" | "passwords";
+export type SettingsSectionId = "theme" | "language" | "up" | "fold" | "reading" | "disks" | "app" | "passwords";
 
-export const SETTINGS_SECTIONS: readonly { value: SettingsSectionId; label: string }[] = [
-  { value: "theme", label: "Theme" },
-  { value: "up", label: "Parent folder row" },
-  { value: "fold", label: "Sidebar folder paths" },
-  { value: "reading", label: "Reading" },
-  { value: "disks", label: "Disks and mounts" },
-  { value: "app", label: "App" },
-  { value: "passwords", label: "Saved passwords" },
+export const SETTINGS_SECTIONS: readonly { value: SettingsSectionId; label: string; labelKey: MessageKey }[] = [
+  { value: "theme", label: "Theme", labelKey: "settings.section.theme" },
+  { value: "language", label: "Language", labelKey: "settings.section.language" },
+  { value: "up", label: "Parent folder row", labelKey: "settings.section.up" },
+  { value: "fold", label: "Sidebar folder paths", labelKey: "settings.section.fold" },
+  { value: "reading", label: "Reading", labelKey: "settings.section.reading" },
+  { value: "disks", label: "Disks and mounts", labelKey: "settings.section.disks" },
+  { value: "app", label: "App", labelKey: "settings.section.app" },
+  { value: "passwords", label: "Saved passwords", labelKey: "settings.section.passwords" },
 ];
 
 /** Settings view (overlay like the trash browser). Choices are kept in this browser. */
 export function SettingsView({ onClose, onOpenDisks, theme }: { onClose: () => void; onOpenDisks: () => void; theme: React.ComponentProps<typeof ThemeMenu> }) {
   const s = useSettings();
+  const t = useT();
   const phone = usePhone();
   const [section, setSection] = useState<SettingsSectionId>("theme");
   const root = useRef<HTMLDivElement>(null);
@@ -39,7 +55,7 @@ export function SettingsView({ onClose, onOpenDisks, theme }: { onClose: () => v
       ref={root}
       className="ed settings over"
       role="dialog"
-      aria-label="Settings"
+      aria-label={t("settings.title")}
       tabIndex={-1}
       onKeyDown={(e) => {
         if (e.key !== "Escape") return;
@@ -48,45 +64,53 @@ export function SettingsView({ onClose, onOpenDisks, theme }: { onClose: () => v
         onClose();
       }}
     >
-      <div className="ed-head" role="group" aria-label="Toolbar">
+      <div className="ed-head" role="group" aria-label={t("common.toolbar")}>
         {phone ? (
           <div className="set-phone-nav">
-            <b>Settings</b>
+            <b>{t("settings.title")}</b>
             <Ic.ChevronRight className="set-phone-sep" size={14} aria-hidden="true" />
             <Dropdown
-              label="Settings section"
+              label={t("settings.section")}
               value={section}
               onChange={(v) => setSection(v as SettingsSectionId)}
-              options={SETTINGS_SECTIONS.map((sec) => ({ value: sec.value, label: sec.label }))}
+              options={SETTINGS_SECTIONS.map((sec) => ({ value: sec.value, label: t(sec.labelKey) }))}
               className="set-phone-dd"
             />
           </div>
         ) : (
-          <b>Settings</b>
+          <b>{t("settings.title")}</b>
         )}
         <span className="ed-spacer" />
         <GlossaryButton />
-        <PanelCloseButton label="Close Settings" shortcut="Esc" onClose={onClose} />
+        <PanelCloseButton label={t("settings.close")} shortcut="Esc" onClose={onClose} />
       </div>
       <div className="ed-body set-body">
         {show("theme") && (
           <section className="set-sec" aria-labelledby="set-theme">
-            <h2 id="set-theme">Theme</h2>
+            <h2 id="set-theme">{t("settings.section.theme")}</h2>
             <ThemeMenu {...theme} />
+          </section>
+        )}
+        {show("language") && (
+          <section className="set-sec" aria-labelledby="set-language">
+            <h2 id="set-language">{t("settings.section.language")}</h2>
+            <p className="muted">{t("lang.help")}</p>
+            <LanguageSwitcher />
           </section>
         )}
         {show("up") && (
           <section className="set-sec" aria-labelledby="set-up">
-            <h2 id="set-up">Parent folder row</h2>
-            <p className="muted">The row at the top of a folder listing that goes up one level. It stays visible while a folder loads, in the grid and in compare mode.</p>
+            <h2 id="set-up">{t("settings.section.up")}</h2>
+            <p className="muted">{t("settings.up.help")}</p>
             <div className="set-opts" role="radiogroup" aria-labelledby="set-up">
               {UP_ROWS.map((o) => {
                 const Icon = ICON[o.value];
+                const k = UP_KEYS[o.value];
                 return (
                   <label key={o.value} className={"set-opt" + (s.upRow === o.value ? " on" : "")}>
                     <input type="radio" name="upRow" value={o.value} checked={s.upRow === o.value} onChange={() => setSettings({ upRow: o.value })} />
                     <Icon aria-hidden="true" />
-                    <span><b>{o.label}</b><span className="muted">{o.help}</span></span>
+                    <span><b>{t(k.label)}</b><span className="muted">{t(k.help)}</span></span>
                   </label>
                 );
               })}
@@ -95,16 +119,17 @@ export function SettingsView({ onClose, onOpenDisks, theme }: { onClose: () => v
         )}
         {show("fold") && (
           <section className="set-sec" aria-labelledby="set-fold">
-            <h2 id="set-fold">Sidebar folder paths</h2>
-            <p className="muted">Long paths in the sidebar collapse their middle folders into a "..." row.</p>
+            <h2 id="set-fold">{t("settings.section.fold")}</h2>
+            <p className="muted">{t("settings.fold.help")}</p>
             <div className="set-opts" role="radiogroup" aria-labelledby="set-fold">
               {TREE_FOLDS.map((o) => {
                 const Icon = FOLD_ICON[o.value];
+                const k = FOLD_KEYS[o.value];
                 return (
                   <label key={o.value} className={"set-opt" + (s.treeFold === o.value ? " on" : "")}>
                     <input type="radio" name="treeFold" value={o.value} checked={s.treeFold === o.value} onChange={() => setSettings({ treeFold: o.value })} />
                     <Icon aria-hidden="true" />
-                    <span><b>{o.label}</b><span className="muted">{o.help}</span></span>
+                    <span><b>{t(k.label)}</b><span className="muted">{t(k.help)}</span></span>
                   </label>
                 );
               })}
@@ -114,9 +139,9 @@ export function SettingsView({ onClose, onOpenDisks, theme }: { onClose: () => v
         {show("reading") && <PresentationSettings />}
         {show("disks") && (
           <section className="set-sec phone-only set-disks" aria-labelledby="set-disks">
-            <h2 id="set-disks">Disks and mounts</h2>
-            <p className="muted">Shows the disks and mounts of each machine, with their free space.</p>
-            <button type="button" className="set-disks-btn" onClick={onOpenDisks}><Ic.HardDrive aria-hidden="true" /> Open Disks</button>
+            <h2 id="set-disks">{t("settings.section.disks")}</h2>
+            <p className="muted">{t("settings.disks.help")}</p>
+            <button type="button" className="set-disks-btn" onClick={onOpenDisks}><Ic.HardDrive aria-hidden="true" /> {t("settings.disks.open")}</button>
           </section>
         )}
         {show("app") && <AppSettings />}

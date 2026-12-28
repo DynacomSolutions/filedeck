@@ -51,12 +51,17 @@ test("address edit target keeps its 44px minimum when breadcrumbs shrink", () =>
   assert.match(styles, /\.addr-fill\{[^}]*flex:1 1 44px;min-width:44px/);
 });
 
+import { enGB } from "../src/i18n/en-GB.ts";
+
 test("the panel header keeps its navigation and address targets", () => {
-  for (const label of ["Back", "Forward", "Up one folder"]) {
-    assert.ok(filePanel.includes(`aria-label="${label}"`), `${label} remains rendered at narrow widths`);
+  for (const [key, label] of [["common.back", "Back"], ["common.forward", "Forward"], ["fp.upOneFolder", "Up one folder"]] as const) {
+    assert.equal(enGB[key], label);
+    assert.ok(filePanel.includes(`aria-label={t("${key}")}`), `${label} remains rendered at narrow widths`);
   }
-  assert.ok(filePanel.includes('label: "Split right"'), "Split right remains rendered at narrow widths");
-  assert.ok(addressBar.includes('aria-label="Recent locations"'), "Recent locations remains rendered at narrow widths");
+  assert.equal(enGB["fp.splitRight"], "Split right");
+  assert.ok(filePanel.includes('label: t("fp.splitRight")'), "Split right remains rendered at narrow widths");
+  assert.equal(enGB["addr.recentLocations"], "Recent locations");
+  assert.ok(addressBar.includes('aria-label={t("addr.recentLocations")}'), "Recent locations remains rendered at narrow widths");
   assert.match(styles, /\.fp-up,\s*\.fp-actions button,[\s\S]*?min-width: 44px !important/);
   assert.match(styles, /\.addr-recent,[\s\S]*?min-width: 44px !important/);
 });

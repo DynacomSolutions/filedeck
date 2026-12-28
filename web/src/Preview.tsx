@@ -14,13 +14,15 @@ import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { ConfirmDialog } from "./Dialogs";
 import { downloadConfirmPrompt, type DownloadConfirm } from "./download";
 import { useViewAs } from "./viewAs";
+import { useI18n } from "./i18n";
 import * as Ic from "lucide-react";
 
 const ModelView = lazy(() => import("./ModelView").then((m) => ({ default: m.ModelView })));
 const MarkdownView = lazy(() => import("./MarkdownView").then((m) => ({ default: m.MarkdownView })));
 
 function Text({ url, path }: { url: string; path: string }) {
-  const [t, setT] = useState<string | null>(null);
+  const { t } = useI18n();
+  const [text, setT] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   useEffect(() => {
     setT(null);
@@ -36,14 +38,14 @@ function Text({ url, path }: { url: string; path: string }) {
       })
       .then(setT)
       .catch((e: Error) => {
-        if (e.name !== "AbortError") setErr(e.message || "Could not load file.");
+        if (e.name !== "AbortError") setErr(e.message || t("pv.loadFailed"));
       });
     return () => ctl.abort();
-  }, [url]);
+  }, [url, t]);
   if (err) return <div className="pad"><Message kind="error">{err}</Message></div>;
-  if (t === null) return <SkeletonLines lines={10} />;
-  if (t.length === 0) return <pre className="pv-text" />;
-  return <PlainOrCode id={url} name={path.slice(path.lastIndexOf("/") + 1)} text={t} />;
+  if (text === null) return <SkeletonLines lines={10} />;
+  if (text.length === 0) return <pre className="pv-text" />;
+  return <PlainOrCode id={url} name={path.slice(path.lastIndexOf("/") + 1)} text={text} />;
 }
 
 /** For a name that says nothing about its type: read the first bytes and report "text" or "binary" (null while loading). */
@@ -67,17 +69,19 @@ function useSniff(url: string, size: number, enabled: boolean): "text" | "binary
 
 /** The image fades in once decoded; until then a placeholder block holds the space. */
 function Img({ url, alt }: { url: string; alt: string }) {
+  const { t } = useI18n();
   const [ok, setOk] = useState(false);
   useEffect(() => setOk(false), [url]);
   return (
     <>
-      {!ok && <div className="pv-imgsk" role="status" aria-label="Loading" />}
+      {!ok && <div className="pv-imgsk" role="status" aria-label={t("common.loading")} />}
       <img src={url} alt={alt} style={ok ? undefined : { opacity: 0, position: "absolute" }} onLoad={() => setOk(true)} onError={() => setOk(true)} />
     </>
   );
 }
 
 export function Preview({ node, entry, onEdit, extra }: { node: string; entry: Entry; onEdit?: (node: string, path: string) => void; extra?: ReactNode }) {
+  const { t } = useI18n();
   const viewAs = useViewAs();
   const url = fileUrl(node, entry.path);
   const e = extOf(entry.name);
@@ -95,13 +99,13 @@ export function Preview({ node, entry, onEdit, extra }: { node: string; entry: E
       <div className="pv" role="region" aria-labelledby={heading}>
         <div className="pv-head">
           <h2 id={heading} className="pv-title">
-            <span className="sr-only">Preview of </span>
+            <span className="sr-only">{t("pv.previewOfSr")}</span>
             <Tip label={entry.path} fill><span>{entry.name}</span></Tip>
           </h2>
           <span className="muted pv-meta">{fmtSize(entry.size)} · {fmtDate(entry.mtime)}</span>
           {extra}
         </div>
-        <div className="pv-body pad muted">File previews and downloads are disabled while viewing as another account.</div>
+        <div className="pv-body pad muted">{t("pv.disabledViewAs")}</div>
       </div>
     );
   }
@@ -112,8 +116,8 @@ export function Preview({ node, entry, onEdit, extra }: { node: string; entry: E
     a.click();
   };
   const items: MenuItem[] = [
-    ...(entry.size > 0 && known ? [{ label: hex ? "Back to preview" : "Hex dump", icon: hex ? Ic.Eye : Ic.Binary, onSelect: () => setHex(!hex) } satisfies MenuItem] : []),
-    { label: "Download", onSelect: () => {
+    ...(entry.size > 0 && known ? [{ label: hex ? t("pv.backToPreview") : t("pv.hexDump"), icon: hex ? Ic.Eye : Ic.Binary, onSelect: () => setHex(!hex) } satisfies MenuItem] : []),
+    { label: t("common.download"), onSelect: () => {
       const prompt = downloadConfirmPrompt([{ name: entry.name, type: entry.type, dir: entry.type === "dir" || !!entry.linkDir }]);
       if (prompt) setDownloadConfirm(prompt);
       else startDownload();
@@ -123,16 +127,16 @@ export function Preview({ node, entry, onEdit, extra }: { node: string; entry: E
     <div className="pv" role="region" aria-labelledby={heading}>
       <div className="pv-head">
         <h2 id={heading} className="pv-title">
-          <span className="sr-only">Preview of </span>
+          <span className="sr-only">{t("pv.previewOfSr")}</span>
           <Tip label={entry.path} fill><span>{entry.name}</span></Tip>
         </h2>
         <span className="muted pv-meta">{fmtSize(entry.size)} · {fmtDate(entry.mtime)}</span>
         <span className="pv-acts">
           {onEdit && canEdit(entry) && (
-            <Tip label="Open in the editor"><button type="button" aria-label="Edit" onClick={() => onEdit(node, entry.path)}><Ic.FilePen /><span className="pv-lbl">Edit</span></button></Tip>
+            <Tip label={t("pv.openInEditor")}><button type="button" aria-label={t("common.edit")} onClick={() => onEdit(node, entry.path)}><Ic.FilePen /><span className="pv-lbl">{t("common.edit")}</span></button></Tip>
           )}
-          <Tip label="More actions">
-            <button type="button" aria-label="More file actions" aria-haspopup="menu" aria-expanded={!!menu} onClick={(ev) => {
+          <Tip label={t("fp.moreActions")}>
+            <button type="button" aria-label={t("pv.moreFileActions")} aria-haspopup="menu" aria-expanded={!!menu} onClick={(ev) => {
               const r = ev.currentTarget.getBoundingClientRect();
               setMenu({ x: r.right, y: r.bottom + 4, opener: ev.currentTarget });
             }}><Ic.Ellipsis /></button>
@@ -168,7 +172,7 @@ export function Preview({ node, entry, onEdit, extra }: { node: string; entry: E
         ) : kind === "office" ? (
           <OfficeView node={node} path={entry.path} ext={e} size={entry.size} />
         ) : kind === "legacy-office" ? (
-          <div className="pv-empty muted">Legacy .{e} files cannot be rendered here. Use Hex to inspect, or Download.</div>
+          <div className="pv-empty muted">{t("pv.legacyOffice", { ext: e })}</div>
         ) : kind === "model" ? (
           <Suspense fallback={<SkeletonLines lines={10} />}>
             <ModelView node={node} path={entry.path} name={entry.name} size={entry.size} mtime={entry.mtime} />

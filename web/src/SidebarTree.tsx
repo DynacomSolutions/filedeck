@@ -16,6 +16,7 @@ import { Tip } from "./Tooltip";
 import { DiskAlert, DriveHistory } from "./DiskHistory";
 import { DISK_STATE_LABELS } from "./disks";
 import { useSettings } from "./settings";
+import { useT } from "./i18n";
 import { EXPANDED_KEY, ancestorPaths, elide, flatten, folderSizes, heldIds, hold, isOpen, navigate, parseExpanded, rovingId, serverUsage, setOpen, shownOpen, usagePct, type ExpandState, type Held, type FolderSize, type TreeNodeBase, type Usage } from "./sidebarTree";
 
 export type How = "here" | "panel";
@@ -104,40 +105,43 @@ const truncated = (wrap: HTMLElement) => [...wrap.querySelectorAll<HTMLElement>(
 const known = (s: TNode["size"]) => (s && s !== "unknown" ? s : undefined);
 
 export function UsageBar({ usage }: { usage: Usage }) {
+  const t = useT();
   const p = usagePct(usage);
-  return <span className="st-bar" role="img" aria-label={`${p}% used`}><i style={{ width: `${p}%` }} /></span>;
+  return <span className="st-bar" role="img" aria-label={t("sidebar.percentUsed", { pct: p })}><i style={{ width: `${p}%` }} /></span>;
 }
 
 function UnaccountedSpace({ mount }: { mount: Mount }) {
+  const t = useT();
   const { used, unaccountedBytes: bytes, walkedAt } = mount;
   if (bytes === undefined || walkedAt === undefined || bytes <= 1024 ** 3 || bytes <= used / 20) return null;
   const time = new Date(walkedAt).toISOString().slice(0, 16).replace("T", " ");
   return <>
-    <span>Not accounted for by folders: {fmtSize(bytes)} (as of {time} UTC)</span>
-    <span className="st-pop-tip">This can include deleted but open files, space held by other mounts, or data not scanned yet.</span>
+    <span>{t("sidebar.unaccounted", { size: fmtSize(bytes), time })}</span>
+    <span className="st-pop-tip">{t("sidebar.unaccountedTip")}</span>
   </>;
 }
 
 /** Popover content: the full label, what the row points at, and the size details when known. */
-export function Popover({ t }: { t: TNode }) {
+export function Popover({ t: node }: { t: TNode }) {
+  const tr = useT();
   return (
     <span className="st-pop">
-      <b><bdi>{t.label}</bdi></b>
-      {t.tip && <span className="st-pop-tip"><bdi>{t.tip}</bdi></span>}
-      {t.usage && (
+      <b><bdi>{node.label}</bdi></b>
+      {node.tip && <span className="st-pop-tip"><bdi>{node.tip}</bdi></span>}
+      {node.usage && (
         <>
-          <span>{fmtSize(t.usage.used)} of {fmtSize(t.usage.total)} used ({usagePct(t.usage)}%){t.mount && ` · ${fmtSize(t.mount.free)} free`}</span>
-          <UsageBar usage={t.usage} />
-          {t.mount?.alert === "high" && <span>{DISK_STATE_LABELS.red}</span>}
-          {t.mount && <UnaccountedSpace mount={t.mount} />}
+          <span>{tr("sidebar.usageSummary", { used: fmtSize(node.usage.used), total: fmtSize(node.usage.total), pct: usagePct(node.usage) })}{node.mount && tr("sidebar.freeSuffix", { free: fmtSize(node.mount.free) })}</span>
+          <UsageBar usage={node.usage} />
+          {node.mount?.alert === "high" && <span>{tr("disks.state.red")}</span>}
+          {node.mount && <UnaccountedSpace mount={node.mount} />}
         </>
       )}
-      {t.mount && t.node && <DriveHistory node={t.node} mount={t.mount.mountpoint} />}
-      {t.size === "unknown" && <span>size not calculated yet</span>}
-      {known(t.size) && (
+      {node.mount && node.node && <DriveHistory node={node.node} mount={node.mount.mountpoint} />}
+      {node.size === "unknown" && <span>{tr("sidebar.sizeNotCalculated")}</span>}
+      {known(node.size) && (
         <>
-          <span>{fmtSize(known(t.size)!.used)} ({usagePct(known(t.size)!)}% of {known(t.size)!.basis === "mount" ? "the used space on the mount" : "the parent folder"})</span>
-          <UsageBar usage={known(t.size)!} />
+          <span>{tr(known(node.size)!.basis === "mount" ? "sidebar.sizeOfMount" : "sidebar.sizeOfParent", { size: fmtSize(known(node.size)!.used), pct: usagePct(known(node.size)!) })}</span>
+          <UsageBar usage={known(node.size)!} />
         </>
       )}
     </span>
@@ -152,6 +156,7 @@ export interface NodesState {
 }
 
 export function SideTree({ nodesState, current, onOpen, onTrash, onShare }: { nodesState: NodesState; current?: { node: string; path: string }; onOpen: (node: string, path: string, how: How) => void; onTrash: (node: string) => void; onShare: (node: string) => void }) {
+  const tr = useT();
   const { treeFold } = useSettings();
   const viewAs = useViewAs();
   const viewAsTarget = viewAsParam(viewAs);
@@ -217,7 +222,7 @@ export function SideTree({ nodesState, current, onOpen, onTrash, onShare }: { no
     /** Children and status note of a folder row, from whatever is cached. */
     function fill(t: TNode) {
       const l = listings[listKey(t.node!, t.path!)];
-      if (!l || l.status === "loading") t.note = { kind: "loading", text: "Scanning..." };
+      if (!l || l.status === "loading") t.note = { kind: "loading", text: tr("sidebar.scanning") };
       else if (l.status === "error") t.note = { kind: "error", text: l.error };
       else {
         t.children = l.dirs.map((e) => dirNode(t.id, t.node!, e.path, e));
@@ -227,18 +232,18 @@ export function SideTree({ nodesState, current, onOpen, onTrash, onShare }: { no
           const sz = folderSizes(du ?? [], t.path!, m?.status === "ready" ? m.mounts.find((x) => x.mountpoint === t.path)?.used : undefined);
           for (const c of t.children) c.size = sz[c.path!] ?? "unknown";
         }
-        if (!l.dirs.length) t.note = { kind: "empty", text: "No subfolders" };
-        else if (l.truncated) t.note = { kind: "more", text: "More folders not shown" };
+        if (!l.dirs.length) t.note = { kind: "empty", text: tr("sidebar.noSubfolders") };
+        else if (l.truncated) t.note = { kind: "more", text: tr("sidebar.moreFolders") };
       }
     }
     const nodeRow = (n: NodeInfo): TNode => {
       const id = "n:" + n.name;
-      const t: TNode = { id, kind: "node", label: n.name, icon: <span className={"dot " + (n.online ? "on" : "off")} aria-hidden="true" />, node: n.name, path: "/", expandable: n.online, defaultOpen: false, offline: !n.online, tip: n.online ? undefined : "Offline" };
+      const t: TNode = { id, kind: "node", label: n.name, icon: <span className={"dot " + (n.online ? "on" : "off")} aria-hidden="true" />, node: n.name, path: "/", expandable: n.online, defaultOpen: false, offline: !n.online, tip: n.online ? undefined : tr("sidebar.offline") };
       const m = mounts[n.name];
       if (n.online && m?.status === "ready") t.usage = serverUsage(m.mounts) ?? undefined;
       t.auto = current?.node === n.name;
       if (!n.online || !openNow(t)) return t;
-      const trashRow: TNode = { id: `${id}:trash`, kind: "trash", label: "Trash", icon: <Trash2 />, node: n.name, expandable: false, defaultOpen: false };
+      const trashRow: TNode = { id: `${id}:trash`, kind: "trash", label: tr("sidebar.trash"), icon: <Trash2 />, node: n.name, expandable: false, defaultOpen: false };
       // A virtual account's machine: one row per granted folder (labelled with its path) and the Trash; no / and no mounts.
       if (n.roots) {
         t.children = [...n.roots.map((p) => dirNode(id + ":r", n.name, p, { name: p } as Entry)), trashRow];
@@ -248,11 +253,11 @@ export function SideTree({ nodesState, current, onOpen, onTrash, onShare }: { no
         mt.kind = "mount";
         mt.mount = x;
         mt.icon = <HardDrive />;
-        mt.tip = `${x.device} (${x.fstype})${x.network ? " - network drive" : ""}${x.unreachable ? " - not responding" : ""}${x.readOnly ? " - read-only" : ""}`;
+        mt.tip = `${x.device} (${x.fstype})${x.network ? tr("sidebar.networkDrive") : ""}${x.unreachable ? tr("sidebar.notResponding") : ""}${x.readOnly ? tr("sidebar.readOnlySuffix") : ""}`;
         mt.extra = (
           <>
-            {x.network && <span className={"net-badge" + (x.unreachable ? " bad" : "")}>{x.netKind ?? "network"}</span>}
-            {x.readOnly && <span className="net-badge">read-only</span>}
+            {x.network && <span className={"net-badge" + (x.unreachable ? " bad" : "")}>{x.netKind ?? tr("addr.network")}</span>}
+            {x.readOnly && <span className="net-badge">{tr("sidebar.readOnlyLower")}</span>}
           </>
         );
         if (x.total > 0) mt.usage = { used: x.used, total: x.total };
@@ -260,20 +265,20 @@ export function SideTree({ nodesState, current, onOpen, onTrash, onShare }: { no
       };
       const ms = m?.status === "ready" ? m.mounts : [];
       // The root filesystem is the "/ (root)" row itself, not a second row.
-      const rootRow = dirNode(id, n.name, "/", { name: "/ (root)" } as Entry);
+      const rootRow = dirNode(id, n.name, "/", { name: tr("sidebar.rootLabel") } as Entry);
       const rootMount = ms.find((x) => x.mountpoint === "/");
       if (rootMount) asMount(rootRow, rootMount);
       const kids: TNode[] = viewAs ? [rootRow] : [rootRow, trashRow];
       for (const x of ms) if (x !== rootMount) kids.push(asMount(dirNode(id + ":m", n.name, x.mountpoint, { name: x.mountpoint } as Entry), x));
       t.children = kids;
       t.load = "mounts";
-      if (!m || m.status === "loading") t.note = { kind: "loading", text: "Reading mounts..." };
+      if (!m || m.status === "loading") t.note = { kind: "loading", text: tr("sidebar.readingMounts") };
       else if (m.status === "error") t.note = { kind: "error", text: m.error };
       return t;
     };
     // Nodes and networks arrive in one request, so they share one loading/error state; "empty" is shown only after a successful load.
     const sectionNote = (kids: TNode[], empty: string, remote: boolean): TNode["note"] =>
-      remote && nodesView === "loading" ? { kind: "skeleton", text: "Loading" } : remote && nodesView === "error" ? { kind: "error", text: `Could not load: ${msg(nodesState.error)}` } : kids.length ? undefined : { kind: "empty", text: empty };
+      remote && nodesView === "loading" ? { kind: "skeleton", text: tr("common.loading") } : remote && nodesView === "error" ? { kind: "error", text: tr("sidebar.couldNotLoad", { error: msg(nodesState.error) }) } : kids.length ? undefined : { kind: "empty", text: empty };
     const section = (id: string, label: string, icon: React.ReactNode, kids: TNode[], empty: string, remote = true): TNode => ({ id, kind: "section", label, icon, expandable: true, defaultOpen: true, children: kids, note: sectionNote(kids, empty, remote) });
     const sourceRow = (n: NodeInfo): TNode => {
       const t = dirNode("", n.name, "/", undefined, "n:" + n.name);
@@ -284,7 +289,7 @@ export function SideTree({ nodesState, current, onOpen, onTrash, onShare }: { no
       t.expandable = n.online;
       t.offline = !n.online;
       t.extra = <span className="net-badge"><SourceType type={store ? "s3" : n.type} /></span>;
-      t.tip = `${store ? "object store (read only)" : (n.type ?? "network")} ${n.host ?? ""}${n.online ? "" : n.offlineReason === "host-key-changed" ? " - host key changed, connection refused" : " - unreachable"}`;
+      t.tip = `${store ? tr("sidebar.objectStoreReadOnly") : (n.type ?? tr("addr.network"))} ${n.host ?? ""}${n.online ? "" : n.offlineReason === "host-key-changed" ? tr("sidebar.hostKeyChanged") : tr("sidebar.unreachable")}`;
       return t;
     };
     const bookmarkRow = (b: Bookmark): TNode => {
@@ -297,14 +302,14 @@ export function SideTree({ nodesState, current, onOpen, onTrash, onShare }: { no
       return t;
     };
     return [
-      section("sec:nodes", "Nodes", <Server />, cluster.map(nodeRow), "No nodes"),
-      section("sec:networks", "Networks", <Network />, network.map(sourceRow), "No network sources"),
+      section("sec:nodes", tr("sidebar.section.nodes"), <Server />, cluster.map(nodeRow), tr("sidebar.empty.nodes")),
+      section("sec:networks", tr("sidebar.section.networks"), <Network />, network.map(sourceRow), tr("sidebar.empty.networks")),
       // only when the hub has an object store: with none configured the sidebar is as before
-      ...(stores.length ? [section("sec:stores", "Object stores", <Database />, stores.map(sourceRow), "No object stores")] : []),
-      section("sec:bookmarks", "Bookmarks", <Star />, marks.map(bookmarkRow), "Star a folder to keep it here.", false),
+      ...(stores.length ? [section("sec:stores", tr("sidebar.section.stores"), <Database />, stores.map(sourceRow), tr("sidebar.empty.stores"))] : []),
+      section("sec:bookmarks", tr("sidebar.section.bookmarks"), <Star />, marks.map(bookmarkRow), tr("sidebar.empty.bookmarks"), false),
     ];
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [nodes, nodesView, nodesState.error, expanded, listings, mounts, dus, marks, current?.node, current?.path, heldNow, viewAs]);
+  }, [nodes, nodesView, nodesState.error, expanded, listings, mounts, dus, marks, current?.node, current?.path, heldNow, viewAs, tr]);
 
   const shown = useMemo(
     () => elide(tree, openNow, revealed, (head, hidden, tail): TNode => ({ id: head.id + "…", kind: "elided", of: head.id, label: "...", icon: <Ellipsis />, expandable: true, defaultOpen: true, tip: hidden.map((h) => h.label).join(" / "), children: [tail] }), treeFold),
@@ -401,20 +406,20 @@ export function SideTree({ nodesState, current, onOpen, onTrash, onShare }: { no
   const target = (t: TNode) => rowOpens(t.kind, nodes.find((n) => n.name === t.node), t.path ?? "/");
   const bookmarkOf = (t: TNode): Bookmark | null => (t.node && t.path && t.kind !== "trash" ? { node: t.node, path: target(t) } : null);
   const menuItems = (t: TNode): MenuItem[] => {
-    if (t.kind === "trash") return [{ label: "Open trash", onSelect: () => onTrash(t.node!) }];
+    if (t.kind === "trash") return [{ label: tr("sidebar.openTrash"), onSelect: () => onTrash(t.node!) }];
     const b = bookmarkOf(t);
     if (!b) return [];
     const items: MenuItem[] = [
-      { label: "Open here", disabled: t.offline, onSelect: () => onOpen(b.node, b.path, "here") },
-      { label: "Open in new panel", hint: "Middle-click", disabled: t.offline, onSelect: () => onOpen(b.node, b.path, "panel") },
+      { label: tr("sidebar.openHere"), disabled: t.offline, onSelect: () => onOpen(b.node, b.path, "here") },
+      { label: tr("sidebar.openInNewPanel"), hint: tr("sidebar.middleClick"), disabled: t.offline, onSelect: () => onOpen(b.node, b.path, "panel") },
       "sep",
-      ...(!viewAs ? [isBookmarked(marks, b) ? { label: "Remove bookmark", onSelect: () => removeBookmark(b) } : { label: "Bookmark", onSelect: () => addBookmark(b) }] : []),
-      { label: "Copy path", onSelect: () => void copyText(b.path).catch(() => undefined) },
+      ...(!viewAs ? [isBookmarked(marks, b) ? { label: tr("sidebar.removeBookmark"), onSelect: () => removeBookmark(b) } : { label: tr("sidebar.bookmark"), onSelect: () => addBookmark(b) }] : []),
+      { label: tr("sidebar.copyPath"), onSelect: () => void copyText(b.path).catch(() => undefined) },
     ];
-    if (t.expandable && !t.offline) items.push({ label: "Refresh", onSelect: () => refresh(t) });
-    if (!viewAs && t.kind === "node") items.push({ label: "Invite a device", onSelect: () => onShare(b.node) });
+    if (t.expandable && !t.offline) items.push({ label: tr("common.refresh"), onSelect: () => refresh(t) });
+    if (!viewAs && t.kind === "node") items.push({ label: tr("app.inviteDevice"), onSelect: () => onShare(b.node) });
     // an object store has no trash: nothing in it is ever removed
-    if (!viewAs && t.kind === "node" && !stores.some((x) => x.name === b.node)) items.push("sep", { label: "Open trash", onSelect: () => onTrash(b.node) });
+    if (!viewAs && t.kind === "node" && !stores.some((x) => x.name === b.node)) items.push("sep", { label: tr("sidebar.openTrash"), onSelect: () => onTrash(b.node) });
     return items;
   };
   const showMenu = (t: TNode, el: HTMLElement) => {
@@ -486,7 +491,7 @@ export function SideTree({ nodesState, current, onOpen, onTrash, onShare }: { no
           <span className="st-label"><bdi>{t.label}</bdi></span>
           {t.mount?.alert === "high" && <DiskAlert />}
           {t.kind !== "mount" && t.extra}
-          {t.offline && <span className="muted st-offline">offline</span>}
+          {t.offline && <span className="muted st-offline">{tr("sidebar.offlineLower")}</span>}
           {known(t.size) && <span className="muted st-sub">{fmtSize(known(t.size)!.used)}</span>}
         </span>
         {t.kind === "mount" && t.extra && <span className="st-badges">{t.extra}</span>}
@@ -498,8 +503,8 @@ export function SideTree({ nodesState, current, onOpen, onTrash, onShare }: { no
         <div className={"st-row" + (tabId === t.id ? " cur" : "") + (t.id === currentId ? " here" : "") + (t.offline ? " off" : "")}>
           <Tip label={<Popover t={t} />} besideOf=".side" when={(w) => t.kind === "elided" || !!t.usage || !!t.size || truncated(w)}>{main}</Tip>
           {hasMenu && (
-            <Tip label="Actions">
-              <button type="button" className="st-more" tabIndex={-1} aria-label={`Actions for ${t.label}`} aria-hidden="true" disabled={!mark && t.kind !== "trash"} onClick={(e) => showMenu(t, e.currentTarget)}><Ellipsis /></button>
+            <Tip label={tr("sidebar.actions")}>
+              <button type="button" className="st-more" tabIndex={-1} aria-label={tr("sidebar.actionsFor", { label: t.label })} aria-hidden="true" disabled={!mark && t.kind !== "trash"} onClick={(e) => showMenu(t, e.currentTarget)}><Ellipsis /></button>
             </Tip>
           )}
         </div>
@@ -510,7 +515,7 @@ export function SideTree({ nodesState, current, onOpen, onTrash, onShare }: { no
             {t.note && t.note.kind !== "skeleton" && (
               <li role="treeitem" aria-level={level + 1} aria-disabled={t.note.kind === "error" ? undefined : "true"} className={"st-note " + t.note.kind} style={{ ["--lvl" as string]: Math.min(level, 3) }}>
                 <span role={t.note.kind === "error" ? "alert" : undefined}>{t.note.text}</span>
-                {t.note.kind === "error" && <button type="button" className="st-retry" onClick={() => refresh(t)}>Retry</button>}
+                {t.note.kind === "error" && <button type="button" className="st-retry" onClick={() => refresh(t)}>{tr("common.retry")}</button>}
               </li>
             )}
           </ul>
@@ -521,17 +526,17 @@ export function SideTree({ nodesState, current, onOpen, onTrash, onShare }: { no
 
   return (
     <>
-      <ul role="tree" aria-label="Navigation" className="st-tree" ref={root} aria-busy={nodesView === "loading" || undefined}>
+      <ul role="tree" aria-label={tr("sidebar.navigation")} className="st-tree" ref={root} aria-busy={nodesView === "loading" || undefined}>
         {shown.map((t) => renderRow(t, 1))}
       </ul>
       {/* Outside the tree (a tree may only hold tree items): the row's actions for touch screen readers, which have no Shift+F10.
           It names the row it acts on, which is the one last focused or touched. Not a Tab stop; keyboard users have Shift+F10. */}
       {actionRow && (
-        <div role="toolbar" aria-label="Navigation row actions" className="sr-only">
+        <div role="toolbar" aria-label={tr("sidebar.navigationRowActions")} className="sr-only">
           <button type="button" tabIndex={-1} aria-haspopup="menu" disabled={!bookmarkOf(actionRow) && actionRow.kind !== "trash"} onClick={() => {
             const el = root.current?.querySelector<HTMLElement>(`[data-tid="${CSS.escape(actionRow.id)}"]`);
             if (el) showMenu(actionRow, el);
-          }}>Actions for {actionRow.label}</button>
+          }}>{tr("sidebar.actionsFor", { label: actionRow.label })}</button>
         </div>
       )}
       {wants.map((w) => <Feed key={w.k} want={w} onDirs={onDirs} onMounts={onMounts} onDu={onDu} />)}

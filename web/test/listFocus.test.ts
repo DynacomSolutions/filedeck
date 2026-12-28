@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { entryKind, listAnnouncement, revealDelta, rowId } from "../src/listFocus.ts";
+import { enGB } from "../src/i18n/en-GB.ts";
 
 const filePanel = readFileSync(new URL("../src/FilePanel.tsx", import.meta.url), "utf8");
 
@@ -36,7 +37,8 @@ test("Tab is not taken by the list; Alt+PageDown / Alt+PageUp switch panels and 
   assert.match(filePanel, /\(key === "PageDown" \|\| key === "PageUp"\)\) return onSwitch\(key === "PageDown" \? 1 : -1\);/);
   assert.match(filePanel, /if \(key === "F6"\) return toOther\("move"\), true;/);
   const help = readFileSync(new URL("../src/Shortcuts.tsx", import.meta.url), "utf8");
-  assert.match(help, /\["Alt\+PageDown \/ Alt\+PageUp", "Next \/ previous panel's file list/);
+  assert.match(help, /key: "Alt\+PageDown \/ Alt\+PageUp", descKey: "kbd\.navPanels"/);
+  assert.match(enGB["kbd.navPanels"], /^Next \/ previous panel's file list/);
   assert.doesNotMatch(help, /F6 \/ Shift\+F6/);
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
   assert.match(app, /\[data-fp="\$\{to\.id\}"\] \.fp-scroll/);
@@ -51,16 +53,20 @@ test("the list is never rebuilt when the side pane opens or closes, and a split 
 });
 
 test("each lazy editor is inside an error boundary with a retry, not left to unmount the panel", () => {
-  assert.match(filePanel, /<ErrorBoundary what="The editor"[\s\S]*?<Suspense[\s\S]*?<TextEditor/);
-  assert.match(filePanel, /<ErrorBoundary what="The diff viewer"[\s\S]*?<Suspense[\s\S]*?<DiffViewer/);
+  assert.equal(enGB["fp.errorBoundary.editor"], "The editor");
+  assert.equal(enGB["app.errorBoundary.diff"], "The diff viewer");
+  assert.match(filePanel, /<ErrorBoundary what=\{t\("fp\.errorBoundary\.editor"\)\}[\s\S]*?<Suspense[\s\S]*?<TextEditor/);
+  assert.match(filePanel, /<ErrorBoundary what=\{t\("app\.errorBoundary\.diff"\)\}[\s\S]*?<Suspense[\s\S]*?<DiffViewer/);
 });
 
 test("two panels never share a landmark name", () => {
-  assert.match(filePanel, /aria-label=\{`File and folder actions for \$\{panelName\}`\}/);
-  assert.match(filePanel, /<AddressBar label=\{`Breadcrumb for \$\{panelName\}`\}/);
+  assert.equal(enGB["fp.actionsFor"], "File and folder actions for {panel}");
+  assert.equal(enGB["fp.breadcrumbFor"], "Breadcrumb for {panel}");
+  assert.match(filePanel, /aria-label=\{t\("fp\.actionsFor", \{ panel: panelName \}\)\}/);
+  assert.match(filePanel, /<AddressBar label=\{t\("fp\.breadcrumbFor", \{ panel: panelName \}\)\}/);
   assert.match(filePanel, /pr\.id < leaf\.id\)\.length;/);
   const bar = readFileSync(new URL("../src/AddressBar.tsx", import.meta.url), "utf8");
-  assert.match(bar, /aria-label=\{label\} ref=\{navRef\}/);
+  assert.match(bar, /aria-label=\{navLabel\} ref=\{navRef\}/);
 });
 
 test("a row at the top edge is scrolled clear of the sticky header", () => {
@@ -99,9 +105,11 @@ test("the column chooser is also in the View menu", () => {
 });
 
 test("the editor says how to get out with Tab, and the page-level diff is a modal dialog", () => {
-  assert.match(editors, /ariaLabel: "Editor\. Tab inserts a tab\. Press Control\+M/);
+  assert.match(enGB["ed.ariaLabel"], /^Editor\. Tab inserts a tab\. Press Control\+M/);
+  assert.equal(enGB["ed.tabFocusAria"], "Toggle Tab key moves focus");
+  assert.match(editors, /ariaLabel: t\("ed\.ariaLabel"\)/);
   assert.equal((editors.match(/<TabFocusToggle /g) ?? []).length, 2);
-  assert.match(editors, /aria-label="Toggle Tab key moves focus"/);
+  assert.match(editors, /aria-label=\{t\("ed\.tabFocusAria"\)\}/);
   assert.match(editors, /role: "dialog", "aria-modal": true/);
   assert.match(editors, /overlay && e\.key === "Escape"/);
 });

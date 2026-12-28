@@ -6,11 +6,13 @@ import { FileIcon } from "./FileIcon";
 import { Tip } from "./Tooltip";
 import { singleFlight } from "./singleFlight";
 import * as Ic from "lucide-react";
+import { useI18n } from "./i18n";
 
 type Listing = { entries: ArchiveEntry[]; truncated: boolean; bytes: number; encrypted?: boolean };
 
 /** Browse an archive's contents without extracting it; pick entries to extract just those. */
 export function ArchiveView({ node, entry }: { node: string; entry: Entry }) {
+  const { t } = useI18n();
   const [data, setData] = useState<Listing | null>(null);
   const [err, setErr] = useState("");
   const [msg, setMsg] = useState("");
@@ -26,7 +28,7 @@ export function ArchiveView({ node, entry }: { node: string; entry: Entry }) {
   startHere.current = () =>
     api
       .startExtract(node, entry.path, parent(entry.path), true, {}, pw)
-      .then((j) => setMsg(`Started: ${j.title}`))
+      .then((j) => setMsg(t("arc.started", { title: j.title })))
       .catch((e: Error) => (passwordState(e) ? setDialog([]) : setMsg(e.message)));
   // one wrapper for the life of the view, so a double click starts one job
   const extractHere = useRef(singleFlight(() => startHere.current(), setStarting)).current;
@@ -74,8 +76,8 @@ export function ArchiveView({ node, entry }: { node: string; entry: Entry }) {
     return (
       <div className="av">
         <div className="av-lock">
-          <b><Ic.Lock /> This archive is password protected</b>
-          <span className="muted">Its file list is encrypted, so a password is needed even to browse it.</span>
+          <b><Ic.Lock /> {t("arc.lockedTitle")}</b>
+          <span className="muted">{t("arc.lockedHint")}</span>
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -84,8 +86,8 @@ export function ArchiveView({ node, entry }: { node: string; entry: Entry }) {
           >
             <PasswordInput value={draft} onChange={setDraft} state={lock} targetKind="archive" targetName={entry.name} errorId={lock === "incorrect" ? "av-pw-err" : undefined} />
             <RememberOptions remember={remember} setRemember={setRemember} folder={folder} setFolder={setFolder} />
-            <Message kind="error" id="av-pw-err">{lock === "incorrect" ? "Wrong password." : ""}</Message>
-            <button type="submit" disabled={!draft}><Ic.LockOpen /> Unlock</button>
+            <Message kind="error" id="av-pw-err">{lock === "incorrect" ? t("pdf.wrongPassword") : ""}</Message>
+            <button type="submit" disabled={!draft}><Ic.LockOpen /> {t("pdf.unlock")}</button>
           </form>
         </div>
       </div>
@@ -95,17 +97,17 @@ export function ArchiveView({ node, entry }: { node: string; entry: Entry }) {
     <div className="av">
       <div className="av-bar">
         <button disabled={starting} onClick={() => void extractHere()}>
-          <Ic.PackageOpen /> Extract here
+          <Ic.PackageOpen /> {t("arc.extractHere")}
         </button>
-        <Tip label="Choose a destination, overwrite policy and password for the ticked entries">
+        <Tip label={t("arc.extractSelectedTip")}>
           <button disabled={picked.size === 0} onClick={() => setDialog([...picked])}>
-            <Ic.ListChecks /> Extract selected{picked.size ? ` (${picked.size})` : ""}
+            <Ic.ListChecks /> {picked.size ? t("arc.extractSelectedCount", { count: picked.size }) : t("arc.extractSelected")}
           </button>
         </Tip>
         <span className="muted" role="status">
-          {data ? `${data.entries.length}${data.truncated ? "+" : ""} entries, ${fmtSize(data.bytes)} uncompressed` : err ? "" : "reading archive..."}
+          {data ? t("arc.entriesSummary", { count: `${data.entries.length}${data.truncated ? "+" : ""}`, size: fmtSize(data.bytes) }) : err ? "" : t("arc.readingArchive")}
         </span>
-        {data?.encrypted && <span className="muted"><Ic.Lock /> encrypted</span>}
+        {data?.encrypted && <span className="muted"><Ic.Lock /> {t("arc.encrypted")}</span>}
         <span className="muted" role="status">{msg}</span>
       </div>
       {err && <Message kind="error">{err}</Message>}
@@ -114,24 +116,24 @@ export function ArchiveView({ node, entry }: { node: string; entry: Entry }) {
           <thead>
             <tr>
               <th className="sel">
-                <input type="checkbox" aria-label="Select all entries" checked={allOn} onChange={() => setPicked(allOn ? new Set() : new Set(names))} />
+                <input type="checkbox" aria-label={t("arc.selectAllAria")} checked={allOn} onChange={() => setPicked(allOn ? new Set() : new Set(names))} />
               </th>
-              <th>Name</th>
-              <th className="size">Size</th>
+              <th>{t("col.name")}</th>
+              <th className="size">{t("col.size")}</th>
             </tr>
           </thead>
           <tbody>
             {data.entries.map((e, i) => (
               <tr key={i} aria-selected={picked.has(names[i]!)}>
                 <td className="sel">
-                  <input type="checkbox" aria-label={`Select ${e.name}`} checked={picked.has(names[i]!)} onChange={() => toggle(names[i]!)} />
+                  <input type="checkbox" aria-label={t("arc.selectItemAria", { name: e.name })} checked={picked.has(names[i]!)} onChange={() => toggle(names[i]!)} />
                 </td>
                 <td className="name">
                   <Tip label={e.link ? `${e.name} -> ${e.link}` : e.name} fill>
                     <span>
                       <FileIcon className="ico" type={e.type} />
                       {e.name}
-                      {e.encrypted && <Ic.Lock className="ico" aria-label="encrypted" />}
+                      {e.encrypted && <Ic.Lock className="ico" aria-label={t("arc.encrypted")} />}
                     </span>
                   </Tip>
                 </td>
@@ -141,7 +143,7 @@ export function ArchiveView({ node, entry }: { node: string; entry: Entry }) {
           </tbody>
         </table>
       )}
-      {data?.truncated && <Message>The list is incomplete. Extract the archive to see everything.</Message>}
+      {data?.truncated && <Message>{t("arc.listIncomplete")}</Message>}
       {dialog && (
         <ExtractDialog
           node={node}

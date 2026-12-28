@@ -3,6 +3,7 @@ import { DiffEditor } from "@monaco-editor/react";
 import type { editor as MonacoEditor } from "monaco-editor";
 import { languageForPath, modelUri, monacoTheme } from "./monacoSetup";
 import type { TextFile } from "./api";
+import { useI18n } from "./i18n";
 
 const OPTIONS: MonacoEditor.IStandaloneDiffEditorConstructionOptions = {
   automaticLayout: true,
@@ -34,6 +35,7 @@ function useTheme() {
 }
 
 export function GitInlineDiffEditor({ node, path, head, working, modelId }: { node: string; path: string; head: TextFile; working: TextFile; modelId: string }) {
+  const { t } = useI18n();
   const editorRef = useRef<MonacoEditor.IStandaloneDiffEditor | null>(null);
   const hostRef = useRef<HTMLDivElement>(null);
   const wheelCleanupRef = useRef<(() => void) | null>(null);
@@ -122,7 +124,7 @@ export function GitInlineDiffEditor({ node, path, head, working, modelId }: { no
       keepCurrentOriginalModel
       keepCurrentModifiedModel
       onMount={(editor) => { editorRef.current = editor; attachHorizontalWheel(editor); resizeRef.current?.(); resizeRef.current = updateContentHeight(editor); }}
-      loading={<div className="pad muted">Loading editor...</div>}
+      loading={<div className="pad muted">{t("ed.loadingEditor")}</div>}
     />
     </div>
   );

@@ -6,6 +6,7 @@ import { Modal } from "./ArchiveDialog";
 import { endAccountSessions, endSession, listSessions, sessionsByAccount, type SessionInfo } from "./admin";
 import type { Account } from "./auth";
 import { fmtDate } from "./fmtDate";
+import { useI18n } from "./i18n";
 import { methodView } from "./sessionMethod";
 import "./archive.css";
 import "./accounts.css";
@@ -23,6 +24,7 @@ type Ask = { one: SessionInfo } | { all: { kind: "sys" | "virt"; name: string } 
  * Addresses and names are untrusted text: React text, in <bdi>.
  */
 export function SessionsTab({ account }: { account: Account }) {
+  const { t } = useI18n();
   const uid = useId();
   const [list, setList] = useState<SessionInfo[] | null>(null);
   const [err, setErr] = useState("");
@@ -78,30 +80,30 @@ export function SessionsTab({ account }: { account: Account }) {
   };
 
   const groups = list ? sessionsByAccount(list) : [];
-  const kindLabel = (k: "sys" | "virt") => (k === "sys" ? "System user" : "Virtual account");
+  const kindLabel = (k: "sys" | "virt") => (k === "sys" ? t("sess.kindSystem") : t("sess.kindVirtual"));
 
   return (
     <div className="sess-view">
       <section className="set-sec sess-list" aria-labelledby={`${uid}-h`} inert={asking !== null || undefined}>
-        <h2 id={`${uid}-h`} ref={heading} tabIndex={-1}>Signed in</h2>
-        <p className="muted">Every session that is signed in to this hub now. Ending one session leaves the account's jobs running. Ending all of an account's sessions cancels its jobs too.</p>
+        <h2 id={`${uid}-h`} ref={heading} tabIndex={-1}>{t("sess.title")}</h2>
+        <p className="muted">{t("sess.desc")}</p>
         <div className="vault-bar">
-          <Tip label="Refresh the list"><button type="button" onClick={load}><Ic.RefreshCw aria-hidden="true" /> Refresh</button></Tip>
-          <span className="muted vault-count">{list ? `${list.length} ${list.length === 1 ? "session" : "sessions"}` : err ? "" : "Loading..."}</span>
+          <Tip label={t("acc.refreshTip")}><button type="button" onClick={load}><Ic.RefreshCw aria-hidden="true" /> {t("common.refresh")}</button></Tip>
+          <span className="muted vault-count">{list ? (list.length === 1 ? t("sess.countOne") : t("sess.countMany", { count: list.length })) : err ? "" : t("common.loading")}</span>
         </div>
         <div className="acc-status" role="status">{status}</div>
         {err && <Message kind="error">{err}</Message>}
-        <div className="vault-wrap" role="region" aria-label="Signed-in sessions table" tabIndex={0}>
+        <div className="vault-wrap" role="region" aria-label={t("sess.tableAria")} tabIndex={0}>
           <table className="ft sess-table">
             <thead>
               <tr>
-                <th>Account</th>
-                <th>Signed in</th>
-                <th>Method</th>
-                <th>Last used</th>
-                <th>Address</th>
-                <th>Notes</th>
-                <th className="sess-c-act"><span className="visually-hidden">Actions</span></th>
+                <th>{t("sess.colAccount")}</th>
+                <th>{t("sess.colSignedIn")}</th>
+                <th>{t("sess.colMethod")}</th>
+                <th>{t("sess.colLastUsed")}</th>
+                <th>{t("sess.colAddress")}</th>
+                <th>{t("sess.colNotes")}</th>
+                <th className="sess-c-act"><span className="visually-hidden">{t("acc.colActions")}</span></th>
               </tr>
             </thead>
             {groups.map((g) => (
@@ -111,8 +113,8 @@ export function SessionsTab({ account }: { account: Account }) {
                     <span className="sess-group-in">
                       <span><bdi>{g.name}</bdi> <span className="pill">{kindLabel(g.kind)}</span></span>
                       <span className="sess-spacer" />
-                      <button type="button" className="danger" disabled={busy !== ""} aria-label={`End all sessions of ${g.name}`} onClick={() => setAsking({ all: { kind: g.kind, name: g.name } })}>
-                        <Ic.LogOut aria-hidden="true" /> End all sessions
+                      <button type="button" className="danger" disabled={busy !== ""} aria-label={t("sess.endAllAria", { name: g.name })} onClick={() => setAsking({ all: { kind: g.kind, name: g.name } })}>
+                        <Ic.LogOut aria-hidden="true" /> {t("sess.endAll")}
                       </button>
                     </span>
                   </th>
@@ -123,14 +125,14 @@ export function SessionsTab({ account }: { account: Account }) {
                     <td>{fmtDate(s.created)}</td>
                     <td className="sess-method"><Method s={s} /></td>
                     <td>{fmtDate(s.lastUsed)}</td>
-                    <td className="sess-addr">{s.address ? <bdi>{s.address}</bdi> : <span className="muted">Unknown</span>}</td>
+                    <td className="sess-addr">{s.address ? <bdi>{s.address}</bdi> : <span className="muted">{t("sess.unknown")}</span>}</td>
                     <td>
-                      {s.current && <span className="pill">This session</span>}
-                      {s.asRootUntil !== undefined && <span className="pill">Acting as root</span>}
+                      {s.current && <span className="pill">{t("sess.thisSession")}</span>}
+                      {s.asRootUntil !== undefined && <span className="pill">{t("sess.actingAsRoot")}</span>}
                     </td>
                     <td className="sess-c-act">
-                      <button type="button" disabled={busy !== ""} onClick={() => (s.current ? setAsking({ one: s }) : void run(`end-${s.id}`, () => endSession(s.id), false, `Ended the session of ${s.name}.`))}>
-                        <Ic.X aria-hidden="true" /> End
+                      <button type="button" disabled={busy !== ""} onClick={() => (s.current ? setAsking({ one: s }) : void run(`end-${s.id}`, () => endSession(s.id), false, t("sess.endedOne", { name: s.name })))}>
+                        <Ic.X aria-hidden="true" /> {t("sess.end")}
                       </button>
                     </td>
                   </tr>
@@ -139,7 +141,7 @@ export function SessionsTab({ account }: { account: Account }) {
             ))}
             {list && list.length === 0 && (
               <tbody>
-                <tr><td colSpan={7} className="muted vault-empty">Nobody is signed in.</td></tr>
+                <tr><td colSpan={7} className="muted vault-empty">{t("sess.empty")}</td></tr>
               </tbody>
             )}
           </table>
@@ -147,28 +149,28 @@ export function SessionsTab({ account }: { account: Account }) {
       </section>
       {asking && "one" in asking && (
         <ConfirmDialog
-          title="End your own session"
+          title={t("sess.endOwnTitle")}
           busy={busy !== ""}
-          confirm="End session"
+          confirm={t("sess.endSession")}
           onClose={() => setAsking(null)}
           onConfirm={() => void run("self", () => endSession(asking.one.id), true, "")}
         >
-          This is the session you are using. Ending it signs you out of this page, which then reloads. The jobs of your account go on.
+          {t("sess.endOwnBody")}
         </ConfirmDialog>
       )}
       {asking && "all" in asking && (
         <ConfirmDialog
-          title="End all sessions"
+          title={t("sess.endAll")}
           busy={busy !== ""}
-          confirm="End all sessions"
+          confirm={t("sess.endAll")}
           onClose={() => setAsking(null)}
           onConfirm={() => {
             const a = asking.all;
-            void run("all", () => endAccountSessions(a.kind, a.name), isMine(a.kind, a.name), `Ended all sessions of ${a.name}.`);
+            void run("all", () => endAccountSessions(a.kind, a.name), isMine(a.kind, a.name), t("sess.endedAll", { name: a.name }));
           }}
         >
-          End all sessions of <bdi>{asking.all.name}</bdi>? Its jobs are cancelled.
-          {isMine(asking.all.kind, asking.all.name) ? " This is your own account: you are signed out too, and this page reloads." : ""}
+          {t("sess.endAllBefore")}<bdi>{asking.all.name}</bdi>{t("sess.endAllAfter")}
+          {isMine(asking.all.kind, asking.all.name) ? t("sess.endAllSelf") : ""}
         </ConfirmDialog>
       )}
     </div>
@@ -177,28 +179,30 @@ export function SessionsTab({ account }: { account: Account }) {
 
 /** How a session signed in (`methodView`), with the login or tag that matched and the device, each in <bdi>. */
 function Method({ s }: { s: SessionInfo }) {
+  const { t } = useI18n();
   const m = methodView(s);
-  if (m.label === "Unknown") return <span className="muted">Unknown</span>;
+  if (m.label === "Unknown") return <span className="muted">{t("sess.unknown")}</span>;
   return (
     <>
       {m.label}
       {m.subject && <span className="muted sess-sub"><bdi>{m.subject}</bdi></span>}
-      {m.device && <span className="muted sess-sub">on <bdi>{m.device}</bdi></span>}
+      {m.device && <span className="muted sess-sub">{t("sess.onDevice")}<bdi>{m.device}</bdi></span>}
     </>
   );
 }
 
 /** A confirm in the Modal pattern: Cancel has focus, the action is disabled while it runs, and Escape waits for it. */
 export function ConfirmDialog({ title, confirm, busy, error, onClose, onConfirm, children }: { title: string; confirm: string; busy: boolean; error?: string; onClose: () => void; onConfirm: () => void; children: React.ReactNode }) {
+  const { t } = useI18n();
   const msgId = useId();
   return (
     <Modal title={title} onClose={() => !busy && onClose()} describedBy={msgId}>
       <p id={msgId} className="pad0">{children}</p>
       {error !== undefined && <Message kind="error">{error}</Message>}
       <div className="modal-actions">
-        <button type="button" autoFocus disabled={busy} onClick={onClose}><Ic.X aria-hidden="true" /> Cancel</button>
+        <button type="button" autoFocus disabled={busy} onClick={onClose}><Ic.X aria-hidden="true" /> {t("common.cancel")}</button>
         <button type="submit" className="danger" disabled={busy} aria-busy={busy || undefined} onClick={onConfirm}>
-          <Ic.Check aria-hidden="true" /> {busy ? "Working…" : confirm}
+          <Ic.Check aria-hidden="true" /> {busy ? t("sess.working") : confirm}
         </button>
       </div>
     </Modal>

@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { liveReturnTarget, pressedFocusable, resolveReturnFocus } from "../src/menuOpener.ts";
 import { backdropClose } from "../src/dialogFocus.ts";
+import { enGB } from "../src/i18n/en-GB.ts";
 
 const src = (f: string) => readFileSync(new URL(`../src/${f}`, import.meta.url), "utf8");
 const el = (name: string) => ({ name }) as unknown as Element;
@@ -81,8 +82,9 @@ test("confirm dialogs name their message, archive errors are tied to fields, hel
   assert.match(archive, /<Message kind="error" id=\{errId\}>/);
   assert.match(archive, /fieldErr\("vol"\)/);
   const help = src("Shortcuts.tsx");
-  assert.match(help, /\["Alt\+PageDown \/ Alt\+PageUp", "Next \/ previous panel's file list/);
-  assert.match(help, /<h3>\{g\.title\}<\/h3>/);
+  assert.match(help, /key: "Alt\+PageDown \/ Alt\+PageUp", descKey: "kbd\.navPanels"/);
+  assert.match(enGB["kbd.navPanels"], /^Next \/ previous panel's file list/);
+  assert.match(help, /<h3>\{t\(g\.titleKey\)\}<\/h3>/);
   assert.ok(!help.includes("onMouseDown={onClose}"));
 });
 

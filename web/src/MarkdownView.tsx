@@ -7,6 +7,7 @@ const MAX_HIGHLIGHT = 256 * 1024;
 import DOMPurify from "dompurify";
 import { Marked } from "marked";
 import { fileUrl } from "./api";
+import { useI18n } from "./i18n";
 import * as Ic from "lucide-react";
 
 const MAX = 1024 * 1024;
@@ -97,6 +98,7 @@ export function renderMarkdown(src: string, node: string, dir: string): string {
 
 /** Markdown rendered with GFM tables, task lists and code blocks; "Source" shows the raw text. */
 export function MarkdownView({ node, path }: { node: string; path: string }) {
+  const { t } = useI18n();
   const [text, setText] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [trunc, setTrunc] = useState(false);
@@ -116,10 +118,10 @@ export function MarkdownView({ node, path }: { node: string; path: string }) {
         setText(new TextDecoder().decode(b));
       })
       .catch((e: Error) => {
-        if (e.name !== "AbortError") setErr(e.message || "Could not load file.");
+        if (e.name !== "AbortError") setErr(e.message || t("pv.loadFailed"));
       });
     return () => ctl.abort();
-  }, [node, path]);
+  }, [node, path, t]);
   const html = useMemo(() => (text === null ? "" : renderMarkdown(text, node, path.slice(0, path.lastIndexOf("/")) || "/")), [text, node, path]);
   const article = useRef<HTMLElement>(null);
   const tabs = useId();
@@ -148,10 +150,10 @@ export function MarkdownView({ node, path }: { node: string; path: string }) {
   if (text === null) return <SkeletonLines lines={10} />;
   return (
     <div className="pv-mdwrap">
-      <div className="pv-tabs" role="tablist" aria-label="Markdown view">
-        <button role="tab" id={`${tabs}-rendered`} aria-controls={`${tabs}-panel`} aria-selected={!raw} className={!raw ? "on" : ""} onClick={() => setRaw(false)}><Ic.Eye /> Rendered</button>
-        <button role="tab" id={`${tabs}-source`} aria-controls={`${tabs}-panel`} aria-selected={raw} className={raw ? "on" : ""} onClick={() => setRaw(true)}><Ic.FileCode /> Source</button>
-        {trunc && <span className="muted">first 1 MiB shown</span>}
+      <div className="pv-tabs" role="tablist" aria-label={t("md.viewAria")}>
+        <button role="tab" id={`${tabs}-rendered`} aria-controls={`${tabs}-panel`} aria-selected={!raw} className={!raw ? "on" : ""} onClick={() => setRaw(false)}><Ic.Eye /> {t("md.rendered")}</button>
+        <button role="tab" id={`${tabs}-source`} aria-controls={`${tabs}-panel`} aria-selected={raw} className={raw ? "on" : ""} onClick={() => setRaw(true)}><Ic.FileCode /> {t("md.source")}</button>
+        {trunc && <span className="muted">{t("md.firstMib")}</span>}
       </div>
       <div id={`${tabs}-panel`} role="tabpanel" aria-labelledby={`${tabs}-${raw ? "source" : "rendered"}`} className="pv-mdpanel">
         {raw ? (

@@ -3,7 +3,8 @@ import { useSWRConfig } from "swr";
 import { ShieldOff } from "lucide-react";
 import { emitAccessChanged } from "./api";
 import { me, stopAsRoot, type Account } from "./auth";
-import { AsRootState, STOP_FAILED } from "./asRoot";
+import { AsRootState } from "./asRoot";
+import { useT } from "./i18n";
 
 /** "HH:MM" in local time, 24-hour. */
 export const clockTime = (t: number) => {
@@ -16,11 +17,12 @@ export const clockTime = (t: number) => {
  * hub has not confirmed a Stop, an alert says so. The timer and the state live in AsRootState (useAsRoot).
  */
 export function AsRootBanner({ endsAt, stopping, stopFailed, onStop }: { endsAt: number; stopping: boolean; stopFailed: boolean; onStop: () => void }) {
+  const t = useT();
   return (
     <div className="ed-banner asroot-banner">
-      <span role="status">Acting as root until {clockTime(endsAt)}</span>
-      <button type="button" disabled={stopping} onClick={onStop}><ShieldOff aria-hidden="true" /> Stop</button>
-      {stopFailed && <span className="asroot-err" role="alert">{STOP_FAILED}</span>}
+      <span role="status">{t("asRoot.banner", { time: clockTime(endsAt) })}</span>
+      <button type="button" disabled={stopping} onClick={onStop}><ShieldOff aria-hidden="true" /> {t("asRoot.stop")}</button>
+      {stopFailed && <span className="asroot-err" role="alert">{t("asRoot.stopFailed")}</span>}
     </div>
   );
 }

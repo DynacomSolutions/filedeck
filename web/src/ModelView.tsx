@@ -4,6 +4,7 @@ import { fileUrl, fmtSize } from "./api";
 import { NEEDS_CONVERSION, modelFormat } from "./modelFormats";
 import { fmtCount, fmtUnits, type ModelStats } from "./modelStats";
 import { Tip } from "./Tooltip";
+import { useI18n } from "./i18n";
 import "./model.css";
 
 /** A model larger than this waits for a click before it is downloaded and drawn. */
@@ -17,6 +18,7 @@ type Phase = { k: "gate" } | { k: "loading"; fraction: number | null } | { k: "r
  * account may not read never renders, and the same code serves a node or any network source. USD, USDA, USDC, Blender and Unreal files need a server conversion that does not exist yet: the panel says so.
  */
 export function ModelView({ node, path, name, size, mtime }: { node: string; path: string; name: string; size: number; mtime: number | null }) {
+  const { t } = useI18n();
   const format = modelFormat(name);
   /** where the panel starts for this file: a format that needs server conversion says so and loads nothing; a big file waits for a click */
   const start = (): Phase => (format?.how === "convert" ? { k: "error", message: NEEDS_CONVERSION } : size > MODEL_AUTO_BYTES ? { k: "gate" } : { k: "loading", fraction: null });
@@ -52,7 +54,7 @@ export function ModelView({ node, path, name, size, mtime }: { node: string; pat
       try {
         made = createScene(el);
       } catch {
-        throw new Error("This browser cannot draw 3D (WebGL is not available).");
+        throw new Error(t("model.noWebgl"));
       }
       scene.current = made;
       obs = new ResizeObserver(() => made?.resize());
@@ -69,7 +71,7 @@ export function ModelView({ node, path, name, size, mtime }: { node: string; pat
       setPhase({ k: "ready", stats: made.show(object) });
     })().catch((e: Error) => {
       if (ctl.signal.aborted || e.name === "AbortError") return;
-      setPhase({ k: "error", message: e.message || "The model could not be loaded." });
+      setPhase({ k: "error", message: e.message || t("model.loadFailed") });
     });
     return () => {
       ctl.abort();
@@ -94,46 +96,46 @@ export function ModelView({ node, path, name, size, mtime }: { node: string; pat
   }, []);
 
   if (!format) return null;
-  if (size === 0) return <div className="pv-empty muted">This file is empty.</div>;
+  if (size === 0) return <div className="pv-empty muted">{t("model.emptyFile")}</div>;
   const ready = phase.k === "ready";
   return (
     <div className="mv" ref={root} data-state={phase.k}>
-      <div className="mv-bar" role="toolbar" aria-label="3D view controls">
-        <Tip label="Show the mesh as wireframe"><button type="button" className={wire ? "on" : ""} aria-pressed={wire} disabled={!ready} onClick={() => setWire(!wire)}><Ic.Box /><span className="mv-lbl">Wireframe</span></button></Tip>
-        <Tip label="Show the floor grid"><button type="button" className={grid ? "on" : ""} aria-pressed={grid} disabled={!ready} onClick={() => setGrid(!grid)}><Ic.Grid3x3 /><span className="mv-lbl">Grid</span></button></Tip>
-        <Tip label="Fit the model to the view"><button type="button" disabled={!ready} onClick={() => scene.current?.fit()}><Ic.Maximize /><span className="mv-lbl">Fit</span></button></Tip>
-        <Tip label={full ? "Leave full screen" : "Full screen"}><button type="button" aria-pressed={full} onClick={toggleFull}>{full ? <Ic.Minimize /> : <Ic.Expand />}<span className="mv-lbl">{full ? "Exit" : "Full screen"}</span></button></Tip>
+      <div className="mv-bar" role="toolbar" aria-label={t("model.controlsAria")}>
+        <Tip label={t("model.wireframeTip")}><button type="button" className={wire ? "on" : ""} aria-pressed={wire} disabled={!ready} onClick={() => setWire(!wire)}><Ic.Box /><span className="mv-lbl">{t("model.wireframe")}</span></button></Tip>
+        <Tip label={t("model.gridTip")}><button type="button" className={grid ? "on" : ""} aria-pressed={grid} disabled={!ready} onClick={() => setGrid(!grid)}><Ic.Grid3x3 /><span className="mv-lbl">{t("model.grid")}</span></button></Tip>
+        <Tip label={t("model.fitTip")}><button type="button" disabled={!ready} onClick={() => scene.current?.fit()}><Ic.Maximize /><span className="mv-lbl">{t("model.fit")}</span></button></Tip>
+        <Tip label={full ? t("model.leaveFullScreen") : t("model.fullScreen")}><button type="button" aria-pressed={full} onClick={toggleFull}>{full ? <Ic.Minimize /> : <Ic.Expand />}<span className="mv-lbl">{full ? t("model.exit") : t("model.fullScreen")}</span></button></Tip>
       </div>
-      <div className="mv-stage" ref={stage} tabIndex={0} role="img" aria-label={`3D view of ${name}. Drag to turn, scroll to zoom, hold Shift and drag to move.`}>
+      <div className="mv-stage" ref={stage} tabIndex={0} role="img" aria-label={t("model.stageAria", { name })}>
         {phase.k === "gate" && (
           <div className="mv-card">
             <Ic.Box size={28} aria-hidden="true" />
             <b>{name}</b>
-            <span className="muted">{fmtSize(size)}. The file loads when you ask for it.</span>
-            <button type="button" className="mv-go" onClick={() => setGo(true)}><Ic.Eye />View 3D</button>
+            <span className="muted">{t("model.gateHint", { size: fmtSize(size) })}</span>
+            <button type="button" className="mv-go" onClick={() => setGo(true)}><Ic.Eye />{t("model.view3d")}</button>
           </div>
         )}
         {phase.k === "loading" && (
           <div className="mv-card" role="status">
             <Ic.LoaderCircle className="mv-spin" size={22} aria-hidden="true" />
-            <span className="muted">{phase.fraction === null ? "Loading the model…" : `Loading the model… ${Math.round(phase.fraction * 100)}%`}</span>
+            <span className="muted">{phase.fraction === null ? t("model.loading") : t("model.loadingPct", { pct: Math.round(phase.fraction * 100) })}</span>
           </div>
         )}
         {phase.k === "error" && (
           <div className="mv-card mv-err" role="alert">
             <Ic.TriangleAlert size={22} aria-hidden="true" />
-            <b>The 3D view cannot show this file</b>
+            <b>{t("model.cannotShow")}</b>
             <span>{phase.message}</span>
-            <span className="muted">Use Download to open it in another program.</span>
+            <span className="muted">{t("model.downloadHint")}</span>
           </div>
         )}
       </div>
       {ready && (
         <div className="mv-info" role="status">
-          <span>{fmtCount(phase.stats.triangles)} triangles</span>
-          <span>{fmtCount(phase.stats.vertices)} vertices</span>
-          <span>{phase.stats.meshes} {phase.stats.meshes === 1 ? "mesh" : "meshes"}</span>
-          <span title={`from ${phase.stats.min.map(fmtUnits).join(", ")} to ${phase.stats.max.map(fmtUnits).join(", ")}`}>bounds {phase.stats.size.map(fmtUnits).join(" × ")}</span>
+          <span>{t("model.triangles", { count: fmtCount(phase.stats.triangles) })}</span>
+          <span>{t("model.vertices", { count: fmtCount(phase.stats.vertices) })}</span>
+          <span>{t(phase.stats.meshes === 1 ? "model.meshOne" : "model.meshMany", { count: phase.stats.meshes })}</span>
+          <span title={t("model.boundsTitle", { min: phase.stats.min.map(fmtUnits).join(", "), max: phase.stats.max.map(fmtUnits).join(", ") })}>{t("model.bounds", { size: phase.stats.size.map(fmtUnits).join(" × ") })}</span>
         </div>
       )}
     </div>

@@ -4,6 +4,7 @@ import * as Ic from "lucide-react";
 import type { Overview } from "./admin";
 import { isComposing } from "./ime";
 import { cleanLink, cleanLinks, linkKind, MAX_LINKS } from "./accountForm";
+import { useI18n } from "./i18n";
 
 export { linkCounts } from "./accountForm";
 import "./accounts.css";
@@ -31,6 +32,7 @@ export function TailnetLinks({ links, onChange, mode, disabled, start, pending, 
   /** the field, so the editor can put focus in it */
   inputRef?: RefObject<HTMLInputElement | null>;
 }) {
+  const { t } = useI18n();
   const uid = useId();
   const value = pending;
   const setValue = onPending;
@@ -43,10 +45,10 @@ export function TailnetLinks({ links, onChange, mode, disabled, start, pending, 
 
   const add = () => {
     const v = cleanLink(value);
-    if (v === "") return setErr("Type a tailnet login or a tag first.");
-    if (linkKind(v) === null) return setErr("This is not a tailnet login or tag. Use a login such as alice@github or a tag such as tag:server (letters, digits and dashes).");
-    if (links.includes(v)) return setErr("This link is already in the list.");
-    if (links.length >= MAX_LINKS) return setErr(`At most ${MAX_LINKS} tailnet links per account.`);
+    if (v === "") return setErr(t("tl.errEmpty"));
+    if (linkKind(v) === null) return setErr(t("tl.errInvalid"));
+    if (links.includes(v)) return setErr(t("tl.errDup"));
+    if (links.length >= MAX_LINKS) return setErr(t("tl.errMax", { max: MAX_LINKS }));
     setErr("");
     setValue("");
     onChange(cleanLinks([...links, v]));
@@ -56,39 +58,39 @@ export function TailnetLinks({ links, onChange, mode, disabled, start, pending, 
   return (
     <section className="set-sec acc-tl" aria-labelledby={`${uid}-h`}>
       <h3 id={`${uid}-h`}>Tailscale</h3>
-      {mode === null && <p className="muted acc-help">{OFF_NOTE}</p>}
-      {mode === "headers" && hasTag && <p className="acc-warn"><Ic.TriangleAlert aria-hidden="true" /> <span>{HEADERS_NOTE}</span></p>}
+      {mode === null && <p className="muted acc-help">{t("tl.offNote")}</p>}
+      {mode === "headers" && hasTag && <p className="acc-warn"><Ic.TriangleAlert aria-hidden="true" /> <span>{t("tl.headersNote")}</span></p>}
       {links.length === 0 ? (
-        <p className="muted">No tailnet links.</p>
+        <p className="muted">{t("tl.empty")}</p>
       ) : (
-        <ul className="acc-keys" aria-label="Tailnet links">
+        <ul className="acc-keys" aria-label={t("tl.listAria")}>
           {links.map((l) => {
             const tag = linkKind(l) === "tag";
             return (
               <li key={l}>
                 <span className="acc-key-text">
-                  <span><span className="pill">{tag ? "Tag" : "Login"}</span> <b><bdi>{l}</bdi></b></span>
-                  {tag && <span className="muted acc-help">{TAG_RISK}</span>}
+                  <span><span className="pill">{tag ? t("tl.tagPill") : t("tl.loginPill")}</span> <b><bdi>{l}</bdi></b></span>
+                  {tag && <span className="muted acc-help">{t("tl.tagRisk")}</span>}
                 </span>
                 <button
                   type="button"
                   disabled={disabled}
-                  aria-label={`Remove ${tag ? "tag" : "login"} ${l}`}
+                  aria-label={t("tl.removeAria", { kind: tag ? t("sys.tag") : t("sys.login"), link: l })}
                   onClick={() => {
                     onChange(links.filter((x) => x !== l));
                     field.current?.focus({ preventScroll: true });
                   }}
                 >
-                  <Ic.Trash2 aria-hidden="true" /> Remove
+                  <Ic.Trash2 aria-hidden="true" /> {t("acc.remove")}
                 </button>
               </li>
             );
           })}
         </ul>
       )}
-      {removed && <p className="muted acc-help">{REMOVE_NOTE}</p>}
+      {removed && <p className="muted acc-help">{t("tl.removeNote")}</p>}
       <div className="acc-field">
-        <label htmlFor={`${uid}-f`}>Tailnet login or tag</label>
+        <label htmlFor={`${uid}-f`}>{t("tl.inputLabel")}</label>
         <div className="acc-row acc-tl-row">
           <input
             id={`${uid}-f`}
@@ -107,10 +109,10 @@ export function TailnetLinks({ links, onChange, mode, disabled, start, pending, 
               add();
             }}
           />
-          <button type="button" disabled={disabled} onClick={add}><Ic.Plus aria-hidden="true" /> Add</button>
+          <button type="button" disabled={disabled} onClick={add}><Ic.Plus aria-hidden="true" /> {t("tl.add")}</button>
         </div>
-        <span id={`${uid}-help`} className="muted acc-help">For example alice@github or tag:server.</span>
-        {typing && <span id={`${uid}-risk`} className="muted acc-help">{TAG_RISK}</span>}
+        <span id={`${uid}-help`} className="muted acc-help">{t("tl.help")}</span>
+        {typing && <span id={`${uid}-risk`} className="muted acc-help">{t("tl.tagRisk")}</span>}
         <Message kind="error" id={`${uid}-err`}>{err}</Message>
       </div>
     </section>

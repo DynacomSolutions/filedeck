@@ -1,21 +1,25 @@
 import { BookOpen } from "lucide-react";
 import { useId, useRef } from "react";
 import type { ReactNode } from "react";
+import { useI18n, type MessageKey } from "./i18n";
 
-const ABBREVIATIONS = {
-  GiB: "gibibyte",
-  TiB: "tebibyte",
-  SFTP: "SSH File Transfer Protocol",
-  S3: "Simple Storage Service",
-  SMB: "Server Message Block",
-  WebDAV: "Web Distributed Authoring and Versioning",
-  QR: "quick response",
-  TTL: "time to live",
-  "SHA-256": "Secure Hash Algorithm 256-bit",
-} as const;
+const ABBREVIATIONS: Record<string, MessageKey> = {
+  GiB: "gloss.abbr.GiB",
+  TiB: "gloss.abbr.TiB",
+  SFTP: "gloss.abbr.SFTP",
+  S3: "gloss.abbr.S3",
+  SMB: "gloss.abbr.SMB",
+  WebDAV: "gloss.abbr.WebDAV",
+  QR: "gloss.abbr.QR",
+  TTL: "gloss.abbr.TTL",
+  "SHA-256": "gloss.abbr.SHA-256",
+};
 
-export function Abbreviation({ term }: { term: keyof typeof ABBREVIATIONS }) {
-  return <abbr title={ABBREVIATIONS[term]}>{term}</abbr>;
+type AbbrKey = "GiB" | "TiB" | "SFTP" | "S3" | "SMB" | "WebDAV" | "QR" | "TTL" | "SHA-256";
+
+export function Abbreviation({ term }: { term: AbbrKey }) {
+  const { t } = useI18n();
+  return <abbr title={t(ABBREVIATIONS[term]!)}>{term}</abbr>;
 }
 
 export function SourceType({ type }: { type?: string }) {
@@ -119,27 +123,54 @@ export const TECHNICAL_TERMS = [
   },
 ] as const;
 
+const GLOSSARY_ENTRIES: { id: string; abbr?: AbbrKey; termKey?: MessageKey; isHash?: boolean; descKey: MessageKey }[] = [
+  { id: "Node", termKey: "gloss.term.node", descKey: "gloss.desc.node" },
+  { id: "Panel", termKey: "gloss.term.panel", descKey: "gloss.desc.panel" },
+  { id: "Compare", termKey: "gloss.term.compare", descKey: "gloss.desc.compare" },
+  { id: "Quick compare", termKey: "gloss.term.quickCompare", descKey: "gloss.desc.quickCompare" },
+  { id: "Hash (SHA-256)", isHash: true, termKey: "gloss.term.hash", descKey: "gloss.desc.hash" },
+  { id: "Job", termKey: "gloss.term.job", descKey: "gloss.desc.job" },
+  { id: "Vault", termKey: "gloss.term.vault", descKey: "gloss.desc.vault" },
+  { id: "TTL", abbr: "TTL", descKey: "gloss.desc.ttl" },
+  { id: "GiB", abbr: "GiB", descKey: "gloss.desc.gib" },
+  { id: "TiB", abbr: "TiB", descKey: "gloss.desc.tib" },
+  { id: "Inode", termKey: "gloss.term.inode", descKey: "gloss.desc.inode" },
+  { id: "SFTP", abbr: "SFTP", descKey: "gloss.desc.sftp" },
+  { id: "S3", abbr: "S3", descKey: "gloss.desc.s3" },
+  { id: "SMB", abbr: "SMB", descKey: "gloss.desc.smb" },
+  { id: "WebDAV", abbr: "WebDAV", descKey: "gloss.desc.webdav" },
+  { id: "QR", abbr: "QR", descKey: "gloss.desc.qr" },
+  { id: "Unattributed", termKey: "gloss.term.unattributed", descKey: "gloss.desc.unattributed" },
+  { id: "Pressure", termKey: "gloss.term.pressure", descKey: "gloss.desc.pressure" },
+  { id: "Watcher", termKey: "gloss.term.watcher", descKey: "gloss.desc.watcher" },
+  { id: "Event journal", termKey: "gloss.term.eventJournal", descKey: "gloss.desc.eventJournal" },
+  { id: "Glob", termKey: "gloss.term.glob", descKey: "gloss.desc.glob" },
+  { id: "Regular expression", termKey: "gloss.term.regex", descKey: "gloss.desc.regex" },
+];
+
 /**
  * A native disclosure keeps the glossary out of the normal shortcut list until requested,
  * while still exposing every term to keyboard and assistive-technology users.
  */
 export function TechnicalGlossary() {
+  const { t } = useI18n();
   return (
     <details className="technical-glossary">
-      <summary>Technical terms explained</summary>
+      <summary>{t("gloss.summary")}</summary>
       <GlossaryTerms />
     </details>
   );
 }
 
 function GlossaryTerms() {
+  const { t } = useI18n();
   return (
     <dl>
-      {TECHNICAL_TERMS.map(({ term, description }) => (
-        <div key={term}>
-          <dt>{term === "Hash (SHA-256)" ? <>Hash (<Abbreviation term="SHA-256" />)</> :
-            Object.hasOwn(ABBREVIATIONS, term) ? <Abbreviation term={term as keyof typeof ABBREVIATIONS} /> : term}</dt>
-          <dd>{description}</dd>
+      {GLOSSARY_ENTRIES.map((e) => (
+        <div key={e.id}>
+          <dt>{e.isHash ? <>{t(e.termKey!)} (<Abbreviation term="SHA-256" />)</> :
+            e.abbr ? <Abbreviation term={e.abbr} /> : t(e.termKey!)}</dt>
+          <dd>{t(e.descKey)}</dd>
         </div>
       ))}
     </dl>
@@ -147,6 +178,7 @@ function GlossaryTerms() {
 }
 
 export function GlossaryButton() {
+  const { t } = useI18n();
   const id = useId();
   const dialog = useRef<HTMLDialogElement>(null);
   return (
@@ -154,13 +186,13 @@ export function GlossaryButton() {
       <button type="button" className="glossary-trigger" aria-haspopup="dialog" aria-controls={id} onClick={(event) => {
         event.currentTarget.focus();
         dialog.current?.showModal();
-      }}><BookOpen aria-hidden="true" size={16} />Glossary</button>
+      }}><BookOpen aria-hidden="true" size={16} />{t("gloss.button")}</button>
       <dialog ref={dialog} id={id} className="glossary-dialog" aria-labelledby={`${id}-heading`}
         onMouseDown={(event) => event.stopPropagation()}
         onKeyDown={(event) => { if (event.key === "Escape") event.stopPropagation(); }}>
         <header>
-          <h2 id={`${id}-heading`}>Glossary</h2>
-          <button type="button" onClick={() => dialog.current?.close()}>Close</button>
+          <h2 id={`${id}-heading`}>{t("gloss.button")}</h2>
+          <button type="button" onClick={() => dialog.current?.close()}>{t("common.close")}</button>
         </header>
         <GlossaryTerms />
       </dialog>

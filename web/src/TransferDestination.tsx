@@ -8,6 +8,7 @@ import { validTransferDestination } from "./transferPaths";
 import * as Ic from "lucide-react";
 import { Dropdown } from "./Dropdown";
 import { canGoUp, homeOf } from "./nodeHome";
+import { useT } from "./i18n";
 
 export type TransferKind = "copy" | "move";
 
@@ -19,6 +20,7 @@ export function TransferDestination({ kind, items, initialNode, initialPath, onC
   onChoose: (node: string, dir: string) => void;
   onClose: () => void;
 }) {
+  const t = useT();
   const [node, setNode] = useState(initialNode);
   const [dir, setDir] = useState(initialPath);
   const [entries, setEntries] = useState<Entry[]>([]);
@@ -63,29 +65,29 @@ export function TransferDestination({ kind, items, initialNode, initialPath, onC
   }, [loading, entries]);
   const goDir = (next: string) => { navigated.current = true; setDir(next); };
   const valid = validTransferDestination(items, node, dir);
-  const label = kind === "copy" ? "Copy to folder" : "Move to folder";
+  const label = kind === "copy" ? t("transfer.copyTitle") : t("transfer.moveTitle");
   return (
     <Modal title={label} onClose={onClose} wide>
       <label>
-        Destination node
-        <Dropdown autoFocus label="Destination node" value={node} onChange={(v) => { navigated.current = false; setNode(v); setDir(homeOf(nodes.find((n) => n.name === v))); }} options={nodes.map((n) => ({ value: n.name, label: n.name + (n.online ? "" : " (offline)"), disabled: !n.online }))} />
+        {t("transfer.destNode")}
+        <Dropdown autoFocus label={t("transfer.destNode")} value={node} onChange={(v) => { navigated.current = false; setNode(v); setDir(homeOf(nodes.find((n) => n.name === v))); }} options={nodes.map((n) => ({ value: n.name, label: n.name + (n.online ? "" : t("transfer.offlineSuffix")), disabled: !n.online }))} />
       </label>
       <div className="transfer-destination-path">
-        <span>Destination folder: <strong>{node}:{dir}</strong></span>
-        <button type="button" aria-label="Up one destination folder" disabled={!canGoUp(nodes.find((n) => n.name === node), dir)} onClick={() => goDir(parent(dir))}><Ic.ArrowUp /> Up</button>
+        <span>{t("transfer.destFolder")} <strong>{node}:{dir}</strong></span>
+        <button type="button" aria-label={t("transfer.upAria")} disabled={!canGoUp(nodes.find((n) => n.name === node), dir)} onClick={() => goDir(parent(dir))}><Ic.ArrowUp /> {t("common.up")}</button>
       </div>
       {error && <Message kind="error">{error}</Message>}
-      {loading && <p role="status">Loading folders...</p>}
+      {loading && <p role="status">{t("transfer.loadingFolders")}</p>}
       {/* stays mounted while loading, so the button that was pressed keeps focus until the new folders replace it */}
-      <div ref={listRef} tabIndex={-1} className="transfer-destination-list" role="group" aria-label="Folders in destination" aria-busy={loading} style={loading && !entries.length ? { display: "none" } : undefined}>
+      <div ref={listRef} tabIndex={-1} className="transfer-destination-list" role="group" aria-label={t("transfer.foldersAria")} aria-busy={loading} style={loading && !entries.length ? { display: "none" } : undefined}>
         {entries.map((entry) => <button key={entry.path} type="button" onClick={() => !loading && goDir(entry.path)}><Ic.Folder /> {entry.name}</button>)}
-        {!loading && !entries.length && !error && <p className="muted">No subfolders</p>}
+        {!loading && !entries.length && !error && <p className="muted">{t("sidebar.noSubfolders")}</p>}
       </div>
-      {!valid && <Message kind="error">A folder cannot be copied or moved into itself or a folder inside it.</Message>}
+      {!valid && <Message kind="error">{t("transfer.invalidSelf")}</Message>}
       <div className="modal-actions">
-        <button type="button" onClick={onClose}><Ic.X /> Cancel</button>
+        <button type="button" onClick={onClose}><Ic.X /> {t("common.cancel")}</button>
         <button type="button" className={kind === "move" ? "danger" : undefined} disabled={loading || !!error || !valid} onClick={() => { onChoose(node, dir); onClose(); }}>
-          {kind === "copy" ? <Ic.Copy /> : <Ic.FolderInput />} {kind === "copy" ? "Copy here" : "Move here"}
+          {kind === "copy" ? <Ic.Copy /> : <Ic.FolderInput />} {kind === "copy" ? t("transfer.copyHere") : t("transfer.moveHere")}
         </button>
       </div>
     </Modal>

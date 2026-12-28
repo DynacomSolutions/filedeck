@@ -8,17 +8,9 @@ import { TailnetLinks } from "./TailnetLinks";
 import { addKey, createAccount, removeKey, updateAccount, type AccountView, type Overview } from "./admin";
 import type { ViewAsTarget } from "./viewAs";
 import { anyLinkCounts, formChanged, formProblems, fromView, MAX_PASSWORD, MIN_PASSWORD, notConfigured, toInput, type AccountForm, type Configured, type SourceChoice } from "./accountForm";
+import { useI18n } from "./i18n";
 import "./archive.css";
 import "./accounts.css";
-
-const SOURCE_CHOICES: { value: SourceChoice; label: string }[] = [
-  { value: "none", label: "No access" },
-  { value: "read", label: "Read only" },
-  { value: "write", label: "Read and write" },
-];
-
-const PENDING_LINK = "Add or clear the link you typed before saving.";
-const SELF_WARNING = "Saving signs this account out everywhere, also here.";
 
 /** The empty form for a new account, with one section per machine. */
 function blank(ov: Overview): AccountForm {
@@ -74,6 +66,12 @@ export function AccountEditor({
   /** whether there are unsaved changes now */
   dirtyRef?: MutableRefObject<(() => boolean) | null>;
 }) {
+  const { t } = useI18n();
+  const sourceChoices: { value: SourceChoice; label: string }[] = [
+    { value: "none", label: t("acc.choiceNone") },
+    { value: "read", label: t("acc.choiceRead") },
+    { value: "write", label: t("acc.choiceWrite") },
+  ];
   const [start] = useState<AccountForm>(() => (existing ? loaded(existing, overview) : blank(overview)));
   const [form, setForm] = useState<AccountForm>(start);
   const [keys, setKeys] = useState(existing?.keys ?? []);
@@ -162,7 +160,7 @@ export function AccountEditor({
 
   const save = () => {
     if (pendingLink.trim() !== "") {
-      setErr([PENDING_LINK]);
+      setErr([t("acc.pendingLink")]);
       linkField.current?.focus();
       return;
     }
@@ -211,22 +209,22 @@ export function AccountEditor({
     // not a <form>: the folder picker and the confirmations are forms of their own (Modal)
     <div className="acc-editor" role="group" aria-labelledby={ids.name + "-h"}>
       <h2 id={ids.name + "-h"} className="acc-title" ref={heading} tabIndex={-1}>
-        {existing ? <>Edit <bdi>{existing.name}</bdi></> : "New account"}
+        {existing ? <>{t("acc.editTitle")} <bdi>{existing.name}</bdi></> : t("acc.newAccount")}
       </h2>
-      {self && <p className="acc-warn" id={ids.self}><Ic.TriangleAlert aria-hidden="true" /> This is your own account. {SELF_WARNING}</p>}
+      {self && <p className="acc-warn" id={ids.self}><Ic.TriangleAlert aria-hidden="true" /> {t("acc.selfBanner", { warning: t("acc.selfWarning") })}</p>}
 
       {/* disabled as a whole while a change is with the hub, Dropdowns and buttons included; inert under its own dialogs */}
       <fieldset className="acc-fs" disabled={busy !== ""} aria-busy={busy !== "" || undefined} inert={dialogOpen || undefined}>
         <section className="set-sec" aria-labelledby={ids.name + "-s"}>
-          <h3 id={ids.name + "-s"}>Sign-in</h3>
+          <h3 id={ids.name + "-s"}>{t("acc.signInSection")}</h3>
           {!existing && (
             <div className="acc-field">
-              <label htmlFor={ids.name}>Name</label>
+              <label htmlFor={ids.name}>{t("acc.colName")}</label>
               <input id={ids.name} value={form.name} autoComplete="off" spellCheck={false} autoCapitalize="none" required onChange={(e) => set({ name: e.target.value })} />
             </div>
           )}
           <div className="acc-field">
-            <label htmlFor={ids.password}>{existing ? "New password" : "Password"}</label>
+            <label htmlFor={ids.password}>{existing ? t("acc.newPassword") : t("acc.password")}</label>
             <input
               id={ids.password}
               type="password"
@@ -238,33 +236,37 @@ export function AccountEditor({
             />
             <span id={ids.pwHelp} className="muted acc-help">
               {removePassword
-                ? "The password is removed when you save."
-                : `${MIN_PASSWORD} to ${MAX_PASSWORD} characters. ${existing ? (hasPassword ? "Leave empty to keep the current password." : "This account has no password now.") : "Leave empty for an account that signs in with a key only."}`}
+                ? t("acc.pwRemovedOnSave")
+                : t("acc.pwHelpRange", {
+                    min: MIN_PASSWORD,
+                    max: MAX_PASSWORD,
+                    extra: existing ? (hasPassword ? t("acc.pwKeepCurrent") : t("acc.pwNoneNow")) : t("acc.pwKeyOnly"),
+                  })}
             </span>
             {existing && hasPassword && (
               <div className="acc-row">
                 {removePassword ? (
-                  <button type="button" onClick={() => setRemovePassword(false)}><Ic.Undo2 aria-hidden="true" /> Keep password</button>
+                  <button type="button" onClick={() => setRemovePassword(false)}><Ic.Undo2 aria-hidden="true" /> {t("acc.keepPassword")}</button>
                 ) : (
-                  <button type="button" onClick={() => (setRemovePassword(true), set({ password: "" }))}><Ic.KeyRound aria-hidden="true" /> Remove password</button>
+                  <button type="button" onClick={() => (setRemovePassword(true), set({ password: "" }))}><Ic.KeyRound aria-hidden="true" /> {t("acc.removePassword")}</button>
                 )}
               </div>
             )}
           </div>
           <Check checked={form.admin} onChange={(admin) => set({ admin })}>
-            Administrator <span className="muted">Can manage accounts and use every network source. Sees the machine-wide views and the cleanup log, also without Act as root, where the agent supports them.</span>
+            {t("acc.colAdmin")} <span className="muted">{t("acc.adminDesc")}</span>
           </Check>
-          {!canSignIn && <p className="muted acc-help">Without a password, a key or a tailnet link that works now, this account cannot sign in.</p>}
+          {!canSignIn && <p className="muted acc-help">{t("acc.cannotSignInHint")}</p>}
         </section>
 
         <section className="set-sec" aria-labelledby={ids.key + "-s"}>
-          <h3 id={ids.key + "-s"}>Keys</h3>
+          <h3 id={ids.key + "-s"}>{t("acc.keysSection")}</h3>
           {!existing ? (
-            <p className="muted">Add SSH keys once the account is created: its editor opens again then.</p>
+            <p className="muted">{t("acc.keysAfterCreate")}</p>
           ) : (
             <>
               {keys.length === 0 ? (
-                <p className="muted">No keys.</p>
+                <p className="muted">{t("acc.noKeys")}</p>
               ) : (
                 <ul className="acc-keys">
                   {keys.map((k) => (
@@ -273,23 +275,23 @@ export function AccountEditor({
                         <b><bdi>{k.comment ?? k.type}</bdi></b>
                         <span className="muted acc-fp"><bdi>{k.fingerprint}</bdi></span>
                       </span>
-                      <button type="button" aria-label={`Remove key ${k.comment ?? k.fingerprint}`} onClick={() => changeKey(() => removeKey(existing.name, k.fingerprint))}>
-                        <Ic.Trash2 aria-hidden="true" /> Remove
+                      <button type="button" aria-label={t("acc.removeKeyAria", { label: k.comment ?? k.fingerprint })} onClick={() => changeKey(() => removeKey(existing.name, k.fingerprint))}>
+                        <Ic.Trash2 aria-hidden="true" /> {t("acc.remove")}
                       </button>
                     </li>
                   ))}
                 </ul>
               )}
               <div className="acc-field">
-                <label htmlFor={ids.key}>Public key</label>
-                <textarea id={ids.key} rows={2} spellCheck={false} placeholder="ssh-ed25519 AAAA... comment" aria-describedby={ids.keyHelp} value={newKey} onChange={(e) => setNewKey(e.target.value)} />
+                <label htmlFor={ids.key}>{t("acc.publicKey")}</label>
+                <textarea id={ids.key} rows={2} spellCheck={false} placeholder={t("acc.publicKeyPlaceholder")} aria-describedby={ids.keyHelp} value={newKey} onChange={(e) => setNewKey(e.target.value)} />
                 <span id={ids.keyHelp} className="muted acc-help">
-                  One line from a .pub file: ssh-ed25519 or ecdsa-sha2-nistp256. Key changes apply at once and end this account&apos;s sessions.
+                  {t("acc.publicKeyHelp")}
                 </span>
               </div>
               <div className="acc-row">
                 <button type="button" disabled={newKey.trim() === ""} aria-busy={busy === "key" || undefined} onClick={() => changeKey(() => addKey(existing.name, newKey.trim()))}>
-                  <Ic.KeyRound aria-hidden="true" /> {busy === "key" ? "Saving…" : "Add key"}
+                  <Ic.KeyRound aria-hidden="true" /> {busy === "key" ? t("acc.saving") : t("acc.addKey")}
                 </button>
                 <Message kind="error">{keyErr}</Message>
               </div>
@@ -300,36 +302,36 @@ export function AccountEditor({
         <TailnetLinks links={form.tailnet} mode={overview.tailscale} disabled={busy !== ""} start={start.tailnet} pending={pendingLink} onPending={setPendingLink} inputRef={linkField} onChange={(tailnet) => set({ tailnet })} />
 
         <section className="set-sec" aria-labelledby={ids.name + "-m"}>
-          <h3 id={ids.name + "-m"}>Machines</h3>
-          <p className="muted">On each machine the account acts as a system user and sees only the folders given here. The first folder is the one FileDeck opens.</p>
-          {form.machines.length === 0 && <p className="muted">No machines are configured.</p>}
+          <h3 id={ids.name + "-m"}>{t("acc.colMachines")}</h3>
+          <p className="muted">{t("acc.machinesDesc")}</p>
+          {form.machines.length === 0 && <p className="muted">{t("acc.noMachines")}</p>}
           {form.machines.map((m) => {
             const isGone = gone.machines.includes(m.node);
             return (
               <fieldset key={m.node} className="acc-machine">
-                <legend><Ic.Server aria-hidden="true" /> <bdi>{m.node}</bdi>{!known.nodes.includes(m.node) && <span className="muted"> (not configured now)</span>}</legend>
-                {isGone && <p className="muted acc-help">This machine is not configured now. Saving leaves it out, which ends this access.</p>}
+                <legend><Ic.Server aria-hidden="true" /> <bdi>{m.node}</bdi>{!known.nodes.includes(m.node) && <span className="muted"> {t("acc.notConfiguredNow")}</span>}</legend>
+                {isGone && <p className="muted acc-help">{t("acc.machineGone")}</p>}
                 <div className="acc-field">
-                  <label htmlFor={`${ids.name}-run-${m.node}`}>Run as (system user)</label>
+                  <label htmlFor={`${ids.name}-run-${m.node}`}>{t("acc.runAsLabel")}</label>
                   <input id={`${ids.name}-run-${m.node}`} value={m.runAs} autoComplete="off" spellCheck={false} autoCapitalize="none" onChange={(e) => setMachine(m.node, (x) => ({ ...x, runAs: e.target.value }))} />
                 </div>
                 {m.grants.length > 0 && (
-                  <ul className="acc-grants" aria-label={`Folders on ${m.node}`}>
+                  <ul className="acc-grants" aria-label={t("acc.foldersOnAria", { node: m.node })}>
                     {m.grants.map((g, i) => (
                       <li key={g.path}>
                         <span className="acc-grant-path">
                           <Ic.Folder aria-hidden="true" /> <bdi>{g.path}</bdi>
-                          {i === 0 && <span className="pill">Opens first</span>}
+                          {i === 0 && <span className="pill">{t("acc.opensFirst")}</span>}
                         </span>
                         <Check checked={g.write} onChange={(write) => setMachine(m.node, (x) => ({ ...x, grants: x.grants.map((y) => (y.path === g.path ? { ...y, write } : y)) }))}>
-                          Can change
+                          {t("acc.canChange")}
                         </Check>
-                        <button type="button" aria-label={`Remove folder ${g.path} on ${m.node}`} onClick={() => setMachine(m.node, (x) => ({ ...x, grants: x.grants.filter((y) => y.path !== g.path) }))}>
-                          <Ic.X aria-hidden="true" /> Remove
+                        <button type="button" aria-label={t("acc.removeFolderAria", { path: g.path, node: m.node })} onClick={() => setMachine(m.node, (x) => ({ ...x, grants: x.grants.filter((y) => y.path !== g.path) }))}>
+                          <Ic.X aria-hidden="true" /> {t("acc.remove")}
                         </button>
                         {g.path === "/" && (
                           <span className="muted acc-help acc-whole">
-                            This gives the whole machine. Only the permissions of {m.runAs.trim() ? <bdi>{m.runAs.trim()}</bdi> : "the run-as user"} limit it.
+                            {t("acc.wholeMachineBefore")}{m.runAs.trim() ? <bdi>{m.runAs.trim()}</bdi> : t("acc.runAsFallback")}{t("acc.wholeMachineAfter")}
                           </span>
                         )}
                       </li>
@@ -338,7 +340,7 @@ export function AccountEditor({
                 )}
                 {!isGone && (
                   <div className="acc-row">
-                    <button type="button" onClick={() => (noteOpener(), setPicking(m.node))}><Ic.FolderPlus aria-hidden="true" /> Add folder…</button>
+                    <button type="button" onClick={() => (noteOpener(), setPicking(m.node))}><Ic.FolderPlus aria-hidden="true" /> {t("acc.addFolderDots")}</button>
                   </div>
                 )}
               </fieldset>
@@ -347,20 +349,20 @@ export function AccountEditor({
         </section>
 
         <section className="set-sec" aria-labelledby={ids.name + "-n"}>
-          <h3 id={ids.name + "-n"}>Network sources</h3>
+          <h3 id={ids.name + "-n"}>{t("acc.networkSources")}</h3>
           {overview.sources.length === 0 && gone.sources.length === 0 ? (
-            <p className="muted">No network sources are configured.</p>
+            <p className="muted">{t("acc.noNetworkSources")}</p>
           ) : (
             <>
-              {form.admin && <p className="muted">An administrator can use every network source, whatever is chosen here.</p>}
+              {form.admin && <p className="muted">{t("acc.adminAllSources")}</p>}
               <ul className="acc-sources">
                 {overview.sources.map((s) => (
                   <li key={s.name}>
-                    <span className="acc-src-name"><bdi>{s.name}</bdi> <span className="muted">{s.type === "objectstore" ? "object store, read only" : s.type}</span></span>
+                    <span className="acc-src-name"><bdi>{s.name}</bdi> <span className="muted">{s.type === "objectstore" ? t("acc.objectStoreReadOnly") : s.type}</span></span>
                     <Dropdown
-                      label={`Access to ${s.name}`}
+                      label={t("acc.accessToAria", { name: s.name })}
                       value={form.sources[s.name] ?? "none"}
-                      options={s.type === "objectstore" ? SOURCE_CHOICES.filter((c) => c.value !== "write") : SOURCE_CHOICES}
+                      options={s.type === "objectstore" ? sourceChoices.filter((c) => c.value !== "write") : sourceChoices}
                       disabled={busy !== ""}
                       onChange={(v) => setForm((f) => ({ ...f, sources: { ...f.sources, [s.name]: v as SourceChoice } }))}
                     />
@@ -369,11 +371,11 @@ export function AccountEditor({
                 {gone.sources.map((name) => (
                   <li key={name}>
                     <span className="acc-src-name">
-                      <bdi>{name}</bdi> <span className="muted">(not configured now)</span>
-                      <span className="muted acc-help acc-gone">{form.sources[name] === "write" ? "Read and write" : "Read only"}. Saving leaves this grant out, which ends it.</span>
+                      <bdi>{name}</bdi> <span className="muted">{t("acc.notConfiguredNow")}</span>
+                      <span className="muted acc-help acc-gone">{t("acc.goneSourceDesc", { level: form.sources[name] === "write" ? t("acc.choiceWrite") : t("acc.choiceRead") })}</span>
                     </span>
-                    <button type="button" aria-label={`Remove the grant to ${name}`} onClick={() => setForm((f) => ({ ...f, sources: { ...f.sources, [name]: "none" } }))}>
-                      <Ic.X aria-hidden="true" /> Remove
+                    <button type="button" aria-label={t("acc.removeGrantAria", { name })} onClick={() => setForm((f) => ({ ...f, sources: { ...f.sources, [name]: "none" } }))}>
+                      <Ic.X aria-hidden="true" /> {t("acc.remove")}
                     </button>
                   </li>
                 ))}
@@ -386,12 +388,12 @@ export function AccountEditor({
           <Message kind="error" id={ids.err} className="acc-err">
             {err.length === 1 ? err[0] : err.length > 1 ? <ul>{err.map((x) => <li key={x}>{x}</li>)}</ul> : null}
           </Message>
-          <button type="button" onClick={() => requestClose()}><Ic.X aria-hidden="true" /> Cancel</button>
+          <button type="button" onClick={() => requestClose()}><Ic.X aria-hidden="true" /> {t("common.cancel")}</button>
           {existing && onViewAs && !self && (
-            <button type="button" onClick={() => onViewAs({ kind: "virt", name: existing.name })}><Ic.Eye aria-hidden="true" /> View as this account</button>
+            <button type="button" onClick={() => onViewAs({ kind: "virt", name: existing.name })}><Ic.Eye aria-hidden="true" /> {t("acc.viewAsAccount")}</button>
           )}
           <button type="button" className="primary" onClick={save} aria-busy={busy === "save" || undefined} aria-describedby={err.length ? ids.err : undefined}>
-            <Ic.Check aria-hidden="true" /> {busy === "save" ? "Saving…" : existing ? "Save" : "Create account"}
+            <Ic.Check aria-hidden="true" /> {busy === "save" ? t("acc.saving") : existing ? t("common.save") : t("acc.createAccount")}
           </button>
         </div>
       </fieldset>
@@ -407,10 +409,10 @@ export function AccountEditor({
         />
       )}
       {asking && (
-        <Modal title="Change your own account" onClose={() => setAsking(null)} describedBy={ids.self + "-q"}>
-          <p id={ids.self + "-q"} className="pad0">{SELF_WARNING}</p>
+        <Modal title={t("acc.changeOwnTitle")} onClose={() => setAsking(null)} describedBy={ids.self + "-q"}>
+          <p id={ids.self + "-q"} className="pad0">{t("acc.selfWarning")}</p>
           <div className="modal-actions">
-            <button type="button" autoFocus onClick={() => setAsking(null)}><Ic.X aria-hidden="true" /> Cancel</button>
+            <button type="button" autoFocus onClick={() => setAsking(null)}><Ic.X aria-hidden="true" /> {t("common.cancel")}</button>
             <button
               type="submit"
               onClick={() => {
@@ -419,17 +421,17 @@ export function AccountEditor({
                 void go();
               }}
             >
-              <Ic.Check aria-hidden="true" /> Save and sign out
+              <Ic.Check aria-hidden="true" /> {t("acc.saveAndSignOut")}
             </button>
           </div>
         </Modal>
       )}
       {discarding && (
-        <Modal title="Discard changes?" onClose={() => setDiscarding(false)} describedBy={ids.err + "-d"}>
-          <p id={ids.err + "-d"} className="pad0">The changes to this account have not been saved.</p>
+        <Modal title={t("acc.discardTitle")} onClose={() => setDiscarding(false)} describedBy={ids.err + "-d"}>
+          <p id={ids.err + "-d"} className="pad0">{t("acc.discardAccountBody")}</p>
           <div className="modal-actions">
-            <button type="button" autoFocus onClick={() => setDiscarding(false)}><Ic.Undo2 aria-hidden="true" /> Keep editing</button>
-            <button type="submit" className="danger" onClick={() => (setDiscarding(false), (afterDiscard.current ?? onClose)())}><Ic.Trash2 aria-hidden="true" /> Discard</button>
+            <button type="button" autoFocus onClick={() => setDiscarding(false)}><Ic.Undo2 aria-hidden="true" /> {t("acc.keepEditing")}</button>
+            <button type="submit" className="danger" onClick={() => (setDiscarding(false), (afterDiscard.current ?? onClose)())}><Ic.Trash2 aria-hidden="true" /> {t("acc.discard")}</button>
           </div>
         </Modal>
       )}

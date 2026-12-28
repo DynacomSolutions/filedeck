@@ -21,6 +21,15 @@ import { DIFF_STATUSES, type DiffStatus, type FolderState, type Leaf, type UiOpt
 import * as Ic from "lucide-react";
 import { backoff, classify, gaveUp } from "./jobPoll";
 import { Dropdown } from "./Dropdown";
+import { t, useI18n, type MessageKey } from "./i18n";
+
+const modeLabel = (id: DiffMode) => t(`cmp.mode.${id}` as MessageKey);
+const modeShort = (id: DiffMode) => t(`cmp.mode.${id}.short` as MessageKey);
+const modeHelp = (id: DiffMode) => t(`cmp.mode.${id}.help` as MessageKey);
+const statusLabel = (s: DiffStatus) => t(`cmp.status.${s}` as MessageKey);
+const actionLabel = (a: SyncAction) => t(`cmp.action.${a}` as MessageKey);
+const sideLabel = (s: Side) => t(`cmp.side.${s}` as MessageKey);
+const sideCapLabel = (s: Side) => t(`cmp.sideCap.${s}` as MessageKey);
 
 /* ------------------------------------------------------------------ options and presets */
 
@@ -219,7 +228,7 @@ export function useCompare({ state, setState, leafOf, patchLeaf, activeId, onFil
           }
         }
         if (j.state === "failed" || j.state === "canceled") {
-          setErr(j.state === "failed" ? (j.error ?? "Comparison failed") : "Comparison cancelled");
+          setErr(j.state === "failed" ? (j.error ?? t("cmp.failed")) : t("cmp.cancelled"));
           return;
         }
         // A finished compare stays live: the hub follows both sides' change feeds, so keep reading (more slowly).
@@ -236,7 +245,7 @@ export function useCompare({ state, setState, leafOf, patchLeaf, activeId, onFil
           if (!fails++) since = Date.now();
           if (!gaveUp(since, Date.now())) delay = backoff(fails);
           else {
-            setErr("hub unreachable");
+            setErr(t("cmp.hubUnreachable"));
             return;
           }
         } else {
@@ -303,7 +312,7 @@ export function useCompare({ state, setState, leafOf, patchLeaf, activeId, onFil
     const side = fromLeft ? { leaf: lp, root: st.left } : { leaf: rp, root: st.right };
     const r = side.leaf.node === side.root.node ? relUnder(side.root.path, side.leaf.path) : null;
     if (r === null) {
-      onStatus("A compared panel left its folder: compare closed");
+      onStatus(t("cmp.leftFolder"));
       setState(() => null);
       return;
     }
@@ -329,9 +338,9 @@ export function useCompare({ state, setState, leafOf, patchLeaf, activeId, onFil
     const r = n.row;
     if (n.skel) return;
     if (n.isDir) return go(r.p);
-    if (!r.l || !r.r) return onStatus(`${r.p} exists only on the ${r.l ? "left" : "right"} side`);
-    if (r.l.t !== "file" || r.r.t !== "file") return onStatus("Only regular files can be diffed");
-    if (r.status === "identical") return onStatus(`${r.p} is identical on both sides`);
+    if (!r.l || !r.r) return onStatus(t("cmp.existsOnlyOn", { path: r.p, side: sideLabel(r.l ? "left" : "right") }));
+    if (r.l.t !== "file" || r.r.t !== "file") return onStatus(t("cmp.onlyRegularFiles"));
+    if (r.status === "identical") return onStatus(t("cmp.identicalBothSides", { path: r.p }));
     onFileDiff({ node: s.left.node, path: joinRel(s.left.path, r.p) }, { node: s.right.node, path: joinRel(s.right.path, r.rp ?? r.p) });
   };
 
@@ -402,7 +411,7 @@ export function useCompare({ state, setState, leafOf, patchLeaf, activeId, onFil
       return onStatus((e as Error).message, "error");
     }
     const final = all.filter((r) => r.status !== "pending") as (DiffRow & { status: DiffStatus })[];
-    if (final.length < all.length) onStatus(`${all.length - final.length} selected rows are still being compared and were left out`);
+    if (final.length < all.length) onStatus(t("cmp.pendingLeftOut", { count: all.length - final.length }));
     const picked = pickedForPlan(final, chosen, exact);
     const plan = planSync(final, picked, action, { wholeDirs: !filtersActive });
     setExec({ action, plan, state: "plan", done: 0, errors: [], canceled: false });
@@ -436,7 +445,7 @@ export function useCompare({ state, setState, leafOf, patchLeaf, activeId, onFil
       }
     }
     try {
-      const j = await api.startOp({ op: "sync", steps, title: `${ACTION_LABEL[exec.action]}: ${st.left.node}:${st.left.path} / ${st.right.node}:${st.right.path}` });
+      const j = await api.startOp({ op: "sync", steps, title: `${actionLabel(exec.action)}: ${st.left.node}:${st.left.path} / ${st.right.node}:${st.right.path}` });
       setExec({ ...exec, starting: false, state: "running", jobId: j.id, job: j });
     } catch (e) {
       setExec({ ...exec, starting: false, state: "done", errors: [(e as Error).message], done: 0 });
@@ -560,6 +569,7 @@ export function CompareSession({ onCtl, state, setState, leafOf, patchLeaf, acti
 const nameOf = (p: string) => p.slice(p.lastIndexOf("/") + 1);
 
 function Cell({ n, side, ctl }: { n: CNode; side: Side; ctl: CompareCtl }) {
+  const { t } = useI18n();
   const r = n.row;
   if (n.skel)
     return (
@@ -572,7 +582,7 @@ function Cell({ n, side, ctl }: { n: CNode; side: Side; ctl: CompareCtl }) {
   const d = side === "left" ? r.l : r.r;
   const spelling = side === "right" && r.rp ? nameOf(r.rp) : n.name;
   if (!d) return <>
-    <span className="cmp-ph" role="gridcell" aria-label={`Not on the ${side} side`} />
+    <span className="cmp-ph" role="gridcell" aria-label={t("cmp.notOnSide", { side: sideLabel(side) })} />
     <span role="gridcell" />
     <span role="gridcell" />
   </>;
@@ -582,7 +592,7 @@ function Cell({ n, side, ctl }: { n: CNode; side: Side; ctl: CompareCtl }) {
         {n.isDir ? (
           <button
             className="cmp-twisty"
-            aria-label={(ctl.expanded.has(r.p) ? "Collapse " : "Expand ") + spelling}
+            aria-label={ctl.expanded.has(r.p) ? t("cmp.collapseItem", { name: spelling }) : t("cmp.expandItem", { name: spelling })}
             aria-expanded={ctl.expanded.has(r.p)}
             onClick={(e) => (e.stopPropagation(), ctl.toggleOpen(r.p))}
             onDoubleClick={(e) => e.stopPropagation()}
@@ -597,7 +607,7 @@ function Cell({ n, side, ctl }: { n: CNode; side: Side; ctl: CompareCtl }) {
       <span role="gridcell" className="num">{n.isDir ? "" : fmtSize(d.s)}</span>
       <span role="gridcell" className={"cmp-mt" + (r.newer === side ? " fd-newer" : "")}>
         {fmtDate(d.m)}
-        {r.newer === side ? <span className="fd-newer-tag" title="Newer side"><ArrowUp /><span className="visually-hidden">newer</span></span> : null}
+        {r.newer === side ? <span className="fd-newer-tag" title={t("cmp.newerSide")}><ArrowUp /><span className="visually-hidden">{t("cmp.newerSr")}</span></span> : null}
       </span>
     </>
   );
@@ -605,6 +615,7 @@ function Cell({ n, side, ctl }: { n: CNode; side: Side; ctl: CompareCtl }) {
 
 /** Body of a compared panel: the aligned rows of the current folder, this panel's side only. */
 export function CompareBody({ ctl, side }: { ctl: CompareCtl; side: Side }) {
+  const { t } = useI18n();
   const ref = useRef<HTMLDivElement>(null);
   const [top, setTop] = useState(0);
   const [h, setH] = useState(600);
@@ -636,17 +647,17 @@ export function CompareBody({ ctl, side }: { ctl: CompareCtl; side: Side }) {
     e.preventDefault();
     if (!sel.has(n.row.p)) ctl.click({ shiftKey: false, ctrlKey: false, metaKey: false }, n);
     const items: MenuItem[] = [
-      { label: n.isDir ? "Open folder (both panels)" : "Diff the two files", onSelect: () => ctl.open(n) },
+      { label: n.isDir ? t("cmp.openBothPanels") : t("cmp.diffTwoFiles"), onSelect: () => ctl.open(n) },
       "sep",
-      { label: "Copy selected left to right", onSelect: () => ctl.preview("copy-lr") },
-      { label: "Copy selected right to left", onSelect: () => ctl.preview("copy-rl") },
-      { label: "Delete selected from left", danger: true, onSelect: () => ctl.preview("delete-left") },
-      { label: "Delete selected from right", danger: true, onSelect: () => ctl.preview("delete-right") },
+      { label: t("cmp.copySelLR"), onSelect: () => ctl.preview("copy-lr") },
+      { label: t("cmp.copySelRL"), onSelect: () => ctl.preview("copy-rl") },
+      { label: t("cmp.delSelLeft"), danger: true, onSelect: () => ctl.preview("delete-left") },
+      { label: t("cmp.delSelRight"), danger: true, onSelect: () => ctl.preview("delete-right") },
     ];
     setMenu({ x: e.clientX, y: e.clientY, items });
   };
   return (
-    <div className={"cmp cmp-" + side + (phone ? " cmp-phone" : "")} role="group" aria-label={`Compare, ${side} side`}>
+    <div className={"cmp cmp-" + side + (phone ? " cmp-phone" : "")} role="group" aria-label={t("cmp.groupAria", { side: sideLabel(side) })}>
       <div
         className="cmp-scroll"
         ref={ref}
@@ -654,7 +665,7 @@ export function CompareBody({ ctl, side }: { ctl: CompareCtl; side: Side }) {
         aria-multiselectable="true"
         tabIndex={0}
         aria-activedescendant={ctl.cursor ? `${side}-compare-${encodeURIComponent(ctl.cursor)}` : undefined}
-        aria-label={`Aligned rows, ${side} side`}
+        aria-label={t("cmp.gridAria", { side: sideLabel(side) })}
         onScroll={(e) => {
           setTop(e.currentTarget.scrollTop);
           ctl.syncScroll(side, e.currentTarget.scrollTop);
@@ -663,14 +674,14 @@ export function CompareBody({ ctl, side }: { ctl: CompareCtl; side: Side }) {
       >
        <div className="cmp-inner">
         <div className="cmp-head" role="row" style={{ height: headHeight }}>
-          <span role="columnheader">{side === "left" ? "Left" : "Right"}: name</span>
-          <span role="columnheader" className="num">Size</span>
-          <span role="columnheader">Modified</span>
-          <span role="columnheader"><span className="visually-hidden">Comparison status</span></span>
+          <span role="columnheader">{t("cmp.colName", { side: sideCapLabel(side) })}</span>
+          <span role="columnheader" className="num">{t("col.size")}</span>
+          <span role="columnheader">{t("col.mtime")}</span>
+          <span role="columnheader"><span className="visually-hidden">{t("cmp.colStatusSr")}</span></span>
         </div>
         {showUp && (
           <div className="cmp-row up" role="row" style={{ position: "relative", height: rowHeight }} onClick={ctl.up}>
-            <span role="gridcell" className="cmp-name"><span className="fl"><Ic.CornerLeftUp className="ico" /><button type="button" className="up-btn" aria-label="Up one folder">{upRow === "up" ? "Up" : ".."}</button></span></span>
+            <span role="gridcell" className="cmp-name"><span className="fl"><Ic.CornerLeftUp className="ico" /><button type="button" className="up-btn" aria-label={t("fp.upOneFolder")}>{upRow === "up" ? t("common.up") : ".."}</button></span></span>
             <span role="gridcell" /><span role="gridcell" /><span role="gridcell" />
           </div>
         )}
@@ -702,14 +713,14 @@ export function CompareBody({ ctl, side }: { ctl: CompareCtl; side: Side }) {
               >
                 <Cell n={n} side={side} ctl={ctl} />
                 {r.status === "pending" ? (
-                  <span role="gridcell" className="cmp-status" title={n.skel ? "Listing this folder" : n.isDir ? "Comparing what is inside" : "Comparing"}>
+                  <span role="gridcell" className="cmp-status" title={n.skel ? t("cmp.listingFolder") : n.isDir ? t("cmp.comparingInside") : t("cmp.comparing")}>
                     <LoaderCircle className="cmp-spin" aria-hidden="true" />
-                    <span className="visually-hidden">{n.skel ? "Loading" : "Comparing"}</span>
+                    <span className="visually-hidden">{n.skel ? t("common.loading") : t("cmp.comparing")}</span>
                   </span>
                 ) : (
-                  <span role="gridcell" className="cmp-status" title={r.why ?? STATUS[r.status].label}>
+                  <span role="gridcell" className="cmp-status" title={r.why ?? statusLabel(r.status)}>
                     {(() => { const I = STATUS[r.status].Icon; return <I aria-hidden="true" />; })()}
-                    <span className="visually-hidden">{STATUS[r.status].label}{r.why ? `: ${r.why}` : ""}</span>
+                    <span className="visually-hidden">{statusLabel(r.status)}{r.why ? `: ${r.why}` : ""}</span>
                   </span>
                 )}
               </div>
@@ -718,7 +729,7 @@ export function CompareBody({ ctl, side }: { ctl: CompareCtl; side: Side }) {
         </div>
         {!ctl.rows.length && !ctl.running && ctl.summary && (
           <div className="cmp-empty muted">
-            {ctl.summary.stats.incomplete ? "Nothing to show here, but the comparison is incomplete: some paths were skipped (see the warning in the sidebar)." : "Nothing to show here with the current filters."}
+            {ctl.summary.stats.incomplete ? t("cmp.emptyIncomplete") : t("cmp.emptyFiltered")}
           </div>
         )}
        </div>
@@ -794,6 +805,7 @@ const publishBarHeight = (el: HTMLElement, h: number | null) => {
 };
 
 export function CompareBar({ ctl, side, otherLabel }: { ctl: CompareCtl; side: Side; otherLabel: string }) {
+  const { t, formatNumber } = useI18n();
   const { st, summary } = ctl;
   const o = st.opts;
   const c = summary?.files;
@@ -832,15 +844,15 @@ export function CompareBar({ ctl, side, otherLabel }: { ctl: CompareCtl; side: S
     setMenu({ kind, x: r.left, y: r.bottom + 2, opener: e.currentTarget });
   };
   const hiddenCount = DIFF_STATUSES.filter((x) => ctl.hide.has(x)).length;
-  const filterItems: MenuItem[] = DIFF_STATUSES.filter((x) => x !== "error" || n(x)).map((x) => ({ label: `${STATUS[x].label}${summary ? ` (${n(x).toLocaleString()})` : ""}`, checked: !ctl.hide.has(x), onSelect: () => ctl.toggleStatus(x) }));
+  const filterItems: MenuItem[] = DIFF_STATUSES.filter((x) => x !== "error" || n(x)).map((x) => ({ label: `${statusLabel(x)}${summary ? ` (${formatNumber(n(x))})` : ""}`, checked: !ctl.hide.has(x), onSelect: () => ctl.toggleStatus(x) }));
   const moreItems: MenuItem[] = [
-    { label: "Copy to the right", icon: ArrowRight, disabled: !sel, tip: "Copy selected left items over to the right side", onSelect: () => ctl.preview("copy-lr") },
-    { label: "Copy to the left", icon: ArrowLeft, disabled: !sel, tip: "Copy selected right items over to the left side", onSelect: () => ctl.preview("copy-rl") },
-    { label: "Delete left", disabled: !sel, tip: "Move selected left items to the trash", onSelect: () => ctl.preview("delete-left") },
-    { label: "Delete right", disabled: !sel, tip: "Move selected right items to the trash", onSelect: () => ctl.preview("delete-right") },
+    { label: t("cmp.copyToRight"), icon: ArrowRight, disabled: !sel, tip: t("cmp.copyToRightTip"), onSelect: () => ctl.preview("copy-lr") },
+    { label: t("cmp.copyToLeft"), icon: ArrowLeft, disabled: !sel, tip: t("cmp.copyToLeftTip"), onSelect: () => ctl.preview("copy-rl") },
+    { label: t("cmp.deleteLeft"), disabled: !sel, tip: t("cmp.deleteLeftTip"), onSelect: () => ctl.preview("delete-left") },
+    { label: t("cmp.deleteRight"), disabled: !sel, tip: t("cmp.deleteRightTip"), onSelect: () => ctl.preview("delete-right") },
     "sep",
-    { label: "Select differing", icon: Ic.ListChecks, disabled: !summary, tip: "Select every differing row in the whole tree", onSelect: ctl.selectDiffering },
-    { label: "Clear selection", disabled: !sel, onSelect: () => ctl.setSelected(new Set()) },
+    { label: t("cmp.selectDiffering"), icon: Ic.ListChecks, disabled: !summary, tip: t("cmp.selectDifferingTip"), onSelect: ctl.selectDiffering },
+    { label: t("cmp.clearSelection"), disabled: !sel, onSelect: () => ctl.setSelected(new Set()) },
   ];
   const choose = (id: string) => {
     if (o.mode === id) return;
@@ -848,26 +860,26 @@ export function CompareBar({ ctl, side, otherLabel }: { ctl: CompareCtl; side: S
     ctl.setOpts(next);
     ctl.start(next);
   };
-  const withLabel = `${side === "left" ? "with" : "against"} ${otherLabel}${st.rel ? ` / ${st.rel}` : ""}`;
+  const withLabel = `${side === "left" ? t("cmp.withLabel", { other: otherLabel }) : t("cmp.againstLabel", { other: otherLabel })}${st.rel ? ` / ${st.rel}` : ""}`;
   return (
     // Same height on both sides (the taller one wins, see publishBarHeight): row 0 of both lists lines up.
     <div className="cmp-barwrap">
-    <div className={"cmp-bar" + (compact ? " compact" : "")} ref={barRef} role="toolbar" aria-label={`Compare toolbar, ${side} panel`}>
-      <Tip label={`${st.left.node}:${st.left.path}  vs  ${st.right.node}:${st.right.path}`}><span className="cmp-badge">Compare</span></Tip>
+    <div className={"cmp-bar" + (compact ? " compact" : "")} ref={barRef} role="toolbar" aria-label={t("cmp.toolbarAria", { side: sideLabel(side) })}>
+      <Tip label={`${st.left.node}:${st.left.path}  vs  ${st.right.node}:${st.right.path}`}><span className="cmp-badge">{t("cmp.badge")}</span></Tip>
       <Tip label={withLabel}><span className="muted cmp-with">{compact ? "" : withLabel}</span></Tip>
       {compact ? (
-        <Tip label="Choose which kinds of rows to show">
+        <Tip label={t("cmp.filterRowsTip")}>
           <button type="button" className={"cmp-filter" + (menu?.kind === "filter" ? " open" : "")} aria-haspopup="menu" aria-expanded={menu?.kind === "filter"} onClick={openMenu("filter")}>
-            <Ic.Filter aria-hidden="true" /> Filter{hiddenCount ? ` (${hiddenCount} hidden)` : ""}
+            <Ic.Filter aria-hidden="true" /> {hiddenCount ? t("cmp.filterHidden", { count: hiddenCount }) : t("cmp.filter")}
           </button>
         </Tip>
       ) : (
-        <span className="fd-toggles" role="group" aria-label="Show">
+        <span className="fd-toggles" role="group" aria-label={t("cmp.showAria")}>
           {DIFF_STATUSES.map((s) => {
             if (s === "error" && !n(s)) return null;
             return (
               <button key={s} className={"fd-tog st-" + s} aria-pressed={!ctl.hide.has(s)} onClick={() => ctl.toggleStatus(s)}>
-                {(() => { const I = STATUS[s].Icon; return <I aria-hidden="true" />; })()} {STATUS[s].label} <span className="fd-n">{summary ? n(s).toLocaleString() : ""}</span>
+                {(() => { const I = STATUS[s].Icon; return <I aria-hidden="true" />; })()} {statusLabel(s)} <span className="fd-n">{summary ? formatNumber(n(s)) : ""}</span>
               </button>
             );
           })}
@@ -876,37 +888,37 @@ export function CompareBar({ ctl, side, otherLabel }: { ctl: CompareCtl; side: S
       {side === "left" && (
         <>
           {compact ? (
-            <Dropdown className="cmp-by" label="Compare by" value={o.mode} onChange={choose} options={MODES.map((m) => ({ value: m.id, label: `By ${m.short}` }))} />
+            <Dropdown className="cmp-by" label={t("cmp.compareBy")} value={o.mode} onChange={choose} options={MODES.map((m) => ({ value: m.id, label: t("cmp.byShort", { mode: modeShort(m.id) }) }))} />
           ) : (
-            <Tip label={`Compare by ${mode?.label ?? o.mode}: ${mode?.help ?? ""}. Change it under Compare in the sidebar.`}>
-              <span className="cmp-mode-label"><Ic.Scale aria-hidden="true" /> By {mode?.short ?? o.mode}</span>
+            <Tip label={t("cmp.modeTip", { label: mode ? modeLabel(mode.id) : o.mode, help: mode ? modeHelp(mode.id) : "" })}>
+              <span className="cmp-mode-label"><Ic.Scale aria-hidden="true" /> {t("cmp.byShort", { mode: mode ? modeShort(mode.id) : o.mode })}</span>
             </Tip>
           )}
           {compact && (
-            <Tip label="Copy, delete and selection actions">
+            <Tip label={t("cmp.moreTip")}>
               <button type="button" className={"cmp-more" + (menu?.kind === "more" ? " open" : "")} aria-haspopup="menu" aria-expanded={menu?.kind === "more"} onClick={openMenu("more")}>
-                <Ic.Ellipsis aria-hidden="true" /> More
+                <Ic.Ellipsis aria-hidden="true" /> {t("cmp.more")}
               </button>
             </Tip>
           )}
-          <button className="primary" onClick={() => (ctl.running ? ctl.cancel() : ctl.start())}>{ctl.running ? <Ic.X /> : <Ic.RefreshCw />} {ctl.running ? "Cancel" : "Compare again"}</button>
+          <button className="primary" onClick={() => (ctl.running ? ctl.cancel() : ctl.start())}>{ctl.running ? <Ic.X /> : <Ic.RefreshCw />} {ctl.running ? t("common.cancel") : t("cmp.compareAgain")}</button>
           {!compact && (
             <>
               <span className="fd-sep" />
-              <span className="fd-sync" role="group" aria-label="Sync selected rows">
-                <Tip label="Copy selected left items over to the right side"><button disabled={!sel} onClick={() => ctl.preview("copy-lr")}>Copy <ArrowRight /></button></Tip>
-                <Tip label="Copy selected right items over to the left side"><button disabled={!sel} onClick={() => ctl.preview("copy-rl")}><ArrowLeft /> Copy</button></Tip>
-                <Tip label="Move selected left items to the trash"><button disabled={!sel} onClick={() => ctl.preview("delete-left")}><Ic.Trash2 /> Delete left</button></Tip>
-                <Tip label="Move selected right items to the trash"><button disabled={!sel} onClick={() => ctl.preview("delete-right")}><Ic.Trash2 /> Delete right</button></Tip>
+              <span className="fd-sync" role="group" aria-label={t("cmp.syncSelectedAria")}>
+                <Tip label={t("cmp.copyToRightTip")}><button disabled={!sel} onClick={() => ctl.preview("copy-lr")}>{t("cmp.copyBtn")} <ArrowRight /></button></Tip>
+                <Tip label={t("cmp.copyToLeftTip")}><button disabled={!sel} onClick={() => ctl.preview("copy-rl")}><ArrowLeft /> {t("cmp.copyBtn")}</button></Tip>
+                <Tip label={t("cmp.deleteLeftTip")}><button disabled={!sel} onClick={() => ctl.preview("delete-left")}><Ic.Trash2 /> {t("cmp.deleteLeft")}</button></Tip>
+                <Tip label={t("cmp.deleteRightTip")}><button disabled={!sel} onClick={() => ctl.preview("delete-right")}><Ic.Trash2 /> {t("cmp.deleteRight")}</button></Tip>
               </span>
-              <Tip label="Select every differing row in the whole tree"><button disabled={!summary} onClick={ctl.selectDiffering}><Ic.ListChecks /> Select differing</button></Tip>
-              <button disabled={!sel} onClick={() => ctl.setSelected(new Set())}><Ic.Eraser /> Clear</button>
+              <Tip label={t("cmp.selectDifferingTip")}><button disabled={!summary} onClick={ctl.selectDiffering}><Ic.ListChecks /> {t("cmp.selectDiffering")}</button></Tip>
+              <button disabled={!sel} onClick={() => ctl.setSelected(new Set())}><Ic.Eraser /> {t("cmp.clearBtn")}</button>
             </>
           )}
         </>
       )}
-      {(!compact || sel > 0) && <span className="muted fd-count">{sel} selected</span>}
-      <Tip label="Leave compare mode (Esc)"><button className="cmp-exit" aria-label="Exit compare" onClick={ctl.exit}><Ic.LogOut /> {compact ? "Exit" : "Exit compare"}</button></Tip>
+      {(!compact || sel > 0) && <span className="muted fd-count">{t("cmp.selectedCount", { count: sel })}</span>}
+      <Tip label={t("cmp.exitTip")}><button className="cmp-exit" aria-label={t("cmp.exitAria")} onClick={ctl.exit}><Ic.LogOut /> {compact ? t("cmp.exit") : t("cmp.exitCompare")}</button></Tip>
       {menu && <ContextMenu x={menu.x} y={menu.y} items={menu.kind === "filter" ? filterItems : moreItems} opener={menu.opener} onClose={() => setMenu(null)} />}
     </div>
     </div>
@@ -918,13 +930,14 @@ export function CompareBar({ ctl, side, otherLabel }: { ctl: CompareCtl; side: S
 /** Warnings from the compare (depth limit, unreadable folders) as a short label plus the full text for the tooltip. */
 function warnRow(w: string): { short: string; full: string } {
   const left = /^(\d+) paths? (?:was|were) left out/.exec(w);
-  if (left) return { short: `${left[1]} path${left[1] === "1" ? "" : "s"} skipped: comparison incomplete`, full: w + ". Use simpler include/exclude patterns in the compare Options." };
+  if (left) return { short: left[1] === "1" ? t("cmp.warnSkippedOne", { count: left[1] }) : t("cmp.warnSkippedMany", { count: left[1]! }), full: t("cmp.warnSkippedFull", { warning: w }) };
   const deep = /deeper than (\d+) levels/.exec(w);
-  return { short: deep ? `deeper than ${deep[1]} levels skipped` : w, full: w + (w.endsWith(".") ? "" : ".") + (deep ? " Raise \"Max depth\" in the compare Options." : "") };
+  return { short: deep ? t("cmp.warnDepthShort", { depth: deep[1]! }) : w, full: w + (w.endsWith(".") ? "" : ".") + (deep ? t("cmp.warnDepthRaise") : "") };
 }
 
 /** "Compare by": always visible in the sidebar, one click re-runs the compare in the new mode. */
 function ModeControl({ ctl }: { ctl: CompareCtl }) {
+  const { t } = useI18n();
   const o = ctl.st.opts;
   const choose = (id: DiffMode) => {
     if (o.mode === id) return;
@@ -945,10 +958,10 @@ function ModeControl({ ctl }: { ctl: CompareCtl }) {
   };
   return (
     <>
-    <p className="side-cmp-cap muted" id="cmp-by">Compare by</p>
+    <p className="side-cmp-cap muted" id="cmp-by">{t("cmp.compareBy")}</p>
     <div className="cmp-seg" role="radiogroup" aria-labelledby="cmp-by" onKeyDown={onKeys}>
       {MODES.map((m) => (
-        <Tip key={m.id} label={`${m.label}: ${m.help}`}>
+        <Tip key={m.id} label={`${modeLabel(m.id)}: ${modeHelp(m.id)}`}>
           <button
             type="button"
             role="radio"
@@ -956,7 +969,7 @@ function ModeControl({ ctl }: { ctl: CompareCtl }) {
             tabIndex={o.mode === m.id ? 0 : -1}
             onClick={() => choose(m.id)}
           >
-            {m.short}
+            {modeShort(m.id)}
           </button>
         </Tip>
       ))}
@@ -967,41 +980,42 @@ function ModeControl({ ctl }: { ctl: CompareCtl }) {
 
 /** Compare options live inline in the sidebar's Compare section (no popover over the panels). */
 function CompareOptions({ ctl }: { ctl: CompareCtl }) {
+  const { t } = useI18n();
   const { st } = ctl;
   const o = st.opts;
   const [presetName, setPresetName] = useState("");
   return (
-        <div className="fd-opts side-opts" role="group" aria-label="Compare options">
+        <div className="fd-opts side-opts" role="group" aria-label={t("cmp.optionsAria")}>
           <label>
-            Time tolerance (s)
+            {t("cmp.timeTolerance")}
             <input type="number" min={0} step={1} value={o.toleranceSec} onChange={(e) => ctl.setOpts({ ...o, toleranceSec: Number(e.target.value) })} />
           </label>
           <label>
-            Include (globs)
+            {t("cmp.includeGlobs")}
             <input type="text" value={o.include} placeholder="*.ts, src/**" onChange={(e) => ctl.setOpts({ ...o, include: e.target.value })} />
           </label>
           <label>
-            Exclude (globs)
+            {t("cmp.excludeGlobs")}
             <input type="text" value={o.exclude} placeholder="node_modules/, *.log, .git/" onChange={(e) => ctl.setOpts({ ...o, exclude: e.target.value })} />
           </label>
           <label>
-            Max depth
+            {t("cmp.maxDepth")}
             <input type="number" min={1} max={256} value={o.depth} onChange={(e) => ctl.setOpts({ ...o, depth: Number(e.target.value) })} />
           </label>
-          <label className="chk"><input type="checkbox" checked={o.ignoreCase} onChange={(e) => ctl.setOpts({ ...o, ignoreCase: e.target.checked })} /> Ignore case in names</label>
-          <label className="chk"><input type="checkbox" checked={o.ignoreHidden} onChange={(e) => ctl.setOpts({ ...o, ignoreHidden: e.target.checked })} /> Ignore hidden files</label>
+          <label className="chk"><input type="checkbox" checked={o.ignoreCase} onChange={(e) => ctl.setOpts({ ...o, ignoreCase: e.target.checked })} /> {t("cmp.ignoreCase")}</label>
+          <label className="chk"><input type="checkbox" checked={o.ignoreHidden} onChange={(e) => ctl.setOpts({ ...o, ignoreHidden: e.target.checked })} /> {t("cmp.ignoreHidden")}</label>
           <div className="fd-presets">
             <label>
-              Preset
-              <Dropdown label="Preset" value={st.preset} onChange={ctl.setPreset} options={[{ value: "", label: "(none)" }, ...Object.keys(ctl.presets).sort().map((p) => ({ value: p, label: p }))]} />
+              {t("cmp.preset")}
+              <Dropdown label={t("cmp.preset")} value={st.preset} onChange={ctl.setPreset} options={[{ value: "", label: t("cmp.presetNone") }, ...Object.keys(ctl.presets).sort().map((p) => ({ value: p, label: p }))]} />
             </label>
             <label>
-              Save current options as
-              <input type="text" value={presetName} placeholder="name" onChange={(e) => setPresetName(e.target.value)} />
+              {t("cmp.savePresetAs")}
+              <input type="text" value={presetName} placeholder={t("cmp.presetNamePlaceholder")} onChange={(e) => setPresetName(e.target.value)} />
             </label>
-            <button disabled={!presetName.trim()} onClick={() => (ctl.savePreset(presetName.trim()), setPresetName(""))}><Ic.Save /> Save preset</button>
-            <button disabled={!st.preset} onClick={ctl.deletePreset}><Ic.Trash2 /> Delete preset</button>
-            <button className="primary" onClick={() => ctl.start()}><Ic.GitCompareArrows /> Apply and compare</button>
+            <button disabled={!presetName.trim()} onClick={() => (ctl.savePreset(presetName.trim()), setPresetName(""))}><Ic.Save /> {t("cmp.savePreset")}</button>
+            <button disabled={!st.preset} onClick={ctl.deletePreset}><Ic.Trash2 /> {t("cmp.deletePreset")}</button>
+            <button className="primary" onClick={() => ctl.start()}><Ic.GitCompareArrows /> {t("cmp.applyAndCompare")}</button>
           </div>
         </div>
   );
@@ -1009,6 +1023,7 @@ function CompareOptions({ ctl }: { ctl: CompareCtl }) {
 
 /** Compare status in the sidebar, so the panel headers keep only controls: progress, errors, totals, per-side warnings. */
 export function CompareInfo() {
+  const { t, formatNumber } = useI18n();
   const ctl = useCompareCtl();
   const [optsOpen, setOptsOpen] = useState(false);
   if (!ctl) return null;
@@ -1020,8 +1035,8 @@ export function CompareInfo() {
   const secs = job?.startedAt ? ((job.finishedAt ?? Date.now()) - job.startedAt) / 1000 : 0;
   const lookups = s ? s.cacheHits + s.cacheMisses : 0;
   return (
-    <section className="side-cmp" aria-label="Compare status">
-      <h2>Compare</h2>
+    <section className="side-cmp" aria-label={t("cmp.statusAria")}>
+      <h2>{t("cmp.badge")}</h2>
       <Tip label={`${st.left.node}:${st.left.path}  vs  ${st.right.node}:${st.right.path}`}>
         <p className="side-cmp-roots muted">{st.left.node}:{st.left.path} vs {st.right.node}:{st.right.path}</p>
       </Tip>
@@ -1029,19 +1044,19 @@ export function CompareInfo() {
       {err && <p className="side-cmp-err" role="alert">{err}</p>}
       {/* Fixed two-line block while running and after, so the sidebar does not jump as numbers change. */}
       {/* Announced only when the state changes (queued, comparing, done); the numbers below change too often to be read out. */}
-      <p className="visually-hidden" role="status">{running ? (job?.state === "queued" ? "Comparison queued" : "Comparing") : s?.finishedAt ? (s.incomplete ? `The comparison is incomplete: ${s.skipped?.count ?? "some"} path${s.skipped?.count === 1 ? " was" : "s were"} skipped` : "Comparison done") : ""}</p>
+      <p className="visually-hidden" role="status">{running ? (job?.state === "queued" ? t("cmp.queuedAnnounce") : t("cmp.comparing")) : s?.finishedAt ? (s.incomplete ? t("cmp.incompleteAnnounce", { count: s.skipped?.count ?? "?" }) : t("cmp.doneAnnounce")) : ""}</p>
       <div className="side-cmp-run">
         {running && job?.state === "queued" && (
           <>
-            <b>{jobsAhead ? `Queued behind ${jobsAhead} ${jobsAhead === 1 ? "job" : "jobs"}` : "Queued"}</b>
-            <progress aria-label="Comparison progress" />
+            <b>{jobsAhead ? (jobsAhead === 1 ? t("cmp.queuedBehindOne", { count: jobsAhead }) : t("cmp.queuedBehindMany", { count: jobsAhead })) : t("cmp.queued")}</b>
+            <progress aria-label={t("cmp.progressAria")} />
             {job.queue?.ahead?.length ? (
-              <ul className="side-cmp-ahead" aria-label="Jobs ahead of this compare">
+              <ul className="side-cmp-ahead" aria-label={t("cmp.jobsAheadAria")}>
                 {job.queue.ahead.map((a) => (
                   <li key={a.id}>
                     <span className="muted side-cmp-ahead-title">{a.title.replace(/^Compare /, "")}</span>
-                    <button type="button" className="side-cmp-ahead-cancel" aria-label={`Cancel ${a.title}`} onClick={() => void api.cancelDiff(a.id).catch(() => undefined)}>
-                      <Ic.X aria-hidden="true" /> Cancel
+                    <button type="button" className="side-cmp-ahead-cancel" aria-label={t("jobs.cancelTitle", { title: a.title })} onClick={() => void api.cancelDiff(a.id).catch(() => undefined)}>
+                      <Ic.X aria-hidden="true" /> {t("common.cancel")}
                     </button>
                   </li>
                 ))}
@@ -1052,18 +1067,18 @@ export function CompareInfo() {
         {s && (
           <>
             <span className="side-cmp-line">
-              <b>{running ? "Comparing" : s.finishedAt ? "Done" : "Updating"}</b> {s.dirsScanned.toLocaleString()} folders{running && summary ? ` · ${Math.round(summary.rate).toLocaleString()}/s` : ` in ${secs.toFixed(1)} s`}
-              {running && s.dirsQueued > 0 ? ` · ${s.dirsQueued.toLocaleString()} queued` : ""}
+              <b>{running ? t("cmp.comparing") : s.finishedAt ? t("cmp.done") : t("cmp.updating")}</b> {t("cmp.foldersScanned", { count: formatNumber(s.dirsScanned) })}{running && summary ? ` · ${formatNumber(Math.round(summary.rate))}/s` : t("cmp.inSecs", { secs: secs.toFixed(1) })}
+              {running && s.dirsQueued > 0 ? t("cmp.dirsQueued", { count: formatNumber(s.dirsQueued) }) : ""}
             </span>
-            {running ? <progress aria-label="Comparison progress" /> : null}
+            {running ? <progress aria-label={t("cmp.progressAria")} /> : null}
             <span className="muted">
-              {summary ? `${sum(summary.files).toLocaleString()} files, ${sum(summary.dirs).toLocaleString()} folders` : `${s.entries.toLocaleString()} entries`}
-              {s.hashed + s.hashQueued > 0 ? ` · ${s.hashed.toLocaleString()}${running && s.hashQueued > 0 ? ` / ${(s.hashed + s.hashQueued).toLocaleString()}` : ""} hashed (${fmtSize(s.hashedBytes)})` : ""}
+              {summary ? t("cmp.filesFolders", { files: formatNumber(sum(summary.files)), dirs: formatNumber(sum(summary.dirs)) }) : t("cmp.entriesCount", { count: formatNumber(s.entries) })}
+              {s.hashed + s.hashQueued > 0 ? (running && s.hashQueued > 0 ? t("cmp.hashedProgress", { hashed: formatNumber(s.hashed), total: formatNumber(s.hashed + s.hashQueued), size: fmtSize(s.hashedBytes) }) : t("cmp.hashed", { hashed: formatNumber(s.hashed), size: fmtSize(s.hashedBytes) })) : ""}
             </span>
-            {lookups > 0 && <span className="muted">Index: {Math.round((100 * s.cacheHits) / lookups)}% of folder listings from cache</span>}
+            {lookups > 0 && <span className="muted">{t("cmp.cacheRate", { pct: Math.round((100 * s.cacheHits) / lookups) })}</span>}
             {!running && s.live && (
-              <Tip label="Changes on either side (seen by the nodes' file watchers) update the affected rows without comparing again">
-                <span className="muted side-cmp-live"><Ic.Radio aria-hidden="true" /> Live: following changes</span>
+              <Tip label={t("cmp.liveTip")}>
+                <span className="muted side-cmp-live"><Ic.Radio aria-hidden="true" /> {t("cmp.liveLabel")}</span>
               </Tip>
             )}
           </>
@@ -1078,7 +1093,7 @@ export function CompareInfo() {
         );
       })}
       <button type="button" className="side-opts-toggle" aria-expanded={optsOpen} onClick={() => setOptsOpen((v) => !v)}>
-        {optsOpen ? <ChevronDown /> : <ChevronRight />} <Ic.SlidersHorizontal /> Options
+        {optsOpen ? <ChevronDown /> : <ChevronRight />} <Ic.SlidersHorizontal /> {t("cmp.options")}
       </button>
       {optsOpen && <CompareOptions ctl={ctl} />}
     </section>
@@ -1088,44 +1103,50 @@ export function CompareInfo() {
 /* ------------------------------------------------------------------ sync dialog */
 
 export function SyncDialog({ ctl }: { ctl: CompareCtl }) {
+  const { t } = useI18n();
   const exec = ctl.exec;
   if (!exec) return null;
   return (
-    <Modal title={ACTION_LABEL[exec.action]} onClose={ctl.closeExec} wide>
+    <Modal title={actionLabel(exec.action)} onClose={ctl.closeExec} wide>
         {exec.state === "plan" && (
           <>
             <p className="muted">
-              Dry run: nothing has changed yet. {exec.plan.copies} file(s) to copy ({fmtSize(exec.plan.bytes)}), {exec.plan.mkdirs} folder(s) to create, {exec.plan.trashes} item(s) to move to the trash
-              {exec.plan.skipped ? `, ${exec.plan.skipped} skipped` : ""}. Replaced and deleted items go to each node's trash and can be restored.
+              {t("cmp.dryRun", {
+                copies: exec.plan.copies,
+                size: fmtSize(exec.plan.bytes),
+                mkdirs: exec.plan.mkdirs,
+                trashes: exec.plan.trashes,
+                skipped: exec.plan.skipped ? t("cmp.dryRunSkipped", { count: exec.plan.skipped }) : "",
+              })}
             </p>
             {exec.plan.notes.map((x) => <p key={x} className="muted">{x}</p>)}
             <PlanList steps={exec.plan.steps} />
             <div className="modal-actions">
-              <button onClick={ctl.closeExec}><Ic.X /> Cancel</button>
-              <button className="primary" onClick={ctl.runExec} disabled={exec.starting || exec.plan.steps.every((s) => s.op === "skip")}><Ic.Play /> Run</button>
+              <button onClick={ctl.closeExec}><Ic.X /> {t("common.cancel")}</button>
+              <button className="primary" onClick={ctl.runExec} disabled={exec.starting || exec.plan.steps.every((s) => s.op === "skip")}><Ic.Play /> {t("cmp.run")}</button>
             </div>
           </>
         )}
         {exec.state === "running" && (
           <>
-            <progress aria-label="Sync progress" max={Math.max(1, exec.job?.counts.total ?? 1)} value={exec.job?.progress.entries ?? 0} />
+            <progress aria-label={t("cmp.syncProgressAria")} max={Math.max(1, exec.job?.counts.total ?? 1)} value={exec.job?.progress.entries ?? 0} />
             <p className="muted">
-              {exec.job?.progress.entries ?? 0} / {exec.job?.counts.total ?? "?"} steps
-              {exec.job && exec.job.progress.bytes > 0 ? ` - ${fmtSize(exec.job.progress.bytes)}${exec.job.speed > 0 ? ` at ${fmtSize(exec.job.speed)}/s` : ""}` : ""}
-              {exec.job?.state === "paused" ? " - paused" : ""} {exec.job?.progress.current ? `- ${exec.job.progress.current}` : ""}
+              {t("cmp.stepsProgress", { done: exec.job?.progress.entries ?? 0, total: exec.job?.counts.total ?? "?" })}
+              {exec.job && exec.job.progress.bytes > 0 ? ` - ${fmtSize(exec.job.progress.bytes)}${exec.job.speed > 0 ? t("cmp.atSpeed", { speed: fmtSize(exec.job.speed) }) : ""}` : ""}
+              {exec.job?.state === "paused" ? t("cmp.pausedSuffix") : ""} {exec.job?.progress.current ? `- ${exec.job.progress.current}` : ""}
             </p>
-            <p className="muted">This job runs on the server. You can close this window and check its progress in Active jobs in the header.</p>
+            <p className="muted">{t("cmp.runsOnServer")}</p>
             <div className="modal-actions">
-              <button onClick={ctl.stopExec}><Ic.Square /> Stop</button>
-              <button onClick={ctl.closeExec}><Ic.X /> Close, keep running</button>
+              <button onClick={ctl.stopExec}><Ic.Square /> {t("cmp.stop")}</button>
+              <button onClick={ctl.closeExec}><Ic.X /> {t("cmp.closeKeepRunning")}</button>
             </div>
           </>
         )}
         {exec.state === "done" && (
           <>
-            <p role="status">{exec.canceled ? "Stopped" : "Finished"}: {exec.done} step(s) run, {exec.errors.length} failed.</p>
+            <p role="status">{exec.canceled ? t("cmp.syncStopped", { done: exec.done, failed: exec.errors.length }) : t("cmp.syncFinished", { done: exec.done, failed: exec.errors.length })}</p>
             {exec.errors.length > 0 && <ul className="fd-errs">{exec.errors.map((e) => <li key={e}>{e}</li>)}</ul>}
-            <div className="modal-actions"><button className="primary" onClick={ctl.closeExec}><Ic.RefreshCw /> Close and compare again</button></div>
+            <div className="modal-actions"><button className="primary" onClick={ctl.closeExec}><Ic.RefreshCw /> {t("cmp.closeAndCompare")}</button></div>
           </>
         )}
     </Modal>
@@ -1133,20 +1154,21 @@ export function SyncDialog({ ctl }: { ctl: CompareCtl }) {
 }
 
 function PlanList({ steps }: { steps: Step[] }) {
+  const { t } = useI18n();
   const shown = steps.slice(0, 400);
   const text = (s: Step) =>
     s.op === "copy"
-      ? `copy${s.replaces ? " (replace)" : ""} ${s.srcRel} ${s.from === "left" ? "▶" : "◀"}`
+      ? t(s.replaces ? "cmp.planCopyReplace" : "cmp.planCopy", { path: s.srcRel, arrow: s.from === "left" ? "▶" : "◀" })
       : s.op === "mkdir"
-        ? `create folder ${s.rel} on the ${s.side}`
+        ? t("cmp.planMkdir", { path: s.rel, side: sideLabel(s.side) })
         : s.op === "trash"
-          ? `trash ${s.rel} on the ${s.side} (${s.why})`
-          : `skip ${s.rel}: ${s.reason}`;
+          ? t("cmp.planTrash", { path: s.rel, side: sideLabel(s.side), why: s.why })
+          : t("cmp.planSkip", { path: s.rel, reason: s.reason });
   return (
-    <ul className="fd-plan" aria-label="Planned actions">
+    <ul className="fd-plan" aria-label={t("cmp.plannedActionsAria")}>
       {shown.map((s, i) => <li key={i} className={s.op}>{text(s)}</li>)}
-      {steps.length > shown.length && <li className="muted">... and {steps.length - shown.length} more</li>}
-      {!steps.length && <li className="muted">Nothing to do for the selected rows.</li>}
+      {steps.length > shown.length && <li className="muted">{t("cmp.planMore", { count: steps.length - shown.length })}</li>}
+      {!steps.length && <li className="muted">{t("cmp.planNothing")}</li>}
     </ul>
   );
 }

@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { Tip } from "./Tooltip";
 import { scrollElementIntoContainer } from "./Dropdown";
 import { isOpenerPress, lastPress, liveReturnTarget, pressedFocusable, resolveOpener, resolveReturnFocus, swallowNextClick, trackPresses } from "./menuOpener";
+import { useT } from "./i18n";
 import { Check, Eraser, Archive, ChevronRight, CircleX, ClipboardPaste, Copy, CopyPlus, Diff, Download, FilePen, FilePlus, FolderInput, FolderOpen, FolderPlus, GitCompareArrows, GitPullRequest, Info, Link, LogOut, MousePointer2, PackageOpen, Pencil, Eye, RefreshCw, Scissors, SquareCheck, Star, StarOff, KeyRound, Trash2, Upload, X, ArrowLeft, ArrowRight, Columns2, type LucideIcon } from "lucide-react";
 
 export type MenuItem =
@@ -11,6 +12,8 @@ export type MenuItem =
       label: string;
       /** shown instead of `label` (which still names the row for type-ahead and the icon), for text that needs markup such as <bdi> */
       content?: ReactNode;
+      /** marks items that modify the filesystem, used to hide write actions on read-only nodes regardless of locale */
+      mutates?: boolean;
       onSelect?: () => void;
       disabled?: boolean;
       /** checkable item: true or false renders as a menuitemcheckbox with a tick */
@@ -29,18 +32,19 @@ export type MenuItem =
 type Item = Exclude<MenuItem, "sep">;
 /** Icon for a menu row, chosen from its label so every item carries one (flat lucide line icon, 16px). */
 const ICONS: [RegExp, LucideIcon][] = [
-  [/^Open trash/i, Trash2], [/^Pull request diff/i, GitPullRequest], [/^Open in new panel|^Show in new panel/i, Columns2], [/^Open here/i, FolderOpen], [/^Open/i, FolderOpen],
-  [/^Remove bookmark/i, StarOff], [/bookmark/i, Star], [/^Preview/i, Eye], [/^Edit link|^Edit/i, FilePen], [/^Cut/i, Scissors], [/^Copy path/i, Copy],
-  [/^Copy to|^Copy/i, Copy], [/^Paste/i, ClipboardPaste], [/^Rename/i, Pencil], [/^Duplicate/i, CopyPlus], [/^Compress/i, Archive], [/^Extract/i, PackageOpen], [/^Forget saved/i, KeyRound],
-  [/^Download/i, Download], [/^Move to trash|^Delete left|^Delete right/i, Trash2], [/^Delete/i, CircleX], [/^Properties/i, Info], [/^New file/i, FilePlus],
-  [/^New folder/i, FolderPlus], [/^New symbolic/i, Link], [/^Select all/i, SquareCheck], [/^Upload/i, Upload], [/^Refresh/i, RefreshCw],
-  [/^Clear/i, Eraser], [/^Exit compare/i, LogOut], [/^Compare|^Selected in/i, GitCompareArrows], [/^Mark for diff|^Diff/i, Diff], [/^Move left/i, ArrowLeft], [/^Move right/i, ArrowRight],
-  [/^Move to|^Move/i, FolderInput], [/^Close/i, X], [/^No other/i, X],
+  [/^Open trash|^เปิดถังขยะ/i, Trash2], [/^Pull request diff|^ความต่างของ Pull Request/i, GitPullRequest], [/^Open in new panel|^Show in new panel|^เปิดในแผงใหม่|^แสดงในแผงใหม่/i, Columns2], [/^Open here|^เปิดที่นี่/i, FolderOpen], [/^Open|^เปิด/i, FolderOpen],
+  [/^Remove bookmark|^ลบบุ๊กมาร์ก/i, StarOff], [/bookmark|บุ๊กมาร์ก/i, Star], [/^Preview|^ดูตัวอย่าง/i, Eye], [/^Edit link|^Edit|^แก้ไข/i, FilePen], [/^Cut|^ตัด/i, Scissors], [/^Copy path|^คัดลอกพาธ/i, Copy],
+  [/^Copy to|^Copy|^คัดลอก/i, Copy], [/^Paste|^วาง/i, ClipboardPaste], [/^Rename|^เปลี่ยนชื่อ/i, Pencil], [/^Duplicate|^ทำสำเนา/i, CopyPlus], [/^Compress|^บีบอัด/i, Archive], [/^Extract|^แตกไฟล์/i, PackageOpen], [/^Forget saved|^ลืมรหัสผ่าน/i, KeyRound],
+  [/^Download|^ดาวน์โหลด/i, Download], [/^Move to trash|^Delete left|^Delete right|^ย้ายไปถังขยะ|^ลบด้านซ้าย|^ลบด้านขวา/i, Trash2], [/^Delete|^ลบ/i, CircleX], [/^Properties|^คุณสมบัติ/i, Info], [/^New file|^ไฟล์ใหม่/i, FilePlus],
+  [/^New folder|^โฟลเดอร์ใหม่/i, FolderPlus], [/^New symbolic|^ลิงก์สัญลักษณ์ใหม่/i, Link], [/^Select all|^เลือกทั้งหมด/i, SquareCheck], [/^Upload|^อัปโหลด/i, Upload], [/^Refresh|^รีเฟรช/i, RefreshCw],
+  [/^Clear|^ล้าง/i, Eraser], [/^Exit compare|^ออกจากโหมดเปรียบเทียบ/i, LogOut], [/^Compare|^Selected in|^เปรียบเทียบ/i, GitCompareArrows], [/^Mark for diff|^Diff|^ทำเครื่องหมายเปรียบเทียบ/i, Diff], [/^Move left|^ย้ายซ้าย/i, ArrowLeft], [/^Move right|^ย้ายขวา/i, ArrowRight],
+  [/^Move to|^Move|^ย้าย/i, FolderInput], [/^Close|^ปิด/i, X], [/^No other|^ไม่มีแผงอื่น/i, X],
 ];
 const iconFor = (label: string): LucideIcon => ICONS.find(([re]) => re.test(label))?.[1] ?? MousePointer2;
 const actionable = (items: MenuItem[]) => items.map((it, i) => [it, i] as const).filter((p): p is readonly [Item, number] => p[0] !== "sep" && !p[0].disabled).map((p) => p[1]);
 
 function Menu({ items, x, y, onClose, depth = 0, onLeft, onRestore, anchor, label }: { items: MenuItem[]; x: number; y: number; onClose: () => void; depth?: number; onLeft?: () => void; /** put focus back where the user was, before the menu unmounts */ onRestore?: () => void; /** submenus: the row that opened it */ anchor?: DOMRect; label?: string }) {
+  const t = useT();
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ x, y });
   const [cur, setCur] = useState<number>(() => actionable(items)[0] ?? -1);
@@ -148,7 +152,7 @@ function Menu({ items, x, y, onClose, depth = 0, onLeft, onRestore, anchor, labe
     </div>
   );
   // submenus are portalled too: the menu scrolls when it is taller than the window, and a scroll box would clip a nested one
-  return depth === 0 ? createPortal(<div role="region" aria-label="Context menu">{body}</div>, document.body) : createPortal(body, document.body);
+  return depth === 0 ? createPortal(<div role="region" aria-label={t("ctx.label")}>{body}</div>, document.body) : createPortal(body, document.body);
 }
 
 // listen from the start: the press that opens the first menu happens before any menu has rendered

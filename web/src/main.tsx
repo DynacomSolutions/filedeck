@@ -24,7 +24,8 @@ import { installPwa, resyncPush } from "./pwa";
 import { hubUnreachable } from "./pwaState";
 import { HubUnreachable, UpdateBanner } from "./PwaScreens";
 import { redeemConnection, takeShareHandoff } from "./connectionCredentials";
-import { SHARE_EXPIRED, type ConnectionCredential } from "./connectionShare";
+import { type ConnectionCredential } from "./connectionShare";
+import { useT } from "./i18n";
 
 installViewportTracking();
 installPwa();
@@ -141,6 +142,7 @@ function Root() {
     signedOut = true;
     setView("sign-in");
   };
+  const t = useT();
   const waitProps = { view: retry ?? { trying: false, failures: 0 }, onRetry: () => loop.tryNow(), onSignOut: () => void signOut() };
   if (view === "loading") return null;
   if (view === "share-inactive") return <SharedConnectionEnded />;
@@ -148,7 +150,7 @@ function Root() {
   if (view === "waiting") return <><TailnetWaiting {...waitProps} /><UpdateBanner /></>;
   if (view === "offline") return <><HubUnreachable retry={() => ask().then(() => {})} /><UpdateBanner /></>;
   // the sign-in chunk loads on demand; a page of an older build may no longer find it, so a failure shows the error screen (with reload), never a blank page
-  if (view === "sign-in") return <><ErrorBoundary what="Sign-in" scope="root"><Suspense fallback={null}><SignIn onSignedIn={() => void afterSignIn(shownAs.current, setView)} /></Suspense></ErrorBoundary><UpdateBanner /></>;
+  if (view === "sign-in") return <><ErrorBoundary what={t("app.errorBoundary.signIn")} scope="root"><Suspense fallback={null}><SignIn onSignedIn={() => void afterSignIn(shownAs.current, setView)} /></Suspense></ErrorBoundary><UpdateBanner /></>;
   return (
     <>
       <UpdateBanner />
@@ -162,19 +164,21 @@ function Root() {
 }
 
 function SharedConnectionEnded() {
+  const t = useT();
   const [error, setError] = useState("");
   return <main className="signin">
     <section className="modal signin-form">
-      <h1>Shared connection</h1>
-      <p role="alert">{SHARE_EXPIRED}</p>
+      <h1>{t("signin.sharedEnded.title")}</h1>
+      <p role="alert">{t("signin.sharedExpired")}</p>
       <button type="button" onClick={() => void endSharedConnection().then(() => location.reload())
-        .catch(() => setError("Could not close the shared connection."))}>Continue to FileDeck</button>
+        .catch(() => setError(t("signin.sharedEnded.closeError")))}>{t("signin.sharedEnded.continue")}</button>
       {error && <p role="alert">{error}</p>}
     </section>
   </main>;
 }
 
 function ConfirmSharedConnection({ origin, credential }: { origin: string; credential: ConnectionCredential }) {
+  const t = useT();
   const [choice, setChoice] = useState<"waiting" | "opening" | "continue" | "failed">("waiting");
   if (choice === "continue") return <Root />;
   if (choice === "failed") return <SharedConnectionEnded />;
@@ -185,10 +189,10 @@ function ConfirmSharedConnection({ origin, credential }: { origin: string; crede
   };
   return <main className="signin">
     <dialog open className="modal signin-form share-confirmation" aria-labelledby="share-confirm-title">
-      <h1 id="share-confirm-title">Open this shared view from {origin}?</h1>
+      <h1 id="share-confirm-title">{t("signin.sharedConfirm.title", { origin })}</h1>
       <div className="modal-actions">
-        <button type="button" onClick={() => void open()} disabled={choice === "opening"}>Yes</button>
-        <button type="button" onClick={() => setChoice("continue")} disabled={choice === "opening"} autoFocus>No</button>
+        <button type="button" onClick={() => void open()} disabled={choice === "opening"}>{t("common.yes")}</button>
+        <button type="button" onClick={() => setChoice("continue")} disabled={choice === "opening"} autoFocus>{t("common.no")}</button>
       </div>
     </dialog>
   </main>;
