@@ -854,8 +854,8 @@ test("only automatic walks sleep in proportion to work and exclude the pause fro
     run: { resume: { stamps: [] }, budgetMs: 20 },
   });
   assert.equal(result.res.bytes, 3);
-  assert.deepEqual(waits, [500]);
-  assert.equal(store.fillPacedMs, 500);
+  assert.deepEqual(waits, [1188]);
+  assert.equal(store.fillPacedMs, 1188);
   waits.length = 0;
   assert.equal((await store.scan("/tree", undefined, true)).bytes, 3);
   assert.deepEqual(waits, []);

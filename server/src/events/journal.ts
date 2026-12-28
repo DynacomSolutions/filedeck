@@ -3,6 +3,8 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import { pipeline } from "node:stream";
 import { promisify } from "node:util";
+import * as zlib from "node:zlib";
+import type { Transform } from "node:stream";
 import { constants, createGunzip, gzip, gunzip } from "node:zlib";
 import { randomBytes } from "node:crypto";
 import { formatCursor } from "./cursor.ts";
@@ -10,7 +12,7 @@ import { isPlainAscii } from "./types.ts";
 
 /**
  * The event journal of one agent: a bounded, append-only record of the encoded event lines, so a subscriber that was away can read what it
- * missed. Lines are kept as they were sent (JSON, one per line, the cursor first), in plain or gzip segment files `seg-<first seq>.jsonl[.gz]` next to a `meta.json` that
+ * missed. Lines are kept as they were sent (JSON, one per line, the cursor first), in plain, gzip or zstd segment files `seg-<first seq>.jsonl[.gz|.zst]` next to a `meta.json` that
  * holds the epoch. Whole segments are removed from the old end when the journal is older than `maxAgeMs` or larger than `maxBytes`.
  * The last events are also kept in memory (the ring), so a client that is close behind reads no file.
  *
@@ -47,6 +49,8 @@ export class JournalGap extends Error {
   }
 }
 
+type Codec = "gzip" | "zstd";
+
 interface Segment {
   first: number;
   last: number;
@@ -56,16 +60,77 @@ interface Segment {
   /** time of the segment's first event (0 = not known) */
   firstTime: number;
   file: string;
-  /** Each flush appends one gzip member. Keep the logical byte budget
-   * and the physical offset of the last member for a bounded restart. */
-  gzip?: { stored: number; tail: number };
-  /** Sparse in-memory seek points at complete member boundaries. */
+  /** Each flush appends one compressed member/frame. Keep the codec, logical
+   * byte budget and the physical offset of the last member for a bounded restart. */
+  packed?: { codec: Codec; stored: number; tail: number };
+  /** Sparse in-memory seek points at complete member/frame boundaries. */
   seeks?: { first: number; offset: number; logical: number }[];
 }
 
-const SEG = /^seg-(\d{15})\.jsonl(\.gz)?$/;
-const compress = promisify(gzip);
-const decompress = promisify(gunzip);
+interface ZstdBindings {
+  zstdCompress?: (buf: Buffer, opts: { params?: Record<number, number> }, cb: (err: Error | null, res: Buffer) => void) => void;
+  zstdCompressSync?: (buf: Buffer, opts?: { params?: Record<number, number> }) => Buffer;
+  zstdDecompress?: (buf: Buffer, opts: { maxOutputLength?: number }, cb: (err: Error | null, res: Buffer) => void) => void;
+  zstdDecompressSync?: (buf: Buffer, opts?: { maxOutputLength?: number }) => Buffer;
+  createZstdDecompress?: (opts?: { chunkSize?: number }) => Transform;
+  constants: typeof constants & { ZSTD_c_compressionLevel?: number };
+}
+
+const zstd = zlib as unknown as ZstdBindings;
+const ZSTD_LEVEL_PARAM = zstd.constants.ZSTD_c_compressionLevel;
+
+/** Node 22's zstd decoder stops after the first concatenated frame; enable zstd only when a two-frame probe decodes in full. */
+function probeZstdMultiFrame(): boolean {
+  if (typeof zstd.zstdCompress !== "function"
+    || typeof zstd.zstdCompressSync !== "function"
+    || typeof zstd.zstdDecompress !== "function"
+    || typeof zstd.zstdDecompressSync !== "function"
+    || typeof zstd.createZstdDecompress !== "function") {
+    return false;
+  }
+  try {
+    const opts = ZSTD_LEVEL_PARAM !== undefined ? { params: { [ZSTD_LEVEL_PARAM]: 1 } } : {};
+    const f1 = zstd.zstdCompressSync(Buffer.from("frame-one\n"), opts);
+    const f2 = zstd.zstdCompressSync(Buffer.from("frame-two\n"), opts);
+    const out = zstd.zstdDecompressSync(Buffer.concat([f1, f2]));
+    return out.toString("utf8") === "frame-one\nframe-two\n";
+  } catch {
+    return false;
+  }
+}
+
+const HAS_ZSTD = probeZstdMultiFrame();
+
+const SEG = /^seg-(\d{15})\.jsonl(\.gz|\.zst)?$/;
+const gzipCompress = promisify(gzip);
+const gzipDecompress = promisify(gunzip);
+const zstdCompressAsync = HAS_ZSTD ? promisify(zstd.zstdCompress!) : null;
+const zstdDecompressAsync = HAS_ZSTD ? promisify(zstd.zstdDecompress!) : null;
+
+function compressFrame(codec: Codec, data: Buffer): Promise<Buffer> {
+  if (codec === "zstd") {
+    if (!zstdCompressAsync) return Promise.reject(new Error("zstd compression unavailable"));
+    const opts = ZSTD_LEVEL_PARAM !== undefined ? { params: { [ZSTD_LEVEL_PARAM]: 1 } } : {};
+    return zstdCompressAsync(data, opts);
+  }
+  return gzipCompress(data, { level: constants.Z_BEST_SPEED });
+}
+
+function decompressFrame(codec: Codec, data: Buffer, maxOutputLength: number): Promise<Buffer> {
+  if (codec === "zstd") {
+    if (!zstdDecompressAsync) return Promise.reject(new Error("zstd decompression unavailable"));
+    return zstdDecompressAsync(data, { maxOutputLength });
+  }
+  return gzipDecompress(data, { maxOutputLength });
+}
+
+function createDecompressor(codec: Codec, chunkSize: number): Transform {
+  if (codec === "zstd") {
+    if (!zstd.createZstdDecompress) throw new Error("zstd decompression unavailable");
+    return zstd.createZstdDecompress({ chunkSize });
+  }
+  return createGunzip({ chunkSize });
+}
 const segName = (first: number) => `seg-${String(first).padStart(15, "0")}.jsonl`;
 const DEFAULT_MAX_BYTES = 256 * 1024 ** 2;
 /** The journal's files are read and written through the page cache, which the memory cgroup of the pod is charged for: it may hold at most this share of the limit. */
@@ -257,17 +322,17 @@ export class Journal {
       await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
       const names = (await fsp.readdir(dir)).filter((n) => SEG.test(n)).sort();
       let epoch = "";
-      let packed: Record<string, { stored: number; tail: number; bytes: number; firstTime: number }> | undefined;
+      let packed: Record<string, { stored: number; tail: number; bytes: number; firstTime: number; codec?: Codec }> | undefined;
       let head: number | undefined;
       let clean = false;
       this.coveredUntil = 0;
       try {
         const m = JSON.parse(await fsp.readFile(path.join(dir, "meta.json"), "utf8"));
-        // On downgrade a plain writer must reset, never reuse a cursor
-        // for an event held only in a compressed segment.
-        const id = m.gzipEpoch ?? m.epoch;
+        // On downgrade an older writer must reset, never reuse a cursor
+        // for an event held only in a compressed segment it cannot read.
+        const id = m.zstdEpoch ?? m.gzipEpoch ?? m.epoch;
         if (typeof id === "string" && /^[0-9a-z]{1,16}$/.test(id) && m.node === this.o.node) epoch = id;
-        if (m.gzipEpoch) {
+        if (m.zstdEpoch || m.gzipEpoch) {
           packed = m.packed;
           head = m.head;
           if (!packed || typeof packed !== "object" || !Number.isSafeInteger(head)) epoch = "";
@@ -282,7 +347,8 @@ export class Journal {
       let compressed = 0;
       for (const n of names) {
         const file = path.join(dir, n);
-        if (n.endsWith(".gz") && !packed) {
+        const ext = n.endsWith(".zst") ? "zstd" : n.endsWith(".gz") ? "gzip" : null;
+        if (ext && !packed) {
           // Orphan from a crash or a downgrade to a plain writer.
           await fsp.rm(file, { force: true });
           continue;
@@ -290,13 +356,14 @@ export class Journal {
         const st = await fsp.stat(file);
         const first = Number(SEG.exec(n)![1]);
         const s: Segment = { first, last: first - 1, bytes: st.size, lastTime: st.mtimeMs, firstTime: 0, file };
-        if (n.endsWith(".gz")) {
+        if (ext) {
           compressed++;
           const g = packed?.[n];
-          if (!g || g.stored !== st.size || !Number.isSafeInteger(g.tail) || g.tail < 0 || g.tail >= g.stored ||
-              !Number.isSafeInteger(g.bytes) || g.bytes <= 0 || !Number.isFinite(g.firstTime)) epoch = "";
+          if ((ext === "zstd" && !HAS_ZSTD) || !g || (g.codec !== undefined && g.codec !== ext)
+              || g.stored !== st.size || !Number.isSafeInteger(g.tail) || g.tail < 0 || g.tail >= g.stored
+              || !Number.isSafeInteger(g.bytes) || g.bytes <= 0 || !Number.isFinite(g.firstTime)) epoch = "";
           else {
-            s.gzip = { stored: g.stored, tail: g.tail };
+            s.packed = { codec: ext, stored: g.stored, tail: g.tail };
             s.bytes = g.bytes;
             s.firstTime = g.firstTime;
           }
@@ -314,7 +381,7 @@ export class Journal {
         this.seq = lastSeg!.last;
         this.epoch = epoch;
         const first = this.segs[0];
-        if (first && !first.gzip) first.firstTime = await this.firstTimeOf(first);
+        if (first && !first.packed) first.firstTime = await this.firstTimeOf(first);
       } else {
         // not stopped cleanly, lost or damaged: nothing on disk is trusted, the epoch changes, and old cursors get a reset
         for (const s of segs) await fsp.rm(s.file, { force: true });
@@ -340,9 +407,15 @@ export class Journal {
     // (two containers of one volume may both be process 1: the name holds random bytes, not only the process number)
     const tmp = path.join(dir, `meta.json.${process.pid}.${randomBytes(6).toString("hex")}`);
     try {
-      const id = clean && this.segs.some(s => s.gzip)
-        ? { gzipEpoch: this.epoch, head: this.seq, packed: Object.fromEntries(this.segs.filter(s => s.gzip).map(s =>
-          [path.basename(s.file), { ...s.gzip, bytes: s.bytes, firstTime: s.firstTime }])) }
+      const hasZstd = clean && this.segs.some(s => s.packed?.codec === "zstd");
+      const hasPacked = clean && this.segs.some(s => s.packed);
+      const id = hasPacked
+        ? {
+            ...(hasZstd ? { zstdEpoch: this.epoch } : { gzipEpoch: this.epoch }),
+            head: this.seq,
+            packed: Object.fromEntries(this.segs.filter(s => s.packed).map(s =>
+              [path.basename(s.file), { ...s.packed, bytes: s.bytes, firstTime: s.firstTime }])),
+          }
         : { epoch: this.epoch };
       await fsp.writeFile(tmp, JSON.stringify({ ...id, node: this.o.node, clean, covered: this.o.now() }), { mode: 0o600 });
       // (a release that started while the file was written: the lease is gone, so `meta.json` is not replaced, it belongs to the next writer)
@@ -370,11 +443,11 @@ export class Journal {
     try {
       const size = (await fh.stat()).size;
       if (size === 0) return false;
-      const len = s.gzip ? size - s.gzip.tail : Math.min(size, 128 * 1024);
+      const len = s.packed ? size - s.packed.tail : Math.min(size, 128 * 1024);
       let buf: Buffer = Buffer.alloc(len);
       await fh.read(buf, 0, len, size - len);
-      if (s.gzip) {
-        try { buf = await decompress(buf, { maxOutputLength: s.bytes }); }
+      if (s.packed) {
+        try { buf = await decompressFrame(s.packed.codec, buf, s.bytes); }
         catch { return false; }
         if (buf.at(-1) !== 0x0a) return false;
       }
@@ -579,37 +652,38 @@ export class Journal {
     const pack = bytes >= constants.Z_DEFAULT_CHUNK;
     // Each step below checks `dropping` again: a `release()` can start while an earlier step waits on the disk, and after it started nothing may be
     // written (the lease is gone, the next writer owns the folder). A file handle that was opened meanwhile is closed again.
-    if (!this.fh && cur && cur.bytes < this.o.segmentBytes && (!pack || cur.gzip)) {
+    if (!this.fh && cur && cur.bytes < this.o.segmentBytes && (!pack || cur.packed)) {
       const fh = await fsp.open(cur.file, "a"); // (the first flush after open continues the last segment)
       if (this.dropping) return void (await fh.close().catch(() => {}));
       this.fh = fh;
     }
-    if (!cur || cur.bytes >= this.o.segmentBytes || (pack && !cur.gzip)) {
+    if (!cur || cur.bytes >= this.o.segmentBytes || (pack && !cur.packed)) {
       await this.fh?.close();
       this.fh = null;
       if (this.dropping) return;
-      const file = path.join(this.o.dir, segName(first) + (pack ? ".gz" : ""));
+      const codec: Codec | null = pack ? (HAS_ZSTD ? "zstd" : "gzip") : null;
+      const file = path.join(this.o.dir, segName(first) + (codec === "zstd" ? ".zst" : codec === "gzip" ? ".gz" : ""));
       const fh = await fsp.open(file, "a", 0o600);
       if (this.dropping) return void (await fh.close().catch(() => {}));
       this.fh = fh;
       cur = { first, last: first - 1, bytes: 0, lastTime, firstTime: 0, file };
-      if (pack) cur.gzip = { stored: 0, tail: 0 };
+      if (codec) cur.packed = { codec, stored: 0, tail: 0 };
       this.segs.push(cur);
     }
     cur = this.segs.at(-1)!;
     if (this.dropping) return;
-    const out = cur.gzip ? await compress(data, { level: constants.Z_BEST_SPEED }) : data;
+    const out = cur.packed ? await compressFrame(cur.packed.codec, data) : data;
     if (this.dropping) return;
     const { bytesWritten } = await this.fh!.write(out);
     if (bytesWritten !== out.length) throw new Error("short journal write");
-    if (cur.gzip) {
+    if (cur.packed) {
       // Reconnecting readers need only the suffix, not a full segment
-      // inflate. Bound the index by logical bytes even on tiny flushes.
+      // decompress. Bound the index by logical bytes even on tiny flushes.
       if (cur.bytes - (cur.seeks?.at(-1)?.logical ?? 0) >= READ_CHUNK) {
-        (cur.seeks ??= []).push({ first, offset: cur.gzip.stored, logical: cur.bytes });
+        (cur.seeks ??= []).push({ first, offset: cur.packed.stored, logical: cur.bytes });
       }
-      cur.gzip.tail = cur.gzip.stored;
-      cur.gzip.stored += bytesWritten;
+      cur.packed.tail = cur.packed.stored;
+      cur.packed.stored += bytesWritten;
     }
     cur.bytes += bytes;
     cur.last = first + count - 1;
@@ -737,8 +811,8 @@ export class Journal {
         let lastRead = expect - 1;
         // Snapshot complete members only. Another append can be in flight.
         const offset = s.seeks?.findLast(point => point.first <= expect)?.offset ?? 0;
-        const source = fh.createReadStream({ start: offset, autoClose: false, highWaterMark: READ_CHUNK, end: (s.gzip?.stored ?? s.bytes) - 1 });
-        const stream = s.gzip ? pipeline(source, createGunzip({ chunkSize: READ_CHUNK }), () => {}) : source;
+        const source = fh.createReadStream({ start: offset, autoClose: false, highWaterMark: READ_CHUNK, end: (s.packed?.stored ?? s.bytes) - 1 });
+        const stream = s.packed ? pipeline(source, createDecompressor(s.packed.codec, READ_CHUNK), () => {}) : source;
         for await (const data of stream) {
           let chunk: Buffer = carry.length ? Buffer.concat([carry, data]) : data;
           const nl = chunk.lastIndexOf(0x0a);
