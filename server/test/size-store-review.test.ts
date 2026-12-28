@@ -527,13 +527,13 @@ test("T1 a change made in the restart gap is answered with stale:true or with it
   const mounts = path.join(aux, "mounts");
   fs.writeFileSync(mounts, "/dev/x / ext4 rw 0 0\n");
   const mk = () => {
-    const a = createAgent(loadConfig({ FILEDECK_ROOT: root, FILEDECK_NODE: "t", FILEDECK_INDEX_DIR: aux, FILEDECK_FANWATCH: h, FILEDECK_PROC_MOUNTS: mounts, FILEDECK_HANDOVER_MS: "100" } as never)) as Any;
+    const a = createAgent(loadConfig({ FILEDECK_ROOT: root, FILEDECK_NODE: "t", FILEDECK_INDEX_DIR: aux, FILEDECK_FANWATCH: h, FILEDECK_PROC_MOUNTS: mounts, FILEDECK_MOUNT_FILL: "off", FILEDECK_HANDOVER_MS: "100" } as never)) as Any;
     agents.push(a);
     a.startWatcher();
     return a;
   };
   const A = mk();
-  await sleep(300);
+  for (let i = 0; i < 100 && (!A.sizes.covers("/t") || !A.sizes.idxReady); i++) await sleep(50);
   assert.equal((await A.request("/api/du?path=/t&depth=1&fresh=1")).status, 200);
   const a1 = (await (await A.request("/api/du?path=/t&depth=1")).json()) as Any;
   assert.deepEqual([a1.watched, a1.stale, a1.entries[0].bytes], [true, undefined, 3]);
