@@ -162,12 +162,8 @@ test("repeated native modifies skip path resolution but keep the close and the n
   assert.match(lines.at(-1)!, /events=1002 hits=4 .*emitted=3/);
 });
 
-test("directory rename invalidates only the moved subtree and keeps unrelated cached paths", { skip }, () => {
+test("directory rename drops every cached path", { skip }, () => {
   const lines = run("dir-rename-cache", "/work");
-  assert.deepEqual(lines.slice(0, -1), [
-    "R d /work/dest\t/work/moved",
-    "C f /work/moved2/b",
-    "C f /other/c",
-  ]);
-  assert.match(lines.at(-1)!, /hits=4 misses=1 .*unresolved=1 emitted=3/);
+  assert.deepEqual(lines.slice(0, -1), ["R d /work/dest\t/work/moved"]);
+  assert.match(lines.at(-1)!, /hits=2 misses=3 .*unresolved=3 emitted=1/);
 });

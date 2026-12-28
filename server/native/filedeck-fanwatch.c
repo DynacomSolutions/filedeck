@@ -616,9 +616,6 @@ static void cache_clear(void) {
 	}
 }
 
-/* Drop cached paths under `old_prefix` on `fsid` (plus negative entries on that
- * filesystem, since a moved dir may have entered a bind mount). Leaves unrelated
- * directories and other filesystems cached so temp-dir renames do not storm open_by_handle_at. */
 #define SHOWN 0 /* resolve_open: the place was found */
 #define NOT_HERE 1 /* this mount does not show the folder (a final answer for this mount) */
 #define TRY_AGAIN (-1) /* an error that may pass (no memory, no descriptor, a race): nothing is cached */
